@@ -321,10 +321,10 @@ Windows/WinFSP, Linux/FUSE and macOS/macFUSE. Run it from a clean commit,
 because the summary records the source commit. The script refuses uncommitted
 changes unless `--allow-dirty` is passed, and such a run is not release evidence.
 It needs Cargo, Python 3, Docker Compose, the native mount driver and an
-authenticated `gh` CLI.
+authenticated `gh` CLI. On Windows, run `python` instead of `python3`.
 
 ```sh
-python tools/release/e2e_gate.py
+python3 tools/release/e2e_gate.py
 ```
 
 The gate first builds `target/release/studiofs`, `studiofs-e2e` and the verified
@@ -350,7 +350,7 @@ refuses `--skip-build` when the test-successor manifest was built from a commit
 other than `HEAD`:
 
 ```sh
-python tools/release/e2e_gate.py --skip-build --step forward --run-id-prefix release-gate-retry
+python3 tools/release/e2e_gate.py --skip-build --step forward --run-id-prefix release-gate-retry
 ```
 
 `v0.2.4` and `v0.2.2` publish no Intel macOS binary. On that host the
@@ -371,7 +371,7 @@ timeout (default five minutes) and is passed to every step.
 `mounted-forward-compat-matrix` (alias `forward-compat-matrix`) is the opt-in
 SFS-1019 mounted E2E matrix. It runs the 0.2.5 baseline binary, the compiled
 `test-successor` binary (SFS-1131, verified via
-`python tools/test_successor/build.py --require-complete`), and the published
+`python3 tools/test_successor/build.py --require-complete`), and the published
 `v0.2.4` binary against isolated Docker Compose PostgreSQL and RustFS services
 with a separate local `redb` per client. It writes
 `artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json`
@@ -381,13 +381,18 @@ pass/fail/skipped outcomes. Future released pairs (such as `0.2.5/0.2.7`,
 SFS-1053) append to the `pairs` array in that report.
 
 ```sh
-python tools/test_successor/run_compat_matrix.py --run-id sfs-1019-matrix --retain always
+python3 tools/test_successor/run_compat_matrix.py --run-id sfs-1019-matrix --retain always
 ```
 
 The wrapper downloads and SHA-256-verifies the host's published `v0.2.4`
 binary on Windows, Linux and Apple-silicon macOS, and the `v0.2.2` binary
 when `--crash-rollback` is passed. `--v024-bin`/`--v022-bin` use a local binary
-instead, and `--skip-v024`/`--skip-v022` leave those cells out.
+instead, and `--skip-v024`/`--skip-v022` leave those cells out. The published
+Linux binaries link `libfuse3.so.3`. On distributions that ship only
+`libfuse3.so.4` (libfuse 3.17+, such as Ubuntu 26.04), the wrapper aliases
+`libfuse3.so.3` to the host library in `target/sfs-1002-published/lib`
+and adds that directory to `LD_LIBRARY_PATH`. libfuse 3.17+ still exports the
+`FUSE_3.x` symbols those binaries use.
 
 On Windows/WinFSP, native POSIX `setxattr`/`getxattr` syscalls are reported as
 platform-gated (`skipped`), while the xattr capability cutover and refusal
@@ -401,7 +406,7 @@ published release checksums. The v0.2.2 binary provides the format-5 adoption
 case. Use a fresh run ID and keep the report and CLI logs.
 
 ```sh
-python tools/test_successor/run_compat_matrix.py --crash-rollback --run-id sfs1020-crash --retain always --v022-bin <verified-native-v0.2.2-binary> --v024-bin <verified-native-v0.2.4-binary>
+python3 tools/test_successor/run_compat_matrix.py --crash-rollback --run-id sfs1020-crash --retain always --v022-bin <verified-native-v0.2.2-binary> --v024-bin <verified-native-v0.2.4-binary>
 cargo run -p studiofs-e2e --locked -- run janitor-postgres-restart-recovery --scenario snapshot-materializer-takeover --studiofs-bin target/debug/studiofs --infra compose --retain always --run-id sfs1020-maintenance
 ```
 
@@ -418,7 +423,7 @@ Each platform uses its native
 for the exact evidence commands and remaining failures.
 
 To count SQL statements in a file-payload publication batch, run
-`python tools/test_successor/check_publication_statements.py <compose.log>`
+`python3 tools/test_successor/check_publication_statements.py <compose.log>`
 with the instrumented PostgreSQL log described in the ExecPlan.
 
 For SFS-1066, select

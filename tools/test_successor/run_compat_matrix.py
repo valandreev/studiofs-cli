@@ -144,6 +144,42 @@ def ensure_published_binary(repo: Path, tag: str, explicit: str | None, skip: bo
     return cached
 
 
+def libfuse3_soname_shim(binary: Path, shim_dir: Path) -> Path | None:
+    """Return `shim_dir` aliasing `libfuse3.so.3` to the host's `libfuse3.so.4`, if `binary` needs it.
+
+    Published v0.2.x Linux binaries link `libfuse3.so.3`; distributions with libfuse
+    3.17+ (Ubuntu 26.04) ship only `libfuse3.so.4`, which still exports the `FUSE_3.x`
+    symbol versions those binaries import. Returns None when no alias is needed or it
+    does not make the binary start.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    binary = binary.resolve()
+    try:
+        ldd = subprocess.run(["ldd", str(binary)], capture_output=True, text=True).stdout
+        if "libfuse3.so.3 => not found" not in ldd:
+            return None
+        cache = subprocess.run(["ldconfig", "-p"], capture_output=True, text=True).stdout
+    except FileNotFoundError as error:
+        print(f"note: cannot inspect {binary} libraries: {error}", file=sys.stderr)
+        return None
+    # Multiarch hosts list one entry per ABI; keep the first that makes the binary start.
+    host_libs = [
+        line.split("=>")[-1].strip() for line in cache.splitlines() if line.strip().startswith("libfuse3.so.4 ")
+    ]
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    alias = shim_dir / "libfuse3.so.3"
+    probe_env = {**os.environ, "LD_LIBRARY_PATH": str(shim_dir)}
+    for host_lib in host_libs:
+        alias.unlink(missing_ok=True)
+        alias.symlink_to(host_lib)
+        if subprocess.run([str(binary), "--version"], env=probe_env, capture_output=True).returncode == 0:
+            print(f"note: {binary} runs with libfuse3.so.3 aliased to {host_lib}", file=sys.stderr)
+            return shim_dir
+    alias.unlink(missing_ok=True)
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -223,6 +259,7 @@ def main() -> int:
     env = os.environ.copy()
     env["STUDIOFS_E2E_SUCCESSOR_MANIFEST"] = str(manifest_path)
     env["STUDIOFS_E2E_SUCCESSOR_BIN"] = str(successor_bin)
+    v022_bin = None
     if args.crash_rollback:
         env["STUDIOFS_E2E_CRASH_ROLLBACK"] = "1"
         v022_bin = ensure_published_binary(repo, V022_TAG, args.v022_bin, args.skip_v022)
@@ -231,6 +268,11 @@ def main() -> int:
     if v024_bin is not None:
         env["STUDIOFS_E2E_V024_BIN"] = str(v024_bin)
         env["STUDIOFS_E2E_REQUIRE_V024"] = "1"
+    # The runner's client processes inherit this; current binaries link libfuse3.so.4 and ignore it.
+    # Kept under target/ so an explicit --v024-bin/--v022-bin never gets a library written beside it.
+    shim_dir = repo / "target" / "sfs-1002-published" / "lib"
+    if any(libfuse3_soname_shim(published, shim_dir) for published in (v024_bin, v022_bin) if published is not None):
+        env["LD_LIBRARY_PATH"] = os.pathsep.join([str(shim_dir), *filter(None, [env.get("LD_LIBRARY_PATH")])])
 
     proc = subprocess.run(cmd, cwd=repo, env=env)
     artifact = (

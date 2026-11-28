@@ -81,9 +81,25 @@ fn mount_record_path_in_mounts_dir(
     mount_point: &str,
     extension: &str,
 ) -> PathBuf {
-    let sanitized = sanitize_mount_point(&normalize_mount_point(mount_point));
-    mounts_dir.join(format!("{sanitized}.{extension}"))
+    let mut stem = sanitize_mount_point(&normalize_mount_point(mount_point));
+    // A deep mount point would exceed the one-component limit (ENAMETOOLONG); keep a
+    // readable prefix plus a digest of the full name so long paths stay distinct.
+    // NTFS counts UTF-16 units, so a non-ASCII name that fits there must keep its old name.
+    #[cfg(windows)]
+    let name_len = |name: &str| name.encode_utf16().count();
+    #[cfg(not(windows))]
+    let name_len = str::len;
+    if name_len(&stem) + 1 + extension.len() > MAX_MOUNT_RECORD_FILE_NAME_BYTES {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(&Sha256::digest(stem.as_bytes())[..8]);
+        let keep = MAX_MOUNT_RECORD_FILE_NAME_BYTES - extension.len() - digest.len() - 2;
+        stem = format!("{}-{digest}", &stem[..stem.floor_char_boundary(keep)]);
+    }
+    mounts_dir.join(format!("{stem}.{extension}"))
 }
+
+/// Common per-component file name limit (Linux/macOS `NAME_MAX`, NTFS 255 units).
+const MAX_MOUNT_RECORD_FILE_NAME_BYTES: usize = 255;
 
 pub fn get_default_meta_dir(volume_name: &str) -> Result<PathBuf> {
     default_meta_dir_in_client_root(&get_client_root()?, volume_name)
@@ -1122,6 +1138,32 @@ mod tests {
         // Should not error even though no file exists
         remove_pid_file_in(tmp.path(), "Q:").unwrap();
         remove_pid_file_in(tmp.path(), "Q:").unwrap();
+    }
+
+    #[test]
+    fn mount_record_file_name_fits_one_path_component() {
+        let dir = Path::new("mounts");
+        let short = mount_record_path_in_mounts_dir(dir, "/mnt/studio", "json");
+        assert_eq!(short, dir.join("mnt_studio.json"));
+
+        let long_a = format!("/{}/a", "deep-directory".repeat(20));
+        let long_b = format!("/{}/b", "deep-directory".repeat(20));
+        // Same golden name as studiofs-e2e's long_mount_record_path_matches_studiofs_naming.
+        assert_eq!(
+            mount_record_path_in_mounts_dir(dir, &long_a, "json"),
+            dir.join(format!(
+                "{}deep-dire-60f3a21b8ec7d1e3.json",
+                "deep-directory".repeat(16)
+            ))
+        );
+        for extension in ["json", "lock"] {
+            let a = mount_record_path_in_mounts_dir(dir, &long_a, extension);
+            let b = mount_record_path_in_mounts_dir(dir, &long_b, extension);
+            let name = a.file_name().unwrap().to_str().unwrap();
+            assert!(name.len() <= MAX_MOUNT_RECORD_FILE_NAME_BYTES, "{name}");
+            assert!(name.ends_with(&format!(".{extension}")), "{name}");
+            assert_ne!(a, b, "distinct long mount points must not share a record");
+        }
     }
 
     #[test]
