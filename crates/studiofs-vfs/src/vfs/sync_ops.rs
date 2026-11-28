@@ -967,10 +967,7 @@ impl StudioVfs {
         let is_orphan = self.handle_table.take_orphan(ino);
         if is_orphan {
             self.release_ignored_entry(ino);
-        } else if entry.attr.kind == FileType::RegularFile
-            && !(entry.view.is_none()
-                && self.keeps_local_trash_name_after_release(entry.parent, &entry.name))
-        {
+        } else if entry.attr.kind == FileType::RegularFile && !entry.keep_name_after_release {
             self.detach_ignored_entry_name(ino);
         }
         Some(LastHandleReleaseAction::IgnoredEntry)

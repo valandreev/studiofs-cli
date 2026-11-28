@@ -44,6 +44,9 @@ pub(super) struct IgnoredEntry {
     detached_at: Option<Instant>,
     /// `None` for a plain ignored entry, which reads as zeros.
     pub(super) view: Option<TrashViewBacking>,
+    /// Decided at creation: the name survives last-handle release. Release is
+    /// asynchronous on macOS, so it must not re-derive this from trash state.
+    pub(super) keep_name_after_release: bool,
 }
 
 #[derive(Debug, Default)]
@@ -416,12 +419,18 @@ impl StudioVfs {
         mode: u16,
         kind: FileType,
     ) -> InodeAttr {
+        // Resolve the trash role before taking the registry lock it also uses.
+        let keep_name_after_release = kind == FileType::RegularFile
+            && self.keeps_local_trash_name_after_release(parent, name);
         let mut registry = self.state.metrics.ignored_entries.lock();
         prune_detached_entries(&mut registry);
         let key = (parent, name.to_vec());
         if let Some(ino) = registry.by_name.get(&key).copied()
-            && let Some(existing) = registry.by_ino.get(&ino)
+            && let Some(existing) = registry.by_ino.get_mut(&ino)
         {
+            // Keep is sticky: a create that resolves the role upgrades a name
+            // first registered while it was transiently unresolved.
+            existing.keep_name_after_release |= keep_name_after_release;
             return existing.attr.clone();
         }
 
@@ -441,6 +450,7 @@ impl StudioVfs {
             name: key.1.clone(),
             detached_at: None,
             view: None,
+            keep_name_after_release,
         };
         registry.by_name.insert(key, ino);
         registry
@@ -510,6 +520,7 @@ impl StudioVfs {
             name: key.1,
             detached_at: None,
             view,
+            keep_name_after_release: false,
         };
         registry.by_ino.insert(ino, ignored);
         attr
