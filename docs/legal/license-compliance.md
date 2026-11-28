@@ -5,9 +5,9 @@ Run these commands from the repository root with Cargo and Python 3.11+:
 ```powershell
 cargo install cargo-deny --version 0.20.2 --locked
 cargo deny --locked check licenses
-python3 docs/legal/check-license-policy.py
-python3 docs/legal/generate-third-party-notices.py --self-test
-python3 docs/legal/generate-third-party-notices.py --output-dir target/license-compliance
+python docs/legal/check-license-policy.py
+python docs/legal/generate-third-party-notices.py --self-test
+python docs/legal/generate-third-party-notices.py --output-dir target/license-compliance
 ```
 
 `deny.toml` permits the SPDX terms reviewed in the
@@ -60,7 +60,7 @@ artifact. A successful review run does not clear a binary for distribution.
 Before creating any release archive, run:
 
 ```powershell
-python3 docs/legal/generate-third-party-notices.py --release --output-dir target/license-compliance
+python docs/legal/generate-third-party-notices.py --release --output-dir target/license-compliance
 if ($LASTEXITCODE -ne 0) { throw 'Release notice evidence is incomplete' }
 ```
 

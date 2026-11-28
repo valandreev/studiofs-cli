@@ -144,8 +144,8 @@ def ensure_published_binary(repo: Path, tag: str, explicit: str | None, skip: bo
     return cached
 
 
-def libfuse3_soname_shim(binary: Path) -> Path | None:
-    """Return a directory aliasing `libfuse3.so.3` to the host's `libfuse3.so.4`, if `binary` needs it.
+def libfuse3_soname_shim(binary: Path, shim_dir: Path) -> Path | None:
+    """Return `shim_dir` aliasing `libfuse3.so.3` to the host's `libfuse3.so.4`, if `binary` needs it.
 
     Published v0.2.x Linux binaries link `libfuse3.so.3`; distributions with libfuse
     3.17+ (Ubuntu 26.04) ship only `libfuse3.so.4`, which still exports the `FUSE_3.x`
@@ -154,26 +154,29 @@ def libfuse3_soname_shim(binary: Path) -> Path | None:
     """
     if not sys.platform.startswith("linux"):
         return None
-    ldd = subprocess.run(["ldd", str(binary)], capture_output=True, text=True).stdout
-    if "libfuse3.so.3 => not found" not in ldd:
+    binary = binary.resolve()
+    try:
+        ldd = subprocess.run(["ldd", str(binary)], capture_output=True, text=True).stdout
+        if "libfuse3.so.3 => not found" not in ldd:
+            return None
+        cache = subprocess.run(["ldconfig", "-p"], capture_output=True, text=True).stdout
+    except FileNotFoundError as error:
+        print(f"note: cannot inspect {binary} libraries: {error}", file=sys.stderr)
         return None
-    cache = subprocess.run(["ldconfig", "-p"], capture_output=True, text=True).stdout
-    host_lib = next(
-        (line.split("=>")[-1].strip() for line in cache.splitlines() if line.strip().startswith("libfuse3.so.4 ")),
-        None,
-    )
-    if host_lib is None:
-        return None
-    shim_dir = binary.parent.parent / "lib"
+    # Multiarch hosts list one entry per ABI; keep the first that makes the binary start.
+    host_libs = [
+        line.split("=>")[-1].strip() for line in cache.splitlines() if line.strip().startswith("libfuse3.so.4 ")
+    ]
     shim_dir.mkdir(parents=True, exist_ok=True)
     alias = shim_dir / "libfuse3.so.3"
-    alias.unlink(missing_ok=True)
-    alias.symlink_to(host_lib)
     probe_env = {**os.environ, "LD_LIBRARY_PATH": str(shim_dir)}
-    if subprocess.run([str(binary), "--version"], env=probe_env, capture_output=True).returncode != 0:
-        return None
-    print(f"note: {binary} runs with libfuse3.so.3 aliased to {host_lib}", file=sys.stderr)
-    return shim_dir
+    for host_lib in host_libs:
+        alias.unlink(missing_ok=True)
+        alias.symlink_to(host_lib)
+        if subprocess.run([str(binary), "--version"], env=probe_env, capture_output=True).returncode == 0:
+            print(f"note: {binary} runs with libfuse3.so.3 aliased to {host_lib}", file=sys.stderr)
+            return shim_dir
+    return None
 
 
 def main() -> int:
@@ -265,13 +268,10 @@ def main() -> int:
         env["STUDIOFS_E2E_V024_BIN"] = str(v024_bin)
         env["STUDIOFS_E2E_REQUIRE_V024"] = "1"
     # The runner's client processes inherit this; current binaries link libfuse3.so.4 and ignore it.
-    shim_dirs = []
-    for published in (v024_bin, v022_bin):
-        shim = libfuse3_soname_shim(published) if published is not None else None
-        if shim is not None and str(shim) not in shim_dirs:
-            shim_dirs.append(str(shim))
-    if shim_dirs:
-        env["LD_LIBRARY_PATH"] = os.pathsep.join([*shim_dirs, *filter(None, [env.get("LD_LIBRARY_PATH")])])
+    # Kept under target/ so an explicit --v024-bin/--v022-bin never gets a library written beside it.
+    shim_dir = repo / "target" / "sfs-1002-published" / "lib"
+    if any(libfuse3_soname_shim(published, shim_dir) for published in (v024_bin, v022_bin) if published is not None):
+        env["LD_LIBRARY_PATH"] = os.pathsep.join([str(shim_dir), *filter(None, [env.get("LD_LIBRARY_PATH")])])
 
     proc = subprocess.run(cmd, cwd=repo, env=env)
     artifact = (

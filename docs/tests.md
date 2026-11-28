@@ -390,7 +390,7 @@ when `--crash-rollback` is passed. `--v024-bin`/`--v022-bin` use a local binary
 instead, and `--skip-v024`/`--skip-v022` leave those cells out. The published
 Linux binaries link `libfuse3.so.3`. On distributions that ship only
 `libfuse3.so.4` (libfuse 3.17+, such as Ubuntu 26.04), the wrapper aliases
-`libfuse3.so.3` to the host library in `target/sfs-1002-published/<tag>/lib`
+`libfuse3.so.3` to the host library in `target/sfs-1002-published/lib`
 and adds that directory to `LD_LIBRARY_PATH`. libfuse 3.17+ still exports the
 `FUSE_3.x` symbols those binaries use.
 

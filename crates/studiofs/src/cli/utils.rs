@@ -84,7 +84,12 @@ fn mount_record_path_in_mounts_dir(
     let mut stem = sanitize_mount_point(&normalize_mount_point(mount_point));
     // A deep mount point would exceed the one-component limit (ENAMETOOLONG); keep a
     // readable prefix plus a digest of the full name so long paths stay distinct.
-    if stem.len() + 1 + extension.len() > MAX_MOUNT_RECORD_FILE_NAME_BYTES {
+    // NTFS counts UTF-16 units, so a non-ASCII name that fits there must keep its old name.
+    #[cfg(windows)]
+    let name_len = |name: &str| name.encode_utf16().count();
+    #[cfg(not(windows))]
+    let name_len = str::len;
+    if name_len(&stem) + 1 + extension.len() > MAX_MOUNT_RECORD_FILE_NAME_BYTES {
         use sha2::{Digest, Sha256};
         let digest = hex::encode(&Sha256::digest(stem.as_bytes())[..8]);
         let keep = MAX_MOUNT_RECORD_FILE_NAME_BYTES - extension.len() - digest.len() - 2;

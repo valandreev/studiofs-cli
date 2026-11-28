@@ -2570,7 +2570,11 @@ fn mount_record_path(client_root: &Path, mount_point: &Path, extension: &str) ->
     if stem.is_empty() {
         stem = "root".to_string();
     }
-    if stem.len() + 1 + extension.len() > MAX_FILE_NAME_BYTES {
+    #[cfg(windows)]
+    let name_len = |name: &str| name.encode_utf16().count();
+    #[cfg(not(windows))]
+    let name_len = str::len;
+    if name_len(&stem) + 1 + extension.len() > MAX_FILE_NAME_BYTES {
         use sha2::{Digest, Sha256};
         let digest: String = Sha256::digest(stem.as_bytes())[..8]
             .iter()
