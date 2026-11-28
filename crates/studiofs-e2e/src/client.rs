@@ -2438,17 +2438,10 @@ fn macos_mount_table_contains_mount_point(mount_table: &[u8], expected: &Path) -
 fn macos_mount_lock_is_held(client_root: &Path, mount_point: &Path) -> io::Result<bool> {
     use fs2::FileExt as _;
 
-    // Keep this path layout aligned with studiofs::cli::utils mount records.
-    let mounts_dir = client_root.join("mounts");
-    fs::create_dir_all(&mounts_dir)?;
-    let lock_path = mounts_dir.join(format!(
-        "{}.lock",
-        mount_point
-            .to_string_lossy()
-            .replace(['\\', '/', ':'], "_")
-            .trim_matches('_')
-            .to_lowercase()
-    ));
+    let lock_path = mount_record_path(client_root, mount_point, "lock");
+    if let Some(mounts_dir) = lock_path.parent() {
+        fs::create_dir_all(mounts_dir)?;
+    }
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -2565,25 +2558,39 @@ const MOUNT_LIFECYCLE_READY_STATUSES: &[&str] = &["mounted", "live", "degraded"]
 #[cfg(any(not(windows), test))]
 const MOUNT_LIFECYCLE_WRITABLE_STATUSES: &[&str] = &["live"];
 
+/// `<client-root>/mounts/<sanitized mount point>.<extension>`; keep this aligned with
+/// `mount_record_path_in_mounts_dir` in `studiofs::cli::utils`.
+fn mount_record_path(client_root: &Path, mount_point: &Path, extension: &str) -> PathBuf {
+    const MAX_FILE_NAME_BYTES: usize = 255;
+    let mut stem = mount_point
+        .to_string_lossy()
+        .replace(['\\', '/', ':'], "_")
+        .trim_matches('_')
+        .to_lowercase();
+    if stem.is_empty() {
+        stem = "root".to_string();
+    }
+    if stem.len() + 1 + extension.len() > MAX_FILE_NAME_BYTES {
+        use sha2::{Digest, Sha256};
+        let digest: String = Sha256::digest(stem.as_bytes())[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let keep = MAX_FILE_NAME_BYTES - extension.len() - digest.len() - 2;
+        stem = format!("{}-{digest}", &stem[..stem.floor_char_boundary(keep)]);
+    }
+    client_root
+        .join("mounts")
+        .join(format!("{stem}.{extension}"))
+}
+
 fn mount_lifecycle_is_ready(
     client_root: &Path,
     mount_point: &Path,
     process_id: u32,
     accepted_statuses: &[&str],
 ) -> io::Result<bool> {
-    let mount_name = mount_point
-        .to_string_lossy()
-        .replace(['\\', '/', ':'], "_")
-        .trim_matches('_')
-        .to_lowercase();
-    let mount_name = if mount_name.is_empty() {
-        "root"
-    } else {
-        mount_name.as_str()
-    };
-    let record_path = client_root
-        .join("mounts")
-        .join(format!("{mount_name}.json"));
+    let record_path = mount_record_path(client_root, mount_point, "json");
     let data = match fs::read_to_string(record_path) {
         Ok(data) => data,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -3683,6 +3690,24 @@ macfuse on /Volumes/studiofs/client-a/projectfs (macfuse, local)\n";
                 MOUNT_LIFECYCLE_READY_STATUSES
             )
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn long_mount_record_path_matches_studiofs_naming() {
+        let root = Path::new("client-root");
+        let mount_point = PathBuf::from(format!("/{}/a", "deep-directory".repeat(20)));
+        // Same golden name as studiofs::cli::utils::tests::mount_record_file_name_fits_one_path_component.
+        assert_eq!(
+            mount_record_path(root, &mount_point, "json"),
+            root.join("mounts").join(format!(
+                "{}deep-dire-60f3a21b8ec7d1e3.json",
+                "deep-directory".repeat(16)
+            ))
+        );
+        assert_eq!(
+            mount_record_path(root, Path::new("/mnt/studio"), "lock"),
+            root.join("mounts").join("mnt_studio.lock")
         );
     }
 

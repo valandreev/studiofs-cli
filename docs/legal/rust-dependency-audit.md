@@ -126,7 +126,7 @@ Retain the existing Boost license text; no policy exception is needed.
 
 Reproduction used `cargo metadata --locked --format-version 1` saved as
 `target/pr851/metadata.json`, then
-`python docs/legal/generate-rust-dependency-inventory.py --metadata target/pr851/metadata.json --output target/pr851/inventory-candidate.json`.
+`python3 docs/legal/generate-rust-dependency-inventory.py --metadata target/pr851/metadata.json --output target/pr851/inventory-candidate.json`.
 The lockfile also reassigns incoming dependency
 edges among already reviewed `windows-core` and `windows-sys` versions; the
 inventory records those edges and target features without changing their
@@ -246,8 +246,8 @@ From the repository root, reproduce using installed Python 3.11+ and Cargo:
 ```powershell
 New-Item -ItemType Directory -Force target/sfs-849 | Out-Null
 cargo metadata --locked --format-version 1 > target/sfs-849/metadata.json
-python docs/legal/generate-rust-dependency-inventory.py --self-test
-python docs/legal/generate-rust-dependency-inventory.py
+python3 docs/legal/generate-rust-dependency-inventory.py --self-test
+python3 docs/legal/generate-rust-dependency-inventory.py
 ```
 
 The final generator command and validation results are recorded below. No

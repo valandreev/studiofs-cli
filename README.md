@@ -339,7 +339,7 @@ forward-compatibility matrix. `--repeat 10` builds once and runs the scenarios
 10 times in a row. It stops after the first run that fails:
 
 ```bash
-python tools/release/e2e_gate.py --scenarios-only --repeat 10
+python3 tools/release/e2e_gate.py --scenarios-only --repeat 10
 ```
 
 Every StudioFS release starting with 0.2.5 passes the release E2E gate on
@@ -348,12 +348,12 @@ runs on each platform from a clean commit. It adds the crash/rollback matrix
 with the published `v0.2.2` binary to the scenario run above:
 
 ```bash
-python tools/release/e2e_gate.py
+python3 tools/release/e2e_gate.py
 ```
 
 It needs Cargo, Python 3, Docker Compose, the native mount driver and an
-authenticated `gh` CLI. The summary lands in
-`target/e2e-runs/<prefix>-summary.json`. See
+authenticated `gh` CLI. On Windows, run `python` instead of `python3`. The
+summary lands in `target/e2e-runs/<prefix>-summary.json`. See
 [Release E2E Gate](docs/tests.md#release-e2e-gate) for steps and reruns.
 
 The E2E runner starts `docker/compose.e2e.yml` by default. The compose stack
