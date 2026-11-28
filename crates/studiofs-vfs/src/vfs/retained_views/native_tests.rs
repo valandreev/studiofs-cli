@@ -992,6 +992,55 @@ fn macos_profile_projects_trashes_uid_and_handles_collisions_restore_clear_ttl0(
     assert!(vfs.lookup(user_trash.ino, b"clip.mov").is_err());
 }
 
+/// macOS sends the last release asynchronously after `close`, so it can run
+/// while the trash root lookup is briefly unresolved. The decision to keep the
+/// `.DS_Store` name must come from its creation, not from that release moment.
+#[test]
+fn macos_trash_ds_store_survives_release_while_trash_root_is_unresolved() {
+    use super::super::{NativeTrashProfile, OpenFlags};
+
+    let tmp = studiofs_test_support::workspace_target_tempdir("retained-macos-ds-release-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retained-macos-ds-release");
+    vfs.set_native_trash_profile(NativeTrashProfile::MacOs { uid: 501 });
+    meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+    let trashes = vfs.lookup(ROOT_INO, b".Trashes").unwrap();
+    let user_trash = vfs.lookup(trashes.ino, b"501").unwrap();
+    let ds = vfs
+        .create_with_deferred_metadata_admission(
+            user_trash.ino,
+            b".DS_Store",
+            501,
+            20,
+            0o644,
+            rt.handle(),
+        )
+        .unwrap();
+    let fh = vfs
+        .open_created_file_with_known_attr(&ds, OpenFlags::WRONLY, true)
+        .unwrap();
+    rt.block_on(vfs.write_fh(fh, ds.ino, 0, b"Finder metadata"))
+        .unwrap();
+
+    meta.rename(ROOT_INO, b".Trashes", ROOT_INO, b"trash-root-moved")
+        .unwrap();
+    let release = vfs.release_fh_with_deferred_last_handle_barrier(fh, rt.handle());
+    assert!(release.closed_last_handle);
+    meta.rename(ROOT_INO, b"trash-root-moved", ROOT_INO, b".Trashes")
+        .unwrap();
+
+    assert!(
+        vfs.readdir(user_trash.ino)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name == b".DS_Store" && entry.ino == ds.ino),
+        "the closed .DS_Store must stay in the writer's trash listing"
+    );
+    assert_eq!(
+        vfs.lookup(user_trash.ino, b".DS_Store").unwrap().ino,
+        ds.ino
+    );
+}
+
 #[test]
 fn macos_retained_directory_clear_preserves_owner_and_original_parent_acl_checks() {
     use super::super::{AccessLevel, MetaError, NativeTrashProfile, VfsError};

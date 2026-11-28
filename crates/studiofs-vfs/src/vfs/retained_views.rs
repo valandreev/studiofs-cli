@@ -1714,6 +1714,7 @@ impl StudioVfs {
 
     /// Local trash files whose name must survive last-handle release because
     /// the OS rereads them later: Linux `info/` drafts and macOS `.DS_Store`.
+    /// Evaluated when the entry is created, never at the asynchronous release.
     pub(super) fn keeps_local_trash_name_after_release(&self, parent: Ino, name: &[u8]) -> bool {
         match self.trash_container_role(parent) {
             Ok(Some(TrashContainerRole::LinuxInfo(_))) => true,
