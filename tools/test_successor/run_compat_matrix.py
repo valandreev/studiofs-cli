@@ -176,6 +176,7 @@ def libfuse3_soname_shim(binary: Path, shim_dir: Path) -> Path | None:
         if subprocess.run([str(binary), "--version"], env=probe_env, capture_output=True).returncode == 0:
             print(f"note: {binary} runs with libfuse3.so.3 aliased to {host_lib}", file=sys.stderr)
             return shim_dir
+    alias.unlink(missing_ok=True)
     return None
 
 

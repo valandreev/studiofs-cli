@@ -2558,12 +2558,26 @@ const MOUNT_LIFECYCLE_READY_STATUSES: &[&str] = &["mounted", "live", "degraded"]
 #[cfg(any(not(windows), test))]
 const MOUNT_LIFECYCLE_WRITABLE_STATUSES: &[&str] = &["live"];
 
+/// Mirrors `normalize_mount_point` in `studiofs::cli::utils`: drop the verbatim
+/// `\\?\` prefix and keep `\\?\UNC\` paths as `\\server\share`.
+#[cfg(any(windows, test))]
+fn normalize_windows_mount_point(mount_point: &str) -> String {
+    let without_prefix = mount_point.strip_prefix(r"\\?\").unwrap_or(mount_point);
+    match without_prefix.strip_prefix("UNC\\") {
+        Some(unc_tail) => format!(r"\\{unc_tail}"),
+        None => without_prefix.to_string(),
+    }
+}
+
 /// `<client-root>/mounts/<sanitized mount point>.<extension>`; keep this aligned with
 /// `mount_record_path_in_mounts_dir` in `studiofs::cli::utils`.
 fn mount_record_path(client_root: &Path, mount_point: &Path, extension: &str) -> PathBuf {
     const MAX_FILE_NAME_BYTES: usize = 255;
+    #[cfg(windows)]
+    let mount_point = normalize_windows_mount_point(&mount_point.to_string_lossy());
+    #[cfg(not(windows))]
+    let mount_point = mount_point.to_string_lossy();
     let mut stem = mount_point
-        .to_string_lossy()
         .replace(['\\', '/', ':'], "_")
         .trim_matches('_')
         .to_lowercase();
@@ -3695,6 +3709,16 @@ macfuse on /Volumes/studiofs/client-a/projectfs (macfuse, local)\n";
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn windows_mount_point_normalization_matches_studiofs() {
+        assert_eq!(normalize_windows_mount_point(r"\\?\Z:\"), r"Z:\");
+        assert_eq!(
+            normalize_windows_mount_point(r"\\?\UNC\server\share"),
+            r"\\server\share"
+        );
+        assert_eq!(normalize_windows_mount_point(r"C:\mnt"), r"C:\mnt");
     }
 
     #[test]
