@@ -1041,6 +1041,53 @@ fn macos_trash_ds_store_survives_release_while_trash_root_is_unresolved() {
     );
 }
 
+/// A name first registered while the trash root was unresolved must gain the
+/// keep decision when a later create reuses it with the role resolved.
+#[test]
+fn macos_trash_ds_store_reuse_upgrades_keep_name_decision() {
+    use super::super::{FileType, NativeTrashProfile};
+
+    let tmp = studiofs_test_support::workspace_target_tempdir("retained-macos-ds-reuse-");
+    let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retained-macos-ds-reuse");
+    vfs.set_native_trash_profile(NativeTrashProfile::MacOs { uid: 501 });
+    meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+    let trashes = vfs.lookup(ROOT_INO, b".Trashes").unwrap();
+    let user_trash = vfs.lookup(trashes.ino, b"501").unwrap();
+
+    meta.rename(ROOT_INO, b".Trashes", ROOT_INO, b"trash-root-moved")
+        .unwrap();
+    let first = vfs.create_ignored_entry(
+        user_trash.ino,
+        b".DS_Store",
+        501,
+        20,
+        0o644,
+        FileType::RegularFile,
+    );
+    meta.rename(ROOT_INO, b"trash-root-moved", ROOT_INO, b".Trashes")
+        .unwrap();
+    assert!(
+        !vfs.ignored_entry(first.ino)
+            .unwrap()
+            .keep_name_after_release
+    );
+
+    let reused = vfs.create_ignored_entry(
+        user_trash.ino,
+        b".DS_Store",
+        501,
+        20,
+        0o644,
+        FileType::RegularFile,
+    );
+    assert_eq!(reused.ino, first.ino);
+    assert!(
+        vfs.ignored_entry(first.ino)
+            .unwrap()
+            .keep_name_after_release
+    );
+}
+
 #[test]
 fn macos_retained_directory_clear_preserves_owner_and_original_parent_acl_checks() {
     use super::super::{AccessLevel, MetaError, NativeTrashProfile, VfsError};

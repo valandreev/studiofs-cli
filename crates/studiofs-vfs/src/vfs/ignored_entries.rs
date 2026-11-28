@@ -426,8 +426,11 @@ impl StudioVfs {
         prune_detached_entries(&mut registry);
         let key = (parent, name.to_vec());
         if let Some(ino) = registry.by_name.get(&key).copied()
-            && let Some(existing) = registry.by_ino.get(&ino)
+            && let Some(existing) = registry.by_ino.get_mut(&ino)
         {
+            // Keep is sticky: a create that resolves the role upgrades a name
+            // first registered while it was transiently unresolved.
+            existing.keep_name_after_release |= keep_name_after_release;
             return existing.attr.clone();
         }
 
