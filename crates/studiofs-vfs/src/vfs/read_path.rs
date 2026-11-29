@@ -2568,7 +2568,7 @@ impl StudioVfs {
         if self.is_synthesized_ignored_ino(ino) {
             let ignored = self.visible_ignored_entry_snapshot(ino)?;
             self.enforce_access(ino, AccessLevel::ReadOnly)?;
-            return Ok(ignored.attr);
+            return Ok(self.ignored_entry_attr(ino).unwrap_or(ignored.attr));
         }
         let mut attr = self.getattr_unchecked(ino)?;
         self.enforce_access(ino, AccessLevel::ReadOnly)?;
@@ -2596,7 +2596,7 @@ impl StudioVfs {
             let ignored = self.visible_ignored_entry_snapshot(ino)?;
             self.enforce_access_async(ino, AccessLevel::ReadOnly)
                 .await?;
-            return Ok(ignored.attr);
+            return Ok(self.ignored_entry_attr(ino).unwrap_or(ignored.attr));
         }
         let mut attr = self.getattr_async_unchecked(ino).await?;
         self.enforce_access_async(ino, AccessLevel::ReadOnly)

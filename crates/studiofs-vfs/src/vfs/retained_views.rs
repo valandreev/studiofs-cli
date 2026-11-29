@@ -309,9 +309,10 @@ impl StudioVfs {
             return Ok(None);
         }
         let profile = self.native_trash_profile();
-        if let Some(trash_root) = self.trash_root_ino()?
-            && trash_root == ino
-        {
+        let Some(trash_root) = self.trash_root_ino()? else {
+            return Ok(None);
+        };
+        if trash_root == ino {
             return Ok(Some(match profile {
                 NativeTrashProfile::Windows => TrashContainerRole::WindowsRoot(ino),
                 NativeTrashProfile::Linux { .. } => TrashContainerRole::LinuxRoot(ino),
@@ -324,27 +325,36 @@ impl StudioVfs {
         let Some(ignored) = self.ignored_entry(ino) else {
             return Ok(None);
         };
-        let Some(trash_root) = self.trash_root_ino()? else {
-            return Ok(None);
-        };
-        if ignored.parent != trash_root {
-            return Ok(None);
-        }
-        Ok(match (&ignored.view, profile) {
-            (Some(TrashViewBacking::LinuxFilesDir), NativeTrashProfile::Linux { .. }) => {
+        let role = match (&ignored.view, profile) {
+            (Some(TrashViewBacking::LinuxFilesDir), NativeTrashProfile::Linux { .. })
+                if ignored.name == b"files" =>
+            {
                 Some(TrashContainerRole::LinuxFiles(ino))
             }
-            (Some(TrashViewBacking::LinuxInfoDir), NativeTrashProfile::Linux { .. }) => {
+            (Some(TrashViewBacking::LinuxInfoDir), NativeTrashProfile::Linux { .. })
+                if ignored.name == b"info" =>
+            {
                 Some(TrashContainerRole::LinuxInfo(ino))
             }
-            (Some(TrashViewBacking::LinuxExpungedDir), NativeTrashProfile::Linux { .. }) => {
+            (Some(TrashViewBacking::LinuxExpungedDir), NativeTrashProfile::Linux { .. })
+                if ignored.name == b"expunged" =>
+            {
                 Some(TrashContainerRole::LinuxExpunged(ino))
             }
-            (Some(TrashViewBacking::MacOsUserDir), NativeTrashProfile::MacOs { .. }) => {
+            (Some(TrashViewBacking::MacOsUserDir), NativeTrashProfile::MacOs { uid })
+                if ignored.name == uid.to_string().as_bytes() =>
+            {
                 Some(TrashContainerRole::MacOsUser(ino))
             }
             _ => None,
-        })
+        };
+        let Some(role) = role else {
+            return Ok(None);
+        };
+        if ignored.parent != trash_root && !self.rehome_trash_container_ino(ino, trash_root) {
+            return Ok(None);
+        }
+        Ok(Some(role))
     }
 
     pub(super) fn is_trash_container_ino(&self, ino: Ino) -> VfsResult<bool> {
@@ -372,14 +382,14 @@ impl StudioVfs {
 
     fn linux_subcontainer_attr(&self, trash_root: Ino, uid: u32, info: bool) -> InodeAttr {
         if info {
-            self.linux_container_attr(trash_root, uid, b"info", TrashViewBacking::LinuxInfoDir)
+            self.trash_container_attr(trash_root, uid, b"info", TrashViewBacking::LinuxInfoDir)
         } else {
-            self.linux_container_attr(trash_root, uid, b"files", TrashViewBacking::LinuxFilesDir)
+            self.trash_container_attr(trash_root, uid, b"files", TrashViewBacking::LinuxFilesDir)
         }
     }
 
     fn linux_expunged_attr(&self, trash_root: Ino, uid: u32) -> InodeAttr {
-        self.linux_container_attr(
+        self.trash_container_attr(
             trash_root,
             uid,
             b"expunged",
@@ -387,45 +397,25 @@ impl StudioVfs {
         )
     }
 
-    fn linux_container_attr(
+    /// Synthesized owner-only trash container (`.Trash-<uid>/{files,info,expunged}`
+    /// or `.Trashes/<uid>`) that keeps its inode across trash root changes.
+    fn trash_container_attr(
         &self,
         trash_root: Ino,
         uid: u32,
         name: &[u8],
         backing: TrashViewBacking,
     ) -> InodeAttr {
-        let attr = self.upsert_ignored_view_entry(
-            trash_root,
-            name,
-            FileType::Directory,
-            0o700,
-            None,
-            0,
-            Some(backing),
-        );
-        self.update_ignored_entry(attr.ino, |a| {
-            a.uid = uid;
-            a.gid = uid;
-        })
-        .unwrap_or(attr)
+        self.upsert_trash_container_entry(trash_root, name, uid, backing)
     }
 
     fn macos_user_container_attr(&self, trash_root: Ino, uid: u32) -> InodeAttr {
-        let name = uid.to_string();
-        let attr = self.upsert_ignored_view_entry(
+        self.trash_container_attr(
             trash_root,
-            name.as_bytes(),
-            FileType::Directory,
-            0o700,
-            None,
-            0,
-            Some(TrashViewBacking::MacOsUserDir),
-        );
-        self.update_ignored_entry(attr.ino, |a| {
-            a.uid = uid;
-            a.gid = uid;
-        })
-        .unwrap_or(attr)
+            uid,
+            uid.to_string().as_bytes(),
+            TrashViewBacking::MacOsUserDir,
+        )
     }
 
     /// Synchronizes stable deterministic POSIX trash view names for all visible

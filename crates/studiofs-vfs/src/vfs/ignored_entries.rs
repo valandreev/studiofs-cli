@@ -304,16 +304,40 @@ impl StudioVfs {
         Ok(ignored)
     }
 
+    fn is_trash_subcontainer_backing(view: Option<&TrashViewBacking>) -> bool {
+        matches!(
+            view,
+            Some(
+                TrashViewBacking::LinuxFilesDir
+                    | TrashViewBacking::LinuxInfoDir
+                    | TrashViewBacking::LinuxExpungedDir
+                    | TrashViewBacking::MacOsUserDir
+            )
+        )
+    }
+
     pub(super) fn ignored_entry_real_parent(&self, ignored: &IgnoredEntry) -> VfsResult<Ino> {
-        let mut current = ignored.parent;
+        let mut current = if Self::is_trash_subcontainer_backing(ignored.view.as_ref()) {
+            let _ = self.trash_container_role(ignored.attr.ino)?;
+            self.ignored_entry(ignored.attr.ino)
+                .map_or(ignored.parent, |entry| entry.parent)
+        } else {
+            ignored.parent
+        };
         let mut hops = 0usize;
         while current >= super::FIRST_IGNORED_INO {
             if hops >= 4096 {
                 return Err(VfsError::Meta(MetaError::InodeNotFound(ignored.attr.ino)));
             }
-            let Some(parent_entry) = self.ignored_entry(current) else {
+            let Some(mut parent_entry) = self.ignored_entry(current) else {
                 return Err(VfsError::Meta(MetaError::InodeNotFound(ignored.attr.ino)));
             };
+            if Self::is_trash_subcontainer_backing(parent_entry.view.as_ref()) {
+                let _ = self.trash_container_role(parent_entry.attr.ino)?;
+                if let Some(updated) = self.ignored_entry(parent_entry.attr.ino) {
+                    parent_entry = updated;
+                }
+            }
             current = parent_entry.parent;
             hops += 1;
         }
@@ -458,6 +482,117 @@ impl StudioVfs {
             .entry(parent)
             .or_default()
             .insert(ino);
+        registry.by_ino.insert(ino, ignored);
+        attr
+    }
+
+    fn rehome_trash_container_locked(
+        registry: &mut IgnoredEntryRegistry,
+        ino: Ino,
+        old_parent: Ino,
+        trash_root: Ino,
+        name: &[u8],
+    ) {
+        registry.by_name.remove(&(old_parent, name.to_vec()));
+        remove_parent_child_link(registry, old_parent, ino);
+        registry.by_name.insert((trash_root, name.to_vec()), ino);
+        registry
+            .children_by_parent
+            .entry(trash_root)
+            .or_default()
+            .insert(ino);
+        if let Some(ignored) = registry.by_ino.get_mut(&ino) {
+            ignored.parent = trash_root;
+            ignored.attr.parent = trash_root;
+        }
+    }
+
+    /// Moves a live, still-linked synthesized trash container `ino` to
+    /// `trash_root` when a caller accesses it directly after the trash root
+    /// inode changed. Returns `false` if `ino` was already unlinked/detached or
+    /// another container already owns `(trash_root, name)`.
+    pub(super) fn rehome_trash_container_ino(&self, ino: Ino, trash_root: Ino) -> bool {
+        let mut registry = self.state.metrics.ignored_entries.lock();
+        let Some((old_parent, name)) = registry.by_ino.get(&ino).and_then(|ignored| {
+            (ignored.detached_at.is_none()
+                && registry
+                    .by_name
+                    .get(&(ignored.parent, ignored.name.clone()))
+                    == Some(&ino))
+            .then(|| (ignored.parent, ignored.name.clone()))
+        }) else {
+            return false;
+        };
+        if old_parent == trash_root {
+            return true;
+        }
+        if registry.by_name.contains_key(&(trash_root, name.clone())) {
+            return false;
+        }
+        Self::rehome_trash_container_locked(&mut registry, ino, old_parent, trash_root, &name);
+        true
+    }
+
+    /// Synthesizes or refreshes an owner-only trash container under
+    /// `trash_root`, keeping its inode when a still-linked container was left
+    /// under a previous trash root inode (e.g. when a peer's concurrently
+    /// created root wins the replay merge). Unlinked (orphaned or detached)
+    /// containers have lost their `by_name` link and are never revived.
+    pub(super) fn upsert_trash_container_entry(
+        &self,
+        trash_root: Ino,
+        name: &[u8],
+        uid: u32,
+        backing: TrashViewBacking,
+    ) -> InodeAttr {
+        let mut registry = self.state.metrics.ignored_entries.lock();
+        prune_detached_entries(&mut registry);
+        let new_key = (trash_root, name.to_vec());
+        if !registry.by_name.contains_key(&new_key)
+            && let Some((ino, old_parent)) = registry.by_ino.iter().find_map(|(ino, ignored)| {
+                (ignored.parent != trash_root
+                    && ignored.name == name
+                    && ignored.detached_at.is_none()
+                    && ignored.view.as_ref().is_some_and(|view| {
+                        std::mem::discriminant(view) == std::mem::discriminant(&backing)
+                    })
+                    && registry
+                        .by_name
+                        .get(&(ignored.parent, ignored.name.clone()))
+                        == Some(ino))
+                .then_some((*ino, ignored.parent))
+            })
+        {
+            Self::rehome_trash_container_locked(&mut registry, ino, old_parent, trash_root, name);
+        }
+
+        let ino = if let Some(&existing_ino) = registry.by_name.get(&new_key) {
+            existing_ino
+        } else {
+            let new_ino = self
+                .state
+                .metrics
+                .next_ignored_ino
+                .fetch_add(1, Ordering::Relaxed);
+            registry.by_name.insert(new_key.clone(), new_ino);
+            registry
+                .children_by_parent
+                .entry(trash_root)
+                .or_default()
+                .insert(new_ino);
+            new_ino
+        };
+        let mut attr = InodeAttr::new_dir(ino, trash_root, uid, uid, 0o700);
+        attr.size = 0;
+        attr.committed_size = 0;
+        let ignored = IgnoredEntry {
+            attr: attr.clone(),
+            parent: trash_root,
+            name: new_key.1,
+            detached_at: None,
+            view: Some(backing),
+            keep_name_after_release: false,
+        };
         registry.by_ino.insert(ino, ignored);
         attr
     }
