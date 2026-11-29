@@ -372,14 +372,14 @@ impl StudioVfs {
 
     fn linux_subcontainer_attr(&self, trash_root: Ino, uid: u32, info: bool) -> InodeAttr {
         if info {
-            self.linux_container_attr(trash_root, uid, b"info", TrashViewBacking::LinuxInfoDir)
+            self.trash_container_attr(trash_root, uid, b"info", TrashViewBacking::LinuxInfoDir)
         } else {
-            self.linux_container_attr(trash_root, uid, b"files", TrashViewBacking::LinuxFilesDir)
+            self.trash_container_attr(trash_root, uid, b"files", TrashViewBacking::LinuxFilesDir)
         }
     }
 
     fn linux_expunged_attr(&self, trash_root: Ino, uid: u32) -> InodeAttr {
-        self.linux_container_attr(
+        self.trash_container_attr(
             trash_root,
             uid,
             b"expunged",
@@ -387,7 +387,9 @@ impl StudioVfs {
         )
     }
 
-    fn linux_container_attr(
+    /// Synthesized owner-only trash container (`.Trash-<uid>/{files,info,expunged}`
+    /// or `.Trashes/<uid>`) that keeps its inode across trash root changes.
+    fn trash_container_attr(
         &self,
         trash_root: Ino,
         uid: u32,
@@ -412,22 +414,12 @@ impl StudioVfs {
     }
 
     fn macos_user_container_attr(&self, trash_root: Ino, uid: u32) -> InodeAttr {
-        let name = uid.to_string();
-        self.rehome_trash_container(trash_root, name.as_bytes(), &TrashViewBacking::MacOsUserDir);
-        let attr = self.upsert_ignored_view_entry(
+        self.trash_container_attr(
             trash_root,
-            name.as_bytes(),
-            FileType::Directory,
-            0o700,
-            None,
-            0,
-            Some(TrashViewBacking::MacOsUserDir),
-        );
-        self.update_ignored_entry(attr.ino, |a| {
-            a.uid = uid;
-            a.gid = uid;
-        })
-        .unwrap_or(attr)
+            uid,
+            uid.to_string().as_bytes(),
+            TrashViewBacking::MacOsUserDir,
+        )
     }
 
     /// Synchronizes stable deterministic POSIX trash view names for all visible

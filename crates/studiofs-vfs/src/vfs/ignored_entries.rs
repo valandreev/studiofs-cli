@@ -466,6 +466,11 @@ impl StudioVfs {
     /// inode to `trash_root`, keeping its inode. The root inode changes when a
     /// peer's concurrently created root wins the replay merge; a new container
     /// inode would orphan local children such as macOS `.DS_Store`.
+    ///
+    /// Only a container still linked by name is moved: an unlinked (orphaned
+    /// or detached) container has lost its `by_name` link and must not be
+    /// revived. Other entries
+    /// left under the previous root are not moved.
     pub(super) fn rehome_trash_container(
         &self,
         trash_root: Ino,
@@ -482,15 +487,16 @@ impl StudioVfs {
                 && ignored.name == name
                 && ignored.view.as_ref().is_some_and(|view| {
                     std::mem::discriminant(view) == std::mem::discriminant(backing)
-                }))
+                })
+                && registry
+                    .by_name
+                    .get(&(ignored.parent, ignored.name.clone()))
+                    == Some(ino))
             .then_some((*ino, ignored.parent))
         }) else {
             return;
         };
-        let old_key = (old_parent, name.to_vec());
-        if registry.by_name.get(&old_key) == Some(&ino) {
-            registry.by_name.remove(&old_key);
-        }
+        registry.by_name.remove(&(old_parent, name.to_vec()));
         remove_parent_child_link(&mut registry, old_parent, ino);
         registry.by_name.insert(new_key, ino);
         registry
