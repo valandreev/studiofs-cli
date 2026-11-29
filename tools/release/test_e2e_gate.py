@@ -62,6 +62,50 @@ class RepeatTests(unittest.TestCase):
         self.assertEqual(summary["iterations_run"], 2)
         self.assertEqual([r["passed"] for r in summary["steps"]], [True, True, False, True])
 
+    def test_cleanup_removes_passed_iterations_and_keeps_the_last(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+
+            def fake_run(cmd: list[str]) -> int:
+                run_dir = Path(tmp) / cmd[cmd.index("--run-id") + 1]
+                (run_dir / "artifacts").mkdir(parents=True)
+                (run_dir / "report.json").write_text(json.dumps({"status": "passed", "scenarios": []}), encoding="utf-8")
+                return 0
+
+            argv = ["e2e_gate.py", "--scenarios-only", "--skip-build", "--repeat", "3", "--cleanup", "--root", tmp]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                e2e_gate.shutil, "which", return_value="x"
+            ), mock.patch.object(e2e_gate.subprocess, "run", return_value=mock.Mock(returncode=0)), mock.patch.object(
+                e2e_gate, "git", return_value=""
+            ), mock.patch.object(e2e_gate, "run", fake_run):
+                self.assertEqual(e2e_gate.main(), 0)
+            remaining = sorted(p.name for p in Path(tmp).iterdir() if p.is_dir())
+            summary = json.loads(next(Path(tmp).glob("*-summary.json")).read_text(encoding="utf-8"))
+
+        self.assertEqual(len(remaining), 2)
+        self.assertTrue(all("-r3-" in name for name in remaining))
+        self.assertEqual([r.get("cleaned") for r in summary["steps"]], [True, True, True, True, None, None])
+        self.assertTrue(all("report" not in r for r in summary["steps"][:4]))
+        self.assertTrue(all("report" in r for r in summary["steps"][4:]))
+
+    def test_cleanup_keeps_a_run_dir_that_still_holds_a_mount(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / "p-r1-scenarios" / "artifacts" / "mnt"
+            mount.mkdir(parents=True)
+            result = {"run_id": "p-r1-scenarios", "report": "x"}
+            with mock.patch.object(e2e_gate.os.path, "ismount", side_effect=lambda p: Path(p) == mount), mock.patch.object(
+                sys, "stderr"
+            ):
+                e2e_gate.clean_passed_run(result, Path(tmp))
+            self.assertTrue(mount.is_dir())
+        self.assertEqual(result, {"run_id": "p-r1-scenarios", "report": "x", "cleaned": False})
+
+    def test_cleanup_requires_repeat(self) -> None:
+        with mock.patch.object(sys, "argv", ["e2e_gate.py", "--cleanup"]), mock.patch.object(
+            sys, "stderr"
+        ), self.assertRaises(SystemExit) as raised:
+            e2e_gate.main()
+        self.assertEqual(raised.exception.code, 2)
+
     def test_scenarios_only_rejects_explicit_steps(self) -> None:
         with mock.patch.object(sys, "argv", ["e2e_gate.py", "--scenarios-only", "--step", "crash"]), mock.patch.object(
             sys, "stderr"

@@ -353,6 +353,20 @@ other than `HEAD`:
 python3 tools/release/e2e_gate.py --skip-build --step forward --run-id-prefix release-gate-retry
 ```
 
+`--repeat N` builds once and runs the selected steps N times, with run ids
+`<prefix>-r<i>-<step>`, and stops after the first iteration with a failed step.
+One iteration's sandboxes take a lot of disk space, so `--cleanup` deletes the
+run directories of each passed iteration before the next one starts. The
+summary keeps their results without the deleted `report` path and marks them
+`"cleaned": true`. The last iteration and a failed one stay on disk. A run
+directory that still contains a mount point is never deleted: the gate keeps it,
+prints a warning and records `"cleaned": false`, because a mount that outlived a
+passing run is a leak to investigate:
+
+```sh
+python3 tools/release/e2e_gate.py --scenarios-only --repeat 10 --cleanup
+```
+
 `v0.2.4` and `v0.2.2` publish no Intel macOS binary. On that host the
 published-client cells are reported as `skipped`, and the summary marks the
 step and the gate `"complete": false` (`INCOMPLETE` in the printed summary)

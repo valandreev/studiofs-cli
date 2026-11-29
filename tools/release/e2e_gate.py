@@ -23,12 +23,17 @@ when any step failed.
 
 `--repeat N` builds once and runs the selected steps N times in a row, with run
 ids `<prefix>-r<i>-<step>`. It stops after the first iteration with a failed step.
+`--cleanup` (with `--repeat`) deletes each passed iteration's run directories
+before the next iteration starts; the summary keeps their results, and the last
+iteration (or the failed one) stays on disk. A run directory that still contains
+a mount point is kept and reported instead.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -121,6 +126,34 @@ def run_id_for(prefix: str, step: str, iteration: int, repeat: int) -> str:
     return f"{prefix}-{step}" if repeat == 1 else f"{prefix}-r{iteration}-{step}"
 
 
+def contains_mount_point(run_dir: Path) -> bool:
+    # Top-down walk checks each child before descending, so it never walks into a live mount.
+    for parent, dirs, _ in os.walk(run_dir):
+        if any(os.path.ismount(os.path.join(parent, d)) for d in dirs):
+            return True
+    return False
+
+
+def clean_passed_run(result: dict, root: Path) -> None:
+    """Delete a passed step's run directory; failures only warn, since a leftover costs disk space."""
+    run_dir = root / result["run_id"]
+    result["cleaned"] = False
+    if contains_mount_point(run_dir):
+        # A mount that outlived a passing run is a leak to investigate, not something to delete through.
+        print(f"--cleanup: keeping {run_dir}: it still contains a mount point", file=sys.stderr, flush=True)
+        return
+    print(f"--cleanup: removing passed run {run_dir}", flush=True)
+    try:
+        shutil.rmtree(run_dir)
+    except FileNotFoundError:
+        pass
+    except OSError as err:
+        print(f"--cleanup: could not remove {run_dir}: {err}", file=sys.stderr, flush=True)
+        return
+    result["cleaned"] = True
+    result.pop("report", None)  # the path is gone; the summary keeps the parsed results
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -144,9 +177,16 @@ def main() -> int:
         default=1,
         help="run the selected steps N times in a row; stop after the first failed iteration",
     )
+    parser.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="with --repeat, delete a passed iteration's run directories before the next one (the last is kept)",
+    )
     args = parser.parse_args()
     if args.scenarios_only and args.step:
         parser.error("--scenarios-only selects its own steps; drop --step or --scenarios-only")
+    if args.cleanup and args.repeat == 1:
+        parser.error("--cleanup only removes iterations before the next one; pass --repeat N with N > 1")
     if args.scenarios_only:
         args.allow_dirty = True
 
@@ -185,6 +225,10 @@ def main() -> int:
             if iteration < args.repeat:
                 print(f"iteration {iteration} failed; skipping the remaining {args.repeat - iteration}", flush=True)
             break
+        if args.cleanup and iteration < args.repeat:
+            for r in results:
+                if r["iteration"] == iteration:
+                    clean_passed_run(r, REPO / args.root)
 
     summary = {
         "run_id_prefix": args.run_id_prefix,
