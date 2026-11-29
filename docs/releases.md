@@ -118,6 +118,30 @@ platform components (WinFsp, macFUSE, libfuse3 and desktop libraries) are not
 redistributed. The [publication gate](legal/v0.2.0-publication-gate.md) records
 the approval of this delivery method.
 
+## Release notes content
+
+The repository and its GitHub Releases are public, but the issue tracker is
+private. Release notes describe what changed and what was verified in terms a
+user can check, and contain none of the following:
+
+- issue-tracker identifiers such as `SFS-1234`, or links to the tracker;
+- names of exec plans, agent plans or other working notes, or links to them;
+- local run ids, `target/` artifact paths or other machine-local evidence;
+- relative links. GitHub does not resolve them in a release body, so link
+  documentation with absolute URLs pinned to the tag, for example
+  `https://github.com/valandreev/studiofs-cli/blob/v<version>/docs/tests.md`.
+
+Commit hashes, public command lines and public pull request links are fine.
+Keep detailed internal evidence in the tracker or the exec plan instead, and
+check the notes before merging:
+
+```bash
+grep -nE 'SFS-[0-9]|linear\.app|exec-?plans|target/|\]\(\.' docs/release-notes/v<version>.md
+```
+
+The command should print nothing. The `SFS-EVT` event wire name is a format
+identifier, not a ticket.
+
 ## Prepare the next release on GitHub
 
 The [Release builds workflow](../.github/workflows/release.yml) runs on a pushed
@@ -125,7 +149,8 @@ version tag or manually from Actions. The tag must match the workspace version
 in the root `Cargo.toml` (`v<version>`).
 
 1. Merge `docs/release-notes/v<version>.md`. The tag run uses the file from the
-   tagged commit as the draft release body.
+   tagged commit as the draft release body, so write it for public readers
+   (see [Release notes content](#release-notes-content)).
 2. Run the workflow manually on the release branch. It runs every license,
    build, linkage and packaging step and uploads workflow artifacts only, so
    failures show up before a tag exists.
