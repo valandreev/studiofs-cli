@@ -1201,6 +1201,93 @@ fn macos_trash_root_inode_change_does_not_revive_unlinked_container() {
     assert_ne!(new_user_trash.ino, user_trash.ino);
 }
 
+/// Direct operations on an already-known container inode (or its `.DS_Store`
+/// child) must rehome the container even before `.Trashes`/`501` is re-traversed
+/// and even when the superseded trash root inode has been removed.
+#[test]
+fn macos_trash_container_direct_ops_rehome_when_old_root_is_removed() {
+    use super::super::{NativeTrashProfile, OpenFlags};
+
+    let tmp = studiofs_test_support::workspace_target_tempdir("retained-macos-direct-rehome-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retained-macos-direct-rehome");
+    vfs.set_native_trash_profile(NativeTrashProfile::MacOs { uid: 501 });
+    meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+    let trashes = vfs.lookup(ROOT_INO, b".Trashes").unwrap();
+    let user_trash = vfs.lookup(trashes.ino, b"501").unwrap();
+    let ds = vfs
+        .create_with_deferred_metadata_admission(
+            user_trash.ino,
+            b".DS_Store",
+            501,
+            20,
+            0o644,
+            rt.handle(),
+        )
+        .unwrap();
+    let fh = vfs
+        .open_created_file_with_known_attr(&ds, OpenFlags::WRONLY, true)
+        .unwrap();
+    rt.block_on(vfs.write_fh(fh, ds.ino, 0, b"Finder metadata"))
+        .unwrap();
+    assert!(
+        vfs.release_fh_with_deferred_last_handle_barrier(fh, rt.handle())
+            .closed_last_handle
+    );
+    vfs.create(ROOT_INO, b"doc.txt", 501, 20, 0o644).unwrap();
+
+    meta.rmdir(ROOT_INO, b".Trashes").unwrap();
+    let new_trashes = meta.create_dir(ROOT_INO, b".Trashes", 0, 0, 0o755).unwrap();
+    assert_ne!(new_trashes.ino, trashes.ino);
+
+    // Direct child/container operations before re-looking up `.Trashes` -> `501`.
+    assert_eq!(vfs.getattr(ds.ino).unwrap().ino, ds.ino);
+    let container_attr = vfs.getattr(user_trash.ino).unwrap();
+    assert_eq!(container_attr.ino, user_trash.ino);
+    assert_eq!(container_attr.parent, new_trashes.ino);
+    assert!(
+        vfs.readdir(user_trash.ino)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name == b".DS_Store" && entry.ino == ds.ino)
+    );
+
+    vfs.rename(ROOT_INO, b"doc.txt", user_trash.ino, b"doc.txt", false)
+        .unwrap();
+    assert!(
+        vfs.readdir(user_trash.ino)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name == b"doc.txt")
+    );
+    assert_eq!(
+        vfs.lookup(new_trashes.ino, b"501").unwrap().ino,
+        user_trash.ino
+    );
+}
+
+/// Direct access on an already-unlinked container after a trash root inode
+/// change must not revive it as the active container.
+#[test]
+fn macos_trash_detached_container_is_not_revived_by_direct_role_check() {
+    use super::super::NativeTrashProfile;
+
+    let tmp = studiofs_test_support::workspace_target_tempdir("retained-macos-detached-direct-");
+    let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retained-macos-detached-direct");
+    vfs.set_native_trash_profile(NativeTrashProfile::MacOs { uid: 501 });
+    meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+    let trashes = vfs.lookup(ROOT_INO, b".Trashes").unwrap();
+    let user_trash = vfs.lookup(trashes.ino, b"501").unwrap();
+    assert!(vfs.detach_ignored_entry_name(user_trash.ino));
+
+    meta.rmdir(ROOT_INO, b".Trashes").unwrap();
+    let new_trashes = meta.create_dir(ROOT_INO, b".Trashes", 0, 0, 0o755).unwrap();
+    assert_ne!(new_trashes.ino, trashes.ino);
+
+    assert!(vfs.trash_container_role(user_trash.ino).unwrap().is_none());
+    let new_user_trash = vfs.lookup(new_trashes.ino, b"501").unwrap();
+    assert_ne!(new_user_trash.ino, user_trash.ino);
+}
+
 #[test]
 fn macos_retained_directory_clear_preserves_owner_and_original_parent_acl_checks() {
     use super::super::{AccessLevel, MetaError, NativeTrashProfile, VfsError};
