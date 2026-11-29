@@ -228,6 +228,7 @@ fn probe(
         fs::File::create(&path)
             .and_then(|mut file| {
                 file.write_all(bytes)?;
+                file.sync_all()?;
                 let len = file.metadata()?.len();
                 if len != bytes.len() as u64 {
                     return Err(io::Error::other(format!(
