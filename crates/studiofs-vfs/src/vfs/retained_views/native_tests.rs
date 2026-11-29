@@ -1088,6 +1088,56 @@ fn macos_trash_ds_store_reuse_upgrades_keep_name_decision() {
     );
 }
 
+/// Two clients that mount together each create `.Trashes`; replay merges them
+/// and the peer's inode can win, so the local root inode changes. The macOS
+/// user container must keep its inode so local `.DS_Store` stays listed.
+#[test]
+fn macos_trash_ds_store_survives_trash_root_inode_change() {
+    use super::super::{NativeTrashProfile, OpenFlags};
+
+    let tmp = studiofs_test_support::workspace_target_tempdir("retained-macos-ds-root-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retained-macos-ds-root");
+    vfs.set_native_trash_profile(NativeTrashProfile::MacOs { uid: 501 });
+    meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+    let trashes = vfs.lookup(ROOT_INO, b".Trashes").unwrap();
+    let user_trash = vfs.lookup(trashes.ino, b"501").unwrap();
+    let ds = vfs
+        .create_with_deferred_metadata_admission(
+            user_trash.ino,
+            b".DS_Store",
+            501,
+            20,
+            0o644,
+            rt.handle(),
+        )
+        .unwrap();
+    let fh = vfs
+        .open_created_file_with_known_attr(&ds, OpenFlags::WRONLY, true)
+        .unwrap();
+    rt.block_on(vfs.write_fh(fh, ds.ino, 0, b"Finder metadata"))
+        .unwrap();
+    assert!(
+        vfs.release_fh_with_deferred_last_handle_barrier(fh, rt.handle())
+            .closed_last_handle
+    );
+
+    meta.rename(ROOT_INO, b".Trashes", ROOT_INO, b"trash-root-alias")
+        .unwrap();
+    meta.create_dir(ROOT_INO, b".Trashes", 0, 0, 0o755).unwrap();
+
+    let new_trashes = vfs.lookup(ROOT_INO, b".Trashes").unwrap();
+    assert_ne!(new_trashes.ino, trashes.ino);
+    let new_user_trash = vfs.lookup(new_trashes.ino, b"501").unwrap();
+    assert_eq!(new_user_trash.ino, user_trash.ino);
+    assert!(
+        vfs.readdir(new_user_trash.ino)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name == b".DS_Store" && entry.ino == ds.ino),
+        "a trash root inode change must not drop the local .DS_Store"
+    );
+}
+
 #[test]
 fn macos_retained_directory_clear_preserves_owner_and_original_parent_acl_checks() {
     use super::super::{AccessLevel, MetaError, NativeTrashProfile, VfsError};

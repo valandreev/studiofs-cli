@@ -462,6 +462,48 @@ impl StudioVfs {
         attr
     }
 
+    /// Moves a synthesized trash container left under a previous trash root
+    /// inode to `trash_root`, keeping its inode. The root inode changes when a
+    /// peer's concurrently created root wins the replay merge; a new container
+    /// inode would orphan local children such as macOS `.DS_Store`.
+    pub(super) fn rehome_trash_container(
+        &self,
+        trash_root: Ino,
+        name: &[u8],
+        backing: &TrashViewBacking,
+    ) {
+        let mut registry = self.state.metrics.ignored_entries.lock();
+        let new_key = (trash_root, name.to_vec());
+        if registry.by_name.contains_key(&new_key) {
+            return;
+        }
+        let Some((ino, old_parent)) = registry.by_ino.iter().find_map(|(ino, ignored)| {
+            (ignored.parent != trash_root
+                && ignored.name == name
+                && ignored.view.as_ref().is_some_and(|view| {
+                    std::mem::discriminant(view) == std::mem::discriminant(backing)
+                }))
+            .then_some((*ino, ignored.parent))
+        }) else {
+            return;
+        };
+        let old_key = (old_parent, name.to_vec());
+        if registry.by_name.get(&old_key) == Some(&ino) {
+            registry.by_name.remove(&old_key);
+        }
+        remove_parent_child_link(&mut registry, old_parent, ino);
+        registry.by_name.insert(new_key, ino);
+        registry
+            .children_by_parent
+            .entry(trash_root)
+            .or_default()
+            .insert(ino);
+        if let Some(ignored) = registry.by_ino.get_mut(&ino) {
+            ignored.parent = trash_root;
+            ignored.attr.parent = trash_root;
+        }
+    }
+
     /// Local, unpublished entry for a trash view (`$R`, `$I`, or a nested
     /// directory/file inside a `$R` directory view).
     #[allow(clippy::too_many_arguments)]

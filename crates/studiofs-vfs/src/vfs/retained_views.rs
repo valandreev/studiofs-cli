@@ -394,6 +394,7 @@ impl StudioVfs {
         name: &[u8],
         backing: TrashViewBacking,
     ) -> InodeAttr {
+        self.rehome_trash_container(trash_root, name, &backing);
         let attr = self.upsert_ignored_view_entry(
             trash_root,
             name,
@@ -412,6 +413,7 @@ impl StudioVfs {
 
     fn macos_user_container_attr(&self, trash_root: Ino, uid: u32) -> InodeAttr {
         let name = uid.to_string();
+        self.rehome_trash_container(trash_root, name.as_bytes(), &TrashViewBacking::MacOsUserDir);
         let attr = self.upsert_ignored_view_entry(
             trash_root,
             name.as_bytes(),
