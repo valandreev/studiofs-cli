@@ -220,10 +220,23 @@ fn probe(
         }
         Ok(())
     })?;
-    // The macOS trash container accepts .DS_Store as client-local metadata.
+    // Finder can unlink .DS_Store at any time. Check the write through the
+    // open file, whose lifetime is independent of that directory entry.
     run_bounded_mounted_io("write .Trashes/<uid>/.DS_Store", IO_LIMIT, move || {
         let path = writer_trash.join(SIDECAR);
-        fs::write(&path, b"Finder metadata fixture")
+        let bytes = b"Finder metadata fixture";
+        fs::File::create(&path)
+            .and_then(|mut file| {
+                file.write_all(bytes)?;
+                let len = file.metadata()?.len();
+                if len != bytes.len() as u64 {
+                    return Err(io::Error::other(format!(
+                        "expected {} bytes, got {len}",
+                        bytes.len()
+                    )));
+                }
+                Ok(())
+            })
             .map_err(|error| mounted_path_error("write Finder metadata", &path, error))
     })?;
     // Observe the live paths on B without warming its payload cache.
@@ -250,19 +263,24 @@ fn probe(
             Ok(())
         },
     )?;
-    for (label, mount, trash, sidecar_present) in [
-        ("writer retained listing", &a.mount_point, &a_trash, true),
+    for (label, mount, trash, listing) in [
+        (
+            "writer retained listing",
+            &a.mount_point,
+            &a_trash,
+            [(FILE, true), (DIR, true)].as_slice(),
+        ),
         (
             "peer retained listing and Finder metadata isolation",
             &b.mount_point,
             &b_trash,
-            false,
+            [(FILE, true), (DIR, true), (SIDECAR, false)].as_slice(),
         ),
     ] {
         wait_state(
             label,
             trash.clone(),
-            &[(FILE, true), (DIR, true), (SIDECAR, sidecar_present)],
+            listing,
             &[
                 (mount.join(FILE), false),
                 (mount.join(DIR), false),

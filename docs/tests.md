@@ -1732,10 +1732,11 @@ and lose the original paths. Client B verifies the exact file bytes on its
 first payload read and an increase in its S3 GET counter. It restores the file
 to the original path, restarts with the directory still retained, then clears
 it using child unlink and directory removal. The writer and peer observe the
-result, and the `.DS_Store` created by A appears only on A. AppleDouble
-creation in the native trash container is unsupported. This scenario uses
-filesystem operations and covers macFUSE; Finder UI and FSKit need their own
-acceptance runs.
+result. The scenario verifies A's `.DS_Store` write through the open file
+and checks that B does not list the file. Finder can unlink it independently,
+so the VFS tests cover name retention after close. AppleDouble creation in
+the native trash container is unsupported. This scenario covers macFUSE
+filesystem operations. Finder UI and FSKit need their own acceptance runs.
 
 On macOS with macFUSE and Docker Compose, configure the internal mount root
 as described above. The app launching the runner needs macOS privacy
