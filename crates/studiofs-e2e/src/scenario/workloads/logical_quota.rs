@@ -173,6 +173,10 @@ fn probe(
     for client in CLIENTS {
         wait_usage(client, 0)?;
     }
+    // client-b's zero usage above is vacuous until it applies quota.bin's
+    // truncation; draining client-a orders that truncation before `left`, so
+    // seeing `left` on client-b proves it no longer counts the 64 MiB peak.
+    super::recoverable_trash_janitor::wait_client_drained(controller, "client-a")?;
     let a = controller.client_at(0)?.mount_point.clone();
     let b = b.mount_point;
     for (local, peer, name) in [(&a, &b, "left"), (&b, &a, "right")] {

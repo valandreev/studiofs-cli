@@ -300,7 +300,7 @@ fn wait_client_pending_ops(
     }
 }
 
-fn wait_client_drained(
+pub(super) fn wait_client_drained(
     controller: &MultiClientController<SystemClientProcessExecutor>,
     client: &str,
 ) -> Result<(), ScenarioError> {
