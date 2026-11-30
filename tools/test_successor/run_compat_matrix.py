@@ -10,6 +10,9 @@
    `--v022-bin`). A host without a published asset skips those cells.
 4. Runs `studiofs-e2e run mounted-forward-compat-matrix --infra compose` and
    prints the path to the published `forward-compat-matrix.json` artifact.
+
+With --mixed-025-026, run only the published v0.2.5 and production workspace
+0.2.6 pair. The synthetic successor and pre-baseline releases are omitted.
 """
 
 from __future__ import annotations
@@ -25,11 +28,32 @@ import tarfile
 import zipfile
 from pathlib import Path
 
+V025_TAG = "v0.2.5"
 V024_TAG = "v0.2.4"
 V022_TAG = "v0.2.2"
 
 # Published release assets per (tag, OS, CPU) with their release SHA-256 digests.
 PUBLISHED_ASSETS = {
+    ("v0.2.5", "windows", "x86_64"): (
+        "studiofs-0.2.5-x86_64-pc-windows.zip",
+        "f3053b559bb3170b30db719032a8c95730e513b86ce35ee199dbabd8b99d1579",
+    ),
+    ("v0.2.5", "windows", "aarch64"): (
+        "studiofs-0.2.5-aarch64-pc-windows.zip",
+        "ffdc32fe136cb77ee956621b3306727c665f91ddaf8a8e7915d17f36ff2c040f",
+    ),
+    ("v0.2.5", "linux", "x86_64"): (
+        "studiofs-0.2.5-x86_64-linux-gnu.tar.gz",
+        "1bbb6027875b260543a7f04bcdec3d6a985137ec6f7fa450b428dfb5cbdfa91e",
+    ),
+    ("v0.2.5", "linux", "aarch64"): (
+        "studiofs-0.2.5-aarch64-linux-gnu.tar.gz",
+        "a9569f94a0c712f65ce767b1f05511e0c26380f44b72d60b6787cba980d6f052",
+    ),
+    ("v0.2.5", "macos", "aarch64"): (
+        "studiofs-0.2.5-aarch64-apple-darwin.tar.gz",
+        "932eeab4240a90439b8af75d2ba9243e6f2287177b52cdd0719da99242c2cc5e",
+    ),
     ("v0.2.4", "windows", "x86_64"): (
         "studiofs-0.2.4-x86_64-pc-windows.zip",
         "cbd877327d86adc2e77395578298f9cc5f9a3d4a517559f9d8904698b805c3a6",
@@ -88,18 +112,18 @@ def host_key() -> tuple[str, str]:
     return os_name, cpu
 
 
-def read_studiofs_from_archive(archive: Path, exe: str) -> bytes:
+def read_archive_member(archive: Path, basename: str) -> bytes:
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as zf:
-            matches = [name for name in zf.namelist() if Path(name).name == exe]
+            matches = [name for name in zf.namelist() if Path(name).name == basename]
             if len(matches) == 1:
                 return zf.read(matches[0])
     else:
         with tarfile.open(archive, "r:gz") as tf:
-            matches = [m for m in tf.getmembers() if m.isfile() and Path(m.name).name == exe]
+            matches = [m for m in tf.getmembers() if m.isfile() and Path(m.name).name == basename]
             if len(matches) == 1:
                 return tf.extractfile(matches[0]).read()
-    raise ValueError(f"expected one {exe} inside {archive}, found {len(matches)}")
+    raise ValueError(f"expected one {basename} inside {archive}, found {len(matches)}")
 
 
 def ensure_published_binary(repo: Path, tag: str, explicit: str | None, skip: bool) -> Path | None:
@@ -135,7 +159,7 @@ def ensure_published_binary(repo: Path, tag: str, explicit: str | None, skip: bo
         raise ValueError(f"{name} SHA-256 mismatch: expected {expected}, got {actual}")
 
     exe = "studiofs.exe" if sys.platform == "win32" else "studiofs"
-    verified = read_studiofs_from_archive(archive, exe)
+    verified = read_archive_member(archive, exe)
     cached = work_dir / "bin" / exe
     if not cached.is_file() or sha256_file(cached) != hashlib.sha256(verified).hexdigest():
         cached.parent.mkdir(parents=True, exist_ok=True)
@@ -180,6 +204,62 @@ def libfuse3_soname_shim(binary: Path, shim_dir: Path) -> Path | None:
     return None
 
 
+def production_redb(lock_text: str) -> str:
+    import tomllib
+
+    packages = tomllib.loads(lock_text)["package"]
+    cache = next(package for package in packages if package["name"] == "studiofs-cache")
+    redb, = (dep for dep in cache["dependencies"] if dep.split()[0] == "redb")
+    versions = [package["version"] for package in packages if package["name"] == "redb"]
+    if redb == "redb":
+        version, = versions
+    else:
+        version = redb.split()[1]
+        if version not in versions:
+            raise ValueError(f"missing locked package for {redb}")
+    return version
+
+
+def mixed_pair_inputs(repo: Path, exe: str) -> tuple[Path, dict]:
+    baseline = ensure_published_binary(repo, V025_TAG, None, False)
+    if baseline is None:
+        raise ValueError(f"the required v0.2.5 release asset is unavailable for {host_key()}")
+    candidate = repo / "target" / "debug" / exe
+    subprocess.run(
+        ["cargo", "build", "-p", "studiofs", "--bin", "studiofs", "--locked",
+         "--target-dir", str(repo / "target")],
+        cwd=repo,
+        check=True,
+    )
+
+    def git(*args: str) -> bytes:
+        return subprocess.check_output(["git", *args], cwd=repo)
+
+    asset, archive_sha = PUBLISHED_ASSETS[(V025_TAG, *host_key())]
+    baseline_commit = git("rev-parse", V025_TAG + "^{commit}").decode().strip()
+    baseline_lock = git("show", V025_TAG + ":Cargo.lock")
+    baseline_sha = sha256_file(baseline)
+    build_info = json.loads(read_archive_member(baseline.parent.parent / asset, "BUILD-INFO.json"))
+    if (build_info["source_commit"], build_info["cargo_lock_sha256"], build_info["binary_sha256"]) != (
+        baseline_commit, hashlib.sha256(baseline_lock).hexdigest(), baseline_sha
+    ):
+        raise ValueError("published v0.2.5 binary, tag and Cargo.lock disagree with BUILD-INFO.json")
+    provenance = {
+        "candidate_path": str(candidate),
+        "candidate_sha256": sha256_file(candidate),
+        "candidate_commit": git("rev-parse", "HEAD").decode().strip(),
+        "candidate_dirty": bool(git("status", "--porcelain").strip()),
+        "candidate_redb": production_redb((repo / "Cargo.lock").read_text(encoding="utf-8")),
+        "baseline_sha256": baseline_sha,
+        "baseline_tag": V025_TAG,
+        "baseline_commit": baseline_commit,
+        "baseline_archive": asset,
+        "baseline_archive_sha256": archive_sha,
+        "baseline_redb": production_redb(baseline_lock.decode()),
+    }
+    return baseline, provenance
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -204,34 +284,62 @@ def main() -> int:
     parser.add_argument(
         "--crash-rollback", action="store_true", help="enable SFS-1020 fault injection"
     )
+    parser.add_argument(
+        "--mixed-025-026", action="store_true",
+        help="run only the published 0.2.5 and real workspace 0.2.6 pair (requires Python 3.11+)",
+    )
     args = parser.parse_args()
+    if args.mixed_025_026 and any((args.crash_rollback, args.v024_bin, args.v022_bin, args.skip_v024, args.skip_v022)):
+        parser.error("--mixed-025-026 runs independently of the synthetic and legacy cells")
+    if args.mixed_025_026 and args.skip_build:
+        parser.error("--mixed-025-026 builds the candidate from the current locked workspace")
 
     repo = Path(__file__).resolve().parents[2]
     manifest_path = repo / "target" / "test-successor" / "manifest.json"
 
+    env = os.environ.copy()
+    env.pop("STUDIOFS_E2E_MIXED_RELEASE_INPUTS", None)
+    published_binaries = []
+    if args.mixed_025_026:
+        exe = "studiofs.exe" if sys.platform == "win32" else "studiofs"
+        baseline_bin, provenance = mixed_pair_inputs(repo, exe)
+        env["STUDIOFS_E2E_MIXED_RELEASE_INPUTS"] = json.dumps(provenance)
+        published_binaries.append(baseline_bin)
+    else:
+        if not args.skip_build:
+            subprocess.run(
+                [sys.executable, str(repo / "tools" / "test_successor" / "build.py"), "--require-complete"],
+                cwd=repo,
+                check=True,
+            )
+        if not manifest_path.is_file():
+            print(f"missing test-successor manifest: {manifest_path}", file=sys.stderr)
+            return 1
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("verified") is not True:
+            print("test-successor manifest is not verified", file=sys.stderr)
+            return 1
+        baseline_bin = repo / manifest["baseline_binary"]
+        env["STUDIOFS_E2E_SUCCESSOR_MANIFEST"] = str(manifest_path)
+        env["STUDIOFS_E2E_SUCCESSOR_BIN"] = str(repo / manifest["binary"])
+        v024_bin = ensure_published_binary(repo, V024_TAG, args.v024_bin, args.skip_v024)
+        if v024_bin is not None:
+            env["STUDIOFS_E2E_V024_BIN"] = str(v024_bin)
+            env["STUDIOFS_E2E_REQUIRE_V024"] = "1"
+            published_binaries.append(v024_bin)
+        if args.crash_rollback:
+            env["STUDIOFS_E2E_CRASH_ROLLBACK"] = "1"
+            v022_bin = ensure_published_binary(repo, V022_TAG, args.v022_bin, args.skip_v022)
+            if v022_bin is not None:
+                env["STUDIOFS_E2E_V022_BIN"] = str(v022_bin.resolve(strict=True))
+                published_binaries.append(v022_bin)
+
     if not args.skip_build:
         subprocess.run(
-            [sys.executable, str(repo / "tools" / "test_successor" / "build.py"), "--require-complete"],
+            ["cargo", "build", "-p", "studiofs-e2e", "--locked", "--target-dir", str(repo / "target")],
             cwd=repo,
             check=True,
         )
-        subprocess.run(
-            ["cargo", "build", "-p", "studiofs-e2e", "--locked"],
-            cwd=repo,
-            check=True,
-        )
-
-    if not manifest_path.is_file():
-        print(f"missing test-successor manifest: {manifest_path}", file=sys.stderr)
-        return 1
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("verified") is not True:
-        print("test-successor manifest is not verified", file=sys.stderr)
-        return 1
-
-    baseline_bin = repo / manifest["baseline_binary"]
-    successor_bin = repo / manifest["binary"]
-    v024_bin = ensure_published_binary(repo, V024_TAG, args.v024_bin, args.skip_v024)
 
     e2e_exe = repo / "target" / "debug" / ("studiofs-e2e.exe" if sys.platform == "win32" else "studiofs-e2e")
     cmd = [
@@ -256,22 +364,10 @@ def main() -> int:
     if args.timeout:
         cmd.extend(["--timeout", args.timeout])
 
-    env = os.environ.copy()
-    env["STUDIOFS_E2E_SUCCESSOR_MANIFEST"] = str(manifest_path)
-    env["STUDIOFS_E2E_SUCCESSOR_BIN"] = str(successor_bin)
-    v022_bin = None
-    if args.crash_rollback:
-        env["STUDIOFS_E2E_CRASH_ROLLBACK"] = "1"
-        v022_bin = ensure_published_binary(repo, V022_TAG, args.v022_bin, args.skip_v022)
-        if v022_bin is not None:
-            env["STUDIOFS_E2E_V022_BIN"] = str(v022_bin.resolve(strict=True))
-    if v024_bin is not None:
-        env["STUDIOFS_E2E_V024_BIN"] = str(v024_bin)
-        env["STUDIOFS_E2E_REQUIRE_V024"] = "1"
     # The runner's client processes inherit this; current binaries link libfuse3.so.4 and ignore it.
     # Kept under target/ so an explicit --v024-bin/--v022-bin never gets a library written beside it.
     shim_dir = repo / "target" / "sfs-1002-published" / "lib"
-    if any(libfuse3_soname_shim(published, shim_dir) for published in (v024_bin, v022_bin) if published is not None):
+    if any([libfuse3_soname_shim(binary, shim_dir) for binary in published_binaries]):
         env["LD_LIBRARY_PATH"] = os.pathsep.join([str(shim_dir), *filter(None, [env.get("LD_LIBRARY_PATH")])])
 
     proc = subprocess.run(cmd, cwd=repo, env=env)

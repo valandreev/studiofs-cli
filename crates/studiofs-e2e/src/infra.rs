@@ -1044,7 +1044,9 @@ struct ComposeService<'a> {
     image: Option<Cow<'a, str>>,
 }
 
-fn compose_service_images(compose: &str) -> Result<Vec<ComposeServiceImage>, serde_saphyr::Error> {
+pub(crate) fn compose_service_images(
+    compose: &str,
+) -> Result<Vec<ComposeServiceImage>, serde_saphyr::Error> {
     let compose_file: ComposeFile<'_> = serde_saphyr::from_str(compose)?;
     Ok(compose_file
         .services

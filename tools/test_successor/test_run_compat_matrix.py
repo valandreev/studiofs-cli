@@ -43,14 +43,14 @@ class ArchiveTests(unittest.TestCase):
             with zipfile.ZipFile(zip_path, "w") as zf:
                 zf.writestr("pkg/studiofs.exe", b"win")
                 zf.writestr("pkg/README.md", b"doc")
-            self.assertEqual(rcm.read_studiofs_from_archive(zip_path, "studiofs.exe"), b"win")
+            self.assertEqual(rcm.read_archive_member(zip_path, "studiofs.exe"), b"win")
 
             tar_path = Path(tmp) / "a.tar.gz"
             with tarfile.open(tar_path, "w:gz") as tf:
                 info = tarfile.TarInfo("pkg/bin/studiofs")
                 info.size = 4
                 tf.addfile(info, io.BytesIO(b"unix"))
-            self.assertEqual(rcm.read_studiofs_from_archive(tar_path, "studiofs"), b"unix")
+            self.assertEqual(rcm.read_archive_member(tar_path, "studiofs"), b"unix")
 
     def test_rejects_archive_without_binary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -58,7 +58,27 @@ class ArchiveTests(unittest.TestCase):
             with zipfile.ZipFile(zip_path, "w") as zf:
                 zf.writestr("README.md", b"doc")
             with self.assertRaises(ValueError):
-                rcm.read_studiofs_from_archive(zip_path, "studiofs.exe")
+                rcm.read_archive_member(zip_path, "studiofs.exe")
+
+
+@unittest.skipIf(sys.version_info < (3, 11), "mixed release mode uses tomllib")
+class ProductionRedbTests(unittest.TestCase):
+    def test_resolves_production_redb_in_both_locks(self) -> None:
+        baseline = """
+[[package]]
+name = "studiofs-cache"
+dependencies = ["redb"]
+[[package]]
+name = "redb"
+version = "4.4.0"
+"""
+        current = baseline.replace('"redb"]', '"redb 5.0.0"]') + """
+[[package]]
+name = "redb"
+version = "5.0.0"
+"""
+        self.assertEqual(rcm.production_redb(baseline), "4.4.0")
+        self.assertEqual(rcm.production_redb(current), "5.0.0")
 
 
 if __name__ == "__main__":
