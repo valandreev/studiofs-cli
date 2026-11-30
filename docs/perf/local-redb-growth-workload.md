@@ -33,3 +33,8 @@ recorded in [the cross-platform redb growth, recovery, and compaction
 validation](sfs-737-redb-growth-recovery-compaction-platform-validation.md).
 The separate [macOS redb growth and recovery baseline](sfs-737-macos-redb-growth-baseline.md)
 is also retained for platform-specific details.
+
+The redb 4.4.0 vs 5.0.0 comparison for SFS-1143 reruns this workload next to
+two same-source A/B probes and a Balanced vs Maximum compaction probe. Its
+runner, thresholds and results are in [the SFS-1143 redb 5 performance
+report](sfs-1143-redb5-performance.md).

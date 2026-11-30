@@ -84,6 +84,181 @@ Unix hosts (`os.wait4`). The script writes `build-identity.json`,
 `target/sfs-1143/`. Remove the baseline worktree afterwards with
 `git worktree remove --force target/sfs-1143/baseline-src`.
 
-## Results
+## Results (macOS, 2026-11-30)
 
-Pending.
+### Host and build identity
+
+- Host: Apple M5 (arm64), 16 GiB RAM, macOS 27.2.1 (26B131), on AC power,
+  low-power mode off. The repository and `target/` are on an external USB APFS
+  volume. Each probe ran warm: the OS page cache stayed in place between
+  processes, and every probe created a fresh database in
+  `target/test-tmp/` (or copied the database it measures).
+- Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), `--release --locked`.
+- redb44 side: source `d5c0660f`, plus the two uncommitted copies of the same-source
+  probes; redb 4.4.0. Test binary SHA-256 values: `studiofs-meta`
+  `bd274a4df8e8774c669041e65349bf9631e924461e2ddef476e3733665d4d3e4`,
+  `studiofs-cache` `563a4d043abd410911e57f43669a075128e382a14b7fa293fc1f021a3c9af42b`.
+- redb5 side: source `d56047c4` (this branch, probes committed); redb 5.0.0.
+  `studiofs-meta` `afb977453452c7ef9c6b8f2e19362f81c7fa74b815d8f10f625e2f2e3c5995ca`,
+  `studiofs-cache` `4fe712641fe2dbf2abe5762515a6df663e82988fd439ad6db269dba50545657d`.
+- Six alternating trials, 42 probe processes. All passed. Each value below is
+  the median [min–max] of the six per-trial values. Latency percentiles are
+  computed within each run first. Every per-trial value for every metric is in
+  [`sfs-1143-redb5-raw.csv`](sfs-1143-redb5-raw.csv).
+
+### Local metadata (`meta-ops`, 2,000 files)
+
+| Metric (µs unless stated) | redb 4.4.0 | redb 5.0.0 | Δ | Verdict |
+|---|---|---|---|---|
+| create_file p50 / p95 / p99 | 42.3 / 46.0 / 50.9 | 40.5 / 45.1 / 51.8 | −4.3% / −1.9% / +1.8% | ok |
+| readdir of 2,000 entries p50 | 898 [886–938] | 889 [870–917] | −1.0% | ok |
+| lookup+getattr p50 | 2.38 [2.33–2.42] | 2.08 [2.04–2.17] | −12.6% | improved |
+| relaxed commit (`set_attr`) p50 / p99 | 24.0 / 35.4 | 23.1 / 39.9 | −3.7% / +12.7% | ok |
+| durable commit (`set_attr` + barrier) p50 / p99 | 6,080 / 8,766 | 5,897 / 8,477 | −3.0% / −3.3% | ok |
+| rename across directories p50 / p99 | 42.9 / 57.7 | 40.6 / 60.1 | −5.5% / +4.3% | ok |
+| unlink p50 / p99 | 47.5 / 60.9 | 44.0 / 61.5 | −7.4% / +0.9% | ok |
+| replica import, 512 events per batch, p50 | 3,405 [3,354–3,430] | 3,203 [3,154–3,218] | −5.9% | ok |
+| journal replay, 1,024-event page, p50 | 76.7 [74.4–77.7] | 73.7 [73.5–76.3] | −3.9% | ok |
+| Balanced compaction | 185 ms [164–196] | 173 ms [166–179] | −6.6% | ok |
+| create_file after compaction p50 | 46.9 | 44.6 | −5.0% | ok |
+| restart (`RedbMetaEngine::open`) p50 | 4,316 [4,172–4,829] | 4,892 [4,155–5,196] | +13.3% | ok (limit 20%) |
+| file before compaction | 8,425,472 B | 6,688,768 B | −20.6% | improved |
+| fragmented bytes before compaction | 4,392,954 B | 2,656,250 B | −39.5% | improved |
+| file after compaction / after inserts / closed | 3,919,872 / 7,835,648 / 7,835,648 B | identical | 0% | ok |
+| peak RSS of the process | 26.3 MB | 26.0 MB | −0.9% | ok |
+
+### Payload index (`cache-scan`, 65,536 objects)
+
+| Metric (µs unless stated) | redb 4.4.0 | redb 5.0.0 | Δ | Verdict |
+|---|---|---|---|---|
+| `upsert_many`, 512 objects per batch, p50 / p99 | 5,943 / 9,425 | 6,019 / 9,196 | +1.3% / −2.4% | ok |
+| dirty-replay page (1,024 entries) p50 | 148 [141–181] | 147 [138–159] | −0.8% | ok |
+| eviction scan page (1,024 rows) p50 / p99 | 285 / 342 | 296 / 378 | +4.0% / +10.4% | ok |
+| `mark_uploading`+`mark_uploaded` (durable) p50 | 6,362 [6,276–6,430] | 6,857 [6,635–6,913] | +7.8% | ok (limit 10%) |
+| restart (`CacheIndex::open`) p50 | 4,635 | 4,878 | +5.2% | ok |
+| closed file | 10,948,608 B | 8,916,992 B | −18.6% | improved |
+| peak RSS of the process | 20.1 MB | 20.2 MB | +0.6% | ok |
+
+`mark_uploading`+`mark_uploaded` is the only payload-index metric that got
+slower in every trial (redb5 min 6,635 µs > redb44 max 6,430 µs), but by
++7.8%, under the 10% limit. The step is two durable commits, so on this host
+it is dominated by `F_FULLFSYNC`. It is recorded as a delta to watch in the
+Windows run, not as a regression.
+
+### SFS-733/SFS-737 churn workload (1,024 files per cycle, compaction on)
+
+| Metric | redb 4.4.0 | redb 5.0.0 | Δ | Verdict |
+|---|---|---|---|---|
+| fresh database (`initial` checkpoint) | 1,056,768 B | 143,360 B | −86.4% | improved (redb 4.6 small initial file) |
+| per-file churn time, cycles 0–3 | 518 / 518 / 511 / 523 µs | 493 / 471 / 490 / 476 µs | −4% to −9% | ok |
+| file at cycle-0003 | 8,425,472 B | 8,916,992 B | +5.8% | ok |
+| fragmented bytes, cycles 0–3 | 339,500 / 579,447 / 3,049,443 / 1,171,405 | 462,380 / 980,429 / 3,526,627 / 1,812,429 | +16% to +69% | candidate → accepted, see below |
+| Balanced compaction duration | 166 ms [157–190] | 189 ms [185–213] | +14.0% | ok (limit 20%) |
+| file after compaction | 7,110,656 B | 7,110,656 B | 0% | ok |
+| file after 2,000 `set_attr` writes and close / after dirty reopen | 14,209,024 B | 14,209,024 B | 0% | ok |
+| dirty reopen | 6.6 ms | 6.1 ms | −7.5% | ok |
+| lookup+getattr p50 | 2.9 µs | 2.6 µs | −10.3% | improved |
+| `set_attr` p50 / p95 / p99 | 20.7 / 25.5 / 28.7 µs | 21.4 / 29.5 / 33.7 µs | +3.1% / +15.9% / +17.5% | p95 candidate → not reproduced, see below |
+
+The redb 4.4.0 churn numbers match the SFS-1137 Windows reference for every
+size-based value: 1,056,768 B initial, 8,425,472 B at cycle-0003, 7,110,656 B
+after compaction, 14,209,024 B after the later writes. So this baseline line
+reproduces SFS-1137's redb behavior.
+
+### Candidate regressions and their resolution
+
+1. **Churn fragmented bytes during cycles (+16% to +69%): accepted, not a data
+   layout change.** At cycle-0003 both sides store the same data:
+   `stored_bytes` 6,319,866, `metadata_bytes` 528,697, 1,703 leaf pages and 31
+   branch pages. redb 5 even uses 34 fewer allocated pages (1,798 vs 1,832).
+   The file is 120 pages larger, though, so it has 154 more free pages:
+   154 × 4,096 = 630,784 B, which is exactly the fragmented-bytes difference
+   (1,810,381 − 1,179,597 in trial 1). redb's `fragmented_bytes` counts free
+   space in the file, so this is file-growth headroom. It follows from the
+   redb 4.6 change that "a new database starts at 72 KiB … and grows as it is
+   written to", which changes the growth increments. Physical size stays
+   within the 10% limit (+5.8%), compaction ends at the same 7,110,656 B, and
+   the `meta-ops` workload shows the opposite effect (−20.6% file, −39.5%
+   fragmented). It also does not change when the background compactor fires.
+   `local_redb_compaction_worthwhile` needs ≥ 4 MiB, ≥ 1 MiB fragmented and
+   ≥ 25% fragmented. The fragmented share is 16.1% / 13.7% / 36.1% / 14.0% on
+   redb 4.4.0 and 20.7% / 22.0% / 39.5% / 20.3% on redb 5, so both trigger at
+   cycle-0002 only.
+2. **Churn `set_attr` p95 (+15.9%, +4 µs): not reproduced.** A focused rerun of
+   only the churn probe, eight alternating runs per side, gave: with
+   compaction, p50 20.45 → 21.20 µs (+3.7%), p95 26.95 → 28.00 µs (+3.9%) and
+   p99 29.30 → 32.85 µs (+12.1%), with overlapping ranges. Without compaction,
+   p95 22.50 → 24.70 µs (+9.8%), also with overlapping ranges, under the 15%
+   limit. The `meta-ops` relaxed commit, which is the same `set_attr` path,
+   is within limits in the main run (p50 −3.7%, p95 +3.8%). Run-level wall time
+   of the churn process improved by 5.1%.
+
+No unexplained regression above the declared limits remains on this host.
+
+### Balanced vs Maximum compaction (redb 5 only)
+
+Two copies of one churned database: 4,096 files created, `set_attr`, renamed,
+and seven of eight unlinked. Each mode ran once per trial, alternating order.
+
+| | Balanced | Maximum |
+|---|---|---|
+| passes until `compact` returns false | 1 | 1 |
+| duration | 68.3 ms [62.8–73.5] | 84.6 ms [75.6–90.4] (+23.9%) |
+| file 4,280,320 B → | 2,564,096 B | 2,494,464 B |
+| reclaimed | 1,716,224 B | 1,785,856 B (+4.1%, 17 pages) |
+| fragmented bytes after reopen | 2,635,241 B | 2,496,550 B |
+| file after 2,000 later inserts | 5,124,096 B | 4,984,832 B (−2.7%) |
+| later insert p50 / p99 | 43.6 / 53.6 µs | 43.8 / 58.4 µs |
+
+The byte values are identical in all six trials. Maximum reclaims 4.1% more
+than Balanced, which is under the 10% benefit bar declared above, and takes
+23.9% longer. Later inserts are no faster. Maximum therefore shows no
+meaningful practical benefit here, so no follow-up proposal is made. The
+shipping runtime keeps `CompactionMode::Balanced`
+(`crates/studiofs-meta/src/redb_engine/gc.rs`, single `compact` call behind
+`try_write`).
+
+### Balanced keeps the existing compaction behavior
+
+These tests ran and passed on this branch:
+
+- `cargo test --locked -p studiofs-meta --lib local_storage_compaction`: 5
+  passed. Covers the active-read-transaction skip, the recorded skip reasons
+  (active transaction, database lock contention), error counting and the
+  no-work result.
+- `cargo test --locked -p studiofs-meta --lib local_storage_diagnostics_track_delete_and_compaction`: 1 passed.
+- `cargo test --locked -p studiofs-vfs --lib compaction`: 17 passed. Covers
+  scheduling thresholds, retry of incomplete diagnostics, the idle window,
+  bounded backoff and cooldown, the compaction-join lifecycle and read-only
+  mounts.
+
+### Probe race found during the investigation
+
+The `churn` probe's explicit compaction failed with
+`explicit compaction was skipped: SkippedBusy` in 2 of about 70 redb 5 runs
+during the investigation. A later batch of 40 runs per side had no failures
+(0/40 on redb 4.4.0, 0/40 on redb 5). The cause is the engine's
+relaxed-durability worker (`studiofs-redb-durability`). Its periodic
+`Durability::Immediate` barrier holds `write_txn_lock` and a database read
+guard, so a compaction that lands in that window cannot take `try_write` and
+reports `DatabaseLockContended`. That is the designed busy-skip outcome, and
+the code involved is the same on both sides. It is a race in the measurement
+probe, not a redb 5 regression. The shared SFS-733 workload stays unchanged
+so it remains comparable with SFS-1137. The runner reruns a probe only when
+it fails with this exact busy-skip message, at most twice, and records
+the rerun count per probe in process-stats.json. The six-trial run in this report needed none.
+
+### Not covered on this host
+
+- **Windows.** The issue asks for Windows trials first, on the SFS-1137
+  reference host. No Windows host is reachable from this session, so the
+  numbers above are macOS only. Do not compare them with the SFS-1137 Windows
+  timings, because a cross-host comparison is invalid. Rerun the four commands
+  under "Reproduce" on the SFS-1137 host (Intel Core Ultra 9 275HX, NTFS NVMe)
+  and append its table here before closing SFS-1143. Peak RSS needs a
+  Windows-specific measurement there.
+- **Linux.** Same commands; not run.
+- **Mounted p95/p99 metadata latency** through FUSE, macFUSE or WinFSP is not
+  measured by these local probes. It belongs to SFS-1144, SFS-1145 and
+  SFS-1146.
+- **Cold-cache runs** (OS page cache dropped between processes) were not done.

@@ -192,8 +192,29 @@ def run_probe(binary: Path, test: str, env: dict[str, str], log: Path) -> dict[s
     wall = time.perf_counter() - started
     text = log.read_text(encoding="utf-8")
     if proc.returncode != 0 or "1 passed" not in text:
-        sys.exit(f"probe failed: {log}")
+        return {"wall_s": wall, "max_rss_bytes": max_rss, "failed": True, "busy_skip": BUSY_SKIP in text}
     return {"wall_s": wall, "max_rss_bytes": max_rss}
+
+
+# The explicit compaction in a probe can collide with the engine's periodic
+# relaxed-durability barrier (`studiofs-redb-durability` holds the write lock
+# and a database read guard), which is the designed busy-skip outcome. Only
+# that outcome is rerun, at most MAX_BUSY_RERUNS times, and counted.
+BUSY_SKIP = "explicit compaction was skipped: SkippedBusy"
+MAX_BUSY_RERUNS = 2
+
+
+def run_probe_counted(binary: Path, test: str, env: dict[str, str], log: Path) -> dict[str, object]:
+    busy_reruns = 0
+    while True:
+        stats = run_probe(binary, test, env, log)
+        if not stats.pop("failed", False):
+            stats.pop("busy_skip", None)
+            return {**stats, "busy_reruns": busy_reruns}
+        if not stats["busy_skip"] or busy_reruns >= MAX_BUSY_RERUNS:
+            sys.exit(f"probe failed: {log}")
+        busy_reruns += 1
+        log.replace(log.with_suffix(f".busy{busy_reruns}.txt"))
 
 
 def run_trials(args: argparse.Namespace) -> None:
@@ -211,7 +232,7 @@ def run_trials(args: argparse.Namespace) -> None:
                 if name == "compaction-modes":
                     env = dict(env, STUDIOFS_REDB_COMPACTION_MAXIMUM_FIRST="1" if trial % 2 == 0 else "0")
                 log = logs / f"{side}-{name}-trial{trial}.log"
-                stats = run_probe(Path(binaries[crate]["path"]), test, env, log)
+                stats = run_probe_counted(Path(binaries[crate]["path"]), test, env, log)
                 process_stats.append({"trial": trial, "side": side, "probe": name, **stats})
                 print(f"trial {trial} {side} {name}: {stats}", flush=True)
     (OUT / "process-stats.json").write_text(json.dumps(process_stats, indent=2), encoding="utf-8")
@@ -224,6 +245,12 @@ DEBUG_FIELD = re.compile(r"(physical_file_bytes|fragmented_bytes|last_compaction
 def parse_log(probe: str, text: str) -> dict[str, float]:
     metrics: dict[str, float] = {}
     for line in text.splitlines():
+        # libtest prints `test <name> ... ` without a newline, so the first
+        # probe line of a run shares a line with it.
+        for marker in ("SFS-1143 ", "SFS-1137 ", "SFS-733 "):
+            if marker in line:
+                line = line[line.index(marker):]
+                break
         if line.startswith("SFS-1143 "):
             tag = re.match(r"SFS-1143 (\w+)=(\S+)", line)
             if not tag:
