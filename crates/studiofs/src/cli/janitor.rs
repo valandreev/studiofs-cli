@@ -3473,10 +3473,24 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn s3_multi_delete_ambiguous_success_keeps_claims_retryable() {
-        for body in [
-            "<Error><Code>InternalError</Code></Error>",
-            "<DeleteResult><Error><Key>other</Key><Code>AccessDenied</Code></Error></DeleteResult>",
+    async fn s3_multi_delete_settles_claims_only_for_confirmed_acknowledgements() {
+        for (body, expected) in [
+            (
+                "<Error><Code>InternalError</Code></Error>",
+                UploadedObjectDeletionOutcome::Retryable,
+            ),
+            (
+                "<DeleteResult><Error><Key>other</Key><Code>AccessDenied</Code></Error></DeleteResult>",
+                UploadedObjectDeletionOutcome::Retryable,
+            ),
+            (
+                "<DeleteResult><Errors><Error><Key>test/objects/0000/0000000000000001/0</Key><Code>AccessDenied</Code></Error></Errors></DeleteResult>",
+                UploadedObjectDeletionOutcome::Retryable,
+            ),
+            (
+                "<DeleteResult/><!-- complete -->",
+                UploadedObjectDeletionOutcome::Deleted,
+            ),
         ] {
             let (_op, fake, endpoint, server) = fake_s3_operator(2).await;
             *fake.multi_delete_response.lock().unwrap() = Some(body);
@@ -3498,14 +3512,13 @@ mod tests {
 
             assert_eq!(fake.multi_delete_requests.load(Ordering::Relaxed), 1);
             assert_eq!(fake.delete_requests.load(Ordering::Relaxed), 0);
-            assert_eq!(stats.deleted, 0, "{body}");
-            assert_eq!(stats.delete_errors, 2);
+            let confirmed = expected == UploadedObjectDeletionOutcome::Deleted;
+            assert_eq!(stats.deleted, if confirmed { 2 } else { 0 }, "{body}");
+            assert_eq!(stats.delete_errors, if confirmed { 0 } else { 2 }, "{body}");
             assert_eq!(metadata.finishes.len(), 2);
             assert!(
-                metadata
-                    .finishes
-                    .iter()
-                    .all(|finish| { finish.2 == UploadedObjectDeletionOutcome::Retryable })
+                metadata.finishes.iter().all(|finish| finish.2 == expected),
+                "{body}"
             );
         }
     }

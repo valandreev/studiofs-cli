@@ -334,12 +334,7 @@ struct Pace {
 
 impl HttpTransport for AdaptiveRateLimitedHttpClient {
     async fn fetch(&self, request: http::Request<Buffer>) -> Result<http::Response<HttpBody>> {
-        let batch_delete = request.method() == http::Method::POST
-            && request.uri().query().is_some_and(|query| {
-                query
-                    .split('&')
-                    .any(|part| part == "delete" || part == "delete=")
-            });
+        let batch_delete = crate::http::is_delete_objects(&request);
         let mut pace = self.pace.lock().await;
         tokio::time::sleep_until(pace.next_request_at).await;
         pace.next_request_at = Instant::now() + pace.interval;

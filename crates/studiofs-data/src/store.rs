@@ -248,6 +248,7 @@ impl S3CredentialHolder {
 struct RotatingS3Transport {
     holder: Arc<S3CredentialHolder>,
     signer: RequestSigner,
+    signing_context: Context,
     inner: HttpTransporter,
 }
 
@@ -265,7 +266,7 @@ impl HttpTransport for RotatingS3Transport {
         };
         // Use the SigV4 request signer directly so no wall-clock-based cache can reuse a key.
         self.signer
-            .sign_request(&Context::new(), &mut parts, Some(&credential), None)
+            .sign_request(&self.signing_context, &mut parts, Some(&credential), None)
             .await
             .map_err(|error| opendal::raw::new_request_sign_error(error.into()))?;
         // As in OpenDAL S3, let the HTTP client set Host for the negotiated version.
@@ -661,6 +662,13 @@ impl DataStore {
         payload_throttle: Arc<PayloadThrottle>,
         crypto: DataStoreCryptoRuntime,
     ) -> DataResult<Self> {
+        if config.bucket.ends_with("--x-s3") {
+            return Err(opendal::Error::new(
+                opendal::ErrorKind::ConfigInvalid,
+                "S3 Express directory buckets are unsupported for StudioFS volumes",
+            )
+            .into());
+        }
         let mut config = config.clone();
         config.endpoint = normalize_s3_endpoint_transport(&config.endpoint)?;
         config.data_prefix = normalize_data_prefix(&config.volume_name, &config.data_prefix);
@@ -747,6 +755,7 @@ impl DataStore {
             let transport = HttpTransporter::new(RotatingS3Transport {
                 holder: holder.clone(),
                 signer: RequestSigner::new("s3", region),
+                signing_context: Context::new(),
                 inner: crate::http::s3_transport()?,
             });
             Operator::new(builder)?
@@ -1674,7 +1683,7 @@ mod tests {
     };
     use opendal::services::Memory;
     use opendal::{BytesRange, Capability, MetadataBuilder};
-    use reqsign_core::{SigningCredential, time::Timestamp};
+    use reqsign_core::hash::{hex_hmac_sha256, hex_sha256, hmac_sha256};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
@@ -1707,17 +1716,39 @@ mod tests {
         writer.join().unwrap();
     }
 
+    #[test]
+    fn datastore_rejects_s3_express_directory_buckets_at_build_time() {
+        let mut config = encrypted_test_config();
+        config.bucket = "example--usw2-az1--x-s3".into();
+        config.endpoint =
+            "https://example--usw2-az1--x-s3.s3express-usw2-az1.us-west-2.amazonaws.com".into();
+        config.region = "us-west-2".into();
+        for credentials in [
+            None,
+            Some(S3CredentialHolder::new("key".into(), "secret".into())),
+        ] {
+            config.rotating_credentials = credentials;
+            let error = DataStore::new(&config)
+                .err()
+                .expect("directory bucket must be rejected");
+            assert!(
+                matches!(&error, DataError::OpenDal(error) if error.kind() == opendal::ErrorKind::ConfigInvalid)
+            );
+            assert!(error.to_string().contains("S3 Express directory buckets"));
+        }
+    }
+
     #[tokio::test]
     async fn datastore_signs_with_replaced_credentials_without_rebuild() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let (sender, receiver) = std::sync::mpsc::channel();
         let (in_flight, signed) = tokio::sync::oneshot::channel();
         let server = thread::spawn(move || {
             let response =
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             let mut in_flight = Some(in_flight);
             let mut pending = None;
+            let mut requests = Vec::new();
             for index in 0..7 {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
@@ -1735,13 +1766,7 @@ mod tests {
                         break;
                     }
                 }
-                let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
-                let authorization = request
-                    .lines()
-                    .find(|line| line.starts_with("authorization:"))
-                    .unwrap()
-                    .to_owned();
-                sender.send(authorization).unwrap();
+                requests.push(String::from_utf8(request).unwrap());
                 if index == 3 {
                     pending = Some(stream);
                     in_flight.take().unwrap().send(()).unwrap();
@@ -1750,18 +1775,12 @@ mod tests {
                 }
             }
             pending.unwrap().write_all(response).unwrap();
+            requests
         });
 
         let mut config = encrypted_test_config();
         config.endpoint = endpoint;
         let holder = S3CredentialHolder::new("old-access".into(), "old-secret".into());
-        let loaded_at = Timestamp::from_second(2_000).unwrap();
-        let cached = Credential {
-            access_key_id: "old-access".into(),
-            secret_access_key: "old-secret".into(),
-            expires_in: Some(loaded_at + Duration::from_secs(30)),
-            ..Default::default()
-        };
         config.rotating_credentials = Some(holder.clone());
         let debug_config = format!("{config:?}");
         assert!(!debug_config.contains("old-secret"));
@@ -1778,31 +1797,74 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            holder.replace("new-access".into(), "new-secret".into());
-            // The previous signer would reuse this pair after a 10-minute rollback.
-            let rollback_time = Timestamp::from_second(1_400).unwrap();
-            assert!(!cached.is_valid_at(loaded_at + Duration::from_secs(120)));
-            assert!(cached.is_valid_at(rollback_time + Duration::from_secs(120)));
+            // Keep the ID to make the regression depend on the replacement secret.
+            holder.replace("old-access".into(), "new-secret".into());
             for profile in [&store, &read, &write] {
                 assert!(!profile.exists(key).await.unwrap());
             }
         };
         let (old_request, ()) = tokio::join!(store.exists(key), rotate);
         assert!(!old_request.unwrap());
-        server.join().unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 7);
+        for (index, request) in requests.iter().enumerate() {
+            let secret = if index < 4 {
+                "old-secret"
+            } else {
+                "new-secret"
+            };
+            assert_wire_signature(request, &config.region, secret);
+        }
+    }
 
-        let authorizations: Vec<_> = receiver.into_iter().collect();
-        assert_eq!(authorizations.len(), 7);
-        for authorization in &authorizations[..4] {
-            assert!(authorization.contains("credential=old-access/"));
+    fn assert_wire_signature(request: &str, region: &str, secret: &str) {
+        use std::fmt::Write as _;
+
+        let mut lines = request.lines();
+        let mut request_line = lines.next().unwrap().split_ascii_whitespace();
+        let method = request_line.next().unwrap();
+        let path = request_line.next().unwrap();
+        let headers: http::HeaderMap<_> = lines
+            .take_while(|line| !line.is_empty())
+            .map(|line| {
+                let (name, value) = line.split_once(':').unwrap();
+                (
+                    http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    http::HeaderValue::from_str(value.trim()).unwrap(),
+                )
+            })
+            .collect();
+        let authorization = headers[http::header::AUTHORIZATION].to_str().unwrap();
+        let (credential, signed_headers) = authorization.split_once(", SignedHeaders=").unwrap();
+        let (signed_headers, signature) = signed_headers.split_once(", Signature=").unwrap();
+        let date = headers["x-amz-date"].to_str().unwrap();
+        let day = &date[..8];
+        let scope = format!("{day}/{region}/s3/aws4_request");
+        assert_eq!(
+            credential,
+            format!("AWS4-HMAC-SHA256 Credential=old-access/{scope}")
+        );
+        // This fixture uses a literal S3 path with no query or escaping.
+        assert_eq!(method, "HEAD");
+        assert!(!path.contains(['?', '%']));
+        let mut canonical = format!("{method}\n{path}\n\n");
+        for name in signed_headers.split(';') {
+            writeln!(canonical, "{name}:{}", headers[name].to_str().unwrap()).unwrap();
         }
-        for authorization in &authorizations[4..] {
-            assert!(authorization.contains("credential=new-access/"));
-        }
-        for authorization in authorizations {
-            assert!(!authorization.contains("old-secret"));
-            assert!(!authorization.contains("new-secret"));
-        }
+        let payload_hash = headers["x-amz-content-sha256"].to_str().unwrap();
+        write!(canonical, "\n{signed_headers}\n{payload_hash}").unwrap();
+        let request_hash = hex_sha256(canonical.as_bytes());
+        let to_sign = format!("AWS4-HMAC-SHA256\n{date}\n{scope}\n{request_hash}");
+        let date_key = hmac_sha256(format!("AWS4{secret}").as_bytes(), day.as_bytes());
+        let region_key = hmac_sha256(&date_key, region.as_bytes());
+        let service_key = hmac_sha256(&region_key, b"s3");
+        let signing_key = hmac_sha256(&service_key, b"aws4_request");
+        assert!(
+            hex_hmac_sha256(&signing_key, to_sign.as_bytes()) == signature,
+            "request was not signed with the expected credential pair"
+        );
+        assert!(!authorization.contains("old-secret"));
+        assert!(!authorization.contains("new-secret"));
     }
 
     #[tokio::test]
