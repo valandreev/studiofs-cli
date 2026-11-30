@@ -1735,22 +1735,31 @@ fn write_unpublished_crash_restart_payload(
         MOUNTED_WRITE_READBACK_TIMEOUT,
         move || {
             let staging = path.with_extension("pending");
-            let mut file = mounted_write_barrier_open_options()
-                .create_new(true)
-                .open(&staging)?;
             #[cfg(windows)]
             {
-                // WinFSP FlushFileBuffers is volatile. Write the final block after rename
-                // to durably commit the new name without replacing an already queued block.
+                // WinFSP FlushFileBuffers is volatile. Close before rename to avoid
+                // renaming an open handle on Windows, then append the final block to
+                // durably commit the new name without replacing an already queued block.
                 let block_size = studiofs_meta::schema::DEFAULT_BLOCK_SIZE as usize;
                 let tail_start = payload.len().saturating_sub(1) / block_size * block_size;
                 let (staged, tail) = payload.split_at(tail_start);
-                file.write_all(staged)?;
+                {
+                    let mut file = mounted_write_barrier_open_options()
+                        .create_new(true)
+                        .open(&staging)?;
+                    file.write_all(staged)?;
+                }
                 fs::rename(&staging, &path)?;
+                let mut file = mounted_write_barrier_open_options()
+                    .append(true)
+                    .open(&path)?;
                 file.write_all(tail)
             }
             #[cfg(not(windows))]
             {
+                let mut file = mounted_write_barrier_open_options()
+                    .create_new(true)
+                    .open(&staging)?;
                 file.write_all(&payload)?;
                 fs::rename(&staging, &path)?;
                 file.sync_all()
