@@ -62,23 +62,107 @@ class ArchiveTests(unittest.TestCase):
 
 
 @unittest.skipIf(sys.version_info < (3, 11), "mixed release mode uses tomllib")
-class ProductionRedbTests(unittest.TestCase):
-    def test_resolves_production_redb_in_both_locks(self) -> None:
-        baseline = """
+class LockedRedbTests(unittest.TestCase):
+    LOCK = """
 [[package]]
 name = "studiofs-cache"
+dependencies = ["redb"]
+[[package]]
+name = "studiofs-meta"
 dependencies = ["redb"]
 [[package]]
 name = "redb"
 version = "4.4.0"
 """
-        current = baseline.replace('"redb"]', '"redb 5.0.0"]') + """
+
+    def test_resolves_one_version_for_every_production_crate(self) -> None:
+        self.assertEqual(rcm.locked_redb(self.LOCK), "4.4.0")
+        both = self.LOCK.replace('"redb"]', '"redb 5.0.0"]') + """
 [[package]]
 name = "redb"
 version = "5.0.0"
 """
-        self.assertEqual(rcm.production_redb(baseline), "4.4.0")
-        self.assertEqual(rcm.production_redb(current), "5.0.0")
+        self.assertEqual(rcm.locked_redb(both), "5.0.0")
+
+    def test_rejects_disagreeing_or_ambiguous_crates(self) -> None:
+        two = """
+[[package]]
+name = "redb"
+version = "5.0.0"
+"""
+        split = self.LOCK.replace(
+            'name = "studiofs-meta"\ndependencies = ["redb"]',
+            'name = "studiofs-meta"\ndependencies = ["redb 5.0.0"]',
+        ).replace('"redb"]', '"redb 4.4.0"]') + two
+        with self.assertRaisesRegex(ValueError, "different redb versions"):
+            rcm.locked_redb(split)
+        ambiguous = self.LOCK.replace(
+            'name = "studiofs-meta"\ndependencies = ["redb"]',
+            'name = "studiofs-meta"\ndependencies = ["redb 4.4.0", "redb 5.0.0"]',
+        ).replace('"redb"]', '"redb 4.4.0"]') + two
+        with self.assertRaisesRegex(ValueError, "cargo metadata"):
+            rcm.locked_redb(ambiguous)
+
+
+class WorkspaceRedbTests(unittest.TestCase):
+    @staticmethod
+    def metadata(edges: dict[str, list[tuple[str, str | None]]]) -> dict:
+        packages = [
+            {"id": "redb4", "name": "redb", "version": "4.4.0"},
+            {"id": "redb5", "name": "redb", "version": "5.0.0"},
+        ] + [{"id": name, "name": name, "version": "0.2.6"} for name in edges]
+        return {
+            "packages": packages,
+            "workspace_members": list(edges),
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": name,
+                        "deps": [{"pkg": pkg, "dep_kinds": [{"kind": kind}]} for pkg, kind in deps],
+                    }
+                    for name, deps in edges.items()
+                ]
+            },
+        }
+
+    def test_ignores_dev_only_redb_pins(self) -> None:
+        metadata = self.metadata({
+            "studiofs-cache": [("redb5", None)],
+            "studiofs-meta": [("redb5", None), ("redb4", "dev")],
+            "studiofs-test-support": [("redb5", None)],
+        })
+        self.assertEqual(rcm.workspace_redb(metadata), "5.0.0")
+
+    def test_rejects_split_or_missing_production_redb(self) -> None:
+        split = self.metadata({
+            "studiofs-cache": [("redb5", None)],
+            "studiofs-meta": [("redb4", None)],
+        })
+        with self.assertRaisesRegex(ValueError, "one non-dev redb"):
+            rcm.workspace_redb(split)
+        build_only = self.metadata({
+            "studiofs-cache": [("redb5", None)],
+            "studiofs-meta": [("redb5", None)],
+            "studiofs-tool": [("redb4", "build")],
+        })
+        with self.assertRaisesRegex(ValueError, "one non-dev redb"):
+            rcm.workspace_redb(build_only)
+        missing = self.metadata({"studiofs-cache": [("redb5", None)]})
+        with self.assertRaisesRegex(ValueError, "missing"):
+            rcm.workspace_redb(missing)
+
+    def test_current_workspace_resolves_one_redb_5(self) -> None:
+        import json
+        import subprocess
+
+        repo = Path(__file__).resolve().parents[2]
+        try:
+            raw = subprocess.check_output(
+                ["cargo", "metadata", "--locked", "--format-version", "1"], cwd=repo
+            )
+        except (FileNotFoundError, subprocess.CalledProcessError) as error:
+            self.skipTest(f"cargo metadata unavailable: {error}")
+        self.assertTrue(rcm.workspace_redb(json.loads(raw)).startswith("5."))
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 use super::*;
 use crate::infra::{ComposeServiceImage, ServicePort, compose_service_images};
 use crate::report::RunManifest;
+use studiofs_meta::{BootstrapCheckpointDescriptor, CheckpointEncoding};
 
 pub(super) const INPUTS_ENV: &str = "STUDIOFS_E2E_MIXED_RELEASE_INPUTS";
 pub(super) const PAIR_ID: &str = "0.2.5-published-vs-0.2.6-workspace";
@@ -181,6 +182,17 @@ pub(super) fn validate(
     if pair.pair_id != PAIR_ID || verify_binaries(pair, &evidence.binaries).is_err() {
         issues.push("invalid mixed-release pair identity or provenance".into());
     }
+    if evidence.binaries.candidate_dirty || report.source_dirty != Some(false) {
+        issues.push("mixed-release candidate must be built from a clean commit".into());
+    }
+    if pair.observed_protocol.checkpoint_formats_observed != [4]
+        || pair.observed_protocol.event_types_observed.is_empty()
+    {
+        issues.push(
+            "mixed-release mode requires observed format-4 serving checkpoints and replayed event types"
+                .into(),
+        );
+    }
     if evidence.compose_project.is_empty()
         || ![POSTGRES_SERVICE_NAME, RUSTFS_SERVICE_NAME]
             .into_iter()
@@ -228,6 +240,7 @@ fn exercise(
     let original_contract = run_cell_with_contract(config, controller, pair, evidence)?;
     let baseline_mount = controller.client_by_name(BASE)?.mount_point.clone();
     let candidate_mount = controller.client_by_name(CANDIDATE)?.mount_point.clone();
+    let mut observed = MixedObservations::default();
 
     run_cell(
         config,
@@ -259,7 +272,15 @@ fn exercise(
         "checkpoint_and_catch_up",
         |ops| {
             for (writer, peer, cold) in DIRECTIONS {
-                exercise_checkpoint_and_replay(config, controller, writer, peer, cold, ops)?;
+                exercise_checkpoint_and_replay(
+                    config,
+                    controller,
+                    writer,
+                    peer,
+                    cold,
+                    &mut observed,
+                    ops,
+                )?;
             }
             Ok("Both releases bootstrapped a fresh cache from the other release's checkpoint and replayed its newer events".into())
         },
@@ -308,7 +329,14 @@ fn exercise(
                 &after_publication,
                 "final compatibility and upgrade preflight",
             )?;
-            pair.observed_protocol = protocol;
+            // The final metadata_state no longer holds pruned events and
+            // only implies the baseline checkpoint format, so record what
+            // each direction observed directly.
+            pair.observed_protocol = ObservedProtocolState {
+                checkpoint_formats_observed: observed.checkpoint_formats.iter().copied().collect(),
+                event_types_observed: observed.event_types.iter().cloned().collect(),
+                ..protocol
+            };
             record_op(
                 ops,
                 "final_tree_policy_and_preflight",
@@ -585,6 +613,7 @@ fn exercise_checkpoint_and_replay(
     writer: &str,
     peer: &str,
     cold: &str,
+    observed: &mut MixedObservations,
     ops: &mut Vec<OperationRecord>,
 ) -> Result<(), ScenarioError> {
     controller.unmount(peer)?;
@@ -621,14 +650,18 @@ fn exercise_checkpoint_and_replay(
             )
         },
     )?;
-    let protocol = observe_protocol_state(config)?;
-    if protocol.checkpoint_formats_observed != [4] {
+    // Only the writer is mounted here, so the covering checkpoint is its own.
+    let serving = observe_serving_checkpoint(config)?;
+    if serving.encoding.format != 4
+        || serving.checkpoint_version < version
+        || serving.alternative_encodings != 0
+    {
         return Err(io::Error::other(format!(
-            "unexpected released checkpoint formats: {:?}",
-            protocol.checkpoint_formats_observed
+            "expected {writer} to publish a format-4 serving checkpoint covering {version} with no alternative encodings; observed {serving:?}"
         ))
         .into());
     }
+    observed.checkpoint_formats.insert(serving.encoding.format);
     verify_cold_files(
         controller,
         cold,
@@ -641,7 +674,10 @@ fn exercise_checkpoint_and_replay(
         &format!("{writer}_checkpoint"),
         CellStatus::Passed,
         format!(
-            "{cold} read checkpoint format 4 after pruning through {version}; raw object validated as STFS v2 inside SFEC v1, sha256={}",
+            "{cold} read {writer}'s serving checkpoint {} (format {}, schema {}) after pruning through {version}; raw object validated as STFS v2 inside SFEC v1, sha256={}",
+            serving.checkpoint_version,
+            serving.encoding.format,
+            serving.encoding.schema,
             super::super::namespace_collision::bytes_sha256(payload.as_bytes())
         ),
     );
@@ -653,33 +689,38 @@ fn exercise_checkpoint_and_replay(
     controller.unmount(peer)?;
     let replay_marker = format!("{writer}-warm-replay.txt");
     let replay_payload = format!("event replay payload written by {writer}");
-    let (version, count) = with_sql_fault(config, &CHECKPOINT_AND_PRUNE_FAULT, || {
-        let before = observe_metadata_version(config, Duration::from_secs(15))?;
-        let version = publish_marker(
-            config,
-            controller,
-            writer,
-            &replay_marker,
-            replay_payload.as_bytes(),
-        )?;
-        let count = verify_event_wire(config, before, version)?;
-        let protocol = observe_protocol_state(config)?;
-        if protocol
-            .checkpoint_version
-            .is_none_or(|checkpoint| checkpoint > before)
-        {
-            return Err(io::Error::other("a new checkpoint covered the warm replay gap").into());
-        }
-        controller.mount(peer)?;
-        expect_bytes(&peer_mount, &replay_marker, replay_payload.as_bytes())?;
-        Ok((version, count))
-    })?;
+    let (version, count, event_types) =
+        with_sql_fault(config, &CHECKPOINT_AND_PRUNE_FAULT, || {
+            let before = observe_metadata_version(config, Duration::from_secs(15))?;
+            let version = publish_marker(
+                config,
+                controller,
+                writer,
+                &replay_marker,
+                replay_payload.as_bytes(),
+            )?;
+            let (count, event_types) = verify_event_wire(config, before, version)?;
+            let protocol = observe_protocol_state(config)?;
+            if protocol
+                .checkpoint_version
+                .is_none_or(|checkpoint| checkpoint > before)
+            {
+                return Err(
+                    io::Error::other("a new checkpoint covered the warm replay gap").into(),
+                );
+            }
+            controller.mount(peer)?;
+            expect_bytes(&peer_mount, &replay_marker, replay_payload.as_bytes())?;
+            Ok((version, count, event_types))
+        })?;
+    let event_list = event_types.join(", ");
+    observed.event_types.extend(event_types);
     record_op(
         ops,
         &format!("{writer}_warm_replay"),
         CellStatus::Passed,
         format!(
-            "{peer} caught up through version {version}; verified {count} retained event envelopes use SFS-EVT v1"
+            "{peer} caught up through version {version}; verified {count} retained event envelopes use SFS-EVT v1 ({event_list})"
         ),
     );
     Ok(())
@@ -689,7 +730,7 @@ fn verify_event_wire(
     config: &ClientControllerConfig,
     before: i64,
     after: i64,
-) -> Result<i64, ScenarioError> {
+) -> Result<(i64, Vec<String>), ScenarioError> {
     let volume = config.volume_name.clone();
     with_pg_timeout(
         config,
@@ -697,7 +738,8 @@ fn verify_event_wire(
         Some(Duration::from_secs(15)),
         |client| async move {
             let row = client.query_one(
-            "SELECT count(*), bool_and(substring(e.event_payload FROM 1 FOR 8) = decode('5346532d45565401', 'hex'))
+            "SELECT count(*), bool_and(substring(e.event_payload FROM 1 FOR 8) = decode('5346532d45565401', 'hex')),
+                    array_agg(DISTINCT e.event_type ORDER BY e.event_type)
              FROM event_log e JOIN volumes v ON e.vol = v.vol
              WHERE v.name = $1 AND e.batch_version > $2 AND e.batch_version <= $3",
             &[&volume, &before, &after],
@@ -710,7 +752,95 @@ fn verify_event_wire(
                 )
                 .into());
             }
-            Ok(count)
+            let event_types: Option<Vec<String>> = row.try_get(2).map_err(&decode)?;
+            Ok((count, event_types.unwrap_or_default()))
+        },
+    )
+}
+
+/// Evidence gathered while each direction's events and checkpoint were live.
+#[derive(Debug, Default)]
+struct MixedObservations {
+    checkpoint_formats: BTreeSet<i16>,
+    event_types: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+struct ServingCheckpointObservation {
+    checkpoint_version: i64,
+    encoding: CheckpointEncoding,
+    alternative_encodings: i64,
+}
+
+/// Reads the published `metadata_state` checkpoint slot and decodes its
+/// encoding from the checkpoint bytes, after the same descriptor validation a
+/// bootstrapping client performs.
+fn observe_serving_checkpoint(
+    config: &ClientControllerConfig,
+) -> Result<ServingCheckpointObservation, ScenarioError> {
+    let volume = config.volume_name.clone();
+    with_pg_timeout(
+        config,
+        "read serving checkpoint descriptor",
+        Some(Duration::from_secs(15)),
+        |client| async move {
+            let row = client
+                .query_one(
+                    "SELECT v.vol, v.uuid, m.metadata_format_version, m.version,
+                            m.checkpoint_version, m.snapshot, m.checkpoint_sha256, m.format_info,
+                            m.checkpoint_publication_state, m.checkpoint_generation
+                     FROM volumes v JOIN metadata_state m ON m.vol = v.vol WHERE v.name = $1",
+                    &[&volume],
+                )
+                .await
+                .map_err(pg_err("read serving checkpoint descriptor"))?;
+            let decode = pg_err("decode serving checkpoint descriptor");
+            let volume_id: i64 = row.try_get(0).map_err(&decode)?;
+            let metadata_format: i16 = row.try_get(2).map_err(&decode)?;
+            let descriptor = BootstrapCheckpointDescriptor {
+                volume_id,
+                volume_uuid: row.try_get(1).map_err(&decode)?,
+                metadata_format_version: u16::try_from(metadata_format)
+                    .map_err(|_| io::Error::other("negative metadata format version"))?,
+                remote_head_version: row.try_get(3).map_err(&decode)?,
+                checkpoint_version: row.try_get(4).map_err(&decode)?,
+                checkpoint_encoding: None,
+                checkpoint_bytes: row
+                    .try_get::<_, Option<Vec<u8>>>(5)
+                    .map_err(&decode)?
+                    .unwrap_or_default(),
+                checkpoint_sha256: row
+                    .try_get::<_, Option<Vec<u8>>>(6)
+                    .map_err(&decode)?
+                    .unwrap_or_default(),
+                format_info_bytes: row
+                    .try_get::<_, Option<Vec<u8>>>(7)
+                    .map_err(&decode)?
+                    .unwrap_or_default(),
+                publication_state: row.try_get(8).map_err(&decode)?,
+                publication_generation: row.try_get(9).map_err(&decode)?,
+            };
+            let encoding = descriptor.validated_encoding().map_err(|error| {
+                io::Error::other(format!("serving checkpoint failed validation: {error}"))
+            })?;
+            let alternative_encodings = optional_pg_observation(
+                client
+                    .query_one(
+                        "SELECT count(*) FROM serving_checkpoint_encodings WHERE vol = $1",
+                        &[&volume_id],
+                    )
+                    .await,
+                "count serving checkpoint encodings",
+            )?
+            .map(|row| row.try_get::<_, i64>(0))
+            .transpose()
+            .map_err(&decode)?
+            .unwrap_or(0);
+            Ok(ServingCheckpointObservation {
+                checkpoint_version: descriptor.checkpoint_version,
+                encoding,
+                alternative_encodings,
+            })
         },
     )
 }
@@ -829,12 +959,12 @@ fn exercise_dirty_restart(
         write_marker(&writer_mount, &marker, &bytes)?;
         expect_bytes(&writer_mount, &marker, &bytes)?;
         wait_for_dirty_marker(controller, writer, bytes.len())?;
-        expect_absent(&peer_mount, &marker)?;
         controller.force_kill(writer)?;
         controller.remount_until_lifecycle_ready(writer)?;
         expect_bytes(&writer_mount, &marker, &bytes)?;
-        wait_for_dirty_marker(controller, writer, bytes.len())?;
-        expect_absent(&peer_mount, &marker)
+        // The pending upload, not the offline peer's view, proves the bytes
+        // were still unpublished across the restart.
+        wait_for_dirty_marker(controller, writer, bytes.len())
     })();
     let mut restore = Ok(());
     for service in services {
@@ -893,7 +1023,11 @@ mod tests {
             pair_id: PAIR_ID.into(),
             baseline: identity("0.2.5", "a"),
             successor: identity("0.2.6", "b"),
-            observed_protocol: ObservedProtocolState::default(),
+            observed_protocol: ObservedProtocolState {
+                checkpoint_formats_observed: vec![4],
+                event_types_observed: vec!["create".into()],
+                ..ObservedProtocolState::default()
+            },
             cells: CELLS
                 .iter()
                 .map(|(id, operations)| MatrixCellReport {
@@ -919,8 +1053,8 @@ mod tests {
             scenario: MOUNTED_FORWARD_COMPAT_MATRIX.into(),
             platform: "macos-fuse".into(),
             generated_at: String::new(),
-            source_commit: None,
-            source_dirty: None,
+            source_commit: Some("candidate-commit".into()),
+            source_dirty: Some(false),
             summary: MatrixSummary::from_pairs(std::slice::from_ref(&pair)),
             pairs: vec![pair],
             future_pairs_slot: String::new(),
@@ -980,6 +1114,23 @@ mod tests {
         let mut mismatched_format = report.clone();
         mismatched_format.pairs[0].successor.identities[0]["current"] = 8.into();
         assert!(!validate_matrix_report(&mismatched_format).is_empty());
+        let mut dirty = report.clone();
+        if let Some(evidence) = dirty.mixed_release.as_mut() {
+            evidence.binaries.candidate_dirty = true;
+        }
+        dirty.source_dirty = Some(true);
+        assert!(
+            validate_matrix_report(&dirty)
+                .iter()
+                .any(|issue| issue.contains("clean commit"))
+        );
+        let mut vacuous_checkpoint = report.clone();
+        vacuous_checkpoint.pairs[0].observed_protocol = ObservedProtocolState::default();
+        assert!(
+            validate_matrix_report(&vacuous_checkpoint)
+                .iter()
+                .any(|issue| issue.contains("format-4 serving checkpoints"))
+        );
         let mut no_provenance = report.clone();
         no_provenance.mixed_release = None;
         assert!(!validate_matrix_report(&no_provenance).is_empty());

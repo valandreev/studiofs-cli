@@ -490,7 +490,12 @@ python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs-1
 ```
 
 The wrapper verifies the host's published v0.2.5 archive by SHA-256 and
-builds the production 0.2.6 candidate with `--locked`. The 0.2.5 client
+builds the 0.2.6 candidate with `--locked` as the workspace debug build
+(`target/debug/studiofs`) from a clean commit; the report fails validation
+for a dirty tree. All non-dev `redb` dependencies of the workspace must
+resolve to one 5.x version. Release-profile and packaged-artifact
+verification is covered by SFS-1144, SFS-1145 and SFS-1146, not by this
+matrix. The 0.2.5 client
 initializes and writes the shared volume before 0.2.6 joins. Each mount uses
 its own cache and metadata database. Both clients must pass
 `compatibility` and `upgrade --dry-run` before the first candidate mount
@@ -500,9 +505,13 @@ The four cells cover bidirectional namespace and file mutations, fresh
 checkpoint bootstrap after pruning, warm event replay across a stop and
 remount, and publication of previously unpublished payloads after an offline
 process restart. Both releases read the other's checkpoint and payloads.
-The report records the exact binary SHA-256 digests, production redb
-resolutions, Compose service images and ports, per-cell outcomes, and the
-volume policy and format observations. The final tree comparison includes
+Each checkpoint check validates the published `metadata_state` checkpoint
+the way a bootstrapping client does and requires format 4 read from the
+checkpoint bytes, with no alternative encodings. The report records the exact
+binary SHA-256 digests, production redb resolutions, Compose service images
+and ports, per-cell outcomes, and the volume policy and format observations.
+Its `observed_protocol` lists the checkpoint formats and the event types
+captured in each warm-replay gap, before pruning removes those events. The final tree comparison includes
 payload checksums.
 
 ### SFS-971 CLI Janitor Budget Regressions

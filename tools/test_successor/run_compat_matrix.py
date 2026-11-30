@@ -204,19 +204,59 @@ def libfuse3_soname_shim(binary: Path, shim_dir: Path) -> Path | None:
     return None
 
 
-def production_redb(lock_text: str) -> str:
+PRODUCTION_REDB_CRATES = ("studiofs-cache", "studiofs-meta")
+
+
+def locked_redb(lock_text: str) -> str:
+    """Return the one redb version every production crate locks in `lock_text`.
+
+    Cargo.lock does not mark dev-dependencies, so each crate must lock exactly
+    one redb; use `workspace_redb` for a checkout with dev-only redb pins.
+    """
     import tomllib
 
     packages = tomllib.loads(lock_text)["package"]
-    cache = next(package for package in packages if package["name"] == "studiofs-cache")
-    redb, = (dep for dep in cache["dependencies"] if dep.split()[0] == "redb")
     versions = [package["version"] for package in packages if package["name"] == "redb"]
-    if redb == "redb":
-        version, = versions
-    else:
-        version = redb.split()[1]
-        if version not in versions:
-            raise ValueError(f"missing locked package for {redb}")
+    resolved = set()
+    for crate in PRODUCTION_REDB_CRATES:
+        package = next(package for package in packages if package["name"] == crate)
+        deps = [dep for dep in package.get("dependencies", []) if dep.split()[0] == "redb"]
+        if len(deps) != 1:
+            raise ValueError(f"{crate} locks {len(deps)} redb versions; resolve it with cargo metadata")
+        dep, = deps
+        if dep == "redb":
+            version, = versions
+        else:
+            version = dep.split()[1]
+            if version not in versions:
+                raise ValueError(f"missing locked package for {dep}")
+        resolved.add(version)
+    if len(resolved) != 1:
+        raise ValueError(f"production crates lock different redb versions: {sorted(resolved)}")
+    return resolved.pop()
+
+
+def workspace_redb(metadata: dict) -> str:
+    """Return the one redb version all workspace members resolve as a non-dev dependency."""
+    packages = {package["id"]: package for package in metadata["packages"]}
+    members = set(metadata["workspace_members"])
+    dependents: dict[str, set[str]] = {}
+    for node in metadata["resolve"]["nodes"]:
+        if node["id"] not in members:
+            continue
+        for dep in node["deps"]:
+            package = packages[dep["pkg"]]
+            if package["name"] == "redb" and any(kind["kind"] != "dev" for kind in dep["dep_kinds"]):
+                dependents.setdefault(package["version"], set()).add(packages[node["id"]]["name"])
+    covered = set().union(*dependents.values())
+    missing = sorted(set(PRODUCTION_REDB_CRATES) - covered)
+    if missing or len(dependents) != 1:
+        raise ValueError(
+            f"expected one non-dev redb version covering {', '.join(PRODUCTION_REDB_CRATES)}; "
+            f"resolved {{{', '.join(f'{v}: {sorted(c)}' for v, c in sorted(dependents.items()))}}}"
+            + (f", missing {missing}" if missing else "")
+        )
+    version, = dependents
     return version
 
 
@@ -244,18 +284,23 @@ def mixed_pair_inputs(repo: Path, exe: str) -> tuple[Path, dict]:
         baseline_commit, hashlib.sha256(baseline_lock).hexdigest(), baseline_sha
     ):
         raise ValueError("published v0.2.5 binary, tag and Cargo.lock disagree with BUILD-INFO.json")
+    candidate_redb = workspace_redb(json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--format-version", "1"], cwd=repo
+    )))
+    if not candidate_redb.startswith("5."):
+        raise ValueError(f"production 0.2.6 crates resolve redb {candidate_redb}, expected 5.x")
     provenance = {
         "candidate_path": str(candidate),
         "candidate_sha256": sha256_file(candidate),
         "candidate_commit": git("rev-parse", "HEAD").decode().strip(),
         "candidate_dirty": bool(git("status", "--porcelain").strip()),
-        "candidate_redb": production_redb((repo / "Cargo.lock").read_text(encoding="utf-8")),
+        "candidate_redb": candidate_redb,
         "baseline_sha256": baseline_sha,
         "baseline_tag": V025_TAG,
         "baseline_commit": baseline_commit,
         "baseline_archive": asset,
         "baseline_archive_sha256": archive_sha,
-        "baseline_redb": production_redb(baseline_lock.decode()),
+        "baseline_redb": locked_redb(baseline_lock.decode()),
     }
     return baseline, provenance
 

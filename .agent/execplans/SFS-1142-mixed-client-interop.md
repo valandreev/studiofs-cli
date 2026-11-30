@@ -22,6 +22,12 @@ path. The second run inspected all three fragments at their canonical keys.
 
 ## Decision Log
 
+2026-11-30. Review fixes: read each direction's checkpoint format from the
+validated `metadata_state` checkpoint bytes, record the warm-replay event
+types before pruning, reject a dirty candidate, require one non-dev redb 5.x
+across workspace members via `cargo metadata`, and drop peer-absence checks
+that ran while services were down.
+
 2026-11-30. Use a dedicated mode of the existing registered scenario. Its disposable Compose database starts with the released baseline, before any synthetic migrations can alter the service. Use separate local metadata and cache roots per mount.
 
 ## Outcomes & Retrospective
@@ -35,6 +41,16 @@ SFS-EVT v1, served format-4 checkpoints after pruning and wrote STFS v2
 fragments sealed with SFEC v1. The final mounted trees agreed on seven file
 checksums. The run covers macFUSE 5.5.0. Linux FUSE, WinFSP and whole-machine
 power loss remain outside this run's evidence.
+
+### Residual risks
+
+- The scenario trusts the wrapper-supplied published 0.2.5 executable. The
+  wrapper verifies the archive SHA-256 and `BUILD-INFO.json`, but the Rust
+  scenario does not pin the expected executable SHA-256 itself.
+- The candidate is the workspace debug build. Release-profile and packaged
+  verification belongs to SFS-1144, SFS-1145 and SFS-1146.
+- The SFS-1019 `observe_protocol_state` helper still infers checkpoint format
+  4 from a nonzero checkpoint version. Mixed mode no longer uses that value.
 
 ## Context and Orientation
 
