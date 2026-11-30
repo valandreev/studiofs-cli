@@ -54,6 +54,95 @@ acceptance. Final release acceptance requires evidence from the clean candidate.
 See the [release acceptance matrix](release-notes/v0.2.5.md#release-acceptance)
 for the current seal status.
 
+### redb 5 storage engine (0.2.6)
+
+0.2.6 moves the local metadata and payload-index files from redb 4.4.0 (0.2.5)
+to redb 5.0.0 ([SFS-1138](https://linear.app/valandreev/issue/SFS-1138)).
+[SFS-1139](https://linear.app/valandreev/issue/SFS-1139) audited the stored
+bytes and found no incompatible encoding, so no identity changes: local layout
+revision 6, payload index format 2 / entry encoding 3, shared format 7, event
+wire 1 and checkpoint format 4 stay as listed above, and no local migration
+or `Legacy` table type is needed.
+
+| Layer | Who encodes it | redb 4.4.0 → 5.0.0 |
+|---|---|---|
+| Physical file | redb | Same magic number and file format version 3 in both. redb 5 adds a god-byte flag (`PRIMARY_UNFLUSHED`, value 8) that is set only in the multi-process concurrency modes; StudioFS opens every file in the default `ExclusiveWriter` mode, so the flag is never written, and redb 4.4 ignores unknown god-byte bits. |
+| Table key/value types | redb native | Every table in `redb_engine/layout.rs`, `redb_engine/logical_usage.rs` and `payload_index.rs` uses only `u8`, `u64`, `i64`, `u128`, `&str` and `&[u8]` (full inventory in `.agent/execplans/SFS-1137-redb-025-baseline.md`). None uses `Option<&str>`, `Option<String>`, `Option<bool>` or `Option<char>`, the types whose encoding redb 5 changed, and no multimap table exists. |
+| Custom `Value`/`Key` types | StudioFS | None. No StudioFS type implements redb's `Value` or `Key`, so redb 5's silent-misread warning does not apply. |
+| Record bytes | StudioFS | `FormatInfo`, volume settings and the local header are JSON; events are `SFS-EVT`; checkpoints, inodes, dentries, slices, ledger and payload-index rows are StudioFS manual or Postcard encodings stored as `&[u8]`. They do not depend on the redb version. |
+
+Evidence:
+
+- On copies of the sealed 0.2.5 fixtures, `baseline_caches_round_trip_through_redb_5_compaction`
+  (clean and dirty metadata caches) and
+  `baseline_payload_index_fixture_round_trips_through_redb_5_compaction`
+  compare the logical state before and after a full redb 5 compaction and
+  reopen: header, local revision 6, replay cursor and floor, journal positions
+  and rows, serving checkpoint export, payload entries, replay order and byte
+  accounting. `damaged_local_cache_fails_closed_without_reset` and
+  `damaged_payload_index_fails_closed_without_reset` show that a damaged redb
+  header is an error in mount, format-upgrade and payload-index open paths,
+  and that the file is neither recreated nor rewritten.
+  `baseline_fixture_manifest` confirms that the pinned bytes do not change.
+- With the published 0.2.5 Windows binary (SHA-256 `3209db39…eb74c`) and the
+  0.2.6 build, one client root and cache were mounted on WinFSP in the order
+  0.2.5 → 0.2.6 → 0.2.5 → 0.2.6 (cache created by 0.2.5) and 0.2.6 → 0.2.5
+  → 0.2.6 (cache created by 0.2.6). Each pass read every earlier file,
+  wrote, overwrote and deleted files, and stopped cleanly with uploads
+  throttled, so the next binary received unpublished events and dirty
+  payloads. `compatibility` from both binaries reported `compatible_rw`,
+  layout 6 and the same unpublished event count after every stop. A final
+  pass drained the pending work and a fresh client read every file. The
+  procedure and results are in
+  [SFS-1139 rollback evidence](#sfs-1139-rollback-evidence) below.
+- `studiofs status` on a stopped cache opens it for writing in both 0.2.5
+  and 0.2.6, so its file bytes change; `compatibility` and
+  `upgrade --dry-run` leave them unchanged. This is existing behavior, not a
+  redb 5 change.
+
+Mixed-version access to one open file is not supported: redb 5 uses only
+byte-range locks, and on Linux redb 4.2 or earlier must not open a file that
+redb 5 has open. StudioFS opens its local files in `ExclusiveWriter` mode,
+which locks the whole file, and the supported rollback is the sequential one
+above, after a clean stop.
+
+#### SFS-1139 rollback evidence
+
+Run on 2026-11-30, Windows 11 with WinFSP, against the `.env` RustFS bucket
+and PostgreSQL in an isolated `search_path` schema. Binaries: the published
+v0.2.5 `studiofs.exe` (SHA-256
+`3209db3985bf0a83ea3c87920e9a873bf3419aa3d3da3d7c75dbcaf6146eb74c`) and
+`cargo build --release --locked -p studiofs` at `6864c527` (redb 5.0.0,
+`studiofs 0.2.6-dev.3`, SHA-256
+`2ea85edfee00471613ae712747a4de840b3ed1637e4b397825eefe2e6df51f2e`). The
+uncommitted driver script and per-step logs were kept under
+`target/sfs-1139/` (run `r3`).
+
+Each sequence used one `STUDIOFS_CLIENT_ROOT` and `--cache-dir`. Every pass
+mounted, waited until the drive accepted writes, verified every earlier file
+by SHA-256 and every deleted file as absent, wrote a small file, a 3 MiB file
+and a shared overwrite, deleted the previous pass's 3 MiB file, and unmounted
+with `studiofs umount` (process exit 0). Passes other than the last mounted
+with `--upload-limit 2` and wrote a 24 MiB file, so each stop left work
+unpublished. After each stop both binaries ran `compatibility`,
+`upgrade --dry-run` and `status` on the stopped cache. Finally the last binary
+mounted the cache again next to a freshly discovered 0.2.6 client, which had
+to read every file before both stopped.
+
+| Sequence | Unpublished events after each stop (both binaries agree) | Result |
+|---|---|---|
+| 0.2.5 (init) → 0.2.6 → 0.2.5 → 0.2.6 | 34, 16, 49, 13, then 0 after the drain pass | All reads, writes, deletes and the fresh-client check passed |
+| 0.2.6 (init) → 0.2.5 → 0.2.6 | 33, 26, 50, then 0 after the drain pass | All reads, writes, deletes and the fresh-client check passed |
+
+All 173 functional checks passed. Every `compatibility` report from either
+binary was `compatible_rw` with local layout 6 and shared format 7, and every
+`upgrade --dry-run` reported no schema migrations and format 7 unchanged. The only
+recorded differences were the 18 `status` runs, which rewrite the stopped
+file in both versions (see above). Not covered: native Linux FUSE and macOS
+macFUSE, an interrupted (unclean) stop before rollback, and a 0.2.5 rollback
+after a 0.2.6 local compaction (the fixture test covers redb 5 compaction
+followed by a redb 5 reopen only).
+
 ## Scope and binding decisions
 
 - The baseline is 0.2.5. This policy guarantees behavior between releases in

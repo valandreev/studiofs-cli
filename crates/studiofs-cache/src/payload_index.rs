@@ -2505,6 +2505,72 @@ mod tests {
         assert_eq!(replay, vec![41, 43]);
     }
 
+    /// SFS-1139: redb 5 commits and a full compaction keep the 0.2.5 entries,
+    /// replay order, accounting and format 2 / entry encoding 3.
+    #[test]
+    fn baseline_payload_index_fixture_round_trips_through_redb_5_compaction() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-baseline-payload-index-");
+        let path = temp.path().join("cache.redb");
+        studiofs_test_support::copy_file_contents(baseline_payload_index_fixture(), &path).unwrap();
+        let before = {
+            let index = open_index(&path);
+            index.touch_access(42).unwrap();
+            (
+                [41, 42, 43].map(|id| index.get_entry(id).unwrap()),
+                index.stats().unwrap(),
+                index.dirty_uploading_entries().unwrap(),
+            )
+        };
+        {
+            let mut db = Database::open(&path).unwrap();
+            while db.compact(redb::CompactionMode::Balanced).unwrap() {}
+            let txn = db.begin_read().unwrap();
+            let counters = txn.open_table(COUNTERS_TABLE).unwrap();
+            let format = counters.get(COUNTER_INDEX_FORMAT).unwrap().unwrap().value();
+            assert_eq!(format, INDEX_FORMAT_VERSION);
+            let objects = txn.open_table(PAYLOAD_OBJECTS_TABLE).unwrap();
+            for id in [41, 42, 43] {
+                assert_eq!(
+                    objects.get(id).unwrap().unwrap().value()[0],
+                    ENTRY_ENCODING_VERSION
+                );
+            }
+        }
+        let index = open_index(&path);
+        let after = (
+            [41, 42, 43].map(|id| index.get_entry(id).unwrap()),
+            index.stats().unwrap(),
+            index.dirty_uploading_entries().unwrap(),
+        );
+        // Entries deliberately have no `Debug`.
+        assert!(
+            after == before,
+            "payload index changed across the round trip"
+        );
+        assert_eq!(
+            (
+                before.1.current_bytes,
+                before.1.dirty_bytes,
+                before.1.evictable_bytes
+            ),
+            (92, 42, 50)
+        );
+    }
+
+    /// SFS-1139: a damaged redb header fails closed; open never recreates,
+    /// resets or rewrites the index.
+    #[test]
+    fn damaged_payload_index_fails_closed_without_reset() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-damaged-payload-index-");
+        let path = temp.path().join("cache.redb");
+        let mut bytes = std::fs::read(baseline_payload_index_fixture()).unwrap();
+        bytes[0] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(CacheIndex::open(&path).is_err());
+        assert!(CacheIndex::upgrade_existing(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
     #[test]
     fn cache_index_opens_redb_4_1_database_and_preserves_rows() {
         check_cache_index_fixture("4.1");
