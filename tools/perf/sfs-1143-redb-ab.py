@@ -267,11 +267,13 @@ def run_trials(args: argparse.Namespace) -> None:
 
 
 KV = re.compile(r"(\w+)=([-0-9.]+)\b")
+KV_NONE = re.compile(r"(\w+)=none\b")
 DEBUG_FIELD = re.compile(r"(physical_file_bytes|fragmented_bytes|last_compaction_duration_ns): Some\((\d+)\)")
+DEBUG_FIELD_NONE = re.compile(r"(physical_file_bytes|fragmented_bytes): None\b")
 
 
-def parse_log(probe: str, text: str) -> dict[str, float]:
-    metrics: dict[str, float] = {}
+def parse_log(probe: str, text: str) -> dict[str, float | None]:
+    metrics: dict[str, float | None] = {}
     for line in text.splitlines():
         # libtest prints `test <name> ... ` without a newline, so the first
         # probe line of a run shares a line with it.
@@ -284,9 +286,13 @@ def parse_log(probe: str, text: str) -> dict[str, float]:
             if not tag:
                 continue
             prefix = f"{probe}:{tag.group(1)}={tag.group(2)}"
-            for key, value in KV.findall(line[tag.end():]):
+            rest = line[tag.end():]
+            for key, value in KV.findall(rest):
                 if key != "samples":
                     metrics[f"{prefix}:{key}"] = float(value)
+            for key in KV_NONE.findall(rest):
+                if key != "samples":
+                    metrics.setdefault(f"{prefix}:{key}", None)
         elif line.startswith("SFS-1137 churn_cycle="):
             cycle = re.search(r"churn_cycle=(\d+)", line).group(1)
             metrics[f"churn:cycle{cycle}:per_file_us"] = float(re.search(r"per_file_us=([0-9.]+)", line).group(1))
@@ -302,6 +308,8 @@ def parse_log(probe: str, text: str) -> dict[str, float]:
             checkpoint = re.search(r"checkpoint=(\S+)", line).group(1)
             for key, value in DEBUG_FIELD.findall(line):
                 metrics[f"churn:{checkpoint}:{key}"] = float(value)
+            for key in DEBUG_FIELD_NONE.findall(line):
+                metrics.setdefault(f"churn:{checkpoint}:{key}", None)
     return metrics
 
 
@@ -337,7 +345,9 @@ def summarize(_: argparse.Namespace) -> None:
         probe = rest.rsplit("-trial", 1)[0]
         expected[(side, probe)] = expected.get((side, probe), 0) + 1
         for metric, value in parse_log(probe, log.read_text(encoding="utf-8")).items():
-            per_side[side].setdefault(metric, []).append(value)
+            bucket = per_side[side].setdefault(metric, [])
+            if value is not None:
+                bucket.append(value)
     stats_path = OUT / "process-stats.json"
     if stats_path.exists():
         for row in json.loads(stats_path.read_text(encoding="utf-8")):
