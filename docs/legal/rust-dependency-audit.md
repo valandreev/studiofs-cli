@@ -9,7 +9,7 @@ declares MIT OR Apache-2.0 and includes both primary license files. The
 archive checksum matches Cargo.lock and the inventory records both texts.
 The lock inventory now covers 685 packages, including 673 registry packages.
 The LF-normalized lockfile SHA-256 is
-`0294af3eb908977cb027a818b3fb8c9bf04228cbd1b6a8c6d2879ca3b162f394`.
+`ad0eb4973cf60fb9d906e5720c18a9c2ef344a72c88827183a0570969506268b`.
 
 ## SFS-1138 redb 5 renewal, 2026-11-30
 

@@ -381,9 +381,23 @@ impl CacheIndex {
 
     fn stats_from(txn: &ReadTransaction) -> Result<CacheIndexStats, CacheIndexError> {
         let counters = txn.open_table(COUNTERS_TABLE).map_err(storage_error)?;
+        let format_version = counters
+            .get(COUNTER_INDEX_FORMAT)
+            .map_err(storage_error)?
+            .map(|value| value.value());
+        // Format-1 indexes predate scratch accounting and cannot contain scratch rows.
+        let scratch_bytes = if format_version == Some(LEGACY_INDEX_FORMAT_VERSION) {
+            counters
+                .get(COUNTER_SCRATCH_BYTES)
+                .map_err(storage_error)?
+                .map(|value| value.value())
+                .unwrap_or(0)
+        } else {
+            required_counter(&counters, COUNTER_SCRATCH_BYTES)?
+        };
         Ok(CacheIndexStats {
             current_bytes: required_counter(&counters, COUNTER_CURRENT_BYTES)?,
-            scratch_bytes: required_counter(&counters, COUNTER_SCRATCH_BYTES)?,
+            scratch_bytes,
             dirty_bytes: required_counter(&counters, COUNTER_DIRTY_BYTES)?,
             evictable_bytes: required_counter(&counters, COUNTER_EVICTABLE_BYTES)?,
         })
@@ -3567,5 +3581,36 @@ mod tests {
 
         let index = CacheIndex::open(&path).unwrap();
         assert_eq!(index.dirty_object_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn sfs1140_read_status_supports_legacy_format_one_index_without_rewriting() {
+        let dir = studiofs_test_support::workspace_target_tempdir("redb-index-legacy-status-");
+        let path = dir.path().join("index.redb");
+        let db = Database::create(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let _ = txn.open_table(PAYLOAD_OBJECTS_TABLE).unwrap();
+            let _ = txn.open_table(DIRTY_ORDER_TABLE).unwrap();
+            let _ = txn.open_table(ACCESS_ORDER_TABLE).unwrap();
+            let mut counters = txn.open_table(COUNTERS_TABLE).unwrap();
+            counters
+                .insert(COUNTER_INDEX_FORMAT, LEGACY_INDEX_FORMAT_VERSION)
+                .unwrap();
+            counters.insert(COUNTER_CURRENT_BYTES, 128).unwrap();
+            counters.insert(COUNTER_DIRTY_BYTES, 64).unwrap();
+            counters.insert(COUNTER_EVICTABLE_BYTES, 64).unwrap();
+        }
+        txn.commit().unwrap();
+        drop(db);
+
+        let before = std::fs::read(&path).unwrap();
+        let (stats, pending) = CacheIndex::read_status(&path).unwrap();
+        assert_eq!(stats.current_bytes, 128);
+        assert_eq!(stats.scratch_bytes, 0);
+        assert_eq!(stats.dirty_bytes, 64);
+        assert_eq!(stats.evictable_bytes, 64);
+        assert_eq!(pending, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

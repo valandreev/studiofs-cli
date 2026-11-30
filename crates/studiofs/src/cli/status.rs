@@ -795,19 +795,6 @@ fn read_remote_metadata_size(pg: &studiofs_meta::schema::PostgresConfig) -> anyh
     })
 }
 
-/// Read the remote size before the long-lived read-only handle is opened. The
-/// format probe releases its shared lock before the network call starts; any
-/// open failure is reported by the main read-only open that follows.
-fn probe_remote_metadata_size(db_path: &Path) -> Option<u64> {
-    let pg = RedbMetaEngine::read_format_info_readonly(db_path)
-        .ok()?
-        .metadata
-        .postgres?;
-    read_remote_metadata_size(&pg)
-        .inspect_err(|error| eprintln!("warning: remote metadata size is unavailable: {error}"))
-        .ok()
-}
-
 pub fn run(
     name: &str,
     meta_dir: &Path,
@@ -816,7 +803,6 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let db_path = meta_dir.join(format!("{name}.db"));
 
-    let remote_size = probe_remote_metadata_size(&db_path);
     let local = match RedbMetaEngine::open_read_only(&db_path) {
         Ok(local) => local,
         Err(MetaError::NotFormatted) => {
@@ -896,14 +882,55 @@ pub fn run(
         }
         Err(error) => return Err(error.into()),
     };
-    let engine: &dyn MetaEngine = &local;
-    let format_info = engine.get_format_info()?;
-    studiofs_meta::ensure_supported_format_version(&format_info)?;
-    let (_, local_compatibility) = local.upgrade_and_cutover_state()?;
+    let (
+        format_info,
+        local_compatibility,
+        total_inodes,
+        used_space,
+        next_inode,
+        logical_quota,
+        scratch_status,
+    ) = {
+        let engine: &dyn MetaEngine = &local;
+        let format_info = engine.get_format_info()?;
+        studiofs_meta::ensure_supported_format_version(&format_info)?;
+        let (_, local_compatibility) = local.upgrade_and_cutover_state()?;
 
-    let total_inodes = engine.get_counter(counters::TOTAL_INODES)?;
-    let used_space = engine.get_counter(counters::USED_SPACE)?;
-    let next_inode = engine.get_counter(counters::NEXT_INODE)?;
+        let total_inodes = engine.get_counter(counters::TOTAL_INODES)?;
+        let used_space = engine.get_counter(counters::USED_SPACE)?;
+        let next_inode = engine.get_counter(counters::NEXT_INODE)?;
+        let logical_quota = if let Some(store) = engine.retained_store()
+            && let Some(limit) = store.volume_settings()?.logical_quota_bytes
+        {
+            let used = engine.logical_usage(&Default::default())?;
+            let free = u128::from(limit).saturating_sub(used);
+            Some((used, limit, free))
+        } else {
+            None
+        };
+        let scratch_status = studiofs_vfs::inspect_scratch_status(
+            engine,
+            studiofs_vfs::scratch_promote_entry_limit_from_env(),
+        );
+        (
+            format_info,
+            local_compatibility,
+            total_inodes,
+            used_space,
+            next_inode,
+            logical_quota,
+            scratch_status,
+        )
+    };
+    // Release the shared metadata lock before inspecting the payload index or
+    // querying PostgreSQL, so a mount started meanwhile is not blocked.
+    drop(local);
+
+    let remote_size = format_info.metadata.postgres.as_ref().and_then(|pg| {
+        read_remote_metadata_size(pg)
+            .inspect_err(|error| eprintln!("warning: remote metadata size is unavailable: {error}"))
+            .ok()
+    });
 
     let cache_path = local_cache_path(meta_dir, cache_dir, &format_info.uuid);
     let cache_backend_detection = detect_backends(&cache_path);
@@ -953,11 +980,7 @@ pub fn run(
     println!("  Next inode: {}", next_inode);
     println!("  Next inode/object ID: {}", next_inode);
 
-    if let Some(store) = engine.retained_store()
-        && let Some(limit) = store.volume_settings()?.logical_quota_bytes
-    {
-        let used = engine.logical_usage(&Default::default())?;
-        let free = u128::from(limit).saturating_sub(used);
+    if let Some((used, limit, free)) = logical_quota {
         println!("  Logical quota: {used} used / {limit} total / {free} free bytes");
     }
     println!("\n  Used space: {}", format_bytes(used_space));
@@ -1064,10 +1087,7 @@ pub fn run(
         println!("  Pending uploads:    unknown");
     }
 
-    match studiofs_vfs::inspect_scratch_status(
-        engine,
-        studiofs_vfs::scratch_promote_entry_limit_from_env(),
-    ) {
+    match scratch_status {
         Ok(scratch_status) => {
             print_scratch_status_section(name, Some(&scratch_status), &[]);
         }

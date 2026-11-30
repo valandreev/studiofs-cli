@@ -342,6 +342,15 @@ pub fn open_meta_engine_with_options(
             let redb = RedbMetaEngine::open(path)?;
             Ok(Arc::new(redb))
         }
+        // An interrupted create can leave a zero-byte file; let RedbMetaEngine::open
+        // initialize it under its exclusive lock.
+        Err(MetaError::RedbOpen(_))
+            if std::fs::metadata(path)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0) =>
+        {
+            let redb = RedbMetaEngine::open(path)?;
+            Ok(Arc::new(redb))
+        }
         Err(ref err) if err.is_redb_repair_needed() => {
             // ReadOnlyDatabase cannot repair an unclean shutdown. The writer
             // opens the existing file under the exclusive lock for recovery.

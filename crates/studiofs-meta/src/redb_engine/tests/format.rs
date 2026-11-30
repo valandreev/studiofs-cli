@@ -632,4 +632,12 @@ fn sfs1140_writable_open_initializes_a_zero_byte_file_left_by_an_interrupted_cre
     let engine = RedbMetaEngine::open(&path).unwrap();
     engine.init_root(0, 0).unwrap();
     assert_eq!(engine.get_attr(ROOT_INO).unwrap().ino, ROOT_INO);
+
+    let via_entry_path = dir.path().join("metadata-entry.redb");
+    std::fs::write(&via_entry_path, b"").unwrap();
+    let entry_engine = crate::open_meta_engine(&via_entry_path).unwrap();
+    entry_engine
+        .set_format_info(&test_format_info("zero-byte"))
+        .unwrap();
+    assert_eq!(entry_engine.get_format_info().unwrap().name, "zero-byte");
 }
