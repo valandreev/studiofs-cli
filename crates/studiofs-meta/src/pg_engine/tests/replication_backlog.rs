@@ -1,6 +1,7 @@
 use super::*;
 use crate::redb_engine::layout::{encode_dentry_key, encode_xattr_key};
 use crate::{LocalOutboundAckSnapshot, ReadOnlyMetaEngine};
+use redb::ReadableTable;
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::Duration;

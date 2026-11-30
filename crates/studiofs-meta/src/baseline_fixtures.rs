@@ -413,7 +413,10 @@ fn replayed_engine(path: &Path) -> RedbMetaEngine {
 
 fn compact(path: &Path) {
     let mut db = redb::Database::open(path).expect("reopen for compaction");
-    while db.compact().expect("compact fixture redb") {}
+    while db
+        .compact(redb::CompactionMode::Balanced)
+        .expect("compact fixture redb")
+    {}
 }
 
 fn write_fixture(path: &Path, bytes: &[u8]) {
@@ -890,7 +893,7 @@ fn seed_pending_upgrade_state(engine: &RedbMetaEngine) {
 #[cfg(feature = "test-successor")]
 #[test]
 fn baseline_dirty_cache_local_revision_resumes_at_every_boundary() {
-    use redb::ReadableDatabase;
+    use redb::{ReadableDatabase, ReadableTable};
     let (_snapshot_dir, snapshot_path) =
         copy_to_temp(&fixture_dir().join("snapshot-artifact.redb"));
     let snapshot_bytes = std::fs::read(&snapshot_path).unwrap();

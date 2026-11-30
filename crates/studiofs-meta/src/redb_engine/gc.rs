@@ -1,5 +1,5 @@
 use super::*;
-use redb::{CompactionError, ReadableTableMetadata};
+use redb::{CompactionError, CompactionMode, ReadableTableMetadata};
 
 impl RedbMetaEngine {
     fn record_local_event_log_prune(
@@ -360,7 +360,7 @@ impl RedbMetaEngine {
             && let Ok(db) = db.try_read()
             && let Ok(transaction) = db.begin_write()
         {
-            // redb (through 4.4) exposes page stats only on WriteTransaction; reuse this scan for five seconds.
+            // redb (through 5.0) exposes page stats only on WriteTransaction; reuse this scan for five seconds.
             let stats = transaction.stats().ok().map(|stats| LocalStoragePageStats {
                 allocated_pages: stats.allocated_pages(),
                 leaf_pages: stats.leaf_pages(),
@@ -437,7 +437,7 @@ impl MetaGc for RedbMetaEngine {
                 }
             };
             bytes_before = self.physical_file_size_bytes();
-            match db.compact() {
+            match db.compact(CompactionMode::Balanced) {
                 Ok(true) => {
                     bytes_after = self.physical_file_size_bytes();
                     Ok(LocalStorageCompactionResult::Compacted)

@@ -51,7 +51,7 @@ opendal-http-transport-reqwest = { version = "0.59.5", default-features = false,
 http = "1"
 
 # Metadata
-redb = "4.3"
+redb = "5.0"
 
 # Pattern matching
 globset = "0.4"
