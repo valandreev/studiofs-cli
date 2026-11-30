@@ -303,6 +303,16 @@ impl CacheIndex {
                 }
                 Database::create(path)
             }
+            // An interrupted create can leave a zero-byte file. redb samples the
+            // length under its exclusive lock, so create() only initializes it
+            // while it is still empty.
+            Err(DatabaseError::Storage(redb::StorageError::Io(error)))
+                if error.kind() == std::io::ErrorKind::InvalidData
+                    && create
+                    && is_zero_byte_file(path) =>
+            {
+                Database::create(path)
+            }
             Err(error) => return Err(storage_error(error)),
         }
         .map_err(storage_error)?;
@@ -2158,6 +2168,10 @@ fn now_unix_millis() -> u64 {
         .unwrap_or(0)
 }
 
+fn is_zero_byte_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+}
+
 fn storage_error<E: Into<RedbError>>(error: E) -> CacheIndexError {
     match error.into() {
         RedbError::DatabaseAlreadyOpen => CacheIndexError::DatabaseBusy,
@@ -3552,4 +3566,17 @@ fn sfs1140_payload_index_preserves_protocol_conflict() {
     assert_eq!(CacheIndex::read_status(&path).unwrap().1, 0);
     assert_eq!(std::fs::read(&path).unwrap(), before);
     drop(CacheIndex::open(&path).unwrap());
+}
+
+#[test]
+fn sfs1140_payload_index_open_initializes_a_zero_byte_file() {
+    let dir = studiofs_test_support::workspace_target_tempdir("redb-index-zero-byte-");
+    let path = dir.path().join("index.redb");
+    std::fs::write(&path, b"").unwrap();
+    assert!(CacheIndex::read_status(&path).is_err());
+    assert!(CacheIndex::upgrade_existing(&path).is_err());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+
+    let index = CacheIndex::open(&path).unwrap();
+    assert_eq!(index.dirty_object_count().unwrap(), 0);
 }

@@ -1157,6 +1157,16 @@ impl RedbMetaEngine {
                 }
                 Database::create(path)
             }
+            // An interrupted create can leave a zero-byte file. redb samples the
+            // length under its exclusive lock, so create() only initializes it
+            // while it is still empty.
+            Err(MetaError::RedbOpen(_))
+                if !format_upgrade
+                    && std::fs::metadata(path)
+                        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0) =>
+            {
+                Database::create(path)
+            }
             Err(error) => return Err(error),
         }
         .map_err(format::redb_open_error)?;

@@ -154,7 +154,7 @@ fn open_meta_engine_recovers_a_genuinely_unclean_redb_database() {
 
     assert!(matches!(
         RedbMetaEngine::read_format_info_readonly(&unclean_path),
-        Err(MetaError::RepairRequired(_))
+        Err(MetaError::RedbRepairRequired)
     ));
 
     let recovered = crate::open_meta_engine_with_options(
@@ -614,4 +614,25 @@ fn sfs1140_invalid_redb_file_is_distinct_from_unsupported_format() {
             if matches!(source.as_ref(), redb::DatabaseError::UpgradeRequired(2))
     ));
     assert!(unsupported.to_string().contains("file format"));
+}
+
+#[test]
+fn sfs1140_writable_open_initializes_a_zero_byte_file_left_by_an_interrupted_create() {
+    let dir = studiofs_test_support::workspace_target_tempdir("redb-zero-byte-");
+    let path = dir.path().join("metadata.redb");
+    std::fs::write(&path, b"").unwrap();
+    // Read-only probes never initialize the file.
+    assert!(matches!(
+        RedbMetaEngine::read_format_info_readonly(&path),
+        Err(MetaError::RedbOpen(_))
+    ));
+    assert!(matches!(
+        RedbMetaEngine::open_for_format_upgrade(&path),
+        Err(MetaError::RedbOpen(_))
+    ));
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+
+    let engine = RedbMetaEngine::open(&path).unwrap();
+    engine.init_root(0, 0).unwrap();
+    assert_eq!(engine.get_attr(ROOT_INO).unwrap().ino, ROOT_INO);
 }
