@@ -112,7 +112,7 @@ fn check_redb_fixture(version: &str, expected_writer_marker: Option<&[u8]>) {
         created.ino
     );
     assert!(matches!(
-        engine.compact_local_storage().unwrap(),
+        compact_local_storage_quiesced(&engine).result,
         LocalStorageCompactionResult::Compacted | LocalStorageCompactionResult::NoWork
     ));
     engine.prepare_for_close().unwrap();

@@ -1309,6 +1309,55 @@ fn local_storage_compaction_records_database_lock_contention_reason() {
     );
 }
 
+/// The relaxed-durability barrier holds the shared database lock, so an
+/// explicit compaction that overlaps it is skipped; `sync_local_metadata`
+/// serializes behind that barrier, after which compaction is uncontended.
+/// `compact_local_storage_quiesced` relies on both halves.
+#[test]
+fn local_storage_compaction_skips_in_flight_barrier_and_succeeds_after_sync() {
+    let dir = studiofs_test_support::workspace_target_tempdir("test-");
+    let engine = Arc::new(RedbMetaEngine::open_relaxed_with_interval_for_test(
+        dir.path().join("meta.redb"),
+        std::time::Duration::from_secs(3600),
+    ));
+    engine.set_counter("before-barrier", 1).unwrap();
+    let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+    engine.pause_after_barrier_commit_for_test(reached_tx, resume_rx);
+
+    let barrier_engine = Arc::clone(&engine);
+    let barrier = thread::spawn(move || barrier_engine.sync_local_metadata());
+    reached_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("metadata barrier should reach the test hook");
+
+    assert_eq!(
+        engine.compact_local_storage().unwrap(),
+        LocalStorageCompactionResult::SkippedBusy
+    );
+    assert_eq!(
+        engine
+            .local_storage_diagnostics()
+            .unwrap()
+            .expect("redb diagnostics are available")
+            .last_compaction_skip_reason,
+        Some(LocalStorageCompactionSkipReason::DatabaseLockContended)
+    );
+
+    let sync_engine = Arc::clone(&engine);
+    let sync = thread::spawn(move || sync_engine.sync_local_metadata());
+    resume_tx
+        .send(())
+        .expect("metadata barrier should remain paused until resumed");
+    barrier.join().unwrap().unwrap();
+    sync.join().unwrap().unwrap();
+
+    assert!(matches!(
+        engine.compact_local_storage().unwrap(),
+        LocalStorageCompactionResult::Compacted | LocalStorageCompactionResult::NoWork
+    ));
+}
+
 #[test]
 fn local_storage_diagnostics_omits_page_stats_when_writer_lock_is_busy() {
     let engine = temp_engine();

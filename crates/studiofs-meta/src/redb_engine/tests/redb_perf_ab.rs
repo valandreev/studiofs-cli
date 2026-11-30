@@ -57,6 +57,50 @@ fn perf_ab_report_storage(engine: &RedbMetaEngine, checkpoint: &str) {
     );
 }
 
+/// Outcome of [`compact_local_storage_quiesced`].
+struct QuiescedCompaction {
+    result: LocalStorageCompactionResult,
+    /// `compact_local_storage` calls made, each counted in the diagnostics.
+    attempts: u64,
+    /// Duration of the final `compact_local_storage` call only.
+    elapsed: std::time::Duration,
+}
+
+/// Explicit compaction for a single-threaded test that owns its engine.
+///
+/// The engine's relaxed-durability worker commits its periodic barrier while
+/// holding the write-transaction mutex and a shared database lock, so a barrier
+/// that overlaps `compact_local_storage` makes it return `SkippedBusy`. The
+/// preceding `sync_local_metadata` clears the pending relaxed state, so the
+/// worker has nothing due afterwards; the only overlap left is a barrier that
+/// passed its pending check before that sync. A skip therefore proves such a
+/// barrier is in flight, and the second sync waits for it on the
+/// write-transaction mutex, which makes the retry uncontended.
+///
+/// Defined here, not in `tests.rs`, because this file must also compile
+/// against the redb 4.4 baseline tree of the SFS-1143 A/B runner.
+fn compact_local_storage_quiesced(engine: &RedbMetaEngine) -> QuiescedCompaction {
+    let mut attempts = 0;
+    loop {
+        engine
+            .sync_local_metadata()
+            .expect("drain relaxed durability before compaction");
+        attempts += 1;
+        let started = Instant::now();
+        let result = engine
+            .compact_local_storage()
+            .expect("compact local metadata database");
+        let elapsed = started.elapsed();
+        if result != LocalStorageCompactionResult::SkippedBusy || attempts == 2 {
+            return QuiescedCompaction {
+                result,
+                attempts,
+                elapsed,
+            };
+        }
+    }
+}
+
 /// Foreground namespace operations, batched replica import, local journal
 /// replay reads, commit latency, compaction and restart on one database.
 #[test]
@@ -252,11 +296,11 @@ fn redb_metadata_ops_ab_reference() {
     );
 
     perf_ab_report_storage(&engine, "before-compaction");
-    let started = Instant::now();
-    let compaction = engine
-        .compact_local_storage()
-        .expect("compact perf database");
-    let compaction_elapsed = started.elapsed();
+    let QuiescedCompaction {
+        result: compaction,
+        elapsed: compaction_elapsed,
+        ..
+    } = compact_local_storage_quiesced(&engine);
     assert!(
         matches!(
             compaction,
