@@ -426,35 +426,6 @@ fn local_metadata_churn_redb_growth_workload() {
         assert!(cycle_diagnostics.retained_local_event_span.is_some());
     }
 
-    // Foreground metadata latency on the churned database: lookup+getattr
-    // reads and set_attr writes against the fixed survivor files.
-    let survivors: Vec<Ino> = (0..LOCAL_CHURN_LIVE_FILES)
-        .map(|slot| {
-            engine
-                .lookup(live.ino, format!("survivor-{slot:04}").as_bytes())
-                .expect("survivor dentry exists")
-                .ino
-        })
-        .collect();
-    let mut reads = Vec::with_capacity(LOCAL_CHURN_LATENCY_SAMPLES);
-    let mut writes = Vec::with_capacity(LOCAL_CHURN_LATENCY_SAMPLES);
-    for sample in 0..LOCAL_CHURN_LATENCY_SAMPLES {
-        let slot = sample % LOCAL_CHURN_LIVE_FILES;
-        let name = format!("survivor-{slot:04}");
-        let started = Instant::now();
-        let entry = engine
-            .lookup(live.ino, name.as_bytes())
-            .expect("survivor lookup");
-        let mut attr = engine.get_attr(entry.ino).expect("survivor getattr");
-        reads.push(started.elapsed());
-        attr.size = sample as u64;
-        let started = Instant::now();
-        engine.set_attr(&attr).expect("survivor set_attr");
-        writes.push(started.elapsed());
-    }
-    report_latency("read_lookup_getattr", &mut reads);
-    report_latency("write_set_attr", &mut writes);
-
     if compact_at_end {
         let attempts_before = engine
             .local_storage_diagnostics()
@@ -482,6 +453,36 @@ fn local_metadata_churn_redb_growth_workload() {
         assert_eq!(after.compaction_attempts, attempts_before + 1);
         assert!(after.last_compaction_duration_ns.is_some());
     }
+
+    // Foreground metadata latency on the churned database: lookup+getattr
+    // reads and set_attr writes against the fixed survivor files. Runs after
+    // compaction so the SFS-733 churn/compaction workload stays unchanged.
+    let survivors: Vec<Ino> = (0..LOCAL_CHURN_LIVE_FILES)
+        .map(|slot| {
+            engine
+                .lookup(live.ino, format!("survivor-{slot:04}").as_bytes())
+                .expect("survivor dentry exists")
+                .ino
+        })
+        .collect();
+    let mut reads = Vec::with_capacity(LOCAL_CHURN_LATENCY_SAMPLES);
+    let mut writes = Vec::with_capacity(LOCAL_CHURN_LATENCY_SAMPLES);
+    for sample in 0..LOCAL_CHURN_LATENCY_SAMPLES {
+        let slot = sample % LOCAL_CHURN_LIVE_FILES;
+        let name = format!("survivor-{slot:04}");
+        let started = Instant::now();
+        let entry = engine
+            .lookup(live.ino, name.as_bytes())
+            .expect("survivor lookup");
+        let mut attr = engine.get_attr(entry.ino).expect("survivor getattr");
+        reads.push(started.elapsed());
+        attr.size = sample as u64;
+        let started = Instant::now();
+        engine.set_attr(&attr).expect("survivor set_attr");
+        writes.push(started.elapsed());
+    }
+    report_latency("read_lookup_getattr", &mut reads);
+    report_latency("write_set_attr", &mut writes);
 
     // Reopen with the unpublished local journal still present (dirty reopen).
     drop(engine);

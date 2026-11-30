@@ -26,11 +26,11 @@ After this work, someone implementing SFS-1138 can rerun the commands below on t
 - Observation: A release build from the tag is not byte-identical to the published release binary, even with the same toolchain and `--locked` lock file.
   Evidence: published `studiofs.exe` SHA-256 `3209db3985bf0a83ea3c87920e9a873bf3419aa3d3da3d7c75dbcaf6146eb74c` (64,195,072 bytes) versus local build `e057301f10236c90ad67ac7b8833de19ce30c851e6492190072960ad380d31fd` (64,197,632 bytes). The Rust build embeds absolute source paths, and the local checkout path differs from the release runner's. The published artifact is therefore the canonical "real baseline binary"; the local build is a convenience copy of the same source.
 
-- Observation: Reopening the churned local metadata database doubles its file size with redb 4.4.0, independent of compaction.
-  Evidence: after Balanced-equivalent compaction the file is 7,262,208 bytes; after dropping the engine it is 7,282,688 bytes; immediately after `RedbMetaEngine::open` it is 14,561,280 bytes, identical in all three runs. This is a baseline to compare, not a defect claim; redb 4.6.0 states that "a new database starts at 72 KiB instead of about 1 MiB, and grows as it is written to", so fresh-file and growth sizes are expected to change under redb 5. The cause of the doubling (preallocation of a new region on open, or repair/allocator growth) was not investigated here; SFS-1138 should record whether redb 5 keeps, removes or changes it before calling any size difference a regression.
+- Observation: With redb 4.4.0 the first writes after compaction roughly double the compacted file, independent of reopen.
+  Evidence: in the first run set (latency writes before compaction, superseded) the compacted 7,262,208-byte file stayed at 7,282,688 bytes on close and grew to 14,561,280 bytes on `RedbMetaEngine::open`. In the final run set (2,000 `set_attr` writes after compaction, see Revision note) the compacted 7,110,656-byte file grows to 14,209,024 bytes during those writes and the following reopen does not grow it further, in all three runs. So the growth is redb region allocation on the first write transaction after compaction (an open performs one), not something reopen-specific. This is a baseline to compare, not a defect claim; redb 4.6.0 states that "a new database starts at 72 KiB instead of about 1 MiB, and grows as it is written to", so fresh-file and growth sizes are expected to change under redb 5. The redb-internal cause was not investigated further; SFS-1138 should record whether redb 5 keeps, removes or changes this post-compaction growth before calling any size difference a regression.
 
 - Observation: The churn workload now writes more local event rows than when SFS-737 recorded it, so its compaction result differs from that report although the pre-compaction size is unchanged.
-  Evidence: at checkpoint `cycle-0003` the event log has 106,518 rows (SFS-737 recorded 77,842) and the physical file is 8,425,472 bytes in both; compaction now ends at 7,262,208 bytes (SFS-737: 4,255,744 bytes). Compare SFS-1138 against the numbers in this plan, not against SFS-737.
+  Evidence: at checkpoint `cycle-0003` the event log has 106,518 rows (SFS-737 recorded 77,842) and the physical file is 8,425,472 bytes in both (median); compaction now ends at 7,110,656 bytes (SFS-737: 4,255,744 bytes). Compare SFS-1138 against the numbers in this plan, not against SFS-737.
 
 - Observation: The pinned 0.2.5 fixtures were sealed at `81298aea9726a8c3b2d1e752c72de00ce5fa75be`, an ancestor of `v0.2.5`, and neither they nor the redb table layout or payload index source changed between `v0.2.5` and the current `main`.
   Evidence: `git merge-base --is-ancestor 81298aea v0.2.5` succeeds; `git diff --stat v0.2.5 HEAD` over the four fixture directories, `crates/studiofs-meta/src/redb_engine/layout.rs` and `crates/studiofs-cache/src/payload_index.rs` is empty; the only `Cargo.lock` change is the workspace version bump, and redb stays 4.4.0. The current `main` is therefore a valid stand-in for 0.2.5 when measuring redb behavior.
@@ -62,7 +62,7 @@ After this work, someone implementing SFS-1138 can rerun the commands below on t
 
 ## Outcomes & Retrospective
 
-The 0.2.5 redb baseline is frozen. The tag, published binary, local rebuild, `Cargo.lock` and redb 4.4.0 lock entry are identified by hash. The upstream target, redb 5.0.0, is the latest release on crates.io as of 2026-11-30; no 5.x patch release exists yet. All 40 entries in the sealed fixture manifest match their SHA-256 values before and after every run, and the redb-backed fixtures are copied to named disposable files for SFS-1138. Twenty-five distinct focused baseline tests ran and passed, 36 executions in all: the 11 default-feature `baseline_fixtures` tests also ran again inside the 13 `test-successor` ones (see Concrete Steps for each count). The Windows reference run is captured with three repetitions per probe. Gaps that remain are listed in the test matrix: PostgreSQL/S3-backed tests, native Linux/macOS mounts, mounted WinFSP E2E, a sealed metadata fixture that carries upload-ledger rows, and any mixed-version (redb 4 and 5 processes on one file) test. The redb 5 after-column is SFS-1138's job.
+The 0.2.5 redb baseline is frozen. The tag, published binary, local rebuild, `Cargo.lock` and redb 4.4.0 lock entry are identified by hash. The upstream target, redb 5.0.0, is the latest release on crates.io as of 2026-11-30; no 5.x patch release exists yet. All 40 entries in the sealed fixture manifest match their SHA-256 values before and after every run, and the redb-backed fixtures are copied to named disposable files for SFS-1138. Twenty-seven distinct focused baseline tests ran and passed, 38 executions in all: the 11 default-feature `baseline_fixtures` tests also ran again inside the 13 `test-successor` ones (see Concrete Steps for each count). The Windows reference run is captured with three repetitions per probe. Gaps that remain are listed in the test matrix: PostgreSQL/S3-backed tests, native Linux/macOS mounts, mounted WinFSP E2E, a sealed metadata fixture that carries upload-ledger rows, and any mixed-version (redb 4 and 5 processes on one file) test. The redb 5 after-column is SFS-1138's job.
 
 ## Context and Orientation
 
@@ -167,7 +167,8 @@ Identity of the sealed release (needs `gh` with read access to the repository):
     gh release download v0.2.5 -R valandreev/studiofs-cli -D target/sfs-1137/release-v0.2.5 -p 'studiofs-0.2.5-x86_64-pc-windows*' -p 'studiofs-v0.2.5-source.tar.gz.sha256' -p 'linkage-x86_64-pc-windows-msvc.txt'
     (Get-FileHash target/sfs-1137/release-v0.2.5/studiofs-0.2.5-x86_64-pc-windows.zip).Hash
         F3053B559BB3170B30DB719032A8C95730E513B86CE35EE199DBABD8B99D1579   (matches the published .sha256)
-    Expand-Archive the zip and hash studiofs.exe
+    Expand-Archive target/sfs-1137/release-v0.2.5/studiofs-0.2.5-x86_64-pc-windows.zip -DestinationPath target/sfs-1137/release-v0.2.5/extracted -Force
+    (Get-ChildItem target/sfs-1137/release-v0.2.5/extracted -Recurse -Filter studiofs.exe | Get-FileHash).Hash
         3209DB3985BF0A83EA3C87920E9A873BF3419AA3D3DA3D7C75DBCAF6146EB74C   (equals binary_sha256 in BUILD-INFO.json)
 
 The published `BUILD-INFO.json` records `source_commit` `c2ec4fed7b400b7e52e5634e4c1ba116f50db196`, `build_command` `cargo build -p studiofs --release --locked --target x86_64-pc-windows-msvc`, rustc `1.95.0 (59807616e 2026-04-14)`, and `cargo_lock_sha256` `3b70bd8c0577bdc0ebe9563f5ac644c515198cfb79f759419c09f4f93bb7e2bf`. The published source tarball hash is `3608ea76d0037d8ec4bd1889eba684f83fcb014973c12b761b9a8f1d2d6a747b` (`studiofs-v0.2.5-source.tar.gz`).
@@ -190,17 +191,21 @@ Baseline tests (each line's result is the recorded evidence; debug profile):
     cargo test --locked -p studiofs-meta --test baseline_fixture_manifest
         2 passed (pinned_fixtures_match_manifest_checksums, pinned_fixture_directories_are_fully_listed)
     cargo test --locked -p studiofs-meta --lib baseline_fixtures
-        11 passed; 1 ignored (the regenerator)
+        11 passed; 2 ignored (the regenerator and the reopen reference probe)
     cargo test --locked -p studiofs-meta --features test-successor --lib baseline_fixtures
-        13 passed; 1 ignored (adds the two local-revision resume/upgrade tests)
+        13 passed; 2 ignored (adds the two local-revision resume/upgrade tests)
     cargo test --locked -p studiofs-meta --lib opens_redb_4
         2 passed (redb 4.1 and 4.3 metadata fixtures)
     cargo test --locked -p studiofs-meta --lib redb_engine::tests::format
         3 passed (format-info encoding)
     cargo test --locked -p studiofs-cache --lib payload_index
-        3 passed; 1 ignored (0.2.5 payload-index fixture: decode, newer-revision refusal, legacy rollback)
+        3 passed; 2 ignored (0.2.5 payload-index fixture: decode, newer-revision refusal, legacy rollback; ignored: the fixture regenerator and the accounting reference probe)
     cargo test --locked -p studiofs-cache --lib cache_index_opens_redb_4
         2 passed (redb 4.1 and 4.3 cache-index fixtures)
+    cargo test --locked -p studiofs-cache --lib scrub_cursor_survives_index_reopen
+        1 passed (fresh cache index reopen)
+    cargo test --locked -p studiofs-meta --lib local_upload_ledger_survives_reopen_until_remote_ack
+        1 passed (fresh database upload ledger across reopen)
 
 Named disposable copies for upgrade and rollback work (Git Bash; safe to repeat):
 
@@ -250,19 +255,19 @@ Host: Intel Core Ultra 9 275HX (24 cores / 24 threads), 95.4 GiB RAM, Windows 11
 
 Local metadata churn (1,024 files per cycle, four cycles, four survivor files):
 
-    per-file churn time (≈20 metadata ops)  cycle0 949 µs [892–964], cycle1 992 [904–1132], cycle2 959 [907–1173], cycle3 1097 [1036–1145]
+    per-file churn time (≈20 metadata ops)  cycle0 884 µs [862–926], cycle1 891 [883–895], cycle2 898 [885–943], cycle3 905 [886–912]
     file size initial                       1,056,768 bytes (all runs)
-    file size after 4 cycles                8,425,472 bytes (all runs); event_log 106,518 rows
-    compaction (4.x compact loop = Balanced) 51.8 ms [18.3–59.5]; 8,425,472 -> 7,262,208 bytes (all runs)
-    file size after close                   7,282,688 bytes (all runs)
-    dirty reopen (unpublished journal)      13.6 ms [11.2–14.2]; file grows to 14,561,280 bytes (all runs)
+    file size after 4 cycles                8,425,472 bytes [8,425,472–12,636,160]; event_log 106,518 rows (all runs)
+    compaction (4.x compact loop = Balanced) 34.3 ms [27.1–44.6]; -> 7,110,656 bytes (all runs)
+    file size after 2,000 set_attr + close  14,209,024 bytes (all runs)
+    dirty reopen (unpublished journal)      12.9 ms [9.3–14.5]; no further growth (all runs)
 
-Read and write metadata latency on the churned database (single-threaded, warm):
+Read and write metadata latency on the churned and compacted database (single-threaded, warm, measured after compaction so the SFS-733 workload is unchanged):
 
-    lookup+getattr  p50 4.3 µs [4.2–4.4]  p95 12.2 [4.6–15.2]  p99 18.5 [7.7–18.7]  max 62.9 [52.8–175.7]
-    set_attr        p50 26.9 µs [26.6–28.6] p95 79.2 [29.5–100.1] p99 114.5 [46.3–130.0] max 258.7 [171.6–396.8]
+    lookup+getattr  p50 4.4 µs [4.2–4.5]  p95 5.2 [4.6–5.5]  p99 9.9 [8.2–12.4]  max 38.5 [34.3–237.3]
+    set_attr        p50 28.0 µs [26.3–28.4] p95 37.4 [31.3–41.3] p99 80.6 [68.5–81.0] max 531.9 [414.5–577.9]
 
-The first, discarded churn set (same code before the closed-size field was added) measured the same file sizes and lookup p50 4.2 µs, set_attr p50 26.7 µs, so the p95/p99 spread above is host noise, not a trend.
+Run 1 of the churn set reported 12,636,160 bytes at `cycle-0003` while runs 2 and 3 reported 8,425,472 bytes; row counts and the compacted size were identical, so this is redb allocation variance, and SFS-1138 should compare medians. Raw logs: `target/sfs-1137/reference-r2/churn-run{1,2,3}.log`. The superseded first set (latency writes before compaction) is kept in `target/sfs-1137/reference/`.
 
 Clean and dirty reopen of the sealed 0.2.5 local caches (50 reopens per run, after the existing format upgrade in `copy_to_temp`):
 
@@ -291,10 +296,14 @@ Raw logs, kept locally and not committed: `target/sfs-1137/tests/*.log` (baselin
 
 A representative churn line after compaction:
 
-    SFS-733 checkpoint=after-compaction … redb=LocalStorageDiagnostics { physical_file_bytes: Some(7262208), allocated_pages: Some(1772), leaf_pages: Some(1740), branch_pages: Some(31), tree_height: Some(5), stored_bytes: Some(6459842), metadata_bytes: Some(534781), fragmented_bytes: Some(263489), page_size_bytes: Some(4096), first_local_event_seq: Some(1), next_local_event_seq: Some(108519), … }
+    SFS-733 checkpoint=after-compaction … redb=LocalStorageDiagnostics { physical_file_bytes: Some(7110656), allocated_pages: Some(1772), leaf_pages: Some(1740), branch_pages: Some(31), tree_height: Some(5), stored_bytes: Some(6459842), metadata_bytes: Some(534781), fragmented_bytes: Some(263489), page_size_bytes: Some(4096), first_local_event_seq: Some(1), next_local_event_seq: Some(108519), … }
 
 ## Interfaces and Dependencies
 
 No interface or dependency changes. The probes use existing APIs only: `RedbMetaEngine::{open, init_root, set_format_info, lookup, get_attr, set_attr, readdir, compact_local_storage, local_storage_diagnostics}`, the `baseline_fixtures::copy_to_temp` and `assert_published_namespace` test helpers, and `CacheIndex::{open, upsert, mark_uploading, mark_uploaded, touch_access, remove, stats}` with `redb::Database::compact`. The redb dependency stays at the workspace `redb = "4.3"` requirement, locked to 4.4.0. Changing it is SFS-1138.
 
 Revision note (2026-11-30): initial version written while executing SFS-1137; it records all evidence gathered and leaves only the SFS-1138 after-column open.
+
+Revision note (2026-11-30, review round 1): clarified that the fixture reopen probe times an already-upgraded copy and added a planned first-open timing; listed redb 5 API-only breaks; added a note on post-compaction growth.
+
+Revision note (2026-11-30, review round 2): moved the churn latency samples after compaction so the 2,000 `set_attr` writes no longer change the SFS-733 compaction workload, then reran the churn probe three times and replaced its numbers (compacted size is now 7,110,656 bytes; the file growth is attributed to the first writes after compaction rather than to reopen). Recorded pass evidence for `scrub_cursor_survives_index_reopen` and `local_upload_ledger_survives_reopen_until_remote_ack`, which the matrix cites; corrected the ignored counts to 2 after the probes were added; replaced the prose `Expand-Archive` step with exact commands; the cache probe now passes the operation count to its per-op helper (output unchanged).

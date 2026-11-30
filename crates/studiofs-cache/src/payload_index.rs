@@ -2323,7 +2323,7 @@ mod tests {
         const LEN: u64 = 4_096;
         let tmp = studiofs_test_support::workspace_target_tempdir("payload-index-reference-");
         let path = tmp.path().join("cache.redb");
-        let per_op_us = |elapsed: Duration| elapsed.as_secs_f64() * 1e6 / OBJECTS as f64;
+        let per_op_us = |elapsed: Duration, ops: u64| elapsed.as_secs_f64() * 1e6 / ops as f64;
         let stats = {
             let index = open_index(&path);
             let started = Instant::now();
@@ -2354,10 +2354,10 @@ mod tests {
             println!(
                 "SFS-1137 cache_accounting objects={OBJECTS} upsert_dirty_us={:.1} \
                  uploading_uploaded_us={:.1} touch_access_us={:.1} remove_us={:.1} stats={stats:?}",
-                per_op_us(dirty),
-                per_op_us(uploaded),
-                per_op_us(touched),
-                per_op_us(removed) * 2.0,
+                per_op_us(dirty, OBJECTS),
+                per_op_us(uploaded, OBJECTS),
+                per_op_us(touched, OBJECTS),
+                per_op_us(removed, OBJECTS / 2),
             );
             stats
         };
