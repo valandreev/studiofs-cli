@@ -1309,6 +1309,77 @@ fn local_storage_compaction_records_database_lock_contention_reason() {
     );
 }
 
+/// The relaxed-durability barrier holds the shared database lock, so an
+/// explicit compaction that overlaps it is skipped as lock contention.
+/// `compact_local_storage_quiesced` reaches its sync while that barrier is
+/// still paused, queues behind it on the write-transaction mutex, and then
+/// compacts on its first attempt.
+#[test]
+fn local_storage_compaction_skips_in_flight_barrier_and_succeeds_after_sync() {
+    let dir = studiofs_test_support::workspace_target_tempdir("test-");
+    let engine = Arc::new(RedbMetaEngine::open_relaxed_with_interval_for_test(
+        dir.path().join("meta.redb"),
+        std::time::Duration::from_secs(3600),
+    ));
+    engine.set_counter("before-barrier", 1).unwrap();
+    let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+    engine.pause_after_barrier_commit_for_test(reached_tx, resume_rx);
+
+    let barrier_engine = Arc::clone(&engine);
+    let barrier = thread::spawn(move || barrier_engine.sync_local_metadata());
+    reached_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("metadata barrier should reach the test hook");
+
+    assert_eq!(
+        engine.compact_local_storage().unwrap(),
+        LocalStorageCompactionResult::SkippedBusy
+    );
+    assert_eq!(
+        engine
+            .local_storage_diagnostics()
+            .unwrap()
+            .expect("redb diagnostics are available")
+            .last_compaction_skip_reason,
+        Some(LocalStorageCompactionSkipReason::DatabaseLockContended)
+    );
+
+    let attempts_before = engine
+        .local_storage_diagnostics()
+        .unwrap()
+        .expect("redb diagnostics are available")
+        .compaction_attempts;
+    // Release the paused barrier only once the helper's sync is about to take
+    // `write_txn_lock`, which that barrier still holds.
+    let (sync_reached_tx, sync_reached_rx) = std::sync::mpsc::sync_channel(1);
+    engine.notify_before_barrier_lock_for_test(sync_reached_tx);
+    let compact_engine = Arc::clone(&engine);
+    let compaction = thread::spawn(move || compact_local_storage_quiesced(&compact_engine));
+    sync_reached_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the quiesced compaction should sync before it compacts");
+    resume_tx
+        .send(())
+        .expect("metadata barrier should remain paused until resumed");
+    barrier.join().unwrap().unwrap();
+    let compaction = compaction.join().unwrap();
+
+    assert!(matches!(
+        compaction.result,
+        LocalStorageCompactionResult::Compacted | LocalStorageCompactionResult::NoWork
+    ));
+    assert_eq!(
+        engine
+            .local_storage_diagnostics()
+            .unwrap()
+            .expect("redb diagnostics are available")
+            .compaction_attempts,
+        attempts_before + 1,
+        "the quiesced compaction must not need its lock-contention retry"
+    );
+}
+
 #[test]
 fn local_storage_diagnostics_omits_page_stats_when_writer_lock_is_busy() {
     let engine = temp_engine();

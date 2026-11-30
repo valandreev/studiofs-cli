@@ -294,6 +294,17 @@ so it remains comparable with SFS-1137. The runner reruns a probe only when
 it fails with this exact busy-skip message, at most twice, and records
 the rerun count per probe in process-stats.json. The six-trial run in this report needed none.
 
+The `meta-ops` probe hit the same race when run directly with `cargo test`,
+outside the runner. It now compacts through `compact_local_storage_quiesced`,
+which runs `sync_local_metadata` before the compaction and retries once after
+a second sync, only when the skip reason is `DatabaseLockContended`. The
+second sync queues behind the in-flight barrier on `write_txn_lock`, so the
+retry is uncontended. The syncs are untimed, so `compaction_balanced`
+excludes that durability work. This differs from the six-trial results above,
+which were collected before the change, but both sides use the same probe
+file. The `churn` probe keeps the unchanged SFS-733 workload and relies on
+the runner rerun.
+
 ### Not covered on this host
 
 - **Windows.** The issue asks for Windows trials first, on the SFS-1137
