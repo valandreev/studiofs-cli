@@ -2313,6 +2313,78 @@ mod tests {
         while db.compact().unwrap() {}
     }
 
+    /// SFS-1137 reference measurement: payload-index accounting churn, reopen,
+    /// file size and redb 4.x compaction (5.x `CompactionMode::Balanced`).
+    /// Asserts accounting, reports timings only.
+    #[test]
+    #[ignore = "manual redb reference measurement; see .agent/execplans/SFS-1137-redb-025-baseline.md"]
+    fn payload_index_accounting_reference() {
+        const OBJECTS: u64 = 4_096;
+        const LEN: u64 = 4_096;
+        let tmp = studiofs_test_support::workspace_target_tempdir("payload-index-reference-");
+        let path = tmp.path().join("cache.redb");
+        let per_op_us = |elapsed: Duration| elapsed.as_secs_f64() * 1e6 / OBJECTS as f64;
+        let stats = {
+            let index = open_index(&path);
+            let started = Instant::now();
+            for id in 1..=OBJECTS {
+                upsert_dirty(&index, id, LEN);
+            }
+            let dirty = started.elapsed();
+            assert_eq!(index.stats().unwrap().dirty_bytes, OBJECTS * LEN);
+            let started = Instant::now();
+            for id in 1..=OBJECTS {
+                index.mark_uploading(id).unwrap();
+                index.mark_uploaded(id).unwrap();
+            }
+            let uploaded = started.elapsed();
+            let started = Instant::now();
+            for id in 1..=OBJECTS {
+                index.touch_access(id).unwrap();
+            }
+            let touched = started.elapsed();
+            let started = Instant::now();
+            for id in (1..=OBJECTS).step_by(2) {
+                index.remove(id).unwrap();
+            }
+            let removed = started.elapsed();
+            let stats = index.stats().unwrap();
+            assert_eq!(stats.current_bytes, OBJECTS / 2 * LEN);
+            assert_eq!(stats.dirty_bytes, 0);
+            println!(
+                "SFS-1137 cache_accounting objects={OBJECTS} upsert_dirty_us={:.1} \
+                 uploading_uploaded_us={:.1} touch_access_us={:.1} remove_us={:.1} stats={stats:?}",
+                per_op_us(dirty),
+                per_op_us(uploaded),
+                per_op_us(touched),
+                per_op_us(removed) * 2.0,
+            );
+            stats
+        };
+        let before_bytes = std::fs::metadata(&path).unwrap().len();
+        let started = Instant::now();
+        let index = open_index(&path);
+        let reopen = started.elapsed();
+        assert_eq!(index.stats().unwrap(), stats);
+        drop(index);
+        let mut db = Database::open(&path).unwrap();
+        let started = Instant::now();
+        let mut passes = 0;
+        while db.compact().unwrap() {
+            passes += 1;
+        }
+        let compaction = started.elapsed();
+        drop(db);
+        println!(
+            "SFS-1137 cache_reopen_us={} file_bytes_before={before_bytes} \
+             compaction_ms={:.1} compaction_passes={passes} file_bytes_after={}",
+            reopen.as_micros(),
+            compaction.as_secs_f64() * 1e3,
+            std::fs::metadata(&path).unwrap().len()
+        );
+        assert_eq!(open_index(&path).stats().unwrap(), stats);
+    }
+
     #[test]
     fn baseline_payload_index_fixture_legacy_transition_rolls_back_as_one_transaction() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-legacy-payload-index-");

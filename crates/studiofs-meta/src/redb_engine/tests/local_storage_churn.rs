@@ -3,6 +3,7 @@ use redb::ReadableTableMetadata;
 const LOCAL_CHURN_CYCLES: usize = 4;
 const LOCAL_CHURN_DEFAULT_FILES: usize = 32;
 const LOCAL_CHURN_LIVE_FILES: usize = 4;
+const LOCAL_CHURN_LATENCY_SAMPLES: usize = 2_000;
 
 #[derive(Debug)]
 struct LocalChurnTableRows {
@@ -237,7 +238,14 @@ fn local_metadata_churn_redb_growth_workload() {
     let compact_at_end = std::env::var("STUDIOFS_REDB_CHURN_COMPACT")
         .is_ok_and(|value| value == "1");
 
-    let engine = temp_engine();
+    // Own the path (instead of `temp_engine`) so the workload can time a reopen.
+    let dir = studiofs_test_support::workspace_target_tempdir("redb-churn-");
+    let path = dir.path().join("meta.redb");
+    let engine = RedbMetaEngine::open(&path).expect("open churn database");
+    engine.init_root(1000, 1000).expect("init churn root");
+    engine
+        .set_format_info(&test_format_info("test-vol"))
+        .expect("format churn database");
     let left = engine
         .create_dir(ROOT_INO, b"churn-left", 1000, 1000, 0o755)
         .expect("create left churn directory");
@@ -264,6 +272,7 @@ fn local_metadata_churn_redb_growth_workload() {
     );
 
     for cycle in 0..LOCAL_CHURN_CYCLES {
+        let cycle_started = Instant::now();
         for slot in 0..files_per_cycle {
             let directory_name = format!("dir-{cycle:04}-{slot:06}");
             let temporary_dir = engine
@@ -398,6 +407,12 @@ fn local_metadata_churn_redb_growth_workload() {
                 .rmdir(left.ino, directory_name.as_bytes())
                 .expect("remove empty churn directory");
         }
+        let cycle_elapsed = cycle_started.elapsed();
+        println!(
+            "SFS-1137 churn_cycle={cycle} files={files_per_cycle} elapsed_us={} per_file_us={:.1}",
+            cycle_elapsed.as_micros(),
+            cycle_elapsed.as_secs_f64() * 1e6 / files_per_cycle as f64
+        );
 
         let cycle_diagnostics = report_local_churn_checkpoint(
             &engine,
@@ -410,6 +425,35 @@ fn local_metadata_churn_redb_growth_workload() {
         assert!(cycle_diagnostics.next_local_event_seq.is_some());
         assert!(cycle_diagnostics.retained_local_event_span.is_some());
     }
+
+    // Foreground metadata latency on the churned database: lookup+getattr
+    // reads and set_attr writes against the fixed survivor files.
+    let survivors: Vec<Ino> = (0..LOCAL_CHURN_LIVE_FILES)
+        .map(|slot| {
+            engine
+                .lookup(live.ino, format!("survivor-{slot:04}").as_bytes())
+                .expect("survivor dentry exists")
+                .ino
+        })
+        .collect();
+    let mut reads = Vec::with_capacity(LOCAL_CHURN_LATENCY_SAMPLES);
+    let mut writes = Vec::with_capacity(LOCAL_CHURN_LATENCY_SAMPLES);
+    for sample in 0..LOCAL_CHURN_LATENCY_SAMPLES {
+        let slot = sample % LOCAL_CHURN_LIVE_FILES;
+        let name = format!("survivor-{slot:04}");
+        let started = Instant::now();
+        let entry = engine
+            .lookup(live.ino, name.as_bytes())
+            .expect("survivor lookup");
+        let mut attr = engine.get_attr(entry.ino).expect("survivor getattr");
+        reads.push(started.elapsed());
+        attr.size = sample as u64;
+        let started = Instant::now();
+        engine.set_attr(&attr).expect("survivor set_attr");
+        writes.push(started.elapsed());
+    }
+    report_latency("read_lookup_getattr", &mut reads);
+    report_latency("write_set_attr", &mut writes);
 
     if compact_at_end {
         let attempts_before = engine
@@ -438,4 +482,37 @@ fn local_metadata_churn_redb_growth_workload() {
         assert_eq!(after.compaction_attempts, attempts_before + 1);
         assert!(after.last_compaction_duration_ns.is_some());
     }
+
+    // Reopen with the unpublished local journal still present (dirty reopen).
+    drop(engine);
+    let closed_bytes = std::fs::metadata(&path).expect("stat churn db").len();
+    let started = Instant::now();
+    let reopened = RedbMetaEngine::open(&path).expect("reopen churned database");
+    let reopen_elapsed = started.elapsed();
+    assert_eq!(
+        reopened.readdir(live.ino).expect("read live entries").len(),
+        LOCAL_CHURN_LIVE_FILES
+    );
+    for ino in survivors {
+        reopened.get_attr(ino).expect("survivor survives reopen");
+    }
+    println!(
+        "SFS-1137 dirty_reopen_us={} closed_file_bytes={closed_bytes} reopened_file_bytes={}",
+        reopen_elapsed.as_micros(),
+        std::fs::metadata(&path).expect("stat churn db").len()
+    );
+}
+
+fn report_latency(label: &str, samples: &mut [std::time::Duration]) {
+    assert!(!samples.is_empty());
+    samples.sort_unstable();
+    let pick = |pct: usize| samples[(samples.len() - 1) * pct / 100].as_secs_f64() * 1e6;
+    println!(
+        "SFS-1137 latency={label} samples={} p50_us={:.1} p95_us={:.1} p99_us={:.1} max_us={:.1}",
+        samples.len(),
+        pick(50),
+        pick(95),
+        pick(99),
+        pick(100)
+    );
 }
