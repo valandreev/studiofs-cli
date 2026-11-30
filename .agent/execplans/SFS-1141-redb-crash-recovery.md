@@ -11,7 +11,7 @@ A StudioFS writer that crashes after acknowledging durable local data should be 
 - [x] (2026-11-30 15:50Z) Trace the local durability contract, repair rules, payload index, journal pruning and validation fixtures.
 - [x] (2026-11-30 15:50Z) Add process-exit and failed-index-transaction regressions.
 - [x] (2026-11-30 15:52Z) Complete focused non-mounted validation and record counts.
-- [ ] Record mounted acceptance and attach the scenario logs.
+- [x] (2026-11-30 16:11Z) Record mounted acceptance and attach the scenario logs.
 
 ## Surprises & Discoveries
 
@@ -27,7 +27,7 @@ The payload backend's injected index failure tests fail before the index transac
 
 ## Outcomes & Retrospective
 
-The added tests target reproducible process exits and a mid-transaction malformed-record failure. The evidence covers completed physical redb compaction followed by reopen, an abandoned or failed local journal-prune transaction, and retry of interrupted payload removal. An interruption during physical redb compaction, an interruption inside redb's own repair routine, and power-loss recovery require separate evidence. Continue with the mounted acceptance milestone for the platform bridge, service-outage restart and eventual publication.
+The added tests target reproducible process exits and a mid-transaction malformed-record failure. The evidence covers completed physical redb compaction followed by reopen, an abandoned or failed local journal-prune transaction, and retry of interrupted payload removal. Mounted acceptance on macOS (macFUSE) verified offline crash/restart replay, exact publication after services returned, and interrupted maintenance takeover. An interruption during physical redb compaction, an interruption inside redb's own repair routine, power-loss recovery, Windows WinFSP (SFS-1144), and Linux FUSE (SFS-1145) remain outside this run's coverage.
 
 ## Context and Orientation
 

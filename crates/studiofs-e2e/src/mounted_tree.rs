@@ -1291,4 +1291,29 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(report.contains("snapshot thread: tid="), "{report}");
     }
+
+    #[test]
+    fn snapshot_excludes_configured_file_and_directory_descendants() {
+        let temp = studiofs_test_support::workspace_target_tempdir("mounted-tree-exclude-");
+        fs::write(temp.path().join("keep.txt"), b"keep").unwrap();
+        fs::write(temp.path().join("skip.txt"), b"skip").unwrap();
+        fs::create_dir_all(temp.path().join("skip-dir/nested")).unwrap();
+        fs::write(temp.path().join("skip-dir/nested/file.txt"), b"ignored").unwrap();
+
+        let snapshot = snapshot_client_tree_with_options(
+            "client-a",
+            temp.path(),
+            &MountedTreeSnapshotOptions::default()
+                .with_excluded_path("skip.txt")
+                .with_excluded_path("skip-dir"),
+        )
+        .unwrap();
+
+        let paths = snapshot
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, vec!["keep.txt"]);
+    }
 }

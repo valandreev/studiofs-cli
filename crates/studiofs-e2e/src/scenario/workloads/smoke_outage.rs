@@ -1722,6 +1722,13 @@ fn write_unpublished_crash_restart_payload(
     path: PathBuf,
     payload: &[u8],
 ) -> Result<(), ScenarioError> {
+    if payload.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unpublished crash/restart payload must be non-empty",
+        )
+        .into());
+    }
     let payload = payload.to_vec();
     run_bounded_mounted_io(
         "write, rename and synchronize unpublished payload",
@@ -1762,13 +1769,14 @@ fn wait_for_crash_restart_upload_state(
     poll_interval: Duration,
 ) -> Result<CrashRestartUploadState, ScenarioError> {
     let deadline = Instant::now() + timeout;
+    let mut last_observed = None;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
-                    "{phase}: {} did not reach expected upload state, pending={expected_pending:?}",
+                    "{phase}: {} did not reach expected upload state, pending={expected_pending:?}, last={last_observed:?}",
                     client.name
                 ),
             )
@@ -1798,9 +1806,12 @@ fn wait_for_crash_restart_upload_state(
             ),
             journal_end: number(sync, "generation")?,
         };
+        let active_uploads = number(upload, "active_uploads")?;
+        let sync_state = sync["state"].as_str().ok_or_else(|| {
+            io::Error::other(format!("{phase}: missing runtime sync_safety.state"))
+        })?;
         let observed = state.pending == expected_pending
-            && (expected_pending != (0, 0)
-                || (upload["active_uploads"] == 0 && sync["state"] == "safe"));
+            && (expected_pending != (0, 0) || (active_uploads == 0 && sync_state == "safe"));
         if observed {
             if phase == "offline-after-remount" {
                 let replay = &snapshot["zeroio"]["startup_replay"];
@@ -1820,6 +1831,7 @@ fn wait_for_crash_restart_upload_state(
             }
             return Ok(state);
         }
+        last_observed = Some((state, active_uploads, sync_state.to_string()));
         thread::sleep(poll_interval.min(deadline.saturating_duration_since(Instant::now())));
     }
 }

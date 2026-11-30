@@ -589,6 +589,7 @@ fn test_repeated_pending_and_deferred_cycles_do_not_accumulate_undo_logs() {
         "undo log should remain empty after repeated completed-cleanup cycles"
     );
 }
+
 #[test]
 fn sfs1141_process_exit_recovers_metadata_barrier_and_consistent_volatile_tail() {
     const CHILD_PATH: &str = "STUDIOFS_SFS1141_METADATA_CRASH_PATH";
