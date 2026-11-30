@@ -149,6 +149,20 @@ macFUSE, an interrupted (unclean) stop before rollback, and a 0.2.5 rollback
 after a 0.2.6 local compaction (the fixture test covers redb 5 compaction
 followed by a redb 5 reopen only).
 
+#### Mixed release rollout
+
+For a format-7 volume created by 0.2.5, run
+`studiofs compatibility <volume>` and `studiofs upgrade <volume> --dry-run`
+before mounting with 0.2.6. Both commands should report `compatible_rw` and
+the dry run should list no schema migrations and show format 7 unchanged.
+Use separate local caches for concurrent mounts. For rollback on the same
+cache, stop its mount cleanly and follow the sequential rollback procedure
+above. Pending work belongs to its original cache until it publishes.
+
+The [SFS-1142 mounted matrix](tests.md#sfs-1142-released-025-and-workspace-026-matrix)
+checks concurrent rollout on a shared volume and offline process restart
+with each client's own cache.
+
 ## Scope and binding decisions
 
 - The baseline is 0.2.5. This policy guarantees behavior between releases in

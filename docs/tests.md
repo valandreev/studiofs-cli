@@ -480,6 +480,31 @@ or Windows signal-delivery acceptance. See the living
 [SFS-978 plan](exec-plans/SFS-978-adversarial-janitor.md) for exact verified
 coverage and outstanding platform gates.
 
+### SFS-1142 Released 0.2.5 and Workspace 0.2.6 Matrix
+
+Run the same registered scenario in its released-client mode with Python 3.11+
+and a native host with Docker Compose and a supported mount driver.
+
+```sh
+python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs-1142-matrix --retain always
+```
+
+The wrapper verifies the host's published v0.2.5 archive by SHA-256 and
+builds the production 0.2.6 candidate with `--locked`. The 0.2.5 client
+initializes and writes the shared volume before 0.2.6 joins. Each mount uses
+its own cache and metadata database. Both clients must pass
+`compatibility` and `upgrade --dry-run` before the first candidate mount
+and after final convergence.
+
+The four cells cover bidirectional namespace and file mutations, fresh
+checkpoint bootstrap after pruning, warm event replay across a stop and
+remount, and publication of previously unpublished payloads after an offline
+process restart. Both releases read the other's checkpoint and payloads.
+The report records the exact binary SHA-256 digests, production redb
+resolutions, Compose service images and ports, per-cell outcomes, and the
+volume policy and format observations. The final tree comparison includes
+payload checksums.
+
 ### SFS-971 CLI Janitor Budget Regressions
 
 Run these focused checks when changing CLI janitor admission, the delete cap,
