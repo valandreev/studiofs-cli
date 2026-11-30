@@ -260,10 +260,12 @@ impl JanitorObjectStore {
                             .batch_unsupported
                             .store(true, Ordering::Relaxed);
                     }
-                    // A batch that exhausted its retries under 429/503 stays retryable as a whole:
-                    // confirming each key would multiply the load the overload breaker sheds.
+                    // An invalid acknowledgement leaves every claim retryable. Also avoid
+                    // multiplying requests when a batch exhausted its retries under 429/503.
                     Ok(Err(error))
-                        if error.kind() == ErrorKind::RateLimited
+                        if std::error::Error::source(&error).is_some_and(|source| {
+                            source.is::<crate::http::UnconfirmedBatchDelete>()
+                        }) || error.kind() == ErrorKind::RateLimited
                             || self.transport.throttled.load(Ordering::Relaxed)
                                 != throttled_before =>
                     {

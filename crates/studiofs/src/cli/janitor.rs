@@ -3093,6 +3093,7 @@ mod tests {
         delete_requests: AtomicU64,
         multi_delete_requests: AtomicU64,
         multi_delete_status: std::sync::Mutex<Option<&'static str>>,
+        multi_delete_response: std::sync::Mutex<Option<&'static str>>,
         multi_delete_error_key: std::sync::Mutex<Option<String>>,
         delete_error_key: std::sync::Mutex<Option<String>>,
         delete_error_status: std::sync::Mutex<Option<&'static str>>,
@@ -3245,6 +3246,12 @@ mod tests {
                     }
                     if let Some(status) = *fake.multi_delete_status.lock().unwrap() {
                         (status, String::new(), "")
+                    } else if let Some(body) = *fake.multi_delete_response.lock().unwrap() {
+                        (
+                            "200 OK",
+                            body.to_owned(),
+                            "Content-Type: application/xml\r\n",
+                        )
                     } else {
                         let error_key = fake.multi_delete_error_key.lock().unwrap().clone();
                         let keys = body
@@ -3347,6 +3354,7 @@ mod tests {
             delete_requests: AtomicU64::new(0),
             multi_delete_requests: AtomicU64::new(0),
             multi_delete_status: std::sync::Mutex::new(None),
+            multi_delete_response: std::sync::Mutex::new(None),
             multi_delete_error_key: std::sync::Mutex::new(None),
             delete_error_key: std::sync::Mutex::new(None),
             delete_error_status: std::sync::Mutex::new(None),
@@ -3462,6 +3470,44 @@ mod tests {
             metadata.finishes[1].2,
             UploadedObjectDeletionOutcome::Deleted
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s3_multi_delete_ambiguous_success_keeps_claims_retryable() {
+        for body in [
+            "<Error><Code>InternalError</Code></Error>",
+            "<DeleteResult><Error><Key>other</Key><Code>AccessDenied</Code></Error></DeleteResult>",
+        ] {
+            let (_op, fake, endpoint, server) = fake_s3_operator(2).await;
+            *fake.multi_delete_response.lock().unwrap() = Some(body);
+            let store = OpenDalJanitorStore(fault_store(&endpoint));
+            let mut metadata = FakeJanitorMetadata::eligible();
+
+            let stats = run_one_cycle(JanitorCycleContext {
+                store: &store,
+                prefix: "test/objects/",
+                dry_run: false,
+                skip_newer_than_secs: 0,
+                budget: RunBudget::deletes(u64::MAX),
+                metadata: &mut metadata,
+            })
+            .await
+            .unwrap();
+            server.abort();
+            let _ = server.await;
+
+            assert_eq!(fake.multi_delete_requests.load(Ordering::Relaxed), 1);
+            assert_eq!(fake.delete_requests.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.deleted, 0, "{body}");
+            assert_eq!(stats.delete_errors, 2);
+            assert_eq!(metadata.finishes.len(), 2);
+            assert!(
+                metadata
+                    .finishes
+                    .iter()
+                    .all(|finish| { finish.2 == UploadedObjectDeletionOutcome::Retryable })
+            );
+        }
     }
 
     #[tokio::test]

@@ -12,9 +12,12 @@ use crate::snapshot_key::{SnapshotArtifactKey, SnapshotArtifactPrefix};
 use bytes::{Buf, Bytes};
 use futures::{Stream, StreamExt};
 use opendal::layers::{ConcurrentLimitLayer, RetryLayer, TimeoutLayer};
-use opendal::{Buffer, EntryMode, Operator, services::S3};
-use reqsign_aws_v4::Credential;
-use reqsign_core::{Context, ProvideCredential, ProvideCredentialChain, time::Timestamp};
+use opendal::{
+    Buffer, EntryMode, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator,
+    services::S3,
+};
+use reqsign_aws_v4::{Credential, RequestSigner};
+use reqsign_core::{Context, SignRequest};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
@@ -242,24 +245,34 @@ impl S3CredentialHolder {
     }
 }
 
-#[derive(Debug)]
-struct RotatingCredentialLoader {
+struct RotatingS3Transport {
     holder: Arc<S3CredentialHolder>,
+    signer: RequestSigner,
+    inner: HttpTransporter,
 }
 
-impl ProvideCredential for RotatingCredentialLoader {
-    type Credential = Credential;
-
-    async fn provide_credential(&self, _: &Context) -> reqsign_core::Result<Option<Credential>> {
+impl HttpTransport for RotatingS3Transport {
+    async fn fetch(
+        &self,
+        request: http::Request<Buffer>,
+    ) -> opendal::Result<http::Response<HttpBody>> {
+        let (mut parts, body) = request.into_parts();
         let (access_key_id, secret_access_key) = self.holder.snapshot();
-        Ok(Some(Credential {
+        let credential = Credential {
             access_key_id,
             secret_access_key,
-            session_token: None,
-            // Reqsign refreshes credentials within its two-minute cache window.
-            // Ordinary request signing accepts a freshly loaded key in that window.
-            expires_in: Some(Timestamp::now() + Duration::from_secs(30)),
-        }))
+            ..Default::default()
+        };
+        // Use the SigV4 request signer directly so no wall-clock-based cache can reuse a key.
+        self.signer
+            .sign_request(&Context::new(), &mut parts, Some(&credential), None)
+            .await
+            .map_err(|error| opendal::raw::new_request_sign_error(error.into()))?;
+        // As in OpenDAL S3, let the HTTP client set Host for the negotiated version.
+        parts.headers.remove(http::header::HOST);
+        self.inner
+            .fetch(http::Request::from_parts(parts, body))
+            .await
     }
 }
 
@@ -652,12 +665,8 @@ impl DataStore {
         config.endpoint = normalize_s3_endpoint_transport(&config.endpoint)?;
         config.data_prefix = normalize_data_prefix(&config.volume_name, &config.data_prefix);
 
-        let mut builder = match &config.rotating_credentials {
-            Some(holder) => S3::default().credential_provider_chain(
-                ProvideCredentialChain::new().push(RotatingCredentialLoader {
-                    holder: holder.clone(),
-                }),
-            ),
+        let builder = match &config.rotating_credentials {
+            Some(_) => S3::default().skip_signature(),
             None => crate::http::s3_static_builder(&config.access_key, &config.secret_key),
         }
         .endpoint(&config.endpoint)
@@ -671,12 +680,12 @@ impl DataStore {
             log_path_style_endpoint_once(&config.endpoint);
         }
 
-        if !config.region.is_empty() {
-            builder = builder.region(&config.region);
+        let region = if config.region.is_empty() {
+            "us-east-1"
         } else {
-            // For local S3-compatible services
-            builder = builder.region("us-east-1");
-        }
+            &config.region
+        };
+        let builder = builder.region(region);
 
         fn env_u64(key: &str, default: u64) -> u64 {
             std::env::var(key)
@@ -734,7 +743,18 @@ impl DataStore {
             default_concurrent_limit,
         );
 
-        let base = crate::http::s3_operator(builder)?
+        let operator = if let Some(holder) = &config.rotating_credentials {
+            let transport = HttpTransporter::new(RotatingS3Transport {
+                holder: holder.clone(),
+                signer: RequestSigner::new("s3", region),
+                inner: crate::http::s3_transport()?,
+            });
+            Operator::new(builder)?
+                .with_context(OperationContext::new().with_http_transport(transport))
+        } else {
+            crate::http::s3_operator(builder)?
+        };
+        let base = operator
             // TimeoutLayer MUST come before RetryLayer (see opendal docs).
             .layer(
                 TimeoutLayer::new()
@@ -1653,31 +1673,12 @@ mod tests {
         RpCreateDir, RpPresign, RpRead, RpRename, RpStat, Service, ServiceInfo, Servicer, oio,
     };
     use opendal::services::Memory;
-    use opendal::{BytesRange, Capability, MetadataBuilder, OperationContext};
+    use opendal::{BytesRange, Capability, MetadataBuilder};
+    use reqsign_core::{SigningCredential, time::Timestamp};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
     use studiofs_meta::EncryptionConfig;
-
-    #[tokio::test]
-    async fn rotating_loader_reads_current_atomic_pair_without_expiry_cache() {
-        let holder = S3CredentialHolder::new("old-access".into(), "old-secret".into());
-        let loader = RotatingCredentialLoader {
-            holder: holder.clone(),
-        };
-        let context = Context::new();
-        let initial = loader.provide_credential(&context).await.unwrap().unwrap();
-        assert_eq!(initial.access_key_id, "old-access");
-        assert_eq!(initial.secret_access_key, "old-secret");
-
-        assert!(!reqsign_core::SigningCredential::is_valid(&initial));
-
-        holder.replace("new-access".into(), "new-secret".into());
-        let rotated = loader.provide_credential(&context).await.unwrap().unwrap();
-        assert_eq!(rotated.access_key_id, "new-access");
-        assert_eq!(rotated.secret_access_key, "new-secret");
-        assert!(!reqsign_core::SigningCredential::is_valid(&rotated));
-    }
 
     #[test]
     fn credential_holder_replaces_pair_atomically_and_redacts_debug() {
@@ -1754,6 +1755,13 @@ mod tests {
         let mut config = encrypted_test_config();
         config.endpoint = endpoint;
         let holder = S3CredentialHolder::new("old-access".into(), "old-secret".into());
+        let loaded_at = Timestamp::from_second(2_000).unwrap();
+        let cached = Credential {
+            access_key_id: "old-access".into(),
+            secret_access_key: "old-secret".into(),
+            expires_in: Some(loaded_at + Duration::from_secs(30)),
+            ..Default::default()
+        };
         config.rotating_credentials = Some(holder.clone());
         let debug_config = format!("{config:?}");
         assert!(!debug_config.contains("old-secret"));
@@ -1771,6 +1779,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             holder.replace("new-access".into(), "new-secret".into());
+            // The previous signer would reuse this pair after a 10-minute rollback.
+            let rollback_time = Timestamp::from_second(1_400).unwrap();
+            assert!(!cached.is_valid_at(loaded_at + Duration::from_secs(120)));
+            assert!(cached.is_valid_at(rollback_time + Duration::from_secs(120)));
             for profile in [&store, &read, &write] {
                 assert!(!profile.exists(key).await.unwrap());
             }
@@ -1790,6 +1802,72 @@ mod tests {
         for authorization in authorizations {
             assert!(!authorization.contains("old-secret"));
             assert!(!authorization.contains("new-secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn default_profile_retries_only_unclassified_s3_conflicts() {
+        for (body, conditional, retry) in [
+            ("", false, true),
+            ("", true, false),
+            ("<Error><Code>VendorConflict</Code></Error>", false, true),
+            (
+                "<Error><Code>BucketAlreadyExists</Code></Error>",
+                false,
+                false,
+            ),
+            ("<Error><Code>NoSuchBucket</Code></Error>", false, false),
+            (
+                "<Error><Code>ConditionalRequestConflict</Code></Error>",
+                false,
+                false,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = encrypted_test_config();
+            config.endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let store = DataStore::new(&config).unwrap();
+            let first = format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let server = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+                let mut requests = 0;
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    let response = if requests == 0 {
+                        first.as_bytes()
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    };
+                    stream.write_all(response).await.unwrap();
+                    requests += 1;
+                }
+            });
+
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                let read = store.op.read_with("key");
+                if conditional {
+                    read.if_match("\"etag\"").await
+                } else {
+                    read.await
+                }
+            })
+            .await
+            .unwrap();
+            server.abort();
+            let _ = server.await;
+            if retry {
+                assert_eq!(result.unwrap().to_bytes(), "ok", "{body}");
+            } else {
+                assert!(result.is_err(), "{body}");
+            }
         }
     }
 

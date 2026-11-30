@@ -24,6 +24,8 @@ http.workspace = true
 futures.workspace = true
 tokio.workspace = true
 bytes.workspace = true
+quick-xml = { version = "0.42", features = ["serialize"] }
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 xxhash-rust = { version = "0.8.15", features = ["xxh64"] }

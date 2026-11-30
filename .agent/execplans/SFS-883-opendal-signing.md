@@ -12,18 +12,22 @@ StudioFS 0.2.6 must use patched XML parsers when communicating with an S3 endpoi
 - [x] (2026-11-30) Port the OpenDAL operators, TLS clients, credential provider, and tests.
 - [x] (2026-11-30) Review the lockfile, remove the two RustSec exceptions, and regenerate the reviewed license inventory. Strict notice generation found zero unresolved entries.
 - [x] (2026-11-30) Complete focused checks, run the native WinFSP smoke, and record the outstanding release gates.
+- [x] (2026-11-30) Address PR #1090 review findings for credential rotation, DeleteObjects acknowledgements, HTTP 409 retries, redirect policy, and release notes.
+- [x] (2026-11-30) Validate the review fixes with targeted package checks, loopback regressions, and live RustFS tests.
 
 ## Surprises & Discoveries
 
 OpenDAL 0.59 splits S3, HTTP transport, and middleware into separate crates. Setting an operation context explicitly allows each mounted I/O profile to keep its own HTTP connection pool.
 
-Reqsign 3.3 validates newly loaded header-signing credentials against a ten-second operation deadline. It only reuses cached AWS credentials with more than 120 seconds left. The provider snapshots both keys under the existing lock and supplies a 30-second signing validity, so ordinary subsequent requests refresh the pair. The upstream cache has no explicit bypass. A backward wall-clock step of more than 90 seconds could make a previously loaded pair eligible for reuse until the clock passes that threshold. StudioFS does not use this provider for presigned URLs.
+Reqsign 3.3 validates newly loaded header-signing credentials against a ten-second operation deadline. Its cache accepts credentials with more than 120 seconds left. The original 30-second expiry let a backward clock step of more than 90 seconds make an old pair cacheable again. The S3 builder does not expose a way to disable the reqsign cache, but it can delegate signing to the HTTP transport. StudioFS does not use presigned URLs for mounted payload requests.
 
-The OpenDAL 0.59 delete close succeeds once all submitted keys are confirmed. After a partial failure, the janitor retains its bounded single-key confirmation and throttle handling. Range tests now observe the raw reader's asynchronous open operation, where OpenDAL performs streamed range I/O.
+OpenDAL 0.59 requests quiet DeleteObjects responses and interprets the absence of a matching error as success. Its XML deserializer accepts a top-level `Error` as an empty delete result, and unmatched error entries are ignored. The HTTP transport validates the XML root and the error key/version pairs before OpenDAL sees an HTTP 200 batch result. A malformed acknowledgement leaves the Janitor claims retryable. Valid partial failures still use bounded single-key confirmation. Range tests observe the raw reader's asynchronous open operation, where OpenDAL performs streamed range I/O.
 
 ## Decision Log
 
-Keep this migration independent of the redb upgrade. Use the existing ring provider and WebPKI roots through an explicit rustls configuration for the HTTP clients. Keep the credential holder as the single source of rotating keys, and use the S3 builder's custom provider chain.
+Keep this migration independent of the redb upgrade. Use the existing ring provider and WebPKI roots through an explicit rustls configuration for the HTTP clients. When the mount has a rotating credential holder, disable OpenDAL's signing and call reqsign's SigV4 request signer directly in the transport with an atomic snapshot of the current pair. Static operators keep the OpenDAL signer. Both paths retain the same HTTP transport and independent connection pools per profile.
+
+Restore temporary status for unclassified HTTP 409 responses to unconditional requests. Keep recognized S3 codes and conditional requests under OpenDAL's existing classification. Reject HTTPS-to-HTTP redirects and keep reqwest's default redirect limits for other scheme transitions.
 
 Keep environment proxy matching enabled through reqwest's default client builder. The OS system-proxy feature stays disabled, matching the previous direct client features. The explicit rustls configuration avoids a process-wide provider install and preserves the trust store even though reqwest compiles its platform verifier.
 
@@ -73,3 +77,19 @@ The final focused commands and results follow. In the PowerShell commands, use
 The WinFSP runner used the freshly built StudioFS executable with SHA-256
 `5dd2950288af809b4c31dc61146cd0d72e2668d69b1f38334af490ae2ad93d97`.
 Native Linux and macOS, interoperability with sealed 0.2.5 fixtures (SFS-1137), and comparative performance remain release validation gates.
+
+### PR #1090 review follow-up
+
+The rollback regression initially reproduced a request signed with the previous key after a simulated ten-minute rollback. The bare HTTP 409 regression failed before the default profile retried. With DeleteObjects validation disabled, a fake provider that returned HTTP 200 and a top-level `Error` caused two claims to settle as deleted. The corrected test verifies both that response and a `DeleteResult` containing an unmatched error key. The transport tests also cover a mismatched version, an empty quiet result with a namespace, and the redirect scheme combinations.
+
+| Command | Review follow-up result |
+| --- | --- |
+| `cargo fmt --all -- --check` and `git diff --check` | Passed |
+| `cargo check --locked -p studiofs-data -p studiofs --all-targets` | Passed |
+| `cargo clippy --locked -p studiofs-data -p studiofs --all-targets -- -D warnings` | Passed |
+| `cargo test --locked -p studiofs-data --lib -- store::tests janitor::tests http::tests` | 60 passed |
+| `cargo test --locked -p studiofs --bin studiofs -- cli::janitor::tests cli::janitor::pipeline` | 59 passed, 12 ignored |
+| `cargo test --locked -p studiofs-data --test integration_test -- --ignored put_and_get_object large_multi_object_write https_endpoint_fixture_put_get_when_configured janitor_listing_is_byte_ordered_with_last_modified_across_pages` | 4 passed on configured HTTPS RustFS, including key rotation, encrypted range reads, multipart I/O, and Janitor listing |
+| `cargo test --locked -p studiofs-data --test janitor_live -- --ignored --exact janitor_live_s3_uses_multi_delete_and_cleans_exact_versions` | 1 passed on configured RustFS |
+
+The first RustFS attempt failed at the test bucket probe in the sandbox. The rerun used native Windows networking and a process-local proxy bypass for the configured endpoint.
