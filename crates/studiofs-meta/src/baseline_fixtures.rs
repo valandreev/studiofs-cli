@@ -714,40 +714,67 @@ fn baseline_dirty_cache_keeps_unpublished_journal() {
 
 /// Logical local state of a closed cache compared across a redb round trip:
 /// header, local revision, replay cursor and floor, journal positions and
-/// rows, and the serving checkpoint export of the replicated base state.
-fn local_state(path: &Path) -> (serde_json::Value, u16, [u64; 4], Vec<Vec<u8>>, Vec<u8>) {
-    let revision = RedbMetaEngine::read_local_revision(path).unwrap();
+/// rows, volume settings, logical usage (`u128`), unpublished overlay lookups,
+/// and the serving checkpoint export of the replicated base state.
+#[cfg(not(feature = "test-successor"))]
+#[derive(Debug, PartialEq, Eq)]
+struct LocalCacheState {
+    format_info: serde_json::Value,
+    local_revision: u16,
+    counters: [u64; 4],
+    events: Vec<Vec<u8>>,
+    volume_settings: serde_json::Value,
+    logical_usage: u128,
+    unpublished_dir: Option<DirEntryValue>,
+    unpublished_file: Option<DirEntryValue>,
+    serving_checkpoint: Vec<u8>,
+}
+
+#[cfg(not(feature = "test-successor"))]
+fn local_state(path: &Path) -> LocalCacheState {
+    let local_revision = RedbMetaEngine::read_local_revision(path).unwrap();
     let engine = RedbMetaEngine::open(path).expect("open fixture copy");
     assert_published_namespace(&engine);
     let (local_end, acknowledged) = engine.local_outbound_ack_positions().unwrap();
     let events = engine.read_events_range(0, u64::MAX).unwrap();
-    (
-        serde_json::to_value(engine.get_format_info().unwrap()).unwrap(),
-        revision,
-        [
+    LocalCacheState {
+        format_info: serde_json::to_value(engine.get_format_info().unwrap()).unwrap(),
+        local_revision,
+        counters: [
             read_counter(&engine, crate::pg_engine::LOCAL_PG_VERSION_COUNTER),
             read_counter(&engine, counters::LOCAL_EVENT_LOG_PRUNED_THROUGH_SEQ),
             local_end,
             acknowledged,
         ],
-        events
+        events: events
             .iter()
             .map(|event| encode_event(event).unwrap())
             .collect(),
-        engine.export_serving_checkpoint_bytes().unwrap(),
-    )
+        volume_settings: serde_json::to_value(engine.volume_settings().unwrap()).unwrap(),
+        logical_usage: engine
+            .logical_usage(&std::collections::HashMap::new())
+            .unwrap(),
+        unpublished_dir: engine.lookup(ROOT_INO, b"unpublished-dir").ok(),
+        unpublished_file: engine.lookup(DOCS_INO, b"unpublished.txt").ok(),
+        serving_checkpoint: engine.export_serving_checkpoint_bytes().unwrap(),
+    }
 }
 
-/// SFS-1139: redb 5 rewrites every page of the clean and dirty caches through
-/// a full compaction, and the reopened files keep the same logical state,
-/// unpublished journal and local layout revision 6.
+/// SFS-1139: redb 5 commits and runs compaction to completion on the clean and
+/// dirty caches, and the reopened files keep the same logical state,
+/// unpublished journal, overlay entries, logical usage and local layout
+/// revision 6.
 #[cfg(not(feature = "test-successor"))]
 #[test]
 fn baseline_caches_round_trip_through_redb_5_compaction() {
     for name in ["local-clean.redb", "local-dirty.redb"] {
         let (_dir, path) = copy_to_temp(&fixture_dir().join(name));
         let before = local_state(&path);
-        assert_eq!(before.1, 6, "{name}: local layout revision");
+        assert_eq!(before.local_revision, 6, "{name}: local layout revision");
+        if name == "local-dirty.redb" {
+            assert!(before.unpublished_dir.is_some(), "{name}: unpublished-dir");
+            assert!(before.unpublished_file.is_some(), "{name}: unpublished.txt");
+        }
         {
             let mut db = redb::Database::open(&path).unwrap();
             while db.compact(redb::CompactionMode::Balanced).unwrap() {}
