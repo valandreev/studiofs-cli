@@ -2789,6 +2789,55 @@ mod tests {
     }
 
     #[test]
+    fn sfs1141_index_batch_rolls_back_rows_order_and_accounting_on_malformed_entry() {
+        let temp = studiofs_test_support::workspace_target_tempdir("cache-index-rollback-");
+        let path = temp.path().join("cache.redb");
+        let index = open_index(&path);
+        upsert_uploaded(&index, 1, 10);
+        upsert_dirty(&index, 2, 20);
+        let before_stats = index.stats().unwrap();
+        let before_dirty = index.dirty_uploading_entries().unwrap();
+        let before_access = index.access_order_object_ids().unwrap();
+        let before_uploaded = index.get_entry(1).unwrap().unwrap();
+
+        let txn = index.db.begin_write().unwrap();
+        txn.open_table(PAYLOAD_OBJECTS_TABLE)
+            .unwrap()
+            .insert(3, b"".as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+
+        let mut update = CacheIndexUpsert {
+            object_id: 1,
+            payload_key: b"replacement".to_vec(),
+            payload_len: 30,
+            lifecycle: LocalPayloadLifecycleState::Dirty,
+            origin: LocalPayloadOrigin::Local,
+            upload_state: LocalPayloadUploadState::Pending,
+            evictable: false,
+        };
+        let replacement = update.clone();
+        update.object_id = 3;
+        assert!(matches!(
+            index.upsert_many(&[replacement, update]),
+            Err(CacheIndexError::Corruption(_))
+        ));
+        drop(index);
+
+        let reopened = open_index(&path);
+        assert!(
+            reopened.get_entry(1).unwrap().unwrap() == before_uploaded,
+            "the failed batch replaced the first payload"
+        );
+        assert_eq!(reopened.stats().unwrap(), before_stats);
+        assert!(
+            reopened.dirty_uploading_entries().unwrap() == before_dirty,
+            "the failed batch changed the replay queue"
+        );
+        assert_eq!(reopened.access_order_object_ids().unwrap(), before_access);
+    }
+
+    #[test]
     fn reopening_restores_deterministic_dirty_upload_order() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let db_path = temp.path().join("cache.redb");

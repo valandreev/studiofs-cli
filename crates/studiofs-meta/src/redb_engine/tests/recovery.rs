@@ -589,3 +589,80 @@ fn test_repeated_pending_and_deferred_cycles_do_not_accumulate_undo_logs() {
         "undo log should remain empty after repeated completed-cleanup cycles"
     );
 }
+
+#[test]
+fn sfs1141_process_exit_recovers_metadata_barrier_and_consistent_volatile_tail() {
+    const CHILD_PATH: &str = "STUDIOFS_SFS1141_METADATA_CRASH_PATH";
+    const INTERRUPTED: i32 = 41;
+    const BEFORE: &[u8] = b"before-rename";
+    const AFTER: &[u8] = b"after-rename";
+    const OBJECT_ID: u64 = 701;
+
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        let writer =
+            RedbMetaEngine::open_relaxed_with_interval_for_test(path, Duration::from_secs(3600));
+        writer.init_root(0, 0).unwrap();
+        let file = writer.create_file(ROOT_INO, BEFORE, 0, 0, 0o644).unwrap();
+        writer
+            .stage_payload_slice(file.ino, 0, &PayloadRef::new_partial(OBJECT_ID, 4))
+            .unwrap();
+        let next_event = writer.get_counter(NEXT_EVENT_SEQ).unwrap();
+        writer.set_counter("crash-barrier-next-event", next_event).unwrap();
+        assert!(writer.relaxed_pending_for_test());
+        writer.sync_local_metadata().unwrap();
+        assert!(!writer.relaxed_pending_for_test());
+
+        writer.rename(ROOT_INO, BEFORE, ROOT_INO, AFTER).unwrap();
+        assert!(writer.relaxed_pending_for_test());
+        assert_eq!(writer.immediate_barriers_for_test(), 1);
+        // Keep redb open so process exit cannot run its clean-close bookkeeping.
+        std::process::exit(INTERRUPTED);
+    }
+
+    let dir = studiofs_test_support::workspace_target_tempdir("redb-durability-crash-");
+    let path = dir.path().join("metadata.redb");
+    let output = studiofs_test_support::output_within(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "redb_engine::tests::sfs1141_process_exit_recovers_metadata_barrier_and_consistent_volatile_tail",
+            ])
+            .env(CHILD_PATH, &path),
+        Duration::from_secs(60),
+    );
+    assert_eq!(output.status.code(), Some(INTERRUPTED), "{output:?}");
+
+    let reopened = RedbMetaEngine::open(&path).unwrap();
+    let entries = reopened.readdir(ROOT_INO).unwrap();
+    assert_eq!(entries.len(), 1, "rename must leave exactly one binding");
+    let entry = &entries[0];
+    let barrier_end = reopened.get_counter("crash-barrier-next-event").unwrap();
+    assert!(barrier_end > 1);
+    let recovered_end = reopened.get_counter(NEXT_EVENT_SEQ).unwrap();
+    assert!(recovered_end >= barrier_end);
+    let rename_events = reopened.read_events_range(barrier_end, recovered_end).unwrap();
+    // A volatile rename may disappear. If it survives, its journal must agree.
+    if entry.name == BEFORE {
+        assert_eq!(recovered_end, barrier_end);
+        assert!(rename_events.is_empty());
+    } else {
+        assert_eq!(entry.name, AFTER);
+        assert!(rename_events.iter().any(|event| matches!(
+            event,
+            MetaEvent::RenameEntry { name, new_name, .. } if name == BEFORE && new_name == AFTER
+        )));
+    }
+    assert_eq!(reopened.get_attr(entry.ino).unwrap().ino, entry.ino);
+    let slices = reopened
+        .lookup_regular_file_chunk_slices(entry.ino, ChunkId(0), SliceRange::new(0, 4).unwrap())
+        .unwrap();
+    assert_eq!(slices.len(), 1);
+    assert_eq!(slices[0].payload.as_ref().unwrap().object_id, OBJECT_ID);
+
+    reopened.create_file(ROOT_INO, b"next", 0, 0, 0o644).unwrap();
+    assert!(reopened.get_counter(NEXT_EVENT_SEQ).unwrap() > recovered_end);
+    assert_eq!(
+        reopened.read_events_range(recovered_end, recovered_end + 1).unwrap().len(),
+        1
+    );
+}

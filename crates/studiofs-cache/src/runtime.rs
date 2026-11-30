@@ -3047,6 +3047,74 @@ mod tests {
     }
 
     #[test]
+    fn sfs1141_process_exit_replays_dirty_and_uploading_payloads_from_existing_index() {
+        const CHILD_ROOT: &str = "STUDIOFS_SFS1141_PAYLOAD_CRASH_ROOT";
+        const INTERRUPTED: i32 = 41;
+        let open = |root: &Path| {
+            LocalPayloadBackendRuntime::open_with_reconcile_mode(
+                LocalPayloadBackendConfig {
+                    cache_root: root.to_path_buf(),
+                    volume_uuid: [0x41; 16],
+                },
+                None,
+                LocalPayloadSyncMode::Durable,
+                LocalPayloadWriteMode::Buffered,
+                LocalPayloadStartupReconcileMode::Lightweight,
+            )
+            .unwrap()
+        };
+
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let backend = open(Path::new(&root));
+            backend.put(1, b"dirty", false).unwrap();
+            backend.put(2, b"uploading", false).unwrap();
+            backend.put(3, b"evictable", true).unwrap();
+            backend.mark_uploading(1).unwrap();
+            backend.mark_upload_failed(1).unwrap();
+            backend.mark_uploading(2).unwrap();
+            backend.sync_data().unwrap();
+            // Exit with the payload index and files still open.
+            std::process::exit(INTERRUPTED);
+        }
+
+        let dir = studiofs_test_support::workspace_target_tempdir("payload-durability-crash-");
+        let layout = LocalPayloadLayout::from_cache_root(dir.path());
+        create_v3_marker(&layout);
+        let output = studiofs_test_support::output_within(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime::tests::sfs1141_process_exit_replays_dirty_and_uploading_payloads_from_existing_index",
+                ])
+                .env(CHILD_ROOT, dir.path()),
+            Duration::from_secs(60),
+        );
+        assert_eq!(output.status.code(), Some(INTERRUPTED), "{output:?}");
+        assert!(layout.redb_index_path.is_file());
+
+        let reopened = open(dir.path());
+        assert_eq!(reopened.dirty_object_ids(), vec![2, 1]);
+        assert_eq!(
+            reopened.lifecycle_state(2),
+            LocalPayloadLifecycleState::Uploading
+        );
+        assert_eq!(
+            reopened.lifecycle_state(1),
+            LocalPayloadLifecycleState::Dirty
+        );
+        assert_eq!(reopened.get_for_upload(2).unwrap().as_ref(), b"uploading");
+        assert_eq!(reopened.get_for_upload(1).unwrap().as_ref(), b"dirty");
+        let stats = reopened.storage_stats();
+        assert_eq!(stats.current_bytes, 23);
+        assert_eq!(stats.dirty_bytes, 14);
+        assert_eq!(stats.evictable_bytes, 9);
+        assert_eq!(reopened.index.dirty_object_count().unwrap(), 2);
+        let candidates = reopened.index.eviction_candidates_page(None, 3).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].object_id, 3);
+    }
+
+    #[test]
     fn local_backend_uses_index_state_after_reopen() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let layout = LocalPayloadLayout::from_cache_root(temp.path());

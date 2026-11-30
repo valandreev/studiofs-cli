@@ -116,6 +116,16 @@ pub enum ScenarioError {
         /// Unmount and cleanup failure while tearing down.
         cleanup: String,
     },
+    /// Crash/restart recovery failed and publication services could not be restored.
+    #[error(
+        "mounted client crash/restart scenario failed: {primary}; service restoration also failed: {restore}"
+    )]
+    CrashRestartRestoreAfterFailure {
+        /// Primary scenario failure.
+        primary: String,
+        /// Errors from restoring publication services.
+        restore: String,
+    },
     /// Crash/restart scenario failed and unmount also failed.
     #[error(
         "mounted client crash/restart scenario failed: {primary}; unmount also failed: {cleanup}"
