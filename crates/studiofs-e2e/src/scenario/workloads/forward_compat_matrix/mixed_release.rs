@@ -1,46 +1,121 @@
-//! Released 0.2.5 and workspace 0.2.6 on an existing format-7 volume.
+//! Released 0.2.5 and workspace 0.2.6 on a format-7 volume that 0.2.5 creates
+//! and populates earlier in the same run.
 
+use super::super::namespace_collision::bytes_sha256;
 use super::*;
 use crate::infra::{ComposeServiceImage, ServicePort, compose_service_images};
 use crate::report::RunManifest;
+use std::collections::BTreeMap;
 use studiofs_meta::{BootstrapCheckpointDescriptor, CheckpointEncoding};
 
 pub(super) const INPUTS_ENV: &str = "STUDIOFS_E2E_MIXED_RELEASE_INPUTS";
 pub(super) const PAIR_ID: &str = "0.2.5-published-vs-0.2.6-workspace";
 const BASE: &str = "release-025";
 const CANDIDATE: &str = "candidate-026";
-const DIRECTIONS: [(&str, &str, &str); 2] =
-    [(BASE, CANDIDATE, "cold-026"), (CANDIDATE, BASE, "cold-025")];
-const CELLS: [(&str, &[&str]); 4] = [
-    (
-        "existing_volume_preflight",
-        &["existing_volume_both_clients_compatible_rw"],
-    ),
-    (
-        "two_way_read_write",
-        &["release-025_rw", "candidate-026_rw"],
-    ),
-    (
-        "checkpoint_and_warm_replay",
-        &[
-            "release-025_checkpoint",
-            "release-025_warm_replay",
-            "candidate-026_checkpoint",
-            "candidate-026_warm_replay",
-        ],
-    ),
-    (
-        "dirty_restart_and_convergence",
-        &[
-            "release-025_dirty_restart",
-            "candidate-026_dirty_restart",
-            "final_tree_policy_and_preflight",
-        ],
-    ),
+const COLD_BASE: &str = "cold-025";
+const COLD_CANDIDATE: &str = "cold-026";
+const ALL_CLIENTS: [&str; 4] = [BASE, CANDIDATE, COLD_BASE, COLD_CANDIDATE];
+/// Bound for one PostgreSQL observation query.
+const PG_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// One writer/reader orientation of the pair. `cold` runs the peer's release
+/// with a fresh cache and bootstraps from the writer's checkpoint.
+#[derive(Debug, Clone, Copy)]
+struct Direction {
+    writer: &'static str,
+    peer: &'static str,
+    cold: &'static str,
+}
+
+const DIRECTIONS: [Direction; 2] = [
+    Direction {
+        writer: BASE,
+        peer: CANDIDATE,
+        cold: COLD_CANDIDATE,
+    },
+    Direction {
+        writer: CANDIDATE,
+        peer: BASE,
+        cold: COLD_BASE,
+    },
 ];
+
+const PREFLIGHT_CELL: &str = "existing_volume_preflight";
+const READ_WRITE_CELL: &str = "two_way_read_write";
+const REPLAY_CELL: &str = "checkpoint_and_warm_replay";
+const RESTART_CELL: &str = "dirty_restart_and_convergence";
+const PREFLIGHT_OP: &str = "existing_volume_both_clients_compatible_rw";
+const RW_STEP: &str = "rw";
+const CHECKPOINT_STEP: &str = "checkpoint";
+const WARM_REPLAY_STEP: &str = "warm_replay";
+const DIRTY_RESTART_STEP: &str = "dirty_restart";
+const FINAL_OP: &str = "final_tree_policy_and_preflight";
+
+/// Event types the warm-replay gap must carry in the observed set: creation
+/// and writes plus the truncate, rename, unlink and rmdir of entries the peer
+/// had already seen. Truncate publishes `set_attr` and base slices.
+const REQUIRED_GAP_EVENT_TYPES: [&str; 5] = [
+    "add_entry",
+    "publish_regular_file_base_slices",
+    "remove_entry",
+    "rename_entry",
+    "set_attr",
+];
+
+/// Non-secret client environment overrides the report may record. Anything
+/// else (DSNs, keys, passwords) is never copied into the report.
+const RECORDED_CLIENT_SETTINGS: [&str; 5] = [
+    "STUDIOFS_METADATA_INVALIDATION_SYNC_INTERVAL_MS",
+    "STUDIOFS_PG_SYNC_POLL_SECS",
+    "STUDIOFS_PG_CHECKPOINT_MAX_VERSION_LAG",
+    "STUDIOFS_PG_CHECKPOINT_RETRY_MS",
+    "STUDIOFS_PG_EVENT_LOG_PRUNE_BATCHES",
+];
+const MAINTENANCE_FAULT_DESCRIPTION: &str = "AFTER UPDATE triggers on metadata_state raise SQLSTATE 57014 for any checkpoint_generation or event_log_prune_floor advance while the warm-replay gap is written, so the peer must replay retained events";
+
 pub(super) const FINAL_TREE_ARTIFACT: &str = "mixed-release-final-tree.json";
 
 type Controller = MultiClientController<SystemClientProcessExecutor>;
+
+fn op_name(writer: &str, step: &str) -> String {
+    format!("{writer}_{step}")
+}
+
+/// The single source of truth for cell IDs and their operation names, in order.
+fn expected_cells() -> Vec<(&'static str, Vec<String>)> {
+    let per_writer = |steps: &[&str]| -> Vec<String> {
+        DIRECTIONS
+            .iter()
+            .flat_map(|direction| steps.iter().map(|step| op_name(direction.writer, step)))
+            .collect()
+    };
+    let mut restart = per_writer(&[DIRTY_RESTART_STEP]);
+    restart.push(FINAL_OP.into());
+    vec![
+        (PREFLIGHT_CELL, vec![PREFLIGHT_OP.into()]),
+        (READ_WRITE_CELL, per_writer(&[RW_STEP])),
+        (
+            REPLAY_CELL,
+            per_writer(&[CHECKPOINT_STEP, WARM_REPLAY_STEP]),
+        ),
+        (RESTART_CELL, restart),
+    ]
+}
+
+/// Keeps only allowlisted, non-secret settings from a client environment.
+fn recorded_client_settings(env: &[(String, String)]) -> BTreeMap<String, String> {
+    env.iter()
+        .filter(|(name, _)| RECORDED_CLIENT_SETTINGS.contains(&name.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// The PostgreSQL fault held while the warm-replay gap is written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FaultRecord {
+    name: String,
+    description: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct BinaryProvenance {
@@ -67,6 +142,9 @@ pub(super) struct RunEvidence {
     volume: String,
     bucket: String,
     region: String,
+    /// Allowlisted non-default client settings every mount in the run uses.
+    client_settings: BTreeMap<String, String>,
+    maintenance_fault: FaultRecord,
 }
 
 pub(super) fn run(
@@ -90,6 +168,11 @@ pub(super) fn run(
         volume: config.volume_name.clone(),
         bucket: config.s3.bucket.clone(),
         region: config.s3.region.clone(),
+        client_settings: recorded_client_settings(&fast_sync_env()),
+        maintenance_fault: FaultRecord {
+            name: CHECKPOINT_AND_PRUNE_FAULT.name.into(),
+            description: MAINTENANCE_FAULT_DESCRIPTION.into(),
+        },
     };
     let mut pair = ReleasePairReport {
         pair_id: PAIR_ID.into(),
@@ -138,36 +221,99 @@ pub(super) fn run(
     result.map_err(|error| io::Error::other(matrix_error_detail(config, &error)).into())
 }
 
-fn verify_binaries(pair: &ReleasePairReport, provenance: &BinaryProvenance) -> io::Result<()> {
+/// Names every failed provenance check; empty when the pair is the expected
+/// published 0.2.5 and clean workspace 0.2.6 build.
+fn binary_check_failures(
+    pair: &ReleasePairReport,
+    provenance: &BinaryProvenance,
+) -> Vec<&'static str> {
     let valid_sha =
         |hash: &str| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
-    if pair.baseline.client_release != "0.2.5"
-        || pair.successor.client_release != "0.2.6"
-        || pair.baseline.successor_build.is_some()
-        || pair.successor.successor_build.is_some()
-        || !pair.baseline.declared_changes.is_empty()
-        || !pair.successor.declared_changes.is_empty()
-        || pair.baseline.binary_sha256 == pair.successor.binary_sha256
-        || pair.baseline.binary_sha256 != provenance.baseline_sha256
-        || pair.successor.binary_sha256 != provenance.candidate_sha256
-        || !valid_sha(&provenance.baseline_sha256)
-        || !valid_sha(&provenance.candidate_sha256)
-        || !valid_sha(&provenance.baseline_archive_sha256)
-        || provenance.baseline_tag != "v0.2.5"
-        || !provenance.baseline_redb.starts_with("4.4.")
-        || !provenance.candidate_redb.starts_with("5.")
-    {
-        return Err(io::Error::other(
-            "expected distinct published 0.2.5/redb 4.4 and production 0.2.6/redb 5 binaries with matching provenance",
-        ));
-    }
-    if pair.baseline.identities.is_empty() || pair.baseline.identities != pair.successor.identities
-    {
-        return Err(io::Error::other(
+    [
+        (
+            pair.baseline.client_release == "0.2.5",
+            "baseline client_release is not 0.2.5",
+        ),
+        (
+            pair.successor.client_release == "0.2.6",
+            "successor client_release is not 0.2.6",
+        ),
+        (
+            pair.baseline.successor_build.is_none(),
+            "baseline reports a synthetic successor build",
+        ),
+        (
+            pair.successor.successor_build.is_none(),
+            "successor reports a synthetic successor build",
+        ),
+        (
+            pair.baseline.declared_changes.is_empty(),
+            "baseline declares synthetic changes",
+        ),
+        (
+            pair.successor.declared_changes.is_empty(),
+            "successor declares synthetic changes",
+        ),
+        (
+            pair.baseline.binary_sha256 != pair.successor.binary_sha256,
+            "baseline and successor binaries are identical",
+        ),
+        (
+            pair.baseline.binary_sha256 == provenance.baseline_sha256,
+            "baseline binary SHA-256 differs from its provenance",
+        ),
+        (
+            pair.successor.binary_sha256 == provenance.candidate_sha256,
+            "successor binary SHA-256 differs from its provenance",
+        ),
+        (
+            valid_sha(&provenance.baseline_sha256),
+            "baseline SHA-256 is not 64 hex digits",
+        ),
+        (
+            valid_sha(&provenance.candidate_sha256),
+            "candidate SHA-256 is not 64 hex digits",
+        ),
+        (
+            valid_sha(&provenance.baseline_archive_sha256),
+            "baseline archive SHA-256 is not 64 hex digits",
+        ),
+        (
+            provenance.baseline_tag == "v0.2.5",
+            "baseline tag is not v0.2.5",
+        ),
+        (
+            provenance.baseline_redb.starts_with("4.4."),
+            "baseline redb is not 4.4.x",
+        ),
+        (
+            provenance.candidate_redb.starts_with("5."),
+            "candidate redb is not 5.x",
+        ),
+        (
+            !pair.baseline.identities.is_empty(),
+            "baseline reports no persisted format identities",
+        ),
+        (
+            pair.baseline.identities == pair.successor.identities,
             "released clients disagree on persisted format identities",
-        ));
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(passed, failure)| (!passed).then_some(failure))
+    .collect()
+}
+
+fn verify_binaries(pair: &ReleasePairReport, provenance: &BinaryProvenance) -> io::Result<()> {
+    let failures = binary_check_failures(pair, provenance);
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "binary provenance checks failed: {}",
+            failures.join("; ")
+        )))
     }
-    Ok(())
 }
 
 pub(super) fn validate(
@@ -179,19 +325,52 @@ pub(super) fn validate(
         issues.push("mixed-release mode requires exactly one pair".into());
         return;
     };
-    if pair.pair_id != PAIR_ID || verify_binaries(pair, &evidence.binaries).is_err() {
-        issues.push("invalid mixed-release pair identity or provenance".into());
+    if pair.pair_id != PAIR_ID {
+        issues.push(format!("unexpected mixed-release pair id {}", pair.pair_id));
+    }
+    if let Err(error) = verify_binaries(pair, &evidence.binaries) {
+        issues.push(format!("invalid mixed-release {error}"));
     }
     if evidence.binaries.candidate_dirty || report.source_dirty != Some(false) {
         issues.push("mixed-release candidate must be built from a clean commit".into());
     }
-    if pair.observed_protocol.checkpoint_formats_observed != [4]
-        || pair.observed_protocol.event_types_observed.is_empty()
+    if pair.observed_protocol.checkpoint_formats_observed != [4] {
+        issues.push("mixed-release mode requires observed format-4 serving checkpoints".into());
+    }
+    let missing_events: Vec<_> = REQUIRED_GAP_EVENT_TYPES
+        .into_iter()
+        .filter(|required| {
+            !pair
+                .observed_protocol
+                .event_types_observed
+                .iter()
+                .any(|observed| observed == required)
+        })
+        .collect();
+    if !missing_events.is_empty() {
+        issues.push(format!(
+            "mixed-release mode requires replayed event types {}",
+            missing_events.join(", ")
+        ));
+    }
+    if evidence.client_settings.is_empty()
+        || !evidence
+            .client_settings
+            .keys()
+            .all(|name| RECORDED_CLIENT_SETTINGS.contains(&name.as_str()))
+        || !evidence
+            .client_settings
+            .contains_key("STUDIOFS_PG_CHECKPOINT_MAX_VERSION_LAG")
     {
         issues.push(
-            "mixed-release mode requires observed format-4 serving checkpoints and replayed event types"
+            "mixed-release mode requires the allowlisted client settings, including the checkpoint lag"
                 .into(),
         );
+    }
+    if evidence.maintenance_fault.name != CHECKPOINT_AND_PRUNE_FAULT.name
+        || evidence.maintenance_fault.description.is_empty()
+    {
+        issues.push("mixed-release mode requires the checkpoint and prune fault record".into());
     }
     if evidence.compose_project.is_empty()
         || ![POSTGRES_SERVICE_NAME, RUSTFS_SERVICE_NAME]
@@ -209,9 +388,10 @@ pub(super) fn validate(
     {
         issues.push("mixed-release mode requires PostgreSQL and RustFS Compose evidence".into());
     }
+    let cells = expected_cells();
     if report.summary != MatrixSummary::from_pairs(&report.pairs)
-        || pair.cells.len() != CELLS.len()
-        || !CELLS
+        || pair.cells.len() != cells.len()
+        || !cells
             .iter()
             .zip(&pair.cells)
             .all(|((id, operations), cell)| {
@@ -245,16 +425,16 @@ fn exercise(
     run_cell(
         config,
         &mut pair.cells,
-        CELLS[1].0,
+        READ_WRITE_CELL,
         "foreign_replay",
         |ops| {
-            for (writer, peer, _) in DIRECTIONS {
+            for Direction { writer, peer, .. } in DIRECTIONS {
                 let writer_mount = &controller.client_by_name(writer)?.mount_point;
                 let peer_mount = &controller.client_by_name(peer)?.mount_point;
                 exercise_rw(writer, writer_mount, peer_mount)?;
                 record_op(
                     ops,
-                    &format!("{writer}_rw"),
+                    &op_name(writer, RW_STEP),
                     CellStatus::Passed,
                     format!(
                         "{peer} observed mkdir, create, read, partial overwrite, truncate, rename, unlink and rmdir"
@@ -268,19 +448,11 @@ fn exercise(
     run_cell(
         config,
         &mut pair.cells,
-        CELLS[2].0,
+        REPLAY_CELL,
         "checkpoint_and_catch_up",
         |ops| {
-            for (writer, peer, cold) in DIRECTIONS {
-                exercise_checkpoint_and_replay(
-                    config,
-                    controller,
-                    writer,
-                    peer,
-                    cold,
-                    &mut observed,
-                    ops,
-                )?;
+            for direction in DIRECTIONS {
+                exercise_checkpoint_and_replay(config, controller, direction, &mut observed, ops)?;
             }
             Ok("Both releases bootstrapped a fresh cache from the other release's checkpoint and replayed its newer events".into())
         },
@@ -289,11 +461,11 @@ fn exercise(
     run_cell(
         config,
         &mut pair.cells,
-        CELLS[3].0,
+        RESTART_CELL,
         "restart_and_publication",
         |ops| {
-            for (writer, peer, _) in DIRECTIONS {
-                exercise_dirty_restart(config, compose, controller, writer, peer, ops)?;
+            for direction in DIRECTIONS {
+                exercise_dirty_restart(config, compose, controller, direction, ops)?;
             }
             let converged = wait_for_convergence(
                 &[
@@ -339,7 +511,7 @@ fn exercise(
             };
             record_op(
                 ops,
-                "final_tree_policy_and_preflight",
+                FINAL_OP,
                 CellStatus::Passed,
                 serde_json::to_string(&contract)?,
             );
@@ -361,15 +533,15 @@ fn run_cell_with_contract(
     run_cell(
         config,
         &mut pair.cells,
-        CELLS[0].0,
+        PREFLIGHT_CELL,
         "compatibility_preflight",
         |ops| {
-            controller.create_clients([BASE, CANDIDATE, "cold-025", "cold-026"])?;
-            for name in [CANDIDATE, "cold-026"] {
+            controller.create_clients(ALL_CLIENTS)?;
+            for name in [CANDIDATE, COLD_CANDIDATE] {
                 controller
                     .set_client_bin_override(name, evidence.binaries.candidate_path.clone())?;
             }
-            for name in [BASE, CANDIDATE, "cold-025", "cold-026"] {
+            for name in ALL_CLIENTS {
                 controller.set_client_env_overrides(name, fast_sync_env())?;
             }
             controller.init_first_client()?;
@@ -398,7 +570,7 @@ fn run_cell_with_contract(
             assert_shared_state_unchanged(
                 config,
                 &before_preflight,
-                "existing volume discovery and preflight",
+                "0.2.5-created volume discovery and preflight",
             )?;
             controller.mount(BASE)?;
             controller.mount(CANDIDATE)?;
@@ -409,7 +581,7 @@ fn run_cell_with_contract(
             )?;
             record_op(
                 ops,
-                "existing_volume_both_clients_compatible_rw",
+                PREFLIGHT_OP,
                 CellStatus::Passed,
                 serde_json::to_string(&contract)?,
             );
@@ -441,7 +613,7 @@ fn observe_volume_contract(
     with_pg_timeout(
         config,
         "read mixed-release volume contract",
-        Some(Duration::from_secs(15)),
+        Some(PG_OBSERVATION_TIMEOUT),
         |client| async move {
             let row = client.query_one(
             "SELECT m.metadata_format_version, m.write_requirement, p.policy_epoch,
@@ -489,14 +661,9 @@ fn preflight(
         ],
     )?;
     // A successful CLI exit can also report an unsupported volume.
-    if !compatibility
-        .stdout
-        .lines()
-        .any(|line| line == "Overall: compatible_rw")
-        || !upgrade
-            .stdout
-            .lines()
-            .any(|line| line == "Overall: compatible_rw")
+    let compatible_rw = |stdout: &str| stdout.lines().any(|line| line == "Overall: compatible_rw");
+    if !compatible_rw(&compatibility.stdout)
+        || !compatible_rw(&upgrade.stdout)
         || !upgrade
             .stdout
             .contains("Schema migrations to apply:\n  none\n")
@@ -593,10 +760,10 @@ fn publish_marker(
     name: &str,
     bytes: &[u8],
 ) -> Result<i64, ScenarioError> {
-    let before = observe_metadata_version(config, Duration::from_secs(15))?;
+    let before = observe_metadata_version(config, PG_OBSERVATION_TIMEOUT)?;
     write_marker(&controller.client_by_name(writer)?.mount_point, name, bytes)?;
     wait_for_published_write(controller, writer, config, before)?;
-    observe_metadata_version(config, Duration::from_secs(15))
+    observe_metadata_version(config, PG_OBSERVATION_TIMEOUT)
 }
 
 fn write_marker(mount: &Path, name: &str, bytes: &[u8]) -> Result<(), ScenarioError> {
@@ -607,16 +774,144 @@ fn write_marker(mount: &Path, name: &str, bytes: &[u8]) -> Result<(), ScenarioEr
     })
 }
 
+/// Entries the writer creates before the checkpoint, which the warm peer sees
+/// and which the writer then truncates, renames, unlinks and removes while
+/// the peer is stopped and no checkpoint may cover the gap.
+struct ReplayGapFixture {
+    dir: String,
+    truncated: String,
+    rename_src: String,
+    rename_dst: String,
+    unlinked: String,
+    removed_dir: String,
+}
+
+const GAP_TRUNCATE_BYTES: &[u8] = b"truncated in the warm replay gap";
+const GAP_TRUNCATED_LEN: usize = 9;
+const GAP_RENAME_BYTES: &[u8] = b"renamed in the warm replay gap";
+const GAP_UNLINK_BYTES: &[u8] = b"unlinked in the warm replay gap";
+
+impl ReplayGapFixture {
+    fn new(writer: &str) -> Self {
+        let dir = format!("{writer}-replay-gap");
+        Self {
+            truncated: format!("{dir}/truncated.txt"),
+            rename_src: format!("{dir}/rename-src.txt"),
+            rename_dst: format!("{dir}/rename-dst.txt"),
+            unlinked: format!("{dir}/unlinked.txt"),
+            removed_dir: format!("{dir}/removed-dir"),
+            dir,
+        }
+    }
+
+    fn create(&self, mount: &Path) -> Result<(), ScenarioError> {
+        let dir = mount.join(&self.dir);
+        let files = [
+            (mount.join(&self.truncated), GAP_TRUNCATE_BYTES),
+            (mount.join(&self.rename_src), GAP_RENAME_BYTES),
+            (mount.join(&self.unlinked), GAP_UNLINK_BYTES),
+        ];
+        let removed_dir = mount.join(&self.removed_dir);
+        run_bounded_mounted_io(
+            "create replay-gap fixtures",
+            CONVERGENCE_TIMEOUT,
+            move || {
+                fs::create_dir(dir)?;
+                for (path, bytes) in files {
+                    write_sync(&path, bytes)?;
+                }
+                fs::create_dir(removed_dir)
+            },
+        )
+    }
+
+    fn expect_seen(&self, mount: &Path) -> Result<(), ScenarioError> {
+        expect_bytes(mount, &self.truncated, GAP_TRUNCATE_BYTES)?;
+        expect_bytes(mount, &self.rename_src, GAP_RENAME_BYTES)?;
+        expect_bytes(mount, &self.unlinked, GAP_UNLINK_BYTES)?;
+        expect_entries(
+            mount,
+            &self.dir,
+            &[
+                "removed-dir",
+                "rename-src.txt",
+                "truncated.txt",
+                "unlinked.txt",
+            ],
+        )
+    }
+
+    fn mutate(&self, mount: &Path) -> Result<(), ScenarioError> {
+        let truncated = mount.join(&self.truncated);
+        let rename_src = mount.join(&self.rename_src);
+        let rename_dst = mount.join(&self.rename_dst);
+        let unlinked = mount.join(&self.unlinked);
+        let removed_dir = mount.join(&self.removed_dir);
+        run_bounded_mounted_io(
+            "truncate, rename, unlink and rmdir in the replay gap",
+            CONVERGENCE_TIMEOUT,
+            move || {
+                let file = mounted_write_barrier_open_options().open(truncated)?;
+                file.set_len(GAP_TRUNCATED_LEN as u64)?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(rename_src, rename_dst)?;
+                fs::remove_file(unlinked)?;
+                fs::remove_dir(removed_dir)
+            },
+        )
+    }
+
+    fn expect_mutated(&self, mount: &Path) -> Result<(), ScenarioError> {
+        expect_bytes(
+            mount,
+            &self.truncated,
+            &GAP_TRUNCATE_BYTES[..GAP_TRUNCATED_LEN],
+        )?;
+        expect_bytes(mount, &self.rename_dst, GAP_RENAME_BYTES)?;
+        expect_absent(mount, &self.rename_src)?;
+        expect_absent(mount, &self.unlinked)?;
+        expect_absent(mount, &self.removed_dir)?;
+        expect_entries(mount, &self.dir, &["rename-dst.txt", "truncated.txt"])
+    }
+}
+
+/// Waits until `dir` lists exactly `expected` (sorted names).
+fn expect_entries(mount: &Path, dir: &str, expected: &[&str]) -> Result<(), ScenarioError> {
+    wait_for_matrix_state(
+        &format!("{} to list {dir} as {expected:?}", mount.display()),
+        CONVERGENCE_TIMEOUT,
+        |deadline| match bounded_mounted_read_dir_names(
+            mount.join(dir),
+            dir,
+            remaining_observation_time(deadline),
+        ) {
+            Ok(names) => {
+                let mut names: Vec<_> = names
+                    .iter()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                Ok(names == expected)
+            }
+            Err(ScenarioError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        },
+    )
+}
+
 fn exercise_checkpoint_and_replay(
     config: &ClientControllerConfig,
     controller: &mut Controller,
-    writer: &str,
-    peer: &str,
-    cold: &str,
+    Direction { writer, peer, cold }: Direction,
     observed: &mut MixedObservations,
     ops: &mut Vec<OperationRecord>,
 ) -> Result<(), ScenarioError> {
     controller.unmount(peer)?;
+    // Created before the checkpoint marker so the covering checkpoint and the
+    // warm peer both hold them before the gap mutates them.
+    let gap = ReplayGapFixture::new(writer);
+    gap.create(&controller.client_by_name(writer)?.mount_point)?;
     let checkpoint_marker = format!("{writer}-checkpoint.txt");
     let payload = format!("checkpoint payload written by {writer}");
     let version = publish_marker(
@@ -671,14 +966,14 @@ fn exercise_checkpoint_and_replay(
     inspect_remote_marker(database, &checkpoint_marker, payload.as_bytes())?;
     record_op(
         ops,
-        &format!("{writer}_checkpoint"),
+        &op_name(writer, CHECKPOINT_STEP),
         CellStatus::Passed,
         format!(
-            "{cold} read {writer}'s serving checkpoint {} (format {}, schema {}) after pruning through {version}; raw object validated as STFS v2 inside SFEC v1, sha256={}",
+            "{cold} read {writer}'s serving checkpoint {} (format {}, schema {}) after pruning through {version}; raw object validated as uncompressed STFS v2 inside SFEC v1 (volume compression off), sha256={}",
             serving.checkpoint_version,
             serving.encoding.format,
             serving.encoding.schema,
-            super::super::namespace_collision::bytes_sha256(payload.as_bytes())
+            bytes_sha256(payload.as_bytes())
         ),
     );
 
@@ -686,12 +981,16 @@ fn exercise_checkpoint_and_replay(
     controller.mount(peer)?;
     let peer_mount = controller.client_by_name(peer)?.mount_point.clone();
     expect_bytes(&peer_mount, &checkpoint_marker, payload.as_bytes())?;
+    gap.expect_seen(&peer_mount)?;
     controller.unmount(peer)?;
     let replay_marker = format!("{writer}-warm-replay.txt");
     let replay_payload = format!("event replay payload written by {writer}");
     let (version, count, event_types) =
         with_sql_fault(config, &CHECKPOINT_AND_PRUNE_FAULT, || {
-            let before = observe_metadata_version(config, Duration::from_secs(15))?;
+            let before = observe_metadata_version(config, PG_OBSERVATION_TIMEOUT)?;
+            gap.mutate(&controller.client_by_name(writer)?.mount_point)?;
+            // The marker publishes after the gap mutations, and its publication
+            // wait requires every earlier local change to be acknowledged.
             let version = publish_marker(
                 config,
                 controller,
@@ -700,6 +999,16 @@ fn exercise_checkpoint_and_replay(
                 replay_payload.as_bytes(),
             )?;
             let (count, event_types) = verify_event_wire(config, before, version)?;
+            let missing: Vec<_> = ["remove_entry", "rename_entry"]
+                .into_iter()
+                .filter(|required| !event_types.iter().any(|observed| observed == required))
+                .collect();
+            if !missing.is_empty() {
+                return Err(io::Error::other(format!(
+                    "warm replay gap lacks {missing:?}; retained event types {event_types:?}"
+                ))
+                .into());
+            }
             let protocol = observe_protocol_state(config)?;
             if protocol
                 .checkpoint_version
@@ -711,16 +1020,17 @@ fn exercise_checkpoint_and_replay(
             }
             controller.mount(peer)?;
             expect_bytes(&peer_mount, &replay_marker, replay_payload.as_bytes())?;
+            gap.expect_mutated(&peer_mount)?;
             Ok((version, count, event_types))
         })?;
     let event_list = event_types.join(", ");
     observed.event_types.extend(event_types);
     record_op(
         ops,
-        &format!("{writer}_warm_replay"),
+        &op_name(writer, WARM_REPLAY_STEP),
         CellStatus::Passed,
         format!(
-            "{peer} caught up through version {version}; verified {count} retained event envelopes use SFS-EVT v1 ({event_list})"
+            "{peer} caught up through version {version} without a covering checkpoint and observed the gap's truncate, rename, unlink and rmdir; verified {count} retained event envelopes use SFS-EVT v1 ({event_list})"
         ),
     );
     Ok(())
@@ -735,7 +1045,7 @@ fn verify_event_wire(
     with_pg_timeout(
         config,
         "inspect event envelopes",
-        Some(Duration::from_secs(15)),
+        Some(PG_OBSERVATION_TIMEOUT),
         |client| async move {
             let row = client.query_one(
             "SELECT count(*), bool_and(substring(e.event_payload FROM 1 FOR 8) = decode('5346532d45565401', 'hex')),
@@ -782,7 +1092,7 @@ fn observe_serving_checkpoint(
     with_pg_timeout(
         config,
         "read serving checkpoint descriptor",
-        Some(Duration::from_secs(15)),
+        Some(PG_OBSERVATION_TIMEOUT),
         |client| async move {
             let row = client
                 .query_one(
@@ -939,13 +1249,12 @@ fn exercise_dirty_restart(
     config: &ClientControllerConfig,
     compose: &ComposeServiceControl,
     controller: &mut Controller,
-    writer: &str,
-    peer: &str,
+    Direction { writer, peer, .. }: Direction,
     ops: &mut Vec<OperationRecord>,
 ) -> Result<(), ScenarioError> {
     wait_for_sync_safe(controller, writer)?;
     wait_for_sync_safe(controller, peer)?;
-    let version = observe_metadata_version(config, Duration::from_secs(15))?;
+    let version = observe_metadata_version(config, PG_OBSERVATION_TIMEOUT)?;
     let writer_mount = controller.client_by_name(writer)?.mount_point.clone();
     let peer_mount = controller.client_by_name(peer)?.mount_point.clone();
     let marker = format!("{writer}-dirty-restart.bin");
@@ -978,11 +1287,11 @@ fn exercise_dirty_restart(
     expect_bytes(&peer_mount, &marker, &bytes)?;
     record_op(
         ops,
-        &format!("{writer}_dirty_restart"),
+        &op_name(writer, DIRTY_RESTART_STEP),
         CellStatus::Passed,
         format!(
             "one pending upload survived offline process restart and published to reconnected {peer}; sha256={}",
-            super::super::namespace_collision::bytes_sha256(&bytes)
+            bytes_sha256(&bytes)
         ),
     );
     Ok(())
@@ -1025,21 +1334,25 @@ mod tests {
             successor: identity("0.2.6", "b"),
             observed_protocol: ObservedProtocolState {
                 checkpoint_formats_observed: vec![4],
-                event_types_observed: vec!["create".into()],
+                event_types_observed: REQUIRED_GAP_EVENT_TYPES
+                    .iter()
+                    .map(|name| (*name).into())
+                    .chain(["set_xattr".into()])
+                    .collect(),
                 ..ObservedProtocolState::default()
             },
-            cells: CELLS
-                .iter()
+            cells: expected_cells()
+                .into_iter()
                 .map(|(id, operations)| MatrixCellReport {
-                    id: (*id).into(),
+                    id: id.into(),
                     category: "test".into(),
                     status: CellStatus::Passed,
                     duration_ms: 1,
                     detail: "test".into(),
                     operations: operations
-                        .iter()
+                        .into_iter()
                         .map(|name| OperationRecord {
-                            name: (*name).into(),
+                            name,
                             status: CellStatus::Passed,
                             detail: "test".into(),
                         })
@@ -1095,6 +1408,11 @@ mod tests {
                 volume: "existing-volume".into(),
                 bucket: "test-bucket".into(),
                 region: "test-region".into(),
+                client_settings: recorded_client_settings(&fast_sync_env()),
+                maintenance_fault: FaultRecord {
+                    name: CHECKPOINT_AND_PRUNE_FAULT.name.into(),
+                    description: MAINTENANCE_FAULT_DESCRIPTION.into(),
+                },
             }),
         };
         let serialized = serde_json::to_vec(&report).unwrap();
@@ -1131,6 +1449,54 @@ mod tests {
                 .iter()
                 .any(|issue| issue.contains("format-4 serving checkpoints"))
         );
+        let mut creation_only = report.clone();
+        creation_only.pairs[0]
+            .observed_protocol
+            .event_types_observed = vec!["add_entry".into(), "set_attr".into()];
+        let issues = validate_matrix_report(&creation_only);
+        assert!(
+            issues.iter().any(|issue| issue
+                .contains("publish_regular_file_base_slices, remove_entry, rename_entry")),
+            "{issues:?}"
+        );
+        let mut wrong_release = report.clone();
+        wrong_release.pairs[0].baseline.client_release = "0.2.4".into();
+        let issues = validate_matrix_report(&wrong_release);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.contains("baseline client_release is not 0.2.5")),
+            "{issues:?}"
+        );
+        let mut no_settings = report.clone();
+        if let Some(evidence) = no_settings.mixed_release.as_mut() {
+            evidence.client_settings.clear();
+        }
+        assert!(
+            validate_matrix_report(&no_settings)
+                .iter()
+                .any(|issue| issue.contains("client settings"))
+        );
+        let mut unlisted_setting = report.clone();
+        if let Some(evidence) = unlisted_setting.mixed_release.as_mut() {
+            evidence
+                .client_settings
+                .insert("STUDIOFS_UNLISTED".into(), "1".into());
+        }
+        assert!(
+            validate_matrix_report(&unlisted_setting)
+                .iter()
+                .any(|issue| issue.contains("client settings"))
+        );
+        let mut no_fault = report.clone();
+        if let Some(evidence) = no_fault.mixed_release.as_mut() {
+            evidence.maintenance_fault.name.clear();
+        }
+        assert!(
+            validate_matrix_report(&no_fault)
+                .iter()
+                .any(|issue| issue.contains("prune fault"))
+        );
         let mut no_provenance = report.clone();
         no_provenance.mixed_release = None;
         assert!(!validate_matrix_report(&no_provenance).is_empty());
@@ -1140,6 +1506,58 @@ mod tests {
             validate_matrix_report(&report)
                 .iter()
                 .any(|issue| issue.contains("operations"))
+        );
+    }
+
+    #[test]
+    fn recorded_client_settings_cover_fast_sync_env_and_drop_secrets() {
+        let env = fast_sync_env();
+        let recorded = recorded_client_settings(&env);
+        assert_eq!(
+            recorded.len(),
+            env.len(),
+            "every fast-sync override is allowlisted"
+        );
+        assert_eq!(
+            recorded
+                .get("STUDIOFS_PG_CHECKPOINT_MAX_VERSION_LAG")
+                .map(String::as_str),
+            Some("1")
+        );
+        let mut with_secrets = env.clone();
+        with_secrets.extend([
+            (
+                "STUDIOFS_META_DSN".into(),
+                "postgres://user:secret@host/db".into(),
+            ),
+            ("STUDIOFS_S3_SECRET_KEY".into(), "secret".into()),
+            ("AWS_SECRET_ACCESS_KEY".into(), "secret".into()),
+        ]);
+        let filtered = recorded_client_settings(&with_secrets);
+        assert_eq!(filtered, recorded);
+        assert!(!serde_json::to_string(&filtered).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn expected_operation_names_follow_directions() {
+        let names: Vec<String> = expected_cells()
+            .into_iter()
+            .flat_map(|(_, operations)| operations)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                PREFLIGHT_OP,
+                "release-025_rw",
+                "candidate-026_rw",
+                "release-025_checkpoint",
+                "release-025_warm_replay",
+                "candidate-026_checkpoint",
+                "candidate-026_warm_replay",
+                "release-025_dirty_restart",
+                "candidate-026_dirty_restart",
+                FINAL_OP,
+            ]
         );
     }
 }

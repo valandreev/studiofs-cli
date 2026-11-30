@@ -31,6 +31,8 @@ from pathlib import Path
 V025_TAG = "v0.2.5"
 V024_TAG = "v0.2.4"
 V022_TAG = "v0.2.2"
+# JSON provenance for the published 0.2.5 / workspace 0.2.6 pair, read by the mixed-release scenario.
+MIXED_RELEASE_INPUTS_ENV = "STUDIOFS_E2E_MIXED_RELEASE_INPUTS"
 
 # Published release assets per (tag, OS, CPU) with their release SHA-256 digests.
 PUBLISHED_ASSETS = {
@@ -105,6 +107,10 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def studiofs_exe_name() -> str:
+    return "studiofs.exe" if sys.platform == "win32" else "studiofs"
+
+
 def host_key() -> tuple[str, str]:
     os_name = {"win32": "windows", "darwin": "macos"}.get(sys.platform, sys.platform)
     machine = platform.machine().lower()
@@ -158,7 +164,7 @@ def ensure_published_binary(repo: Path, tag: str, explicit: str | None, skip: bo
     if actual != expected:
         raise ValueError(f"{name} SHA-256 mismatch: expected {expected}, got {actual}")
 
-    exe = "studiofs.exe" if sys.platform == "win32" else "studiofs"
+    exe = studiofs_exe_name()
     verified = read_archive_member(archive, exe)
     cached = work_dir / "bin" / exe
     if not cached.is_file() or sha256_file(cached) != hashlib.sha256(verified).hexdigest():
@@ -260,11 +266,11 @@ def workspace_redb(metadata: dict) -> str:
     return version
 
 
-def mixed_pair_inputs(repo: Path, exe: str) -> tuple[Path, dict]:
+def mixed_pair_inputs(repo: Path) -> tuple[Path, dict]:
     baseline = ensure_published_binary(repo, V025_TAG, None, False)
     if baseline is None:
         raise ValueError(f"the required v0.2.5 release asset is unavailable for {host_key()}")
-    candidate = repo / "target" / "debug" / exe
+    candidate = repo / "target" / "debug" / studiofs_exe_name()
     subprocess.run(
         ["cargo", "build", "-p", "studiofs", "--bin", "studiofs", "--locked",
          "--target-dir", str(repo / "target")],
@@ -343,12 +349,11 @@ def main() -> int:
     manifest_path = repo / "target" / "test-successor" / "manifest.json"
 
     env = os.environ.copy()
-    env.pop("STUDIOFS_E2E_MIXED_RELEASE_INPUTS", None)
+    env.pop(MIXED_RELEASE_INPUTS_ENV, None)
     published_binaries = []
     if args.mixed_025_026:
-        exe = "studiofs.exe" if sys.platform == "win32" else "studiofs"
-        baseline_bin, provenance = mixed_pair_inputs(repo, exe)
-        env["STUDIOFS_E2E_MIXED_RELEASE_INPUTS"] = json.dumps(provenance)
+        baseline_bin, provenance = mixed_pair_inputs(repo)
+        env[MIXED_RELEASE_INPUTS_ENV] = json.dumps(provenance)
         published_binaries.append(baseline_bin)
     else:
         if not args.skip_build:
@@ -412,6 +417,8 @@ def main() -> int:
     # The runner's client processes inherit this; current binaries link libfuse3.so.4 and ignore it.
     # Kept under target/ so an explicit --v024-bin/--v022-bin never gets a library written beside it.
     shim_dir = repo / "target" / "sfs-1002-published" / "lib"
+    # A list, not a generator: any() would stop at the first shimmed binary, and
+    # every published binary must be probed so the shim covers all of them.
     if any([libfuse3_soname_shim(binary, shim_dir) for binary in published_binaries]):
         env["LD_LIBRARY_PATH"] = os.pathsep.join([str(shim_dir), *filter(None, [env.get("LD_LIBRARY_PATH")])])
 
