@@ -1,5 +1,18 @@
 # Rust dependency license audit for v0.2.0
 
+## SFS-1138 redb 5 renewal, 2026-11-30
+
+StudioFS 0.2.6 replaces `redb 4.4.0` with `redb 5.0.0` for `studiofs-meta`
+and `studiofs-cache`. The new version still declares MIT OR Apache-2.0 and
+ships its license files; the inventory verifies them against the published
+crate archive. No other package changed, and the regenerated inventory also
+records the 0.2.6 workspace versions.
+
+The inventory covers 684 lock entries, with 672 registry and 12 workspace
+packages. Product dependency scopes contain 357 Windows, 397 Linux, and
+392 macOS packages. The LF-normalized lockfile SHA-256 is
+`e752902944f935f1fae8c1ccbea1b30ab14ef12a92df8e7fad96ece437e11e34`.
+
 ## SFS-883 OpenDAL and signing stack renewal, 2026-11-30
 
 StudioFS 0.2.6 adopts the OpenDAL 0.59.5 facade, core, S3 service, reqwest
