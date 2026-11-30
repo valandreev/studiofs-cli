@@ -432,11 +432,9 @@ fn local_metadata_churn_redb_growth_workload() {
             .expect("read pre-compaction redb diagnostics")
             .expect("pre-compaction redb diagnostics are available")
             .compaction_attempts;
-        let QuiescedCompaction {
-            result: compaction_result,
-            attempts,
-            ..
-        } = compact_local_storage_quiesced(&engine);
+        let compaction_result = engine
+            .compact_local_storage()
+            .expect("compact local metadata database");
         assert!(
             matches!(
                 compaction_result,
@@ -452,7 +450,7 @@ fn local_metadata_churn_redb_growth_workload() {
             left.ino,
             right.ino,
         );
-        assert_eq!(after.compaction_attempts, attempts_before + attempts);
+        assert_eq!(after.compaction_attempts, attempts_before + 1);
         assert!(after.last_compaction_duration_ns.is_some());
     }
 

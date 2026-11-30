@@ -60,44 +60,52 @@ fn perf_ab_report_storage(engine: &RedbMetaEngine, checkpoint: &str) {
 /// Outcome of [`compact_local_storage_quiesced`].
 struct QuiescedCompaction {
     result: LocalStorageCompactionResult,
-    /// `compact_local_storage` calls made, each counted in the diagnostics.
-    attempts: u64,
     /// Duration of the final `compact_local_storage` call only.
     elapsed: std::time::Duration,
 }
 
-/// Explicit compaction for a single-threaded test that owns its engine.
+/// Explicit compaction for a test that holds no transaction and runs no other
+/// writer between the sync and the compaction.
 ///
 /// The engine's relaxed-durability worker commits its periodic barrier while
 /// holding the write-transaction mutex and a shared database lock, so a barrier
-/// that overlaps `compact_local_storage` makes it return `SkippedBusy`. The
-/// preceding `sync_local_metadata` clears the pending relaxed state, so the
-/// worker has nothing due afterwards; the only overlap left is a barrier that
-/// passed its pending check before that sync. A skip therefore proves such a
-/// barrier is in flight, and the second sync waits for it on the
-/// write-transaction mutex, which makes the retry uncontended.
+/// that overlaps `compact_local_storage` makes it return `SkippedBusy` with
+/// `DatabaseLockContended`. The preceding `sync_local_metadata` clears the
+/// pending relaxed state, so the worker has nothing due afterwards; the only
+/// overlap left is a barrier that passed its pending check before that sync.
+/// A lock-contention skip therefore proves such a barrier is in flight, and the
+/// second sync waits for it on the write-transaction mutex, which makes the
+/// single retry uncontended. Any other skip reason is returned unchanged.
+/// The untimed syncs keep durability work out of `elapsed`.
 ///
 /// Defined here, not in `tests.rs`, because this file must also compile
 /// against the redb 4.4 baseline tree of the SFS-1143 A/B runner.
 fn compact_local_storage_quiesced(engine: &RedbMetaEngine) -> QuiescedCompaction {
-    let mut attempts = 0;
-    loop {
+    let attempt = || {
         engine
             .sync_local_metadata()
             .expect("drain relaxed durability before compaction");
-        attempts += 1;
         let started = Instant::now();
         let result = engine
             .compact_local_storage()
             .expect("compact local metadata database");
-        let elapsed = started.elapsed();
-        if result != LocalStorageCompactionResult::SkippedBusy || attempts == 2 {
-            return QuiescedCompaction {
-                result,
-                attempts,
-                elapsed,
-            };
+        QuiescedCompaction {
+            result,
+            elapsed: started.elapsed(),
         }
+    };
+    let first = attempt();
+    let barrier_overlapped = first.result == LocalStorageCompactionResult::SkippedBusy
+        && engine
+            .local_storage_diagnostics()
+            .expect("read compaction skip reason")
+            .expect("local redb diagnostics are available")
+            .last_compaction_skip_reason
+            == Some(LocalStorageCompactionSkipReason::DatabaseLockContended);
+    if barrier_overlapped {
+        attempt()
+    } else {
+        first
     }
 }
 

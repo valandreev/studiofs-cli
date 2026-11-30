@@ -1310,9 +1310,10 @@ fn local_storage_compaction_records_database_lock_contention_reason() {
 }
 
 /// The relaxed-durability barrier holds the shared database lock, so an
-/// explicit compaction that overlaps it is skipped; `sync_local_metadata`
-/// serializes behind that barrier, after which compaction is uncontended.
-/// `compact_local_storage_quiesced` relies on both halves.
+/// explicit compaction that overlaps it is skipped as lock contention.
+/// `compact_local_storage_quiesced`, started while that barrier is still
+/// paused, then compacts on its first attempt: its sync must queue behind the
+/// barrier on the write-transaction mutex before it compacts.
 #[test]
 fn local_storage_compaction_skips_in_flight_barrier_and_succeeds_after_sync() {
     let dir = studiofs_test_support::workspace_target_tempdir("test-");
@@ -1344,18 +1345,32 @@ fn local_storage_compaction_skips_in_flight_barrier_and_succeeds_after_sync() {
         Some(LocalStorageCompactionSkipReason::DatabaseLockContended)
     );
 
-    let sync_engine = Arc::clone(&engine);
-    let sync = thread::spawn(move || sync_engine.sync_local_metadata());
+    let attempts_before = engine
+        .local_storage_diagnostics()
+        .unwrap()
+        .expect("redb diagnostics are available")
+        .compaction_attempts;
+    let compact_engine = Arc::clone(&engine);
+    let compaction = thread::spawn(move || compact_local_storage_quiesced(&compact_engine));
     resume_tx
         .send(())
         .expect("metadata barrier should remain paused until resumed");
     barrier.join().unwrap().unwrap();
-    sync.join().unwrap().unwrap();
+    let compaction = compaction.join().unwrap();
 
     assert!(matches!(
-        engine.compact_local_storage().unwrap(),
+        compaction.result,
         LocalStorageCompactionResult::Compacted | LocalStorageCompactionResult::NoWork
     ));
+    assert_eq!(
+        engine
+            .local_storage_diagnostics()
+            .unwrap()
+            .expect("redb diagnostics are available")
+            .compaction_attempts,
+        attempts_before + 1,
+        "the quiesced compaction must not need its lock-contention retry"
+    );
 }
 
 #[test]
