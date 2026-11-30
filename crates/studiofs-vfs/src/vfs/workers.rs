@@ -3878,10 +3878,22 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(backend.scrub_index().scrub_cursor().unwrap().completed_ms > 0);
+            // Inspect the index and payload files directly so foreground `get()`
+            // does not enqueue an async access-order touch that races with the
+            // next scrub pass's ObservedPayload check.
             for id in 1..=3 {
-                assert_eq!(backend.get(id).unwrap(), original);
+                let entry = backend.scrub_index().get_entry(id).unwrap().unwrap();
+                assert!(entry.xxh64.is_some());
+                assert_eq!(
+                    std::fs::read(layout.payload_object_path(id)).unwrap(),
+                    original.as_ref()
+                );
             }
-            assert_eq!(backend.get(4).unwrap().as_ref(), b"local only");
+            assert!(backend.scrub_index().get_entry(4).unwrap().is_some());
+            assert_eq!(
+                std::fs::read(layout.payload_object_path(4)).unwrap(),
+                b"local only"
+            );
             let stats = vfs.cache_scrub_snapshot().unwrap();
             assert_eq!(stats.cache_scrub_checked, 3);
             assert_eq!(
