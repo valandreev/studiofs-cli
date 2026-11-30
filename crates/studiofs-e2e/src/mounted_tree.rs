@@ -20,7 +20,7 @@ const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 const READ_BUFFER_BYTES: usize = 64 * 1024;
 /// Maximum wall time for a single mounted tree snapshot attempt.
 // Cold reads include cache/index commits that can wait for the local disk journal.
-const SNAPSHOT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const SNAPSHOT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Extra time a timed-out attempt gets to finish, separating a stall from a hang in diagnostics.
 const SNAPSHOT_TIMEOUT_DIAGNOSTIC_GRACE: Duration = Duration::from_secs(5);
 /// Finished snapshot steps at least this slow are listed in timeout diagnostics.
@@ -38,12 +38,20 @@ pub struct ClientMount {
 /// Controls how mounted tree entries are captured.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MountedTreeSnapshotOptions {
+    excluded_paths: Vec<String>,
     metadata_only_prefixes: Vec<String>,
     file_only_directories: Vec<String>,
     directory_only_directories: Vec<String>,
 }
 
 impl MountedTreeSnapshotOptions {
+    /// Skips a mount-relative path and its descendants during snapshot collection.
+    #[must_use]
+    pub fn with_excluded_path(mut self, path: impl Into<String>) -> Self {
+        self.excluded_paths.push(path.into());
+        self
+    }
+
     /// Skips size and checksum reads for regular files at or below `prefix`.
     #[must_use]
     pub fn with_metadata_only_prefix(mut self, prefix: impl Into<String>) -> Self {
@@ -562,6 +570,9 @@ fn scan_dir(
     for child in children {
         let path = child.path();
         let relative_path = relative_path(root, &path)?;
+        if options.excluded_paths.contains(&relative_path) {
+            continue;
+        }
         if file_only_directory {
             entries.push(TreeEntry {
                 path: relative_path,

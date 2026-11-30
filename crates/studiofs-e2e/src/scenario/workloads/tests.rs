@@ -505,6 +505,16 @@ impl RustfsOutageDriver for RecordingRustfsOutageDriver {
 struct RecordingCrashRestartDriver {
     clients: Vec<ClientSpec>,
     actions: RefCell<Vec<String>>,
+    stopped_publication_services: Vec<String>,
+    offline_remounted: bool,
+    publication_start_fails: bool,
+    offline_remount_fails: bool,
+    postgres_stop_fails: bool,
+    drop_pending_object: bool,
+    unreadable_unfsynced_write: bool,
+    change_replayed_upload_bytes: bool,
+    duplicate_replayed_upload_completion: bool,
+    lose_unfsynced_write: bool,
     corrupt_local_on_remount: bool,
     corrupt_converged_payload_after_remount: bool,
     remove_local_on_remount: bool,
@@ -517,6 +527,16 @@ impl RecordingCrashRestartDriver {
         Self {
             clients,
             actions: RefCell::new(Vec::new()),
+            stopped_publication_services: Vec::new(),
+            offline_remounted: false,
+            publication_start_fails: false,
+            offline_remount_fails: false,
+            postgres_stop_fails: false,
+            drop_pending_object: false,
+            unreadable_unfsynced_write: false,
+            change_replayed_upload_bytes: false,
+            duplicate_replayed_upload_completion: false,
+            lose_unfsynced_write: false,
             corrupt_local_on_remount: false,
             corrupt_converged_payload_after_remount: false,
             remove_local_on_remount: false,
@@ -600,8 +620,27 @@ impl CrashRestartDriver for RecordingCrashRestartDriver {
         Ok(())
     }
 
-    fn remount(&mut self, client: &str) -> Result<(), ScenarioError> {
+    fn remount(&mut self, client: &str, offline: bool) -> Result<(), ScenarioError> {
+        assert_eq!(offline, !self.stopped_publication_services.is_empty());
+        self.offline_remounted = offline;
         self.actions.borrow_mut().push(format!("remount_{client}"));
+        if offline && self.offline_remount_fails {
+            return Err(std::io::Error::other("injected offline remount failure").into());
+        }
+        if !offline && self.unreadable_unfsynced_write {
+            let path = self.clients[0]
+                .mount_point
+                .join(CRASH_RESTART_WITHOUT_FSYNC);
+            std::fs::remove_file(&path)?;
+            std::fs::create_dir(path)?;
+        }
+        if !offline && self.lose_unfsynced_write {
+            std::fs::remove_file(
+                self.clients[0]
+                    .mount_point
+                    .join(CRASH_RESTART_WITHOUT_FSYNC),
+            )?;
+        }
         if self.corrupt_local_on_remount {
             let client = self
                 .clients
@@ -609,9 +648,11 @@ impl CrashRestartDriver for RecordingCrashRestartDriver {
                 .find(|candidate| candidate.name == client)
                 .expect("recording driver client exists");
             std::fs::write(
-                client
-                    .mount_point
-                    .join(CRASH_RESTART_LOCAL_DURABLE_FILE_NAME),
+                client.mount_point.join(if offline {
+                    CRASH_RESTART_BEFORE_PUBLICATION_FILE_NAME
+                } else {
+                    CRASH_RESTART_LOCAL_DURABLE_FILE_NAME
+                }),
                 b"corrupted payload after restart\n",
             )?;
         }
@@ -640,6 +681,7 @@ impl CrashRestartDriver for RecordingCrashRestartDriver {
             for relative_path in [
                 CRASH_RESTART_LOCAL_DURABLE_FILE_NAME,
                 CRASH_RESTART_BEFORE_PUBLICATION_FILE_NAME,
+                CRASH_RESTART_WITHOUT_FSYNC,
             ] {
                 let source = crashed.mount_point.join(relative_path);
                 if let Ok(payload) = std::fs::read(source) {
@@ -650,6 +692,80 @@ impl CrashRestartDriver for RecordingCrashRestartDriver {
             }
         }
         Ok(())
+    }
+
+    fn stop_publication_service(&mut self, service: &str) -> Result<(), ScenarioError> {
+        self.actions.borrow_mut().push(format!("{service}_stop"));
+        if service == POSTGRES_SERVICE_NAME && self.postgres_stop_fails {
+            return Err(std::io::Error::other("injected PostgreSQL stop failure").into());
+        }
+        assert!(
+            !self.clients[0]
+                .mount_point
+                .join(CRASH_RESTART_BEFORE_PUBLICATION_FILE_NAME)
+                .exists()
+        );
+        self.stopped_publication_services.push(service.to_string());
+        Ok(())
+    }
+
+    fn start_publication_service(&mut self, service: &str) -> Result<(), ScenarioError> {
+        self.actions.borrow_mut().push(format!("{service}_start"));
+        if self.publication_start_fails {
+            return Err(std::io::Error::other("injected publication start failure").into());
+        }
+        self.stopped_publication_services
+            .retain(|stopped| stopped != service);
+        Ok(())
+    }
+
+    fn runtime_snapshot(
+        &self,
+        _client: &str,
+        _timeout: Duration,
+    ) -> Result<serde_json::Value, ScenarioError> {
+        let mut actions = self.actions.borrow_mut();
+        let file = self.clients[0]
+            .mount_point
+            .join(CRASH_RESTART_BEFORE_PUBLICATION_FILE_NAME);
+        let len = match std::fs::metadata(file) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error.into()),
+        };
+        let block_size = u64::from(studiofs_meta::schema::DEFAULT_BLOCK_SIZE);
+        let count = len.div_ceil(block_size);
+        let (pending, completed, state) = if self.stopped_publication_services.is_empty() {
+            actions.push("snapshot_online".to_string());
+            let duplicate = u64::from(len > 0 && self.duplicate_replayed_upload_completion);
+            ((0, 0), (count + duplicate, len), "safe")
+        } else {
+            actions.push("snapshot_offline".to_string());
+            let pending = if self.drop_pending_object && !self.offline_remounted {
+                (count - 1, (count - 1) * block_size)
+            } else {
+                (
+                    count,
+                    len + u64::from(self.offline_remounted && self.change_replayed_upload_bytes),
+                )
+            };
+            (pending, (0, 0), "syncing")
+        };
+        Ok(serde_json::json!({
+            "upload": {
+                "pending_uploads": pending.0,
+                "pending_upload_bytes": pending.1,
+                "completed_uploads": completed.0,
+                "completed_upload_bytes": completed.1,
+                "active_uploads": 0
+            },
+            "sync_safety": {"state": state, "generation": 1 + u64::from(len > 0)},
+            "zeroio": {"startup_replay": {
+                "replay_failures": 0,
+                "quarantined_inodes": 0,
+                "orphan_dirty_payloads_removed": 0
+            }}
+        }))
     }
 
     fn before_peer_convergence_wait(

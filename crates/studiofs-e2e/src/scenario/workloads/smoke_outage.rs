@@ -314,10 +314,10 @@ impl Scenario for MountedClientCrashRestartRecovery {
         let Some(config) = &context.client_controller_config else {
             return Err(ScenarioError::MissingComposeInfrastructure);
         };
-        let mut driver = RealCrashRestartDriver(MultiClientController::new(
-            config.clone(),
-            SystemClientProcessExecutor,
-        ));
+        let mut driver = RealCrashRestartDriver {
+            controller: MultiClientController::new(config.clone(), SystemClientProcessExecutor),
+            compose: compose_control_from_manifest(context)?,
+        };
         run_crash_restart_with_driver(
             context,
             &mut driver,
@@ -1271,7 +1271,14 @@ pub(in crate::scenario) trait CrashRestartDriver {
     fn mount_all(&mut self) -> Result<(), ScenarioError>;
     fn clients(&self) -> Vec<ClientSpec>;
     fn force_kill(&mut self, client: &str) -> Result<(), ScenarioError>;
-    fn remount(&mut self, client: &str) -> Result<(), ScenarioError>;
+    fn remount(&mut self, client: &str, offline: bool) -> Result<(), ScenarioError>;
+    fn stop_publication_service(&mut self, service: &str) -> Result<(), ScenarioError>;
+    fn start_publication_service(&mut self, service: &str) -> Result<(), ScenarioError>;
+    fn runtime_snapshot(
+        &self,
+        client: &str,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, ScenarioError>;
     fn before_peer_convergence_wait(
         &mut self,
         _client: &str,
@@ -1282,38 +1289,65 @@ pub(in crate::scenario) trait CrashRestartDriver {
     fn unmount_all(&mut self) -> Result<(), ScenarioError>;
 }
 
-pub(in crate::scenario) struct RealCrashRestartDriver(
-    MultiClientController<SystemClientProcessExecutor>,
-);
+pub(in crate::scenario) struct RealCrashRestartDriver {
+    controller: MultiClientController<SystemClientProcessExecutor>,
+    compose: ComposeServiceControl,
+}
 
 impl CrashRestartDriver for RealCrashRestartDriver {
     fn bootstrap_volume(
         &mut self,
         options: VolumeBootstrapOptions,
     ) -> Result<VolumeBootstrapSummary, ScenarioError> {
-        Ok(self.0.bootstrap_volume(options)?)
+        Ok(self.controller.bootstrap_volume(options)?)
     }
 
     fn mount_all(&mut self) -> Result<(), ScenarioError> {
-        Ok(self.0.mount_all()?)
+        Ok(self.controller.mount_all()?)
     }
 
     fn clients(&self) -> Vec<ClientSpec> {
-        self.0.clients().into_iter().cloned().collect()
+        self.controller.clients().into_iter().cloned().collect()
     }
 
     fn force_kill(&mut self, client: &str) -> Result<(), ScenarioError> {
-        Ok(self.0.force_kill(client)?)
+        Ok(self.controller.force_kill(client)?)
     }
 
-    fn remount(&mut self, client: &str) -> Result<(), ScenarioError> {
-        Ok(self.0.remount(client)?)
+    fn remount(&mut self, client: &str, offline: bool) -> Result<(), ScenarioError> {
+        if offline {
+            self.controller.remount_until_lifecycle_ready(client)?;
+        } else {
+            self.controller.remount(client)?;
+        }
+        Ok(())
+    }
+
+    fn stop_publication_service(&mut self, service: &str) -> Result<(), ScenarioError> {
+        Ok(self.compose.stop_service(service, &SystemCommandExecutor)?)
+    }
+
+    fn start_publication_service(&mut self, service: &str) -> Result<(), ScenarioError> {
+        Ok(self
+            .compose
+            .start_service(service, &SystemCommandExecutor)?)
+    }
+
+    fn runtime_snapshot(
+        &self,
+        client: &str,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, ScenarioError> {
+        Ok(self
+            .controller
+            .runtime_snapshot_with_timeout(client, timeout)?)
     }
 
     fn unmount_all(&mut self) -> Result<(), ScenarioError> {
-        Ok(self.0.unmount_all()?)
+        Ok(self.controller.unmount_all()?)
     }
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::scenario) enum CrashRestartMode {
@@ -1344,23 +1378,6 @@ pub(in crate::scenario) struct CrashRestartModeSummary {
 pub(in crate::scenario) enum CrashRestartRecoveryOutcome {
     RecoverableWriterState,
     UnrecoverableLoss,
-}
-
-pub(in crate::scenario) enum CrashRestartRecoveredPayload {
-    Recovered(Vec<u8>),
-    UnrecoverableLoss { detail: String },
-}
-
-pub(in crate::scenario) enum CrashRestartOutcomeDraft {
-    Recovered {
-        local_read_payload: Vec<u8>,
-        local_read_checksum_sha256: String,
-        peer_visible_before_convergence: Option<String>,
-    },
-    UnrecoverableLoss {
-        detail: String,
-        peer_visible_before_convergence: Option<String>,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1412,14 +1429,19 @@ pub(in crate::scenario) fn run_crash_restart_body(
         });
     }
 
+    // A payload longer than a block exercises recovery of multiple payload entries.
+    let mut unpublished_payload = vec![0x6a; studiofs_meta::schema::DEFAULT_BLOCK_SIZE as usize];
+    unpublished_payload
+        .extend_from_slice(b"tail of unpublished payload before remote publication\n");
+    // Finish measuring offline uploads before the unfsynced probe can submit any uploads.
     let modes = vec![
         run_crash_restart_mode(
             context,
             driver,
             &clients,
-            CrashRestartMode::AfterLocalDurabilityBoundary,
-            CRASH_RESTART_LOCAL_DURABLE_FILE_NAME,
-            b"accepted local durable payload before abrupt crash\n",
+            CrashRestartMode::BeforeRemotePublicationCompletes,
+            CRASH_RESTART_BEFORE_PUBLICATION_FILE_NAME,
+            &unpublished_payload,
             convergence_timeout,
             poll_interval,
         )?,
@@ -1427,9 +1449,9 @@ pub(in crate::scenario) fn run_crash_restart_body(
             context,
             driver,
             &clients,
-            CrashRestartMode::BeforeRemotePublicationCompletes,
-            CRASH_RESTART_BEFORE_PUBLICATION_FILE_NAME,
-            b"accepted local payload killed before remote publication completes\n",
+            CrashRestartMode::AfterLocalDurabilityBoundary,
+            CRASH_RESTART_LOCAL_DURABLE_FILE_NAME,
+            b"accepted local durable payload before abrupt crash\n",
             convergence_timeout,
             poll_interval,
         )?,
@@ -1445,6 +1467,17 @@ pub(in crate::scenario) fn run_crash_restart_body(
     Ok(summary)
 }
 
+pub(in crate::scenario) const CRASH_RESTART_WITHOUT_FSYNC: &str =
+    "studiofs-e2e-crash-without-fsync.txt";
+const CRASH_RESTART_WITHOUT_FSYNC_PAYLOAD: &[u8] = b"closed without requesting strict fsync\n";
+
+#[derive(Debug)]
+struct CrashRestartUploadState {
+    pending: (u64, u64),
+    completed: (u64, u64),
+    journal_end: u64,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::scenario) fn run_crash_restart_mode(
     context: &ScenarioContext,
@@ -1457,139 +1490,353 @@ pub(in crate::scenario) fn run_crash_restart_mode(
     poll_interval: Duration,
 ) -> Result<CrashRestartModeSummary, ScenarioError> {
     let crashed = &clients[0];
-    write_local_durable_payload(crashed.mount_point.join(relative_path), payload)?;
-    let restart_started = Instant::now();
-    driver.force_kill(&crashed.name)?;
-    driver.remount(&crashed.name)?;
-    let recovered_payload = read_crash_restart_recovered_payload(crashed, relative_path)?;
+    let peer = &clients[1];
+    let offline = mode == CrashRestartMode::BeforeRemotePublicationCompletes;
     let intended_checksum_sha256 = bytes_sha256(payload);
-    let restart_elapsed_ms = restart_started.elapsed().as_millis();
+    let validation_dir = context
+        .scenario_dir
+        .join(format!("validation-{}", crash_restart_mode_slug(mode)));
+    fs::create_dir_all(&validation_dir)?;
+
+    let expected_uploads = (
+        (payload.len() as u64).div_ceil(u64::from(studiofs_meta::schema::DEFAULT_BLOCK_SIZE)),
+        payload.len() as u64,
+    );
+    let mut services_to_restore = Vec::new();
+    let recovery = (|| {
+        let backlog = if offline {
+            let baseline = wait_for_crash_restart_upload_state(
+                driver,
+                crashed,
+                &validation_dir,
+                "before-outage",
+                (0, 0),
+                convergence_timeout,
+                poll_interval,
+            )?;
+            for service in [RUSTFS_SERVICE_NAME, POSTGRES_SERVICE_NAME] {
+                // A stop can change the service state even when it returns an error.
+                services_to_restore.push(service);
+                driver.stop_publication_service(service)?;
+            }
+            write_unpublished_crash_restart_payload(
+                crashed.mount_point.join(relative_path),
+                payload,
+            )?;
+
+            let backlog = wait_for_crash_restart_upload_state(
+                driver,
+                crashed,
+                &validation_dir,
+                "before-kill",
+                expected_uploads,
+                convergence_timeout,
+                poll_interval,
+            )?;
+            if backlog.journal_end <= baseline.journal_end {
+                return Err(io::Error::other(
+                    "unpublished mutation did not advance the local journal",
+                )
+                .into());
+            }
+            Some(backlog)
+        } else {
+            write_local_durable_payload(crashed.mount_point.join(relative_path), payload)?;
+            bounded_mounted_write(
+                crashed.mount_point.join(CRASH_RESTART_WITHOUT_FSYNC),
+                CRASH_RESTART_WITHOUT_FSYNC_PAYLOAD.to_vec(),
+                "write and close without fsync",
+                MOUNTED_WRITE_READBACK_TIMEOUT,
+            )?;
+            None
+        };
+
+        let restart_started = Instant::now();
+        driver.force_kill(&crashed.name)?;
+        driver.remount(&crashed.name, offline)?;
+        let restart_elapsed_ms = restart_started.elapsed().as_millis();
+
+        let checksum = verify_crash_restart_checksum(
+            crashed,
+            relative_path,
+            &intended_checksum_sha256,
+            "recovered writer",
+        )?;
+        let recovered_backlog = if let Some(backlog) = backlog {
+            let recovered = wait_for_crash_restart_upload_state(
+                driver,
+                crashed,
+                &validation_dir,
+                "offline-after-remount",
+                expected_uploads,
+                convergence_timeout,
+                poll_interval,
+            )?;
+            if recovered.journal_end < backlog.journal_end {
+                return Err(io::Error::other(format!(
+                    "journal regressed across offline restart: {backlog:?} -> {recovered:?}"
+                ))
+                .into());
+            }
+            let staging = Path::new(relative_path).with_extension("pending");
+            let staging = staging.to_string_lossy();
+            if read_peer_checksum(crashed, &staging)?.is_some()
+                || read_peer_checksum(peer, relative_path)?.is_some()
+                || read_peer_checksum(peer, &staging)?.is_some()
+            {
+                return Err(io::Error::other(format!(
+                    "unexpected offline namespace entry for {relative_path} or {staging}"
+                ))
+                .into());
+            }
+            Some(recovered)
+        } else {
+            let (checksum, read_error) =
+                match read_peer_checksum(crashed, CRASH_RESTART_WITHOUT_FSYNC) {
+                    Ok(checksum) => (checksum, None),
+                    Err(error) => (None, Some(error.to_string())),
+                };
+            fs::write(
+                validation_dir.join("before-fsync-observation.json"),
+                serde_json::to_vec_pretty(&json!({
+                    "relative_path": CRASH_RESTART_WITHOUT_FSYNC,
+                    "operation": "write_and_close_without_fsync",
+                    "intended_checksum_sha256": bytes_sha256(CRASH_RESTART_WITHOUT_FSYNC_PAYLOAD),
+                    "recovered_checksum_sha256": checksum,
+                    "read_error": read_error,
+                }))?,
+            )?;
+            None
+        };
+        Ok::<_, ScenarioError>((restart_elapsed_ms, checksum, recovered_backlog))
+    })();
+    let restore_errors = services_to_restore
+        .into_iter()
+        .filter_map(|service| {
+            driver
+                .start_publication_service(service)
+                .err()
+                .map(|error| format!("{service}: {error}"))
+        })
+        .collect::<Vec<_>>();
+    let (restart_elapsed_ms, local_read_checksum_sha256, recovered_backlog) = match recovery {
+        Err(primary) if !restore_errors.is_empty() => {
+            return Err(ScenarioError::CrashRestartRestoreAfterFailure {
+                primary: primary.to_string(),
+                restore: restore_errors.join("; "),
+            });
+        }
+        _ if !restore_errors.is_empty() => {
+            return Err(io::Error::other(format!(
+                "could not restore publication services: {}",
+                restore_errors.join("; ")
+            ))
+            .into());
+        }
+        result => result?,
+    };
 
     let convergence_started = Instant::now();
     let mounts = clients
         .iter()
         .map(|client| ClientMount::new(client.name.clone(), client.mount_point.clone()))
         .collect::<Vec<_>>();
-    let validation_dir = context
-        .scenario_dir
-        .join(format!("validation-{}", crash_restart_mode_slug(mode)));
-
-    let outcome = match recovered_payload {
-        CrashRestartRecoveredPayload::Recovered(local_read_payload) => {
-            let local_read_checksum_sha256 = bytes_sha256(&local_read_payload);
-            let peer_visible_before_convergence =
-                if mode == CrashRestartMode::BeforeRemotePublicationCompletes {
-                    read_peer_checksum(&clients[1], relative_path)?
-                        .filter(|checksum| checksum == &local_read_checksum_sha256)
-                } else {
-                    None
-                };
-
-            CrashRestartOutcomeDraft::Recovered {
-                local_read_payload,
-                local_read_checksum_sha256,
-                peer_visible_before_convergence,
-            }
-        }
-        CrashRestartRecoveredPayload::UnrecoverableLoss { detail } => {
-            let peer_visible_before_convergence =
-                if mode == CrashRestartMode::BeforeRemotePublicationCompletes {
-                    read_peer_checksum(&clients[1], relative_path)?
-                } else {
-                    None
-                };
-            CrashRestartOutcomeDraft::UnrecoverableLoss {
-                detail,
-                peer_visible_before_convergence,
-            }
-        }
-    };
-
     driver.before_peer_convergence_wait(&crashed.name, relative_path)?;
-
-    let convergence =
-        wait_for_convergence(&mounts, validation_dir, convergence_timeout, poll_interval)
-            .map_err(|error| crash_restart_convergence_error(relative_path, error))?;
+    let convergence = wait_for_convergence_with_options(
+        &mounts,
+        &validation_dir,
+        convergence_timeout,
+        poll_interval,
+        crate::mounted_tree::SNAPSHOT_ATTEMPT_TIMEOUT,
+        &MountedTreeSnapshotOptions::default().with_excluded_path(CRASH_RESTART_WITHOUT_FSYNC),
+    )
+    .map_err(|error| crash_restart_convergence_error(relative_path, error))?;
     let convergence_elapsed_ms = convergence_started.elapsed().as_millis();
 
-    let summary = match outcome {
-        CrashRestartOutcomeDraft::Recovered {
-            local_read_payload,
-            local_read_checksum_sha256,
-            peer_visible_before_convergence,
-        } => {
-            let final_path = clients[1].mount_point.join(relative_path);
-            let final_payload = bounded_mounted_read(
-                final_path.clone(),
-                format!("crash restart final read {}", final_path.display()),
-                MOUNTED_WRITE_READBACK_TIMEOUT,
-            )?;
-            let final_checksum_sha256 = bytes_sha256(&final_payload);
-            CrashRestartModeSummary {
-                mode,
-                restarted_client: crashed.name.clone(),
-                restart_client_root: crashed.client_root.display().to_string(),
-                relative_path: relative_path.to_string(),
-                bytes: local_read_payload.len(),
-                local_read_checksum_sha256: Some(local_read_checksum_sha256),
-                peer_visible_before_convergence,
-                final_checksum_sha256: Some(final_checksum_sha256),
-                restart_elapsed_ms,
-                convergence_elapsed_ms,
-                intended_checksum_sha256,
-                recovery_outcome: CrashRestartRecoveryOutcome::RecoverableWriterState,
-                recovery_detail: None,
-                final_validator: convergence.comparison,
+    let final_checksum_sha256 = verify_crash_restart_checksum(
+        peer,
+        relative_path,
+        &intended_checksum_sha256,
+        "final peer",
+    )?;
+    if let Some(recovered_backlog) = recovered_backlog {
+        let staging = Path::new(relative_path).with_extension("pending");
+        for client in clients {
+            if read_peer_checksum(client, &staging.to_string_lossy())?.is_some() {
+                return Err(io::Error::other(format!(
+                    "{} still exposes the renamed source {}",
+                    client.name,
+                    staging.display()
+                ))
+                .into());
             }
         }
-        CrashRestartOutcomeDraft::UnrecoverableLoss {
-            detail,
-            peer_visible_before_convergence,
-        } => {
-            let final_checksum_sha256 = read_peer_checksum(&clients[1], relative_path)?;
-
-            CrashRestartModeSummary {
-                mode,
-                restarted_client: crashed.name.clone(),
-                restart_client_root: crashed.client_root.display().to_string(),
-                relative_path: relative_path.to_string(),
-                bytes: 0,
-                local_read_checksum_sha256: None,
-                peer_visible_before_convergence,
-                final_checksum_sha256,
-                restart_elapsed_ms,
-                convergence_elapsed_ms,
-                intended_checksum_sha256,
-                recovery_outcome: CrashRestartRecoveryOutcome::UnrecoverableLoss,
-                recovery_detail: Some(detail),
-                final_validator: convergence.comparison,
-            }
+        let settled = wait_for_crash_restart_upload_state(
+            driver,
+            crashed,
+            &validation_dir,
+            "after-convergence",
+            (0, 0),
+            convergence_timeout,
+            poll_interval,
+        )?;
+        let completed_delta = (
+            settled
+                .completed
+                .0
+                .checked_sub(recovered_backlog.completed.0),
+            settled
+                .completed
+                .1
+                .checked_sub(recovered_backlog.completed.1),
+        );
+        if completed_delta != (Some(expected_uploads.0), Some(expected_uploads.1))
+            || settled.journal_end < recovered_backlog.journal_end
+        {
+            return Err(io::Error::other(format!(
+                "publication accounting did not settle the recovered uploads: {recovered_backlog:?} -> {settled:?}"
+            )).into());
         }
+    }
+    let summary = CrashRestartModeSummary {
+        mode,
+        restarted_client: crashed.name.clone(),
+        restart_client_root: crashed.client_root.display().to_string(),
+        relative_path: relative_path.to_string(),
+        bytes: payload.len(),
+        local_read_checksum_sha256: Some(local_read_checksum_sha256),
+        peer_visible_before_convergence: None,
+        final_checksum_sha256: Some(final_checksum_sha256),
+        restart_elapsed_ms,
+        convergence_elapsed_ms,
+        intended_checksum_sha256,
+        recovery_outcome: CrashRestartRecoveryOutcome::RecoverableWriterState,
+        recovery_detail: None,
+        final_validator: convergence.comparison,
     };
     write_crash_restart_operation(context, &summary)?;
     Ok(summary)
 }
 
-pub(in crate::scenario) fn read_crash_restart_recovered_payload(
-    client: &ClientSpec,
-    relative_path: &str,
-) -> Result<CrashRestartRecoveredPayload, ScenarioError> {
-    let path = client.mount_point.join(relative_path);
-    match bounded_mounted_read(
-        path.clone(),
-        format!("crash restart recovered read {}", path.display()),
+fn write_unpublished_crash_restart_payload(
+    path: PathBuf,
+    payload: &[u8],
+) -> Result<(), ScenarioError> {
+    let payload = payload.to_vec();
+    run_bounded_mounted_io(
+        "write, rename and synchronize unpublished payload",
         MOUNTED_WRITE_READBACK_TIMEOUT,
-    ) {
-        Ok(payload) => Ok(CrashRestartRecoveredPayload::Recovered(payload)),
-        Err(ScenarioError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(CrashRestartRecoveredPayload::UnrecoverableLoss {
-                detail: format!(
-                    "{} could not read recovered bytes for {relative_path} after restart",
+        move || {
+            let staging = path.with_extension("pending");
+            let mut file = mounted_write_barrier_open_options()
+                .create_new(true)
+                .open(&staging)?;
+            #[cfg(windows)]
+            {
+                // WinFSP FlushFileBuffers is volatile. Write the final block after rename
+                // to durably commit the new name without replacing an already queued block.
+                let block_size = studiofs_meta::schema::DEFAULT_BLOCK_SIZE as usize;
+                let tail_start = payload.len().saturating_sub(1) / block_size * block_size;
+                let (staged, tail) = payload.split_at(tail_start);
+                file.write_all(staged)?;
+                fs::rename(&staging, &path)?;
+                file.write_all(tail)
+            }
+            #[cfg(not(windows))]
+            {
+                file.write_all(&payload)?;
+                fs::rename(&staging, &path)?;
+                file.sync_all()
+            }
+        },
+    )
+}
+
+fn wait_for_crash_restart_upload_state(
+    driver: &dyn CrashRestartDriver,
+    client: &ClientSpec,
+    artifact_dir: &Path,
+    phase: &str,
+    expected_pending: (u64, u64),
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<CrashRestartUploadState, ScenarioError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "{phase}: {} did not reach expected upload state, pending={expected_pending:?}",
                     client.name
                 ),
-            })
+            )
+            .into());
         }
-        Err(error) => Err(error),
+        let snapshot =
+            driver.runtime_snapshot(&client.name, remaining.min(Duration::from_secs(15)))?;
+        fs::write(
+            artifact_dir.join(format!("{phase}-runtime.json")),
+            serde_json::to_vec_pretty(&snapshot)?,
+        )?;
+        let upload = &snapshot["upload"];
+        let sync = &snapshot["sync_safety"];
+        let number = |value: &serde_json::Value, key: &str| {
+            value[key]
+                .as_u64()
+                .ok_or_else(|| io::Error::other(format!("{phase}: missing runtime counter {key}")))
+        };
+        let state = CrashRestartUploadState {
+            pending: (
+                number(upload, "pending_uploads")?,
+                number(upload, "pending_upload_bytes")?,
+            ),
+            completed: (
+                number(upload, "completed_uploads")?,
+                number(upload, "completed_upload_bytes")?,
+            ),
+            journal_end: number(sync, "generation")?,
+        };
+        let observed = state.pending == expected_pending
+            && (expected_pending != (0, 0)
+                || (upload["active_uploads"] == 0 && sync["state"] == "safe"));
+        if observed {
+            if phase == "offline-after-remount" {
+                let replay = &snapshot["zeroio"]["startup_replay"];
+                for key in [
+                    "replay_failures",
+                    "quarantined_inodes",
+                    "orphan_dirty_payloads_removed",
+                ] {
+                    if number(replay, key)? != 0 {
+                        return Err(io::Error::other(format!(
+                            "{phase}: unexpectedly observed {key}={}",
+                            replay[key]
+                        ))
+                        .into());
+                    }
+                }
+            }
+            return Ok(state);
+        }
+        thread::sleep(poll_interval.min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+fn verify_crash_restart_checksum(
+    client: &ClientSpec,
+    relative_path: &str,
+    expected: &str,
+    phase: &str,
+) -> Result<String, ScenarioError> {
+    let observed = read_peer_checksum(client, relative_path)?;
+    match observed {
+        Some(checksum) if checksum == expected => Ok(checksum),
+        _ => Err(io::Error::other(format!(
+            "{phase} {} has wrong bytes at {relative_path}: expected SHA-256 {expected}, observed {observed:?}",
+            client.name
+        )).into()),
     }
 }
 

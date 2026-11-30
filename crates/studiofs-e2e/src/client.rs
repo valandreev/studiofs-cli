@@ -1255,6 +1255,22 @@ impl<E: ClientProcessExecutor> MultiClientController<E> {
 
     /// Cleans up stale mount artifacts and remounts a named client.
     pub fn remount(&mut self, client: &str) -> Result<(), ClientControllerError> {
+        self.remount_with_readiness(client, true)
+    }
+
+    /// Remounts a client without waiting for remote write authority.
+    pub(crate) fn remount_until_lifecycle_ready(
+        &mut self,
+        client: &str,
+    ) -> Result<(), ClientControllerError> {
+        self.remount_with_readiness(client, false)
+    }
+
+    fn remount_with_readiness(
+        &mut self,
+        client: &str,
+        require_writable: bool,
+    ) -> Result<(), ClientControllerError> {
         let index = self.client_index(client)?;
         #[cfg(target_os = "macos")]
         if self.clients[index].spec.state != ClientLifecycleState::Killed {
@@ -1267,14 +1283,14 @@ impl<E: ClientProcessExecutor> MultiClientController<E> {
             .cleanup_stale_mount_before_remount(&self.mount_command(index)?)?;
         #[cfg(not(target_os = "macos"))]
         {
-            self.mount_index(index, true)
+            self.mount_index(index, require_writable)
         }
         #[cfg(target_os = "macos")]
         {
             let was_killed = self.clients[index].spec.state == ClientLifecycleState::Killed;
             let retry_deadline = Instant::now() + self.config.mount_exit_timeout;
             loop {
-                let result = self.mount_index(index, true);
+                let result = self.mount_index(index, require_writable);
                 if was_killed
                     && Instant::now() < retry_deadline
                     && matches!(
