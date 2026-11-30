@@ -449,9 +449,6 @@ fn test_read_format_info_readonly_reports_serialization_error() {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn sfs1140_protocol_conflict_stops_writable_open_and_upgrade() {
-    use redb::StorageBackend;
-    use std::ops::Bound::Included;
-
     let dir = studiofs_test_support::workspace_target_tempdir("redb-protocol-");
     let path = dir.path().join("metadata.redb");
     let engine = RedbMetaEngine::open(&path).unwrap();
@@ -459,11 +456,7 @@ fn sfs1140_protocol_conflict_stops_writable_open_and_upgrade() {
     drop(engine);
     let before = std::fs::read(&path).unwrap();
 
-    // redb 5.0.0 locks BASE + 5. Emulate a peer holding the next generation.
-    let next_generation = Included((1 << 62) + 6);
-    let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
-    let holder = redb::backends::FileBackend::new(file);
-    assert!(holder.try_lock_range(next_generation, next_generation).unwrap());
+    let _holder = studiofs_test_support::hold_foreign_redb_lock_protocol(&path).unwrap();
     for error in [
         RedbMetaEngine::read_format_info_readonly(&path).err(),
         RedbMetaEngine::open(&path).err(),
@@ -567,12 +560,16 @@ fn sfs1140_interrupted_writer_requires_repair_from_a_writable_open() {
 
     let dir = studiofs_test_support::workspace_target_tempdir("redb-interrupted-");
     let path = dir.path().join("metadata.redb");
-    let exit = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "redb_engine::tests::sfs1140_interrupted_writer_requires_repair_from_a_writable_open"])
-        .env(CHILD_PATH, &path)
-        .status()
-        .unwrap();
-    assert_eq!(exit.code(), Some(INTERRUPTED));
+    let exit = studiofs_test_support::output_within(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "redb_engine::tests::sfs1140_interrupted_writer_requires_repair_from_a_writable_open",
+            ])
+            .env(CHILD_PATH, &path),
+        std::time::Duration::from_secs(60),
+    );
+    assert_eq!(exit.status.code(), Some(INTERRUPTED));
     let before = std::fs::read(&path).unwrap();
     assert!(matches!(
         RedbMetaEngine::read_upgrade_and_cutover_state_readonly(&path),

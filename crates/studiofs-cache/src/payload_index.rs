@@ -3513,70 +3513,59 @@ mod tests {
         assert_eq!(after.scratch_bytes, 24);
         assert_eq!(after.dirty_bytes, 16);
     }
-}
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
-#[test]
-fn sfs1140_payload_index_preserves_protocol_conflict() {
-    use redb::StorageBackend;
-    use std::ops::Bound::Included;
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn sfs1140_payload_index_preserves_protocol_conflict() {
+        let dir = studiofs_test_support::workspace_target_tempdir("redb-index-protocol-");
+        let path = dir.path().join("index.redb");
+        let writer = CacheIndex::open(&path).unwrap();
+        #[cfg(not(windows))]
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            CacheIndex::open(&path),
+            Err(CacheIndexError::DatabaseBusy)
+        ));
+        assert!(matches!(
+            CacheIndex::read_status(&path),
+            Err(CacheIndexError::DatabaseBusy)
+        ));
+        #[cfg(not(windows))]
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(writer);
 
-    let dir = studiofs_test_support::workspace_target_tempdir("redb-index-protocol-");
-    let path = dir.path().join("index.redb");
-    let writer = CacheIndex::open(&path).unwrap();
-    #[cfg(not(windows))]
-    let before = std::fs::read(&path).unwrap();
-    assert!(matches!(
-        CacheIndex::open(&path),
-        Err(CacheIndexError::DatabaseBusy)
-    ));
-    assert!(matches!(
-        CacheIndex::read_status(&path),
-        Err(CacheIndexError::DatabaseBusy)
-    ));
-    #[cfg(not(windows))]
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    drop(writer);
+        let before = std::fs::read(&path).unwrap();
+        let holder = studiofs_test_support::hold_foreign_redb_lock_protocol(&path).unwrap();
+        assert!(matches!(
+            CacheIndex::read_status(&path),
+            Err(CacheIndexError::LockProtocolMismatch)
+        ));
+        assert!(matches!(
+            CacheIndex::open(&path),
+            Err(CacheIndexError::LockProtocolMismatch)
+        ));
+        assert!(matches!(
+            CacheIndex::upgrade_existing(&path),
+            Err(CacheIndexError::LockProtocolMismatch)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(holder);
 
-    let before = std::fs::read(&path).unwrap();
-    // redb 5.0.0 holds BASE + 5. An incompatible peer holds the next generation.
-    let generation = Included((1 << 62) + 6);
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap();
-    let holder = redb::backends::FileBackend::new(file);
-    assert!(holder.try_lock_range(generation, generation).unwrap());
-    assert!(matches!(
-        CacheIndex::read_status(&path),
-        Err(CacheIndexError::LockProtocolMismatch)
-    ));
-    assert!(matches!(
-        CacheIndex::open(&path),
-        Err(CacheIndexError::LockProtocolMismatch)
-    ));
-    assert!(matches!(
-        CacheIndex::upgrade_existing(&path),
-        Err(CacheIndexError::LockProtocolMismatch)
-    ));
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    drop(holder);
+        assert_eq!(CacheIndex::read_status(&path).unwrap().1, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(CacheIndex::open(&path).unwrap());
+    }
 
-    assert_eq!(CacheIndex::read_status(&path).unwrap().1, 0);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    drop(CacheIndex::open(&path).unwrap());
-}
+    #[test]
+    fn sfs1140_payload_index_open_initializes_a_zero_byte_file() {
+        let dir = studiofs_test_support::workspace_target_tempdir("redb-index-zero-byte-");
+        let path = dir.path().join("index.redb");
+        std::fs::write(&path, b"").unwrap();
+        assert!(CacheIndex::read_status(&path).is_err());
+        assert!(CacheIndex::upgrade_existing(&path).is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
 
-#[test]
-fn sfs1140_payload_index_open_initializes_a_zero_byte_file() {
-    let dir = studiofs_test_support::workspace_target_tempdir("redb-index-zero-byte-");
-    let path = dir.path().join("index.redb");
-    std::fs::write(&path, b"").unwrap();
-    assert!(CacheIndex::read_status(&path).is_err());
-    assert!(CacheIndex::upgrade_existing(&path).is_err());
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
-
-    let index = CacheIndex::open(&path).unwrap();
-    assert_eq!(index.dirty_object_count().unwrap(), 0);
+        let index = CacheIndex::open(&path).unwrap();
+        assert_eq!(index.dirty_object_count().unwrap(), 0);
+    }
 }

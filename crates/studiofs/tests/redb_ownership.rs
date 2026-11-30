@@ -4,6 +4,7 @@
 
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use studiofs_cache::open_local_payload_backend;
 use studiofs_cache::runtime::detect_cache_backends;
@@ -12,17 +13,21 @@ use studiofs_meta::{
     MetaReplication, MetadataConfig, RedbMetaEngine,
 };
 
+/// A probe that blocked on a held lock would otherwise hang the test forever.
+const CLI_DEADLINE: Duration = Duration::from_secs(60);
+
 fn run_cli(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_studiofs"))
-        .args(args)
-        .current_dir(root)
-        .env("STUDIOFS_CLIENT_ROOT", root)
-        .env("HOME", root)
-        .env("USERPROFILE", root)
-        .env_remove("STUDIOFS_DAEMON_LOG_DIR")
-        .env_remove("STUDIOFS_DAEMON_LOG_STEM")
-        .output()
-        .expect("run studiofs")
+    studiofs_test_support::output_within(
+        Command::new(env!("CARGO_BIN_EXE_studiofs"))
+            .args(args)
+            .current_dir(root)
+            .env("STUDIOFS_CLIENT_ROOT", root)
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env_remove("STUDIOFS_DAEMON_LOG_DIR")
+            .env_remove("STUDIOFS_DAEMON_LOG_STEM"),
+        CLI_DEADLINE,
+    )
 }
 
 #[test]

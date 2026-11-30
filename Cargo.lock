@@ -5335,6 +5335,7 @@ dependencies = [
 name = "studiofs-test-support"
 version = "0.2.6"
 dependencies = [
+ "redb 5.0.0",
  "tempfile",
  "tokio",
  "tokio-postgres",

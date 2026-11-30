@@ -768,29 +768,44 @@ fn scan_cache_usage(
         .transpose()
 }
 
-fn read_remote_metadata_size(pg: &studiofs_meta::schema::PostgresConfig) -> Option<u64> {
-    let size = tokio::runtime::Runtime::new().ok().and_then(|runtime| {
-        runtime
-            .block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(10),
-                    super::init::with_postgres_client(&pg.url, |client| async move {
-                        Ok(studiofs_meta::pg_engine::query_remote_metadata_size(
-                            &client,
-                            pg.volume_id,
-                        )
-                        .await?)
-                    }),
+const REMOTE_METADATA_SIZE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Query the persisted PostgreSQL metadata size with a bounded deadline.
+///
+/// Callers must not hold a local redb handle across this call: a mount started
+/// meanwhile must be able to take exclusive ownership of the cache.
+fn read_remote_metadata_size(pg: &studiofs_meta::schema::PostgresConfig) -> anyhow::Result<u64> {
+    crate::runtime_bridge::block_on(async {
+        tokio::time::timeout(
+            REMOTE_METADATA_SIZE_TIMEOUT,
+            super::init::with_postgres_client(&pg.url, |client| async move {
+                Ok(
+                    studiofs_meta::pg_engine::query_remote_metadata_size(&client, pg.volume_id)
+                        .await?,
                 )
-                .await
-            })
-            .ok()?
-            .ok()
-    });
-    if size.is_none() {
-        eprintln!("warning: remote metadata size is unavailable");
-    }
-    size
+            }),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "timed out after {}s",
+                REMOTE_METADATA_SIZE_TIMEOUT.as_secs()
+            )
+        })?
+    })
+}
+
+/// Read the remote size before the long-lived read-only handle is opened. The
+/// format probe releases its shared lock before the network call starts; any
+/// open failure is reported by the main read-only open that follows.
+fn probe_remote_metadata_size(db_path: &Path) -> Option<u64> {
+    let pg = RedbMetaEngine::read_format_info_readonly(db_path)
+        .ok()?
+        .metadata
+        .postgres?;
+    read_remote_metadata_size(&pg)
+        .inspect_err(|error| eprintln!("warning: remote metadata size is unavailable: {error}"))
+        .ok()
 }
 
 pub fn run(
@@ -801,6 +816,7 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let db_path = meta_dir.join(format!("{name}.db"));
 
+    let remote_size = probe_remote_metadata_size(&db_path);
     let local = match RedbMetaEngine::open_read_only(&db_path) {
         Ok(local) => local,
         Err(MetaError::NotFormatted) => {
@@ -924,7 +940,7 @@ pub fn run(
     if let Some(pg) = &format_info.metadata.postgres {
         println!("\n  Meta backend: Postgres");
         println!("  Postgres vol:  {}", pg.volume_id);
-        if let Some(remote_size) = read_remote_metadata_size(pg) {
+        if let Some(remote_size) = remote_size {
             println!("  Postgres size: {}", format_bytes(remote_size));
         } else {
             println!("  Postgres size: unavailable");

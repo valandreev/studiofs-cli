@@ -4,7 +4,7 @@
   "inputs": {
     "lockfile": {
       "path": "Cargo.lock",
-      "sha256": "0294af3eb908977cb027a818b3fb8c9bf04228cbd1b6a8c6d2879ca3b162f394",
+      "sha256": "ad0eb4973cf60fb9d906e5720c18a9c2ef344a72c88827183a0570969506268b",
       "sha256_input": "LF-normalized bytes"
     },
     "metadata_snapshot": {
@@ -45092,6 +45092,20 @@
               "target": null
             }
           ]
+        },
+        {
+          "from": {
+            "name": "studiofs-test-support",
+            "version": "0.2.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-test-support"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
         }
       ],
       "targets": {
@@ -53479,12 +53493,12 @@
       "repository": null,
       "manifest": {
         "path": "crates/studiofs-test-support/Cargo.toml",
-        "sha256": "1ded15785d7227e39a4191f20408ba3118c47dfd5eb46de0f5ee5594407e90df"
+        "sha256": "30d3e46b5e97ce61808ed355761fb691cf80f964d21a4c802a520c0ad3d6ad2a"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "1ded15785d7227e39a4191f20408ba3118c47dfd5eb46de0f5ee5594407e90df"
+          "sha256": "30d3e46b5e97ce61808ed355761fb691cf80f964d21a4c802a520c0ad3d6ad2a"
         }
       ],
       "cargo_cache_checksum_evidence": null,
