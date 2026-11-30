@@ -95,7 +95,7 @@ impl HttpTransport for S3ResponseGuard {
             return Ok(response);
         }
 
-        let (mut parts, body) = response.into_parts();
+        let (parts, body) = response.into_parts();
         let body = if let Some(request) = delete_request {
             let Some(body) = read_bounded_body(body, DELETE_ACK_LIMIT).await? else {
                 return Err(UnconfirmedBatchDelete.into());
@@ -103,19 +103,15 @@ impl HttpTransport for S3ResponseGuard {
             validate_delete_response(&request, &body)?;
             body
         } else {
+            // An oversized body cannot be an S3 error document, so it is unclassified too.
             match read_bounded_body(body, CONFLICT_BODY_LIMIT).await? {
-                Some(body) if is_unclassified_conflict(&body) => {
+                Some(body) if !is_unclassified_conflict(&body) => body,
+                _ => {
                     return Err(
                         Error::new(ErrorKind::Unexpected, "unclassified S3 conflict")
                             .with_context("status", "409")
                             .set_temporary(),
                     );
-                }
-                Some(body) => body,
-                None => {
-                    // Keep the status and let OpenDAL classify a 409 without an S3 error code.
-                    parts.headers.remove(header::CONTENT_LENGTH);
-                    Bytes::new()
                 }
             }
         };
@@ -423,8 +419,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_chunked_conflict_uses_the_http_status() {
-        let mut response = fetch_s3_fixture(
+    async fn oversized_chunked_conflict_is_a_temporary_unclassified_conflict() {
+        let Err(error) = fetch_s3_fixture(
             Method::GET,
             "/key",
             "",
@@ -432,9 +428,11 @@ mod tests {
             "x".repeat(64 * 1024 + 1),
         )
         .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert!(response.body_mut().to_buffer().await.unwrap().is_empty());
+        else {
+            panic!("oversized bare 409 must be classified like a small one");
+        };
+        assert!(error.is_temporary());
+        assert_eq!(error.kind(), ErrorKind::Unexpected);
     }
 
     #[tokio::test]
