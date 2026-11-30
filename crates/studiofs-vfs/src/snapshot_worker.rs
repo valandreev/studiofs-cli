@@ -2440,9 +2440,7 @@ mod tests {
         let data_store = Arc::new(
             studiofs_data::DataStore::with_operator_for_test(
                 &config,
-                opendal::Operator::new(Memory::default())
-                    .expect("memory operator")
-                    .finish(),
+                opendal::Operator::new(Memory::default()).expect("memory operator"),
             )
             .expect("data store"),
         );
@@ -2571,9 +2569,7 @@ mod tests {
         let data_store = Arc::new(
             studiofs_data::DataStore::with_operator_for_test(
                 &config,
-                opendal::Operator::new(Memory::default())
-                    .expect("memory operator")
-                    .finish(),
+                opendal::Operator::new(Memory::default()).expect("memory operator"),
             )
             .expect("data store"),
         );
@@ -2628,9 +2624,7 @@ mod tests {
             volume_uuid: VOLUME_UUID.to_owned(),
             crypto: studiofs_data::DataStoreCryptoConfig::from(EncryptionConfig::new([0x42; 32])),
         };
-        let raw = opendal::Operator::new(Memory::default())
-            .expect("memory operator")
-            .finish();
+        let raw = opendal::Operator::new(Memory::default()).expect("memory operator");
         let data_store = Arc::new(
             studiofs_data::DataStore::with_operator_for_test(&config, raw.clone())
                 .expect("data store"),

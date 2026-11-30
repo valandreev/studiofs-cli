@@ -1,0 +1,8 @@
+Repository: https://github.com/rustls/rustls-platform-verifier
+Commit: 252e25161a91af476cbea620e29d277592d27ec7
+Crate source path in repository: android-release-support
+Upstream license file paths:
+  LICENSE-APACHE
+  LICENSE-MIT
+Cargo.toml license expression: MIT OR Apache-2.0
+Texts were fetched verbatim from the upstream repository at the commit above (.cargo_vcs_info.json sha1).

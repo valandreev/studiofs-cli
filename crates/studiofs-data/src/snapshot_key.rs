@@ -395,9 +395,7 @@ mod tests {
             crypto: DataStoreCryptoConfig::from(EncryptionConfig::new([0x42; 32])),
             rotating_credentials: None,
         };
-        let operator = opendal::Operator::new(Memory::default())
-            .expect("memory operator")
-            .finish();
+        let operator = opendal::Operator::new(Memory::default()).expect("memory operator");
         let store = DataStore::with_operator_for_test(&config, operator).expect("data store");
         let snapshot_id = SnapshotId::parse(SNAPSHOT_ID).expect("snapshot id");
         let key = SnapshotArtifactKey::final_artifact("tenant/demo/", 7, UUID_A, &snapshot_id)

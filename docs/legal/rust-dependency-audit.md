@@ -1,5 +1,35 @@
 # Rust dependency license audit for v0.2.0
 
+## SFS-883 OpenDAL and signing stack renewal, 2026-11-30
+
+StudioFS 0.2.6 adopts the OpenDAL 0.59.5 facade, core, S3 service, reqwest
+transport, and concurrency, retry and timeout layers. These crates and the
+reqsign family declare Apache-2.0. The inventory verifies the packaged
+licenses and notices against the published crate archives. The migration
+removes reqsign 0.16.5 and both earlier reqwest versions.
+
+Reqwest 0.13.5 and the Rustls platform verifier declare MIT OR Apache-2.0.
+StudioFS supplies its own ring and WebPKI configuration for direct HTTP
+clients. The verifier's certificate data dependency `webpki-root-certs`
+declares CDLA-Permissive-2.0, already allowed for the corresponding WebPKI
+data. The MIT terms cover both patched `quick-xml` versions and Wayland
+scanner 0.31.11. The Wayland scanner is a host proc macro in the all-target
+resolution. The native Linux KSNI tray path continues to avoid winit.
+
+The new versions of Jiff and its support crates offer MIT as an alternative
+to the Unlicense. The changed timer, encoding, logging, and WebAssembly
+support packages use existing Apache-2.0 or MIT choices. The published
+`gloo-timers 0.4.1` and `rustls-platform-verifier-android 0.2.0` archives
+omit their license texts. The matching upstream commits supply both texts
+in [supplemental-licenses](supplemental-licenses/README.md).
+
+The inventory covers 684 lock entries, with 672 registry and 12 workspace
+packages. Product dependency scopes contain 357 Windows, 397 Linux, and
+392 macOS packages. The LF-normalized lockfile SHA-256 is
+`284fa358903b0917ce5dccc2b283df9d57873c0100c5e1cfc4ef3671a7a798d5`.
+Regenerate using `cargo metadata --locked --format-version 1` and
+`generate-rust-dependency-inventory.py --metadata <metadata-file>`.
+
 ## SFS-1089 zstd chunk compressor renewal, 2026-11-23
 
 The chunk compressor adds `zstd 0.14.4`, `zstd-safe 8.3.0` and

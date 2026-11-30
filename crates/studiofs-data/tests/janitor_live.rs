@@ -9,8 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::TryStreamExt as _;
-use opendal::layers::HttpClientLayer;
-use opendal::raw::{HttpBody, HttpClient, HttpFetch};
 use opendal::services::S3;
 use opendal::{Buffer, Operator, Result};
 use studiofs_data::janitor::JanitorObjectStore;
@@ -25,12 +23,15 @@ struct Requests {
 }
 
 struct CountingHttpClient {
-    inner: HttpClient,
+    inner: opendal::HttpTransporter,
     requests: Arc<Requests>,
 }
 
-impl HttpFetch for CountingHttpClient {
-    async fn fetch(&self, request: http::Request<Buffer>) -> Result<http::Response<HttpBody>> {
+impl opendal::HttpTransport for CountingHttpClient {
+    async fn fetch(
+        &self,
+        request: http::Request<Buffer>,
+    ) -> Result<http::Response<opendal::HttpBody>> {
         if request.method() == http::Method::POST
             && request.uri().query().is_some_and(|query| {
                 query
@@ -195,7 +196,7 @@ async fn janitor_live_s3_uses_multi_delete_and_cleans_exact_versions() -> TestRe
         .collect();
     let protected = format!("{prefix}protected-sentinel");
     let requests = Arc::new(Requests::default());
-    let operator = Operator::new(
+    let operator = studiofs_data::http::s3_operator(
         S3::default()
             .endpoint(&endpoint)
             .bucket(&bucket)
@@ -203,14 +204,14 @@ async fn janitor_live_s3_uses_multi_delete_and_cleans_exact_versions() -> TestRe
             .secret_access_key(&secret_key)
             .region(&region)
             .disable_config_load()
-            .disable_ec2_metadata()
-            .enable_versioning(true),
-    )?
-    .layer(HttpClientLayer::new(HttpClient::with(CountingHttpClient {
-        inner: HttpClient::new()?,
+            .disable_ec2_metadata(),
+    )?;
+    let transport = opendal::HttpTransporter::new(CountingHttpClient {
+        inner: operator.context().http_transport().clone(),
         requests: requests.clone(),
-    })))
-    .finish();
+    });
+    let context = operator.context().with_http_transport(transport);
+    let operator = operator.with_context(context);
     let store = JanitorObjectStore::new(operator.clone());
 
     if !versions(&operator, &prefix).await?.is_empty() {

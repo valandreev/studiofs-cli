@@ -9,12 +9,15 @@ use crate::envelope::{
 use crate::object::{ObjectHeader, create_object_buffer, validate_object_payload_size};
 use crate::payload_throttle::PayloadThrottle;
 use crate::snapshot_key::{SnapshotArtifactKey, SnapshotArtifactPrefix};
-use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use futures::{Stream, StreamExt};
 use opendal::layers::{ConcurrentLimitLayer, RetryLayer, TimeoutLayer};
-use opendal::{Buffer, EntryMode, Operator, services::S3};
-use reqsign::{AwsCredential, AwsCredentialLoad};
+use opendal::{
+    Buffer, EntryMode, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator,
+    services::S3,
+};
+use reqsign_aws_v4::{Credential, RequestSigner};
+use reqsign_core::{Context, SignRequest};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
@@ -242,23 +245,35 @@ impl S3CredentialHolder {
     }
 }
 
-struct RotatingCredentialLoader {
+struct RotatingS3Transport {
     holder: Arc<S3CredentialHolder>,
+    signer: RequestSigner,
+    signing_context: Context,
+    inner: HttpTransporter,
 }
 
-#[async_trait]
-impl AwsCredentialLoad for RotatingCredentialLoader {
-    async fn load_credential(
+impl HttpTransport for RotatingS3Transport {
+    async fn fetch(
         &self,
-        _client: reqwest::Client,
-    ) -> anyhow::Result<Option<AwsCredential>> {
+        request: http::Request<Buffer>,
+    ) -> opendal::Result<http::Response<HttpBody>> {
+        let (mut parts, body) = request.into_parts();
         let (access_key_id, secret_access_key) = self.holder.snapshot();
-        Ok(Some(AwsCredential {
+        let credential = Credential {
             access_key_id,
             secret_access_key,
-            session_token: None,
-            expires_in: None,
-        }))
+            ..Default::default()
+        };
+        // Use the SigV4 request signer directly so no wall-clock-based cache can reuse a key.
+        self.signer
+            .sign_request(&self.signing_context, &mut parts, Some(&credential), None)
+            .await
+            .map_err(|error| opendal::raw::new_request_sign_error(error.into()))?;
+        // As in OpenDAL S3, let the HTTP client set Host for the negotiated version.
+        parts.headers.remove(http::header::HOST);
+        self.inner
+            .fetch(http::Request::from_parts(parts, body))
+            .await
     }
 }
 
@@ -647,24 +662,25 @@ impl DataStore {
         payload_throttle: Arc<PayloadThrottle>,
         crypto: DataStoreCryptoRuntime,
     ) -> DataResult<Self> {
+        if config.bucket.ends_with("--x-s3") {
+            return Err(opendal::Error::new(
+                opendal::ErrorKind::ConfigInvalid,
+                "S3 Express directory buckets are unsupported for StudioFS volumes",
+            )
+            .into());
+        }
         let mut config = config.clone();
         config.endpoint = normalize_s3_endpoint_transport(&config.endpoint)?;
         config.data_prefix = normalize_data_prefix(&config.volume_name, &config.data_prefix);
 
-        let mut builder = S3::default()
-            .endpoint(&config.endpoint)
-            .bucket(&config.bucket)
-            .disable_config_load()
-            .disable_ec2_metadata();
-        if let Some(holder) = &config.rotating_credentials {
-            builder = builder.customized_credential_load(Box::new(RotatingCredentialLoader {
-                holder: holder.clone(),
-            }));
-        } else {
-            builder = builder
-                .access_key_id(&config.access_key)
-                .secret_access_key(&config.secret_key);
+        let builder = match &config.rotating_credentials {
+            Some(_) => S3::default().skip_signature(),
+            None => crate::http::s3_static_builder(&config.access_key, &config.secret_key),
         }
+        .endpoint(&config.endpoint)
+        .bucket(&config.bucket)
+        .disable_config_load()
+        .disable_ec2_metadata();
 
         // For IP-based endpoints, ensure we use path-style (default in OpenDAL).
         // Virtual-host style (bucket.host) doesn't work with IP addresses.
@@ -672,12 +688,12 @@ impl DataStore {
             log_path_style_endpoint_once(&config.endpoint);
         }
 
-        if !config.region.is_empty() {
-            builder = builder.region(&config.region);
+        let region = if config.region.is_empty() {
+            "us-east-1"
         } else {
-            // For local S3-compatible services
-            builder = builder.region("us-east-1");
-        }
+            &config.region
+        };
+        let builder = builder.region(region);
 
         fn env_u64(key: &str, default: u64) -> u64 {
             std::env::var(key)
@@ -735,7 +751,19 @@ impl DataStore {
             default_concurrent_limit,
         );
 
-        let base = Operator::new(builder)?
+        let operator = if let Some(holder) = &config.rotating_credentials {
+            let transport = HttpTransporter::new(RotatingS3Transport {
+                holder: holder.clone(),
+                signer: RequestSigner::new("s3", region),
+                signing_context: Context::new(),
+                inner: crate::http::s3_transport()?,
+            });
+            Operator::new(builder)?
+                .with_context(OperationContext::new().with_http_transport(transport))
+        } else {
+            crate::http::s3_operator(builder)?
+        };
+        let base = operator
             // TimeoutLayer MUST come before RetryLayer (see opendal docs).
             .layer(
                 TimeoutLayer::new()
@@ -757,10 +785,8 @@ impl DataStore {
             // Each profile gets its own connection pool — reads never compete
             // with uploads for HTTP connections.
             .layer(ConcurrentLimitLayer::new(concurrent_limit))
-            .finish()
         } else {
             base.layer(ConcurrentLimitLayer::new(concurrent_limit))
-                .finish()
         };
 
         debug!(
@@ -1652,41 +1678,16 @@ mod tests {
     use bytes::Bytes;
     use futures::StreamExt;
     use opendal::raw::{
-        Access, Layer, LayeredAccess, OpList, OpRead, OpWrite, RpDelete, RpList, RpRead, RpWrite,
+        Layer, OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpStat, OpWrite,
+        RpCreateDir, RpPresign, RpRead, RpRename, RpStat, Service, ServiceInfo, Servicer, oio,
     };
     use opendal::services::Memory;
+    use opendal::{BytesRange, Capability, MetadataBuilder};
+    use reqsign_core::hash::{hex_hmac_sha256, hex_sha256, hmac_sha256};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
     use studiofs_meta::EncryptionConfig;
-
-    #[tokio::test]
-    async fn rotating_loader_reads_current_atomic_pair_without_expiry_cache() {
-        let holder = S3CredentialHolder::new("old-access".into(), "old-secret".into());
-        let loader = RotatingCredentialLoader {
-            holder: holder.clone(),
-        };
-        let client = reqwest::Client::new();
-        let initial = loader
-            .load_credential(client.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(initial.access_key_id, "old-access");
-        assert_eq!(initial.secret_access_key, "old-secret");
-
-        assert_eq!(initial.expires_in, None);
-
-        holder.replace("new-access".into(), "new-secret".into());
-        let rotated = loader
-            .load_credential(client.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(rotated.access_key_id, "new-access");
-        assert_eq!(rotated.secret_access_key, "new-secret");
-        assert_eq!(rotated.expires_in, None);
-    }
 
     #[test]
     fn credential_holder_replaces_pair_atomically_and_redacts_debug() {
@@ -1715,13 +1716,40 @@ mod tests {
         writer.join().unwrap();
     }
 
+    #[test]
+    fn datastore_rejects_s3_express_directory_buckets_at_build_time() {
+        let mut config = encrypted_test_config();
+        config.bucket = "example--usw2-az1--x-s3".into();
+        config.endpoint =
+            "https://example--usw2-az1--x-s3.s3express-usw2-az1.us-west-2.amazonaws.com".into();
+        config.region = "us-west-2".into();
+        for credentials in [
+            None,
+            Some(S3CredentialHolder::new("key".into(), "secret".into())),
+        ] {
+            config.rotating_credentials = credentials;
+            let error = DataStore::new(&config)
+                .err()
+                .expect("directory bucket must be rejected");
+            assert!(
+                matches!(&error, DataError::OpenDal(error) if error.kind() == opendal::ErrorKind::ConfigInvalid)
+            );
+            assert!(error.to_string().contains("S3 Express directory buckets"));
+        }
+    }
+
     #[tokio::test]
     async fn datastore_signs_with_replaced_credentials_without_rebuild() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (in_flight, signed) = tokio::sync::oneshot::channel();
         let server = thread::spawn(move || {
-            for _ in 0..2 {
+            let response =
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let mut in_flight = Some(in_flight);
+            let mut pending = None;
+            let mut requests = Vec::new();
+            for index in 0..7 {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1738,19 +1766,16 @@ mod tests {
                         break;
                     }
                 }
-                let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
-                let authorization = request
-                    .lines()
-                    .find(|line| line.starts_with("authorization:"))
-                    .unwrap()
-                    .to_owned();
-                sender.send(authorization).unwrap();
-                stream
-                    .write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .unwrap();
+                requests.push(String::from_utf8(request).unwrap());
+                if index == 3 {
+                    pending = Some(stream);
+                    in_flight.take().unwrap().send(()).unwrap();
+                } else {
+                    stream.write_all(response).unwrap();
+                }
             }
+            pending.unwrap().write_all(response).unwrap();
+            requests
         });
 
         let mut config = encrypted_test_config();
@@ -1761,23 +1786,151 @@ mod tests {
         assert!(!debug_config.contains("old-secret"));
         assert!(!debug_config.contains("new-secret"));
         let store = DataStore::new(&config).unwrap();
-        assert!(!store.exists("unit-volume/objects/item").await.unwrap());
-        holder.replace("new-access".into(), "new-secret".into());
-        assert!(!store.exists("unit-volume/objects/item").await.unwrap());
-        server.join().unwrap();
+        let read = store.clone_for_reads().unwrap();
+        let write = store.clone_for_writes().unwrap();
+        let key = "unit-volume/objects/item";
+        for profile in [&store, &read, &write] {
+            assert!(!profile.exists(key).await.unwrap());
+        }
+        let rotate = async {
+            tokio::time::timeout(Duration::from_secs(5), signed)
+                .await
+                .unwrap()
+                .unwrap();
+            // Keep the ID to make the regression depend on the replacement secret.
+            holder.replace("old-access".into(), "new-secret".into());
+            for profile in [&store, &read, &write] {
+                assert!(!profile.exists(key).await.unwrap());
+            }
+        };
+        let (old_request, ()) = tokio::join!(store.exists(key), rotate);
+        assert!(!old_request.unwrap());
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 7);
+        for (index, request) in requests.iter().enumerate() {
+            let secret = if index < 4 {
+                "old-secret"
+            } else {
+                "new-secret"
+            };
+            assert_wire_signature(request, &config.region, secret);
+        }
+    }
 
-        let first = receiver.recv().unwrap();
-        let second = receiver.recv().unwrap();
-        assert!(
-            first.contains("credential=old-access/"),
-            "first request signs with initial access key"
+    fn assert_wire_signature(request: &str, region: &str, secret: &str) {
+        use std::fmt::Write as _;
+
+        let mut lines = request.lines();
+        let mut request_line = lines.next().unwrap().split_ascii_whitespace();
+        let method = request_line.next().unwrap();
+        let path = request_line.next().unwrap();
+        let headers: http::HeaderMap<_> = lines
+            .take_while(|line| !line.is_empty())
+            .map(|line| {
+                let (name, value) = line.split_once(':').unwrap();
+                (
+                    http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    http::HeaderValue::from_str(value.trim()).unwrap(),
+                )
+            })
+            .collect();
+        let authorization = headers[http::header::AUTHORIZATION].to_str().unwrap();
+        let (credential, signed_headers) = authorization.split_once(", SignedHeaders=").unwrap();
+        let (signed_headers, signature) = signed_headers.split_once(", Signature=").unwrap();
+        let date = headers["x-amz-date"].to_str().unwrap();
+        let day = &date[..8];
+        let scope = format!("{day}/{region}/s3/aws4_request");
+        assert_eq!(
+            credential,
+            format!("AWS4-HMAC-SHA256 Credential=old-access/{scope}")
         );
+        // This fixture uses a literal S3 path with no query or escaping.
+        assert_eq!(method, "HEAD");
+        assert!(!path.contains(['?', '%']));
+        let mut canonical = format!("{method}\n{path}\n\n");
+        for name in signed_headers.split(';') {
+            writeln!(canonical, "{name}:{}", headers[name].to_str().unwrap()).unwrap();
+        }
+        let payload_hash = headers["x-amz-content-sha256"].to_str().unwrap();
+        write!(canonical, "\n{signed_headers}\n{payload_hash}").unwrap();
+        let request_hash = hex_sha256(canonical.as_bytes());
+        let to_sign = format!("AWS4-HMAC-SHA256\n{date}\n{scope}\n{request_hash}");
+        let date_key = hmac_sha256(format!("AWS4{secret}").as_bytes(), day.as_bytes());
+        let region_key = hmac_sha256(&date_key, region.as_bytes());
+        let service_key = hmac_sha256(&region_key, b"s3");
+        let signing_key = hmac_sha256(&service_key, b"aws4_request");
         assert!(
-            second.contains("credential=new-access/"),
-            "same DataStore signs with replaced access key"
+            hex_hmac_sha256(&signing_key, to_sign.as_bytes()) == signature,
+            "request was not signed with the expected credential pair"
         );
-        assert!(!format!("{first} {second}").contains("old-secret"));
-        assert!(!format!("{first} {second}").contains("new-secret"));
+        assert!(!authorization.contains("old-secret"));
+        assert!(!authorization.contains("new-secret"));
+    }
+
+    #[tokio::test]
+    async fn default_profile_retries_only_unclassified_s3_conflicts() {
+        for (body, conditional, retry) in [
+            ("", false, true),
+            ("", true, false),
+            ("<Error><Code>VendorConflict</Code></Error>", false, true),
+            (
+                "<Error><Code>BucketAlreadyExists</Code></Error>",
+                false,
+                false,
+            ),
+            ("<Error><Code>NoSuchBucket</Code></Error>", false, false),
+            (
+                "<Error><Code>ConditionalRequestConflict</Code></Error>",
+                false,
+                false,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = encrypted_test_config();
+            config.endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let store = DataStore::new(&config).unwrap();
+            let first = format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let server = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+                let mut requests = 0;
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    let response = if requests == 0 {
+                        first.as_bytes()
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    };
+                    stream.write_all(response).await.unwrap();
+                    requests += 1;
+                }
+            });
+
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                let read = store.op.read_with("key");
+                if conditional {
+                    read.if_match("\"etag\"").await
+                } else {
+                    read.await
+                }
+            })
+            .await
+            .unwrap();
+            server.abort();
+            let _ = server.await;
+            if retry {
+                assert_eq!(result.unwrap().to_bytes(), "ok", "{body}");
+            } else {
+                assert!(result.is_err(), "{body}");
+            }
+        }
     }
 
     #[derive(Debug, Clone)]
@@ -1787,20 +1940,13 @@ mod tests {
         consumed: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    #[derive(Debug)]
-    struct FullPayloadAccess<A> {
-        inner: A,
-        response: FullPayloadLayer,
-    }
-
     struct FullPayloadReader {
         body: Bytes,
         consumed: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    impl opendal::raw::oio::Read for FullPayloadReader {
+    impl oio::ReadStream for FullPayloadReader {
         async fn read(&mut self) -> opendal::Result<Buffer> {
-            // Split even the fixed prefix across reads, then bound each yielded buffer.
             let chunk = self.body.split_to(self.body.len().min(17));
             self.consumed
                 .fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
@@ -1808,52 +1954,164 @@ mod tests {
         }
     }
 
-    impl<A: Access> Layer<A> for FullPayloadLayer {
-        type LayeredAccess = FullPayloadAccess<A>;
-
-        fn layer(&self, inner: A) -> Self::LayeredAccess {
-            FullPayloadAccess {
-                inner,
-                response: self.clone(),
-            }
-        }
-    }
-
-    impl<A: Access> LayeredAccess for FullPayloadAccess<A> {
-        type Inner = A;
-        type Reader = FullPayloadReader;
-        type Writer = A::Writer;
-        type Lister = A::Lister;
-        type Deleter = A::Deleter;
-
-        fn inner(&self) -> &Self::Inner {
-            &self.inner
-        }
-
-        async fn read(&self, _: &str, _: OpRead) -> opendal::Result<(RpRead, Self::Reader)> {
+    impl oio::Read for FullPayloadLayer {
+        async fn open(
+            &self,
+            _: BytesRange,
+        ) -> opendal::Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+            let response = self.advertised_size.map_or_else(RpRead::default, |size| {
+                RpRead::new(MetadataBuilder::file(size).build())
+            });
             Ok((
-                RpRead::new().with_size(self.response.advertised_size),
-                FullPayloadReader {
-                    body: self.response.body.clone(),
-                    consumed: self.response.consumed.clone(),
-                },
+                response,
+                Box::new(FullPayloadReader {
+                    body: self.body.clone(),
+                    consumed: self.consumed.clone(),
+                }),
             ))
         }
 
-        async fn write(
+        async fn read(&self, range: BytesRange) -> opendal::Result<(RpRead, Buffer)> {
+            let (response, mut stream) = self.open(range).await?;
+            Ok((response, stream.read_all_dyn().await?))
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum TestLayer {
+        FullPayload(FullPayloadLayer),
+        ReadCounter(Arc<std::sync::atomic::AtomicUsize>),
+        InFlightRead(Arc<InFlightReads>),
+        FailingList,
+        PrefixStatFailure,
+    }
+
+    impl Layer for TestLayer {
+        fn apply_service(&self, inner: Servicer) -> Servicer {
+            Arc::new(TestService {
+                inner,
+                mode: self.clone(),
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestService {
+        inner: Servicer,
+        mode: TestLayer,
+    }
+
+    impl Service for TestService {
+        type Reader = oio::Reader;
+        type Writer = oio::Writer;
+        type Lister = oio::Lister;
+        type Deleter = oio::Deleter;
+        type Copier = oio::Copier;
+        type Composer = oio::Composer;
+
+        fn info(&self) -> ServiceInfo {
+            self.inner.info()
+        }
+        fn capability(&self) -> Capability {
+            self.inner.capability()
+        }
+
+        async fn create_dir(
             &self,
+            ctx: &OperationContext,
+            path: &str,
+            args: OpCreateDir,
+        ) -> opendal::Result<RpCreateDir> {
+            self.inner.create_dir(ctx, path, args).await
+        }
+
+        async fn stat(
+            &self,
+            ctx: &OperationContext,
+            path: &str,
+            args: OpStat,
+        ) -> opendal::Result<RpStat> {
+            if matches!(self.mode, TestLayer::PrefixStatFailure) {
+                return Err(opendal::Error::new(
+                    opendal::ErrorKind::Unexpected,
+                    "prefix stat timed out",
+                ));
+            }
+            self.inner.stat(ctx, path, args).await
+        }
+
+        fn read(
+            &self,
+            ctx: &OperationContext,
+            path: &str,
+            args: OpRead,
+        ) -> opendal::Result<Self::Reader> {
+            match &self.mode {
+                TestLayer::FullPayload(response) => Ok(Box::new(response.clone())),
+                TestLayer::ReadCounter(reads) => {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.inner.read(ctx, path, args)
+                }
+                TestLayer::InFlightRead(reads) => Ok(Box::new(InFlightReader {
+                    inner: self.inner.read(ctx, path, args)?,
+                    reads: reads.clone(),
+                })),
+                _ => self.inner.read(ctx, path, args),
+            }
+        }
+
+        fn write(
+            &self,
+            ctx: &OperationContext,
             path: &str,
             args: OpWrite,
-        ) -> opendal::Result<(RpWrite, Self::Writer)> {
-            self.inner.write(path, args).await
+        ) -> opendal::Result<Self::Writer> {
+            self.inner.write(ctx, path, args)
         }
 
-        async fn list(&self, path: &str, args: OpList) -> opendal::Result<(RpList, Self::Lister)> {
-            self.inner.list(path, args).await
+        fn list(
+            &self,
+            ctx: &OperationContext,
+            path: &str,
+            args: OpList,
+        ) -> opendal::Result<Self::Lister> {
+            if matches!(self.mode, TestLayer::FailingList) {
+                return Ok(Box::new(FailingLister));
+            }
+            self.inner.list(ctx, path, args)
         }
 
-        async fn delete(&self) -> opendal::Result<(RpDelete, Self::Deleter)> {
-            self.inner.delete().await
+        fn delete(&self, ctx: &OperationContext) -> opendal::Result<Self::Deleter> {
+            self.inner.delete(ctx)
+        }
+
+        fn copy(
+            &self,
+            ctx: &OperationContext,
+            from: &str,
+            to: &str,
+            args: OpCopy,
+        ) -> opendal::Result<Self::Copier> {
+            self.inner.copy(ctx, from, to, args)
+        }
+
+        async fn rename(
+            &self,
+            ctx: &OperationContext,
+            from: &str,
+            to: &str,
+            args: OpRename,
+        ) -> opendal::Result<RpRename> {
+            self.inner.rename(ctx, from, to, args).await
+        }
+
+        async fn presign(
+            &self,
+            ctx: &OperationContext,
+            path: &str,
+            args: OpPresign,
+        ) -> opendal::Result<RpPresign> {
+            self.inner.presign(ctx, path, args).await
         }
     }
 
@@ -1862,7 +2120,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let config = encrypted_test_config();
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store = DataStore::with_operator_for_test(&config, raw.clone()).unwrap();
         let key = "unit-volume/objects/full-payload-oversized";
         store
@@ -1872,11 +2130,11 @@ mod tests {
         let encrypted = raw.read(key).await.unwrap().to_bytes();
         let accepted_len = encrypted.len();
         let consumed = Arc::new(AtomicUsize::new(0));
-        let segmented = raw.clone().layer(FullPayloadLayer {
+        let segmented = raw.clone().layer(TestLayer::FullPayload(FullPayloadLayer {
             body: encrypted.clone(),
             advertised_size: Some(accepted_len as u64),
             consumed: consumed.clone(),
-        });
+        }));
         let segmented = DataStore::with_operator_for_test(&config, segmented).unwrap();
         let (plaintext, stats) = segmented.get_payload_by_key_with_stats(key).await.unwrap();
         assert_eq!(plaintext.to_bytes(), Bytes::from_static(b"valid plaintext"));
@@ -1890,11 +2148,11 @@ mod tests {
             Some(oversized.len() as u64),
         ] {
             let consumed = Arc::new(AtomicUsize::new(0));
-            let fake = raw.clone().layer(FullPayloadLayer {
+            let fake = raw.clone().layer(TestLayer::FullPayload(FullPayloadLayer {
                 body: Bytes::copy_from_slice(&oversized),
                 advertised_size,
                 consumed: consumed.clone(),
-            });
+            }));
             let store = DataStore::with_operator_for_test(&config, fake).unwrap();
             let error = store.get_payload_by_key_with_stats(key).await.unwrap_err();
             assert!(matches!(error, DataError::Crypto(_)));
@@ -1911,7 +2169,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_payload_round_trips_supported_fragment_boundary() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store =
             DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
         let key = "unit-volume/objects/full-payload-boundary";
@@ -1933,7 +2191,7 @@ mod tests {
         use studiofs_meta::snapshot::SnapshotId;
 
         let config = encrypted_test_config();
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store = DataStore::with_operator_for_test(&config, raw.clone()).unwrap();
         let key = SnapshotArtifactKey::final_artifact(
             &config.data_prefix,
@@ -1956,11 +2214,11 @@ mod tests {
         );
         let encrypted = raw.read(key.as_str()).await.unwrap().to_bytes();
         let consumed = Arc::new(AtomicUsize::new(0));
-        let fake = raw.layer(FullPayloadLayer {
+        let fake = raw.layer(TestLayer::FullPayload(FullPayloadLayer {
             body: encrypted.clone(),
             advertised_size: Some(40),
             consumed: consumed.clone(),
-        });
+        }));
         let store = DataStore::with_operator_for_test(&config, fake).unwrap();
         let error = store
             .get_payload_by_key_with_stats(key.as_str())
@@ -1992,7 +2250,7 @@ mod tests {
             include_bytes!("../tests/fixtures/stfs-v3-mixed.bin");
 
         let config = encrypted_test_config();
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store = DataStore::with_operator_for_test(&config, raw.clone()).unwrap();
         let cipher = ObjectCipher::new(
             &VolumeMasterKey::from_bytes(config.crypto.encryption.volume_master_key),
@@ -2122,11 +2380,11 @@ mod tests {
         let mut trailing = sealed_max.to_vec();
         trailing.resize(sealed_max.len() + 256 * 1024, 0);
         let consumed = Arc::new(AtomicUsize::new(0));
-        let fake = raw.clone().layer(FullPayloadLayer {
+        let fake = raw.clone().layer(TestLayer::FullPayload(FullPayloadLayer {
             body: Bytes::from(trailing.clone()),
             advertised_size: Some(trailing.len() as u64),
             consumed: consumed.clone(),
-        });
+        }));
         let bounded_store = DataStore::with_operator_for_test(&config, fake).unwrap();
         let err = bounded_store
             .get_payload_by_key_with_stats(max_key)
@@ -2146,8 +2404,7 @@ mod tests {
         let reads = Arc::new(AtomicUsize::new(0));
         let raw = Operator::new(Memory::default())
             .unwrap()
-            .layer(ReadCounterLayer(reads.clone()))
-            .finish();
+            .layer(TestLayer::ReadCounter(reads.clone()));
         let store =
             DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
         let key = "unit-volume/objects/v3-range";
@@ -2290,7 +2547,7 @@ mod tests {
             CLOUD_FRAGMENT_SIZE, CompressionCodec, MIN_V3_CHUNK_LOG2, ObjectFlags, V3EncodedChunk,
             create_v3_object_buffer,
         };
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
         let key = "unit-volume/objects/v3-range-maximum";
         let payload = Bytes::from(vec![21; CLOUD_FRAGMENT_SIZE]);
@@ -2359,7 +2616,7 @@ mod tests {
         use crate::envelope::DEFAULT_SFEC_FRAME_SIZE;
         use crate::object::CLOUD_FRAGMENT_SIZE;
 
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store =
             DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
         let key = "unit-volume/objects/aa/bb/range-object";
@@ -2415,7 +2672,7 @@ mod tests {
     #[tokio::test]
     async fn payload_range_authenticates_header_and_requested_frames_only() {
         use crate::envelope::{DEFAULT_SFEC_FRAME_SIZE, SfecEnvelope};
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store =
             DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
         let key = "unit-volume/objects/aa/bb/range-tamper";
@@ -2466,7 +2723,7 @@ mod tests {
 
     #[tokio::test]
     async fn payload_range_rejects_invalid_stfs_sizes_and_request_bounds() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
         let key = "unit-volume/objects/aa/bb/range-invalid";
         let mut stfs = create_object_buffer(Bytes::from_static(b"payload"))
@@ -2498,60 +2755,6 @@ mod tests {
         }
     }
 
-    /// Counts OpenDAL `read` calls on the wrapped accessor.
-    #[derive(Debug)]
-    struct ReadCounterLayer(Arc<std::sync::atomic::AtomicUsize>);
-
-    #[derive(Debug)]
-    struct ReadCounterAccess<A: Access> {
-        inner: A,
-        reads: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl<A: Access> Layer<A> for ReadCounterLayer {
-        type LayeredAccess = ReadCounterAccess<A>;
-
-        fn layer(&self, inner: A) -> Self::LayeredAccess {
-            ReadCounterAccess {
-                inner,
-                reads: self.0.clone(),
-            }
-        }
-    }
-
-    impl<A: Access> LayeredAccess for ReadCounterAccess<A> {
-        type Inner = A;
-        type Reader = A::Reader;
-        type Writer = A::Writer;
-        type Lister = A::Lister;
-        type Deleter = A::Deleter;
-
-        fn inner(&self) -> &Self::Inner {
-            &self.inner
-        }
-
-        async fn read(&self, path: &str, args: OpRead) -> opendal::Result<(RpRead, Self::Reader)> {
-            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner.read(path, args).await
-        }
-
-        async fn write(
-            &self,
-            path: &str,
-            args: OpWrite,
-        ) -> opendal::Result<(RpWrite, Self::Writer)> {
-            self.inner.write(path, args).await
-        }
-
-        async fn list(&self, path: &str, args: OpList) -> opendal::Result<(RpList, Self::Lister)> {
-            self.inner.list(path, args).await
-        }
-
-        async fn delete(&self) -> opendal::Result<(RpDelete, Self::Deleter)> {
-            self.inner.delete().await
-        }
-    }
-
     #[tokio::test]
     async fn payload_range_middle_frame_uses_at_most_three_reads() {
         use crate::envelope::DEFAULT_SFEC_FRAME_SIZE;
@@ -2560,8 +2763,7 @@ mod tests {
         let reads = Arc::new(AtomicUsize::new(0));
         let raw = Operator::new(Memory::default())
             .unwrap()
-            .layer(ReadCounterLayer(reads.clone()))
-            .finish();
+            .layer(TestLayer::ReadCounter(reads.clone()));
         let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
         let key = "unit-volume/objects/aa/bb/range-count";
         // Exactly four frames of plaintext (STFS header + payload).
@@ -2597,8 +2799,7 @@ mod tests {
         let reads = Arc::new(AtomicUsize::new(0));
         let raw = Operator::new(Memory::default())
             .unwrap()
-            .layer(ReadCounterLayer(reads.clone()))
-            .finish();
+            .layer(TestLayer::ReadCounter(reads.clone()));
         let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
         let key = "unit-volume/objects/aa/bb/range-count";
         // Exactly four frames of plaintext (STFS header + payload).
@@ -2637,10 +2838,6 @@ mod tests {
         assert!(reads <= 3, "expected at most 3 reads, got {reads}");
     }
 
-    /// Tracks ranged OpenDAL `read` calls that are pending at the same time.
-    #[derive(Debug)]
-    struct InFlightReadLayer(Arc<InFlightReads>);
-
     #[derive(Debug)]
     struct InFlightReads {
         armed: std::sync::atomic::AtomicBool,
@@ -2658,69 +2855,35 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct InFlightReadAccess<A: Access> {
-        inner: A,
+    struct InFlightReader {
+        inner: oio::Reader,
         reads: Arc<InFlightReads>,
     }
 
-    impl<A: Access> Layer<A> for InFlightReadLayer {
-        type LayeredAccess = InFlightReadAccess<A>;
-
-        fn layer(&self, inner: A) -> Self::LayeredAccess {
-            InFlightReadAccess {
-                inner,
-                reads: self.0.clone(),
-            }
-        }
-    }
-
-    impl<A: Access> LayeredAccess for InFlightReadAccess<A> {
-        type Inner = A;
-        type Reader = A::Reader;
-        type Writer = A::Writer;
-        type Lister = A::Lister;
-        type Deleter = A::Deleter;
-
-        fn inner(&self) -> &Self::Inner {
-            &self.inner
-        }
-
-        async fn read(&self, path: &str, args: OpRead) -> opendal::Result<(RpRead, Self::Reader)> {
-            // The 40-byte prefix (offset 0) is legitimately alone, so it passes through.
-            if !self.reads.armed.load(std::sync::atomic::Ordering::SeqCst)
-                || args.range().offset() == 0
-            {
-                return self.inner.read(path, args).await;
+    impl oio::Read for InFlightReader {
+        async fn open(
+            &self,
+            range: BytesRange,
+        ) -> opendal::Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+            // The first header read (offset 0) runs on its own.
+            if !self.reads.armed.load(std::sync::atomic::Ordering::SeqCst) || range.offset() == 0 {
+                return self.inner.open(range).await;
             }
             let max = &self.reads.max_in_flight;
             self.reads.in_flight.send_modify(|pending| {
                 *pending += 1;
                 max.fetch_max(*pending, std::sync::atomic::Ordering::SeqCst);
             });
-            // Bounded wait on the real condition: a second ranged read is pending.
             let mut pending = self.reads.in_flight.subscribe();
             let _ =
                 tokio::time::timeout(Duration::from_secs(2), pending.wait_for(|n| *n >= 2)).await;
-            let result = self.inner.read(path, args).await;
+            let result = self.inner.open(range).await;
             self.reads.in_flight.send_modify(|pending| *pending -= 1);
             result
         }
 
-        async fn write(
-            &self,
-            path: &str,
-            args: OpWrite,
-        ) -> opendal::Result<(RpWrite, Self::Writer)> {
-            self.inner.write(path, args).await
-        }
-
-        async fn list(&self, path: &str, args: OpList) -> opendal::Result<(RpList, Self::Lister)> {
-            self.inner.list(path, args).await
-        }
-
-        async fn delete(&self) -> opendal::Result<(RpDelete, Self::Deleter)> {
-            self.inner.delete().await
+        async fn read(&self, range: BytesRange) -> opendal::Result<(RpRead, Buffer)> {
+            self.inner.read(range).await
         }
     }
 
@@ -2730,8 +2893,7 @@ mod tests {
         let gate = InFlightReads::new();
         let raw = Operator::new(Memory::default())
             .unwrap()
-            .layer(InFlightReadLayer(gate.clone()))
-            .finish();
+            .layer(TestLayer::InFlightRead(gate.clone()));
         let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
         let key = "unit-volume/objects/aa/bb/range-concurrent";
         let payload = Bytes::from(vec![
@@ -2771,7 +2933,7 @@ mod tests {
 
     #[tokio::test]
     async fn payload_range_short_object_stays_within_remote_length() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store =
             DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
         let key = "unit-volume/objects/aa/bb/range-short";
@@ -2951,7 +3113,7 @@ mod tests {
     fn disabled_crypto_config_is_rejected_without_plaintext_passthrough() {
         let mut config = encrypted_test_config();
         config.crypto.encryption.enabled = false;
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
 
         let result = DataStore::with_operator_for_test(&config, raw);
 
@@ -3103,7 +3265,7 @@ mod tests {
     fn profile_clones_share_volume_uuid_allocation() {
         let mut config = encrypted_test_config();
         config.endpoint = "http://127.0.0.1:9000".to_string();
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store = DataStore::with_operator_for_test(&config, raw.clone()).unwrap();
 
         let read_store = store.clone_for_reads().unwrap();
@@ -3115,7 +3277,7 @@ mod tests {
 
     #[tokio::test]
     async fn key_and_object_paths_store_sfec_remotely_and_return_stfs_plaintext() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store =
             DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
 
@@ -3161,7 +3323,7 @@ mod tests {
 
     #[tokio::test]
     async fn key_path_stats_preserve_plaintext_and_encrypted_byte_counts() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store =
             DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
         let key = "unit-volume/objects/aa/bb/stats-object";
@@ -3187,7 +3349,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn prepared_upload_budget_is_charged_once() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
         let key = "unit-volume/objects/aa/bb/prepared-limit";
         let prepared = store
@@ -3210,7 +3372,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn limited_large_download_charges_complete_encrypted_object() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
         let key = "unit-volume/objects/aa/bb/large-limited-read";
         let plaintext = Bytes::from(vec![0x5a; 128 * 1024]);
@@ -3244,7 +3406,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_cancels_a_waiting_download_reader() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
         let key = "unit-volume/objects/aa/bb/cancel-limited-read";
         store
@@ -3267,7 +3429,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_object_entries_streams_file_keys() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store =
             DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
 
@@ -3302,9 +3464,6 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct FailingListService;
-
-    #[derive(Debug)]
     struct FailingLister;
 
     impl opendal::raw::oio::List for FailingLister {
@@ -3316,33 +3475,11 @@ mod tests {
         }
     }
 
-    impl opendal::raw::Access for FailingListService {
-        type Reader = opendal::raw::oio::Reader;
-        type Writer = opendal::raw::oio::Writer;
-        type Lister = opendal::raw::oio::Lister;
-        type Deleter = opendal::raw::oio::Deleter;
-
-        fn info(&self) -> std::sync::Arc<opendal::raw::AccessorInfo> {
-            let info = opendal::raw::AccessorInfo::default();
-            info.set_native_capability(opendal::Capability {
-                list: true,
-                ..Default::default()
-            });
-            info.into()
-        }
-
-        async fn list(
-            &self,
-            _path: &str,
-            _args: opendal::raw::OpList,
-        ) -> opendal::Result<(opendal::raw::RpList, Self::Lister)> {
-            Ok((opendal::raw::RpList::default(), Box::new(FailingLister)))
-        }
-    }
-
     #[tokio::test]
     async fn list_object_entries_preserves_provider_error_kind() {
-        let raw = Operator::from_inner(std::sync::Arc::new(FailingListService));
+        let raw = Operator::new(Memory::default())
+            .unwrap()
+            .layer(TestLayer::FailingList);
         let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
         let entries = store
             .list_object_entries("unit-volume/objects/")
@@ -3361,7 +3498,7 @@ mod tests {
 
     #[tokio::test]
     async fn maintenance_operations_use_configured_data_prefix() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let mut config = encrypted_test_config();
         config.data_prefix = "tenant/demo".into();
         let store = DataStore::with_operator_for_test(&config, raw.clone()).unwrap();
@@ -3381,46 +3518,9 @@ mod tests {
         assert!(!raw.exists(key).await.unwrap());
     }
 
-    #[derive(Debug)]
-    struct PrefixStatFailure(opendal::raw::Accessor);
-
-    impl opendal::raw::Access for PrefixStatFailure {
-        type Reader = opendal::raw::oio::Reader;
-        type Writer = opendal::raw::oio::Writer;
-        type Lister = opendal::raw::oio::Lister;
-        type Deleter = opendal::raw::oio::Deleter;
-
-        fn info(&self) -> Arc<opendal::raw::AccessorInfo> {
-            self.0.info_dyn()
-        }
-
-        async fn stat(
-            &self,
-            _path: &str,
-            _args: opendal::raw::OpStat,
-        ) -> opendal::Result<opendal::raw::RpStat> {
-            Err(opendal::Error::new(
-                opendal::ErrorKind::Unexpected,
-                "prefix stat timed out",
-            ))
-        }
-
-        async fn list(
-            &self,
-            path: &str,
-            args: opendal::raw::OpList,
-        ) -> opendal::Result<(opendal::raw::RpList, Self::Lister)> {
-            self.0.list_dyn(path, args).await
-        }
-
-        async fn delete(&self) -> opendal::Result<(opendal::raw::RpDelete, Self::Deleter)> {
-            self.0.delete_dyn().await
-        }
-    }
-
     #[tokio::test]
     async fn delete_volume_data_does_not_stat_prefix_or_delete_neighboring_keys() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let owned = [
             "unit-volume/objects/aa/bb/payload",
             "unit-volume/snapshots/marker",
@@ -3433,7 +3533,7 @@ mod tests {
         for key in owned.into_iter().chain(neighbors) {
             raw.write(key, "payload").await.unwrap();
         }
-        let op = Operator::from_inner(Arc::new(PrefixStatFailure(raw.clone().into_inner())));
+        let op = raw.clone().layer(TestLayer::PrefixStatFailure);
         let store = DataStore::with_operator_for_test(&encrypted_test_config(), op).unwrap();
 
         store.delete_volume_data().await.unwrap();
@@ -3452,7 +3552,7 @@ mod tests {
 
     #[tokio::test]
     async fn generic_object_lifecycle_uses_configured_data_prefix() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let mut config = encrypted_test_config();
         config.data_prefix = "tenant/demo".into();
         let store = DataStore::with_operator_for_test(&config, raw.clone()).unwrap();
@@ -3472,7 +3572,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_by_key_rejects_key_outside_volume_scope() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store =
             DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
 
@@ -3486,7 +3586,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_by_key_rejects_path_segments() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store =
             DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
 
@@ -3502,7 +3602,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_object_entries_rejects_prefix_outside_volume_scope() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store =
             DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
 
@@ -3544,7 +3644,7 @@ mod tests {
         use crate::envelope::{DEFAULT_SFEC_FRAME_SIZE, SMALL_SFEC_FRAME_SIZE, SfecEnvelope};
         use crate::object::{VERSION, VERSION_V3};
 
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let mut config = encrypted_test_config();
         // The read clone builds a runtime operator, but decoding below performs no I/O on it.
         config.endpoint = "http://127.0.0.1:9000".into();
@@ -3675,7 +3775,7 @@ mod tests {
 
     #[tokio::test]
     async fn compression_accounting_counts_final_rejection_only_after_successful_put() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
         let mut payload = vec![0; crate::compression::PROBE_BYTES];
         payload.extend_from_slice(&deterministic_random_bytes(
@@ -3723,7 +3823,7 @@ mod tests {
         use crate::envelope::{DEFAULT_SFEC_FRAME_SIZE, SMALL_SFEC_FRAME_SIZE, SfecEnvelope};
         use crate::object::{VERSION, VERSION_V3};
 
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let active_policy = Arc::new(Mutex::new(CompressionPolicy::off()));
         let policy_reader = active_policy.clone();
         let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone())
@@ -3791,7 +3891,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn prepare_payload_upload_budget_charges_compressed_encrypted_size() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw)
             .unwrap()
             .with_compression_policy_reader(|| Ok(CompressionPolicy::zstd_default()));
@@ -3824,7 +3924,7 @@ mod tests {
     async fn put_snapshot_artifact_is_never_compressed_under_zstd_policy() {
         use crate::envelope::{DEFAULT_SFEC_FRAME_SIZE, SfecEnvelope};
 
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let config = encrypted_test_config();
         let store = DataStore::with_operator_for_test(&config, raw.clone())
             .unwrap()

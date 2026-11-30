@@ -186,7 +186,7 @@ fn run_child_bounded(
 }
 
 fn s3_writer(config: &ClientControllerConfig) -> anyhow::Result<Operator> {
-    Ok(Operator::new(
+    Ok(studiofs_data::http::s3_operator(
         S3::default()
             .endpoint(&config.s3.endpoint)
             .bucket(&config.s3.bucket)
@@ -197,8 +197,7 @@ fn s3_writer(config: &ClientControllerConfig) -> anyhow::Result<Operator> {
             .disable_ec2_metadata(),
     )?
     // Fixture writes retry temporary S3 errors, as the janitor store does.
-    .layer(opendal::layers::RetryLayer::new())
-    .finish())
+    .layer(opendal::layers::RetryLayer::new()))
 }
 
 /// Every canonical key the CLI may delete for one object.

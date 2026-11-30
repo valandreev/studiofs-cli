@@ -7,6 +7,7 @@
 pub mod compression;
 pub mod crypto;
 pub mod envelope;
+pub mod http;
 /// OpenDAL-backed object listing and mutation used by the standalone janitor.
 pub mod janitor;
 pub mod object;

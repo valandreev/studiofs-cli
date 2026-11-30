@@ -1738,7 +1738,7 @@ mod tests {
             volume_uuid: format!("fetch-encrypted-uuid-{volume_suffix}"),
             crypto: DataStoreCryptoConfig::from(EncryptionConfig::new([0x35; 32])),
         };
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let data_store = Arc::new(
             DataStore::with_operator_for_test(&config, raw.clone()).expect("test data store"),
         );

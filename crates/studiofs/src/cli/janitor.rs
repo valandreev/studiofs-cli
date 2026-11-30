@@ -1304,8 +1304,7 @@ mod tests {
         reporter.join().unwrap();
     }
     use anyhow::Context;
-    use opendal::Operator;
-    use opendal::services::S3;
+    use opendal::{Operator, services::S3};
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -3094,6 +3093,7 @@ mod tests {
         delete_requests: AtomicU64,
         multi_delete_requests: AtomicU64,
         multi_delete_status: std::sync::Mutex<Option<&'static str>>,
+        multi_delete_response: std::sync::Mutex<Option<&'static str>>,
         multi_delete_error_key: std::sync::Mutex<Option<String>>,
         delete_error_key: std::sync::Mutex<Option<String>>,
         delete_error_status: std::sync::Mutex<Option<&'static str>>,
@@ -3246,6 +3246,12 @@ mod tests {
                     }
                     if let Some(status) = *fake.multi_delete_status.lock().unwrap() {
                         (status, String::new(), "")
+                    } else if let Some(body) = *fake.multi_delete_response.lock().unwrap() {
+                        (
+                            "200 OK",
+                            body.to_owned(),
+                            "Content-Type: application/xml\r\n",
+                        )
                     } else {
                         let error_key = fake.multi_delete_error_key.lock().unwrap().clone();
                         let keys = body
@@ -3348,6 +3354,7 @@ mod tests {
             delete_requests: AtomicU64::new(0),
             multi_delete_requests: AtomicU64::new(0),
             multi_delete_status: std::sync::Mutex::new(None),
+            multi_delete_response: std::sync::Mutex::new(None),
             multi_delete_error_key: std::sync::Mutex::new(None),
             delete_error_key: std::sync::Mutex::new(None),
             delete_error_status: std::sync::Mutex::new(None),
@@ -3366,7 +3373,7 @@ mod tests {
             id_stride: AtomicU64::new(1),
         });
         let task = tokio::spawn(fake_s3_request(listener, fake.clone()));
-        let op = Operator::new(
+        let op = studiofs_data::http::s3_operator(
             S3::default()
                 .endpoint(&endpoint)
                 .bucket("test")
@@ -3376,8 +3383,7 @@ mod tests {
                 .disable_config_load()
                 .disable_ec2_metadata(),
         )
-        .unwrap()
-        .finish();
+        .unwrap();
         (op, fake, endpoint, task)
     }
 
@@ -3464,6 +3470,57 @@ mod tests {
             metadata.finishes[1].2,
             UploadedObjectDeletionOutcome::Deleted
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s3_multi_delete_settles_claims_only_for_confirmed_acknowledgements() {
+        for (body, expected) in [
+            (
+                "<Error><Code>InternalError</Code></Error>",
+                UploadedObjectDeletionOutcome::Retryable,
+            ),
+            (
+                "<DeleteResult><Error><Key>other</Key><Code>AccessDenied</Code></Error></DeleteResult>",
+                UploadedObjectDeletionOutcome::Retryable,
+            ),
+            (
+                "<DeleteResult><Errors><Error><Key>test/objects/0000/0000000000000001/0</Key><Code>AccessDenied</Code></Error></Errors></DeleteResult>",
+                UploadedObjectDeletionOutcome::Retryable,
+            ),
+            (
+                "<DeleteResult/><!-- complete -->",
+                UploadedObjectDeletionOutcome::Deleted,
+            ),
+        ] {
+            let (_op, fake, endpoint, server) = fake_s3_operator(2).await;
+            *fake.multi_delete_response.lock().unwrap() = Some(body);
+            let store = OpenDalJanitorStore(fault_store(&endpoint));
+            let mut metadata = FakeJanitorMetadata::eligible();
+
+            let stats = run_one_cycle(JanitorCycleContext {
+                store: &store,
+                prefix: "test/objects/",
+                dry_run: false,
+                skip_newer_than_secs: 0,
+                budget: RunBudget::deletes(u64::MAX),
+                metadata: &mut metadata,
+            })
+            .await
+            .unwrap();
+            server.abort();
+            let _ = server.await;
+
+            assert_eq!(fake.multi_delete_requests.load(Ordering::Relaxed), 1);
+            assert_eq!(fake.delete_requests.load(Ordering::Relaxed), 0);
+            let confirmed = expected == UploadedObjectDeletionOutcome::Deleted;
+            assert_eq!(stats.deleted, if confirmed { 2 } else { 0 }, "{body}");
+            assert_eq!(stats.delete_errors, if confirmed { 0 } else { 2 }, "{body}");
+            assert_eq!(metadata.finishes.len(), 2);
+            assert!(
+                metadata.finishes.iter().all(|finish| finish.2 == expected),
+                "{body}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4942,7 +4999,7 @@ mod tests {
             region: &region,
             prefix: &prefix,
         };
-        let writer = Operator::new(
+        let writer = studiofs_data::http::s3_operator(
             S3::default()
                 .endpoint(&endpoint)
                 .bucket(&bucket)
@@ -4951,8 +5008,7 @@ mod tests {
                 .region(&region),
         )?
         // Fixture writes retry temporary S3 errors, as the janitor store does.
-        .layer(opendal::layers::RetryLayer::new())
-        .finish();
+        .layer(opendal::layers::RetryLayer::new());
         let key = studiofs_data::object::format_object_key(&prefix, object_id);
         writer.write(&key, b"sfs977 dry-run".to_vec()).await?;
         wait_until_s3_keys_are_past(&writer, std::slice::from_ref(&key)).await?;
@@ -5111,7 +5167,7 @@ mod tests {
             region: &region,
             prefix: &prefix,
         };
-        let writer = Operator::new(
+        let writer = studiofs_data::http::s3_operator(
             S3::default()
                 .endpoint(&endpoint)
                 .bucket(&bucket)
@@ -5120,8 +5176,7 @@ mod tests {
                 .region(&region),
         )?
         // Fixture writes retry temporary S3 errors, as the janitor store does.
-        .layer(opendal::layers::RetryLayer::new())
-        .finish();
+        .layer(opendal::layers::RetryLayer::new());
         let store = OpenDalJanitorStore(studiofs_data::janitor::JanitorObjectStore::from_s3(
             &endpoint,
             &bucket,
@@ -5278,7 +5333,7 @@ mod tests {
         let access_key = env("STUDIOFS_S3_ACCESS_KEY", "studiofs");
         let secret_key = env("STUDIOFS_S3_SECRET_KEY", "studiofs123");
         let region = env("STUDIOFS_S3_REGION", "us-east-1");
-        let writer = Operator::new(
+        let writer = studiofs_data::http::s3_operator(
             S3::default()
                 .endpoint(&endpoint)
                 .bucket(&bucket)
@@ -5288,8 +5343,7 @@ mod tests {
         )
         .unwrap()
         // Fixture writes retry temporary S3 errors, as the janitor store does.
-        .layer(opendal::layers::RetryLayer::new())
-        .finish();
+        .layer(opendal::layers::RetryLayer::new());
         let store = OpenDalJanitorStore(
             studiofs_data::janitor::JanitorObjectStore::from_s3(
                 &endpoint,

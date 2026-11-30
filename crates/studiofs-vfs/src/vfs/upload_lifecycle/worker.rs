@@ -3055,7 +3055,7 @@ mod tests {
             volume_uuid: "worker-ledger-test-volume".into(),
             crypto: DataStoreCryptoConfig::from(EncryptionConfig::new([0x44; 32])),
         };
-        let raw_op = Operator::new(Memory::default()).unwrap().finish();
+        let raw_op = Operator::new(Memory::default()).unwrap();
         let store = DataStore::with_operator_for_test(&config, raw_op).unwrap();
 
         for policy in [CompressionPolicy::off(), CompressionPolicy::zstd_default()] {
@@ -6466,7 +6466,7 @@ mod tests {
         let cache_dir = tmp.path().join("cache");
         let meta_path = tmp.path().join("meta.redb");
         let volume_uuid = "restart-compression-test-uuid";
-        let raw_op = Operator::new(Memory::default()).unwrap().finish();
+        let raw_op = Operator::new(Memory::default()).unwrap();
         let data_config = DataStoreConfig {
             endpoint: "memory://".into(),
             bucket: "unit-test".into(),
