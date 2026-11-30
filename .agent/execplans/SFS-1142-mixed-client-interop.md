@@ -4,7 +4,7 @@ This ExecPlan is maintained under `.agent/PLANS.md`. Keep Progress, Surprises & 
 
 ## Purpose / Big Picture
 
-Operators should be able to roll out StudioFS 0.2.6 alongside 0.2.5 on an existing volume. Run the forward-compatibility matrix with a published 0.2.5 executable and the current 0.2.6 build to verify that both can still write and see each other's data, including after a restart.
+Operators should be able to roll out StudioFS 0.2.6 alongside 0.2.5 on a format-7 volume that 0.2.5 created. The matrix creates and populates that volume with 0.2.5 earlier in the same run. Run the forward-compatibility matrix with a published 0.2.5 executable and the current 0.2.6 build to verify that both can still write and see each other's data, including after a restart.
 
 ## Progress
 
@@ -12,6 +12,8 @@ Operators should be able to roll out StudioFS 0.2.6 alongside 0.2.5 on an existi
 - [x] (2026-11-30) Implemented the released pair, retained tree evidence, and added a report validation test.
 - [x] (2026-11-30) The macFUSE run `sfs-1142-matrix-r2` passed all four cells with ten operations. Updated operator and release guidance.
 - [x] (2026-11-30 17:00Z) Verified the final committed code on macFUSE 5.5.0 and recorded exact binaries and artifacts.
+- [x] (2026-11-30) Second review: the warm-replay gap now truncates, renames, unlinks and removes entries the peer already saw. The report records allowlisted client settings and the maintenance fault. Provenance failures name each check. Documented the rollback and payload-format scope.
+- [ ] Rerun the macFUSE matrix as `sfs-1142-matrix-review2` from the clean commit and record it.
 
 ## Surprises & Discoveries
 
@@ -27,6 +29,29 @@ validated `metadata_state` checkpoint bytes, record the warm-replay event
 types before pruning, reject a dirty candidate, require one non-dev redb 5.x
 across workspace members via `cargo metadata`, and drop peer-absence checks
 that ran while services were down.
+
+2026-11-30. Second review fixes. Before the checkpoint, the writer creates a
+gap directory with three files and an empty subdirectory. The warm peer must
+see them before it stops. With checkpoint and prune cancelled, the writer
+truncates one file, renames one, unlinks one and removes the subdirectory.
+After remount, the peer must list the exact result. Validation requires
+`add_entry`, `publish_regular_file_base_slices`, `set_attr`, `rename_entry`
+and `remove_entry` (names from `MetaEvent::kind`). The report records only the
+five allowlisted `fast_sync_env` overrides and the fault name and
+description. DSNs and keys are never copied.
+
+2026-11-30. Keep the STFS v2 marker check. `init` uses the default
+compression policy, which is off. `precheck_fragment` in
+`crates/studiofs-data/src/compression.rs` then stores every fragment raw as
+STFS v2. The policy lists `payload.stfs.v3` as a required capability that
+both releases support. This matrix does not write v3 objects;
+`mounted-compression` covers v3.
+
+2026-11-30. Scope rollback. The matrix runs mixed clients side by side, each
+with its own cache. A client switches releases only on a fresh cache. It
+never reopens a cache with the other release. Same-cache rollback is
+SFS-1139's sequential Windows evidence and the redb 5 compaction fixture
+tests (merge `0a078148`).
 
 2026-11-30. Use a dedicated mode of the existing registered scenario. Its disposable Compose database starts with the released baseline, before any synthetic migrations can alter the service. Use separate local metadata and cache roots per mount.
 

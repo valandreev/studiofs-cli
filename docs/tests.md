@@ -495,9 +495,9 @@ builds the 0.2.6 candidate with `--locked` as the workspace debug build
 for a dirty tree. All non-dev `redb` dependencies of the workspace must
 resolve to one 5.x version. Release-profile and packaged-artifact
 verification is covered by SFS-1144, SFS-1145 and SFS-1146, not by this
-matrix. The 0.2.5 client
-initializes and writes the shared volume before 0.2.6 joins. Each mount uses
-its own cache and metadata database. Both clients must pass
+matrix. The 0.2.5 client creates and populates the shared volume in the same
+run before 0.2.6 joins. Each mount uses its own cache and metadata database.
+Both clients must pass
 `compatibility` and `upgrade --dry-run` before the first candidate mount
 and after final convergence.
 
@@ -507,12 +507,38 @@ remount, and publication of previously unpublished payloads after an offline
 process restart. Both releases read the other's checkpoint and payloads.
 Each checkpoint check validates the published `metadata_state` checkpoint
 the way a bootstrapping client does and requires format 4 read from the
-checkpoint bytes, with no alternative encodings. The report records the exact
-binary SHA-256 digests, production redb resolutions, Compose service images
-and ports, per-cell outcomes, and the volume policy and format observations.
+checkpoint bytes, with no alternative encodings.
+
+In each warm-replay gap, the peer is stopped and PostgreSQL triggers cancel
+every checkpoint and prune. The writer then truncates, renames, unlinks and
+removes entries the peer saw before it stopped, and writes a new file. After
+remount, the peer must show the exact result. The report must list the
+`add_entry`, `publish_regular_file_base_slices`, `set_attr`, `rename_entry`
+and `remove_entry` event types.
+
+The volume uses the default `init` settings, so compression is off. Both
+binaries write raw STFS v2 fragments sealed with SFEC v1, and the marker
+check requires that. The policy also lists `payload.stfs.v3` as required.
+Both releases support it, but this matrix never writes v3 objects. The
+`mounted-compression` scenario above covers STFS v3.
+
+The matrix runs mixed clients side by side, each with its own cache. A
+client switches releases only on a fresh cache. Same-cache rollback is
+covered by the SFS-1139 evidence in
+[persisted-format-compatibility.md](persisted-format-compatibility.md#sfs-1139-rollback-evidence).
+
+The report records:
+
+- the exact binary SHA-256 digests and production redb resolutions;
+- the Compose service images and ports;
+- the allowlisted non-secret client overrides (`client_settings`) and the
+  maintenance fault (`maintenance_fault`);
+- per-cell outcomes;
+- the volume policy and format observations.
+
 Its `observed_protocol` lists the checkpoint formats and the event types
-captured in each warm-replay gap, before pruning removes those events. The final tree comparison includes
-payload checksums.
+captured in each warm-replay gap, before pruning removes those events. The
+final tree comparison includes payload checksums.
 
 ### SFS-971 CLI Janitor Budget Regressions
 

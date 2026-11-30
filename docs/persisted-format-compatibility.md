@@ -160,8 +160,14 @@ cache, stop its mount cleanly and follow the sequential rollback procedure
 above. Pending work belongs to its original cache until it publishes.
 
 The [SFS-1142 mounted matrix](tests.md#sfs-1142-released-025-and-workspace-026-matrix)
-checks concurrent rollout on a shared volume and offline process restart
-with each client's own cache.
+runs both releases side by side on a volume that 0.2.5 creates and populates
+earlier in the same run. Each mount has its own cache. The matrix also mounts
+each release on a fresh cache that bootstraps from the other release's
+checkpoint. This is how one client switches releases. It also covers warm
+event replay across a stopped peer and offline process restart. It never
+reopens one release's cache with the other release, so it does not test
+same-cache rollback. The SFS-1139 sequential rollback evidence above and the
+redb 5 compaction fixture tests cover the local redb and payload index.
 
 ## Scope and binding decisions
 
