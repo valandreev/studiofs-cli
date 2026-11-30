@@ -95,16 +95,22 @@ Evidence:
   pass drained the pending work and a fresh client read every file. The
   procedure and results are in
   [SFS-1139 rollback evidence](#sfs-1139-rollback-evidence) below.
-- `studiofs status` on a stopped cache opens it for writing in both 0.2.5
-  and 0.2.6, so its file bytes change; `compatibility` and
-  `upgrade --dry-run` leave them unchanged. This is existing behavior, not a
-  redb 5 change.
+- The 0.2.5 and pre-SFS-1140 0.2.6 status command rewrote stopped cache
+  files. SFS-1140 moves status to read-only inspection of metadata and
+  payload counters. Status reports unavailable counters when it cannot
+  acquire a read lock. Existing mounted process diagnostics remain available
+  for an ordinary busy metadata file.
 
-Mixed-version access to one open file is not supported: redb 5 uses only
-byte-range locks, and on Linux redb 4.2 or earlier must not open a file that
-redb 5 has open. StudioFS opens its local files in `ExclusiveWriter` mode,
-which locks the whole file, and the supported rollback is the sequential one
-above, after a clean stop.
+Concurrent ownership of a local cache by different clients is unsupported.
+StudioFS keeps redb's default `ExclusiveWriter` mode. redb 4.4.0 and 5.0.0
+exclude each other's writable handles on the same path. A 5.0.0 reader
+reports a protocol mismatch when a 4.4.0 reader holds the older byte-range
+locking layout. Both ordinary contention and a protocol mismatch are
+terminal for that probe. An interrupted writer can leave a file that needs
+repair, which the regular writer recovers under its exclusive lock. Snapshot
+metadata uses shared read-only locks. The supported rollback is sequential,
+after clean unmount. On Linux, redb 4.2 and earlier used a different
+whole-file locking mechanism and are outside this compatibility baseline.
 
 #### SFS-1139 rollback evidence
 

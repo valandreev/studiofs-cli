@@ -287,10 +287,10 @@ pub enum LocalPayloadBackendOpenError {
 }
 
 impl LocalPayloadBackendOpenError {
-    /// Returns `true` when the open failure is likely transient (e.g. another process holds a lock).
+    /// Returns `true` for ordinary lock contention, which can clear when the other handle closes.
     pub fn is_transient_open_lock_conflict(&self) -> bool {
         match self {
-            Self::OpenCacheIndex { source, .. } => source.is_database_lock_conflict(),
+            Self::OpenCacheIndex { source, .. } => source.is_database_busy(),
             _ => false,
         }
     }

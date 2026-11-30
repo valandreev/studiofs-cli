@@ -10,6 +10,21 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tracing::warn;
 
+/// Query the persisted PostgreSQL metadata size without opening a local cache.
+pub async fn query_remote_metadata_size(
+    client: &tokio_postgres::Client,
+    volume_id: i64,
+) -> MetaResult<u64> {
+    let row = client
+        .query_one(sql::SELECT_REMOTE_METADATA_SIZE, &[&volume_id])
+        .await
+        .map_err(|error| {
+            PgMetaEngine::classify_pg_error("postgres metadata size query failed", error)
+        })?;
+    let bytes: i64 = row.get(0);
+    Ok(bytes.max(0) as u64)
+}
+
 impl MetaReplication for PgMetaEngine {
     fn take_invalidation_batches(&self) -> Vec<crate::coherence::InvalidationBatch> {
         self.local.take_invalidation_batches()
@@ -262,16 +277,7 @@ impl MetaReplication for PgMetaEngine {
                 command_timeout,
                 "fetch remote metadata size",
                 move |client| {
-                    Box::pin(async move {
-                        let row = client
-                            .query_one(sql::SELECT_REMOTE_METADATA_SIZE, &[&volume_id])
-                            .await
-                            .map_err(|e| {
-                                Self::classify_pg_error("postgres metadata size query failed", e)
-                            })?;
-                        let bytes: i64 = row.get(0);
-                        Ok(bytes.max(0) as u64)
-                    })
+                    Box::pin(async move { query_remote_metadata_size(client, volume_id).await })
                 },
             )
             .await

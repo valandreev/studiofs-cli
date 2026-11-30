@@ -343,9 +343,8 @@ pub fn open_meta_engine_with_options(
             Ok(Arc::new(redb))
         }
         Err(ref err) if err.is_redb_repair_needed() => {
-            // ReadOnlyDatabase cannot repair an unclean shutdown.  Fall through
-            // to Database::create() which automatically recovers from crashes,
-            // power loss, and other unclean shutdowns (redb 3.x).
+            // ReadOnlyDatabase cannot repair an unclean shutdown. The writer
+            // opens the existing file under the exclusive lock for recovery.
             tracing::warn!(
                 "redb needs repair (read-only probe failed: {err}); \
                  attempting writable open for auto-recovery"
@@ -894,9 +893,7 @@ mod tests {
     #[test]
     fn storage_repair_text_is_not_treated_as_a_typed_repair_error() {
         assert!(!MetaError::Storage("Database repair aborted".to_string()).is_redb_repair_needed());
-        assert!(
-            MetaError::RepairRequired("redb database requires repair".to_string())
-                .is_redb_repair_needed()
-        );
+        assert!(!MetaError::RepairRequired("unrelated repair".to_owned()).is_redb_repair_needed());
+        assert!(MetaError::RedbRepairRequired.is_redb_repair_needed());
     }
 }

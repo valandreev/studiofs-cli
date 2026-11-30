@@ -4,7 +4,7 @@
   "inputs": {
     "lockfile": {
       "path": "Cargo.lock",
-      "sha256": "e752902944f935f1fae8c1ccbea1b30ab14ef12a92df8e7fad96ece437e11e34",
+      "sha256": "0294af3eb908977cb027a818b3fb8c9bf04228cbd1b6a8c6d2879ca3b162f394",
       "sha256_input": "LF-normalized bytes"
     },
     "metadata_snapshot": {
@@ -29,8 +29,8 @@
     }
   },
   "package_counts": {
-    "lock_rows": 684,
-    "registry_third_party": 672,
+    "lock_rows": 685,
+    "registry_third_party": 673,
     "workspace": 12
   },
   "packages": [
@@ -28017,6 +28017,23 @@
         {
           "from": {
             "name": "redb",
+            "version": "4.4.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(any(target_os = \"linux\", target_vendor = \"apple\"))"
+            },
+            {
+              "kind": "normal",
+              "target": "cfg(target_os = \"wasi\")"
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "redb",
             "version": "5.0.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
@@ -44941,6 +44958,70 @@
     },
     {
       "name": "redb",
+      "version": "4.4.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "39178e0a867f9e3eaa6292a4ab1dd3613f2519c5b564341e1e7b29b270736cc4",
+      "package_kind": "third-party",
+      "license_expression": "MIT OR Apache-2.0",
+      "license_expression_id": "spdx:db11fec9946737df",
+      "repository": "https://github.com/cberner/redb",
+      "manifest": {
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#redb@4.4.0/Cargo.toml",
+        "sha256": "166260ee2670a42b951ed387a38b3d30b467219faae2d0966376c13500637257"
+      },
+      "license_evidence": [
+        {
+          "path": "Cargo.toml",
+          "sha256": "166260ee2670a42b951ed387a38b3d30b467219faae2d0966376c13500637257",
+          "archive_member_sha256": "166260ee2670a42b951ed387a38b3d30b467219faae2d0966376c13500637257",
+          "archive_member_status": "verified"
+        },
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+          "archive_member_sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+          "archive_member_status": "verified"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "9dc47584f810f4a0f88197b590bf428b154dc5a7f87237c06a39720241e0461f",
+          "archive_member_sha256": "9dc47584f810f4a0f88197b590bf428b154dc5a7f87237c06a39720241e0461f",
+          "archive_member_status": "verified"
+        }
+      ],
+      "cargo_cache_checksum_evidence": {
+        "kind": "crate-archive",
+        "path": "registry/cache/crates-io/redb-4.4.0.crate",
+        "sha256": "39178e0a867f9e3eaa6292a4ab1dd3613f2519c5b564341e1e7b29b270736cc4"
+      },
+      "source_integrity_status": "verified",
+      "license_evidence_status": "present",
+      "distribution_obligation_profile": "spdx:db11fec9946737df",
+      "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
+      "target_scope_classification": "outside-selected-studiofs-targets",
+      "nonproduction_scope_hints": [
+        "has-workspace-or-dependency-dev-edge"
+      ],
+      "resolved_incoming_dependency_edges": [
+        {
+          "from": {
+            "name": "studiofs-meta",
+            "version": "0.2.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-meta"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "dev",
+              "target": null
+            }
+          ]
+        }
+      ],
+      "targets": {}
+    },
+    {
+      "name": "redb",
       "version": "5.0.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "checksum": "11175cc688ba1b9d3cec4fe582fd82cb97e2a82e28ccc8101b7b8030a8003280",
@@ -53204,12 +53285,12 @@
       "repository": null,
       "manifest": {
         "path": "crates/studiofs-meta/Cargo.toml",
-        "sha256": "c1236e978c6f2e88c10206dd8d96cce908922b7ec72f9788ba594137e8379882"
+        "sha256": "442f21e12bf8a219b48a9e179876efd7a03a63fe6b9fbec213eeeca2b04a450f"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "c1236e978c6f2e88c10206dd8d96cce908922b7ec72f9788ba594137e8379882"
+          "sha256": "442f21e12bf8a219b48a9e179876efd7a03a63fe6b9fbec213eeeca2b04a450f"
         }
       ],
       "cargo_cache_checksum_evidence": null,

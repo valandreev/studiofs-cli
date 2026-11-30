@@ -1,5 +1,16 @@
 # Rust dependency license audit for v0.2.0
 
+## SFS-1140 redb 4.4 lock coverage, 2026-11-30
+
+The metadata test target uses redb 4.4.0 alongside 5.0.0 to exercise the
+0.2.5 and 0.2.6 lock protocols on the same files. The older package is a
+development dependency and adds no product package. The published crate
+declares MIT OR Apache-2.0 and includes both primary license files. The
+archive checksum matches Cargo.lock and the inventory records both texts.
+The lock inventory now covers 685 packages, including 673 registry packages.
+The LF-normalized lockfile SHA-256 is
+`0294af3eb908977cb027a818b3fb8c9bf04228cbd1b6a8c6d2879ca3b162f394`.
+
 ## SFS-1138 redb 5 renewal, 2026-11-30
 
 StudioFS 0.2.6 replaces `redb 4.4.0` with `redb 5.0.0` for `studiofs-meta`
