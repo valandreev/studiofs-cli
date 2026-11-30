@@ -50,7 +50,7 @@ cache-scan:process:wall_s,redb5,29.5662 29.3493 29.4895 28.4306 29.1173 29.157,2
 cache-scan:storage=cache-closed:physical_file_bytes,redb44,1.09486e+07 1.09486e+07 1.09486e+07 1.09486e+07 1.09486e+07 1.09486e+07,1.09486e+07,,,
 cache-scan:storage=cache-closed:physical_file_bytes,redb5,8.91699e+06 8.91699e+06 8.91699e+06 8.91699e+06 8.91699e+06 8.91699e+06,8.91699e+06,-0.1856,0.1000,improved
 churn:after-compaction:fragmented_bytes,redb44,261245 261245 261245 261245 261245 261245,261245,,,
-churn:after-compaction:fragmented_bytes,redb5,261245,261245,+0.0000,0.1000,ok
+churn:after-compaction:fragmented_bytes,redb5,261245,261245,,,INCOMPLETE redb5 1/6
 churn:after-compaction:last_compaction_duration_ns,redb44,1.78712e+08 1.64731e+08 1.60932e+08 1.56654e+08 1.67626e+08 1.8967e+08,1.66178e+08,,,
 churn:after-compaction:last_compaction_duration_ns,redb5,1.8526e+08 1.89838e+08 1.86863e+08 1.89047e+08 2.0386e+08 2.12962e+08,1.89443e+08,+0.1400,0.2000,ok
 churn:after-compaction:physical_file_bytes,redb44,7.11066e+06 7.11066e+06 7.11066e+06 7.11066e+06 7.11066e+06 7.11066e+06,7.11066e+06,,,

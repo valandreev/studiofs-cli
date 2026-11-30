@@ -8,8 +8,9 @@ const COMPACTION_MODES_POST_INSERTS: usize = 2_000;
 fn compaction_modes_files() -> usize {
     std::env::var("STUDIOFS_REDB_PERF_AB_FILES").map_or(COMPACTION_MODES_DEFAULT_FILES, |value| {
         value
-            .parse::<usize>()
+            .parse::<std::num::NonZeroUsize>()
             .expect("STUDIOFS_REDB_PERF_AB_FILES must be a positive integer")
+            .get()
     })
 }
 

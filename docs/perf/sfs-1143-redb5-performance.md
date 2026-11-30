@@ -81,7 +81,11 @@ From the repository root, with Python 3 and the workspace toolchain:
 On Windows, use `py -3` in place of `python3`. Peak RSS is recorded only on
 Unix hosts (`os.wait4`). The script writes `build-identity.json`,
 `process-stats.json`, `logs/`, `summary.json` and `summary.md` under
-`target/sfs-1143/`. Remove the baseline worktree afterwards with
+`target/sfs-1143/`. `run` first moves any earlier `logs/` and
+`process-stats.json` aside to timestamped names, so `summarize` reads only the
+latest run. `summarize` checks that every metric has one value per trial log
+of its probe and side. A metric with fewer values is listed as
+`INCOMPLETE side n/m` and gets no verdict. Remove the baseline worktree afterwards with
 `git worktree remove --force target/sfs-1143/baseline-src`.
 
 ## Results (macOS, 2026-11-30)
@@ -155,6 +159,7 @@ Windows run, not as a regression.
 | fragmented bytes, cycles 0–3 | 339,500 / 579,447 / 3,049,443 / 1,171,405 | 462,380 / 980,429 / 3,526,627 / 1,812,429 | +16% to +69% | candidate → accepted, see below |
 | Balanced compaction duration | 166 ms [157–190] | 189 ms [185–213] | +14.0% | ok (limit 20%) |
 | file after compaction | 7,110,656 B | 7,110,656 B | 0% | ok |
+| fragmented bytes after compaction | 261,245 B (6 of 6 trials) | 261,245 B (1 of 6 trials) | — | incomplete, see below |
 | file after 2,000 `set_attr` writes and close / after dirty reopen | 14,209,024 B | 14,209,024 B | 0% | ok |
 | dirty reopen | 6.6 ms | 6.1 ms | −7.5% | ok |
 | lookup+getattr p50 | 2.9 µs | 2.6 µs | −10.3% | improved |
@@ -192,6 +197,40 @@ reproduces SFS-1137's redb behavior.
    limit. The `meta-ops` relaxed commit, which is the same `set_attr` path,
    is within limits in the main run (p50 −3.7%, p95 +3.8%). Run-level wall time
    of the churn process improved by 5.1%.
+
+3. **Churn page statistics after compaction are missing in 5 of 6 redb 5
+   trials: incomplete sample, timing artifact, not a regression.** The
+   post-compaction checkpoint printed `allocated_pages` and `fragmented_bytes`
+   as `None`, so the earlier summary compared one redb 5 value with six redb
+   4.4.0 values. The runner now reports such a metric as incomplete (see
+   Reproduce). Page statistics are best-effort: `local_storage_diagnostics`
+   reads them only if it can `try_lock` the engine's `write_txn_lock`.
+   Temporary instrumentation (not committed) showed what happens. The
+   relaxed-durability worker fires its barrier about once per second. Its next
+   barrier woke 1.5 ms after compaction started, took `write_txn_lock`, waited
+   on the database read lock for the whole compaction (about 200 ms), and then
+   committed. The diagnostics call that follows compaction ran 15 µs after the
+   barrier finished committing, while it still held the mutex, so `try_lock`
+   failed. In the same run, `db.try_read()` and `begin_write()` both
+   succeeded. The barrier after compaction takes about 2 ms on both versions
+   (five rounds each), so redb 5 does not make it slower. Whether the sample
+   is lost depends on when compaction starts relative to the 1 s barrier
+   tick, and the redb 5 churn cycles are 5–9% faster, which moved compaction
+   into that window at 1,024 files. Changing the file count moves the phase
+   (four runs each, post-compaction page statistics present):
+
+   | files per cycle | 768 | 900 | 1,024 | 1,150 | 1,300 |
+   |---|---|---|---|---|---|
+   | redb 4.4.0 | 4/4 | 3/4 | 4/4 | 4/4 | 4/4 |
+   | redb 5.0.0 | 4/4 | 4/4 | 0/4 | 4/4 | 4/4 |
+
+   redb 4.4.0 loses the sample the same way when the phase lines up (900
+   files). Production is not affected by this ordering: the background
+   compaction worker retries incomplete diagnostics on its next poll
+   (`local_redb_compaction_retries_incomplete_diagnostics_on_next_poll`). The
+   one complete redb 5 sample equals the redb 4.4.0 value (261,245 B), and
+   the `meta-ops` probe has complete post-compaction page statistics on both
+   sides, with identical values (967,850 B fragmented).
 
 No unexplained regression above the declared limits remains on this host.
 

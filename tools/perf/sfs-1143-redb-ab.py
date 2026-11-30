@@ -220,6 +220,14 @@ def run_probe_counted(binary: Path, test: str, env: dict[str, str], log: Path) -
 def run_trials(args: argparse.Namespace) -> None:
     identity = json.loads((OUT / "build-identity.json").read_text(encoding="utf-8"))
     logs = OUT / "logs"
+    # `summarize` reads every log in this directory, so never mix runs: move a
+    # previous run (and its process stats) aside before starting.
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    if logs.exists() and any(logs.iterdir()):
+        logs.rename(OUT / f"logs.{stamp}")
+    stats_path = OUT / "process-stats.json"
+    if stats_path.exists():
+        stats_path.rename(OUT / f"process-stats.{stamp}.json")
     logs.mkdir(parents=True, exist_ok=True)
     process_stats = []
     for trial in range(1, args.trials + 1):
@@ -301,9 +309,13 @@ def threshold_for(metric: str) -> tuple[float, bool]:
 def summarize(_: argparse.Namespace) -> None:
     logs = OUT / "logs"
     per_side: dict[str, dict[str, list[float]]] = {"redb44": {}, "redb5": {}}
+    # Number of trial logs per (side, probe): every metric of that probe must
+    # have exactly this many values, or it is reported as incomplete.
+    expected: dict[tuple[str, str], int] = {}
     for log in sorted(logs.glob("*.log")):
         side, rest = log.stem.split("-", 1)
         probe = rest.rsplit("-trial", 1)[0]
+        expected[(side, probe)] = expected.get((side, probe), 0) + 1
         for metric, value in parse_log(probe, log.read_text(encoding="utf-8")).items():
             per_side[side].setdefault(metric, []).append(value)
     stats_path = OUT / "process-stats.json"
@@ -318,7 +330,16 @@ def summarize(_: argparse.Namespace) -> None:
         a = per_side["redb44"].get(metric, [])
         b = per_side["redb5"].get(metric, [])
         row: dict[str, object] = {"metric": metric, "redb44": a, "redb5": b}
-        if a and b:
+        probe = metric.split(":", 1)[0]
+        want = {side: expected.get((side, probe), 0) for side in ("redb44", "redb5")}
+        missing = [
+            f"{side} {len(values)}/{want[side]}"
+            for side, values in (("redb44", a), ("redb5", b))
+            if want[side] and len(values) != want[side]
+        ]
+        if missing:
+            row["verdict"] = "INCOMPLETE " + ", ".join(missing)
+        elif a and b:
             ma, mb = statistics.median(a), statistics.median(b)
             noise = (max(a) - min(a)) / ma if ma else 0.0
             delta = (mb - ma) / ma if ma else 0.0
@@ -358,6 +379,8 @@ def summarize(_: argparse.Namespace) -> None:
     (OUT / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
     regressions = [row["metric"] for row in rows if row.get("verdict") == "REGRESSION"]
+    incomplete = [f"{row['metric']} ({row['verdict']})" for row in rows if str(row.get("verdict", "")).startswith("INCOMPLETE")]
+    print(f"incomplete metrics (no verdict): {incomplete or 'none'}")
     print(f"\ncandidate regressions: {regressions or 'none'}")
 
 
