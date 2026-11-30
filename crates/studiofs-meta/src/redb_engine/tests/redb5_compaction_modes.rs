@@ -42,12 +42,13 @@ fn compaction_mode_trial(
         "{label} compaction must keep the namespace"
     );
     invalidate_local_storage_page_stats(&engine);
-    let fragmented = engine
-        .local_storage_diagnostics()
-        .expect("diagnostics")
-        .expect("diagnostics available")
-        .fragmented_bytes
-        .unwrap_or_default();
+    let fragmented = perf_ab_opt(
+        engine
+            .local_storage_diagnostics()
+            .expect("diagnostics")
+            .expect("diagnostics available")
+            .fragmented_bytes,
+    );
     let mut samples = Vec::with_capacity(COMPACTION_MODES_POST_INSERTS);
     for slot in 0..COMPACTION_MODES_POST_INSERTS {
         let name = format!("{label}-post-{slot:06}");

@@ -104,6 +104,8 @@ def prepare(_: argparse.Namespace) -> None:
     tests_rs = BASELINE_SRC / "crates/studiofs-meta/src/redb_engine/tests.rs"
     text = tests_rs.read_text(encoding="utf-8")
     if META_INCLUDE not in text:
+        if text.count(META_INCLUDE_ANCHOR) != 1:
+            sys.exit("meta include anchor is not unique in the baseline tests.rs")
         text = text.replace(META_INCLUDE_ANCHOR, f"{META_INCLUDE_ANCHOR}\n{META_INCLUDE}", 1)
         tests_rs.write_text(text, encoding="utf-8")
     index_rs = BASELINE_SRC / "crates/studiofs-cache/src/payload_index.rs"
@@ -217,17 +219,35 @@ def run_probe_counted(binary: Path, test: str, env: dict[str, str], log: Path) -
         log.replace(log.with_suffix(f".busy{busy_reruns}.txt"))
 
 
+def archive_previous_run(logs: Path, stats_path: Path) -> None:
+    has_logs = logs.exists() and any(logs.iterdir())
+    has_stats = stats_path.exists()
+    if not has_logs and not has_stats:
+        return
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    archive = OUT / f"archive-{stamp}"
+    suffix = 1
+    while archive.exists():
+        archive = OUT / f"archive-{stamp}-{suffix}"
+        suffix += 1
+    archive.mkdir(parents=True)
+    # Move process-stats.json before logs so an interruption never leaves stale
+    # process statistics active without their matching logs.
+    if has_stats:
+        stats_path.rename(archive / stats_path.name)
+    if has_logs:
+        logs.rename(archive / logs.name)
+
+
 def run_trials(args: argparse.Namespace) -> None:
+    if args.trials <= 0:
+        sys.exit("--trials must be a positive integer")
     identity = json.loads((OUT / "build-identity.json").read_text(encoding="utf-8"))
     logs = OUT / "logs"
-    # `summarize` reads every log in this directory, so never mix runs: move a
-    # previous run (and its process stats) aside before starting.
-    stamp = time.strftime("%Y%m%dT%H%M%S")
-    if logs.exists() and any(logs.iterdir()):
-        logs.rename(OUT / f"logs.{stamp}")
     stats_path = OUT / "process-stats.json"
-    if stats_path.exists():
-        stats_path.rename(OUT / f"process-stats.{stamp}.json")
+    # `summarize` reads every log in this directory, so never mix runs: move a
+    # previous run's logs and process stats together into a timestamped archive.
+    archive_previous_run(logs, stats_path)
     logs.mkdir(parents=True, exist_ok=True)
     process_stats = []
     for trial in range(1, args.trials + 1):
@@ -289,9 +309,9 @@ THRESHOLDS = [
     # (regex on metric name, threshold fraction, gated)
     (r":max_us$", 0.0, False),  # single worst sample: reported, not gated
     (r":p99_us$", 0.25, True),
+    (r"(elapsed_us|reopen_us|compaction_duration_ns|total_us|wall_s|restart)", 0.20, True),
     (r":p95_us$", 0.15, True),
     (r"(bytes|_bytes_after)", 0.10, True),
-    (r"(elapsed_us|reopen_us|compaction_duration_ns|total_us|wall_s|restart)", 0.20, True),
     (r".", 0.10, True),
 ]
 UNGATED = re.compile(r"(reclaimed_bytes|passes|events|scanned|candidates|result|stored_bytes|metadata_bytes|allocated_pages)")
@@ -325,37 +345,55 @@ def summarize(_: argparse.Namespace) -> None:
                 if row.get(key) is not None:
                     per_side[row["side"]].setdefault(f"{row['probe']}:process:{key}", []).append(float(row[key]))
 
+    probe_sides: dict[str, set[str]] = {
+        name: (set(sides) if sides is not None else {"redb44", "redb5"})
+        for name, _, _, _, sides in PROBES
+    }
     rows = []
     for metric in sorted(set(per_side["redb44"]) | set(per_side["redb5"])):
         a = per_side["redb44"].get(metric, [])
         b = per_side["redb5"].get(metric, [])
         row: dict[str, object] = {"metric": metric, "redb44": a, "redb5": b}
         probe = metric.split(":", 1)[0]
+        sides_for_probe = probe_sides.get(probe, {"redb44", "redb5"})
         want = {side: expected.get((side, probe), 0) for side in ("redb44", "redb5")}
+        target_n = max((want[side] for side in sides_for_probe), default=0)
+        if target_n == 0:
+            row["verdict"] = "INCOMPLETE no matching logs"
+            rows.append(row)
+            continue
         missing = [
-            f"{side} {len(values)}/{want[side]}"
+            f"{side} {len(values)}/{target_n}"
             for side, values in (("redb44", a), ("redb5", b))
-            if want[side] and len(values) != want[side]
+            if side in sides_for_probe and (want[side] != target_n or len(values) != target_n)
         ]
         if missing:
             row["verdict"] = "INCOMPLETE " + ", ".join(missing)
         elif a and b:
             ma, mb = statistics.median(a), statistics.median(b)
             noise = (max(a) - min(a)) / ma if ma else 0.0
-            delta = (mb - ma) / ma if ma else 0.0
             threshold, gated = threshold_for(metric)
             limit = max(threshold, noise)
             verdict = "ok"
-            if gated and delta > limit and min(b) > max(a):
-                verdict = "REGRESSION"
-            elif gated and delta < -limit and max(b) < min(a):
-                verdict = "improved"
-            elif not gated:
-                verdict = "report-only"
+            if ma:
+                delta = (mb - ma) / ma
+                if gated and delta > limit and min(b) > max(a):
+                    verdict = "REGRESSION"
+                elif gated and delta < -limit and max(b) < min(a):
+                    verdict = "improved"
+                elif not gated:
+                    verdict = "report-only"
+                row["delta"] = delta
+            else:
+                if gated and mb > 0 and min(b) > max(a):
+                    verdict = "REGRESSION"
+                elif not gated:
+                    verdict = "report-only"
+                if mb == 0:
+                    row["delta"] = 0.0
             row.update(
                 median_redb44=ma,
                 median_redb5=mb,
-                delta=delta,
                 baseline_noise=noise,
                 limit=limit,
                 verdict=verdict,

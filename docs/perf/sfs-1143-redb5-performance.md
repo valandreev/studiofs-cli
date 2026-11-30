@@ -81,11 +81,12 @@ From the repository root, with Python 3 and the workspace toolchain:
 On Windows, use `py -3` in place of `python3`. Peak RSS is recorded only on
 Unix hosts (`os.wait4`). The script writes `build-identity.json`,
 `process-stats.json`, `logs/`, `summary.json` and `summary.md` under
-`target/sfs-1143/`. `run` first moves any earlier `logs/` and
-`process-stats.json` aside to timestamped names, so `summarize` reads only the
-latest run. `summarize` checks that every metric has one value per trial log
-of its probe and side. A metric with fewer values is listed as
-`INCOMPLETE side n/m` and gets no verdict. Remove the baseline worktree afterwards with
+`target/sfs-1143/`. `run` first moves any earlier `process-stats.json` and
+`logs/` together into a timestamped `archive-*` directory, so `summarize`
+reads only the latest run. `summarize` checks that every metric has matching
+logs and the same complete trial count on every expected side of its probe. A
+metric with missing values, unequal trial counts, or no matching logs is listed
+as `INCOMPLETE ...` and gets no verdict. Remove the baseline worktree afterwards with
 `git worktree remove --force target/sfs-1143/baseline-src`.
 
 ## Results (macOS, 2026-11-30)
@@ -225,8 +226,14 @@ reproduces SFS-1137's redb behavior.
    | redb 5.0.0 | 4/4 | 4/4 | 0/4 | 4/4 | 4/4 |
 
    redb 4.4.0 loses the sample the same way when the phase lines up (900
-   files). Production is not affected by this ordering: the background
-   compaction worker retries incomplete diagnostics on its next poll
+   files). Production is not affected by this ordering: after a successful
+   compaction, the background compaction worker only logs
+   `last_success_bytes_before`, `last_success_bytes_after` and
+   `physical_file_bytes` (none of which depend on page statistics or
+   `write_txn_lock`) before entering its cooldown, and it does not read or
+   retry post-compaction page statistics. Before compaction, when deciding
+   whether compaction is worthwhile, incomplete page statistics are retried on
+   the next poll
    (`local_redb_compaction_retries_incomplete_diagnostics_on_next_poll`). The
    one complete redb 5 sample equals the redb 4.4.0 value (261,245 B), and
    the `meta-ops` probe has complete post-compaction page statistics on both

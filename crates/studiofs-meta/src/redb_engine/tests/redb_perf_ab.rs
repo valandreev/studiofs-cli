@@ -16,9 +16,14 @@ const PERF_AB_IMPORT_INO_BASE: Ino = 1 << 40;
 fn perf_ab_files() -> usize {
     std::env::var("STUDIOFS_REDB_PERF_AB_FILES").map_or(PERF_AB_FILES, |value| {
         value
-            .parse::<usize>()
+            .parse::<std::num::NonZeroUsize>()
             .expect("STUDIOFS_REDB_PERF_AB_FILES must be a positive integer")
+            .get()
     })
+}
+
+fn perf_ab_opt(value: Option<u64>) -> String {
+    value.map_or_else(|| "none".to_string(), |v| v.to_string())
 }
 
 fn perf_ab_report(metric: &str, samples: &mut [std::time::Duration]) {
@@ -44,11 +49,11 @@ fn perf_ab_report_storage(engine: &RedbMetaEngine, checkpoint: &str) {
     println!(
         "SFS-1143 storage={checkpoint} physical_file_bytes={} stored_bytes={} \
          metadata_bytes={} fragmented_bytes={} allocated_pages={}",
-        diagnostics.physical_file_bytes.unwrap_or_default(),
-        diagnostics.stored_bytes.unwrap_or_default(),
-        diagnostics.metadata_bytes.unwrap_or_default(),
-        diagnostics.fragmented_bytes.unwrap_or_default(),
-        diagnostics.allocated_pages.unwrap_or_default(),
+        perf_ab_opt(diagnostics.physical_file_bytes),
+        perf_ab_opt(diagnostics.stored_bytes),
+        perf_ab_opt(diagnostics.metadata_bytes),
+        perf_ab_opt(diagnostics.fragmented_bytes),
+        perf_ab_opt(diagnostics.allocated_pages),
     );
 }
 
