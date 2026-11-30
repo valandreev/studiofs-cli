@@ -562,9 +562,8 @@ fn test_regular_file_overlay_flush_emits_final_chunk_state() {
         other => panic!("unexpected event kind: {:?}", other),
     };
 
-    let overlay_row = txn
-        .open_table(REGULAR_FILE_OVERLAY_TABLE)
-        .unwrap()
+    let overlay = txn.open_table(REGULAR_FILE_OVERLAY_TABLE).unwrap();
+    let overlay_row = overlay
         .get(chunk_key.as_slice())
         .unwrap()
         .expect("flushed overlay row");
@@ -642,16 +641,14 @@ fn test_regular_file_overlay_slice_events_replace_rows_and_delete_empty_payload(
 
     {
         let txn = engine.begin_read_txn().unwrap();
-        let base_row = txn
-            .open_table(REGULAR_FILE_BASE_TABLE)
-            .unwrap()
+        let base = txn.open_table(REGULAR_FILE_BASE_TABLE).unwrap();
+        let base_row = base
             .get(chunk_key.as_slice())
             .unwrap()
             .expect("replayed base row");
         let base_chunk: RegularFileChunkState = decode(base_row.value()).expect("decode base");
-        let overlay_row = txn
-            .open_table(REGULAR_FILE_OVERLAY_TABLE)
-            .unwrap()
+        let overlay = txn.open_table(REGULAR_FILE_OVERLAY_TABLE).unwrap();
+        let overlay_row = overlay
             .get(chunk_key.as_slice())
             .unwrap()
             .expect("replayed overlay row");

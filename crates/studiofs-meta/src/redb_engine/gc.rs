@@ -1,5 +1,5 @@
 use super::*;
-use redb::{CompactionError, ReadableTableMetadata};
+use redb::{CompactionError, CompactionMode, ReadableTableMetadata};
 
 impl RedbMetaEngine {
     fn record_local_event_log_prune(
@@ -437,7 +437,7 @@ impl MetaGc for RedbMetaEngine {
                 }
             };
             bytes_before = self.physical_file_size_bytes();
-            match db.compact() {
+            match db.compact(CompactionMode::Balanced) {
                 Ok(true) => {
                     bytes_after = self.physical_file_size_bytes();
                     Ok(LocalStorageCompactionResult::Compacted)

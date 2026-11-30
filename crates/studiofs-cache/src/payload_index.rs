@@ -414,7 +414,7 @@ impl CacheIndex {
             .map_err(storage_error)?;
         let start = after.map_or(Bound::Unbounded, Bound::Excluded);
         payloads
-            .range::<u64>((start, Bound::Unbounded))
+            .range((start, Bound::Unbounded))
             .map_err(storage_error)?
             .take(limit)
             .map(|pair| {
@@ -1059,7 +1059,7 @@ impl CacheIndex {
         };
 
         let mut ordered = Vec::with_capacity(limit.min(256));
-        let iter = dirty_order.range::<u64>(start..).map_err(storage_error)?;
+        let iter = dirty_order.range(start..).map_err(storage_error)?;
         for pair in iter {
             if ordered.len() >= limit {
                 break;
@@ -1133,7 +1133,7 @@ impl CacheIndex {
         let start = start_after.map_or(Bound::Unbounded, Bound::Excluded);
         let mut ids = Vec::with_capacity(limit.min(256));
         for pair in payloads
-            .range::<u64>((start, Bound::Unbounded))
+            .range((start, Bound::Unbounded))
             .map_err(storage_error)?
             .take(limit)
         {
@@ -1182,7 +1182,7 @@ impl CacheIndex {
         };
 
         let mut ordered = Vec::with_capacity(limit.min(256));
-        let iter = access_order.range::<u64>(start..).map_err(storage_error)?;
+        let iter = access_order.range(start..).map_err(storage_error)?;
         for pair in iter {
             if ordered.len() >= limit {
                 break;
@@ -1262,7 +1262,7 @@ impl CacheIndex {
         let mut scanned_rows = 0_u64;
         let mut skipped_non_evictable = 0_u64;
         let mut next_cursor = None;
-        let mut iter = access_order.range::<u64>(start..).map_err(storage_error)?;
+        let mut iter = access_order.range(start..).map_err(storage_error)?;
         loop {
             if ordered.len() >= limit
                 || max_scanned_rows.is_some_and(|max| scanned_rows >= max as u64)
@@ -2310,7 +2310,7 @@ mod tests {
             upsert_uploaded(&index, 42, 50);
         }
         let mut db = Database::open(&path).unwrap();
-        while db.compact().unwrap() {}
+        while db.compact(redb::CompactionMode::Balanced).unwrap() {}
     }
 
     /// SFS-1137 reference measurement: payload-index accounting churn, reopen,
@@ -2370,7 +2370,7 @@ mod tests {
         let mut db = Database::open(&path).unwrap();
         let started = Instant::now();
         let mut passes = 0;
-        while db.compact().unwrap() {
+        while db.compact(redb::CompactionMode::Balanced).unwrap() {
             passes += 1;
         }
         let compaction = started.elapsed();

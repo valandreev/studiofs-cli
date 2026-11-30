@@ -1,5 +1,5 @@
 use super::*;
-use redb::StorageBackend;
+use redb::{BackendError, StorageBackend};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[test]
@@ -92,16 +92,16 @@ struct RemoveFaultBackend {
 }
 
 impl StorageBackend for RemoveFaultBackend {
-    fn len(&self) -> std::io::Result<u64> {
+    fn len(&self) -> Result<u64, BackendError> {
         self.inner.len()
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         self.inner.read(offset, out)?;
         if out.first() == Some(&BRANCH_PAGE_TYPE) {
             self.last_branch_read.store(offset, Ordering::SeqCst);
             if self.corrupt_read_at.load(Ordering::SeqCst) == offset {
-                // redb 4.3/4.4 branch layout: 8-byte header, per-child 16-byte
+                // redb 4.3-5.0 branch layout: 8-byte header, per-child 16-byte
                 // checksums, then 8-byte pointers. Give child 0 an invalid
                 // page order, as in redb's corrupted_btree_descent regression.
                 // Only the read buffer changes; stored bytes remain intact.
@@ -131,15 +131,15 @@ impl StorageBackend for RemoveFaultBackend {
         Ok(())
     }
 
-    fn set_len(&self, len: u64) -> std::io::Result<()> {
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
         self.inner.set_len(len)
     }
 
-    fn sync_data(&self) -> std::io::Result<()> {
+    fn sync_data(&self) -> Result<(), BackendError> {
         self.inner.sync_data()
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         self.inner.write(offset, data)
     }
 }
@@ -887,7 +887,9 @@ fn removal_fault_rejects_invalid_branch_layout() {
         backend.corrupt_read_at.store(offset, Ordering::SeqCst);
         let mut out = vec![0; bytes.len()];
 
-        let error = backend.read(offset, &mut out).unwrap_err();
+        let BackendError::Io(error) = backend.read(offset, &mut out).unwrap_err() else {
+            panic!("expected an I/O backend error for {bytes:?}");
+        };
 
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{bytes:?}");
         assert_eq!(
