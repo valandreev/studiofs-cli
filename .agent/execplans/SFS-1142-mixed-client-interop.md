@@ -11,7 +11,7 @@ Operators should be able to roll out StudioFS 0.2.6 alongside 0.2.5 on an existi
 - [x] (2026-11-30) Inspected the matrix, compared version identities, and verified the macOS release archive against its published SHA-256.
 - [x] (2026-11-30) Implemented the released pair, retained tree evidence, and added a report validation test.
 - [x] (2026-11-30) The macFUSE run `sfs-1142-matrix-r2` passed all four cells with ten operations. Updated operator and release guidance.
-- [ ] Verify the final committed revision and record its artifact paths and hashes.
+- [x] (2026-11-30 17:00Z) Verified the final committed code on macFUSE 5.5.0 and recorded exact binaries and artifacts.
 
 ## Surprises & Discoveries
 
@@ -26,9 +26,15 @@ path. The second run inspected all three fragments at their canonical keys.
 
 ## Outcomes & Retrospective
 
-The first successful native run used Apple-silicon macOS with macFUSE,
-PostgreSQL and RustFS within the runner's disposable Compose project. It
-verified ten operations across four cells.
+The final Apple-silicon macOS run `sfs-1142-matrix-final` passed one
+registered scenario, four cells and ten operations. Compose preflight and
+cleanup passed. Both clients reported `compatible_rw` before and after
+the workload. Schema components, policy requirements, both protocol epochs,
+volume settings and encryption format were unchanged. Both versions published
+SFS-EVT v1, served format-4 checkpoints after pruning and wrote STFS v2
+fragments sealed with SFEC v1. The final mounted trees agreed on seven file
+checksums. The run covers macFUSE 5.5.0. Linux FUSE, WinFSP and whole-machine
+power loss remain outside this run's evidence.
 
 ## Context and Orientation
 
@@ -45,13 +51,19 @@ Run from the repository root.
     cargo fmt --all
     cargo check --locked -p studiofs-e2e
     cargo clippy --locked -p studiofs-e2e --all-targets -- -D warnings
-    cargo test --locked -p studiofs-e2e forward_compat_matrix
+    cargo test --locked -p studiofs-e2e --lib forward_compat_matrix
+    cargo test --locked -p studiofs-e2e --test runner_contract full_e2e_selects_every_registered_scenario
+    python3 -B tools/test_successor/test_run_compat_matrix.py
     git diff --check
-    python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs-1142-matrix --retain always
+    python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs-1142-matrix-final --retain always
 
 ## Validation and Acceptance
 
-The focused tests must discover and pass matrix report tests. The mounted command must return success and publish a matrix with the 0.2.5/0.2.6 pair and a nonzero count of passed cells. A blocked preflight alone provides no mounted coverage.
+The final Rust matrix filter passed nine tests. The runner contract filter
+passed one test and the Python wrapper passed five tests. Formatting,
+`cargo check`, Clippy and `git diff --check` passed. The mounted command
+returned success and retained one 0.2.5/0.2.6 pair with four passes and no
+skips or failures.
 
 ## Idempotence and Recovery
 
@@ -59,7 +71,19 @@ Run with a fresh ID each time. Use the wrapper's disposable Compose project and 
 
 ## Artifacts and Notes
 
-Look under `target/e2e-runs/<run-id>/` for the run report, Compose settings and `artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json`.
+The artifacts are under `target/e2e-runs/sfs-1142-matrix-final/`. Open
+`report.json` for preflight, macFUSE version and cleanup details. Under
+`artifacts/scenarios/mounted-forward-compat-matrix/`, compare
+`forward-compat-matrix.json` and `mixed-release-final-tree.json`. The matrix
+records the disposable Compose project and its PostgreSQL 18 Alpine,
+RustFS and Toxiproxy image tags and allocated ports.
+
+The published 0.2.5 executable uses redb 4.4.0 from tag commit
+`c2ec4fed7b400b7e52e5634e4c1ba116f50db196`. Its executable SHA-256 is
+`ce0cf7162ac776242e63eaf6c5599257b226d37d7890384edb94e292aad3fbd9`.
+The production 0.2.6 executable uses redb 5.0.0 from clean commit
+`98d1934f8a850da18e0101e5e8df9fa4c0789f39`. Its executable SHA-256 is
+`71e1311e7e51d64c4c7d0782ee35ad2e3b6074f946322dea6267cc678606e5ab`.
 
 ## Interfaces and Dependencies
 
@@ -69,3 +93,5 @@ The wrapper keeps the existing scenario ID and publishes the released pair in `p
 
 2026-11-30. Updated checkpoint evidence to use the real S3 fragment keys and
 recorded the first passing macFUSE run.
+
+2026-11-30. Recorded final native acceptance and retained evidence from the clean candidate build.
