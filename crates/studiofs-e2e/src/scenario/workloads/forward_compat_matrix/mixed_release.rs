@@ -221,14 +221,23 @@ pub(super) fn run(
     result.map_err(|error| io::Error::other(matrix_error_detail(config, &error)).into())
 }
 
+fn is_valid_sha256(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn missing_gap_event_types(observed: &[String]) -> Vec<&'static str> {
+    REQUIRED_GAP_EVENT_TYPES
+        .into_iter()
+        .filter(|required| !observed.iter().any(|event| event == required))
+        .collect()
+}
+
 /// Names every failed provenance check; empty when the pair is the expected
 /// published 0.2.5 and clean workspace 0.2.6 build.
 fn binary_check_failures(
     pair: &ReleasePairReport,
     provenance: &BinaryProvenance,
 ) -> Vec<&'static str> {
-    let valid_sha =
-        |hash: &str| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
     [
         (
             pair.baseline.client_release == "0.2.5",
@@ -267,16 +276,32 @@ fn binary_check_failures(
             "successor binary SHA-256 differs from its provenance",
         ),
         (
-            valid_sha(&provenance.baseline_sha256),
+            is_valid_sha256(&provenance.baseline_sha256),
             "baseline SHA-256 is not 64 hex digits",
         ),
         (
-            valid_sha(&provenance.candidate_sha256),
+            is_valid_sha256(&provenance.candidate_sha256),
             "candidate SHA-256 is not 64 hex digits",
         ),
         (
-            valid_sha(&provenance.baseline_archive_sha256),
+            is_valid_sha256(&provenance.baseline_archive_sha256),
             "baseline archive SHA-256 is not 64 hex digits",
+        ),
+        (
+            !provenance.candidate_dirty,
+            "candidate is not built from a clean commit",
+        ),
+        (
+            !provenance.candidate_commit.is_empty(),
+            "candidate commit is empty",
+        ),
+        (
+            !provenance.baseline_commit.is_empty(),
+            "baseline commit is empty",
+        ),
+        (
+            !provenance.baseline_archive.is_empty(),
+            "baseline archive name is empty",
         ),
         (
             provenance.baseline_tag == "v0.2.5",
@@ -331,22 +356,17 @@ pub(super) fn validate(
     if let Err(error) = verify_binaries(pair, &evidence.binaries) {
         issues.push(format!("invalid mixed-release {error}"));
     }
-    if evidence.binaries.candidate_dirty || report.source_dirty != Some(false) {
+    if report.source_dirty != Some(false) {
         issues.push("mixed-release candidate must be built from a clean commit".into());
+    }
+    if report.source_commit.as_deref() != Some(evidence.binaries.candidate_commit.as_str()) {
+        issues
+            .push("mixed-release source_commit must match the candidate provenance commit".into());
     }
     if pair.observed_protocol.checkpoint_formats_observed != [4] {
         issues.push("mixed-release mode requires observed format-4 serving checkpoints".into());
     }
-    let missing_events: Vec<_> = REQUIRED_GAP_EVENT_TYPES
-        .into_iter()
-        .filter(|required| {
-            !pair
-                .observed_protocol
-                .event_types_observed
-                .iter()
-                .any(|observed| observed == required)
-        })
-        .collect();
+    let missing_events = missing_gap_event_types(&pair.observed_protocol.event_types_observed);
     if !missing_events.is_empty() {
         issues.push(format!(
             "mixed-release mode requires replayed event types {}",
@@ -373,6 +393,10 @@ pub(super) fn validate(
         issues.push("mixed-release mode requires the checkpoint and prune fault record".into());
     }
     if evidence.compose_project.is_empty()
+        || !is_valid_sha256(&evidence.compose_file_sha256)
+        || evidence.volume.is_empty()
+        || evidence.bucket.is_empty()
+        || evidence.region.is_empty()
         || ![POSTGRES_SERVICE_NAME, RUSTFS_SERVICE_NAME]
             .into_iter()
             .all(|service| {
@@ -999,10 +1023,7 @@ fn exercise_checkpoint_and_replay(
                 replay_payload.as_bytes(),
             )?;
             let (count, event_types) = verify_event_wire(config, before, version)?;
-            let missing: Vec<_> = ["remove_entry", "rename_entry"]
-                .into_iter()
-                .filter(|required| !event_types.iter().any(|observed| observed == required))
-                .collect();
+            let missing = missing_gap_event_types(&event_types);
             if !missing.is_empty() {
                 return Err(io::Error::other(format!(
                     "warm replay gap lacks {missing:?}; retained event types {event_types:?}"
@@ -1435,12 +1456,32 @@ mod tests {
         let mut dirty = report.clone();
         if let Some(evidence) = dirty.mixed_release.as_mut() {
             evidence.binaries.candidate_dirty = true;
+            let error = verify_binaries(&dirty.pairs[0], &evidence.binaries)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("clean commit"), "{error}");
         }
         dirty.source_dirty = Some(true);
         assert!(
             validate_matrix_report(&dirty)
                 .iter()
                 .any(|issue| issue.contains("clean commit"))
+        );
+        let mut mismatched_commit = report.clone();
+        mismatched_commit.source_commit = Some("other-commit".into());
+        assert!(
+            validate_matrix_report(&mismatched_commit)
+                .iter()
+                .any(|issue| issue.contains("source_commit"))
+        );
+        let mut bad_compose_hash = report.clone();
+        if let Some(evidence) = bad_compose_hash.mixed_release.as_mut() {
+            evidence.compose_file_sha256 = "not-a-sha".into();
+        }
+        assert!(
+            validate_matrix_report(&bad_compose_hash)
+                .iter()
+                .any(|issue| issue.contains("Compose evidence"))
         );
         let mut vacuous_checkpoint = report.clone();
         vacuous_checkpoint.pairs[0].observed_protocol = ObservedProtocolState::default();
