@@ -2219,6 +2219,8 @@ mod tests {
     use crate::local::{LocalPayloadOrigin, LocalPayloadUploadState};
     use std::time::Duration;
 
+    include!("payload_index_perf_ab.rs");
+
     fn open_index(path: &Path) -> CacheIndex {
         CacheIndex::open(path).expect("open cache index")
     }

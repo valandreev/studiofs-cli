@@ -1010,6 +1010,8 @@ include!("tests/namespace.rs");
 include!("tests/fs_ops.rs");
 include!("tests/chunk_state.rs");
 include!("tests/local_storage_churn.rs");
+include!("tests/redb_perf_ab.rs");
+include!("tests/redb5_compaction_modes.rs");
 mod txn;
 
 #[test]
