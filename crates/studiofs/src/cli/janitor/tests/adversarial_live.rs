@@ -46,7 +46,7 @@ impl LiveStack {
     }
 
     fn writer(&self) -> anyhow::Result<Operator> {
-        Ok(Operator::new(
+        Ok(studiofs_data::http::s3_operator(
             S3::default()
                 .endpoint(&self.endpoint)
                 .bucket(&self.bucket)
@@ -57,8 +57,7 @@ impl LiveStack {
                 .disable_ec2_metadata(),
         )?
         // Fixture writes retry temporary S3 errors, as the janitor store does.
-        .layer(opendal::layers::RetryLayer::new())
-        .finish())
+        .layer(opendal::layers::RetryLayer::new()))
     }
 
     fn s3<'a>(&'a self, prefix: &'a str) -> LiveS3Config<'a> {

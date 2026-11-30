@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use futures::TryStreamExt as _;
-use opendal::layers::{HttpClientLayer, RetryInterceptor, RetryLayer};
-use opendal::raw::{HttpBody, HttpClient, HttpFetch};
-use opendal::services::S3;
-use opendal::{Buffer, EntryMode, ErrorKind, Operator, Result};
+use opendal::layers::{RetryEvent, RetryInterceptor, RetryLayer};
+use opendal::{
+    Buffer, EntryMode, ErrorKind, HttpBody, HttpTransport, HttpTransporter, OperationContext,
+    Operator, Result,
+};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
@@ -90,9 +91,9 @@ struct TransportCounters {
 struct RetryCounter(Arc<TransportCounters>);
 
 impl RetryInterceptor for RetryCounter {
-    fn intercept(&self, err: &opendal::Error, dur: Duration) {
+    fn intercept(&self, event: RetryEvent<'_>) {
         self.0.retries.fetch_add(1, Ordering::Relaxed);
-        tracing::debug!(kind = ?err.kind(), delay_ms = dur.as_millis(), "janitor S3 request retry");
+        tracing::debug!(kind = ?event.err.kind(), delay_ms = event.retry_after.as_millis(), "janitor S3 request retry");
     }
 }
 
@@ -138,7 +139,7 @@ impl JanitorObjectStore {
             Ordering::Relaxed,
         );
         let request_rate = AdaptiveRateLimitedHttpClient {
-            inner: HttpClient::new()?,
+            inner: crate::http::s3_transport()?,
             base_interval,
             pace: Mutex::new(Pace {
                 next_request_at: Instant::now(),
@@ -147,20 +148,18 @@ impl JanitorObjectStore {
             counters: transport.clone(),
         };
         let operator = Operator::new(
-            S3::default()
+            crate::http::s3_static_builder(access_key_id, secret_access_key)
                 .endpoint(endpoint)
                 .bucket(bucket)
-                .access_key_id(access_key_id)
-                .secret_access_key(secret_access_key)
                 .region(if region.is_empty() {
                     "us-east-1"
                 } else {
                     region
-                })
-                .disable_config_load()
-                .disable_ec2_metadata(),
+                }),
         )?
-        .layer(HttpClientLayer::new(HttpClient::with(request_rate)))
+        .with_context(
+            OperationContext::new().with_http_transport(HttpTransporter::new(request_rate)),
+        )
         // Outermost, so every retry attempt passes the request gate again.
         // The janitor issues only idempotent requests: LIST pages, HEAD and DELETE.
         .layer(
@@ -170,8 +169,7 @@ impl JanitorObjectStore {
                 .with_max_delay(RETRY_MAX_DELAY)
                 .with_max_times(JANITOR_S3_MAX_RETRIES)
                 .with_notify(RetryCounter(transport.clone())),
-        )
-        .finish();
+        );
         Ok(Self {
             operator,
             transport,
@@ -235,7 +233,7 @@ impl JanitorObjectStore {
         let capacity = self
             .operator
             .info()
-            .full_capability()
+            .capability()
             .delete_max_size
             .unwrap_or(1);
         let mut outcomes = Vec::with_capacity(keys.len());
@@ -245,7 +243,7 @@ impl JanitorObjectStore {
                 let attempt = async {
                     let mut deleter = self.operator.deleter().await?;
                     deleter.delete_iter(chunk.iter().cloned()).await?;
-                    deleter.flush().await
+                    deleter.close().await
                 };
                 match tokio::time::timeout_at(
                     deadline.min(Instant::now() + Duration::from_secs(20)),
@@ -253,7 +251,7 @@ impl JanitorObjectStore {
                 )
                 .await
                 {
-                    Ok(Ok(deleted)) if deleted == chunk.len() => {
+                    Ok(Ok(())) => {
                         outcomes.extend(chunk.iter().map(|_| Ok(())));
                         continue;
                     }
@@ -285,8 +283,8 @@ impl JanitorObjectStore {
                         }));
                         continue;
                     }
-                    // OpenDAL exposes only a success count, not the keys in a partial result.
-                    // Repeating an idempotent DELETE independently confirms each key.
+                    // A failed close can follow partial success. Confirm each key
+                    // independently with an idempotent DELETE.
                     _ => {}
                 }
             }
@@ -321,7 +319,7 @@ impl JanitorObjectStore {
 /// `Retry-After` or the new spacing, capped at [`JANITOR_S3_MAX_COOLDOWN`]. Each other
 /// response shrinks the spacing by 1/8 back toward the configured rate.
 struct AdaptiveRateLimitedHttpClient {
-    inner: HttpClient,
+    inner: HttpTransporter,
     base_interval: Duration,
     pace: Mutex<Pace>,
     counters: Arc<TransportCounters>,
@@ -332,7 +330,7 @@ struct Pace {
     interval: Duration,
 }
 
-impl HttpFetch for AdaptiveRateLimitedHttpClient {
+impl HttpTransport for AdaptiveRateLimitedHttpClient {
     async fn fetch(&self, request: http::Request<Buffer>) -> Result<http::Response<HttpBody>> {
         let batch_delete = request.method() == http::Method::POST
             && request.uri().query().is_some_and(|query| {

@@ -1362,7 +1362,7 @@ async fn ensure_bucket_ready() -> bool {
     use aws_sdk_s3::Client as S3Client;
     use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
     use aws_smithy_http_client::Builder as SmithyHttpClientBuilder;
-    use opendal::{Operator, services::S3};
+    use opendal::services::S3;
     let endpoint = test_env_var("STUDIOFS_S3_ENDPOINT", "http://127.0.0.1:9000");
     let bucket = test_env_var("STUDIOFS_S3_BUCKET", "studiofs-test");
     let access_key = test_env_var("STUDIOFS_S3_ACCESS_KEY", "studiofs");
@@ -1375,7 +1375,7 @@ async fn ensure_bucket_ready() -> bool {
         .secret_access_key(&secret_key)
         .region("us-east-1");
 
-    let op = Operator::new(builder).unwrap().finish();
+    let op = studiofs_data::http::s3_operator(builder).unwrap();
     if op
         .write(".bucket-marker", Bytes::from_static(b"ok"))
         .await
@@ -1407,7 +1407,7 @@ async fn ensure_bucket_ready() -> bool {
 }
 
 fn raw_operator_for(config: &DataStoreConfig) -> opendal::Operator {
-    use opendal::{Operator, services::S3};
+    use opendal::services::S3;
 
     let builder = S3::default()
         .endpoint(&config.endpoint)
@@ -1415,9 +1415,7 @@ fn raw_operator_for(config: &DataStoreConfig) -> opendal::Operator {
         .access_key_id(&config.access_key)
         .secret_access_key(&config.secret_key)
         .region(&config.region);
-    Operator::new(builder)
-        .expect("raw test operator should build")
-        .finish()
+    studiofs_data::http::s3_operator(builder).expect("raw test operator should build")
 }
 
 /// Ensure the test bucket exists.

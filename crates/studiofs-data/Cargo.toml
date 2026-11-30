@@ -12,12 +12,14 @@ test-utils = []
 workspace = true
 
 [dependencies]
-anyhow.workspace = true
-async-trait.workspace = true
-reqsign.workspace = true
+reqsign-aws-v4.workspace = true
+reqsign-core.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
 studiofs-meta.workspace = true
 opendal.workspace = true
+opendal-http-transport-reqwest.workspace = true
 http.workspace = true
 futures.workspace = true
 tokio.workspace = true

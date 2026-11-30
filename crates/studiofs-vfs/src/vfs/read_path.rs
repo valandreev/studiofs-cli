@@ -2658,7 +2658,7 @@ pub(super) mod tests {
         let data_config = studiofs_data::store::DataStoreConfig::from(&test_format_info(
             "cold-partial-committed-read",
         ));
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let data_store = Arc::new(
             DataStore::with_operator_for_test(&data_config, raw.clone())
                 .expect("construct encrypted test store"),
@@ -2811,7 +2811,7 @@ pub(super) mod tests {
         let data_config = studiofs_data::store::DataStoreConfig::from(&test_format_info(
             "cold-contiguous-small-reads",
         ));
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let data_store = Arc::new(
             DataStore::with_operator_for_test(&data_config, raw.clone())
                 .expect("construct encrypted test store"),

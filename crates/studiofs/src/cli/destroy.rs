@@ -341,13 +341,10 @@ async fn delete_remote_manifests(
     volume_name: &str,
     volume_uuid: &str,
 ) -> DestroyResult<()> {
-    let mut builder = opendal::services::S3::default()
-        .endpoint(&remote.endpoint)
-        .bucket(&remote.bucket)
-        .access_key_id(&remote.access_key)
-        .secret_access_key(&remote.secret_key)
-        .disable_config_load()
-        .disable_ec2_metadata();
+    let mut builder =
+        studiofs_data::http::s3_static_builder(&remote.access_key, &remote.secret_key)
+            .endpoint(&remote.endpoint)
+            .bucket(&remote.bucket);
 
     if !remote.region.is_empty() {
         builder = builder.region(&remote.region);
@@ -355,7 +352,7 @@ async fn delete_remote_manifests(
         builder = builder.region("us-east-1");
     }
 
-    let op = opendal::Operator::new(builder)?.finish();
+    let op = studiofs_data::http::s3_operator(builder)?;
     let prefix = if remote.prefix.ends_with('/') {
         remote.prefix.clone()
     } else {

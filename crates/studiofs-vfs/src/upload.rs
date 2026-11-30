@@ -558,7 +558,7 @@ mod tests {
 
     #[tokio::test]
     async fn scheduler_writes_sfec_remote_object_from_plaintext_stfs_payload() {
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let store = Arc::new(
             DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap(),
         );
@@ -806,7 +806,7 @@ mod tests {
 
         let tmp = studiofs_test_support::workspace_target_tempdir("upload-policy-");
         let meta = Arc::new(RedbMetaEngine::open(tmp.path().join("meta.redb")).unwrap());
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let meta_for_store = meta.clone();
         let store = Arc::new(
             DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone())

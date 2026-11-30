@@ -9,7 +9,9 @@
 use bytes::Bytes;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use studiofs_data::store::{DataStore, DataStoreConfig, DataStoreCryptoConfig};
+use studiofs_data::store::{
+    DataError, DataStore, DataStoreConfig, DataStoreCryptoConfig, S3CredentialHolder,
+};
 
 /// Atomic counter to generate unique object IDs per test run.
 static OBJECT_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -113,7 +115,7 @@ async fn ensure_bucket_for(cfg: &DataStoreConfig) {
     use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
     use aws_sdk_s3::error::ProvideErrorMetadata;
     use aws_smithy_http_client::Builder as SmithyHttpClientBuilder;
-    use opendal::{Operator, services::S3};
+    use opendal::services::S3;
 
     let builder = S3::default()
         .endpoint(&cfg.endpoint)
@@ -121,7 +123,7 @@ async fn ensure_bucket_for(cfg: &DataStoreConfig) {
         .access_key_id(&cfg.access_key)
         .secret_access_key(&cfg.secret_key)
         .region(&cfg.region);
-    let op = Operator::new(builder).unwrap().finish();
+    let op = studiofs_data::http::s3_operator(builder).unwrap();
     if op
         .write(".bucket-marker", Bytes::from_static(b"ok"))
         .await
@@ -181,6 +183,25 @@ async fn put_and_get_object() {
 
     let got = store.get_object(&object_id).await.unwrap().to_bytes();
     assert_eq!(got, payload, "downloaded object must match uploaded data");
+
+    let key = store.object_key(&object_id);
+    let compressible = Bytes::from((0..512 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    let prepared = store
+        .prepare_payload_with_policy(
+            &key,
+            compressible.clone(),
+            studiofs_meta::trash::CompressionPolicy::zstd_default(),
+        )
+        .await
+        .unwrap();
+    assert!(prepared.encrypted_len() < compressible.len());
+    store.put_prepared_by_key(&key, prepared).await.unwrap();
+    let read = store.clone_for_reads().unwrap();
+    let (range, _) = read
+        .get_payload_range_by_key_with_stats(&key, 270_000..350_000)
+        .await
+        .unwrap();
+    assert_eq!(range, compressible.slice(270_000..350_000));
 
     store.delete_object(&object_id).await.unwrap();
 }
@@ -262,6 +283,39 @@ async fn large_multi_object_write() {
     for object_id in object_ids {
         store.delete_object(&object_id).await.unwrap();
     }
+
+    let config = test_config();
+    let op = studiofs_data::http::s3_operator(
+        opendal::services::S3::default()
+            .endpoint(&config.endpoint)
+            .bucket(&config.bucket)
+            .region(&config.region)
+            .access_key_id(&config.access_key)
+            .secret_access_key(&config.secret_key)
+            .disable_config_load()
+            .disable_ec2_metadata(),
+    )
+    .unwrap();
+    let key = format!("integration-test/multipart/{}", unique_object_id());
+    let chunk = 5 * 1024 * 1024;
+    let mut writer = op
+        .writer_with(&key)
+        .chunk(chunk)
+        .concurrent(2)
+        .await
+        .unwrap();
+    writer.write(vec![0x12; chunk]).await.unwrap();
+    writer.write(vec![0x34; chunk]).await.unwrap();
+    writer.close().await.unwrap();
+    let range = op
+        .read_with(&key)
+        .range(chunk as u64 - 16..chunk as u64 + 16)
+        .await
+        .unwrap()
+        .to_vec();
+    assert_eq!(&range[..16], &[0x12; 16]);
+    assert_eq!(&range[16..], &[0x34; 16]);
+    op.delete(&key).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -276,16 +330,27 @@ async fn https_endpoint_fixture_put_get_when_configured() {
     let mut cfg = test_config();
     cfg.endpoint = endpoint;
     ensure_bucket_for(&cfg).await;
+    let credentials = S3CredentialHolder::new(cfg.access_key.clone(), cfg.secret_key.clone());
+    cfg.rotating_credentials = Some(credentials.clone());
     let store = DataStore::new(&cfg).expect("HTTPS S3 endpoint should build");
 
     let key = format!("integration-test/objects/https/{}", unique_object_id());
     let payload = Bytes::from_static(b"studiofs https transport fixture");
 
     let put_res = store.put_by_key(&key, payload.clone()).await;
-    let get_res = if put_res.is_ok() {
-        Some(store.get_by_key(&key).await)
+    let (rejected_rotated_key, get_res) = if put_res.is_ok() {
+        credentials.replace(
+            cfg.access_key.clone(),
+            format!("{}-rotation-probe", cfg.secret_key),
+        );
+        let rejected = matches!(
+            store.exists(&key).await,
+            Err(DataError::OpenDal(error)) if error.kind() == opendal::ErrorKind::PermissionDenied
+        );
+        credentials.replace(cfg.access_key, cfg.secret_key);
+        (rejected, Some(store.get_by_key(&key).await))
     } else {
-        None
+        (false, None)
     };
     let delete_res = store.delete_by_key(&key).await;
 
@@ -295,6 +360,10 @@ async fn https_endpoint_fixture_put_get_when_configured() {
         .expect("failed to download object")
         .to_bytes();
     delete_res.expect("failed to delete object");
+    assert!(
+        rejected_rotated_key,
+        "the next request must use the rotated secret"
+    );
     assert_eq!(got, payload, "downloaded object must match uploaded data");
 }
 
@@ -309,7 +378,7 @@ async fn janitor_listing_is_byte_ordered_with_last_modified_across_pages() {
 
     let cfg = test_config();
     ensure_bucket_for(&cfg).await;
-    let op = opendal::Operator::new(
+    let op = studiofs_data::http::s3_operator(
         opendal::services::S3::default()
             .endpoint(&cfg.endpoint)
             .bucket(&cfg.bucket)
@@ -324,8 +393,7 @@ async fn janitor_listing_is_byte_ordered_with_last_modified_across_pages() {
         opendal::layers::RetryLayer::new()
             .with_max_times(4)
             .with_jitter(),
-    )
-    .finish();
+    );
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

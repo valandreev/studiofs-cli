@@ -3817,7 +3817,7 @@ mod tests {
         let data_store = Arc::new(
             DataStore::with_operator_for_test(
                 &DataStoreConfig::from(&format),
-                Operator::new(Memory::default()).unwrap().finish(),
+                Operator::new(Memory::default()).unwrap(),
             )
             .unwrap(),
         );
@@ -4226,7 +4226,7 @@ mod tests {
             volume_uuid: "reconcile-v3-uuid".to_owned(),
             crypto: DataStoreCryptoConfig::from(EncryptionConfig::new([0x55; 32])),
         };
-        let raw = Operator::new(Memory::default()).unwrap().finish();
+        let raw = Operator::new(Memory::default()).unwrap();
         let data_store = DataStore::with_operator_for_test(&config, raw.clone()).unwrap();
 
         let plaintext = Bytes::from(

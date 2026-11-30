@@ -52,6 +52,12 @@ imply that every platform gate has been rerun for the current revision.
   gap. The PG sync contract also retains high-RTT and sustained-write catch-up
   validation gates. Focused/unit success does not replace service or mounted runs.
 
+## 0.2.6 — maintenance
+
+The SFS-883 migration updates OpenDAL, AWS signing, HTTP transport, and the
+Wayland protocol scanner to close the two `quick-xml` advisories. The 0.3.0
+release gates build on this dependency baseline.
+
 ## Migration and compatibility gates
 
 - **Current metadata boundary:** the [PG sync contract](pg-sync-contract.md)

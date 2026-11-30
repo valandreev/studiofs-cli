@@ -1304,8 +1304,7 @@ mod tests {
         reporter.join().unwrap();
     }
     use anyhow::Context;
-    use opendal::Operator;
-    use opendal::services::S3;
+    use opendal::{Operator, services::S3};
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -3366,7 +3365,7 @@ mod tests {
             id_stride: AtomicU64::new(1),
         });
         let task = tokio::spawn(fake_s3_request(listener, fake.clone()));
-        let op = Operator::new(
+        let op = studiofs_data::http::s3_operator(
             S3::default()
                 .endpoint(&endpoint)
                 .bucket("test")
@@ -3376,8 +3375,7 @@ mod tests {
                 .disable_config_load()
                 .disable_ec2_metadata(),
         )
-        .unwrap()
-        .finish();
+        .unwrap();
         (op, fake, endpoint, task)
     }
 
@@ -4942,7 +4940,7 @@ mod tests {
             region: &region,
             prefix: &prefix,
         };
-        let writer = Operator::new(
+        let writer = studiofs_data::http::s3_operator(
             S3::default()
                 .endpoint(&endpoint)
                 .bucket(&bucket)
@@ -4951,8 +4949,7 @@ mod tests {
                 .region(&region),
         )?
         // Fixture writes retry temporary S3 errors, as the janitor store does.
-        .layer(opendal::layers::RetryLayer::new())
-        .finish();
+        .layer(opendal::layers::RetryLayer::new());
         let key = studiofs_data::object::format_object_key(&prefix, object_id);
         writer.write(&key, b"sfs977 dry-run".to_vec()).await?;
         wait_until_s3_keys_are_past(&writer, std::slice::from_ref(&key)).await?;
@@ -5111,7 +5108,7 @@ mod tests {
             region: &region,
             prefix: &prefix,
         };
-        let writer = Operator::new(
+        let writer = studiofs_data::http::s3_operator(
             S3::default()
                 .endpoint(&endpoint)
                 .bucket(&bucket)
@@ -5120,8 +5117,7 @@ mod tests {
                 .region(&region),
         )?
         // Fixture writes retry temporary S3 errors, as the janitor store does.
-        .layer(opendal::layers::RetryLayer::new())
-        .finish();
+        .layer(opendal::layers::RetryLayer::new());
         let store = OpenDalJanitorStore(studiofs_data::janitor::JanitorObjectStore::from_s3(
             &endpoint,
             &bucket,
@@ -5278,7 +5274,7 @@ mod tests {
         let access_key = env("STUDIOFS_S3_ACCESS_KEY", "studiofs");
         let secret_key = env("STUDIOFS_S3_SECRET_KEY", "studiofs123");
         let region = env("STUDIOFS_S3_REGION", "us-east-1");
-        let writer = Operator::new(
+        let writer = studiofs_data::http::s3_operator(
             S3::default()
                 .endpoint(&endpoint)
                 .bucket(&bucket)
@@ -5288,8 +5284,7 @@ mod tests {
         )
         .unwrap()
         // Fixture writes retry temporary S3 errors, as the janitor store does.
-        .layer(opendal::layers::RetryLayer::new())
-        .finish();
+        .layer(opendal::layers::RetryLayer::new());
         let store = OpenDalJanitorStore(
             studiofs_data::janitor::JanitorObjectStore::from_s3(
                 &endpoint,

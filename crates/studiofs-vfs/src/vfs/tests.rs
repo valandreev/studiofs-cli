@@ -29242,9 +29242,7 @@ fn logical_quota_counts_compressed_payload_at_logical_size() {
     let tmp = studiofs_test_support::workspace_target_tempdir("compression-quota-");
     let (rt, mut vfs, meta) = make_unstarted_test_vfs(&tmp, "compression-quota");
     let config = DataStoreConfig::from(&test_format_info("compression-quota"));
-    let raw = opendal::Operator::new(opendal::services::Memory::default())
-        .unwrap()
-        .finish();
+    let raw = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
     let meta_reader = meta.clone();
     let data_store = Arc::new(
         studiofs_data::store::DataStore::with_operator_for_test(&config, raw)
@@ -30701,7 +30699,7 @@ fn trash_view_remote_only_file_triggers_background_fetch_without_premature_recei
     let (rt, mut vfs, meta) = make_unstarted_test_vfs(&tmp, "restore-live-file");
     let config = VfsConfig::default();
     let data_config = DataStoreConfig::from(&test_format_info("restore-live-file"));
-    let raw = Operator::new(Memory::default()).unwrap().finish();
+    let raw = Operator::new(Memory::default()).unwrap();
     let data_store =
         Arc::new(DataStore::with_operator_for_test(&data_config, raw).expect("memory data store"));
     let scheduler = Arc::new(crate::fetch::FetchScheduler::new(
@@ -30842,7 +30840,7 @@ fn trash_view_remote_only_partial_multiblock_file_cleans_stage_and_retries() {
     let format_info = test_format_info("restore-partial-multiblock");
     let block_size = format_info.block_size as usize;
     let data_config = DataStoreConfig::from(&format_info);
-    let raw = Operator::new(Memory::default()).unwrap().finish();
+    let raw = Operator::new(Memory::default()).unwrap();
     let data_store =
         Arc::new(DataStore::with_operator_for_test(&data_config, raw).expect("memory data store"));
     let scheduler = Arc::new(crate::fetch::FetchScheduler::new(
@@ -31012,7 +31010,7 @@ fn trash_view_remote_only_directory_triggers_background_fetch_for_all_missing_fi
     let (rt, mut vfs, meta) = make_unstarted_test_vfs(&tmp, "restore-live-dir");
     let config = VfsConfig::default();
     let data_config = DataStoreConfig::from(&test_format_info("restore-live-dir"));
-    let raw = Operator::new(Memory::default()).unwrap().finish();
+    let raw = Operator::new(Memory::default()).unwrap();
     let data_store =
         Arc::new(DataStore::with_operator_for_test(&data_config, raw).expect("memory data store"));
     let scheduler = Arc::new(crate::fetch::FetchScheduler::new(

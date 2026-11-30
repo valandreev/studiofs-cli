@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::client::ClientControllerConfig;
-use opendal::{Operator, services::S3};
+use opendal::services::S3;
 use studiofs_data::{
     compression::decode_object,
     crypto::{ObjectCipher, VolumeMasterKey},
@@ -424,7 +424,7 @@ fn inspect_remote(
             let backend = S3::default().endpoint(&format.endpoint).bucket(&format.bucket)
                 .access_key_id(&format.access_key).secret_access_key(&format.secret_key)
                 .region(&format.region).disable_config_load().disable_ec2_metadata();
-            let operator = Operator::new(backend).map_err(io::Error::other)?.finish();
+            let operator = studiofs_data::http::s3_operator(backend).map_err(io::Error::other)?;
             let cipher = ObjectCipher::new(&VolumeMasterKey::from_bytes(format.encryption.volume_master_key), &format.uuid)
                 .map_err(io::Error::other)?;
             let prefix = if format.data_prefix.is_empty() { format!("{}/objects/", format.name) } else { format.data_prefix.clone() };
