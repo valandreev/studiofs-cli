@@ -81,7 +81,7 @@ fn set_helpers_clear_preexisting_tombstones() {
     );
 }
 
-// redb 4.3/4.4 branch-page discriminant from tree_store/btree_base.rs.
+// redb 4.3-5.0 branch-page discriminant from tree_store/btree_base.rs.
 const BRANCH_PAGE_TYPE: u8 = 2;
 
 #[derive(Clone, Debug, Default)]
@@ -848,7 +848,7 @@ fn remove_regular_file_graph_marker_failure_rolls_back_and_retry_queues_every_ob
 fn removal_fault_corrupts_only_first_child_order_once() {
     let backend = RemoveFaultBackend::default();
     let offset = 8;
-    // redb 4.3/4.4 branch: one key, two child checksums and pointers, then key data.
+    // redb 4.3-5.0 branch: one key, two child checksums and pointers, then key data.
     let mut stored = [0; 61];
     stored[0] = BRANCH_PAGE_TYPE;
     stored[2] = 1;
@@ -925,7 +925,7 @@ fn table_removal_error_aborts_metadata_write_transaction() {
 
     // Discover the symlink branch from an actual lookup, so the fault cannot
     // land in open_table's metadata lookup or in an unrelated table.
-    // redb 4.3/4.4 lookup and removal of this first key follow the same branch.
+    // redb 4.3-5.0 lookup and removal of this first key follow the same branch.
     let read = db.begin_read().unwrap();
     assert_eq!(
         read.open_table(SYMLINKS_TABLE)
