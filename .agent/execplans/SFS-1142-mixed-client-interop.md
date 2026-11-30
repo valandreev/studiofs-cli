@@ -13,7 +13,7 @@ Operators should be able to roll out StudioFS 0.2.6 alongside 0.2.5 on a format-
 - [x] (2026-11-30) The macFUSE run `sfs-1142-matrix-r2` passed all four cells with ten operations. Updated operator and release guidance.
 - [x] (2026-11-30 17:00Z) Verified the final committed code on macFUSE 5.5.0 and recorded exact binaries and artifacts.
 - [x] (2026-11-30) Second review: the warm-replay gap now truncates, renames, unlinks and removes entries the peer already saw. The report records allowlisted client settings and the maintenance fault. Provenance failures name each check. Documented the rollback and payload-format scope.
-- [ ] Rerun the macFUSE matrix as `sfs-1142-matrix-review2` from the clean commit and record it.
+- [x] (2026-11-30 17:21Z) The macFUSE run `sfs-1142-matrix-review2` from clean commit `6bbff079` passed four cells and ten operations.
 
 ## Surprises & Discoveries
 
@@ -57,6 +57,24 @@ tests (merge `0a078148`).
 
 ## Outcomes & Retrospective
 
+The second-review Apple-silicon macOS run `sfs-1142-matrix-review2` (clean
+commit `6bbff079`) passed one registered scenario, four cells and ten
+operations. Compose preflight and cleanup passed. Each warm-replay gap held
+21 SFS-EVT v1 envelopes with no covering checkpoint. Across both directions,
+the observed event types were `add_entry`, `publish_regular_file_base_slices`,
+`remove_attr`, `remove_entry`, `rename_entry`, `set_attr` and `set_xattr`.
+Each peer listed the truncated, renamed, unlinked and removed entries exactly
+after remount. The format-4, schema-1 serving checkpoints were versions 19
+and 25. The marker fragments were raw STFS v2 inside SFEC v1. The report
+recorded the five `fast_sync_env` overrides, including
+`STUDIOFS_PG_CHECKPOINT_MAX_VERSION_LAG=1`, and the `checkpoint and prune
+cancellation` fault. The final mounted trees converged on 13 entries with 11
+file checksums. The candidate executable SHA-256 was
+`c5d0a6866901b2be62772be6907e4f336c1c88061de8c06529e96a8bb6d33262` with redb
+5.0.0. The published 0.2.5 executable was unchanged.
+
+The earlier results below are from the first review.
+
 The post-review Apple-silicon macOS run `sfs-1142-matrix-review` passed one
 registered scenario, four cells and ten operations. Compose preflight and
 cleanup passed. Both clients reported `compatible_rw` before and after
@@ -99,11 +117,11 @@ Run from the repository root.
     cargo test --locked -p studiofs-e2e --test runner_contract full_e2e_selects_every_registered_scenario
     python3 -B tools/test_successor/test_run_compat_matrix.py
     git diff --check
-    python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs-1142-matrix-review --retain always
+    python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs-1142-matrix-review2 --retain always
 
 ## Validation and Acceptance
 
-The final Rust matrix filter passed nine tests. The runner contract filter
+The final Rust matrix filter passed eleven tests. The runner contract filter
 passed one test and the Python wrapper passed nine tests. Formatting,
 `cargo check`, Clippy and `git diff --check` passed. The mounted command
 returned success and retained one 0.2.5/0.2.6 pair with four passes and no
@@ -115,7 +133,7 @@ Run with a fresh ID each time. Use the wrapper's disposable Compose project and 
 
 ## Artifacts and Notes
 
-The artifacts are under `target/e2e-runs/sfs-1142-matrix-review/`. Open
+The artifacts are under `target/e2e-runs/sfs-1142-matrix-review2/`. Open
 `report.json` for preflight, macFUSE version and cleanup details. Under
 `artifacts/scenarios/mounted-forward-compat-matrix/`, compare
 `forward-compat-matrix.json` and `mixed-release-final-tree.json`. The matrix
@@ -126,8 +144,8 @@ The published 0.2.5 executable uses redb 4.4.0 from tag commit
 `c2ec4fed7b400b7e52e5634e4c1ba116f50db196`. Its executable SHA-256 is
 `ce0cf7162ac776242e63eaf6c5599257b226d37d7890384edb94e292aad3fbd9`.
 The production 0.2.6 executable uses redb 5.0.0 from clean commit
-`41e658899ee20e3e0fdefd360e00cc1d66aaa7be`. Its executable SHA-256 is
-`b06d73070a7c07b980e011790dd65ffeb0a704fb4047201de50aee32f0fa7838`.
+`6bbff07990ad6fa9c1037b2b06b490b4a5dea0fa`. Its executable SHA-256 is
+`c5d0a6866901b2be62772be6907e4f336c1c88061de8c06529e96a8bb6d33262`.
 
 ## Interfaces and Dependencies
 
@@ -142,3 +160,6 @@ recorded the first passing macFUSE run.
 
 2026-11-30. Applied review fixes and recorded the post-review run
 `sfs-1142-matrix-review` from clean commit `41e65889`.
+
+2026-11-30. Applied the second review and recorded run
+`sfs-1142-matrix-review2` from clean commit `6bbff079`.
