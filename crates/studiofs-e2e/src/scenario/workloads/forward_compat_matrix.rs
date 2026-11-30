@@ -37,6 +37,8 @@ use crate::infra::{CommandExecutor, CommandSpec, SystemCommandExecutor};
 use crate::mounted_tree::hex_lower;
 use crate::process_job::{ChildJob, wait_for_child_exit};
 
+mod mixed_release;
+
 /// Registered scenario name for the forward-compatibility matrix.
 pub const MOUNTED_FORWARD_COMPAT_MATRIX: &str = "mounted-forward-compat-matrix";
 /// Shorthand alias for the forward-compatibility matrix.
@@ -688,7 +690,7 @@ impl Scenario for MountedForwardCompatMatrix {
     fn definition(&self) -> ScenarioDefinition {
         ScenarioDefinition {
             name: MOUNTED_FORWARD_COMPAT_MATRIX,
-            description: "SFS-1019 supported-release forward-compatibility mounted E2E matrix: 0.2.5 baseline + compiled test-successor + fenced published v0.2.4",
+            description: "Mounted compatibility matrix for the synthetic successor and the released 0.2.5 / workspace 0.2.6 pair",
             requires_studiofs_bin: true,
         }
     }
@@ -704,6 +706,10 @@ impl Scenario for MountedForwardCompatMatrix {
             .client_controller_config
             .clone()
             .ok_or(ScenarioError::MissingComposeInfrastructure)?;
+
+        if let Some(inputs) = env::var_os(mixed_release::INPUTS_ENV) {
+            return mixed_release::run(context, &config, &compose, &inputs.to_string_lossy());
+        }
 
         let binaries = resolve_matrix_binaries(&config.studiofs_bin)?;
         let baseline_id = query_version_identities(&binaries.baseline_bin, "0.2.5-baseline")?;
@@ -763,6 +769,7 @@ impl Scenario for MountedForwardCompatMatrix {
                 .to_string(),
             summary,
             passed,
+            mixed_release: None,
         };
         write_matrix_report(&context.scenario_dir.join(MATRIX_ARTIFACT), &report)?;
 
@@ -789,9 +796,21 @@ impl Scenario for MountedForwardCompatMatrix {
             ))
             .into());
         }
-        Ok(vec![format!(
+        let mut artifacts = vec![format!(
             "artifacts/scenarios/{MOUNTED_FORWARD_COMPAT_MATRIX}/{MATRIX_ARTIFACT}"
-        )])
+        )];
+        if report.mixed_release.is_some() {
+            let name = mixed_release::FINAL_TREE_ARTIFACT;
+            if !context.scenario_dir.join(name).is_file() {
+                return Err(
+                    io::Error::other("mixed release final tree artifact is missing").into(),
+                );
+            }
+            artifacts.push(format!(
+                "artifacts/scenarios/{MOUNTED_FORWARD_COMPAT_MATRIX}/{name}"
+            ));
+        }
+        Ok(artifacts)
     }
 
     fn cleanup(&self, _context: &ScenarioContext) -> Result<(), ScenarioError> {
@@ -916,6 +935,8 @@ pub(crate) struct ForwardCompatMatrixReport {
     pub(crate) future_pairs_slot: String,
     pub(crate) summary: MatrixSummary,
     pub(crate) passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mixed_release: Option<mixed_release::RunEvidence>,
 }
 
 fn current_platform_label() -> &'static str {
@@ -3900,6 +3921,15 @@ pub(crate) fn validate_matrix_report(report: &ForwardCompatMatrixReport) -> Vec<
             issues.push(format!("pair {} contains no cells", pair.pair_id));
         }
     }
+    if let Some(evidence) = &report.mixed_release {
+        mixed_release::validate(report, evidence, &mut issues);
+    } else if report
+        .pairs
+        .iter()
+        .any(|pair| pair.pair_id == mixed_release::PAIR_ID)
+    {
+        issues.push("mixed release pair is missing provenance and Compose evidence".into());
+    }
     if contains_unredacted_diagnostics(report) {
         issues.push("matrix report contains a forbidden token".to_string());
     }
@@ -4103,6 +4133,7 @@ mod tests {
                 skipped: 0,
             },
             passed: true,
+            mixed_release: None,
         };
         assert!(validate_matrix_report(&report).is_empty());
 
