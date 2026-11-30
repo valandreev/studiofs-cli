@@ -32,13 +32,16 @@ that ran while services were down.
 
 ## Outcomes & Retrospective
 
-The final Apple-silicon macOS run `sfs-1142-matrix-final` passed one
+The post-review Apple-silicon macOS run `sfs-1142-matrix-review` passed one
 registered scenario, four cells and ten operations. Compose preflight and
 cleanup passed. Both clients reported `compatible_rw` before and after
 the workload. Schema components, policy requirements, both protocol epochs,
 volume settings and encryption format were unchanged. Both versions published
-SFS-EVT v1, served format-4 checkpoints after pruning and wrote STFS v2
-fragments sealed with SFEC v1. The final mounted trees agreed on seven file
+SFS-EVT v1 (`add_entry`, `publish_regular_file_base_slices`, `set_attr` and
+`set_xattr` in each warm-replay gap). The validated serving checkpoints
+(versions 15 and 18) were format 4, schema 1, read from the checkpoint bytes
+with no alternative encodings. Both versions wrote STFS v2 fragments sealed
+with SFEC v1. The final mounted trees agreed on seven file
 checksums. The run covers macFUSE 5.5.0. Linux FUSE, WinFSP and whole-machine
 power loss remain outside this run's evidence.
 
@@ -71,12 +74,12 @@ Run from the repository root.
     cargo test --locked -p studiofs-e2e --test runner_contract full_e2e_selects_every_registered_scenario
     python3 -B tools/test_successor/test_run_compat_matrix.py
     git diff --check
-    python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs-1142-matrix-final --retain always
+    python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs-1142-matrix-review --retain always
 
 ## Validation and Acceptance
 
 The final Rust matrix filter passed nine tests. The runner contract filter
-passed one test and the Python wrapper passed five tests. Formatting,
+passed one test and the Python wrapper passed nine tests. Formatting,
 `cargo check`, Clippy and `git diff --check` passed. The mounted command
 returned success and retained one 0.2.5/0.2.6 pair with four passes and no
 skips or failures.
@@ -87,7 +90,7 @@ Run with a fresh ID each time. Use the wrapper's disposable Compose project and 
 
 ## Artifacts and Notes
 
-The artifacts are under `target/e2e-runs/sfs-1142-matrix-final/`. Open
+The artifacts are under `target/e2e-runs/sfs-1142-matrix-review/`. Open
 `report.json` for preflight, macFUSE version and cleanup details. Under
 `artifacts/scenarios/mounted-forward-compat-matrix/`, compare
 `forward-compat-matrix.json` and `mixed-release-final-tree.json`. The matrix
@@ -98,8 +101,8 @@ The published 0.2.5 executable uses redb 4.4.0 from tag commit
 `c2ec4fed7b400b7e52e5634e4c1ba116f50db196`. Its executable SHA-256 is
 `ce0cf7162ac776242e63eaf6c5599257b226d37d7890384edb94e292aad3fbd9`.
 The production 0.2.6 executable uses redb 5.0.0 from clean commit
-`98d1934f8a850da18e0101e5e8df9fa4c0789f39`. Its executable SHA-256 is
-`71e1311e7e51d64c4c7d0782ee35ad2e3b6074f946322dea6267cc678606e5ab`.
+`41e658899ee20e3e0fdefd360e00cc1d66aaa7be`. Its executable SHA-256 is
+`b06d73070a7c07b980e011790dd65ffeb0a704fb4047201de50aee32f0fa7838`.
 
 ## Interfaces and Dependencies
 
@@ -111,3 +114,6 @@ The wrapper keeps the existing scenario ID and publishes the released pair in `p
 recorded the first passing macFUSE run.
 
 2026-11-30. Recorded final native acceptance and retained evidence from the clean candidate build.
+
+2026-11-30. Applied review fixes and recorded the post-review run
+`sfs-1142-matrix-review` from clean commit `41e65889`.
