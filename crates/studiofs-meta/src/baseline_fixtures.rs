@@ -712,6 +712,64 @@ fn baseline_dirty_cache_keeps_unpublished_journal() {
     assert!(engine.lookup(DOCS_INO, b"unpublished.txt").is_ok());
 }
 
+/// Logical local state of a closed cache compared across a redb round trip:
+/// header, local revision, replay cursor and floor, journal positions and
+/// rows, and the serving checkpoint export of the replicated base state.
+fn local_state(path: &Path) -> (serde_json::Value, u16, [u64; 4], Vec<Vec<u8>>, Vec<u8>) {
+    let revision = RedbMetaEngine::read_local_revision(path).unwrap();
+    let engine = RedbMetaEngine::open(path).expect("open fixture copy");
+    assert_published_namespace(&engine);
+    let (local_end, acknowledged) = engine.local_outbound_ack_positions().unwrap();
+    let events = engine.read_events_range(0, u64::MAX).unwrap();
+    (
+        serde_json::to_value(engine.get_format_info().unwrap()).unwrap(),
+        revision,
+        [
+            read_counter(&engine, crate::pg_engine::LOCAL_PG_VERSION_COUNTER),
+            read_counter(&engine, counters::LOCAL_EVENT_LOG_PRUNED_THROUGH_SEQ),
+            local_end,
+            acknowledged,
+        ],
+        events
+            .iter()
+            .map(|event| encode_event(event).unwrap())
+            .collect(),
+        engine.export_serving_checkpoint_bytes().unwrap(),
+    )
+}
+
+/// SFS-1139: redb 5 rewrites every page of the clean and dirty caches through
+/// a full compaction, and the reopened files keep the same logical state,
+/// unpublished journal and local layout revision 6.
+#[cfg(not(feature = "test-successor"))]
+#[test]
+fn baseline_caches_round_trip_through_redb_5_compaction() {
+    for name in ["local-clean.redb", "local-dirty.redb"] {
+        let (_dir, path) = copy_to_temp(&fixture_dir().join(name));
+        let before = local_state(&path);
+        assert_eq!(before.1, 6, "{name}: local layout revision");
+        {
+            let mut db = redb::Database::open(&path).unwrap();
+            while db.compact(redb::CompactionMode::Balanced).unwrap() {}
+        }
+        assert_eq!(local_state(&path), before, "{name}");
+    }
+}
+
+/// SFS-1139: a damaged redb header fails closed. Neither the metadata engine
+/// nor the format-upgrade path resets, recreates or rewrites the file.
+#[test]
+fn damaged_local_cache_fails_closed_without_reset() {
+    let (_dir, path) = copy_to_temp(&fixture_dir().join("local-dirty.redb"));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 0xFF;
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(RedbMetaEngine::open(&path).is_err());
+    assert!(RedbMetaEngine::open_for_format_upgrade(&path).is_err());
+    assert!(RedbMetaEngine::read_local_revision(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
 #[test]
 fn published_v0_2_2_format5_volume_requires_upgrade() {
     let dir = published_dir("v0.2.2");
