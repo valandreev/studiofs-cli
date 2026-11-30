@@ -647,6 +647,33 @@ fn baseline_clean_cache_has_no_unpublished_journal() {
     assert!(engine.read_events_range(0, u64::MAX).unwrap().is_empty());
 }
 
+/// SFS-1137 reference measurement: reopen time of disposable copies of the
+/// sealed clean and dirty local caches. Reports, never asserts, timings.
+#[test]
+#[ignore = "manual redb reference measurement; see .agent/execplans/SFS-1137-redb-025-baseline.md"]
+fn baseline_clean_and_dirty_cache_reopen_reference() {
+    const REOPENS: usize = 50;
+    for name in ["local-clean.redb", "local-dirty.redb"] {
+        let (_dir, path) = copy_to_temp(&fixture_dir().join(name));
+        let mut samples = Vec::with_capacity(REOPENS);
+        for _ in 0..REOPENS {
+            let started = std::time::Instant::now();
+            let engine = RedbMetaEngine::open(&path).expect("reopen fixture copy");
+            samples.push(started.elapsed());
+            assert_published_namespace(&engine);
+        }
+        samples.sort_unstable();
+        let us = |index: usize| samples[index].as_secs_f64() * 1e6;
+        println!(
+            "SFS-1137 reopen fixture={name} samples={REOPENS} p50_us={:.1} p95_us={:.1} max_us={:.1} file_bytes={}",
+            us(REOPENS / 2),
+            us(REOPENS * 95 / 100),
+            us(REOPENS - 1),
+            std::fs::metadata(&path).unwrap().len()
+        );
+    }
+}
+
 #[test]
 fn baseline_dirty_cache_keeps_unpublished_journal() {
     let (_dir, path) = copy_to_temp(&fixture_dir().join("local-dirty.redb"));
