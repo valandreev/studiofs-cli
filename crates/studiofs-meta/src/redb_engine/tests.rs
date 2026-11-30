@@ -1311,9 +1311,9 @@ fn local_storage_compaction_records_database_lock_contention_reason() {
 
 /// The relaxed-durability barrier holds the shared database lock, so an
 /// explicit compaction that overlaps it is skipped as lock contention.
-/// `compact_local_storage_quiesced`, started while that barrier is still
-/// paused, then compacts on its first attempt: its sync must queue behind the
-/// barrier on the write-transaction mutex before it compacts.
+/// `compact_local_storage_quiesced` reaches its sync while that barrier is
+/// still paused, queues behind it on the write-transaction mutex, and then
+/// compacts on its first attempt.
 #[test]
 fn local_storage_compaction_skips_in_flight_barrier_and_succeeds_after_sync() {
     let dir = studiofs_test_support::workspace_target_tempdir("test-");
@@ -1350,8 +1350,15 @@ fn local_storage_compaction_skips_in_flight_barrier_and_succeeds_after_sync() {
         .unwrap()
         .expect("redb diagnostics are available")
         .compaction_attempts;
+    // Release the paused barrier only once the helper's sync is about to take
+    // `write_txn_lock`, which that barrier still holds.
+    let (sync_reached_tx, sync_reached_rx) = std::sync::mpsc::sync_channel(1);
+    engine.notify_before_barrier_lock_for_test(sync_reached_tx);
     let compact_engine = Arc::clone(&engine);
     let compaction = thread::spawn(move || compact_local_storage_quiesced(&compact_engine));
+    sync_reached_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the quiesced compaction should sync before it compacts");
     resume_tx
         .send(())
         .expect("metadata barrier should remain paused until resumed");

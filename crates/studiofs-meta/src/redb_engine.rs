@@ -307,6 +307,9 @@ struct RelaxedDurabilityState {
             std::sync::mpsc::Receiver<()>,
         )>,
     >,
+    /// Signalled once by the next barrier just before it takes `write_txn_lock`.
+    #[cfg(test)]
+    before_barrier_lock: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     #[cfg(test)]
     wait_count: AtomicU64,
     #[cfg(test)]
@@ -539,6 +542,17 @@ fn immediate_metadata_barrier(
             ));
         }
 
+        #[cfg(test)]
+        if let Some(reached) = relaxed_durability.and_then(|state| {
+            state
+                .before_barrier_lock
+                .lock()
+                .ok()
+                .and_then(|mut hook| hook.take())
+        }) {
+            let _ = reached.send(());
+        }
+
         let _write_txn_guard = write_txn_lock
             .lock()
             .map_err(|_| MetaError::Storage("redb write lock poisoned".to_string()))?;
@@ -631,6 +645,8 @@ fn start_relaxed_durability_runtime_with_interval(
         fail_next_barrier: AtomicBool::new(false),
         #[cfg(test)]
         after_barrier_commit: Mutex::new(None),
+        #[cfg(test)]
+        before_barrier_lock: Mutex::new(None),
         #[cfg(test)]
         wait_count: AtomicU64::new(0),
         #[cfg(test)]
@@ -1437,6 +1453,17 @@ impl RedbMetaEngine {
                 .state
                 .fail_next_barrier
                 .store(true, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    fn notify_before_barrier_lock_for_test(&self, reached: std::sync::mpsc::SyncSender<()>) {
+        if let Some(runtime) = &self.relaxed_durability {
+            *runtime
+                .state
+                .before_barrier_lock
+                .lock()
+                .expect("barrier lock hook lock") = Some(reached);
         }
     }
 
