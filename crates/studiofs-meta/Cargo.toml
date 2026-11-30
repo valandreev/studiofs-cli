@@ -37,6 +37,7 @@ rand.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+redb_44 = { package = "redb", version = "=4.4.0" }
 dotenvy.workspace = true
 uuid.workspace = true
 studiofs-test-support.workspace = true

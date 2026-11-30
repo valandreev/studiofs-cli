@@ -1112,9 +1112,6 @@ impl RedbMetaEngine {
     /// Own an existing stopped cache for explicit format adoption.
     /// Normal mount startup uses `open` and rejects legacy formats.
     pub fn open_for_format_upgrade(path: impl AsRef<Path>) -> MetaResult<Self> {
-        if !path.as_ref().is_file() {
-            return Err(MetaError::NotFormatted);
-        }
         Self::open_with_relaxed_interval(
             path,
             Duration::from_millis(REDB_VOLATILE_DURABILITY_BARRIER_INTERVAL_MS),
@@ -1127,36 +1124,52 @@ impl RedbMetaEngine {
         durability_interval: Duration,
         format_upgrade: bool,
     ) -> MetaResult<Self> {
-        if let Some(parent) = path.as_ref().parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                MetaError::Storage(format!("failed to create directory for redb: {e}"))
-            })?;
-        }
-
-        // Reject incompatible headers through redb's read-only backend before
-        // a writable open can update the database's recovery bookkeeping.
-        if let Ok(readonly) = ReadOnlyDatabase::open(path.as_ref()) {
-            let txn = readonly
-                .begin_read()
-                .map_err(|error| MetaError::Storage(error.to_string()))?;
-            let checked = if format_upgrade {
-                Self::read_format_info_for_upgrade_from_read_txn(&txn)
-            } else {
-                Self::read_format_info_from_read_txn(&txn)
-            };
-            match checked {
-                Ok(_) => {}
-                Err(MetaError::NotFormatted) if !format_upgrade => {}
-                Err(error) => return Err(error),
+        let path = path.as_ref();
+        // Validate a clean file before any writable open can change redb bookkeeping.
+        // Only a missing path permits creation. An unclean existing file may be repaired
+        // under the exclusive writer lock.
+        let db = match Self::open_readonly(path) {
+            Ok(readonly) => {
+                {
+                    let txn = readonly
+                        .begin_read()
+                        .map_err(|error| MetaError::Storage(error.to_string()))?;
+                    let checked = if format_upgrade {
+                        Self::read_format_info_for_upgrade_from_read_txn(&txn)
+                    } else {
+                        Self::read_format_info_from_read_txn(&txn)
+                    };
+                    match checked {
+                        Ok(_) => {}
+                        Err(MetaError::NotFormatted) if !format_upgrade => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                drop(readonly);
+                Database::open(path)
             }
+            Err(MetaError::RedbRepairRequired) => Database::open(path),
+            Err(MetaError::NotFormatted) if !format_upgrade => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|error| {
+                        MetaError::Storage(format!("failed to create directory for redb: {error}"))
+                    })?;
+                }
+                Database::create(path)
+            }
+            // An interrupted create can leave a zero-byte file. redb samples the
+            // length under its exclusive lock, so create() only initializes it
+            // while it is still empty.
+            Err(MetaError::RedbOpen(_))
+                if !format_upgrade
+                    && std::fs::metadata(path)
+                        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0) =>
+            {
+                Database::create(path)
+            }
+            Err(error) => return Err(error),
         }
-
-        let db = if format_upgrade {
-            Database::open(path.as_ref())
-        } else {
-            Database::create(path.as_ref())
-        }
-        .map_err(|e| MetaError::Storage(format!("failed to open redb: {e}")))?;
+        .map_err(format::redb_open_error)?;
 
         let persisted_format = {
             let txn = db
@@ -1228,7 +1241,7 @@ impl RedbMetaEngine {
                 .map_err(|e| MetaError::Storage(e.to_string()))?;
         }
 
-        debug!("opened metadata database at {:?}", path.as_ref());
+        debug!("opened metadata database at {:?}", path);
         let db = Arc::new(RwLock::new(db));
         let write_txn_lock = Arc::new(Mutex::new(()));
         let relaxed_durability = Some(start_relaxed_durability_runtime_with_interval(
@@ -1245,7 +1258,7 @@ impl RedbMetaEngine {
         let engine = Self {
             db: Some(db),
             read_only_db: None,
-            metadata_path: path.as_ref().to_path_buf(),
+            metadata_path: path.to_path_buf(),
             local_storage_compaction: Mutex::default(),
             local_event_log_prune: Mutex::default(),
             local_storage_page_stats: Mutex::default(),
@@ -1293,16 +1306,15 @@ impl RedbMetaEngine {
     /// Open an existing metadata database through redb's read-only backend.
     ///
     /// Unlike [`Self::open`], this path never creates tables, repairs rows, or
-    /// starts a durability worker. It is intended for immutable snapshot
-    /// artifacts only.
+    /// starts a durability worker. It holds a shared lock for the lifetime of
+    /// this handle, for snapshot artifacts and inspection of stopped caches.
     pub fn open_read_only(path: impl AsRef<Path>) -> MetaResult<Self> {
-        let db = ReadOnlyDatabase::open(path.as_ref()).map_err(|error| {
-            MetaError::Storage(format!("failed to open redb read-only: {error}"))
-        })?;
-        Ok(Self {
+        let path = path.as_ref();
+        let db = Self::open_readonly(path)?;
+        let engine = Self {
             db: None,
             read_only_db: Some(Arc::new(db)),
-            metadata_path: path.as_ref().to_path_buf(),
+            metadata_path: path.to_path_buf(),
             local_storage_compaction: Mutex::default(),
             local_event_log_prune: Mutex::default(),
             local_storage_page_stats: Mutex::default(),
@@ -1318,7 +1330,9 @@ impl RedbMetaEngine {
             invalidation_notify: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             allocator_state_write_hook: Mutex::new(None),
-        })
+        };
+        engine.refresh_scratch_index()?;
+        Ok(engine)
     }
 
     /// Initialize a fresh filesystem with root inode.

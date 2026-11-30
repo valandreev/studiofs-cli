@@ -556,6 +556,7 @@ mod remote_apply;
 pub use remote_apply::validate_event_batch_client;
 #[path = "pg_engine/replication_api.rs"]
 mod replication_api;
+pub use replication_api::query_remote_metadata_size;
 #[path = "pg_engine/replication_flush.rs"]
 mod replication_flush;
 mod retained;

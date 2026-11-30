@@ -1,0 +1,133 @@
+//! Process-level coverage of read-only CLI probes against local redb ownership.
+
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+
+use std::path::Path;
+use std::process::{Command, Output};
+use std::time::Duration;
+
+use studiofs_cache::open_local_payload_backend;
+use studiofs_cache::runtime::detect_cache_backends;
+use studiofs_meta::{
+    CURRENT_FORMAT_VERSION, DEFAULT_BLOCK_SIZE, EncryptionConfig, FormatInfo, MetaFormat,
+    MetaReplication, MetadataConfig, RedbMetaEngine,
+};
+
+/// A probe that blocked on a held lock would otherwise hang the test forever.
+const CLI_DEADLINE: Duration = Duration::from_secs(60);
+
+fn run_cli(root: &Path, args: &[&str]) -> Output {
+    studiofs_test_support::output_within(
+        Command::new(env!("CARGO_BIN_EXE_studiofs"))
+            .args(args)
+            .current_dir(root)
+            .env("STUDIOFS_CLIENT_ROOT", root)
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env_remove("STUDIOFS_DAEMON_LOG_DIR")
+            .env_remove("STUDIOFS_DAEMON_LOG_STEM"),
+        CLI_DEADLINE,
+    )
+}
+
+#[test]
+fn sfs1140_cli_probes_leave_cache_unchanged_and_surface_busy() {
+    let dir = studiofs_test_support::workspace_target_tempdir("studiofs-redb-probe-");
+    let root = dir.path();
+    let meta_dir = root.join("meta").join("locking");
+    let path = meta_dir.join("locking.db");
+    let writer = RedbMetaEngine::open(&path).unwrap();
+    writer.init_root(0, 0).unwrap();
+    let uuid = uuid::Uuid::new_v4().to_string();
+    writer
+        .set_format_info(&FormatInfo {
+            format_version: CURRENT_FORMAT_VERSION,
+            name: "locking".into(),
+            uuid: uuid.clone(),
+            endpoint: "http://localhost:9000".into(),
+            bucket: "testbucket".into(),
+            access_key: "fixture".into(),
+            secret_key: "fixture".into(),
+            region: String::new(),
+            data_prefix: "locking/objects/".into(),
+            metadata: MetadataConfig::default(),
+            encryption: EncryptionConfig::new([0xA5; 32]),
+            block_size: DEFAULT_BLOCK_SIZE,
+        })
+        .unwrap();
+    writer.sync_local_metadata().unwrap();
+
+    let probes = [
+        &["status", "locking", "--verbose"][..],
+        &["compatibility", "locking"],
+        &["upgrade", "locking", "--dry-run"],
+    ];
+    #[cfg(not(windows))]
+    let before = std::fs::read(&path).unwrap();
+    for args in probes {
+        let output = run_cli(root, args);
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("already open"), "{args:?}: {stderr}");
+    }
+    #[cfg(not(windows))]
+    assert!(
+        std::fs::read(&path).unwrap() == before,
+        "busy probes changed metadata bytes"
+    );
+    drop(writer);
+
+    let cache_path = meta_dir.join("cache").join(&uuid);
+    let cache = open_local_payload_backend(&cache_path, &uuid).unwrap();
+    cache.backend.put(10, b"dirty", false).unwrap();
+    cache.backend.sync_data().unwrap();
+    drop(cache);
+    let index = detect_cache_backends(&cache_path)
+        .unwrap()
+        .layout
+        .redb_index_path;
+    let before_meta = std::fs::read(&path).unwrap();
+    let before_index = std::fs::read(&index).unwrap();
+    let status = run_cli(root, probes[0]);
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(String::from_utf8_lossy(&status.stdout).contains("Pending uploads:    1"));
+
+    // With no PostgreSQL binding, both commands stop after their local probe.
+    for args in &probes[1..] {
+        let output = run_cli(root, args);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("no PostgreSQL authority binding"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(
+        std::fs::read(&path).unwrap() == before_meta,
+        "local probes changed metadata bytes"
+    );
+    assert!(
+        std::fs::read(&index).unwrap() == before_index,
+        "status changed payload index bytes"
+    );
+}
+
+#[test]
+fn sfs1140_verbose_status_does_not_report_damage_as_busy() {
+    let dir = studiofs_test_support::workspace_target_tempdir("studiofs-redb-damage-");
+    let metadata = dir.path().join("meta").join("locking");
+    std::fs::create_dir_all(&metadata).unwrap();
+    let path = metadata.join("locking.db");
+    let before = b"damaged redb header";
+    std::fs::write(&path, before).unwrap();
+
+    let output = run_cli(dir.path(), &["status", "locking", "--verbose"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("magic number mismatch"), "{stderr}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}

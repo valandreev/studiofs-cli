@@ -148,7 +148,9 @@ fn classify_meta_error(error: &MetaError) -> BridgeVfsErrorKind {
         MetaError::DirNotEmpty(_) => BridgeVfsErrorKind::DirectoryNotEmpty,
         MetaError::NotFormatted => BridgeVfsErrorKind::UnrecognizedVolume,
         MetaError::LifecycleFatal => BridgeVfsErrorKind::RepairRequired,
-        MetaError::RepairRequired(_) => BridgeVfsErrorKind::RepairRequired,
+        MetaError::RepairRequired(_) | MetaError::RedbRepairRequired => {
+            BridgeVfsErrorKind::RepairRequired
+        }
         MetaError::RemoteUnavailable(_) => BridgeVfsErrorKind::RemoteUnavailable,
         MetaError::Timeout(_) | MetaError::CatchUpDeadlineExceeded => BridgeVfsErrorKind::TimedOut,
         MetaError::CatchUpCancelled => BridgeVfsErrorKind::Retryable,
@@ -629,6 +631,16 @@ mod tests {
     #[test]
     fn classify_vfs_error_preserves_repair_category() {
         let error = crate::VfsError::Meta(MetaError::RepairRequired("redb repair".into()));
+
+        assert_eq!(
+            classify_vfs_error(&error),
+            BridgeVfsErrorKind::RepairRequired
+        );
+    }
+
+    #[test]
+    fn classify_vfs_error_preserves_typed_redb_repair_category() {
+        let error = crate::VfsError::Meta(MetaError::RedbRepairRequired);
 
         assert_eq!(
             classify_vfs_error(&error),

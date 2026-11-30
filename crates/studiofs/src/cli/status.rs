@@ -6,27 +6,20 @@ use crate::cli::compatibility;
 use crate::cli::utils::format_bytes;
 use clap::Args;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use studiofs_cache::runtime::{
-    CacheIndex, LocalPayloadBackendKind, LocalPayloadRuntimeDetection, detect_cache_backends,
+    CacheIndex, CacheIndexError, CacheIndexStats, LocalPayloadBackendKind,
+    LocalPayloadRuntimeDetection, detect_cache_backends,
 };
-use studiofs_cache::{OpenLocalPayloadBackendError, open_local_payload_backend};
-use studiofs_meta::RedbMetaEngine;
 use studiofs_meta::compat::ClientCapabilities;
 use studiofs_meta::counters;
+use studiofs_meta::{MetaEngine, MetaError, RedbMetaEngine};
 use studiofs_meta::{PgSyncDiagnostics, PgSyncPageDiagnostics};
 use studiofs_vfs::{VfsFuseAsyncWriteSnapshot, VfsWritePathObservabilitySnapshot};
 #[cfg(test)]
 use uuid::Uuid;
 
 const WRITE_PATH_STALE_WARN_MS: u64 = 5_000;
-
-#[derive(Debug, Clone, Copy, Default)]
-struct CacheUsageStats {
-    usage_bytes: u64,
-    dirty_bytes: u64,
-    evictable_bytes: u64,
-}
 
 fn local_cache_path(meta_dir: &Path, cache_dir: Option<&Path>, volume_uuid: &str) -> PathBuf {
     let base = cache_dir
@@ -766,75 +759,40 @@ fn print_mounted_write_path_fallback(
     }
 }
 
-fn map_cache_backend_error(
-    cache_dir: &Path,
-    source: OpenLocalPayloadBackendError,
-) -> anyhow::Error {
-    anyhow::anyhow!(
-        "failed to open local cache backend at '{}': {source}",
-        cache_dir.display()
-    )
-}
-
-fn scan_local_payload_cache(
-    cache_backend_detection: &LocalPayloadRuntimeDetection,
-) -> anyhow::Result<CacheUsageStats> {
-    // Status is allowed to open the index directly to read aggregate counters.
-    let index = CacheIndex::open(&cache_backend_detection.layout.redb_index_path)?;
-    let stats = index.stats()?;
-    Ok(CacheUsageStats {
-        usage_bytes: stats.current_bytes,
-        dirty_bytes: stats.dirty_bytes,
-        evictable_bytes: stats.evictable_bytes,
-    })
-}
-
 fn scan_cache_usage(
-    cache_backend_detection: Option<&LocalPayloadRuntimeDetection>,
-) -> anyhow::Result<Option<CacheUsageStats>> {
-    match cache_backend_detection {
-        Some(detection)
-            if detection.runtime_backend() == Some(LocalPayloadBackendKind::Current) =>
-        {
-            scan_local_payload_cache(detection).map(Some)
-        }
-        _ => Ok(None),
-    }
+    detection: Option<&LocalPayloadRuntimeDetection>,
+) -> Result<Option<(CacheIndexStats, usize)>, CacheIndexError> {
+    detection
+        .filter(|detection| detection.runtime_backend() == Some(LocalPayloadBackendKind::Current))
+        .map(|detection| CacheIndex::read_status(&detection.layout.redb_index_path))
+        .transpose()
 }
 
-fn scan_pending_uploads(
-    cache_dir: &Path,
-    volume_uuid: &str,
-    cache_backend_detection: Option<&LocalPayloadRuntimeDetection>,
-) -> anyhow::Result<usize> {
-    let Some(detection) = cache_backend_detection else {
-        return Ok(0);
-    };
-    if detection.runtime_backend() != Some(LocalPayloadBackendKind::Current) {
-        return Ok(0);
-    }
+const REMOTE_METADATA_SIZE_TIMEOUT: Duration = Duration::from_secs(10);
 
-    let store = open_local_payload_backend(cache_dir, volume_uuid)
-        .map_err(|source| map_cache_backend_error(cache_dir, source))?
-        .backend;
-    Ok(store.dirty_object_ids().len())
-}
-
-fn scan_pending_uploads_or_warn(
-    cache_path: &Path,
-    volume_uuid: &str,
-    cache_backend_detection: Option<&LocalPayloadRuntimeDetection>,
-) -> usize {
-    match scan_pending_uploads(cache_path, volume_uuid, cache_backend_detection) {
-        Ok(count) => count,
-        Err(error) => {
-            eprintln!(
-                "warning: failed to compute pending upload count at '{}': {error}",
-                cache_path.display()
-            );
-            0
-        }
-    }
+/// Query the persisted PostgreSQL metadata size with a bounded deadline.
+///
+/// Callers must not hold a local redb handle across this call: a mount started
+/// meanwhile must be able to take exclusive ownership of the cache.
+fn read_remote_metadata_size(pg: &studiofs_meta::schema::PostgresConfig) -> anyhow::Result<u64> {
+    crate::runtime_bridge::block_on(async {
+        tokio::time::timeout(
+            REMOTE_METADATA_SIZE_TIMEOUT,
+            super::init::with_postgres_client(&pg.url, |client| async move {
+                Ok(
+                    studiofs_meta::pg_engine::query_remote_metadata_size(&client, pg.volume_id)
+                        .await?,
+                )
+            }),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "timed out after {}s",
+                REMOTE_METADATA_SIZE_TIMEOUT.as_secs()
+            )
+        })?
+    })
 }
 
 pub fn run(
@@ -845,17 +803,14 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let db_path = meta_dir.join(format!("{name}.db"));
 
-    if !db_path.exists() {
-        println!("✗ Volume '{}' not found at {:?}", name, db_path);
-        println!("  Run `studiofs init {}` first.", name);
-        return Ok(());
-    }
-
-    // Read-only and before the exclusive open below; local counters only, no PostgreSQL call.
-    let local_compatibility = RedbMetaEngine::read_upgrade_and_cutover_state_readonly(&db_path);
-    let engine = match studiofs_meta::open_meta_engine(&db_path) {
-        Ok(engine) => engine,
-        Err(error) => {
+    let local = match RedbMetaEngine::open_read_only(&db_path) {
+        Ok(local) => local,
+        Err(MetaError::NotFormatted) => {
+            println!("✗ Volume '{}' not found at {:?}", name, db_path);
+            println!("  Run `studiofs init {}` first.", name);
+            return Ok(());
+        }
+        Err(error @ MetaError::RedbDatabaseBusy) => {
             if let Some(snapshot) = mounted_runtime_snapshot(name) {
                 eprintln!(
                     "warning: failed to open volume metadata at '{}': {error}",
@@ -900,7 +855,12 @@ pub fn run(
                 }
                 return Ok(());
             }
-            if verbosity.is_verbose() {
+            let cache_root = cache_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| meta_dir.join("cache"));
+            if verbosity.is_verbose()
+                && let Some(metrics) = read_write_path_observability_from_cache_root(&cache_root)
+            {
                 eprintln!(
                     "warning: failed to open volume metadata at '{}': {error}",
                     db_path.display()
@@ -912,38 +872,73 @@ pub fn run(
                 println!(
                     "  Warning:    metadata DB is locked; showing mounted write-path metrics only"
                 );
-                let cache_root = cache_dir
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| meta_dir.join("cache"));
                 println!("\nLocal Cache");
                 println!("───────────");
                 println!("  Root:                {}", cache_root.display());
-                print_mounted_write_path_fallback(read_write_path_observability_from_cache_root(
-                    &cache_root,
-                ));
+                print_mounted_write_path_fallback(Some(metrics));
                 return Ok(());
             }
             return Err(error.into());
         }
+        Err(error) => return Err(error.into()),
     };
-    let format_info = engine.get_format_info()?;
+    let (
+        format_info,
+        local_compatibility,
+        total_inodes,
+        used_space,
+        next_inode,
+        logical_quota,
+        scratch_status,
+    ) = {
+        let engine: &dyn MetaEngine = &local;
+        let format_info = engine.get_format_info()?;
+        studiofs_meta::ensure_supported_format_version(&format_info)?;
+        let (_, local_compatibility) = local.upgrade_and_cutover_state()?;
 
-    let total_inodes = engine.get_counter(counters::TOTAL_INODES)?;
-    let used_space = engine.get_counter(counters::USED_SPACE)?;
-    let next_inode = engine.get_counter(counters::NEXT_INODE)?;
+        let total_inodes = engine.get_counter(counters::TOTAL_INODES)?;
+        let used_space = engine.get_counter(counters::USED_SPACE)?;
+        let next_inode = engine.get_counter(counters::NEXT_INODE)?;
+        let logical_quota = if let Some(store) = engine.retained_store()
+            && let Some(limit) = store.volume_settings()?.logical_quota_bytes
+        {
+            let used = engine.logical_usage(&Default::default())?;
+            let free = u128::from(limit).saturating_sub(used);
+            Some((used, limit, free))
+        } else {
+            None
+        };
+        let scratch_status = studiofs_vfs::inspect_scratch_status(
+            engine,
+            studiofs_vfs::scratch_promote_entry_limit_from_env(),
+        );
+        (
+            format_info,
+            local_compatibility,
+            total_inodes,
+            used_space,
+            next_inode,
+            logical_quota,
+            scratch_status,
+        )
+    };
+    // Release the shared metadata lock before inspecting the payload index or
+    // querying PostgreSQL, so a mount started meanwhile is not blocked.
+    drop(local);
+
+    let remote_size = format_info.metadata.postgres.as_ref().and_then(|pg| {
+        read_remote_metadata_size(pg)
+            .inspect_err(|error| eprintln!("warning: remote metadata size is unavailable: {error}"))
+            .ok()
+    });
 
     let cache_path = local_cache_path(meta_dir, cache_dir, &format_info.uuid);
     let cache_backend_detection = detect_backends(&cache_path);
-    let pending_uploads = scan_pending_uploads_or_warn(
-        &cache_path,
-        &format_info.uuid,
-        cache_backend_detection.as_ref(),
-    );
     let cache_usage = match scan_cache_usage(cache_backend_detection.as_ref()) {
-        Ok(stats) => Some(stats),
+        Ok(stats) => stats,
         Err(error) => {
             eprintln!(
-                "warning: failed to compute local cache usage stats at '{}': {error}",
+                "warning: failed to read local cache index at '{}': {error}",
                 cache_path.display()
             );
             None
@@ -955,15 +950,6 @@ pub fn run(
         None
     };
 
-    let remote_size = match engine.remote_metadata_size() {
-        Ok(size) => size,
-        Err(_) => {
-            eprintln!(
-                "warning: remote metadata size is unavailable; continuing with synchronization diagnostics"
-            );
-            None
-        }
-    };
     let local_db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
 
     println!("StudioFS Volume Status");
@@ -986,7 +972,6 @@ pub fn run(
         } else {
             println!("  Postgres size: unavailable");
         }
-        print_pg_sync_diagnostics(&engine.pg_sync_diagnostics());
     } else {
         println!("\n  Meta backend: {:?}", format_info.metadata.backend);
     }
@@ -995,11 +980,7 @@ pub fn run(
     println!("  Next inode: {}", next_inode);
     println!("  Next inode/object ID: {}", next_inode);
 
-    if let Some(store) = engine.retained_store()
-        && let Some(limit) = store.volume_settings()?.logical_quota_bytes
-    {
-        let used = engine.logical_usage(&Default::default())?;
-        let free = u128::from(limit).saturating_sub(used);
+    if let Some((used, limit, free)) = logical_quota {
         println!("  Logical quota: {used} used / {limit} total / {free} free bytes");
     }
     println!("\n  Used space: {}", format_bytes(used_space));
@@ -1009,22 +990,13 @@ pub fn run(
 
     println!("\nCompatibility (local only)");
     println!("──────────────────────────");
-    match local_compatibility {
-        Ok((format_info, state)) => {
-            for line in compatibility::format_local_status(
-                &ClientCapabilities::current(),
-                name,
-                format_info.format_version,
-                state.unpublished_events,
-            ) {
-                println!("{line}");
-            }
-        }
-        Err(_) => {
-            println!(
-                "  Local state:         unavailable (locked by a mount or unreadable); with the volume unmounted, run `studiofs compatibility {name}`"
-            )
-        }
+    for line in compatibility::format_local_status(
+        &ClientCapabilities::current(),
+        name,
+        format_info.format_version,
+        local_compatibility.unpublished_events,
+    ) {
+        println!("{line}");
     }
 
     println!("\nLocal Cache");
@@ -1046,10 +1018,6 @@ pub fn run(
     } else {
         "inspect the cache root manually"
     };
-    let reconcile_needed = pending_uploads > 0
-        || cache_usage
-            .and_then(|stats| stats.map(|stats| stats.dirty_bytes > 0))
-            .unwrap_or(false);
     println!(
         "  Runtime:             {}",
         LocalPayloadBackendKind::Current
@@ -1095,26 +1063,31 @@ pub fn run(
     println!("  Init guidance:       {}", remediation);
     println!(
         "  Reconcile needed:    {}",
-        if reconcile_needed { "yes" } else { "no" }
+        match cache_usage {
+            Some((stats, pending)) if stats.dirty_bytes > 0 || pending > 0 => "yes",
+            Some(_) => "no",
+            None => "unknown",
+        }
     );
-    if let Some(stats) = cache_usage.flatten() {
-        println!("  Usage bytes:         {}", format_bytes(stats.usage_bytes));
+    if let Some((stats, pending_uploads)) = cache_usage {
+        println!(
+            "  Usage bytes:         {}",
+            format_bytes(stats.current_bytes)
+        );
         println!("  Dirty bytes:         {}", format_bytes(stats.dirty_bytes));
         println!(
             "  Evictable bytes:     {}",
             format_bytes(stats.evictable_bytes)
         );
+        println!("  Pending uploads:    {}", pending_uploads);
     } else {
         println!("  Usage bytes:         unknown");
         println!("  Dirty bytes:         unknown");
         println!("  Evictable bytes:     unknown");
+        println!("  Pending uploads:    unknown");
     }
 
-    println!("  Pending uploads:    {}", pending_uploads);
-    match studiofs_vfs::inspect_scratch_status(
-        engine.as_ref(),
-        studiofs_vfs::scratch_promote_entry_limit_from_env(),
-    ) {
+    match scratch_status {
         Ok(scratch_status) => {
             print_scratch_status_section(name, Some(&scratch_status), &[]);
         }
@@ -1411,39 +1384,18 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use studiofs_cache::open_local_payload_backend;
 
     #[test]
-    fn scan_pending_uploads_supports_current_local_payload_runtime() {
-        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-        let layout = studiofs_cache::runtime::LocalPayloadLayout::from_cache_root(tmp.path());
-        layout.provision().unwrap();
-        let volume_uuid = Uuid::new_v4();
-
-        let detection = detect_backends(tmp.path()).unwrap();
-        assert_eq!(
-            detection.runtime_backend(),
-            Some(LocalPayloadBackendKind::Current)
-        );
-        assert_eq!(
-            scan_pending_uploads(tmp.path(), &volume_uuid.to_string(), Some(&detection)).unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn scan_pending_uploads_or_warn_returns_zero_when_cache_index_is_locked() {
+    fn sfs1140_status_reports_locked_cache_index() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let volume_uuid = Uuid::new_v4();
-        let _mounted_backend =
-            studiofs_cache::open_local_payload_backend(tmp.path(), &volume_uuid.to_string())
-                .expect("open mounted local payload backend")
-                .backend;
+        let _mounted_backend = open_local_payload_backend(tmp.path(), &volume_uuid.to_string())
+            .expect("open mounted local payload backend");
 
         let detection = detect_backends(tmp.path()).unwrap();
-        assert_eq!(
-            scan_pending_uploads_or_warn(tmp.path(), &volume_uuid.to_string(), Some(&detection)),
-            0
-        );
+        let error = scan_cache_usage(Some(&detection)).unwrap_err();
+        assert!(error.to_string().contains("already open"));
     }
 
     #[test]
@@ -1461,10 +1413,11 @@ mod tests {
         }
 
         let detection = detect_backends(tmp.path()).unwrap();
-        let usage = scan_cache_usage(Some(&detection))
+        let (usage, pending) = scan_cache_usage(Some(&detection))
             .expect("scan cache usage")
             .expect("cache usage present");
-        assert_eq!(usage.usage_bytes, 11);
+        assert_eq!(usage.current_bytes, 11);
+        assert_eq!(pending, 1);
         assert_eq!(usage.dirty_bytes, 5);
         assert_eq!(usage.evictable_bytes, 6);
     }
@@ -1958,9 +1911,8 @@ mod tests {
         drop(opened);
 
         let detection = detect_cache_backends(&cache_path).unwrap();
-        let usage = scan_local_payload_cache(&detection).unwrap();
+        let (usage, pending) = scan_cache_usage(Some(&detection)).unwrap().unwrap();
         assert_eq!(usage.dirty_bytes, 0);
-        let pending = scan_pending_uploads(&cache_path, &uuid, Some(&detection)).unwrap();
         assert_eq!(pending, 0);
     }
 }

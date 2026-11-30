@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use lru::LruCache;
 use parking_lot::Mutex;
 use redb::{
-    Database, Error as RedbError, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    TableDefinition,
+    Database, DatabaseError, Error as RedbError, ReadOnlyDatabase, ReadTransaction,
+    ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
 };
 
 use crate::local::{LocalPayloadLifecycleState, LocalPayloadOrigin, LocalPayloadUploadState};
@@ -98,6 +98,19 @@ pub enum CacheIndexError {
     /// Error reported by the underlying `redb` storage engine.
     #[error("index storage error: {0}")]
     Storage(#[source] RedbError),
+    /// The payload index is held open by another handle.
+    #[error(
+        "cache index is already open; unmount the volume or close the process using this cache"
+    )]
+    DatabaseBusy,
+    /// Another redb lock protocol is active on this index.
+    #[error(
+        "cache index locking protocol mismatch; stop the other process before reopening this cache"
+    )]
+    LockProtocolMismatch,
+    /// Read-only inspection cannot recover an interrupted writer.
+    #[error("cache index requires repair; start the volume normally to recover the stopped cache")]
+    RepairRequired,
     /// The on-disk index contents are internally inconsistent or malformed.
     #[error("index corruption: {0}")]
     Corruption(String),
@@ -112,8 +125,8 @@ pub enum CacheIndexError {
 }
 
 impl CacheIndexError {
-    pub(crate) fn is_database_lock_conflict(&self) -> bool {
-        matches!(self, Self::Storage(RedbError::DatabaseAlreadyOpen))
+    pub(crate) fn is_database_busy(&self) -> bool {
+        matches!(self, Self::DatabaseBusy)
     }
 }
 
@@ -265,43 +278,76 @@ fn normalize_upsert(mut update: CacheIndexUpsert) -> CacheIndexUpsert {
 impl CacheIndex {
     /// Open (or create) a cache index database at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CacheIndexError> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        if let Ok(readonly) = redb::ReadOnlyDatabase::open(&path) {
-            let txn = readonly.begin_read().map_err(storage_error)?;
-            match txn.open_table(COUNTERS_TABLE) {
-                Ok(counters) => {
-                    if let Some(revision) =
-                        counters.get(COUNTER_INDEX_FORMAT).map_err(storage_error)?
-                    {
-                        let found = revision.value();
-                        if !matches!(found, LEGACY_INDEX_FORMAT_VERSION | INDEX_FORMAT_VERSION) {
-                            return Err(CacheIndexError::UnsupportedFormat {
-                                expected: INDEX_FORMAT_VERSION,
-                                found,
-                            });
-                        }
-                    }
-                }
-                Err(redb::TableError::TableDoesNotExist(_)) => {}
-                Err(error) => return Err(storage_error(error)),
-            }
-        }
-        // redb::Database::create() creates a new DB for missing/empty files and
-        // opens an existing valid redb file, so this is safe for reopen paths.
-        let db = Database::create(&path).map_err(storage_error)?;
-        Self::open_database(path, db)
+        Self::open_checked(path.as_ref(), true)
     }
 
     /// Upgrade a stopped, existing index in place without creating a cache.
     pub fn upgrade_existing(path: impl AsRef<Path>) -> Result<(), CacheIndexError> {
-        let path = path.as_ref().to_path_buf();
-        let db = Database::open(&path).map_err(storage_error)?;
-        Self::open_database(path, db)?;
+        Self::open_checked(path.as_ref(), false)?;
         Ok(())
+    }
+
+    fn open_checked(path: &Path, create: bool) -> Result<Self, CacheIndexError> {
+        let db = match ReadOnlyDatabase::open(path) {
+            Ok(readonly) => {
+                Self::check_format(&readonly.begin_read().map_err(storage_error)?)?;
+                drop(readonly);
+                Database::open(path)
+            }
+            Err(DatabaseError::RepairAborted) => Database::open(path),
+            Err(DatabaseError::Storage(redb::StorageError::Io(error)))
+                if error.kind() == std::io::ErrorKind::NotFound && create =>
+            {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                Database::create(path)
+            }
+            // An interrupted create can leave a zero-byte file. redb samples the
+            // length under its exclusive lock, so create() only initializes it
+            // while it is still empty.
+            Err(DatabaseError::Storage(redb::StorageError::Io(error)))
+                if error.kind() == std::io::ErrorKind::InvalidData
+                    && create
+                    && is_zero_byte_file(path) =>
+            {
+                Database::create(path)
+            }
+            Err(error) => return Err(storage_error(error)),
+        }
+        .map_err(storage_error)?;
+        Self::open_database(path.to_path_buf(), db)
+    }
+
+    fn check_format(txn: &ReadTransaction) -> Result<(), CacheIndexError> {
+        let counters = match txn.open_table(COUNTERS_TABLE) {
+            Ok(counters) => counters,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(error) => return Err(storage_error(error)),
+        };
+        if let Some(revision) = counters.get(COUNTER_INDEX_FORMAT).map_err(storage_error)? {
+            let found = revision.value();
+            if !matches!(found, LEGACY_INDEX_FORMAT_VERSION | INDEX_FORMAT_VERSION) {
+                return Err(CacheIndexError::UnsupportedFormat {
+                    expected: INDEX_FORMAT_VERSION,
+                    found,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Read usage counters and the pending-upload count from an existing stopped index.
+    pub fn read_status(
+        path: impl AsRef<Path>,
+    ) -> Result<(CacheIndexStats, usize), CacheIndexError> {
+        let db = ReadOnlyDatabase::open(path).map_err(storage_error)?;
+        let txn = db.begin_read().map_err(storage_error)?;
+        Self::check_format(&txn)?;
+        Ok((
+            Self::stats_from(&txn)?,
+            Self::dirty_object_count_from(&txn)?,
+        ))
     }
 
     fn open_database(path: PathBuf, db: Database) -> Result<Self, CacheIndexError> {
@@ -330,10 +376,28 @@ impl CacheIndex {
     /// Read current accounting counters from the index.
     pub fn stats(&self) -> Result<CacheIndexStats, CacheIndexError> {
         let txn = self.db.begin_read().map_err(storage_error)?;
+        Self::stats_from(&txn)
+    }
+
+    fn stats_from(txn: &ReadTransaction) -> Result<CacheIndexStats, CacheIndexError> {
         let counters = txn.open_table(COUNTERS_TABLE).map_err(storage_error)?;
+        let format_version = counters
+            .get(COUNTER_INDEX_FORMAT)
+            .map_err(storage_error)?
+            .map(|value| value.value());
+        // Format-1 indexes predate scratch accounting and cannot contain scratch rows.
+        let scratch_bytes = if format_version == Some(LEGACY_INDEX_FORMAT_VERSION) {
+            counters
+                .get(COUNTER_SCRATCH_BYTES)
+                .map_err(storage_error)?
+                .map(|value| value.value())
+                .unwrap_or(0)
+        } else {
+            required_counter(&counters, COUNTER_SCRATCH_BYTES)?
+        };
         Ok(CacheIndexStats {
             current_bytes: required_counter(&counters, COUNTER_CURRENT_BYTES)?,
-            scratch_bytes: required_counter(&counters, COUNTER_SCRATCH_BYTES)?,
+            scratch_bytes,
             dirty_bytes: required_counter(&counters, COUNTER_DIRTY_BYTES)?,
             evictable_bytes: required_counter(&counters, COUNTER_EVICTABLE_BYTES)?,
         })
@@ -342,6 +406,10 @@ impl CacheIndex {
     /// Return the number of objects currently present in dirty order.
     pub fn dirty_object_count(&self) -> Result<usize, CacheIndexError> {
         let txn = self.db.begin_read().map_err(storage_error)?;
+        Self::dirty_object_count_from(&txn)
+    }
+
+    fn dirty_object_count_from(txn: &ReadTransaction) -> Result<usize, CacheIndexError> {
         let dirty_order = txn.open_table(DIRTY_ORDER_TABLE).map_err(storage_error)?;
         usize::try_from(dirty_order.len().map_err(storage_error)?).map_err(|_| {
             CacheIndexError::Corruption("dirty order length overflowed usize".to_string())
@@ -2114,8 +2182,17 @@ fn now_unix_millis() -> u64 {
         .unwrap_or(0)
 }
 
+fn is_zero_byte_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+}
+
 fn storage_error<E: Into<RedbError>>(error: E) -> CacheIndexError {
-    CacheIndexError::Storage(error.into())
+    match error.into() {
+        RedbError::DatabaseAlreadyOpen => CacheIndexError::DatabaseBusy,
+        RedbError::LockProtocolMismatch => CacheIndexError::LockProtocolMismatch,
+        RedbError::RepairAborted => CacheIndexError::RepairRequired,
+        error => CacheIndexError::Storage(error),
+    }
 }
 
 fn touch_access_lru_cap() -> NonZeroUsize {
@@ -2181,12 +2258,10 @@ mod tests {
     }
 
     #[test]
-    fn storage_error_detects_redb_lock_conflict_variant() {
-        let error = CacheIndexError::Storage(RedbError::DatabaseAlreadyOpen);
-        assert!(error.is_database_lock_conflict());
-
-        let other = CacheIndexError::Storage(RedbError::DatabaseClosed);
-        assert!(!other.is_database_lock_conflict());
+    fn sfs1140_only_same_protocol_contention_is_retryable() {
+        assert!(storage_error(RedbError::DatabaseAlreadyOpen).is_database_busy());
+        assert!(!storage_error(RedbError::LockProtocolMismatch).is_database_busy());
+        assert!(!storage_error(RedbError::DatabaseClosed).is_database_busy());
     }
 
     #[test]
@@ -3451,5 +3526,91 @@ mod tests {
         let after = index.stats().unwrap();
         assert_eq!(after.scratch_bytes, 24);
         assert_eq!(after.dirty_bytes, 16);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn sfs1140_payload_index_preserves_protocol_conflict() {
+        let dir = studiofs_test_support::workspace_target_tempdir("redb-index-protocol-");
+        let path = dir.path().join("index.redb");
+        let writer = CacheIndex::open(&path).unwrap();
+        #[cfg(not(windows))]
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            CacheIndex::open(&path),
+            Err(CacheIndexError::DatabaseBusy)
+        ));
+        assert!(matches!(
+            CacheIndex::read_status(&path),
+            Err(CacheIndexError::DatabaseBusy)
+        ));
+        #[cfg(not(windows))]
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(writer);
+
+        let before = std::fs::read(&path).unwrap();
+        let holder = studiofs_test_support::hold_foreign_redb_lock_protocol(&path).unwrap();
+        assert!(matches!(
+            CacheIndex::read_status(&path),
+            Err(CacheIndexError::LockProtocolMismatch)
+        ));
+        assert!(matches!(
+            CacheIndex::open(&path),
+            Err(CacheIndexError::LockProtocolMismatch)
+        ));
+        assert!(matches!(
+            CacheIndex::upgrade_existing(&path),
+            Err(CacheIndexError::LockProtocolMismatch)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(holder);
+
+        assert_eq!(CacheIndex::read_status(&path).unwrap().1, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(CacheIndex::open(&path).unwrap());
+    }
+
+    #[test]
+    fn sfs1140_payload_index_open_initializes_a_zero_byte_file() {
+        let dir = studiofs_test_support::workspace_target_tempdir("redb-index-zero-byte-");
+        let path = dir.path().join("index.redb");
+        std::fs::write(&path, b"").unwrap();
+        assert!(CacheIndex::read_status(&path).is_err());
+        assert!(CacheIndex::upgrade_existing(&path).is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+
+        let index = CacheIndex::open(&path).unwrap();
+        assert_eq!(index.dirty_object_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn sfs1140_read_status_supports_legacy_format_one_index_without_rewriting() {
+        let dir = studiofs_test_support::workspace_target_tempdir("redb-index-legacy-status-");
+        let path = dir.path().join("index.redb");
+        let db = Database::create(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let _ = txn.open_table(PAYLOAD_OBJECTS_TABLE).unwrap();
+            let _ = txn.open_table(DIRTY_ORDER_TABLE).unwrap();
+            let _ = txn.open_table(ACCESS_ORDER_TABLE).unwrap();
+            let mut counters = txn.open_table(COUNTERS_TABLE).unwrap();
+            counters
+                .insert(COUNTER_INDEX_FORMAT, LEGACY_INDEX_FORMAT_VERSION)
+                .unwrap();
+            counters.insert(COUNTER_CURRENT_BYTES, 128).unwrap();
+            counters.insert(COUNTER_DIRTY_BYTES, 64).unwrap();
+            counters.insert(COUNTER_EVICTABLE_BYTES, 64).unwrap();
+        }
+        txn.commit().unwrap();
+        drop(db);
+
+        let before = std::fs::read(&path).unwrap();
+        let (stats, pending) = CacheIndex::read_status(&path).unwrap();
+        assert_eq!(stats.current_bytes, 128);
+        assert_eq!(stats.scratch_bytes, 0);
+        assert_eq!(stats.dirty_bytes, 64);
+        assert_eq!(stats.evictable_bytes, 64);
+        assert_eq!(pending, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

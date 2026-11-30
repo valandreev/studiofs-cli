@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+redb.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true

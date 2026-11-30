@@ -326,6 +326,28 @@ pub enum MetaError {
     #[error("storage error: {0}")]
     Storage(String),
 
+    /// Another handle owns the local redb database.
+    #[error(
+        "local redb database is already open; unmount the volume or close the process using this cache"
+    )]
+    RedbDatabaseBusy,
+
+    /// A different redb locking protocol is active on this local file.
+    #[error(
+        "local redb locking protocol mismatch; stop the other process before reopening this cache"
+    )]
+    RedbLockProtocolMismatch,
+
+    /// A local redb file needs recovery before a read-only open can succeed.
+    #[error(
+        "local redb database requires repair; start the volume normally to recover the stopped cache"
+    )]
+    RedbRepairRequired,
+
+    /// An existing redb database could not be opened.
+    #[error("failed to open local redb database: {0}")]
+    RedbOpen(#[source] std::sync::Arc<redb::DatabaseError>),
+
     /// Replaying this client's unflushed local events failed. `source` keeps the typed cause,
     /// so callers can still match on it; the message names the operation and sequence range.
     #[error("{operation} failed while replaying local events [{start_seq}, {end_seq}): {source}")]
@@ -602,9 +624,9 @@ impl MetaError {
     /// Returns `true` when the error indicates that the redb database file
     /// requires repair (e.g. after an unclean shutdown) and the read-only
     /// probe could not service the open.  Callers can retry with a writable
-    /// `Database::create()` which auto-recovers.
+    /// `Database::open()` which auto-recovers.
     pub fn is_redb_repair_needed(&self) -> bool {
-        matches!(self, MetaError::RepairRequired(_))
+        matches!(self, Self::RedbRepairRequired)
     }
 
     /// Returns `true` when the remote metadata source could not be reached or

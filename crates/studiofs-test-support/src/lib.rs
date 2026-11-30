@@ -157,6 +157,93 @@ pub fn mark_redb_repair_required(path: impl AsRef<Path>) -> io::Result<()> {
     file.sync_all()
 }
 
+/// First byte-range lock id of the redb lock-protocol generation after the one
+/// redb 5.0.0 uses (`BASE + 5`). A holder of this id looks, to redb 5.0.0, like a
+/// process running an incompatible lock protocol on the same file.
+const REDB_NEXT_LOCK_PROTOCOL_ID: u64 = (1 << 62) + 6;
+
+/// Holds the lock an incompatible redb lock-protocol peer would hold on `path`.
+///
+/// While the returned backend is alive, redb 5.0.0 opens of `path` report
+/// `LockProtocolMismatch`. Dropping it releases the lock.
+pub fn hold_foreign_redb_lock_protocol(
+    path: impl AsRef<Path>,
+) -> io::Result<redb::backends::FileBackend> {
+    use redb::StorageBackend;
+    use std::ops::Bound::Included;
+
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let holder = redb::backends::FileBackend::new(file);
+    let id = Included(REDB_NEXT_LOCK_PROTOCOL_ID);
+    if holder.try_lock_range(id, id)? {
+        Ok(holder)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "foreign redb lock-protocol range is already held",
+        ))
+    }
+}
+
+/// Waits for `command` to exit within `deadline`, capturing stdout and stderr.
+///
+/// On timeout the child is killed and reaped before this panics, so a test that
+/// holds a lock the child is waiting on fails instead of hanging.
+pub fn output_within(
+    command: &mut std::process::Command,
+    deadline: std::time::Duration,
+) -> std::process::Output {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn child process");
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                pipe.read_to_end(&mut bytes).expect("read child output");
+            }
+            bytes
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    );
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll child process") {
+            break status;
+        }
+        if started.elapsed() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child process did not exit within {deadline:?}");
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    };
+    std::process::Output {
+        status,
+        stdout: stdout.join().expect("join stdout reader"),
+        stderr: stderr.join().expect("join stderr reader"),
+    }
+}
+
 /// Returns the StudioFS workspace root for helper calls made from this crate.
 #[must_use]
 pub fn workspace_root() -> &'static Path {

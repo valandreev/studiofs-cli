@@ -108,7 +108,7 @@ impl UpgradeArgs {
         }
         let path =
             super::utils::get_default_meta_dir(&self.name)?.join(format!("{}.db", self.name));
-        if !path.is_file() {
+        if !path.try_exists()? {
             bail!(
                 "Local volume metadata is missing; run upgrade where this volume already has a stopped cache."
             );
@@ -188,9 +188,7 @@ impl UpgradeArgs {
         phase: CutoverPhase,
     ) -> anyhow::Result<()> {
         let (format, local_state) = RedbMetaEngine::read_upgrade_and_cutover_state_readonly(path)
-            .context(
-                "Cannot read local metadata; stop the mount or close any process holding the local cache and retry. Nothing was changed",
-            )?;
+            .context("Cannot read local metadata. Nothing was changed")?;
         let pg = postgres_binding(&format, &self.name)?;
         let roles: BTreeSet<CapabilityRole> = self.roles.into_iter().map(Into::into).collect();
         let request = CutoverRequest {

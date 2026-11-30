@@ -581,7 +581,7 @@ fn destroy_local_only_does_not_repair_before_confirmation() {
     assert!(
         matches!(
             RedbMetaEngine::read_format_info_readonly(&db_path),
-            Err(MetaError::RepairRequired(_))
+            Err(MetaError::RedbRepairRequired)
         ),
         "declining local destroy must not repair the redb database"
     );

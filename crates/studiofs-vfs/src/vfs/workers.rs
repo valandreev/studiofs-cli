@@ -4988,8 +4988,9 @@ mod tests {
             1
         );
         rt.block_on(async {
-            vfs.shutdown(Duration::ZERO)
+            tokio::time::timeout(Duration::from_secs(10), vfs.shutdown(Duration::ZERO))
                 .await
+                .expect("shutdown must release the stores within the test deadline")
                 .expect("shutdown should join retries and cleanup before persisting local data");
         });
         assert!(vfs.state.shutdown.background_tasks.lock().is_empty());
@@ -5009,6 +5010,16 @@ mod tests {
         );
         drop(vfs);
         drop(meta);
+
+        // Probe both locks while the runtime is still alive, without the backend's
+        // startup retries or runtime teardown releasing any retained task.
+        let path = tmp.path().join("meta.redb");
+        studiofs_meta::RedbMetaEngine::read_format_info_readonly(&path)
+            .expect("metadata lock released by shutdown");
+        let layout =
+            studiofs_cache::runtime::LocalPayloadLayout::from_cache_root(tmp.path().join("cache"));
+        studiofs_cache::runtime::CacheIndex::read_status(&layout.redb_index_path)
+            .expect("payload index lock released by shutdown");
         drop(rt);
 
         let (reopen_rt, reopened, _reopened_meta) =
@@ -5070,6 +5081,9 @@ fn scrub_error_kind(error: &studiofs_cache::local::LocalPayloadBackendError) -> 
         LocalPayloadBackendError::Other(source) => match source.downcast_ref::<CacheIndexError>() {
             Some(CacheIndexError::Io(_)) => "index_io",
             Some(CacheIndexError::Storage(_)) => "index_storage",
+            Some(CacheIndexError::DatabaseBusy) => "index_busy",
+            Some(CacheIndexError::LockProtocolMismatch) => "index_lock_protocol_mismatch",
+            Some(CacheIndexError::RepairRequired) => "index_repair_required",
             Some(CacheIndexError::Corruption(_)) => "index_corruption",
             Some(CacheIndexError::UnsupportedFormat { .. }) => "index_unsupported_format",
             None => "backend",

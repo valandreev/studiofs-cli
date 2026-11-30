@@ -77,9 +77,8 @@ pub(crate) struct SharedFacts {
 }
 
 pub(crate) fn read_local_facts(path: &Path) -> anyhow::Result<LocalFacts> {
-    let (format, state) = RedbMetaEngine::read_upgrade_and_cutover_state_readonly(path).context(
-        "Cannot read local metadata; if this volume is mounted on this computer, unmount it first. Nothing was changed",
-    )?;
+    let (format, state) = RedbMetaEngine::read_upgrade_and_cutover_state_readonly(path)
+        .context("Cannot read local metadata. Nothing was changed")?;
     // The layout reader decodes strictly and refuses formats 5/6; their
     // report comes from the volume format instead.
     let stores = if format.format_version == CURRENT_FORMAT_VERSION {
@@ -489,7 +488,7 @@ impl CompatibilityArgs {
     pub(crate) fn dispatch(self) -> anyhow::Result<()> {
         let path =
             super::utils::get_default_meta_dir(&self.name)?.join(format!("{}.db", self.name));
-        if !path.is_file() {
+        if !path.try_exists()? {
             bail!(
                 "Local volume metadata is missing; run compatibility where this volume already has a local cache."
             );

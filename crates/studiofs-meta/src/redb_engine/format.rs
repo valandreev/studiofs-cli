@@ -3,6 +3,15 @@ use super::*;
 pub(super) const LOCAL_UPGRADE_STAGE: &str = "local_redb_upgrade_stage";
 pub(super) const LOCAL_ADOPTION_STAGE: &str = "local_volume_adoption_stage";
 
+pub(super) fn redb_open_error(error: redb::DatabaseError) -> MetaError {
+    match error {
+        redb::DatabaseError::DatabaseAlreadyOpen => MetaError::RedbDatabaseBusy,
+        redb::DatabaseError::LockProtocolMismatch => MetaError::RedbLockProtocolMismatch,
+        redb::DatabaseError::RepairAborted => MetaError::RedbRepairRequired,
+        error => MetaError::RedbOpen(Arc::new(error)),
+    }
+}
+
 /// Test-only crash hook contract shared with the `studiofs-e2e`
 /// forward-compatibility crash matrix
 /// (`crates/studiofs-e2e/src/scenario/workloads/forward_compat_matrix.rs`).
@@ -293,14 +302,28 @@ impl RedbMetaEngine {
         let txn = Self::open_readonly(path)?
             .begin_read()
             .map_err(|e| MetaError::Storage(e.to_string()))?;
-        let format = Self::read_format_info_for_upgrade_from_read_txn(&txn)?;
+        Self::upgrade_and_cutover_state_from_read_txn(&txn)
+    }
+
+    /// Read the format and local cutover facts while keeping this database handle open.
+    pub fn upgrade_and_cutover_state(
+        &self,
+    ) -> MetaResult<(FormatInfo, crate::volume_protocol::CutoverLocalState)> {
+        let txn = self.begin_read_txn()?;
+        Self::upgrade_and_cutover_state_from_read_txn(&txn)
+    }
+
+    fn upgrade_and_cutover_state_from_read_txn(
+        txn: &ReadTransaction,
+    ) -> MetaResult<(FormatInfo, crate::volume_protocol::CutoverLocalState)> {
+        let format = Self::read_format_info_for_upgrade_from_read_txn(txn)?;
         let local_state = match txn.open_table(COUNTERS_TABLE) {
             Ok(_) => {
                 let (local_event_end, durable_cursor) =
-                    Self::local_outbound_ack_positions_from_read_txn(&txn)?;
+                    Self::local_outbound_ack_positions_from_read_txn(txn)?;
                 let unpublished_events = local_event_end.saturating_sub(durable_cursor);
                 let version = Self::read_counter_from_read_txn(
-                    &txn,
+                    txn,
                     crate::pg_engine::LOCAL_PG_VERSION_COUNTER,
                 )?;
                 crate::volume_protocol::CutoverLocalState {
@@ -320,7 +343,7 @@ impl RedbMetaEngine {
         Ok((format, local_state))
     }
 
-    fn open_readonly(path: impl AsRef<Path>) -> MetaResult<ReadOnlyDatabase> {
+    pub(super) fn open_readonly(path: impl AsRef<Path>) -> MetaResult<ReadOnlyDatabase> {
         match ReadOnlyDatabase::open(path.as_ref()) {
             Ok(db) => Ok(db),
             Err(redb::DatabaseError::Storage(redb::StorageError::Io(err)))
@@ -328,12 +351,7 @@ impl RedbMetaEngine {
             {
                 Err(MetaError::NotFormatted)
             }
-            Err(redb::DatabaseError::RepairAborted) => Err(MetaError::RepairRequired(
-                "redb database requires repair".to_string(),
-            )),
-            Err(e) => Err(MetaError::Storage(format!(
-                "failed to open redb read-only: {e}"
-            ))),
+            Err(error) => Err(redb_open_error(error)),
         }
     }
 

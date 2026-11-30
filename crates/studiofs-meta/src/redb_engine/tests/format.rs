@@ -154,7 +154,7 @@ fn open_meta_engine_recovers_a_genuinely_unclean_redb_database() {
 
     assert!(matches!(
         RedbMetaEngine::read_format_info_readonly(&unclean_path),
-        Err(MetaError::RepairRequired(_))
+        Err(MetaError::RedbRepairRequired)
     ));
 
     let recovered = crate::open_meta_engine_with_options(
@@ -444,4 +444,200 @@ fn test_read_format_info_readonly_reports_serialization_error() {
 
     let result = RedbMetaEngine::read_format_info_readonly(&path);
     assert!(matches!(result, Err(MetaError::Serialization(_))));
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn sfs1140_protocol_conflict_stops_writable_open_and_upgrade() {
+    let dir = studiofs_test_support::workspace_target_tempdir("redb-protocol-");
+    let path = dir.path().join("metadata.redb");
+    let engine = RedbMetaEngine::open(&path).unwrap();
+    engine.set_format_info(&test_format_info("locking")).unwrap();
+    drop(engine);
+    let before = std::fs::read(&path).unwrap();
+
+    let _holder = studiofs_test_support::hold_foreign_redb_lock_protocol(&path).unwrap();
+    for error in [
+        RedbMetaEngine::read_format_info_readonly(&path).err(),
+        RedbMetaEngine::open(&path).err(),
+        RedbMetaEngine::open_for_format_upgrade(&path).err(),
+    ] {
+        assert!(
+            matches!(error, Some(MetaError::RedbLockProtocolMismatch)),
+            "all entry points must preserve the protocol mismatch"
+        );
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn sfs1140_writer_excludes_other_handles_then_snapshot_reopens() {
+    let dir = studiofs_test_support::workspace_target_tempdir("redb-ownership-");
+    let path = dir.path().join("metadata.redb");
+    let writer = RedbMetaEngine::open(&path).unwrap();
+    writer.init_root(0, 0).unwrap();
+    writer.set_format_info(&test_format_info("locking")).unwrap();
+    writer.sync_local_metadata().unwrap();
+
+    #[cfg(not(windows))]
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(RedbMetaEngine::open(&path), Err(MetaError::RedbDatabaseBusy)));
+    assert!(matches!(crate::open_meta_engine(&path), Err(MetaError::RedbDatabaseBusy)));
+    assert!(matches!(
+        RedbMetaEngine::read_upgrade_and_cutover_state_readonly(&path),
+        Err(MetaError::RedbDatabaseBusy)
+    ));
+    #[cfg(not(windows))]
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    drop(writer);
+    let clean_bytes = std::fs::read(&path).unwrap();
+    let snapshot = crate::open_read_only_snapshot_meta(&path).unwrap();
+    let second_reader = crate::open_read_only_snapshot_meta(&path).unwrap();
+    assert_eq!(snapshot.get_attr(ROOT_INO).unwrap().ino, ROOT_INO);
+    assert_eq!(second_reader.get_format_info().unwrap().name, "locking");
+    assert!(matches!(RedbMetaEngine::open(&path), Err(MetaError::RedbDatabaseBusy)));
+    drop((snapshot, second_reader));
+    assert_eq!(std::fs::read(&path).unwrap(), clean_bytes);
+    assert_eq!(RedbMetaEngine::open(&path).unwrap().get_attr(ROOT_INO).unwrap().ino, ROOT_INO);
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn sfs1140_redb_44_and_50_exclude_each_others_writers() {
+    let dir = studiofs_test_support::workspace_target_tempdir("redb-mixed-versions-");
+    let path = dir.path().join("metadata.redb");
+    let old_writer = redb_44::Database::create(&path).unwrap();
+    #[cfg(not(windows))]
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(RedbMetaEngine::open(&path), Err(MetaError::RedbDatabaseBusy)));
+    assert!(matches!(
+        RedbMetaEngine::read_format_info_readonly(&path),
+        Err(MetaError::RedbDatabaseBusy)
+    ));
+    #[cfg(not(windows))]
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(old_writer);
+
+    let new_writer = RedbMetaEngine::open(&path).unwrap();
+    new_writer.set_format_info(&test_format_info("locking")).unwrap();
+    new_writer.sync_local_metadata().unwrap();
+    #[cfg(not(windows))]
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(redb_44::Database::open(&path), Err(redb_44::DatabaseError::DatabaseAlreadyOpen)));
+    assert!(matches!(redb_44::ReadOnlyDatabase::open(&path), Err(redb_44::DatabaseError::DatabaseAlreadyOpen)));
+    #[cfg(not(windows))]
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(new_writer);
+
+    let old_reader = redb_44::ReadOnlyDatabase::open(&path).unwrap();
+    assert!(matches!(
+        RedbMetaEngine::read_format_info_readonly(&path),
+        Err(MetaError::RedbLockProtocolMismatch)
+    ));
+    assert!(matches!(RedbMetaEngine::open(&path), Err(MetaError::RedbLockProtocolMismatch)));
+    drop(old_reader);
+    drop(redb_44::Database::open(&path).unwrap());
+    assert_eq!(
+        RedbMetaEngine::read_format_info_readonly(&path).unwrap().name,
+        "locking"
+    );
+}
+
+#[test]
+fn sfs1140_interrupted_writer_requires_repair_from_a_writable_open() {
+    const CHILD_PATH: &str = "STUDIOFS_SFS1140_INTERRUPTED_WRITER_PATH";
+    const INTERRUPTED: i32 = 41;
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        let writer = RedbMetaEngine::open(path).unwrap();
+        writer.init_root(0, 0).unwrap();
+        writer.set_format_info(&test_format_info("locking")).unwrap();
+        writer.sync_local_metadata().unwrap();
+        // Exit after a durable commit without running redb's clean-close bookkeeping.
+        std::process::exit(INTERRUPTED);
+    }
+
+    let dir = studiofs_test_support::workspace_target_tempdir("redb-interrupted-");
+    let path = dir.path().join("metadata.redb");
+    let exit = studiofs_test_support::output_within(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "redb_engine::tests::sfs1140_interrupted_writer_requires_repair_from_a_writable_open",
+            ])
+            .env(CHILD_PATH, &path),
+        std::time::Duration::from_secs(60),
+    );
+    assert_eq!(exit.status.code(), Some(INTERRUPTED));
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        RedbMetaEngine::read_upgrade_and_cutover_state_readonly(&path),
+        Err(MetaError::RedbRepairRequired)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let reopened = crate::open_meta_engine(&path).unwrap();
+    assert_eq!(reopened.get_attr(ROOT_INO).unwrap().ino, ROOT_INO);
+    drop(reopened);
+    assert_eq!(
+        RedbMetaEngine::read_format_info_readonly(&path).unwrap().name,
+        "locking"
+    );
+}
+
+#[test]
+fn sfs1140_invalid_redb_file_is_distinct_from_unsupported_format() {
+    let dir = studiofs_test_support::workspace_target_tempdir("redb-diagnostics-");
+    let path = dir.path().join("metadata.redb");
+    std::fs::write(&path, b"damaged redb header").unwrap();
+    let invalid = RedbMetaEngine::read_format_info_readonly(&path).unwrap_err();
+    assert!(matches!(
+        &invalid,
+        MetaError::RedbOpen(source) if matches!(
+            source.as_ref(),
+            redb::DatabaseError::Storage(redb::StorageError::Io(error))
+                if error.kind() == std::io::ErrorKind::InvalidData
+        )
+    ));
+    assert!(invalid.to_string().contains("magic number mismatch"));
+    assert!(matches!(RedbMetaEngine::open(&path), Err(MetaError::RedbOpen(_))));
+    assert_eq!(std::fs::read(&path).unwrap(), b"damaged redb header");
+
+    let unsupported = super::format::redb_open_error(redb::DatabaseError::UpgradeRequired(2));
+    assert!(matches!(
+        &unsupported,
+        MetaError::RedbOpen(source)
+            if matches!(source.as_ref(), redb::DatabaseError::UpgradeRequired(2))
+    ));
+    assert!(unsupported.to_string().contains("file format"));
+}
+
+#[test]
+fn sfs1140_writable_open_initializes_a_zero_byte_file_left_by_an_interrupted_create() {
+    let dir = studiofs_test_support::workspace_target_tempdir("redb-zero-byte-");
+    let path = dir.path().join("metadata.redb");
+    std::fs::write(&path, b"").unwrap();
+    // Read-only probes never initialize the file.
+    assert!(matches!(
+        RedbMetaEngine::read_format_info_readonly(&path),
+        Err(MetaError::RedbOpen(_))
+    ));
+    assert!(matches!(
+        RedbMetaEngine::open_for_format_upgrade(&path),
+        Err(MetaError::RedbOpen(_))
+    ));
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+
+    let engine = RedbMetaEngine::open(&path).unwrap();
+    engine.init_root(0, 0).unwrap();
+    assert_eq!(engine.get_attr(ROOT_INO).unwrap().ino, ROOT_INO);
+
+    let via_entry_path = dir.path().join("metadata-entry.redb");
+    std::fs::write(&via_entry_path, b"").unwrap();
+    let entry_engine = crate::open_meta_engine(&via_entry_path).unwrap();
+    entry_engine
+        .set_format_info(&test_format_info("zero-byte"))
+        .unwrap();
+    assert_eq!(entry_engine.get_format_info().unwrap().name, "zero-byte");
 }

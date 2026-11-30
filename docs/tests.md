@@ -316,6 +316,29 @@ cargo run -p studiofs-e2e -- run published-volume-fixture-capture --studiofs-bin
 
 ### Release E2E Gate
 
+### Local redb ownership
+
+The native release build jobs run these focused checks on Windows, Linux,
+and macOS. Run the same commands from the repository root on the platform
+being checked.
+
+```text
+cargo test --locked -p studiofs-meta --lib sfs1140_
+cargo test --locked -p studiofs-cache --lib sfs1140_
+cargo test --locked -p studiofs --test redb_ownership sfs1140_
+cargo test --locked -p studiofs-vfs --lib shutdown_owns_epoch_retry_before_reopening_local_stores
+```
+
+The tests cover real file locks, redb 4.4.0 and 5.0.0 access in both
+directions, read-only snapshot reads, interrupted close followed by explicit
+recovery, and immediate reopen after shutdown joins workers. Windows tests
+check byte preservation after close or under a generation-byte lock, since
+Win32 exclusive byte-range locks also deny raw file reads by other handles.
+The process-level CLI checks exercise local probes. Compatibility and dry-run
+stop at the missing PostgreSQL binding on their disposable fixture.
+
+### Mounted release gate
+
 Before a release, run `tools/release/e2e_gate.py` once on each release platform:
 Windows/WinFSP, Linux/FUSE and macOS/macFUSE. Run it from a clean commit,
 because the summary records the source commit. The script refuses uncommitted
