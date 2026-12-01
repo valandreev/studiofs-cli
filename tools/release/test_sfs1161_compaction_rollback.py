@@ -120,3 +120,55 @@ class StreamingHashTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _FakeRun:
+    def __init__(self) -> None:
+        self.results: list[tuple[str, bool, str]] = []
+
+    def check(self, name: str, ok: bool, detail: str = "", fatal: bool = True) -> None:
+        self.results.append((name, bool(ok), detail))
+
+
+class _FakeClient:
+    def __init__(self, root: Path) -> None:
+        self.run = _FakeRun()
+        self.label = "client"
+        self.root = root
+
+    def path(self, rel: str) -> Path:
+        return self.root / rel
+
+
+class VerifyExpectedTests(unittest.TestCase):
+    def test_reads_every_churn_survivor_and_checks_every_deleted_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            c = _FakeClient(Path(tmp))
+            exp = (len(driver.CHURN_SURVIVOR_DATA), hashlib.sha256(driver.CHURN_SURVIVOR_DATA).hexdigest())
+            expected: dict[str, tuple[int, str]] = {}
+            for i in range(5):
+                rel = f"churn/b01/keep-{i}.dat"
+                c.path(rel).parent.mkdir(parents=True, exist_ok=True)
+                c.path(rel).write_bytes(driver.CHURN_SURVIVOR_DATA)
+                expected[rel] = exp
+            c.path("churn/b01/keep-3.dat").write_bytes(b"torn")
+            c.path("churn/b01/gone-1.dat").write_bytes(b"")
+            absent = ["churn/b01/gone-0.dat", "churn/b01/gone-1.dat"]
+
+            driver.verify_expected(c, "old", expected, absent)  # type: ignore[arg-type]
+
+            by_name = {name: (ok, detail) for name, ok, detail in c.run.results}
+            ok, detail = by_name["client old read all 5 churn survivors"]
+            self.assertFalse(ok)
+            self.assertIn("keep-3.dat", detail)
+            ok, detail = by_name["client old all 2 deleted churn files absent"]
+            self.assertFalse(ok)
+            self.assertIn("gone-1.dat", detail)
+
+
+class DrainedTests(unittest.TestCase):
+    def test_requires_every_counter_zero_from_both_binaries(self) -> None:
+        zero = {k: 0 for k in driver.DRAIN_KEYS}
+        self.assertTrue(driver.drained(zero))
+        self.assertFalse(driver.drained({**zero, "pending_uploads.old": 1}))
+        self.assertFalse(driver.drained({**zero, "unpublished.new": None}))

@@ -46,14 +46,15 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -71,6 +72,9 @@ COMPACTION_MIN_FRAGMENTATION_DENOM = 4
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 RUNTIME_STATS_FILE = ".studiofs-runtime-stats"
+CHURN_PREFIX = "churn/"
+CHURN_SURVIVOR_DATA = b"sfs1161-churn-survivor\n"
+DRAIN_KEYS = ("unpublished.new", "unpublished.old", "pending_uploads.new", "pending_uploads.old")
 
 
 def strip_ansi(text: str) -> str:
@@ -284,7 +288,14 @@ def redb_sizes(c: base.Client, vol: str) -> dict[str, int]:
 
 
 def verify_expected(c: base.Client, ver: str, expected: dict[str, tuple[int, str]], absent: list[str]) -> None:
+    """Read every expected file by SHA-256 and confirm every deleted path is absent.
+
+    Churn files (hundreds) are aggregated into one read check and one absence check
+    listing the mismatches, so `results.json` stays readable.
+    """
     for rel, (exp_size, exp_sha) in expected.items():
+        if rel.startswith(CHURN_PREFIX):
+            continue
         size, digest = sha_file(c.path(rel))
         c.run.check(
             f"{c.label} {ver} read {rel}",
@@ -292,7 +303,24 @@ def verify_expected(c: base.Client, ver: str, expected: dict[str, tuple[int, str
             f"{size} bytes sha256={digest[:12]}",
         )
     for rel in absent:
-        c.run.check(f"{c.label} {ver} absent {rel}", not c.path(rel).exists())
+        if not rel.startswith(CHURN_PREFIX):
+            c.run.check(f"{c.label} {ver} absent {rel}", not c.path(rel).exists())
+    churn_read = {rel: exp for rel, exp in expected.items() if rel.startswith(CHURN_PREFIX)}
+    if churn_read:
+        bad = [rel for rel, exp in churn_read.items() if not c.path(rel).exists() or sha_file(c.path(rel)) != exp]
+        c.run.check(
+            f"{c.label} {ver} read all {len(churn_read)} churn survivors",
+            not bad,
+            f"mismatched={len(bad)} first={bad[:3]}",
+        )
+    churn_absent = [rel for rel in absent if rel.startswith(CHURN_PREFIX)]
+    if churn_absent:
+        present = [rel for rel in churn_absent if c.path(rel).exists()]
+        c.run.check(
+            f"{c.label} {ver} all {len(churn_absent)} deleted churn files absent",
+            not present,
+            f"present={len(present)} first={present[:3]}",
+        )
 
 
 def run_churn_until_worthwhile(
@@ -310,8 +338,8 @@ def run_churn_until_worthwhile(
     cannot trivially auto-shrink trailing empty regions after event-log pruning,
     leaving real internal fragmentation for `background_local_metadata_compaction`.
     """
-    deleted_samples: list[str] = []
-    kept_samples: list[str] = []
+    deleted_paths: list[str] = []
+    kept_paths: list[str] = []
     xattr_payload = (b"sfs1161-compaction-churn-xattr-" * 70)[:2048]
     xattr_supported = True
     stats: dict[str, int] = {}
@@ -330,7 +358,10 @@ def run_churn_until_worthwhile(
             if xattr_supported:
                 try:
                     xattr_supported = set_user_xattr(src, "user.sfs1161", xattr_payload)
-                except OSError:
+                except OSError as exc:
+                    # Only a missing xattr feature downgrades the churn; EIO/ENOTCONN/ENOSPC fail the run.
+                    if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                        raise
                     xattr_supported = False
             src.rename(dst)
             created.append(dst)
@@ -345,16 +376,13 @@ def run_churn_until_worthwhile(
                 p.unlink()
                 deleted_in_batch.append(p)
 
-        if kept_in_batch:
-            # Write non-empty content to the sampled kept files so they publish as normal tracked
-            # files (0-byte freshly created regular files remain local unpublished empty drafts).
-            for sample_path in (kept_in_batch[0], kept_in_batch[-1]):
-                sample_path.write_bytes(b"sfs1161-churn-survivor\n")
-                rel = str(sample_path.relative_to(c.path("")))
-                if rel not in kept_samples:
-                    kept_samples.append(rel)
-        if deleted_in_batch:
-            deleted_samples.append(str(deleted_in_batch[0].relative_to(c.path(""))))
+        # Write non-empty content to every kept file so it publishes as a normal tracked file
+        # (0-byte freshly created regular files remain local unpublished empty drafts) and the
+        # rollback can read every survivor by SHA-256.
+        for kept_path in kept_in_batch:
+            kept_path.write_bytes(CHURN_SURVIVOR_DATA)
+            kept_paths.append(str(kept_path.relative_to(c.path(""))))
+        deleted_paths.extend(str(p.relative_to(c.path(""))) for p in deleted_in_batch)
 
         # Wait until local event-log pruning settles (span == 0), then wait past the 5s
         # page-stats cache TTL so physical_file_bytes and fragmented_bytes are both fresh.
@@ -370,6 +398,8 @@ def run_churn_until_worthwhile(
                 elif time.monotonic() - pruned_at >= 6.0:
                     break
 
+        if pruned_at is None:
+            c.run.say(f"churn batch {batch}: local event-log pruning did not settle within 30 s; using last stats")
         phys = stats.get("metadata.metadata_redb_physical_file_bytes")
         frag = stats.get("metadata.metadata_redb_fragmented_bytes")
         span = stats.get("metadata.metadata_redb_retained_local_event_span")
@@ -380,9 +410,9 @@ def run_churn_until_worthwhile(
             f"disk={redb_sizes(c, vol)}"
         )
         if compaction_worthwhile(stats, target_file_bytes, target_frag_bytes):
-            return stats, deleted_samples, kept_samples
+            return stats, deleted_paths, kept_paths
 
-    return stats, deleted_samples, kept_samples
+    return stats, deleted_paths, kept_paths
 
 
 def stopped_probes_readonly_first(c: base.Client, ver: str, vol: str, run_old_status: bool) -> dict[str, object]:
@@ -409,9 +439,9 @@ def stopped_probes_readonly_first(c: base.Client, ver: str, vol: str, run_old_st
             args += ["--cache-dir", str(c.cache), "--verbose"]
         elif cmd == "upgrade":
             args += ["--dry-run", "--cache-dir", str(c.cache)]
-        before = {str(p): base.sha(p.read_bytes()) for p in c.redb_files(vol)}
+        before = {str(p): sha_file(p) for p in c.redb_files(vol)}
         code, out = c.cli(v, args, f"stopped{c.step}-{cmd}", expect_ok=False)
-        after = {str(p): base.sha(p.read_bytes()) for p in c.redb_files(vol)}
+        after = {str(p): sha_file(p) for p in c.redb_files(vol)}
         reports[f"{cmd}.{v}.exit"] = code
         fatal = v == "new" or cmd != "status"
         c.run.check(
@@ -445,6 +475,45 @@ def stopped_probes_readonly_first(c: base.Client, ver: str, vol: str, run_old_st
     )
     c.run.say(f"{c.label}: stopped reports after {ver}: {reports}")
     return reports
+
+
+def drained(reports: dict[str, object]) -> bool:
+    return all(reports.get(k) == 0 for k in DRAIN_KEYS)
+
+
+def converge_fresh_client(
+    run: Run, fresh: base.Client, vol: str, expected: dict[str, tuple[int, str]], absent: list[str]
+) -> None:
+    """Discover the volume on a fresh 0.2.6 client and poll (bounded) until it sees every change."""
+    fresh.cli("new", ["discover", vol, "--meta", run.dsn], "discover")
+    fresh.mount("new", vol)
+    deadline = time.monotonic() + 900.0
+    while time.monotonic() < deadline:
+        try:
+            if all(sha_file(fresh.path(rel)) == exp for rel, exp in expected.items()) and not any(
+                fresh.path(rel).exists() for rel in absent
+            ):
+                break
+        except OSError:
+            pass
+        time.sleep(1.0)
+    verify_expected(fresh, "new", expected, absent)
+    fresh.umount("new")
+
+
+def drain_after_rollback(run: Run, c: base.Client, vol: str, evidence: dict[str, object]) -> None:
+    """Probe the stopped cache; give 0.2.5 up to three write-free mounts to drain, then require 0/0."""
+    reports = stopped_probes_readonly_first(c, "old", vol, run_old_status=True)
+    for _ in range(3):
+        if drained(reports):
+            break
+        run.say(f"client: work still pending after clean stop {reports}; brief 0.2.5 drain mount")
+        c.mount("old", vol, write_probe=False)
+        c.umount("old")
+        reports = stopped_probes_readonly_first(c, "old", vol, run_old_status=True)
+    evidence["stopped_after_rollback"] = reports
+    evidence["post_rollback_disk_bytes"] = redb_sizes(c, vol)
+    run.check("pending work drained to 0 after 0.2.5 rollback", drained(reports), str(reports))
 
 
 def sequence(run: Run, args: argparse.Namespace, evidence: dict[str, object]) -> None:
@@ -502,7 +571,7 @@ def sequence(run: Run, args: argparse.Namespace, evidence: dict[str, object]) ->
 
         target_file_bytes = max(COMPACTION_MIN_FILE_BYTES, args.target_file_mib * 1024 * 1024)
         target_frag_bytes = max(COMPACTION_MIN_FRAGMENTED_BYTES, args.target_frag_mib * 1024 * 1024)
-        churn_stats, deleted_samples, kept_samples = run_churn_until_worthwhile(
+        churn_stats, deleted_paths, kept_paths = run_churn_until_worthwhile(
             c,
             vol,
             files_per_batch=args.churn_batch_files,
@@ -510,11 +579,12 @@ def sequence(run: Run, args: argparse.Namespace, evidence: dict[str, object]) ->
             target_file_bytes=target_file_bytes,
             target_frag_bytes=target_frag_bytes,
         )
-        absent.extend(deleted_samples)
-        survivor_data = b"sfs1161-churn-survivor\n"
-        survivor_expected = (len(survivor_data), base.sha(survivor_data))
-        for rel in kept_samples:
+        absent.extend(deleted_paths)
+        survivor_expected = (len(CHURN_SURVIVOR_DATA), base.sha(CHURN_SURVIVOR_DATA))
+        for rel in kept_paths:
             expected[rel] = survivor_expected
+        evidence["churn_survivors"] = len(kept_paths)
+        evidence["churn_deleted"] = len(deleted_paths)
         run.check(
             "0.2.6 metadata redb exceeds compaction thresholds after churn",
             compaction_worthwhile(churn_stats),
@@ -619,24 +689,7 @@ def sequence(run: Run, args: argparse.Namespace, evidence: dict[str, object]) ->
             absent.append(victim)
             verify_expected(c, "old", expected, absent)
 
-            fresh.cli("new", ["discover", vol, "--meta", run.dsn], "discover")
-            fresh.mount("new", vol)
-            deadline = time.monotonic() + 900.0
-            while time.monotonic() < deadline:
-                try:
-                    if (
-                        all(
-                            fresh.path(rel).exists() and sha_file(fresh.path(rel)) == exp
-                            for rel, exp in expected.items()
-                        )
-                        and not any(fresh.path(rel).exists() for rel in absent)
-                    ):
-                        break
-                except OSError:
-                    pass
-                time.sleep(1.0)
-            verify_expected(fresh, "new", expected, absent)
-            fresh.umount("new")
+            converge_fresh_client(run, fresh, vol, expected, absent)
             c.umount("old")
 
             run.check(
@@ -644,30 +697,7 @@ def sequence(run: Run, args: argparse.Namespace, evidence: dict[str, object]) ->
                 c.identities(vol) == ids,
                 str(c.identities(vol)),
             )
-            r_after_rollback = stopped_probes_readonly_first(c, "old", vol, run_old_status=True)
-            for _ in range(3):
-                if (
-                    r_after_rollback.get("unpublished.new") == 0
-                    and r_after_rollback.get("unpublished.old") == 0
-                    and r_after_rollback.get("pending_uploads.new") == 0
-                    and r_after_rollback.get("pending_uploads.old") == 0
-                ):
-                    break
-                run.say(f"client: work still pending after clean stop {r_after_rollback}; brief 0.2.5 drain mount")
-                c.mount("old", vol, write_probe=False)
-                c.umount("old")
-                r_after_rollback = stopped_probes_readonly_first(c, "old", vol, run_old_status=True)
-
-            evidence["stopped_after_rollback"] = r_after_rollback
-            evidence["post_rollback_disk_bytes"] = redb_sizes(c, vol)
-            run.check(
-                "pending work drained to 0 after 0.2.5 rollback",
-                r_after_rollback.get("unpublished.new") == 0
-                and r_after_rollback.get("unpublished.old") == 0
-                and r_after_rollback.get("pending_uploads.new") == 0
-                and r_after_rollback.get("pending_uploads.old") == 0,
-                str(r_after_rollback),
-            )
+            drain_after_rollback(run, c, vol, evidence)
             run.check(
                 "redb files keep their identity through the whole run",
                 c.identities(vol) == ids,
@@ -724,6 +754,11 @@ def sequence(run: Run, args: argparse.Namespace, evidence: dict[str, object]) ->
 
         idle_elapsed_s = round(time.monotonic() - idle_started, 1)
         mount1_text = mount1_log.read_text(encoding="utf-8", errors="replace")
+        # The loop can exit at the deadline after its last sleep; reparse the final
+        # log so a compaction logged during that sleep still counts.
+        all_attempts = parse_compaction_attempts(mount1_text)
+        if compacted_attempt is None:
+            compacted_attempt = next((a for a in all_attempts if a["result"] == "compacted"), None)
         evidence["startup_compactions_mount1"] = parse_startup_compactions(mount1_text)
         evidence["background_compaction_attempts"] = all_attempts
         evidence["idle_wait_seconds"] = idle_elapsed_s
@@ -834,24 +869,7 @@ def sequence(run: Run, args: argparse.Namespace, evidence: dict[str, object]) ->
         absent.append(victim2)
         verify_expected(c, "old", expected, absent)
 
-        fresh.cli("new", ["discover", vol, "--meta", run.dsn], "discover")
-        fresh.mount("new", vol)
-        deadline = time.monotonic() + 900.0
-        while time.monotonic() < deadline:
-            try:
-                if (
-                    all(
-                        fresh.path(rel).exists() and sha_file(fresh.path(rel)) == exp
-                        for rel, exp in expected.items()
-                    )
-                    and not any(fresh.path(rel).exists() for rel in absent)
-                ):
-                    break
-            except OSError:
-                pass
-            time.sleep(1.0)
-        verify_expected(fresh, "new", expected, absent)
-        fresh.umount("new")
+        converge_fresh_client(run, fresh, vol, expected, absent)
         c.umount("old")
 
         # Confirm no silent cache reset (same device + inode) and drain to 0.
@@ -860,30 +878,7 @@ def sequence(run: Run, args: argparse.Namespace, evidence: dict[str, object]) ->
             c.identities(vol) == ids,
             str(c.identities(vol)),
         )
-        r_after_rollback = stopped_probes_readonly_first(c, "old", vol, run_old_status=True)
-        for _ in range(3):
-            if (
-                r_after_rollback.get("unpublished.new") == 0
-                and r_after_rollback.get("unpublished.old") == 0
-                and r_after_rollback.get("pending_uploads.new") == 0
-                and r_after_rollback.get("pending_uploads.old") == 0
-            ):
-                break
-            run.say(f"client: work still pending after clean stop {r_after_rollback}; brief 0.2.5 drain mount")
-            c.mount("old", vol, write_probe=False)
-            c.umount("old")
-            r_after_rollback = stopped_probes_readonly_first(c, "old", vol, run_old_status=True)
-
-        evidence["stopped_after_rollback"] = r_after_rollback
-        evidence["post_rollback_disk_bytes"] = redb_sizes(c, vol)
-        run.check(
-            "pending work drained to 0 after 0.2.5 rollback",
-            r_after_rollback.get("unpublished.new") == 0
-            and r_after_rollback.get("unpublished.old") == 0
-            and r_after_rollback.get("pending_uploads.new") == 0
-            and r_after_rollback.get("pending_uploads.old") == 0,
-            str(r_after_rollback),
-        )
+        drain_after_rollback(run, c, vol, evidence)
         run.check(
             "redb files keep their identity through the whole run",
             c.identities(vol) == ids,
@@ -933,7 +928,7 @@ def main() -> int:
     identity = {k: {"path": str(p), "sha256": base.sha(p.read_bytes())} for k, p in bins.items()}
     identity["candidate_source"] = args.candidate
     for k, p in bins.items():
-        identity[k]["version"] = subprocess.run([str(p), "--version"], capture_output=True, text=True).stdout.strip()
+        identity[k]["version"] = base.run_bounded([str(p), "--version"], f"{k} --version", 60).stdout.strip()
     run.say(f"binaries: {json.dumps(identity)}")
     run.psql(f'CREATE SCHEMA "{run.schema}"')
     ok = False
@@ -943,8 +938,9 @@ def main() -> int:
         sequence(run, args, evidence)
         ok = True
     except Exception as exc:
-        error_detail = f"{type(exc).__name__}: {exc}"
-        run.say(f"ERROR {error_detail}")
+        # Exceptions can carry the DSN or S3 keys (command lines, URLs): redact before persisting.
+        error_detail = run.redact(f"{type(exc).__name__}: {exc}")
+        run.say(f"ERROR {error_detail}\n{run.redact(traceback.format_exc())}")
     finally:
         failed = [r for r in run.results if not r["ok"]]
         payload = {
