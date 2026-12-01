@@ -81,7 +81,7 @@ zstd = { version = "0.14", default-features = false }
 bytes = "1"
 
 # Cache
-lru = "0.16"
+lru = "0.19"
 
 # Error handling
 thiserror = "2"
