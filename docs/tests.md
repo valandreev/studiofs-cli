@@ -1067,7 +1067,7 @@ passing runs. Neither is a product failure:
 | Upgrade of a stopped 0.2.5 cache in place: 7 pending uploads and a pending 24 MiB file handed over, every earlier file read by 0.2.6 | pass | `target/sfs-1146/upgrade/r7/results.json` (`r4` and `r6` also passed) |
 | Busy database: a second mount fails within 0.1 s and creates no mount, from both 0.2.6 and 0.2.5, while 0.2.6 holds the cache and again while 0.2.5 holds it. 0.2.6 reports `local redb database is already open; unmount the volume or close the process using this cache`; 0.2.5 reports `Database already open. Cannot acquire lock.` No protocol mismatch occurred | pass | same, `client/busy-mount-*.log` |
 | Stopped-cache `compatibility`, `upgrade --dry-run` and `status --verbose`: every probe except 0.2.5 `status` leaves both redb files byte-identical and exits 0 after every stop. Both binaries report `compatible_rw`, layout 6 and the same counts (unpublished events 0, 70, 51, 0; pending uploads 7, 15, 21, 0) | pass | same, `client/stopped*-*.log` |
-| Read-only probes on a mounted cache, 0.2.6 and 0.2.5 holders, probes from both binaries: `compatibility` and `upgrade --dry-run` exit 1 at once and say the mount holds the lock and nothing changed; `status --verbose` exits 0, warns that the metadata is locked and shows the mounted process diagnostics | pass, as documented in [persisted-format compatibility](persisted-format-compatibility.md#redb-5-storage-engine-026) | `target/sfs-1146/busy-probes.sh` (an uncommitted one-off script), its output `target/sfs-1146/busy-probes.out` and logs in `target/sfs-1146/busy-probes/` |
+| Read-only probes on a mounted cache, 0.2.6 and 0.2.5 holders, probes from both binaries: `compatibility` exits 1 at once and says the mount holds the local metadata lock; `upgrade --dry-run` exits 1 at once with `Error: Unmount this volume before running upgrade.`; `status --verbose` exits 0, warns that the metadata is locked and shows the mounted process diagnostics | pass, as documented in [persisted-format compatibility](persisted-format-compatibility.md#redb-5-storage-engine-026) | `target/sfs-1146/busy-probes.sh` (an uncommitted one-off script), its output `target/sfs-1146/busy-probes.out` and logs in `target/sfs-1146/busy-probes/` |
 | Unclean stop of 0.2.6 (`SIGKILL`), then restart on the same cache: `fsync`ed files intact, the unsynced file and the unsynced delete each absent or exact (both absent). The killed mount was still in the mount table right after the kill, and the driver removed it with `umount -f`, as the runner's stale-mount cleanup does | pass | same |
 | Sequential rollback: 0.2.5 reopens the cache after a clean 0.2.6 stop, reads, writes and deletes. Every writable mount logs `startup compacted local metadata storage`, so 0.2.5 reopened a metadata redb that redb 5 had just compacted | pass | same, `client/mount*.log` |
 | No residual handles: after every clean stop, the mount process exits 0, the mount leaves the mount table, and `lsof` lists no open file under the client root or cache directory | pass (10 checks) | same |
@@ -1131,6 +1131,11 @@ explicitly accepted:
   compaction of the payload index (`index/cache.redb`). Only the startup
   compaction of the metadata redb ran before the rollback; the reason the
   background worker does not run is given in the SFS-1144 section above.
+- A live macFUSE rerun of the upgrade driver after the post-review hardening of
+  `tools/release/sfs1144_windows_cache_upgrade.py` (fail-closed `lsof` and
+  `/sbin/mount` error handling, bounded readiness probe, and cleanup-stop
+  termination checks); `r7` ran before those driver hardening edits, which are
+  verified by `tools/release/test_sfs1144_lsof.py`.
 
 ### SFS-971 CLI Janitor Budget Regressions
 

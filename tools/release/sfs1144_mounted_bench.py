@@ -51,9 +51,12 @@ def main():
                     run.say(f"{label}: bench done")
                     c.umount(ver)
                 finally:
-                    c.stop_quietly()
-                    code, _ = c.cli(ver, ["destroy", vol], "destroy", expect_ok=False, stdin=f"y\n{vol}\n")
-                    run.check(f"{label}: destroy {vol} exits 0", code == 0, f"exit={code}", fatal=False)
+                    if c.stop_quietly():
+                        code, _ = c.cli(ver, ["destroy", vol], "destroy", expect_ok=False, stdin=f"y\n{vol}\n")
+                        run.check(f"{label}: destroy {vol} exits 0", code == 0, f"exit={code}", fatal=False)
+                    else:
+                        run.check(f"{label}: destroy {vol} skipped: mount process still alive after cleanup",
+                                  False, fatal=False)
     finally:
         run.psql(f'DROP SCHEMA "{run.schema}" CASCADE')
         run.log.close()

@@ -151,6 +151,9 @@ def mounted(drive):
     if MACOS:
         # The mount table, as the e2e runner probes it: a stat of a stale macFUSE mount can block.
         r = run_bounded(["/sbin/mount"], "mount table", 30)
+        if r.returncode != 0:
+            stderr = r.stderr.strip()[:200]
+            raise RuntimeError(f"/sbin/mount failed (exit={r.returncode}){f': {stderr}' if stderr else ''}")
         return any(m and m.group(1) == str(drive)
                    for m in (re.fullmatch(r".+? on (.+) \([^()]*\)", line) for line in r.stdout.splitlines()))
     if not LINUX:
@@ -167,12 +170,15 @@ def open_paths_under(d):
         # lsof exits 1 both for "no matches" and for real errors; -F pn prints "p<pid>" then "n<path>".
         r = run_bounded(["lsof", "-n", "-P", "-F", "pn", "+D", str(d)], "lsof", 120)
         if r.returncode == 0:
+            roots = {str(d).rstrip("/"), str(Path(d).resolve()).rstrip("/")}
             held, pid = [], None
             for line in r.stdout.splitlines():
                 if line.startswith("p"):
                     pid = line[1:]
-                elif line.startswith("n") and line[1:].startswith(f"{d}/"):
-                    held.append(f"{line[1:]} (pid {pid})")
+                elif line.startswith("n"):
+                    path = line[1:]
+                    if path in roots or any(path.startswith(f"{root}/") for root in roots):
+                        held.append(f"{path} (pid {pid})")
             return held
         stderr_lines = [line.strip() for line in r.stderr.splitlines() if line.strip()]
         if r.returncode == 1 and not r.stdout.strip() and all(line.startswith("lsof: WARNING") for line in stderr_lines):
@@ -340,26 +346,37 @@ class Client:
                 self.run.say(f"{self.label}: {' '.join(cmd)} failed for {self.drive}: {e}")
 
     def stop_quietly(self):
-        """Cleanup stop: bounded unmount, then kill, and wait so `destroy` never races a live mount."""
-        killed = False
-        if self.proc and self.proc.poll() is None:
-            umount_quietly(self.run.bins["new"], self.drive, self.env)
-            try:
-                self.proc.wait(timeout=120)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+        """Cleanup stop: bounded unmount, then kill, and wait so `destroy` never races a live mount.
+
+        Returns True only when no live mount process remains; callers must not run `destroy` on False.
+        """
+        needs_detach = False
+        if self.proc:
+            if self.proc.poll() is None:
+                umount_quietly(self.run.bins["new"], self.drive, self.env)
                 try:
-                    self.proc.wait(timeout=60)
+                    self.proc.wait(timeout=120)
                 except subprocess.TimeoutExpired:
-                    self.run.say(f"{self.label}: mount process did not exit after kill")
-                killed = True
-        if killed:
+                    self.proc.kill()
+                    try:
+                        self.proc.wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        self.run.say(f"{self.label}: mount process did not exit after kill")
+                        return False
+                    needs_detach = True
+                self.proc = None
+            else:
+                # Process already exited uncleanly; detach if a stale FUSE/macFUSE mount remains.
+                self.proc = None
+                needs_detach = True
+        if needs_detach:
             try:
                 self.detach_after_kill()
                 if not self.wait_drive_gone():
-                    self.run.say(f"{self.label}: {self.drive} still mounted after cleanup kill")
-            except (Timeout, OSError) as e:
+                    self.run.say(f"{self.label}: {self.drive} still mounted after cleanup")
+            except (RuntimeError, OSError) as e:
                 self.run.say(f"{self.label}: cleanup detach failed for {self.drive}: {e}")
+        return True
 
     def wait_drive_gone(self):
         deadline = time.monotonic() + 60
@@ -667,11 +684,13 @@ def sequence(run, keep):
                   r.get("unpublished.new") == 0 and r.get("pending_uploads.new") == 0, str(r))
         run.check("redb files keep their identity through the whole run", c.identities(vol) == ids)
     finally:
-        for cl in (c, fresh):
-            cl.stop_quietly()
+        stopped = [cl.stop_quietly() for cl in (c, fresh)]
         if not keep:
-            code, _ = c.cli("new", ["destroy", vol], "destroy", expect_ok=False, stdin=f"y\n{vol}\n")
-            run.check(f"destroy {vol} exits 0", code == 0, f"exit={code}", fatal=False)
+            if all(stopped):
+                code, _ = c.cli("new", ["destroy", vol], "destroy", expect_ok=False, stdin=f"y\n{vol}\n")
+                run.check(f"destroy {vol} exits 0", code == 0, f"exit={code}", fatal=False)
+            else:
+                run.check(f"destroy {vol} skipped: mount process still alive after cleanup", False, fatal=False)
 
 
 def main():

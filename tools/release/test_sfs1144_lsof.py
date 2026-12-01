@@ -29,6 +29,21 @@ class MacosLsofClassificationTests(unittest.TestCase):
                 ["/tmp/cache/meta.db (pid 1234)", "/tmp/cache/sub/index.redb (pid 5678)"],
             )
 
+    def test_exit_zero_matches_resolved_symlink_and_dir_itself(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real_dir = Path(tmp).resolve() / "real_cache"
+            real_dir.mkdir()
+            link_dir = Path(tmp) / "link_cache"
+            link_dir.symlink_to(real_dir)
+            out = f"p111\nn{real_dir}\nn{real_dir}/meta.db\nn{real_dir}_other/file\n"
+            with mock.patch.object(driver, "MACOS", True), mock.patch.object(
+                driver, "run_bounded", return_value=completed(0, stdout=out)
+            ):
+                self.assertEqual(
+                    driver.open_paths_under(link_dir),
+                    [f"{real_dir} (pid 111)", f"{real_dir}/meta.db (pid 111)"],
+                )
+
     def test_exit_one_empty_output_and_stderr_means_no_handles(self) -> None:
         with mock.patch.object(driver, "MACOS", True), mock.patch.object(
             driver, "run_bounded", return_value=completed(1)
@@ -135,11 +150,98 @@ class BoundedProbeAndCleanupTests(unittest.TestCase):
             with mock.patch.object(driver, "umount_quietly"), mock.patch.object(
                 client, "detach_after_kill", side_effect=driver.Timeout("mount table timed out")
             ) as detach_mock:
-                client.stop_quietly()
+                stopped = client.stop_quietly()
 
+            self.assertTrue(stopped)
+            self.assertIsNone(client.proc)
             proc.kill.assert_called_once()
             detach_mock.assert_called_once()
             run.say.assert_called()
+
+    def test_stop_quietly_returns_false_when_kill_wait_times_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = mock.Mock()
+            run.out = Path(tmp)
+            run.bins = {"new": Path("/bin/true")}
+            client = driver.Client(run, "client", str(Path(tmp) / "mnt"))
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            proc.wait.side_effect = [
+                subprocess.TimeoutExpired(["studiofs"], 120),
+                subprocess.TimeoutExpired(["studiofs"], 60),
+            ]
+            client.proc = proc
+
+            with mock.patch.object(driver, "umount_quietly"), mock.patch.object(
+                client, "detach_after_kill"
+            ) as detach_mock:
+                stopped = client.stop_quietly()
+
+            self.assertFalse(stopped)
+            self.assertIs(client.proc, proc)
+            proc.kill.assert_called_once()
+            detach_mock.assert_not_called()
+            run.say.assert_called()
+
+    def test_stop_quietly_detaches_when_proc_already_exited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = mock.Mock()
+            run.out = Path(tmp)
+            run.bins = {"new": Path("/bin/true")}
+            client = driver.Client(run, "client", str(Path(tmp) / "mnt"))
+            proc = mock.Mock()
+            proc.poll.return_value = -9
+            client.proc = proc
+
+            with mock.patch.object(client, "detach_after_kill") as detach_mock, mock.patch.object(
+                client, "wait_drive_gone", return_value=True
+            ):
+                stopped = client.stop_quietly()
+
+            self.assertTrue(stopped)
+            self.assertIsNone(client.proc)
+            detach_mock.assert_called_once()
+
+    def test_macos_mounted_raises_on_nonzero_mount_exit(self) -> None:
+        with mock.patch.object(driver, "MACOS", True), mock.patch.object(
+            driver, "run_bounded", return_value=completed(1, stderr="mount: failed\n")
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                driver.mounted("/tmp/mnt")
+            self.assertIn("exit=1", str(ctx.exception))
+            self.assertIn("mount: failed", str(ctx.exception))
+
+    def test_sequence_skips_destroy_when_stop_quietly_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = mock.Mock()
+            run.out = Path(tmp)
+            run.run_id = "rtest"
+            run.schema = "sfs1146_rtest"
+            run.dsn = "postgres://example"
+            run.env = {
+                "STUDIOFS_S3_ENDPOINT": "http://127.0.0.1:9000",
+                "STUDIOFS_S3_BUCKET": "bucket",
+                "STUDIOFS_S3_ACCESS_KEY": "key",
+                "STUDIOFS_S3_SECRET_KEY": "secret",
+            }
+            cli_calls: list[list[str]] = []
+
+            def fake_cli(_self, _ver, args, _name, **_kwargs):
+                cli_calls.append(args)
+                if args[0] == "init":
+                    raise RuntimeError("boom after init")
+                return 0, ""
+
+            with mock.patch.object(driver.Client, "cli", fake_cli), mock.patch.object(
+                driver.Client, "stop_quietly", side_effect=[False, True]
+            ):
+                with self.assertRaises(RuntimeError):
+                    driver.sequence(run, keep=False)
+
+            self.assertFalse(any(args[0] == "destroy" for args in cli_calls))
+            run.check.assert_called_once()
+            self.assertIn("destroy", run.check.call_args.args[0])
+            self.assertFalse(run.check.call_args.args[1])
 
 
 if __name__ == "__main__":
