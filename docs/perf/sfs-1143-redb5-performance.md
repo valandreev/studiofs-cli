@@ -312,9 +312,9 @@ the runner rerun.
   [Results (Windows, 2026-12-01)](#results-windows-2026-12-01). Do not compare
   timings across hosts.
 - **Linux.** Same commands; not run.
-- **Mounted p95/p99 metadata latency** through FUSE, macFUSE or WinFSP is not
-  measured by these local probes. It belongs to SFS-1144, SFS-1145 and
-  SFS-1146.
+- **Mounted p95/p99 latency** through FUSE or macFUSE is not measured by these
+  local probes. It belongs to SFS-1145 and SFS-1146. SFS-1144 measured WinFSP;
+  see [Mounted WinFSP latency](#mounted-winfsp-latency-sfs-1144-windows).
 - **Cold-cache runs** (OS page cache dropped between processes) were not done.
 
 ## Results (Windows, 2026-12-01)
@@ -402,7 +402,9 @@ branch pages. The redb 5 file is 120 pages larger (491,520 B) and allocates
 20 more pages (1,869 vs 1,849), so it has 100 more free pages. That is
 409,600 B, exactly the fragmented-bytes difference (1,519,565 − 1,109,965).
 Physical size stays inside the 10% limit, and compaction ends at the same
-7,110,656 B and 261,245 B fragmented.
+7,110,656 B and 261,245 B fragmented. Because redb 5 reports more fragmented
+bytes for the same data, mounted local compaction, which is gated on
+fragmented bytes and their ratio, may trigger somewhat sooner with 0.2.6.
 
 **The missing cycle-0 sample** is the best-effort page-statistics timing
 described in item 3 above. This time it hit the redb 4.4.0 side, which shows
@@ -415,9 +417,8 @@ slower in every trial. Other rows have medians more than 10% worse: the
 `create_file` and `lookup+getattr` tails, `unlink`, and churn cycles 0 and 2.
 In all of them, the ranges overlap and baseline noise on this host is large
 (limits 18–409%). They are recorded as deltas to watch, not as regressions.
-These are microsecond-scale local probes. Mounted WinFSP latency was not
-measured (see
-[SFS-1144 in tests.md](../tests.md#sfs-1144-windowswinfsp-release-verification-for-redb-5)).
+These are microsecond-scale local probes. For mounted WinFSP latency, see
+[Mounted WinFSP latency](#mounted-winfsp-latency-sfs-1144-windows) below.
 
 ### Balanced vs Maximum compaction (redb 5 only, Windows)
 
@@ -434,5 +435,42 @@ The byte results after compaction are the same as on macOS. On this host,
 the size of the churned copy before compaction varied between trials
 (3,346,432 to 4,399,104 B), so reclaimed bytes vary too. Maximum still
 reclaims less than 10% more and is slower, so the Balanced decision stands.
+
+### Mounted WinFSP latency (SFS-1144, Windows)
+
+Same host, 2026-12-01. `studiofs bench <drive>:\ --report <file>` ran against
+the published v0.2.5 binary (SHA-256
+`3209db3985bf0a83ea3c87920e9a873bf3419aa3d3da3d7c75dbcaf6146eb74c`) and the
+0.2.6 candidate built from a clean `ff70a01b` (`studiofs 0.2.6-dev.9`, SHA-256
+`a8779d52fb579533558ea09ab552c90bdbfd39630425dc44ffa4b03bc36c5bd4`). Each
+trial used a new volume in the `.env` RustFS bucket and PostgreSQL (disposable
+schema), a fresh client root and a fresh `--cache-dir`, then `init`, `mount`,
+`bench`, `umount` and `destroy` with the binary under test. The order
+alternated: 0.2.5, 0.2.6 / 0.2.6, 0.2.5 / 0.2.5, 0.2.6. All six runs and
+`destroy` calls exited 0. Each bench wrote 1,000 small files, 80 medium files
+and one 4.2 GB file, and took 61–78 s. The reports are in
+`target/sfs-1144/upgrade/bench/<version>-<trial>/bench.json`.
+
+Values are the median of three trials; the last two columns are the p99
+ranges. `stat` is the report's `small_file_stats` phase; the others are
+`public_bench` phases.
+
+| Phase (ms) | 0.2.5 p50 / p95 / p99 | 0.2.6 p50 / p95 / p99 | Δ p95 / p99 | 0.2.5 p99 range | 0.2.6 p99 range |
+|---|---|---|---|---|---|
+| stat (1,000 files) | 0.131 / 0.243 / 0.368 | 0.158 / 0.294 / 0.392 | +21% / +7% | 0.344–0.432 | 0.386–0.751 |
+| small-file write (1,000) | 7.61 / 18.0 / 35.1 | 8.83 / 17.7 / 31.5 | −2% / −10% | 28.9–88.7 | 30.6–34.7 |
+| medium-file write (80) | 11.8 / 21.3 / 27.6 | 13.1 / 19.7 / 20.1 | −7% / −27% | 22.4–144 | 19.9–25.8 |
+| read during upload (1,081) | 3.46 / 8.79 / 11.4 | 3.62 / 9.15 / 12.9 | +4% / +13% | 11.4–24.2 | 11.8–13.3 |
+| first read (1,081) | 3.11 / 6.13 / 7.79 | 3.17 / 6.12 / 7.80 | 0% / 0% | 7.23–9.03 | 7.73–8.24 |
+| hot read (1,081) | 3.13 / 6.03 / 7.95 | 3.19 / 6.82 / 8.45 | +13% / +6% | 7.36–9.05 | 7.79–8.79 |
+| pseudo-random read (1,081) | 3.14 / 5.91 / 7.86 | 3.14 / 6.16 / 7.95 | +4% / +1% | 7.45–7.91 | 7.56–8.14 |
+| sequential medium read (80) | 5.66 / 8.49 / 8.81 | 5.78 / 9.55 / 10.3 | +12% / +16% | 8.62–9.94 | 9.92–11.5 |
+
+Only `stat` p95 is slower in every trial: 0.2.6 0.289–0.525 ms against 0.2.5
+0.232–0.260 ms, about +0.05 ms at the median. That matches the slower
+`lookup+getattr` tail in the local probes above. All other rows have
+overlapping ranges, and write tails are lower on 0.2.6. With three trials per
+side these are deltas to watch, not regressions; no mounted p99 moved by more
+than about 1.5 ms.
 
 No unexplained regression above the declared limits remains on Windows.
