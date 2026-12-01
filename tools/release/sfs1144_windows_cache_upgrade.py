@@ -6,7 +6,10 @@ Usage (Windows, repository root, `.env` present):
 
 Uses the `.env` RustFS bucket and PostgreSQL, isolated in schema `sfs1144_<run-id>`,
 and the published v0.2.5 Windows binary, downloaded and SHA-256-verified the
-same way as the SFS-1142 matrix. One client root and one `--cache-dir` go through:
+same way as the SFS-1142 matrix. Prerequisites: WinFSP, `psql` (creates and drops
+the schema) and an authenticated `gh` (downloads v0.2.5) on PATH. The S3 keys
+and the DSN must be at least 8 characters so logs can be redacted; process
+environment variables override `.env`. One client root and one `--cache-dir` go through:
 
   1. 0.2.5 init and mount; writes; clean stop with uploads throttled (pending work).
   2. Stopped-cache probes from both binaries (`compatibility`, `upgrade --dry-run`,
@@ -16,12 +19,14 @@ same way as the SFS-1142 matrix. One client root and one `--cache-dir` go throug
   4. 0.2.6 writes through FILE_FLAG_WRITE_THROUGH handles, then is killed
      (unclean stop); 0.2.6 restarts on the same cache and must read every
      write-through file; unsynced changes may be lost but never torn; clean stop.
-  5. Rollback: 0.2.5 mounts the same cache, reads, writes, deletes; clean stop.
+  5. Rollback: 0.2.5 mounts the same cache, reads, writes, deletes, and a second
+     mount by 0.2.6 and by 0.2.5 is rejected as busy; clean stop.
   6. 0.2.6 drains the cache next to a fresh 0.2.6 client that must read every file.
 
-After every clean stop: the mount process exits 0, the drive letter is gone, the
-metadata and cache directories can be renamed (no residual handles), and the
-metadata redb and payload index keep their creation time (no silent reset).
+After every clean stop: the mount process exits 0, the drive letter is gone, and the
+metadata and cache directories can be renamed (no residual handles). No silent
+reset: 0.2.6 reads every file while unpublished events > 0, and they later drain
+to 0; the redb files also keep their NTFS file ID and creation time.
 Artifacts: target/sfs-1144/upgrade/<run-id>/ (`results.json`, per-step logs).
 """
 
@@ -40,6 +45,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MOUNT_TIMEOUT_S = 120
 BUSY_TIMEOUT_S = 60
+CREDENTIAL_KEYS = ("STUDIOFS_S3_ACCESS_KEY", "STUDIOFS_S3_SECRET_KEY", "STUDIOFS_TEST_PG_DSN")
+MIN_SECRET_LEN = 8
 
 
 def load_compat_matrix():
@@ -56,7 +63,14 @@ def load_env():
         if line and not line.startswith("#") and "=" in line:
             key, value = line.split("=", 1)
             env[key.strip()] = value.strip().strip('"')
+    env.update((k, os.environ[k]) for k in CREDENTIAL_KEYS if os.environ.get(k))
     return env
+
+
+def secret_pattern(values):
+    """Match each secret only as a whole token; longest first, so a DSN wins over its prefix."""
+    values = sorted(set(values), key=len, reverse=True)
+    return re.compile("|".join(rf"(?<![A-Za-z0-9]){re.escape(v)}(?![A-Za-z0-9])" for v in values))
 
 
 def sha(data):
@@ -76,8 +90,13 @@ class Run:
         base = env["STUDIOFS_TEST_PG_DSN"]
         self.base_dsn = base
         self.dsn = f"{base}{'&' if '?' in base else '?'}options=-csearch_path%3D{self.schema}"
-        self.secrets = [env[k] for k in ("STUDIOFS_S3_ACCESS_KEY", "STUDIOFS_S3_SECRET_KEY", "STUDIOFS_TEST_PG_DSN") if env.get(k)]
-        self.secrets.append(self.dsn)
+        secrets = {k: env[k] for k in CREDENTIAL_KEYS if env.get(k)}
+        short = [k for k, v in secrets.items() if len(v) < MIN_SECRET_LEN]
+        if short:
+            # A short value also occurs inside ordinary words, so redacting it would reveal it.
+            raise SystemExit(f"{', '.join(short)} is shorter than {MIN_SECRET_LEN} characters and cannot be "
+                             "redacted safely from logs; use longer credentials (environment variables override .env)")
+        self.secret_re = secret_pattern([*secrets.values(), self.dsn])
 
     def say(self, msg):
         line = f"{time.strftime('%H:%M:%S')} {msg}"
@@ -86,9 +105,7 @@ class Run:
         self.log.flush()
 
     def redact(self, text):
-        for secret in self.secrets:
-            text = text.replace(secret, "<redacted>")
-        return text
+        return self.secret_re.sub("<redacted>", text)
 
     def check(self, name, ok, detail="", fatal=True):
         self.results.append({"check": name, "ok": bool(ok), "fatal": fatal, "detail": detail})
@@ -116,8 +133,14 @@ class Client:
         self.proc = None
 
     def cli(self, ver, args, name, expect_ok=True, stdin=None, timeout=600):
-        r = subprocess.run([str(self.run.bins[ver]), *args], env=self.env, capture_output=True, text=True,
-                           timeout=timeout, input=stdin)
+        try:
+            r = subprocess.run([str(self.run.bins[ver]), *args], env=self.env, capture_output=True, text=True,
+                               timeout=timeout, input=stdin)
+        except subprocess.TimeoutExpired:
+            # TimeoutExpired renders argv, which can hold --secret-key or the DSN.
+            if expect_ok:
+                raise RuntimeError(f"{ver} {args[0]} timed out after {timeout}s") from None
+            return None, "timed out"
         out = self.run.redact(r.stdout + r.stderr)
         (self.dir / f"{name}.{ver}.log").write_text(out, encoding="utf-8")
         if expect_ok and r.returncode != 0:
@@ -192,8 +215,9 @@ class Client:
         return files
 
     def identities(self, vol):
-        return {str(p.relative_to(self.dir)): os.stat(p).st_birthtime_ns if hasattr(os.stat(p), "st_birthtime_ns")
-                else os.stat(p).st_ctime_ns for p in self.redb_files(vol)}
+        # NTFS file ID plus creation time; tunneling can carry creation time over to a recreated file.
+        return {str(p.relative_to(self.dir)): (st.st_ino, getattr(st, "st_birthtime_ns", st.st_ctime_ns))
+                for p in self.redb_files(vol) for st in (os.stat(p),)}
 
     def stopped_reports(self, ver, vol):
         """compatibility/upgrade --dry-run/status from both binaries on the stopped cache."""
@@ -209,18 +233,20 @@ class Client:
                 code, out = self.cli(v, args, f"stopped{self.step}-{cmd}", expect_ok=False)
                 after = {str(p): sha(p.read_bytes()) for p in self.redb_files(vol)}
                 reports[f"{cmd}.{v}.exit"] = code
-                # 0.2.5 status rewrites stopped files (fixed by SFS-1140), so only 0.2.6 probes must be read-only.
+                # Only 0.2.5 status may rewrite stopped files (fixed by SFS-1140, documented exception).
+                fatal = v == "new" or cmd != "status"
                 self.run.check(f"{self.label} {v} {cmd} after {ver} step {self.step} leaves redb files unchanged",
-                               before == after, fatal=(v == "new"))
+                               before == after, fatal=fatal)
                 self.run.check(f"{self.label} {v} {cmd} after {ver} step {self.step} exits 0", code == 0,
-                               out.strip().splitlines()[-1] if code and out.strip() else "", fatal=(v == "new"))
+                               out.strip().splitlines()[-1] if code and out.strip() else "", fatal=fatal)
                 if cmd == "compatibility":
                     m = re.search(r"Unpublished events: (\d+)", out)
                     reports[f"unpublished.{v}"] = m and int(m.group(1))
                     self.run.check(f"{self.label} {v} compatible_rw, layout 6 after {ver} step {self.step}",
                                    "Overall: compatible_rw" in out and "Layout:             6" in out)
         self.run.check(f"{self.label} both binaries agree on unpublished events after {ver} step {self.step}",
-                       reports["unpublished.old"] == reports["unpublished.new"], str(reports))
+                       reports["unpublished.new"] is not None
+                       and reports["unpublished.old"] == reports["unpublished.new"], str(reports))
         self.run.say(f"{self.label}: stopped reports after {ver}: {reports}")
         return reports
 
@@ -295,14 +321,15 @@ def busy_rejection(c, vol, holder):
     for v in ("new", "old"):
         drive = "T:"
         started = time.monotonic()
-        try:
-            code, out = c.cli(v, ["mount", vol, drive, "--cache-dir", str(c.cache)], f"busy-mount-{holder}", expect_ok=False,
-                              timeout=BUSY_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            code, out = None, "timed out"
+        code, out = c.cli(v, ["mount", vol, drive, "--cache-dir", str(c.cache)], f"busy-mount-{holder}",
+                          expect_ok=False, timeout=BUSY_TIMEOUT_S)
+        if code is None:
             subprocess.run([str(c.run.bins["new"]), "umount", drive], env=c.env, capture_output=True)
         elapsed = time.monotonic() - started
-        lock_msg = re.search(r"already open|locked|in use|protocol", out, re.I)
+        # Same redb version: ordinary contention. Across 4.4/5.0 a locking protocol mismatch is also
+        # possible (docs/persisted-format-compatibility.md).
+        pattern = r"already open" if v == holder else r"already open|locking protocol mismatch"
+        lock_msg = re.search(pattern, out, re.I)
         c.run.check(f"{c.label} {v} second mount rejected while {holder} holds the cache",
                     code not in (0, None) and lock_msg is not None,
                     f"exit={code} {elapsed:.1f}s: {lock_msg.group(0) if lock_msg else out.strip()[-200:]}")
@@ -364,6 +391,7 @@ def sequence(run, keep):
         # 4. Sequential rollback to 0.2.5 after a clean 0.2.6 stop.
         c.mount("old", vol, ["--upload-limit", "2"])
         verify(c, "old", expected, absent)
+        busy_rejection(c, vol, "old")
         mutate(c, "old", expected, absent, "s3-old", pending=True)
         verify(c, "old", expected, absent)
         c.umount("old")
@@ -399,7 +427,8 @@ def sequence(run, keep):
                 except subprocess.TimeoutExpired:
                     cl.proc.kill()
         if not keep:
-            c.cli("new", ["destroy", vol], "destroy", expect_ok=False, stdin=f"y\n{vol}\n")
+            code, _ = c.cli("new", ["destroy", vol], "destroy", expect_ok=False, stdin=f"y\n{vol}\n")
+            run.check(f"destroy {vol} exits 0", code == 0, f"exit={code}", fatal=False)
 
 
 def main():
@@ -413,6 +442,8 @@ def main():
 
     compat = load_compat_matrix()
     old = compat.ensure_published_binary(ROOT, compat.V025_TAG, None, False)
+    if old is None:
+        sys.exit(f"no published {compat.V025_TAG} binary for this host; the upgrade check needs one")
     bin_dir = ROOT / "target/sfs-1144/upgrade" / args.run_id / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     # Copies keep the candidate under test fixed even if target/release is rebuilt meanwhile.
@@ -437,6 +468,7 @@ def main():
              "checks": run.results, "failed": failed}, indent=1), encoding="utf-8")
         run.psql(f"DROP SCHEMA {run.schema} CASCADE")
         run.say(f"done passed={ok} checks={len(run.results)} failed={len(failed)}")
+        run.log.close()
     return 0 if ok else 1
 
 
