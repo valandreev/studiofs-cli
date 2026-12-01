@@ -9,7 +9,9 @@ and the published v0.2.5 Windows binary, downloaded and SHA-256-verified the
 same way as the SFS-1142 matrix. Prerequisites: WinFSP, `psql` (creates and drops
 the schema) and an authenticated `gh` (downloads v0.2.5) on PATH. The S3 keys
 and the DSN must be at least 8 characters so logs can be redacted; process
-environment variables override `.env`. One client root and one `--cache-dir` go through:
+environment variables override `.env`. `studiofs init` takes the S3 keys and the
+DSN only as arguments (no environment or stdin form), so they are visible in the
+child's command line to local processes that may query it; use test credentials. One client root and one `--cache-dir` go through:
 
   1. 0.2.5 init and mount; writes; clean stop with uploads throttled (pending work).
   2. Stopped-cache probes from both binaries (`compatibility`, `upgrade --dry-run`,
@@ -63,6 +65,18 @@ def schema_dsn(base, schema):
     if "://" in base:
         return f"{base}{'&' if '?' in base else '?'}options=-csearch_path%3D{schema}"
     return f"{base} options='-c search_path={schema}'"
+
+
+class Timeout(RuntimeError):
+    pass
+
+
+def run_bounded(argv, what, timeout, **kwargs):
+    """subprocess.run whose timeout error omits argv, which can hold --secret-key or the DSN."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired:
+        raise Timeout(f"{what} timed out after {timeout}s") from None
 
 
 def umount_quietly(binary, drive, env):
@@ -137,8 +151,7 @@ class Run:
             raise RuntimeError(f"check failed: {name}")
 
     def psql(self, sql):
-        r = subprocess.run(["psql", self.base_dsn, "-v", "ON_ERROR_STOP=1", "-q", "-c", sql], capture_output=True,
-                           text=True, timeout=120)
+        r = run_bounded(["psql", self.base_dsn, "-v", "ON_ERROR_STOP=1", "-q", "-c", sql], "psql", 120)
         if r.returncode != 0:
             raise SystemExit(f"psql failed: {self.redact(r.stderr)}")
 
@@ -158,12 +171,10 @@ class Client:
 
     def cli(self, ver, args, name, expect_ok=True, stdin=None, timeout=600):
         try:
-            r = subprocess.run([str(self.run.bins[ver]), *args], env=self.env, capture_output=True, text=True,
-                               timeout=timeout, input=stdin)
-        except subprocess.TimeoutExpired:
-            # TimeoutExpired renders argv, which can hold --secret-key or the DSN.
+            r = run_bounded([str(self.run.bins[ver]), *args], f"{ver} {args[0]}", timeout, env=self.env, input=stdin)
+        except Timeout:
             if expect_ok:
-                raise RuntimeError(f"{ver} {args[0]} timed out after {timeout}s") from None
+                raise
             return None, "timed out"
         out = self.run.redact(r.stdout + r.stderr)
         (self.dir / f"{name}.{ver}.log").write_text(out, encoding="utf-8")
@@ -194,6 +205,16 @@ class Client:
             except OSError:
                 time.sleep(0.25)  # bounded poll of observable state, not coordination
         raise RuntimeError(f"{ver} mount did not become writable")
+
+    def stop_quietly(self):
+        """Cleanup stop: bounded unmount, then kill, and wait so `destroy` never races a live mount."""
+        if self.proc and self.proc.poll() is None:
+            umount_quietly(self.run.bins["new"], self.drive, self.env)
+            try:
+                self.proc.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=60)
 
     def wait_drive_gone(self):
         deadline = time.monotonic() + 60
@@ -393,11 +414,12 @@ def sequence(run, keep):
     fresh = Client(run, "fresh", "R:")
     expected, absent = {}, []
     env = run.env
-    c.cli("old", ["init", vol, "--endpoint", env["STUDIOFS_S3_ENDPOINT"], "--bucket", env["STUDIOFS_S3_BUCKET"],
-                  "--access-key", env["STUDIOFS_S3_ACCESS_KEY"], "--secret-key", env["STUDIOFS_S3_SECRET_KEY"],
-                  "--meta", run.dsn], "init")
-    run.say(f"0.2.5 initialized {vol}")
     try:
+        # Inside the cleanup scope: a failed or timed-out init may still have created remote state.
+        c.cli("old", ["init", vol, "--endpoint", env["STUDIOFS_S3_ENDPOINT"], "--bucket", env["STUDIOFS_S3_BUCKET"],
+                      "--access-key", env["STUDIOFS_S3_ACCESS_KEY"], "--secret-key", env["STUDIOFS_S3_SECRET_KEY"],
+                      "--meta", run.dsn], "init")
+        run.say(f"0.2.5 initialized {vol}")
         # 1. 0.2.5 creates the cache and stops with pending work.
         c.mount("old", vol, ["--upload-limit", "2"])
         mutate(c, "old", expected, absent, "s1-old", pending=True)
@@ -471,12 +493,7 @@ def sequence(run, keep):
         run.check("redb files keep their identity through the whole run", c.identities(vol) == ids)
     finally:
         for cl in (c, fresh):
-            if cl.proc and cl.proc.poll() is None:
-                umount_quietly(run.bins["new"], cl.drive, cl.env)
-                try:
-                    cl.proc.wait(timeout=60)
-                except subprocess.TimeoutExpired:
-                    cl.proc.kill()
+            cl.stop_quietly()
         if not keep:
             code, _ = c.cli("new", ["destroy", vol], "destroy", expect_ok=False, stdin=f"y\n{vol}\n")
             run.check(f"destroy {vol} exits 0", code == 0, f"exit={code}", fatal=False)
@@ -520,7 +537,8 @@ def main():
         run.psql(f'DROP SCHEMA "{run.schema}" CASCADE')
         run.say(f"done passed={ok} checks={len(run.results)} failed={len(failed)}")
         run.log.close()
-    return 0 if ok else 1
+    # A failed destroy is non-fatal to the verdict but leaves a volume behind, so it fails the command.
+    return 0 if ok and not any(r["check"].startswith("destroy ") for r in failed) else 1
 
 
 if __name__ == "__main__":
