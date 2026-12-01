@@ -1,8 +1,14 @@
-"""SFS-1144: upgrade a stopped 0.2.5 cache to 0.2.6 on WinFSP, then roll back.
+"""SFS-1144/SFS-1145: upgrade a stopped 0.2.5 cache to 0.2.6 on WinFSP or Linux FUSE, then roll back.
 
-Usage (Windows, repository root, `.env` present):
+Usage (repository root, `.env` present):
 
     py -3 tools/release/sfs1144_windows_cache_upgrade.py <run-id> [--candidate target/release/studiofs.exe]
+    python3 tools/release/sfs1144_windows_cache_upgrade.py <run-id> [--candidate target/release/studiofs]
+
+On Linux (SFS-1145) mount points are directories under the run directory, artifacts go to
+target/sfs-1145/upgrade/<run-id>/ and the schema is `sfs1145_<run-id>`; Linux needs libfuse3
+(`fusermount3`) instead of WinFSP. Process environment variables also override the `.env`
+S3 endpoint and bucket, so a run can target disposable local services.
 
 Uses the `.env` RustFS bucket and PostgreSQL, isolated in schema `sfs1144_<run-id>`,
 and the published v0.2.5 Windows binary, downloaded and SHA-256-verified the
@@ -18,17 +24,18 @@ child's command line to local processes that may query it; use test credentials.
      `status --verbose`); 0.2.6 probes must leave the redb files byte-identical.
   3. 0.2.6 mounts the same cache (upgrade): reads every earlier file, then
      busy-database rejection of a second mount by 0.2.6 and by 0.2.5.
-  4. 0.2.6 writes through FILE_FLAG_WRITE_THROUGH handles, then is killed
+  4. 0.2.6 writes through FILE_FLAG_WRITE_THROUGH handles (Linux: write + fsync), then is killed
      (unclean stop); 0.2.6 restarts on the same cache and must read every
      write-through file; unsynced changes may be lost but never torn; clean stop.
   5. Rollback: 0.2.5 mounts the same cache, reads, writes, deletes, and a second
      mount by 0.2.6 and by 0.2.5 is rejected as busy; clean stop.
   6. 0.2.6 drains the cache next to a fresh 0.2.6 client that must read every file.
 
-After every clean stop: the mount process exits 0, the drive letter is gone, and every
-file under the client root and cache directory opens with share mode 0 (no residual handles). No silent
+After every clean stop: the mount process exits 0, the drive letter (Linux: mount) is gone, and every
+file under the client root and cache directory opens with share mode 0 (Linux: no process has it
+open in /proc/*/fd), so no residual handles remain. No silent
 reset: 0.2.6 reads every file while unpublished events > 0, and they later drain
-to 0; the redb files also keep their NTFS file ID and creation time.
+to 0; the redb files also keep their NTFS file ID and creation time (Linux: device and inode).
 Artifacts: target/sfs-1144/upgrade/<run-id>/ (`results.json`, per-step logs).
 """
 
@@ -45,6 +52,9 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+LINUX = sys.platform.startswith("linux")
+TAG = "sfs1145" if LINUX else "sfs1144"
+EXE = "" if LINUX else ".exe"
 MOUNT_TIMEOUT_S = 120
 BUSY_TIMEOUT_S = 60
 CREDENTIAL_KEYS = ("STUDIOFS_S3_ACCESS_KEY", "STUDIOFS_S3_SECRET_KEY", "STUDIOFS_TEST_PG_DSN")
@@ -101,7 +111,8 @@ def load_env():
         if line and not line.startswith("#") and "=" in line:
             key, value = line.split("=", 1)
             env[key.strip()] = value.strip().strip('"')
-    env.update((k, os.environ[k]) for k in CREDENTIAL_KEYS if os.environ.get(k))
+    overrides = (*CREDENTIAL_KEYS, "STUDIOFS_S3_ENDPOINT", "STUDIOFS_S3_BUCKET")
+    env.update((k, os.environ[k]) for k in overrides if os.environ.get(k))
     return env
 
 
@@ -115,16 +126,53 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def mount_point(run, letter, vol):
+    """The Windows drive letter, or `mnt-<letter>/<vol>` under the run directory on Linux.
+
+    `studiofs mount` on Linux mounts at `<mount point>/<vol>` unless the path already ends with `<vol>`.
+    """
+    if not LINUX:
+        return letter
+    path = run.out / f"mnt-{letter[0].lower()}" / vol
+    path.mkdir(parents=True, exist_ok=True)
+    return str(path)
+
+
+def mount_root(drive):
+    return Path(drive) if LINUX else Path(drive + "\\")
+
+
+def mounted(drive):
+    if not LINUX:
+        return os.path.exists(drive + "\\")
+    # ponytail: mountinfo escapes spaces as \\040; run paths under target/ contain none.
+    with open("/proc/self/mountinfo", encoding="utf-8") as f:
+        return any(line.split()[4] == drive for line in f)
+
+
+def open_paths_under(d):
+    """Paths under `d` that any visible process holds open (the Linux counterpart of share mode 0)."""
+    held = []
+    for fd in Path("/proc").glob("[0-9]*/fd/*"):
+        try:
+            target = os.readlink(fd)
+        except OSError:
+            continue  # the process or descriptor went away during the scan
+        if target.startswith(f"{d}/"):
+            held.append(f"{target} (pid {fd.parts[2]})")
+    return held
+
+
 class Run:
     def __init__(self, run_id, bins):
         self.bins = bins
-        self.out = ROOT / "target/sfs-1144/upgrade" / run_id
+        self.out = ROOT / f"target/{TAG[:3]}-{TAG[3:]}/upgrade" / run_id
         self.out.mkdir(parents=True, exist_ok=True)
         self.log = open(self.out / "driver.log", "a", encoding="utf-8")
         self.results = []
         env = load_env()
         self.env = env
-        self.schema = f"sfs1144_{run_id_arg(run_id).replace('-', '_')}"
+        self.schema = f"{TAG}_{run_id_arg(run_id).replace('-', '_')}"
         self.base_dsn = env["STUDIOFS_TEST_PG_DSN"]
         self.dsn = schema_dsn(self.base_dsn, self.schema)
         secrets = {k: env[k] for k in CREDENTIAL_KEYS if env.get(k)}
@@ -183,7 +231,7 @@ class Client:
         return r.returncode, out
 
     def path(self, rel):
-        return Path(self.drive + "\\") / rel
+        return mount_root(self.drive) / rel
 
     def mount(self, ver, vol, extra=()):
         self.step += 1
@@ -197,6 +245,9 @@ class Client:
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"{ver} mount exited early ({self.proc.returncode})")
+            if not mounted(self.drive):
+                time.sleep(0.25)  # a Linux mount point directory is writable before the mount
+                continue
             try:
                 probe.write_bytes(b"probe")
                 probe.unlink()
@@ -219,7 +270,7 @@ class Client:
     def wait_drive_gone(self):
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            if not os.path.exists(self.drive + "\\"):
+            if not mounted(self.drive):
                 return True
             time.sleep(0.25)
         return False
@@ -240,14 +291,18 @@ class Client:
         code = self.proc.wait(timeout=60)
         self.proc = None
         self.run.check(f"{self.label} {ver} killed (unclean stop)", code != 0, f"exit={code}")
+        if LINUX and mounted(self.drive):
+            # SIGKILL leaves the FUSE mount stale (ENOTCONN); detach it lazily, as the e2e runner does.
+            self.run.say(f"{self.label}: {self.drive} stale after kill; fusermount3 -u -z")
+            subprocess.run(["fusermount3", "-u", "-z", self.drive], capture_output=True, timeout=60)
         self.run.check(f"{self.label} {ver} drive {self.drive} removed after kill", self.wait_drive_gone())
 
     def no_residual_handles(self, ver):
         # Share mode 0 fails with a sharing violation while any other handle to the file is open,
         # whatever share flags that handle allowed (a rename would pass FILE_SHARE_DELETE handles).
         for d in (self.root, self.cache):
-            busy = []
-            for p in sorted(p for p in d.rglob("*") if p.is_file()):
+            busy = open_paths_under(d) if LINUX else []
+            for p in sorted(p for p in d.rglob("*") if p.is_file() and not LINUX):
                 try:
                     close_handle(open_exclusive(p))
                 except OSError as e:
@@ -261,7 +316,9 @@ class Client:
 
     def identities(self, vol):
         # NTFS file ID plus creation time; tunneling can carry creation time over to a recreated file.
-        return {str(p.relative_to(self.dir)): (st.st_ino, getattr(st, "st_birthtime_ns", st.st_ctime_ns))
+        # Linux os.stat has no birth time and ctime moves on every write, so use device and inode.
+        return {str(p.relative_to(self.dir)): (st.st_dev, st.st_ino) if LINUX
+                else (st.st_ino, getattr(st, "st_birthtime_ns", st.st_ctime_ns))
                 for p in self.redb_files(vol) for st in (os.stat(p),)}
 
     def stopped_reports(self, ver, vol):
@@ -357,7 +414,13 @@ def write_through(path, data):
 def write(c, rel, data, durable=False):
     p = c.path(rel)
     p.parent.mkdir(parents=True, exist_ok=True)
-    if durable:
+    if durable and LINUX:
+        # Linux FUSE fsync is the strict local durability barrier (docs/platform-bridges.md).
+        with open(p, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    elif durable:
         write_through(p, data)
     else:
         p.write_bytes(data)
@@ -391,7 +454,7 @@ def mutate(c, ver, expected, absent, tag, pending=False, durable=False):
 def busy_rejection(c, vol, holder):
     """A second mount of a cache held by `holder` must fail promptly and leave the holder serving."""
     for v in ("new", "old"):
-        drive = "T:"
+        drive = mount_point(c.run, "T:", vol)
         started = time.monotonic()
         code, out = c.cli(v, ["mount", vol, drive, "--cache-dir", str(c.cache)], f"busy-mount-{holder}",
                           expect_ok=False, timeout=BUSY_TIMEOUT_S)
@@ -405,13 +468,13 @@ def busy_rejection(c, vol, holder):
         c.run.check(f"{c.label} {v} second mount rejected while {holder} holds the cache",
                     code not in (0, None) and lock_msg is not None,
                     f"exit={code} {elapsed:.1f}s: {lock_msg.group(0) if lock_msg else out.strip()[-200:]}")
-        c.run.check(f"{c.label} {v} rejected mount left no drive {drive}", not os.path.exists(drive + "\\"))
+        c.run.check(f"{c.label} {v} rejected mount left no drive {drive}", not mounted(drive))
 
 
 def sequence(run, keep):
-    vol = f"sfs1144-{run.out.name}"
-    c = Client(run, "client", "P:")
-    fresh = Client(run, "fresh", "R:")
+    vol = f"{TAG}-{run.out.name}"
+    c = Client(run, "client", mount_point(run, "P:", vol))
+    fresh = Client(run, "fresh", mount_point(run, "R:", vol))
     expected, absent = {}, []
     env = run.env
     try:
@@ -502,22 +565,22 @@ def sequence(run, keep):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("run_id", type=run_id_arg)
-    parser.add_argument("--candidate", default=str(ROOT / "target/release/studiofs.exe"))
+    parser.add_argument("--candidate", default=str(ROOT / f"target/release/studiofs{EXE}"))
     parser.add_argument("--keep-volume", action="store_true", help="skip `destroy` at the end")
     args = parser.parse_args()
-    if sys.platform != "win32":
-        sys.exit("this driver mounts WinFSP drive letters and runs on Windows only")
+    if sys.platform != "win32" and not LINUX:
+        sys.exit("this driver mounts WinFSP drive letters or Linux FUSE directories only")
 
     compat = load_compat_matrix()
     old = compat.ensure_published_binary(ROOT, compat.V025_TAG, None, False)
     if old is None:
         sys.exit(f"no published {compat.V025_TAG} binary for this host; the upgrade check needs one")
-    bin_dir = ROOT / "target/sfs-1144/upgrade" / args.run_id / "bin"
+    bin_dir = ROOT / f"target/{TAG[:3]}-{TAG[3:]}/upgrade" / args.run_id / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     # Copies keep the candidate under test fixed even if target/release is rebuilt meanwhile.
-    bins = {"old": bin_dir / "studiofs-0.2.5.exe", "new": bin_dir / "studiofs-0.2.6.exe"}
-    shutil.copyfile(old, bins["old"])
-    shutil.copyfile(args.candidate, bins["new"])
+    bins = {"old": bin_dir / f"studiofs-0.2.5{EXE}", "new": bin_dir / f"studiofs-0.2.6{EXE}"}
+    shutil.copy2(old, bins["old"])  # copy2 keeps the executable bit on Linux
+    shutil.copy2(args.candidate, bins["new"])
     run = Run(args.run_id, bins)
     identity = {k: {"path": str(p), "sha256": sha(p.read_bytes())} for k, p in bins.items()}
     identity["candidate_source"] = args.candidate
