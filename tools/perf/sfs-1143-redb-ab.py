@@ -10,7 +10,8 @@ Subcommands:
              studiofs-cache for both sides and record their SHA-256 values.
   run        Run N alternating trials (A B, then B A, ...) of every probe on
              both sides. Each probe runs as its own process; wall time and
-             peak RSS (Unix) are recorded per process.
+             peak RSS (Unix) or peak working set (Windows) are recorded
+             per process.
   summarize  Parse the logs into median [min-max] per metric and side, and
              apply the thresholds declared in
              docs/perf/sfs-1143-redb5-performance.md.
@@ -173,6 +174,34 @@ def build(_: argparse.Namespace) -> None:
     print(json.dumps(identity, indent=2))
 
 
+def windows_peak_working_set(proc: subprocess.Popen) -> int:
+    """Peak working set of an exited child, read from its still-open process handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    counters = Counters(cb=ctypes.sizeof(Counters))
+    get_info = ctypes.WinDLL("psapi").GetProcessMemoryInfo
+    get_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    # Popen keeps the CreateProcess handle open after wait(), so the counters stay readable.
+    if not get_info(wintypes.HANDLE(int(proc._handle)), ctypes.byref(counters), counters.cb):
+        raise ctypes.WinError()
+    return counters.PeakWorkingSetSize
+
+
 def run_probe(binary: Path, test: str, env: dict[str, str], log: Path) -> dict[str, object]:
     started = time.perf_counter()
     with log.open("w", encoding="utf-8") as out:
@@ -191,6 +220,8 @@ def run_probe(binary: Path, test: str, env: dict[str, str], log: Path) -> dict[s
             max_rss = usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
         else:
             proc.wait()
+            if sys.platform == "win32":
+                max_rss = windows_peak_working_set(proc)
     wall = time.perf_counter() - started
     text = log.read_text(encoding="utf-8")
     if proc.returncode != 0 or "1 passed" not in text:
