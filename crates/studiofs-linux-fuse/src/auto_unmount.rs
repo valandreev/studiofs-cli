@@ -38,22 +38,23 @@ const WATCHDOG_REAP_POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// Positional arguments:
 /// - `$1`: resolved absolute path to `fusermount3`
 /// - `$2`: canonical absolute path to the mount point
-/// - `$3`: kernel `mount_id` from `/proc/self/mountinfo` (empty if unavailable)
-/// - `$4`: kernel `major:minor` device id from `/proc/self/mountinfo`
+/// - `$3`: required kernel `mount_id` from `/proc/self/mountinfo`
+/// - `$4`: required kernel `major:minor` device id from `/proc/self/mountinfo`
 const WATCHDOG_SCRIPT: &str = r#"msg=
 if IFS= read -r msg && [ "$msg" = disarm ]; then
     exit 0
 fi
-if [ -n "$3" ] && [ -n "$4" ]; then
-    found=0
-    while IFS=' ' read -r mid _ppid dev _rest; do
-        if [ "$mid" = "$3" ] && [ "$dev" = "$4" ]; then
-            found=1
-            break
-        fi
-    done < /proc/self/mountinfo
-    [ "$found" = 1 ] || exit 0
+if [ -z "$3" ] || [ -z "$4" ]; then
+    exit 0
 fi
+found=0
+while IFS=' ' read -r mid _ppid dev _rest; do
+    if [ "$mid" = "$3" ] && [ "$dev" = "$4" ]; then
+        found=1
+        break
+    fi
+done < /proc/self/mountinfo
+[ "$found" = 1 ] || exit 0
 if (: < "$2") 2>/dev/null; then
     exit 0
 fi
@@ -69,6 +70,8 @@ unsafe extern "C" {
         out_pid: *mut libc::pid_t,
         out_ctrl_fd: *mut c_int,
     ) -> c_int;
+    #[cfg(test)]
+    fn studiofs_linux_fuse_close_fds_via_proc_for_test(min_fd: c_int) -> c_int;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -109,16 +112,24 @@ impl AutoUnmountWatchdog {
             );
             return Ok(None);
         }
-        let identity = fs::read("/proc/self/mountinfo")
-            .ok()
-            .and_then(|bytes| find_mount_identity_in_mountinfo(&bytes, mount_point));
+        let mountinfo = fs::read("/proc/self/mountinfo")?;
+        let identity =
+            find_mount_identity_in_mountinfo(&mountinfo, mount_point).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "no mounted FUSE entry for {} in /proc/self/mountinfo",
+                        mount_point.display()
+                    ),
+                )
+            })?;
         debug!(
             ?version,
             ?identity,
             mount_point = %mount_point.display(),
             "spawning Linux FUSE auto-unmount fallback watchdog"
         );
-        let watchdog = Self::spawn(fuse_fd, &fusermount3_path, mount_point, identity.as_ref())?;
+        let watchdog = Self::spawn(fuse_fd, &fusermount3_path, mount_point, &identity)?;
         Ok(Some(watchdog))
     }
 
@@ -126,12 +137,24 @@ impl AutoUnmountWatchdog {
         fuse_fd: c_int,
         fusermount3_path: &Path,
         mount_point: &Path,
-        identity: Option<&MountIdentity>,
+        identity: &MountIdentity,
     ) -> io::Result<Self> {
+        if !fusermount3_path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "fusermount3 path must be absolute",
+            ));
+        }
+        if identity.mount_id.is_empty() || identity.dev_id.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "mount identity must include non-empty mount_id and dev_id",
+            ));
+        }
         let sh_path = CString::new(WATCHDOG_SHELL_PATH)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid shell path"))?;
-        let mount_id = identity.map_or("", |id| id.mount_id.as_str());
-        let dev_id = identity.map_or("", |id| id.dev_id.as_str());
+        let mount_id = identity.mount_id.as_str();
+        let dev_id = identity.dev_id.as_str();
 
         let argv_strings = [
             CString::new("studiofs-auto-unmount")
@@ -271,11 +294,28 @@ fn reap_child_bounded(pid: libc::pid_t, timeout: Duration) {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path string.
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
 fn resolve_fusermount3_in_path(path_var: Option<&OsStr>) -> Option<PathBuf> {
     let path_var = path_var?;
     for dir in std::env::split_paths(path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join("fusermount3");
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -479,6 +519,30 @@ mod tests {
         );
     }
 
+    fn live_mount_identity_from_proc() -> MountIdentity {
+        let mountinfo = fs::read("/proc/self/mountinfo").expect("read /proc/self/mountinfo");
+        for line in mountinfo.split(|byte| *byte == b'\n') {
+            let fields: Vec<&[u8]> = line
+                .split(|byte| *byte == b' ')
+                .filter(|field| !field.is_empty())
+                .collect();
+            if fields.len() >= 3
+                && let (Ok(mount_id), Ok(dev_id)) = (
+                    std::str::from_utf8(fields[0]),
+                    std::str::from_utf8(fields[2]),
+                )
+                && !mount_id.is_empty()
+                && !dev_id.is_empty()
+            {
+                return MountIdentity {
+                    mount_id: mount_id.to_owned(),
+                    dev_id: dev_id.to_owned(),
+                };
+            }
+        }
+        panic!("expected at least one mount entry in /proc/self/mountinfo");
+    }
+
     fn write_fake_fusermount3(dir: &Path, marker_file: &Path) -> PathBuf {
         let script_path = dir.join("fake-fusermount3");
         let script = format!(
@@ -507,14 +571,238 @@ mod tests {
     }
 
     #[test]
+    fn resolve_fusermount3_in_path_skips_non_executable_and_relative_entries() {
+        let temp = studiofs_test_support::workspace_target_tempdir("resolve-fusermount3-");
+        let nonexec_dir = temp.path().join("nonexec");
+        let dir_shadow = temp.path().join("dir-shadow");
+        let exec_dir = temp.path().join("exec");
+        fs::create_dir_all(&nonexec_dir).expect("create nonexec dir");
+        fs::create_dir_all(dir_shadow.join("fusermount3")).expect("create dir shadow");
+        fs::create_dir_all(&exec_dir).expect("create exec dir");
+
+        let nonexec_file = nonexec_dir.join("fusermount3");
+        fs::write(&nonexec_file, "#!/bin/sh\nexit 0\n").expect("write nonexec shadow");
+        fs::set_permissions(&nonexec_file, fs::Permissions::from_mode(0o644))
+            .expect("chmod nonexec shadow");
+
+        let exec_file = exec_dir.join("fusermount3");
+        fs::write(&exec_file, "#!/bin/sh\nexit 0\n").expect("write exec fusermount3");
+        fs::set_permissions(&exec_file, fs::Permissions::from_mode(0o755))
+            .expect("chmod exec fusermount3");
+
+        let rel_dir = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| exec_dir.strip_prefix(&cwd).ok().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("relative-bin"));
+
+        let relative_only =
+            std::env::join_paths([Path::new(""), Path::new("."), rel_dir.as_path()])
+                .expect("join relative PATH");
+        assert_eq!(
+            resolve_fusermount3_in_path(Some(relative_only.as_os_str())),
+            None,
+            "relative PATH entries must not be selected"
+        );
+
+        let mixed = std::env::join_paths([
+            Path::new(""),
+            rel_dir.as_path(),
+            nonexec_dir.as_path(),
+            dir_shadow.as_path(),
+            exec_dir.as_path(),
+        ])
+        .expect("join mixed PATH");
+        let resolved = resolve_fusermount3_in_path(Some(mixed.as_os_str()))
+            .expect("should resolve executable fusermount3 after skipping invalid entries");
+        assert_eq!(resolved, exec_file);
+        assert!(resolved.is_absolute());
+    }
+
+    #[test]
+    fn watchdog_script_refuses_cleanup_without_mount_identity() {
+        let temp = studiofs_test_support::workspace_target_tempdir("watchdog-no-id-");
+        let marker = temp.path().join("invoked.txt");
+        let fake_bin = write_fake_fusermount3(temp.path(), &marker);
+        let dead_mount = temp.path().join("absent-mount");
+
+        for (mount_id, dev_id) in [("", ""), ("123", ""), ("", "0:42")] {
+            let status = Command::new(WATCHDOG_SHELL_PATH)
+                .arg("-c")
+                .arg(WATCHDOG_SCRIPT)
+                .arg("studiofs-auto-unmount")
+                .arg(&fake_bin)
+                .arg(&dead_mount)
+                .arg(mount_id)
+                .arg(dev_id)
+                .stdin(Stdio::null())
+                .status()
+                .expect("run watchdog script");
+            assert!(
+                status.success(),
+                "script should exit 0 when identity is missing"
+            );
+            assert!(
+                !marker.exists(),
+                "script must refuse cleanup when mount_id={mount_id:?} or dev_id={dev_id:?} is empty"
+            );
+        }
+    }
+
+    #[test]
+    fn watchdog_spawn_rejects_empty_identity_and_relative_helper() {
+        let temp = studiofs_test_support::workspace_target_tempdir("watchdog-invalid-");
+        let marker = temp.path().join("invoked.txt");
+        let fake_bin = write_fake_fusermount3(temp.path(), &marker);
+        let dead_mount = temp.path().join("absent-mount");
+        let live_id = live_mount_identity_from_proc();
+
+        let empty_mid = MountIdentity {
+            mount_id: String::new(),
+            dev_id: live_id.dev_id.clone(),
+        };
+        let err = AutoUnmountWatchdog::spawn(-1, &fake_bin, &dead_mount, &empty_mid)
+            .err()
+            .expect("empty mount_id must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let empty_dev = MountIdentity {
+            mount_id: live_id.mount_id.clone(),
+            dev_id: String::new(),
+        };
+        let err = AutoUnmountWatchdog::spawn(-1, &fake_bin, &dead_mount, &empty_dev)
+            .err()
+            .expect("empty dev_id must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let err = AutoUnmountWatchdog::spawn(
+            -1,
+            Path::new("relative/fusermount3"),
+            &dead_mount,
+            &live_id,
+        )
+        .err()
+        .expect("relative fusermount3 path must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn watchdog_spawn_fails_when_ctrl_fd_cannot_be_placed_above_fuse_fd() {
+        let temp = studiofs_test_support::workspace_target_tempdir("watchdog-fd-order-");
+        let marker = temp.path().join("invoked.txt");
+        let fake_bin = write_fake_fusermount3(temp.path(), &marker);
+        let dead_mount = temp.path().join("absent-mount");
+        let live_id = live_mount_identity_from_proc();
+
+        let err = AutoUnmountWatchdog::spawn(c_int::MAX, &fake_bin, &dead_mount, &live_id)
+            .err()
+            .expect("INT_MAX fuse_fd must fail rather than weakening fd ordering");
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `rl` is a valid writable `rlimit` struct.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0
+            && rl.rlim_cur != libc::RLIM_INFINITY
+            && let Ok(limit_fd) = c_int::try_from(rl.rlim_cur)
+        {
+            let err = AutoUnmountWatchdog::spawn(limit_fd, &fake_bin, &dead_mount, &live_id)
+                .err()
+                .expect("F_DUPFD_CLOEXEC above RLIMIT_NOFILE must fail");
+            assert!(
+                matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EMFILE)),
+                "expected EINVAL or EMFILE, got {err}"
+            );
+        }
+        assert!(
+            !marker.exists(),
+            "failed watchdog spawn must not invoke fusermount3"
+        );
+    }
+
+    #[test]
+    fn close_fds_via_proc_closes_descriptors_above_threshold() {
+        let mut pipe_fds: [c_int; 2] = [-1, -1];
+        // SAFETY: `pipe_fds` is a valid 2-element array.
+        assert_eq!(
+            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        // SAFETY: `pipe2` returned valid descriptors.
+        let keep_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        // SAFETY: `pipe2` returned valid descriptors.
+        let close_src = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `rl` is a valid writable `rlimit` struct.
+        let high_target = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0
+            && rl.rlim_cur != libc::RLIM_INFINITY
+            && rl.rlim_cur > 65_600
+        {
+            65_600
+        } else {
+            (keep_fd.as_raw_fd().max(close_src.as_raw_fd()) + 32).max(64)
+        };
+        let min_fd = keep_fd.as_raw_fd() + 1;
+
+        // SAFETY: child executes only async-signal-safe syscalls and `_exit`.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", io::Error::last_os_error());
+        if pid == 0 {
+            // SAFETY: child owns inherited copies of `close_src` and `keep_fd`.
+            unsafe {
+                let high_fd =
+                    libc::fcntl(close_src.as_raw_fd(), libc::F_DUPFD_CLOEXEC, high_target);
+                if high_fd < high_target {
+                    libc::_exit(2);
+                }
+                let rc = studiofs_linux_fuse_close_fds_via_proc_for_test(min_fd);
+                if rc != 0 {
+                    libc::_exit(3);
+                }
+                if libc::fcntl(keep_fd.as_raw_fd(), libc::F_GETFD) < 0 {
+                    libc::_exit(4);
+                }
+                if libc::fcntl(high_fd, libc::F_GETFD) != -1 {
+                    libc::_exit(5);
+                }
+                libc::_exit(0);
+            }
+        }
+
+        let mut status: c_int = 0;
+        // SAFETY: `pid` is a direct child of this test.
+        let waited = unsafe {
+            let mut res;
+            loop {
+                res = libc::waitpid(pid, &mut status, 0);
+                if res >= 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
+            res
+        };
+        assert_eq!(waited, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "proc fd-close child failed with raw status {status}"
+        );
+    }
+
+    #[test]
     fn watchdog_disarms_cleanly_without_running_unmount_command() {
         let temp = studiofs_test_support::workspace_target_tempdir("watchdog-disarm-");
         let marker = temp.path().join("invoked.txt");
         let fake_bin = write_fake_fusermount3(temp.path(), &marker);
         let missing_mount = temp.path().join("absent-mount");
+        let live_id = live_mount_identity_from_proc();
 
         let mut watchdog =
-            AutoUnmountWatchdog::spawn(-1, &fake_bin, &missing_mount, None).expect("spawn");
+            AutoUnmountWatchdog::spawn(-1, &fake_bin, &missing_mount, &live_id).expect("spawn");
         watchdog.disarm_and_reap();
 
         assert!(
@@ -529,9 +817,10 @@ mod tests {
         let marker = temp.path().join("invoked.txt");
         let fake_bin = write_fake_fusermount3(temp.path(), &marker);
         let dead_mount = temp.path().join("dead mount with spaces");
+        let live_id = live_mount_identity_from_proc();
 
         let mut watchdog =
-            AutoUnmountWatchdog::spawn(-1, &fake_bin, &dead_mount, None).expect("spawn");
+            AutoUnmountWatchdog::spawn(-1, &fake_bin, &dead_mount, &live_id).expect("spawn");
         // Simulate SIGKILL closing the parent's control fd without writing "disarm\n".
         drop(watchdog.ctrl_fd.take());
         let pid = watchdog.pid.take().expect("watchdog pid");
@@ -547,15 +836,39 @@ mod tests {
     }
 
     #[test]
+    fn watchdog_skips_unmount_when_identity_is_absent_from_mountinfo() {
+        let temp = studiofs_test_support::workspace_target_tempdir("watchdog-stale-id-");
+        let marker = temp.path().join("invoked.txt");
+        let fake_bin = write_fake_fusermount3(temp.path(), &marker);
+        let dead_mount = temp.path().join("absent-mount");
+        let absent_id = MountIdentity {
+            mount_id: "999999999".to_owned(),
+            dev_id: "999:999".to_owned(),
+        };
+
+        let mut watchdog =
+            AutoUnmountWatchdog::spawn(-1, &fake_bin, &dead_mount, &absent_id).expect("spawn");
+        drop(watchdog.ctrl_fd.take());
+        let pid = watchdog.pid.take().expect("watchdog pid");
+        reap_child_bounded(pid, Duration::from_secs(5));
+
+        assert!(
+            !marker.exists(),
+            "watchdog must not invoke fusermount3 when captured mount identity is no longer in /proc/self/mountinfo"
+        );
+    }
+
+    #[test]
     fn watchdog_skips_unmount_when_mountpoint_is_accessible() {
         let temp = studiofs_test_support::workspace_target_tempdir("watchdog-live-");
         let marker = temp.path().join("invoked.txt");
         let fake_bin = write_fake_fusermount3(temp.path(), &marker);
         let live_dir = temp.path().join("accessible-dir");
         fs::create_dir_all(&live_dir).expect("create accessible dir");
+        let live_id = live_mount_identity_from_proc();
 
         let mut watchdog =
-            AutoUnmountWatchdog::spawn(-1, &fake_bin, &live_dir, None).expect("spawn");
+            AutoUnmountWatchdog::spawn(-1, &fake_bin, &live_dir, &live_id).expect("spawn");
         drop(watchdog.ctrl_fd.take());
         let pid = watchdog.pid.take().expect("watchdog pid");
         reap_child_bounded(pid, Duration::from_secs(5));

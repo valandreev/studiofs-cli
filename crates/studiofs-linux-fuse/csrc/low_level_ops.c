@@ -3,11 +3,13 @@
 #endif
 #include <errno.h> /* IWYU pragma: keep */
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -225,6 +227,125 @@ int studiofs_linux_fuse_session_fd(struct fuse_session *session) {
     return fuse_session_fd(session);
 }
 
+struct studiofs_linux_dirent64 {
+    uint64_t d_ino;
+    int64_t d_off;
+    uint16_t d_reclen;
+    uint8_t d_type;
+    char d_name[];
+};
+
+static void studiofs_write_child_errno(int err_fd, int err) {
+    if (err == 0) {
+        err = EIO;
+    }
+    while (write(err_fd, &err, sizeof(err)) < 0 && errno == EINTR) {
+    }
+}
+
+static int studiofs_parse_nonneg_fd(const char *name, size_t max_len, int *out_fd) {
+    if (max_len == 0 || name[0] < '0' || name[0] > '9') {
+        return 0;
+    }
+    int value = 0;
+    for (size_t i = 0; i < max_len && name[i] != '\0'; i++) {
+        if (name[i] < '0' || name[i] > '9') {
+            return 0;
+        }
+        int digit = name[i] - '0';
+        if (value > (INT_MAX - digit) / 10) {
+            return 0;
+        }
+        value = value * 10 + digit;
+    }
+    *out_fd = value;
+    return 1;
+}
+
+/*
+ * Async-signal-safe fallback when close_range(2) is unavailable or blocked:
+ * iterate /proc/self/fd with raw getdents64 into a stack buffer (no heap
+ * allocations or libc directory locks) and close every open fd >= min_fd.
+ */
+static int studiofs_close_fds_via_proc(int min_fd) {
+#if defined(SYS_getdents64)
+    int dir_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) {
+        int saved_errno = errno;
+        return saved_errno != 0 ? saved_errno : EIO;
+    }
+
+    union {
+        uint64_t align;
+        unsigned char bytes[4096];
+    } buf;
+    const size_t name_offset = offsetof(struct studiofs_linux_dirent64, d_name);
+    const size_t reclen_offset = offsetof(struct studiofs_linux_dirent64, d_reclen);
+
+    for (;;) {
+        long nread = syscall(SYS_getdents64, dir_fd, buf.bytes, sizeof(buf.bytes));
+        if (nread == 0) {
+            (void)close(dir_fd);
+            return 0;
+        }
+        if (nread < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int saved_errno = errno;
+            (void)close(dir_fd);
+            return saved_errno != 0 ? saved_errno : EIO;
+        }
+
+        size_t pos = 0;
+        while (pos + name_offset <= (size_t)nread) {
+            uint16_t reclen = 0;
+            memcpy(&reclen, buf.bytes + pos + reclen_offset, sizeof(reclen));
+            if (reclen < name_offset || pos + reclen > (size_t)nread) {
+                (void)close(dir_fd);
+                return EIO;
+            }
+            const char *name = (const char *)(buf.bytes + pos + name_offset);
+            int fd = -1;
+            if (studiofs_parse_nonneg_fd(name, reclen - name_offset, &fd) && fd >= min_fd &&
+                fd != dir_fd) {
+                (void)close(fd);
+            }
+            pos += reclen;
+        }
+    }
+#else
+    (void)min_fd;
+    return ENOSYS;
+#endif
+}
+
+int studiofs_linux_fuse_close_fds_via_proc_for_test(int min_fd) {
+    return studiofs_close_fds_via_proc(min_fd);
+}
+
+static int studiofs_close_inherited_fds(int min_fd, int fallback_max_fd) {
+    int last_errno = ENOSYS;
+#if defined(SYS_close_range)
+    if (syscall(SYS_close_range, (unsigned int)min_fd, ~0U, 0U) == 0) {
+        return 0;
+    }
+    last_errno = errno != 0 ? errno : EIO;
+#endif
+    int proc_err = studiofs_close_fds_via_proc(min_fd);
+    if (proc_err == 0) {
+        return 0;
+    }
+    last_errno = proc_err;
+    if (fallback_max_fd >= min_fd) {
+        for (int fd = min_fd; fd < fallback_max_fd; fd++) {
+            (void)close(fd);
+        }
+        return 0;
+    }
+    return last_errno;
+}
+
 /*
  * Spawn a detached auto-unmount fallback watchdog process.
  *
@@ -234,8 +355,8 @@ int studiofs_linux_fuse_session_fd(struct fuse_session *session) {
  * its own session with setsid(), chdirs to "/", and blocks exit signals so a
  * process-group kill of the daemon cannot prevent cleanup.
  *
- * The parent's control pipe write end is placed above fuse_fd when possible so
- * Linux exit_files() closes /dev/fuse before signalling EOF on the control pipe.
+ * The parent's control pipe write end is placed above fuse_fd so Linux
+ * exit_files() closes /dev/fuse before signalling EOF on the control pipe.
  * Returns 0 on success (with *out_pid and *out_ctrl_fd populated), or a
  * positive errno value on failure.
  */
@@ -264,21 +385,31 @@ int studiofs_linux_fuse_spawn_auto_unmount_watchdog(int fuse_fd,
 
     int ctrl_write = ctrl_pipe[1];
     if (fuse_fd >= 0 && ctrl_write <= fuse_fd) {
-        int raised = fcntl(ctrl_write, F_DUPFD_CLOEXEC, fuse_fd + 1);
-        if (raised >= 0) {
+        if (fuse_fd == INT_MAX) {
+            (void)close(ctrl_pipe[0]);
             (void)close(ctrl_write);
-            ctrl_write = raised;
+            (void)close(err_pipe[0]);
+            (void)close(err_pipe[1]);
+            return EINVAL;
         }
+        int raised = fcntl(ctrl_write, F_DUPFD_CLOEXEC, fuse_fd + 1);
+        if (raised < 0) {
+            int saved_errno = errno;
+            (void)close(ctrl_pipe[0]);
+            (void)close(ctrl_write);
+            (void)close(err_pipe[0]);
+            (void)close(err_pipe[1]);
+            return saved_errno != 0 ? saved_errno : EIO;
+        }
+        (void)close(ctrl_write);
+        ctrl_write = raised;
     }
 
-    int max_fd = 1024;
+    int fallback_max_fd = -1;
     struct rlimit rl;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
-        if (rl.rlim_cur > 65536) {
-            max_fd = 65536;
-        } else if (rl.rlim_cur > 4) {
-            max_fd = (int)rl.rlim_cur;
-        }
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max != RLIM_INFINITY &&
+        rl.rlim_max <= 65536) {
+        fallback_max_fd = rl.rlim_max > 4 ? (int)rl.rlim_max : 4;
     }
 
     pid_t pid = fork();
@@ -296,6 +427,7 @@ int studiofs_linux_fuse_spawn_auto_unmount_watchdog(int fuse_fd,
         if (err_fd <= 3) {
             int moved = fcntl(err_fd, F_DUPFD_CLOEXEC, 4);
             if (moved < 0) {
+                studiofs_write_child_errno(err_fd, errno);
                 _exit(127);
             }
             err_fd = moved;
@@ -304,49 +436,49 @@ int studiofs_linux_fuse_spawn_auto_unmount_watchdog(int fuse_fd,
         int ctrl_read = ctrl_pipe[0];
         if (ctrl_read != 0) {
             if (dup2(ctrl_read, 0) < 0) {
-                int e = errno;
-                (void)write(err_fd, &e, sizeof(e));
+                studiofs_write_child_errno(err_fd, errno);
                 _exit(127);
             }
         } else if (fcntl(0, F_SETFD, 0) < 0) {
-            int e = errno;
-            (void)write(err_fd, &e, sizeof(e));
+            studiofs_write_child_errno(err_fd, errno);
             _exit(127);
         }
 
         int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (devnull >= 0) {
-            (void)dup2(devnull, 1);
-            (void)dup2(devnull, 2);
+            if (devnull != 1) {
+                (void)dup2(devnull, 1);
+            } else {
+                (void)fcntl(1, F_SETFD, 0);
+            }
+            if (devnull != 2) {
+                (void)dup2(devnull, 2);
+            } else {
+                (void)fcntl(2, F_SETFD, 0);
+            }
         } else {
             (void)close(1);
             (void)close(2);
         }
 
         if (dup2(err_fd, 3) < 0 || fcntl(3, F_SETFD, FD_CLOEXEC) < 0) {
-            int e = errno;
-            (void)write(err_fd, &e, sizeof(e));
+            studiofs_write_child_errno(err_fd, errno);
             _exit(127);
         }
         err_fd = 3;
 
-#if defined(SYS_close_range)
-        if (syscall(SYS_close_range, 4U, ~0U, 0U) != 0)
-#endif
-        {
-            for (int fd = 4; fd < max_fd; fd++) {
-                (void)close(fd);
-            }
+        int close_err = studiofs_close_inherited_fds(4, fallback_max_fd);
+        if (close_err != 0) {
+            studiofs_write_child_errno(err_fd, close_err);
+            _exit(127);
         }
 
         if (setsid() == (pid_t)-1) {
-            int e = errno;
-            (void)write(err_fd, &e, sizeof(e));
+            studiofs_write_child_errno(err_fd, errno);
             _exit(127);
         }
         if (chdir("/") != 0) {
-            int e = errno;
-            (void)write(err_fd, &e, sizeof(e));
+            studiofs_write_child_errno(err_fd, errno);
             _exit(127);
         }
 
@@ -360,8 +492,7 @@ int studiofs_linux_fuse_spawn_auto_unmount_watchdog(int fuse_fd,
         (void)sigprocmask(SIG_BLOCK, &mask, NULL);
 
         execve(sh_path, argv, envp);
-        int e = errno;
-        (void)write(err_fd, &e, sizeof(e));
+        studiofs_write_child_errno(err_fd, errno);
         _exit(127);
     }
 

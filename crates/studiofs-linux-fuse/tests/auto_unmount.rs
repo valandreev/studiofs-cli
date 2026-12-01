@@ -7,10 +7,10 @@
 
 #![cfg(target_os = "linux")]
 
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -197,13 +197,85 @@ fn spawn_mount_child(test_name: &str, mount_point: &Path) -> Child {
     cmd.spawn().expect("spawn Linux FUSE mount child")
 }
 
-/// Inspect any `studiofs-auto-unmount` watchdog child of `daemon_pid` and verify
-/// it closed all inherited descriptors (no `/dev/fuse`, `_FUSE_COMMFD`, or `redb`
-/// leaks) and detached its working directory to `/`.
-fn assert_watchdog_fd_and_cwd_hygiene(daemon_pid: u32) {
-    let Ok(proc_entries) = fs::read_dir("/proc") else {
-        return;
+const FUSERMOUNT3_AUTO_UNMOUNT_FIX_VERSION: (u32, u32, u32) = (3, 15, 0);
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
     };
+    if !metadata.is_file() {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path string.
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
+fn resolve_host_fusermount3() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join("fusermount3");
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn parse_fusermount3_version(output: &str) -> Option<(u32, u32, u32)> {
+    for token in output.split_whitespace() {
+        let mut parts = token.split('.');
+        let major = parts.next()?.parse::<u32>().ok();
+        let minor = parts.next().and_then(|part| part.parse::<u32>().ok());
+        let patch = parts.next().and_then(|part| {
+            let digits = part
+                .split(|ch: char| !ch.is_ascii_digit())
+                .next()
+                .unwrap_or("");
+            digits.parse::<u32>().ok()
+        });
+        if let (Some(major), Some(minor)) = (major, minor) {
+            return Some((major, minor, patch.unwrap_or(0)));
+        }
+    }
+    None
+}
+
+fn detect_host_fusermount3_version(path: &Path) -> Option<(u32, u32, u32)> {
+    let output = Command::new(path)
+        .arg("-V")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_fusermount3_version(&stdout).or_else(|| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        parse_fusermount3_version(&stderr)
+    })
+}
+
+fn host_expects_fallback_watchdog() -> (bool, u32, Option<(u32, u32, u32)>) {
+    // SAFETY: `geteuid` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 {
+        return (false, euid, None);
+    }
+    let Some(fusermount3) = resolve_host_fusermount3() else {
+        return (false, euid, None);
+    };
+    let version = detect_host_fusermount3_version(&fusermount3);
+    let expects = version.is_none_or(|ver| ver < FUSERMOUNT3_AUTO_UNMOUNT_FIX_VERSION);
+    (expects, euid, version)
+}
+
+fn find_watchdog_pids(daemon_pid: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    let proc_entries = fs::read_dir("/proc").expect("read /proc");
     for entry in proc_entries.flatten() {
         let name = entry.file_name();
         let Some(pid_str) = name.to_str() else {
@@ -212,6 +284,9 @@ fn assert_watchdog_fd_and_cwd_hygiene(daemon_pid: u32) {
         if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
         let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
             continue;
         };
@@ -229,34 +304,80 @@ fn assert_watchdog_fd_and_cwd_hygiene(daemon_pid: u32) {
             .split_whitespace()
             .nth(1)
             .and_then(|field| field.parse::<u32>().ok());
-        if ppid != Some(daemon_pid) {
-            continue;
+        if ppid == Some(daemon_pid) {
+            found.push(pid);
         }
-        let cwd = fs::read_link(entry.path().join("cwd")).expect("read watchdog cwd");
-        assert_eq!(cwd, Path::new("/"), "watchdog cwd must be /");
-        let mut fds: Vec<String> = fs::read_dir(entry.path().join("fd"))
-            .expect("list watchdog fds")
-            .flatten()
-            .map(|fd_entry| {
-                let fd_num = fd_entry.file_name().to_string_lossy().into_owned();
-                let target = fs::read_link(fd_entry.path())
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                format!("{fd_num}->{target}")
-            })
-            .collect();
-        fds.sort();
-        assert_eq!(
-            fds.len(),
-            3,
-            "watchdog must hold only stdin pipe and /dev/null stdout/stderr, found: {fds:?}"
+    }
+    found.sort_unstable();
+    found
+}
+
+fn wait_for_watchdog_exit(watchdog_pid: u32, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let proc_dir = PathBuf::from(format!("/proc/{watchdog_pid}"));
+    loop {
+        if !proc_dir.exists() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out after {} ms waiting for watchdog pid {watchdog_pid} to exit",
+                timeout.as_millis()
+            ));
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Verify fallback watchdog presence and process/FD hygiene on affected
+/// unprivileged hosts (`fusermount3 < 3.15.0` without `allow_other`), or
+/// explicitly report and skip fallback-specific assertions on unaffected hosts.
+fn assert_watchdog_fd_and_cwd_hygiene(daemon_pid: u32) -> Option<u32> {
+    let (expects_watchdog, euid, version) = host_expects_fallback_watchdog();
+    let watchdog_pids = find_watchdog_pids(daemon_pid);
+    if !expects_watchdog {
+        eprintln!(
+            "skipping fallback watchdog hygiene check on unaffected host (euid={euid}, fusermount3={version:?})"
         );
         assert!(
-            fds.iter()
-                .all(|entry| !entry.contains("/dev/fuse") && !entry.contains("socket:")),
-            "watchdog must not inherit /dev/fuse or _FUSE_COMMFD: {fds:?}"
+            watchdog_pids.is_empty(),
+            "unaffected host (euid={euid}, fusermount3={version:?}) should not spawn a fallback watchdog, found: {watchdog_pids:?}"
         );
+        return None;
     }
+
+    assert_eq!(
+        watchdog_pids.len(),
+        1,
+        "expected exactly one studiofs-auto-unmount fallback watchdog for daemon pid {daemon_pid} on affected host (euid={euid}, fusermount3={version:?}), found: {watchdog_pids:?}"
+    );
+    let watchdog_pid = watchdog_pids[0];
+    let proc_path = PathBuf::from(format!("/proc/{watchdog_pid}"));
+    let cwd = fs::read_link(proc_path.join("cwd")).expect("read watchdog cwd");
+    assert_eq!(cwd, Path::new("/"), "watchdog cwd must be /");
+    let mut fds: Vec<String> = fs::read_dir(proc_path.join("fd"))
+        .expect("list watchdog fds")
+        .flatten()
+        .map(|fd_entry| {
+            let fd_num = fd_entry.file_name().to_string_lossy().into_owned();
+            let target = fs::read_link(fd_entry.path())
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            format!("{fd_num}->{target}")
+        })
+        .collect();
+    fds.sort();
+    assert_eq!(
+        fds.len(),
+        3,
+        "watchdog must hold only stdin pipe and /dev/null stdout/stderr, found: {fds:?}"
+    );
+    assert!(
+        fds.iter()
+            .all(|entry| !entry.contains("/dev/fuse") && !entry.contains("socket:")),
+        "watchdog must not inherit /dev/fuse or _FUSE_COMMFD: {fds:?}"
+    );
+    Some(watchdog_pid)
 }
 
 fn run_mount_child(mount_point: PathBuf) {
@@ -299,15 +420,16 @@ fn mounted_sigkill_auto_unmounts_and_allows_remount() {
         Some(child1.as_mut()),
     )
     .expect("initial mount should appear in /proc/self/mountinfo");
-    assert_watchdog_fd_and_cwd_hygiene(child1.id());
 
-    // Exercise mounted I/O and prime kernel root attributes before SIGKILL.
+    // Exercise mounted I/O and prime kernel root attributes before inspecting the
+    // watchdog (guaranteed spawned once the FUSE loop is serving) and SIGKILLing.
     let probe = mount_point.join("before-kill.txt");
     fs::write(&probe, b"before-sigkill").expect("write through initial mount");
     assert_eq!(
         fs::read(&probe).expect("read through initial mount"),
         b"before-sigkill"
     );
+    let watchdog1_pid = assert_watchdog_fd_and_cwd_hygiene(child1.id());
 
     let child1_pid = i32::try_from(child1.id()).expect("child1 pid fits pid_t");
     // Kill the mount child's entire process group with SIGKILL, matching `ChildJob::force_kill`.
@@ -330,6 +452,10 @@ fn mounted_sigkill_auto_unmounts_and_allows_remount() {
     wait_for_mountinfo_state(&mount_point, false, AUTO_UNMOUNT_TIMEOUT, None).expect(
         "SIGKILLed mount must disappear from /proc/self/mountinfo without manual fusermount3",
     );
+    if let Some(watchdog_pid) = watchdog1_pid {
+        wait_for_watchdog_exit(watchdog_pid, AUTO_UNMOUNT_TIMEOUT)
+            .expect("fallback watchdog should exit after lazy auto-unmount");
+    }
 
     // Verify the mount point is now an ordinary accessible directory (not ENOTCONN).
     let entries: Vec<_> = fs::read_dir(&mount_point)
@@ -360,6 +486,7 @@ fn mounted_sigkill_auto_unmounts_and_allows_remount() {
         fs::read(&remount_probe).expect("read through fresh mount"),
         b"fresh-mount-ok"
     );
+    let watchdog2_pid = assert_watchdog_fd_and_cwd_hygiene(child2.id());
 
     let child2_pid = i32::try_from(child2.id()).expect("child2 pid fits pid_t");
     // SAFETY: `child2_pid` is a live child process owned by this test.
@@ -379,6 +506,10 @@ fn mounted_sigkill_auto_unmounts_and_allows_remount() {
     );
     wait_for_mountinfo_state(&mount_point, false, AUTO_UNMOUNT_TIMEOUT, None)
         .expect("cleanly stopped second mount should disappear from /proc/self/mountinfo");
+    if let Some(watchdog_pid) = watchdog2_pid {
+        wait_for_watchdog_exit(watchdog_pid, AUTO_UNMOUNT_TIMEOUT)
+            .expect("disarmed fallback watchdog should exit after clean SIGTERM");
+    }
 }
 
 #[test]
@@ -412,6 +543,7 @@ fn mounted_sigkill_with_open_handle_and_spaced_path_auto_unmounts() {
     let held_path = mount_point.join("held.txt");
     fs::write(&held_path, b"open-across-kill").expect("write held file");
     let mut held_file = fs::File::open(&held_path).expect("open held file");
+    let watchdog1_pid = assert_watchdog_fd_and_cwd_hygiene(child1.id());
 
     let child1_pid = i32::try_from(child1.id()).expect("child1 pid fits pid_t");
     // SAFETY: `child1_pid` is a live child process owned by this test.
@@ -424,6 +556,10 @@ fn mounted_sigkill_with_open_handle_and_spaced_path_auto_unmounts() {
     // Lazy auto-unmount must still detach the mount point while a handle is open.
     wait_for_mountinfo_state(&mount_point, false, AUTO_UNMOUNT_TIMEOUT, None)
         .expect("SIGKILLed mount with open handle must detach from /proc/self/mountinfo");
+    if let Some(watchdog_pid) = watchdog1_pid {
+        wait_for_watchdog_exit(watchdog_pid, AUTO_UNMOUNT_TIMEOUT)
+            .expect("fallback watchdog should exit after lazy auto-unmount");
+    }
 
     let mut buf = Vec::new();
     let stale_err = held_file
