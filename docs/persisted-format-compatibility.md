@@ -144,10 +144,113 @@ All 173 functional checks passed. Every `compatibility` report from either
 binary was `compatible_rw` with local layout 6 and shared format 7, and every
 `upgrade --dry-run` reported no schema migrations and format 7 unchanged. The only
 recorded differences were the 18 `status` runs, which rewrite the stopped
-file in both versions (see above). Not covered: native Linux FUSE and macOS
-macFUSE, an interrupted (unclean) stop before rollback, and a 0.2.5 rollback
-after a 0.2.6 local compaction (the fixture test covers redb 5 compaction
-followed by a redb 5 reopen only).
+file in both versions (see above). Not covered by SFS-1139: native Linux FUSE
+and macOS macFUSE, an interrupted (unclean) stop before rollback (later covered
+by SFS-1144/1145/1146), and a 0.2.5 rollback after a 0.2.6 local compaction
+(covered by [SFS-1161](#sfs-1161-rollback-after-compaction-evidence) below).
+
+#### SFS-1161 rollback after compaction evidence
+
+Run `r4` on 2026-12-01, macOS (Apple M5) with macFUSE. Binaries: published
+v0.2.5 `studiofs` (redb 4.4.0, SHA-256
+`ce0cf7162ac776242e63eaf6c5599257b226d37d7890384edb94e292aad3fbd9`) and
+`cargo build --release --locked -p studiofs` at `890cf52f` (redb 5.0.0,
+`studiofs 0.2.6-dev.13 (890cf52f)`, SHA-256
+`ebfc7d81eff7f8068e3be8d3994673583eeef9ca7e0c960b62a87784d74645cc`). Driver:
+`tools/release/sfs1161_compaction_rollback.py` (unit tests in
+`tools/release/test_sfs1161_compaction_rollback.py`); artifacts are kept under
+`target/sfs-1161/r4/` (`results.json`, `driver.log`, per-step logs).
+
+The run used disposable PostgreSQL and RustFS from `docker/compose.e2e.yml`
+instead of the `.env` services, as SFS-1146 did: the `.env` S3 access key is
+shorter than the 8 characters the driver needs to redact it from logs, and the
+host has no `psql`, so a shim runs it inside the Compose PostgreSQL container.
+To reproduce (credentials are the Compose defaults):
+
+```bash
+cargo build --release --locked -p studiofs
+export STUDIOFS_E2E_POSTGRES_PORT=25561 STUDIOFS_E2E_RUSTFS_PORT=29561 STUDIOFS_E2E_RUSTFS_CONSOLE_PORT=29562
+docker compose -p sfs1161-compaction -f docker/compose.e2e.yml up -d --wait postgres rustfs
+mkdir -p target/sfs-1161/shim
+printf '#!/bin/bash\nshift\nexec docker exec -i sfs1161-compaction-postgres-1 psql -U studiofs -d studiofs "$@"\n' \
+  > target/sfs-1161/shim/psql && chmod +x target/sfs-1161/shim/psql
+PATH="$PWD/target/sfs-1161/shim:$PATH" \
+STUDIOFS_S3_ENDPOINT=http://127.0.0.1:29561 STUDIOFS_S3_BUCKET=sfs1161-compaction \
+STUDIOFS_S3_ACCESS_KEY=rustfsadmin STUDIOFS_S3_SECRET_KEY=rustfsadmin \
+STUDIOFS_TEST_PG_DSN=postgres://studiofs:studiofs@127.0.0.1:25561/studiofs \
+python3 tools/release/sfs1161_compaction_rollback.py <run-id>
+docker compose -p sfs1161-compaction -f docker/compose.e2e.yml down -v
+```
+
+0.2.6 compacts only the local metadata redb (`<vol>.db`) in production;
+`index/cache.redb` has no production compaction path (`db.compact` appears only
+under `#[cfg(test)]` in `crates/studiofs-cache/src/payload_index.rs`). On the
+metadata redb, both `run_startup_local_metadata_compaction`
+(`crates/studiofs-vfs/src/vfs.rs`) and `background_local_metadata_compaction`
+(`crates/studiofs-vfs/src/vfs/workers.rs`) call the same production
+`RedbMetaEngine::compact_local_storage`
+(`redb::Database::compact(CompactionMode::Balanced)`). In diagnostic idle runs
+on macOS (`r1`, 30 min with `--upload-limit 1`; `r2`, 32 min with 0 pending
+uploads and the metadata redb at 23,072,768 B / 95.2% fragmented), the
+background worker did not compact. With throttled uploads pending,
+`background_epoch_finalizer` polls `run_meta_maintenance` at ~33 Hz and
+contends with the worker's `active_calls == 1` guard. With no pending uploads
+the activity generation still kept moving (dentry cache 4,052 → 4,056 at
++5 min); the suspected source is periodic macOS `statfs()` calls, which reach
+`StudioVfs::statfs()` → `sync_meta()`. The release run therefore uses the
+startup compaction path of the unmodified 0.2.6 binary on a heavily
+fragmented, dirty database:
+
+1. **0.2.6 churn and dirty stop (`mount1.new.log`):** 0.2.6 initialized
+   `sfs1161-r4` and mounted it with `--upload-limit 2`. It wrote
+   `s1-new/small.txt`, `s1-new/random-3m.bin` and `shared/overwrite.txt`,
+   created 1,000 files with 2 KiB `user.sfs1161` xattrs, renamed them, kept 200
+   interleaved survivors (each rewritten with content) and unlinked 800
+   (12,919 local event-log rows pruned). The live metadata redb settled at
+   17,293,312 B with 16,106,725 B (93.1%) fragmented. 0.2.6 then wrote a 24 MiB
+   incompressible file (`s1-new/pending-24m.bin`) and stopped cleanly (exit 0,
+   mount gone, `lsof` clean). The stopped metadata redb was 10,489,856 B, with
+   14 unpublished events (both binaries agree) and 6 pending uploads.
+2. **0.2.6 compaction and zero-write clean stop (`mount2.new.log`):** 0.2.6
+   remounted the cache (`--upload-limit 2`, no write probe).
+   `run_startup_local_metadata_compaction` logged
+   `startup compacted local metadata storage elapsed_ms=196`, and
+   `.studiofs-runtime-stats` reported
+   `metadata_redb_compaction_last_result_compacted=1` with
+   `last_success_bytes_before=10,489,856` → `last_success_bytes_after=2,281,472`
+   (−78.3%). While still mounted, the file measured 4,558,848 B on disk; the
+   clean stop, with no user writes after compaction, left that size unchanged.
+3. **Stopped-cache probes before rollback:** 0.2.6 `compatibility`,
+   `upgrade --dry-run` and `status --verbose`, plus 0.2.5 `compatibility` and
+   `upgrade --dry-run`, all exited 0, left both redb files byte-identical,
+   reported `Overall: compatible_rw` and `Layout: 6`, and agreed on 10
+   unpublished events with 6 pending uploads. 0.2.5 `status` is skipped here
+   because it rewrites a stopped cache, so 0.2.5 `mount` opened exactly the
+   bytes 0.2.6 compacted.
+4. **0.2.5 rollback, read/write/delete and drain (`mount3.old.log`):**
+   Published v0.2.5 mounted the compacted dirty cache, logged
+   `replayed_dirty_payloads=6 restored_live_extents=6`, and ran its own startup
+   compaction on the redb 5-compacted file (`elapsed_ms=77`). It read every
+   file by SHA-256: the three `s1-new`/`shared` files, the 24 MiB pending file
+   and all 200 churn survivors; all 800 deleted churn paths were absent. It
+   then wrote `s2-old/small.txt` and `s2-old/random-3m.bin`, overwrote
+   `shared/overwrite.txt`, deleted `s1-new/random-3m.bin`, and read everything
+   again. A freshly discovered 0.2.6 client read every surviving file
+   (including all 200 churn survivors) and confirmed every deletion. After the
+   clean stop both binaries reported 0 unpublished events and 0 pending
+   uploads.
+
+| Stage | Metadata redb size | Unpublished / pending uploads | Result |
+|---|---|---|---|
+| 0.2.6 churn + dirty stop | 17,293,312 B live (93.1% fragmented) → 10,489,856 B stopped | 14 / 6 | Clean stop, `lsof` clean |
+| 0.2.6 startup `compact_local_storage()` + zero-write stop | 10,489,856 B → 2,281,472 B (196 ms); 4,558,848 B on disk while mounted and after the stop | 10 / 6 | `last_result_compacted=1` |
+| 0.2.5 rollback + fresh 0.2.6 convergence + clean stop | 4,558,848 B (`index/cache.redb` 204,800 B) | 0 / 0 | Every read, write, delete and fresh-client check passed |
+
+93 of 94 checks passed. The single non-fatal failure is the known 0.2.5
+`status` rewrite of a stopped cache on the final probe pass (`passed: true`,
+`destroy` exit 0). Both redb files kept the same `(st_dev, st_ino)` for the
+whole run, so the cache was not reset, and every clean stop exited 0 with no
+residual handles reported by `lsof`.
 
 #### Mixed release rollout
 
@@ -166,8 +269,9 @@ each release on a fresh cache that bootstraps from the other release's
 checkpoint. This is how one client switches releases. It also covers warm
 event replay across a stopped peer and offline process restart. It never
 reopens one release's cache with the other release, so it does not test
-same-cache rollback. The SFS-1139 sequential rollback evidence above and the
-redb 5 compaction fixture tests cover the local redb and payload index.
+same-cache rollback. The SFS-1139 and SFS-1161 sequential rollback evidence
+above and the redb 5 compaction fixture tests cover the local redb and payload
+index.
 
 ## Scope and binding decisions
 
