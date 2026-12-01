@@ -546,6 +546,92 @@ fn sfs1140_redb_44_and_50_exclude_each_others_writers() {
 }
 
 #[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sfs1145_redb_44_and_50_handles_conflict_across_processes() {
+    // Unix record locks can be per process, so prove the conflicts with the prober in its own process.
+    const CHILD_PROBE: &str = "STUDIOFS_SFS1145_PROBE";
+    const CHILD_PATH: &str = "STUDIOFS_SFS1145_PATH";
+    const PROBED: i32 = 43;
+    if let (Some(probe), Some(path)) = (std::env::var_os(CHILD_PROBE), std::env::var_os(CHILD_PATH)) {
+        match probe.to_str().unwrap() {
+            "new-busy" => {
+                assert!(matches!(RedbMetaEngine::open(&path), Err(MetaError::RedbDatabaseBusy)));
+                assert!(matches!(
+                    RedbMetaEngine::read_format_info_readonly(&path),
+                    Err(MetaError::RedbDatabaseBusy)
+                ));
+            }
+            "new-mismatch" => {
+                assert!(matches!(RedbMetaEngine::open(&path), Err(MetaError::RedbLockProtocolMismatch)));
+                assert!(matches!(
+                    RedbMetaEngine::read_format_info_readonly(&path),
+                    Err(MetaError::RedbLockProtocolMismatch)
+                ));
+            }
+            "old-busy" => {
+                assert!(matches!(redb_44::Database::open(&path), Err(redb_44::DatabaseError::DatabaseAlreadyOpen)));
+                assert!(matches!(
+                    redb_44::ReadOnlyDatabase::open(&path),
+                    Err(redb_44::DatabaseError::DatabaseAlreadyOpen)
+                ));
+            }
+            "old-reopen" => {
+                drop(redb_44::ReadOnlyDatabase::open(&path).unwrap());
+                drop(redb_44::Database::open(&path).unwrap());
+            }
+            other => panic!("unknown probe {other}"),
+        }
+        std::process::exit(PROBED);
+    }
+
+    let dir = studiofs_test_support::workspace_target_tempdir("redb-mixed-processes-");
+    let path = dir.path().join("metadata.redb");
+    let probe = |mode: &str| {
+        let out = studiofs_test_support::output_within(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "redb_engine::tests::sfs1145_redb_44_and_50_handles_conflict_across_processes",
+                ])
+                .env(CHILD_PROBE, mode)
+                .env(CHILD_PATH, &path),
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(PROBED),
+            "{mode} probe: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let old_writer = redb_44::Database::create(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    probe("new-busy");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(old_writer);
+
+    let old_reader = redb_44::ReadOnlyDatabase::open(&path).unwrap();
+    probe("new-mismatch");
+    drop(old_reader);
+
+    let new_writer = RedbMetaEngine::open(&path).unwrap();
+    new_writer.set_format_info(&test_format_info("locking")).unwrap();
+    new_writer.sync_local_metadata().unwrap();
+    let before = std::fs::read(&path).unwrap();
+    probe("old-busy");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(new_writer);
+
+    // Downgrade after a clean close: redb 4.4 opens the file, then redb 5 reopens it intact.
+    probe("old-reopen");
+    assert_eq!(
+        RedbMetaEngine::read_format_info_readonly(&path).unwrap().name,
+        "locking"
+    );
+}
+
+#[test]
 fn sfs1140_interrupted_writer_requires_repair_from_a_writable_open() {
     const CHILD_PATH: &str = "STUDIOFS_SFS1140_INTERRUPTED_WRITER_PATH";
     const INTERRUPTED: i32 = 41;
