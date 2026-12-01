@@ -632,7 +632,7 @@ busy-database check under a 0.2.5 holder, NTFS file IDs and stricter checks.
 | Stopped-cache `compatibility`, `upgrade --dry-run` and `status --verbose`: every probe except 0.2.5 `status` leaves both redb files byte-identical and exits 0 after every stop, both binaries report `compatible_rw`, layout 6 and the same unpublished event count (34, 13, 47, 0) | pass | same, `client/stopped*-*.log` |
 | Unclean stop of 0.2.6 (`TerminateProcess`), then restart on the same cache: write-through files intact, the unsynced file and the unsynced delete each absent or exact | pass | same |
 | Sequential rollback: 0.2.5 reopens the cache after a clean 0.2.6 stop, reads, writes and deletes | pass | same |
-| No residual handles: after every clean stop, the mount process exits 0, the drive letter disappears, and the client root and cache directory can be renamed | pass | same |
+| No residual handles: after every clean stop, the mount process exits 0, the drive letter disappears, and the client root and cache directory can be renamed (r5; a rename still succeeds past handles opened with `FILE_SHARE_DELETE`, so the script now opens every file there with share mode 0 instead, not yet rerun) | pass | same |
 | No silent cache reset. Primary evidence: 0.2.6 reads every file while the stopped cache still reports unpublished events (34 after the 0.2.5 stop), and those events later drain to 0 with a fresh 0.2.6 client reading every file. Supporting evidence: the metadata redb and `index/cache.redb` keep their NTFS file ID and creation time through the whole run (creation time alone is not proof, because NTFS tunneling can carry it over to a recreated file) | pass | same |
 | Mixed 0.2.5/0.2.6 clients (SFS-1142 matrix): `existing_volume_preflight`, `two_way_read_write`, `checkpoint_and_warm_replay`, `dirty_restart_and_convergence` | pass (4/4) | `target/e2e-runs/sfs1144-mixed-matrix/artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json` |
 | redb 4.4 vs 5 A/B workloads (SFS-1143) | pass, with one accepted candidate | [SFS-1143 report, Windows section](perf/sfs-1143-redb5-performance.md#results-windows-2026-12-01) |
@@ -645,7 +645,13 @@ only probe allowed to fail without stopping the run (see
 **Mounted WinFSP latency, 0.2.5 against 0.2.6.** `studiofs bench <drive>:\
 --report <file>` ran three times per binary in alternating order, each time on
 a new volume, client root and `--cache-dir` against the `.env` services, with
-the v0.2.5 and candidate binaries listed above. Medians of three trials, in ms:
+the v0.2.5 and candidate binaries listed above:
+
+```powershell
+py -3 tools\release\sfs1144_mounted_bench.py bench --bin-dir target\sfs-1144\upgrade\r5\bin
+```
+
+Medians of three trials, in ms:
 
 | Phase | 0.2.5 p95 / p99 | 0.2.6 p95 / p99 | Δ p95 / p99 |
 |---|---|---|---|

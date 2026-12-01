@@ -449,7 +449,8 @@ schema), a fresh client root and a fresh `--cache-dir`, then `init`, `mount`,
 alternated: 0.2.5, 0.2.6 / 0.2.6, 0.2.5 / 0.2.5, 0.2.6. All six runs and
 `destroy` calls exited 0. Each bench wrote 1,000 small files, 80 medium files
 and one 4.2 GB file, and took 61–78 s. The reports are in
-`target/sfs-1144/upgrade/bench/<version>-<trial>/bench.json`.
+`target/sfs-1144/upgrade/bench/<version>-<trial>/bench.json`. To reproduce:
+`py -3 tools\release\sfs1144_mounted_bench.py bench --bin-dir target\sfs-1144\upgrade\r5\bin`.
 
 Values are the median of three trials; the last two columns are the p99
 ranges. `stat` is the report's `small_file_stats` phase; the others are

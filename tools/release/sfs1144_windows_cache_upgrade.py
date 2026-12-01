@@ -23,8 +23,8 @@ environment variables override `.env`. One client root and one `--cache-dir` go 
      mount by 0.2.6 and by 0.2.5 is rejected as busy; clean stop.
   6. 0.2.6 drains the cache next to a fresh 0.2.6 client that must read every file.
 
-After every clean stop: the mount process exits 0, the drive letter is gone, and the
-metadata and cache directories can be renamed (no residual handles). No silent
+After every clean stop: the mount process exits 0, the drive letter is gone, and every
+file under the client root and cache directory opens with share mode 0 (no residual handles). No silent
 reset: 0.2.6 reads every file while unpublished events > 0, and they later drain
 to 0; the redb files also keep their NTFS file ID and creation time.
 Artifacts: target/sfs-1144/upgrade/<run-id>/ (`results.json`, per-step logs).
@@ -47,6 +47,30 @@ MOUNT_TIMEOUT_S = 120
 BUSY_TIMEOUT_S = 60
 CREDENTIAL_KEYS = ("STUDIOFS_S3_ACCESS_KEY", "STUDIOFS_S3_SECRET_KEY", "STUDIOFS_TEST_PG_DSN")
 MIN_SECRET_LEN = 8
+RUN_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+UMOUNT_TIMEOUT_S = 60
+
+
+def run_id_arg(value):
+    """The run ID names a SQL schema, a volume and a directory, so it must be a plain slug."""
+    if not RUN_ID_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError(f"run ID must match {RUN_ID_RE.pattern}")
+    return value
+
+
+def schema_dsn(base, schema):
+    """Set search_path on a libpq URI or keyword/value DSN."""
+    if "://" in base:
+        return f"{base}{'&' if '?' in base else '?'}options=-csearch_path%3D{schema}"
+    return f"{base} options='-c search_path={schema}'"
+
+
+def umount_quietly(binary, drive, env):
+    """Cleanup unmount; bounded so a stuck WinFSP dispatcher cannot hang the driver."""
+    try:
+        subprocess.run([str(binary), "umount", drive], env=env, capture_output=True, timeout=UMOUNT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def load_compat_matrix():
@@ -86,10 +110,9 @@ class Run:
         self.results = []
         env = load_env()
         self.env = env
-        self.schema = f"sfs1144_{run_id.replace('-', '_')}"
-        base = env["STUDIOFS_TEST_PG_DSN"]
-        self.base_dsn = base
-        self.dsn = f"{base}{'&' if '?' in base else '?'}options=-csearch_path%3D{self.schema}"
+        self.schema = f"sfs1144_{run_id_arg(run_id).replace('-', '_')}"
+        self.base_dsn = env["STUDIOFS_TEST_PG_DSN"]
+        self.dsn = schema_dsn(self.base_dsn, self.schema)
         secrets = {k: env[k] for k in CREDENTIAL_KEYS if env.get(k)}
         short = [k for k, v in secrets.items() if len(v) < MIN_SECRET_LEN]
         if short:
@@ -114,7 +137,8 @@ class Run:
             raise RuntimeError(f"check failed: {name}")
 
     def psql(self, sql):
-        r = subprocess.run(["psql", self.base_dsn, "-v", "ON_ERROR_STOP=1", "-q", "-c", sql], capture_output=True, text=True)
+        r = subprocess.run(["psql", self.base_dsn, "-v", "ON_ERROR_STOP=1", "-q", "-c", sql], capture_output=True,
+                           text=True, timeout=120)
         if r.returncode != 0:
             raise SystemExit(f"psql failed: {self.redact(r.stderr)}")
 
@@ -198,16 +222,16 @@ class Client:
         self.run.check(f"{self.label} {ver} drive {self.drive} removed after kill", self.wait_drive_gone())
 
     def no_residual_handles(self, ver):
-        # A directory rename fails on Windows while any handle below it is open.
+        # Share mode 0 fails with a sharing violation while any other handle to the file is open,
+        # whatever share flags that handle allowed (a rename would pass FILE_SHARE_DELETE handles).
         for d in (self.root, self.cache):
-            moved = d.with_name(d.name + ".handle-probe")
-            try:
-                d.rename(moved)
-                moved.rename(d)
-                ok, detail = True, ""
-            except OSError as e:
-                ok, detail = False, str(e)
-            self.run.check(f"{self.label} {ver} no residual handles under {d.name}", ok, detail)
+            busy = []
+            for p in sorted(p for p in d.rglob("*") if p.is_file()):
+                try:
+                    close_handle(open_exclusive(p))
+                except OSError as e:
+                    busy.append(f"{p.relative_to(d)}: {e}")
+            self.run.check(f"{self.label} {ver} no residual handles under {d.name}", not busy, "; ".join(busy))
 
     def redb_files(self, vol):
         files = [self.root / "meta" / vol / f"{vol}.db"]
@@ -251,6 +275,41 @@ class Client:
         return reports
 
 
+def kernel32():
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    # c_void_p.from_param accepts bytes, so WriteFile takes a bytes buffer directly.
+    k32.WriteFile.argtypes = [wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+                              ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    return k32
+
+
+def create_file(path, access, disposition, flags=0):
+    """CreateFileW with share mode 0: it fails while any other handle to the file is open."""
+    import ctypes
+    from ctypes import wintypes
+
+    handle = kernel32().CreateFileW(str(path), access, 0, None, disposition, flags, None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
+def close_handle(handle):
+    kernel32().CloseHandle(handle)
+
+
+def open_exclusive(path):
+    generic_read, open_existing = 0x80000000, 3
+    return create_file(path, generic_read, open_existing)
+
+
 def write_through(path, data):
     """Write with FILE_FLAG_WRITE_THROUGH, the WinFSP handle mode with a local durability barrier.
 
@@ -259,17 +318,9 @@ def write_through(path, data):
     import ctypes
     from ctypes import wintypes
 
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateFileW.restype = wintypes.HANDLE
-    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    k32.WriteFile.argtypes = [wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
-                              ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32 = kernel32()
     generic_write, create_always, file_flag_write_through = 0x40000000, 2, 0x80000000
-    handle = k32.CreateFileW(str(path), generic_write, 0, None, create_always, file_flag_write_through, None)
-    if handle in (None, wintypes.HANDLE(-1).value):
-        raise ctypes.WinError(ctypes.get_last_error())
+    handle = create_file(path, generic_write, create_always, file_flag_write_through)
     try:
         view, offset = memoryview(data), 0
         while offset < len(data):
@@ -324,7 +375,7 @@ def busy_rejection(c, vol, holder):
         code, out = c.cli(v, ["mount", vol, drive, "--cache-dir", str(c.cache)], f"busy-mount-{holder}",
                           expect_ok=False, timeout=BUSY_TIMEOUT_S)
         if code is None:
-            subprocess.run([str(c.run.bins["new"]), "umount", drive], env=c.env, capture_output=True)
+            umount_quietly(c.run.bins["new"], drive, c.env)
         elapsed = time.monotonic() - started
         # Same redb version: ordinary contention. Across 4.4/5.0 a locking protocol mismatch is also
         # possible (docs/persisted-format-compatibility.md).
@@ -421,7 +472,7 @@ def sequence(run, keep):
     finally:
         for cl in (c, fresh):
             if cl.proc and cl.proc.poll() is None:
-                subprocess.run([str(run.bins["new"]), "umount", cl.drive], env=cl.env, capture_output=True)
+                umount_quietly(run.bins["new"], cl.drive, cl.env)
                 try:
                     cl.proc.wait(timeout=60)
                 except subprocess.TimeoutExpired:
@@ -433,7 +484,7 @@ def sequence(run, keep):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("run_id")
+    parser.add_argument("run_id", type=run_id_arg)
     parser.add_argument("--candidate", default=str(ROOT / "target/release/studiofs.exe"))
     parser.add_argument("--keep-volume", action="store_true", help="skip `destroy` at the end")
     args = parser.parse_args()
@@ -456,7 +507,7 @@ def main():
     for k, p in bins.items():
         identity[k]["version"] = subprocess.run([str(p), "--version"], capture_output=True, text=True).stdout.strip()
     run.say(f"binaries: {json.dumps(identity)}")
-    run.psql(f"CREATE SCHEMA {run.schema}")
+    run.psql(f'CREATE SCHEMA "{run.schema}"')
     ok = False
     try:
         sequence(run, args.keep_volume)
@@ -466,7 +517,7 @@ def main():
         (run.out / "results.json").write_text(json.dumps(
             {"passed": ok and not any(r["fatal"] for r in failed), "binaries": identity,
              "checks": run.results, "failed": failed}, indent=1), encoding="utf-8")
-        run.psql(f"DROP SCHEMA {run.schema} CASCADE")
+        run.psql(f'DROP SCHEMA "{run.schema}" CASCADE')
         run.say(f"done passed={ok} checks={len(run.results)} failed={len(failed)}")
         run.log.close()
     return 0 if ok else 1
