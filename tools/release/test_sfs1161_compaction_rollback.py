@@ -120,10 +120,6 @@ class StreamingHashTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), digest)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class _FakeRun:
     def __init__(self) -> None:
         self.results: list[tuple[str, bool, str]] = []
@@ -200,3 +196,7 @@ class LoadEnvTests(unittest.TestCase):
         message = str(raised.exception)
         self.assertIn("STUDIOFS_TEST_PG_DSN", message)
         self.assertNotIn("value-for-", message)
+
+
+if __name__ == "__main__":
+    unittest.main()
