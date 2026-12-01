@@ -763,6 +763,181 @@ explicitly accepted:
   (`crates/studiofs-vfs/src/vfs/workers.rs`). The driver's cache never meets
   those conditions within one run.
 
+### SFS-1145 Linux/FUSE Release Verification for redb 5
+
+Run on 2026-12-01. Artifacts stay under `target/` and are not committed.
+
+**Host and toolchain.** WSL2 Linux kernel `6.6.114.1-microsoft-standard-WSL2`
+(a real Linux kernel with `/dev/fuse`, not Windows emulation) on the Windows
+reference machine (Intel Core Ultra 9 275HX), with 24 logical CPUs and 46 GiB
+RAM given to the VM. Ubuntu 24.04.5 LTS, x86_64. The repository, `target/`,
+every client root and every `--cache-dir` are on the VM's ext4 root
+filesystem, never on `/mnt/c` or another 9p, NFS or shared path. libfuse3
+3.14.0 (`fusermount3` 3.14.0, `user_allow_other` set), rustc 1.97.1
+(8bab26f4f 2026-07-14), cargo 1.97.1, Python 3.12.3, Docker 29.9.3 with
+Compose v5.7.1. This is not bare-metal Linux; see the gaps at the end.
+
+**Candidate binary.** Built from a clean tree at `5c6bdd04` (tip of `main`,
+redb 5.0.0). The branch commits that follow change one test and `tools/` only,
+so the product sources are the same.
+
+```bash
+cargo build --release --locked -p studiofs -p studiofs-e2e
+```
+
+| Binary | Version | SHA-256 |
+|---|---|---|
+| `target/release/studiofs` | `studiofs 0.2.6-dev.10 (5c6bdd04)` | `9a52e4e6294978555a731f77c41100e3bdefe29c7c788dea51ce423f110e1c1a` |
+| `target/release/studiofs-e2e` | 0.2.6 | `3ca1fd7d90f7397c0cc5e784ca91a678e70a26b17e36b810114c99b750722321` |
+| published v0.2.5 `studiofs` (`studiofs-0.2.5-x86_64-linux-gnu.tar.gz`) | `studiofs 0.2.5` | `5d9e521dd9aab7488d5307bf56fab73b86a2bdc52c400407c5b1d1f10b027e68` |
+
+Both link the host `libfuse3.so.3`. The runs below used copies in
+`target/sfs-1145/bin/`.
+
+**Focused tests** (all passed, none ran 0 tests):
+
+| Command | Result |
+|---|---|
+| `cargo test --locked -p studiofs-meta --lib` | 1,178 passed, 241 ignored. Includes `sfs1140_` (6), `sfs1141_` (1), the new `sfs1145_redb_44_and_50_handles_conflict_across_processes`, `baseline_caches_round_trip_through_redb_5_compaction`, `damaged_local_cache_fails_closed_without_reset` and `local_storage_compaction` (6) |
+| `cargo test --locked -p studiofs-meta --test baseline_fixture_manifest` | 2 passed |
+| `cargo test --locked -p studiofs-cache --lib` | 290 passed, 3 ignored (Windows-only tests account for the difference from SFS-1144). Includes `sfs1140_` (4), `sfs1141_` (2), `baseline_payload_index_fixture_round_trips_through_redb_5_compaction`, `damaged_payload_index_fails_closed_without_reset` |
+| `cargo test --locked -p studiofs --test redb_ownership` | 2 passed |
+| `cargo test --locked -p studiofs --bin studiofs sfs1140_` | 1 passed |
+| `cargo test --locked -p studiofs-vfs --lib compaction` | 17 passed |
+| `cargo test --locked -p studiofs-vfs --lib shutdown_owns_epoch_retry_before_reopening_local_stores` | 1 passed |
+| `cargo clippy --locked -p studiofs-meta --all-targets -- -D warnings` | clean |
+
+On Linux both redb 4.4.0 and 5.0.0 lock with open-file-description
+(`F_OFD_SETLK`) byte-range locks, so the in-process `sfs1140_` tests are
+already meaningful there. `sfs1145_redb_44_and_50_handles_conflict_across_processes`
+adds the separate-process proof: the test re-runs itself as a child prober
+while the parent holds the handle. A redb 4.4 writer makes both redb 5 opens
+fail with `RedbDatabaseBusy`, and a redb 4.4 read-only handle makes them fail
+with `RedbLockProtocolMismatch`. A redb 5 writer makes both redb 4.4 opens
+fail with `DatabaseAlreadyOpen`. Every rejected probe leaves the file bytes
+unchanged. After a clean redb 5 close, redb 4.4 reopens the file
+(downgrade), and redb 5 then reads it intact. The child must exit with a
+dedicated code, so a filter that matched no test cannot pass.
+
+**Mounted FUSE scenarios** with the release binary and runner-owned Compose
+services (`postgres:18-alpine`, `rustfs/rustfs:latest`, toxiproxy 2.12.0):
+
+```bash
+target/sfs-1145/bin/studiofs-e2e run --scenario basic-multi-client-smoke,mounted-client-crash-restart-recovery,mounted-crash-before-write-acceptance,mounted-crash-after-partial-write-acceptance,mounted-crash-after-full-write-acceptance,mounted-stale-remount-cold-discover-catchup-convergence,mounted-cache-scrub,mounted-scratch-durability --studiofs-bin target/sfs-1145/bin/studiofs --infra compose --retain always --run-id sfs1145-linux-e2e
+python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs1145-mixed-matrix --retain always
+python3 tools/release/e2e_gate.py --step forward --step crash --retain on-failure --run-id-prefix sfs1145-gate
+```
+
+The SFS-1142 matrix refuses a dirty candidate, so it ran after the branch
+commits, on a clean tree at `07abb886`. Its debug candidate was
+`5957056f76c7a405a50c0b5623ec40765aa5afc0a81d80d351eac1cf2abd5797`, and the
+report records `platform: linux-fuse`. The gate built
+`target/release/studiofs` at `07abb886` (`studiofs 0.2.6-dev.12 (07abb886)`,
+SHA-256 `bfef2f2a3bae3b6762435ef7a906a5493cef5db9828a76e23e8f69ba0fff6158`)
+and reported `source_dirty: false`.
+
+**Stopped 0.2.5 cache upgrade and rollback.** The SFS-1144 driver is now
+platform-aware. On Linux, the mount points are directories under the run
+directory (`studiofs mount` mounts at `<dir>/<volume>`). Mount state comes
+from `/proc/self/mountinfo`. The residual-handle check scans `/proc/*/fd` for
+any descriptor under the client root or cache directory. The crash step makes
+its required files durable with `fsync`, the strict local barrier on Linux
+FUSE ([platform bridges](platform-bridges.md)). redb file identity is the
+device and inode number. The `.env` access key is shorter than the driver's
+8-character redaction minimum, so the run used disposable services from
+`docker/compose.e2e.yml` (project `sfs1145-upgrade`, ports 25545/29545) with
+their test credentials. Process environment variables override the endpoint,
+bucket, keys and DSN.
+
+```bash
+STUDIOFS_E2E_POSTGRES_PORT=25545 STUDIOFS_E2E_RUSTFS_PORT=29545 STUDIOFS_E2E_RUSTFS_CONSOLE_PORT=29546 \
+  docker compose -p sfs1145-upgrade -f docker/compose.e2e.yml up -d --wait postgres rustfs
+# export STUDIOFS_S3_ENDPOINT, STUDIOFS_S3_BUCKET, STUDIOFS_S3_ACCESS_KEY, STUDIOFS_S3_SECRET_KEY, STUDIOFS_TEST_PG_DSN
+python3 tools/release/sfs1144_windows_cache_upgrade.py r3 --candidate target/sfs-1145/bin/studiofs
+```
+
+Run `r1` stopped at its first mount, because the driver waited on the
+directory instead of `<dir>/<volume>`. Run `r2` found that a killed Linux
+mount stays behind as a stale `ENOTCONN` mount point, even with
+`auto_unmount`. The driver now lazily detaches it with `fusermount3 -u -z`,
+as the e2e runner's `lazy_unmount_stale_mount` already does. This is existing
+Linux FUSE behavior (the SFS-1054 trash work records the same) and is outside
+the redb upgrade. Both were driver errors, not product failures. `r3`
+superseded them.
+
+| Scenario | Result | Evidence |
+|---|---|---|
+| Mount, write, read, delete with three clients (`basic-multi-client-smoke`) | pass | `target/e2e-runs/sfs1145-linux-e2e/report.json` (8/8 scenarios, 0 skipped, 68.7 s) |
+| Crash and restart recovery (`mounted-client-crash-restart-recovery`; crash before, during and after write acceptance) | pass (4 scenarios) | same report |
+| Unmount, remount and cold discover catch-up | pass | same report |
+| Cache scrub keeps an unpublished payload | pass | same report |
+| Scratch data survives clean remount and forced kill | pass | same report |
+| Upgrade of a stopped 0.2.5 cache in place: 2 unpublished events and a pending 24 MiB file handed over, every earlier file read by 0.2.6 | pass | `target/sfs-1145/upgrade/r3/results.json` |
+| Busy database: a second mount fails within 0.1 s and creates no mount, from both 0.2.6 and 0.2.5, while 0.2.6 holds the cache and again while 0.2.5 holds it. 0.2.6 reports `local redb database is already open; unmount the volume or close the process using this cache`; 0.2.5 reports `Database already open. Cannot acquire lock.` No protocol mismatch occurred | pass | same, `client/busy-mount-*.log` |
+| Stopped-cache `compatibility`, `upgrade --dry-run` and `status --verbose`: every probe except 0.2.5 `status` leaves both redb files byte-identical and exits 0 after every stop. Both binaries report `compatible_rw`, layout 6 and the same unpublished event count (2, 0, 31, 0) | pass | same, `client/stopped*-*.log` |
+| Unclean stop of 0.2.6 (`SIGKILL`), then restart on the same cache: `fsync`ed files intact, the unsynced file and the unsynced delete each absent or exact (both absent) | pass | same |
+| Sequential rollback: 0.2.5 reopens the cache after a clean 0.2.6 stop, reads, writes and deletes | pass | same |
+| No residual handles: after every clean stop, the mount process exits 0, the mount disappears from `mountinfo`, and no process holds a descriptor under the client root or cache directory | pass (10 checks) | same |
+| No silent cache reset: 0.2.6 reads every file while the stopped cache reports unpublished events, which later drain to 0 with a fresh 0.2.6 client reading every file. The metadata redb and `index/cache.redb` keep their device and inode through the whole run | pass | same |
+| Mixed 0.2.5/0.2.6 clients (SFS-1142 matrix): `existing_volume_preflight`, `two_way_read_write`, `checkpoint_and_warm_replay`, `dirty_restart_and_convergence` | pass (4/4, 108 s) | `target/e2e-runs/sfs1145-mixed-matrix/artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json` |
+| Release gate `forward` (SFS-1019 matrix) and `crash` (SFS-1020 crash/rollback) | pass: 8/8 and 9/9 cells, 0 skipped (6.6 min with the build) | `target/e2e-runs/sfs1145-gate-summary.json` (`passed: true`, `complete: true`) |
+| redb 4.4 vs 5 A/B workloads (SFS-1143) | pass, with the same accepted candidate as macOS and Windows | [SFS-1143 report, Linux section](perf/sfs-1143-redb5-performance.md#results-linux-wsl2-2026-12-01) |
+
+Run `r3` had 160 checks and 4 non-fatal failures, and `destroy` exited 0. All
+four are the expected 0.2.5 `status` rewrite of a stopped cache (see
+[persisted-format compatibility](persisted-format-compatibility.md#redb-5-storage-engine-026)).
+With local services, the whole sequence took about 8 s. Fewer events were left
+unpublished than on Windows (2 against 34 after the first 0.2.5 stop), but
+the count was still above 0, and the pending 24 MiB payload was handed over.
+
+**Mounted FUSE latency, 0.2.5 against 0.2.6.** `studiofs bench <mount>
+--report <file>` ran in two rounds of three alternating trials per binary
+(`bench`, then `bench2`), each time on a new volume, client root and
+`--cache-dir` against the same local Compose services, with the two binaries
+from `r3`. All 12 benches, unmounts and `destroy` calls passed, and so did
+the residual-handle checks:
+
+```bash
+python3 tools/release/sfs1144_mounted_bench.py bench --bin-dir target/sfs-1145/upgrade/r3/bin
+python3 tools/release/sfs1144_mounted_bench.py bench2 --bin-dir target/sfs-1145/upgrade/r3/bin
+```
+
+Medians of six trials, in ms:
+
+| Phase | 0.2.5 p95 / p99 | 0.2.6 p95 / p99 | Δ p95 / p99 |
+|---|---|---|---|
+| stat (1,000 files) | 0.198 / 0.299 | 0.197 / 0.277 | 0% / −7% |
+| small-file write (1,000) | 39.0 / 55.6 | 38.3 / 58.2 | −2% / +5% |
+| medium-file write (80) | 44.3 / 53.0 | 45.1 / 62.4 | +2% / +18% |
+| read during upload (1,081) | 7.11 / 8.51 | 7.04 / 8.50 | −1% / 0% |
+| first read (1,081) | 8.95 / 10.8 | 8.08 / 9.85 | −10% / −9% |
+| hot read (1,081) | 5.68 / 7.30 | 5.60 / 6.63 | −1% / −9% |
+| pseudo-random read (1,081) | 5.64 / 7.22 | 5.35 / 6.53 | −5% / −10% |
+| sequential medium read (80) | 6.25 / 6.78 | 5.54 / 5.80 | −11% / −14% |
+
+Every row's ranges overlap. In the first round alone, 0.2.6 write p99 was
+higher in every trial: small files 58.8–76.2 ms against 52.6–57.5 ms, and
+medium files 59.4–67.5 ms against 45.6–52.6 ms. The second round did not
+reproduce this (49.3–57.6 against 52.2–55.9, and 48.8–66.2 against
+53.4–81.2), so it is recorded as WSL2 noise to watch, not a regression.
+Ranges and file sizes are in the
+[SFS-1143 report](perf/sfs-1143-redb5-performance.md#mounted-fuse-latency-sfs-1145-linux).
+
+Not covered by this run, so these block the release until they run or are
+explicitly accepted:
+
+- Bare-metal Linux. This host is a WSL2 VM with a real Linux kernel and ext4,
+  but its virtual disk, scheduler and page cache are not those of a native
+  install, so the latency numbers do not transfer to one.
+- The `.env` remote RustFS and PostgreSQL. Their access key is too short to
+  redact safely, so the upgrade driver and the bench used local Compose
+  services instead.
+- The full `release-gate` scenario step (`e2e_gate.py --step scenarios`) and
+  the packaged Linux release archive. The repository rules exclude full
+  suites without an explicit request.
+- A 0.2.5 rollback after a 0.2.6 local compaction, for the reason given in
+  the SFS-1144 section above.
+
 ### SFS-971 CLI Janitor Budget Regressions
 
 Run these focused checks when changing CLI janitor admission, the delete cap,
