@@ -315,6 +315,8 @@ the runner rerun.
 - **Mounted p95/p99 latency** through FUSE or macFUSE is not measured by these
   local probes. It belongs to SFS-1145 and SFS-1146. SFS-1144 measured WinFSP;
   see [Mounted WinFSP latency](#mounted-winfsp-latency-sfs-1144-windows).
+  SFS-1146 measured macFUSE on this host; see
+  [Mounted macFUSE latency](#mounted-macfuse-latency-sfs-1146-macos).
 - **Cold-cache runs** (OS page cache dropped between processes) were not done.
 
 ## Results (Windows, 2026-12-01)
@@ -616,3 +618,124 @@ After each bench, the payload index (`index/cache.redb`) measured
 redb, so it was not measured after the bench.
 
 No unexplained regression above the declared limits remains on Linux.
+
+## macOS rerun with the release candidate (SFS-1146, 2026-12-01)
+
+SFS-1146 ran the four commands under "Reproduce" again on the macOS host of
+the first results section, with `python3` and `--trials 6`. The redb5 side
+is now the release candidate. Compare these numbers only with the earlier
+macOS results above, not with Windows or Linux.
+
+### Host and build identity
+
+- Host: the same Apple M5 (arm64), 16 GiB RAM, macOS 27.2.1 (26B131), on AC
+  power with low-power mode off. The repository and `target/` are on the same
+  external USB APFS volume. The probes ran warm, with nothing else running.
+- Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), `--release --locked`.
+- redb44 side: source `d5c0660f` plus the copied probe files; redb 4.4.0.
+  `studiofs-meta` `96d4428e7b3197ee576ad60561a30b08f0208c151d6afc0f370dbb71ff48f030`
+  (the `meta-ops` probe changed after the first run, see "Probe race" above),
+  `studiofs-cache` `563a4d043abd410911e57f43669a075128e382a14b7fa293fc1f021a3c9af42b`.
+- redb5 side: source `386e8e6c`, clean, the same product sources as the
+  `ddc0f40a` release candidate; redb 5.0.0. `studiofs-meta`
+  `e866e5458d5f18d0bdf12a81e6d88262b0ec1c9e629f325cf3163662ce635274`,
+  `studiofs-cache` `4fe712641fe2dbf2abe5762515a6df663e82988fd439ad6db269dba50545657d`.
+- Six alternating trials, 42 probe processes, all passed with no busy-skip
+  reruns. Copies of `summary.md`, `summary.json`, `process-stats.json` and
+  `build-identity.json` are in `target/sfs-1146/ab/`.
+
+### Local metadata and payload index (macOS rerun)
+
+| Metric (µs unless stated) | redb 4.4.0 | redb 5.0.0 | Δ | Verdict |
+|---|---|---|---|---|
+| create_file p50 / p95 / p99 | 43.0 / 47.3 / 56.6 | 41.0 / 47.6 / 65.9 | −4.8% / +0.7% / +16.3% | ok |
+| lookup+getattr p50 | 2.38 [2.38–2.42] | 2.04 [2.04–2.21] | −14.3% | improved |
+| relaxed commit (`set_attr`) p50 / p99 | 25.1 / 52.6 | 24.1 / 44.0 | −4.0% / −16.4% | ok |
+| durable commit (`set_attr` + barrier) p50 / p99 | 5,807 / 8,052 | 5,752 / 8,767 | −0.9% / +8.9% | ok |
+| replica import, 512 events per batch, p50 | 3,524 | 3,308 | −6.1% | ok |
+| journal replay, 1,024-event page, p50 | 75.9 | 67.9 | −10.5% | ok |
+| Balanced compaction | 155 ms | 153 ms | −0.8% | ok |
+| restart (`RedbMetaEngine::open`) p50 | 4,318 | 4,700 | +8.8% | ok |
+| file before compaction / fragmented | 8,425,472 / 4,392,954 B | 6,688,768 / 2,656,250 B | −20.6% / −39.5% | improved |
+| file after compaction / after inserts / closed | 3,919,872 / 7,835,648 / 7,835,648 B | identical | 0% | ok |
+| payload index `upsert_many` p50 / p99 | 5,908 / 9,410 | 5,806 / 8,732 | −1.7% / −7.2% | ok |
+| payload index `mark_uploading`+`mark_uploaded` p50 / p95 | 6,070 [5,918–6,177] / 7,109 | 6,642 [6,484–6,829] / 7,755 | +9.4% / +9.1% | ok (limits 10% / 15%) |
+| payload index restart p50 | 4,585 | 4,678 | +2.0% | ok |
+| payload index closed file | 10,948,608 B | 8,916,992 B | −18.6% | improved |
+
+`mark_uploading`+`mark_uploaded` is again slower in every trial (redb5 min
+6,484 µs > redb44 max 6,177 µs), now by +9.4% at p50 and +9.1% at p95. Both
+stay under their limits. The first macOS run measured +7.8%. The step is two
+durable commits dominated by `F_FULLFSYNC`, so it stays a delta to watch,
+not a regression.
+
+### SFS-733/SFS-737 churn workload (macOS rerun)
+
+| Metric | redb 4.4.0 | redb 5.0.0 | Δ | First macOS run (redb 5) |
+|---|---|---|---|---|
+| fresh database (`initial`) | 1,056,768 B | 143,360 B | −86.4% | 143,360 B |
+| per-file churn time, cycles 0–3 | 525 / 525 / 518 / 533 µs | 498 / 488 / 496 / 495 µs | −4% to −7% | 493 / 471 / 490 / 476 µs |
+| file at cycles 0–3 | 2,109,440 / 4,214,784 / 8,425,472 / 8,425,472 B | 2,232,320 / 4,460,544 / 8,916,992 / 8,916,992 B | +5.8% | 8,916,992 B at cycle 3 |
+| fragmented bytes, cycles 0 / 2 / 3 | 339,500 / 3,051,491 / 1,179,597 | 462,380 / 3,538,915 / 1,785,805 | +36% / +16% / +51% | candidate → accepted, as before |
+| Balanced compaction duration | 160 ms [87–191] | 170 ms [156–192] | +6.4% | 189 ms |
+| file and fragmented bytes after compaction | 7,110,656 / 261,245 B | 7,110,656 / 261,245 B (3 of 6 trials) | 0% | same values (1 of 6 trials) |
+| file after 2,000 `set_attr` writes and close / after dirty reopen | 14,209,024 B | identical | 0% | 14,209,024 B |
+| dirty reopen | 6.4 ms | 6.9 ms | +9.0% | 6.1 ms |
+| lookup+getattr p50 | 2.7 µs | 2.5 µs | −7.4% | 2.6 µs |
+| `set_attr` p50 / p95 / p99 | 20.1 / 25.5 / 34.0 µs | 20.5 / 25.8 / 32.1 µs | +2.2% / +1.0% / −5.7% | 21.4 / 29.5 / 33.7 µs |
+| process wall time | 2.46 s | 2.34 s | −5.1% | — |
+
+Every size matches the first macOS run byte for byte. The fragmented-bytes
+candidate is the same accepted item 1 under "Candidate regressions". The
+`set_attr` p95 candidate of the first run did not come back (+1.0%). Page
+statistics are missing in some redb 5 trials after compaction (3 of 6) and
+at cycle 1 (1 of 6). That is the known best-effort `try_lock` timing of
+item 3, now also hitting one cycle checkpoint. The values that are present
+match. Balanced vs Maximum compaction gave the same bytes as before (1,716,224
+against 1,785,856 B reclaimed, +4.1%), so the Balanced decision stands.
+
+No unexplained regression above the declared limits remains on macOS.
+
+### Mounted macFUSE latency (SFS-1146, macOS)
+
+Same host, 2026-12-01, macFUSE 5.5.0 with the default legacy backend.
+`studiofs bench <mount> --report <file>` ran against the published v0.2.5
+macOS binary (SHA-256
+`ce0cf7162ac776242e63eaf6c5599257b226d37d7890384edb94e292aad3fbd9`) and the
+0.2.6 candidate built from a clean `ddc0f40a` (`studiofs 0.2.6-dev.12`,
+SHA-256 `a38b2e1689abb3bdeb38c256724f0713922130b22e8ac14d58cf4ff45c8fd3a1`).
+Each trial used a new volume in a local Compose RustFS and PostgreSQL
+(disposable schema; Docker runs in the OrbStack VM), a fresh client root and
+a fresh `--cache-dir` on the external APFS volume, then `init`, `mount`,
+`bench`, `umount` and `destroy` with the binary under test. Two rounds
+alternated 0.2.5, 0.2.6 / 0.2.6, 0.2.5 / 0.2.5, 0.2.6. All twelve runs and
+`destroy` calls exited 0. Each bench wrote 1,000 small files, 80 medium files
+and one 4.2 GB file, and took 91–142 s. Reports:
+`target/sfs-1146/upgrade/{bench,bench2}/<version>-<trial>/bench.json`.
+
+Medians of six trials, with the p99 ranges:
+
+| Phase (ms) | 0.2.5 p50 / p95 / p99 | 0.2.6 p50 / p95 / p99 | Δ p95 / p99 | 0.2.5 p99 range | 0.2.6 p99 range |
+|---|---|---|---|---|---|
+| stat (1,000 files) | 0.0559 / 0.0651 / 0.0777 | 0.0554 / 0.0666 / 0.0792 | +2% / +2% | 0.0688–0.0871 | 0.0700–0.107 |
+| small-file write (1,000) | 38.3 / 143 / 207 | 37.8 / 146 / 214 | +2% / +3% | 109–220 | 199–226 |
+| medium-file write (80) | 41.8 / 139 / 196 | 44.2 / 137 / 184 | −1% / −6% | 74.3–249 | 137–200 |
+| read during upload (1,081) | 3.71 / 13.0 / 16.0 | 3.67 / 12.9 / 15.7 | −1% / −2% | 15.7–16.1 | 15.6–16.3 |
+| first read (1,081) | 3.13 / 3.82 / 4.22 | 3.11 / 3.81 / 4.35 | 0% / +3% | 3.91–6.88 | 4.01–15.3 |
+| hot read (1,081) | 3.18 / 8.43 / 9.76 | 3.14 / 3.85 / 4.37 | −54% / −55% | 3.91–16.0 | 3.88–15.8 |
+| pseudo-random read (1,081) | 3.18 / 3.93 / 4.74 | 3.18 / 3.81 / 4.10 | −3% / −13% | 4.13–15.3 | 3.93–16.2 |
+| sequential medium read (80) | 3.81 / 4.06 / 4.14 | 3.77 / 4.14 / 4.26 | +2% / +3% | 3.97–4.66 | 4.05–5.01 |
+
+All p99 ranges overlap. The read tails are bimodal on this host: a trial's
+read p99 is either near 4 ms or near 16 ms, for both binaries. The hot-read
+median moved only because three 0.2.5 trials and one 0.2.6 trial fell into
+the slow mode, so it is not an improvement claim. The small-file write p99
+of 0.2.5 had one low trial (109 ms); without it, both binaries range from
+192 to 226 ms.
+
+After each bench, the payload index (`index/cache.redb`) measured
+221,184–602,112 B (median 342,016 B) for 0.2.5 and 151,552–442,368 B (median
+202,752 B) for 0.2.6, with overlapping ranges. `destroy` removes the metadata
+redb, so it was not measured after the bench.
+
+No unexplained regression above the declared limits remains on macOS.
