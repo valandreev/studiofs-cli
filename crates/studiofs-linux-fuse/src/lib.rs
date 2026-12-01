@@ -14,6 +14,7 @@ use std::sync::Arc;
 use studiofs_vfs::StudioVfs;
 use tokio::runtime::Handle;
 mod async_writes;
+mod auto_unmount;
 mod cache_policy;
 mod directory_cache;
 mod invalidation;

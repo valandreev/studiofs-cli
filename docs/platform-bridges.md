@@ -718,6 +718,26 @@ First validated target: Ubuntu 24.04+. Required release target: Rocky Linux
 9.4+ (system `fuse3-devel` is currently 3.10.x, so it uses the pre-3.12
 fallback). Rocky Linux 8.6+ remains best-effort.
 
+Linux mounts always pass `-o auto_unmount`. On `fusermount3` versions older than
+3.15.0 (including Ubuntu 24.04's 3.14.0 and Rocky Linux 9's 3.10.x), upstream
+`libfuse/libfuse#586` prevents `auto_unmount` from detaching an unprivileged
+mount that does not pass `allow_other`: setuid-root `fusermount3` probes
+`open(mountpoint, O_RDONLY)` as `euid == 0`, receives `EACCES` instead of
+`ENOTCONN`, and exits without calling `umount2`. For unprivileged mounts without
+`allow_other` on `fusermount3 < 3.15.0` (or when the version cannot be parsed),
+`studiofs-linux-fuse` spawns a minimal detached `/bin/sh` fallback watchdog in
+its own session (`setsid`) with a clean environment, `/` working directory, and
+all inherited descriptors closed. Clean `Session::drop` disarms and reaps the
+watchdog after unmounting; on `SIGKILL`, the kernel closes `/dev/fuse` before
+the watchdog's control pipe (placed at a higher descriptor), and the watchdog
+verifies the mount's `(mount_id, dev_id)` in `/proc/self/mountinfo` and that
+opening the mount point as the owning user fails before executing
+`fusermount3 -u -z -q -- <mountpoint>`. Root mounts, `--allow-other` mounts, and
+`fusermount3 >= 3.15.0` rely on native `fusermount3` `auto_unmount` without a
+fallback process. Run the focused mounted `SIGKILL` regression with:
+
+    cargo test -p studiofs-linux-fuse --test auto_unmount -- --ignored --nocapture --test-threads=1
+
 ### Requirements
 
 - Linux: libfuse3 development/runtime packages and `fusermount3`

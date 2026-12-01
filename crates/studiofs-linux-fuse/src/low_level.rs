@@ -11,6 +11,7 @@ use crate::async_writes::{
     AsyncWriteLedger, AsyncWriteMetricsSnapshot, AsyncWriteTicket, BarrierOutcome,
     DEFAULT_MAX_PENDING_BYTES, DEFAULT_MAX_PENDING_WRITES,
 };
+use crate::auto_unmount::AutoUnmountWatchdog;
 use crate::cache_policy::{
     CachePolicySelection, LinuxFuseCachePolicy, OpenCacheDecision, ReadAheadIntent, SyncReadBuffer,
     SyncReadBufferPool, SystemMemorySampler, decide_open_cache,
@@ -187,6 +188,7 @@ unsafe extern "C" {
         ops_size: libc::size_t,
         userdata: *mut c_void,
     ) -> *mut raw::FuseSession;
+    fn studiofs_linux_fuse_session_fd(session: *mut raw::FuseSession) -> c_int;
     fn studiofs_linux_fuse_session_enable_direct_io_mmap(session: *mut raw::FuseSession) -> c_int;
     #[cfg(test)]
     fn studiofs_linux_fuse_direct_io_mmap_strategy() -> c_int;
@@ -940,7 +942,28 @@ pub(crate) struct Session {
     invalidation_state: Arc<SessionInvalidationState>,
     invalidation_worker: Option<FuseInvalidationWorker>,
     invalidation_metrics_generation: Arc<AtomicU64>,
+    auto_unmount_watchdog: Option<AutoUnmountWatchdog>,
     signal_handlers_installed: bool,
+}
+
+fn spawn_auto_unmount_watchdog(
+    session: NonNull<raw::FuseSession>,
+    mount_point: &std::path::Path,
+    allow_other: bool,
+) -> Option<AutoUnmountWatchdog> {
+    // SAFETY: `session` is a live, mounted libfuse session.
+    let fuse_fd = unsafe { studiofs_linux_fuse_session_fd(session.as_ptr()) };
+    match AutoUnmountWatchdog::spawn_if_needed(fuse_fd, mount_point, allow_other) {
+        Ok(watchdog) => watchdog,
+        Err(error) => {
+            warn!(
+                mount_point = %mount_point.display(),
+                %error,
+                "failed to start Linux FUSE auto-unmount fallback watchdog"
+            );
+            None
+        }
+    }
 }
 
 impl Session {
@@ -949,7 +972,9 @@ impl Session {
         mount_point: impl AsRef<std::path::Path>,
         volume_name: impl AsRef<str>,
     ) -> io::Result<Self> {
-        let root_prime_path = mount_point.as_ref().to_path_buf();
+        let canonical_mount_point = std::fs::canonicalize(mount_point.as_ref())
+            .unwrap_or_else(|_| mount_point.as_ref().to_path_buf());
+        let root_prime_path = canonical_mount_point.clone();
         let mount_point = path_to_cstring(mount_point.as_ref())?;
         let mut args = OwnedFuseArgs::new(argv_strings(
             volume_name.as_ref(),
@@ -1011,6 +1036,8 @@ impl Session {
                     return Err(error);
                 }
             };
+            let auto_unmount_watchdog =
+                spawn_auto_unmount_watchdog(raw, &canonical_mount_point, state.allow_other);
             state
                 .vfs
                 .set_kernel_invalidator(Arc::new(LinuxFuseKernelInvalidator {
@@ -1023,6 +1050,7 @@ impl Session {
                 invalidation_state,
                 invalidation_worker: Some(invalidation_worker),
                 invalidation_metrics_generation,
+                auto_unmount_watchdog,
                 signal_handlers_installed: false,
             };
             Ok(session)
@@ -1054,6 +1082,8 @@ impl Session {
         mount_point: impl AsRef<std::path::Path>,
         volume_name: impl AsRef<str>,
     ) -> io::Result<Self> {
+        let canonical_mount_point = std::fs::canonicalize(mount_point.as_ref())
+            .unwrap_or_else(|_| mount_point.as_ref().to_path_buf());
         let mount_point = path_to_cstring(mount_point.as_ref())?;
         let mut args = OwnedFuseArgs::new(argv_strings(volume_name.as_ref(), false, false))?;
         // SAFETY: the C shim returns a static ops table. Userdata is null for
@@ -1071,12 +1101,15 @@ impl Session {
         // SAFETY: `raw` is a live libfuse session and `mount_point` is valid.
         let mount_result = unsafe { raw::fuse_session_mount(raw.as_ptr(), mount_point.as_ptr()) };
         if mount_result == 0 {
+            let auto_unmount_watchdog =
+                spawn_auto_unmount_watchdog(raw, &canonical_mount_point, false);
             Ok(Self {
                 raw,
                 state: None,
                 invalidation_state: Arc::new(SessionInvalidationState::new()),
                 invalidation_worker: None,
                 invalidation_metrics_generation: Arc::new(AtomicU64::new(0)),
+                auto_unmount_watchdog,
                 signal_handlers_installed: false,
             })
         } else {
@@ -4151,6 +4184,9 @@ impl Drop for Session {
             );
         }
         self.detach_raw_session();
+        if let Some(mut watchdog) = self.auto_unmount_watchdog.take() {
+            watchdog.disarm_and_reap();
+        }
         if !writes_drained || !invalidations_idle {
             if let Some(worker) = self.invalidation_worker.take() {
                 std::mem::forget(worker);
@@ -6095,6 +6131,7 @@ mod tests {
             invalidation_state: Arc::new(super::SessionInvalidationState::new()),
             invalidation_worker: None,
             invalidation_metrics_generation: Arc::new(super::AtomicU64::new(0)),
+            auto_unmount_watchdog: None,
             signal_handlers_installed: false,
         });
         let stopped = exited_rx.recv_timeout(Duration::from_secs(2));
@@ -6143,6 +6180,7 @@ mod tests {
             invalidation_state: Arc::new(super::SessionInvalidationState::new()),
             invalidation_worker: None,
             invalidation_metrics_generation: Arc::new(super::AtomicU64::new(0)),
+            auto_unmount_watchdog: None,
             signal_handlers_installed: false,
         });
 
