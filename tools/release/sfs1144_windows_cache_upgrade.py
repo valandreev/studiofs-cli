@@ -1,4 +1,4 @@
-"""SFS-1144/SFS-1145: upgrade a stopped 0.2.5 cache to 0.2.6 on WinFSP or Linux FUSE, then roll back.
+"""SFS-1144/1145/1146: upgrade a stopped 0.2.5 cache to 0.2.6 on WinFSP, Linux FUSE or macFUSE, then roll back.
 
 Usage (repository root, `.env` present):
 
@@ -7,7 +7,9 @@ Usage (repository root, `.env` present):
 
 On Linux (SFS-1145) mount points are directories under the run directory, artifacts go to
 target/sfs-1145/upgrade/<run-id>/ and the schema is `sfs1145_<run-id>`; Linux needs libfuse3
-(`fusermount3`) instead of WinFSP. Process environment variables also override the `.env`
+(`fusermount3`) instead of WinFSP. macOS (SFS-1146) works the same way with macFUSE, under
+target/sfs-1146/ and schema `sfs1146_<run-id>`; mount state comes from `/sbin/mount` and
+residual handles from `lsof`. Process environment variables also override the `.env`
 S3 endpoint and bucket, so a run can target disposable local services.
 
 Uses the `.env` RustFS bucket and PostgreSQL, isolated in schema `sfs1144_<run-id>`,
@@ -24,7 +26,7 @@ child's command line to local processes that may query it; use test credentials.
      `status --verbose`); 0.2.6 probes must leave the redb files byte-identical.
   3. 0.2.6 mounts the same cache (upgrade): reads every earlier file, then
      busy-database rejection of a second mount by 0.2.6 and by 0.2.5.
-  4. 0.2.6 writes through FILE_FLAG_WRITE_THROUGH handles (Linux: write + fsync), then is killed
+  4. 0.2.6 writes through FILE_FLAG_WRITE_THROUGH handles (Linux, macOS: write + fsync), then is killed
      (unclean stop); 0.2.6 restarts on the same cache and must read every
      write-through file; unsynced changes may be lost but never torn; clean stop.
   5. Rollback: 0.2.5 mounts the same cache, reads, writes, deletes, and a second
@@ -33,9 +35,9 @@ child's command line to local processes that may query it; use test credentials.
 
 After every clean stop: the mount process exits 0, the drive letter (Linux: mount) is gone, and every
 file under the client root and cache directory opens with share mode 0 (Linux: no process has it
-open in /proc/*/fd), so no residual handles remain. No silent
-reset: 0.2.6 reads every file while unpublished events > 0, and they later drain
-to 0; the redb files also keep their NTFS file ID and creation time (Linux: device and inode).
+open in /proc/*/fd; macOS: `lsof` lists no open file), so no residual handles remain. No silent
+reset: 0.2.6 reads every file while unpublished events or pending uploads > 0, and both later
+drain to 0; the redb files also keep their NTFS file ID and creation time (Linux, macOS: device and inode).
 Artifacts: target/sfs-1144/upgrade/<run-id>/ (`results.json`, per-step logs).
 """
 
@@ -53,8 +55,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LINUX = sys.platform.startswith("linux")
-TAG = "sfs1145" if LINUX else "sfs1144"
-EXE = "" if LINUX else ".exe"
+MACOS = sys.platform == "darwin"
+POSIX = LINUX or MACOS
+TAG = "sfs1145" if LINUX else "sfs1146" if MACOS else "sfs1144"
+EXE = "" if POSIX else ".exe"
 MOUNT_TIMEOUT_S = 120
 BUSY_TIMEOUT_S = 60
 CREDENTIAL_KEYS = ("STUDIOFS_S3_ACCESS_KEY", "STUDIOFS_S3_SECRET_KEY", "STUDIOFS_TEST_PG_DSN")
@@ -127,11 +131,11 @@ def sha(data):
 
 
 def mount_point(run, letter, vol):
-    """The Windows drive letter, or `mnt-<letter>/<vol>` under the run directory on Linux.
+    """The Windows drive letter, or `mnt-<letter>/<vol>` under the run directory on Linux and macOS.
 
-    `studiofs mount` on Linux mounts at `<mount point>/<vol>` unless the path already ends with `<vol>`.
+    `studiofs mount` there mounts at `<mount point>/<vol>` unless the path already ends with `<vol>`.
     """
-    if not LINUX:
+    if not POSIX:
         return letter
     path = run.out / f"mnt-{letter[0].lower()}" / vol
     path.mkdir(parents=True, exist_ok=True)
@@ -139,10 +143,15 @@ def mount_point(run, letter, vol):
 
 
 def mount_root(drive):
-    return Path(drive) if LINUX else Path(drive + "\\")
+    return Path(drive) if POSIX else Path(drive + "\\")
 
 
 def mounted(drive):
+    if MACOS:
+        # The mount table, as the e2e runner probes it: a stat of a stale macFUSE mount can block.
+        r = run_bounded(["/sbin/mount"], "mount table", 30)
+        return any(m and m.group(1) == str(drive)
+                   for m in (re.fullmatch(r".+? on (.+) \([^()]*\)", line) for line in r.stdout.splitlines()))
     if not LINUX:
         return os.path.exists(drive + "\\")
     # mountinfo octal-escapes space, tab, newline and backslash (e.g. "\040").
@@ -152,7 +161,17 @@ def mounted(drive):
 
 
 def open_paths_under(d):
-    """Paths under `d` that any visible process holds open (the Linux counterpart of share mode 0)."""
+    """Paths under `d` that any visible process holds open (the POSIX counterpart of share mode 0)."""
+    if MACOS:
+        # lsof exits 1 when it finds nothing; -F pn prints "p<pid>" then one "n<path>" per open file.
+        r = run_bounded(["lsof", "-n", "-P", "-F", "pn", "+D", str(d)], "lsof", 120)
+        held, pid = [], None
+        for line in r.stdout.splitlines():
+            if line.startswith("p"):
+                pid = line[1:]
+            elif line.startswith("n") and line[1:].startswith(f"{d}/"):
+                held.append(f"{line[1:]} (pid {pid})")
+        return held
     held = []
     for fd in Path("/proc").glob("[0-9]*/fd/*"):
         try:
@@ -234,7 +253,7 @@ class Client:
     def path(self, rel):
         return mount_root(self.drive) / rel
 
-    def mount(self, ver, vol, extra=()):
+    def mount(self, ver, vol, extra=(), write_probe=True):
         self.step += 1
         log = open(self.dir / f"mount{self.step}.{ver}.log", "w", encoding="utf-8")
         self.proc = subprocess.Popen(
@@ -250,9 +269,12 @@ class Client:
                 time.sleep(0.25)  # a Linux mount point directory is writable before the mount
                 continue
             try:
-                probe.write_bytes(b"probe")
-                probe.unlink()
-                self.run.say(f"{self.label}: {ver} mounted on {self.drive} and writable")
+                if write_probe:
+                    probe.write_bytes(b"probe")
+                    probe.unlink()
+                else:
+                    os.listdir(self.path(""))  # readiness without journaling new local events
+                self.run.say(f"{self.label}: {ver} mounted on {self.drive} and {'writable' if write_probe else 'listable'}")
                 return
             except OSError:
                 time.sleep(0.25)  # bounded poll of observable state, not coordination
@@ -296,14 +318,23 @@ class Client:
             # SIGKILL leaves the FUSE mount stale (ENOTCONN); detach it lazily, as the e2e runner does.
             self.run.say(f"{self.label}: {self.drive} stale after kill; fusermount3 -u -z")
             subprocess.run(["fusermount3", "-u", "-z", self.drive], capture_output=True, timeout=60)
+        # macOS: force-unmount a mount left behind, with the e2e runner's bounded fallbacks.
+        for cmd in (["umount", "-f"], ["umount"], ["diskutil", "unmount", "force"]) if MACOS else ():
+            if not mounted(self.drive):
+                break
+            self.run.say(f"{self.label}: {self.drive} still mounted after kill; {' '.join(cmd)}")
+            try:
+                subprocess.run([*cmd, self.drive], capture_output=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                pass
         self.run.check(f"{self.label} {ver} drive {self.drive} removed after kill", self.wait_drive_gone())
 
     def no_residual_handles(self, ver):
         # Share mode 0 fails with a sharing violation while any other handle to the file is open,
         # whatever share flags that handle allowed (a rename would pass FILE_SHARE_DELETE handles).
         for d in (self.root, self.cache):
-            busy = open_paths_under(d) if LINUX else []
-            for p in sorted(p for p in d.rglob("*") if p.is_file() and not LINUX):
+            busy = open_paths_under(d) if POSIX else []
+            for p in sorted(p for p in d.rglob("*") if p.is_file() and not POSIX):
                 try:
                     close_handle(open_exclusive(p))
                 except OSError as e:
@@ -317,8 +348,9 @@ class Client:
 
     def identities(self, vol):
         # NTFS file ID plus creation time; tunneling can carry creation time over to a recreated file.
-        # Linux os.stat has no birth time and ctime moves on every write, so use device and inode.
-        return {str(p.relative_to(self.dir)): (st.st_dev, st.st_ino) if LINUX
+        # Linux os.stat has no birth time and ctime moves on every write, so use device and inode
+        # there and on macOS.
+        return {str(p.relative_to(self.dir)): (st.st_dev, st.st_ino) if POSIX
                 else (st.st_ino, getattr(st, "st_birthtime_ns", st.st_ctime_ns))
                 for p in self.redb_files(vol) for st in (os.stat(p),)}
 
@@ -342,6 +374,10 @@ class Client:
                                before == after, fatal=fatal)
                 self.run.check(f"{self.label} {v} {cmd} after {ver} step {self.step} exits 0", code == 0,
                                out.strip().splitlines()[-1] if code and out.strip() else "", fatal=fatal)
+                if cmd == "status":
+                    # Payload uploads still queued in the cache; their slice events publish after upload.
+                    m = re.search(r"Pending uploads:\s+(\d+)", out)
+                    reports[f"pending_uploads.{v}"] = m and int(m.group(1))
                 if cmd == "compatibility":
                     m = re.search(r"Unpublished events: (\d+)", out)
                     reports[f"unpublished.{v}"] = m and int(m.group(1))
@@ -415,8 +451,8 @@ def write_through(path, data):
 def write(c, rel, data, durable=False):
     p = c.path(rel)
     p.parent.mkdir(parents=True, exist_ok=True)
-    if durable and LINUX:
-        # Linux FUSE fsync is the strict local durability barrier (docs/platform-bridges.md).
+    if durable and POSIX:
+        # Linux FUSE and macFUSE fsync is the strict local durability barrier (docs/platform-bridges.md).
         with open(p, "wb") as f:
             f.write(data)
             f.flush()
@@ -492,7 +528,9 @@ def sequence(run, keep):
         ids = c.identities(vol)
         run.check("0.2.5 cache has a metadata redb and a payload index", len(ids) >= 2, str(ids))
         r = c.stopped_reports("old", vol)
-        run.check("0.2.5 stop left unpublished events to hand over", (r["unpublished.new"] or 0) > 0, str(r))
+        # A fast local store can publish every event before the stop; queued uploads are then the hand-over.
+        run.check("0.2.5 stop left unpublished events or pending uploads to hand over",
+                  (r["unpublished.new"] or 0) > 0 or (r["pending_uploads.new"] or 0) > 0, str(r))
 
         # 2. 0.2.6 upgrades the stopped 0.2.5 cache in place.
         c.mount("new", vol, ["--upload-limit", "2"])
@@ -553,7 +591,18 @@ def sequence(run, keep):
         fresh.umount("new")
         c.umount("new")
         r = c.stopped_reports("new", vol)
-        run.check("pending work drained after the drain pass", r.get("unpublished.new") == 0, str(r))
+        # A clean stop does not wait for remote publication, so the readiness probe's own events from
+        # the drain mount can still be pending (seen on macOS). A 0.2.6 mount without that probe
+        # publishes them at startup.
+        for _ in range(3):
+            if r.get("unpublished.new") == 0 and r.get("pending_uploads.new") == 0:
+                break
+            run.say(f"client: work still pending after a clean stop {r}; one more 0.2.6 mount")
+            c.mount("new", vol, write_probe=False)
+            c.umount("new")
+            r = c.stopped_reports("new", vol)
+        run.check("pending work drained after the drain pass",
+                  r.get("unpublished.new") == 0 and r.get("pending_uploads.new") == 0, str(r))
         run.check("redb files keep their identity through the whole run", c.identities(vol) == ids)
     finally:
         for cl in (c, fresh):
@@ -569,8 +618,8 @@ def main():
     parser.add_argument("--candidate", default=str(ROOT / f"target/release/studiofs{EXE}"))
     parser.add_argument("--keep-volume", action="store_true", help="skip `destroy` at the end")
     args = parser.parse_args()
-    if sys.platform != "win32" and not LINUX:
-        sys.exit("this driver mounts WinFSP drive letters or Linux FUSE directories only")
+    if sys.platform != "win32" and not POSIX:
+        sys.exit("this driver mounts WinFSP drive letters or Linux FUSE and macFUSE directories only")
 
     compat = load_compat_matrix()
     old = compat.ensure_published_binary(ROOT, compat.V025_TAG, None, False)
@@ -580,7 +629,7 @@ def main():
     bin_dir.mkdir(parents=True, exist_ok=True)
     # Copies keep the candidate under test fixed even if target/release is rebuilt meanwhile.
     bins = {"old": bin_dir / f"studiofs-0.2.5{EXE}", "new": bin_dir / f"studiofs-0.2.6{EXE}"}
-    shutil.copy2(old, bins["old"])  # copy2 keeps the executable bit on Linux
+    shutil.copy2(old, bins["old"])  # copy2 keeps the executable bit on Linux and macOS
     shutil.copy2(args.candidate, bins["new"])
     run = Run(args.run_id, bins)
     identity = {k: {"path": str(p), "sha256": sha(p.read_bytes())} for k, p in bins.items()}

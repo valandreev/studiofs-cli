@@ -1,6 +1,6 @@
-"""SFS-1144/SFS-1145: mounted WinFSP or Linux FUSE `studiofs bench`, v0.2.5 against the 0.2.6 candidate.
+"""SFS-1144/1145/1146: mounted WinFSP, Linux FUSE or macFUSE `studiofs bench`, v0.2.5 against the 0.2.6 candidate.
 
-Usage (Windows or Linux, repository root, `.env` present), after an upgrade run has copied both binaries:
+Usage (Windows, Linux or macOS, repository root, `.env` present), after an upgrade run has copied both binaries:
 
     py -3 tools/release/sfs1144_mounted_bench.py bench --bin-dir target/sfs-1144/upgrade/r5/bin
     python3 tools/release/sfs1144_mounted_bench.py bench --bin-dir target/sfs-1145/upgrade/r1/bin
@@ -10,7 +10,7 @@ inits a new volume in the `.env` RustFS bucket and PostgreSQL (schema `sfs1144_<
 the end) with a fresh client root and `--cache-dir`, then mounts, benches, unmounts and destroys it
 with the binary under test. Prerequisites, credential overrides and log redaction are those of
 `sfs1144_windows_cache_upgrade.py`, including S3 keys and DSN in `init` argv. Exits 1 if any `destroy`
-fails. Reports: target/sfs-1144/upgrade/<run-id>/<ver>-<trial>/bench.json (Linux: target/sfs-1145/...).
+fails. Reports: target/sfs-1144/upgrade/<run-id>/<ver>-<trial>/bench.json (Linux: target/sfs-1145/..., macOS: target/sfs-1146/...).
 """
 
 import argparse
@@ -29,8 +29,8 @@ def main():
     parser.add_argument("--bin-dir", required=True, type=Path,
                         help="directory holding studiofs-0.2.5[.exe] and studiofs-0.2.6[.exe] from an upgrade run")
     args = parser.parse_args()
-    if sys.platform != "win32" and not u.LINUX:
-        sys.exit("this driver mounts WinFSP drive letters or Linux FUSE directories only")
+    if sys.platform != "win32" and not u.POSIX:
+        sys.exit("this driver mounts WinFSP drive letters or Linux FUSE and macFUSE directories only")
     bins = {"old": args.bin_dir / f"studiofs-0.2.5{u.EXE}", "new": args.bin_dir / f"studiofs-0.2.6{u.EXE}"}
     run = u.Run(args.run_id, bins)
     env = run.env
