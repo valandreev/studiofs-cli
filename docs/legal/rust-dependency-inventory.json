@@ -4,7 +4,7 @@
   "inputs": {
     "lockfile": {
       "path": "Cargo.lock",
-      "sha256": "ad0eb4973cf60fb9d906e5720c18a9c2ef344a72c88827183a0570969506268b",
+      "sha256": "4d47fa6345779d67c464b2267df4fce38252bd2fb9ef2292169331910118a649",
       "sha256_input": "LF-normalized bytes"
     },
     "metadata_snapshot": {
@@ -15,22 +15,22 @@
     "windows-x86_64": {
       "triple": "x86_64-pc-windows-msvc",
       "selection_source": "cargo tree -e normal,build package set and features; roles propagated through target-filtered metadata restricted to that set",
-      "package_count": 357
+      "package_count": 355
     },
     "linux-x86_64": {
       "triple": "x86_64-unknown-linux-gnu",
       "selection_source": "cargo tree -e normal,build package set and features; roles propagated through target-filtered metadata restricted to that set",
-      "package_count": 397
+      "package_count": 398
     },
     "macos-aarch64": {
       "triple": "aarch64-apple-darwin",
       "selection_source": "cargo tree -e normal,build package set and features; roles propagated through target-filtered metadata restricted to that set",
-      "package_count": 392
+      "package_count": 393
     }
   },
   "package_counts": {
-    "lock_rows": 685,
-    "registry_third_party": 673,
+    "lock_rows": 683,
+    "registry_third_party": 671,
     "workspace": 12
   },
   "packages": [
@@ -858,14 +858,6 @@
         }
       ],
       "targets": {
-        "windows-x86_64": {
-          "roles": [
-            "runtime"
-          ],
-          "enabled_features": [
-            "alloc"
-          ]
-        },
         "linux-x86_64": {
           "roles": [
             "host-build",
@@ -1961,6 +1953,19 @@
       "target_scope_classification": "selected-for-studiofs-target",
       "nonproduction_scope_hints": [],
       "resolved_incoming_dependency_edges": [
+        {
+          "from": {
+            "name": "aws-sdk-s3",
+            "version": "1.163.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
         {
           "from": {
             "name": "ksni",
@@ -3699,22 +3704,22 @@
     },
     {
       "name": "aws-credential-types",
-      "version": "1.2.13",
+      "version": "1.3.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "6d203b0bf2626dcba8665f5cd0871d7c2c0930223d6b6be9097592fea21242d0",
+      "checksum": "576e8da35751dc85409ec1cd15999f692c277a1fbe9336780fe6f15e49dd637d",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-credential-types@1.2.13/Cargo.toml",
-        "sha256": "d48bf1e412dc3e679d024431bbcedde897d00fe61393565723b08233e47654db"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-credential-types@1.3.1/Cargo.toml",
+        "sha256": "193b7f3c92ba54b5f758860a1249941e15f6b40e27e5074c90219bd12220805c"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "d48bf1e412dc3e679d024431bbcedde897d00fe61393565723b08233e47654db",
-          "archive_member_sha256": "d48bf1e412dc3e679d024431bbcedde897d00fe61393565723b08233e47654db",
+          "sha256": "193b7f3c92ba54b5f758860a1249941e15f6b40e27e5074c90219bd12220805c",
+          "archive_member_sha256": "193b7f3c92ba54b5f758860a1249941e15f6b40e27e5074c90219bd12220805c",
           "archive_member_status": "verified"
         },
         {
@@ -3726,8 +3731,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-credential-types-1.2.13.crate",
-        "sha256": "6d203b0bf2626dcba8665f5cd0871d7c2c0930223d6b6be9097592fea21242d0"
+        "path": "registry/cache/crates-io/aws-credential-types-1.3.1.crate",
+        "sha256": "576e8da35751dc85409ec1cd15999f692c277a1fbe9336780fe6f15e49dd637d"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -3739,7 +3744,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -3752,7 +3757,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -3765,7 +3770,7 @@
         {
           "from": {
             "name": "aws-sigv4",
-            "version": "1.4.1",
+            "version": "1.6.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -3778,7 +3783,7 @@
         {
           "from": {
             "name": "aws-types",
-            "version": "1.3.13",
+            "version": "1.7.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -3928,22 +3933,22 @@
     },
     {
       "name": "aws-runtime",
-      "version": "1.7.1",
+      "version": "1.10.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "ede2ddc593e6c8acc6ce3358c28d6677a6dc49b65ba4b37a2befe14a11297e75",
+      "checksum": "de8930c11353c72ae54aa24dc94d692df74d59814839cbaf8069d63dbcb4c519",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-runtime@1.7.1/Cargo.toml",
-        "sha256": "0b4f5d4255b694789caade2e3a32d53f09f47df40e45c0247fc8432921f66054"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-runtime@1.10.4/Cargo.toml",
+        "sha256": "e8ea7bf102d24d40f39fd32dd8e432ffb4b8534bde729e0ced76861ec8f4c81c"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "0b4f5d4255b694789caade2e3a32d53f09f47df40e45c0247fc8432921f66054",
-          "archive_member_sha256": "0b4f5d4255b694789caade2e3a32d53f09f47df40e45c0247fc8432921f66054",
+          "sha256": "e8ea7bf102d24d40f39fd32dd8e432ffb4b8534bde729e0ced76861ec8f4c81c",
+          "archive_member_sha256": "e8ea7bf102d24d40f39fd32dd8e432ffb4b8534bde729e0ced76861ec8f4c81c",
           "archive_member_status": "verified"
         },
         {
@@ -3955,8 +3960,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-runtime-1.7.1.crate",
-        "sha256": "ede2ddc593e6c8acc6ce3358c28d6677a6dc49b65ba4b37a2befe14a11297e75"
+        "path": "registry/cache/crates-io/aws-runtime-1.10.4.crate",
+        "sha256": "de8930c11353c72ae54aa24dc94d692df74d59814839cbaf8069d63dbcb4c519"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -3968,7 +3973,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -3983,22 +3988,22 @@
     },
     {
       "name": "aws-sdk-s3",
-      "version": "1.124.0",
+      "version": "1.163.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "744c09d75dfec039a05cf8e117c995ded3b0baffa6eb83f3ed7075a01d8d8947",
+      "checksum": "e9765cbe48081570df401ebc65cae8a9e32912fac5f4cf3c6bdb2547b8ecb62c",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/awslabs/aws-sdk-rust",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-sdk-s3@1.124.0/Cargo.toml",
-        "sha256": "9b15c7afc000a2615df6047c6ac045648ec0b701db51c2721fcdba8723e0dab7"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-sdk-s3@1.163.0/Cargo.toml",
+        "sha256": "4ec96bcfdc9f265511e0db24d3777bca9b79f14a1e05ec00ae13e52a698b6f3b"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "9b15c7afc000a2615df6047c6ac045648ec0b701db51c2721fcdba8723e0dab7",
-          "archive_member_sha256": "9b15c7afc000a2615df6047c6ac045648ec0b701db51c2721fcdba8723e0dab7",
+          "sha256": "4ec96bcfdc9f265511e0db24d3777bca9b79f14a1e05ec00ae13e52a698b6f3b",
+          "archive_member_sha256": "4ec96bcfdc9f265511e0db24d3777bca9b79f14a1e05ec00ae13e52a698b6f3b",
           "archive_member_status": "verified"
         },
         {
@@ -4016,8 +4021,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-sdk-s3-1.124.0.crate",
-        "sha256": "744c09d75dfec039a05cf8e117c995ded3b0baffa6eb83f3ed7075a01d8d8947"
+        "path": "registry/cache/crates-io/aws-sdk-s3-1.163.0.crate",
+        "sha256": "e9765cbe48081570df401ebc65cae8a9e32912fac5f4cf3c6bdb2547b8ecb62c"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -4061,22 +4066,22 @@
     },
     {
       "name": "aws-sigv4",
-      "version": "1.4.1",
+      "version": "1.6.6",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "37411f8e0f4bea0c3ca0958ce7f18f6439db24d555dbd809787262cd00926aa9",
+      "checksum": "6c5aa04c533733a77879294f1854c27b3715cc50ea71756d1f6a958702b1a9fb",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-sigv4@1.4.1/Cargo.toml",
-        "sha256": "e83fd8f9a77db7b053607a5d2c3a247f2527ccbafbd93bf502cd310822f08fec"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-sigv4@1.6.6/Cargo.toml",
+        "sha256": "461bdaa5f227de482f911bf7a80b63ff3e013200e804b448013265b5d1071483"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "e83fd8f9a77db7b053607a5d2c3a247f2527ccbafbd93bf502cd310822f08fec",
-          "archive_member_sha256": "e83fd8f9a77db7b053607a5d2c3a247f2527ccbafbd93bf502cd310822f08fec",
+          "sha256": "461bdaa5f227de482f911bf7a80b63ff3e013200e804b448013265b5d1071483",
+          "archive_member_sha256": "461bdaa5f227de482f911bf7a80b63ff3e013200e804b448013265b5d1071483",
           "archive_member_status": "verified"
         },
         {
@@ -4088,8 +4093,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-sigv4-1.4.1.crate",
-        "sha256": "37411f8e0f4bea0c3ca0958ce7f18f6439db24d555dbd809787262cd00926aa9"
+        "path": "registry/cache/crates-io/aws-sigv4-1.6.6.crate",
+        "sha256": "6c5aa04c533733a77879294f1854c27b3715cc50ea71756d1f6a958702b1a9fb"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -4101,7 +4106,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4114,7 +4119,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4129,22 +4134,22 @@
     },
     {
       "name": "aws-smithy-async",
-      "version": "1.2.14",
+      "version": "1.3.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "2ffcaf626bdda484571968400c326a244598634dc75fd451325a54ad1a59acfc",
+      "checksum": "de681a9df7ff79823b759ee17061076ec049cd61a8fa28ece4293d89c9f6964e",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-async@1.2.14/Cargo.toml",
-        "sha256": "648b1689e15380148666b999a7d09be0b2b737406fed7bfc542c6700b0e3b646"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-async@1.3.1/Cargo.toml",
+        "sha256": "39d8eafd7793f7825a06318fa42e2788c30d1aae2736772ad5176b230bb065d4"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "648b1689e15380148666b999a7d09be0b2b737406fed7bfc542c6700b0e3b646",
-          "archive_member_sha256": "648b1689e15380148666b999a7d09be0b2b737406fed7bfc542c6700b0e3b646",
+          "sha256": "39d8eafd7793f7825a06318fa42e2788c30d1aae2736772ad5176b230bb065d4",
+          "archive_member_sha256": "39d8eafd7793f7825a06318fa42e2788c30d1aae2736772ad5176b230bb065d4",
           "archive_member_status": "verified"
         },
         {
@@ -4156,8 +4161,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-smithy-async-1.2.14.crate",
-        "sha256": "2ffcaf626bdda484571968400c326a244598634dc75fd451325a54ad1a59acfc"
+        "path": "registry/cache/crates-io/aws-smithy-async-1.3.1.crate",
+        "sha256": "de681a9df7ff79823b759ee17061076ec049cd61a8fa28ece4293d89c9f6964e"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -4169,7 +4174,7 @@
         {
           "from": {
             "name": "aws-credential-types",
-            "version": "1.2.13",
+            "version": "1.3.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4182,7 +4187,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4195,7 +4200,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4221,7 +4226,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime",
-            "version": "1.10.2",
+            "version": "1.16.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4234,7 +4239,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime-api",
-            "version": "1.12.3",
+            "version": "1.22.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4247,7 +4252,7 @@
         {
           "from": {
             "name": "aws-types",
-            "version": "1.3.13",
+            "version": "1.7.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4262,22 +4267,22 @@
     },
     {
       "name": "aws-smithy-checksums",
-      "version": "0.64.5",
+      "version": "0.65.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "180dddf5ef0f52a2f99e2fada10e16ea610e507ef6148a42bdc4d5867596aa00",
+      "checksum": "ab2f2d12a431aab3703d55277278bad45f02208569b11506220b95fdc1ef0507",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-checksums@0.64.5/Cargo.toml",
-        "sha256": "af7909f87d13a5f2f4d08d93be829b60e5ba69de45dfedcca5387a3aac52bae6"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-checksums@0.65.1/Cargo.toml",
+        "sha256": "2d53051165f75f415ebe67bfbc692e11b7f144a7718b4485532d4a2502547a2c"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "af7909f87d13a5f2f4d08d93be829b60e5ba69de45dfedcca5387a3aac52bae6",
-          "archive_member_sha256": "af7909f87d13a5f2f4d08d93be829b60e5ba69de45dfedcca5387a3aac52bae6",
+          "sha256": "2d53051165f75f415ebe67bfbc692e11b7f144a7718b4485532d4a2502547a2c",
+          "archive_member_sha256": "2d53051165f75f415ebe67bfbc692e11b7f144a7718b4485532d4a2502547a2c",
           "archive_member_status": "verified"
         },
         {
@@ -4289,8 +4294,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-smithy-checksums-0.64.5.crate",
-        "sha256": "180dddf5ef0f52a2f99e2fada10e16ea610e507ef6148a42bdc4d5867596aa00"
+        "path": "registry/cache/crates-io/aws-smithy-checksums-0.65.1.crate",
+        "sha256": "ab2f2d12a431aab3703d55277278bad45f02208569b11506220b95fdc1ef0507"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -4302,7 +4307,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4317,22 +4322,22 @@
     },
     {
       "name": "aws-smithy-eventstream",
-      "version": "0.60.19",
+      "version": "0.61.6",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "1c0b3e587fbaa5d7f7e870544508af8ce82ea47cd30376e69e1e37c4ac746f79",
+      "checksum": "14c8a643d0e114cae39e45415e3225793a6396698b7779a0c9e3ede731d8fc71",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-eventstream@0.60.19/Cargo.toml",
-        "sha256": "479be3cf8a5841b5d2eee3693f0e0bbf3847e62bc75bfb0da2f204d02f3a769c"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-eventstream@0.61.6/Cargo.toml",
+        "sha256": "6eea13d1fb70da4c45eac53754f11ddb9f0f4715d2922cba8e7fe43c36244d56"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "479be3cf8a5841b5d2eee3693f0e0bbf3847e62bc75bfb0da2f204d02f3a769c",
-          "archive_member_sha256": "479be3cf8a5841b5d2eee3693f0e0bbf3847e62bc75bfb0da2f204d02f3a769c",
+          "sha256": "6eea13d1fb70da4c45eac53754f11ddb9f0f4715d2922cba8e7fe43c36244d56",
+          "archive_member_sha256": "6eea13d1fb70da4c45eac53754f11ddb9f0f4715d2922cba8e7fe43c36244d56",
           "archive_member_status": "verified"
         },
         {
@@ -4344,8 +4349,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-smithy-eventstream-0.60.19.crate",
-        "sha256": "1c0b3e587fbaa5d7f7e870544508af8ce82ea47cd30376e69e1e37c4ac746f79"
+        "path": "registry/cache/crates-io/aws-smithy-eventstream-0.61.6.crate",
+        "sha256": "14c8a643d0e114cae39e45415e3225793a6396698b7779a0c9e3ede731d8fc71"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -4357,7 +4362,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4370,7 +4375,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4383,7 +4388,7 @@
         {
           "from": {
             "name": "aws-sigv4",
-            "version": "1.4.1",
+            "version": "1.6.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4396,7 +4401,7 @@
         {
           "from": {
             "name": "aws-smithy-http",
-            "version": "0.63.5",
+            "version": "0.64.3",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4411,22 +4416,22 @@
     },
     {
       "name": "aws-smithy-http",
-      "version": "0.63.5",
+      "version": "0.64.3",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "d619373d490ad70966994801bc126846afaa0d1ee920697a031f0cf63f2568e7",
+      "checksum": "19af609dd5edf8b056cd0bb001c706c8b3b1458055328b334ec13d7f46f6aaa8",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-http@0.63.5/Cargo.toml",
-        "sha256": "a88b7b9a2ab3951ce03a1c915287b936177abf009298705e99d44d748c85a5da"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-http@0.64.3/Cargo.toml",
+        "sha256": "c423a4d2287f2e56ce0cb21539ec02d926931aa5df1b86a5ba483e11b65e0ffb"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "a88b7b9a2ab3951ce03a1c915287b936177abf009298705e99d44d748c85a5da",
-          "archive_member_sha256": "a88b7b9a2ab3951ce03a1c915287b936177abf009298705e99d44d748c85a5da",
+          "sha256": "c423a4d2287f2e56ce0cb21539ec02d926931aa5df1b86a5ba483e11b65e0ffb",
+          "archive_member_sha256": "c423a4d2287f2e56ce0cb21539ec02d926931aa5df1b86a5ba483e11b65e0ffb",
           "archive_member_status": "verified"
         },
         {
@@ -4438,8 +4443,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-smithy-http-0.63.5.crate",
-        "sha256": "d619373d490ad70966994801bc126846afaa0d1ee920697a031f0cf63f2568e7"
+        "path": "registry/cache/crates-io/aws-smithy-http-0.64.3.crate",
+        "sha256": "19af609dd5edf8b056cd0bb001c706c8b3b1458055328b334ec13d7f46f6aaa8"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -4451,7 +4456,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4464,7 +4469,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4477,7 +4482,7 @@
         {
           "from": {
             "name": "aws-sigv4",
-            "version": "1.4.1",
+            "version": "1.6.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4490,7 +4495,7 @@
         {
           "from": {
             "name": "aws-smithy-checksums",
-            "version": "0.64.5",
+            "version": "0.65.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4503,7 +4508,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime",
-            "version": "1.10.2",
+            "version": "1.16.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4590,22 +4595,22 @@
     },
     {
       "name": "aws-smithy-json",
-      "version": "0.62.7",
+      "version": "0.65.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "701a947f4797e52a911e114a898667c746c39feea467bbd1abd7b3721f702ffa",
+      "checksum": "b45f9fc77ffe92c92c341165a01a565bd30c39ecf5aa8c0719b41719009604f9",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-json@0.62.7/Cargo.toml",
-        "sha256": "c50809c7f6348f6341d6a1a0c7c87bd27f6b4009aef37faaca480dd8ce48abf3"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-json@0.65.1/Cargo.toml",
+        "sha256": "7187fe86492eb0844d66b4585145ccab263b250ee7e3ab337aa1e6bb5727ce2a"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "c50809c7f6348f6341d6a1a0c7c87bd27f6b4009aef37faaca480dd8ce48abf3",
-          "archive_member_sha256": "c50809c7f6348f6341d6a1a0c7c87bd27f6b4009aef37faaca480dd8ce48abf3",
+          "sha256": "7187fe86492eb0844d66b4585145ccab263b250ee7e3ab337aa1e6bb5727ce2a",
+          "archive_member_sha256": "7187fe86492eb0844d66b4585145ccab263b250ee7e3ab337aa1e6bb5727ce2a",
           "archive_member_status": "verified"
         },
         {
@@ -4617,8 +4622,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-smithy-json-0.62.7.crate",
-        "sha256": "701a947f4797e52a911e114a898667c746c39feea467bbd1abd7b3721f702ffa"
+        "path": "registry/cache/crates-io/aws-smithy-json-0.65.1.crate",
+        "sha256": "b45f9fc77ffe92c92c341165a01a565bd30c39ecf5aa8c0719b41719009604f9"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -4630,7 +4635,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4645,22 +4650,22 @@
     },
     {
       "name": "aws-smithy-observability",
-      "version": "0.2.5",
+      "version": "0.3.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "4d3f39d5bb871aaf461d59144557f16d5927a5248a983a40654d9cf3b9ba183b",
+      "checksum": "a416257d7b1b0f32a517a470a8c1dd354d8c4aa697ccab81a11a1e6cfb7418e3",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/awslabs/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-observability@0.2.5/Cargo.toml",
-        "sha256": "d02492982d6e9c2d2e50b4e34f6506744a37714e13017d6a42b94007a4782c08"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-observability@0.3.1/Cargo.toml",
+        "sha256": "d30d84e6795a540e58e4a96e92e9b485a40185478c59c7bc56117644dccb4423"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "d02492982d6e9c2d2e50b4e34f6506744a37714e13017d6a42b94007a4782c08",
-          "archive_member_sha256": "d02492982d6e9c2d2e50b4e34f6506744a37714e13017d6a42b94007a4782c08",
+          "sha256": "d30d84e6795a540e58e4a96e92e9b485a40185478c59c7bc56117644dccb4423",
+          "archive_member_sha256": "d30d84e6795a540e58e4a96e92e9b485a40185478c59c7bc56117644dccb4423",
           "archive_member_status": "verified"
         },
         {
@@ -4672,8 +4677,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-smithy-observability-0.2.5.crate",
-        "sha256": "4d3f39d5bb871aaf461d59144557f16d5927a5248a983a40654d9cf3b9ba183b"
+        "path": "registry/cache/crates-io/aws-smithy-observability-0.3.1.crate",
+        "sha256": "a416257d7b1b0f32a517a470a8c1dd354d8c4aa697ccab81a11a1e6cfb7418e3"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -4685,7 +4690,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4698,7 +4703,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime",
-            "version": "1.10.2",
+            "version": "1.16.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4713,22 +4718,22 @@
     },
     {
       "name": "aws-smithy-runtime",
-      "version": "1.10.2",
+      "version": "1.16.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "22ccf7f6eba8b2dcf8ce9b74806c6c185659c311665c4bf8d6e71ebd454db6bf",
+      "checksum": "7ed38b842f93dd8220cc8816750c72ce914b22c6eb3df02beb9632333ccb366d",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-runtime@1.10.2/Cargo.toml",
-        "sha256": "7ba4454cad430375791c434c4390613764a7b0019ec2568cc52e5d578694b32f"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-runtime@1.16.4/Cargo.toml",
+        "sha256": "18e86033cbd742aacf641a3850300cfcbb21b0b6e547480aa22efa5e8ade3be9"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "7ba4454cad430375791c434c4390613764a7b0019ec2568cc52e5d578694b32f",
-          "archive_member_sha256": "7ba4454cad430375791c434c4390613764a7b0019ec2568cc52e5d578694b32f",
+          "sha256": "18e86033cbd742aacf641a3850300cfcbb21b0b6e547480aa22efa5e8ade3be9",
+          "archive_member_sha256": "18e86033cbd742aacf641a3850300cfcbb21b0b6e547480aa22efa5e8ade3be9",
           "archive_member_status": "verified"
         },
         {
@@ -4740,8 +4745,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-smithy-runtime-1.10.2.crate",
-        "sha256": "22ccf7f6eba8b2dcf8ce9b74806c6c185659c311665c4bf8d6e71ebd454db6bf"
+        "path": "registry/cache/crates-io/aws-smithy-runtime-1.16.4.crate",
+        "sha256": "7ed38b842f93dd8220cc8816750c72ce914b22c6eb3df02beb9632333ccb366d"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -4753,7 +4758,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4766,7 +4771,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4781,22 +4786,22 @@
     },
     {
       "name": "aws-smithy-runtime-api",
-      "version": "1.12.3",
+      "version": "1.22.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "9db177daa6ba8afb9ee1aefcf548c907abcf52065e394ee11a92780057fe0e8c",
+      "checksum": "20b0ce5fd8f8ec576f6737cf9a3a02172fddad2b90b8874577a4647fab11425c",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-runtime-api@1.12.3/Cargo.toml",
-        "sha256": "51e205b57ec399e08a16d752cb398e069174b69444e58c8396c84fee8be60797"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-runtime-api@1.22.1/Cargo.toml",
+        "sha256": "4bce12af3de9ac6460cc967fc9f1db966ec62cdfbbbdd8c14ddfb95a3c1807c1"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "51e205b57ec399e08a16d752cb398e069174b69444e58c8396c84fee8be60797",
-          "archive_member_sha256": "51e205b57ec399e08a16d752cb398e069174b69444e58c8396c84fee8be60797",
+          "sha256": "4bce12af3de9ac6460cc967fc9f1db966ec62cdfbbbdd8c14ddfb95a3c1807c1",
+          "archive_member_sha256": "4bce12af3de9ac6460cc967fc9f1db966ec62cdfbbbdd8c14ddfb95a3c1807c1",
           "archive_member_status": "verified"
         },
         {
@@ -4808,8 +4813,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-smithy-runtime-api-1.12.3.crate",
-        "sha256": "9db177daa6ba8afb9ee1aefcf548c907abcf52065e394ee11a92780057fe0e8c"
+        "path": "registry/cache/crates-io/aws-smithy-runtime-api-1.22.1.crate",
+        "sha256": "20b0ce5fd8f8ec576f6737cf9a3a02172fddad2b90b8874577a4647fab11425c"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -4821,7 +4826,7 @@
         {
           "from": {
             "name": "aws-credential-types",
-            "version": "1.2.13",
+            "version": "1.3.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4834,7 +4839,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4847,7 +4852,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4860,7 +4865,7 @@
         {
           "from": {
             "name": "aws-sigv4",
-            "version": "1.4.1",
+            "version": "1.6.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4873,7 +4878,7 @@
         {
           "from": {
             "name": "aws-smithy-http",
-            "version": "0.63.5",
+            "version": "0.64.3",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4899,7 +4904,7 @@
         {
           "from": {
             "name": "aws-smithy-json",
-            "version": "0.62.7",
+            "version": "0.65.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4912,7 +4917,7 @@
         {
           "from": {
             "name": "aws-smithy-observability",
-            "version": "0.2.5",
+            "version": "0.3.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4925,7 +4930,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime",
-            "version": "1.10.2",
+            "version": "1.16.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4938,7 +4943,20 @@
         {
           "from": {
             "name": "aws-smithy-schema",
-            "version": "0.1.0",
+            "version": "1.2.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "aws-smithy-xml",
+            "version": "0.64.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4951,7 +4969,7 @@
         {
           "from": {
             "name": "aws-types",
-            "version": "1.3.13",
+            "version": "1.7.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4966,22 +4984,22 @@
     },
     {
       "name": "aws-smithy-runtime-api-macros",
-      "version": "1.0.0",
+      "version": "1.2.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "8d7396fd9500589e62e460e987ecb671bad374934e55ec3b5f498cc7a8a8a7b7",
+      "checksum": "ce237f890a2283c9b328955c3b0918d2d5bf66a1cb6ceccd36a0047246fbc6e6",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-runtime-api-macros@1.0.0/Cargo.toml",
-        "sha256": "e6dcd687a26c7dc3ac8b0d8a8f9e65234c6e2c00d11ab0add84fe172e3c4cf32"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-runtime-api-macros@1.2.0/Cargo.toml",
+        "sha256": "adc9c7d3ded99236cb8684c2cef0aab0750b12f8a83a383d13b28b050d6def1a"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "e6dcd687a26c7dc3ac8b0d8a8f9e65234c6e2c00d11ab0add84fe172e3c4cf32",
-          "archive_member_sha256": "e6dcd687a26c7dc3ac8b0d8a8f9e65234c6e2c00d11ab0add84fe172e3c4cf32",
+          "sha256": "adc9c7d3ded99236cb8684c2cef0aab0750b12f8a83a383d13b28b050d6def1a",
+          "archive_member_sha256": "adc9c7d3ded99236cb8684c2cef0aab0750b12f8a83a383d13b28b050d6def1a",
           "archive_member_status": "verified"
         },
         {
@@ -4993,8 +5011,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-smithy-runtime-api-macros-1.0.0.crate",
-        "sha256": "8d7396fd9500589e62e460e987ecb671bad374934e55ec3b5f498cc7a8a8a7b7"
+        "path": "registry/cache/crates-io/aws-smithy-runtime-api-macros-1.2.0.crate",
+        "sha256": "ce237f890a2283c9b328955c3b0918d2d5bf66a1cb6ceccd36a0047246fbc6e6"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -5006,7 +5024,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime-api",
-            "version": "1.12.3",
+            "version": "1.22.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5021,22 +5039,22 @@
     },
     {
       "name": "aws-smithy-schema",
-      "version": "0.1.0",
+      "version": "1.2.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "7442cb268338f0eb8278140a107c046756aa01093d8ef5e99628d34ae09c94f5",
+      "checksum": "f7ef30d39e131651359b60a1c560de9a9502a4c3754172ab2d6e8734fe21bcba",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-schema@0.1.0/Cargo.toml",
-        "sha256": "1a38fb4e80b59753814d836b00e320288209319bfa80d038449dc4790595744c"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-schema@1.2.0/Cargo.toml",
+        "sha256": "4c24c6e85d57993c3e8688bb3a2b52f79abb2f33f2d2c5be5d4ef30841a1f22f"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "1a38fb4e80b59753814d836b00e320288209319bfa80d038449dc4790595744c",
-          "archive_member_sha256": "1a38fb4e80b59753814d836b00e320288209319bfa80d038449dc4790595744c",
+          "sha256": "4c24c6e85d57993c3e8688bb3a2b52f79abb2f33f2d2c5be5d4ef30841a1f22f",
+          "archive_member_sha256": "4c24c6e85d57993c3e8688bb3a2b52f79abb2f33f2d2c5be5d4ef30841a1f22f",
           "archive_member_status": "verified"
         },
         {
@@ -5048,8 +5066,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-smithy-schema-0.1.0.crate",
-        "sha256": "7442cb268338f0eb8278140a107c046756aa01093d8ef5e99628d34ae09c94f5"
+        "path": "registry/cache/crates-io/aws-smithy-schema-1.2.0.crate",
+        "sha256": "f7ef30d39e131651359b60a1c560de9a9502a4c3754172ab2d6e8734fe21bcba"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -5060,8 +5078,60 @@
       "resolved_incoming_dependency_edges": [
         {
           "from": {
+            "name": "aws-sdk-s3",
+            "version": "1.163.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "aws-smithy-json",
-            "version": "0.62.7",
+            "version": "0.65.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "aws-smithy-runtime",
+            "version": "1.16.4",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "aws-smithy-xml",
+            "version": "0.64.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "aws-types",
+            "version": "1.7.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5076,22 +5146,22 @@
     },
     {
       "name": "aws-smithy-types",
-      "version": "1.4.9",
+      "version": "1.9.5",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "53f93074121a1be41317b9aa607143ae17900631f7f59a99f2b905d519d6783b",
+      "checksum": "2085f9721fb3755821f8db7611a67ed15f4d6fdba6785b4db8ed7cd18eebee0f",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-types@1.4.9/Cargo.toml",
-        "sha256": "a891c2a7e82ae2f32d1c6f4346c9edaba923a473be9642463a13cb4a0aa90434"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-types@1.9.5/Cargo.toml",
+        "sha256": "63c112089824eeb59ff84dd66acfeb6b4c21db1ca3385c8c70f8d2df1bd60d8d"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "a891c2a7e82ae2f32d1c6f4346c9edaba923a473be9642463a13cb4a0aa90434",
-          "archive_member_sha256": "a891c2a7e82ae2f32d1c6f4346c9edaba923a473be9642463a13cb4a0aa90434",
+          "sha256": "63c112089824eeb59ff84dd66acfeb6b4c21db1ca3385c8c70f8d2df1bd60d8d",
+          "archive_member_sha256": "63c112089824eeb59ff84dd66acfeb6b4c21db1ca3385c8c70f8d2df1bd60d8d",
           "archive_member_status": "verified"
         },
         {
@@ -5103,8 +5173,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-smithy-types-1.4.9.crate",
-        "sha256": "53f93074121a1be41317b9aa607143ae17900631f7f59a99f2b905d519d6783b"
+        "path": "registry/cache/crates-io/aws-smithy-types-1.9.5.crate",
+        "sha256": "2085f9721fb3755821f8db7611a67ed15f4d6fdba6785b4db8ed7cd18eebee0f"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -5116,7 +5186,7 @@
         {
           "from": {
             "name": "aws-credential-types",
-            "version": "1.2.13",
+            "version": "1.3.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5129,7 +5199,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5142,7 +5212,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5155,7 +5225,7 @@
         {
           "from": {
             "name": "aws-sigv4",
-            "version": "1.4.1",
+            "version": "1.6.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5168,7 +5238,7 @@
         {
           "from": {
             "name": "aws-smithy-checksums",
-            "version": "0.64.5",
+            "version": "0.65.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5181,7 +5251,7 @@
         {
           "from": {
             "name": "aws-smithy-eventstream",
-            "version": "0.60.19",
+            "version": "0.61.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5194,7 +5264,7 @@
         {
           "from": {
             "name": "aws-smithy-http",
-            "version": "0.63.5",
+            "version": "0.64.3",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5220,7 +5290,20 @@
         {
           "from": {
             "name": "aws-smithy-json",
-            "version": "0.62.7",
+            "version": "0.65.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "aws-smithy-observability",
+            "version": "0.3.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5233,7 +5316,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime",
-            "version": "1.10.2",
+            "version": "1.16.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5246,7 +5329,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime-api",
-            "version": "1.12.3",
+            "version": "1.22.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5259,7 +5342,20 @@
         {
           "from": {
             "name": "aws-smithy-schema",
-            "version": "0.1.0",
+            "version": "1.2.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "aws-smithy-xml",
+            "version": "0.64.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5272,7 +5368,7 @@
         {
           "from": {
             "name": "aws-types",
-            "version": "1.3.13",
+            "version": "1.7.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5287,22 +5383,22 @@
     },
     {
       "name": "aws-smithy-xml",
-      "version": "0.60.14",
+      "version": "0.64.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "b53543b4b86ed43f051644f704a98c7291b3618b67adf057ee77a366fa52fcaa",
+      "checksum": "590fdc1a70546b2f7f2061c42eaf173fb6f26d935330d069edc04dbd8f01d924",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-xml@0.60.14/Cargo.toml",
-        "sha256": "2563dd0079a74efe89ce5b416136a9c8bd00be38891c89e69dc17ac3e432770c"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-smithy-xml@0.64.1/Cargo.toml",
+        "sha256": "0df43b4981f4023399615cadcfe9c5be56c42e85d1ef2e1724c92900ee7ea2b9"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "2563dd0079a74efe89ce5b416136a9c8bd00be38891c89e69dc17ac3e432770c",
-          "archive_member_sha256": "2563dd0079a74efe89ce5b416136a9c8bd00be38891c89e69dc17ac3e432770c",
+          "sha256": "0df43b4981f4023399615cadcfe9c5be56c42e85d1ef2e1724c92900ee7ea2b9",
+          "archive_member_sha256": "0df43b4981f4023399615cadcfe9c5be56c42e85d1ef2e1724c92900ee7ea2b9",
           "archive_member_status": "verified"
         },
         {
@@ -5314,8 +5410,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-smithy-xml-0.60.14.crate",
-        "sha256": "b53543b4b86ed43f051644f704a98c7291b3618b67adf057ee77a366fa52fcaa"
+        "path": "registry/cache/crates-io/aws-smithy-xml-0.64.1.crate",
+        "sha256": "590fdc1a70546b2f7f2061c42eaf173fb6f26d935330d069edc04dbd8f01d924"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -5327,7 +5423,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5342,22 +5438,22 @@
     },
     {
       "name": "aws-types",
-      "version": "1.3.13",
+      "version": "1.7.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "0470cc047657c6e286346bdf10a8719d26efd6a91626992e0e64481e44323e96",
+      "checksum": "6ba0d970d3947bb064d2ae1d823efa186c1dbde88f88afa8f6549946e5d8deee",
       "package_kind": "third-party",
       "license_expression": "Apache-2.0",
       "license_expression_id": "spdx:2af71558e438db0b",
       "repository": "https://github.com/smithy-lang/smithy-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-types@1.3.13/Cargo.toml",
-        "sha256": "5c8627507efc2ca507963364757c4ba2d14bcca480aa1091c51494a7ce85d233"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#aws-types@1.7.0/Cargo.toml",
+        "sha256": "1ebea595ed44c81c67046c44755a34cc2fd95f1cace17b51fedeefd2b1e13695"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "5c8627507efc2ca507963364757c4ba2d14bcca480aa1091c51494a7ce85d233",
-          "archive_member_sha256": "5c8627507efc2ca507963364757c4ba2d14bcca480aa1091c51494a7ce85d233",
+          "sha256": "1ebea595ed44c81c67046c44755a34cc2fd95f1cace17b51fedeefd2b1e13695",
+          "archive_member_sha256": "1ebea595ed44c81c67046c44755a34cc2fd95f1cace17b51fedeefd2b1e13695",
           "archive_member_status": "verified"
         },
         {
@@ -5369,8 +5465,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/aws-types-1.3.13.crate",
-        "sha256": "0470cc047657c6e286346bdf10a8719d26efd6a91626992e0e64481e44323e96"
+        "path": "registry/cache/crates-io/aws-types-1.7.0.crate",
+        "sha256": "6ba0d970d3947bb064d2ae1d823efa186c1dbde88f88afa8f6549946e5d8deee"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -5382,7 +5478,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5395,7 +5491,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5884,7 +5980,7 @@
         {
           "from": {
             "name": "aws-smithy-types",
-            "version": "1.4.9",
+            "version": "1.9.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -7910,7 +8006,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -7923,7 +8019,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -7936,7 +8032,7 @@
         {
           "from": {
             "name": "aws-sigv4",
-            "version": "1.4.1",
+            "version": "1.6.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -7949,7 +8045,7 @@
         {
           "from": {
             "name": "aws-smithy-checksums",
-            "version": "0.64.5",
+            "version": "0.65.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -7962,7 +8058,7 @@
         {
           "from": {
             "name": "aws-smithy-eventstream",
-            "version": "0.60.19",
+            "version": "0.61.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -7975,7 +8071,7 @@
         {
           "from": {
             "name": "aws-smithy-http",
-            "version": "0.63.5",
+            "version": "0.64.3",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -7988,7 +8084,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime",
-            "version": "1.10.2",
+            "version": "1.16.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -8001,7 +8097,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime-api",
-            "version": "1.12.3",
+            "version": "1.22.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -8014,7 +8110,7 @@
         {
           "from": {
             "name": "aws-smithy-types",
-            "version": "1.4.9",
+            "version": "1.9.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -8066,33 +8162,7 @@
         {
           "from": {
             "name": "http",
-            "version": "0.2.12",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "http",
             "version": "1.4.0",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "http-body",
-            "version": "0.4.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -8457,7 +8527,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -8470,7 +8540,7 @@
         {
           "from": {
             "name": "aws-smithy-http",
-            "version": "0.63.5",
+            "version": "0.64.3",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -8483,7 +8553,7 @@
         {
           "from": {
             "name": "aws-smithy-types",
-            "version": "1.4.9",
+            "version": "1.9.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -9320,19 +9390,6 @@
         {
           "from": {
             "name": "md-5",
-            "version": "0.10.6",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "md-5",
             "version": "0.11.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
@@ -9425,19 +9482,6 @@
           "from": {
             "name": "rust-ini",
             "version": "0.21.3",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "sha1",
-            "version": "0.10.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -12356,19 +12400,6 @@
       "resolved_incoming_dependency_edges": [
         {
           "from": {
-            "name": "sha1",
-            "version": "0.10.6",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": "cfg(any(target_arch = \"aarch64\", target_arch = \"x86\", target_arch = \"x86_64\"))"
-            }
-          ]
-        },
-        {
-          "from": {
             "name": "sha2",
             "version": "0.10.9",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -12732,7 +12763,7 @@
         {
           "from": {
             "name": "aws-smithy-checksums",
-            "version": "0.64.5",
+            "version": "0.65.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -12846,7 +12877,7 @@
         {
           "from": {
             "name": "aws-smithy-eventstream",
-            "version": "0.60.19",
+            "version": "0.61.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -14382,32 +14413,6 @@
           "from": {
             "name": "hmac",
             "version": "0.12.1",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "md-5",
-            "version": "0.10.6",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "sha1",
-            "version": "0.10.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -16315,12 +16320,6 @@
         }
       ],
       "targets": {
-        "windows-x86_64": {
-          "roles": [
-            "runtime"
-          ],
-          "enabled_features": []
-        },
         "linux-x86_64": {
           "roles": [
             "host-build",
@@ -16950,7 +16949,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -16963,7 +16962,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -16976,7 +16975,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime",
-            "version": "1.10.2",
+            "version": "1.16.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -17498,19 +17497,6 @@
               "target": null
             }
           ]
-        },
-        {
-          "from": {
-            "name": "http",
-            "version": "0.2.12",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
         }
       ],
       "targets": {}
@@ -17629,6 +17615,19 @@
           "from": {
             "name": "hashbrown",
             "version": "0.16.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "hashbrown",
+            "version": "0.17.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -17921,7 +17920,7 @@
         {
           "from": {
             "name": "aws-sigv4",
-            "version": "1.4.1",
+            "version": "1.6.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -18733,7 +18732,7 @@
         {
           "from": {
             "name": "aws-smithy-http",
-            "version": "0.63.5",
+            "version": "0.64.3",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -18746,7 +18745,7 @@
         {
           "from": {
             "name": "aws-smithy-types",
-            "version": "1.4.9",
+            "version": "1.9.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -19883,7 +19882,7 @@
         {
           "from": {
             "name": "aws-smithy-async",
-            "version": "1.2.14",
+            "version": "1.3.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -19896,7 +19895,7 @@
         {
           "from": {
             "name": "aws-smithy-http",
-            "version": "0.63.5",
+            "version": "0.64.3",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -20450,6 +20449,19 @@
       "resolved_incoming_dependency_edges": [
         {
           "from": {
+            "name": "tempfile",
+            "version": "3.25.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(any(unix, windows, target_os = \"wasi\"))"
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "serde-saphyr",
             "version": "0.0.27",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -20576,19 +20588,6 @@
         "has-target-conditioned-edge"
       ],
       "resolved_incoming_dependency_edges": [
-        {
-          "from": {
-            "name": "tempfile",
-            "version": "3.25.0",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": "cfg(any(unix, windows, target_os = \"wasi\"))"
-            }
-          ]
-        },
         {
           "from": {
             "name": "uuid",
@@ -21574,35 +21573,9 @@
               "target": null
             }
           ]
-        },
-        {
-          "from": {
-            "name": "lru",
-            "version": "0.16.3",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
         }
       ],
       "targets": {
-        "windows-x86_64": {
-          "roles": [
-            "runtime"
-          ],
-          "enabled_features": [
-            "allocator-api2",
-            "default",
-            "default-hasher",
-            "equivalent",
-            "inline-more",
-            "raw-entry"
-          ]
-        },
         "linux-x86_64": {
           "roles": [
             "host-build",
@@ -21628,6 +21601,108 @@
             "equivalent",
             "inline-more",
             "raw-entry"
+          ]
+        }
+      }
+    },
+    {
+      "name": "hashbrown",
+      "version": "0.17.2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc",
+      "package_kind": "third-party",
+      "license_expression": "MIT OR Apache-2.0",
+      "license_expression_id": "spdx:db11fec9946737df",
+      "repository": "https://github.com/rust-lang/hashbrown",
+      "manifest": {
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#hashbrown@0.17.2/Cargo.toml",
+        "sha256": "9a0455dd00e68c6dc1d9e9acd3af92ee9e544d550c82a45c29dd8e087c1bf11f"
+      },
+      "license_evidence": [
+        {
+          "path": "Cargo.toml",
+          "sha256": "9a0455dd00e68c6dc1d9e9acd3af92ee9e544d550c82a45c29dd8e087c1bf11f",
+          "archive_member_sha256": "9a0455dd00e68c6dc1d9e9acd3af92ee9e544d550c82a45c29dd8e087c1bf11f",
+          "archive_member_status": "verified"
+        },
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "archive_member_sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "archive_member_status": "verified"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "ff8f68cb076caf8cefe7a6430d4ac086ce6af2ca8ce2c4e5a2004d4552ef52a2",
+          "archive_member_sha256": "ff8f68cb076caf8cefe7a6430d4ac086ce6af2ca8ce2c4e5a2004d4552ef52a2",
+          "archive_member_status": "verified"
+        }
+      ],
+      "cargo_cache_checksum_evidence": {
+        "kind": "crate-archive",
+        "path": "registry/cache/crates-io/hashbrown-0.17.2.crate",
+        "sha256": "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+      },
+      "source_integrity_status": "verified",
+      "license_evidence_status": "present",
+      "distribution_obligation_profile": "spdx:db11fec9946737df",
+      "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
+      "target_scope_classification": "selected-for-studiofs-target",
+      "nonproduction_scope_hints": [],
+      "resolved_incoming_dependency_edges": [
+        {
+          "from": {
+            "name": "lru",
+            "version": "0.18.5",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "lru",
+            "version": "0.19.2",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        }
+      ],
+      "targets": {
+        "windows-x86_64": {
+          "roles": [
+            "runtime"
+          ],
+          "enabled_features": [
+            "default-hasher",
+            "inline-more"
+          ]
+        },
+        "linux-x86_64": {
+          "roles": [
+            "runtime"
+          ],
+          "enabled_features": [
+            "default-hasher",
+            "inline-more"
+          ]
+        },
+        "macos-aarch64": {
+          "roles": [
+            "runtime"
+          ],
+          "enabled_features": [
+            "default-hasher",
+            "inline-more"
           ]
         }
       }
@@ -21941,7 +22016,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -21954,7 +22029,7 @@
         {
           "from": {
             "name": "aws-sigv4",
-            "version": "1.4.1",
+            "version": "1.6.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -21967,7 +22042,7 @@
         {
           "from": {
             "name": "aws-smithy-checksums",
-            "version": "0.64.5",
+            "version": "0.65.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -22192,32 +22267,6 @@
       "resolved_incoming_dependency_edges": [
         {
           "from": {
-            "name": "aws-sdk-s3",
-            "version": "1.124.0",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "aws-sigv4",
-            "version": "1.4.1",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
             "name": "hkdf",
             "version": "0.12.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -22310,6 +22359,32 @@
       "target_scope_classification": "selected-for-studiofs-target",
       "nonproduction_scope_hints": [],
       "resolved_incoming_dependency_edges": [
+        {
+          "from": {
+            "name": "aws-sdk-s3",
+            "version": "1.163.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "aws-sigv4",
+            "version": "1.6.6",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
         {
           "from": {
             "name": "postgres-protocol",
@@ -22441,145 +22516,6 @@
     },
     {
       "name": "http",
-      "version": "0.2.12",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "601cbb57e577e2f5ef5be8e7b83f0f63994f25aa94d673e54a92d5c516d101f1",
-      "package_kind": "third-party",
-      "license_expression": "MIT OR Apache-2.0",
-      "license_expression_id": "spdx:db11fec9946737df",
-      "repository": "https://github.com/hyperium/http",
-      "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#http@0.2.12/Cargo.toml",
-        "sha256": "de90ca352de60a54cf5dfedeb4589b7a6ef6e523a2a90fea1a0f956a7e2f7caf"
-      },
-      "license_evidence": [
-        {
-          "path": "Cargo.toml",
-          "sha256": "de90ca352de60a54cf5dfedeb4589b7a6ef6e523a2a90fea1a0f956a7e2f7caf",
-          "archive_member_sha256": "de90ca352de60a54cf5dfedeb4589b7a6ef6e523a2a90fea1a0f956a7e2f7caf",
-          "archive_member_status": "verified"
-        },
-        {
-          "path": "LICENSE-APACHE",
-          "sha256": "8bb1b50b0e5c9399ae33bd35fab2769010fa6c14e8860c729a52295d84896b7a",
-          "archive_member_sha256": "8bb1b50b0e5c9399ae33bd35fab2769010fa6c14e8860c729a52295d84896b7a",
-          "archive_member_status": "verified"
-        },
-        {
-          "path": "LICENSE-MIT",
-          "sha256": "dc91f8200e4b2a1f9261035d4c18c33c246911a6c0f7b543d75347e61b249cff",
-          "archive_member_sha256": "dc91f8200e4b2a1f9261035d4c18c33c246911a6c0f7b543d75347e61b249cff",
-          "archive_member_status": "verified"
-        }
-      ],
-      "cargo_cache_checksum_evidence": {
-        "kind": "crate-archive",
-        "path": "registry/cache/crates-io/http-0.2.12.crate",
-        "sha256": "601cbb57e577e2f5ef5be8e7b83f0f63994f25aa94d673e54a92d5c516d101f1"
-      },
-      "source_integrity_status": "verified",
-      "license_evidence_status": "present",
-      "distribution_obligation_profile": "spdx:db11fec9946737df",
-      "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
-      "target_scope_classification": "outside-selected-studiofs-targets",
-      "nonproduction_scope_hints": [],
-      "resolved_incoming_dependency_edges": [
-        {
-          "from": {
-            "name": "aws-runtime",
-            "version": "1.7.1",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "aws-sdk-s3",
-            "version": "1.124.0",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "aws-sigv4",
-            "version": "1.4.1",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "aws-smithy-runtime",
-            "version": "1.10.2",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "aws-smithy-runtime-api",
-            "version": "1.12.3",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "aws-smithy-types",
-            "version": "1.4.9",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "http-body",
-            "version": "0.4.6",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        }
-      ],
-      "targets": {}
-    },
-    {
-      "name": "http",
       "version": "1.4.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "checksum": "e3ba2a386d7f85a81f119ad7498ebe444d2e22c2af0b86b069416ace48b3311a",
@@ -22626,7 +22562,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -22639,7 +22575,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -22652,7 +22588,7 @@
         {
           "from": {
             "name": "aws-sigv4",
-            "version": "1.4.1",
+            "version": "1.6.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -22665,7 +22601,7 @@
         {
           "from": {
             "name": "aws-smithy-checksums",
-            "version": "0.64.5",
+            "version": "0.65.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -22678,7 +22614,7 @@
         {
           "from": {
             "name": "aws-smithy-http",
-            "version": "0.63.5",
+            "version": "0.64.3",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -22704,7 +22640,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime",
-            "version": "1.10.2",
+            "version": "1.16.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -22717,7 +22653,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime-api",
-            "version": "1.12.3",
+            "version": "1.22.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -22730,7 +22666,7 @@
         {
           "from": {
             "name": "aws-smithy-schema",
-            "version": "0.1.0",
+            "version": "1.2.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -22743,7 +22679,7 @@
         {
           "from": {
             "name": "aws-smithy-types",
-            "version": "1.4.9",
+            "version": "1.9.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -22995,87 +22931,6 @@
     },
     {
       "name": "http-body",
-      "version": "0.4.6",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "7ceab25649e9960c0311ea418d17bee82c0dcec1bd053b5f9a66e265a693bed2",
-      "package_kind": "third-party",
-      "license_expression": "MIT",
-      "license_expression_id": "spdx:e5dcffe836b6ec8a",
-      "repository": "https://github.com/hyperium/http-body",
-      "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#http-body@0.4.6/Cargo.toml",
-        "sha256": "451b4b8125ced2429c8d2c6c33d972fab2dc3b59365bb38fe6e7f4d14613e44e"
-      },
-      "license_evidence": [
-        {
-          "path": "Cargo.toml",
-          "sha256": "451b4b8125ced2429c8d2c6c33d972fab2dc3b59365bb38fe6e7f4d14613e44e",
-          "archive_member_sha256": "451b4b8125ced2429c8d2c6c33d972fab2dc3b59365bb38fe6e7f4d14613e44e",
-          "archive_member_status": "verified"
-        },
-        {
-          "path": "LICENSE",
-          "sha256": "0345e2b98685e3807fd802a2478085dcae35023e3da59b5a00f712504314d83a",
-          "archive_member_sha256": "0345e2b98685e3807fd802a2478085dcae35023e3da59b5a00f712504314d83a",
-          "archive_member_status": "verified"
-        }
-      ],
-      "cargo_cache_checksum_evidence": {
-        "kind": "crate-archive",
-        "path": "registry/cache/crates-io/http-body-0.4.6.crate",
-        "sha256": "7ceab25649e9960c0311ea418d17bee82c0dcec1bd053b5f9a66e265a693bed2"
-      },
-      "source_integrity_status": "verified",
-      "license_evidence_status": "present",
-      "distribution_obligation_profile": "spdx:e5dcffe836b6ec8a",
-      "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
-      "target_scope_classification": "outside-selected-studiofs-targets",
-      "nonproduction_scope_hints": [],
-      "resolved_incoming_dependency_edges": [
-        {
-          "from": {
-            "name": "aws-runtime",
-            "version": "1.7.1",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "aws-smithy-runtime",
-            "version": "1.10.2",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "aws-smithy-types",
-            "version": "1.4.9",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        }
-      ],
-      "targets": {}
-    },
-    {
-      "name": "http-body",
       "version": "1.0.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "checksum": "1efedce1fb8e6913f23e0c92de8e62cd5b772a67e7b3946df930a62566c93184",
@@ -23131,7 +22986,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -23144,7 +22999,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -23157,7 +23012,7 @@
         {
           "from": {
             "name": "aws-smithy-checksums",
-            "version": "0.64.5",
+            "version": "0.65.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -23170,7 +23025,7 @@
         {
           "from": {
             "name": "aws-smithy-http",
-            "version": "0.63.5",
+            "version": "0.64.3",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -23183,7 +23038,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime",
-            "version": "1.10.2",
+            "version": "1.16.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -23196,7 +23051,7 @@
         {
           "from": {
             "name": "aws-smithy-types",
-            "version": "1.4.9",
+            "version": "1.9.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -23350,7 +23205,7 @@
         {
           "from": {
             "name": "aws-smithy-checksums",
-            "version": "0.64.5",
+            "version": "0.65.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -23363,7 +23218,7 @@
         {
           "from": {
             "name": "aws-smithy-http",
-            "version": "0.63.5",
+            "version": "0.64.3",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -23376,7 +23231,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime",
-            "version": "1.10.2",
+            "version": "1.16.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -23389,7 +23244,7 @@
         {
           "from": {
             "name": "aws-smithy-types",
-            "version": "1.4.9",
+            "version": "1.9.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -25725,20 +25580,7 @@
         {
           "from": {
             "name": "aws-smithy-types",
-            "version": "1.4.9",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "http",
-            "version": "0.2.12",
+            "version": "1.9.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -30043,22 +29885,22 @@
     },
     {
       "name": "lru",
-      "version": "0.16.3",
+      "version": "0.18.5",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "a1dc47f592c06f33f8e3aea9591776ec7c9f9e4124778ff8a3c3b87159f7e593",
+      "checksum": "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5",
       "package_kind": "third-party",
       "license_expression": "MIT",
       "license_expression_id": "spdx:e5dcffe836b6ec8a",
       "repository": "https://github.com/jeromefroe/lru-rs.git",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#lru@0.16.3/Cargo.toml",
-        "sha256": "ada37ed0161fb9a609f3d25395755934b91a349e513e7ff85ac30657320acb00"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#lru@0.18.5/Cargo.toml",
+        "sha256": "758b9a8c2f2f943da8f226cc941b5ceb809d7f311f29398730420c425e0d4e81"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "ada37ed0161fb9a609f3d25395755934b91a349e513e7ff85ac30657320acb00",
-          "archive_member_sha256": "ada37ed0161fb9a609f3d25395755934b91a349e513e7ff85ac30657320acb00",
+          "sha256": "758b9a8c2f2f943da8f226cc941b5ceb809d7f311f29398730420c425e0d4e81",
+          "archive_member_sha256": "758b9a8c2f2f943da8f226cc941b5ceb809d7f311f29398730420c425e0d4e81",
           "archive_member_status": "verified"
         },
         {
@@ -30070,8 +29912,63 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/lru-0.16.3.crate",
-        "sha256": "a1dc47f592c06f33f8e3aea9591776ec7c9f9e4124778ff8a3c3b87159f7e593"
+        "path": "registry/cache/crates-io/lru-0.18.5.crate",
+        "sha256": "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
+      },
+      "source_integrity_status": "verified",
+      "license_evidence_status": "present",
+      "distribution_obligation_profile": "spdx:e5dcffe836b6ec8a",
+      "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
+      "target_scope_classification": "outside-selected-studiofs-targets",
+      "nonproduction_scope_hints": [],
+      "resolved_incoming_dependency_edges": [
+        {
+          "from": {
+            "name": "aws-sdk-s3",
+            "version": "1.163.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        }
+      ],
+      "targets": {}
+    },
+    {
+      "name": "lru",
+      "version": "0.19.2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba",
+      "package_kind": "third-party",
+      "license_expression": "MIT",
+      "license_expression_id": "spdx:e5dcffe836b6ec8a",
+      "repository": "https://github.com/jeromefroe/lru-rs.git",
+      "manifest": {
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#lru@0.19.2/Cargo.toml",
+        "sha256": "a94a57ff9efa3bdf17bd32dd3d1f278cc85228419a8302d854bc43968fc3baed"
+      },
+      "license_evidence": [
+        {
+          "path": "Cargo.toml",
+          "sha256": "a94a57ff9efa3bdf17bd32dd3d1f278cc85228419a8302d854bc43968fc3baed",
+          "archive_member_sha256": "a94a57ff9efa3bdf17bd32dd3d1f278cc85228419a8302d854bc43968fc3baed",
+          "archive_member_status": "verified"
+        },
+        {
+          "path": "LICENSE",
+          "sha256": "061dc50af2cd9340703daf61978af3200cf681b12ea67a323c33ba109a23a45e",
+          "archive_member_sha256": "061dc50af2cd9340703daf61978af3200cf681b12ea67a323c33ba109a23a45e",
+          "archive_member_status": "verified"
+        }
+      ],
+      "cargo_cache_checksum_evidence": {
+        "kind": "crate-archive",
+        "path": "registry/cache/crates-io/lru-0.19.2.crate",
+        "sha256": "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -30094,19 +29991,6 @@
             {
               "kind": "dev",
               "target": "cfg(target_os = \"macos\")"
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "aws-sdk-s3",
-            "version": "1.124.0",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
             }
           ]
         },
@@ -30381,67 +30265,6 @@
     },
     {
       "name": "md-5",
-      "version": "0.10.6",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf",
-      "package_kind": "third-party",
-      "license_expression": "MIT OR Apache-2.0",
-      "license_expression_id": "spdx:db11fec9946737df",
-      "repository": "https://github.com/RustCrypto/hashes",
-      "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#md-5@0.10.6/Cargo.toml",
-        "sha256": "d6889f7a35144bad6b21ef85f3a6c19dc39a06dac08d0714a7465e0783e74fb7"
-      },
-      "license_evidence": [
-        {
-          "path": "Cargo.toml",
-          "sha256": "d6889f7a35144bad6b21ef85f3a6c19dc39a06dac08d0714a7465e0783e74fb7",
-          "archive_member_sha256": "d6889f7a35144bad6b21ef85f3a6c19dc39a06dac08d0714a7465e0783e74fb7",
-          "archive_member_status": "verified"
-        },
-        {
-          "path": "LICENSE-APACHE",
-          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
-          "archive_member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
-          "archive_member_status": "verified"
-        },
-        {
-          "path": "LICENSE-MIT",
-          "sha256": "b4eb00df6e2a4d22518fcaa6a2b4646f249b3a3c9814509b22bd2091f1392ff1",
-          "archive_member_sha256": "b4eb00df6e2a4d22518fcaa6a2b4646f249b3a3c9814509b22bd2091f1392ff1",
-          "archive_member_status": "verified"
-        }
-      ],
-      "cargo_cache_checksum_evidence": {
-        "kind": "crate-archive",
-        "path": "registry/cache/crates-io/md-5-0.10.6.crate",
-        "sha256": "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
-      },
-      "source_integrity_status": "verified",
-      "license_evidence_status": "present",
-      "distribution_obligation_profile": "spdx:db11fec9946737df",
-      "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
-      "target_scope_classification": "outside-selected-studiofs-targets",
-      "nonproduction_scope_hints": [],
-      "resolved_incoming_dependency_edges": [
-        {
-          "from": {
-            "name": "aws-smithy-checksums",
-            "version": "0.64.5",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        }
-      ],
-      "targets": {}
-    },
-    {
-      "name": "md-5",
       "version": "0.11.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "checksum": "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98",
@@ -30485,6 +30308,19 @@
       "target_scope_classification": "selected-for-studiofs-target",
       "nonproduction_scope_hints": [],
       "resolved_incoming_dependency_edges": [
+        {
+          "from": {
+            "name": "aws-smithy-checksums",
+            "version": "0.65.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
         {
           "from": {
             "name": "opendal-core",
@@ -32772,19 +32608,6 @@
       "target_scope_classification": "selected-for-studiofs-target",
       "nonproduction_scope_hints": [],
       "resolved_incoming_dependency_edges": [
-        {
-          "from": {
-            "name": "aws-smithy-types",
-            "version": "1.4.9",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
         {
           "from": {
             "name": "num",
@@ -39358,7 +39181,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -39371,7 +39194,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -39384,7 +39207,7 @@
         {
           "from": {
             "name": "aws-sigv4",
-            "version": "1.4.1",
+            "version": "1.6.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -39397,7 +39220,7 @@
         {
           "from": {
             "name": "aws-smithy-http",
-            "version": "0.63.5",
+            "version": "0.64.3",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -40109,7 +39932,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -40122,7 +39945,7 @@
         {
           "from": {
             "name": "aws-smithy-async",
-            "version": "1.2.14",
+            "version": "1.3.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -40135,7 +39958,7 @@
         {
           "from": {
             "name": "aws-smithy-checksums",
-            "version": "0.64.5",
+            "version": "0.65.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -40148,7 +39971,7 @@
         {
           "from": {
             "name": "aws-smithy-http",
-            "version": "0.63.5",
+            "version": "0.64.3",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -40174,7 +39997,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime",
-            "version": "1.10.2",
+            "version": "1.16.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -40187,7 +40010,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime-api",
-            "version": "1.12.3",
+            "version": "1.22.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -40200,7 +40023,7 @@
         {
           "from": {
             "name": "aws-smithy-types",
-            "version": "1.4.9",
+            "version": "1.9.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -40253,19 +40076,6 @@
           "from": {
             "name": "futures-util",
             "version": "0.3.32",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "http-body",
-            "version": "0.4.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -40485,45 +40295,6 @@
       "target_scope_classification": "selected-for-studiofs-target",
       "nonproduction_scope_hints": [],
       "resolved_incoming_dependency_edges": [
-        {
-          "from": {
-            "name": "aws-smithy-http",
-            "version": "0.63.5",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "aws-smithy-runtime",
-            "version": "1.10.2",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "aws-smithy-types",
-            "version": "1.4.9",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
         {
           "from": {
             "name": "hyper",
@@ -42293,7 +42064,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime-api-macros",
-            "version": "1.0.0",
+            "version": "1.2.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -42501,7 +42272,7 @@
         {
           "from": {
             "name": "serde_derive",
-            "version": "1.0.228",
+            "version": "1.0.229",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -43425,7 +43196,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime-api-macros",
-            "version": "1.0.0",
+            "version": "1.2.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -43620,7 +43391,7 @@
         {
           "from": {
             "name": "serde_derive",
-            "version": "1.0.228",
+            "version": "1.0.229",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -45717,7 +45488,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -46911,7 +46682,7 @@
         {
           "from": {
             "name": "aws-types",
-            "version": "1.3.13",
+            "version": "1.7.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -48213,7 +47984,7 @@
         {
           "from": {
             "name": "aws-smithy-types",
-            "version": "1.4.9",
+            "version": "1.9.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -48935,22 +48706,22 @@
     },
     {
       "name": "serde",
-      "version": "1.0.228",
+      "version": "1.0.229",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e",
+      "checksum": "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba",
       "package_kind": "third-party",
       "license_expression": "MIT OR Apache-2.0",
       "license_expression_id": "spdx:db11fec9946737df",
       "repository": "https://github.com/serde-rs/serde",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#serde@1.0.228/Cargo.toml",
-        "sha256": "d7fc24e39691a0831eaa0eac677b46ecbae407a40fa816b904759822d10f42e8"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229/Cargo.toml",
+        "sha256": "6883caefd46e86eb15d22d3a6d274ad304c5e7934ab70eb58d81b7c4a29ef9db"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "d7fc24e39691a0831eaa0eac677b46ecbae407a40fa816b904759822d10f42e8",
-          "archive_member_sha256": "d7fc24e39691a0831eaa0eac677b46ecbae407a40fa816b904759822d10f42e8",
+          "sha256": "6883caefd46e86eb15d22d3a6d274ad304c5e7934ab70eb58d81b7c4a29ef9db",
+          "archive_member_sha256": "6883caefd46e86eb15d22d3a6d274ad304c5e7934ab70eb58d81b7c4a29ef9db",
           "archive_member_status": "verified"
         },
         {
@@ -48968,8 +48739,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/serde-1.0.228.crate",
-        "sha256": "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
+        "path": "registry/cache/crates-io/serde-1.0.229.crate",
+        "sha256": "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -49009,7 +48780,7 @@
         {
           "from": {
             "name": "aws-smithy-types",
-            "version": "1.4.9",
+            "version": "1.9.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -49586,22 +49357,22 @@
     },
     {
       "name": "serde_core",
-      "version": "1.0.228",
+      "version": "1.0.229",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad",
+      "checksum": "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48",
       "package_kind": "third-party",
       "license_expression": "MIT OR Apache-2.0",
       "license_expression_id": "spdx:db11fec9946737df",
       "repository": "https://github.com/serde-rs/serde",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#serde_core@1.0.228/Cargo.toml",
-        "sha256": "b1c07acb994f88418a0bbb0d393f76c4ca4276d9f4497ca734eb182286169ea8"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#serde_core@1.0.229/Cargo.toml",
+        "sha256": "c6049e170e4f7c2b48749fefab59db583bfac4e466cde6d0c53e4f49bc5044f7"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "b1c07acb994f88418a0bbb0d393f76c4ca4276d9f4497ca734eb182286169ea8",
-          "archive_member_sha256": "b1c07acb994f88418a0bbb0d393f76c4ca4276d9f4497ca734eb182286169ea8",
+          "sha256": "c6049e170e4f7c2b48749fefab59db583bfac4e466cde6d0c53e4f49bc5044f7",
+          "archive_member_sha256": "c6049e170e4f7c2b48749fefab59db583bfac4e466cde6d0c53e4f49bc5044f7",
           "archive_member_status": "verified"
         },
         {
@@ -49619,8 +49390,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/serde_core-1.0.228.crate",
-        "sha256": "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad"
+        "path": "registry/cache/crates-io/serde_core-1.0.229.crate",
+        "sha256": "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -49697,7 +49468,7 @@
         {
           "from": {
             "name": "serde",
-            "version": "1.0.228",
+            "version": "1.0.229",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -49824,22 +49595,22 @@
     },
     {
       "name": "serde_derive",
-      "version": "1.0.228",
+      "version": "1.0.229",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79",
+      "checksum": "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348",
       "package_kind": "third-party",
       "license_expression": "MIT OR Apache-2.0",
       "license_expression_id": "spdx:db11fec9946737df",
       "repository": "https://github.com/serde-rs/serde",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.228/Cargo.toml",
-        "sha256": "3de014980e9645f2e33779acd06919c9f3b717a79e10f56004918d12c4365c27"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.229/Cargo.toml",
+        "sha256": "d2581160ffa61baa386f882e08b0db20051dc3c782a82268d6473998b61c926e"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "3de014980e9645f2e33779acd06919c9f3b717a79e10f56004918d12c4365c27",
-          "archive_member_sha256": "3de014980e9645f2e33779acd06919c9f3b717a79e10f56004918d12c4365c27",
+          "sha256": "d2581160ffa61baa386f882e08b0db20051dc3c782a82268d6473998b61c926e",
+          "archive_member_sha256": "d2581160ffa61baa386f882e08b0db20051dc3c782a82268d6473998b61c926e",
           "archive_member_status": "verified"
         },
         {
@@ -49857,8 +49628,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/serde_derive-1.0.228.crate",
-        "sha256": "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
+        "path": "registry/cache/crates-io/serde_derive-1.0.229.crate",
+        "sha256": "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -49872,7 +49643,7 @@
         {
           "from": {
             "name": "serde_core",
-            "version": "1.0.228",
+            "version": "1.0.229",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -49885,7 +49656,7 @@
         {
           "from": {
             "name": "serde",
-            "version": "1.0.228",
+            "version": "1.0.229",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -50460,67 +50231,6 @@
     },
     {
       "name": "sha1",
-      "version": "0.10.6",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba",
-      "package_kind": "third-party",
-      "license_expression": "MIT OR Apache-2.0",
-      "license_expression_id": "spdx:db11fec9946737df",
-      "repository": "https://github.com/RustCrypto/hashes",
-      "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#sha1@0.10.6/Cargo.toml",
-        "sha256": "cbfdd2dcaf34776f686caf30420c0a32a13d032fdd62495a054e65c3b0769132"
-      },
-      "license_evidence": [
-        {
-          "path": "Cargo.toml",
-          "sha256": "cbfdd2dcaf34776f686caf30420c0a32a13d032fdd62495a054e65c3b0769132",
-          "archive_member_sha256": "cbfdd2dcaf34776f686caf30420c0a32a13d032fdd62495a054e65c3b0769132",
-          "archive_member_status": "verified"
-        },
-        {
-          "path": "LICENSE-APACHE",
-          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
-          "archive_member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
-          "archive_member_status": "verified"
-        },
-        {
-          "path": "LICENSE-MIT",
-          "sha256": "b4eb00df6e2a4d22518fcaa6a2b4646f249b3a3c9814509b22bd2091f1392ff1",
-          "archive_member_sha256": "b4eb00df6e2a4d22518fcaa6a2b4646f249b3a3c9814509b22bd2091f1392ff1",
-          "archive_member_status": "verified"
-        }
-      ],
-      "cargo_cache_checksum_evidence": {
-        "kind": "crate-archive",
-        "path": "registry/cache/crates-io/sha1-0.10.6.crate",
-        "sha256": "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
-      },
-      "source_integrity_status": "verified",
-      "license_evidence_status": "present",
-      "distribution_obligation_profile": "spdx:db11fec9946737df",
-      "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
-      "target_scope_classification": "outside-selected-studiofs-targets",
-      "nonproduction_scope_hints": [],
-      "resolved_incoming_dependency_edges": [
-        {
-          "from": {
-            "name": "aws-smithy-checksums",
-            "version": "0.64.5",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        }
-      ],
-      "targets": {}
-    },
-    {
-      "name": "sha1",
       "version": "0.11.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "checksum": "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214",
@@ -50564,6 +50274,19 @@
       "target_scope_classification": "selected-for-studiofs-target",
       "nonproduction_scope_hints": [],
       "resolved_incoming_dependency_edges": [
+        {
+          "from": {
+            "name": "aws-smithy-checksums",
+            "version": "0.65.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
         {
           "from": {
             "name": "reqsign-aws-core",
@@ -50745,45 +50468,6 @@
       "resolved_incoming_dependency_edges": [
         {
           "from": {
-            "name": "aws-sdk-s3",
-            "version": "1.124.0",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "aws-sigv4",
-            "version": "1.4.1",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "aws-smithy-checksums",
-            "version": "0.64.5",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
             "name": "studiofs",
             "version": "0.2.6",
             "source": null,
@@ -50928,6 +50612,45 @@
       "target_scope_classification": "selected-for-studiofs-target",
       "nonproduction_scope_hints": [],
       "resolved_incoming_dependency_edges": [
+        {
+          "from": {
+            "name": "aws-sdk-s3",
+            "version": "1.163.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "aws-sigv4",
+            "version": "1.6.6",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "aws-smithy-checksums",
+            "version": "0.65.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
         {
           "from": {
             "name": "postgres-protocol",
@@ -54166,7 +53889,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime-api-macros",
-            "version": "1.0.0",
+            "version": "1.2.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -54349,19 +54072,6 @@
           "from": {
             "name": "prost-derive",
             "version": "0.14.3",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "serde_derive",
-            "version": "1.0.228",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -54660,6 +54370,19 @@
           "from": {
             "name": "jiff-static",
             "version": "1.0.3",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "serde_derive",
+            "version": "1.0.229",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -56322,7 +56045,7 @@
         {
           "from": {
             "name": "aws-sigv4",
-            "version": "1.4.1",
+            "version": "1.6.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -56335,7 +56058,7 @@
         {
           "from": {
             "name": "aws-smithy-types",
-            "version": "1.4.9",
+            "version": "1.9.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -57259,7 +56982,7 @@
         {
           "from": {
             "name": "aws-smithy-async",
-            "version": "1.2.14",
+            "version": "1.3.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -57285,7 +57008,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime",
-            "version": "1.10.2",
+            "version": "1.16.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -57298,7 +57021,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime-api",
-            "version": "1.12.3",
+            "version": "1.22.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -57311,7 +57034,7 @@
         {
           "from": {
             "name": "aws-smithy-types",
-            "version": "1.4.9",
+            "version": "1.9.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -58022,7 +57745,7 @@
         {
           "from": {
             "name": "aws-smithy-types",
-            "version": "1.4.9",
+            "version": "1.9.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -59140,7 +58863,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -59153,7 +58876,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -59166,7 +58889,7 @@
         {
           "from": {
             "name": "aws-sigv4",
-            "version": "1.4.1",
+            "version": "1.6.6",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -59179,7 +58902,7 @@
         {
           "from": {
             "name": "aws-smithy-checksums",
-            "version": "0.64.5",
+            "version": "0.65.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -59192,7 +58915,7 @@
         {
           "from": {
             "name": "aws-smithy-http",
-            "version": "0.63.5",
+            "version": "0.64.3",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -59217,8 +58940,21 @@
         },
         {
           "from": {
+            "name": "aws-smithy-observability",
+            "version": "0.3.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "aws-smithy-runtime",
-            "version": "1.10.2",
+            "version": "1.16.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -59231,7 +58967,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime-api",
-            "version": "1.12.3",
+            "version": "1.22.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -59244,7 +58980,7 @@
         {
           "from": {
             "name": "aws-types",
-            "version": "1.3.13",
+            "version": "1.7.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -61230,7 +60966,7 @@
         {
           "from": {
             "name": "aws-sdk-s3",
-            "version": "1.124.0",
+            "version": "1.163.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -61668,7 +61404,7 @@
         {
           "from": {
             "name": "aws-runtime",
-            "version": "1.7.1",
+            "version": "1.10.4",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -66709,6 +66445,71 @@
               "target": "cfg(target_os = \"windows\")"
             }
           ]
+        },
+        {
+          "from": {
+            "name": "errno",
+            "version": "0.3.14",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(windows)"
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "rustix",
+            "version": "1.1.3",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(windows)"
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "rustls-platform-verifier",
+            "version": "0.7.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(windows)"
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "tempfile",
+            "version": "3.25.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(windows)"
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "winapi-util",
+            "version": "0.1.11",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(windows)"
+            }
+          ]
         }
       ],
       "targets": {
@@ -66727,6 +66528,9 @@
             "Win32_Graphics_Gdi",
             "Win32_Media",
             "Win32_Security",
+            "Win32_Security_Cryptography",
+            "Win32_Storage",
+            "Win32_Storage_FileSystem",
             "Win32_System",
             "Win32_System_Com",
             "Win32_System_Com_StructuredStorage",
@@ -66802,6 +66606,32 @@
       "resolved_incoming_dependency_edges": [
         {
           "from": {
+            "name": "dirs-sys",
+            "version": "0.5.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(windows)"
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "nu-ansi-term",
+            "version": "0.50.3",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(windows)"
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "rustix",
             "version": "0.38.44",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -66835,14 +66665,19 @@
           "enabled_features": [
             "Win32",
             "Win32_Foundation",
+            "Win32_Globalization",
             "Win32_Security",
             "Win32_Storage",
             "Win32_Storage_FileSystem",
             "Win32_System",
+            "Win32_System_Com",
+            "Win32_System_Console",
             "Win32_System_Diagnostics",
             "Win32_System_Diagnostics_Debug",
             "Win32_System_Registry",
             "Win32_System_Time",
+            "Win32_UI",
+            "Win32_UI_Shell",
             "default"
           ]
         }
@@ -67001,32 +66836,6 @@
         },
         {
           "from": {
-            "name": "dirs-sys",
-            "version": "0.5.0",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": "cfg(windows)"
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "errno",
-            "version": "0.3.14",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": "cfg(windows)"
-            }
-          ]
-        },
-        {
-          "from": {
             "name": "home",
             "version": "0.5.12",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -67053,19 +66862,6 @@
         },
         {
           "from": {
-            "name": "nu-ansi-term",
-            "version": "0.50.3",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": "cfg(windows)"
-            }
-          ]
-        },
-        {
-          "from": {
             "name": "polling",
             "version": "3.11.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -67079,47 +66875,8 @@
         },
         {
           "from": {
-            "name": "rustix",
-            "version": "1.1.3",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": "cfg(windows)"
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "rustls-platform-verifier",
-            "version": "0.7.1",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": "cfg(windows)"
-            }
-          ]
-        },
-        {
-          "from": {
             "name": "socket2",
             "version": "0.6.5",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": "cfg(windows)"
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "tempfile",
-            "version": "3.25.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -67146,19 +66903,6 @@
           "from": {
             "name": "uds_windows",
             "version": "1.2.1",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": "cfg(windows)"
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "winapi-util",
-            "version": "0.1.11",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -67215,7 +66959,6 @@
             "Win32_Networking",
             "Win32_Networking_WinSock",
             "Win32_Security",
-            "Win32_Security_Cryptography",
             "Win32_Storage",
             "Win32_Storage_FileSystem",
             "Win32_System",
@@ -69366,7 +69109,7 @@
         {
           "from": {
             "name": "aws-smithy-xml",
-            "version": "0.60.14",
+            "version": "0.64.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -70459,7 +70202,7 @@
         {
           "from": {
             "name": "aws-credential-types",
-            "version": "1.2.13",
+            "version": "1.3.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -70485,7 +70228,7 @@
         {
           "from": {
             "name": "aws-smithy-runtime-api",
-            "version": "1.12.3",
+            "version": "1.22.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
