@@ -316,7 +316,12 @@ fn wait_for_watchdog_exit(watchdog_pid: u32, timeout: Duration) -> Result<(), St
     let deadline = Instant::now() + timeout;
     let proc_dir = PathBuf::from(format!("/proc/{watchdog_pid}"));
     loop {
-        if !proc_dir.exists() {
+        // An unreaped zombie ("Z") has already exited; its /proc entry lingers until reaped.
+        let zombie = fs::read_to_string(proc_dir.join("stat")).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z'))
+        });
+        if zombie || !proc_dir.exists() {
             return Ok(());
         }
         if Instant::now() >= deadline {

@@ -40,21 +40,24 @@ const WATCHDOG_REAP_POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// - `$2`: canonical absolute path to the mount point
 /// - `$3`: required kernel `mount_id` from `/proc/self/mountinfo`
 /// - `$4`: required kernel `major:minor` device id from `/proc/self/mountinfo`
+/// - `$5`: required mount point field exactly as escaped in `/proc/self/mountinfo`
+///
+/// The captured mount must still be the topmost (last listed) mount at `$5`,
+/// so a moved mount or a replacement stacked on the path is never detached.
 const WATCHDOG_SCRIPT: &str = r#"msg=
 if IFS= read -r msg && [ "$msg" = disarm ]; then
     exit 0
 fi
-if [ -z "$3" ] || [ -z "$4" ]; then
+if [ -z "$3" ] || [ -z "$4" ] || [ -z "$5" ]; then
     exit 0
 fi
-found=0
-while IFS=' ' read -r mid _ppid dev _rest; do
-    if [ "$mid" = "$3" ] && [ "$dev" = "$4" ]; then
-        found=1
-        break
+top=
+while IFS=' ' read -r mid _ppid dev _root mnt _rest; do
+    if [ "$mnt" = "$5" ]; then
+        top="$mid $dev"
     fi
 done < /proc/self/mountinfo
-[ "$found" = 1 ] || exit 0
+[ "$top" = "$3 $4" ] || exit 0
 if (: < "$2") 2>/dev/null; then
     exit 0
 fi
@@ -78,6 +81,8 @@ unsafe extern "C" {
 struct MountIdentity {
     mount_id: String,
     dev_id: String,
+    /// Mount point field as escaped by the kernel in `/proc/self/mountinfo`.
+    mount_field: String,
 }
 
 /// Detached child process that lazily unmounts a killed FUSE mount on
@@ -145,10 +150,13 @@ impl AutoUnmountWatchdog {
                 "fusermount3 path must be absolute",
             ));
         }
-        if identity.mount_id.is_empty() || identity.dev_id.is_empty() {
+        if identity.mount_id.is_empty()
+            || identity.dev_id.is_empty()
+            || identity.mount_field.is_empty()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "mount identity must include non-empty mount_id and dev_id",
+                "mount identity must include non-empty mount_id, dev_id and mount point",
             ));
         }
         let sh_path = CString::new(WATCHDOG_SHELL_PATH)
@@ -171,6 +179,9 @@ impl AutoUnmountWatchdog {
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid mount id"))?,
             CString::new(dev_id)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid dev id"))?,
+            CString::new(identity.mount_field.as_str()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid mount point field")
+            })?,
         ];
         let mut argv: Vec<*mut c_char> = argv_strings
             .iter()
@@ -304,8 +315,16 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
+    // AT_EACCESS checks the effective IDs that execve will use, not the real IDs.
     // SAFETY: `c_path` is a valid NUL-terminated path string.
-    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+    unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            libc::X_OK,
+            libc::AT_EACCESS,
+        ) == 0
+    }
 }
 
 fn resolve_fusermount3_in_path(path_var: Option<&OsStr>) -> Option<PathBuf> {
@@ -415,9 +434,13 @@ fn find_mount_identity_in_mountinfo(mountinfo: &[u8], mount_point: &Path) -> Opt
         let Ok(dev_id) = std::str::from_utf8(fields[2]) else {
             continue;
         };
+        let Ok(mount_field) = std::str::from_utf8(fields[4]) else {
+            continue;
+        };
         matched = Some(MountIdentity {
             mount_id: mount_id.to_owned(),
             dev_id: dev_id.to_owned(),
+            mount_field: mount_field.to_owned(),
         });
     }
     matched
@@ -507,6 +530,7 @@ mod tests {
             Some(MountIdentity {
                 mount_id: "456".to_owned(),
                 dev_id: "0:128".to_owned(),
+                mount_field: "/tmp/my\\040mount".to_owned(),
             })
         );
         assert_eq!(
@@ -519,24 +543,29 @@ mod tests {
         );
     }
 
+    /// Returns the last mountinfo entry: nothing is listed after it, so it is
+    /// guaranteed to be the topmost mount at its mount point.
     fn live_mount_identity_from_proc() -> MountIdentity {
         let mountinfo = fs::read("/proc/self/mountinfo").expect("read /proc/self/mountinfo");
-        for line in mountinfo.split(|byte| *byte == b'\n') {
+        for line in mountinfo.split(|byte| *byte == b'\n').rev() {
             let fields: Vec<&[u8]> = line
                 .split(|byte| *byte == b' ')
                 .filter(|field| !field.is_empty())
                 .collect();
-            if fields.len() >= 3
-                && let (Ok(mount_id), Ok(dev_id)) = (
+            if fields.len() >= 5
+                && let (Ok(mount_id), Ok(dev_id), Ok(mount_field)) = (
                     std::str::from_utf8(fields[0]),
                     std::str::from_utf8(fields[2]),
+                    std::str::from_utf8(fields[4]),
                 )
                 && !mount_id.is_empty()
                 && !dev_id.is_empty()
+                && !mount_field.is_empty()
             {
                 return MountIdentity {
                     mount_id: mount_id.to_owned(),
                     dev_id: dev_id.to_owned(),
+                    mount_field: mount_field.to_owned(),
                 };
             }
         }
@@ -625,7 +654,12 @@ mod tests {
         let fake_bin = write_fake_fusermount3(temp.path(), &marker);
         let dead_mount = temp.path().join("absent-mount");
 
-        for (mount_id, dev_id) in [("", ""), ("123", ""), ("", "0:42")] {
+        for (mount_id, dev_id, mount_field) in [
+            ("", "", ""),
+            ("123", "", "/"),
+            ("", "0:42", "/"),
+            ("123", "0:42", ""),
+        ] {
             let status = Command::new(WATCHDOG_SHELL_PATH)
                 .arg("-c")
                 .arg(WATCHDOG_SCRIPT)
@@ -634,6 +668,7 @@ mod tests {
                 .arg(&dead_mount)
                 .arg(mount_id)
                 .arg(dev_id)
+                .arg(mount_field)
                 .stdin(Stdio::null())
                 .status()
                 .expect("run watchdog script");
@@ -643,7 +678,7 @@ mod tests {
             );
             assert!(
                 !marker.exists(),
-                "script must refuse cleanup when mount_id={mount_id:?} or dev_id={dev_id:?} is empty"
+                "script must refuse cleanup when mount_id={mount_id:?}, dev_id={dev_id:?}, or mount_field={mount_field:?} is empty"
             );
         }
     }
@@ -658,7 +693,7 @@ mod tests {
 
         let empty_mid = MountIdentity {
             mount_id: String::new(),
-            dev_id: live_id.dev_id.clone(),
+            ..live_id.clone()
         };
         let err = AutoUnmountWatchdog::spawn(-1, &fake_bin, &dead_mount, &empty_mid)
             .err()
@@ -666,12 +701,21 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
         let empty_dev = MountIdentity {
-            mount_id: live_id.mount_id.clone(),
             dev_id: String::new(),
+            ..live_id.clone()
         };
         let err = AutoUnmountWatchdog::spawn(-1, &fake_bin, &dead_mount, &empty_dev)
             .err()
             .expect("empty dev_id must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let empty_field = MountIdentity {
+            mount_field: String::new(),
+            ..live_id.clone()
+        };
+        let err = AutoUnmountWatchdog::spawn(-1, &fake_bin, &dead_mount, &empty_field)
+            .err()
+            .expect("empty mount_field must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
         let err = AutoUnmountWatchdog::spawn(
@@ -844,6 +888,7 @@ mod tests {
         let absent_id = MountIdentity {
             mount_id: "999999999".to_owned(),
             dev_id: "999:999".to_owned(),
+            mount_field: "/".to_owned(),
         };
 
         let mut watchdog =
@@ -855,6 +900,31 @@ mod tests {
         assert!(
             !marker.exists(),
             "watchdog must not invoke fusermount3 when captured mount identity is no longer in /proc/self/mountinfo"
+        );
+    }
+
+    #[test]
+    fn watchdog_skips_unmount_when_captured_mount_is_not_topmost_at_path() {
+        let temp = studiofs_test_support::workspace_target_tempdir("watchdog-moved-");
+        let marker = temp.path().join("invoked.txt");
+        let fake_bin = write_fake_fusermount3(temp.path(), &marker);
+        let dead_mount = temp.path().join("absent-mount");
+        // The captured mount still exists in /proc/self/mountinfo, but not at
+        // the recorded mount point (e.g. moved elsewhere or replaced).
+        let moved_id = MountIdentity {
+            mount_field: "/studiofs-no-such-mount-point".to_owned(),
+            ..live_mount_identity_from_proc()
+        };
+
+        let mut watchdog =
+            AutoUnmountWatchdog::spawn(-1, &fake_bin, &dead_mount, &moved_id).expect("spawn");
+        drop(watchdog.ctrl_fd.take());
+        let pid = watchdog.pid.take().expect("watchdog pid");
+        reap_child_bounded(pid, Duration::from_secs(5));
+
+        assert!(
+            !marker.exists(),
+            "watchdog must not detach a path whose topmost mount is not the captured mount"
         );
     }
 

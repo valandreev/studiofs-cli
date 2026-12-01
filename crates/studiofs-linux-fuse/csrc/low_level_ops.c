@@ -10,7 +10,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -324,26 +323,14 @@ int studiofs_linux_fuse_close_fds_via_proc_for_test(int min_fd) {
     return studiofs_close_fds_via_proc(min_fd);
 }
 
-static int studiofs_close_inherited_fds(int min_fd, int fallback_max_fd) {
-    int last_errno = ENOSYS;
+/* Fails closed: RLIMIT_NOFILE does not bound already-open fds, so no blind close loop. */
+static int studiofs_close_inherited_fds(int min_fd) {
 #if defined(SYS_close_range)
     if (syscall(SYS_close_range, (unsigned int)min_fd, ~0U, 0U) == 0) {
         return 0;
     }
-    last_errno = errno != 0 ? errno : EIO;
 #endif
-    int proc_err = studiofs_close_fds_via_proc(min_fd);
-    if (proc_err == 0) {
-        return 0;
-    }
-    last_errno = proc_err;
-    if (fallback_max_fd >= min_fd) {
-        for (int fd = min_fd; fd < fallback_max_fd; fd++) {
-            (void)close(fd);
-        }
-        return 0;
-    }
-    return last_errno;
+    return studiofs_close_fds_via_proc(min_fd);
 }
 
 /*
@@ -405,13 +392,6 @@ int studiofs_linux_fuse_spawn_auto_unmount_watchdog(int fuse_fd,
         ctrl_write = raised;
     }
 
-    int fallback_max_fd = -1;
-    struct rlimit rl;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max != RLIM_INFINITY &&
-        rl.rlim_max <= 65536) {
-        fallback_max_fd = rl.rlim_max > 4 ? (int)rl.rlim_max : 4;
-    }
-
     pid_t pid = fork();
     if (pid < 0) {
         int saved_errno = errno;
@@ -467,7 +447,7 @@ int studiofs_linux_fuse_spawn_auto_unmount_watchdog(int fuse_fd,
         }
         err_fd = 3;
 
-        int close_err = studiofs_close_inherited_fds(4, fallback_max_fd);
+        int close_err = studiofs_close_inherited_fds(4);
         if (close_err != 0) {
             studiofs_write_child_errno(err_fd, close_err);
             _exit(127);
