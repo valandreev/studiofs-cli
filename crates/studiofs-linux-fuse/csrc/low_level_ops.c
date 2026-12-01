@@ -8,7 +8,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <fuse_lowlevel.h>
 
@@ -216,6 +219,186 @@ struct fuse_session *studiofs_linux_fuse_session_new(struct fuse_args *args,
                                                      size_t ops_size,
                                                      void *userdata) {
     return fuse_session_new(args, ops, ops_size, userdata);
+}
+
+int studiofs_linux_fuse_session_fd(struct fuse_session *session) {
+    return fuse_session_fd(session);
+}
+
+/*
+ * Spawn a detached auto-unmount fallback watchdog process.
+ *
+ * The child runs only async-signal-safe syscalls between fork() and execve(),
+ * closes every inherited descriptor >= 4 (including libfuse's _FUSE_COMMFD
+ * socket, which lacks O_CLOEXEC, and any /dev/fuse or database fds), enters
+ * its own session with setsid(), chdirs to "/", and blocks exit signals so a
+ * process-group kill of the daemon cannot prevent cleanup.
+ *
+ * The parent's control pipe write end is placed above fuse_fd when possible so
+ * Linux exit_files() closes /dev/fuse before signalling EOF on the control pipe.
+ * Returns 0 on success (with *out_pid and *out_ctrl_fd populated), or a
+ * positive errno value on failure.
+ */
+int studiofs_linux_fuse_spawn_auto_unmount_watchdog(int fuse_fd,
+                                                    const char *sh_path,
+                                                    char *const argv[],
+                                                    char *const envp[],
+                                                    pid_t *out_pid,
+                                                    int *out_ctrl_fd) {
+    if (sh_path == NULL || argv == NULL || envp == NULL || out_pid == NULL ||
+        out_ctrl_fd == NULL) {
+        return EINVAL;
+    }
+
+    int ctrl_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (pipe2(ctrl_pipe, O_CLOEXEC) != 0) {
+        return errno;
+    }
+    if (pipe2(err_pipe, O_CLOEXEC) != 0) {
+        int saved_errno = errno;
+        (void)close(ctrl_pipe[0]);
+        (void)close(ctrl_pipe[1]);
+        return saved_errno;
+    }
+
+    int ctrl_write = ctrl_pipe[1];
+    if (fuse_fd >= 0 && ctrl_write <= fuse_fd) {
+        int raised = fcntl(ctrl_write, F_DUPFD_CLOEXEC, fuse_fd + 1);
+        if (raised >= 0) {
+            (void)close(ctrl_write);
+            ctrl_write = raised;
+        }
+    }
+
+    int max_fd = 1024;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        if (rl.rlim_cur > 65536) {
+            max_fd = 65536;
+        } else if (rl.rlim_cur > 4) {
+            max_fd = (int)rl.rlim_cur;
+        }
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int saved_errno = errno;
+        (void)close(ctrl_pipe[0]);
+        (void)close(ctrl_write);
+        (void)close(err_pipe[0]);
+        (void)close(err_pipe[1]);
+        return saved_errno;
+    }
+
+    if (pid == 0) {
+        int err_fd = err_pipe[1];
+        if (err_fd <= 3) {
+            int moved = fcntl(err_fd, F_DUPFD_CLOEXEC, 4);
+            if (moved < 0) {
+                _exit(127);
+            }
+            err_fd = moved;
+        }
+
+        int ctrl_read = ctrl_pipe[0];
+        if (ctrl_read != 0) {
+            if (dup2(ctrl_read, 0) < 0) {
+                int e = errno;
+                (void)write(err_fd, &e, sizeof(e));
+                _exit(127);
+            }
+        } else if (fcntl(0, F_SETFD, 0) < 0) {
+            int e = errno;
+            (void)write(err_fd, &e, sizeof(e));
+            _exit(127);
+        }
+
+        int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (devnull >= 0) {
+            (void)dup2(devnull, 1);
+            (void)dup2(devnull, 2);
+        } else {
+            (void)close(1);
+            (void)close(2);
+        }
+
+        if (dup2(err_fd, 3) < 0 || fcntl(3, F_SETFD, FD_CLOEXEC) < 0) {
+            int e = errno;
+            (void)write(err_fd, &e, sizeof(e));
+            _exit(127);
+        }
+        err_fd = 3;
+
+#if defined(SYS_close_range)
+        if (syscall(SYS_close_range, 4U, ~0U, 0U) != 0)
+#endif
+        {
+            for (int fd = 4; fd < max_fd; fd++) {
+                (void)close(fd);
+            }
+        }
+
+        if (setsid() == (pid_t)-1) {
+            int e = errno;
+            (void)write(err_fd, &e, sizeof(e));
+            _exit(127);
+        }
+        if (chdir("/") != 0) {
+            int e = errno;
+            (void)write(err_fd, &e, sizeof(e));
+            _exit(127);
+        }
+
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGHUP);
+        sigaddset(&mask, SIGINT);
+        sigaddset(&mask, SIGQUIT);
+        sigaddset(&mask, SIGTERM);
+        sigaddset(&mask, SIGPIPE);
+        (void)sigprocmask(SIG_BLOCK, &mask, NULL);
+
+        execve(sh_path, argv, envp);
+        int e = errno;
+        (void)write(err_fd, &e, sizeof(e));
+        _exit(127);
+    }
+
+    (void)close(ctrl_pipe[0]);
+    (void)close(err_pipe[1]);
+
+    int child_errno = 0;
+    size_t total = 0;
+    char *dst = (char *)&child_errno;
+    while (total < sizeof(child_errno)) {
+        ssize_t n = read(err_pipe[0], dst + total, sizeof(child_errno) - total);
+        if (n == 0) {
+            break;
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            child_errno = errno;
+            total = sizeof(child_errno);
+            break;
+        }
+        total += (size_t)n;
+    }
+    (void)close(err_pipe[0]);
+
+    if (total == 0) {
+        *out_pid = pid;
+        *out_ctrl_fd = ctrl_write;
+        return 0;
+    }
+
+    (void)close(ctrl_write);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return child_errno != 0 ? child_errno : EIO;
 }
 
 #if defined(STUDIOFS_DIRECT_IO_MMAP_INIT_PATCH)

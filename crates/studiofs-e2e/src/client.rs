@@ -3027,6 +3027,28 @@ fn windows_drive_arg(root: &Path) -> io::Result<String> {
 
 #[cfg(target_os = "linux")]
 fn lazy_unmount_stale_mount(path: &Path, readiness_error: Option<io::Error>) -> io::Result<()> {
+    lazy_unmount_stale_mount_with(
+        path,
+        readiness_error,
+        |program, args, mount_path| Command::new(program).args(args).arg(mount_path).output(),
+        mount_point_is_active,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn lazy_unmount_stale_mount_with<Run, IsActive>(
+    path: &Path,
+    readiness_error: Option<io::Error>,
+    mut run_attempt: Run,
+    mut is_active: IsActive,
+) -> io::Result<()>
+where
+    Run: FnMut(&str, &[&str], &Path) -> io::Result<std::process::Output>,
+    IsActive: FnMut(&Path) -> io::Result<bool>,
+{
+    // Keep this fallback for pre-SFS-1162 published binaries (v0.2.2/v0.2.4/v0.2.5)
+    // in forward-compat matrices and pre-existing stale mounts, while tolerating
+    // a concurrent auto-unmount detaching the mount before or during an attempt.
     let attempts: &[(&str, &[&str])] = &[
         ("fusermount3", &["-u", "-z"]),
         ("fusermount", &["-u", "-z"]),
@@ -3034,29 +3056,42 @@ fn lazy_unmount_stale_mount(path: &Path, readiness_error: Option<io::Error>) -> 
     ];
     let mut diagnostics = Vec::new();
     for (program, args) in attempts {
-        match Command::new(program).args(*args).arg(path).output() {
+        match run_attempt(program, args, path) {
             Ok(output) if output.status.success() => return Ok(()),
-            Ok(output) => diagnostics.push(format!(
-                "{} {} {} exited with {}; stderr: {}; stdout: {}",
-                program,
-                args.join(" "),
-                path.display(),
-                output.status.code().unwrap_or(-1),
-                diagnostic_excerpt(&String::from_utf8_lossy(&output.stderr)),
-                diagnostic_excerpt(&String::from_utf8_lossy(&output.stdout))
-            )),
+            Ok(output) => {
+                if matches!(is_active(path), Ok(false)) {
+                    return Ok(());
+                }
+                diagnostics.push(format!(
+                    "{} {} {} exited with {}; stderr: {}; stdout: {}",
+                    program,
+                    args.join(" "),
+                    path.display(),
+                    output.status.code().unwrap_or(-1),
+                    diagnostic_excerpt(&String::from_utf8_lossy(&output.stderr)),
+                    diagnostic_excerpt(&String::from_utf8_lossy(&output.stdout))
+                ));
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => diagnostics.push(format!(
                 "{} was not found while cleaning stale mount {}",
                 program,
                 path.display()
             )),
-            Err(err) => diagnostics.push(format!(
-                "{} failed while cleaning stale mount {}: {}",
-                program,
-                path.display(),
-                err
-            )),
+            Err(err) => {
+                if matches!(is_active(path), Ok(false)) {
+                    return Ok(());
+                }
+                diagnostics.push(format!(
+                    "{} failed while cleaning stale mount {}: {}",
+                    program,
+                    path.display(),
+                    err
+                ));
+            }
         }
+    }
+    if matches!(is_active(path), Ok(false)) {
+        return Ok(());
     }
     let readiness = readiness_error
         .map(|err| format!("; mount readiness check failed before cleanup: {err}"))
@@ -3857,5 +3892,50 @@ macfuse on /Volumes/studiofs/client-a/projectfs (macfuse, local)\n";
             probes, 5,
             "a transient inactive probe must not finish detach"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_lazy_unmount_tolerates_concurrent_auto_unmount() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let mut calls = 0usize;
+        let result = lazy_unmount_stale_mount_with(
+            Path::new("/tmp/studiofs-auto-unmount-race"),
+            None,
+            |program, _args, _path| {
+                calls += 1;
+                assert_eq!(program, "fusermount3");
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: Vec::new(),
+                    stderr: b"fusermount3: entry not found in /etc/mtab".to_vec(),
+                })
+            },
+            |_path| Ok(false),
+        );
+        assert!(
+            result.is_ok(),
+            "concurrent auto-unmount should succeed: {result:?}"
+        );
+        assert_eq!(
+            calls, 1,
+            "should stop after observing mount is already inactive"
+        );
+
+        let err = lazy_unmount_stale_mount_with(
+            Path::new("/tmp/studiofs-still-mounted"),
+            None,
+            |_program, _args, _path| {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: Vec::new(),
+                    stderr: b"busy".to_vec(),
+                })
+            },
+            |_path| Ok(true),
+        )
+        .expect_err("active mount with failing unmount attempts must still fail");
+        assert!(err.to_string().contains("failed to lazily unmount"));
     }
 }
