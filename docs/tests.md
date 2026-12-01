@@ -938,6 +938,200 @@ explicitly accepted:
 - A 0.2.5 rollback after a 0.2.6 local compaction, for the reason given in
   the SFS-1144 section above.
 
+### SFS-1146 macOS/macFUSE Release Verification for redb 5
+
+Run on 2026-12-01. Artifacts stay under `target/` and are not committed.
+
+**Host and toolchain.** Apple M5 (arm64, 10 cores), 16 GiB RAM, macOS 27.2.1
+(26B131), on AC power with low-power mode off. macFUSE 5.5.0: the kernel
+extension `io.macfuse.filesystems.macfuse.25` 5.5.0 was loaded, and every
+mount used the default legacy macFUSE backend, not FSKit. rustc 1.100.1
+(20ddd0171 2026-11-25), cargo 1.100.1, Python 3.14.3, Docker 29.8.2
+(OrbStack 2.2.5, a linux/arm64 VM) with Compose v5.5.0. `psql` is not
+installed on this host.
+
+The repository, `target/`, every client root and every `--cache-dir` are on
+`/Volumes/Storage`. That is a local APFS volume on an external USB disk
+(`diskutil`: protocol USB, device location external, mounted `local,
+journaled, noowners`). It is not a network or shared filesystem. The runner's
+mount points are under `/Volumes/studiofs` (`STUDIOFS_E2E_MOUNT_ROOT` in
+`.env`), a directory on the internal system data volume. The upgrade driver
+and the bench mount under their run directories on `/Volumes/Storage`.
+
+**Candidate binary.** Built from a clean tree at `ddc0f40a` (tip of `main`,
+redb 5.0.0). The branch commits that follow change `tools/` and `docs/` only,
+so the product sources are the same.
+
+```bash
+cargo build --release --locked -p studiofs -p studiofs-e2e
+gh release download v0.2.5 --pattern studiofs-0.2.5-aarch64-apple-darwin.tar.gz --dir target/sfs-1146/v025-download
+```
+
+| Binary | Version | SHA-256 |
+|---|---|---|
+| `target/release/studiofs` | `studiofs 0.2.6-dev.12 (ddc0f40a)` | `a38b2e1689abb3bdeb38c256724f0713922130b22e8ac14d58cf4ff45c8fd3a1` |
+| `target/release/studiofs-e2e` | 0.2.6 | `247c4678ae50a4f62c1be90f4e361d087b7ffbf6c242964587c9967a04702444` |
+| published v0.2.5 `studiofs` (`studiofs-0.2.5-aarch64-apple-darwin.tar.gz`, archive `932eeab4240a90439b8af75d2ba9243e6f2287177b52cdd0719da99242c2cc5e`) | `studiofs 0.2.5` | `ce0cf7162ac776242e63eaf6c5599257b226d37d7890384edb94e292aad3fbd9` |
+
+Both link `/usr/local/lib/libfuse.2.dylib` from macFUSE. The archive
+SHA-256 matches the value pinned in `run_compat_matrix.py`. The runs below
+used copies in `target/sfs-1146/bin/`.
+
+**Focused tests** (all passed, none ran 0 tests):
+
+| Command | Result |
+|---|---|
+| `cargo test --locked -p studiofs-meta --lib` | 1,178 passed, 241 ignored. Includes `sfs1140_` (6), `sfs1141_` (1), `sfs1145_redb_44_and_50_handles_conflict_across_processes`, `baseline_caches_round_trip_through_redb_5_compaction`, `damaged_local_cache_fails_closed_without_reset` and `local_storage_compaction` (6) |
+| `cargo test --locked -p studiofs-meta --test baseline_fixture_manifest` | 2 passed |
+| `cargo test --locked -p studiofs-cache --lib` | 292 passed, 3 ignored. Includes `sfs1140_` (4), `sfs1141_` (2), `baseline_payload_index_fixture_round_trips_through_redb_5_compaction`, `damaged_payload_index_fails_closed_without_reset` |
+| `cargo test --locked -p studiofs --test redb_ownership` | 2 passed |
+| `cargo test --locked -p studiofs --bin studiofs sfs1140_` | 1 passed |
+| `cargo test --locked -p studiofs-vfs --lib compaction` | 17 passed |
+| `cargo test --locked -p studiofs-vfs --lib shutdown_owns_epoch_retry_before_reopening_local_stores` | 1 passed |
+
+On macOS, redb 4.4.0 and 5.0.0 use the same byte-range lock code
+(`range_lock.rs` is identical in both crates). Both take open-file-description
+locks with `F_OFD_SETLK` on Apple targets, as on Linux. Only Linux adds the
+whole-file `flock` probe. `sfs1145_redb_44_and_50_handles_conflict_across_processes`
+is already compiled for `linux` and `macos`, so it needed no change. It ran
+here with its child prober in a separate process and passed: busy writers
+exclude each other in both directions, a redb 4.4 read-only holder gives a
+redb 5 lock protocol mismatch, and redb 4.4 reopens a file after a clean
+redb 5 close.
+
+**Mounted macFUSE scenarios** with the release binary and runner-owned Compose
+services (`postgres:18-alpine`, `rustfs/rustfs:latest`, toxiproxy 2.12.0):
+
+```bash
+target/sfs-1146/bin/studiofs-e2e run --scenario basic-multi-client-smoke,mounted-client-crash-restart-recovery,mounted-crash-before-write-acceptance,mounted-crash-after-partial-write-acceptance,mounted-crash-after-full-write-acceptance,mounted-stale-remount-cold-discover-catchup-convergence,mounted-cache-scrub,mounted-scratch-durability --studiofs-bin target/sfs-1146/bin/studiofs --infra compose --retain always --run-id sfs1146-macos-e2e
+python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs1146-mixed-matrix --retain always
+python3 tools/release/e2e_gate.py --step forward --step crash --retain on-failure --run-id-prefix sfs1146-gate
+```
+
+The SFS-1142 matrix and the gate refuse a dirty tree, so they ran after the
+tools commit, on a clean tree at `386e8e6c`. The matrix's debug candidate was
+`a3688af1ef75fc5d2b28e385b497957fc0c3b0159654de100ee6a795f0049ad0`, and the
+report records `platform: macos-fuse` and the v0.2.5 archive above. The gate
+built `target/release/studiofs` at `386e8e6c` (`studiofs 0.2.6-dev.13
+(386e8e6c)`, SHA-256
+`f626803cb984807c83d1498fe050d635082fcf8c3f5632df47c79c408dc67b2e`) and
+reported `source_dirty: false`.
+
+**Stopped 0.2.5 cache upgrade and rollback.** The SFS-1144 driver now runs on
+macOS too. Mount points are directories under the run directory, as on Linux.
+Mount state comes from the `/sbin/mount` table, which is also what the e2e
+runner probes. The residual-handle check asks `lsof +D` for any open file
+under the client root or cache directory. Without root, `lsof` sees only this
+user's processes, which include every mount the driver starts. The crash step
+makes its required files durable with `fsync`, the strict local barrier on
+macFUSE ([platform bridges](platform-bridges.md)). redb file identity is the
+device and inode number. The `.env` access key is shorter than the driver's
+8-character redaction minimum, so the run used disposable services from
+`docker/compose.e2e.yml` (project `sfs1146-upgrade`, ports 25546/29546), as
+SFS-1145 did. A `psql` shim under `target/sfs-1146/shim/` runs `psql` inside
+that PostgreSQL container to create and drop the schema.
+
+```bash
+STUDIOFS_E2E_POSTGRES_PORT=25546 STUDIOFS_E2E_RUSTFS_PORT=29546 STUDIOFS_E2E_RUSTFS_CONSOLE_PORT=29547 \
+  docker compose -p sfs1146-upgrade -f docker/compose.e2e.yml up -d --wait postgres rustfs
+# export STUDIOFS_S3_ENDPOINT, STUDIOFS_S3_BUCKET, STUDIOFS_S3_ACCESS_KEY, STUDIOFS_S3_SECRET_KEY, STUDIOFS_TEST_PG_DSN
+python3 tools/release/sfs1144_windows_cache_upgrade.py r7 --candidate target/sfs-1146/bin/studiofs
+```
+
+Two driver checks were too strict for this host, so they changed before the
+passing runs. Neither is a product failure:
+
+- In `r1`, the 0.2.5 stop published every event to the fast local services.
+  Its pending work was 7 queued payload uploads (27 MiB dirty), which
+  `status` reports as `Pending uploads`. The hand-over check now accepts
+  unpublished events or pending uploads, and the final drain requires both
+  to reach 0.
+- In `r2` and `r3`, 12 events were still unpublished after the final clean
+  stop, although a fresh client already read every file. The next 0.2.6
+  mount published them at once (diagnostic runs `d1` and `d2`; with a mount
+  kept open for 10 s, nothing stayed pending). A clean stop does not wait
+  for remote publication by contract. The events were most likely those of
+  the driver's own readiness probe, which writes and deletes a file right
+  after each mount. In run `r5`, each extra mount with the probe left 12
+  events pending again, while mounts without it left none. The final drain
+  now allows up to three more clean 0.2.6 mounts without that probe. In `r6`
+  and `r7`, the first drain already reached 0, so no extra mount ran.
+
+| Scenario | Result | Evidence |
+|---|---|---|
+| Mount, write, read, delete with three clients (`basic-multi-client-smoke`) | pass | `target/e2e-runs/sfs1146-macos-e2e/report.json` (8/8 scenarios, 0 skipped, 78.5 s) |
+| Crash and restart recovery (`mounted-client-crash-restart-recovery`; crash before, during and after write acceptance) | pass (4 scenarios) | same report |
+| Unmount, remount and cold discover catch-up | pass | same report |
+| Cache scrub keeps an unpublished payload | pass | same report |
+| Scratch data survives clean remount and forced kill | pass | same report |
+| Upgrade of a stopped 0.2.5 cache in place: 7 pending uploads and a pending 24 MiB file handed over, every earlier file read by 0.2.6 | pass | `target/sfs-1146/upgrade/r7/results.json` (`r4` and `r6` also passed) |
+| Busy database: a second mount fails within 0.1 s and creates no mount, from both 0.2.6 and 0.2.5, while 0.2.6 holds the cache and again while 0.2.5 holds it. 0.2.6 reports `local redb database is already open; unmount the volume or close the process using this cache`; 0.2.5 reports `Database already open. Cannot acquire lock.` No protocol mismatch occurred | pass | same, `client/busy-mount-*.log` |
+| Stopped-cache `compatibility`, `upgrade --dry-run` and `status --verbose`: every probe except 0.2.5 `status` leaves both redb files byte-identical and exits 0 after every stop. Both binaries report `compatible_rw`, layout 6 and the same counts (unpublished events 0, 70, 51, 0; pending uploads 7, 15, 21, 0) | pass | same, `client/stopped*-*.log` |
+| Read-only probes on a mounted cache, 0.2.6 and 0.2.5 holders, probes from both binaries: `compatibility` and `upgrade --dry-run` exit 1 at once and say the mount holds the lock and nothing changed; `status --verbose` exits 0, warns that the metadata is locked and shows the mounted process diagnostics | pass, as documented in [persisted-format compatibility](persisted-format-compatibility.md#redb-5-storage-engine-026) | `target/sfs-1146/busy-probes.sh` (an uncommitted one-off script), its output `target/sfs-1146/busy-probes.out` and logs in `target/sfs-1146/busy-probes/` |
+| Unclean stop of 0.2.6 (`SIGKILL`), then restart on the same cache: `fsync`ed files intact, the unsynced file and the unsynced delete each absent or exact (both absent). The killed mount was still in the mount table right after the kill, and the driver removed it with `umount -f`, as the runner's stale-mount cleanup does | pass | same |
+| Sequential rollback: 0.2.5 reopens the cache after a clean 0.2.6 stop, reads, writes and deletes. Every writable mount logs `startup compacted local metadata storage`, so 0.2.5 reopened a metadata redb that redb 5 had just compacted | pass | same, `client/mount*.log` |
+| No residual handles: after every clean stop, the mount process exits 0, the mount leaves the mount table, and `lsof` lists no open file under the client root or cache directory | pass (10 checks) | same |
+| No silent cache reset: 0.2.6 reads every file while the stopped cache reports pending work, which later drains to 0 with a fresh 0.2.6 client reading every file. The metadata redb and `index/cache.redb` keep their device and inode through the whole run | pass | same |
+| Mixed 0.2.5/0.2.6 clients (SFS-1142 matrix): `existing_volume_preflight`, `two_way_read_write`, `checkpoint_and_warm_replay`, `dirty_restart_and_convergence` | pass (4/4, 85 s) | `target/e2e-runs/sfs1146-mixed-matrix/artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json` |
+| Release gate `forward` (SFS-1019 matrix) and `crash` (SFS-1020 crash/rollback) | pass: 8/8 and 9/9 cells, 0 skipped (6.6 min with the build) | `target/e2e-runs/sfs1146-gate-summary.json` (`passed: true`, `complete: true`) |
+| redb 4.4 vs 5 A/B workloads, including the SFS-733/SFS-737 churn and compaction workload (SFS-1143) | pass: six alternating trials, 42 processes, no unexplained regression. Churn sizes match the first macOS run byte for byte; per-file churn time −4% to −7%; the known fragmented-bytes candidate stays accepted | [SFS-1143 report, macOS rerun](perf/sfs-1143-redb5-performance.md#macos-rerun-with-the-release-candidate-sfs-1146-2026-12-01) |
+
+Run `r7` had 160 checks and 4 non-fatal failures, and `destroy` exited 0. All
+four are the expected 0.2.5 `status` rewrite of a stopped cache (see
+[persisted-format compatibility](persisted-format-compatibility.md#redb-5-storage-engine-026)).
+With local services, the whole sequence took about 11 s.
+
+**Mounted macFUSE latency, 0.2.5 against 0.2.6.** `studiofs bench <mount>
+--report <file>` ran in two rounds of three alternating trials per binary
+(`bench`, then `bench2`), each time on a new volume, client root and
+`--cache-dir` against the same local Compose services, with the two binaries
+from `r7`. All 12 benches, unmounts and `destroy` calls passed, and so did
+the 24 residual-handle checks:
+
+```bash
+python3 tools/release/sfs1144_mounted_bench.py bench --bin-dir target/sfs-1146/upgrade/r7/bin
+python3 tools/release/sfs1144_mounted_bench.py bench2 --bin-dir target/sfs-1146/upgrade/r7/bin
+```
+
+Medians of six trials, in ms:
+
+| Phase | 0.2.5 p95 / p99 | 0.2.6 p95 / p99 | Δ p95 / p99 |
+|---|---|---|---|
+| stat (1,000 files) | 0.0651 / 0.0777 | 0.0666 / 0.0792 | +2% / +2% |
+| small-file write (1,000) | 143 / 207 | 146 / 214 | +2% / +3% |
+| medium-file write (80) | 139 / 196 | 137 / 184 | −1% / −6% |
+| read during upload (1,081) | 13.0 / 16.0 | 12.9 / 15.7 | −1% / −2% |
+| first read (1,081) | 3.82 / 4.22 | 3.81 / 4.35 | 0% / +3% |
+| hot read (1,081) | 8.43 / 9.76 | 3.85 / 4.37 | −54% / −55% |
+| pseudo-random read (1,081) | 3.93 / 4.74 | 3.81 / 4.10 | −3% / −13% |
+| sequential medium read (80) | 4.06 / 4.14 | 4.14 / 4.26 | +2% / +3% |
+
+Every row's p99 ranges overlap. The read tails are bimodal on this host: in
+each binary, some trials have a p99 near 4 ms and others near 16 ms. The
+hot-read difference only reflects how many trials of each binary fell into
+the slow mode (three of six for 0.2.5, one of six for 0.2.6), so it is not
+an improvement claim. Ranges and payload-index sizes are in the
+[SFS-1143 report](perf/sfs-1143-redb5-performance.md#mounted-macfuse-latency-sfs-1146-macos).
+
+Not covered by this run, so these block the release until they run or are
+explicitly accepted:
+
+- The `.env` remote RustFS and PostgreSQL. Their access key is too short to
+  redact safely, so the upgrade driver, the busy probes and the bench used
+  local Compose services instead.
+- The full `release-gate` scenario step (`e2e_gate.py --step scenarios`) and
+  the packaged, signed macOS release archive of 0.2.6. The repository rules
+  exclude full suites without an explicit request.
+- The FSKit backend (`STUDIOFS_MOUNT_BACKEND=fskit`). It is opt-in and out of
+  scope for this issue.
+- An internal-disk run. Repository, caches and client roots were on an
+  external USB APFS volume, so the latency numbers do not transfer to an
+  internal SSD.
+- A 0.2.5 rollback after the idle background compaction worker, or after a
+  compaction of the payload index (`index/cache.redb`). Only the startup
+  compaction of the metadata redb ran before the rollback; the reason the
+  background worker does not run is given in the SFS-1144 section above.
+
 ### SFS-971 CLI Janitor Budget Regressions
 
 Run these focused checks when changing CLI janitor admission, the delete cap,
