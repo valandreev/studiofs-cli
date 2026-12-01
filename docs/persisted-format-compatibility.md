@@ -175,7 +175,9 @@ In diagnostic idle runs on macOS (`r1`, 30 min with `--upload-limit 1`; `r2`,
 fragmented), `background_local_metadata_compaction` did not fire: active
 throttled uploads keep `background_epoch_finalizer` polling
 `run_meta_maintenance` at ~33 Hz (contending with `active_calls == 1`), and
-even with zero pending uploads macOS periodic `statfs()` calls invoke
+even with zero pending uploads the observed activity generation kept moving
+(dentry cache 4,052 → 4,056 at +5 min); the suspected source is macOS periodic
+`statfs()` calls, which invoke
 `StudioVfs::statfs()` → `self.sync_meta()` → `foreground_view()`, advancing
 `activity_generation` before the 15-minute foreground-idle window elapses. Run
 `r3` therefore drove the unmodified 0.2.6 binary's production startup
@@ -248,8 +250,9 @@ each release on a fresh cache that bootstraps from the other release's
 checkpoint. This is how one client switches releases. It also covers warm
 event replay across a stopped peer and offline process restart. It never
 reopens one release's cache with the other release, so it does not test
-same-cache rollback. The SFS-1139 and SFS-1161 sequential rollback evidence above and the redb 5
-compaction fixture tests cover the local redb and payload index.
+same-cache rollback. The SFS-1139 and SFS-1161 sequential rollback evidence
+above and the redb 5 compaction fixture tests cover the local redb and payload
+index.
 
 ## Scope and binding decisions
 
