@@ -78,8 +78,8 @@ From the repository root, with Python 3 and the workspace toolchain:
     python3 tools/perf/sfs-1143-redb-ab.py run --trials 6
     python3 tools/perf/sfs-1143-redb-ab.py summarize
 
-On Windows, use `py -3` in place of `python3`. Peak RSS is recorded only on
-Unix hosts (`os.wait4`). The script writes `build-identity.json`,
+On Windows, use `py -3` in place of `python3`. Peak memory is peak RSS from
+`os.wait4` on Unix and the child's `PeakWorkingSetSize` on Windows. The script writes `build-identity.json`,
 `process-stats.json`, `logs/`, `summary.json` and `summary.md` under
 `target/sfs-1143/`. `run` first moves any earlier `process-stats.json` and
 `logs/` together into a timestamped `archive-*` directory, so `summarize`
@@ -307,15 +307,171 @@ the runner rerun.
 
 ### Not covered on this host
 
-- **Windows.** The issue asks for Windows trials first, on the SFS-1137
-  reference host. No Windows host is reachable from this session, so the
-  numbers above are macOS only. Do not compare them with the SFS-1137 Windows
-  timings, because a cross-host comparison is invalid. Rerun the four commands
-  under "Reproduce" on the SFS-1137 host (Intel Core Ultra 9 275HX, NTFS NVMe)
-  and append its table here before closing SFS-1143. Peak RSS needs a
-  Windows-specific measurement there.
+- **Windows.** No Windows host was reachable from this session, so the
+  numbers above are macOS only. SFS-1144 ran the Windows trials later; see
+  [Results (Windows, 2026-12-01)](#results-windows-2026-12-01). Do not compare
+  timings across hosts.
 - **Linux.** Same commands; not run.
-- **Mounted p95/p99 metadata latency** through FUSE, macFUSE or WinFSP is not
-  measured by these local probes. It belongs to SFS-1144, SFS-1145 and
-  SFS-1146.
+- **Mounted p95/p99 latency** through FUSE or macFUSE is not measured by these
+  local probes. It belongs to SFS-1145 and SFS-1146. SFS-1144 measured WinFSP;
+  see [Mounted WinFSP latency](#mounted-winfsp-latency-sfs-1144-windows).
 - **Cold-cache runs** (OS page cache dropped between processes) were not done.
+
+## Results (Windows, 2026-12-01)
+
+Run for SFS-1144 on the SFS-1137 reference host with the same four commands
+under "Reproduce", using `py -3` and `--trials 6`.
+
+### Host and build identity
+
+- Host: Intel Core Ultra 9 275HX, 95 GiB RAM, Windows 11 Pro 10.0.26300, the
+  "Balanced" power scheme. The repository and `target/` are on NTFS on NVMe.
+  The probes ran warm, as on macOS, with nothing else running.
+- Toolchain: rustc 1.100.0 (0ef1bc386 2026-11-09), `--release --locked`.
+- redb44 side: source `d5c0660f` plus the copied probe files; redb 4.4.0.
+  Test binary SHA-256 values: `studiofs-meta`
+  `4a60a1a2b4410314fc0dcea8c3881497369308d5a655f49fe7cb0b14e3d6f135`,
+  `studiofs-cache` `d5b5ed6b8ed4ad064383c5963d0e5d3fd82c03bf29ff7943cabaad5a397dda68`.
+- redb5 side: source `521221f7`, clean, the same product sources as the
+  `ff70a01b` release candidate; redb 5.0.0. `studiofs-meta`
+  `d3896b87f76c27febcdab6732b72f79395342973df65e495f555686cfc26f554`,
+  `studiofs-cache` `e44541893de76ad4fc7946cf3cd070b734cc9d6d8b152fac132ba86a8b76589e`.
+- Six alternating trials, 42 probe processes, all passed with no busy-skip
+  reruns. On Windows, the runner now records peak memory as the child's
+  `PeakWorkingSetSize`, which the "peak working set" rows show. Each value is
+  the median [min–max] of the six per-trial values. The full table is
+  `target/sfs-1143/summary.md`.
+
+### Local metadata (`meta-ops`, 2,000 files, Windows)
+
+| Metric (µs unless stated) | redb 4.4.0 | redb 5.0.0 | Δ | Verdict |
+|---|---|---|---|---|
+| create_file p50 / p95 / p99 | 63.9 / 132 / 182 | 71.0 / 183 / 285 | +11.0% / +38.7% / +56.6% | ok (limits 37% / 67% / 93%, from baseline noise) |
+| readdir of 2,000 entries p50 | 1,712 [1,664–1,992] | 1,829 [1,696–2,020] | +6.8% | ok |
+| lookup+getattr p50 / p95 | 3.85 / 4.35 | 5.15 / 12.45 | +33.8% / +186% | ok (ranges overlap: redb44 max 10.1 / 10.4) |
+| relaxed commit (`set_attr`) p50 / p99 | 37.9 / 129 | 37.7 / 138 | −0.5% / +6.9% | ok |
+| durable commit (`set_attr` + barrier) p50 / p99 | 1,055 / 1,718 | 995 / 1,935 | −5.7% / +12.6% | ok |
+| rename across directories p50 / p99 | 73.5 / 219 | 72.3 / 257 | −1.6% / +17.3% | ok |
+| unlink p50 / p99 | 81.0 / 263 | 90.3 / 341 | +11.6% / +29.7% | ok (limits 23% / 62%) |
+| replica import, 512 events per batch, p50 | 6,699 | 6,623 | −1.1% | ok |
+| journal replay, 1,024-event page, p50 | 133 | 127 | −4.3% | ok |
+| Balanced compaction | 28.6 ms | 30.0 ms | +4.6% | ok |
+| restart (`RedbMetaEngine::open`) p50 | 6,123 | 5,797 | −5.3% | ok |
+| file before compaction / fragmented | 8,425,472 / 4,392,954 B | 6,688,768 / 2,656,250 B | −20.6% / −39.5% | improved |
+| file after compaction / after inserts / closed | 3,919,872 / 7,835,648 / 7,835,648 B | identical | 0% | ok |
+| peak working set | 21.3 MB | 21.6 MB | +1.2% | ok |
+
+### Payload index (`cache-scan`, 65,536 objects, Windows)
+
+| Metric (µs unless stated) | redb 4.4.0 | redb 5.0.0 | Δ | Verdict |
+|---|---|---|---|---|
+| `upsert_many`, 512 objects per batch, p50 / p99 | 2,029 / 4,051 | 1,832 / 3,793 | −9.7% / −6.4% | ok |
+| dirty-replay page (1,024 entries) p50 | 238 | 221 | −7.2% | ok |
+| eviction scan page (1,024 rows) p50 / p99 | 466 / 882 | 451 / 896 | −3.1% / +1.6% | ok |
+| `mark_uploading`+`mark_uploaded` (durable) p50 | 1,272 [1,140–1,313] | 1,258 [1,219–1,510] | −1.1% | ok |
+| restart (`CacheIndex::open`) p50 | 5,607 | 5,735 | +2.3% | ok |
+| closed file | 10,948,608 B | 8,916,992 B | −18.6% | improved |
+| peak working set | 15.5 MB | 15.5 MB | −0.1% | ok |
+
+On macOS, `mark_uploading`+`mark_uploaded` was slower in every trial (+7.8%).
+That does not happen on Windows: −1.1%, with overlapping ranges.
+
+### SFS-733/SFS-737 churn workload (1,024 files per cycle, compaction on, Windows)
+
+| Metric | redb 4.4.0 | redb 5.0.0 | Δ | Verdict |
+|---|---|---|---|---|
+| fresh database (`initial`) | 1,056,768 B | 143,360 B | −86.4% | improved |
+| per-file churn time, cycles 0–3 | 1,013 / 1,024 / 1,074 / 1,168 µs | 1,234 / 1,116 / 1,218 / 1,259 µs | +21.9% / +9.0% / +13.4% / +7.8% | ok (limits 28% / 22% / 18% / 10%) |
+| file at cycles 1–3 | 4,214,784 / 8,425,472 / 8,425,472 B | 4,460,544 / 8,916,992 / 8,916,992 B | +5.8% | ok |
+| fragmented bytes, cycles 1–3 | 499,575 / 2,924,515 / 1,083,341 | 749,431 / 3,385,315 / 1,593,293 | +50% / +16% / +47% | candidate → accepted, see below |
+| fragmented bytes, cycle 0 | 5 of 6 trials | 6 of 6 trials | — | incomplete (redb44 trial 6 lost the sample) |
+| Balanced compaction duration | 39.1 ms | 39.6 ms | +1.2% | ok |
+| file and fragmented bytes after compaction | 7,110,656 / 261,245 B | identical (6 of 6 trials on both sides) | 0% | ok |
+| file after 2,000 `set_attr` writes and close | 14,209,024 B | 14,211,072 B [14,209,024–14,213,120] | +0.0% | ok |
+| dirty reopen | 9.5 ms | 11.7 ms | +23.8% | ok (limit 93%) |
+| `set_attr` p50 / p95 / p99 | 29.9 / 56.8 / 93.1 µs | 31.2 / 71.2 / 123 µs | +4.4% / +25.4% / +32.3% | ok (limits 17% / 68% / 71%) |
+| process wall time | 4.56 s [4.14–4.79] | 5.13 s [4.82–7.66] | +12.4% | ok (limit 20%) |
+
+The size values match the macOS run and SFS-1137. Only the redb 4.4.0
+cycle-0 file differs: 4,214,784 B in five trials and 2,109,440 B in one.
+
+**Fragmented bytes during cycles: accepted for the same reason as on macOS
+(item 1 above).** In trial 1 at cycle-0003, both sides store the same data:
+`stored_bytes` 6,319,866, `metadata_bytes` 528,697, 1,703 leaf pages and 31
+branch pages. The redb 5 file is 120 pages larger (491,520 B) and allocates
+20 more pages (1,869 vs 1,849), so it has 100 more free pages. That is
+409,600 B, exactly the fragmented-bytes difference (1,519,565 − 1,109,965).
+Physical size stays inside the 10% limit, and compaction ends at the same
+7,110,656 B and 261,245 B fragmented. Because redb 5 reports more fragmented
+bytes for the same data, mounted local compaction, which is gated on
+fragmented bytes and their ratio, may trigger somewhat sooner with 0.2.6.
+
+**The missing cycle-0 sample** is the best-effort page-statistics timing
+described in item 3 above. This time it hit the redb 4.4.0 side, which shows
+it is not specific to redb 5.
+
+**Slower in every trial, within the limit:** churn per-file time in cycle 3
+(+7.8%, redb5 min 1,231 µs > redb44 max 1,200 µs, limit 10%) and the churn
+process wall time (+12.4%, 4.82 s > 4.79 s, limit 20%). No other timing is
+slower in every trial. Other rows have medians more than 10% worse: the
+`create_file` and `lookup+getattr` tails, `unlink`, and churn cycles 0 and 2.
+In all of them, the ranges overlap and baseline noise on this host is large
+(limits 18–409%). They are recorded as deltas to watch, not as regressions.
+These are microsecond-scale local probes. For mounted WinFSP latency, see
+[Mounted WinFSP latency](#mounted-winfsp-latency-sfs-1144-windows) below.
+
+### Balanced vs Maximum compaction (redb 5 only, Windows)
+
+| | Balanced | Maximum |
+|---|---|---|
+| passes | 1 | 1 |
+| duration | 24.4 ms [22.1–27.1] | 29.3 ms [25.0–38.2] (+20.3%) |
+| file after compaction | 2,564,096 B | 2,494,464 B |
+| reclaimed (median) | 1,835,008 B | 1,904,640 B (+3.8%) |
+| file after 2,000 later inserts | 5,124,096 B | 4,984,832 B (−2.7%) |
+| later insert p50 / p99 | 64.5 / 258 µs | 64.8 / 231 µs |
+
+The byte results after compaction are the same as on macOS. On this host,
+the size of the churned copy before compaction varied between trials
+(3,346,432 to 4,399,104 B), so reclaimed bytes vary too. Maximum still
+reclaims less than 10% more and is slower, so the Balanced decision stands.
+
+### Mounted WinFSP latency (SFS-1144, Windows)
+
+Same host, 2026-12-01. `studiofs bench <drive>:\ --report <file>` ran against
+the published v0.2.5 binary (SHA-256
+`3209db3985bf0a83ea3c87920e9a873bf3419aa3d3da3d7c75dbcaf6146eb74c`) and the
+0.2.6 candidate built from a clean `ff70a01b` (`studiofs 0.2.6-dev.9`, SHA-256
+`a8779d52fb579533558ea09ab552c90bdbfd39630425dc44ffa4b03bc36c5bd4`). Each
+trial used a new volume in the `.env` RustFS bucket and PostgreSQL (disposable
+schema), a fresh client root and a fresh `--cache-dir`, then `init`, `mount`,
+`bench`, `umount` and `destroy` with the binary under test. The order
+alternated: 0.2.5, 0.2.6 / 0.2.6, 0.2.5 / 0.2.5, 0.2.6. All six runs and
+`destroy` calls exited 0. Each bench wrote 1,000 small files, 80 medium files
+and one 4.2 GB file, and took 61–78 s. The reports are in
+`target/sfs-1144/upgrade/bench/<version>-<trial>/bench.json`. To reproduce:
+`py -3 tools\release\sfs1144_mounted_bench.py bench --bin-dir target\sfs-1144\upgrade\r5\bin`.
+
+Values are the median of three trials; the last two columns are the p99
+ranges. `stat` is the report's `small_file_stats` phase; the others are
+`public_bench` phases.
+
+| Phase (ms) | 0.2.5 p50 / p95 / p99 | 0.2.6 p50 / p95 / p99 | Δ p95 / p99 | 0.2.5 p99 range | 0.2.6 p99 range |
+|---|---|---|---|---|---|
+| stat (1,000 files) | 0.131 / 0.243 / 0.368 | 0.158 / 0.294 / 0.392 | +21% / +7% | 0.344–0.432 | 0.386–0.751 |
+| small-file write (1,000) | 7.61 / 18.0 / 35.1 | 8.83 / 17.7 / 31.5 | −2% / −10% | 28.9–88.7 | 30.6–34.7 |
+| medium-file write (80) | 11.8 / 21.3 / 27.6 | 13.1 / 19.7 / 20.1 | −7% / −27% | 22.4–144 | 19.9–25.8 |
+| read during upload (1,081) | 3.46 / 8.79 / 11.4 | 3.62 / 9.15 / 12.9 | +4% / +13% | 11.4–24.2 | 11.8–13.3 |
+| first read (1,081) | 3.11 / 6.13 / 7.79 | 3.17 / 6.12 / 7.80 | 0% / 0% | 7.23–9.03 | 7.73–8.24 |
+| hot read (1,081) | 3.13 / 6.03 / 7.95 | 3.19 / 6.82 / 8.45 | +13% / +6% | 7.36–9.05 | 7.79–8.79 |
+| pseudo-random read (1,081) | 3.14 / 5.91 / 7.86 | 3.14 / 6.16 / 7.95 | +4% / +1% | 7.45–7.91 | 7.56–8.14 |
+| sequential medium read (80) | 5.66 / 8.49 / 8.81 | 5.78 / 9.55 / 10.3 | +12% / +16% | 8.62–9.94 | 9.92–11.5 |
+
+Only `stat` p95 is slower in every trial: 0.2.6 0.289–0.525 ms against 0.2.5
+0.232–0.260 ms, about +0.05 ms at the median. That matches the slower
+`lookup+getattr` tail in the local probes above. All other rows have
+overlapping ranges, and write tails are lower on 0.2.6. With three trials per
+side these are deltas to watch, not regressions; no mounted p99 moved by more
+than about 1.5 ms.
+
+No unexplained regression above the declared limits remains on Windows.

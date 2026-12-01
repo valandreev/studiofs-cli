@@ -540,6 +540,229 @@ Its `observed_protocol` lists the checkpoint formats and the event types
 captured in each warm-replay gap, before pruning removes those events. The
 final tree comparison includes payload checksums.
 
+### SFS-1144 Windows/WinFSP Release Verification for redb 5
+
+Run on 2026-12-01 on the Windows reference host. Artifacts stay under
+`target/` and are not committed.
+
+**Host and toolchain.** Intel Core Ultra 9 275HX, 95 GiB RAM, NTFS on NVMe,
+Windows 11 Pro 10.0.26300, WinFSP 2.2.26286 (`winfsp-x64.dll`, product
+"2026 Beta5"), rustc 1.100.0 (0ef1bc386 2026-11-09), cargo 1.100.0
+(3acc79c0c 2026-11-05), Python 3.13.7, Docker 29.9.3 with Compose v5.7.1.
+
+**Candidate binary.** Built from a clean tree at `ff70a01b` (tip of `main`,
+redb 5.0.0). Later commits on the verification branch change only `tools/`
+and `docs/`, so the product sources are the same.
+
+```powershell
+cargo build --release --locked -p studiofs -p studiofs-e2e
+```
+
+| Binary | Version | SHA-256 |
+|---|---|---|
+| `target/release/studiofs.exe` | `studiofs 0.2.6-dev.9 (ff70a01b)` | `a8779d52fb579533558ea09ab552c90bdbfd39630425dc44ffa4b03bc36c5bd4` |
+| `target/release/studiofs-e2e.exe` | 0.2.6 | `e950d2dab46332e1046f0876c4583c8fe9678461e1f4f1c1731623f6420cf43f` |
+| published v0.2.5 `studiofs.exe` | `studiofs 0.2.5` | `3209db3985bf0a83ea3c87920e9a873bf3419aa3d3da3d7c75dbcaf6146eb74c` |
+
+The runs below used copies of the two release binaries in `target/sfs-1144/bin/`,
+so later builds could not change the binary under test. This is the
+`cargo build --release` binary, not the packaged release archive.
+
+**Focused tests** (all passed, none ran 0 tests):
+
+| Command | Result |
+|---|---|
+| `cargo test --locked -p studiofs-meta --lib` | 1,177 passed, 241 ignored. Includes `sfs1140_` (6), `sfs1141_` (1), `baseline_fixtures::` with `baseline_caches_round_trip_through_redb_5_compaction` and `damaged_local_cache_fails_closed_without_reset`, `local_storage_compaction` |
+| `cargo test --locked -p studiofs-meta --test baseline_fixture_manifest` | 2 passed |
+| `cargo test --locked -p studiofs-cache --lib` | 309 passed, 3 ignored. Includes `sfs1140_` (4), `sfs1141_` (2), `baseline_payload_index_fixture_round_trips_through_redb_5_compaction`, `damaged_payload_index_fails_closed_without_reset` |
+| `cargo test --locked -p studiofs --test redb_ownership` | 2 passed |
+| `cargo test --locked -p studiofs --bin studiofs sfs1140_` | 1 passed |
+| `cargo test --locked -p studiofs-vfs --lib compaction` | 17 passed |
+| `cargo test --locked -p studiofs-vfs --lib shutdown_owns_epoch_retry_before_reopening_local_stores` | 1 passed |
+
+**Mounted WinFSP scenarios** with the release binary and runner-owned Compose
+services (`postgres:18-alpine`, `rustfs/rustfs:latest`, toxiproxy 2.12.0):
+
+```powershell
+target\sfs-1144\bin\studiofs-e2e.exe run --scenario basic-multi-client-smoke,mounted-client-crash-restart-recovery,mounted-crash-before-write-acceptance,mounted-crash-after-partial-write-acceptance,mounted-crash-after-full-write-acceptance,mounted-stale-remount-cold-discover-catchup-convergence,mounted-cache-scrub,mounted-scratch-durability --studiofs-bin target\sfs-1144\bin\studiofs.exe --infra compose --retain always --run-id sfs1144-win-e2e
+py -3 tools\test_successor\run_compat_matrix.py --mixed-025-026 --run-id sfs1144-mixed-matrix --retain always
+```
+
+The SFS-1142 matrix builds its own debug candidate, as described above. Here it
+was `b5ec268dd02732ac7fa2ae44f850bca0343b3ee0aa4e5ba149a799a6542a0d34` at
+`521221f7`, a clean tree. The report records `platform: windows-winfsp`.
+
+**Stopped 0.2.5 cache upgrade and rollback.** For this check,
+`tools/release/sfs1144_windows_cache_upgrade.py` mounts one client root and
+`--cache-dir` with the published v0.2.5 binary and the candidate in turn. The
+volume uses the `.env` RustFS bucket and PostgreSQL, isolated in a disposable
+`sfs1144_<run>` schema. The script gets v0.2.5 the same way as the SFS-1142
+wrapper (`gh release download` plus a SHA-256 check). Its docstring lists the
+steps.
+
+```powershell
+py -3 tools\release\sfs1144_windows_cache_upgrade.py r5 --candidate target\sfs-1144\bin\studiofs.exe
+```
+
+The script needs WinFSP, `psql` and an authenticated `gh` on `PATH`. It
+redacts the S3 keys and the DSN from its logs only as whole tokens and refuses
+to start when one of them is shorter than 8 characters, because a short value
+also matches inside ordinary words. Process environment variables override
+`.env`; run `r5` used a longer RustFS key pair supplied that way.
+
+On WinFSP, `FlushFileBuffers` (`os.fsync`) is volatile writeback by contract
+(see [platform bridges](platform-bridges.md)), and local metadata durability
+is relaxed by default. So the crash step writes its required files through
+`FILE_FLAG_WRITE_THROUGH` handles. It only requires that an unsynced write or
+delete is either absent or byte-exact after restart. Earlier runs `r1` and `r2`
+of this script failed because they expected plain and fsynced writes to survive
+`TerminateProcess`. That expectation was the script's error, not a product
+bug. Runs `r3` and `r4` passed but are superseded by `r5`, which adds the
+busy-database check under a 0.2.5 holder, NTFS file IDs and stricter checks.
+
+| Scenario | Result | Evidence |
+|---|---|---|
+| Mount, write, read, delete with three clients (`basic-multi-client-smoke`) | pass | `target/e2e-runs/sfs1144-win-e2e/report.json` |
+| Crash and restart recovery (`mounted-client-crash-restart-recovery`; crash before, during and after write acceptance) | pass (4 scenarios) | same report |
+| Unmount, remount and cold discover catch-up (`mounted-stale-remount-cold-discover-catchup-convergence`) | pass | same report |
+| Cache scrub keeps an unpublished payload (`mounted-cache-scrub`) | pass | same report |
+| Scratch data survives clean remount and forced kill (`mounted-scratch-durability`) | pass | same report |
+| Upgrade of a stopped 0.2.5 cache in place: 34 unpublished events and a pending 24 MiB file handed over, every earlier file read by 0.2.6 | pass | `target/sfs-1144/upgrade/r5/results.json` |
+| Busy database: a second mount fails within 0.1 s with `already open` and creates no drive, from both 0.2.6 and 0.2.5, while 0.2.6 holds the cache and again while 0.2.5 holds it. Same-version attempts must report `already open`; cross-version attempts may also report a locking protocol mismatch, but did not | pass | same |
+| Stopped-cache `compatibility`, `upgrade --dry-run` and `status --verbose`: every probe except 0.2.5 `status` leaves both redb files byte-identical and exits 0 after every stop, both binaries report `compatible_rw`, layout 6 and the same unpublished event count (34, 13, 47, 0) | pass | same, `client/stopped*-*.log` |
+| Unclean stop of 0.2.6 (`TerminateProcess`), then restart on the same cache: write-through files intact, the unsynced file and the unsynced delete each absent or exact | pass | same |
+| Sequential rollback: 0.2.5 reopens the cache after a clean 0.2.6 stop, reads, writes and deletes | pass | same |
+| No residual handles: after every clean stop, the mount process exits 0, the drive letter disappears, and every file under the client root and cache directory opens with share mode 0 (r6; r5 only renamed the directories, which still succeeds past handles opened with `FILE_SHARE_DELETE`) | pass (10 checks) | `target/sfs-1144/upgrade/r6/results.json` |
+| No silent cache reset. Primary evidence: 0.2.6 reads every file while the stopped cache still reports unpublished events (34 after the 0.2.5 stop), and those events later drain to 0 with a fresh 0.2.6 client reading every file. Supporting evidence: the metadata redb and `index/cache.redb` keep their NTFS file ID and creation time through the whole run (creation time alone is not proof, because NTFS tunneling can carry it over to a recreated file) | pass | same |
+| Mixed 0.2.5/0.2.6 clients (SFS-1142 matrix): `existing_volume_preflight`, `two_way_read_write`, `checkpoint_and_warm_replay`, `dirty_restart_and_convergence` | pass (4/4) | `target/e2e-runs/sfs1144-mixed-matrix/artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json` |
+| redb 4.4 vs 5 A/B workloads (SFS-1143) | pass, with one accepted candidate | [SFS-1143 report, Windows section](perf/sfs-1143-redb5-performance.md#results-windows-2026-12-01) |
+
+Run `r5` had 160 checks and 4 non-fatal failures, and `destroy` exited 0. All
+four failures are the expected 0.2.5 `status` rewrite of a stopped cache, the
+only probe allowed to fail without stopping the run (see
+[persisted-format compatibility](persisted-format-compatibility.md#redb-5-storage-engine-026)).
+
+**Rerun `r6` with the packaged binary.** `r6` is the first mounted run of the
+share-mode-0 residual-handle check, the `schema_dsn()` builder, bounded cleanup
+and `run_id` validation. Its candidate is `studiofs.exe` extracted from the
+packaged archive below (`studiofs 0.2.6-dev.16 (24678083)`, SHA-256
+`cfcb9d335f336a45d51b66695e2733b55a2acab432ea0e4c8331ece0188301f3`), against
+the same published v0.2.5 binary:
+
+```powershell
+py -3 tools\release\sfs1144_windows_cache_upgrade.py r6 --candidate target\sfs1144-verify\extracted\studiofs-0.2.6-x86_64-pc-windows\studiofs.exe
+```
+
+`r6` passed with 160 checks and the same 4 expected 0.2.5 `status` failures.
+`destroy` exited 0 and the `sfs1144_r6` schema was dropped. Every row of the
+table above held again. The unpublished event counts after each stop were 34,
+13, 59 and 0, with the same `already open` busy rejections within 0.1 s and the
+same redb file identity. Artifacts: `target/sfs-1144/upgrade/r6/`
+(`results.json`, `driver.log`). The mounted bench was not rerun, because the
+product sources are unchanged since the table below.
+
+**Mounted WinFSP latency, 0.2.5 against 0.2.6.** `studiofs bench <drive>:\
+--report <file>` ran three times per binary in alternating order, each time on
+a new volume, client root and `--cache-dir` against the `.env` services, with
+the v0.2.5 and candidate binaries listed above:
+
+```powershell
+py -3 tools\release\sfs1144_mounted_bench.py bench --bin-dir target\sfs-1144\upgrade\r5\bin
+```
+
+Medians of three trials, in ms:
+
+| Phase | 0.2.5 p95 / p99 | 0.2.6 p95 / p99 | Δ p95 / p99 |
+|---|---|---|---|
+| stat (1,000 files) | 0.243 / 0.368 | 0.294 / 0.392 | +21% / +7% |
+| small-file write (1,000) | 18.0 / 35.1 | 17.7 / 31.5 | −2% / −10% |
+| medium-file write (80) | 21.3 / 27.6 | 19.7 / 20.1 | −7% / −27% |
+| read during upload (1,081) | 8.79 / 11.4 | 9.15 / 12.9 | +4% / +13% |
+| first read (1,081) | 6.13 / 7.79 | 6.12 / 7.80 | 0% / 0% |
+| hot read (1,081) | 6.03 / 7.95 | 6.82 / 8.45 | +13% / +6% |
+| pseudo-random read (1,081) | 5.91 / 7.86 | 6.16 / 7.95 | +4% / +1% |
+| sequential medium read (80) | 8.49 / 8.81 | 9.55 / 10.3 | +12% / +16% |
+
+Only `stat` p95 is slower in every trial, by about 0.05 ms; all other ranges
+overlap. Ranges, p50 values and the procedure are in the
+[SFS-1143 report](perf/sfs-1143-redb5-performance.md#mounted-winfsp-latency-sfs-1144-windows).
+
+**Packaged release archive.** These steps are the same as the
+`x86_64-pc-windows-msvc` job in `.github/workflows/release.yml`. They ran on a
+clean tree at `24678083`, which differs from `ff70a01b` only in `tools/` and
+`docs/`:
+
+```bash
+cargo deny --locked check licenses
+py -3 docs/legal/check-license-policy.py
+py -3 docs/legal/generate-third-party-notices.py --self-test
+py -3 tools/release/test_package.py
+py -3 docs/legal/generate-third-party-notices.py --release --output-dir target/license-compliance
+RUSTUP_TOOLCHAIN=1.95.0 cargo build -p studiofs --release --locked --target x86_64-pc-windows-msvc
+RUSTUP_TOOLCHAIN=1.95.0 py -3 tools/release/package.py --target x86_64-pc-windows-msvc
+(cd target/release-assets && sha256sum -c studiofs-0.2.6-x86_64-pc-windows.zip.sha256)
+```
+
+All of these passed. The inventory reports 0 unresolved third-party evidence.
+
+| Check | Result |
+|---|---|
+| Archive name | `studiofs-0.2.6-x86_64-pc-windows.zip` (v0.2.3+ naming) |
+| Archive SHA-256 and `.sha256` sidecar | `d432de74271113cb06a7e2be414242a2f7bd172c214e4416af77bc4f3288e9e5`; `sha256sum -c` OK |
+| Contents, one `studiofs-0.2.6-x86_64-pc-windows/` folder | `studiofs.exe`, `LICENSE`, `THIRD-PARTY-NOTICES.txt`, `rust-dependency-inventory.json`, `INSTALL.md`, `PLATFORM-DISTRIBUTION.md`, `BUILD-INFO.json`, as listed in [releases](releases.md) |
+| `BUILD-INFO.json` | source commit `24678083b6891a7052ae194202347f790ed94229`, target `x86_64-pc-windows-msvc`, rustc 1.95.0, `binary_sha256` equal to the extracted executable |
+| Extracted `studiofs.exe` | `studiofs 0.2.6-dev.16 (24678083)`, SHA-256 `cfcb9d335f336a45d51b66695e2733b55a2acab432ea0e4c8331ece0188301f3` |
+| `dumpbin /headers /dependents` (release.yml check) | `8664 machine`; `winfsp-x64.dll` is delay-loaded |
+| Mounted smoke with the extracted binary (`basic-multi-client-smoke`, Compose infra) | pass, `target/e2e-runs/sfs1144-pkg-smoke/report.json` |
+| `r6` upgrade and rollback with the extracted binary | pass, see above |
+
+The first packaging attempt reported `0.2.6-dev.15-dirty`. The cause was the
+tracked `tools/release/__pycache__/package.cpython-313.pyc`, which `test_package.py`
+rewrites. CI does not hit this, because it runs that test in another job. The
+file is now untracked, and the archive above was built after that fix.
+
+**Full release gate.** It ran on a clean tree at `24678083` (summary
+`source_dirty: false`), with runner-owned Compose services:
+
+```powershell
+py -3 tools\release\e2e_gate.py --retain on-failure --run-id-prefix sfs1144-gate
+```
+
+The gate built `target/release/studiofs.exe`
+(`5b07f653133d705282fdc6037676a5c07fa624efdfd526ee977097df2ae7f6e5`, rustc
+1.100.0, `studiofs 0.2.6-dev.16 (24678083)`), the debug `studiofs-e2e` and the
+compiled test successor.
+
+| Step | Run id | Result |
+|---|---|---|
+| `scenarios` (`release-gate`) | `sfs1144-gate-scenarios` | pass: 50 scenarios, 42 passed, 0 failed, 8 skipped |
+| `forward` (SFS-1019 matrix) | `sfs1144-gate-forward` | pass: 8/8 cells, 0 skipped |
+| `crash` (SFS-1020 crash/rollback) | `sfs1144-gate-crash` | pass: 9/9 cells, 0 skipped |
+
+All 8 skips need another OS: `mounted-macos-mmap-exec`,
+`mounted-macos-recoverable-trash-two-client` (macOS), and
+`mounted-posix-acl-xattr-rejection` plus the five `mounted-recoverable-trash-*`
+scenarios (Linux). The summary is
+`target/e2e-runs/sfs1144-gate-summary.json` (`passed: true`,
+`complete: true`).
+
+The new artifacts were scanned for the `.env` credential values: 0 hits in
+logs, reports and summaries. The only matches are inside the local client
+metadata database of the `r6` fresh client
+(`target/sfs-1144/upgrade/r6/fresh/client/meta/`). That database is persisted
+volume state, not output.
+
+Not covered by this run, so it blocks the release until it runs or is
+explicitly accepted:
+
+- A 0.2.5 rollback after a 0.2.6 local compaction did not run. Mounted local
+  compaction has no CLI trigger. It starts only after about 15 minutes without
+  foreground activity, with a 24-hour cooldown after a compaction, and only
+  for a file of at least 4 MiB with at least 1 MiB and a quarter of it
+  fragmented
+  (`crates/studiofs-vfs/src/vfs/workers.rs`). The driver's cache never meets
+  those conditions within one run.
+
 ### SFS-971 CLI Janitor Budget Regressions
 
 Run these focused checks when changing CLI janitor admission, the delete cap,
