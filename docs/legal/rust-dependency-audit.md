@@ -14,9 +14,9 @@ latest release. Every release before 1.144.0 requires `lru ^0.16.3`, and no
 release accepts `lru 0.19`. The remaining second instance, `lru 0.18.5`, is
 patched and reachable only through the development edges
 `studiofs-data -> aws-sdk-s3 -> lru 0.18.5` and
-`studiofs-vfs -> aws-sdk-s3 -> lru 0.18.5`. `cargo tree -e normal,build -i
-lru@0.18.5` is empty for the Windows, Linux and macOS targets, so it never
-enters a shipped binary. Seventeen AWS SDK packages, including `aws-sdk-s3`,
+`studiofs-vfs -> aws-sdk-s3 -> lru 0.18.5`.
+`cargo tree --locked -e normal,build --target all -i lru@0.18.5` prints
+nothing, so no Windows, Linux or macOS product build includes it. Seventeen AWS SDK packages, including `aws-sdk-s3`,
 change versions and still declare Apache-2.0. The update also removes
 `http 0.2.12`, `http-body 0.4.6`, `md-5 0.10.6` and `sha1 0.10.6`. Only the S3
 tests use these packages. The new `aws-smithy-types` requires
