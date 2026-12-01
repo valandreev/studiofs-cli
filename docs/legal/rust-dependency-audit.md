@@ -1,5 +1,50 @@
 # Rust dependency license audit for v0.2.0
 
+## postcard 1.2.0 renewal without heapless 0.7 (SFS-1149), 2026-12-01
+
+StudioFS 0.2.6 replaces `postcard 1.1.3` with `postcard 1.2.0` for
+`studiofs-meta`, `studiofs-vfs` and `studiofs-e2e`. The workspace dependency
+now sets `default-features = false` and enables only `use-std`, which turns
+on `alloc` and `serde/std`. postcard's default feature `heapless-cas` was the
+only path to `heapless 0.7.17` and its RUSTSEC-2026-0574 through
+RUSTSEC-2026-0582 unsoundness notices. Upgrading alone would keep it.
+StudioFS calls only `to_stdvec`, `to_allocvec`, `to_io`, `from_bytes` and
+`take_from_bytes`, plus `postcard::Error`. No code uses a heapless API or
+`postcard::to_vec`, and no `heapless-v0_8` or `heapless-v0_9` feature was
+added. `postcard 1.2.0` declares MIT OR Apache-2.0 and requires Rust 1.88,
+below the workspace's 1.95.
+
+The update removes `heapless 0.7.17`, `hash32 0.2.1`, `atomic-polyfill 1.0.3`,
+`critical-section 1.2.0` and `spin 0.9.8` from Cargo.lock.
+`cargo tree --locked -i heapless --target all -e normal,build,dev` matches no
+package. `rustc_version 0.4.1` and `semver 1.0.27` are still locked but leave
+every product scope. Cargo re-resolved several existing multi-version edges
+to versions already in the lockfile: `dirs-sys`, `errno`, `nu-ansi-term`,
+`rustix`, `rustls-platform-verifier`, `tempfile` and `winapi-util` now use
+`windows-sys 0.61.2`, and `tempfile` uses `getrandom 0.4.1`. No new package
+or version was added besides `postcard 1.2.0`.
+
+`cargo audit` (cargo-audit 0.22.1, 1,594 advisories) reports no
+vulnerabilities. Against main it no longer reports the nine heapless notices,
+RUSTSEC-2023-0089 (`atomic-polyfill`) or the yanked `spin 0.9.8`. It reports
+no new warnings, and no audit exception was added.
+
+The persisted bytes do not change, and no local table, event, checkpoint or
+shared metadata format version moved. The pinned 0.2.5 fixtures prove this
+byte for byte. Event fixtures, one per tag, already re-encode exactly. New
+tests re-encode the serving checkpoint through `to_stdvec`, the streaming
+`to_io` export and a clean-cache export. They also re-encode every inode,
+dentry, chunk-state, inode-lifecycle and journal row in the clean and dirty
+local caches, and reject each row truncated by one byte. Inline 0.2.5
+goldens cover the pending self-replay row and the ignore-rules cache. These
+tests passed with both postcard 1.1.3 and 1.2.0.
+
+The inventory verifies the packaged license files of `postcard 1.2.0` against
+the published crate archive. It covers 678 lock entries, with 666 registry
+and 12 workspace packages. Product dependency scopes contain 350 Windows,
+393 Linux, and 389 macOS packages. The LF-normalized lockfile SHA-256 is
+`73df62e505a98f3947b30a7c23f7f2a6d555bf4829a23dc536e871f697e9810b`.
+
 ## RUSTSEC-2026-0253 lru renewal (SFS-1148), 2026-12-01
 
 StudioFS 0.2.6 replaces `lru 0.16.3` with `lru 0.19.2` for `studiofs-cache`,

@@ -595,6 +595,132 @@ fn baseline_serving_checkpoint_decodes_format_4() {
     assert_eq!(engine.volume_settings().unwrap(), fixture_volume_settings());
 }
 
+/// SFS-1149: the current postcard encoder reproduces the 0.2.5 serving
+/// checkpoint bytes through both the buffered (`to_stdvec`) and the streaming
+/// (`to_io`) export paths, so 0.2.5 clients read what 0.2.6 publishes.
+#[test]
+fn baseline_serving_checkpoint_reencodes_byte_for_byte() {
+    let bytes = read_fixture(&fixture_dir().join("serving-checkpoint.bin"));
+    let checkpoint = ServingCheckpoint::decode(&bytes).expect("decode checkpoint");
+    assert_eq!(
+        postcard::to_stdvec(&checkpoint).unwrap(),
+        bytes,
+        "to_stdvec"
+    );
+    assert_eq!(
+        crate::redb_engine::serialize_with_check(&checkpoint, &|| Ok(()), "checkpoint").unwrap(),
+        bytes,
+        "to_io"
+    );
+
+    let (_dir, path) = copy_to_temp(&fixture_dir().join("local-clean.redb"));
+    let engine = RedbMetaEngine::open(&path).expect("open clean cache");
+    assert_eq!(
+        engine.export_serving_checkpoint_bytes().unwrap(),
+        bytes,
+        "clean cache export"
+    );
+}
+
+/// Decodes every row of `table` as `T`, re-encodes it with postcard and
+/// requires the exact stored bytes. A value missing its last byte must not
+/// decode. Returns the number of rows checked; a missing table has none.
+fn reencode_postcard_rows<K, T>(
+    db: &redb::ReadOnlyDatabase,
+    table: redb::TableDefinition<K, &[u8]>,
+    label: &str,
+) -> usize
+where
+    K: redb::Key + 'static,
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    use redb::{ReadableDatabase, ReadableTable};
+    let txn = db.begin_read().unwrap();
+    let table = match txn.open_table(table) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return 0,
+        Err(error) => panic!("{label}: {error}"),
+    };
+    let mut rows = 0;
+    for row in table.iter().unwrap() {
+        let (_key, value) = row.unwrap();
+        let stored = value.value();
+        let decoded: T = postcard::from_bytes(stored).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(postcard::to_stdvec(&decoded).unwrap(), stored, "{label}");
+        assert!(
+            postcard::from_bytes::<T>(&stored[..stored.len() - 1]).is_err(),
+            "{label}: truncated value must not decode"
+        );
+        rows += 1;
+    }
+    rows
+}
+
+/// SFS-1149: every postcard-encoded local redb value in the pinned 0.2.5
+/// clean and dirty caches (inode attributes, dentries, regular-file chunk
+/// state, inode lifecycle and the unpublished event journal) re-encodes to the
+/// exact stored bytes, so a 0.2.5 client can reopen a cache 0.2.6 wrote.
+#[test]
+fn baseline_local_postcard_values_reencode_byte_for_byte() {
+    use crate::schema::{InodeLifecycleRecord, RegularFileChunkState};
+    use redb::TableDefinition;
+    use std::collections::BTreeMap;
+
+    let mut totals = BTreeMap::<&str, usize>::new();
+    for name in ["local-clean.redb", "local-dirty.redb"] {
+        let (_dir, path) = copy_to_temp(&fixture_dir().join(name));
+        let db = redb::ReadOnlyDatabase::open(&path).expect("open fixture copy");
+        for table in ["inodes", "base_inodes"] {
+            let rows = reencode_postcard_rows::<u64, InodeAttr>(
+                &db,
+                TableDefinition::new(table),
+                &format!("{name}/{table}"),
+            );
+            *totals.entry("inode attrs").or_default() += rows;
+        }
+        for table in ["dentries", "base_dentries"] {
+            let rows = reencode_postcard_rows::<&[u8], DirEntryValue>(
+                &db,
+                TableDefinition::new(table),
+                &format!("{name}/{table}"),
+            );
+            *totals.entry("dentries").or_default() += rows;
+        }
+        for table in ["regular_file_base", "regular_file_overlay"] {
+            let rows = reencode_postcard_rows::<&[u8], RegularFileChunkState>(
+                &db,
+                TableDefinition::new(table),
+                &format!("{name}/{table}"),
+            );
+            *totals.entry("chunk states").or_default() += rows;
+        }
+        let rows = reencode_postcard_rows::<u64, InodeLifecycleRecord>(
+            &db,
+            TableDefinition::new("inode_lifecycle"),
+            &format!("{name}/inode_lifecycle"),
+        );
+        *totals.entry("inode lifecycle").or_default() += rows;
+
+        use redb::{ReadableDatabase, ReadableTable};
+        let txn = db.begin_read().unwrap();
+        if let Ok(journal) = txn.open_table(TableDefinition::<u64, &[u8]>::new("event_log")) {
+            for row in journal.iter().unwrap() {
+                let (_seq, value) = row.unwrap();
+                let event = decode_event(value.value()).expect("journal event");
+                assert_eq!(encode_event(&event).unwrap(), value.value(), "{name}");
+                *totals.entry("journal events").or_default() += 1;
+            }
+        }
+    }
+    eprintln!("SFS-1149 postcard rows re-encoded: {totals:?}");
+    for kind in ["inode attrs", "dentries", "chunk states", "journal events"] {
+        assert!(
+            totals.get(kind).copied().unwrap_or(0) > 0,
+            "fixtures must cover {kind}: {totals:?}"
+        );
+    }
+}
+
 #[cfg(feature = "test-successor")]
 #[test]
 fn successor_serving_checkpoint_matches_pinned_format_5_fixture() {
