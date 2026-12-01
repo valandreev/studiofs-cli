@@ -475,3 +475,144 @@ side these are deltas to watch, not regressions; no mounted p99 moved by more
 than about 1.5 ms.
 
 No unexplained regression above the declared limits remains on Windows.
+
+## Results (Linux, WSL2, 2026-12-01)
+
+Run for SFS-1145 with the same four commands under "Reproduce", using
+`python3` and `--trials 6`.
+
+### Host and build identity
+
+- Host: WSL2 Linux kernel `6.6.114.1-microsoft-standard-WSL2`, Ubuntu 24.04.5
+  LTS, on the same Intel Core Ultra 9 275HX machine as the Windows run, with
+  24 logical CPUs and 46 GiB RAM given to the VM. The repository and
+  `target/` are on the VM's ext4 root filesystem. This is a real Linux kernel
+  and filesystem, but not bare metal: the virtual disk and VM scheduling add
+  noise. The probes ran warm with nothing else running.
+- Toolchain: rustc 1.97.1 (8bab26f4f 2026-07-14), `--release --locked`.
+- redb44 side: source `d5c0660f` plus the copied probe files; redb 4.4.0.
+  `studiofs-meta` `631c0c6acc8da6294088152c6a2bd9a5d2efa67666c409433609ef2bf6459cd0`,
+  `studiofs-cache` `c255eb3f9e891f23817a7ecadc8be7022d2cd4ae003ba15ed827e707f547881b`.
+- redb5 side: source `07abb886`, clean, the same product sources as the
+  `5c6bdd04` release candidate; redb 5.0.0. `studiofs-meta`
+  `0084894e5b1ce8fe597da722cc494ff667b77d784c31ff93a0181480b6e44c10`,
+  `studiofs-cache` `12549617358c3bd11483286d495e1ede708aa379a12a8a6f2a8b38506b14cfb2`.
+- Six alternating trials, 42 probe processes, all passed with no busy-skip
+  reruns. Peak memory is peak RSS from `os.wait4`. Each value is the median
+  [min–max] of the six per-trial values. The full table is
+  `target/sfs-1143/summary.md`.
+
+Baseline noise on this host is high. Several timings are bimodal across
+trials (durable commit p50 755–2,650 µs on the redb44 side), so the
+noise-derived limits are wide.
+
+### Local metadata (`meta-ops`, 2,000 files, Linux)
+
+| Metric (µs unless stated) | redb 4.4.0 | redb 5.0.0 | Δ | Verdict |
+|---|---|---|---|---|
+| create_file p50 / p95 / p99 | 54.8 / 72.1 / 129 | 59.5 / 86.3 / 153 | +8.6% / +19.8% / +18.8% | ok |
+| readdir of 2,000 entries p50 | 1,265 | 1,241 | −1.9% | ok |
+| lookup+getattr p50 / p95 | 3.00 / 3.20 | 2.90 / 3.12 | −3.3% / −2.7% | ok |
+| relaxed commit (`set_attr`) p50 / p99 | 39.0 / 93.7 | 69.2 / 156 | +77.2% / +66.0% | ok (limits 100% / 84%, ranges overlap) |
+| durable commit (`set_attr` + barrier) p50 / p99 | 1,543 / 5,026 | 2,599 / 6,147 | +68.4% / +22.3% | ok (limits 123% / 133%) |
+| rename across directories p50 / p99 | 60.0 / 162 | 90.0 / 246 | +49.9% / +51.8% | ok (limits 101% / 129%) |
+| unlink p50 / p99 | 68.1 / 202 | 65.1 / 157 | −4.4% / −22.1% | ok |
+| replica import, 512 events per batch, p50 | 5,005 | 5,064 | +1.2% | ok |
+| journal replay, 1,024-event page, p50 | 135 | 121 | −10.4% | ok |
+| Balanced compaction | 96.7 ms | 148.6 ms | +53.7% | ok (limit 125%) |
+| restart (`RedbMetaEngine::open`) p50 | 2,580 | 4,193 | +62.5% | ok (limit 138%) |
+| file before compaction / fragmented | 8,425,472 / 4,392,954 B | 6,688,768 / 2,656,250 B | −20.6% / −39.5% | improved |
+| file after compaction / after inserts / closed | 3,919,872 / 7,835,648 / 7,835,648 B | identical | 0% | ok |
+| peak RSS | 22.8 MB | 22.5 MB | −1.1% | ok |
+
+### Payload index (`cache-scan`, 65,536 objects, Linux)
+
+| Metric (µs unless stated) | redb 4.4.0 | redb 5.0.0 | Δ | Verdict |
+|---|---|---|---|---|
+| `upsert_many`, 512 objects per batch, p50 / p99 | 4,373 / 9,551 | 6,876 / 11,773 | +57.2% / +23.3% | ok (limits 112% / 87%) |
+| dirty-replay page (1,024 entries) p50 | 261 | 383 | +46.7% | ok (limit 76%) |
+| eviction scan page (1,024 rows) p50 / p99 | 452 / 665 | 709 / 818 | +56.9% / +23.0% | ok (limits 78% / 64%) |
+| `mark_uploading`+`mark_uploaded` (durable) p50 | 4,257 | 3,033 | −28.8% | ok |
+| restart (`CacheIndex::open`) p50 | 3,939 | 2,726 | −30.8% | ok |
+| closed file | 10,948,608 B | 8,916,992 B | −18.6% | improved |
+| peak RSS | 19.9 MB | 19.9 MB | 0% | ok |
+
+### SFS-733/SFS-737 churn workload (1,024 files per cycle, compaction on, Linux)
+
+| Metric | redb 4.4.0 | redb 5.0.0 | Δ | Verdict |
+|---|---|---|---|---|
+| fresh database (`initial`) | 1,056,768 B | 143,360 B | −86.4% | improved |
+| per-file churn time, cycles 0–3 | 877 / 837 / 851 / 827 µs | 927 / 814 / 825 / 821 µs | +5.7% / −2.7% / −3.0% / −0.6% | ok |
+| file at cycles 1–3 | 4,214,784 / 8,425,472 / 8,425,472 B | 4,460,544 / 8,916,992 / 8,916,992 B | +5.8% | ok |
+| fragmented bytes, cycles 1–3 | 567,159 / 2,955,235 / 1,138,637 | 837,495 / 3,450,851 / 1,624,013 | +47.7% / +16.8% / +42.6% | cycles 1 and 3: candidate → accepted, as on macOS and Windows |
+| Balanced compaction duration | 153 ms | 114 ms | −25.7% | ok |
+| file and fragmented bytes after compaction | 7,110,656 / 261,245 B | identical | 0% | ok |
+| file after 2,000 `set_attr` writes and close | 14,209,024 B | identical | 0% | ok |
+| dirty reopen | 6.3 ms | 5.2 ms | −17.8% | ok |
+| `set_attr` p50 / p95 / p99 | 31.8 / 41.8 / 77.5 µs | 24.8 / 35.0 / 66.4 µs | −21.9% / −16.3% / −14.3% | ok |
+| process wall time | 3.72 s | 3.79 s | +2.0% | ok |
+
+The median file sizes match the macOS and Windows runs byte for byte,
+including the compaction results. The fragmented-bytes candidate is the same
+as item 1 under macOS: redb 5 reports more free pages inside the same
+physical file for the same stored data, physical size stays within the
+limit, and compaction ends at the same size. In one redb5 trial the churn
+file reached 6,688,768 B at cycle 1 and 13,373,440 B at cycle 3 (the medians
+are unaffected). Compaction still ended at 7,110,656 B.
+
+No local timing is slower in every trial. The rows with medians more than
+10% worse (relaxed and durable commit, rename, Balanced compaction, restart,
+and the payload-index scans) all have overlapping ranges.
+
+### Balanced vs Maximum compaction (redb 5 only, Linux)
+
+| | Balanced | Maximum |
+|---|---|---|
+| passes | 1 | 1 |
+| duration | 50.3 ms [23.0–80.7] | 57.7 ms [25.8–112] |
+| file after compaction | 2,564,096 B | 2,494,464 B |
+| reclaimed (median) | 1,716,224 B | 1,785,856 B (+4.1%) |
+| file after 2,000 later inserts | 5,124,096 B | 4,984,832 B (−2.7%) |
+| later insert p50 / p99 | 61.9 / 145 µs | 60.2 / 133 µs |
+
+Maximum again reclaims less than 10% more, so the Balanced decision stands.
+
+### Mounted FUSE latency (SFS-1145, Linux)
+
+Same host, 2026-12-01. `studiofs bench <mount> --report <file>` ran against
+the published v0.2.5 Linux binary (SHA-256
+`5d9e521dd9aab7488d5307bf56fab73b86a2bdc52c400407c5b1d1f10b027e68`) and the
+0.2.6 candidate built from a clean `5c6bdd04` (`studiofs 0.2.6-dev.10`,
+SHA-256 `9a52e4e6294978555a731f77c41100e3bdefe29c7c788dea51ce423f110e1c1a`).
+Each trial used a new volume in a local Compose RustFS and PostgreSQL
+(disposable schema), a fresh client root and a fresh `--cache-dir` on ext4,
+then `init`, `mount`, `bench`, `umount` and `destroy` with the binary under
+test. Two rounds alternated 0.2.5, 0.2.6 / 0.2.6, 0.2.5 / 0.2.5, 0.2.6. All
+twelve runs and `destroy` calls exited 0. Each bench wrote 1,000 small files,
+80 medium files and one 4.2 GB file, and took 62–81 s. Reports:
+`target/sfs-1145/upgrade/{bench,bench2}/<version>-<trial>/bench.json`.
+
+Medians of six trials, with the p99 ranges:
+
+| Phase (ms) | 0.2.5 p50 / p95 / p99 | 0.2.6 p50 / p95 / p99 | Δ p95 / p99 | 0.2.5 p99 range | 0.2.6 p99 range |
+|---|---|---|---|---|---|
+| stat (1,000 files) | 0.115 / 0.198 / 0.299 | 0.113 / 0.197 / 0.277 | 0% / −7% | 0.207–0.397 | 0.183–0.368 |
+| small-file write (1,000) | 10.2 / 39.0 / 55.6 | 5.65 / 38.3 / 58.2 | −2% / +5% | 52.2–57.5 | 49.3–76.2 |
+| medium-file write (80) | 18.8 / 44.3 / 53.0 | 14.3 / 45.1 / 62.4 | +2% / +18% | 45.6–81.2 | 48.8–67.5 |
+| read during upload (1,081) | 3.24 / 7.11 / 8.51 | 3.23 / 7.04 / 8.50 | −1% / 0% | 8.08–8.61 | 8.22–11.9 |
+| first read (1,081) | 3.58 / 8.95 / 10.8 | 3.26 / 8.08 / 9.85 | −10% / −9% | 9.64–25.9 | 9.30–11.7 |
+| hot read (1,081) | 2.99 / 5.68 / 7.30 | 3.07 / 5.60 / 6.63 | −1% / −9% | 6.01–8.49 | 5.55–7.20 |
+| pseudo-random read (1,081) | 3.19 / 5.64 / 7.22 | 3.05 / 5.35 / 6.53 | −5% / −10% | 6.18–9.06 | 5.44–7.28 |
+| sequential medium read (80) | 4.78 / 6.25 / 6.78 | 4.71 / 5.54 / 5.80 | −11% / −14% | 6.01–8.58 | 5.52–8.40 |
+
+All ranges overlap. The `stat` tail that was slower in every Windows trial is
+not slower here. In the first round alone, 0.2.6 write p99 was higher in
+every trial, but the second round did not reproduce it (see the
+[SFS-1145 test record](../tests.md#sfs-1145-linuxfuse-release-verification-for-redb-5)).
+
+After each bench, the payload index (`index/cache.redb`) measured
+131,072–303,104 B (median 229,376 B) for 0.2.5 and 200,704–393,216 B (median
+225,280 B) for 0.2.6, with overlapping ranges. `destroy` removes the metadata
+redb, so it was not measured after the bench.
+
+No unexplained regression above the declared limits remains on Linux.
