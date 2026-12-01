@@ -1020,6 +1020,26 @@ mod tests {
     use std::task::{Context, Waker};
     use studiofs_meta::{MetaEngineCore, MetaNamespace, MetaPayloadObjects};
 
+    /// SFS-1149: the local ignore-rules cache keeps the postcard bytes 0.2.5
+    /// wrote and read for `RuleSources`; a truncated row does not decode.
+    #[test]
+    fn persisted_rule_sources_keep_0_2_5_postcard_bytes() {
+        let golden: &[u8] = &[
+            2, 0, 6, b'*', b'.', b'o', b'l', b'd', b'\n', 4, b'd', b'o', b'c', b's', 6, b'*', b'.',
+            b't', b'm', b'p', b'\n',
+        ];
+        let sources = RuleSources::from([
+            (Vec::new(), b"*.old\n".to_vec()),
+            (b"docs".to_vec(), b"*.tmp\n".to_vec()),
+        ]);
+        assert_eq!(postcard::to_allocvec(&sources).unwrap(), golden);
+        assert_eq!(
+            postcard::from_bytes::<RuleSources>(golden).unwrap(),
+            sources
+        );
+        assert!(postcard::from_bytes::<RuleSources>(&golden[..golden.len() - 1]).is_err());
+    }
+
     #[test]
     fn ignore_rules_preserve_reserved_trash_root_routing() {
         use studiofs_meta::MetaFsOps as _;

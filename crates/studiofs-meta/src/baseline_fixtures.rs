@@ -595,6 +595,110 @@ fn baseline_serving_checkpoint_decodes_format_4() {
     assert_eq!(engine.volume_settings().unwrap(), fixture_volume_settings());
 }
 
+#[test]
+fn baseline_serving_checkpoint_reencodes_byte_for_byte() {
+    let bytes = read_fixture(&fixture_dir().join("serving-checkpoint.bin"));
+    let encoding = crate::CheckpointEncoding {
+        format: ServingCheckpoint::BASELINE_FORMAT_VERSION,
+        schema: ServingCheckpoint::BASELINE_SCHEMA_VERSION,
+    };
+    assert!(ServingCheckpoint::decode_published(&bytes, Some(encoding), 0, 0).is_ok());
+    assert!(
+        ServingCheckpoint::decode_published(&bytes[..bytes.len() - 1], Some(encoding), 0, 0)
+            .is_err(),
+        "truncated format 4 checkpoint must be rejected"
+    );
+
+    let (_dir, path) = copy_to_temp(&fixture_dir().join("local-clean.redb"));
+    let engine = RedbMetaEngine::open(&path).expect("open clean cache");
+    let snapshot = engine.begin_serving_checkpoint_snapshot().unwrap();
+    assert_eq!(snapshot.export_serving_checkpoint_bytes().unwrap(), bytes);
+    assert_eq!(
+        snapshot
+            .export_serving_checkpoint_bytes_with_check(&|| Ok(()))
+            .unwrap(),
+        bytes
+    );
+}
+
+fn check_postcard_rows<K, T>(txn: &redb::ReadTransaction, fixture: &str, name: &str) -> usize
+where
+    K: redb::Key + 'static,
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    use redb::ReadableTable;
+    let table = txn
+        .open_table(redb::TableDefinition::<K, &[u8]>::new(name))
+        .unwrap_or_else(|error| panic!("{fixture}/{name}: {error}"));
+    let mut rows = 0;
+    for row in table.iter().unwrap() {
+        let (_key, value) = row.unwrap();
+        let stored = value.value();
+        let decoded: T = postcard::from_bytes(stored)
+            .unwrap_or_else(|error| panic!("{fixture}/{name}: {error}"));
+        assert_eq!(
+            postcard::to_stdvec(&decoded).unwrap(),
+            stored,
+            "{fixture}/{name}"
+        );
+        assert!(
+            !stored.is_empty() && postcard::from_bytes::<T>(&stored[..stored.len() - 1]).is_err(),
+            "{fixture}/{name}: truncated value must not decode"
+        );
+        rows += 1;
+    }
+    rows
+}
+
+#[test]
+fn baseline_local_postcard_values_reencode_byte_for_byte() {
+    use crate::schema::{InodeLifecycleRecord, RegularFileChunkState};
+    use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+
+    let mut inodes = 0;
+    let mut dentries = 0;
+    let mut chunks = 0;
+    let mut lifecycle = 0;
+    let mut events = 0;
+    for fixture in ["local-clean.redb", "local-dirty.redb"] {
+        let (_dir, path) = copy_to_temp(&fixture_dir().join(fixture));
+        let db = redb::ReadOnlyDatabase::open(&path).expect("open fixture copy");
+        let txn = db.begin_read().unwrap();
+        for table in ["inodes", "base_inodes"] {
+            inodes += check_postcard_rows::<u64, InodeAttr>(&txn, fixture, table);
+        }
+        for table in ["dentries", "base_dentries"] {
+            dentries += check_postcard_rows::<&[u8], DirEntryValue>(&txn, fixture, table);
+        }
+        for table in ["regular_file_base", "regular_file_overlay"] {
+            chunks += check_postcard_rows::<&[u8], RegularFileChunkState>(&txn, fixture, table);
+        }
+        lifecycle +=
+            check_postcard_rows::<u64, InodeLifecycleRecord>(&txn, fixture, "inode_lifecycle");
+
+        let journal = txn
+            .open_table(TableDefinition::<u64, &[u8]>::new("event_log"))
+            .unwrap_or_else(|error| panic!("{fixture}/event_log: {error}"));
+        for row in journal.iter().unwrap() {
+            let (seq, value) = row.unwrap();
+            let stored = value.value();
+            let event = decode_event(stored).expect("decode journal event");
+            assert_eq!(encode_event(&event).unwrap(), stored, "{fixture}/event_log");
+            assert!(
+                decode_event(&stored[..stored.len() - 1]).is_err(),
+                "{fixture}/event_log: truncated event {} must not decode",
+                seq.value()
+            );
+            events += 1;
+        }
+    }
+    assert_eq!(inodes, 18, "inode attributes");
+    assert_eq!(dentries, 14, "dentries");
+    assert_eq!(chunks, 2, "chunk states");
+    assert_eq!(lifecycle, 1, "inode lifecycle");
+    assert_eq!(events, 9, "journal events");
+}
+
 #[cfg(feature = "test-successor")]
 #[test]
 fn successor_serving_checkpoint_matches_pinned_format_5_fixture() {

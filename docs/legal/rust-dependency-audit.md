@@ -1,5 +1,64 @@
 # Rust dependency license audit for v0.2.0
 
+## postcard 1.2.0 renewal without heapless 0.7 (SFS-1149), 2026-12-01
+
+StudioFS 0.2.6 replaces `postcard 1.1.3` with `postcard 1.2.0` for
+`studiofs-meta`, `studiofs-vfs` and `studiofs-e2e`. The workspace dependency
+now sets `default-features = false` and enables only `use-std`, which turns
+on `alloc` and `serde/std`. postcard's default feature `heapless-cas` was the
+only path to `heapless 0.7.17` and its RUSTSEC-2026-0574 through
+RUSTSEC-2026-0582 unsoundness notices. Upgrading alone would keep it.
+StudioFS calls only `to_stdvec`, `to_allocvec`, `to_io`, `from_bytes` and
+`take_from_bytes`, plus `postcard::Error`. No code uses a heapless API or
+`postcard::to_vec`, and no `heapless-v0_8` or `heapless-v0_9` feature was
+added. `postcard 1.2.0` declares MIT OR Apache-2.0 and requires Rust 1.88,
+below the workspace's 1.95.
+
+The update removes `heapless 0.7.17`, `hash32 0.2.1`, `atomic-polyfill 1.0.3`,
+`critical-section 1.2.0` and `spin 0.9.8` from Cargo.lock. All other
+dependency edges retain their previous versions. `rustc_version 0.4.1` and
+`semver 1.0.27` remain locked outside the three product scopes below.
+
+Both of these all-target reverse lookups report that no package matches
+`heapless`:
+
+```sh
+cargo tree --locked --target all -e normal -i heapless
+cargo tree --locked --target all -e normal,build,dev -i heapless
+```
+
+`cargo audit --no-fetch` (cargo-audit 0.22.1, 1,594 advisories) reports zero
+vulnerabilities and 13 existing allowed warnings. Compared with main using
+the same advisory snapshot, it drops the nine heapless notices and
+RUSTSEC-2023-0089 (`atomic-polyfill`) and adds no warnings. The removed
+`spin 0.9.8` package was yanked. No audit exception was added.
+
+| Surface | Encoding |
+| --- | --- |
+| Shared `MetaEvent` and the local event journal | Stable wire envelope with postcard event payloads. The decoder also accepts legacy postcard event bytes. |
+| Serving checkpoints and snapshot sources | Postcard serving state. A snapshot source carries the serving checkpoint and its format identity. |
+| Allocator and pending self-replay | `AllocatorStateV1` uses fixed-width versioned bytes. The pending self-replay row uses postcard for its cursor and batches of encoded events. |
+| Local redb values | Postcard encodes inode attributes, including scratch inodes, dentries, regular-file chunk state, lifecycle and recovery records, pending creates, deferred deletes, undo records, scratch conflicts and cleanup records, and the local upload ledger. |
+| Ignore-rules cache | Postcard `RuleSources` map. |
+| E2E large-history fixture | Postcard-encoded inode attributes and dentries embedded in a serving checkpoint. |
+
+The immutable 0.2.5 fixtures match the current event and checkpoint exports
+byte for byte. Both checkpoint exports are tested against the pinned format
+4 fixture, and the published decoder rejects a truncated format 4 input.
+The clean and dirty fixture checks cover 18 inode attributes, 14 dentries,
+two chunk states, one lifecycle record and nine journal events, with
+byte-for-byte round trips and rejection of each value truncated by one byte.
+Inline goldens cover the pending self-replay row and the ignore-rules cache.
+No persisted format versions changed. Native mixed-client replay and
+supported cache reopen with a candidate containing this update remain
+release acceptance checks.
+
+The inventory verifies the packaged license files of `postcard 1.2.0` against
+the published crate archive. It covers 678 lock entries, with 666 registry
+and 12 workspace packages. Product dependency scopes contain 350 Windows,
+393 Linux, and 389 macOS packages. The LF-normalized lockfile SHA-256 is
+`d9e0c682f737dee5cab7144443ae9c4dd0594822f2c18d178ef9d3622d6105e7`.
+
 ## RUSTSEC-2026-0253 lru renewal (SFS-1148), 2026-12-01
 
 StudioFS 0.2.6 replaces `lru 0.16.3` with `lru 0.19.2` for `studiofs-cache`,

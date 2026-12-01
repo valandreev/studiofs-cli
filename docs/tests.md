@@ -1137,6 +1137,24 @@ explicitly accepted:
   termination checks); `r7` ran before those driver hardening edits, which are
   verified by `tools/release/test_sfs1144_lsof.py`.
 
+### SFS-1149 Postcard compatibility regressions
+
+Run the pinned 0.2.5 event, checkpoint and local cache checks, plus the
+self-replay, ignore-rules and E2E fixture checks:
+
+```sh
+cargo test --locked -p studiofs-meta --lib baseline_fixtures::
+cargo test --locked -p studiofs-meta --lib pending_self_replay_row_keeps_0_2_5_postcard_bytes
+cargo test --locked -p studiofs-vfs --lib persisted_rule_sources_keep_0_2_5_postcard_bytes
+cargo test --locked -p studiofs-e2e --lib large_history_fixture::
+```
+
+The baseline filter includes `baseline_serving_checkpoint_reencodes_byte_for_byte`
+and `baseline_local_postcard_values_reencode_byte_for_byte`. The focused checks
+use immutable fixtures and include truncated-input rejection. Run the
+[mixed-release matrix](#sfs-1142-released-025-and-workspace-026-matrix) with
+the candidate build to verify native interoperability.
+
 ### SFS-971 CLI Janitor Budget Regressions
 
 Run these focused checks when changing CLI janitor admission, the delete cap,

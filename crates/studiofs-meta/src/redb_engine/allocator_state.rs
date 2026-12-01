@@ -190,4 +190,44 @@ mod tests {
 
         assert_eq!(engine.immediate_barriers_for_test(), 1);
     }
+
+    /// SFS-1149: the pending self-replay row keeps the 0.2.5 postcard layout
+    /// `(cursor varint, batches: Vec<Vec<event wire bytes>>)` around the
+    /// pinned 0.2.5 event bytes, and a truncated row fails closed.
+    #[test]
+    fn pending_self_replay_row_keeps_0_2_5_postcard_bytes() {
+        let event_bytes: &[u8] =
+            include_bytes!("../../tests/fixtures/baseline-0.2.5/events/tag-10-set-xattr.bin");
+        let event_len = u8::try_from(event_bytes.len()).expect("single-byte varint length");
+        assert!(event_len < 0x80);
+        let mut golden = vec![0xAC, 0x02, 1, 1, event_len];
+        golden.extend_from_slice(event_bytes);
+
+        let dir = studiofs_test_support::workspace_target_tempdir("test-");
+        let engine = RedbMetaEngine::open_relaxed_for_test(dir.path().join("meta.redb"));
+        let state = PendingSelfReplayState {
+            cursor: 300,
+            batches: vec![vec![crate::events::decode_event(event_bytes).unwrap()]],
+        };
+        let txn = engine.begin_write_txn().unwrap();
+        RedbMetaEngine::write_pending_self_replay_in_txn(&txn, &state).unwrap();
+        {
+            let table = txn.open_table(LOCAL_ALLOCATOR_STATE_TABLE).unwrap();
+            let stored = table.get(PENDING_SELF_REPLAY_KEY).unwrap().unwrap();
+            assert_eq!(stored.value(), golden.as_slice());
+        }
+        assert_eq!(
+            RedbMetaEngine::read_pending_self_replay_in_txn(&txn).unwrap(),
+            state
+        );
+
+        txn.open_table(LOCAL_ALLOCATOR_STATE_TABLE)
+            .unwrap()
+            .insert(PENDING_SELF_REPLAY_KEY, &golden[..golden.len() - 1])
+            .unwrap();
+        assert!(matches!(
+            RedbMetaEngine::read_pending_self_replay_in_txn(&txn),
+            Err(MetaError::Serialization(_))
+        ));
+    }
 }
