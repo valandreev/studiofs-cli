@@ -50,6 +50,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -163,15 +164,26 @@ def mounted(drive):
 def open_paths_under(d):
     """Paths under `d` that any visible process holds open (the POSIX counterpart of share mode 0)."""
     if MACOS:
-        # lsof exits 1 when it finds nothing; -F pn prints "p<pid>" then one "n<path>" per open file.
+        # lsof exits 1 both for "no matches" and for real errors; -F pn prints "p<pid>" then "n<path>".
         r = run_bounded(["lsof", "-n", "-P", "-F", "pn", "+D", str(d)], "lsof", 120)
-        held, pid = [], None
-        for line in r.stdout.splitlines():
-            if line.startswith("p"):
-                pid = line[1:]
-            elif line.startswith("n") and line[1:].startswith(f"{d}/"):
-                held.append(f"{line[1:]} (pid {pid})")
-        return held
+        if r.returncode == 0:
+            held, pid = [], None
+            for line in r.stdout.splitlines():
+                if line.startswith("p"):
+                    pid = line[1:]
+                elif line.startswith("n") and line[1:].startswith(f"{d}/"):
+                    held.append(f"{line[1:]} (pid {pid})")
+            return held
+        stderr_lines = [line.strip() for line in r.stderr.splitlines() if line.strip()]
+        if r.returncode == 1 and not r.stdout.strip() and all(line.startswith("lsof: WARNING") for line in stderr_lines):
+            return []
+        stderr_tail = " | ".join(stderr_lines[-5:])[-300:] if stderr_lines else ""
+        detail = f"lsof failed (exit={r.returncode})"
+        if stderr_tail:
+            detail += f": {stderr_tail}"
+        elif r.stdout.strip():
+            detail += f": unexpected stdout ({len(r.stdout.splitlines())} lines)"
+        raise RuntimeError(detail)
     held = []
     for fd in Path("/proc").glob("[0-9]*/fd/*"):
         try:
@@ -181,6 +193,33 @@ def open_paths_under(d):
         if target.startswith(f"{d}/"):
             held.append(f"{target} (pid {fd.parts[2]})")
     return held
+
+
+def probe_mount_ready(root, probe_path, write_probe, timeout):
+    """Run a mount readiness probe on a daemon thread so a stuck FUSE request cannot bypass timeout."""
+    outcome = []
+
+    def target():
+        try:
+            if write_probe:
+                probe_path.write_bytes(b"probe")
+                probe_path.unlink()
+            else:
+                os.listdir(root)  # readiness without journaling new local events
+        except Exception as e:
+            outcome.append(e)
+        else:
+            outcome.append(None)
+
+    t = threading.Thread(target=target, daemon=True)
+    t.start()
+    t.join(timeout=max(0.0, timeout))
+    if t.is_alive():
+        raise Timeout(f"mount readiness probe timed out after {timeout:.1f}s")
+    if not outcome:
+        raise RuntimeError("mount readiness probe exited without result")
+    if outcome[0] is not None:
+        raise outcome[0]
 
 
 class Run:
@@ -268,27 +307,59 @@ class Client:
             if not mounted(self.drive):
                 time.sleep(0.25)  # a Linux mount point directory is writable before the mount
                 continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                if write_probe:
-                    probe.write_bytes(b"probe")
-                    probe.unlink()
-                else:
-                    os.listdir(self.path(""))  # readiness without journaling new local events
+                probe_mount_ready(self.path(""), probe, write_probe, remaining)
                 self.run.say(f"{self.label}: {ver} mounted on {self.drive} and {'writable' if write_probe else 'listable'}")
                 return
+            except Timeout:
+                break
             except OSError:
                 time.sleep(0.25)  # bounded poll of observable state, not coordination
-        raise RuntimeError(f"{ver} mount did not become writable")
+        raise RuntimeError(f"{ver} mount did not become {'writable' if write_probe else 'listable'}")
+
+    def detach_after_kill(self):
+        """Detach a stale Linux FUSE or macFUSE mount left behind after SIGKILL."""
+        if LINUX and mounted(self.drive):
+            # SIGKILL leaves the FUSE mount stale (ENOTCONN); detach it lazily, as the e2e runner does.
+            self.run.say(f"{self.label}: {self.drive} stale after kill; fusermount3 -u -z")
+            try:
+                subprocess.run(["fusermount3", "-u", "-z", self.drive], capture_output=True, timeout=60)
+            except (subprocess.TimeoutExpired, OSError) as e:
+                self.run.say(f"{self.label}: fusermount3 -u -z failed for {self.drive}: {e}")
+        # macOS: force-unmount a mount left behind, with the e2e runner's bounded fallbacks.
+        for cmd in (["umount", "-f"], ["umount"], ["diskutil", "unmount", "force"]) if MACOS else ():
+            if not mounted(self.drive):
+                break
+            self.run.say(f"{self.label}: {self.drive} still mounted after kill; {' '.join(cmd)}")
+            try:
+                subprocess.run([*cmd, self.drive], capture_output=True, timeout=60)
+            except (subprocess.TimeoutExpired, OSError) as e:
+                self.run.say(f"{self.label}: {' '.join(cmd)} failed for {self.drive}: {e}")
 
     def stop_quietly(self):
         """Cleanup stop: bounded unmount, then kill, and wait so `destroy` never races a live mount."""
+        killed = False
         if self.proc and self.proc.poll() is None:
             umount_quietly(self.run.bins["new"], self.drive, self.env)
             try:
                 self.proc.wait(timeout=120)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-                self.proc.wait(timeout=60)
+                try:
+                    self.proc.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    self.run.say(f"{self.label}: mount process did not exit after kill")
+                killed = True
+        if killed:
+            try:
+                self.detach_after_kill()
+                if not self.wait_drive_gone():
+                    self.run.say(f"{self.label}: {self.drive} still mounted after cleanup kill")
+            except (Timeout, OSError) as e:
+                self.run.say(f"{self.label}: cleanup detach failed for {self.drive}: {e}")
 
     def wait_drive_gone(self):
         deadline = time.monotonic() + 60
@@ -314,26 +385,17 @@ class Client:
         code = self.proc.wait(timeout=60)
         self.proc = None
         self.run.check(f"{self.label} {ver} killed (unclean stop)", code != 0, f"exit={code}")
-        if LINUX and mounted(self.drive):
-            # SIGKILL leaves the FUSE mount stale (ENOTCONN); detach it lazily, as the e2e runner does.
-            self.run.say(f"{self.label}: {self.drive} stale after kill; fusermount3 -u -z")
-            subprocess.run(["fusermount3", "-u", "-z", self.drive], capture_output=True, timeout=60)
-        # macOS: force-unmount a mount left behind, with the e2e runner's bounded fallbacks.
-        for cmd in (["umount", "-f"], ["umount"], ["diskutil", "unmount", "force"]) if MACOS else ():
-            if not mounted(self.drive):
-                break
-            self.run.say(f"{self.label}: {self.drive} still mounted after kill; {' '.join(cmd)}")
-            try:
-                subprocess.run([*cmd, self.drive], capture_output=True, timeout=60)
-            except subprocess.TimeoutExpired:
-                pass
+        self.detach_after_kill()
         self.run.check(f"{self.label} {ver} drive {self.drive} removed after kill", self.wait_drive_gone())
 
     def no_residual_handles(self, ver):
         # Share mode 0 fails with a sharing violation while any other handle to the file is open,
         # whatever share flags that handle allowed (a rename would pass FILE_SHARE_DELETE handles).
         for d in (self.root, self.cache):
-            busy = open_paths_under(d) if POSIX else []
+            try:
+                busy = open_paths_under(d) if POSIX else []
+            except (RuntimeError, OSError) as e:
+                busy = [str(e)]
             for p in sorted(p for p in d.rglob("*") if p.is_file() and not POSIX):
                 try:
                     close_handle(open_exclusive(p))
