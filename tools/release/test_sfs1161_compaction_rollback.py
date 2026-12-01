@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -172,3 +174,29 @@ class DrainedTests(unittest.TestCase):
         self.assertTrue(driver.drained(zero))
         self.assertFalse(driver.drained({**zero, "pending_uploads.old": 1}))
         self.assertFalse(driver.drained({**zero, "unpublished.new": None}))
+
+
+class LoadEnvTests(unittest.TestCase):
+    KEYS = (
+        "STUDIOFS_S3_ACCESS_KEY",
+        "STUDIOFS_S3_SECRET_KEY",
+        "STUDIOFS_TEST_PG_DSN",
+        "STUDIOFS_S3_ENDPOINT",
+        "STUDIOFS_S3_BUCKET",
+    )
+
+    def test_missing_dotenv_uses_environment_only(self) -> None:
+        values = {k: f"value-for-{k.lower()}" for k in self.KEYS}
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, values):
+            env = driver.base.load_env(Path(tmp) / ".env")
+        self.assertEqual({k: env[k] for k in self.KEYS}, values)
+
+    def test_missing_key_names_it_without_values(self) -> None:
+        values = {k: f"value-for-{k.lower()}" for k in self.KEYS if k != "STUDIOFS_TEST_PG_DSN"}
+        cleared = {k: "" for k in self.KEYS}
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {**cleared, **values}):
+            with self.assertRaises(SystemExit) as raised:
+                driver.base.load_env(Path(tmp) / ".env")
+        message = str(raised.exception)
+        self.assertIn("STUDIOFS_TEST_PG_DSN", message)
+        self.assertNotIn("value-for-", message)

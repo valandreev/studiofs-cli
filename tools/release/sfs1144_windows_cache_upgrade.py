@@ -109,15 +109,23 @@ def load_compat_matrix():
     return module
 
 
-def load_env():
+def load_env(path=None):
+    """Read `.env` when present, then apply process overrides; `.env` is optional when the
+    environment supplies every required key (as the SFS-1161 reproduce command does)."""
+    path = ROOT / ".env" if path is None else path
     env = {}
-    for line in (ROOT / ".env").read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            key, value = line.split("=", 1)
-            env[key.strip()] = value.strip().strip('"')
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                env[key.strip()] = value.strip().strip('"')
     overrides = (*CREDENTIAL_KEYS, "STUDIOFS_S3_ENDPOINT", "STUDIOFS_S3_BUCKET")
     env.update((k, os.environ[k]) for k in overrides if os.environ.get(k))
+    missing = [k for k in overrides if not env.get(k)]
+    if missing:
+        # Names only: values may be secrets.
+        raise SystemExit(f"missing {', '.join(missing)}: set them in .env or the environment")
     return env
 
 
