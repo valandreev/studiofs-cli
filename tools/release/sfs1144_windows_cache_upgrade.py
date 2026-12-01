@@ -1,0 +1,444 @@
+"""SFS-1144: upgrade a stopped 0.2.5 cache to 0.2.6 on WinFSP, then roll back.
+
+Usage (Windows, repository root, `.env` present):
+
+    py -3 tools/release/sfs1144_windows_cache_upgrade.py <run-id> [--candidate target/release/studiofs.exe]
+
+Uses the `.env` RustFS bucket and PostgreSQL, isolated in schema `sfs1144_<run-id>`,
+and the published v0.2.5 Windows binary, downloaded and SHA-256-verified the
+same way as the SFS-1142 matrix. One client root and one `--cache-dir` go through:
+
+  1. 0.2.5 init and mount; writes; clean stop with uploads throttled (pending work).
+  2. Stopped-cache probes from both binaries (`compatibility`, `upgrade --dry-run`,
+     `status --verbose`); 0.2.6 probes must leave the redb files byte-identical.
+  3. 0.2.6 mounts the same cache (upgrade): reads every earlier file, then
+     busy-database rejection of a second mount by 0.2.6 and by 0.2.5.
+  4. 0.2.6 writes through FILE_FLAG_WRITE_THROUGH handles, then is killed
+     (unclean stop); 0.2.6 restarts on the same cache and must read every
+     write-through file; unsynced changes may be lost but never torn; clean stop.
+  5. Rollback: 0.2.5 mounts the same cache, reads, writes, deletes; clean stop.
+  6. 0.2.6 drains the cache next to a fresh 0.2.6 client that must read every file.
+
+After every clean stop: the mount process exits 0, the drive letter is gone, the
+metadata and cache directories can be renamed (no residual handles), and the
+metadata redb and payload index keep their creation time (no silent reset).
+Artifacts: target/sfs-1144/upgrade/<run-id>/ (`results.json`, per-step logs).
+"""
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+MOUNT_TIMEOUT_S = 120
+BUSY_TIMEOUT_S = 60
+
+
+def load_compat_matrix():
+    spec = importlib.util.spec_from_file_location("compat", ROOT / "tools/test_successor/run_compat_matrix.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_env():
+    env = {}
+    for line in (ROOT / ".env").read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            env[key.strip()] = value.strip().strip('"')
+    return env
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class Run:
+    def __init__(self, run_id, bins):
+        self.bins = bins
+        self.out = ROOT / "target/sfs-1144/upgrade" / run_id
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.log = open(self.out / "driver.log", "a", encoding="utf-8")
+        self.results = []
+        env = load_env()
+        self.env = env
+        self.schema = f"sfs1144_{run_id.replace('-', '_')}"
+        base = env["STUDIOFS_TEST_PG_DSN"]
+        self.base_dsn = base
+        self.dsn = f"{base}{'&' if '?' in base else '?'}options=-csearch_path%3D{self.schema}"
+        self.secrets = [env[k] for k in ("STUDIOFS_S3_ACCESS_KEY", "STUDIOFS_S3_SECRET_KEY", "STUDIOFS_TEST_PG_DSN") if env.get(k)]
+        self.secrets.append(self.dsn)
+
+    def say(self, msg):
+        line = f"{time.strftime('%H:%M:%S')} {msg}"
+        print(line, flush=True)
+        self.log.write(line + "\n")
+        self.log.flush()
+
+    def redact(self, text):
+        for secret in self.secrets:
+            text = text.replace(secret, "<redacted>")
+        return text
+
+    def check(self, name, ok, detail="", fatal=True):
+        self.results.append({"check": name, "ok": bool(ok), "fatal": fatal, "detail": detail})
+        self.say(f"{'PASS' if ok else 'FAIL'} {name} {detail}")
+        if not ok and fatal:
+            raise RuntimeError(f"check failed: {name}")
+
+    def psql(self, sql):
+        r = subprocess.run(["psql", self.base_dsn, "-v", "ON_ERROR_STOP=1", "-q", "-c", sql], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SystemExit(f"psql failed: {self.redact(r.stderr)}")
+
+
+class Client:
+    def __init__(self, run, label, drive):
+        self.run = run
+        self.label = label
+        self.drive = drive
+        self.dir = run.out / label
+        self.root = self.dir / "client"
+        self.cache = self.dir / "cache"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.env = dict(os.environ, STUDIOFS_CLIENT_ROOT=str(self.root))
+        self.step = 0
+        self.proc = None
+
+    def cli(self, ver, args, name, expect_ok=True, stdin=None, timeout=600):
+        r = subprocess.run([str(self.run.bins[ver]), *args], env=self.env, capture_output=True, text=True,
+                           timeout=timeout, input=stdin)
+        out = self.run.redact(r.stdout + r.stderr)
+        (self.dir / f"{name}.{ver}.log").write_text(out, encoding="utf-8")
+        if expect_ok and r.returncode != 0:
+            raise RuntimeError(f"{ver} {args[0]} failed ({r.returncode}); see {name}.{ver}.log")
+        return r.returncode, out
+
+    def path(self, rel):
+        return Path(self.drive + "\\") / rel
+
+    def mount(self, ver, vol, extra=()):
+        self.step += 1
+        log = open(self.dir / f"mount{self.step}.{ver}.log", "w", encoding="utf-8")
+        self.proc = subprocess.Popen(
+            [str(self.run.bins[ver]), "mount", vol, self.drive, "--cache-dir", str(self.cache), *extra],
+            env=self.env, stdout=log, stderr=subprocess.STDOUT,
+        )
+        deadline = time.monotonic() + MOUNT_TIMEOUT_S
+        probe = self.path(f".sfs1144-probe-{self.step}")
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"{ver} mount exited early ({self.proc.returncode})")
+            try:
+                probe.write_bytes(b"probe")
+                probe.unlink()
+                self.run.say(f"{self.label}: {ver} mounted on {self.drive} and writable")
+                return
+            except OSError:
+                time.sleep(0.25)  # bounded poll of observable state, not coordination
+        raise RuntimeError(f"{ver} mount did not become writable")
+
+    def wait_drive_gone(self):
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if not os.path.exists(self.drive + "\\"):
+                return True
+            time.sleep(0.25)
+        return False
+
+    def umount(self, ver):
+        self.cli(ver, ["umount", self.drive], f"umount{self.step}")
+        try:
+            code = self.proc.wait(timeout=180)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"{ver} mount process did not exit after umount")
+        self.proc = None
+        self.run.check(f"{self.label} {ver} clean stop", code == 0, f"exit={code}")
+        self.run.check(f"{self.label} {ver} drive {self.drive} removed", self.wait_drive_gone())
+        self.no_residual_handles(ver)
+
+    def kill(self, ver):
+        self.proc.kill()
+        code = self.proc.wait(timeout=60)
+        self.proc = None
+        self.run.check(f"{self.label} {ver} killed (unclean stop)", code != 0, f"exit={code}")
+        self.run.check(f"{self.label} {ver} drive {self.drive} removed after kill", self.wait_drive_gone())
+
+    def no_residual_handles(self, ver):
+        # A directory rename fails on Windows while any handle below it is open.
+        for d in (self.root, self.cache):
+            moved = d.with_name(d.name + ".handle-probe")
+            try:
+                d.rename(moved)
+                moved.rename(d)
+                ok, detail = True, ""
+            except OSError as e:
+                ok, detail = False, str(e)
+            self.run.check(f"{self.label} {ver} no residual handles under {d.name}", ok, detail)
+
+    def redb_files(self, vol):
+        files = [self.root / "meta" / vol / f"{vol}.db"]
+        files += sorted(p for p in self.cache.rglob("*.redb"))
+        return files
+
+    def identities(self, vol):
+        return {str(p.relative_to(self.dir)): os.stat(p).st_birthtime_ns if hasattr(os.stat(p), "st_birthtime_ns")
+                else os.stat(p).st_ctime_ns for p in self.redb_files(vol)}
+
+    def stopped_reports(self, ver, vol):
+        """compatibility/upgrade --dry-run/status from both binaries on the stopped cache."""
+        reports = {}
+        for v in ("old", "new"):
+            for cmd in ("compatibility", "upgrade", "status"):
+                args = [cmd, vol]
+                if cmd == "status":
+                    args += ["--cache-dir", str(self.cache), "--verbose"]
+                if cmd == "upgrade":
+                    args += ["--dry-run", "--cache-dir", str(self.cache)]
+                before = {str(p): sha(p.read_bytes()) for p in self.redb_files(vol)}
+                code, out = self.cli(v, args, f"stopped{self.step}-{cmd}", expect_ok=False)
+                after = {str(p): sha(p.read_bytes()) for p in self.redb_files(vol)}
+                reports[f"{cmd}.{v}.exit"] = code
+                # 0.2.5 status rewrites stopped files (fixed by SFS-1140), so only 0.2.6 probes must be read-only.
+                self.run.check(f"{self.label} {v} {cmd} after {ver} step {self.step} leaves redb files unchanged",
+                               before == after, fatal=(v == "new"))
+                self.run.check(f"{self.label} {v} {cmd} after {ver} step {self.step} exits 0", code == 0,
+                               out.strip().splitlines()[-1] if code and out.strip() else "", fatal=(v == "new"))
+                if cmd == "compatibility":
+                    m = re.search(r"Unpublished events: (\d+)", out)
+                    reports[f"unpublished.{v}"] = m and int(m.group(1))
+                    self.run.check(f"{self.label} {v} compatible_rw, layout 6 after {ver} step {self.step}",
+                                   "Overall: compatible_rw" in out and "Layout:             6" in out)
+        self.run.check(f"{self.label} both binaries agree on unpublished events after {ver} step {self.step}",
+                       reports["unpublished.old"] == reports["unpublished.new"], str(reports))
+        self.run.say(f"{self.label}: stopped reports after {ver}: {reports}")
+        return reports
+
+
+def write_through(path, data):
+    """Write with FILE_FLAG_WRITE_THROUGH, the WinFSP handle mode with a local durability barrier.
+
+    FlushFileBuffers (os.fsync) is volatile writeback on WinFSP by contract (docs/platform-bridges.md).
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.WriteFile.argtypes = [wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+                              ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    generic_write, create_always, file_flag_write_through = 0x40000000, 2, 0x80000000
+    handle = k32.CreateFileW(str(path), generic_write, 0, None, create_always, file_flag_write_through, None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        view, offset = memoryview(data), 0
+        while offset < len(data):
+            done = wintypes.DWORD()
+            if not k32.WriteFile(handle, bytes(view[offset:offset + (1 << 20)]),
+                                 min(1 << 20, len(data) - offset), ctypes.byref(done), None):
+                raise ctypes.WinError(ctypes.get_last_error())
+            offset += done.value
+    finally:
+        k32.CloseHandle(handle)
+
+
+def write(c, rel, data, durable=False):
+    p = c.path(rel)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if durable:
+        write_through(p, data)
+    else:
+        p.write_bytes(data)
+
+
+def verify(c, ver, expected, absent):
+    for rel, data in expected.items():
+        got = c.path(rel).read_bytes()
+        c.run.check(f"{c.label} {ver} read {rel}", sha(got) == sha(data), f"{len(got)} bytes")
+    for rel in absent:
+        c.run.check(f"{c.label} {ver} absent {rel}", not c.path(rel).exists())
+
+
+def mutate(c, ver, expected, absent, tag, pending=False, durable=False):
+    new = {f"{tag}/small.txt": f"written by {ver} {tag}\n".encode(),
+           f"{tag}/random-3m.bin": os.urandom(3 * 1024 * 1024),
+           "shared/overwrite.txt": f"overwritten by {ver} {tag}\n".encode() * 100}
+    if pending:
+        new[f"{tag}/pending-24m.bin"] = os.urandom(24 * 1024 * 1024)
+    victim = next((r for r in expected if r.endswith("random-3m.bin")), None)
+    for rel, data in new.items():
+        write(c, rel, data, durable=durable)
+    expected.update(new)
+    if victim:
+        c.path(victim).unlink()
+        expected.pop(victim)
+        absent.append(victim)
+    c.run.say(f"{c.label}: {ver} wrote {tag} (deleted {victim})")
+
+
+def busy_rejection(c, vol, holder):
+    """A second mount of a cache held by `holder` must fail promptly and leave the holder serving."""
+    for v in ("new", "old"):
+        drive = "T:"
+        started = time.monotonic()
+        try:
+            code, out = c.cli(v, ["mount", vol, drive, "--cache-dir", str(c.cache)], f"busy-mount-{holder}", expect_ok=False,
+                              timeout=BUSY_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            code, out = None, "timed out"
+            subprocess.run([str(c.run.bins["new"]), "umount", drive], env=c.env, capture_output=True)
+        elapsed = time.monotonic() - started
+        lock_msg = re.search(r"already open|locked|in use|protocol", out, re.I)
+        c.run.check(f"{c.label} {v} second mount rejected while {holder} holds the cache",
+                    code not in (0, None) and lock_msg is not None,
+                    f"exit={code} {elapsed:.1f}s: {lock_msg.group(0) if lock_msg else out.strip()[-200:]}")
+        c.run.check(f"{c.label} {v} rejected mount left no drive {drive}", not os.path.exists(drive + "\\"))
+
+
+def sequence(run, keep):
+    vol = f"sfs1144-{run.out.name}"
+    c = Client(run, "client", "P:")
+    fresh = Client(run, "fresh", "R:")
+    expected, absent = {}, []
+    env = run.env
+    c.cli("old", ["init", vol, "--endpoint", env["STUDIOFS_S3_ENDPOINT"], "--bucket", env["STUDIOFS_S3_BUCKET"],
+                  "--access-key", env["STUDIOFS_S3_ACCESS_KEY"], "--secret-key", env["STUDIOFS_S3_SECRET_KEY"],
+                  "--meta", run.dsn], "init")
+    run.say(f"0.2.5 initialized {vol}")
+    try:
+        # 1. 0.2.5 creates the cache and stops with pending work.
+        c.mount("old", vol, ["--upload-limit", "2"])
+        mutate(c, "old", expected, absent, "s1-old", pending=True)
+        verify(c, "old", expected, absent)
+        c.umount("old")
+        ids = c.identities(vol)
+        run.check("0.2.5 cache has a metadata redb and a payload index", len(ids) >= 2, str(ids))
+        r = c.stopped_reports("old", vol)
+        run.check("0.2.5 stop left unpublished events to hand over", (r["unpublished.new"] or 0) > 0, str(r))
+
+        # 2. 0.2.6 upgrades the stopped 0.2.5 cache in place.
+        c.mount("new", vol, ["--upload-limit", "2"])
+        verify(c, "new", expected, absent)
+        busy_rejection(c, vol, "new")
+        verify(c, "new", expected, absent)
+        # 3. Unclean stop of 0.2.6, then restart on the same cache. Metadata durability is
+        # relaxed by default and FlushFileBuffers is volatile on WinFSP, so only
+        # write-through files are guaranteed; an unsynced write or
+        # delete may be lost, but whatever survives must be byte-exact.
+        victim = next(r for r in expected if r.endswith("random-3m.bin"))
+        victim_data = expected[victim]
+        mutate(c, "new", expected, absent, "s2-new", pending=True, durable=True)
+        write(c, "s2-new/unsynced.bin", unsynced := os.urandom(1024 * 1024))
+        c.kill("new")
+        c.mount("new", vol, ["--upload-limit", "2"])
+        for rel, data in ((victim, victim_data), ("s2-new/unsynced.bin", unsynced)):
+            exists = c.path(rel).exists()
+            run.check(f"client new after crash: unsynced {rel} is absent or exact",
+                      not exists or sha(c.path(rel).read_bytes()) == sha(data), "present" if exists else "absent")
+            if exists:
+                expected[rel] = data
+                if rel in absent:
+                    absent.remove(rel)
+            elif rel not in absent:
+                absent.append(rel)
+        verify(c, "new", expected, absent)
+        c.umount("new")
+        run.check("redb files keep their identity across upgrade and crash restart", c.identities(vol) == ids,
+                  str(c.identities(vol)))
+        c.stopped_reports("new", vol)
+
+        # 4. Sequential rollback to 0.2.5 after a clean 0.2.6 stop.
+        c.mount("old", vol, ["--upload-limit", "2"])
+        verify(c, "old", expected, absent)
+        mutate(c, "old", expected, absent, "s3-old", pending=True)
+        verify(c, "old", expected, absent)
+        c.umount("old")
+        run.check("redb files keep their identity after rollback", c.identities(vol) == ids, str(c.identities(vol)))
+        c.stopped_reports("old", vol)
+
+        # 5. 0.2.6 drains the cache; a fresh 0.2.6 client must read every file.
+        c.mount("new", vol)
+        verify(c, "new", expected, absent)
+        fresh.cli("new", ["discover", vol, "--meta", run.dsn], "discover")
+        fresh.mount("new", vol)
+        deadline = time.monotonic() + 900
+        while time.monotonic() < deadline:
+            try:
+                if all(fresh.path(r).exists() and sha(fresh.path(r).read_bytes()) == sha(d) for r, d in expected.items()) \
+                        and not any(fresh.path(r).exists() for r in absent):
+                    break
+            except OSError:
+                pass
+            time.sleep(1)  # bounded poll for publication to reach the fresh client
+        verify(fresh, "new", expected, absent)
+        fresh.umount("new")
+        c.umount("new")
+        r = c.stopped_reports("new", vol)
+        run.check("pending work drained after the drain pass", r.get("unpublished.new") == 0, str(r))
+        run.check("redb files keep their identity through the whole run", c.identities(vol) == ids)
+    finally:
+        for cl in (c, fresh):
+            if cl.proc and cl.proc.poll() is None:
+                subprocess.run([str(run.bins["new"]), "umount", cl.drive], env=cl.env, capture_output=True)
+                try:
+                    cl.proc.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    cl.proc.kill()
+        if not keep:
+            c.cli("new", ["destroy", vol], "destroy", expect_ok=False, stdin=f"y\n{vol}\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("run_id")
+    parser.add_argument("--candidate", default=str(ROOT / "target/release/studiofs.exe"))
+    parser.add_argument("--keep-volume", action="store_true", help="skip `destroy` at the end")
+    args = parser.parse_args()
+    if sys.platform != "win32":
+        sys.exit("this driver mounts WinFSP drive letters and runs on Windows only")
+
+    compat = load_compat_matrix()
+    old = compat.ensure_published_binary(ROOT, compat.V025_TAG, None, False)
+    bin_dir = ROOT / "target/sfs-1144/upgrade" / args.run_id / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    # Copies keep the candidate under test fixed even if target/release is rebuilt meanwhile.
+    bins = {"old": bin_dir / "studiofs-0.2.5.exe", "new": bin_dir / "studiofs-0.2.6.exe"}
+    shutil.copyfile(old, bins["old"])
+    shutil.copyfile(args.candidate, bins["new"])
+    run = Run(args.run_id, bins)
+    identity = {k: {"path": str(p), "sha256": sha(p.read_bytes())} for k, p in bins.items()}
+    identity["candidate_source"] = args.candidate
+    for k, p in bins.items():
+        identity[k]["version"] = subprocess.run([str(p), "--version"], capture_output=True, text=True).stdout.strip()
+    run.say(f"binaries: {json.dumps(identity)}")
+    run.psql(f"CREATE SCHEMA {run.schema}")
+    ok = False
+    try:
+        sequence(run, args.keep_volume)
+        ok = True
+    finally:
+        failed = [r for r in run.results if not r["ok"]]
+        (run.out / "results.json").write_text(json.dumps(
+            {"passed": ok and not any(r["fatal"] for r in failed), "binaries": identity,
+             "checks": run.results, "failed": failed}, indent=1), encoding="utf-8")
+        run.psql(f"DROP SCHEMA {run.schema} CASCADE")
+        run.say(f"done passed={ok} checks={len(run.results)} failed={len(failed)}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
