@@ -612,7 +612,9 @@ fn sfs1145_redb_44_and_50_handles_conflict_across_processes() {
     drop(old_writer);
 
     let old_reader = redb_44::ReadOnlyDatabase::open(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
     probe("new-mismatch");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
     drop(old_reader);
 
     let new_writer = RedbMetaEngine::open(&path).unwrap();

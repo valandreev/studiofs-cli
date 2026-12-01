@@ -145,9 +145,10 @@ def mount_root(drive):
 def mounted(drive):
     if not LINUX:
         return os.path.exists(drive + "\\")
-    # ponytail: mountinfo escapes spaces as \\040; run paths under target/ contain none.
+    # mountinfo octal-escapes space, tab, newline and backslash (e.g. "\040").
+    unescape = lambda s: re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
     with open("/proc/self/mountinfo", encoding="utf-8") as f:
-        return any(line.split()[4] == drive for line in f)
+        return any(unescape(line.split()[4]) == str(drive) for line in f)
 
 
 def open_paths_under(d):
