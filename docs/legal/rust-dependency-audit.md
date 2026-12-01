@@ -5,25 +5,32 @@
 StudioFS 0.2.6 replaces `lru 0.16.3` with `lru 0.19.2` for `studiofs-cache`,
 `studiofs-vfs` and the macOS-only `studiofs-macfuse` tests. The fix for the
 `LruCache::pop` panic-safety advisory first shipped in 0.18.2. `lru 0.19.2`
-declares MIT and brings in `hashbrown 0.17.2`, which declares MIT OR Apache-2.0.
-No StudioFS source change was needed. The upgrade does not change cache
-capacities or LRU semantics.
+declares MIT and brings in `hashbrown 0.17.2`, which declares MIT OR
+Apache-2.0. No StudioFS source change was needed. The upgrade does not change
+cache capacities or LRU semantics.
 
 The development dependency `aws-sdk-s3` moves from 1.124.0 to 1.163.0, the
-latest release. Every release before 1.144.0 requires `lru ^0.16.3`; the new
-version uses the patched `lru 0.18.5` instead. Seventeen AWS SDK packages,
-including `aws-sdk-s3`, change versions and still declare Apache-2.0. The
-update also removes `http 0.2.12`, `http-body 0.4.6`, `md-5 0.10.6` and
-`sha1 0.10.6`. Only the S3 tests use these packages, so none of them enter a
-product dependency scope. The new `aws-smithy-types` requires
-`serde 1.0.229`, so the product build now uses `serde`, `serde_core` and
-`serde_derive` 1.0.229. These patch releases still declare MIT OR Apache-2.0.
+latest release. Every release before 1.144.0 requires `lru ^0.16.3`, and no
+release accepts `lru 0.19`. The remaining second instance, `lru 0.18.5`, is
+patched and reachable only through the development edges
+`studiofs-data -> aws-sdk-s3 -> lru 0.18.5` and
+`studiofs-vfs -> aws-sdk-s3 -> lru 0.18.5`. `cargo tree -e normal,build -i
+lru@0.18.5` is empty for the Windows, Linux and macOS targets, so it never
+enters a shipped binary. Seventeen AWS SDK packages, including `aws-sdk-s3`,
+change versions and still declare Apache-2.0. The update also removes
+`http 0.2.12`, `http-body 0.4.6`, `md-5 0.10.6` and `sha1 0.10.6`. Only the S3
+tests use these packages. The new `aws-smithy-types` requires
+`serde 1.0.229`, and Cargo resolves one lockfile for all targets, so the
+product build now uses `serde`, `serde_core` and `serde_derive` 1.0.229.
+These patch releases still declare MIT OR Apache-2.0.
 
-The only `lru` in any product scope is 0.19.2. On Windows,
-`hashbrown 0.16.1`, `allocator-api2` and `equivalent` leave the product
-scope. `cargo audit` no longer reports RUSTSEC-2026-0253, and no audit
-exception was added. The inventory covers 683 lock entries, with 671 registry and
-12 workspace packages. Product dependency scopes contain 355 Windows,
+The inventory verifies the packaged license files of `lru 0.18.5`,
+`lru 0.19.2`, `hashbrown 0.17.2` and the updated AWS SDK packages against the
+published crate archives. The only `lru` in any product scope is 0.19.2. On
+Windows, `hashbrown 0.16.1`, `allocator-api2` and `equivalent` leave the
+product scope. `cargo audit` no longer reports RUSTSEC-2026-0253, and no audit
+exception was added. The inventory covers 683 lock entries, with 671 registry
+and 12 workspace packages. Product dependency scopes contain 355 Windows,
 398 Linux, and 393 macOS packages. The LF-normalized lockfile SHA-256 is
 `4d47fa6345779d67c464b2267df4fce38252bd2fb9ef2292169331910118a649`.
 
