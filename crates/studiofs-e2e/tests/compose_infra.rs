@@ -166,6 +166,37 @@ services:
 }
 
 #[test]
+fn compose_images_accepts_flow_style_mappings() {
+    let temp = studiofs_test_support::workspace_target_tempdir("test-");
+    let compose_file = temp.path().join("compose.e2e.yml");
+    std::fs::write(
+        &compose_file,
+        "services: {postgres: {image: postgres:18-alpine}, rustfs: {image: rustfs/rustfs:latest}}\n",
+    )
+    .unwrap();
+    let stack = DockerComposeStack::new(ComposeConfig {
+        run_id: "compose-flow-images".to_string(),
+        sandbox: temp.path().join("compose-flow-images"),
+        compose_file,
+        port_range: Some("31500-31510".to_string()),
+        wait_timeout_secs: 90,
+    })
+    .unwrap();
+
+    let images = stack.compose_images().unwrap();
+    assert_eq!(
+        images
+            .iter()
+            .map(|entry| (entry.service.as_str(), entry.image.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("postgres", "postgres:18-alpine"),
+            ("rustfs", "rustfs/rustfs:latest"),
+        ]
+    );
+}
+
+#[test]
 fn compose_preflight_accepts_escaped_yaml_strings_for_baseline_images() {
     let temp = studiofs_test_support::workspace_target_tempdir("test-");
     let compose_file = temp.path().join("compose.e2e.yml");
