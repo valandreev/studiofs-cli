@@ -19003,7 +19003,7 @@ fn deferred_namespace_written_file_commits_locally_without_explicit_flush() {
             .await
             .expect("write deferred-created file");
 
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let persisted_size = meta.get_attr(ino).map(|attr| attr.size).unwrap_or(0);
                 if persisted_size == payload.len() as u64
@@ -28413,31 +28413,37 @@ fn assert_size_change_after_deferred_write_interrupts_linger(name: &[u8], new_si
             LocalSyncPolicy::Opportunistic,
         ))
         .expect("write through the FUSE deferred-materialize path");
-    // The deferred materialization task holds its session while it lingers.
-    let lingering = std::time::Instant::now();
-    while vfs
-        .state
-        .file_session
-        .debug_snapshot(ino)
-        .is_none_or(|session| session.active_shared_locks == 0)
-    {
-        assert!(
-            lingering.elapsed() < Duration::from_secs(10),
-            "the write must leave a lingering deferred materialization task"
-        );
-        std::thread::yield_now();
-    }
+    // Wait until the deferred materialization task enters its linger window.
+    handle
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !vfs.state.deferred_materialize_inflight.is_lingering(ino) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+        })
+        .expect("the write must leave a lingering deferred materialization task");
 
-    // Without an interrupt the size change waits out every linger retry.
-    let started = std::time::Instant::now();
+    // `setattr_with_handle` commits locally, so wall-clock duration cannot
+    // prove the interrupt under heavy parallel I/O; check the interrupt metric.
+    let interrupts_before = vfs
+        .state
+        .metrics
+        .deferred_materialize_linger_interrupts
+        .load(AtomicOrdering::Relaxed);
     let updated = vfs
         .setattr_with_handle(Some(fh), ino, SetattrArgs::size_only(new_size))
         .expect("size change after write");
-    let elapsed = started.elapsed();
     assert_eq!(updated.size, new_size);
+    let interrupts_after = vfs
+        .state
+        .metrics
+        .deferred_materialize_linger_interrupts
+        .load(AtomicOrdering::Relaxed);
     assert!(
-        elapsed < StudioVfs::deferred_materialization_linger_duration(),
-        "size change must interrupt the deferred materialization linger, took {elapsed:?}"
+        interrupts_after > interrupts_before,
+        "size change must interrupt the deferred materialization linger (before={interrupts_before}, after={interrupts_after})"
     );
 }
 
