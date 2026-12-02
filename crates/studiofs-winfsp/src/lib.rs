@@ -814,7 +814,7 @@ fn winfsp_async_callback_drain_timeout() -> std::time::Duration {
 /// `shutdown_event_name` — if `Some`, a Win32 named event is created so that an
 /// external process (`studiofs umount`) can signal a graceful shutdown.
 pub fn mount_and_serve(request: WinfspMountRequest) -> std::io::Result<()> {
-    use winfsp::host::{FileSystemHost, FileSystemParams, VolumeParams};
+    use winfsp::host::{FileSystemHost, FileSystemParams, FineGuard, VolumeParams};
 
     use crate::context::PreparedWinfspNotifications;
 
@@ -891,11 +891,13 @@ pub fn mount_and_serve(request: WinfspMountRequest) -> std::io::Result<()> {
     // our `NotifyingFileSystemContext` impl, which sends `FspFileSystemNotify`
     // for metadata-driven invalidations. The const generic (250) is the
     // timer interval in milliseconds — short enough for snappy Explorer
-    // refreshes, long enough to batch rapid sequences.
-    let mut host = FileSystemHost::new_with_timer_async::<PreparedWinfspNotifications, 250>(
-        FileSystemParams::default_params(volume_params),
-        context,
-    )
+    // refreshes, long enough to batch rapid sequences. `FineGuard` keeps the
+    // WinFSP fine-grained guard (concurrent I/O callbacks, namespace RW lock)
+    // that winfsp 0.12 used by default; it requires a `Sync` context.
+    let mut host = FileSystemHost::<_, FineGuard>::new_with_timer_async::<
+        PreparedWinfspNotifications,
+        250,
+    >(FileSystemParams::default_params(volume_params), context)
     .map_err(|err| std::io::Error::other(format!("failed to initialize WinFSP host: {err}")))?;
     let mount_manager_path =
         mount_manager_mount_point(&mount_point).map_err(invalid_input_io_error)?;

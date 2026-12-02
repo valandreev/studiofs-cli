@@ -13,7 +13,7 @@ change.
 | Platform | Native component | How StudioFS uses it | Upstream terms | Packaging decision |
 | --- | --- | --- | --- | --- |
 | Windows | WinFsp DLL `winfsp-<arch>.dll` + driver | Delay-loaded at runtime from the installed WinFsp | GPLv3 with a FLOSS exception | **Separate install.** Release archives contain no WinFsp DLL or installer. |
-| Windows | `winfsp` / `winfsp-sys` crates 0.12 (`+winfsp-2.1`) | Rust bindings; import library linked into `studiofs.exe` | GPL-3.0 | Ships inside `studiofs.exe` under GPLv3; StudioFS source is published. |
+| Windows | `winfsp` 0.13 / `winfsp-sys` 0.12 crates (`+winfsp-2.1`) | Rust bindings; import library linked into `studiofs.exe` | GPL-3.0 | Ships inside `studiofs.exe` under GPLv3; StudioFS source is published. |
 | Linux | libfuse3 `libfuse.so.3` (≥ 3.2) | Dynamically linked via the C shim in `studiofs-linux-fuse` | LGPL-2.1 (`lib/`, `include/`); GPL-2.0 utilities | **System package.** Never vendored or statically linked (ADR 0008). |
 | Linux | Session D-Bus and a StatusNotifierItem desktop host | KSNI tray service; no GTK3/GLib/AppIndicator library dependency | Rust crate terms in the reviewed inventory; desktop services installed separately | **System services.** Never bundled. |
 | macOS | macFUSE `libfuse.2.dylib` + kernel extension | Dynamically linked; kernel extension reached through `mount_macfuse` | macFUSE license (BSD-3-Clause + no commercial bundling); libfuse LGPL | **Separate install by the user.** Never bundled, downloaded, or installed automatically. |
@@ -43,7 +43,7 @@ WinFsp binaries; each user installs the platform driver from its upstream.
 
 ### What is linked
 
-- `crates/studiofs-winfsp` depends on `winfsp` 0.12.4 (`+winfsp-2.1`) and
+- `crates/studiofs-winfsp` depends on `winfsp` 0.13.2 (`+winfsp-2.1`) and
   `winfsp-sys` 0.12.1, both `GPL-3.0` from
   <https://github.com/SnowflakePowered/winfsp-rs>.
 - `winfsp-sys` vendors WinFsp headers, import libraries

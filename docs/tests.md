@@ -1137,6 +1137,48 @@ explicitly accepted:
   termination checks); `r7` ran before those driver hardening edits, which are
   verified by `tools/release/test_sfs1144_lsof.py`.
 
+### SFS-1151 winfsp 0.13.2 bindings verification
+
+Run on 2026-12-02 on the SFS-1144 Windows reference host (WinFSP 2.2.26286).
+`winfsp` moves from 0.12.4 to 0.13.2; `winfsp-sys` stays 0.12.1, so the
+WinFSP 2.1 ABI, the import library and the driver requirement are unchanged.
+0.13 makes the operation guard a type parameter (`FileSystemHost<T, S>`).
+The adapter pins `FineGuard`, the 0.12 default: concurrent I/O callbacks with
+a shared/exclusive namespace lock, which requires a `Sync` context.
+`StudioFsContext` already satisfies it. 0.13 also completes an async IRP with
+`STATUS_CANCELLED` when its future is dropped, and host `Drop` waits for
+spawned async callbacks. The mount drains them earlier and drops the host on a
+bounded thread, so neither change adds an unbounded wait.
+
+| Check | Result |
+|---|---|
+| `cargo test -p studiofs-winfsp` | 193 lib + 13 `mount_sanity` passed |
+| `mount_sanity -- --ignored` on `Z:` | 24 passed |
+| `winfsp_cached_handle_reloads_after_queue_overflow` on `Z:` | 1 passed |
+| `dumpbin /headers /dependents` on the release `studiofs.exe` | `8664 machine`; `winfsp-x64.dll` delay-loaded, as with 0.12.4 |
+| 15 mounted scenarios (`--infra compose`, run `sfs1151-win-e2e`): smoke, crash/restart and three write-acceptance crashes, stale remount, open handles, readdir/stat and rename/unlink collisions, invalidation dropout, hot-spot churn, sync safety, symlink attributes, cache scrub, scratch durability | 15 passed; 48 graceful host drops, the slowest 153 ms |
+
+`tools/release/sfs1144_mounted_bench.py` compared the two release binaries in
+three alternating trials (run `sfs1151-bench-r3`). Medians, in ms and MB/s:
+
+| Phase | 0.12.4 p95 / p99 | 0.13.2 p95 / p99 | 0.12.4 / 0.13.2 MB/s |
+|---|---|---|---|
+| small-file write | 390 / 624 | 401 / 595 | 1.1 / 1.1 |
+| medium-file write | 356 / 601 | 358 / 579 | 51.8 / 56.1 |
+| read during upload | 32.0 / 88.3 | 35.2 / 86.8 | 41.8 / 40.8 |
+| first read | 8.31 / 9.70 | 7.31 / 9.26 | 482 / 483 |
+| hot read | 7.88 / 9.37 | 6.98 / 8.45 | 833 / 844 |
+| pseudo-random read | 6.64 / 8.74 | 6.82 / 8.95 | 142 / 144 |
+| sequential medium read | 9.67 / 10.0 | 8.64 / 9.46 | 842 / 933 |
+
+Every median falls inside the other binary's trial range. Sampled mount-process
+CPU time was 66.7 s (0.12.4) and 62.8 s (0.13.2), median per trial. Both
+binaries exceeded the 15 s `studiofs umount` exit timeout after every bench
+trial: about 12 s pass in VFS shutdown between the local dirty drain and
+metadata persistence, before the host is dropped. That is not WinFSP code. The
+first two attempts aborted at this check, so run `r3` used an uncommitted
+wrapper that records the clean-stop check as a non-fatal failure.
+
 ### SFS-1149 Postcard compatibility regressions
 
 Run the pinned 0.2.5 event, checkpoint and local cache checks, plus the

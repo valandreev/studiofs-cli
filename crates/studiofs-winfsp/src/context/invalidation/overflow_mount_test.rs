@@ -8,7 +8,7 @@ use crate::context::tests::{make_test_context, wait_until};
 use studiofs_meta::ROOT_INO;
 use studiofs_vfs::OpenFlags;
 use windows::Win32::Storage::FileSystem::GetLogicalDrives;
-use winfsp::host::{FileSystemHost, FileSystemParams, VolumeParams};
+use winfsp::host::{FileSystemHost, FileSystemParams, FineGuard, VolumeParams};
 
 #[test]
 #[ignore = "requires WinFSP runtime + STUDIOFS_RUN_PLATFORM_BRIDGE_MOUNT_TESTS=1"]
@@ -95,10 +95,10 @@ fn winfsp_cached_handle_reloads_after_queue_overflow() {
 
     // Keep the fixture's invalidation queue but do not register a VFS invalidator:
     // the direct VFS overwrite below must model a lost external notification.
-    let mut host = FileSystemHost::new_with_timer_async::<PreparedWinfspNotifications, 250>(
-        FileSystemParams::default_params(volume_params),
-        context,
-    )
+    let mut host = FileSystemHost::<_, FineGuard>::new_with_timer_async::<
+        PreparedWinfspNotifications,
+        250,
+    >(FileSystemParams::default_params(volume_params), context)
     .expect("create WinFSP host");
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mount_manager_path = crate::mount_manager_mount_point(&mount_point)

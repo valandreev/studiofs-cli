@@ -91,7 +91,7 @@ anyhow = "1"
 libc = "0.2"
 
 # Platform - WinFSP (Windows)
-winfsp = "0.12"
+winfsp = "0.13"
 
 # Utils
 parking_lot = "0.12"
