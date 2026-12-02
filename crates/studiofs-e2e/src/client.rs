@@ -3035,7 +3035,7 @@ fn lazy_unmount_stale_mount(path: &Path, readiness_error: Option<io::Error>) -> 
     )
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 fn lazy_unmount_stale_mount_with<Run, IsActive>(
     path: &Path,
     readiness_error: Option<io::Error>,
