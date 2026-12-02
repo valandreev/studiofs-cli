@@ -23,6 +23,8 @@ allow = [
 ]
 # The reviewed WinFsp crates use the deprecated GPL-3.0 identifier (GPLv3 only).
 # Keep this alias scoped to the exact audited versions; notices remain required.
+# cargo-deny ignores the `+winfsp-2.1` build metadata; the audited build is
+# pinned by the Cargo.lock checksum, and crates.io rejects metadata-only uploads.
 exceptions = [
     { crate = "winfsp@=0.13.2+winfsp-2.1", allow = ["GPL-3.0"] },
     { crate = "winfsp-sys@=0.12.1+winfsp-2.1", allow = ["GPL-3.0"] },
