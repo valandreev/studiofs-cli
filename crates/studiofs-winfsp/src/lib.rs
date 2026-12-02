@@ -518,7 +518,7 @@ fn apply_volume_params(
 }
 
 fn mark_v1_timeout_fields_valid(volume_params: &mut winfsp::host::VolumeParams) {
-    // winfsp 0.12.4 exposes setters for the V1 timeout values but not for the
+    // winfsp 0.13.2 exposes setters for the V1 timeout values but not for the
     // corresponding validity bits. Its VolumeParams is repr(transparent) over
     // this exact FSP binding, so use the generated winfsp-sys setters here.
     debug_assert_eq!(
@@ -531,7 +531,7 @@ fn mark_v1_timeout_fields_valid(volume_params: &mut winfsp::host::VolumeParams) 
     );
 
     // SAFETY: winfsp::host::VolumeParams is #[repr(transparent)] over
-    // winfsp_sys::FSP_FSCTL_VOLUME_PARAMS in the locked winfsp 0.12.4 API.
+    // winfsp_sys::FSP_FSCTL_VOLUME_PARAMS in the locked winfsp 0.13.2 API.
     let raw =
         unsafe { &mut *ptr::from_mut(volume_params).cast::<winfsp_sys::FSP_FSCTL_VOLUME_PARAMS>() };
     raw.Version = mem::size_of::<winfsp_sys::FSP_FSCTL_VOLUME_PARAMS>() as u16;
@@ -683,6 +683,14 @@ where
     H: WinfspShutdownHost + Send + 'static,
 {
     let (shutdown_started, shutdown_result) = stop_host_and_shutdown_vfs(&mut host, shutdown_vfs);
+    if shutdown_result.is_err() {
+        // winfsp 0.13 host Drop waits for in-flight async callbacks without a
+        // timeout; after a failed drain that wait would hide this error behind
+        // the drop-timeout exit(0). Leak the host: the process is exiting and
+        // WinFSP removes the volume when its device handle closes.
+        std::mem::forget(host);
+        return shutdown_result;
+    }
     drop_host_before_process_exit(host, shutdown_started);
     shutdown_result
 }
