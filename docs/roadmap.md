@@ -55,8 +55,15 @@ imply that every platform gate has been rerun for the current revision.
 ## 0.2.6 — maintenance
 
 The SFS-883 migration updates OpenDAL, AWS signing, HTTP transport, and the
-Wayland protocol scanner to close the two `quick-xml` advisories. The 0.3.0
-release gates build on this dependency baseline.
+Wayland protocol scanner to close the two `quick-xml` advisories. The local
+metadata and payload-index database moves from redb 4.4.0 to 5.0.0 with no
+persisted-format change (SFS-1137 through SFS-1146, SFS-1161), and the
+dependency audit issues SFS-1148 through SFS-1154 update lru, postcard,
+winfsp, rand, sysinfo, serde-saphyr and compatible crates. 0.2.6 is a release
+candidate pending the combined gate in
+`.agent/execplans/SFS-1147-026-release-gate.md`; the chrono and chrono-tz
+maintenance warnings move to 0.3.0 (SFS-1155). The 0.3.0 release gates build
+on this dependency baseline.
 
 ## Migration and compatibility gates
 
