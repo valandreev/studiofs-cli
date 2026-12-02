@@ -141,6 +141,10 @@ impl WinfspAsyncCallbackTracker {
         }
     }
 
+    /// Async callbacks must call this before touching their IRP buffer. Mount
+    /// shutdown stops the dispatcher, which unmaps those buffers, once the
+    /// count reaches zero after `close`; a future queued later is rejected here
+    /// and only completes its IRP from winfsp's own response copy.
     fn try_enter(self: &Arc<Self>) -> winfsp::Result<AsyncCallbackGuard> {
         let mut state = self.state.load(Ordering::Acquire);
         loop {
@@ -917,7 +921,7 @@ fn encode_symlink_reparse(target: &[u8]) -> Result<Vec<u8>, NTSTATUS> {
 /// Returns the total reparse data length.
 fn write_reparse_to_buffer(target: &[u8], buffer: &mut [u8]) -> Result<u64, NTSTATUS> {
     let encoded = encode_symlink_reparse(target)?;
-    // winfsp 0.12 returns a length only on success; errors cannot carry a
+    // winfsp 0.13 returns a length only on success; errors cannot carry a
     // required-size hint. WinFSP 2.1 supplies a fixed response payload capacity
     // smaller than the native reparse limit because of its response header.
     // Short buffers must fail without a partial copy or a successful length
@@ -2956,14 +2960,14 @@ mod tests {
             *unit = expected;
         }
 
-        // SAFETY: winfsp 0.12.4's repr(C) VolumeInfo contains only integer fields and arrays;
+        // SAFETY: winfsp 0.13.2's repr(C) VolumeInfo contains only integer fields and arrays;
         // every bit pattern is valid for those fields, so a zeroed value is initialized.
         let mut volume_info = unsafe { std::mem::zeroed::<VolumeInfo>() };
         ctx.get_volume_info(&mut volume_info)
             .expect("volume info should be available");
 
         let label_offset = std::mem::offset_of!(winfsp_sys::FSP_FSCTL_VOLUME_INFO, VolumeLabel);
-        // SAFETY: winfsp 0.12.4 defines VolumeInfo as repr(C) with fields matching
+        // SAFETY: winfsp 0.13.2 defines VolumeInfo as repr(C) with fields matching
         // FSP_FSCTL_VOLUME_INFO in order and type, and asserts equal size/alignment. The label
         // array starts at the FFI type's VolumeLabel offset. It is initialized by zeroed above
         // and set_volume_label writes its prefix. The FFI field length bounds the copy, which

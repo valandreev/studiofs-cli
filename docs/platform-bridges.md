@@ -15,7 +15,7 @@ records current behavior and the separate promotion requirements.
 │   studiofs-winfsp    │     │   studiofs-macfuse    │
 │   (Windows only)     │     │   (macOS only)        │
 ├──────────────────────┤     ├──────────────────────┤
-│  winfsp crate (0.12) │     │  low-level + FSKit   │
+│  winfsp crate (0.13) │     │  low-level + FSKit   │
 │  FileSystemContext    │     │  callback transports │
 ├──────────────────────┤     ├──────────────────────┤
 │     StudioVfs        │     │     StudioVfs         │

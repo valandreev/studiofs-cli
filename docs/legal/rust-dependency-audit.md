@@ -1,5 +1,22 @@
 # Rust dependency license audit for v0.2.0
 
+## winfsp 0.13.2 renewal (SFS-1151), 2026-12-02
+
+StudioFS 0.2.6 replaces `winfsp 0.12.4+winfsp-2.1` with
+`winfsp 0.13.2+winfsp-2.1` for `studiofs-winfsp`. `winfsp-sys` stays at
+`0.12.1+winfsp-2.1`, the latest release, so the vendored WinFsp 2.1 headers,
+import libraries and DLLs are unchanged. `winfsp 0.13.2` still declares
+`GPL-3.0` (GPLv3 only) and ships no license file. Its supplemental
+`LICENSE.md`, taken from upstream commit `0cdd86a6` (the crate's `vcs_info`),
+is byte-identical to the reviewed 0.12.4 text. The `deny.toml` exception moves
+to the exact new version. Its dependencies are unchanged, but upstream now
+declares them under `cfg(windows)`. Cargo.lock changes only `winfsp`.
+
+`cargo deny check licenses` passes, and the notices report 0 unresolved
+third-party evidence. The inventory covers 678 lock entries, with 666 registry
+and 12 workspace packages. The LF-normalized lockfile SHA-256 is
+`86ea1e8e418b5fafb7b29356d406d0e19c7eacce6f7327123fc38d02b707bbcf`.
+
 ## sysinfo 0.40.5 renewal (SFS-1154), 2026-12-02
 
 StudioFS 0.2.6 replaces `sysinfo 0.37.2` with `sysinfo 0.40.5` for

@@ -4,7 +4,7 @@
   "inputs": {
     "lockfile": {
       "path": "Cargo.lock",
-      "sha256": "41dbb293afe406eb0d8d30a14b9874b671da4ec5e2c993a51cd108f36709a4da",
+      "sha256": "86ea1e8e418b5fafb7b29356d406d0e19c7eacce6f7327123fc38d02b707bbcf",
       "sha256_input": "LF-normalized bytes"
     },
     "metadata_snapshot": {
@@ -7561,6 +7561,19 @@
         },
         {
           "from": {
+            "name": "winfsp",
+            "version": "0.13.2+winfsp-2.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(windows)"
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "image",
             "version": "0.25.10",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -7589,19 +7602,6 @@
           "from": {
             "name": "tiny-skia-path",
             "version": "0.11.4",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "winfsp",
-            "version": "0.12.4+winfsp-2.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -38335,6 +38335,19 @@
         },
         {
           "from": {
+            "name": "winfsp",
+            "version": "0.13.2+winfsp-2.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(windows)"
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "studiofs",
             "version": "0.2.6",
             "source": null,
@@ -38379,19 +38392,6 @@
           "from": {
             "name": "tokio-postgres",
             "version": "0.7.18",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "winfsp",
-            "version": "0.12.4+winfsp-2.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -38567,8 +38567,23 @@
       "distribution_obligation_profile": "spdx:db11fec9946737df",
       "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
       "target_scope_classification": "selected-for-studiofs-target",
-      "nonproduction_scope_hints": [],
+      "nonproduction_scope_hints": [
+        "has-target-conditioned-edge"
+      ],
       "resolved_incoming_dependency_edges": [
+        {
+          "from": {
+            "name": "winfsp",
+            "version": "0.13.2+winfsp-2.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(windows)"
+            }
+          ]
+        },
         {
           "from": {
             "name": "pprof_util",
@@ -38586,19 +38601,6 @@
           "from": {
             "name": "tikv-jemalloc-ctl",
             "version": "0.6.1",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "winfsp",
-            "version": "0.12.4+winfsp-2.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -51783,7 +51785,8 @@
       "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
       "target_scope_classification": "selected-for-studiofs-target",
       "nonproduction_scope_hints": [
-        "has-workspace-or-dependency-dev-edge"
+        "has-workspace-or-dependency-dev-edge",
+        "has-target-conditioned-edge"
       ],
       "resolved_incoming_dependency_edges": [
         {
@@ -51803,13 +51806,13 @@
         {
           "from": {
             "name": "winfsp",
-            "version": "0.12.4+winfsp-2.1",
+            "version": "0.13.2+winfsp-2.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
             {
               "kind": "normal",
-              "target": null
+              "target": "cfg(windows)"
             }
           ]
         }
@@ -52986,12 +52989,12 @@
       "repository": null,
       "manifest": {
         "path": "crates/studiofs-winfsp/Cargo.toml",
-        "sha256": "ebe29495a1eb310ab41b9b65958bd18c3cc63eda967391e404810a4f5ff949e5"
+        "sha256": "9e79d50400efe4728052225233ce8cdfd3f2df3dd4f5b1fdd0c6205fe205ac71"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "ebe29495a1eb310ab41b9b65958bd18c3cc63eda967391e404810a4f5ff949e5"
+          "sha256": "9e79d50400efe4728052225233ce8cdfd3f2df3dd4f5b1fdd0c6205fe205ac71"
         }
       ],
       "cargo_cache_checksum_evidence": null,
@@ -54782,6 +54785,19 @@
         },
         {
           "from": {
+            "name": "winfsp",
+            "version": "0.13.2+winfsp-2.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(windows)"
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "android-activity",
             "version": "0.6.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -55012,19 +55028,6 @@
           "from": {
             "name": "tray-icon",
             "version": "0.26.1",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "winfsp",
-            "version": "0.12.4+winfsp-2.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -63745,18 +63748,20 @@
       "distribution_obligation_profile": "spdx:db11fec9946737df",
       "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
       "target_scope_classification": "selected-for-studiofs-target",
-      "nonproduction_scope_hints": [],
+      "nonproduction_scope_hints": [
+        "has-target-conditioned-edge"
+      ],
       "resolved_incoming_dependency_edges": [
         {
           "from": {
             "name": "winfsp",
-            "version": "0.12.4+winfsp-2.1",
+            "version": "0.13.2+winfsp-2.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
             {
               "kind": "normal",
-              "target": null
+              "target": "cfg(windows)"
             }
           ]
         }
@@ -64126,18 +64131,20 @@
       "distribution_obligation_profile": "spdx:db11fec9946737df",
       "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
       "target_scope_classification": "selected-for-studiofs-target",
-      "nonproduction_scope_hints": [],
+      "nonproduction_scope_hints": [
+        "has-target-conditioned-edge"
+      ],
       "resolved_incoming_dependency_edges": [
         {
           "from": {
             "name": "winfsp",
-            "version": "0.12.4+winfsp-2.1",
+            "version": "0.13.2+winfsp-2.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
             {
               "kind": "normal",
-              "target": null
+              "target": "cfg(windows)"
             }
           ]
         }
@@ -64259,13 +64266,13 @@
         {
           "from": {
             "name": "winfsp",
-            "version": "0.12.4+winfsp-2.1",
+            "version": "0.13.2+winfsp-2.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
             {
               "kind": "normal",
-              "target": null
+              "target": "cfg(windows)"
             }
           ]
         }
@@ -67147,29 +67154,29 @@
     },
     {
       "name": "winfsp",
-      "version": "0.12.4+winfsp-2.1",
+      "version": "0.13.2+winfsp-2.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "51325fc20d218567a903cd5c382ad7d5a765f6860043f9c7d9ee1e907c5b75f6",
+      "checksum": "e16efc519e33f1455ad9b2f3f73ba4d153f6f28f52eafc4c02e88ab928c5d9ba",
       "package_kind": "third-party",
       "license_expression": "GPL-3.0",
       "license_expression_id": "spdx:3207cff3bf6b01bb",
       "repository": "https://github.com/SnowflakePowered/winfsp-rs",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#winfsp@0.12.4+winfsp-2.1/Cargo.toml",
-        "sha256": "ccc8bababc4e230bd48d2c3bcd027ac8ecce516fc03ca76f1ef6aef1c4737820"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#winfsp@0.13.2+winfsp-2.1/Cargo.toml",
+        "sha256": "ff3236149e8d80fda145be3ea1209f4b705428bc6a6d2772647ee409fde6de16"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "ccc8bababc4e230bd48d2c3bcd027ac8ecce516fc03ca76f1ef6aef1c4737820",
-          "archive_member_sha256": "ccc8bababc4e230bd48d2c3bcd027ac8ecce516fc03ca76f1ef6aef1c4737820",
+          "sha256": "ff3236149e8d80fda145be3ea1209f4b705428bc6a6d2772647ee409fde6de16",
+          "archive_member_sha256": "ff3236149e8d80fda145be3ea1209f4b705428bc6a6d2772647ee409fde6de16",
           "archive_member_status": "verified"
         }
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/winfsp-0.12.4+winfsp-2.1.crate",
-        "sha256": "51325fc20d218567a903cd5c382ad7d5a765f6860043f9c7d9ee1e907c5b75f6"
+        "path": "registry/cache/crates-io/winfsp-0.13.2+winfsp-2.1.crate",
+        "sha256": "e16efc519e33f1455ad9b2f3f73ba4d153f6f28f52eafc4c02e88ab928c5d9ba"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "missing",
@@ -67271,13 +67278,13 @@
         {
           "from": {
             "name": "winfsp",
-            "version": "0.12.4+winfsp-2.1",
+            "version": "0.13.2+winfsp-2.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
             {
               "kind": "normal",
-              "target": null
+              "target": "cfg(windows)"
             }
           ]
         }
