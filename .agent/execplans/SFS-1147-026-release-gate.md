@@ -15,7 +15,8 @@ Terms used here. A "client root" is the per-computer directory holding a volume'
 - [x] (2026-12-02) Recorded the checkout: `/Volumes/Storage/dev/studiofs`, branch `feature/sfs-1147-11-finalize-026-maintenance-release` at `bf0bce5e` (main, merge of PR #1111), clean tree. `git log --oneline v0.2.5..HEAD` lists 126 commits.
 - [x] (2026-12-02) Consolidated the per-issue evidence index and the dependency provenance table from the source documents and `Cargo.lock` (old values from `git show v0.2.5:Cargo.lock`).
 - [x] (2026-12-02) Updated `docs/release-notes/v0.2.6.md` (P2 dependency entries, fixes, upgrade and rollback guidance, performance statement, gate row) and the stale 0.2.6 section of `docs/roadmap.md`. `docs/releases.md` and `docs/persisted-format-compatibility.md` were checked and left unchanged (see Decision Log).
-- [x] (2026-12-02) macOS/macFUSE combined gate on `bf0bce5e` passed every check (see "Combined release gate").
+- [x] (2026-12-02) Recorded macOS/macFUSE results on `bf0bce5e`, including the mounted Compose gate, mixed matrix and live S3 tests.
+- [ ] Confirm macOS package compiler provenance and mounted smoke against the configured live S3 test service.
 - [ ] Windows/WinFSP and Linux/FUSE combined gate on the same candidate. Every remaining `GATE-RESULT` marker in this file and in `docs/release-notes/v0.2.6.md` must be replaced with a result.
 - [ ] Commit, PR, tag and publication (outside this plan's documentation step).
 
@@ -49,7 +50,7 @@ Terms used here. A "client root" is the per-computer directory holding a volume'
   Rationale: All four merged to main before the combined candidate (`7b188adc`, `7b351e7e`, `39006b64`, `38a8a010`) with their own focused evidence and no audit exception. serde-saphyr is E2E infrastructure only and appears in no product graph, so it is omitted from user-facing notes.
   Date/Author: 2026-12-02, release lead (recorded by documentation agent).
 - Decision: Defer the chrono 0.4.45 and chrono-tz 0.10.4 unmaintained warnings (RUSTSEC-2026-0543, RUSTSEC-2026-0555) to SFS-1155 for 0.3.0.
-  Rationale: They are maintenance warnings, not vulnerabilities; all chrono versions remain subject to them, and migrating changes date and time-zone behavior that needs its own persisted-format review (`docs/legal/sfs-1150-dependency-refresh-review.md`, retained findings). SFS-1155 is tracked in Linear; no repository document names it yet.
+  Rationale: All chrono versions remain subject to these maintenance warnings, and migrating changes date and time-zone behavior that needs its own persisted-format review (`docs/legal/sfs-1150-dependency-refresh-review.md`, retained findings). `docs/roadmap.md` lists SFS-1155 under 0.3.0.
   Date/Author: 2026-12-02, release lead (recorded by documentation agent).
 - Decision: Make no performance claim for 0.2.6.
   Rationale: `docs/perf/sfs-1143-redb5-performance.md` states the upgrade "is for long-term maintenance, not for speed" and "does not claim a speedup". Each platform ends with "No unexplained regression above the declared limits"; the only mounted row slower in every trial is Windows `stat` p95, about +0.05 ms at the median. The macOS hot-read difference is explicitly "not an improvement claim".
@@ -163,8 +164,70 @@ From the repository root on each release host, with a clean checkout of the cand
     git rev-parse HEAD          # record as the candidate commit
     cargo audit
     cargo deny --locked check licenses
-    python3 tools/release/e2e_gate.py        # on Windows: python tools/release/e2e_gate.py
+    cargo tree --locked -p studiofs -e normal --target <target>
+    cargo tree --locked --target all -i quick-xml@0.41.0
+    cargo tree --locked --target all -i quick-xml@0.42.0
+    git diff --exit-code v0.2.5 HEAD -- crates/studiofs-meta/tests/fixtures/baseline-0.2.5/manifest.json
+    cargo test --locked -p studiofs-meta --test baseline_fixture_manifest
+    cargo test --locked -p studiofs-meta --lib -- sfs1140_ sfs1141_
+    cargo test --locked -p studiofs-cache --lib -- sfs1140_ sfs1141_ baseline_payload_index_fixture
+    cargo test --locked -p studiofs --test redb_ownership
+    cargo test --locked -p studiofs --bin studiofs -- sfs1140_ cli::janitor
+    cargo test --locked -p studiofs-vfs --lib -- compaction shutdown_owns_epoch_retry_before_reopening_local_stores fetch::tests upload::tests
+    cargo test --locked -p studiofs-data --lib -- store::tests janitor::tests http::tests
+    cargo test --locked -p studiofs-data --test sfec_envelope
+    cargo test --locked -p studiofs-meta --lib -- baseline_fixtures:: pending_self_replay_row_keeps_0_2_5_postcard_bytes
+    cargo test --locked -p studiofs-vfs --lib persisted_rule_sources_keep_0_2_5_postcard_bytes
+    cargo test --locked -p studiofs-e2e --lib large_history_fixture::
+
+Use the native Rust target triple from `docs/releases.md` for `<target>`. The
+fixture test checks the SHA-256 of every entry in the sealed manifest. Record
+the resolved dependency paths and verify that only the reviewed quick-xml
+versions remain.
+
+Run the license and mounted gates with Python 3.11 or later. On Windows, replace `python3`
+with `py -3`; the two mounted invocations are shown explicitly below.
+
+    python3 docs/legal/check-license-policy.py
+    python3 docs/legal/generate-third-party-notices.py --self-test
+    python3 docs/legal/generate-third-party-notices.py --release --output-dir target/license-compliance
+    python3 tools/release/test_package.py
+    python3 tools/release/e2e_gate.py --retain always --run-id-prefix sfs1147-gate
     python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs-1147-mixed --retain always
+
+Windows (PowerShell):
+
+    py -3 tools/release/e2e_gate.py --retain always --run-id-prefix sfs1147-gate
+    py -3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs-1147-mixed --retain always
+
+With dedicated S3 and PostgreSQL test services configured as in `docs/tests.md`,
+set `STUDIOFS_S3_HTTPS_ENDPOINT` for the credential rotation fixture. Run the
+live tests and a mounted smoke using the binaries built by the gate. On
+Windows, append `.exe` to both binary paths.
+
+    cargo test --locked -p studiofs-data --test integration_test -- --ignored --nocapture put_and_get_object large_multi_object_write https_endpoint_fixture_put_get_when_configured janitor_listing_is_byte_ordered_with_last_modified_across_pages
+    cargo test --locked -p studiofs-data --test janitor_live -- --ignored --exact janitor_live_s3_uses_multi_delete_and_cleans_exact_versions
+    target/debug/studiofs-e2e run --scenario basic-multi-client-smoke --studiofs-bin target/release/studiofs --infra env --retain always --run-id sfs1147-live-s3
+
+Confirm from the logs that the HTTPS rotation fixture ran. For packaging,
+install Rust 1.95.0 and the native target as in `docs/releases.md`. On macOS,
+also set `STUDIOFS_MFMOUNT_FRAMEWORK_DIR` to the empty directory described
+there. Use the same rustup toolchain for the build and the packaging subprocess.
+
+    export RUSTUP_TOOLCHAIN=1.95.0
+    cargo build -p studiofs --release --locked --target <target>
+    python3 tools/release/package.py --target <target>
+
+Windows (PowerShell, with the same target substitution):
+
+    $env:RUSTUP_TOOLCHAIN = '1.95.0'
+    cargo build -p studiofs --release --locked --target <target>
+    py -3 tools/release/package.py --target <target>
+
+Verify the archive against its `.sha256` sidecar. Extract it and verify
+`BUILD-INFO.json` against the build log, candidate commit, target, and
+executable hash. Record the extracted executable's version and check native
+linkage as in `.github/workflows/release.yml`.
 
 Expected: `cargo audit` reports zero vulnerabilities and only the retained warnings listed above; the gate summary `target/e2e-runs/<prefix>-summary.json` has `passed: true` and `complete: true`; the mixed matrix passes four of four cells. `cargo deny --locked check advisories` is expected to exit 1 on the default unmaintained policy (see Surprises); it is informational, not the release gate.
 
@@ -186,9 +249,9 @@ The Windows and Linux columns stay open. SFS-1144 and SFS-1145 ran on earlier re
 | `e2e_gate.py` step `scenarios` | `GATE-RESULT: TODO` (not run on `bf0bce5e`) | `GATE-RESULT: TODO` (not run on `bf0bce5e`) | Pass: 50 total, 44 passed, 6 skipped (Linux-only), 0 failed | macOS: `sfs1147-gate-summary.json`, `gate-scenarios-report.json` |
 | `e2e_gate.py` steps `forward` and `crash` | `GATE-RESULT: TODO` (not run on `bf0bce5e`) | `GATE-RESULT: TODO` (not run on `bf0bce5e`) | Pass: forward 8/8, crash 9/9; `passed: true`, `complete: true`, `source_dirty: false` | macOS: `gate-forward-report.json`, `gate-crash-report.json` |
 | SFS-1142 mixed 0.2.5/0.2.6 matrix | `GATE-RESULT: TODO` (not run on `bf0bce5e`) | `GATE-RESULT: TODO` (not run on `bf0bce5e`) | Pass: 4/4 cells vs published v0.2.5 binary (redb 4.4.0); candidate redb 5.0.0, not dirty | macOS: `mixed-matrix.log`, `mixed-matrix-forward-compat-matrix.json` |
-| Packaged release archive (`tools/release/package.py`, `BUILD-INFO.json`) | `GATE-RESULT: TODO` (not run on `bf0bce5e`) | `GATE-RESULT: TODO` (not run on `bf0bce5e`) | Pass (unsigned, local): `cargo +1.95.0 build --release --locked --target aarch64-apple-darwin`, no MFMount, checksum verifies, binary SHA-256 `b562b74d…6137`; BUILD-INFO records rustc 1.100.1 because `package.py` reads plain `rustc -Vv` | macOS: `packaging.log`, `package/` |
+| Packaged release archive (`tools/release/package.py`, `BUILD-INFO.json`) | `GATE-RESULT: TODO` (not run on `bf0bce5e`) | `GATE-RESULT: TODO` (not run on `bf0bce5e`) | `GATE-RESULT: TODO` (compiler provenance). The unsigned local archive checksum verified and MFMount was absent. Binary SHA-256 `b562b74d…6137`. The build used `cargo +1.95.0`; the packager recorded the default rustc 1.100.1 from `rustc -Vv`. Repackage with `RUSTUP_TOOLCHAIN=1.95.0` and verify the archive and build info. | macOS: `packaging.log`, `package/` |
 
-Accepted gaps, if any: `GATE-RESULT: TODO` Windows/WinFSP and Linux/FUSE runs on `bf0bce5e` are outstanding. On macOS, the archive is unsigned and not notarized (the release workflow does not sign either), and the FSKit backend is excluded from the release. Mounted gate clients used the runner's Compose RustFS/PostgreSQL; the `.env` S3 service was exercised only by the live data-layer tests. Release go/no-go: **no-go until the Windows and Linux columns pass**.
+Outstanding checks: `GATE-RESULT: TODO` Windows/WinFSP and Linux/FUSE runs on `bf0bce5e`, macOS package compiler provenance, and macOS mounted smoke on the configured live S3 test service. The recorded macOS mounted gate used runner-owned Compose RustFS/PostgreSQL; the live data-layer tests exercised the configured endpoint. The local macOS archive is unsigned and unnotarized, consistent with the release workflow, and excludes the FSKit backend. Release decision: **no-go until the outstanding checks pass**.
 
 ## Idempotence and Recovery
 
