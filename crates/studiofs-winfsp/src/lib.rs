@@ -907,7 +907,8 @@ pub fn mount_and_serve(request: WinfspMountRequest) -> std::io::Result<()> {
     // timer interval in milliseconds — short enough for snappy Explorer
     // refreshes, long enough to batch rapid sequences. `FineGuard` keeps the
     // WinFSP fine-grained guard (concurrent I/O callbacks, namespace RW lock)
-    // that winfsp 0.12 used by default; it requires a `Sync` context.
+    // that winfsp 0.12 used by default; `start` then requires a `Sync` context
+    // and file context, and the bounded drop thread requires a `Send` host.
     let mut host = FileSystemHost::<_, FineGuard>::new_with_timer_async::<
         PreparedWinfspNotifications,
         250,

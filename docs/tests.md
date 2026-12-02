@@ -1171,7 +1171,11 @@ for both versions, so it is not a 0.13 regression.
 | 15 mounted scenarios (`--infra compose`, run `sfs1151-win-e2e`): smoke, crash/restart and three write-acceptance crashes, stale remount, open handles, readdir/stat and rename/unlink collisions, invalidation dropout, hot-spot churn, sync safety, symlink attributes, cache scrub, scratch durability | 15 passed; 48 graceful host drops, the slowest 153 ms |
 
 `tools/release/sfs1144_mounted_bench.py` compared the two release binaries in
-three alternating trials (run `sfs1151-bench-r3`). Medians, in ms and MB/s:
+three alternating trials (run `sfs1151-bench-r3`). The 0.12.4 binary is an
+`origin/main` build at `38a8a010`, not the published 0.2.5 release, so the A/B
+isolates the binding change; the comparison with 0.2.5 belongs to the SFS-1144
+release verification. The percentiles are client-side file-operation latency;
+per-callback latency was not measured separately. Medians, in ms and MB/s:
 
 | Phase | 0.12.4 p95 / p99 | 0.13.2 p95 / p99 | 0.12.4 / 0.13.2 MB/s |
 |---|---|---|---|
