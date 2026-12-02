@@ -322,6 +322,7 @@ pub(super) fn static_machine_fingerprint() -> MachineFingerprint {
 #[cfg(test)]
 mod tests {
     use super::{ProcessMetricsSampler, static_machine_fingerprint};
+    use sysinfo::Pid;
 
     #[test]
     fn process_sampler_reports_rss_bytes_and_zero_for_missing_pid() {
@@ -335,6 +336,18 @@ mod tests {
 
         let missing = ProcessMetricsSampler::new(u32::MAX).sample();
         assert_eq!(missing.rss_bytes, 0);
+        assert_eq!(missing.cpu_percent, 0.0);
+    }
+
+    #[test]
+    fn process_sampler_returns_zero_when_system_unavailable() {
+        let mut sampler = ProcessMetricsSampler {
+            pid: Pid::from_u32(std::process::id()),
+            system: None,
+        };
+        let snapshot = sampler.sample();
+        assert_eq!(snapshot.rss_bytes, 0);
+        assert_eq!(snapshot.cpu_percent, 0.0);
     }
 
     #[test]
