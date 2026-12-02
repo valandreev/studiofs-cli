@@ -141,6 +141,10 @@ impl WinfspAsyncCallbackTracker {
         }
     }
 
+    /// Async callbacks must call this before touching their IRP buffer. Mount
+    /// shutdown stops the dispatcher, which unmaps those buffers, once the
+    /// count reaches zero after `close`; a future queued later is rejected here
+    /// and only completes its IRP from winfsp's own response copy.
     fn try_enter(self: &Arc<Self>) -> winfsp::Result<AsyncCallbackGuard> {
         let mut state = self.state.load(Ordering::Acquire);
         loop {
