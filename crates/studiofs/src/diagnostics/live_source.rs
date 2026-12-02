@@ -20,24 +20,27 @@ pub(crate) struct LiveMountDiagnosticsSource {
 
 struct ProcessMetricsSampler {
     pid: Pid,
-    system: System,
+    system: Option<System>,
 }
 
 impl ProcessMetricsSampler {
     fn new(pid: u32) -> Self {
         Self {
             pid: Pid::from_u32(pid),
-            system: System::new(),
+            system: System::new().ok(),
         }
     }
 
     fn sample(&mut self) -> DiagnosticsProcessSnapshot {
-        self.system.refresh_processes_specifics(
+        let Some(system) = self.system.as_mut() else {
+            return DiagnosticsProcessSnapshot::default();
+        };
+        system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[self.pid]),
             true,
             ProcessRefreshKind::nothing().with_cpu().with_memory(),
         );
-        self.system
+        system
             .process(self.pid)
             .map(|process| DiagnosticsProcessSnapshot {
                 cpu_percent: process.cpu_usage() as f64,
@@ -298,18 +301,45 @@ pub(super) fn static_machine_fingerprint() -> MachineFingerprint {
     static MACHINE_FINGERPRINT: OnceLock<MachineFingerprint> = OnceLock::new();
     MACHINE_FINGERPRINT
         .get_or_init(|| {
-            let mut system = sysinfo::System::new();
-            system.refresh_memory();
+            let system = System::new().ok().map(|mut system| {
+                system.refresh_memory();
+                system
+            });
             MachineFingerprint {
-                host_name: sysinfo::System::host_name(),
-                system_name: sysinfo::System::name(),
-                kernel_version: sysinfo::System::kernel_version(),
-                os_version: sysinfo::System::os_version(),
-                total_memory_bytes: system.total_memory(),
+                host_name: System::host_name().ok(),
+                system_name: System::name().ok(),
+                kernel_version: System::kernel_version().ok(),
+                os_version: System::os_version().ok(),
+                total_memory_bytes: system.as_ref().map_or(0, System::total_memory),
                 cpu_count: std::thread::available_parallelism()
                     .map(usize::from)
-                    .unwrap_or_else(|_| system.cpus().len()),
+                    .unwrap_or_else(|_| system.as_ref().map_or(0, |system| system.cpus().len())),
             }
         })
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProcessMetricsSampler, static_machine_fingerprint};
+
+    #[test]
+    fn process_sampler_reports_rss_bytes_and_zero_for_missing_pid() {
+        let rss = ProcessMetricsSampler::new(std::process::id())
+            .sample()
+            .rss_bytes;
+        assert!(
+            (1 << 20..1 << 40).contains(&rss),
+            "{rss} is not a byte-sized RSS"
+        );
+
+        let missing = ProcessMetricsSampler::new(u32::MAX).sample();
+        assert_eq!(missing.rss_bytes, 0);
+    }
+
+    #[test]
+    fn machine_fingerprint_reports_total_memory_bytes() {
+        let total = static_machine_fingerprint().total_memory_bytes;
+        assert!(total >= 1 << 30, "{total} is not a byte-sized total RAM");
+    }
 }

@@ -239,9 +239,10 @@ fn persist_mount_path_snapshot(vfs: &StudioVfs, output_path: &Path) -> std::io::
 /// Capped at 25 % of total RAM so low-memory machines don't overshoot.
 fn initial_cache_bytes() -> u64 {
     const DEFAULT_INITIAL_CACHE_CAP_BYTES: u64 = DEFAULT_MEMORY_CACHE_SIZE * 2;
-    let mut sys = System::new();
-    sys.refresh_memory();
-    let total_ram = sys.total_memory();
+    let total_ram = System::new().map_or(0, |mut sys| {
+        sys.refresh_memory();
+        sys.total_memory()
+    });
     if total_ram == 0 {
         // Fall back to a sane default if sysinfo fails to report total memory.
         return DEFAULT_INITIAL_CACHE_CAP_BYTES;

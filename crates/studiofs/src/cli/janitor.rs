@@ -4106,7 +4106,7 @@ mod tests {
         let flag = stop.clone();
         let sampler = std::thread::spawn(move || {
             let pid = sysinfo::Pid::from_u32(std::process::id());
-            let mut system = sysinfo::System::new();
+            let mut system = sysinfo::System::new().expect("sysinfo supports this host");
             let mut peak = 0;
             loop {
                 system.refresh_processes_specifics(

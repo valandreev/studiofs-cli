@@ -287,9 +287,12 @@ fn run_measured(
         (cpu, memory)
     });
 
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok();
     let mut peak_rss = 0;
     let result = run_child_bounded(config, command, timeout, dir, label, |pid| {
+        let Some(system) = system.as_mut() else {
+            return;
+        };
         let pid = sysinfo::Pid::from_u32(pid);
         system.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::Some(&[pid]),

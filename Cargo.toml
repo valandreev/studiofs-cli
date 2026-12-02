@@ -103,7 +103,7 @@ tempfile = "3"
 home = "0.5"
 dotenvy = "0.15"
 url = "2"
-sysinfo = "0.37"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 smallvec = "1"
 rand = { version = "0.9", features = ["os_rng"] }
 zeroize = { version = "1", features = ["derive"] }
