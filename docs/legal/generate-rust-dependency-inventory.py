@@ -39,13 +39,13 @@ def repo_text_sha256(path: Path) -> str:
 
 
 def is_primary_evidence(relative: str) -> bool:
-    """Root-level license/notice files or files in a root LICENSES/ directory; never source files."""
+    """Root-level evidence, including LICENSES/ and .licenses/; never source files."""
     parts = Path(relative).parts
     if Path(relative).suffix.lower() in SOURCE_SUFFIXES:
         return False
     if len(parts) == 1:
         return parts[0].lower().startswith(EVIDENCE_NAMES)
-    return len(parts) == 2 and parts[0].lower() == "licenses"
+    return len(parts) == 2 and parts[0].lower() in {"licenses", ".licenses"}
 
 
 def lock_key(package: dict) -> tuple[str, str, str | None]:
@@ -119,7 +119,10 @@ def evidence_for(package: dict) -> tuple[list[dict], dict, Path | None]:
         if not path.is_file():
             continue
         lowered = path.name.lower()
-        if lowered.startswith(EVIDENCE_NAMES):
+        if lowered.startswith(EVIDENCE_NAMES) or (
+            path.parent.name.lower() == ".licenses"
+            and is_primary_evidence(path.relative_to(package_root).as_posix())
+        ):
             files.add(path)
     license_file = package.get("license_file")
     if license_file:
@@ -420,6 +423,7 @@ def self_test() -> None:
         raise AssertionError("archive verification accepted an absent evidence member")
     assert lock_key({"name": "x", "version": "1", "source": None}) == ("x", "1", None)
     assert is_primary_evidence("LICENSE-MIT") and is_primary_evidence("LICENSES/Apache-2.0.txt")
+    assert is_primary_evidence(".licenses/ChenYuheng-MIT")
     assert not is_primary_evidence("src/copying.rs") and not is_primary_evidence("copying.rs")
     assert not is_primary_evidence("vendor/swift/LICENSE.txt")
 

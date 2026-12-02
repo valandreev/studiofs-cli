@@ -4,7 +4,7 @@
   "inputs": {
     "lockfile": {
       "path": "Cargo.lock",
-      "sha256": "8f35052273c068ae5fa3044518c22590530fc74b02d4d45ab2f5a98daa54fbb9",
+      "sha256": "fed7bf09fa621d13c6f479777519c35a29432e0f70044e3e649d08508437359d",
       "sha256_input": "LF-normalized bytes"
     },
     "metadata_snapshot": {
@@ -29,8 +29,8 @@
     }
   },
   "package_counts": {
-    "lock_rows": 675,
-    "registry_third_party": 663,
+    "lock_rows": 674,
+    "registry_third_party": 662,
     "workspace": 12
   },
   "packages": [
@@ -523,19 +523,6 @@
             {
               "kind": "normal",
               "target": "cfg(all(unix, not(any(target_os = \"redox\", target_family = \"wasm\", target_os = \"android\", target_os = \"ios\", target_os = \"macos\"))))"
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "serde-saphyr",
-            "version": "0.0.27",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
             }
           ]
         }
@@ -1161,7 +1148,7 @@
         {
           "from": {
             "name": "serde-saphyr",
-            "version": "0.0.27",
+            "version": "2.2.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -2031,7 +2018,7 @@
         {
           "from": {
             "name": "granit-parser",
-            "version": "0.0.3",
+            "version": "2.2.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -5675,19 +5662,6 @@
           "from": {
             "name": "postgres-protocol",
             "version": "0.6.12",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
-            "name": "serde-saphyr",
-            "version": "0.0.27",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -15727,7 +15701,7 @@
         {
           "from": {
             "name": "serde-saphyr",
-            "version": "0.0.27",
+            "version": "2.2.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -20296,19 +20270,6 @@
       "resolved_incoming_dependency_edges": [
         {
           "from": {
-            "name": "serde-saphyr",
-            "version": "0.0.27",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": "cfg(target_arch = \"wasm32\")"
-            }
-          ]
-        },
-        {
-          "from": {
             "name": "jobserver",
             "version": "0.1.34",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -20889,22 +20850,46 @@
     },
     {
       "name": "granit-parser",
-      "version": "0.0.3",
+      "version": "2.2.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "f50ba32164f9e098d5da618776a32afbb32270adcbe3d3d006107dae11e37c91",
+      "checksum": "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8",
       "package_kind": "third-party",
       "license_expression": "MIT OR Apache-2.0",
       "license_expression_id": "spdx:db11fec9946737df",
       "repository": "https://github.com/bourumir-wyngs/granit-parser",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#granit-parser@0.0.3/Cargo.toml",
-        "sha256": "9bd091e3c03ba4c0c71887d92ebca484bf8b6bb7f44cf66fdf5e7f3c97b625be"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#granit-parser@2.2.0/Cargo.toml",
+        "sha256": "14048732d66f0e3e32d41710acb9cb71e37b9d4419cf34c1336c08d275d76d25"
       },
       "license_evidence": [
         {
+          "path": ".licenses/ChenYuheng-Apache",
+          "sha256": "b2174e5bfaba26c7a78172221e190e57897b643ee21ed8ce582cf72c9b381589",
+          "archive_member_sha256": "b2174e5bfaba26c7a78172221e190e57897b643ee21ed8ce582cf72c9b381589",
+          "archive_member_status": "verified"
+        },
+        {
+          "path": ".licenses/ChenYuheng-MIT",
+          "sha256": "70480dc70c2fe1d9bbb64dab9a0abce266332905ffef9cabeae26dd027716ecb",
+          "archive_member_sha256": "70480dc70c2fe1d9bbb64dab9a0abce266332905ffef9cabeae26dd027716ecb",
+          "archive_member_status": "verified"
+        },
+        {
+          "path": ".licenses/Ethiraric-Apache",
+          "sha256": "e0f2efbe68fb02db5485f2bef61d8b49e788def182d3262af2df50e87c0d19f8",
+          "archive_member_sha256": "e0f2efbe68fb02db5485f2bef61d8b49e788def182d3262af2df50e87c0d19f8",
+          "archive_member_status": "verified"
+        },
+        {
+          "path": ".licenses/Ethiraric-MIT",
+          "sha256": "90f4ea53f408858ba4886f57b8e3ceac876eefbb59c20f0844f0abbfa59e2749",
+          "archive_member_sha256": "90f4ea53f408858ba4886f57b8e3ceac876eefbb59c20f0844f0abbfa59e2749",
+          "archive_member_status": "verified"
+        },
+        {
           "path": "Cargo.toml",
-          "sha256": "9bd091e3c03ba4c0c71887d92ebca484bf8b6bb7f44cf66fdf5e7f3c97b625be",
-          "archive_member_sha256": "9bd091e3c03ba4c0c71887d92ebca484bf8b6bb7f44cf66fdf5e7f3c97b625be",
+          "sha256": "14048732d66f0e3e32d41710acb9cb71e37b9d4419cf34c1336c08d275d76d25",
+          "archive_member_sha256": "14048732d66f0e3e32d41710acb9cb71e37b9d4419cf34c1336c08d275d76d25",
           "archive_member_status": "verified"
         },
         {
@@ -20916,8 +20901,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/granit-parser-0.0.3.crate",
-        "sha256": "f50ba32164f9e098d5da618776a32afbb32270adcbe3d3d006107dae11e37c91"
+        "path": "registry/cache/crates-io/granit-parser-2.2.0.crate",
+        "sha256": "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -20929,7 +20914,7 @@
         {
           "from": {
             "name": "serde-saphyr",
-            "version": "0.0.27",
+            "version": "2.2.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -26759,19 +26744,6 @@
         },
         {
           "from": {
-            "name": "getrandom",
-            "version": "0.3.4",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": "cfg(all(target_arch = \"wasm32\", any(target_os = \"unknown\", target_os = \"none\"), target_feature = \"atomics\"))"
-            }
-          ]
-        },
-        {
-          "from": {
             "name": "uuid",
             "version": "1.21.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -31561,67 +31533,6 @@
       "targets": {}
     },
     {
-      "name": "nohash-hasher",
-      "version": "0.2.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451",
-      "package_kind": "third-party",
-      "license_expression": "Apache-2.0 OR MIT",
-      "license_expression_id": "spdx:12c4662dfa8e784a",
-      "repository": "https://github.com/paritytech/nohash-hasher",
-      "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#nohash-hasher@0.2.0/Cargo.toml",
-        "sha256": "cc6743a78a5e9dca05dc2db923c8d1b3f1dfb81510d9731e4357d88f024db790"
-      },
-      "license_evidence": [
-        {
-          "path": "Cargo.toml",
-          "sha256": "cc6743a78a5e9dca05dc2db923c8d1b3f1dfb81510d9731e4357d88f024db790",
-          "archive_member_sha256": "cc6743a78a5e9dca05dc2db923c8d1b3f1dfb81510d9731e4357d88f024db790",
-          "archive_member_status": "verified"
-        },
-        {
-          "path": "LICENSE-APACHE",
-          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-          "archive_member_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-          "archive_member_status": "verified"
-        },
-        {
-          "path": "LICENSE-MIT",
-          "sha256": "ec353d4fecf7963b4c054384557e5dbc3c7a717997eb4a3815b315721a6aa75a",
-          "archive_member_sha256": "ec353d4fecf7963b4c054384557e5dbc3c7a717997eb4a3815b315721a6aa75a",
-          "archive_member_status": "verified"
-        }
-      ],
-      "cargo_cache_checksum_evidence": {
-        "kind": "crate-archive",
-        "path": "registry/cache/crates-io/nohash-hasher-0.2.0.crate",
-        "sha256": "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
-      },
-      "source_integrity_status": "verified",
-      "license_evidence_status": "present",
-      "distribution_obligation_profile": "spdx:12c4662dfa8e784a",
-      "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
-      "target_scope_classification": "outside-selected-studiofs-targets",
-      "nonproduction_scope_hints": [],
-      "resolved_incoming_dependency_edges": [
-        {
-          "from": {
-            "name": "serde-saphyr",
-            "version": "0.0.27",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        }
-      ],
-      "targets": {}
-    },
-    {
       "name": "nom",
       "version": "7.1.3",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -32645,7 +32556,7 @@
         {
           "from": {
             "name": "serde-saphyr",
-            "version": "0.0.27",
+            "version": "2.2.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -48237,19 +48148,6 @@
         },
         {
           "from": {
-            "name": "serde-saphyr",
-            "version": "0.0.27",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
             "name": "serde_urlencoded",
             "version": "0.7.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -48518,22 +48416,22 @@
     },
     {
       "name": "serde-saphyr",
-      "version": "0.0.27",
+      "version": "2.2.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "5897b4c3faadadd35fdb6689f015641f3bc481d5adaaac56231ea15aeb243db3",
+      "checksum": "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9",
       "package_kind": "third-party",
       "license_expression": "MIT OR Apache-2.0",
       "license_expression_id": "spdx:db11fec9946737df",
       "repository": "https://github.com/bourumir-wyngs/serde-saphyr",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#serde-saphyr@0.0.27/Cargo.toml",
-        "sha256": "ed01bef1dbe397618897aab79795bd6144e68dce37ef12b7340ba063924fd54d"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#serde-saphyr@2.2.0/Cargo.toml",
+        "sha256": "a44f078d897788f1b2efc2c33cfe57d0896370d35921294fd80c638f5aa7866f"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "ed01bef1dbe397618897aab79795bd6144e68dce37ef12b7340ba063924fd54d",
-          "archive_member_sha256": "ed01bef1dbe397618897aab79795bd6144e68dce37ef12b7340ba063924fd54d",
+          "sha256": "a44f078d897788f1b2efc2c33cfe57d0896370d35921294fd80c638f5aa7866f",
+          "archive_member_sha256": "a44f078d897788f1b2efc2c33cfe57d0896370d35921294fd80c638f5aa7866f",
           "archive_member_status": "verified"
         },
         {
@@ -48551,8 +48449,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/serde-saphyr-0.0.27.crate",
-        "sha256": "5897b4c3faadadd35fdb6689f015641f3bc481d5adaaac56231ea15aeb243db3"
+        "path": "registry/cache/crates-io/serde-saphyr-2.2.0.crate",
+        "sha256": "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -48692,6 +48590,19 @@
           "from": {
             "name": "serde",
             "version": "1.0.229",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "serde-saphyr",
+            "version": "2.2.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -50725,7 +50636,7 @@
         {
           "from": {
             "name": "granit-parser",
-            "version": "0.0.3",
+            "version": "2.2.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -50803,7 +50714,7 @@
         {
           "from": {
             "name": "serde-saphyr",
-            "version": "0.0.27",
+            "version": "2.2.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -61424,19 +61335,6 @@
         },
         {
           "from": {
-            "name": "getrandom",
-            "version": "0.3.4",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": "cfg(all(target_arch = \"wasm32\", any(target_os = \"unknown\", target_os = \"none\")))"
-            }
-          ]
-        },
-        {
-          "from": {
             "name": "reqwest",
             "version": "0.13.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -69878,19 +69776,6 @@
       "target_scope_classification": "selected-for-studiofs-target",
       "nonproduction_scope_hints": [],
       "resolved_incoming_dependency_edges": [
-        {
-          "from": {
-            "name": "serde-saphyr",
-            "version": "0.0.27",
-            "source": "registry+https://github.com/rust-lang/crates.io-index"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
         {
           "from": {
             "name": "serde_json",
