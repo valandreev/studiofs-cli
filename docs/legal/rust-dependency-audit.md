@@ -1,5 +1,28 @@
 # Rust dependency license audit for v0.2.0
 
+## serde-saphyr 2.2.0 renewal (SFS-1153), 2026-12-02
+
+`studiofs-e2e` updates `serde-saphyr` from 0.0.27 to 2.2.0 and enables
+only `deserialize`. Ordinary YAML comments still parse. The runner does not
+capture them or serialize YAML. The existing `granit-parser` dependency
+moves from 0.0.3 to 2.2.0 with `std` and `error_messages` enabled.
+`nohash-hasher 0.2.0` drops out of the lockfile. Neither parser appears
+in the Windows, Linux, or macOS product graphs.
+
+Both crates declare MIT OR Apache-2.0, with minimum Rust versions 1.89
+for `serde-saphyr` and 1.81 for `granit-parser`. The parser is an actively
+maintained fork of `saphyr-parser`. Its 2.2.0 changelog records compatibility
+fixes for quoted and block scalars. The published archive includes a root
+`LICENSE` that credits Chen Yuheng, Ethiraric, and Bourumir Wyngs, plus
+four inherited license texts under `.licenses/`. The inventory verifies
+those files against the crate archive and the notices reproduce them.
+See the [serde-saphyr release](https://docs.rs/crate/serde-saphyr/2.2.0)
+and the [granit-parser changelog](https://github.com/bourumir-wyngs/granit-parser/blob/f8b7313935f9d29ee1fca0df4de16ae48bb8576c/CHANGELOG.md).
+
+The inventory was regenerated on Linux/WSL. It covers 674 lock entries,
+with 662 registry and 12 workspace packages. The LF-normalized lockfile
+SHA-256 is `fed7bf09fa621d13c6f479777519c35a29432e0f70044e3e649d08508437359d`.
+
 ## rand 0.10.4 renewal (SFS-1152), 2026-12-02
 
 StudioFS 0.2.6 moves `studiofs-meta` to `rand 0.10.4`. The compatible

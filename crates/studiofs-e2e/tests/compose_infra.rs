@@ -72,6 +72,19 @@ fn compose_preflight_reports_baseline_image_contract() {
     })
     .unwrap();
 
+    let images = stack.compose_images().unwrap();
+    assert_eq!(
+        images
+            .iter()
+            .map(|entry| (entry.service.as_str(), entry.image.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("postgres", "postgres:18-alpine"),
+            ("rustfs", "rustfs/rustfs:latest"),
+            ("toxiproxy", "ghcr.io/shopify/toxiproxy:2.12.0"),
+        ]
+    );
+
     let checks = stack.preflight(&RecordingExecutor::default());
     let baseline = checks
         .iter()
@@ -183,6 +196,72 @@ services:
         .expect("baseline contract check");
 
     assert!(baseline.passed, "{baseline:?}");
+}
+
+#[test]
+fn compose_images_reports_invalid_yaml() {
+    let temp = studiofs_test_support::workspace_target_tempdir("test-");
+    let compose_file = temp.path().join("compose.e2e.yml");
+    std::fs::write(&compose_file, "services: [\n").unwrap();
+    let stack = DockerComposeStack::new(ComposeConfig {
+        run_id: "compose-invalid-yaml".to_string(),
+        sandbox: temp.path().join("compose-invalid-yaml"),
+        compose_file,
+        port_range: None,
+        wait_timeout_secs: 90,
+    })
+    .unwrap();
+
+    let error = stack.compose_images().unwrap_err();
+    assert!(matches!(error, InfraError::Yaml(_)), "{error:?}");
+    assert!(error.to_string().starts_with("infra YAML failed:"));
+    let checks = stack.preflight(&RecordingExecutor::default());
+    let baseline = checks
+        .iter()
+        .find(|check| check.name == "compose baseline contract")
+        .expect("baseline contract check");
+    assert!(!baseline.passed, "{baseline:?}");
+    assert!(baseline.detail.starts_with("failed to parse compose YAML:"));
+}
+
+#[test]
+fn compose_preflight_reports_missing_baseline_images() {
+    let temp = studiofs_test_support::workspace_target_tempdir("test-");
+    let compose_file = temp.path().join("compose.e2e.yml");
+    std::fs::write(&compose_file, "services: {}\n").unwrap();
+    let stack = DockerComposeStack::new(ComposeConfig {
+        run_id: "compose-missing-images".to_string(),
+        sandbox: temp.path().join("compose-missing-images"),
+        compose_file,
+        port_range: None,
+        wait_timeout_secs: 90,
+    })
+    .unwrap();
+
+    let checks = stack.preflight(&RecordingExecutor::default());
+    let baseline = checks
+        .iter()
+        .find(|check| check.name == "compose baseline contract")
+        .expect("baseline contract check");
+    assert!(!baseline.passed, "{baseline:?}");
+    assert!(baseline.detail.contains("postgres:18-alpine"));
+    assert!(baseline.detail.contains("rustfs/rustfs:latest"));
+}
+
+#[test]
+fn compose_stack_reports_missing_file() {
+    let temp = studiofs_test_support::workspace_target_tempdir("test-");
+    let compose_file = temp.path().join("missing-compose.yml");
+    let error = DockerComposeStack::new(ComposeConfig {
+        run_id: "compose-missing-file".to_string(),
+        sandbox: temp.path().join("compose-missing-file"),
+        compose_file: compose_file.clone(),
+        port_range: None,
+        wait_timeout_secs: 90,
+    })
+    .unwrap_err();
+
+    assert!(matches!(error, InfraError::MissingComposeFile(path) if path == compose_file));
 }
 
 #[test]

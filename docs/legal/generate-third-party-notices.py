@@ -103,7 +103,8 @@ def validate_reviewed_baseline(metadata: dict, lock_packages: dict, baseline_pat
 def is_notice_file(relative: str) -> bool:
     path = PurePosixPath(relative)
     return path.suffix.lower() not in SOURCE_SUFFIXES and (
-        path.name.lower().startswith(EVIDENCE_PREFIXES) or "licenses" in (part.lower() for part in path.parts[:-1])
+        path.name.lower().startswith(EVIDENCE_PREFIXES)
+        or any(part.lower() in {"licenses", ".licenses"} for part in path.parts[:-1])
     )
 
 
@@ -313,6 +314,7 @@ def self_test() -> None:
     first = render_package_notice(nested)
     second = render_package_notice(nested)
     assert first == second and "vendor/native/LICENSE" in first and "native terms" in first
+    assert is_notice_file(".licenses/ChenYuheng-MIT")
     with tempfile.TemporaryDirectory() as scratch:
         crate = Path(scratch)
         (crate / "licenses").mkdir()
