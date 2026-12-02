@@ -75,7 +75,7 @@ No package in the full lockfile declares a minimum above Rust 1.95.
 | `smallvec` | `1.15.1` | `1.16.6` | Direct normal | — |
 | `spin` | `0.10.0` | `0.10.1` | Transitive | 1.60 |
 | `symlink` | — | `0.1.0` | Transitive | — |
-| `syn` | `3.0.4` | `3.0.10` | Direct dev | 1.71 |
+| `syn` | `3.0.4` | `3.0.10` | Transitive | 1.71 |
 | `tempfile` | `3.25.0` | `3.27.0` | Direct dev/normal | 1.63 |
 | `thiserror` | `2.0.18` | `2.0.21` | Direct normal | 1.77 |
 | `thiserror-impl` | `2.0.18` | `2.0.21` | Transitive | 1.77 |
