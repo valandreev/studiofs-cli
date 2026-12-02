@@ -24,7 +24,7 @@ impl RssSampler {
         let pid = sysinfo::get_current_pid().ok()?;
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let peak = std::sync::Arc::new(AtomicU64::new(0));
-        let mut initial_system = sysinfo::System::new();
+        let mut initial_system = sysinfo::System::new().ok()?;
         let initial_pids = [pid];
         let _ = initial_system.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::Some(&initial_pids),

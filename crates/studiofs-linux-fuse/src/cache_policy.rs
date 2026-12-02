@@ -206,8 +206,10 @@ pub(crate) struct SystemMemorySampler {
 
 impl SystemMemorySampler {
     pub(crate) fn system() -> Self {
-        let mut system = sysinfo::System::new();
+        // `System::new` fails only where sysinfo is unsupported; report unknown memory.
+        let mut system = sysinfo::System::new().ok();
         Self::start(move || {
+            let system = system.as_mut()?;
             system.refresh_memory();
             normalize_available_memory(system.available_memory())
         })
@@ -705,6 +707,67 @@ mod tests {
     fn zero_available_memory_is_treated_as_measurement_failure() {
         assert_eq!(normalize_available_memory(0), None);
         assert_eq!(normalize_available_memory(1), Some(1));
+    }
+
+    #[test]
+    fn system_sampler_publishes_available_memory_in_bytes_and_feeds_policy() {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
+        let parse_kib = |key: &str| -> u64 {
+            meminfo
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .and_then(|value| value.trim().trim_end_matches("kB").trim().parse().ok())
+                .unwrap()
+        };
+        let total_kib = parse_kib("MemTotal:");
+        let available_kib = parse_kib("MemAvailable:");
+        let sampler = SystemMemorySampler::system();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let available = loop {
+            if let Some(available) = sampler.available_memory() {
+                break available;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sampler never published"
+            );
+            std::thread::yield_now();
+        };
+        // /proc/meminfo is KiB; the sampler must report bytes matching MemAvailable.
+        assert!(
+            available <= total_kib * 1024,
+            "{available} > {total_kib} KiB"
+        );
+        let expected_available_bytes = available_kib * 1024;
+        assert!(
+            available >= expected_available_bytes / 4
+                && available <= expected_available_bytes.saturating_mul(4),
+            "sampler available_memory {available} not within 4x of /proc/meminfo MemAvailable ({expected_available_bytes} bytes)"
+        );
+
+        let stable = OpenCacheDecision {
+            disposition: OsCacheDisposition::Reuse,
+            reason: OsCacheReason::StableGeneration,
+        };
+        let low_pressure = decide_open_cache(
+            LinuxFuseCachePolicy::Adaptive,
+            false,
+            stable,
+            available.min(4096),
+            Some(available),
+        );
+        assert!(!low_pressure.direct_io);
+        assert!(!low_pressure.memory_bypassed);
+
+        let high_pressure = decide_open_cache(
+            LinuxFuseCachePolicy::Adaptive,
+            false,
+            stable,
+            available.saturating_add(1),
+            Some(available),
+        );
+        assert!(high_pressure.direct_io);
+        assert!(high_pressure.memory_bypassed);
     }
 
     #[test]

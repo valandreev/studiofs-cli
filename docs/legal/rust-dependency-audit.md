@@ -1,5 +1,36 @@
 # Rust dependency license audit for v0.2.0
 
+## sysinfo 0.40.5 renewal (SFS-1154), 2026-12-02
+
+StudioFS 0.2.6 replaces `sysinfo 0.37.2` with `sysinfo 0.40.5` for
+`studiofs`, `studiofs-meta`, `studiofs-e2e` and `studiofs-linux-fuse`. The
+workspace dependency now sets `default-features = false` and enables only
+`system`. StudioFS uses only `System`, `Process`, `Pid`, `ProcessRefreshKind`,
+`ProcessesToUpdate` and `get_current_pid`. Release 0.40 adds a default `gpu`
+feature, and its `user` feature would add `objc2-open-directory` on macOS.
+This change enables neither. `sysinfo 0.40.5` still declares MIT and requires
+Rust 1.95, the workspace minimum. It needs `libc 0.2.191`, which still
+declares MIT OR Apache-2.0.
+
+Cargo.lock changes only `sysinfo` and `libc`. Some existing edges now resolve
+to `windows-sys 0.61.2`, `windows 0.62.2` and `getrandom 0.4.1`. These
+versions were already locked. Memory and process values are still in bytes.
+The Linux `/proc/meminfo` parsing and the process refresh logic are unchanged.
+Linux FUSE cache policy still reads `MemAvailable`, and StudioFS does not use
+sysinfo for macOS memory policy. One Linux side effect is gone: 0.37 raised the
+soft `RLIMIT_NOFILE` to the hard limit on its first process refresh. StudioFS
+reached that refresh only through a diagnostics snapshot request. Payload
+descriptor cache sizing never relied on it.
+
+`cargo deny check licenses bans` passes. `cargo deny check advisories` reports
+the same findings as main, and none involves sysinfo or libc. No audit
+exception was added. The inventory verifies the packaged license files of
+`sysinfo 0.40.5` and `libc 0.2.191` against the published crate archives. It
+covers 678 lock entries, with 666 registry and 12 workspace packages. Product
+dependency scopes contain 350 Windows, 393 Linux, and 389 macOS packages. The
+LF-normalized lockfile SHA-256 is
+`41dbb293afe406eb0d8d30a14b9874b671da4ec5e2c993a51cd108f36709a4da`.
+
 ## postcard 1.2.0 renewal without heapless 0.7 (SFS-1149), 2026-12-01
 
 StudioFS 0.2.6 replaces `postcard 1.1.3` with `postcard 1.2.0` for

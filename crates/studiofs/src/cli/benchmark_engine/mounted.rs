@@ -766,7 +766,11 @@ impl MountedWritebackTimelineBucket {
     }
 }
 
-fn sample_mount_process(system: &mut System, pid: Pid) -> Option<MountedProcessTelemetrySample> {
+fn sample_mount_process(
+    system: &mut Option<System>,
+    pid: Pid,
+) -> Option<MountedProcessTelemetrySample> {
+    let system = system.as_mut()?;
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
@@ -867,7 +871,7 @@ fn spawn_mounted_profile_sampler(
     let (phase_tx, phase_rx) = watch::channel("measured".to_string());
     let phase_control = MountedPortablePhaseControl { phase_tx };
     let handle = tokio::spawn(async move {
-        let mut system = System::new();
+        let mut system = System::new().ok();
         let mut accumulator = MountedProfileAccumulator::new(mount_pid);
         let mut warned_metrics_error = false;
 
