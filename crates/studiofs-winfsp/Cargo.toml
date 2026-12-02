@@ -23,7 +23,7 @@ futures.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 parking_lot.workspace = true
-winfsp = { version = "0.13", features = ["windows-62", "notify", "async-io"] }
+winfsp = { workspace = true, features = ["windows-62", "notify", "async-io"] }
 winfsp-sys = "0.12"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Threading"] }
 

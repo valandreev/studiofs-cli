@@ -1147,10 +1147,13 @@ The adapter pins `FineGuard`, the 0.12 default: concurrent I/O callbacks with
 a shared/exclusive namespace lock, which requires a `Sync` context.
 `StudioFsContext` already satisfies it. 0.13 also completes an async IRP with
 `STATUS_CANCELLED` when its future is dropped, and host `Drop` waits for
-spawned async callbacks. The mount drains them earlier and drops the host on a
-bounded thread. When the drain or VFS shutdown fails, the mount skips the host
-drop and returns the error, so that wait cannot turn the failure into a
-timed-out exit with code 0.
+spawned async callbacks. Async read and write futures borrow the IRP buffer
+mapping, which `stop` removes, so the mount now drains admitted callbacks
+before it stops the dispatcher; the closed tracker rejects later callbacks
+before they touch a buffer. If the drain times out, the mount removes the
+drive letter, leaks the host without `stop` or `Drop`, and returns the error.
+A rerun of the same 15 scenarios with this order (run `sfs1151-win-e2e-order`)
+passed, with 48 drains before host stop and no drain timeout.
 
 A later rerun of `mount_sanity -- --ignored` passed 23 of 24. The failing test,
 `winfsp_mount_aja_style_sequential_writer_validation_smoke`, measured

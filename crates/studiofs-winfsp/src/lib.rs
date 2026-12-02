@@ -598,8 +598,23 @@ fn invalid_input_io_error(err: MountOptionError) -> std::io::Error {
 
 trait WinfspShutdownHost {
     fn stop_for_shutdown(&mut self);
-    #[cfg(test)]
     fn unmount_after_shutdown(&mut self);
+}
+
+/// winfsp 0.13 async read/write futures borrow the IRP buffer mapping, and
+/// `stop` unmaps it, so admitted callbacks must finish first. If they never
+/// do, neither `stop` nor the 0.13 `Drop` (which waits for them) is safe:
+/// remove the drive letter, leak the host, and report the error.
+fn drain_callbacks_before_host_stop<H: WinfspShutdownHost>(
+    mut host: H,
+    drain_callbacks: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<H> {
+    if let Err(error) = drain_callbacks() {
+        host.unmount_after_shutdown();
+        std::mem::forget(host);
+        return Err(error);
+    }
+    Ok(host)
 }
 
 impl<T: winfsp::filesystem::FileSystemContext> WinfspShutdownHost
@@ -609,7 +624,6 @@ impl<T: winfsp::filesystem::FileSystemContext> WinfspShutdownHost
         self.stop();
     }
 
-    #[cfg(test)]
     fn unmount_after_shutdown(&mut self) {
         self.unmount();
     }
@@ -683,14 +697,6 @@ where
     H: WinfspShutdownHost + Send + 'static,
 {
     let (shutdown_started, shutdown_result) = stop_host_and_shutdown_vfs(&mut host, shutdown_vfs);
-    if shutdown_result.is_err() {
-        // winfsp 0.13 host Drop waits for in-flight async callbacks without a
-        // timeout; after a failed drain that wait would hide this error behind
-        // the drop-timeout exit(0). Leak the host: the process is exiting and
-        // WinFSP removes the volume when its device handle closes.
-        std::mem::forget(host);
-        return shutdown_result;
-    }
     drop_host_before_process_exit(host, shutdown_started);
     shutdown_result
 }
@@ -1013,10 +1019,10 @@ this usually means Administrator privileges are required, or WinFSP must be conf
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
     let upload_drain_timeout = std::time::Duration::from_secs(upload_secs);
-    // Stop WinFSP before the VFS shutdown drain so late callbacks cannot race
-    // after the local metadata/cache checkpoint has been flushed.
+    // Drain admitted async callbacks before stopping the dispatcher; the closed
+    // tracker rejects later ones before they touch an IRP buffer.
     let callback_drain_timeout = winfsp_async_callback_drain_timeout();
-    stop_host_before_vfs_shutdown_and_process_exit(host, || {
+    let host = drain_callbacks_before_host_stop(host, || {
         let drain_started = std::time::Instant::now();
         if !async_callback_tracker.wait_for_quiescence(callback_drain_timeout) {
             return Err(std::io::Error::new(
@@ -1029,8 +1035,13 @@ this usually means Administrator privileges are required, or WinFSP must be conf
         }
         tracing::info!(
             elapsed_ms = drain_started.elapsed().as_millis(),
-            "WinFSP async callbacks quiescent before VFS shutdown"
+            "WinFSP async callbacks quiescent before host stop"
         );
+        Ok(())
+    })?;
+    // Stop WinFSP before the VFS shutdown drain so late callbacks cannot race
+    // after the local metadata/cache checkpoint has been flushed.
+    stop_host_before_vfs_shutdown_and_process_exit(host, || {
         runtime_handle
             .block_on(vfs.shutdown(upload_drain_timeout))
             .map_err(|error| std::io::Error::other(format!("VFS shutdown failed: {error}")))
@@ -1174,10 +1185,11 @@ mod tests {
         DEFAULT_FLUSH_AND_PURGE_ON_CLEANUP, DEFAULT_SECTOR_SIZE,
         DEFAULT_SECTORS_PER_ALLOCATION_UNIT, MountOptionError, WinfspShutdownHost,
         canonical_drive_mount_point, clear_shutdown_registry_for_test, default_dispatcher_threads,
-        is_drive_root_mount_point, mount_manager_mount_point, parse_mount_options,
-        raw_volume_params, register_shutdown_sender, remove_test_mount_option_env,
-        request_shutdown, set_test_mount_option_env, stop_host_before_vfs_shutdown,
-        stop_host_before_vfs_shutdown_and_process_exit, winfsp_dll_stem_for_arch,
+        drain_callbacks_before_host_stop, is_drive_root_mount_point, mount_manager_mount_point,
+        parse_mount_options, raw_volume_params, register_shutdown_sender,
+        remove_test_mount_option_env, request_shutdown, set_test_mount_option_env,
+        stop_host_before_vfs_shutdown, stop_host_before_vfs_shutdown_and_process_exit,
+        winfsp_dll_stem_for_arch,
     };
     #[test]
     fn parse_mount_options_rejects_invalid_labels() {
@@ -1602,6 +1614,27 @@ mod tests {
             events.borrow().as_slice(),
             ["host.stop", "vfs.shutdown", "host.drop"],
             "the foreground mount process must release the WinFSP host context after VFS shutdown"
+        );
+    }
+
+    #[test]
+    fn stuck_async_callbacks_leak_winfsp_host_without_stop_or_drop() {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let host = FakeShutdownHost {
+            events: events.clone(),
+        };
+
+        let err = drain_callbacks_before_host_stop(host, || {
+            Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+        })
+        .err()
+        .expect("a failed callback drain must be reported");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(
+            events.borrow().as_slice(),
+            ["host.unmount"],
+            "stop unmaps IRP buffers still held by callbacks, and 0.13 Drop waits for them"
         );
     }
 
