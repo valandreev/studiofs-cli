@@ -1,5 +1,24 @@
 # Rust dependency license audit for v0.2.0
 
+## rand 0.10.4 renewal (SFS-1152), 2026-12-02
+
+StudioFS 0.2.6 moves `studiofs-meta` to `rand 0.10.4`. The compatible
+`postgres-protocol 0.6.12` and `tokio-postgres 0.7.18` edges converge on the same
+version. The lockfile drops `rand 0.9.3`, `rand_chacha 0.9.0`, and
+`rand_core 0.9.5`. `rand 0.8.6` remains through `pyroscope` and `names` on
+non-Windows targets. All `getrandom` versions and RustCrypto versions remain
+the same.
+
+`rand 0.10.4` declares MIT OR Apache-2.0. The inventory verifies `COPYRIGHT`,
+`LICENSE-APACHE`, and `LICENSE-MIT` against the published archive. The license,
+ban, and source checks pass. The full `cargo deny` check reports the same
+advisories as the pre-change lockfile. `cargo audit` reports zero vulnerabilities
+and the same warnings before and after the update. No audit exception was added.
+
+The inventory covers 675 lock entries, with 663 registry and 12 workspace
+packages. The LF-normalized lockfile SHA-256 is
+`8f35052273c068ae5fa3044518c22590530fc74b02d4d45ab2f5a98daa54fbb9`.
+
 ## winfsp 0.13.2 renewal (SFS-1151), 2026-12-02
 
 StudioFS 0.2.6 replaces `winfsp 0.12.4+winfsp-2.1` with
