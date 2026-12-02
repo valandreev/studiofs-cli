@@ -107,3 +107,45 @@ pub fn snapshot() -> VfsPortableAllocatorStats {
         reallocation_count: REALLOCATION_COUNT.load(Ordering::Acquire),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::hint::black_box;
+
+    use super::snapshot;
+
+    const BLOCK_BYTES: usize = 4 * 1024 * 1024;
+    const GROWN_BYTES: usize = 2 * BLOCK_BYTES;
+
+    // Cumulative counters are monotonic, so concurrent tests can only increase
+    // the observed deltas; each assertion is a lower bound on this test's work.
+    #[test]
+    fn tracking_mimalloc_records_zeroed_alloc_realloc_and_dealloc() {
+        let before = snapshot();
+
+        let mut block = black_box(vec![0_u8; BLOCK_BYTES]);
+        assert!(block.iter().all(|byte| *byte == 0));
+        let allocated = snapshot();
+        assert!(allocated.allocation_count > before.allocation_count);
+        assert!(
+            allocated.allocated_total_bytes - before.allocated_total_bytes >= BLOCK_BYTES as u64
+        );
+        assert!(allocated.peak_bytes >= BLOCK_BYTES as u64);
+
+        block.reserve_exact(GROWN_BYTES - block.len());
+        let grown = black_box(block);
+        assert!(grown.capacity() >= GROWN_BYTES);
+        let reallocated = snapshot();
+        assert!(reallocated.reallocation_count > allocated.reallocation_count);
+        assert!(
+            reallocated.allocated_total_bytes - allocated.allocated_total_bytes
+                >= GROWN_BYTES as u64
+        );
+
+        let capacity = grown.capacity() as u64;
+        drop(grown);
+        let released = snapshot();
+        assert!(released.deallocation_count > reallocated.deallocation_count);
+        assert!(released.deallocated_total_bytes - reallocated.deallocated_total_bytes >= capacity);
+    }
+}

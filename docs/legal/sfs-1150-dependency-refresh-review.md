@@ -1,5 +1,7 @@
 # SFS-1150 compatible dependency refresh
 
+Review date: 2026-12-02.
+
 This review records the 0.2.6 dependency evidence for SFS-1147. The parent
 lockfile is from `39006b64789dc106b6f0daa866227470666ebc5e`. The only Cargo
 input changed is `Cargo.lock`. The workspace still requires Rust 1.95.
@@ -119,8 +121,9 @@ The full lockfile has no other new crate names.
   finding and its update is outside this bounded refresh. SDK 1.163.0
   requires `lru ^0.18.2`, so its dev-only 0.18.5 cannot merge with the
   shipping 0.19.2. Both clear the security floor.
-- `url 2.5.9`, `quinn-proto 0.11.19` and `quinn-udp 0.5.16` retain
-  the reviewed floors. `zstd 0.14.5`, `zstd-safe 8.4.0` and
+- `url 2.5.9` retains the reviewed floor. `quinn-proto` and `quinn-udp`
+  are no longer resolved in `Cargo.lock` on `main` or this branch, so the
+  0.11.19 and 0.5.16 floors cannot regress. `zstd 0.14.5`, `zstd-safe 8.4.0` and
   `zstd-sys 2.2.0+zstd.1.6.0` advance the 0.14.4, 8.3.0 and
   2.1.3+zstd.1.5.7 floors. OpenDAL's `quick-xml 0.42.0` and the
   Wayland scanner's 0.41.0 remain resolved with neither prior advisory.
@@ -222,6 +225,7 @@ by the listed arguments. Counts represent the final run of each command.
 | `-p studiofs --bin studiofs cli::settings::tests` | 14 | 0 |
 | `-p studiofs --bin studiofs compression_cli_accepts_show_off_zstd_and_levels` | 1 | 0 |
 | `-p studiofs --bin studiofs sample_mounted_profile_during_tracks_phase_and_allocator_peaks` | 1 | 0 |
+| `-p studiofs --bin studiofs allocator_telemetry::tests` | 1 | 0 |
 
 The S3 HTTP group initially had 3 passes and 3 failures when the sandbox
 blocked loopback TCP. The retry with local socket access passed all 6.
@@ -230,8 +234,10 @@ transport configuration. A one-off Rust 1.95 smoke client linked against the
 locked `studiofs_data` and Rustls artifacts. It used `client_tls_config()` to
 authenticate the public `index.crates.io:443` endpoint over TLS 1.3. The
 ignored PostgreSQL TLS fixture requires a dedicated service configuration.
-The allocator sampler test uses synthetic telemetry and the CLI test binary
-uses the production `TrackingMiMalloc` global allocator.
+The allocator sampler test uses synthetic telemetry. The
+`allocator_telemetry::tests` case drives the production `TrackingMiMalloc`
+global allocator over mimalloc 0.1.52 through zeroed allocation, growth
+reallocation and release, and checks the recorded counters.
 
 The pinned STFS v3 fixture decodes a pre-existing zstd frame and validates
 its stored XXH64 checksum. The encrypted STFS v2 fixture also decodes.

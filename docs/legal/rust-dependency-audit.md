@@ -8,6 +8,8 @@ inventory covers 674 lock entries, with 662 registry and 12 workspace
 packages. The review selects MIT for the new `symlink` and `no_std_io2`
 dependencies and retains BSD-3-Clause for the bundled libzstd C sources.
 The strict notice generator reports zero unresolved entries. The
+LF-normalized lockfile SHA-256 is
+`0cf2e3f33f3bc11415ccfcfcdc4ebfb94e3c293afbb39426fd79714193782db2`. The
 [SFS-1150 review](sfs-1150-dependency-refresh-review.md) records every version
 change, archive evidence, the remaining advisory dispositions and validation.
 
