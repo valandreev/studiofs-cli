@@ -169,12 +169,19 @@ fn wait_for_publication(observer: &Path, timeout: Duration) -> Result<(), Scenar
     let deadline = Instant::now() + timeout;
     for index in 0..FILE_COUNT {
         let mut observed_size = None;
+        let timeout_error = |observed_size: Option<u64>| -> ScenarioError {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "payload publication timed out waiting for file {index} ({index}/{FILE_COUNT} published, last observed size {observed_size:?}, expected {FILE_BYTES} bytes)"
+                ),
+            )
+            .into()
+        };
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, format!(
-                    "payload publication timed out waiting for file {index} ({index}/{FILE_COUNT} published, last observed size {observed_size:?}, expected {FILE_BYTES} bytes)"
-                )).into());
+                return Err(timeout_error(observed_size));
             }
             match bounded_mounted_metadata(
                 observer.join(index.to_string()),
@@ -192,6 +199,11 @@ fn wait_for_publication(observer: &Path, timeout: Duration) -> Result<(), Scenar
                 Ok(metadata) => observed_size = Some(metadata.len()),
                 Err(ScenarioError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                     observed_size = None
+                }
+                Err(ScenarioError::Io(error))
+                    if error.kind() == io::ErrorKind::TimedOut && remaining <= IO_TIMEOUT =>
+                {
+                    return Err(timeout_error(observed_size));
                 }
                 Err(error) => return Err(error),
             }

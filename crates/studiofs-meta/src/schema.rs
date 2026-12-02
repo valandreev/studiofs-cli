@@ -9,8 +9,8 @@
 //! - Local `redb` serves mounted foreground metadata; PostgreSQL supplies
 //!   bootstrap and replication, and S3 stores payload objects.
 
-use rand::TryRngCore;
-use rand::rngs::OsRng;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1719,7 +1719,7 @@ impl EncryptionConfig {
     /// Generate a current encryption configuration with random volume key material.
     pub fn try_generate() -> Result<Self, EncryptionContractError> {
         let mut volume_master_key = [0u8; ENCRYPTION_KEY_LENGTH];
-        OsRng
+        SysRng
             .try_fill_bytes(&mut volume_master_key)
             .map_err(|_| EncryptionContractError::OsRandomUnavailable)?;
         Ok(Self::new(volume_master_key))

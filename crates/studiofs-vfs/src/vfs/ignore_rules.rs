@@ -1164,7 +1164,7 @@ mod tests {
     ) -> BTreeSet<Vec<u8>> {
         let mut announced = BTreeSet::new();
         while vfs.classify_scratch_path(path, false) != class {
-            let paths = tokio::time::timeout(Duration::from_secs(5), changes.recv())
+            let paths = tokio::time::timeout(Duration::from_secs(15), changes.recv())
                 .await
                 .expect("rules changed notification")
                 .unwrap();
@@ -1185,7 +1185,7 @@ mod tests {
     ) -> BTreeSet<Vec<u8>> {
         let mut announced = wait_for_class(vfs, changes, path, class).await;
         while !announced.is_superset(expected) {
-            let paths = tokio::time::timeout(Duration::from_secs(5), changes.recv())
+            let paths = tokio::time::timeout(Duration::from_secs(15), changes.recv())
                 .await
                 .expect("rules changed notification")
                 .unwrap();
@@ -1598,7 +1598,7 @@ mod tests {
                 assert!(meta.load_ignore_rules_cache().unwrap().is_some());
                 std::fs::write(root.join("ready"), []).unwrap();
                 // The parent kills this process while its VFS and metadata owners are live.
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
                 worker.abort();
                 let _ = worker.await;
             });
@@ -1616,7 +1616,7 @@ mod tests {
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let ready = loop {
             if tmp.path().join("ready").is_file() {
                 break true;

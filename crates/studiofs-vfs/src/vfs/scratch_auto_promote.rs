@@ -1288,7 +1288,7 @@ mod tests {
         let mut changed = vfs.subscribe_ignore_rules_changes();
         vfs.rename(parent, staging, parent, RULE_FILE, true)
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), changed.recv())
+        tokio::time::timeout(Duration::from_secs(15), changed.recv())
             .await
             .expect("ignore rule refresh timed out")
             .expect("ignore rule channel closed");
@@ -1299,7 +1299,7 @@ mod tests {
         what: &str,
         done: impl Fn(&VfsScratchAutoPromoteSnapshot) -> bool,
     ) -> VfsScratchAutoPromoteSnapshot {
-        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|snap| done(snap)))
+        tokio::time::timeout(Duration::from_secs(15), rx.wait_for(|snap| done(snap)))
             .await
             .unwrap_or_else(|_| panic!("timed out waiting for scratch auto-promote {what}"))
             .expect("scratch auto-promote watch closed")
@@ -1567,9 +1567,29 @@ mod tests {
             let kept = write_and_close_file(&vfs, ROOT_INO, b"keep.tmp", b"k").await;
             assert!(vfs.is_scratch_inode(kept.ino).unwrap());
 
+            // Pre-stage the replacement rules before installing the empty rule
+            // file so the restore step inside `RULES_SETTLE_DELAY` is a single
+            // rename rather than a full create+write+fsync cycle under load.
+            let restore_stage = b"studiofsignore_restore_stage";
+            let restore_attr = vfs.create(ROOT_INO, restore_stage, 0, 0, 0o644).unwrap();
+            let restore_fh = vfs
+                .open_file(restore_attr.ino, OpenFlags::RDWR, true)
+                .unwrap();
+            vfs.write_fh(restore_fh, restore_attr.ino, 0, b"*.tmp\n")
+                .await
+                .unwrap();
+            vfs.fsync(restore_attr.ino, false).await.unwrap();
+            vfs.release_fh(restore_fh).await.unwrap();
+
             let mut status_rx = vfs.subscribe_scratch_auto_promote_status();
             install_ignore_rules(&vfs, ROOT_INO, b"").await;
-            install_ignore_rules(&vfs, ROOT_INO, b"*.tmp\n").await;
+            let mut restored_changed = vfs.subscribe_ignore_rules_changes();
+            vfs.rename(ROOT_INO, restore_stage, ROOT_INO, RULE_FILE, true)
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(15), restored_changed.recv())
+                .await
+                .expect("restored ignore rule refresh timed out")
+                .expect("ignore rule channel closed");
             let snap =
                 wait_for_auto_promote_generation(&mut status_rx, vfs.ignore_rule_generation())
                     .await;

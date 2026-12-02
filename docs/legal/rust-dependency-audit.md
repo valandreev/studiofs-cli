@@ -1,5 +1,25 @@
 # Rust dependency license audit for v0.2.0
 
+## rand 0.10.4 renewal (SFS-1152), 2026-12-02
+
+StudioFS 0.2.6 moves `studiofs-meta` to `rand 0.10.4`. The compatible
+`postgres-protocol 0.6.12` and `tokio-postgres 0.7.18` edges converge on the same
+version. The lockfile drops `rand 0.9.3`, `rand_chacha 0.9.0`, and
+`rand_core 0.9.5`. `rand 0.8.6` remains through `pyroscope` and `names` on
+non-Windows targets. All `getrandom` versions and RustCrypto versions remain
+the same.
+
+`rand 0.10.4` declares MIT OR Apache-2.0. The inventory verifies `COPYRIGHT`,
+`LICENSE-APACHE`, and `LICENSE-MIT` against the published archive. The license,
+ban, and source checks pass. The full `cargo deny` check reports the same
+advisories as the pre-change lockfile. `cargo audit` reports zero vulnerabilities
+and the same warnings before and after the update. No audit exception was added.
+
+The inventory was regenerated on Linux/WSL (matching the Ubuntu license
+compliance CI host) and covers 675 lock entries, with 663 registry and 12
+workspace packages. The LF-normalized lockfile SHA-256 is
+`8f35052273c068ae5fa3044518c22590530fc74b02d4d45ab2f5a98daa54fbb9`.
+
 ## winfsp 0.13.2 renewal (SFS-1151), 2026-12-02
 
 StudioFS 0.2.6 replaces `winfsp 0.12.4+winfsp-2.1` with
@@ -417,11 +437,16 @@ build the other workspace members, including E2E/scenario tools; do not label
 their entire dependency closure as the product binary.
 
 The generator records representative graphs for `x86_64-pc-windows-msvc`,
-`x86_64-unknown-linux-gnu`, and `aarch64-apple-darwin`. These are **Cargo dependency
-graph candidates observed from Windows**, not native builds, link maps, an SBOM
-of executable bytes, or evidence for every architecture/feature combination.
-The exact Cargo commands and role definitions are in the generator script;
-the inventory records each target's selection source.
+`x86_64-unknown-linux-gnu`, and `aarch64-apple-darwin`. For the current
+snapshot, these are **Cargo dependency graph candidates observed from Linux/WSL
+(matching CI)**, not native builds, link maps, an SBOM of executable bytes, or
+evidence for every architecture/feature combination. Because `cargo tree -e
+normal,build` evaluates host-build dependencies for the current host OS while
+target-filtered metadata evaluates the selected target, running the generator on
+a Windows host fails the `linux-x86_64` check when a crate (such as
+`getrandom 0.3.4` via `cc` -> `jobserver`) is a Windows-host-only build
+dependency. The exact Cargo commands and role definitions are in the generator
+script; the inventory records each target's selection source.
 Cargo itself describes `tree -e normal,build` as an approximation of a build,
 rather than a guarantee of exact compiled contents.
 ([Cargo tree](https://doc.rust-lang.org/cargo/commands/cargo-tree.html),
@@ -436,13 +461,14 @@ three product graphs remain in the ledger; they are workspace/dev/other-target
 scope, not omitted or proven irrelevant to a source/vendor bundle. Vendoring or
 shipping test tools changes the distribution set and requires their notices too.
 
-From the repository root, reproduce using installed Python 3.11+ and Cargo:
+From the repository root on Linux/WSL, reproduce using installed Python 3.11+
+and Cargo:
 
-```powershell
-New-Item -ItemType Directory -Force target/sfs-849 | Out-Null
+```bash
+mkdir -p target/sfs-849
 cargo metadata --locked --format-version 1 > target/sfs-849/metadata.json
-python docs/legal/generate-rust-dependency-inventory.py --self-test
-python docs/legal/generate-rust-dependency-inventory.py
+python3 docs/legal/generate-rust-dependency-inventory.py --self-test
+python3 docs/legal/generate-rust-dependency-inventory.py
 ```
 
 The final generator command and validation results are recorded below. No
