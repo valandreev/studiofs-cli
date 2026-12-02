@@ -1148,7 +1148,16 @@ a shared/exclusive namespace lock, which requires a `Sync` context.
 `StudioFsContext` already satisfies it. 0.13 also completes an async IRP with
 `STATUS_CANCELLED` when its future is dropped, and host `Drop` waits for
 spawned async callbacks. The mount drains them earlier and drops the host on a
-bounded thread, so neither change adds an unbounded wait.
+bounded thread. When the drain or VFS shutdown fails, the mount skips the host
+drop and returns the error, so that wait cannot turn the failure into a
+timed-out exit with code 0.
+
+A later rerun of `mount_sanity -- --ignored` passed 23 of 24. The failing test,
+`winfsp_mount_aja_style_sequential_writer_validation_smoke`, measured
+42–62 MiB/s against its 64 MiB/s floor. Interleaved reruns failed the same way
+on an `origin/main` (0.12.4) build: 42.4–55.5 MiB/s for 0.12.4 and
+46.2–54.7 MiB/s for 0.13.2, four runs each. The floor is unstable on this host
+for both versions, so it is not a 0.13 regression.
 
 | Check | Result |
 |---|---|
