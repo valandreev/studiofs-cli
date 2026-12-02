@@ -353,6 +353,22 @@ mod tests {
     #[test]
     fn machine_fingerprint_reports_total_memory_bytes() {
         let total = static_machine_fingerprint().total_memory_bytes;
-        assert!(total >= 1 << 30, "{total} is not a byte-sized total RAM");
+        let rss = ProcessMetricsSampler::new(std::process::id())
+            .sample()
+            .rss_bytes;
+        assert!(
+            total >= rss && total >= 64 << 20,
+            "{total} is not a byte-sized total RAM (process rss={rss})"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
+            let total_kib: u64 = meminfo
+                .lines()
+                .find_map(|line| line.strip_prefix("MemTotal:"))
+                .and_then(|value| value.trim().trim_end_matches("kB").trim().parse().ok())
+                .unwrap();
+            assert_eq!(total, total_kib * 1024);
+        }
     }
 }
