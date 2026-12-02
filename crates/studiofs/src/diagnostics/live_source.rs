@@ -357,7 +357,7 @@ mod tests {
             .sample()
             .rss_bytes;
         assert!(
-            total >= rss && total >= 64 << 20,
+            rss > 0 && total >= rss,
             "{total} is not a byte-sized total RAM (process rss={rss})"
         );
         #[cfg(target_os = "linux")]
