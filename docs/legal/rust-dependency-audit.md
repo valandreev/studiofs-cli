@@ -1,5 +1,16 @@
 # Rust dependency license audit for v0.2.0
 
+## Compatible dependency refresh (SFS-1150), 2026-12-02
+
+The 0.2.6 refresh updates the locked async, TLS, CLI, allocator, compression,
+hashing and other workspace dependencies on Rust 1.95. The Linux-generated
+inventory covers 674 lock entries, with 662 registry and 12 workspace
+packages. The review selects MIT for the new `symlink` and `no_std_io2`
+dependencies and retains BSD-3-Clause for the bundled libzstd C sources.
+The strict notice generator reports zero unresolved entries. The
+[SFS-1150 review](sfs-1150-dependency-refresh-review.md) records every version
+change, archive evidence, the remaining advisory dispositions and validation.
+
 ## serde-saphyr 2.2.0 renewal (SFS-1153), 2026-12-02
 
 `studiofs-e2e` updates `serde-saphyr` from 0.0.27 to 2.2.0 and enables
