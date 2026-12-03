@@ -172,7 +172,7 @@ fn probe(
         })?;
     // The peer's initial zero cannot acknowledge the shrink. Let the peer
     // observe the full file before publishing the transition back to zero.
-    wait_usage(CLIENTS[1], QUOTA_BYTES)?;
+    wait_usage(&b.name, QUOTA_BYTES)?;
     run_bounded_mounted_io("release logical quota", LIMIT, move || {
         let file = fs::OpenOptions::new().write(true).open(path)?;
         file.set_len(0)?;
