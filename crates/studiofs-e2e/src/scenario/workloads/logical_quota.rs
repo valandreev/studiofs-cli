@@ -128,12 +128,14 @@ fn probe(
     for client in CLIENTS {
         wait_usage(client, 0)?;
     }
-    let path = a.mount_point.join("quota.bin");
+    let mount = a.mount_point;
+    let path = mount.join("quota.bin");
+    let grow_path = path.clone();
     let (total, free) =
-        run_bounded_mounted_io("logical quota enforcement and recovery", LIMIT, move || {
+        run_bounded_mounted_io("logical quota enforcement and capacity", LIMIT, move || {
             let deadline = Instant::now() + Duration::from_secs(30);
             let total = loop {
-                let total = fs2::total_space(&a.mount_point)?;
+                let total = fs2::total_space(&mount)?;
                 if total == QUOTA_BYTES {
                     break total;
                 }
@@ -144,7 +146,7 @@ fn probe(
                 }
                 thread::sleep(Duration::from_millis(100));
             };
-            let file = fs::File::create(&path)?;
+            let file = fs::File::create(grow_path)?;
             match file.set_len(QUOTA_BYTES + 1) {
                 Err(error) if error.kind() == io::ErrorKind::StorageFull => {}
                 Err(error) => {
@@ -165,11 +167,17 @@ fn probe(
             file.set_len(QUOTA_BYTES)
                 .map_err(|e| io::Error::other(format!("growth to configured cap: {e}")))?;
             file.sync_all()?;
-            let free = fs2::available_space(&a.mount_point)?;
-            file.set_len(0)?;
-            file.sync_all()?;
+            let free = fs2::available_space(&mount)?;
             Ok((total, free))
         })?;
+    // The peer's initial zero cannot acknowledge the shrink. Let the peer
+    // observe the full file before publishing the transition back to zero.
+    wait_usage(&b.name, QUOTA_BYTES)?;
+    run_bounded_mounted_io("release logical quota", LIMIT, move || {
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        file.set_len(0)?;
+        file.sync_all()
+    })?;
     for client in CLIENTS {
         wait_usage(client, 0)?;
     }
