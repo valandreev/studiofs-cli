@@ -78,6 +78,7 @@ fn pg_baseline_publish_replay_and_checkpoint_timing() {
     );
 
     // 3. Measure checkpoint publish and bootstrap read latency.
+    let published_version = a.local_version.load(Ordering::SeqCst);
     let checkpoint_publish_started = Instant::now();
     a.write_checkpoint_with_lease()
         .expect("publish baseline checkpoint");
@@ -93,6 +94,12 @@ fn pg_baseline_publish_replay_and_checkpoint_timing() {
     assert!(
         !descriptor.checkpoint_bytes.is_empty(),
         "published bootstrap checkpoint must be non-empty"
+    );
+
+    assert_eq!(descriptor.remote_head_version, published_version);
+    assert_eq!(
+        descriptor.checkpoint_version, published_version,
+        "bootstrap checkpoint must cover the final published batch"
     );
 
     let report = serde_json::json!({

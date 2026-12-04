@@ -15,6 +15,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $false
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $Timestamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
@@ -66,6 +67,8 @@ function Invoke-BaselineStep {
 
     $LogFile = Join-Path $OutDir "$StepId.log"
     $CargoBase = @("test", "--manifest-path", (Join-Path $RepoRoot "Cargo.toml"), "-p", $Package)
+    $IsBenchmark = $StepId -like "bench_*"
+    if ($IsBenchmark) { $CargoBase += "--release" }
     if ($TargetFlag) {
         $CargoBase += $TargetFlag
         if ($TargetArg) {
@@ -100,8 +103,13 @@ function Invoke-BaselineStep {
             [System.Environment]::SetEnvironmentVariable($k, $ExtraEnv[$k], "Process")
         }
 
-        $ListOutput = & cargo @ListArgs 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) {
+        # Windows PowerShell can wrap native stderr records as errors.
+        # Preserve stderr text (including benchmark JSON) and check the native exit code.
+        $ErrorActionPreference = "Continue"
+        $ListOutput = & cargo @ListArgs 2>&1 | ForEach-Object { $_.ToString() } | Out-String
+        $ListRc = $LASTEXITCODE
+        $ErrorActionPreference = "Stop"
+        if ($ListRc -ne 0) {
             $ListOutput | Set-Content -Path $LogFile -Encoding utf8
             $Sw.Stop()
             $Elapsed = [int][Math]::Round($Sw.Elapsed.TotalSeconds)
@@ -122,8 +130,11 @@ function Invoke-BaselineStep {
             return
         }
 
-        & cargo @RunArgs *> $LogFile
+        $ErrorActionPreference = "Continue"
+        & cargo @RunArgs 2>&1 | ForEach-Object { $_.ToString() } |
+            Set-Content -Path $LogFile -Encoding utf8 -ErrorAction Stop
         $RunRc = $LASTEXITCODE
+        $ErrorActionPreference = "Stop"
     }
     finally {
         foreach ($k in $SavedEnv.Keys) {
@@ -142,8 +153,37 @@ function Invoke-BaselineStep {
         $PassedCount += [int]$m.Groups[1].Value
     }
 
+    $MetricJson = ""
+    if ($StepId -eq "bench_publish_replay_checkpoint") {
+        $MetricJson = [regex]::Match($LogText, '(?m)PG_BASELINE_BENCH_JSON:([^\r\n]*)\r?$').Groups[1].Value.Trim()
+    }
+    elseif ($StepId -eq "bench_sfs720_checkpoint_scalability") {
+        $Records = [regex]::Matches($LogText, '(?m)^(\{[^\r\n]*"issue":"SFS-720"[^\r\n]*\})\r?$')
+        if ($Records.Count -eq 2) {
+            $MetricJson = "[`n" + (($Records | ForEach-Object { $_.Groups[1].Value }) -join ",`n") + "`n]"
+        }
+    }
+
+    $MetricError = $false
+    if ($IsBenchmark) {
+        try {
+            if ([string]::IsNullOrWhiteSpace($MetricJson)) { throw "missing benchmark JSON" }
+            ConvertFrom-Json -InputObject $MetricJson -ErrorAction Stop | Out-Null
+            if ($StepId -eq "bench_publish_replay_checkpoint") {
+                $script:BenchPublishJson = $MetricJson
+            }
+            else {
+                $script:BenchSfs720Json = $MetricJson
+            }
+        }
+        catch {
+            $MetricError = $true
+            Write-Host "    Missing or invalid benchmark JSON"
+        }
+    }
+
     $Status = "PASS"
-    if ($RunRc -ne 0 -or $RanZero -or $PassedCount -eq 0) {
+    if ($RunRc -ne 0 -or $RanZero -or $PassedCount -eq 0 -or $MetricError) {
         $Status = "FAIL"
         $script:FailedSteps += 1
     }
@@ -153,15 +193,6 @@ function Invoke-BaselineStep {
 
     Write-Host "    $Status ($PassedCount passed, ${Elapsed}s)"
     Add-Content -Path $SummaryFile -Value "| ``$StepId`` | $Category | ``$Package`` | ``$Filter`` | $Status | $PassedCount | $Elapsed | ``$StepId.log`` |"
-
-    if ($StepId -eq "bench_publish_replay_checkpoint") {
-        $m = [regex]::Match($LogText, "PG_BASELINE_BENCH_JSON:(\{.+\})")
-        if ($m.Success) { $script:BenchPublishJson = $m.Groups[1].Value.Trim() }
-    }
-    elseif ($StepId -eq "bench_sfs720_checkpoint_scalability") {
-        $m = [regex]::Match($LogText, '(?m)^(\{.*"issue":"SFS-720".*\})$')
-        if ($m.Success) { $script:BenchSfs720Json = $m.Groups[1].Value.Trim() }
-    }
 }
 
 try {
@@ -208,6 +239,7 @@ try {
 - **Host OS:** $HostOs
 - **Git branch / commit:** ``$GitBranch`` / ``$GitCommit``
 - **PostgreSQL image:** ``$PostgresImage``
+- **Build profiles:** test profile for functional checks, release for benchmarks
 - **Artifacts directory:** ``target/pg-baseline/$Timestamp/``
 
 ## Test Results
@@ -242,7 +274,7 @@ try {
 
     # Representative PostgreSQL benchmarks
     Invoke-BaselineStep "bench_publish_replay_checkpoint"     "Benchmark (publish/replay/ckpt)" "studiofs-meta" "--lib" "" "pg_engine::tests::baseline_benchmark::pg_baseline_publish_replay_and_checkpoint_timing" $true @{} $PgDsn
-    Invoke-BaselineStep "bench_sfs720_checkpoint_scalability" "Benchmark (SFS-720 checkpoint)"  "studiofs-meta" "--lib" "" "pg_engine::tests::checkpoint_scalability::sfs720_checkpoint_scalability" $true @{ SFS720_NAMESPACE_SIZES = "1000"; SFS720_SAMPLES = "2" } $PgDsn
+    Invoke-BaselineStep "bench_sfs720_checkpoint_scalability" "Benchmark (SFS-720 checkpoint)"  "studiofs-meta" "--lib" "" "pg_engine::tests::checkpoint_scalability::sfs720_checkpoint_scalability" $true @{ SFS720_NAMESPACE_SIZES = "1000,10000"; SFS720_SAMPLES = "2" } $PgDsn
 
     $BenchPublishOut = if ($BenchPublishJson) { $BenchPublishJson } else { '{"error": "not captured"}' }
     $BenchSfs720Out = if ($BenchSfs720Json) { $BenchSfs720Json } else { '{"error": "not captured"}' }
@@ -256,7 +288,7 @@ try {
 $BenchPublishOut
 ``````
 
-### SFS-720 Checkpoint Scalability (1,000 entries, 2 samples)
+### SFS-720 Checkpoint Scalability (1,000 and 10,000 entries, 2 samples per size)
 ``````json
 $BenchSfs720Out
 ``````

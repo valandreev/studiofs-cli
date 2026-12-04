@@ -6,6 +6,8 @@
 # PostgreSQL baseline test groups and representative benchmarks, writes logs and
 # summary.md under target/pg-baseline/<timestamp>/, and tears down the container.
 
+# Keep the test DSN out of logs even when invoked with bash -x.
+{ set +x; } 2>/dev/null
 set -euo pipefail
 
 PG_IMAGE="postgres:18-alpine"
@@ -82,6 +84,7 @@ cat > "${SUMMARY_FILE}" <<EOF
 - **Host OS:** ${HOST_OS}
 - **Git branch / commit:** \`${GIT_BRANCH}\` / \`${GIT_COMMIT}\`
 - **PostgreSQL image:** \`${PG_IMAGE}\`
+- **Build profiles:** test profile for functional checks, release for benchmarks
 - **Artifacts directory:** \`target/pg-baseline/${TIMESTAMP}/\`
 
 ## Test Results
@@ -92,6 +95,7 @@ EOF
 
 TOTAL_PASSED=0
 FAILED_STEPS=0
+BENCH_MISSING_JSON='{"error": "not captured"}'
 BENCH_PUBLISH_JSON=""
 BENCH_SFS720_JSON=""
 
@@ -107,6 +111,9 @@ run_step() {
 
     local log_file="${OUT_DIR}/${step_id}.log"
     local -a cargo_base=(cargo test --manifest-path "${REPO_ROOT}/Cargo.toml" -p "${pkg}")
+    if [[ "${step_id}" == bench_* ]]; then
+        cargo_base+=(--release)
+    fi
     if [[ -n "${target_flag}" ]]; then
         cargo_base+=("${target_flag}")
         if [[ -n "${target_arg}" ]]; then
@@ -172,8 +179,32 @@ run_step() {
     local passed_count
     passed_count="$(awk '/^test result:/ { sum += $4 } END { print sum + 0 }' "${log_file}")"
 
+    local metric_json="" metric_error=0
+    if [[ "${step_id}" == "bench_publish_replay_checkpoint" ]]; then
+        metric_json="$(sed -n 's/.*PG_BASELINE_BENCH_JSON://p' "${log_file}" | sed -n '1p')"
+    elif [[ "${step_id}" == "bench_sfs720_checkpoint_scalability" ]]; then
+        metric_json="$(awk '
+            /^\{.*"issue":"SFS-720"/ {
+                records = records (count++ ? ",\n" : "") $0
+            }
+            END { if (count == 2) print "[\n" records "\n]" }
+        ' "${log_file}")"
+    fi
+    if [[ "${step_id}" == bench_* ]]; then
+        if [[ -z "${metric_json//[[:space:]]/}" ]] ||
+            { command -v python3 >/dev/null 2>&1 &&
+                ! python3 -c 'import json,sys; json.loads(sys.stdin.read())' <<< "${metric_json}" >> "${log_file}" 2>&1; }; then
+            metric_error=1
+            echo "    Missing or invalid benchmark JSON"
+        elif [[ "${step_id}" == "bench_publish_replay_checkpoint" ]]; then
+            BENCH_PUBLISH_JSON="${metric_json}"
+        else
+            BENCH_SFS720_JSON="${metric_json}"
+        fi
+    fi
+
     local status="PASS"
-    if [[ "${run_rc}" -ne 0 || "${ran_zero}" -ne 0 || "${passed_count}" -eq 0 ]]; then
+    if [[ "${run_rc}" -ne 0 || "${ran_zero}" -ne 0 || "${passed_count}" -eq 0 || "${metric_error}" -ne 0 ]]; then
         status="FAIL"
         FAILED_STEPS="$((FAILED_STEPS + 1))"
     else
@@ -182,12 +213,6 @@ run_step() {
 
     echo "    ${status} (${passed_count} passed, ${elapsed}s)"
     echo "| \`${step_id}\` | ${category} | \`${pkg}\` | \`${filter}\` | ${status} | ${passed_count} | ${elapsed} | \`${step_id}.log\` |" >> "${SUMMARY_FILE}"
-
-    if [[ "${step_id}" == "bench_publish_replay_checkpoint" ]]; then
-        BENCH_PUBLISH_JSON="$(grep -m1 'PG_BASELINE_BENCH_JSON:' "${log_file}" | sed 's/.*PG_BASELINE_BENCH_JSON://' || true)"
-    elif [[ "${step_id}" == "bench_sfs720_checkpoint_scalability" ]]; then
-        BENCH_SFS720_JSON="$(grep -m1 '"issue":"SFS-720"' "${log_file}" || true)"
-    fi
 }
 
 # Explicit PostgreSQL-only baseline test groups (covering all 10 required categories)
@@ -216,7 +241,7 @@ run_step "22_cli_init_repair"            "CLI init schema repair (PG-only)" "stu
 
 # Representative PostgreSQL benchmarks
 run_step "bench_publish_replay_checkpoint"   "Benchmark (publish/replay/ckpt)" "studiofs-meta" "--lib" "" "pg_engine::tests::baseline_benchmark::pg_baseline_publish_replay_and_checkpoint_timing" "true"
-run_step "bench_sfs720_checkpoint_scalability" "Benchmark (SFS-720 checkpoint)" "studiofs-meta" "--lib" "" "pg_engine::tests::checkpoint_scalability::sfs720_checkpoint_scalability" "true" "SFS720_NAMESPACE_SIZES=1000 SFS720_SAMPLES=2"
+run_step "bench_sfs720_checkpoint_scalability" "Benchmark (SFS-720 checkpoint)" "studiofs-meta" "--lib" "" "pg_engine::tests::checkpoint_scalability::sfs720_checkpoint_scalability" "true" "SFS720_NAMESPACE_SIZES=1000,10000 SFS720_SAMPLES=2"
 
 cat >> "${SUMMARY_FILE}" <<EOF
 
@@ -224,12 +249,12 @@ cat >> "${SUMMARY_FILE}" <<EOF
 
 ### Publish / Replay / Checkpoint Timing
 \`\`\`json
-${BENCH_PUBLISH_JSON:-{"error": "not captured"}}
+${BENCH_PUBLISH_JSON:-${BENCH_MISSING_JSON}}
 \`\`\`
 
-### SFS-720 Checkpoint Scalability (1,000 entries, 2 samples)
+### SFS-720 Checkpoint Scalability (1,000 and 10,000 entries, 2 samples per size)
 \`\`\`json
-${BENCH_SFS720_JSON:-{"error": "not captured"}}
+${BENCH_SFS720_JSON:-${BENCH_MISSING_JSON}}
 \`\`\`
 
 ## Verdict

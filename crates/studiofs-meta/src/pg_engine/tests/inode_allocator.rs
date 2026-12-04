@@ -693,7 +693,7 @@ fn sfs623_pg_allocator_watermarks_persist_monotonically_across_reopen() {
     engine.prepare_for_close().expect("prepare close");
     drop(engine);
 
-    let reopened = reopen_pg_engine_with_retry(&path);
+    let reopened = PgMetaEngine::open(&path).expect("reopen allocator watermark engine");
     let pg_namespace_after_reopen =
         pg_counter_value(&dsn, volume.volume_id, "next_allocator_namespace")
             .expect("pg next_allocator_namespace counter after reopen");

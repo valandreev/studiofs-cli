@@ -36,7 +36,7 @@ gate rather than the PG-only baseline runner.
 | **Allocator watermarks** | `sfs623_pg_allocator_two_fresh_roots_receive_four_unique_namespaces`, `sfs623_pg_allocator_retired_inode_counter_is_removed_during_bootstrap`, `sfs623_pg_allocator_untrustworthy_state_mints_fresh_pair_online`, `sfs623_pg_allocator_invalid_namespace_does_not_commit`, **new:** `sfs623_pg_allocator_watermarks_persist_monotonically_across_reopen` (`pg_engine::tests::inode_allocator::`, 5 tests); `pruned_deletion_fences_stay_fenced_below_the_payload_watermark`, `reported_payload_watermark_bounds_cli_janitor_fences` | `crates/studiofs-meta/src/pg_engine/tests/inode_allocator.rs`, `snapshot_reachability.rs` |
 | **Compatibility fences** | `pg_engine::tests::client_session_leases::` (11 tests: expired generation fencing, policy epoch & role capabilities, format 5 adoption, per-volume event publication fence); `pg_engine::tests::volume_protocol::` (10 tests: write requirement, policy epoch recheck, mount policy freeze, cutover dry-run/activate races, contract DDL retirement); `pg_engine::tests::migrations::` (1 test: migration registry apply/resume/drift refusal); `test_format6_upgrade_fences_old_publication_and_deletion_claims`, `test_pg_checkpoint_refuses_to_promote_legacy_format`, `test_pg_event_publication_refuses_legacy_format` | `crates/studiofs-meta/src/pg_engine/tests/client_session_leases.rs`, `volume_protocol.rs`, `migrations.rs`, `lifecycle.rs` |
 | **CLI PG-only dump/load & init** | `cli::dump_load::tests::` (8 tests: format6 adoption refusal, round-trip restore, unpublished checkpoint refusal, unsupported replay refusal, rollback on failed load, pruned-tail snapshot preservation, trash authority seeding); `cli::init::tests::init_repairs_existing_schema_before_volume_guard` (1 test) | `crates/studiofs/src/cli/dump_load.rs`, `crates/studiofs/src/cli/init.rs` |
-| **Representative PG benchmarks** | `pg_engine::tests::baseline_benchmark::pg_baseline_publish_replay_and_checkpoint_timing` (publish throughput, peer replay latency, checkpoint publish & bootstrap read latency); `pg_engine::tests::checkpoint_scalability::sfs720_checkpoint_scalability` (run with `SFS720_NAMESPACE_SIZES=1000`, `SFS720_SAMPLES=2`) | `crates/studiofs-meta/src/pg_engine/tests/baseline_benchmark.rs`, `checkpoint_scalability.rs` |
+| **Representative PG benchmarks** | `pg_engine::tests::baseline_benchmark::pg_baseline_publish_replay_and_checkpoint_timing` (publish throughput, peer replay latency, checkpoint publish & bootstrap read latency) and `pg_engine::tests::checkpoint_scalability::sfs720_checkpoint_scalability` (run with `SFS720_NAMESPACE_SIZES=1000,10000`, `SFS720_SAMPLES=2`) | `crates/studiofs-meta/src/pg_engine/tests/baseline_benchmark.rs`, `checkpoint_scalability.rs` |
 
 ### Environment-Gated Combined PostgreSQL + S3 Tests (Outside PG-Only Runner)
 
@@ -56,9 +56,11 @@ Seven focused ignored tests were added to pin current PostgreSQL behavior in
 previously thin areas:
 
 1. `test_pg_metadata_notify_reconnects_after_backend_termination_and_catches_up`
-   (`metadata_notify.rs`): terminates the peer's `LISTEN` backend via
-   `pg_terminate_backend` and verifies `listener_reconnects` increments and
-   remote updates resume without fallback polling.
+   (`metadata_notify.rs`): matches the exact `LISTEN` query for the peer's
+   channel, verifies termination and backend exit, then waits for the reconnect
+   counter and a readiness notification. A subsequent publish must deliver
+   another notification and make the entry visible with the fallback poll set
+   to 3,600 seconds.
 2. `test_pg_fallback_poll_discovers_remote_change_without_notify`
    (`metadata_notify.rs`): injects a foreign event batch into PostgreSQL without
    issuing `pg_notify` while a 1s poll interval is active, verifying
@@ -66,16 +68,16 @@ previously thin areas:
    unchanged, and the peer observes the directory.
 3. `sfs623_pg_allocator_watermarks_persist_monotonically_across_reopen`
    (`inode_allocator.rs`): verifies local inode/payload `reserved_through`
-   watermarks persist across clean close/reopen without re-minting
+   watermarks persist across a clean close and a single reopen without re-minting
    `next_allocator_namespace` in PostgreSQL and never reuse IDs.
 4. `pg_startup_degraded_mode_serves_local_writes_and_recovers_on_reopen`
    (`baseline_chaos.rs`): verifies local-first degraded startup against an
    unreachable loopback port, local reads/writes, reachability error on flush,
    and full publication/convergence after restoring live PostgreSQL.
 5. `pg_connection_loss_recovers_pooled_publish_and_sync`
-   (`baseline_chaos.rs`): terminates warmed client backends via
-   `pg_terminate_backend` and verifies pooled publish and peer sync recover
-   cleanly.
+   (`baseline_chaos.rs`): terminates warmed client backends by application
+   name, verifies each termination and backend exit, then checks that pooled
+   publication and peer sync recover.
 6. `pg_aborted_publish_transaction_preserves_cursor_and_retries_cleanly`
    (`baseline_chaos.rs`): injects a PostgreSQL `BEFORE INSERT ON event_log`
    serialization abort (`SQLSTATE 40001`), verifies zero partial `event_log`
@@ -84,7 +86,8 @@ previously thin areas:
 7. `pg_baseline_publish_replay_and_checkpoint_timing`
    (`baseline_benchmark.rs`): compact timing benchmark reporting JSON metrics
    for batched publish throughput, peer replay latency, and checkpoint
-   publish/bootstrap-read latency.
+   publish/bootstrap-read latency. The checkpoint and remote head must match
+   the publisher's final metadata version.
 
 ## Running the Baseline Gate
 
@@ -93,7 +96,11 @@ Both runners start a disposable `postgres:18-alpine` container bound to
 child `cargo test` processes (never printing or logging it), preflight every
 step with `--ignored --list` and fail if any step matches or runs 0 tests,
 write per-step logs and `summary.md` under `target/pg-baseline/<timestamp>/`,
-and remove the container on exit.
+and remove the container on exit. Functional checks use Cargo's test profile.
+Both benchmarks use `--release`. SFS-720 runs at 1,000 and 10,000 entries with
+two samples per size, and the summary records both metric objects. Missing
+benchmark output fails the step. PowerShell validates the JSON with
+`ConvertFrom-Json`. Bash validates it when `python3` is available.
 
 ### Windows + Docker Desktop (Primary)
 
@@ -119,4 +126,5 @@ the repository root:
 | Platform | Date (UTC) | Git Commit | PostgreSQL Image | Result | Tests Passed | Benchmark Highlights | Artifacts |
 | --- | --- | --- | --- | --- | ---: | --- | --- |
 | Windows 11 + Docker Desktop (`run-pg-baseline.ps1`) | TODO | TODO | `postgres:18-alpine` | TODO (not yet run on Windows host) | — | TODO | `target/pg-baseline/<timestamp>/summary.md` |
-| macOS arm64 + OrbStack (`run-pg-baseline.sh`) | 2026-12-04T19:06:00Z | `6f539dff` (+ uncommitted SFS-1033 test/tool changes) | `postgres:18-alpine` | PASS (24/24 steps, 0 failed, 3m 08s) | 251 | Publish: 31.15 batches/s (124.6 entries/s, p50 26.59 ms, p95 33.40 ms); Replay: 107.79 ms (927.7 entries/s); Ckpt publish: 1.31 ms, bootstrap read: 13.20 ms (9,567 B); SFS-720 (1k entries, 2 samples, 124,566 B): export med 39.96 ms, PG read med 11.75 ms, redb import med 147.15 ms | `target/pg-baseline/20261204T190600Z/summary.md` |
+| macOS arm64 + OrbStack (`run-pg-baseline.sh`, original test-profile benchmarks) | 2026-12-04T19:06:00Z | `6f539dff` (+ uncommitted SFS-1033 test/tool changes) | `postgres:18-alpine` | PASS (24/24 steps, 0 failed, 3m 08s) | 251 | Publish: 31.15 batches/s (124.6 entries/s, p50 26.59 ms, p95 33.40 ms); Replay: 107.79 ms (927.7 entries/s); Ckpt publish: 1.31 ms, bootstrap read: 13.20 ms (9,567 B); SFS-720 (1k entries, 2 samples, 124,566 B): export med 39.96 ms, PG read med 11.75 ms, redb import med 147.15 ms | `target/pg-baseline/20261204T190600Z/summary.md` |
+| macOS arm64 + OrbStack (`run-pg-baseline.sh`, release benchmarks) | 2026-12-04T19:22:52Z | `df986999` with local SFS-1033 review changes | `postgres:18-alpine` | PASS (24/24 steps) | 251 | Publish 62.89 batches/s, peer replay 20.37 ms, checkpoint publish 0.23 ms and bootstrap read 4.12 ms. SFS-720 median export 4.55 ms at 1,000 entries and 33.97 ms at 10,000 entries (two samples per size). | `target/pg-baseline/20261204T192252Z/summary.md` |

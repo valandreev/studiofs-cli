@@ -183,16 +183,10 @@ fn pg_connection_loss_recovers_pooled_publish_and_sync() {
     );
 
     // Terminate this test's tagged client backends to simulate abrupt connection loss.
-    let terminated = run_async(async {
-        let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-            .await
-            .map_err(|e| MetaError::Storage(format!("postgres connect failed: {}", pg_err(e))))?;
-        let conn_task = tokio::spawn(async move {
-            let _ = connection.await;
-        });
+    let terminated = run_async(with_pg_test_client(&dsn, |client| async move {
         let rows = client
             .query(
-                "SELECT pg_terminate_backend(pid) \
+                "SELECT pid, pg_terminate_backend(pid) \
                  FROM pg_stat_activity \
                  WHERE datname = current_database() \
                    AND backend_type = 'client backend' \
@@ -202,14 +196,10 @@ fn pg_connection_loss_recovers_pooled_publish_and_sync() {
             )
             .await
             .map_err(|e| MetaError::Storage(format!("terminate backends failed: {}", pg_err(e))))?;
-        conn_task.abort();
-        Ok::<usize, MetaError>(rows.len())
-    })
+        Ok(rows)
+    }))
     .expect("terminate pooled backends");
-    assert!(
-        terminated >= 1,
-        "expected at least one pooled backend to be terminated"
-    );
+    assert_pg_backend_termination(&dsn, terminated);
 
     a.create_dir(ROOT_INO, b"after-conn-drop", 0, 0, 0o755)
         .expect("create after-conn-drop");
@@ -303,23 +293,17 @@ fn pg_aborted_publish_transaction_preserves_cursor_and_retries_cleanly() {
         "aborted publish transaction must not advance flushed_event_seq"
     );
 
-    let event_count_after_abort = run_async(async {
-        let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-            .await
-            .map_err(|e| MetaError::Storage(format!("postgres connect failed: {}", pg_err(e))))?;
-        let conn_task = tokio::spawn(async move {
-            let _ = connection.await;
-        });
+    let volume_id = volume.volume_id;
+    let event_count_after_abort = run_async(with_pg_test_client(&dsn, |client| async move {
         let row = client
             .query_one(
                 "SELECT COUNT(*) FROM event_log WHERE vol = $1",
-                &[&volume.volume_id],
+                &[&volume_id],
             )
             .await
             .map_err(|e| MetaError::Storage(format!("count event_log failed: {}", pg_err(e))))?;
-        conn_task.abort();
         Ok::<i64, MetaError>(row.get(0))
-    })
+    }))
     .expect("count event_log rows after abort");
     assert_eq!(
         event_count_after_abort, 0,

@@ -247,6 +247,61 @@ fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     cond()
 }
 
+async fn with_pg_test_client<T, F, Fut>(dsn: &str, f: F) -> Result<T, MetaError>
+where
+    F: FnOnce(tokio_postgres::Client) -> Fut,
+    Fut: std::future::Future<Output = Result<T, MetaError>>,
+{
+    let (client, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+        .await
+        .map_err(|e| MetaError::Storage(e.to_string()))?;
+    let conn_task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let result = f(client).await;
+    conn_task.abort();
+    let _ = conn_task.await;
+    result
+}
+
+fn assert_pg_backend_termination(dsn: &str, rows: Vec<tokio_postgres::Row>) {
+    assert!(
+        !rows.is_empty(),
+        "expected matching PostgreSQL backends to terminate"
+    );
+    let pids: Vec<i32> = rows
+        .iter()
+        .map(|row| {
+            let pid = row.get(0);
+            assert!(
+                row.get::<_, bool>(1),
+                "failed to terminate PostgreSQL backend {pid}"
+            );
+            pid
+        })
+        .collect();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            run_async(with_pg_test_client(dsn, |client| {
+                let pids = &pids;
+                async move {
+                    client
+                        .query_one(
+                            "SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE pid = ANY($1))",
+                            &[pids],
+                        )
+                        .await
+                        .map(|row| row.get(0))
+                        .map_err(|e| MetaError::Storage(pg_err(e)))
+                }
+            }))
+            .expect("check terminated PostgreSQL backends")
+        }),
+        "terminated PostgreSQL backends must disappear from pg_stat_activity: {pids:?}"
+    );
+}
+
 fn wait_visible(engine: &PgMetaEngine, parent: Ino, name: &[u8], timeout: Duration) -> bool {
     wait_until(timeout, || {
         let _ = engine.sync_metadata();

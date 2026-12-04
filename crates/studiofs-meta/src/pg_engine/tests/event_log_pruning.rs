@@ -1,4 +1,5 @@
-use super::lifecycle::with_pg_test_client;
+use super::with_pg_test_client;
+
 use super::{
     DEFAULT_PG_EVENT_LOG_PRUNE_BATCHES, IsolatedPgSchema, PG_EVENT_LOG_PRUNE_BATCHES_ENV_VAR,
     PgOpenOptions, PgTestVolume, drop_volume_protocol, pg_dsn, run_async, seed_local, set_test_env,
