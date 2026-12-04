@@ -9,8 +9,8 @@ use studiofs_cache::open_local_payload_backend;
 use studiofs_cache::runtime::{CacheIndex, LocalPayloadBackendKind, detect_cache_backends};
 use studiofs_meta::engine::UndoLogKind;
 use studiofs_meta::{
-    DirEntry, FileType, MetaEngine, MetaError, MetaOpenOptions, MetadataBackend, ROOT_INO,
-    ScratchDanglingDentry, ScratchOrphanAuxRow, ScratchOrphanInode, ScratchPayloadObjectRef,
+    DirEntry, FileType, MetaEngine, MetaError, MetaOpenOptions, ROOT_INO, ScratchDanglingDentry,
+    ScratchOrphanAuxRow, ScratchOrphanInode, ScratchPayloadObjectRef,
     open_meta_engine_with_options,
 };
 use thiserror::Error;
@@ -860,7 +860,7 @@ where
         .unwrap_or_else(|| meta_dir.join("cache"))
         .join(&format_info.uuid);
 
-    if format_info.metadata.backend == MetadataBackend::Postgres {
+    if format_info.metadata.backend.is_shared_remote() {
         println!("Syncing local metadata from PostgreSQL before fsck...");
         meta.sync_metadata()?;
     }

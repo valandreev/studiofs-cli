@@ -367,7 +367,7 @@ impl RedbMetaEngine {
                 reason: crate::CheckpointDescriptorFailure::Version,
             });
         }
-        if format_info.metadata.backend != MetadataBackend::Postgres {
+        if !format_info.metadata.backend.is_shared_remote() {
             return Err(MetaError::InvalidCheckpointDescriptor {
                 reason: crate::CheckpointDescriptorFailure::FormatInfo,
             });

@@ -1603,13 +1603,23 @@ pub struct FormatInfo {
     pub block_size: u32,
 }
 
+/// Hides an endpoint that carries URL userinfo, a query string or a fragment
+/// (any of which can hold credentials or a signature) from `Debug` output.
+pub(crate) fn redact_endpoint_for_debug(endpoint: &str) -> &str {
+    if endpoint.contains(['@', '?', '#']) {
+        "<redacted>"
+    } else {
+        endpoint
+    }
+}
+
 impl fmt::Debug for FormatInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FormatInfo")
             .field("format_version", &self.format_version)
             .field("name", &self.name)
             .field("uuid", &self.uuid)
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &redact_endpoint_for_debug(&self.endpoint))
             .field("bucket", &self.bucket)
             .field("access_key", &"***")
             .field("secret_key", &"***")
@@ -1767,7 +1777,7 @@ pub struct FormatInfoDataStore {
 impl std::fmt::Debug for FormatInfoDataStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FormatInfoDataStore")
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &redact_endpoint_for_debug(&self.endpoint))
             .field("bucket", &self.bucket)
             .field("access_key", &"***")
             .field("secret_key", &"***")
@@ -1785,6 +1795,18 @@ pub enum MetadataBackend {
     RedbLocal,
     /// Use PostgreSQL as the authoritative shared metadata backend.
     Postgres,
+}
+
+impl MetadataBackend {
+    /// Returns `true` when this backend replicates shared remote metadata
+    /// rather than operating solely on the local embedded `redb` store.
+    #[must_use]
+    pub const fn is_shared_remote(self) -> bool {
+        match self {
+            Self::RedbLocal => false,
+            Self::Postgres => true,
+        }
+    }
 }
 
 /// Connection details for remote metadata object store.
@@ -1809,7 +1831,7 @@ pub struct RemoteStoreConfig {
 impl fmt::Debug for RemoteStoreConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteStoreConfig")
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &redact_endpoint_for_debug(&self.endpoint))
             .field("bucket", &self.bucket)
             .field("access_key", &"***")
             .field("secret_key", &"***")
@@ -2659,5 +2681,11 @@ mod tests {
         assert!(!debug.contains(secret_key));
         assert!(!debug.contains(dsn));
         assert!(debug.contains("***"));
+    }
+
+    #[test]
+    fn metadata_backend_is_shared_remote_matches_variant_semantics() {
+        assert!(!MetadataBackend::RedbLocal.is_shared_remote());
+        assert!(MetadataBackend::Postgres.is_shared_remote());
     }
 }

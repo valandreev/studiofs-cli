@@ -202,7 +202,7 @@ impl UpgradeArgs {
                 OfflineClientPolicy::BlockUnknownWork
             },
         };
-        let actor = ClientCapabilities::current();
+        let actor = ClientCapabilities::for_backend(format.metadata.backend);
         let runtime = tokio::runtime::Runtime::new()?;
         if self.dry_run {
             let report = runtime
@@ -379,7 +379,7 @@ async fn dry_run_report(
             studiofs_meta::schema::CURRENT_FORMAT_VERSION
         ));
         report.push_str(&compatibility::format_report(
-            &ClientCapabilities::current(),
+            &ClientCapabilities::for_backend(local.format.metadata.backend),
             env!("STUDIOFS_BUILD_VERSION"),
             local,
             &shared,

@@ -374,6 +374,8 @@ impl JanitorMetadataSession {
     /// Returns the fencing token of each claimed object for [`Self::settle_deletions`];
     /// an object missing from the result is now protected by metadata. Untracked
     /// objects are fenced too.
+    /// Shared-metadata backends must verify the maintenance epoch and required capabilities
+    /// atomically with each batch of deletion claims.
     pub fn claim_deletions(
         &mut self,
         object_ids: &[u64],

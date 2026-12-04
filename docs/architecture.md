@@ -12,6 +12,10 @@ Persisted-format boundaries and the 0.2.5 forward-compatibility policy live in
 [persisted-format-compatibility.md](./persisted-format-compatibility.md) and
 [ADR 0018](./adr/0018-version-identities-and-capability-model.md).
 
+The backend-neutral shared metadata protocol and capability contracts live in
+[shared-metadata-protocol.md](./architecture/shared-metadata-protocol.md) and
+[ADR 0019](./adr/0019-backend-neutral-shared-metadata-protocol.md).
+
 ## System Design
 
 StudioFS mounts S3-compatible object storage as a local-first filesystem with a

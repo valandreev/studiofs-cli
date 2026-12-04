@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
+use crate::schema::MetadataBackend;
 use crate::version::{
     LOCAL_METADATA_LAYOUT, POSTGRES_PAYLOAD_GC_SCHEMA, SERVING_CHECKPOINT_FORMAT,
     SERVING_CHECKPOINT_SCHEMA, SHARED_VOLUME_FORMAT, VersionIdentity,
@@ -81,13 +82,21 @@ pub struct ClientCapabilities {
     pub local_formats: Vec<VersionIdentity>,
 }
 
+const POSTGRES_SCHEMA_COMPONENTS: [VersionIdentity; 1] = [POSTGRES_PAYLOAD_GC_SCHEMA];
+
+/// Shared backend schema components required for `backend`.
+#[must_use]
+pub const fn shared_schema_components(backend: MetadataBackend) -> &'static [VersionIdentity] {
+    match backend {
+        MetadataBackend::Postgres => &POSTGRES_SCHEMA_COMPONENTS,
+        MetadataBackend::RedbLocal => &[],
+    }
+}
+
 impl ClientCapabilities {
-    /// Capabilities of the current baseline binary.
-    ///
-    /// Requiring [`POSTGRES_PAYLOAD_GC_SCHEMA`] is PostgreSQL-specific; SFS-1034
-    /// parameterises the schema components by metadata backend.
+    /// Capabilities of the current baseline binary for `backend`.
     #[must_use]
-    pub fn current() -> Self {
+    pub fn for_backend(backend: MetadataBackend) -> Self {
         Self {
             volume_format: SHARED_VOLUME_FORMAT,
             read: BTreeSet::from([
@@ -100,11 +109,20 @@ impl ClientCapabilities {
             ]),
             write: BTreeSet::from(BASELINE_WRITE_CAPABILITIES),
             maintain: BTreeSet::from([CAP_MAINTENANCE_PAYLOAD_GC_V2]),
-            schema_components: vec![POSTGRES_PAYLOAD_GC_SCHEMA],
+            schema_components: shared_schema_components(backend).to_vec(),
             checkpoint_format: SERVING_CHECKPOINT_FORMAT,
             checkpoint_schema: SERVING_CHECKPOINT_SCHEMA,
             local_formats: vec![LOCAL_METADATA_LAYOUT, LOCAL_PAYLOAD_INDEX_FORMAT],
         }
+    }
+
+    /// Capabilities of the current baseline binary for the PostgreSQL profile.
+    ///
+    /// Equivalent to [`Self::for_backend`] with [`MetadataBackend::Postgres`];
+    /// callers with a known [`MetadataBackend`] should prefer [`Self::for_backend`].
+    #[must_use]
+    pub fn current() -> Self {
+        Self::for_backend(MetadataBackend::Postgres)
     }
 }
 
@@ -147,9 +165,9 @@ impl CheckpointDescriptor {
 }
 
 impl VolumeRequirements {
-    /// Requirements of a volume adopted into the 0.2.5 baseline.
+    /// Requirements of a volume adopted into the 0.2.5 baseline for `backend`.
     #[must_use]
-    pub fn baseline() -> Self {
+    pub fn baseline_for(backend: MetadataBackend) -> Self {
         let set = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
         Self {
             format: BASELINE_VOLUME_FORMAT,
@@ -162,12 +180,22 @@ impl VolumeRequirements {
             write: set(&[CAP_EVENT_CODEC_V1, CAP_PAYLOAD_STFS_V3, CAP_PAYLOAD_SFEC_V1]),
             maintain: set(&[CAP_MAINTENANCE_PAYLOAD_GC_V2]),
             optional: BTreeSet::new(),
-            schema_components: BTreeMap::from([(
-                POSTGRES_PAYLOAD_GC_SCHEMA.name.to_owned(),
-                POSTGRES_PAYLOAD_GC_SCHEMA.current,
-            )]),
+            schema_components: shared_schema_components(backend)
+                .iter()
+                .map(|component| (component.name.to_owned(), component.current))
+                .collect(),
             checkpoint: Some(CheckpointDescriptor::BASELINE),
         }
+    }
+
+    /// Requirements of a volume adopted into the 0.2.5 baseline for the
+    /// PostgreSQL profile.
+    ///
+    /// Equivalent to [`Self::baseline_for`] with [`MetadataBackend::Postgres`];
+    /// callers with a known [`MetadataBackend`] should prefer [`Self::baseline_for`].
+    #[must_use]
+    pub fn baseline() -> Self {
+        Self::baseline_for(MetadataBackend::Postgres)
     }
 }
 
@@ -1145,5 +1173,47 @@ mod tests {
             ]
         );
         assert_eq!(Compatibility::CompatibleRo.as_str(), "compatible_ro");
+    }
+
+    #[test]
+    fn compat_postgres_profile_matches_baseline_defaults() {
+        assert_eq!(
+            shared_schema_components(MetadataBackend::Postgres),
+            &[POSTGRES_PAYLOAD_GC_SCHEMA]
+        );
+        let client = ClientCapabilities::for_backend(MetadataBackend::Postgres);
+        assert_eq!(client, ClientCapabilities::current());
+        assert_eq!(client.schema_components, vec![POSTGRES_PAYLOAD_GC_SCHEMA]);
+
+        let volume = VolumeRequirements::baseline_for(MetadataBackend::Postgres);
+        assert_eq!(volume, VolumeRequirements::baseline());
+        assert_eq!(
+            volume.schema_components,
+            BTreeMap::from([(
+                POSTGRES_PAYLOAD_GC_SCHEMA.name.to_owned(),
+                POSTGRES_PAYLOAD_GC_SCHEMA.current,
+            )])
+        );
+
+        let decision = evaluate(&client, &volume, &baseline_local());
+        assert_eq!(decision, eval(&VolumeRequirements::baseline()));
+        assert_eq!(overall(&decision), ("compatible_rw", None));
+    }
+
+    #[test]
+    fn compat_redb_local_profile_has_no_shared_schema_components() {
+        assert!(shared_schema_components(MetadataBackend::RedbLocal).is_empty());
+
+        let client = ClientCapabilities::for_backend(MetadataBackend::RedbLocal);
+        assert!(client.schema_components.is_empty());
+
+        let volume = VolumeRequirements::baseline_for(MetadataBackend::RedbLocal);
+        assert!(volume.schema_components.is_empty());
+
+        let decision = evaluate(&client, &volume, &baseline_local());
+        assert_eq!(overall(&decision), ("compatible_rw", None));
+        for operation in Operation::ALL {
+            assert!(decision.allows(operation), "{}", operation.as_str());
+        }
     }
 }

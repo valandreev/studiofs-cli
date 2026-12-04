@@ -1296,6 +1296,19 @@ cargo test -p studiofs-meta --lib volume_protocol
 cargo test -p studiofs-meta --lib pg_engine::tests::volume_protocol:: -- --ignored
 ```
 
+### SFS-1034 Shared Metadata Protocol Contracts
+
+The backend-neutral port contracts run without external services. They cover
+the in-memory port implementor, fail-closed backend primitives, the
+`MetaError` mapping (including caller vs worker-shutdown cancellation),
+redaction of backend diagnostics and S3 endpoints, and the source scan that
+refuses default bodies on port trait methods.
+
+```bash
+cargo test -p studiofs-meta --lib shared_metadata
+cargo test -p studiofs-meta --lib compat::
+```
+
 ### SFS-36 Snapshot Source Replay Regressions
 
 These focused PostgreSQL tests require `STUDIOFS_TEST_PG_DSN` with a local
