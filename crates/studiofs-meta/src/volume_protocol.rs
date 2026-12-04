@@ -276,7 +276,8 @@ impl VolumeProtocol {
     }
 
     /// Formats the report reason string when publication is refused due to
-    /// `write_requirement`, or returns `None` when this binary can publish.
+    /// `write_requirement`. `None` means only that this gate does not refuse
+    /// publication; capability, schema or checkpoint checks still apply.
     #[must_use]
     pub fn write_requirement_refusal_detail(&self) -> Option<String> {
         self.publication_write_requirement_refusal()

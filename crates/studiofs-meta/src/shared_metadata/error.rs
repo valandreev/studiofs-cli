@@ -49,8 +49,35 @@ impl RedactedBackendMessage {
     }
 }
 
+/// Origin of a cancellation token passed through [`super::RemoteCallContext`].
+///
+/// Background workers stop only on [`CancellationCause::WorkerShutdown`]; a
+/// caller-scoped cancellation (CLI Ctrl-C, a dropped request) must not be
+/// mistaken for engine close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CancellationCause {
+    /// The token belongs to a background worker that is shutting down.
+    WorkerShutdown,
+    /// The token belongs to the caller of one operation.
+    Caller,
+}
+
+/// Minimum length of a single word that is treated as a possible credential
+/// when it mixes ASCII letters and digits (access keys, tokens, signatures).
+const OPAQUE_TOKEN_MIN_LEN: usize = 16;
+
+fn looks_like_opaque_token(word: &str) -> bool {
+    let word = word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+    word.len() >= OPAQUE_TOKEN_MIN_LEN
+        && word.bytes().any(|byte| byte.is_ascii_digit())
+        && word.bytes().any(|byte| byte.is_ascii_alphabetic())
+}
+
 fn contains_sensitive_markers(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
+    if message.split_whitespace().any(looks_like_opaque_token) {
+        return true;
+    }
     message.contains("://")
         || message.contains('@')
         || message.contains('?')
@@ -64,6 +91,11 @@ fn contains_sensitive_markers(message: &str) -> bool {
         || lower.contains("authorization")
         || lower.contains("credential")
         || lower.contains("auth ")
+        || lower.contains("access_key")
+        || lower.contains("access key")
+        || lower.contains("accesskey")
+        || lower.contains("secret_key")
+        || lower.contains("signature")
 }
 
 impl std::fmt::Debug for RedactedBackendMessage {
@@ -116,10 +148,10 @@ pub enum PublicationFenceReason {
     /// One or more events in the batch require a read capability absent from the volume policy.
     #[error("event `{kind}` requires read capability `{capability}` not in volume policy")]
     EventNotRepresentable {
-        /// Event kind name.
-        kind: String,
+        /// [`MetaEvent::kind`](crate::events::MetaEvent::kind) of the refused event.
+        kind: &'static str,
         /// Required read capability name.
-        capability: String,
+        capability: &'static str,
     },
     /// Retained trash authority rejected the transition (already settled, stale expiry, or receipt removal).
     #[error("retained authority fence rejected publication: {detail}")]
@@ -273,11 +305,13 @@ pub enum SharedMetadataError {
         detail: RedactedBackendMessage,
     },
 
-    /// Operation was cooperatively cancelled via the caller's cancellation token.
-    #[error("shared metadata operation cancelled ({operation})")]
+    /// Operation was cooperatively cancelled via the context's cancellation token.
+    #[error("shared metadata operation cancelled ({operation}, {cause:?})")]
     Cancelled {
         /// Fixed operation name.
         operation: &'static str,
+        /// Who owned the cancelled token: engine shutdown or the caller.
+        cause: CancellationCause,
     },
 
     /// Transient network, connection-pool, or backend availability failure (retryable).
@@ -353,9 +387,10 @@ impl SharedMetadataError {
                     "payload object is fenced for deletion and cannot be published".to_owned(),
                 ),
                 PublicationFenceReason::EventNotRepresentable { kind, capability } => {
-                    MetaError::Storage(format!(
-                        "event `{kind}` requires read capability `{capability}` not required by volume policy"
-                    ))
+                    MetaError::VolumeProtocolRejected(ProtocolRejection::EventNotRepresentable {
+                        kind,
+                        capability,
+                    })
                 }
                 PublicationFenceReason::RetainedAuthorityRejected { detail } => {
                     MetaError::Storage(format!("retained authority rejected: {detail}"))
@@ -430,7 +465,14 @@ impl SharedMetadataError {
             Self::DeadlineExceeded { operation, detail } => {
                 MetaError::Timeout(format!("{operation}: {detail}"))
             }
-            Self::Cancelled { .. } => MetaError::WorkerShutdownCancelled,
+            Self::Cancelled {
+                cause: CancellationCause::WorkerShutdown,
+                ..
+            } => MetaError::WorkerShutdownCancelled,
+            Self::Cancelled {
+                operation,
+                cause: CancellationCause::Caller,
+            } => MetaError::OperationCancelled { operation },
             Self::Unavailable { operation, detail } => {
                 MetaError::RemoteUnavailable(format!("{operation}: {detail}"))
             }

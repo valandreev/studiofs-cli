@@ -474,6 +474,15 @@ pub enum MetaError {
     #[error("postgres worker operation cancelled during metadata close")]
     WorkerShutdownCancelled,
 
+    /// A caller-scoped remote metadata operation (for example a CLI command
+    /// interrupted by Ctrl-C) was cancelled. Unlike
+    /// [`MetaError::WorkerShutdownCancelled`] it does not mean the engine is closing.
+    #[error("metadata operation `{operation}` cancelled by caller")]
+    OperationCancelled {
+        /// Fixed operation name.
+        operation: &'static str,
+    },
+
     /// A local replay page exceeded its deadline before its transaction was committed.
     #[error("postgres metadata catch-up deadline exceeded")]
     CatchUpDeadlineExceeded,
@@ -1111,7 +1120,9 @@ impl PgSyncFailure {
             MetaError::RemoteUnavailable(_) => Self::RemoteUnavailable,
             MetaError::Timeout(_) => Self::Timeout,
             MetaError::CatchUpDeadlineExceeded => Self::Timeout,
-            MetaError::CatchUpCancelled | MetaError::WorkerShutdownCancelled => Self::Cancelled,
+            MetaError::CatchUpCancelled
+            | MetaError::WorkerShutdownCancelled
+            | MetaError::OperationCancelled { .. } => Self::Cancelled,
             MetaError::ReplayGap {
                 local_version,
                 first_available_version,

@@ -17,14 +17,14 @@
 //!   rather than generic transaction or KV APIs.
 //! - **No default trait methods:** Safety-sensitive contracts never silently
 //!   degrade to no-ops; adapters lacking a required primitive fail closed with
-//!   [`SharedMetadataError::UnsupportedCapability`].
+//!   [`SharedMetadataError::UnsupportedCapability`](crate::shared_metadata::SharedMetadataError::UnsupportedCapability).
 //! - **ADR 0018 reuse:** Protocol read/write/maintenance capabilities and
 //!   per-volume policies stay in [`crate::compat`] and [`crate::volume_protocol`].
-//!   [`SharedBackendProfile`] describes only backend storage primitives.
+//!   [`SharedBackendProfile`](crate::shared_metadata::SharedBackendProfile) describes only backend storage primitives.
 //! - **Maintenance ports:** Destructive Snapshot v2 and Janitor GC operations
 //!   remain on [`crate::snapshot_ports`] and
 //!   [`crate::janitor::JanitorMetadataSession`] and share the same
-//!   [`MaintenanceFence`] contract.
+//!   [`MaintenanceFence`](crate::shared_metadata::MaintenanceFence) contract.
 
 /// Backend-primitive capability descriptor (`SharedBackendProfile`).
 pub mod capabilities;
@@ -46,8 +46,8 @@ pub use diagnostics::{
     SharedSyncWriteAuthorityReason,
 };
 pub use error::{
-    MaintenanceFenceReason, PublicationFenceReason, RedactedBackendMessage, SharedMetadataError,
-    SharedMetadataResult,
+    CancellationCause, MaintenanceFenceReason, PublicationFenceReason, RedactedBackendMessage,
+    SharedMetadataError, SharedMetadataResult,
 };
 pub use ports::{
     SharedAllocatorPort, SharedChangeNotificationPort, SharedChangeSubscription,
@@ -57,8 +57,8 @@ pub use ports::{
 pub use types::{
     AllocatorNamespacePair, ChangeNotification, ChangeNotificationKind, ChangeNotificationScope,
     CheckpointPublishRequest, CheckpointPublishResponse, CompatibleCheckpointQuery,
-    CompatibleCheckpointResult, EncodedEventBatch, EventLogPruneRequest, EventLogPruneResponse,
-    LeaseToken, MaintenanceFence, PayloadUploadWatermark, PublicationFence,
+    CompatibleCheckpointResult, EncodedEvent, EncodedEventBatch, EventLogPruneRequest,
+    EventLogPruneResponse, LeaseToken, MaintenanceFence, PayloadUploadWatermark, PublicationFence,
     PublishEventBatchRequest, PublishEventBatchResponse, RemoteCallContext, ReplayPage,
     ReplayPageRequest, ReplayedEventRow, SessionLease, SessionRegistrationRequest,
     SharedS3SettingsPatch, SharedS3SettingsUpdateRequest, SharedVolumeIdentity, VolumeHeadState,

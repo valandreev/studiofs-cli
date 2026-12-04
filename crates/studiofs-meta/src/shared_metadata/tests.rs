@@ -224,7 +224,7 @@ impl SharedEventLogPort for InMemorySharedMetadataAdapter {
             for batch in &request.batches {
                 guard.head_version += 1;
                 let batch_version = guard.head_version;
-                for (event, payload) in batch.events.iter().zip(&batch.encoded_payloads) {
+                for EncodedEvent { event, payload } in &batch.events {
                     guard.next_seq_id += 1;
                     let seq_id = guard.next_seq_id;
                     guard.events.push(ReplayedEventRow {
@@ -848,6 +848,8 @@ fn redacted_backend_message_strips_dsns_and_secrets() {
         "password mismatch for admin",
         "AUTH abc123 rejected",
         "Authorization: Bearer abc123",
+        "rejected access_key: abc123",
+        "request failed for AKIAIOSFODNN7EXAMPLE1",
     ] {
         let msg = RedactedBackendMessage::new(sensitive);
         let rendered = format!("{msg:?} {msg}");
@@ -957,13 +959,38 @@ fn error_retryability_and_meta_error_mapping() {
         }
     ));
 
-    let cancelled = SharedMetadataError::Cancelled {
+    let shutdown = SharedMetadataError::Cancelled {
         operation: "read_event_page",
+        cause: CancellationCause::WorkerShutdown,
     };
-    assert!(!cancelled.is_retryable());
+    assert!(!shutdown.is_retryable());
     assert!(matches!(
-        MetaError::from(cancelled),
+        MetaError::from(shutdown),
         MetaError::WorkerShutdownCancelled
+    ));
+    // Caller cancellation (CLI Ctrl-C) must not look like engine close.
+    let caller = SharedMetadataError::Cancelled {
+        operation: "read_event_page",
+        cause: CancellationCause::Caller,
+    };
+    assert!(matches!(
+        MetaError::from(caller),
+        MetaError::OperationCancelled {
+            operation: "read_event_page"
+        }
+    ));
+
+    let unrepresentable =
+        SharedMetadataError::PublicationFenced(PublicationFenceReason::EventNotRepresentable {
+            kind: "set_xattr",
+            capability: "event.codec.v2",
+        });
+    assert!(matches!(
+        MetaError::from(unrepresentable),
+        MetaError::VolumeProtocolRejected(ProtocolRejection::EventNotRepresentable {
+            kind: "set_xattr",
+            capability: "event.codec.v2",
+        })
     ));
 }
 
@@ -1077,7 +1104,6 @@ async fn in_memory_stub_exercises_all_shared_metadata_ports() {
         },
         batches: vec![EncodedEventBatch {
             events: vec![],
-            encoded_payloads: vec![],
             payload_bytes: 0,
         }],
         retained_publication_digest: Some(digest),

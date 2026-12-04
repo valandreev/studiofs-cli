@@ -149,7 +149,14 @@ view. Shared metadata ports are called exclusively from:
 and maintenance fencing, lost leases, replay gaps, checkpoint rebootstrap,
 idempotent duplicates, unsupported backend primitives, oversized events,
 deadlines, cancellation, transient unavailability, and integrity failures, with
-`is_retryable()` and lossless mapping into `crate::MetaError`. Arbitrary
+`is_retryable()` and a mapping into `crate::MetaError` that keeps today's
+PostgreSQL categories: typed variants map to the matching `MetaError` (replay
+gap, rebootstrap, fences that already have a `ProtocolRejection` or
+`UpgradeRequiredReason`, caller vs worker-shutdown cancellation), while lease
+loss, CAS conflicts and missing primitives become `MetaError::Storage`, as the
+PostgreSQL session and lease paths report them today. A caller that must react
+to one of those (re-register a session, re-read a CAS revision) branches on
+`SharedMetadataError` before converting. Arbitrary
 backend text crosses the seam only through `RedactedBackendMessage`, which
 strips DSNs, URIs, query strings, and credential tokens from both `Debug` and
 `Display`.

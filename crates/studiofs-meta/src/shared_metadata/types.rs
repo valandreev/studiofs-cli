@@ -15,7 +15,13 @@ use crate::trash::VolumeSettings;
 use crate::types::Ino;
 use crate::volume_protocol::VolumeProtocol;
 
-use super::error::{RedactedBackendMessage, SharedMetadataError, SharedMetadataResult};
+use super::error::{
+    CancellationCause, RedactedBackendMessage, SharedMetadataError, SharedMetadataResult,
+};
+
+/// Upper bound applied to every [`RemoteCallContext`] timeout so that deadline
+/// construction can never overflow [`Instant`].
+pub const MAX_REMOTE_CALL_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Cooperative deadline and cancellation boundary passed to every remote port call.
 #[derive(Clone, Debug)]
@@ -24,15 +30,32 @@ pub struct RemoteCallContext {
     pub deadline: Instant,
     /// Cooperative cancellation signal (for example mount shutdown or command Ctrl-C).
     pub cancel: CancellationToken,
+    /// Owner of `cancel`, so a cancelled call maps to the right [`crate::MetaError`].
+    pub cancel_cause: CancellationCause,
 }
 
 impl RemoteCallContext {
-    /// Creates a call context bounded by `timeout` from now and `cancel`.
+    /// Creates a caller-scoped context bounded by `timeout` from now.
+    ///
+    /// `timeout` is capped at [`MAX_REMOTE_CALL_TIMEOUT`].
     #[must_use]
     pub fn with_timeout(timeout: Duration, cancel: CancellationToken) -> Self {
+        Self::new(timeout, cancel, CancellationCause::Caller)
+    }
+
+    /// Creates a context whose `cancel` token is a background worker's
+    /// shutdown token; cancellation then maps to
+    /// [`crate::MetaError::WorkerShutdownCancelled`].
+    #[must_use]
+    pub fn for_worker(timeout: Duration, shutdown: CancellationToken) -> Self {
+        Self::new(timeout, shutdown, CancellationCause::WorkerShutdown)
+    }
+
+    fn new(timeout: Duration, cancel: CancellationToken, cancel_cause: CancellationCause) -> Self {
         Self {
-            deadline: Instant::now() + timeout,
+            deadline: Instant::now() + timeout.min(MAX_REMOTE_CALL_TIMEOUT),
             cancel,
+            cancel_cause,
         }
     }
 
@@ -51,7 +74,10 @@ impl RemoteCallContext {
     /// Checks cancellation and deadline up front, returning a typed error if expired or cancelled.
     pub fn check(&self, operation: &'static str) -> SharedMetadataResult<()> {
         if self.is_cancelled() {
-            return Err(SharedMetadataError::Cancelled { operation });
+            return Err(SharedMetadataError::Cancelled {
+                operation,
+                cause: self.cancel_cause,
+            });
         }
         if self.remaining().is_none() {
             return Err(SharedMetadataError::DeadlineExceeded {
@@ -170,12 +196,22 @@ pub struct MaintenanceFence {
 /// enclosing [`PublishEventBatchRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedEventBatch {
-    /// Domain events in application order (used for atomic side-effect projections).
-    pub events: Vec<MetaEvent>,
-    /// Encoded `SFS-EVT` payloads aligned 1:1 with `events`.
-    pub encoded_payloads: Vec<Vec<u8>>,
+    /// Events in application order, each with its encoded payload.
+    pub events: Vec<EncodedEvent>,
     /// Total encoded payload byte count for freshness and budget accounting.
     pub payload_bytes: i64,
+}
+
+/// One domain event together with its encoded `SFS-EVT` payload.
+///
+/// The domain event drives atomic side-effect projections (retained trash,
+/// ACL, reachability); the payload is what the backend stores and replays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedEvent {
+    /// Domain event.
+    pub event: MetaEvent,
+    /// Encoded wire payload of `event`.
+    pub payload: Vec<u8>,
 }
 
 /// Monotonic per-namespace payload upload watermark.
@@ -518,7 +554,10 @@ impl std::fmt::Debug for SharedS3SettingsPatch {
         f.debug_struct("SharedS3SettingsPatch")
             .field(
                 "endpoint",
-                &self.endpoint.as_deref().map(redact_endpoint_for_debug),
+                &self
+                    .endpoint
+                    .as_deref()
+                    .map(crate::schema::redact_endpoint_for_debug),
             )
             .field("bucket", &self.bucket)
             .field(
@@ -532,16 +571,6 @@ impl std::fmt::Debug for SharedS3SettingsPatch {
             .field("region", &self.region)
             .field("trash_days", &self.trash_days)
             .finish()
-    }
-}
-
-/// Hides URL userinfo, query strings and fragments, which may carry
-/// credentials, from a patch endpoint before it reaches `Debug` output.
-fn redact_endpoint_for_debug(endpoint: &str) -> &str {
-    if endpoint.contains(['@', '?', '#']) {
-        "<redacted>"
-    } else {
-        endpoint
     }
 }
 
