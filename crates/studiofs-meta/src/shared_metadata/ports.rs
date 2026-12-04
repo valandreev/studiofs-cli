@@ -96,7 +96,8 @@ pub trait SharedVolumeBootstrapPort: Send + Sync {
     /// previously admitted maintenance has drained before changing maintenance
     /// requirements, and commits the policy, fencing epoch, and audit record.
     /// An unchanged policy keeps its epoch. A stale epoch returns
-    /// `CasConflict` and a readiness blocker returns `CutoverRefused`.
+    /// `PolicyEpochConflict` (mapped to `ProtocolRejection::EpochConflict`, as
+    /// PostgreSQL reports it) and a readiness blocker returns `CutoverRefused`.
     /// Both failures leave the policy intact.
     /// `actor_id` identifies the operator in the policy change audit record.
     /// Contract marks the feature retired on this volume and performs no schema DDL.

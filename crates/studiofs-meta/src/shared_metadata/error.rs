@@ -66,11 +66,16 @@ pub enum CancellationCause {
 /// when it mixes ASCII letters and digits (access keys, tokens, signatures).
 const OPAQUE_TOKEN_MIN_LEN: usize = 16;
 
+/// Minimum length of a single word that is treated as a possible credential
+/// whatever its characters (for example an all-letter API key).
+const LONG_TOKEN_MIN_LEN: usize = 20;
+
 fn looks_like_opaque_token(word: &str) -> bool {
     let word = word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
-    word.len() >= OPAQUE_TOKEN_MIN_LEN
-        && word.bytes().any(|byte| byte.is_ascii_digit())
-        && word.bytes().any(|byte| byte.is_ascii_alphabetic())
+    word.len() >= LONG_TOKEN_MIN_LEN
+        || (word.len() >= OPAQUE_TOKEN_MIN_LEN
+            && word.bytes().any(|byte| byte.is_ascii_digit())
+            && word.bytes().any(|byte| byte.is_ascii_alphabetic()))
 }
 
 fn contains_sensitive_markers(message: &str) -> bool {
@@ -96,6 +101,11 @@ fn contains_sensitive_markers(message: &str) -> bool {
         || lower.contains("accesskey")
         || lower.contains("secret_key")
         || lower.contains("signature")
+        || lower.contains("api key")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("private key")
+        || lower.contains("private_key")
 }
 
 impl std::fmt::Debug for RedactedBackendMessage {
@@ -205,6 +215,17 @@ pub enum SharedMetadataError {
         /// Version or revision expected by the caller.
         expected: u64,
         /// Current version or revision observed in the shared backend.
+        found: u64,
+    },
+
+    /// A volume protocol policy write lost its `policy_epoch` compare-and-set
+    /// (for example a stale feature cutover). Maps to
+    /// [`ProtocolRejection::EpochConflict`], as PostgreSQL reports it today.
+    #[error("volume protocol epoch conflict: expected {expected}, found {found}")]
+    PolicyEpochConflict {
+        /// Policy epoch the caller read.
+        expected: u64,
+        /// Current policy epoch in the shared backend.
         found: u64,
     },
 
@@ -372,6 +393,12 @@ impl SharedMetadataError {
             } => MetaError::Storage(format!(
                 "shared metadata CAS conflict on {resource}: expected {expected}, found {found}"
             )),
+            Self::PolicyEpochConflict { expected, found } => {
+                MetaError::VolumeProtocolRejected(ProtocolRejection::EpochConflict {
+                    expected,
+                    found,
+                })
+            }
             Self::CutoverRefused { detail } => MetaError::VolumeProtocolRejected(
                 ProtocolRejection::CutoverRefused(detail.to_string()),
             ),

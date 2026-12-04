@@ -274,8 +274,7 @@ impl SharedVolumeBootstrapPort for InMemorySharedMetadataAdapter {
                 resource: "volume_protocol",
             })?;
             if expected_epoch != current.epoch {
-                return Err(SharedMetadataError::CasConflict {
-                    resource: "volume_protocol",
+                return Err(SharedMetadataError::PolicyEpochConflict {
                     expected: expected_epoch,
                     found: current.epoch,
                 });
@@ -1052,6 +1051,8 @@ fn redacted_backend_message_strips_dsns_and_secrets() {
         "AUTH abc123 rejected",
         "Authorization: Bearer abc123",
         "rejected access_key: abc123",
+        "invalid api key: abcdef",
+        "rejected ABCDEFGHIJKLMNOPQRSTUV",
         "request failed for AKIAIOSFODNN7EXAMPLE1",
     ] {
         let msg = RedactedBackendMessage::new(sensitive);
@@ -1183,6 +1184,18 @@ fn error_retryability_and_meta_error_mapping() {
         }
     ));
 
+    // A stale cutover epoch keeps the PostgreSQL protocol-rejection category.
+    assert!(matches!(
+        MetaError::from(SharedMetadataError::PolicyEpochConflict {
+            expected: 3,
+            found: 4
+        }),
+        MetaError::VolumeProtocolRejected(ProtocolRejection::EpochConflict {
+            expected: 3,
+            found: 4
+        })
+    ));
+
     let unrepresentable =
         SharedMetadataError::PublicationFenced(PublicationFenceReason::EventNotRepresentable {
             kind: "set_xattr",
@@ -1275,7 +1288,7 @@ async fn cutover_dry_run_and_epoch_cas_preserve_the_policy_on_refusal() {
     request.phase = CutoverPhase::Migrate;
     assert!(matches!(
         adapter.execute_feature_cutover(1, preview.current_epoch, &request, &actor, "operator", &local, &ctx).await,
-        Err(SharedMetadataError::CasConflict { expected, found, .. })
+        Err(SharedMetadataError::PolicyEpochConflict { expected, found })
             if expected == preview.current_epoch && found == applied.next_epoch
     ));
 

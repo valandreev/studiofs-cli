@@ -223,7 +223,7 @@ pub trait UploadedFragmentLedger: Send + Sync {
     ) -> MetaResult<()>;
 
     /// Claims an unreferenced upload object for remote fragment deletion.
-    /// The backend must verify the maintenance epoch and required capabilities
+    /// Shared-metadata backends must verify the maintenance epoch and required capabilities
     /// atomically with the reachability check and claim.
     fn claim_uploaded_object_deletion(
         &self,
@@ -572,7 +572,7 @@ pub trait SnapshotCleanupStore: Send + Sync {
     ) -> SnapshotPortFuture<'a, SnapshotCatalogEntry>;
 
     /// Claims an expired Ready row or a retryable Deleting row through a lease.
-    /// The backend must verify the maintenance epoch and required capabilities
+    /// Shared-metadata backends must verify the maintenance epoch and required capabilities
     /// atomically with the claim.
     fn claim_next<'a>(
         &'a self,
@@ -581,7 +581,7 @@ pub trait SnapshotCleanupStore: Send + Sync {
     ) -> SnapshotPortFuture<'a, Option<SnapshotCleanupClaim>>;
 
     /// Renews a cleanup lease only while its owner and fence still match.
-    /// The backend must verify the maintenance epoch and required capabilities
+    /// Shared-metadata backends must verify the maintenance epoch and required capabilities
     /// atomically with renewal.
     fn renew_lease<'a>(
         &'a self,
@@ -593,7 +593,7 @@ pub trait SnapshotCleanupStore: Send + Sync {
     fn release_lease<'a>(&'a self, claim: &'a SnapshotCleanupClaim) -> SnapshotPortFuture<'a, ()>;
 
     /// Removes durable snapshot children and finalizes the catalog tombstone.
-    /// The backend must verify the maintenance epoch, required capabilities,
+    /// Shared-metadata backends must verify the maintenance epoch, required capabilities,
     /// and current cleanup lease atomically with finalization.
     fn finalize_deleted<'a>(
         &'a self,
