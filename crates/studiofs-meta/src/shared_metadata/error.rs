@@ -225,6 +225,13 @@ pub enum SharedMetadataError {
         detail: RedactedBackendMessage,
     },
 
+    /// Current readiness checks block the requested feature cutover.
+    #[error("feature cutover refused: {detail}")]
+    CutoverRefused {
+        /// Redacted summary of readiness blockers.
+        detail: RedactedBackendMessage,
+    },
+
     /// Event replay encountered a structural gap in the retained event log.
     #[error(
         "shared metadata replay gap after local version {local_version}: first available {first_available_version}, target {target_version}"
@@ -365,6 +372,9 @@ impl SharedMetadataError {
             } => MetaError::Storage(format!(
                 "shared metadata CAS conflict on {resource}: expected {expected}, found {found}"
             )),
+            Self::CutoverRefused { detail } => MetaError::VolumeProtocolRejected(
+                ProtocolRejection::CutoverRefused(detail.to_string()),
+            ),
             Self::PublicationFenced(reason) => match reason {
                 PublicationFenceReason::FormatMismatch { expected, found } => {
                     MetaError::UnsupportedFormatVersion { found, expected }

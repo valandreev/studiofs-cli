@@ -4,16 +4,18 @@
 //! - Every trait is object-safe (`Send + Sync`) and returns [`SharedMetadataFuture`]
 //!   so background workers, bootstrap paths, and CLI commands can drive any
 //!   async adapter (PostgreSQL via `PgRemoteRuntime`, or a future Redis/Kvrocks
-//!   adapter) without foreground blocking or extra crate dependencies.
+//!   adapter) without extra crate dependencies.
 //! - Every remote-facing method accepts [`RemoteCallContext`] carrying a
 //!   monotonic deadline and cooperative [`tokio_util::sync::CancellationToken`].
 //! - **No trait method has a default body.** Safety-sensitive fencing,
 //!   idempotency, lease, and notification contracts must never degrade silently
 //!   into no-ops; an adapter that cannot uphold a primitive fails closed with
 //!   [`crate::shared_metadata::SharedMetadataError::UnsupportedCapability`].
-//! - Mounted foreground I/O **never** calls these ports; they are invoked only
-//!   from background replication/checkpoint/lease workers, bootstrap/discover,
-//!   and CLI admin/maintenance commands.
+//! - Local `redb` serves foreground metadata reads and writes. These ports
+//!   serve background workers, bootstrap/discover, and CLI admin/maintenance
+//!   commands. Cross-client hard file locks are the existing foreground
+//!   exception: `flock` acquire and release wait for the shared backend within
+//!   the remote lock command deadline. SFS-1037 owns extraction of that path.
 //!
 //! Maintenance-fenced destructive operations for Snapshot v2 and Janitor GC
 //! remain on the existing port seams in [`crate::snapshot_ports`] and
@@ -28,13 +30,16 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::client_sessions::ClientSession;
+use crate::compat::ClientCapabilities;
 use crate::schema::{
     FileLockLease, FileLockLeaseAcquireOutcome, FileLockLeaseReleaseOutcome,
     FileLockLeaseRenewOutcome, FormatInfo, HardLockKind,
 };
 use crate::trash::VolumeSettings;
 use crate::types::Ino;
-use crate::volume_protocol::VolumeProtocol;
+use crate::volume_protocol::{
+    CutoverDryRunReport, CutoverLocalState, CutoverRequest, VolumeProtocol,
+};
 
 use super::capabilities::SharedBackendProfile;
 use super::error::SharedMetadataResult;
@@ -51,7 +56,7 @@ use super::types::{
 pub type SharedMetadataFuture<'a, T> =
     Pin<Box<dyn Future<Output = SharedMetadataResult<T>> + Send + 'a>>;
 
-/// Volume identity, protocol policy, and bootstrap checkpoint discovery port.
+/// Volume identity, protocol cutover, and bootstrap checkpoint discovery port.
 pub trait SharedVolumeBootstrapPort: Send + Sync {
     /// Returns the static primitive profile supported by this backend adapter.
     fn backend_profile(&self) -> SharedBackendProfile;
@@ -69,6 +74,46 @@ pub trait SharedVolumeBootstrapPort: Send + Sync {
         volume_id: i64,
         ctx: &'a RemoteCallContext,
     ) -> SharedMetadataFuture<'a, Option<VolumeProtocol>>;
+
+    /// Inspects readiness for a feature cutover without modifying shared state.
+    ///
+    /// Uses the stored policy, live session and shared readiness observations,
+    /// the actor's capabilities, and any observations of local unpublished work.
+    /// The report is advisory and grants no authority to execute the cutover.
+    fn inspect_cutover_dry_run<'a>(
+        &'a self,
+        volume_id: i64,
+        request: &'a CutoverRequest,
+        actor: &'a ClientCapabilities,
+        local: &'a CutoverLocalState,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, CutoverDryRunReport>;
+
+    /// Executes Expand, Migrate, Activate, Deactivate, or Contract by epoch CAS.
+    ///
+    /// In one atomic server-side operation, compares `expected_epoch`, rechecks
+    /// readiness using current shared state and sessions, verifies that
+    /// previously admitted maintenance has drained before changing maintenance
+    /// requirements, and commits the policy, fencing epoch, and audit record.
+    /// An unchanged policy keeps its epoch. A stale epoch returns
+    /// `CasConflict` and a readiness blocker returns `CutoverRefused`.
+    /// Both failures leave the policy intact.
+    /// `actor_id` identifies the operator in the policy change audit record.
+    /// Contract marks the feature retired on this volume and performs no schema DDL.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the existing cutover operation"
+    )]
+    fn execute_feature_cutover<'a>(
+        &'a self,
+        volume_id: i64,
+        expected_epoch: u64,
+        request: &'a CutoverRequest,
+        actor: &'a ClientCapabilities,
+        actor_id: &'a str,
+        local: &'a CutoverLocalState,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, CutoverDryRunReport>;
 
     /// Atomically reads the newest compatible published serving checkpoint,
     /// its payload, the remote head version, and the durable event-log prune floor.
@@ -136,16 +181,29 @@ pub trait SharedCheckpointPort: Send + Sync {
         ctx: &'a RemoteCallContext,
     ) -> SharedMetadataFuture<'a, ()>;
 
-    /// Atomically publishes a serving checkpoint if the caller's lease is active,
-    /// the format matches, and `checkpoint_version` advances monotonically.
+    /// Publishes a serving checkpoint with server-side verification of the
+    /// publication fence, active checkpoint lease, matching format, and
+    /// monotonic checkpoint version in the same atomic step as the upsert.
+    ///
+    /// If the backend also prunes superseded checkpoint encodings in this step,
+    /// it must atomically verify the maintenance epoch and required maintenance
+    /// capabilities before deleting them. A maintenance policy refusal leaves
+    /// the superseded encodings in place and allows the fenced upsert to commit.
     fn publish_checkpoint<'a>(
         &'a self,
         request: &'a CheckpointPublishRequest,
         ctx: &'a RemoteCallContext,
     ) -> SharedMetadataFuture<'a, CheckpointPublishResponse>;
 
-    /// Maintenance-fenced bounded pruning of complete event-log batches up to
-    /// `min(checkpoint_version, snapshot_source_floor)` with monotonic floor advance.
+    /// Atomically verifies the maintenance fence, deletes up to `max_batches`
+    /// complete batches in ascending order, and updates the durable prune floor.
+    ///
+    /// Only versions at or below the safe target are eligible. The target is the
+    /// minimum of the published checkpoint version and any retained snapshot
+    /// source floor. If eligible batches remain, advance only through the
+    /// highest deleted batch, or keep the old floor if none were deleted. Once
+    /// no eligible batches remain, advance to the safe target. The floor never
+    /// regresses.
     fn prune_event_log<'a>(
         &'a self,
         request: &'a EventLogPruneRequest,
@@ -203,6 +261,10 @@ pub trait SharedSessionPort: Send + Sync {
 }
 
 /// Cross-client hard file-lock lease port (extraction owned by SFS-1037).
+///
+/// This is the existing foreground exception to local-only metadata serving.
+/// When cross-client hard locks are enabled, `flock` acquire and release wait
+/// synchronously for the shared backend within the remote lock command deadline.
 pub trait SharedFileLockPort: Send + Sync {
     /// Reads the current authoritative file-lock lease for `ino`, if any.
     fn read_file_lock<'a>(

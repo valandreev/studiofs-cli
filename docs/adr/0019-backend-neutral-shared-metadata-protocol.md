@@ -76,7 +76,11 @@ Ports are defined at **domain-operation granularity**, not as generic
 - The other ports follow the same domain granularity:
   `SharedVolumeBootstrapPort`, `SharedCheckpointPort`, `SharedSessionPort`,
   `SharedFileLockPort`, `SharedChangeNotificationPort`, `SharedAllocatorPort`,
-  and `SharedVolumeSettingsPort`.
+  and `SharedVolumeSettingsPort`. The bootstrap port exposes read-only
+  cutover readiness and an atomic policy epoch CAS for feature transitions,
+  using the existing `volume_protocol` model. Checkpoint publish checks
+  publication authority and the checkpoint lease atomically with the upsert.
+  Pruning superseded encodings additionally requires a maintenance fence.
 - Destructive Snapshot v2 and Janitor GC operations stay on their existing
   port surfaces (`crate::snapshot_ports::*` and
   `crate::janitor::JanitorMetadataSession`) rather than being duplicated; they
@@ -134,7 +138,7 @@ components without breaking 0.2.5 wire compatibility.
 Mounted foreground metadata reads and writes (`lookup`, `getattr`, `readdir`,
 `create`, `write`, `rename`, `unlink`, `fsync`, `flush`, `release`) **never**
 call `shared_metadata` ports. Local `redb` remains the sole foreground serving
-view. Shared metadata ports are called exclusively from:
+view for those operations. Shared metadata ports are called from:
 
 1. background replication, checkpoint, session-heartbeat, lock, and
    notification workers;
@@ -142,6 +146,10 @@ view. Shared metadata ports are called exclusively from:
 3. CLI admin and maintenance commands (`init`, `destroy`, `dump`/`load`,
    `upgrade`, `compatibility`, `umeta`, `volume-settings`, `snapshot`,
    `janitor`, `status`).
+
+Cross-client hard file locks are the existing foreground exception. When
+enabled, `flock` acquire and release synchronously wait for the shared backend
+within the remote lock command deadline. SFS-1037 owns extraction of that path.
 
 ### 7. Typed, redacted errors and backend-neutral diagnostic aliases
 
@@ -163,7 +171,7 @@ strips DSNs, URIs, query strings, and credential tokens from both `Debug` and
 
 For synchronization diagnostics, `shared_metadata::diagnostics` provides
 backend-neutral type aliases (`SharedSyncLifecycle`, `SharedSyncStatus`,
-`SharedSyncFailure`, `SharedSyncDiagnostics`,
+`SharedSyncFailure`, `SharedSyncDiagnostics`, `SharedSyncPageDiagnostics`,
 `SharedSyncWriteAuthorityReason`) over the existing `PgSync*` types without
 renaming them, preserving existing IPC, CLI status, and
 `architecture_vocabulary_test.rs` contracts.

@@ -8,9 +8,11 @@
 //! # Architecture Invariants
 //!
 //! - **Local-first foreground path:** Mounted foreground metadata reads and
-//!   writes use local `redb` only. These ports are called exclusively from
-//!   background replication/checkpoint/lease workers, bootstrap/discover, and
-//!   CLI admin or maintenance commands.
+//!   writes use local `redb`. These ports serve background workers,
+//!   bootstrap/discover, and CLI admin or maintenance commands. The existing
+//!   foreground exception is cross-client hard file locks: `flock` acquire and
+//!   release wait for the shared backend within the remote lock command deadline.
+//!   SFS-1037 owns extraction of that path.
 //! - **Coarse-grained atomic ports:** Multi-record invariants (such as fenced
 //!   event-batch publication with retained-trash authority, ACL projection, and
 //!   payload reachability fencing) are expressed as single atomic port calls
@@ -42,8 +44,8 @@ mod tests;
 
 pub use capabilities::{SharedBackendPrimitive, SharedBackendProfile};
 pub use diagnostics::{
-    SharedSyncDiagnostics, SharedSyncFailure, SharedSyncLifecycle, SharedSyncStatus,
-    SharedSyncWriteAuthorityReason,
+    SharedSyncDiagnostics, SharedSyncFailure, SharedSyncLifecycle, SharedSyncPageDiagnostics,
+    SharedSyncStatus, SharedSyncWriteAuthorityReason,
 };
 pub use error::{
     CancellationCause, MaintenanceFenceReason, PublicationFenceReason, RedactedBackendMessage,

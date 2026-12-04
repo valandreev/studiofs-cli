@@ -160,7 +160,8 @@ pub struct VolumeHeadState {
     pub policy: Option<VolumeProtocol>,
 }
 
-/// Server-enforced publication fence verified atomically with head version advance.
+/// Server-enforced publication fence verified atomically with a publication
+/// mutation, including head advance or checkpoint upsert.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicationFence {
     /// Expected shared metadata format version.
@@ -335,7 +336,7 @@ pub struct LeaseToken {
     pub expires_at: DateTime<Utc>,
 }
 
-/// Lease-fenced serving checkpoint publication request.
+/// Serving checkpoint publication request fenced by a publication session and checkpoint lease.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CheckpointPublishRequest {
     /// Target volume identifier.
@@ -356,6 +357,8 @@ pub struct CheckpointPublishRequest {
     pub format_info_bytes: Vec<u8>,
     /// Declared checkpoint byte format and serving-state schema.
     pub encoding: CheckpointEncoding,
+    /// Publication authority verified server-side in the same atomic step as the upsert.
+    pub fence: PublicationFence,
     /// Active checkpoint coordination lease fencing this publication.
     pub lease: LeaseToken,
 }
@@ -370,6 +373,7 @@ impl std::fmt::Debug for CheckpointPublishRequest {
             .field("checkpoint_bytes_len", &self.checkpoint_bytes.len())
             .field("format_info_bytes", &"<redacted>")
             .field("encoding", &self.encoding)
+            .field("fence", &self.fence)
             .field("lease", &self.lease)
             .finish()
     }
@@ -391,7 +395,8 @@ pub struct CheckpointPublishResponse {
 pub struct EventLogPruneRequest {
     /// Target volume identifier.
     pub volume_id: i64,
-    /// Maximum complete batches to delete in one atomic step.
+    /// Maximum complete batches to delete in ascending order in one atomic step.
+    /// A partial step advances the durable floor only through the last deleted batch.
     pub max_batches: usize,
     /// Server-enforced maintenance fence.
     pub fence: MaintenanceFence,
@@ -402,11 +407,14 @@ pub struct EventLogPruneRequest {
 pub struct EventLogPruneResponse {
     /// Number of event rows removed in this step.
     pub pruned_rows: u64,
-    /// Durable `event_log_prune_floor` after this step (monotonic non-regression).
+    /// Durable floor after this step. With eligible batches remaining, it is the
+    /// maximum of the prior floor and the last deleted batch (or the prior floor
+    /// if nothing was deleted). With none remaining, it advances to the safe target.
     pub new_prune_floor: i64,
-    /// Safe target floor `min(checkpoint_version, snapshot_source_floor)` observed.
+    /// Minimum of the published checkpoint version and any retained snapshot
+    /// source floor, observed in the same atomic step.
     pub safe_target_floor: i64,
-    /// Whether additional batches remain below `safe_target_floor`.
+    /// Whether complete batches remain at or below `safe_target_floor`.
     pub more_remaining: bool,
 }
 

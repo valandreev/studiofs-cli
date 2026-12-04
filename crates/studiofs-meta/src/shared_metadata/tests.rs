@@ -9,16 +9,22 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::client_sessions::{ClientSession, SessionCapabilities};
+use crate::compat::{CheckpointDescriptor, ClientCapabilities};
 use crate::engine::{
     BootstrapCheckpointDescriptor, CheckpointEncoding, MetaError, UpgradeRequiredReason,
 };
+use crate::events::{MetaEvent, encode_event};
 use crate::schema::{
     FileLockLease, FileLockLeaseAcquireOutcome, FileLockLeaseReleaseOutcome,
     FileLockLeaseRenewOutcome, FormatInfo, HardLockKind,
 };
 use crate::trash::VolumeSettings;
 use crate::types::Ino;
-use crate::volume_protocol::{ProtocolRejection, VolumeProtocol};
+use crate::volume_protocol::{
+    CapabilityRole, CutoverDryRunReport, CutoverLocalState, CutoverPhase, CutoverRequest,
+    CutoverSharedState, FeatureState, OfflineClientPolicy, ProtocolRejection, VolumeProtocol,
+    evaluate_cutover_readiness,
+};
 
 use super::*;
 
@@ -27,6 +33,8 @@ struct InMemoryState {
     head_version: i64,
     checkpoint_version: i64,
     checkpoint_generation: i64,
+    checkpoint_encoding: Option<CheckpointEncoding>,
+    snapshot_source_floor: Option<i64>,
     prune_floor: i64,
     next_seq_id: i64,
     next_client_slot: u64,
@@ -41,6 +49,52 @@ struct InMemoryState {
     file_locks: HashMap<Ino, FileLockLease>,
     watermarks: HashMap<u32, u64>,
     notifications: VecDeque<ChangeNotification>,
+}
+
+impl InMemoryState {
+    fn cutover_report(
+        &self,
+        current: &VolumeProtocol,
+        request: &CutoverRequest,
+        actor: &ClientCapabilities,
+        local: &CutoverLocalState,
+    ) -> CutoverDryRunReport {
+        let now = Utc::now();
+        let sessions = self
+            .sessions
+            .values()
+            .map(|(session, _)| {
+                let mut session = session.clone();
+                session.active = session.lease_expires_at > now;
+                session
+            })
+            .collect::<Vec<_>>();
+        let available_checkpoints = self
+            .checkpoint_encoding
+            .iter()
+            .filter_map(|encoding| {
+                Some(CheckpointDescriptor {
+                    format: u16::try_from(encoding.format).ok()?,
+                    schema: u16::try_from(encoding.schema).ok()?,
+                })
+            })
+            .collect();
+        evaluate_cutover_readiness(
+            current,
+            request,
+            actor,
+            &sessions,
+            local,
+            &CutoverSharedState {
+                remote_head_version: self.head_version,
+                checkpoint_version: self.checkpoint_version,
+                checkpoint_ready: self.checkpoint_encoding.is_some(),
+                available_checkpoints,
+                snapshot_or_gc_active: false,
+                active_maintenance_detail: None,
+            },
+        )
+    }
 }
 
 struct InMemorySharedMetadataAdapter {
@@ -65,6 +119,50 @@ impl InMemorySharedMetadataAdapter {
             metadata_format_version: crate::version::SHARED_VOLUME_FORMAT.current,
             state: Mutex::new(state),
         }
+    }
+
+    fn check_publication_fence(
+        &self,
+        state: &InMemoryState,
+        fence: &PublicationFence,
+    ) -> SharedMetadataResult<()> {
+        if fence.expected_format_version != self.metadata_format_version {
+            return Err(PublicationFenceReason::FormatMismatch {
+                expected: fence.expected_format_version,
+                found: self.metadata_format_version,
+            }
+            .into());
+        }
+        if let Some(policy) = &state.policy {
+            if fence.policy_epoch != policy.epoch {
+                return Err(PublicationFenceReason::PolicyEpochStale {
+                    expected: fence.policy_epoch,
+                    found: policy.epoch,
+                }
+                .into());
+            }
+            if fence.write_requirement < policy.write_requirement {
+                return Err(PublicationFenceReason::WriteRequirementNewer {
+                    found: policy.write_requirement,
+                    supported: fence.write_requirement,
+                }
+                .into());
+            }
+        }
+        let session_active =
+            state
+                .sessions
+                .get(&fence.session_id)
+                .is_some_and(|(session, owner)| {
+                    owner == &fence.session_owner
+                        && session.fencing_token == fence.session_fencing_token
+                        && session.lease_expires_at > Utc::now()
+                        && u64::try_from(session.policy_epoch) == Ok(fence.policy_epoch)
+                });
+        if !session_active {
+            return Err(PublicationFenceReason::SessionFenceLost.into());
+        }
+        Ok(())
     }
 }
 
@@ -135,6 +233,77 @@ impl SharedVolumeBootstrapPort for InMemorySharedMetadataAdapter {
         })
     }
 
+    fn inspect_cutover_dry_run<'a>(
+        &'a self,
+        volume_id: i64,
+        request: &'a CutoverRequest,
+        actor: &'a ClientCapabilities,
+        local: &'a CutoverLocalState,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, CutoverDryRunReport> {
+        Box::pin(async move {
+            ctx.check("inspect_cutover_dry_run")?;
+            if volume_id != self.volume_id {
+                return Err(SharedMetadataError::NotFound { resource: "volume" });
+            }
+            let guard = self.state.lock().expect("state lock");
+            let current = guard.policy.as_ref().ok_or(SharedMetadataError::NotFound {
+                resource: "volume_protocol",
+            })?;
+            Ok(guard.cutover_report(current, request, actor, local))
+        })
+    }
+
+    fn execute_feature_cutover<'a>(
+        &'a self,
+        volume_id: i64,
+        expected_epoch: u64,
+        request: &'a CutoverRequest,
+        actor: &'a ClientCapabilities,
+        _actor_id: &'a str,
+        local: &'a CutoverLocalState,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, CutoverDryRunReport> {
+        Box::pin(async move {
+            ctx.check("execute_feature_cutover")?;
+            if volume_id != self.volume_id {
+                return Err(SharedMetadataError::NotFound { resource: "volume" });
+            }
+            let mut guard = self.state.lock().expect("state lock");
+            let current = guard.policy.as_ref().ok_or(SharedMetadataError::NotFound {
+                resource: "volume_protocol",
+            })?;
+            if expected_epoch != current.epoch {
+                return Err(SharedMetadataError::CasConflict {
+                    resource: "volume_protocol",
+                    expected: expected_epoch,
+                    found: current.epoch,
+                });
+            }
+            let report = guard.cutover_report(current, request, actor, local);
+            if !report.is_ready() {
+                let summary = report
+                    .blockers
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(SharedMetadataError::CutoverRefused {
+                    detail: RedactedBackendMessage::new(summary),
+                });
+            }
+            if let Some(proposed) = &report.proposed
+                && report.current_epoch != report.next_epoch
+            {
+                guard.policy = Some(VolumeProtocol {
+                    epoch: report.next_epoch,
+                    ..proposed.clone()
+                });
+            }
+            Ok(report)
+        })
+    }
+
     fn read_compatible_checkpoint<'a>(
         &'a self,
         volume_id: i64,
@@ -160,10 +329,7 @@ impl SharedVolumeBootstrapPort for InMemorySharedMetadataAdapter {
                     metadata_format_version: self.metadata_format_version,
                     remote_head_version: guard.head_version,
                     checkpoint_version: guard.checkpoint_version,
-                    checkpoint_encoding: Some(CheckpointEncoding {
-                        format: 4,
-                        schema: 1,
-                    }),
+                    checkpoint_encoding: guard.checkpoint_encoding,
                     checkpoint_bytes: Vec::new(),
                     checkpoint_sha256: vec![0; 32],
                     publication_state: "published".to_owned(),
@@ -192,22 +358,7 @@ impl SharedEventLogPort for InMemorySharedMetadataAdapter {
                 "publish_event_batch",
             )?;
             let mut guard = self.state.lock().expect("state lock");
-            if request.fence.expected_format_version != self.metadata_format_version {
-                return Err(PublicationFenceReason::FormatMismatch {
-                    expected: request.fence.expected_format_version,
-                    found: self.metadata_format_version,
-                }
-                .into());
-            }
-            if let Some(policy) = &guard.policy
-                && request.fence.policy_epoch != policy.epoch
-            {
-                return Err(PublicationFenceReason::PolicyEpochStale {
-                    expected: request.fence.policy_epoch,
-                    found: policy.epoch,
-                }
-                .into());
-            }
+            self.check_publication_fence(&guard, &request.fence)?;
             if let Some(digest) = request.retained_publication_digest
                 && let Some(&prior_version) = guard.receipts.get(&digest)
             {
@@ -397,7 +548,19 @@ impl SharedCheckpointPort for InMemorySharedMetadataAdapter {
     ) -> SharedMetadataFuture<'a, CheckpointPublishResponse> {
         Box::pin(async move {
             ctx.check("publish_checkpoint")?;
+            self.profile.require(
+                SharedBackendPrimitive::ServerSidePublicationFencing,
+                "publish_checkpoint",
+            )?;
             let mut guard = self.state.lock().expect("state lock");
+            self.check_publication_fence(&guard, &request.fence)?;
+            if request.metadata_format_version != self.metadata_format_version {
+                return Err(PublicationFenceReason::FormatMismatch {
+                    expected: request.metadata_format_version,
+                    found: self.metadata_format_version,
+                }
+                .into());
+            }
             let active = guard.checkpoint_lease.as_ref().is_some_and(|lease| {
                 lease.owner == request.lease.owner
                     && lease.fencing_token == request.lease.fencing_token
@@ -417,6 +580,7 @@ impl SharedCheckpointPort for InMemorySharedMetadataAdapter {
                 });
             }
             guard.checkpoint_version = request.checkpoint_version;
+            guard.checkpoint_encoding = Some(request.encoding);
             guard.checkpoint_generation += 1;
             guard.head_version = guard.head_version.max(request.head_version);
             Ok(CheckpointPublishResponse {
@@ -439,27 +603,66 @@ impl SharedCheckpointPort for InMemorySharedMetadataAdapter {
                 "prune_event_log",
             )?;
             let mut guard = self.state.lock().expect("state lock");
-            if let Some(policy) = &guard.policy
-                && request.fence.policy_epoch != policy.epoch
-            {
-                return Err(MaintenanceFenceReason::PolicyEpochStale {
-                    expected: request.fence.policy_epoch,
-                    found: policy.epoch,
+            if let Some(policy) = &guard.policy {
+                if request.fence.policy_epoch != policy.epoch {
+                    return Err(MaintenanceFenceReason::PolicyEpochStale {
+                        expected: request.fence.policy_epoch,
+                        found: policy.epoch,
+                    }
+                    .into());
                 }
-                .into());
+                if let Some(capability) = policy
+                    .requirements
+                    .maintain
+                    .difference(&request.fence.capabilities)
+                    .next()
+                {
+                    return Err(MaintenanceFenceReason::CapabilityMissing {
+                        capability: capability.clone(),
+                    }
+                    .into());
+                }
             }
-            let safe_target_floor = guard.checkpoint_version;
-            let before = guard.events.len();
-            guard
+            let checkpoint_version = guard.checkpoint_version;
+            let safe_target_floor =
+                checkpoint_version.min(guard.snapshot_source_floor.unwrap_or(checkpoint_version));
+            if safe_target_floor < guard.prune_floor {
+                return Err(SharedMetadataError::Integrity {
+                    operation: "prune_event_log",
+                    detail: RedactedBackendMessage::new(
+                        "event-log prune floor would move backwards",
+                    ),
+                });
+            }
+
+            let eligible = guard
                 .events
-                .retain(|row| row.batch_version > safe_target_floor);
-            let pruned_rows = (before - guard.events.len()) as u64;
-            guard.prune_floor = guard.prune_floor.max(safe_target_floor);
+                .iter()
+                .map(|row| row.batch_version)
+                .filter(|&version| version <= safe_target_floor)
+                .collect::<BTreeSet<_>>();
+            let more_remaining = eligible.len() > request.max_batches;
+            let last_deleted_batch = eligible
+                .iter()
+                .take(request.max_batches)
+                .next_back()
+                .copied();
+            let before = guard.events.len();
+            if let Some(last_deleted) = last_deleted_batch {
+                guard.events.retain(|row| row.batch_version > last_deleted);
+            }
+            guard.prune_floor = if more_remaining {
+                guard
+                    .prune_floor
+                    .max(last_deleted_batch.unwrap_or(guard.prune_floor))
+            } else {
+                safe_target_floor
+            };
             Ok(EventLogPruneResponse {
-                pruned_rows,
+                pruned_rows: (before - guard.events.len()) as u64,
                 new_prune_floor: guard.prune_floor,
                 safe_target_floor,
-                more_remaining: false,
+                more_remaining,
             })
         })
     }
@@ -1019,6 +1222,140 @@ fn backend_profile_fails_closed_on_missing_primitive() {
 }
 
 #[tokio::test]
+async fn cutover_dry_run_and_epoch_cas_preserve_the_policy_on_refusal() {
+    let adapter = InMemorySharedMetadataAdapter::new(SharedBackendProfile::postgres_baseline());
+    let ctx = test_ctx();
+    let local = CutoverLocalState::default();
+    let feature = "metadata.future.v1";
+    let mut actor = ClientCapabilities::current();
+    actor.read.insert(feature);
+    let mut request = CutoverRequest {
+        feature: feature.to_owned(),
+        phase: CutoverPhase::Expand,
+        roles: BTreeSet::new(),
+        write_requirement: None,
+        offline_client_policy: OfflineClientPolicy::BlockUnknownWork,
+    };
+    let preview = adapter
+        .inspect_cutover_dry_run(1, &request, &actor, &local, &ctx)
+        .await
+        .expect("preview");
+    assert!(preview.is_ready());
+    assert_eq!(
+        adapter.read_volume_protocol(1, &ctx).await.unwrap(),
+        Some(preview.current)
+    );
+    let applied = adapter
+        .execute_feature_cutover(
+            1,
+            preview.current_epoch,
+            &request,
+            &actor,
+            "operator",
+            &local,
+            &ctx,
+        )
+        .await
+        .expect("expand");
+    assert_eq!(applied.next_epoch, preview.current_epoch + 1);
+    let no_change = adapter
+        .execute_feature_cutover(
+            1,
+            applied.next_epoch,
+            &request,
+            &actor,
+            "operator",
+            &local,
+            &ctx,
+        )
+        .await
+        .expect("no-op expand");
+    assert_eq!(no_change.next_epoch, applied.next_epoch);
+
+    request.phase = CutoverPhase::Migrate;
+    assert!(matches!(
+        adapter.execute_feature_cutover(1, preview.current_epoch, &request, &actor, "operator", &local, &ctx).await,
+        Err(SharedMetadataError::CasConflict { expected, found, .. })
+            if expected == preview.current_epoch && found == applied.next_epoch
+    ));
+
+    for (phase, roles, state) in [
+        (
+            CutoverPhase::Migrate,
+            BTreeSet::new(),
+            FeatureState::Compatible,
+        ),
+        (
+            CutoverPhase::Activate,
+            BTreeSet::from([CapabilityRole::Read]),
+            FeatureState::Required,
+        ),
+        (
+            CutoverPhase::Deactivate,
+            BTreeSet::new(),
+            FeatureState::Compatible,
+        ),
+        (
+            CutoverPhase::Deactivate,
+            BTreeSet::new(),
+            FeatureState::Available,
+        ),
+        (
+            CutoverPhase::Contract,
+            BTreeSet::new(),
+            FeatureState::Retired,
+        ),
+    ] {
+        request.phase = phase;
+        request.roles = roles;
+        let current = adapter
+            .read_volume_protocol(1, &ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        if phase == CutoverPhase::Activate {
+            let dirty = CutoverLocalState {
+                unpublished_events: 1,
+                ..local
+            };
+            assert!(matches!(
+                adapter
+                    .execute_feature_cutover(
+                        1,
+                        current.epoch,
+                        &request,
+                        &actor,
+                        "operator",
+                        &dirty,
+                        &ctx
+                    )
+                    .await,
+                Err(SharedMetadataError::CutoverRefused { .. })
+            ));
+            assert_eq!(
+                adapter
+                    .read_volume_protocol(1, &ctx)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&current)
+            );
+        }
+        adapter
+            .execute_feature_cutover(1, current.epoch, &request, &actor, "operator", &local, &ctx)
+            .await
+            .expect("apply cutover");
+        let saved = adapter
+            .read_volume_protocol(1, &ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.epoch, current.epoch + 1);
+        assert_eq!(saved.requirements.features[feature], state);
+    }
+}
+
+#[tokio::test]
 async fn in_memory_stub_exercises_all_shared_metadata_ports() {
     let adapter = InMemorySharedMetadataAdapter::new(SharedBackendProfile::postgres_baseline());
     let ctx = test_ctx();
@@ -1090,6 +1427,10 @@ async fn in_memory_stub_exercises_all_shared_metadata_ports() {
 
     // Atomic event-batch publication with idempotent receipt deduplication.
     let digest = [7_u8; 32];
+    let event = MetaEvent::SetVolumeSettings {
+        settings: VolumeSettings::default(),
+    };
+    let payload = encode_event(&event).expect("encode event");
     let req = PublishEventBatchRequest {
         volume_id: 1,
         client_id: "client-slot:0".to_owned(),
@@ -1103,8 +1444,8 @@ async fn in_memory_stub_exercises_all_shared_metadata_ports() {
             session_fencing_token: renewed.fencing_token,
         },
         batches: vec![EncodedEventBatch {
-            events: vec![],
-            payload_bytes: 0,
+            payload_bytes: payload.len() as i64,
+            events: vec![EncodedEvent { event, payload }],
         }],
         retained_publication_digest: Some(digest),
         payload_watermark: None,
@@ -1129,63 +1470,109 @@ async fn in_memory_stub_exercises_all_shared_metadata_ports() {
         }
     );
 
+    let second_batch = PublishEventBatchRequest {
+        retained_publication_digest: None,
+        ..req.clone()
+    };
+    assert_eq!(
+        adapter
+            .publish_event_batch(&second_batch, &ctx)
+            .await
+            .unwrap()
+            .last_batch_version,
+        2
+    );
+
     // Checkpoint lease + publish + maintenance-fenced prune -> RebootstrapRequired on old cursor.
     let lease = adapter
         .claim_checkpoint_lease(1, "client-slot:0", Duration::from_secs(30), &ctx)
         .await
         .expect("claim")
         .expect("lease acquired");
+    let mut checkpoint = CheckpointPublishRequest {
+        volume_id: 1,
+        metadata_format_version: crate::version::SHARED_VOLUME_FORMAT.current,
+        head_version: 2,
+        checkpoint_version: 2,
+        total_event_payload_bytes: 0,
+        checkpoint_bytes: vec![],
+        checkpoint_sha256: [0; 32],
+        format_info_bytes: vec![],
+        encoding: CheckpointEncoding {
+            format: 4,
+            schema: 1,
+        },
+        fence: req.fence.clone(),
+        lease: lease.clone(),
+    };
+    checkpoint.fence.session_fencing_token += 1;
+    assert!(matches!(
+        adapter.publish_checkpoint(&checkpoint, &ctx).await,
+        Err(SharedMetadataError::PublicationFenced(
+            PublicationFenceReason::SessionFenceLost
+        ))
+    ));
+    checkpoint.fence = req.fence.clone();
     let chk = adapter
-        .publish_checkpoint(
-            &CheckpointPublishRequest {
-                volume_id: 1,
-                metadata_format_version: crate::version::SHARED_VOLUME_FORMAT.current,
-                head_version: 1,
-                checkpoint_version: 1,
-                total_event_payload_bytes: 0,
-                checkpoint_bytes: vec![],
-                checkpoint_sha256: [0; 32],
-                format_info_bytes: vec![],
-                encoding: CheckpointEncoding {
-                    format: 4,
-                    schema: 1,
-                },
-                lease: lease.clone(),
-            },
-            &ctx,
-        )
+        .publish_checkpoint(&checkpoint, &ctx)
         .await
         .expect("publish checkpoint");
-    assert_eq!(chk.checkpoint_version, 1);
+    assert_eq!(chk.checkpoint_version, 2);
+    assert_eq!(chk.publication_generation, 1);
     adapter
         .release_checkpoint_lease(1, &lease, &ctx)
         .await
         .expect("release lease");
 
-    let pruned = adapter
-        .prune_event_log(
-            &EventLogPruneRequest {
+    let prune = EventLogPruneRequest {
+        volume_id: 1,
+        max_batches: 1,
+        fence: MaintenanceFence {
+            policy_epoch: 1,
+            capabilities: ClientCapabilities::current()
+                .maintain
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            deletion_format: 7,
+            deletion_volume_format: 7,
+        },
+    };
+    let first = adapter
+        .prune_event_log(&prune, &ctx)
+        .await
+        .expect("prune first batch");
+    assert_eq!(first.safe_target_floor, 2);
+    assert_eq!(first.new_prune_floor, 1);
+    assert!(first.more_remaining);
+    let page = adapter
+        .read_event_page(
+            &ReplayPageRequest {
                 volume_id: 1,
-                max_batches: 64,
-                fence: MaintenanceFence {
-                    policy_epoch: 1,
-                    capabilities: BTreeSet::new(),
-                    deletion_format: 7,
-                    deletion_volume_format: 7,
-                },
+                after_version: first.new_prune_floor,
+                target_version: 2,
+                max_batches: 1,
+                max_response_bytes: 1024,
             },
             &ctx,
         )
         .await
-        .expect("prune");
-    assert_eq!(pruned.new_prune_floor, 1);
+        .expect("remaining batch is replayable");
+    assert_eq!(page.last_batch_version, Some(2));
+
+    let last = adapter
+        .prune_event_log(&prune, &ctx)
+        .await
+        .expect("prune last batch");
+    assert_eq!(last.new_prune_floor, 2);
+    assert!(!last.more_remaining);
 
     let err = adapter
         .read_event_page(
             &ReplayPageRequest {
                 volume_id: 1,
                 after_version: 0,
-                target_version: 1,
+                target_version: 2,
                 max_batches: 16,
                 max_response_bytes: 1024 * 1024,
             },
@@ -1197,7 +1584,7 @@ async fn in_memory_stub_exercises_all_shared_metadata_ports() {
         err,
         SharedMetadataError::RebootstrapRequired {
             local_version: 0,
-            retained_floor: 1,
+            retained_floor: 2,
             ..
         }
     ));
@@ -1330,7 +1717,7 @@ fn port_traits_define_no_default_method_bodies() {
         "expected every port trait to be scanned, saw {traits}"
     );
     assert!(
-        methods >= 28,
+        methods >= 30,
         "expected every port method to be scanned, saw {methods}"
     );
 }
