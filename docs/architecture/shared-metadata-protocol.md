@@ -1,0 +1,259 @@
+# Backend-Neutral Shared Metadata Protocol
+
+> **Status:** Canonical protocol contract for SFS-1034. Records the
+> per-operation invariants for `crates/studiofs-meta/src/shared_metadata/`,
+> maps every port method to the current PostgreSQL implementation, answers all
+> open questions from [pg-metadata-inventory.md §5.3](./pg-metadata-inventory.md#53-open-questions-for-sfs-1034),
+> and defines the primitive requirements for non-SQL backends. See
+> [ADR 0019](../adr/0019-backend-neutral-shared-metadata-protocol.md) for the
+> design rationale.
+
+## 1. Local-First Boundary
+
+Mounted foreground metadata operations **never** invoke any `shared_metadata`
+port. Local `redb` serves all foreground reads and writes. Shared metadata
+ports are invoked only from:
+
+- background workers (`pg-meta-poll`, `pg-meta-chkpt`, `pg-meta-notify`,
+  `pg-lock-notify`, `pg-lock-renew`, and their future backend-neutral
+  replacements);
+- volume bootstrap (`discover`) and explicit `sync_metadata` / `flush_metadata`;
+- CLI admin and maintenance commands (`init`, `destroy`, `dump`/`load`,
+  `upgrade`, `compatibility`, `umeta`, `volume-settings`, `snapshot`,
+  `janitor`, `status`).
+
+## 2. Per-Operation Invariants
+
+Every remote-facing port method accepts `&RemoteCallContext` (`deadline` +
+`CancellationToken`), returns `SharedMetadataFuture<'a, T>`, has **no default
+method body**, and redacts all backend diagnostics through
+`RedactedBackendMessage` (no DSNs, URIs, passwords, tokens, or S3 keys in
+`Debug`, `Display`, or logs).
+
+| Port & Method | Atomicity | CAS / Fencing | Monotonicity & Ordering | Durability Point | Deadline & Cancellation | Idempotency Key | Reconnect / Failure Behavior |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `SharedVolumeBootstrapPort::resolve_volume` | Single consistent read of volume + `format_info`. | Read-only; validates volume identity & format version. | N/A (immutable `volume_uuid`). | Remote read; caller validates `FormatInfo`. | Bounded by `ctx.deadline` & `ctx.cancel`. | Pure read (idempotent). | Retryable on `Unavailable` / `DeadlineExceeded`. |
+| `SharedVolumeBootstrapPort::read_volume_protocol` | Single consistent read of policy record. | Returns `None` for pre-policy volumes; fail-closed on unknown fields. | `policy.epoch` is monotonic. | Remote read. | Bounded by `ctx`. | Pure read (idempotent). | Mandatory re-read after reconnect before publish/replay (ADR 0018). |
+| `SharedVolumeBootstrapPort::read_compatible_checkpoint` | Single consistent read of head, prune floor, and newest compatible checkpoint. | Filters by `[min_format..=max_format]`, `[min_schema..=max_schema]`, excluding rejected tuples; cut must be in `[prune_floor, head]`. | Prefers highest `checkpoint_version`, then newest `(format, schema)`. | Remote read; caller verifies SHA-256 and envelope before local import. | Bounded by `ctx`. | Pure read (idempotent). | `NeedCompatibleCheckpoint` if no compatible cut covers `prune_floor`. |
+| `SharedEventLogPort::publish_event_batch` | **One atomic multi-record commit**: fence check, receipt check, head bump(s), event append(s), trash authority CAS + receipt insert, ACL projection (if used), payload reachability + `PAYLOAD_PUBLICATION_FENCED` check + GC enqueue, optional watermark advance. | `PublicationFence` (format, write requirement, policy epoch, live session lease + fencing token) checked atomically with version bump; `PAYLOAD_PUBLICATION_FENCED` rejects `delete_pending` objects. | Dense, strictly monotonic per-volume `batch_version` (`+1` per batch); `(batch_version, seq_id)` order; single `client_id` per batch. | Local `redb` synced before remote call; remote commit is the durability point; change notification emitted **only after commit**. | Bounded by `ctx`; cancellation after server commit does not undo commit (self-replay/receipt reconciles). | `retained_publication_digest` (SHA-256) returns prior `last_batch_version` with `deduplicated = true`; ordinary batches are at-least-once and reconciled by self-replay. | On `PolicyEpochStale` / `SessionFenceLost`: refresh session & policy, retry once; on `Unavailable`: keep local journal pending. |
+| `SharedEventLogPort::read_head_state` | Consistent snapshot of head, checkpoint freshness, prune floor, and policy. | Read-only. | `head_version`, `checkpoint_version`, `event_log_prune_floor` are monotonic. | Remote read. | Bounded by `ctx`. | Pure read (idempotent). | Retryable on `Unavailable` / `DeadlineExceeded`. |
+| `SharedEventLogPort::read_event_page` | Coordinated with event-log pruning (snapshot/lock consistency between `prune_floor` check and page read). | Cursor `< prune_floor` returns `RebootstrapRequired`; structural gap or empty window `< target` returns `ReplayGap`. | Strict `(batch_version ASC, seq_id ASC)`; never splits a `batch_version`; bounded by `max_batches` and `max_response_bytes`. | Remote read; caller commits local `redb` + cursor atomically after full page decode. | Bounded by `ctx`. | Pure read (idempotent). | On `RebootstrapRequired`: import compatible checkpoint preserving local overlay; on `Unavailable`: stay `local-ready` degraded. |
+| `SharedCheckpointPort::claim_checkpoint_lease` | Atomic single-flight lease upsert/takeover. | Only succeeds if unheld, held by same `owner`, or expired on server clock. | `fencing_token` increments on takeover/expiry; unchanged on live same-owner renewal. | Server-side lease commit. | Bounded by `ctx`. | Safe retry for same `owner`. | `Ok(None)` when another owner holds a live lease; caller defers without duplicating build. |
+| `SharedCheckpointPort::release_checkpoint_lease` | Atomic conditional release. | Matches `owner` and `fencing_token`. | N/A. | Server-side lease expiry. | Bounded by `ctx`. | Idempotent. | Best-effort on cancellation; expired lease still fenced by token. |
+| `SharedCheckpointPort::publish_checkpoint` | Atomic lease check + checkpoint upsert. | Requires live `LeaseToken` (`owner` + `fencing_token` + unexpired on server clock) and matching `metadata_format_version`. | `checkpoint_version` strictly advances (unless `format_info` was empty); `publication_generation` increments monotonically. | Server-side checkpoint commit; SHA-256 verified. | Bounded by `ctx`. | Retry returns `CasConflict` if already published at `>= checkpoint_version`. | `LeaseLost` if lease expired or taken over. |
+| `SharedCheckpointPort::prune_event_log` | Atomic per-batch-group delete + floor advance, serialized against concurrent pruners and coordinated with replay readers. | `MaintenanceFence` (epoch, maintenance capabilities, schema guards) checked server-side; refuses pruning past active snapshot sources. | `new_prune_floor = max(old, min(checkpoint_version, snapshot_source_floor))` (monotonic non-regression); deletes only complete `batch_version` groups. | Server-side commit. | Bounded by `ctx`. | Idempotent; bounded to `max_batches` per call. | `MaintenanceFenced` fails closed; contention yields retryable defer. |
+| `SharedSessionPort::register_session` | Atomic session insert. | Uses server clock for `heartbeat_at` and `lease_expires_at`. | Initial `fencing_token = 1`. | Server-side commit. | Bounded by `ctx`. | Unique `session_id` per process; conflict is rejected. | Retryable on `Unavailable`. |
+| `SharedSessionPort::renew_session` | Atomic conditional update. | Matches `(session_id, owner, fencing_token)`. | Increments `fencing_token` if previously expired on server clock; `policy_epoch` only moves forward (`max`). | Server-side commit. | Bounded by `ctx`. | Caller updates cached `SessionLease` on return. | `LeaseLost` triggers re-registration or read-only fallback. |
+| `SharedSessionPort::close_session` | Atomic lease invalidation. | Matches `(session_id, owner)`. | Increments `fencing_token` and expires lease immediately on server clock. | Server-side commit. | Bounded by `ctx`. | Idempotent. | Fences any in-flight publications carrying the old token. |
+| `SharedSessionPort::list_sessions` | Consistent read of volume sessions. | Evaluates `active` on server clock. | N/A. | Remote read. | Bounded by `ctx`. | Pure read. | Used by cutover/Activate to report sessions that will be fenced. |
+| `SharedSessionPort::prune_expired_sessions` | Bounded delete rechecking expiry on latest row. | Preserves concurrently renewed sessions. | Oldest expired first, capped by `max_sessions`. | Server-side commit. | Bounded by `ctx`. | Idempotent. | Best-effort background hygiene. |
+| `SharedFileLockPort::{read,acquire,renew,release}_file_lock` | Single-inode atomic lease check/update + post-commit lock notification hint. | Shared vs exclusive compatibility; `renew` requires `owner` + `expected_generation`. | `generation` increments monotonically on ownership/mode transitions. | Server-side commit; notification only after commit. | Bounded by `ctx`. | `release` returns `NotHeld` if absent. | Extraction owned by SFS-1037; reconnect triggers lock cache safety refresh. |
+| `SharedChangeNotificationPort::subscribe` / `next_notification` | Best-effort push stream. | None (hints only; never authoritative). | At-least-once, coalescable; no ordering guarantee. | Non-durable hint. | Bounded by `ctx`. | Coalescable. | On disconnect/reconnect, MUST emit `ChangeNotificationKind::Reconnected` so caller runs a safety poll refresh. |
+| `SharedAllocatorPort::reserve_client_slot` | Atomic counter increment. | Volume-scoped. | Strictly monotonic, never reused. | Server-side commit before local `redb` persistence. | Bounded by `ctx`. | Non-idempotent (minting a fresh slot is safe if unpersisted). | Unavailability keeps fresh client read-only (`degraded`). |
+| `SharedAllocatorPort::reserve_allocator_namespaces` | Atomic pair reservation (`+2`). | Distinct 24-bit namespaces (`1..=0x00ff_ffff`). | Strictly monotonic, never reused. | Server-side commit before local `redb` persistence. | Bounded by `ctx`. | Non-idempotent (unused namespace gap is safe). | Unavailability leaves client `allocator-pending`. |
+| `SharedAllocatorPort::advance_payload_upload_watermark` | Atomic upsert with `GREATEST`. | Server-side non-regression & non-delete guards. | `acked_through` strictly non-decreasing per namespace; never deleted. | Server-side commit. | Bounded by `ctx`. | Idempotent (`max(old, new)`). | Retryable on `Unavailable`. |
+| `SharedVolumeSettingsPort::read_volume_settings` | Consistent read. | Fails closed with `UpgradeRequired` on unknown fields. | `revision` monotonic. | Remote read. | Bounded by `ctx`. | Pure read. | Retryable on `Unavailable`. |
+| `SharedVolumeSettingsPort::compare_and_set_volume_settings` | Atomic revision CAS + `volume_settings` update + head bump + `MetaEvent::SetVolumeSettings` append + post-commit notify. | `PublicationFence` + `expected_revision` CAS + `ensure_publishable` check. | `revision = expected_revision + 1`; assigns monotonic `batch_version`. | Server-side commit; notify after commit. | Bounded by `ctx`. | Stale retry returns `RevisionConflict { current }`. | Caller re-reads and retries on `RevisionConflict`. |
+| `SharedVolumeSettingsPort::update_shared_s3_settings` | Atomic `format_info` update (and optional `VolumeSettings` CAS + event + notify when `trash_days` is `Some`). | `PublicationFence` + `expected_uuid` verification. | S3-only emits **no** event/notify; `trash_days` advances `revision` and `head_version`. | Server-side commit. | Bounded by `ctx`. | Idempotent for S3-only fields. | Mounted clients pick up S3 changes via poll refresh (see §4). |
+
+### Maintenance Ports (Not Duplicated)
+
+Destructive Snapshot v2 and Janitor GC operations remain on their existing
+ports and are part of the same shared metadata protocol:
+
+- `crates/studiofs-meta/src/snapshot_ports.rs`: `SnapshotJobStore`,
+  `SnapshotCleanupStore`, `SnapshotMountStore`, `SnapshotPolicyStore`,
+  `SnapshotSourceReader`, `UploadedFragmentLedger`.
+- `crates/studiofs-meta/src/janitor.rs`: `JanitorMetadataSession` (global
+  janitor lock, schema guard probe, eligibility checks, deletion claims &
+  settlement, sweep checkpoints).
+
+Both surfaces must generalize off `MetadataBackend::Postgres` enum checks to
+`MetadataBackend::is_shared_remote()` and enforce `MaintenanceFence` on every
+destructive mutation.
+
+---
+
+## 3. Mapping to Current PostgreSQL Implementation
+
+Every method in `shared_metadata::ports` maps directly onto existing
+background/bootstrap/CLI PostgreSQL code in `crates/studiofs-meta/src/pg_engine/`,
+confirming that the PostgreSQL adapter can implement all ports with **zero**
+foreground round trips and while preserving the 14-statement publication budget.
+
+| Port Method | Current PostgreSQL Implementation (`crates/studiofs-meta/src/pg_engine/`) |
+| --- | --- |
+| `SharedVolumeBootstrapPort::resolve_volume` | `pg_engine.rs` (`read_shared_volume_format_info`), `sql.rs` (`SELECT_BOOTSTRAP_CHECKPOINT_DESCRIPTOR`) |
+| `SharedVolumeBootstrapPort::read_volume_protocol` | `volume_protocol.rs` (`read_volume_protocol`, `read_volume_policy_and_head`), `sql.rs` (`SELECT_METADATA_REPLAY_STATE`) |
+| `SharedVolumeBootstrapPort::read_compatible_checkpoint` | `metadata_io.rs` (`read_compatible_checkpoint`), `sql.rs` (`SELECT_COMPATIBLE_CHECKPOINT_DESCRIPTOR`, `CHECKPOINT_ENCODINGS_AVAILABLE`) |
+| `SharedEventLogPort::publish_event_batch` | `metadata_io.rs` (`PgMetaEngine::push_event_log_batch_locked`, `push_projected_event_log_batch_locked`), `sql.rs` (`STAMP_AND_BUMP_METADATA_VERSION`, `STAMP_AND_LOCK_RETAINED_PUBLICATION`, `BUMP_METADATA_VERSION`, `INSERT_EVENT_LOG_BATCH`), `retained.rs` (`apply_retained_authority`), `snapshot_reachability.rs` (`apply_object_lifetime_changes`), `pg_notify` (`metadata_io.rs:1109`) |
+| `SharedEventLogPort::read_head_state` | `metadata_sync.rs` (`PgMetaEngine::sync_metadata_with_source`), `sql.rs` (`SELECT_METADATA_HEAD_AND_COMPATIBLE_CHECKPOINT_VERSION`, `SELECT_CHECKPOINT_FRESHNESS`, `SELECT_METADATA_REPLAY_STATE`) |
+| `SharedEventLogPort::read_event_page` | `metadata_io.rs` (`query_foreign_event_page`), called from `metadata_sync.rs`, `sql.rs` (`ACQUIRE_METADATA_REPLAY_ADVISORY_LOCK`, `SELECT_METADATA_REPLAY_STATE`, `SELECT_FOREIGN_EVENT_ROWS`) |
+| `SharedCheckpointPort::claim_checkpoint_lease` | `checkpoint_coordinator.rs` (`try_claim_checkpoint_lease`), `sql.rs` (`CLAIM_BOOTSTRAP_CHECKPOINT_LEASE`) |
+| `SharedCheckpointPort::release_checkpoint_lease` | `checkpoint_coordinator.rs` (`release_checkpoint_lease`), `sql.rs` (`RELEASE_BOOTSTRAP_CHECKPOINT_LEASE`) |
+| `SharedCheckpointPort::publish_checkpoint` | `checkpoint_coordinator.rs` (`publish_checkpoint_for_cut`), `sql.rs` (`UPSERT_FENCED_METADATA_CHECKPOINT`, `INSERT_CHECKPOINT_ENCODING`, `DELETE_SUPERSEDED_CHECKPOINT_ENCODINGS`) |
+| `SharedCheckpointPort::prune_event_log` | `event_log_pruning.rs` (`PgMetaEngine::run_event_log_prune_once`), `sql.rs` (`TRY_EVENT_LOG_PRUNE_ADVISORY_LOCK`, `SELECT_EVENT_LOG_PRUNE_STATE`, `SELECT_EVENT_LOG_SOURCE_PRUNE_FLOOR`, `DELETE_EVENT_LOG_PRUNE_BATCH`, `UPDATE_EVENT_LOG_PRUNE_STATE`), `volume_protocol.rs` (`fence_maintenance`) |
+| `SharedSessionPort::register_session` | `client_sessions.rs` (`REGISTER`, `SessionOwner::heartbeat` first registration; `PublicationSession::begin` for short-lived CLI writers) |
+| `SharedSessionPort::renew_session` | `client_sessions.rs` (`RENEW`, `SessionOwner::heartbeat` / `heartbeat_on_pool`, `PublicationSession::renew`) |
+| `SharedSessionPort::close_session` | `client_sessions.rs` (`CLOSE_OWNER`, `DELETE_SHORT_LIVED`, `SessionOwner::close` / `close_on_pool`, `PublicationSession::finish`) |
+| `SharedSessionPort::list_sessions` | `client_sessions.rs` (`read_client_sessions`) |
+| `SharedSessionPort::prune_expired_sessions` | `client_sessions.rs` (`PRUNE_EXPIRED`, `prune_expired_client_sessions`) |
+| `SharedFileLockPort::{read,acquire,renew,release}_file_lock` | `engine_core.rs` (`MetaEngineCore` impl: `current_file_lock_lease`, `acquire_file_lock_lease`, `renew_file_lock_lease`, `release_file_lock_lease`; `pg_notify` on `studiofs_lock_vol_<vol>`), `lock_leases.rs`, `sql.rs` (`SELECT_FILE_LOCK_LEASE`) |
+| `SharedChangeNotificationPort::subscribe` | `metadata_notify.rs` (`LISTEN studiofs_meta_vol_<vol>`), `lock_workers.rs` (`LISTEN studiofs_lock_vol_<vol>`) |
+| `SharedAllocatorPort::reserve_client_slot` | `inode_allocator.rs` (`reserve_global_client_slot`, `counters.next_client_slot`) |
+| `SharedAllocatorPort::reserve_allocator_namespaces` | `inode_allocator.rs` (`mint_allocator_state`, `counters.next_allocator_namespace` via `PG_NEXT_ALLOCATOR_NAMESPACE_COUNTER` in `pg_engine.rs`) |
+| `SharedAllocatorPort::advance_payload_upload_watermark` | `snapshot_reachability.rs` (`publish_pending_payload_watermark`, `report_quiescent_payload_upload_watermark` / `snapshot_payload_upload_watermarks` upsert) |
+| `SharedVolumeSettingsPort::read_volume_settings` | `volume_settings.rs` (`MetaVolumeSettings::volume_settings` impl on `PgMetaEngine`) |
+| `SharedVolumeSettingsPort::compare_and_set_volume_settings` | `volume_settings.rs` (`update_volume_settings_in_tx`, `set_shared_trash_days`, `set_shared_logical_quota_bytes`, `set_shared_compression`) |
+| `SharedVolumeSettingsPort::update_shared_s3_settings` | `volume_settings.rs` (`update_shared_s3_settings`) |
+
+---
+
+## 4. `SharedS3CredentialsObserver` and Diagnostic Generalization
+
+### 4.1 Driving `SharedS3CredentialsObserver` from Poll Refresh
+
+An S3-only `update_shared_s3_settings` (`studiofs umeta`) updates shared
+`FormatInfo` without appending a metadata event or emitting a change
+notification. The backend-neutral poll worker preserves this exact contract:
+
+1. After a successful metadata sync cycle, the background poll worker calls
+   `SharedVolumeBootstrapPort::resolve_volume` (or reads the refreshed
+   `FormatInfo` from the shared backend).
+2. If `endpoint`, `bucket`, `region`, `access_key`, or `secret_key` changed
+   relative to the local `redb` `FormatInfo`, it persists the updated
+   `FormatInfo` into local `redb`.
+3. Only **after** the local `redb` commit succeeds, and only when the
+   `(access_key, secret_key)` pair changed, it invokes the registered
+   `SharedS3CredentialsObserver(&access_key, &secret_key)` so the mounted
+   session's foreground S3 credential holder rotates live credentials without
+   remounting.
+
+### 4.2 Generalizing `PgSync*` Diagnostics Without Breaking Contracts
+
+Existing IPC payloads, `studiofs status`, and
+`crates/studiofs/tests/architecture_vocabulary_test.rs` pin the type names and
+serialized representations of `PgSyncLifecycle`, `PgSyncStatus`,
+`PgSyncFailure`, `PgSyncDiagnostics`, and `PgSyncWriteAuthorityReason`.
+
+`crates/studiofs-meta/src/shared_metadata/diagnostics.rs` introduces
+backend-neutral type aliases (`SharedSyncLifecycle`, `SharedSyncStatus`,
+`SharedSyncFailure`, `SharedSyncDiagnostics`,
+`SharedSyncWriteAuthorityReason`) pointing at those types. New replication
+coordinator code (SFS-1035+) and future adapters use the `SharedSync*` aliases
+while keeping wire serialization, IPC status output, and vocabulary tests 100%
+backward compatible.
+
+---
+
+## 5. Answers to Open Questions (`pg-metadata-inventory.md` §5.3)
+
+1. **Capability & schema-component parameterization:**
+   Keep the ADR 0018 capability sets (`read`, `write`, `maintain`) and wire
+   formats of `volume_protocol` and `client_sessions` unchanged. Parameterize
+   only the backend-specific `schema_components` list via
+   `compat::shared_schema_components(backend)` (used by
+   `ClientCapabilities::for_backend(backend)` and
+   `VolumeRequirements::baseline_for(backend)`). PostgreSQL continues to
+   require `POSTGRES_PAYLOAD_GC_SCHEMA` (`payload_gc = 2`); a non-SQL backend
+   supplies its own schema component identities (or empty list until it defines
+   versioned backend components). `ClientCapabilities::current()` and
+   `VolumeRequirements::baseline()` remain PostgreSQL-compatible defaults for
+   0.2.5 callers.
+
+2. **Fencing semantics on non-SQL backends:**
+   Server-side fencing is **mandatory** and cannot be weakened to client-side
+   trust. On a non-SQL backend (e.g., Redis/Kvrocks), each fenced operation
+   maps to an atomic server-side script/CAS:
+   - `publish_event_batch`: one atomic script verifies format version,
+     `write_requirement`, `policy_epoch`, live session lease + `fencing_token`,
+     and `delete_pending` payload fence, checks any `retained_publication_digest`,
+     increments head version, appends the batch, and updates side-effect state.
+     Failures return typed `SharedMetadataError::PublicationFenced(...)`.
+   - `prune_event_log` and destructive maintenance (`JanitorMetadataSession`,
+     `SnapshotCleanupStore`): atomic script checks `MaintenanceFence`
+     (`policy_epoch`, required capabilities, snapshot source retention floor)
+     and fails closed with `SharedMetadataError::MaintenanceFenced(...)`.
+   - `advance_payload_upload_watermark`: atomic `max(existing, new)` script
+     with no delete operation exposed on the port.
+   - If a backend cannot provide `ServerSidePublicationFencing` or
+     `ServerSideMaintenanceFencing`, `SharedBackendProfile::require` fails
+     closed with `SharedMetadataError::UnsupportedCapability`.
+
+3. **Dump/load portability:**
+   Yes. Dump/load remains a backend-neutral logical format (`FormatInfo`,
+   `VolumeProtocol`, `ServingCheckpoint`, ordered `MetaEvent` batches, and
+   allocator/slot counters) implemented via a future `SharedMetadataAdminPort`
+   so a volume dumped from PostgreSQL can be inspected or restored without
+   exposing SQL table layouts to `crates/studiofs/src/cli/dump_load.rs`.
+
+4. **Encryption key table (`volume_crypto_keys`):**
+   `SharedMetadataAdminPort::init_volume` carries active volume key-material
+   persistence explicitly as part of volume provisioning, while runtime
+   continues to read active encryption metadata from `FormatInfo`. Non-SQL
+   backends must store key material under the same transport-encryption
+   contract (`docs/transport-encryption-contract.md`, TLS-protected backend
+   link, never logged or exposed in `Debug`).
+
+5. **ACL mirroring (`acl_rules`):**
+   `acl_rules` is a PostgreSQL-only projection maintained inside the PostgreSQL
+   adapter's `publish_event_batch` implementation for backward compatibility
+   with existing PostgreSQL schema/startup checks (`startup_schema.rs`).
+   Foreground reads serve ACLs from local `redb` (populated via `MetaEvent::SetAclRule`
+   / `RemoveAclRule` and serving checkpoints), so non-SQL backends do **not**
+   need a separate mirrored `acl_rules` store.
+
+6. **14-statement publication budget across trait boundaries:**
+   Confirmed. `SharedEventLogPort::publish_event_batch` is a single
+   coarse-grained call carrying `Vec<EncodedEventBatch>`, `PublicationFence`,
+   optional `retained_publication_digest`, and optional `PayloadUploadWatermark`.
+   The PostgreSQL adapter executes the entire publication inside one pooled
+   transaction using `STAMP_AND_BUMP_METADATA_VERSION`, preserving the exact
+   14-statement budget verified by
+   `tools/test_successor/check_publication_statements.py`.
+
+7. **Layout gate updates:**
+   SFS-1034 moves no `pg_engine/` files, so `pg_engine_test_layout.rs` stays
+   untouched in this issue. When SFS-1035 and SFS-1037 extract backend-neutral
+   modules (`checkpoint_freshness.rs`, `local_state.rs`, `remote_apply.rs`,
+   replication flush/sync, lock workers) out of `pg_engine/`, they will update
+   `crates/studiofs-meta/tests/pg_engine_test_layout.rs` in lockstep.
+
+---
+
+## 6. Primitive Requirements for Non-SQL Backends
+
+Without committing to specific Redis/Kvrocks key layouts or data structures,
+any non-SQL adapter implementing these ports must provide the following
+primitives (declared via `SharedBackendProfile`):
+
+1. **Atomic multi-record scripted CAS (`AtomicMultiRecordPublication` + `ServerSidePublicationFencing`):**
+   Ability to atomically validate `PublicationFence`, check an idempotency
+   receipt, increment the per-volume head version, append ordered event rows,
+   and update retained-trash authority + payload reachability/watermark state
+   in one indivisible server-side execution.
+2. **Server-side maintenance fencing (`ServerSideMaintenanceFencing`):**
+   Ability to atomically validate `MaintenanceFence` and retention guards
+   (snapshot source floor, active mount/cleanup leases) before deleting events,
+   checkpoints, or claiming payload deletions.
+3. **Dense monotonic per-volume versioning (`MonotonicPerVolumeVersion`):**
+   Strictly sequential `batch_version` allocation (`+1` per batch) with
+   deterministic within-batch ordering `(batch_version, seq_id)` and bounded
+   range reads by `(after_version, target_version]` that never split a batch.
+4. **Server-clock TTL leases with monotonic fencing tokens (`LeaseTtlWithFencingTokens`):**
+   Client sessions, checkpoint leases, and snapshot leases must expire on the
+   **backend's** clock (never trusting client clocks) and increment a monotonic
+   `fencing_token` on expiry, takeover, or close.
+5. **Cross-client file-lock leases (`CrossClientFileLocks`):**
+   Per-inode shared/exclusive lease state with server-clock expiry and
+   monotonic `generation` counter.
+6. **Monotonic counters and non-regressing watermarks (`MonotonicCountersAndWatermarks`):**
+   Never-reused client-slot and paired allocator-namespace counters, plus
+   monotonic `max(old, new)` payload upload watermarks that cannot regress or
+   be deleted.
+7. **Best-effort change notifications with reconnect detection (`ChangeNotification`):**
+   Optional push hint stream (pub/sub or keyspace watch) that emits
+   `ChangeNotificationKind::Reconnected` on every stream reconnect so callers
+   perform a mandatory safety poll refresh. If a backend omits this primitive,
+   `SharedBackendProfile::require(ChangeNotification, ...)` fails closed and
+   callers fall back explicitly to bounded polling.

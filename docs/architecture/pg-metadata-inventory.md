@@ -231,6 +231,8 @@ adapters
 
 ### 5.3 Open Questions for SFS-1034
 
+> **Resolved in SFS-1034:** See [shared-metadata-protocol.md §5](./shared-metadata-protocol.md#5-answers-to-open-questions-pg-metadata-inventorymd-53) and [ADR 0019](../adr/0019-backend-neutral-shared-metadata-protocol.md).
+
 1. **Capability & schema-component parameterization:** How should `ClientCapabilities::current()` and `VolumeRequirements::baseline()` in `compat.rs` represent backend-specific schema components (replacing the hardcoded `POSTGRES_PAYLOAD_GC_SCHEMA`) without breaking 0.2.5 wire compatibility for `volume_protocol` and `client_sessions`?
 2. **Fencing semantics on non-SQL backends:** PostgreSQL enforces `EVENT_PUBLICATION_FENCE_SQL`, `MAINTENANCE_FENCE_SQL`, `snapshot_payload_upload_watermarks` non-regression/non-delete guards, and snapshot-source prune guards via server-side triggers inside multi-table transactions. Which of these become atomic Lua/scripted CAS primitives in Redis/Kvrocks, and which require explicit port-level error variants?
 3. **Dump/load portability:** `cli/dump_load.rs` currently serializes `metadata_state_*` columns and `event_log` rows directly. Should dump/load remain a backend-neutral logical format (`FormatInfo`, `VolumeProtocol`, `ServingCheckpoint`, ordered `MetaEvent` batches, counters) implemented via `SharedMetadataAdminPort`?

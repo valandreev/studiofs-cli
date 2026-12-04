@@ -1,0 +1,180 @@
+# Backend-Neutral Shared Metadata Protocol And Capability Contracts
+
+Status: Accepted (SFS-1034). Builds on the PostgreSQL metadata inventory in
+[pg-metadata-inventory.md](../architecture/pg-metadata-inventory.md) (SFS-1033)
+and the version/capability model in
+[ADR 0018](0018-version-identities-and-capability-model.md). Detailed
+per-operation invariants, PostgreSQL adapter mappings, and answers to the
+inventory open questions live in
+[shared-metadata-protocol.md](../architecture/shared-metadata-protocol.md).
+
+## Context
+
+StudioFS uses local `redb` as the foreground serving view for mounted
+filesystem operations, while a shared metadata backend supplies bootstrap
+checkpoints, ordered event replication, monotonic allocators, client session
+leases, cross-client file locks, and maintenance coordination. Today that
+shared backend is PostgreSQL (`crates/studiofs-meta/src/pg_engine/`), and
+PostgreSQL assumptions leak across crate boundaries:
+
+- `MetadataBackend::Postgres` is checked directly in `lib.rs`, `engine.rs`,
+  `redb_engine*`, `janitor.rs`, and `crates/studiofs/src/cli/*`.
+- `compat.rs` hardcodes `POSTGRES_PAYLOAD_GC_SCHEMA` in capability evaluation.
+- Replication orchestration, checkpoint coordination, event-log pruning,
+  session heartbeats, and `VolumeSettings` CAS are coupled to `tokio_postgres`
+  transactions, advisory locks, and `LISTEN`/`NOTIFY`.
+
+Adding a non-SQL shared metadata backend (such as Redis/Kvrocks in 0.2.7+)
+without a large refactor requires a typed, backend-neutral protocol boundary
+that preserves every existing consistency, fencing, and performance invariant
+— including the local-first foreground guarantee and PostgreSQL's 14-statement
+publication budget.
+
+## Decision
+
+### 1. Layering and ownership
+
+The shared metadata subsystem follows the workspace dependency direction:
+
+```text
+domain <- ports <- application <- adapters
+```
+
+- **Domain** (`schema`, `events`, `snapshot`, `trash`, `allocator_state`,
+  `version`, `compat`, `volume_protocol`, `client_sessions`, and the pure
+  replication/projection logic): backend-neutral data models and rules.
+- **Ports** (`crates/studiofs-meta/src/shared_metadata/`, plus the existing
+  [`snapshot_ports.rs`](../../crates/studiofs-meta/src/snapshot_ports.rs) and
+  [`janitor.rs`](../../crates/studiofs-meta/src/janitor.rs) maintenance seams):
+  typed, backend-neutral traits, errors, and backend primitive descriptors.
+- **Application** (future `ReplicatedMetaEngine` in SFS-1035 and lock/notify
+  workers in SFS-1037): owns local `RedbMetaEngine`, local replay cursor,
+  overlay conflict resolution, flush backlog, checkpoint freshness policy, and
+  background worker lifecycle; talks to remote state only through ports.
+- **Adapters** (`pg_engine` today; future Redis/Kvrocks adapter): implement
+  the ports using backend-specific transport, storage, and server-side guards.
+
+### 2. Coarse-grained atomic domain ports instead of a generic KV/transaction API
+
+Ports are defined at **domain-operation granularity**, not as generic
+`begin_tx` / `get` / `put` / `advisory_lock` primitives:
+
+- `SharedEventLogPort::publish_event_batch` is **one coarse-grained atomic
+  call**. In a single atomic server-side step it checks the `PublicationFence`
+  (format version, write requirement, policy epoch, live session lease +
+  fencing token), checks any `retained_publication_digest` idempotency receipt,
+  advances the dense monotonic per-volume head version, appends the
+  single-client event batch(es), co-commits side effects (retained trash
+  authority CAS + receipt insert, ACL projection where applicable, payload
+  reachability / `PAYLOAD_PUBLICATION_FENCED` check + GC candidate enqueue,
+  optional monotonic payload upload watermark), and emits a post-commit change
+  notification hint.
+- Keeping publication as one call preserves PostgreSQL's 14-statement
+  publication budget (`tools/test_successor/check_publication_statements.py`)
+  and allows a non-SQL backend to execute the entire step as one atomic
+  scripted CAS without exposing SQL transactions or advisory locks.
+- The other ports follow the same domain granularity:
+  `SharedVolumeBootstrapPort`, `SharedCheckpointPort`, `SharedSessionPort`,
+  `SharedFileLockPort`, `SharedChangeNotificationPort`, `SharedAllocatorPort`,
+  and `SharedVolumeSettingsPort`.
+- Destructive Snapshot v2 and Janitor GC operations stay on their existing
+  port surfaces (`crate::snapshot_ports::*` and
+  `crate::janitor::JanitorMetadataSession`) rather than being duplicated; they
+  are part of the same shared metadata protocol and must generalize off
+  PG-only `MetadataBackend::Postgres` checks to `MetadataBackend::is_shared_remote()`.
+
+### 3. Asynchronous boxed-future port signatures with explicit deadlines
+
+All remote-facing port methods return
+`SharedMetadataFuture<'a, T> = Pin<Box<dyn Future<Output = SharedMetadataResult<T>> + Send + 'a>>`
+and accept `&'a RemoteCallContext` (monotonic `deadline: Instant` plus
+cooperative `cancel: CancellationToken`):
+
+- Mirrors the established `SnapshotPortFuture<'a, T>` convention in
+  `crates/studiofs-meta/src/snapshot_ports.rs`.
+- Keeps every port object-safe (`Arc<dyn ...>`) without adding `async_trait` or
+  any new workspace dependency.
+- Matches how `PgMetaEngine` already drives `tokio_postgres` on its dedicated
+  `PgRemoteRuntime` and how CLI admin commands and future async Redis/Kvrocks
+  clients execute remote I/O, avoiding nested `block_on` traps.
+- Makes bounded execution and cooperative shutdown first-class at the trait
+  boundary.
+
+### 4. No default trait method bodies
+
+No trait in `crates/studiofs-meta/src/shared_metadata/ports.rs` may provide a
+default method body. Safety-sensitive guarantees (publication fencing,
+maintenance fencing, lease verification, monotonic allocation, and replay-floor
+coordination) must never degrade silently to a no-op when an adapter forgets to
+override a method. This rule is enforced by a compile-time stub implementor and
+a source-scan unit test in `shared_metadata/tests.rs`.
+
+### 5. Fail-closed backend primitive profile, reusing ADR 0018 for protocol capabilities
+
+`SharedBackendProfile` describes **only** the low-level storage and
+coordination primitives an adapter provides (`AtomicMultiRecordPublication`,
+`ServerSidePublicationFencing`, `ServerSideMaintenanceFencing`,
+`MonotonicPerVolumeVersion`, `ChangeNotification`, `LeaseTtlWithFencingTokens`,
+`CrossClientFileLocks`, `MonotonicCountersAndWatermarks`). Callers check
+`profile.require(...)`, which fails closed with
+`SharedMetadataError::UnsupportedCapability`.
+
+Protocol-level read, write, and maintenance capabilities remain owned
+exclusively by ADR 0018 (`crate::compat::ClientCapabilities`,
+`VolumeRequirements`, `VolumeProtocol`, `client_sessions`, and publication /
+maintenance fencing). No parallel version or capability model is introduced.
+Backend-specific schema components are parameterized through
+`crate::compat::shared_schema_components(backend)` (paired with
+`ClientCapabilities::for_backend` and `VolumeRequirements::baseline_for`) so
+PostgreSQL retains `payload_gc` while a non-SQL backend declares its own
+components without breaking 0.2.5 wire compatibility.
+
+### 6. Local-first invariant preserved
+
+Mounted foreground metadata reads and writes (`lookup`, `getattr`, `readdir`,
+`create`, `write`, `rename`, `unlink`, `fsync`, `flush`, `release`) **never**
+call `shared_metadata` ports. Local `redb` remains the sole foreground serving
+view. Shared metadata ports are called exclusively from:
+
+1. background replication, checkpoint, session-heartbeat, lock, and
+   notification workers;
+2. `discover` / bootstrap and explicit `sync_metadata` / `flush_metadata`;
+3. CLI admin and maintenance commands (`init`, `destroy`, `dump`/`load`,
+   `upgrade`, `compatibility`, `umeta`, `volume-settings`, `snapshot`,
+   `janitor`, `status`).
+
+### 7. Typed, redacted errors and backend-neutral diagnostic aliases
+
+`SharedMetadataError` provides explicit variants for CAS conflicts, publication
+and maintenance fencing, lost leases, replay gaps, checkpoint rebootstrap,
+idempotent duplicates, unsupported backend primitives, oversized events,
+deadlines, cancellation, transient unavailability, and integrity failures, with
+`is_retryable()` and lossless mapping into `crate::MetaError`. Arbitrary
+backend text crosses the seam only through `RedactedBackendMessage`, which
+strips DSNs, URIs, query strings, and credential tokens from both `Debug` and
+`Display`.
+
+For synchronization diagnostics, `shared_metadata::diagnostics` provides
+backend-neutral type aliases (`SharedSyncLifecycle`, `SharedSyncStatus`,
+`SharedSyncFailure`, `SharedSyncDiagnostics`,
+`SharedSyncWriteAuthorityReason`) over the existing `PgSync*` types without
+renaming them, preserving existing IPC, CLI status, and
+`architecture_vocabulary_test.rs` contracts.
+
+## Consequences
+
+- **No foreground regression:** Local `redb` serving and offline write
+  authority are untouched; PostgreSQL implements the new ports in SFS-1035 and
+  SFS-1037 without adding remote round trips or exceeding the 14-statement
+  publication budget.
+- **No consistency weakening for non-SQL backends:** A Redis/Kvrocks adapter
+  cannot weaken publication fencing, maintenance fencing, idempotent trash
+  receipts, or monotonic watermarks; any missing primitive fails closed.
+- **Zero new dependencies and zero wire drift:** Reuses existing domain types
+  (`FormatInfo`, `MetaEvent`, `VolumeProtocol`, `VolumeSettings`,
+  `ClientSession`, `BootstrapCheckpointDescriptor`, `FileLockLease`) and
+  `tokio_util::sync::CancellationToken`.
+- **Phased extraction:** SFS-1034 establishes the contracts and backend
+  parameterization; SFS-1035 extracts the replication coordinator; SFS-1037
+  extracts file locks, leases, and change notifications; CLI admin ports
+  follow without breaking existing 0.2.5 clients.
