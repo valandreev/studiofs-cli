@@ -166,6 +166,10 @@ impl PgMetaEngine {
                                             .fetch_add(1, Ordering::Relaxed);
                                         let changed = engine_arc
                                             .sync_metadata_with_source(MetadataSyncSource::Notify)?;
+                                        #[cfg(test)]
+                                        engine_arc
+                                            .metadata_notify_syncs_completed
+                                            .fetch_add(1, Ordering::Release);
                                         if changed {
                                             engine_arc.metadata_invalidation_notify.notify_one();
                                         }

@@ -680,6 +680,7 @@ fn unit_pg_engine_from_local(local: Arc<RedbMetaEngine>) -> PgMetaEngine {
         snapshot_import_after_active_open_capture_hook: Mutex::new(None),
         catch_up_fault_hook: Mutex::new(None),
         allocator_bootstrap_hook: Mutex::new(None),
+        metadata_notify_syncs_completed: AtomicU64::new(0),
         self_weak: OnceLock::new(),
         lock_workers_enabled: false,
         lock_worker_start_lock: Mutex::new(()),

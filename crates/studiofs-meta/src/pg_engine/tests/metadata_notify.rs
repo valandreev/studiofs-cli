@@ -216,27 +216,21 @@ fn wait_for_metadata_listener(dsn: &str, channel: &str, engine: &PgMetaEngine) {
     );
 
     // Send one probe so no leftover readiness notification can count as publication.
-    // The listener counts a NOTIFY before running its sync, so also wait for that
-    // probe-triggered sync to finish: otherwise it could import a later publication
+    // The listener counts a NOTIFY before running its sync, so wait for the
+    // probe-triggered sync itself to complete. The listener handles messages
+    // sequentially after its post-LISTEN sync, so this also proves that earlier
+    // sync finished and no sync is in flight that could import a later publication
     // and mask whether the publication's own NOTIFY drove catch-up.
-    let diagnostics = engine.metadata_invalidation_diagnostics();
-    let before = diagnostics.notifications_received;
-    let last_sync_before = diagnostics.last_successful_sync_unix_ms.unwrap_or(0);
-    // Ensure any sync that completes after the probe records a strictly later timestamp.
-    assert!(
-        wait_until(Duration::from_secs(1), || {
-            PgMetaEngine::now_millis() > last_sync_before
-        }),
-        "wall clock must advance past the last recorded metadata sync"
-    );
+    let syncs_before = engine
+        .metadata_notify_syncs_completed
+        .load(Ordering::Acquire);
     send_pg_notify(dsn, channel, "ready");
     assert!(
         wait_until(Duration::from_secs(10), || {
-            let diagnostics = engine.metadata_invalidation_diagnostics();
-            diagnostics.notifications_received > before
-                && diagnostics
-                    .last_successful_sync_unix_ms
-                    .is_some_and(|last_sync| last_sync > last_sync_before)
+            engine
+                .metadata_notify_syncs_completed
+                .load(Ordering::Acquire)
+                > syncs_before
         }),
         "metadata listener should consume its readiness probe and finish its sync for {channel}; diagnostics={:?}",
         engine.metadata_invalidation_diagnostics()
