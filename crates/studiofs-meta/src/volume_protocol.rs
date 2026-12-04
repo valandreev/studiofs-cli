@@ -261,6 +261,28 @@ impl VolumeProtocol {
         crate::compat::evaluate(client, &volume, local)
     }
 
+    /// Returns [`UpgradeRequiredReason::WriteRequirementNewer`] when this
+    /// policy requires a write level above [`SHARED_WRITE_REQUIREMENT`].
+    #[must_use]
+    pub const fn publication_write_requirement_refusal(&self) -> Option<UpgradeRequiredReason> {
+        if self.write_requirement > SHARED_WRITE_REQUIREMENT.current {
+            Some(UpgradeRequiredReason::WriteRequirementNewer {
+                found: self.write_requirement,
+                supported: SHARED_WRITE_REQUIREMENT.current,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Formats the report reason string when publication is refused due to
+    /// `write_requirement`, or returns `None` when this binary can publish.
+    #[must_use]
+    pub fn write_requirement_refusal_detail(&self) -> Option<String> {
+        self.publication_write_requirement_refusal()
+            .map(|_| format!("write_requirement_newer ({})", self.write_requirement))
+    }
+
     /// Returns a refusal for a read or write operation against this policy.
     pub fn check_operations(
         &self,
@@ -271,17 +293,10 @@ impl VolumeProtocol {
     ) -> crate::MetaResult<()> {
         use crate::{MetaError, UpgradeRequiredReason};
         self.validate()?;
-        for &operation in operations {
-            if operation == crate::compat::Operation::Publication
-                && self.write_requirement > SHARED_WRITE_REQUIREMENT.current
-            {
-                return Err(MetaError::UpgradeRequired {
-                    reason: UpgradeRequiredReason::WriteRequirementNewer {
-                        found: self.write_requirement,
-                        supported: SHARED_WRITE_REQUIREMENT.current,
-                    },
-                });
-            }
+        if operations.contains(&crate::compat::Operation::Publication)
+            && let Some(reason) = self.publication_write_requirement_refusal()
+        {
+            return Err(MetaError::UpgradeRequired { reason });
         }
         let decision = self.compatibility_decision(
             &ClientCapabilities::current(),
@@ -1574,6 +1589,28 @@ mod tests {
                 .all(|b| matches!(b, CutoverBlocker::InvalidTransition(_))),
             "{:?}",
             report.blockers
+        );
+    }
+
+    #[test]
+    fn publication_write_requirement_refusal_and_detail_match_threshold() {
+        let mut policy = VolumeProtocol::baseline();
+        policy.write_requirement = SHARED_WRITE_REQUIREMENT.current;
+        assert_eq!(policy.publication_write_requirement_refusal(), None);
+        assert_eq!(policy.write_requirement_refusal_detail(), None);
+
+        let newer = SHARED_WRITE_REQUIREMENT.current + 1;
+        policy.write_requirement = newer;
+        assert_eq!(
+            policy.publication_write_requirement_refusal(),
+            Some(UpgradeRequiredReason::WriteRequirementNewer {
+                found: newer,
+                supported: SHARED_WRITE_REQUIREMENT.current,
+            })
+        );
+        assert_eq!(
+            policy.write_requirement_refusal_detail(),
+            Some(format!("write_requirement_newer ({newer})"))
         );
     }
 }

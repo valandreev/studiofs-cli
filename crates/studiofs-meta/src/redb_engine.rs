@@ -1294,10 +1294,10 @@ impl RedbMetaEngine {
         engine.refresh_scratch_index()?;
         if !format_upgrade {
             engine.ensure_dentry_by_inode_indexes()?;
-            // A PostgreSQL-backed cache defers an unacknowledged retained child purge.
-            let replicated = persisted_format.as_ref().is_some_and(|format| {
-                format.metadata.backend == crate::schema::MetadataBackend::Postgres
-            });
+            // A shared-remote-backed cache defers an unacknowledged retained child purge.
+            let replicated = persisted_format
+                .as_ref()
+                .is_some_and(|format| format.metadata.backend.is_shared_remote());
             let _ = engine.recover_undo_logs_guarded(replicated)?;
         }
 

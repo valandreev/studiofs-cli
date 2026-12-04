@@ -190,7 +190,7 @@ impl BootstrapCheckpointDescriptor {
             });
         };
         if format_info.uuid != self.volume_uuid
-            || format_info.metadata.backend != MetadataBackend::Postgres
+            || !format_info.metadata.backend.is_shared_remote()
             || postgres.volume_id != self.volume_id
         {
             return Err(MetaError::InvalidCheckpointDescriptor {

@@ -1787,6 +1787,18 @@ pub enum MetadataBackend {
     Postgres,
 }
 
+impl MetadataBackend {
+    /// Returns `true` when this backend replicates shared remote metadata
+    /// rather than operating solely on the local embedded `redb` store.
+    #[must_use]
+    pub const fn is_shared_remote(self) -> bool {
+        match self {
+            Self::RedbLocal => false,
+            Self::Postgres => true,
+        }
+    }
+}
+
 /// Connection details for remote metadata object store.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2659,5 +2671,11 @@ mod tests {
         assert!(!debug.contains(secret_key));
         assert!(!debug.contains(dsn));
         assert!(debug.contains("***"));
+    }
+
+    #[test]
+    fn metadata_backend_is_shared_remote_matches_variant_semantics() {
+        assert!(!MetadataBackend::RedbLocal.is_shared_remote());
+        assert!(MetadataBackend::Postgres.is_shared_remote());
     }
 }

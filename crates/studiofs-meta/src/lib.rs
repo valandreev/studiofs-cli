@@ -39,6 +39,8 @@ pub mod read_only;
 pub mod redb_engine;
 /// Internal on-disk metadata schema and replication model types.
 pub mod schema;
+/// Backend-neutral shared metadata protocol ports (SFS-1034).
+pub mod shared_metadata;
 /// PostgreSQL-authoritative Snapshot v2 domain contracts.
 pub mod snapshot;
 /// Backend-agnostic Snapshot v2 application ports.
@@ -306,38 +308,40 @@ pub fn open_meta_engine_with_options(
 ) -> MetaResult<Arc<dyn MetaEngine>> {
     let path = path.as_ref();
     match RedbMetaEngine::read_format_info_readonly(path) {
-        Ok(info) if info.metadata.backend == MetadataBackend::Postgres => {
-            ensure_supported_format_version(&info)?;
-            let pg = PgMetaEngine::open_with_options(
-                path,
-                PgOpenOptions {
-                    background_poll: options.background_poll,
-                    fresh_client: options.fresh_client,
-                    pg_pool_size: options.pg_pool_size,
-                    defer_remote_startup_probes: options.defer_remote_startup_probes,
-                },
-            )?;
-            let pg_info = pg.get_format_info()?;
-            ensure_supported_format_version(&pg_info)?;
-            if pg_info.metadata.backend != MetadataBackend::Postgres {
-                return Err(MetaError::Storage(
-                    "metadata backend switched during PgMetaEngine open".to_string(),
-                ));
+        Ok(info) => match info.metadata.backend {
+            MetadataBackend::Postgres => {
+                ensure_supported_format_version(&info)?;
+                let pg = PgMetaEngine::open_with_options(
+                    path,
+                    PgOpenOptions {
+                        background_poll: options.background_poll,
+                        fresh_client: options.fresh_client,
+                        pg_pool_size: options.pg_pool_size,
+                        defer_remote_startup_probes: options.defer_remote_startup_probes,
+                    },
+                )?;
+                let pg_info = pg.get_format_info()?;
+                ensure_supported_format_version(&pg_info)?;
+                if pg_info.metadata.backend != MetadataBackend::Postgres {
+                    return Err(MetaError::Storage(
+                        "metadata backend switched during PgMetaEngine open".to_string(),
+                    ));
+                }
+                Ok(pg)
             }
-            Ok(pg)
-        }
-        Ok(info) => {
-            ensure_supported_format_version(&info)?;
-            let redb = RedbMetaEngine::open(path)?;
-            let redb_info = redb.get_format_info()?;
-            ensure_supported_format_version(&redb_info)?;
-            if redb_info.metadata.backend != info.metadata.backend {
-                return Err(MetaError::Storage(
-                    "metadata backend switched during RedbMetaEngine open".to_string(),
-                ));
+            MetadataBackend::RedbLocal => {
+                ensure_supported_format_version(&info)?;
+                let redb = RedbMetaEngine::open(path)?;
+                let redb_info = redb.get_format_info()?;
+                ensure_supported_format_version(&redb_info)?;
+                if redb_info.metadata.backend != info.metadata.backend {
+                    return Err(MetaError::Storage(
+                        "metadata backend switched during RedbMetaEngine open".to_string(),
+                    ));
+                }
+                Ok(Arc::new(redb))
             }
-            Ok(Arc::new(redb))
-        }
+        },
         Err(MetaError::NotFormatted) => {
             let redb = RedbMetaEngine::open(path)?;
             Ok(Arc::new(redb))
@@ -364,26 +368,30 @@ pub fn open_meta_engine_with_options(
                 let redb = RedbMetaEngine::open(path)?;
                 let info = redb.get_format_info()?;
                 ensure_supported_format_version(&info)?;
-                if info.metadata.backend == MetadataBackend::Postgres {
-                    mark_unclean_pg_local_graph(&redb)?;
+                match info.metadata.backend {
+                    MetadataBackend::Postgres => mark_unclean_pg_local_graph(&redb)?,
+                    MetadataBackend::RedbLocal => {}
                 }
                 info
                 // redb dropped here — releases file lock
             };
-            if info.metadata.backend == MetadataBackend::Postgres {
-                let pg = PgMetaEngine::open_with_options(
-                    path,
-                    PgOpenOptions {
-                        background_poll: options.background_poll,
-                        fresh_client: options.fresh_client,
-                        pg_pool_size: options.pg_pool_size,
-                        defer_remote_startup_probes: options.defer_remote_startup_probes,
-                    },
-                )?;
-                Ok(pg)
-            } else {
-                let redb = RedbMetaEngine::open(path)?;
-                Ok(Arc::new(redb))
+            match info.metadata.backend {
+                MetadataBackend::Postgres => {
+                    let pg = PgMetaEngine::open_with_options(
+                        path,
+                        PgOpenOptions {
+                            background_poll: options.background_poll,
+                            fresh_client: options.fresh_client,
+                            pg_pool_size: options.pg_pool_size,
+                            defer_remote_startup_probes: options.defer_remote_startup_probes,
+                        },
+                    )?;
+                    Ok(pg)
+                }
+                MetadataBackend::RedbLocal => {
+                    let redb = RedbMetaEngine::open(path)?;
+                    Ok(Arc::new(redb))
+                }
             }
         }
         Err(err) => Err(err),

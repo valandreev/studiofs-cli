@@ -18,7 +18,7 @@ use studiofs_meta::pg_engine::migrations::{
     Migration, RecordedComponent, registered_schema_status,
 };
 use studiofs_meta::pg_engine::{collect_cutover_shared_state, read_client_sessions};
-use studiofs_meta::schema::{CURRENT_FORMAT_VERSION, FormatInfo};
+use studiofs_meta::schema::{CURRENT_FORMAT_VERSION, FormatInfo, MetadataBackend};
 use studiofs_meta::version::{LOCAL_METADATA_LAYOUT, SHARED_WRITE_REQUIREMENT};
 use studiofs_meta::volume_protocol::{
     CutoverLocalState, ProtocolRejection, VolumeProtocol, missing_capabilities_for_session,
@@ -224,6 +224,7 @@ fn volume_refusal(local: &LocalFacts, shared: &SharedFacts) -> Option<VolumeRefu
 /// prefers a candidate that allows bootstrap.
 fn decide(
     client: &ClientCapabilities,
+    backend: MetadataBackend,
     policy: &VolumeProtocol,
     format: u16,
     checkpoints: &[CheckpointDescriptor],
@@ -234,7 +235,7 @@ fn decide(
             client,
             VolumeRequirements {
                 format,
-                ..VolumeRequirements::baseline()
+                ..VolumeRequirements::baseline_for(backend)
             },
             checkpoint,
             local,
@@ -273,11 +274,12 @@ pub(crate) fn format_report(
     };
     // A client that publishes below the policy's write requirement is fenced, even
     // though the capability evaluator does not know that rule.
-    let write_newer = effective.write_requirement > SHARED_WRITE_REQUIREMENT.current;
+    let write_refusal = effective.write_requirement_refusal_detail();
     let refusal = volume_refusal(local, shared);
     let decision = match (&refusal, shared.shared_format) {
         (None, Some(format)) => Some(decide(
             client,
+            local.format.metadata.backend,
             effective,
             format,
             checkpoints,
@@ -293,12 +295,13 @@ pub(crate) fn format_report(
             if let Some(refusal) = decision.refusal(operation) {
                 let detail = format!("{} ({})", refusal.reason.as_str(), refusal.subject);
                 blocked.push((operation, detail, refusal.reason.action()));
-            } else if operation == Operation::Publication && write_newer {
-                let detail = format!("write_requirement_newer ({})", effective.write_requirement);
+            } else if operation == Operation::Publication
+                && let Some(detail) = &write_refusal
+            {
                 // Same upgrade action as a missing write capability.
                 blocked.push((
                     operation,
-                    detail,
+                    detail.clone(),
                     ReasonCode::WriteCapabilityMissing.action(),
                 ));
             }
@@ -313,19 +316,13 @@ pub(crate) fn format_report(
             add_action(&mut actions, refusal.action);
             (refusal.overall, Some(refusal.reason.clone()))
         }
-        (None, Some(decision)) => match (&decision.reason, write_newer) {
+        (None, Some(decision)) => match (&decision.reason, &write_refusal) {
             (Some(refusal), _) => (
                 decision.compatibility.as_str(),
                 Some(format!("{} ({})", refusal.reason.as_str(), refusal.subject)),
             ),
-            (None, true) => (
-                Compatibility::CompatibleRo.as_str(),
-                Some(format!(
-                    "write_requirement_newer ({})",
-                    effective.write_requirement
-                )),
-            ),
-            (None, false) => (decision.compatibility.as_str(), None),
+            (None, Some(detail)) => (Compatibility::CompatibleRo.as_str(), Some(detail.clone())),
+            (None, None) => (decision.compatibility.as_str(), None),
         },
         (None, None) => ("unknown", None),
     };
@@ -507,7 +504,7 @@ impl CompatibilityArgs {
                     super::init::with_postgres_client(&pg.url, |client| async move {
                         let shared = read_shared_facts(&client, pg.volume_id, false).await?;
                         Ok(format_report(
-                            &ClientCapabilities::current(),
+                            &ClientCapabilities::for_backend(local.format.metadata.backend),
                             env!("STUDIOFS_BUILD_VERSION"),
                             local,
                             &shared,
@@ -556,6 +553,7 @@ mod tests {
         )
         .expect("format info");
         format.format_version = format_version;
+        format.metadata.backend = MetadataBackend::Postgres;
         format.metadata.postgres = Some(PostgresConfig {
             url: "postgres://studiofs:DSNPASSWORD@127.0.0.1:5432/db".to_owned(),
             volume_id: 1,

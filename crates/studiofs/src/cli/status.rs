@@ -991,7 +991,7 @@ pub fn run(
     println!("\nCompatibility (local only)");
     println!("──────────────────────────");
     for line in compatibility::format_local_status(
-        &ClientCapabilities::current(),
+        &ClientCapabilities::for_backend(format_info.metadata.backend),
         name,
         format_info.format_version,
         local_compatibility.unpublished_events,
