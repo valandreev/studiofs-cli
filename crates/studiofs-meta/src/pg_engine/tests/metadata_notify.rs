@@ -216,18 +216,30 @@ fn wait_for_metadata_listener(dsn: &str, channel: &str, engine: &PgMetaEngine) {
     );
 
     // Send one probe so no leftover readiness notification can count as publication.
-    let before = engine
-        .metadata_invalidation_diagnostics()
-        .notifications_received;
+    // The listener counts a NOTIFY before running its sync, so also wait for that
+    // probe-triggered sync to finish: otherwise it could import a later publication
+    // and mask whether the publication's own NOTIFY drove catch-up.
+    let diagnostics = engine.metadata_invalidation_diagnostics();
+    let before = diagnostics.notifications_received;
+    let last_sync_before = diagnostics.last_successful_sync_unix_ms.unwrap_or(0);
+    // Ensure any sync that completes after the probe records a strictly later timestamp.
+    assert!(
+        wait_until(Duration::from_secs(1), || {
+            PgMetaEngine::now_millis() > last_sync_before
+        }),
+        "wall clock must advance past the last recorded metadata sync"
+    );
     send_pg_notify(dsn, channel, "ready");
     assert!(
         wait_until(Duration::from_secs(10), || {
-            engine
-                .metadata_invalidation_diagnostics()
-                .notifications_received
-                > before
+            let diagnostics = engine.metadata_invalidation_diagnostics();
+            diagnostics.notifications_received > before
+                && diagnostics
+                    .last_successful_sync_unix_ms
+                    .is_some_and(|last_sync| last_sync > last_sync_before)
         }),
-        "metadata listener should consume its readiness probe for {channel}"
+        "metadata listener should consume its readiness probe and finish its sync for {channel}; diagnostics={:?}",
+        engine.metadata_invalidation_diagnostics()
     );
 }
 
@@ -350,7 +362,13 @@ fn test_pg_fallback_poll_discovers_remote_change_without_notify() {
     ];
     let volume_id = volume.volume_id;
     run_async(with_pg_test_client(&dsn, |mut client| async move {
-        let row = client
+        // Bump the head and insert its rows in one transaction so the peer never
+        // observes a head version whose batch is not yet committed.
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| MetaError::Storage(format!("begin silent batch: {}", pg_err(e))))?;
+        let row = tx
             .query_one(
                 "UPDATE metadata_state SET version = version + 1 WHERE vol = $1 RETURNING version",
                 &[&volume_id],
@@ -360,14 +378,17 @@ fn test_pg_fallback_poll_discovers_remote_change_without_notify() {
                 MetaError::Storage(format!("bump metadata_state version: {}", pg_err(e)))
             })?;
         let next_version: i64 = row.get(0);
-        insert_encoded_event_batch(
-            &mut client,
+        insert_encoded_event_rows(
+            &tx,
             volume_id,
             next_version,
             "silent-peer-no-notify",
             &silent_events,
         )
         .await?;
+        tx.commit()
+            .await
+            .map_err(|e| MetaError::Storage(format!("commit silent batch: {}", pg_err(e))))?;
         Ok(())
     }))
     .expect("insert silent remote event batch without pg_notify");

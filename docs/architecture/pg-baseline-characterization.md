@@ -14,8 +14,9 @@ this gate.
 All PostgreSQL-only tests below are executed by the baseline runners using
 isolated per-test schemas (`IsolatedPgSchema` / `PgTestSchema`) against a
 disposable `postgres:18-alpine` container. Combined PostgreSQL + S3 tests are
-listed separately as environment-gated and are covered by the CI S3/PostgreSQL
-gate rather than the PG-only baseline runner.
+listed separately as environment-gated and are not run by the PG-only baseline
+runner. The CI S3/PostgreSQL gate (`.github/workflows/linux.yml`) runs only a
+selected subset of them; the rest remain manual.
 
 | Category | Test Name(s) / Filter | File |
 | --- | --- | --- |
@@ -44,10 +45,10 @@ The following live-PG tests also require a configured S3/RustFS endpoint
 (`STUDIOFS_S3_*`) or mounted FUSE/WinFSP driver and are therefore not executed
 by `tools/pg-baseline/`:
 
-- `crates/studiofs/tests/destroy_test.rs` (4 ignored tests)
-- `crates/studiofs/tests/dump_load_test.rs` (5 ignored tests)
-- `crates/studiofs/tests/snapshot_cli_test.rs` (5 ignored tests)
-- `crates/studiofs/tests/detached_mount_test.rs` (1 ignored test)
+- `crates/studiofs/tests/destroy_test.rs` (4 ignored tests; CI runs 3, `destroy_full_refuses_active_local_metadata_before_deleting_remote_state` is manual)
+- `crates/studiofs/tests/dump_load_test.rs` (5 ignored tests; all 5 run in CI)
+- `crates/studiofs/tests/snapshot_cli_test.rs` (5 ignored tests; manual, not selected by CI)
+- `crates/studiofs/tests/detached_mount_test.rs` (1 ignored test; manual, not selected by CI)
 - `crates/studiofs/src/cli/janitor.rs` and `crates/studiofs/src/cli/janitor/tests/adversarial_live*.rs` (12 ignored tests)
 
 ## Characterization Tests Added in SFS-1033

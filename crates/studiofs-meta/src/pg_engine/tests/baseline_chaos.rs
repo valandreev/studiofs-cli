@@ -279,8 +279,10 @@ fn pg_aborted_publish_transaction_preserves_cursor_and_retries_cleanly() {
         .flush_metadata()
         .expect_err("flush must fail when PostgreSQL aborts the publish transaction");
     assert!(
-        !matches!(abort_err, MetaError::EntryNotFound { .. }),
-        "unexpected error variant for aborted publish: {abort_err:?}"
+        matches!(&abort_err, MetaError::Storage(message)
+            if message.contains("sfs1033 injected serialization abort")
+                && message.contains("sqlstate=40001")),
+        "aborted publish must surface the injected 40001 serialization abort, got: {abort_err:?}"
     );
     assert_eq!(
         a.local_version.load(Ordering::SeqCst),
