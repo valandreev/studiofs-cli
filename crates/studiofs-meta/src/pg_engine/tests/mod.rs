@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 use studiofs_test_support::IsolatedPgSchema;
 use uuid::Uuid;
 
+mod baseline_benchmark;
+mod baseline_chaos;
 mod checkpoint_scalability;
 mod client_session_leases;
 mod event_log_pruning;
@@ -245,6 +247,61 @@ fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     cond()
 }
 
+async fn with_pg_test_client<T, F, Fut>(dsn: &str, f: F) -> Result<T, MetaError>
+where
+    F: FnOnce(tokio_postgres::Client) -> Fut,
+    Fut: std::future::Future<Output = Result<T, MetaError>>,
+{
+    let (client, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+        .await
+        .map_err(|e| MetaError::Storage(e.to_string()))?;
+    let conn_task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let result = f(client).await;
+    conn_task.abort();
+    let _ = conn_task.await;
+    result
+}
+
+fn assert_pg_backend_termination(dsn: &str, rows: Vec<tokio_postgres::Row>) {
+    assert!(
+        !rows.is_empty(),
+        "expected matching PostgreSQL backends to terminate"
+    );
+    let pids: Vec<i32> = rows
+        .iter()
+        .map(|row| {
+            let pid = row.get(0);
+            assert!(
+                row.get::<_, bool>(1),
+                "failed to terminate PostgreSQL backend {pid}"
+            );
+            pid
+        })
+        .collect();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            run_async(with_pg_test_client(dsn, |client| {
+                let pids = &pids;
+                async move {
+                    client
+                        .query_one(
+                            "SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE pid = ANY($1))",
+                            &[pids],
+                        )
+                        .await
+                        .map(|row| row.get(0))
+                        .map_err(|e| MetaError::Storage(pg_err(e)))
+                }
+            }))
+            .expect("check terminated PostgreSQL backends")
+        }),
+        "terminated PostgreSQL backends must disappear from pg_stat_activity: {pids:?}"
+    );
+}
+
 fn wait_visible(engine: &PgMetaEngine, parent: Ino, name: &[u8], timeout: Duration) -> bool {
     wait_until(timeout, || {
         let _ = engine.sync_metadata();
@@ -421,7 +478,22 @@ async fn insert_encoded_event_batch(
         .transaction()
         .await
         .map_err(|error| MetaError::Storage(error.to_string()))?;
-    let session = crate::pg_engine::PublicationSession::begin(&tx, volume_id).await?;
+    insert_encoded_event_rows(&tx, volume_id, batch_version, client_id, events).await?;
+    tx.commit()
+        .await
+        .map_err(|error| MetaError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+/// Insert one encoded event batch inside a caller-owned transaction.
+async fn insert_encoded_event_rows(
+    tx: &tokio_postgres::Transaction<'_>,
+    volume_id: i64,
+    batch_version: i64,
+    client_id: &str,
+    events: &[MetaEvent],
+) -> MetaResult<()> {
+    let session = crate::pg_engine::PublicationSession::begin(tx, volume_id).await?;
     for event in events {
         let payload = encode_event(event)?;
         tx.execute(
@@ -438,10 +510,7 @@ async fn insert_encoded_event_batch(
         .await
         .map_err(|error| MetaError::Storage(error.to_string()))?;
     }
-    session.finish(&tx, volume_id).await?;
-    tx.commit()
-        .await
-        .map_err(|error| MetaError::Storage(error.to_string()))?;
+    session.finish(tx, volume_id).await?;
     Ok(())
 }
 
@@ -611,6 +680,7 @@ fn unit_pg_engine_from_local(local: Arc<RedbMetaEngine>) -> PgMetaEngine {
         snapshot_import_after_active_open_capture_hook: Mutex::new(None),
         catch_up_fault_hook: Mutex::new(None),
         allocator_bootstrap_hook: Mutex::new(None),
+        metadata_notify_syncs_completed: AtomicU64::new(0),
         self_weak: OnceLock::new(),
         lock_workers_enabled: false,
         lock_worker_start_lock: Mutex::new(()),

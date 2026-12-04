@@ -289,6 +289,9 @@ pub struct PgMetaEngine {
     catch_up_fault_hook: Mutex<Option<CatchUpFaultHook>>,
     #[cfg(test)]
     allocator_bootstrap_hook: Mutex<Option<AllocatorBootstrapHook>>,
+    /// Test-only count of NOTIFY-triggered syncs that finished successfully.
+    #[cfg(test)]
+    metadata_notify_syncs_completed: AtomicU64,
     self_weak: OnceLock<Weak<Self>>,
     lock_workers_enabled: bool,
     lock_worker_start_lock: Mutex<()>,
@@ -1836,6 +1839,8 @@ impl PgMetaEngine {
             catch_up_fault_hook: Mutex::new(None),
             #[cfg(test)]
             allocator_bootstrap_hook: Mutex::new(None),
+            #[cfg(test)]
+            metadata_notify_syncs_completed: AtomicU64::new(0),
             self_weak: OnceLock::new(),
             lock_workers_enabled: options.background_poll,
             lock_worker_start_lock: Mutex::new(()),

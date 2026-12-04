@@ -641,3 +641,77 @@ fn sfs623_pg_allocator_invalid_namespace_does_not_commit() {
     assert!(!authority.inode_id_headroom);
     assert!(!authority.object_id_headroom);
 }
+
+#[test]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
+fn sfs623_pg_allocator_watermarks_persist_monotonically_across_reopen() {
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required for this ignored test");
+    let volume = PgTestVolume::new(&dsn, "pg-allocator-watermark-reopen");
+    let dir = studiofs_test_support::workspace_target_tempdir("test-");
+    let path = dir.path().join("meta.redb");
+    seed_local(&path, &volume.format_info());
+
+    let engine = PgMetaEngine::open(&path).expect("open allocator watermark engine");
+    let initial_state = engine
+        .local
+        .read_allocator_state()
+        .expect("read initial allocator state")
+        .expect("initial allocator state");
+    let pg_namespace_after_first_open =
+        pg_counter_value(&dsn, volume.volume_id, "next_allocator_namespace")
+            .expect("pg next_allocator_namespace counter");
+
+    let mut pre_reopen_inodes = Vec::new();
+    let mut pre_reopen_objects = Vec::new();
+    for _ in 0..8 {
+        pre_reopen_inodes.push(engine.next_inode().expect("allocate inode"));
+        pre_reopen_objects.push(engine.next_object_id().expect("allocate object id"));
+    }
+
+    let persisted_after_alloc = engine
+        .local
+        .read_allocator_state()
+        .expect("read allocator state after allocations")
+        .expect("allocator state after allocations");
+    assert_eq!(
+        persisted_after_alloc.inode.namespace(),
+        initial_state.inode.namespace()
+    );
+    assert_eq!(
+        persisted_after_alloc.payload.namespace(),
+        initial_state.payload.namespace()
+    );
+    assert!(
+        persisted_after_alloc.inode.reserved_through() > initial_state.inode.reserved_through(),
+        "inode watermark should advance after allocations"
+    );
+    assert!(
+        persisted_after_alloc.payload.reserved_through() > initial_state.payload.reserved_through(),
+        "payload watermark should advance after allocations"
+    );
+
+    engine.prepare_for_close().expect("prepare close");
+    drop(engine);
+
+    let reopened = PgMetaEngine::open(&path).expect("reopen allocator watermark engine");
+    let pg_namespace_after_reopen =
+        pg_counter_value(&dsn, volume.volume_id, "next_allocator_namespace")
+            .expect("pg next_allocator_namespace counter after reopen");
+    assert_eq!(
+        pg_namespace_after_reopen, pg_namespace_after_first_open,
+        "reopen must reuse persisted allocator namespaces without re-minting in PostgreSQL"
+    );
+
+    let post_reopen_inode = reopened.next_inode().expect("allocate inode after reopen");
+    let post_reopen_object = reopened
+        .next_object_id()
+        .expect("allocate object id after reopen");
+    assert!(
+        post_reopen_inode > *pre_reopen_inodes.last().expect("pre-reopen inode"),
+        "post-reopen inode {post_reopen_inode} must advance past pre-reopen watermark"
+    );
+    assert!(
+        post_reopen_object > *pre_reopen_objects.last().expect("pre-reopen object"),
+        "post-reopen object id {post_reopen_object} must advance past pre-reopen watermark"
+    );
+}

@@ -2076,24 +2076,6 @@ fn checkpoint_coordination_miss_fails_closed_when_freshness_observation_fails() 
     );
 }
 
-pub(super) async fn with_pg_test_client<T, F, Fut>(dsn: &str, f: F) -> Result<T, MetaError>
-where
-    F: FnOnce(tokio_postgres::Client) -> Fut,
-    Fut: std::future::Future<Output = Result<T, MetaError>>,
-{
-    let (client, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
-        .await
-        .map_err(|e| MetaError::Storage(e.to_string()))?;
-    let conn_task = tokio::spawn(async move {
-        let _ = connection.await;
-    });
-
-    let result = f(client).await;
-    conn_task.abort();
-    let _ = conn_task.await;
-    result
-}
-
 fn open_pg_publisher(volume: &PgTestVolume) -> (tempfile::TempDir, Arc<PgMetaEngine>) {
     let dir = studiofs_test_support::workspace_target_tempdir("test-");
     let db = dir.path().join("publisher.redb");
