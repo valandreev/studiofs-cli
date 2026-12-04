@@ -193,6 +193,188 @@ fn test_pg_metadata_notify_listener_releases_engine_after_drop() {
 }
 
 #[test]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
+fn test_pg_metadata_notify_reconnects_after_backend_termination_and_catches_up() {
+    let Some(dsn) = pg_dsn() else {
+        return;
+    };
+
+    let _poll_guard = set_test_env("STUDIOFS_PG_SYNC_POLL_SECS", "3600");
+
+    let dir_a = studiofs_test_support::workspace_target_tempdir("test-");
+    let dir_b = studiofs_test_support::workspace_target_tempdir("test-");
+    let db_a = dir_a.path().join("meta-a.redb");
+    let db_b = dir_b.path().join("meta-b.redb");
+    let volume = PgTestVolume::new(&dsn, "pg-metadata-notify-reconnect");
+    let info = volume.format_info();
+    seed_local(&db_a, &info);
+    seed_local(&db_b, &info);
+
+    let a = PgMetaEngine::open(&db_a).expect("open a");
+    let b = PgMetaEngine::open(&db_b).expect("open b");
+
+    let channel = PgMetaEngine::metadata_notify_channel(volume.volume_id);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            if b.metadata_invalidation_diagnostics().notifications_received > 0 {
+                true
+            } else {
+                send_pg_notify(&dsn, &channel, "ready");
+                false
+            }
+        }),
+        "metadata notify listener must become ready before terminating its backend"
+    );
+
+    let reconnects_before = b.metadata_invalidation_diagnostics().listener_reconnects;
+    let terminated = run_async(async {
+        let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+            .await
+            .map_err(|e| MetaError::Storage(format!("postgres connect failed: {}", pg_err(e))))?;
+        let conn_task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let rows = client
+            .query(
+                "SELECT pg_terminate_backend(pid) \
+                 FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND pid <> pg_backend_pid() \
+                   AND query ILIKE $1",
+                &[&format!("%LISTEN {channel}%")],
+            )
+            .await
+            .map_err(|e| {
+                MetaError::Storage(format!("terminate LISTEN backend failed: {}", pg_err(e)))
+            })?;
+        conn_task.abort();
+        Ok::<usize, MetaError>(rows.len())
+    })
+    .expect("terminate LISTEN backend");
+    assert!(
+        terminated >= 1,
+        "expected at least one LISTEN backend to terminate for channel {channel}"
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            b.metadata_invalidation_diagnostics().listener_reconnects > reconnects_before
+        }),
+        "metadata notify listener should record a reconnect after backend termination; diagnostics={:?}",
+        b.metadata_invalidation_diagnostics()
+    );
+
+    a.create_dir(ROOT_INO, b"after-notify-reconnect", 0, 0, 0o755)
+        .expect("create dir on a");
+    a.flush_metadata().expect("flush a");
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            b.lookup(ROOT_INO, b"after-notify-reconnect").is_ok()
+        }),
+        "reconnected notify listener should wake remote sync without waiting for fallback poll; diagnostics={:?}",
+        b.metadata_invalidation_diagnostics()
+    );
+}
+
+#[test]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
+fn test_pg_fallback_poll_discovers_remote_change_without_notify() {
+    let Some(dsn) = pg_dsn() else {
+        return;
+    };
+
+    let _poll_guard = set_test_env("STUDIOFS_PG_SYNC_POLL_SECS", "1");
+
+    let dir_b = studiofs_test_support::workspace_target_tempdir("test-");
+    let db_b = dir_b.path().join("meta-b.redb");
+    let volume = PgTestVolume::new(&dsn, "pg-metadata-poll-fallback");
+    let info = volume.format_info();
+    seed_local(&db_b, &info);
+
+    let b = PgMetaEngine::open(&db_b).expect("open b");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            b.metadata_invalidation_diagnostics()
+                .last_successful_sync_unix_ms
+                .is_some()
+        }),
+        "peer b should complete initial startup sync before injecting a silent remote batch"
+    );
+
+    let poll_discoveries_before = b
+        .metadata_invalidation_diagnostics()
+        .fallback_poll_discoveries;
+    let notifications_before = b.metadata_invalidation_diagnostics().notifications_received;
+
+    // Insert a foreign event batch directly into PostgreSQL WITHOUT issuing pg_notify,
+    // simulating a missed/dropped notification so discovery must happen via fallback poll.
+    let new_ino = ROOT_INO + 5_000;
+    let dir_attr = InodeAttr::new_dir(new_ino, ROOT_INO, 0, 0, 0o755);
+    let silent_events = vec![
+        MetaEvent::SetAttr { attr: dir_attr },
+        MetaEvent::AddEntry {
+            parent: ROOT_INO,
+            name: b"poll-fallback-dir".to_vec(),
+            entry: DirEntryValue {
+                ino: new_ino,
+                kind: FileType::Directory,
+            },
+        },
+    ];
+    let dsn_for_insert = dsn.clone();
+    let volume_id = volume.volume_id;
+    run_async(async move {
+        let (mut client, connection) =
+            tokio_postgres::connect(&dsn_for_insert, tokio_postgres::NoTls)
+                .await
+                .map_err(|e| {
+                    MetaError::Storage(format!("postgres connect failed: {}", pg_err(e)))
+                })?;
+        let conn_task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let row = client
+            .query_one(
+                "UPDATE metadata_state SET version = version + 1 WHERE vol = $1 RETURNING version",
+                &[&volume_id],
+            )
+            .await
+            .map_err(|e| {
+                MetaError::Storage(format!("bump metadata_state version: {}", pg_err(e)))
+            })?;
+        let next_version: i64 = row.get(0);
+        insert_encoded_event_batch(
+            &mut client,
+            volume_id,
+            next_version,
+            "silent-peer-no-notify",
+            &silent_events,
+        )
+        .await?;
+        conn_task.abort();
+        Ok::<(), MetaError>(())
+    })
+    .expect("insert silent remote event batch without pg_notify");
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            b.lookup(ROOT_INO, b"poll-fallback-dir").is_ok()
+                && b.metadata_invalidation_diagnostics()
+                    .fallback_poll_discoveries
+                    > poll_discoveries_before
+        }),
+        "fallback poll should discover remote change when no NOTIFY is delivered; diagnostics={:?}",
+        b.metadata_invalidation_diagnostics()
+    );
+    assert_eq!(
+        b.metadata_invalidation_diagnostics().notifications_received,
+        notifications_before,
+        "silent remote insert must not have been discovered via LISTEN/NOTIFY"
+    );
+}
+
+#[test]
 fn metadata_notify_channel_is_distinct_from_lock_notify_channel() {
     assert_eq!(
         PgMetaEngine::metadata_notify_channel(7),
