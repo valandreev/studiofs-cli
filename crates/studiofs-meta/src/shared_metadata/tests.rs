@@ -1874,6 +1874,44 @@ fn validate_volume_protocol_undecodable_policy_registers_at_epoch_zero() {
 }
 
 #[test]
+fn validate_volume_protocol_propagates_transient_remote_errors() {
+    use crate::shared_metadata::replication::sessions::{
+        SessionRole, validate_volume_protocol_via_port,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let adapter = InMemorySharedMetadataAdapter::new(SharedBackendProfile::postgres_baseline());
+    let ctx = RemoteCallContext::with_timeout(Duration::from_secs(5), CancellationToken::new());
+    let validate = |error| {
+        adapter.state.lock().unwrap().fail_read_protocol = Some(error);
+        rt.block_on(validate_volume_protocol_via_port(
+            &adapter,
+            adapter.volume_id,
+            SessionRole::Mount,
+            &ctx,
+        ))
+    };
+
+    assert!(matches!(
+        validate(SharedMetadataError::Unavailable {
+            operation: "read_volume_protocol",
+            detail: RedactedBackendMessage::new("backend unavailable"),
+        }),
+        Err(MetaError::RemoteUnavailable(_))
+    ));
+    assert!(matches!(
+        validate(SharedMetadataError::DeadlineExceeded {
+            operation: "read_volume_protocol",
+            detail: RedactedBackendMessage::new("request deadline elapsed"),
+        }),
+        Err(MetaError::Timeout(_))
+    ));
+}
+
+#[test]
 fn client_session_manager_refresh_and_fenced_rotation() {
     use crate::shared_metadata::replication::sessions::{ClientSessionManager, RefreshMode};
     use std::sync::Arc;
@@ -2071,6 +2109,105 @@ fn coordinator_publish_retries_on_session_fence_lost_and_policy_epoch_stale() {
     .expect("publish must recover after single PolicyEpochStale retry");
     assert_eq!(refresh_calls_epoch.load(Ordering::Relaxed), 1);
     assert_eq!(response2.last_batch_version, 2);
+}
+
+#[test]
+fn coordinator_negotiation_refresh_preserves_publication_fence_retry() {
+    use crate::compat::CAP_EVENT_CODEC_V1;
+    use crate::redb_engine::RedbMetaEngine;
+    use crate::shared_metadata::replication::coordinator::publish_projected_event_batches_via_port;
+    use crate::shared_metadata::replication::sessions::{ClientSessionManager, RefreshMode};
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let local = RedbMetaEngine::open(dir.path().join("meta.redb")).unwrap();
+    let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+        SharedBackendProfile::postgres_baseline(),
+    ));
+    let mut narrowed = VolumeProtocol::baseline();
+    narrowed.requirements.read.remove(CAP_EVENT_CODEC_V1);
+    narrowed.requirements.write.remove(CAP_EVENT_CODEC_V1);
+    narrowed
+        .requirements
+        .features
+        .insert(CAP_EVENT_CODEC_V1.to_owned(), FeatureState::Compatible);
+    narrowed.validate().unwrap();
+    let original_epoch = narrowed.epoch;
+    adapter.state.lock().unwrap().policy = Some(narrowed);
+
+    let manager = ClientSessionManager::new();
+    let shutdown = AtomicBool::new(false);
+    let timeout = Duration::from_secs(5);
+    let refresh = |mode: RefreshMode<'_>| {
+        manager.refresh_session(
+            Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+            Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+            adapter.volume_id,
+            timeout,
+            &shutdown,
+            mode,
+            |fut| rt.block_on(fut),
+        )
+    };
+    let initial = refresh(RefreshMode::Publication).unwrap();
+    let refreshed_epochs = RefCell::new(Vec::new());
+    let publish = || {
+        publish_projected_event_batches_via_port(
+            &local,
+            Arc::clone(&adapter) as Arc<dyn SharedEventLogPort>,
+            adapter.volume_id,
+            "client-slot:1",
+            1_000,
+            1024 * 1024,
+            timeout,
+            vec![MetaEvent::RemoveAttr { ino: 7 }],
+            None,
+            &mut None,
+            || Ok(initial.clone()),
+            |stale| {
+                refreshed_epochs.borrow_mut().push(stale.validated_epoch());
+                let renewed = refresh(RefreshMode::ForcePublication(stale))?;
+                if stale.validated_epoch() == initial.validated_epoch() {
+                    // Fence the first refreshed lease so publication needs its own retry.
+                    let mut guard = adapter.state.lock().unwrap();
+                    let (session, _) = guard.sessions.get_mut(&renewed.owner().uuid()).unwrap();
+                    session.fencing_token += 1;
+                }
+                Ok(renewed)
+            },
+            |fut| rt.block_on(fut),
+            |res| res,
+        )
+    };
+
+    assert!(matches!(
+        publish(),
+        Err(MetaError::VolumeProtocolRejected(
+            ProtocolRejection::EventNotRepresentable { .. }
+        ))
+    ));
+    assert!(refreshed_epochs.borrow().is_empty());
+
+    let new_epoch = original_epoch + 1;
+    let mut widened = VolumeProtocol::baseline();
+    widened.epoch = new_epoch;
+    adapter.state.lock().unwrap().policy = Some(widened);
+    let response =
+        publish().expect("publication must recover after negotiation and one fence retry");
+    assert_eq!(response.last_batch_version, 1);
+    assert_eq!(
+        *refreshed_epochs.borrow(),
+        [
+            i64::try_from(original_epoch).unwrap(),
+            i64::try_from(new_epoch).unwrap()
+        ]
+    );
 }
 
 #[test]
