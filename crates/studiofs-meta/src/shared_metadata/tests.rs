@@ -2130,12 +2130,14 @@ fn coordinator_publish_retries_on_session_fence_lost_and_policy_epoch_stale() {
 }
 
 #[test]
-fn coordinator_negotiation_refresh_preserves_publication_fence_retry() {
+fn coordinator_negotiation_validates_session_and_shares_retry_budget() {
     use crate::compat::CAP_EVENT_CODEC_V1;
     use crate::redb_engine::RedbMetaEngine;
     use crate::shared_metadata::replication::coordinator::publish_projected_event_batches_via_port;
-    use crate::shared_metadata::replication::sessions::{ClientSessionManager, RefreshMode};
-    use std::cell::RefCell;
+    use crate::shared_metadata::replication::sessions::{
+        ClientSessionManager, ManagedSessionLease, RefreshMode,
+    };
+    use std::cell::{Cell, RefCell};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -2175,7 +2177,8 @@ fn coordinator_negotiation_refresh_preserves_publication_fence_retry() {
     };
     let initial = refresh(RefreshMode::Publication).unwrap();
     let refreshed_epochs = RefCell::new(Vec::new());
-    let publish = || {
+    let fence_after_refresh = Cell::new(false);
+    let publish = |initial: &ManagedSessionLease| {
         publish_projected_event_batches_via_port(
             &local,
             Arc::clone(&adapter) as Arc<dyn SharedEventLogPort>,
@@ -2191,8 +2194,7 @@ fn coordinator_negotiation_refresh_preserves_publication_fence_retry() {
             |stale| {
                 refreshed_epochs.borrow_mut().push(stale.validated_epoch());
                 let renewed = refresh(RefreshMode::ForcePublication(stale))?;
-                if stale.validated_epoch() == initial.validated_epoch() {
-                    // Fence the first refreshed lease so publication needs its own retry.
+                if fence_after_refresh.replace(false) {
                     let mut guard = adapter.state.lock().unwrap();
                     let (session, _) = guard.sessions.get_mut(&renewed.owner().uuid()).unwrap();
                     session.fencing_token += 1;
@@ -2205,27 +2207,44 @@ fn coordinator_negotiation_refresh_preserves_publication_fence_retry() {
     };
 
     assert!(matches!(
-        publish(),
+        publish(&initial),
         Err(MetaError::VolumeProtocolRejected(
             ProtocolRejection::EventNotRepresentable { .. }
         ))
     ));
     assert!(refreshed_epochs.borrow().is_empty());
 
+    // The original lease still has the current epoch but its token is no longer valid.
+    adapter
+        .state
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut(&initial.owner().uuid())
+        .unwrap()
+        .0
+        .fencing_token += 1;
+    assert!(matches!(
+        publish(&initial),
+        Err(MetaError::VolumeProtocolRejected(
+            ProtocolRejection::EventNotRepresentable { .. }
+        ))
+    ));
+    let original_epoch_i64 = i64::try_from(original_epoch).unwrap();
+    assert_eq!(*refreshed_epochs.borrow(), [original_epoch_i64]);
+    refreshed_epochs.borrow_mut().clear();
+
+    let initial = refresh(RefreshMode::Publication).unwrap();
     let new_epoch = original_epoch + 1;
     let mut widened = VolumeProtocol::baseline();
     widened.epoch = new_epoch;
     adapter.state.lock().unwrap().policy = Some(widened);
-    let response =
-        publish().expect("publication must recover after negotiation and one fence retry");
-    assert_eq!(response.last_batch_version, 1);
-    assert_eq!(
-        *refreshed_epochs.borrow(),
-        [
-            i64::try_from(original_epoch).unwrap(),
-            i64::try_from(new_epoch).unwrap()
-        ]
+    fence_after_refresh.set(true);
+    let error = publish(&initial).expect_err("negotiation already consumed the publication retry");
+    assert!(
+        matches!(error, MetaError::Storage(message) if message == "publication client session is inactive")
     );
+    assert_eq!(*refreshed_epochs.borrow(), [original_epoch_i64]);
 }
 
 #[test]

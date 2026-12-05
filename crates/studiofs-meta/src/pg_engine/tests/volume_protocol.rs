@@ -816,6 +816,30 @@ fn pending_events_stay_unpublished_while_the_policy_cannot_represent_them() {
 
     assert_eq!(pg.command_pool_stats().discarded, discarded);
 
+    let active_sessions = "SELECT count(*) FROM client_sessions
+                           WHERE vol = $1 AND lease_expires_at > clock_timestamp()";
+    assert_eq!(
+        sql_i64(
+            schema.dsn(),
+            "WITH expired AS (
+                UPDATE client_sessions SET lease_expires_at = clock_timestamp() - interval '1 second'
+                WHERE vol = $1 AND lease_expires_at > clock_timestamp() RETURNING 1
+             ) SELECT count(*) FROM expired",
+            vol,
+            None,
+        ),
+        Some(1)
+    );
+    let batch = pg.claim_pending_batch(true).expect("retained batch");
+    assert!(matches!(
+        pg.flush_pending_claimed_batch_with_restore(batch),
+        Err(MetaError::VolumeProtocolRejected(
+            ProtocolRejection::EventNotRepresentable { .. }
+        ))
+    ));
+    assert_eq!(sql_i64(schema.dsn(), active_sessions, vol, None), Some(1));
+    assert_eq!(sql_i64(schema.dsn(), events, vol, None), Some(0));
+
     use crate::trash::MetaVolumeSettings;
     assert!(matches!(
         pg.compare_and_set_trash_days(0, 3),

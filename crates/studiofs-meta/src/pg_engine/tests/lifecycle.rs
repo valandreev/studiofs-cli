@@ -1797,6 +1797,90 @@ fn test_pg_volume_settings_authoritative_cas_converges_two_clients() {
 
 #[test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
+fn volume_settings_port_deadline_bounds_pool_checkout() {
+    use crate::shared_metadata::{
+        PublicationFence, RemoteCallContext, SharedMetadataError, SharedVolumeSettingsPort,
+        VolumeSettingsCasRequest,
+    };
+    use crate::trash::VolumeSettings;
+
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    let volume = PgTestVolume::new(&dsn, "pg-settings-port-checkout-deadline");
+    let bound = Duration::from_secs(5);
+    let pool = Arc::new(PgConnectionPool::new(dsn.as_str().to_owned(), bound, bound, 1).unwrap());
+    run_async(async {
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let holder = tokio::spawn(PgMetaEngine::with_postgres_client_timeout(
+            Arc::clone(&pool),
+            bound,
+            "hold only pool slot",
+            |_| {
+                Box::pin(async move {
+                    held_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    Ok(())
+                })
+            },
+        ));
+        tokio::time::timeout(bound, held_rx).await.unwrap().unwrap();
+
+        let adapter = super::super::shared_adapter::PgSharedMetadataAdapter::new(Arc::clone(&pool));
+        let request = VolumeSettingsCasRequest {
+            volume_id: volume.volume_id,
+            expected_revision: 0,
+            next_settings: VolumeSettings {
+                revision: 1,
+                ..VolumeSettings::default()
+            },
+            client_id: "deadline-client".to_owned(),
+            client_timestamp_ms: 1_000,
+            fence: PublicationFence {
+                expected_format_version: crate::version::SHARED_VOLUME_FORMAT.current,
+                write_requirement: crate::version::SHARED_WRITE_REQUIREMENT.current,
+                policy_epoch: 0,
+                session_id: uuid::Uuid::nil(),
+                session_owner: "deadline-client".to_owned(),
+                session_fencing_token: 0,
+            },
+        };
+        let before = pool.stats();
+        let ctx = RemoteCallContext::with_timeout(Duration::from_millis(100), Default::default());
+        let outcome = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(ctx.deadline) + Duration::from_millis(500),
+            adapter.compare_and_set_volume_settings(&request, &ctx),
+        )
+        .await;
+        let after = pool.stats();
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(bound, holder)
+            .await
+            .unwrap()
+            .unwrap()?;
+        assert_eq!(after.checkout_waits - before.checkout_waits, 1);
+        assert_eq!(after.checkouts, before.checkouts);
+        assert!(
+            matches!(
+                outcome,
+                Ok(Err(SharedMetadataError::DeadlineExceeded { .. }))
+            ),
+            "CAS must return DeadlineExceeded while the pool slot is still held: {outcome:?}"
+        );
+
+        let verify_ctx = RemoteCallContext::with_timeout(bound, Default::default());
+        let settings = adapter
+            .read_volume_settings(volume.volume_id, &verify_ctx)
+            .await
+            .unwrap();
+        assert_eq!(settings.revision, 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
 fn volume_settings_port_cas_conflict_releases_row_lock_before_returning() {
     use crate::shared_metadata::VolumeSettingsCasOutcome;
     use crate::trash::VolumeSettings;
