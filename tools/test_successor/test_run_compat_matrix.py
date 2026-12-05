@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import sys
 import tarfile
 import tempfile
@@ -110,7 +112,7 @@ class WorkspaceRedbTests(unittest.TestCase):
         packages = [
             {"id": "redb4", "name": "redb", "version": "4.4.0"},
             {"id": "redb5", "name": "redb", "version": "5.0.0"},
-        ] + [{"id": name, "name": name, "version": "0.2.6"} for name in edges]
+        ] + [{"id": name, "name": name} for name in edges]
         return {
             "packages": packages,
             "workspace_members": list(edges),
@@ -152,7 +154,6 @@ class WorkspaceRedbTests(unittest.TestCase):
             rcm.workspace_redb(missing)
 
     def test_current_workspace_resolves_one_redb_5(self) -> None:
-        import json
         import subprocess
 
         repo = Path(__file__).resolve().parents[2]
@@ -163,6 +164,55 @@ class WorkspaceRedbTests(unittest.TestCase):
         except (FileNotFoundError, subprocess.CalledProcessError) as error:
             self.skipTest(f"cargo metadata unavailable: {error}")
         self.assertTrue(rcm.workspace_redb(json.loads(raw)).startswith("5."))
+
+
+@unittest.skipIf(sys.version_info < (3, 11), "mixed release mode uses tomllib")
+class MixedPairTests(unittest.TestCase):
+    def test_provenance_uses_the_workspace_manifest_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "Cargo.toml").write_text(
+                '[workspace.package]\nversion = "0.2.17"\n', encoding="utf-8"
+            )
+            baseline = repo / "published" / "bin" / rcm.studiofs_exe_name()
+            candidate = repo / "target" / "debug" / rcm.studiofs_exe_name()
+            for binary, contents in ((baseline, b"published"), (candidate, b"workspace")):
+                binary.parent.mkdir(parents=True)
+                binary.write_bytes(contents)
+            lock = LockedRedbTests.LOCK.encode()
+            build_info = {
+                "source_commit": "baseline-commit",
+                "cargo_lock_sha256": hashlib.sha256(lock).hexdigest(),
+                "binary_sha256": rcm.sha256_file(baseline),
+            }
+            with (
+                mock.patch.object(rcm, "host_key", return_value=("macos", "aarch64")),
+                mock.patch.object(rcm, "ensure_published_binary", return_value=baseline) as fetch,
+                mock.patch.object(rcm, "read_archive_member", return_value=json.dumps(build_info)),
+                mock.patch.object(rcm.subprocess, "run"),
+                mock.patch.object(rcm.subprocess, "check_output", side_effect=[
+                    b"baseline-commit\n", lock, b"{}", b"candidate-commit\n", b"",
+                ]),
+                mock.patch.object(rcm, "workspace_redb", return_value="5.0.0"),
+            ):
+                actual_baseline, provenance = rcm.mixed_pair_inputs(repo)
+            fetch.assert_called_once_with(repo, "v0.2.5", None, False)
+            self.assertEqual(actual_baseline, baseline)
+            self.assertEqual(provenance["candidate_release"], "0.2.17")
+
+    def test_mixed_flags_share_locked_build_requirement(self) -> None:
+        for flag in ("--mixed-baseline-workspace", "--mixed-025-026"):
+            with self.subTest(flag=flag):
+                with (
+                    mock.patch.object(sys, "argv", ["run_compat_matrix.py", flag, "--skip-build"]),
+                    mock.patch.object(rcm, "mixed_pair_inputs") as prepare,
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                    self.assertRaises(SystemExit) as caught,
+                ):
+                    rcm.main()
+                prepare.assert_not_called()
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn("builds the candidate from the current locked workspace", stderr.getvalue())
 
 
 if __name__ == "__main__":

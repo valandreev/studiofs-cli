@@ -480,23 +480,25 @@ or Windows signal-delivery acceptance. See the living
 [SFS-978 plan](exec-plans/SFS-978-adversarial-janitor.md) for exact verified
 coverage and outstanding platform gates.
 
-### SFS-1142 Released 0.2.5 and Workspace 0.2.6 Matrix
+### SFS-1142 Published 0.2.5 and Workspace Release Matrix
 
 Run the same registered scenario in its released-client mode with Python 3.11+
 and a native host with Docker Compose and a supported mount driver.
 
 ```sh
-python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs-1142-matrix --retain always
+python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --run-id sfs-1142-matrix --retain always
 ```
 
 The wrapper verifies the host's published v0.2.5 archive by SHA-256 and
-builds the 0.2.6 candidate with `--locked` as the workspace debug build
-(`target/debug/studiofs`) from a clean commit; the report fails validation
-for a dirty tree. All non-dev `redb` dependencies of the workspace must
-resolve to one 5.x version. Release-profile and packaged-artifact
-verification is covered by SFS-1144, SFS-1145 and SFS-1146, not by this
-matrix. The 0.2.5 client creates and populates the shared volume in the same
-run before 0.2.6 joins. Each mount uses its own cache and metadata database.
+builds the current workspace debug client (`target/debug/studiofs`) with
+`--locked` from a clean commit. The candidate's `client_release` must match
+`[workspace.package].version` in the root `Cargo.toml` and be a 0.2.x release
+newer than 0.2.5. The provenance records the expected release. The report
+rejects dirty and synthetic builds. All non-dev `redb` dependencies of the
+workspace must resolve to one 5.x version. `--mixed-025-026` remains an
+alias. SFS-1144, SFS-1145 and SFS-1146 cover release profiles and packaged
+artifacts. The 0.2.5 client creates and populates the shared volume before
+the workspace client joins. Each mount uses its own cache and metadata database.
 Both clients must pass
 `compatibility` and `upgrade --dry-run` before the first candidate mount
 and after final convergence.
@@ -1210,7 +1212,7 @@ cargo test --locked -p studiofs-e2e --lib large_history_fixture::
 The baseline filter includes `baseline_serving_checkpoint_reencodes_byte_for_byte`
 and `baseline_local_postcard_values_reencode_byte_for_byte`. The focused checks
 use immutable fixtures and include truncated-input rejection. Run the
-[mixed-release matrix](#sfs-1142-released-025-and-workspace-026-matrix) with
+[mixed-release matrix](#sfs-1142-published-025-and-workspace-release-matrix) with
 the candidate build to verify native interoperability.
 
 ### SFS-971 CLI Janitor Budget Regressions

@@ -690,7 +690,7 @@ impl Scenario for MountedForwardCompatMatrix {
     fn definition(&self) -> ScenarioDefinition {
         ScenarioDefinition {
             name: MOUNTED_FORWARD_COMPAT_MATRIX,
-            description: "Mounted compatibility matrix for the synthetic successor and the released 0.2.5 / workspace 0.2.6 pair",
+            description: "Mounted compatibility matrix for the synthetic successor and the published 0.2.5 / workspace release pair",
             requires_studiofs_bin: true,
         }
     }

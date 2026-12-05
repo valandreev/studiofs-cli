@@ -26,7 +26,8 @@ PostgreSQL remains the default and only production backend. Persisted formats, t
 - [x] (2026-12-05) Review round 1 (`81595c15`, `3a2fc911`, `3b0826dd`, plus this docs commit): redacting `Debug` and borrowed restore views; pre-SFS-1039 `init`/`destroy` error wording through `cli::utils::shared_admin_error`/`shared_admin_detail`; `umeta` uses `resolve_shared_metadata_dsn`; removed the unused `DestroyError::Join`; hardened both boundary scans (red-checked again); corrected the guide's default-body claim and listed the traits with defaults.
 - [x] (2026-12-05) SFS-1019 forward matrix with PostgreSQL statement logging: 8/8 cells passed; `check_publication_statements.py` measured 14 statements per batch in both the `0.2.4` and `0.2.5` SQL-marker categories.
 - [x] (2026-12-05) PR #1123 review round 2: preserved typed CLI errors and DSN resolution context, redacted direct admin failures, restored graceful destroy shutdown, made row decoding fallible, moved dump binding to the PostgreSQL adapter, hardened the metadata source scan, and updated the architecture evidence and regression register.
-- [ ] SFS-1142 `--mixed-025-026` cannot pass on this workspace: the runner's provenance check requires the successor `client_release` to be `0.2.6`, but the workspace version is `0.2.7` on `main` too. Not caused by this branch.
+- [x] (2026-12-05) Updated the SFS-1142 harness to compare the candidate's reported release with the workspace package version. Added regression coverage for the release check and both CLI flags.
+- [x] (2026-12-05) SFS-1142 passed all four mounted cells on macOS with published 0.2.5 and the clean 0.2.7 workspace candidate.
 
 ## Surprises & Discoveries
 
@@ -38,8 +39,8 @@ PostgreSQL remains the default and only production backend. Persisted formats, t
 - Observation: the local PostgreSQL replication counter names (`LOCAL_PG_VERSION_COUNTER` and friends) already live in the neutral `shared_metadata/replication/local_state.rs`; `redb_engine` only imports them through the `pg_engine` re-export.
   Evidence: `rg -n "LOCAL_PG_VERSION_COUNTER" crates/studiofs-meta/src/shared_metadata/replication/local_state.rs` matches line 18.
 
-- Observation: `run_compat_matrix.py --mixed-025-026` fails before any cell runs because `crates/studiofs-e2e/src/scenario/workloads/forward_compat_matrix/mixed_release.rs:247` requires `client_release == "0.2.6"`, and the workspace `Cargo.toml` is `0.2.7` on `main` (`3911558b`) as well.
-  Evidence: `target/e2e-runs/sfs1039-mixed/report.json`: "binary provenance checks failed: successor client_release is not 0.2.6". This branch changes no e2e, tools, or version files.
+- Observation: The original `run_compat_matrix.py --mixed-025-026` failed before any cell because its provenance check hardcoded `0.2.6` while the workspace declares `0.2.7`. The same version is present on `main` (`3911558b`).
+  Evidence: `target/e2e-runs/sfs1039-mixed/report.json` records "binary provenance checks failed: successor client_release is not 0.2.6". The focused Rust report test also failed after changing its candidate fixture to 0.2.7 on the original validator.
 
 ## Decision Log
 
@@ -63,6 +64,8 @@ PostgreSQL remains the default and only production backend. Persisted formats, t
   Rationale: `main` awaited the connection and surfaced its errors, and the destroy path had no existing deadline. The adapter aborts the task if the close future is dropped.
   Date/Author: 2026-12-05 / Codex
 
+- Decision (2026-12-05, Codex). Keep the baseline pinned to published v0.2.5. Read the expected successor version from the root Cargo.toml and record it in the mixed-release provenance. Require the candidate to report that exact version in the 0.2.x line above 0.2.5. Use `--mixed-baseline-workspace` for new invocations and retain `--mixed-025-026` as an alias.
+
 ## Outcomes & Retrospective
 
 The CLI guard reports 0 PostgreSQL references, down from 48 hits in 8 files at `3911558b` using its exact terms and exclusions. See the reproduction command in the [adapter guide](../../docs/architecture/backend-adapter-guide.md#4-parity-measurements-sfs-1039). The inline SQL count fell from 26 to 0. Shared and domain modules have 0 production references to `pg_engine::`, down from 10 lines in 4 files. The scans enforce a module boundary. `studiofs-meta` still requires `tokio-postgres` and compiles the PostgreSQL adapter unconditionally. Persisted formats, the dump format, and CLI flags are unchanged. No publication, replication, or schema SQL was edited. The prior SFS-1019 forward matrix passed 8/8 and the checker counted 14 statements per batch in both SQL-marker categories.
@@ -71,7 +74,11 @@ Direct PostgreSQL admin failures report the operation and SQLSTATE or a fixed co
 
 Review round 2 verified the inline test-module regression fails on the old scanner and passes with the updated scanner. The focused suites passed for PostgreSQL admin (7), shared metadata (102), metadata layout (5), baseline fixtures (2), and CLI architecture (56). The CLI unit filter passed 487 tests outside the sandbox, with 21 ignored. The sandbox run could not open local sockets. Both crate Clippy checks passed with warnings denied. After rebuilding the CLI, the ignored init and dump/load unit cases passed (9), as did the destroy integration target (10) and dump/load integration target (5) with ignored cases included. The `umeta` CLI filter passed 5 unit tests. The DSN unit filter passed 7 tests. The isolated live publication rollback test passed and retained the legacy SQLSTATE diagnostic. The statement checker rerun against the existing forward-matrix log counted 14 statements in each of its three classified batches.
 
-Remaining work: the SFS-1142 mixed matrix needs its harness updated for the 0.2.7 workspace (pre-existing on `main`); move the dump format and `PgMetaEngine` wrapper behind neutral types when a second backend exists (see `docs/architecture/backend-adapter-guide.md` §5).
+The SFS-1142 run `sfs1039-mixed-r2` passed 4/4 on macOS with macFUSE and isolated PostgreSQL and RustFS. Its `forward-compat-matrix.json` records published 0.2.5, candidate 0.2.7, expected workspace release 0.2.7, and clean source commit `c40231a6`. It lists passing results for `existing_volume_preflight`, `two_way_read_write`, `checkpoint_and_warm_replay`, and `dirty_restart_and_convergence`.
+
+The focused `cargo test -p studiofs-e2e --locked forward_compat_matrix` filter passed 11 tests. It checks the workspace release, rejects mismatched or unsupported releases, and retains dirty and synthetic build rejection. `python3 -m unittest tools.test_successor.test_run_compat_matrix tools.test_successor.test_build` passed 21 tests, including provenance from Cargo.toml and both spellings of the mixed flag. Cargo fmt, the diff check, and `cargo clippy -p studiofs-e2e --locked --all-targets -- -D warnings` passed.
+
+Moving the dump format and `PgMetaEngine` wrapper behind neutral types is deferred until a second backend exists (see `docs/architecture/backend-adapter-guide.md` §5).
 
 Lesson: per-step explicit open, operation, and shutdown keeps connection lifetimes identical to the old `with_postgres_client` helper and avoids higher-ranked closure lifetimes.
 
@@ -167,6 +174,14 @@ Review round 1 reruns (after `3b0826dd`):
     python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs1039-mixed --retain always --port-range 36300-36319   -> Failed: provenance check "successor client_release is not 0.2.6" (pre-existing)
 
 `target/sfs1039-stmt-compose.e2e.yml` is `docker/compose.e2e.yml` with `command: ["postgres", "-c", "log_statement=all", "-c", "log_parameter_max_length=0", "-c", "log_parameter_max_length_on_error=0"]` under `services.postgres`.
+
+Mixed release rerun and final-HEAD forward commands after the PostgreSQL transport change.
+
+    python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs1039-mixed-r2 --retain always --port-range 36300-36319    # Passed 4/4
+    STUDIOFS_E2E_COMPOSE_FILE="$PWD/target/sfs1039-stmt-compose.e2e.yml" python3 tools/test_successor/run_compat_matrix.py --run-id sfs1039-forward-r2 --retain always --port-range 36200-36219
+    python3 -B tools/test_successor/check_publication_statements.py target/e2e-runs/sfs1039-forward-r2/artifacts/docker/compose.log
+
+The forward result is in `target/e2e-runs/sfs1039-forward-r2/artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json`. The checker must report exactly 14 statements per comparable batch in both SQL-marker categories.
 
 ## Interfaces and Dependencies
 

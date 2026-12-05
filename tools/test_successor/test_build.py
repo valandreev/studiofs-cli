@@ -88,7 +88,7 @@ class VerifyTests(unittest.TestCase):
     def test_marker_and_release_are_checked(self) -> None:
         report = successor(BASELINE["identities"], [])
         del report["successor_build"]
-        baseline = copy.deepcopy(BASELINE) | {"successor_build": build.MARKER, "client_release": "0.2.6"}
+        baseline = copy.deepcopy(BASELINE) | {"successor_build": build.MARKER, "client_release": "0.2.7"}
         errors = build.verify(baseline, report)
         self.assertEqual(len(errors), 3)
 
