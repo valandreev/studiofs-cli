@@ -132,29 +132,37 @@ fn replay_delegates_atomic_replay_position_to_local_state() {
     );
 }
 
-/// Returns production source text: an inline `#[cfg(test)] mod tests {`
-/// block (always the last item in these files) and `//` comment lines are
-/// removed. An out-of-line `mod tests;` declaration does not end the scan.
+/// Removes inline test modules while preserving the source on both sides.
 fn production_text(source: &str) -> String {
-    let mut kept = Vec::new();
-    let mut lines = source.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.trim() == "#[cfg(test)]"
-            && lines.peek().is_some_and(|next| {
-                next.trim().strip_suffix('{').is_some_and(|header| {
-                    let mut tokens = header.split_whitespace().rev();
-                    tokens.next() == Some("tests") && tokens.next() == Some("mod")
-                })
-            })
-        {
-            break;
-        }
-        if line.trim_start().starts_with("//") {
+    let file = syn::parse_file(source).expect("parse Rust source for the boundary scan");
+    let mut kept = String::new();
+    let mut cursor = 0;
+    for item in &file.items {
+        let syn::Item::Mod(module) = item else {
+            continue;
+        };
+        if module.ident != "tests" || module.content.is_none() {
             continue;
         }
-        kept.push(line);
+        if !module.attrs.iter().any(|attr| {
+            attr.path().is_ident("cfg")
+                && attr
+                    .parse_args::<syn::Ident>()
+                    .is_ok_and(|arg| arg == "test")
+        }) {
+            continue;
+        }
+        use syn::spanned::Spanned;
+        let range = item.span().byte_range();
+        kept.push_str(&source[cursor..range.start]);
+        kept.push('\n');
+        cursor = range.end;
     }
-    kept.join("\n")
+    kept.push_str(&source[cursor..]);
+    kept.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// True when `needle` occurs in `text` delimited by non-identifier characters,
@@ -187,6 +195,24 @@ fn boundary_scan_helpers_match_words_and_skip_only_inline_test_modules() {
         assert!(text.contains("pub use crate::pg_engine::X as Y;"));
         assert!(!text.contains("    use crate::pg_engine;"), "{declaration}");
     }
+}
+
+#[test]
+fn boundary_scan_checks_production_after_inline_tests() {
+    let source = r##"
+        #[cfg(test)]
+        mod tests {
+            use crate::pg_transport;
+            const BRACES: &str = r#"} {"#;
+            const CLOSE: char = '}';
+            /* } */
+            fn nested() { let _ = '{'; }
+        }
+        use crate::pg_engine as backend;
+    "##;
+    let text = production_text(source);
+    assert!(contains_word(&text, "pg_engine"));
+    assert!(!contains_word(&text, "pg_transport"));
 }
 
 fn collect_rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {

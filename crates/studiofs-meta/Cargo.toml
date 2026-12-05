@@ -37,6 +37,8 @@ rand.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full"] }
 redb_44 = { package = "redb", version = "=4.4.0" }
 dotenvy.workspace = true
 uuid.workspace = true
