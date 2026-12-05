@@ -177,6 +177,14 @@ impl PgConnectionPool {
         })
     }
 
+    pub(super) fn postgres_url(&self) -> &str {
+        &self.postgres_url
+    }
+
+    pub(super) fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
     #[cfg(test)]
     pub(super) fn stats(&self) -> PgConnectionPoolStats {
         PgConnectionPoolStats {

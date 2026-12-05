@@ -204,6 +204,91 @@ replaying events. The `studiofs upgrade` CLI still calls the PostgreSQL cutover
 functions directly; routing it through `SharedVolumeBootstrapPort` is a
 follow-up.
 
+### 9. Distributed lock leases, fencing, and notification lifecycle (SFS-1037)
+
+`crates/studiofs-meta/src/shared_metadata/coordination/` owns the backend-neutral
+distributed lease policies, file-lock state machine, notification-as-hint
+subscription loops, and background worker lifecycle (`BackgroundWorkerRegistry`)
+with no `tokio_postgres` or SQL dependencies.
+
+#### Lease inventory
+
+Every distributed lease family in the shared metadata protocol requires
+server-enforced expiry and monotonic fencing so an expired owner can never
+mutate shared state or release a successor's lease:
+
+1. **`client_sessions`** (multi-holder, 15s heartbeat, 60s TTL, 24h inactive
+   retention, monotonic `fencing_token`): extracted in SFS-1035
+   (`shared_metadata::replication::sessions`, `SharedSessionPort`).
+2. **`file_lock_leases`** (shared/exclusive per-inode, `shared_owners`,
+   `exclusive_owner`, strictly monotonic `generation`): extracted in SFS-1037
+   (`shared_metadata::coordination::file_locks`, `SharedFileLockPort`).
+   PostgreSQL retains `file_lock_leases` `FOR UPDATE` row locks and
+   `SELECT pg_notify(...)` in `pg_engine/shared_adapter/lock_and_notify_port.rs`.
+3. **`bootstrap_checkpoint_leases`** (single-flight per-volume): extracted in
+   SFS-1036 (`shared_metadata::checkpoints::generation`, `SharedCheckpointPort`).
+4. **`snapshot_creation_leases`, `snapshot_cleanup_leases`,
+   `snapshot_policy_evaluator_leases`** (single-flight renewable fenced leases):
+   cataloged in `coordination::leases::LeaseKind`; physical extraction behind
+   `snapshot_ports.rs` is deferred to SFS-1038/SFS-1039.
+5. **`snapshot_mount_leases`** (multi-holder read-mount leases): cataloged in
+   `coordination::leases::LeaseKind`; physical extraction from
+   `pg_engine/snapshot_mount_leases.rs` is deferred to SFS-1038/SFS-1039.
+6. **Per-object payload deletion claims** (`reconcile_owner` / `reconcile_fence`):
+   cataloged in `coordination::leases::LeaseKind`; physical extraction from
+   `pg_engine/janitor.rs` is deferred to SFS-1038/SFS-1039.
+7. **Global per-volume Janitor lock**: `SharedJanitorLockPort` and its pure
+   single-flight fenced lease policy (`coordination::leases`) define the
+   renewable fenced lease contract required by non-SQL backends. PostgreSQL
+   retains its connection-bound session advisory lock (`pg_janitor_lock_key`)
+   in `pg_engine/janitor.rs`. Release keeps the token as an expired record, so
+   the next acquisition advances it and an expired holder cannot release.
+
+#### File-lock fencing and generation monotonicity
+
+- First acquisition starts at `generation = 1`; every acquire, upgrade,
+  downgrade, renewal, partial shared release, and **expiry takeover** advances
+  `generation` monotonically from the prior persisted generation so a stale
+  owner's generation token can never collide with a successor's lease.
+- Exclusive renewal requires `owner == exclusive_owner` and exact
+  `current.generation == expected_generation`. Shared renewal requires `owner`
+  membership in `shared_owners` and `current.generation >= expected_generation`
+  (since additional readers joining advance `generation` without fencing
+  existing readers). Stale or expired owners receive `Lost` / `NotHeld` and
+  never overwrite or delete a live holder's lease.
+
+#### Notifications as hints and reconciliation
+
+- Push subscriptions (`SharedChangeNotificationPort` /
+  `SharedChangeSubscription`) deliver at-least-once hints only; Pub/Sub is
+  never treated as durable truth.
+- `coordination::notifications` runs an exponential reconnect loop and forces a
+  safety refresh immediately after every subscribe (initial and reconnect) and
+  on every `ChangeNotificationKind::Reconnected`. The file-lock loop also runs a
+  due safety sweep after targeted hints so a hint stream cannot starve it.
+- Metadata notifications wake `sync_metadata_with_source`, which replays
+  `MetaEvent` batches including `MetaEvent::SetVolumeSettings` (trash-days,
+  quota, compression) and signals VFS invalidation. Periodic fallback polling
+  reconciles dropped metadata notifications and refreshes shared S3 settings
+  (`apply_shared_s3_format_info` -> `SharedS3CredentialsObserver`) even for
+  `umeta` S3-only rotations that emit no metadata event.
+- File-lock notifications refresh the targeted inode (or all cached inodes on
+  broad hints / reconnect), and periodic safety polling reconciles all cached
+  inodes when a release notification is lost. On PostgreSQL the file-lock
+  listener reads leases through its own single-connection pool, because
+  connections it opens are driven by the listener thread's runtime.
+- A renew that returns `Lost` only forgets the locally held lease while it is
+  still tracked at the generation the renew used, so a stale renew racing a
+  newer same-client acquire or upgrade cannot drop the live lease. An exclusive
+  renew accepts a newer generation under the same owner (its own committed
+  write whose reply was lost), so retries are retry-safe (each successful
+  retry still advances the generation and expiry); a late `Renewed` reply is
+  applied atomically and never rewinds the tracked generation or resurrects a
+  released lease. A same-owner renew may extend a lease the same client later
+  re-acquired or upgraded; that never crosses owners and renew mutates no data.
+- PostgreSQL acquire/renew/release read the clock after `SELECT ... FOR UPDATE`,
+  and `LISTEN` is bounded by the subscribe deadline.
+
 ## Consequences
 
 - **No foreground regression:** Local `redb` serving and offline write

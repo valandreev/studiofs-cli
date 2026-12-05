@@ -19,9 +19,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 /// Default maximum number of PostgreSQL command connections per client.
@@ -151,36 +150,9 @@ const PG_EVENT_INSERT_CHUNK_SIZE: usize =
 const DEFAULT_PG_CONNECT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_PG_COMMAND_TIMEOUT_MS: u64 = 30_000;
 
-/// Owns PostgreSQL worker cancellation state and handles.
-struct PgBackgroundWorkers {
-    poll_shutdown: Arc<AtomicBool>,
-    poll_wakeup: Arc<(Mutex<bool>, Condvar)>,
-    checkpoint_wakeup: Arc<(Mutex<bool>, Condvar)>,
-    lock_notify_cancel: CancellationToken,
-    metadata_notify_cancel: CancellationToken,
-    state: Mutex<PgBackgroundWorkerState>,
-    state_changed: Condvar,
-}
-
-struct PgBackgroundWorkerState {
-    poll_handle: Option<std::thread::JoinHandle<()>>,
-    checkpoint_handle: Option<std::thread::JoinHandle<()>>,
-    metadata_notify_handle: Option<std::thread::JoinHandle<()>>,
-    lock_notify_handle: Option<std::thread::JoinHandle<()>>,
-    lock_renew_handle: Option<std::thread::JoinHandle<()>>,
-    shutdown_complete: bool,
-    shutdown_in_progress: bool,
-    shutdown_error: Option<MetaError>,
-}
-
-#[derive(Clone, Copy)]
-enum PgBackgroundWorker {
-    Poll,
-    Checkpoint,
-    MetadataNotify,
-    LockNotify,
-    LockRenew,
-}
+/// Owns PostgreSQL worker cancellation state and handles via the backend-neutral registry.
+type PgBackgroundWorkers = crate::shared_metadata::coordination::workers::BackgroundWorkerRegistry;
+type PgBackgroundWorker = crate::shared_metadata::coordination::workers::BackgroundWorkerKind;
 
 /// PostgreSQL-backed metadata engine.
 ///
@@ -237,8 +209,8 @@ pub struct PgMetaEngine {
     object_id_headroom_available: AtomicBool,
     pg_sync_lifecycle: AtomicU8,
     janitor_lock: Mutex<Option<PgJanitorLock>>,
-    file_lock_cache: Mutex<HashMap<Ino, FileLockLease>>,
-    held_file_locks: Mutex<HashMap<Ino, HeldFileLockLease>>,
+    file_lock_coordinator:
+        Arc<crate::shared_metadata::coordination::file_locks::FileLockLeaseCoordinator>,
     active_open_inodes: Mutex<HashMap<Ino, u32>>,
     /// Every VFS open handle (reads too); retained purge settlement defers on these.
     open_handle_inodes: Mutex<HashMap<Ino, u32>>,
@@ -611,12 +583,6 @@ pub(super) enum PgTimeoutContext<'a> {
 enum StartupSchemaValidation {
     Available,
     Fallback(MetaError),
-}
-
-#[derive(Debug, Clone)]
-struct HeldFileLockLease {
-    lease_ttl: Duration,
-    next_renew_at: Instant,
 }
 
 use crate::shared_metadata::replication::allocator::AllocatorBootstrapOutcome;
@@ -1519,8 +1485,9 @@ impl PgMetaEngine {
             object_id_headroom_available: AtomicBool::new(false),
             pg_sync_lifecycle: AtomicU8::new(PgSyncLifecycle::LocalReady as u8),
             janitor_lock: Mutex::new(None),
-            file_lock_cache: Mutex::new(HashMap::new()),
-            held_file_locks: Mutex::new(HashMap::new()),
+            file_lock_coordinator: Arc::new(
+                crate::shared_metadata::coordination::file_locks::FileLockLeaseCoordinator::new(),
+            ),
             active_open_inodes: Mutex::new(HashMap::new()),
             open_handle_inodes: Mutex::new(HashMap::new()),
             retained_orphan_cursor: AtomicU64::new(0),

@@ -32,6 +32,8 @@
 pub mod capabilities;
 /// Backend-neutral checkpoints, bootstrap selection, pruning, and volume policy (SFS-1036).
 pub mod checkpoints;
+/// Backend-neutral distributed lock leases, notification lifecycle, and worker management (SFS-1037).
+pub mod coordination;
 /// Backend-neutral aliases for synchronization lifecycle and diagnostics.
 pub mod diagnostics;
 /// Typed, redacted error surface (`SharedMetadataError`).
@@ -57,9 +59,9 @@ pub use error::{
 };
 pub use ports::{
     SharedAllocatorPort, SharedChangeNotificationPort, SharedChangeSubscription,
-    SharedCheckpointPort, SharedEventLogPort, SharedFileLockPort, SharedMetadataFuture,
-    SharedRetainedAuthorityPort, SharedSessionPort, SharedVolumeBootstrapPort,
-    SharedVolumeSettingsPort,
+    SharedCheckpointPort, SharedEventLogPort, SharedFileLockPort, SharedJanitorLockPort,
+    SharedMetadataFuture, SharedRetainedAuthorityPort, SharedSessionPort,
+    SharedVolumeBootstrapPort, SharedVolumeSettingsPort,
 };
 pub use types::{
     AllocatorNamespacePair, ChangeNotification, ChangeNotificationKind, ChangeNotificationScope,
