@@ -1,0 +1,766 @@
+"""SFS-1040 server-semantics probes R4.1-R4.8.
+
+Covers Lua access to server TIME, server-clock leases with fencing tokens, key
+TTL visibility, PEXPIRE precision, SELECT/namespaces, capability visibility
+under a restricted ACL, WAITAOF durability acknowledgements, and shared/exclusive
+lock leases with generation counters.
+
+Each requirement block runs in its own fresh container (durable profile unless
+noted). Probe-local readiness and requirepass handling live in ``_server``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import statistics
+import sys
+import time
+import traceback
+from typing import Any, Callable
+
+from harness import wait_until
+from resp import Conn, ConnectionClosed, RespError
+
+# --------------------------------------------------------------------------
+# Lua scripts
+# --------------------------------------------------------------------------
+
+TIME_SCRIPT = "local t=redis.call('TIME'); redis.call('SET',KEYS[1],t[1]..'.'..t[2]); return t"
+
+# Server-clock now in ms, from TIME inside the script.
+_NOW = """
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+"""
+
+# ARGV: holder, ttl_ms. Returns {'acquired', token, expiry_ms, now_ms} or {'held', holder, expiry_ms, now_ms}.
+ACQUIRE_LUA = _NOW + """
+local exp = redis.call('HGET', KEYS[1], 'expiry_ms')
+if (not exp) or tonumber(exp) <= now then
+  local token = redis.call('HINCRBY', KEYS[1], 'token', 1)
+  local new_exp = now + tonumber(ARGV[2])
+  redis.call('HSET', KEYS[1], 'holder', ARGV[1], 'expiry_ms', new_exp)
+  return {'acquired', token, new_exp, now}
+end
+return {'held', redis.call('HGET', KEYS[1], 'holder'), tonumber(exp), now}
+"""
+
+# ARGV: token, holder, ttl_ms. Returns new expiry_ms, or 0 when refused.
+RENEW_LUA = _NOW + """
+local tok = redis.call('HGET', KEYS[1], 'token')
+local holder = redis.call('HGET', KEYS[1], 'holder')
+local exp = redis.call('HGET', KEYS[1], 'expiry_ms')
+if tok == ARGV[1] and holder == ARGV[2] and exp and tonumber(exp) > now then
+  local new_exp = now + tonumber(ARGV[3])
+  redis.call('HSET', KEYS[1], 'expiry_ms', new_exp)
+  return new_exp
+end
+return 0
+"""
+
+# KEYS: lease, payload. ARGV: token, value. Returns 1 when the token is the live lease, else 0.
+PUBLISH_LUA = _NOW + """
+local tok = redis.call('HGET', KEYS[1], 'token')
+local exp = redis.call('HGET', KEYS[1], 'expiry_ms')
+if tok == ARGV[1] and exp and tonumber(exp) > now then
+  redis.call('SET', KEYS[2], ARGV[2])
+  return 1
+end
+return 0
+"""
+
+# KEYS: lock. ARGV: op ('acquire_s' | 'acquire_x' | 'release'), holder, ttl_ms.
+# Holders are fields 's:<id>' (shared) and 'x:<id>' (exclusive) holding their expiry_ms.
+# 'gen' bumps on every holder removal (release or server-clock expiry).
+LOCK_LUA = _NOW + """
+local key = KEYS[1]
+local op, holder = ARGV[1], ARGV[2]
+local ttl = tonumber(ARGV[3] or '0')
+local shared, excl = 0, 0
+local all = redis.call('HGETALL', key)
+for i = 1, #all, 2 do
+  local f = all[i]
+  local prefix = string.sub(f, 1, 2)
+  if prefix == 's:' or prefix == 'x:' then
+    if tonumber(all[i + 1]) <= now then
+      redis.call('HDEL', key, f)
+      redis.call('HINCRBY', key, 'gen', 1)
+    elseif prefix == 's:' then
+      shared = shared + 1
+    else
+      excl = excl + 1
+    end
+  end
+end
+local gen = tonumber(redis.call('HGET', key, 'gen') or '0')
+if op == 'acquire_s' then
+  if excl > 0 then return {'refused', gen} end
+  local exp = now + ttl
+  redis.call('HSET', key, 's:' .. holder, exp)
+  return {'granted', gen, exp, now}
+elseif op == 'acquire_x' then
+  if excl > 0 or shared > 0 then return {'refused', gen} end
+  local exp = now + ttl
+  redis.call('HSET', key, 'x:' .. holder, exp)
+  return {'granted', gen, exp, now}
+elseif op == 'release' then
+  local n = redis.call('HDEL', key, 's:' .. holder, 'x:' .. holder)
+  if n > 0 then gen = redis.call('HINCRBY', key, 'gen', 1) end
+  return {'released', gen, n}
+end
+return {'error', gen}
+"""
+
+# --------------------------------------------------------------------------
+# Probe-local helpers
+# --------------------------------------------------------------------------
+
+
+def _server_class(ctx) -> type:
+    """Harness Server subclass whose readiness check authenticates.
+
+    The harness ``wait_ready`` PINGs without credentials, which Kvrocks answers
+    with NOAUTH when ``requirepass`` is set. Subclassing (from the class the
+    harness itself uses, so ``ctx.record`` isinstance checks still hold) avoids
+    editing harness.py.
+    """
+    base = sys.modules[type(ctx).__module__].Server
+
+    def wait_ready(self, timeout: float = 60) -> None:
+        password = getattr(self, "ready_password", None)
+
+        def ready() -> bool:
+            with Conn("127.0.0.1", self.host_port, timeout=2, password=password) as c:
+                return c.call("PING") == "PONG"
+
+        wait_until(ready, timeout, f"{self.name} PING")
+
+    return type("_AuthReadyServer", (base,), {"wait_ready": wait_ready})
+
+
+@contextlib.contextmanager
+def _server(ctx, spec, profile: str | None = None, *, extra_args: tuple[str, ...] = (), password: str | None = None):
+    srv = _server_class(ctx)(
+        spec,
+        profile or ctx.durable_profile(spec),
+        extra_args=tuple(extra_args),
+        run_id=ctx.run_id,
+    )
+    srv.ready_password = password
+    try:
+        srv.start()
+        yield srv
+    finally:
+        srv.remove()
+
+
+def _conn(srv, password: str | None = None, username: str | None = None, timeout: float = 30.0) -> Conn:
+    return Conn("127.0.0.1", srv.host_port, timeout=timeout, password=password, username=username)
+
+
+def _show(value: Any) -> str:
+    if isinstance(value, RespError):
+        return f"error '{value.message}'"
+    if isinstance(value, bytes):
+        return repr(value.decode(errors="replace"))
+    if isinstance(value, list):
+        return "[" + ", ".join(_show(v) for v in value) + "]"
+    return repr(value)
+
+
+def _info_fields(raw: bytes) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in raw.decode(errors="replace").splitlines():
+        if ":" in line and not line.startswith("#"):
+            k, v = line.split(":", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _block(ctx, reqs: tuple[str, ...], target, body: Callable[[], None]) -> None:
+    """Run a container block; a server-level failure is recorded against every requirement in it."""
+    try:
+        body()
+    except (RespError, ConnectionClosed, TimeoutError) as exc:
+        for req in reqs:
+            ctx.record(req, target, "FAIL", f"block aborted: {type(exc).__name__}: {exc}", error=str(exc))
+    except Exception as exc:  # probe bug, not a server finding
+        for req in reqs:
+            ctx.record(req, target, "ERROR", f"probe bug: {type(exc).__name__}: {exc}", trace=traceback.format_exc())
+
+
+def _try(ctx, req: str, target, fn: Callable[[], None]) -> None:
+    """Run one requirement; a server error reply / lost connection is itself a FAIL finding."""
+    try:
+        fn()
+    except (RespError, ConnectionClosed, TimeoutError) as exc:
+        ctx.record(req, target, "FAIL", f"aborted: {type(exc).__name__}: {exc}", error=str(exc))
+    except Exception as exc:  # probe bug
+        ctx.record(req, target, "ERROR", f"probe bug: {type(exc).__name__}: {exc}", trace=traceback.format_exc())
+
+
+# --------------------------------------------------------------------------
+# R4.1  TIME inside Lua
+# --------------------------------------------------------------------------
+
+
+def _r41(ctx, srv) -> None:
+    with _conn(srv) as c:
+        t_before = time.time()
+        reply = c.call("EVAL", TIME_SCRIPT, 1, "r41:k")
+        t_after = time.time()
+        stored = c.call("GET", "r41:k")
+        outside = c.call("TIME")
+        client_mid = (t_before + t_after) / 2
+        script_t = int(reply[0]) + int(reply[1]) / 1e6
+        outside_t = int(outside[0]) + int(outside[1]) / 1e6
+        expected = reply[0] + b"." + reply[1]
+        ok = stored == expected
+        skew_ms = (script_t - client_mid) * 1000
+        script_vs_server_ms = (outside_t - script_t) * 1000
+        ctx.record(
+            "R4.1",
+            srv,
+            "PASS" if ok else "FAIL",
+            f"EVAL with TIME then SET then return succeeded; SET value matches script TIME={ok}; "
+            f"script TIME minus client clock midpoint {skew_ms:+.1f} ms (EVAL round trip "
+            f"{(t_after - t_before) * 1000:.1f} ms); TIME outside script minus script TIME "
+            f"{script_vs_server_ms:+.1f} ms",
+            script_reply=reply,
+            stored=stored,
+            skew_ms=round(skew_ms, 3),
+            script_vs_server_ms=round(script_vs_server_ms, 3),
+        )
+
+
+# --------------------------------------------------------------------------
+# R4.2  Server-clock lease with fencing token
+# --------------------------------------------------------------------------
+
+
+def _r42(ctx, srv) -> None:
+    ttl = 1500
+    lease, payload = "r42:lease", "r42:payload"
+    attempts = {"n": 0}
+
+    with _conn(srv) as c:
+        c.call("DEL", lease, payload)
+
+        def acquire(holder: str) -> list:
+            return c.call("EVAL", ACQUIRE_LUA, 1, lease, holder, ttl)
+
+        def acquire_when_free(holder: str) -> list:
+            def attempt():
+                attempts["n"] += 1
+                r = acquire(holder)
+                return r if r[0] == b"acquired" else None
+
+            return wait_until(attempt, 10, f"{holder} acquire after lease expiry")
+
+        def renew(token: int, holder: str) -> int:
+            return c.call("EVAL", RENEW_LUA, 1, lease, token, holder, ttl)
+
+        def publish(token: int, value: bytes) -> int:
+            return c.call("EVAL", PUBLISH_LUA, 2, lease, payload, token, value)
+
+        a1 = acquire("A")
+        b0 = acquire("B")  # A still holds it: must be refused
+        a_renew = renew(a1[1], "A")
+        b_takeover = acquire_when_free("B")  # bounded wait for A's lease to expire on server TIME
+        b_attempts = attempts["n"]
+        stale_renew = renew(a1[1], "A")
+        stale_publish = publish(a1[1], b"A-stale\x00\xff")
+        b_publish = publish(b_takeover[1], b"B-value\x00\xff")
+        payload_after_b = c.call("GET", payload)
+        a2 = acquire_when_free("A")  # bounded wait for B's lease to expire on server TIME
+        stale_b_publish = publish(b_takeover[1], b"B-stale\x00\xff")
+        b_renew_after_loss = renew(b_takeover[1], "B")
+        payload_final = c.call("GET", payload)
+
+    checks = {
+        "first_acquire": a1[0] == b"acquired",
+        "held_while_live": b0[0] == b"held",
+        "owner_renew": a_renew > 0,
+        "takeover_after_expiry": b_takeover[3] >= a_renew,
+        "stale_renew_refused": stale_renew == 0,
+        "stale_publish_refused": stale_publish == 0,
+        "current_publish_accepted": b_publish == 1 and payload_after_b == b"B-value\x00\xff",
+        "reacquire_after_expiry": a2[3] >= b_takeover[2],
+        "tokens_strictly_increase": a1[1] < b_takeover[1] < a2[1],
+        "old_holder_renew_refused": b_renew_after_loss == 0 and stale_b_publish == 0,
+        "payload_untouched_by_stale": payload_final == b"B-value\x00\xff",
+    }
+    passed = all(checks.values())
+    ctx.record(
+        "R4.2",
+        srv,
+        "PASS" if passed else "FAIL",
+        f"tokens A={a1[1]} B={b_takeover[1]} A={a2[1]}; takeover {b_takeover[3] - a_renew} ms after A's "
+        f"last expiry ({b_attempts} acquire attempts); stale renew={stale_renew}, stale publish="
+        f"{stale_publish}, stale holder after loss renew={b_renew_after_loss}, publish={stale_b_publish}; "
+        f"checks failed: {[k for k, v in checks.items() if not v] or 'none'}",
+        checks=checks,
+        acquire_a1=a1,
+        acquire_b0_while_held=b0,
+        renew_a=a_renew,
+        takeover_b=b_takeover,
+        reacquire_a2=a2,
+        stale_renew=stale_renew,
+        stale_publish=stale_publish,
+        stale_b_publish=stale_b_publish,
+        b_renew_after_loss=b_renew_after_loss,
+        ttl_ms=ttl,
+    )
+
+
+# --------------------------------------------------------------------------
+# R4.3  Key TTL visibility after expiry
+# --------------------------------------------------------------------------
+
+
+def _r43(ctx, srv) -> None:
+    n_bulk = 200
+    n_persist = 50
+    with _conn(srv) as c:
+        # Counter sanity first, on keys without TTL, so a lagging counter is not confused with expiry.
+        c.pipeline([("SET", f"r43:persist:{i}", "v") for i in range(n_persist)])
+        dbsize_immediate = c.call("DBSIZE")
+        t0 = time.monotonic()
+        try:
+            wait_until(lambda: c.call("DBSIZE") == n_persist, 5, "DBSIZE to report 50 persistent keys")
+            converge = f"converged to {n_persist} after {(time.monotonic() - t0) * 1000:.1f} ms"
+        except TimeoutError:
+            converge = f"did NOT reach {n_persist} within 5 s"
+        ctx.record(
+            "R4.3",
+            srv,
+            "PASS" if dbsize_immediate == n_persist else "LIMIT",
+            f"DBSIZE immediately after {n_persist} persistent SETs = {dbsize_immediate}; {converge}",
+            dbsize_immediate=dbsize_immediate,
+        )
+
+        cmds: list[tuple] = [("SET", f"r43:bulk:{i}", "v", "PX", 300) for i in range(n_bulk)]
+        cmds.append(("SET", "r43:k", "v", "PX", 300))
+        cmds.append(("SET", "r43:sentinel", "v", "PX", 300))  # set last, so it expires last
+        replies = c.pipeline(cmds)
+        bad = [r for r in replies if not (r == "OK")]
+        if bad:
+            raise RuntimeError(f"SET PX batch had non-OK replies: {bad[:3]}")
+        dbsize_before = c.call("DBSIZE")
+        # Wait on the sentinel only, so no read path touches r43:k or the bulk keys (lazy expiry would hide staleness).
+        wait_until(lambda: c.call("GET", "r43:sentinel") is None, 10, "r43:sentinel PX 300 expiry")
+
+        # Read paths, run before any read of r43:k or the bulk keys.
+        dbsize_after = c.call("DBSIZE")
+        info_ks = _info_fields(c.call("INFO", "keyspace"))
+        db0 = info_ks.get("db0", "absent")
+        keys_all = c.call("KEYS", "r43:*")
+        keys_star = [k for k in keys_all if not k.startswith(b"r43:persist:")]
+        keys_live_seen = len(keys_all) - len(keys_star)
+        scan_all: list[bytes] = []
+        cursor: bytes = b"0"
+        for _ in range(10_000):
+            cursor, batch = c.call("SCAN", cursor, "MATCH", "r43:*", "COUNT", 1000)
+            scan_all.extend(batch)
+            if cursor == b"0":
+                break
+        else:
+            raise RuntimeError("SCAN did not terminate")
+        scan_keys = [k for k in scan_all if not k.startswith(b"r43:persist:")]
+        scan_live_seen = len(scan_all) - len(scan_keys)
+
+        # Single-key read paths, in order (each may lazily delete r43:k).
+        exists_k = c.call("EXISTS", "r43:k")
+        ttl_k = c.call("TTL", "r43:k")
+        pttl_k = c.call("PTTL", "r43:k")
+        lua_get_k = c.call("EVAL", "return redis.call('GET', KEYS[1])", 1, "r43:k")
+        get_k = c.call("GET", "r43:k")
+        get_bulk = c.call("GET", "r43:bulk:0")
+
+    live_before = n_persist + n_bulk + 2  # persistent + r43:bulk:* + r43:k + r43:sentinel
+    live_after = n_persist  # only the persistent keys remain live once the TTL keys expire
+    db0_keys = 0 if db0 == "absent" else int(db0.split(",")[0].split("=")[1])
+    # A counter is PASS only if it matches live keys before expiry AND after expiry.
+    counter_ok_before = dbsize_before == live_before
+    ctx.record(
+        "R4.3",
+        srv,
+        "PASS" if counter_ok_before and dbsize_after == live_after else "LIMIT",
+        f"DBSIZE = {dbsize_before} before expiry (live {live_before}) and {dbsize_after} after expiry "
+        f"(live {live_after}); stale-by-expiry keys counted: {dbsize_after - live_after}",
+        dbsize_before=dbsize_before,
+        dbsize_after=dbsize_after,
+        live_before=live_before,
+        live_after=live_after,
+    )
+    ctx.record(
+        "R4.3",
+        srv,
+        "PASS" if db0_keys == live_after and counter_ok_before else "LIMIT",
+        f"INFO keyspace db0 = {db0} (live expected {live_after} after expiry; counter matched live count "
+        f"before expiry={counter_ok_before})",
+        keyspace=info_ks,
+    )
+    # Absence of expired names proves nothing unless the same enumeration also returns the live keys.
+    ctx.record(
+        "R4.3",
+        srv,
+        ("FAIL" if keys_star else ("PASS" if keys_live_seen == n_persist else "LIMIT")),
+        f"KEYS r43:* returned {len(keys_star)} expired names and {keys_live_seen}/{n_persist} live persistent keys "
+        f"(value reads not performed)",
+        sample=keys_star[:5],
+    )
+    ctx.record(
+        "R4.3",
+        srv,
+        ("FAIL" if scan_keys else ("PASS" if scan_live_seen == n_persist else "LIMIT")),
+        f"SCAN MATCH r43:* returned {len(scan_keys)} expired names and {scan_live_seen}/{n_persist} live persistent "
+        f"keys over full cursor walk",
+        sample=scan_keys[:5],
+    )
+    ctx.record(
+        "R4.3",
+        srv,
+        "PASS" if exists_k == 0 else "FAIL",
+        f"EXISTS r43:k = {exists_k} after expiry",
+    )
+    ctx.record(
+        "R4.3",
+        srv,
+        "PASS" if ttl_k == -2 else "FAIL",
+        f"TTL r43:k = {ttl_k}; PTTL r43:k = {pttl_k} (expected -2 for both)",
+        ttl=ttl_k,
+        pttl=pttl_k,
+    )
+    ctx.record(
+        "R4.3",
+        srv,
+        "PASS" if lua_get_k is None else "FAIL",
+        f"EVAL redis.call('GET') on r43:k returned {_show(lua_get_k)}",
+    )
+    ctx.record(
+        "R4.3",
+        srv,
+        "PASS" if get_k is None and get_bulk is None else "FAIL",
+        f"GET r43:k = {_show(get_k)}; GET r43:bulk:0 = {_show(get_bulk)}",
+    )
+
+
+# --------------------------------------------------------------------------
+# R4.4  PEXPIRE precision
+# --------------------------------------------------------------------------
+
+
+def _r44(ctx, srv) -> None:
+    delays: list[float] = []
+    early = 0
+    expired = 0
+    with _conn(srv) as c:
+        for i in range(10):
+            key = f"r44:{i}"
+            c.call("SET", key, "v")
+            t0 = time.monotonic()  # taken before PEXPIRE is sent, so any early expiry shows up as elapsed < 1000 ms
+            reply = c.call_raw("PEXPIRE", key, 1000)
+            if reply != 1:
+                ctx.record("R4.4", srv, "FAIL", f"PEXPIRE {key} 1000 returned {_show(reply)}")
+                return
+            wait_until(lambda k=key: c.call("GET", k) is None, 10, f"{key} expiry", interval=0.01)
+            elapsed_ms = (time.monotonic() - t0) * 1000
+            expired += 1
+            delays.append(elapsed_ms - 1000)
+            if elapsed_ms < 1000:
+                early += 1
+    lo, med, hi = min(delays), statistics.median(delays), max(delays)
+    ctx.record(
+        "R4.4",
+        srv,
+        "PASS" if expired == 10 and early == 0 else "FAIL",
+        f"{expired}/10 keys expired after PEXPIRE 1000; observed-minus-1000 ms: min {lo:.1f}, median {med:.1f}, "
+        f"max {hi:.1f}; expired before 1000 ms: {early}",
+        delays_ms=[round(d, 2) for d in delays],
+    )
+
+
+# --------------------------------------------------------------------------
+# R4.5  SELECT / namespaces
+# --------------------------------------------------------------------------
+
+
+def _r45_select(ctx, srv) -> None:
+    with _conn(srv) as c:
+        for db in (0, 1, 15):
+            reply = c.call_raw("SELECT", db)
+            ctx.record("R4.5", srv, "INFO", f"SELECT {db} -> {_show(reply)}", reply=reply)
+        if c.call_raw("SELECT", 1) == "OK":
+            c.call("SELECT", 0)
+            c.call("SET", "r45:iso", "db0")
+            c.call("SELECT", 1)
+            c.call("SET", "r45:iso", "db1")
+            db1_value = c.call("GET", "r45:iso")
+            c.call("SELECT", 0)
+            db0_value = c.call("GET", "r45:iso")
+            isolated = db0_value == b"db0" and db1_value == b"db1"
+            ctx.record(
+                "R4.5",
+                srv,
+                "PASS" if isolated else "FAIL",
+                f"SELECT 1 accepted; after SET in db1 and SET in db0, db0 GET={db0_value!r} and db1 GET={db1_value!r}; "
+                f"isolated={isolated}",
+            )
+        else:
+            ctx.record("R4.5", srv, "INFO", "SELECT 1 not accepted; db isolation not applicable")
+
+
+def _r45_namespace(ctx, srv) -> None:
+    with _conn(srv, password="adminpw") as admin:
+        add = admin.call_raw("NAMESPACE", "ADD", "ns1", "tok1")
+        ctx.record("R4.5", srv, "INFO", f"admin NAMESPACE ADD ns1 tok1 -> {_show(add)}", reply=add)
+        admin.call("SET", "r45:admin-only", "adminval")
+        with _conn(srv, password="tok1") as ns:
+            ns.call("SET", "r45:ns-only", "nsval")
+            ns_get_own = ns.call("GET", "r45:ns-only")
+            ns_get_admin = ns.call("GET", "r45:admin-only")
+            admin_get_ns = admin.call("GET", "r45:ns-only")
+            admin_get_admin = admin.call("GET", "r45:admin-only")
+    isolated = (
+        ns_get_own == b"nsval"
+        and ns_get_admin is None
+        and admin_get_ns is None
+        and admin_get_admin == b"adminval"
+    )
+    ctx.record(
+        "R4.5",
+        srv,
+        "PASS" if isolated else "FAIL",
+        f"AUTH tok1 SET/GET own={ns_get_own!r}; ns GET of admin key={_show(ns_get_admin)}; "
+        f"admin GET of ns key={_show(admin_get_ns)}; admin GET of admin key={_show(admin_get_admin)}",
+    )
+
+
+# --------------------------------------------------------------------------
+# R4.6  Restricted ACL capability visibility
+# --------------------------------------------------------------------------
+
+
+def _r46_acl(ctx, srv) -> None:
+    with _conn(srv) as admin:
+        admin.call("ACL", "SETUSER", "app", "on", ">apppw", "~*", "&*", "+@all", "-@dangerous", "-config")
+        admin.call("SET", "r46:k", "v")
+    with _conn(srv, password="apppw", username="app") as a:
+        who = a.call_raw("ACL", "WHOAMI")
+        ctx.record("R4.6", srv, "INFO", f"app ACL WHOAMI -> {_show(who)}")
+        for label, args in (
+            ("CONFIG GET appendfsync", ("CONFIG", "GET", "appendfsync")),
+            ("CONFIG GET maxmemory-policy", ("CONFIG", "GET", "maxmemory-policy")),
+        ):
+            reply = a.call_raw(*args)
+            if isinstance(reply, RespError):
+                ctx.record("R4.6", srv, "LIMIT", f"{label} denied to app: {reply.message}", reply=reply.message)
+            else:
+                ctx.record("R4.6", srv, "INFO", f"{label} visible to app: {_show(reply)}", reply=reply)
+
+        persistence = a.call_raw("INFO", "persistence")
+        if isinstance(persistence, RespError):
+            ctx.record("R4.6", srv, "LIMIT", f"INFO persistence denied to app: {persistence.message}")
+        else:
+            fields = _info_fields(persistence)
+            fsync = sorted(k for k in fields if "fsync" in k)
+            ctx.record(
+                "R4.6",
+                srv,
+                "INFO",
+                f"INFO persistence visible to app: aof_enabled={fields.get('aof_enabled', 'absent')}; "
+                f"fsync-related fields={fsync or 'none'}",
+                fields=fields,
+            )
+
+        memory = a.call_raw("INFO", "memory")
+        if isinstance(memory, RespError):
+            ctx.record("R4.6", srv, "LIMIT", f"INFO memory denied to app: {memory.message}")
+        else:
+            fields = _info_fields(memory)
+            ctx.record(
+                "R4.6",
+                srv,
+                "INFO",
+                f"INFO memory visible to app: maxmemory_policy={fields.get('maxmemory_policy', 'absent')}",
+            )
+
+        obj = a.call_raw("OBJECT", "ENCODING", "r46:k")
+        ctx.record("R4.6", srv, "INFO", f"OBJECT ENCODING r46:k for app -> {_show(obj)}")
+
+        dbg = a.call_raw("DEBUG", "OBJECT", "r46:k")
+        if isinstance(dbg, RespError):
+            ctx.record("R4.6", srv, "LIMIT", f"DEBUG denied to app: {dbg.message}")
+        else:
+            ctx.record("R4.6", srv, "INFO", f"DEBUG OBJECT visible to app: {_show(dbg)}")
+
+        # Last: a timeout here would poison the connection, and nothing follows it on this connection.
+        waitaof = a.call_raw("WAITAOF", 1, 0, 0)
+        if isinstance(waitaof, list) and waitaof and waitaof[0] >= 1:
+            ctx.record(
+                "R4.6",
+                srv,
+                "PASS",
+                f"app WAITAOF 1 0 0 after SET returned {_show(waitaof)} (numlocal>=1: local AOF fsync confirmed "
+                f"without CONFIG access)",
+                reply=waitaof,
+            )
+        else:
+            ctx.record("R4.6", srv, "FAIL", f"app WAITAOF 1 0 0 returned {_show(waitaof)}", reply=waitaof)
+
+
+def _r46_kvrocks(ctx, srv) -> None:
+    with _conn(srv, password="adminpw") as admin:
+        admin_cfg = admin.call_raw("CONFIG", "GET", "rocksdb.write_options.sync")
+        ctx.record("R4.6", srv, "INFO", f"admin CONFIG GET rocksdb.write_options.sync -> {_show(admin_cfg)}")
+    with _conn(srv, password="tok1") as ns:
+        cfg = ns.call_raw("CONFIG", "GET", "rocksdb.write_options.sync")
+        if isinstance(cfg, RespError):
+            ctx.record("R4.6", srv, "LIMIT", f"namespace user CONFIG GET rocksdb.write_options.sync denied: {cfg.message}")
+        else:
+            ctx.record("R4.6", srv, "INFO", f"namespace user CONFIG GET rocksdb.write_options.sync -> {_show(cfg)}")
+        info = ns.call_raw("INFO")
+        if isinstance(info, RespError):
+            ctx.record("R4.6", srv, "LIMIT", f"namespace user INFO denied: {info.message}")
+        else:
+            ctx.record("R4.6", srv, "INFO", f"namespace user INFO readable ({len(info)} bytes)")
+        nsget = ns.call_raw("NAMESPACE", "GET", "ns1")
+        ctx.record("R4.6", srv, "INFO", f"namespace user NAMESPACE GET ns1 -> {_show(nsget)}")
+
+
+# --------------------------------------------------------------------------
+# R4.7  WAITAOF
+# --------------------------------------------------------------------------
+
+
+def _r47(ctx, srv, profile: str) -> None:
+    with _conn(srv) as c:
+        c.call("SET", "r47:k", "v")
+        reply = c.call_raw("WAITAOF", 1, 0, 1000)
+    is_kvrocks = srv.spec.family == "kvrocks"
+    if isinstance(reply, RespError):
+        if is_kvrocks:
+            status = "UNSUPPORTED"
+        elif profile == "volatile":
+            status = "PASS"  # expected: WAITAOF requires AOF on
+        else:
+            status = "FAIL"
+        ctx.record("R4.7", srv, status, f"WAITAOF 1 0 1000 -> {_show(reply)}", reply=reply.message)
+        return
+    numlocal = reply[0]
+    status = "PASS" if (profile != "volatile" and numlocal == 1 and reply[1] == 0) else "FAIL"
+    ctx.record("R4.7", srv, status, f"WAITAOF 1 0 1000 -> {_show(reply)} (numlocal, numreplicas)", reply=reply)
+
+
+# --------------------------------------------------------------------------
+# R4.8  Cross-client shared/exclusive lock lease
+# --------------------------------------------------------------------------
+
+
+def _r48(ctx, srv) -> None:
+    key = "r48:lock"
+    with _conn(srv) as c:
+        c.call("DEL", key)
+
+        def op(name: str, holder: str, ttl: int = 0) -> list:
+            return c.call("EVAL", LOCK_LUA, 1, key, name, holder, ttl)
+
+        def acquire_x_when_free() -> list:
+            return wait_until(
+                lambda: (lambda r: r if r[0] == b"granted" else None)(op("acquire_x", "G", 5000)),
+                10,
+                "exclusive grant after shared lease expiry",
+            )
+
+        a = op("acquire_s", "A", 5000)
+        b = op("acquire_s", "B", 5000)
+        x_refused_by_shared = op("acquire_x", "C", 5000)
+        ra = op("release", "A")
+        rb = op("release", "B")
+        x_granted = op("acquire_x", "C", 5000)
+        s_refused_by_excl = op("acquire_s", "D", 5000)
+        x_refused_by_excl = op("acquire_x", "E", 5000)
+        rc = op("release", "C")
+        f = op("acquire_s", "F", 2000)
+        g_refused_before_expiry = op("acquire_x", "G", 5000)
+        g = acquire_x_when_free()
+        gen_at_g = g[1]
+
+    checks = {
+        "shared_concurrent": a[0] == b"granted" and b[0] == b"granted" and a[1] == b[1],
+        "excl_refused_with_shared": x_refused_by_shared[0] == b"refused",
+        "release_bumps_gen": rb[1] - a[1] == 2 and ra[0] == b"released" and rb[0] == b"released",
+        "excl_granted_when_free": x_granted[0] == b"granted",
+        "shared_refused_by_excl": s_refused_by_excl[0] == b"refused",
+        "excl_refused_by_excl": x_refused_by_excl[0] == b"refused",
+        "release_excl_bumps_gen": rc[1] == x_granted[1] + 1,
+        "shared_granted_when_free": f[0] == b"granted",
+        "excl_refused_before_expiry": g_refused_before_expiry[0] == b"refused",
+        "excl_granted_after_expiry_on_server_clock": g[3] >= f[2],
+        "expiry_bumps_gen": gen_at_g == rc[1] + 1,
+    }
+    passed = all(checks.values())
+    ctx.record(
+        "R4.8",
+        srv,
+        "PASS" if passed else "FAIL",
+        f"shared A/B granted at gen {a[1]}; excl refused with shared present; releases -> gen {rb[1]}; "
+        f"excl granted, shared/excl refused while held; excl granted {g[3] - f[2]} ms after shared lease expiry "
+        f"(gen {gen_at_g}); checks failed: {[k for k, v in checks.items() if not v] or 'none'}",
+        checks=checks,
+        grants={"a": a, "b": b, "x_refused": x_refused_by_shared, "x_granted": x_granted, "f": f, "g": g},
+    )
+
+
+# --------------------------------------------------------------------------
+# Blocks
+# --------------------------------------------------------------------------
+
+
+def _core_block(ctx, spec) -> None:
+    with _server(ctx, spec) as srv:
+        _try(ctx, "R4.1", srv, lambda: _r41(ctx, srv))
+        _try(ctx, "R4.2", srv, lambda: _r42(ctx, srv))
+        _try(ctx, "R4.8", srv, lambda: _r48(ctx, srv))
+
+
+def _ttl_block(ctx, spec) -> None:
+    with _server(ctx, spec) as srv:
+        _try(ctx, "R4.3", srv, lambda: _r43(ctx, srv))
+        _try(ctx, "R4.4", srv, lambda: _r44(ctx, srv))
+
+
+def _select_block(ctx, spec) -> None:
+    with _server(ctx, spec) as srv:
+        _try(ctx, "R4.5", srv, lambda: _r45_select(ctx, srv))
+
+
+def _kvrocks_auth_block(ctx, spec) -> None:
+    with _server(ctx, spec, extra_args=("--requirepass", "adminpw"), password="adminpw") as srv:
+        _try(ctx, "R4.5", srv, lambda: _r45_namespace(ctx, srv))
+        _try(ctx, "R4.6", srv, lambda: _r46_kvrocks(ctx, srv))
+
+
+def _acl_block(ctx, spec) -> None:
+    with _server(ctx, spec) as srv:
+        _try(ctx, "R4.6", srv, lambda: _r46_acl(ctx, srv))
+
+
+def _waitaof_block(ctx, spec, profile: str) -> None:
+    with _server(ctx, spec, profile) as srv:
+        _try(ctx, "R4.7", srv, lambda: _r47(ctx, srv, profile))
+
+
+def run(ctx) -> None:
+    for spec in ctx.servers:
+        _block(ctx, ("R4.1", "R4.2", "R4.8"), spec, lambda: _core_block(ctx, spec))
+        _block(ctx, ("R4.3", "R4.4"), spec, lambda: _ttl_block(ctx, spec))
+        _block(ctx, ("R4.5",), spec, lambda: _select_block(ctx, spec))
+        if spec.family == "kvrocks":
+            _block(ctx, ("R4.5", "R4.6"), spec, lambda: _kvrocks_auth_block(ctx, spec))
+            _block(ctx, ("R4.7",), spec, lambda: _waitaof_block(ctx, spec, ctx.durable_profile(spec)))
+        else:
+            _block(ctx, ("R4.6",), spec, lambda: _acl_block(ctx, spec))
+            for profile in ("aof-always", "aof-everysec", "volatile"):
+                _block(ctx, ("R4.7",), spec, lambda p=profile: _waitaof_block(ctx, spec, p))
