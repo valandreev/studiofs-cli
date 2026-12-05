@@ -46,6 +46,8 @@ struct InMemoryState {
     events: Vec<ReplayedEventRow>,
     receipts: HashMap<[u8; 32], i64>,
     checkpoint_lease: Option<LeaseToken>,
+    janitor_lock: Option<LeaseToken>,
+    clock_offset_ms: i64,
     sessions: HashMap<Uuid, (ClientSession, String)>,
     file_locks: HashMap<Ino, FileLockLease>,
     watermarks: HashMap<u32, u64>,
@@ -857,13 +859,17 @@ impl SharedFileLockPort for InMemorySharedMetadataAdapter {
         Box::pin(async move {
             ctx.check("read_file_lock")?;
             let guard = self.state.lock().expect("state lock");
-            Ok(guard.file_locks.get(&ino).cloned())
+            let now_ms = Utc::now().timestamp_millis() + guard.clock_offset_ms;
+            Ok(coordination::file_locks::live_file_lock_lease(
+                guard.file_locks.get(&ino).cloned(),
+                now_ms,
+            ))
         })
     }
 
     fn acquire_file_lock<'a>(
         &'a self,
-        _volume_id: i64,
+        volume_id: i64,
         ino: Ino,
         owner: &'a str,
         kind: HardLockKind,
@@ -877,26 +883,38 @@ impl SharedFileLockPort for InMemorySharedMetadataAdapter {
                 "acquire_file_lock",
             )?;
             let mut guard = self.state.lock().expect("state lock");
-            let lease = FileLockLease {
+            let now_ms = Utc::now().timestamp_millis() + guard.clock_offset_ms;
+            let current = guard.file_locks.get(&ino).cloned();
+            let prior_gen = current.as_ref().map_or(0, |lease| lease.generation);
+            match coordination::file_locks::evaluate_file_lock_acquire(
+                current.as_ref(),
+                prior_gen,
                 ino,
+                owner,
                 kind,
-                generation: 1,
-                lease_expires_at_unix_ms: Utc::now().timestamp_millis() + ttl.as_millis() as i64,
-                exclusive_owner: matches!(kind, HardLockKind::Exclusive).then(|| owner.to_owned()),
-                shared_owners: matches!(kind, HardLockKind::Shared)
-                    .then(|| BTreeSet::from([owner.to_owned()]))
-                    .unwrap_or_default(),
-            };
-            guard.file_locks.insert(ino, lease.clone());
-            Ok(FileLockLeaseAcquireOutcome::Acquired(lease))
+                now_ms,
+                ttl,
+            ) {
+                coordination::file_locks::FileLockAcquireDecision::PersistAndNotify(next) => {
+                    guard.file_locks.insert(ino, next.clone());
+                    guard.notifications.push_back(ChangeNotification {
+                        volume_id,
+                        kind: ChangeNotificationKind::FileLockChanged { ino: Some(ino) },
+                    });
+                    Ok(FileLockLeaseAcquireOutcome::Acquired(next))
+                }
+                coordination::file_locks::FileLockAcquireDecision::Blocked(conflict) => {
+                    Ok(FileLockLeaseAcquireOutcome::Blocked(conflict))
+                }
+            }
         })
     }
 
     fn renew_file_lock<'a>(
         &'a self,
-        _volume_id: i64,
+        volume_id: i64,
         ino: Ino,
-        _owner: &'a str,
+        owner: &'a str,
         expected_generation: u64,
         ttl: Duration,
         ctx: &'a RemoteCallContext,
@@ -904,34 +922,160 @@ impl SharedFileLockPort for InMemorySharedMetadataAdapter {
         Box::pin(async move {
             ctx.check("renew_file_lock")?;
             let mut guard = self.state.lock().expect("state lock");
-            if let Some(lease) = guard.file_locks.get_mut(&ino)
-                && lease.generation == expected_generation
-            {
-                lease.lease_expires_at_unix_ms =
-                    Utc::now().timestamp_millis() + ttl.as_millis() as i64;
-                return Ok(FileLockLeaseRenewOutcome::Renewed(lease.clone()));
+            let now_ms = Utc::now().timestamp_millis() + guard.clock_offset_ms;
+            let current = guard.file_locks.get(&ino).cloned();
+            match coordination::file_locks::evaluate_file_lock_renew(
+                current.as_ref(),
+                owner,
+                Some(expected_generation),
+                now_ms,
+                ttl,
+            ) {
+                coordination::file_locks::FileLockRenewDecision::PersistAndNotify(next) => {
+                    guard.file_locks.insert(ino, next.clone());
+                    guard.notifications.push_back(ChangeNotification {
+                        volume_id,
+                        kind: ChangeNotificationKind::FileLockChanged { ino: Some(ino) },
+                    });
+                    Ok(FileLockLeaseRenewOutcome::Renewed(next))
+                }
+                coordination::file_locks::FileLockRenewDecision::Lost(current) => {
+                    Ok(FileLockLeaseRenewOutcome::Lost(current))
+                }
             }
-            Ok(FileLockLeaseRenewOutcome::Lost(
-                guard.file_locks.get(&ino).cloned(),
-            ))
         })
     }
 
     fn release_file_lock<'a>(
         &'a self,
-        _volume_id: i64,
+        volume_id: i64,
         ino: Ino,
-        _owner: &'a str,
+        owner: &'a str,
         ctx: &'a RemoteCallContext,
     ) -> SharedMetadataFuture<'a, FileLockLeaseReleaseOutcome> {
         Box::pin(async move {
             ctx.check("release_file_lock")?;
             let mut guard = self.state.lock().expect("state lock");
-            if guard.file_locks.remove(&ino).is_some() {
-                Ok(FileLockLeaseReleaseOutcome::Released(None))
-            } else {
-                Ok(FileLockLeaseReleaseOutcome::NotHeld(None))
+            let now_ms = Utc::now().timestamp_millis() + guard.clock_offset_ms;
+            let current = guard.file_locks.get(&ino).cloned();
+            match coordination::file_locks::evaluate_file_lock_release(
+                current.as_ref(),
+                owner,
+                now_ms,
+            ) {
+                coordination::file_locks::FileLockReleaseDecision::UpdateAndNotify(next) => {
+                    guard.file_locks.insert(ino, next.clone());
+                    guard.notifications.push_back(ChangeNotification {
+                        volume_id,
+                        kind: ChangeNotificationKind::FileLockChanged { ino: Some(ino) },
+                    });
+                    Ok(FileLockLeaseReleaseOutcome::Released(Some(next)))
+                }
+                coordination::file_locks::FileLockReleaseDecision::DeleteAndNotify { .. } => {
+                    guard.file_locks.remove(&ino);
+                    guard.notifications.push_back(ChangeNotification {
+                        volume_id,
+                        kind: ChangeNotificationKind::FileLockChanged { ino: Some(ino) },
+                    });
+                    Ok(FileLockLeaseReleaseOutcome::Released(None))
+                }
+                coordination::file_locks::FileLockReleaseDecision::NotHeld(current) => {
+                    Ok(FileLockLeaseReleaseOutcome::NotHeld(current))
+                }
             }
+        })
+    }
+}
+
+impl SharedJanitorLockPort for InMemorySharedMetadataAdapter {
+    fn try_acquire_janitor_lock<'a>(
+        &'a self,
+        _volume_id: i64,
+        owner: &'a str,
+        ttl: Duration,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Option<LeaseToken>> {
+        Box::pin(async move {
+            ctx.check("try_acquire_janitor_lock")?;
+            self.profile.require(
+                SharedBackendPrimitive::LeaseTtlWithFencingTokens,
+                "try_acquire_janitor_lock",
+            )?;
+            let mut guard = self.state.lock().expect("state lock");
+            let now = Utc::now() + chrono::Duration::milliseconds(guard.clock_offset_ms);
+            let Some(expires_at) = coordination::leases::compute_lease_expiry(now, ttl) else {
+                return Err(SharedMetadataError::Storage {
+                    operation: "try_acquire_janitor_lock",
+                    detail: RedactedBackendMessage::new("invalid janitor lock TTL"),
+                });
+            };
+            match coordination::leases::evaluate_exclusive_lease_acquire(
+                guard.janitor_lock.as_ref(),
+                owner,
+                now,
+                expires_at,
+            ) {
+                coordination::leases::ExclusiveLeaseAcquireDecision::Acquired(token) => {
+                    guard.janitor_lock = Some(token.clone());
+                    Ok(Some(token))
+                }
+                coordination::leases::ExclusiveLeaseAcquireDecision::HeldByOther { .. } => Ok(None),
+            }
+        })
+    }
+
+    fn renew_janitor_lock<'a>(
+        &'a self,
+        _volume_id: i64,
+        lease: &'a LeaseToken,
+        ttl: Duration,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Option<LeaseToken>> {
+        Box::pin(async move {
+            ctx.check("renew_janitor_lock")?;
+            self.profile.require(
+                SharedBackendPrimitive::LeaseTtlWithFencingTokens,
+                "renew_janitor_lock",
+            )?;
+            let mut guard = self.state.lock().expect("state lock");
+            let now = Utc::now() + chrono::Duration::milliseconds(guard.clock_offset_ms);
+            let Some(expires_at) = coordination::leases::compute_lease_expiry(now, ttl) else {
+                return Ok(None);
+            };
+            let renewed = coordination::leases::evaluate_exclusive_lease_renew(
+                guard.janitor_lock.as_ref(),
+                lease,
+                now,
+                expires_at,
+            );
+            if let Some(ref token) = renewed {
+                guard.janitor_lock = Some(token.clone());
+            }
+            Ok(renewed)
+        })
+    }
+
+    fn release_janitor_lock<'a>(
+        &'a self,
+        _volume_id: i64,
+        lease: &'a LeaseToken,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, bool> {
+        Box::pin(async move {
+            ctx.check("release_janitor_lock")?;
+            self.profile.require(
+                SharedBackendPrimitive::LeaseTtlWithFencingTokens,
+                "release_janitor_lock",
+            )?;
+            let mut guard = self.state.lock().expect("state lock");
+            let released = coordination::leases::evaluate_exclusive_lease_release(
+                guard.janitor_lock.as_ref(),
+                lease,
+            );
+            if released {
+                guard.janitor_lock = None;
+            }
+            Ok(released)
         })
     }
 }
@@ -3114,5 +3258,840 @@ mod checkpoint_state_machine {
             error,
             SharedMetadataError::UnsupportedCapability { .. }
         ));
+    }
+}
+
+mod coordination_tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::engine::{MetaFormat, SharedS3CredentialsObserver};
+    use crate::redb_engine::RedbMetaEngine;
+    use crate::shared_metadata::coordination::file_locks::{
+        FileLockLeaseCoordinator, is_file_lock_owner_fenced,
+    };
+    use crate::shared_metadata::coordination::notifications::{
+        FileLockNotificationHooks, FileLockNotificationLoopConfig, MetadataNotificationHooks,
+        MetadataNotificationLoopConfig, NotificationBackoffPolicy, NotificationControl,
+        run_file_lock_notification_loop, run_metadata_notification_loop,
+    };
+    use crate::shared_metadata::coordination::workers::{
+        BackgroundWorkerKind, BackgroundWorkerRegistry,
+    };
+    use crate::shared_metadata::replication::s3_credentials::apply_shared_s3_format_info;
+    use crate::trash::MetaVolumeSettings;
+
+    fn ctx() -> RemoteCallContext {
+        RemoteCallContext::with_timeout(Duration::from_secs(5), CancellationToken::new())
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test tokio runtime")
+            .block_on(future)
+    }
+
+    #[test]
+    fn file_lock_contention_expiry_takeover_and_stale_owner_fencing_across_two_clients() {
+        let adapter = InMemorySharedMetadataAdapter::new(SharedBackendProfile::postgres_baseline());
+        let client_a = FileLockLeaseCoordinator::new();
+        let client_b = FileLockLeaseCoordinator::new();
+        let ttl = Duration::from_secs(10);
+        let ino = 77;
+
+        block_on(async {
+            // Client A acquires exclusive lock -> generation 1.
+            let acq_a = client_a
+                .acquire(
+                    &adapter,
+                    1,
+                    ino,
+                    "client-a",
+                    HardLockKind::Exclusive,
+                    ttl,
+                    &ctx(),
+                )
+                .await
+                .expect("client A acquire");
+            let lease_a1 = match acq_a {
+                FileLockLeaseAcquireOutcome::Acquired(lease) => lease,
+                other => panic!("expected Acquired, got {other:?}"),
+            };
+            assert_eq!(lease_a1.generation, 1);
+
+            // Client B is blocked while Client A's lease is live and caches the conflict.
+            let blocked_b = client_b
+                .acquire(
+                    &adapter,
+                    1,
+                    ino,
+                    "client-b",
+                    HardLockKind::Exclusive,
+                    ttl,
+                    &ctx(),
+                )
+                .await
+                .expect("client B acquire");
+            assert!(matches!(
+                blocked_b,
+                FileLockLeaseAcquireOutcome::Blocked(ref lease) if lease.generation == 1
+            ));
+            assert!(client_b.cache().cached_inodes().contains(&ino));
+
+            // Client A renews -> generation 2.
+            let renew_a = client_a
+                .renew(&adapter, 1, ino, "client-a", ttl, &ctx())
+                .await
+                .expect("client A renew");
+            let lease_a2 = match renew_a {
+                FileLockLeaseRenewOutcome::Renewed(lease) => lease,
+                other => panic!("expected Renewed, got {other:?}"),
+            };
+            assert_eq!(lease_a2.generation, 2);
+
+            // Advance virtual clock past Client A's expiry; Client B takes over with generation 3.
+            adapter.state.lock().expect("state").clock_offset_ms += 15_000;
+            let takeover_b = client_b
+                .acquire(
+                    &adapter,
+                    1,
+                    ino,
+                    "client-b",
+                    HardLockKind::Exclusive,
+                    ttl,
+                    &ctx(),
+                )
+                .await
+                .expect("client B takeover");
+            let lease_b = match takeover_b {
+                FileLockLeaseAcquireOutcome::Acquired(lease) => lease,
+                other => panic!("expected Acquired after expiry, got {other:?}"),
+            };
+            assert_eq!(lease_b.generation, 3);
+            assert!(
+                lease_b.generation > lease_a2.generation,
+                "generation must be strictly monotonic across expiry takeover"
+            );
+
+            // Stale Client A is fenced and rejected on renew and release.
+            let now_ms = Utc::now().timestamp_millis()
+                + adapter.state.lock().expect("state").clock_offset_ms;
+            assert!(is_file_lock_owner_fenced(
+                Some(&lease_b),
+                "client-a",
+                lease_a2.generation,
+                now_ms
+            ));
+            let stale_renew = client_a
+                .renew(&adapter, 1, ino, "client-a", ttl, &ctx())
+                .await
+                .expect("stale client A renew");
+            assert!(matches!(
+                stale_renew,
+                FileLockLeaseRenewOutcome::Lost(Some(ref current))
+                    if current.exclusive_owner.as_deref() == Some("client-b")
+                        && current.generation == 3
+            ));
+            assert_eq!(
+                client_a.held().generation(ino),
+                0,
+                "lost lease must be removed from Client A's held tracker"
+            );
+
+            // Stale Client A cannot release Client B's lease.
+            let stale_release = client_a
+                .release(&adapter, 1, ino, "client-a", &ctx())
+                .await
+                .expect("stale client A release");
+            assert!(matches!(
+                stale_release,
+                FileLockLeaseReleaseOutcome::NotHeld(Some(ref current))
+                    if current.exclusive_owner.as_deref() == Some("client-b")
+            ));
+
+            // Client B still owns the lease and can release it cleanly.
+            let release_b = client_b
+                .release(&adapter, 1, ino, "client-b", &ctx())
+                .await
+                .expect("client B release");
+            assert!(matches!(
+                release_b,
+                FileLockLeaseReleaseOutcome::Released(None)
+            ));
+        });
+    }
+
+    #[test]
+    fn file_lock_shared_coexistence_upgrade_downgrade_and_partial_release() {
+        let adapter = InMemorySharedMetadataAdapter::new(SharedBackendProfile::postgres_baseline());
+        let client_a = FileLockLeaseCoordinator::new();
+        let client_b = FileLockLeaseCoordinator::new();
+        let ttl = Duration::from_secs(10);
+        let ino = 88;
+
+        block_on(async {
+            // Both clients acquire Shared locks concurrently.
+            let a_shared = match client_a
+                .acquire(
+                    &adapter,
+                    1,
+                    ino,
+                    "client-a",
+                    HardLockKind::Shared,
+                    ttl,
+                    &ctx(),
+                )
+                .await
+                .expect("a shared")
+            {
+                FileLockLeaseAcquireOutcome::Acquired(lease) => lease,
+                other => panic!("expected Acquired, got {other:?}"),
+            };
+            let b_shared = match client_b
+                .acquire(
+                    &adapter,
+                    1,
+                    ino,
+                    "client-b",
+                    HardLockKind::Shared,
+                    ttl,
+                    &ctx(),
+                )
+                .await
+                .expect("b shared")
+            {
+                FileLockLeaseAcquireOutcome::Acquired(lease) => lease,
+                other => panic!("expected Acquired, got {other:?}"),
+            };
+            assert_eq!(a_shared.generation, 1);
+            assert_eq!(b_shared.generation, 2);
+            assert_eq!(b_shared.shared_owners.len(), 2);
+
+            // Client A can still renew its shared lock even after Client B bumped generation.
+            let a_renew = client_a
+                .renew(&adapter, 1, ino, "client-a", ttl, &ctx())
+                .await
+                .expect("a shared renew");
+            assert!(matches!(
+                a_renew,
+                FileLockLeaseRenewOutcome::Renewed(ref lease) if lease.generation == 3
+            ));
+
+            // Upgrade to Exclusive is blocked while Client B still holds Shared.
+            let blocked = client_a
+                .acquire(
+                    &adapter,
+                    1,
+                    ino,
+                    "client-a",
+                    HardLockKind::Exclusive,
+                    ttl,
+                    &ctx(),
+                )
+                .await
+                .expect("a exclusive upgrade attempt");
+            assert!(matches!(blocked, FileLockLeaseAcquireOutcome::Blocked(_)));
+
+            // Client B releases -> Client A remains sole shared holder.
+            let b_rel = client_b
+                .release(&adapter, 1, ino, "client-b", &ctx())
+                .await
+                .expect("b release");
+            assert!(matches!(
+                b_rel,
+                FileLockLeaseReleaseOutcome::Released(Some(ref lease))
+                    if lease.shared_owners == BTreeSet::from(["client-a".to_owned()])
+            ));
+
+            // Sole holder upgrades to Exclusive, then downgrades back to Shared.
+            let upgraded = client_a
+                .acquire(
+                    &adapter,
+                    1,
+                    ino,
+                    "client-a",
+                    HardLockKind::Exclusive,
+                    ttl,
+                    &ctx(),
+                )
+                .await
+                .expect("a exclusive upgrade");
+            assert!(matches!(
+                upgraded,
+                FileLockLeaseAcquireOutcome::Acquired(ref lease)
+                    if lease.kind == HardLockKind::Exclusive
+            ));
+            let downgraded = client_a
+                .acquire(
+                    &adapter,
+                    1,
+                    ino,
+                    "client-a",
+                    HardLockKind::Shared,
+                    ttl,
+                    &ctx(),
+                )
+                .await
+                .expect("a shared downgrade");
+            assert!(matches!(
+                downgraded,
+                FileLockLeaseAcquireOutcome::Acquired(ref lease)
+                    if lease.kind == HardLockKind::Shared
+            ));
+        });
+    }
+
+    #[test]
+    fn file_lock_due_renewal_sweep_updates_generation_and_forgets_lost_lease() {
+        let adapter = InMemorySharedMetadataAdapter::new(SharedBackendProfile::postgres_baseline());
+        let client_a = FileLockLeaseCoordinator::new();
+        let ttl = Duration::from_secs(10);
+        let ino_kept = 91;
+        let ino_lost = 92;
+
+        block_on(async {
+            client_a
+                .acquire(
+                    &adapter,
+                    1,
+                    ino_kept,
+                    "client-a",
+                    HardLockKind::Exclusive,
+                    ttl,
+                    &ctx(),
+                )
+                .await
+                .expect("acquire kept");
+            client_a
+                .acquire(
+                    &adapter,
+                    1,
+                    ino_lost,
+                    "client-a",
+                    HardLockKind::Exclusive,
+                    ttl,
+                    &ctx(),
+                )
+                .await
+                .expect("acquire lost");
+
+            // Simulate peer takeover of `ino_lost` on the backend.
+            adapter
+                .state
+                .lock()
+                .expect("state")
+                .file_locks
+                .remove(&ino_lost);
+
+            let future_now = Instant::now() + Duration::from_secs(6);
+            client_a
+                .renew_due_leases(&adapter, 1, "client-a", future_now, ctx)
+                .await;
+
+            assert_eq!(client_a.held().generation(ino_kept), 2);
+            assert_eq!(client_a.held().generation(ino_lost), 0);
+        });
+    }
+
+    /// Scripted notification port that can inject stream errors, silent drops,
+    /// and reconnect events deterministically.
+    enum ScriptedStep {
+        Yield(ChangeNotification),
+        IdleThenError,
+        WaitCancelled,
+    }
+
+    struct ScriptedNotificationPort {
+        sessions: StdMutex<VecDeque<VecDeque<ScriptedStep>>>,
+        subscribe_calls: AtomicUsize,
+    }
+
+    impl ScriptedNotificationPort {
+        fn new(sessions: Vec<Vec<ScriptedStep>>) -> Self {
+            Self {
+                sessions: StdMutex::new(sessions.into_iter().map(VecDeque::from).collect()),
+                subscribe_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    struct ScriptedSubscription {
+        steps: VecDeque<ScriptedStep>,
+    }
+
+    impl SharedChangeSubscription for ScriptedSubscription {
+        fn next_notification<'a>(
+            &'a mut self,
+            ctx: &'a RemoteCallContext,
+        ) -> SharedMetadataFuture<'a, ChangeNotification> {
+            Box::pin(async move {
+                ctx.check("next_notification")?;
+                match self.steps.pop_front() {
+                    Some(ScriptedStep::Yield(notification)) => Ok(notification),
+                    Some(ScriptedStep::IdleThenError) => Err(SharedMetadataError::Unavailable {
+                        operation: "next_notification",
+                        detail: RedactedBackendMessage::new("simulated connection drop"),
+                    }),
+                    Some(ScriptedStep::WaitCancelled) | None => {
+                        tokio::select! {
+                            biased;
+                            () = ctx.cancel.cancelled() => Err(SharedMetadataError::Cancelled {
+                                operation: "next_notification",
+                                cause: ctx.cancel_cause,
+                            }),
+                            () = tokio::time::sleep_until(ctx.deadline.into()) => Err(SharedMetadataError::DeadlineExceeded {
+                                operation: "next_notification",
+                                detail: RedactedBackendMessage::new("idle poll elapsed"),
+                            }),
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    impl SharedChangeNotificationPort for ScriptedNotificationPort {
+        fn subscribe<'a>(
+            &'a self,
+            _volume_id: i64,
+            _scope: ChangeNotificationScope,
+            ctx: &'a RemoteCallContext,
+        ) -> SharedMetadataFuture<'a, Box<dyn SharedChangeSubscription>> {
+            Box::pin(async move {
+                ctx.check("subscribe")?;
+                self.subscribe_calls.fetch_add(1, Ordering::AcqRel);
+                let steps = self
+                    .sessions
+                    .lock()
+                    .expect("sessions")
+                    .pop_front()
+                    .unwrap_or_default();
+                Ok(Box::new(ScriptedSubscription { steps }) as Box<dyn SharedChangeSubscription>)
+            })
+        }
+    }
+
+    #[test]
+    fn file_lock_notification_loss_reconciled_by_safety_refresh_poll() {
+        let adapter = InMemorySharedMetadataAdapter::new(SharedBackendProfile::postgres_baseline());
+        let client_b = FileLockLeaseCoordinator::new();
+        let ttl = Duration::from_secs(30);
+        let ino = 101;
+
+        block_on(async {
+            // Client A holds the lock; Client B observes conflict and caches it.
+            adapter
+                .acquire_file_lock(1, ino, "client-a", HardLockKind::Exclusive, ttl, &ctx())
+                .await
+                .expect("a acquire");
+            let blocked = client_b
+                .acquire(
+                    &adapter,
+                    1,
+                    ino,
+                    "client-b",
+                    HardLockKind::Exclusive,
+                    ttl,
+                    &ctx(),
+                )
+                .await
+                .expect("b blocked");
+            assert!(matches!(blocked, FileLockLeaseAcquireOutcome::Blocked(_)));
+            assert!(
+                client_b
+                    .cache()
+                    .get_live(ino, Utc::now().timestamp_millis())
+                    .is_some()
+            );
+
+            // Client A releases, but the notification hint is silently lost (scripted stream yields nothing).
+            adapter
+                .release_file_lock(1, ino, "client-a", &ctx())
+                .await
+                .expect("a release");
+
+            let notify_port =
+                ScriptedNotificationPort::new(vec![vec![ScriptedStep::WaitCancelled]]);
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let cancel = CancellationToken::new();
+
+            struct SimpleHooks;
+            impl FileLockNotificationHooks for SimpleHooks {
+                fn is_alive(&self) -> bool {
+                    true
+                }
+                fn can_refresh(&self) -> bool {
+                    true
+                }
+            }
+
+            let cancel_stop = cancel.clone();
+            let cache_ref = client_b.cache();
+            let config = FileLockNotificationLoopConfig {
+                volume_id: 1,
+                connect_timeout: Duration::from_secs(1),
+                read_timeout: Duration::from_secs(1),
+                idle_poll_interval: Duration::from_millis(5),
+                safety_refresh_interval: Duration::from_millis(10),
+                backoff: NotificationBackoffPolicy {
+                    min_delay: Duration::from_millis(5),
+                    max_delay: Duration::from_millis(20),
+                },
+            };
+
+            tokio::join!(
+                run_file_lock_notification_loop(
+                    &notify_port,
+                    &adapter,
+                    cache_ref,
+                    config,
+                    shutdown.as_ref(),
+                    &cancel,
+                    &SimpleHooks,
+                ),
+                async move {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while cache_ref
+                        .get_live(ino, Utc::now().timestamp_millis())
+                        .is_some()
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "periodic safety refresh must clear stale cached lock after dropped notification"
+                        );
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    cancel_stop.cancel();
+                }
+            );
+
+            assert!(
+                client_b
+                    .cache()
+                    .get_live(ino, Utc::now().timestamp_millis())
+                    .is_none(),
+                "fallback safety refresh must reconcile lost release notification"
+            );
+        });
+    }
+
+    #[test]
+    fn metadata_notification_reconnect_triggers_safety_refresh_and_converges_volume_settings_and_s3_observer()
+     {
+        let dir = studiofs_test_support::workspace_target_tempdir("sfs1037-notify-");
+        let local = RedbMetaEngine::open(dir.path().join("meta.redb")).expect("open local redb");
+        let initial_format = FormatInfo::new(
+            "vol-sfs1037-notify".to_owned(),
+            "00000000-0000-0000-0000-000000001037".to_owned(),
+            crate::schema::FormatInfoDataStore {
+                endpoint: "http://old.example:9000".to_owned(),
+                bucket: "bucket".to_owned(),
+                access_key: "ak-old".to_owned(),
+                secret_key: "sk-old".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("build initial format");
+        local
+            .set_format_info(&initial_format)
+            .expect("seed initial format");
+
+        let observed_creds: Arc<StdMutex<Vec<(String, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let observed_clone = Arc::clone(&observed_creds);
+        let observer: StdMutex<Option<SharedS3CredentialsObserver>> =
+            StdMutex::new(Some(Arc::new(move |ak: &str, sk: &str| {
+                observed_clone
+                    .lock()
+                    .expect("creds")
+                    .push((ak.to_owned(), sk.to_owned()));
+            })));
+
+        // Session 1: drops immediately with stream error (triggers reconnect).
+        // Session 2: delivers one MetadataChanged hint and one explicit Reconnected hint.
+        let notify_port = ScriptedNotificationPort::new(vec![
+            vec![ScriptedStep::IdleThenError],
+            vec![
+                ScriptedStep::Yield(ChangeNotification {
+                    volume_id: 1,
+                    kind: ChangeNotificationKind::MetadataChanged {
+                        observed_version: Some(2),
+                    },
+                }),
+                ScriptedStep::Yield(ChangeNotification {
+                    volume_id: 1,
+                    kind: ChangeNotificationKind::Reconnected,
+                }),
+                ScriptedStep::WaitCancelled,
+            ],
+        ]);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let reconnect_attempts = Arc::new(AtomicUsize::new(0));
+        let notifications_received = Arc::new(AtomicUsize::new(0));
+        let safety_refreshes = Arc::new(AtomicUsize::new(0));
+
+        struct TestMetaHooks<'a> {
+            local: &'a RedbMetaEngine,
+            observer: &'a StdMutex<Option<SharedS3CredentialsObserver>>,
+            rotated_format: FormatInfo,
+            reconnect_attempts: Arc<AtomicUsize>,
+            notifications_received: Arc<AtomicUsize>,
+            safety_refreshes: Arc<AtomicUsize>,
+            cancel: CancellationToken,
+        }
+
+        impl MetadataNotificationHooks for TestMetaHooks<'_> {
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn on_reconnect_attempt(&self) {
+                self.reconnect_attempts.fetch_add(1, Ordering::AcqRel);
+            }
+            fn on_notification_received(&self) {
+                self.notifications_received.fetch_add(1, Ordering::AcqRel);
+            }
+            fn reconcile_metadata(
+                &self,
+                from_notification: bool,
+            ) -> Result<NotificationControl, ()> {
+                if from_notification {
+                    // Notification-driven replay converges VolumeSettings (trash_days / quota).
+                    self.local
+                        .compare_and_set_trash_days(0, 14)
+                        .map_err(|_| ())?;
+                } else {
+                    let count = self.safety_refreshes.fetch_add(1, Ordering::AcqRel) + 1;
+                    // Fallback / safety refresh converges umeta S3 credentials via observer.
+                    apply_shared_s3_format_info(
+                        self.local,
+                        Some(self.rotated_format.clone()),
+                        self.observer,
+                    )
+                    .map_err(|_| ())?;
+                    // Stop once the explicit Reconnected safety refresh (3rd safety refresh) runs.
+                    if count >= 3 {
+                        self.cancel.cancel();
+                        return Ok(NotificationControl::Stop);
+                    }
+                }
+                Ok(NotificationControl::Continue)
+            }
+        }
+
+        let mut rotated_format = initial_format.clone();
+        rotated_format.access_key = "ak-new".to_owned();
+        rotated_format.secret_key = "sk-new".to_owned();
+
+        let hooks = TestMetaHooks {
+            local: &local,
+            observer: &observer,
+            rotated_format,
+            reconnect_attempts: Arc::clone(&reconnect_attempts),
+            notifications_received: Arc::clone(&notifications_received),
+            safety_refreshes: Arc::clone(&safety_refreshes),
+            cancel: cancel.clone(),
+        };
+
+        let config = MetadataNotificationLoopConfig {
+            volume_id: 1,
+            connect_timeout: Duration::from_secs(1),
+            idle_poll_interval: Duration::from_millis(5),
+            backoff: NotificationBackoffPolicy {
+                min_delay: Duration::from_millis(5),
+                max_delay: Duration::from_millis(20),
+            },
+        };
+
+        block_on(run_metadata_notification_loop(
+            &notify_port,
+            config,
+            shutdown.as_ref(),
+            &cancel,
+            &hooks,
+        ));
+
+        assert_eq!(notify_port.subscribe_calls.load(Ordering::Acquire), 2);
+        assert_eq!(reconnect_attempts.load(Ordering::Acquire), 1);
+        assert_eq!(notifications_received.load(Ordering::Acquire), 1);
+        assert_eq!(safety_refreshes.load(Ordering::Acquire), 3);
+        assert_eq!(local.volume_settings().expect("settings").trash.days(), 14);
+        assert_eq!(
+            *observed_creds.lock().expect("creds"),
+            vec![("ak-new".to_owned(), "sk-new".to_owned())]
+        );
+    }
+
+    #[test]
+    fn janitor_lock_port_enforces_single_flight_fencing_and_fails_closed_without_capability() {
+        let adapter = InMemorySharedMetadataAdapter::new(SharedBackendProfile::postgres_baseline());
+        let ttl = Duration::from_secs(30);
+
+        block_on(async {
+            let lease_a = adapter
+                .try_acquire_janitor_lock(1, "janitor-a", ttl, &ctx())
+                .await
+                .expect("acquire a")
+                .expect("janitor a gets lock");
+            assert_eq!(lease_a.fencing_token, 1);
+
+            // Contention while live.
+            assert!(
+                adapter
+                    .try_acquire_janitor_lock(1, "janitor-b", ttl, &ctx())
+                    .await
+                    .expect("contend b")
+                    .is_none()
+            );
+
+            // Advance clock past TTL; janitor-b takes over with monotonic fencing token 2.
+            adapter.state.lock().expect("state").clock_offset_ms += 40_000;
+            let lease_b = adapter
+                .try_acquire_janitor_lock(1, "janitor-b", ttl, &ctx())
+                .await
+                .expect("takeover b")
+                .expect("janitor b takes over");
+            assert_eq!(lease_b.fencing_token, 2);
+
+            // Stale janitor-a cannot renew or release janitor-b's lease.
+            assert!(
+                adapter
+                    .renew_janitor_lock(1, &lease_a, ttl, &ctx())
+                    .await
+                    .expect("stale renew")
+                    .is_none()
+            );
+            assert!(
+                !adapter
+                    .release_janitor_lock(1, &lease_a, &ctx())
+                    .await
+                    .expect("stale release")
+            );
+
+            // Active janitor-b renews and releases cleanly.
+            let renewed_b = adapter
+                .renew_janitor_lock(1, &lease_b, ttl, &ctx())
+                .await
+                .expect("renew b")
+                .expect("active b renews");
+            assert_eq!(renewed_b.fencing_token, 2);
+            assert!(
+                adapter
+                    .release_janitor_lock(1, &renewed_b, &ctx())
+                    .await
+                    .expect("release b")
+            );
+        });
+
+        // Fail closed when LeaseTtlWithFencingTokens primitive is absent.
+        let no_lease_profile = SharedBackendProfile::new(
+            "no-leases",
+            SharedBackendPrimitive::ALL_REQUIRED_FOR_RW
+                .into_iter()
+                .filter(|p| *p != SharedBackendPrimitive::LeaseTtlWithFencingTokens),
+        );
+        let limited = InMemorySharedMetadataAdapter::new(no_lease_profile);
+        let err = block_on(limited.try_acquire_janitor_lock(1, "janitor-a", ttl, &ctx()))
+            .expect_err("must fail closed without LeaseTtlWithFencingTokens");
+        assert!(matches!(
+            err,
+            SharedMetadataError::UnsupportedCapability {
+                primitive: SharedBackendPrimitive::LeaseTtlWithFencingTokens,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn background_worker_registry_lifecycle_start_idempotency_and_bounded_shutdown() {
+        let registry = BackgroundWorkerRegistry::new();
+        let shutdown = registry.poll_shutdown();
+        let cancel = registry.lock_notify_cancel();
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_worker = Arc::clone(&exited);
+
+        let handle = std::thread::spawn(move || {
+            while !shutdown.load(Ordering::Acquire) && !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            exited_worker.store(true, Ordering::Release);
+        });
+        registry
+            .install_handle(BackgroundWorkerKind::LockNotify, handle)
+            .expect("install first handle");
+        assert!(registry.has_handle(BackgroundWorkerKind::LockNotify));
+
+        // Duplicate install for same slot is rejected and does not leak the handle.
+        let dup = std::thread::spawn(|| {});
+        assert!(
+            registry
+                .install_handle(BackgroundWorkerKind::LockNotify, dup)
+                .is_err()
+        );
+
+        // Bounded shutdown signals cancellation and joins the worker.
+        registry
+            .shutdown(Duration::from_secs(2))
+            .expect("bounded shutdown joins cleanly");
+        assert!(exited.load(Ordering::Acquire));
+        assert!(!registry.has_handle(BackgroundWorkerKind::LockNotify));
+
+        // Installing after shutdown is rejected.
+        let late = std::thread::spawn(|| {});
+        assert!(
+            registry
+                .install_handle(BackgroundWorkerKind::LockRenew, late)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn coordination_modules_contain_no_postgres_or_sql() {
+        let sources = [
+            ("coordination.rs", include_str!("coordination.rs")),
+            (
+                "coordination/leases.rs",
+                include_str!("coordination/leases.rs"),
+            ),
+            (
+                "coordination/file_locks.rs",
+                include_str!("coordination/file_locks.rs"),
+            ),
+            (
+                "coordination/notifications.rs",
+                include_str!("coordination/notifications.rs"),
+            ),
+            (
+                "coordination/workers.rs",
+                include_str!("coordination/workers.rs"),
+            ),
+        ];
+        let forbidden = [
+            "tokio_postgres",
+            "pg_notify",
+            "SELECT ",
+            "INSERT INTO ",
+            "UPDATE ",
+            "DELETE FROM ",
+            "LISTEN ",
+            "FOR UPDATE",
+        ];
+        for (file, source) in sources {
+            for needle in forbidden {
+                assert!(
+                    !source.contains(needle),
+                    "{file} must remain backend-neutral and must not contain `{needle}`"
+                );
+            }
+        }
     }
 }
