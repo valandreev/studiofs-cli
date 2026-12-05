@@ -30,6 +30,9 @@ PostgreSQL remains the default and only production backend. Persisted formats, t
 - [x] (2026-12-05) SFS-1142 passed all four mounted cells on macOS with published 0.2.5 and the clean 0.2.7 workspace candidate.
 - [x] (2026-12-05) Tested release build `14cf4ae2` on macOS. The mounted smoke and crash/restart group passed 8/8, outage and takeover passed 4/4, and snapshot recovery, macFUSE smoke, janitor CLI and mounted SFEC authentication each passed 1/1. The focused SFS-357 commands passed 50 tests.
 - [x] (2026-12-05) Compared clean release builds `3911558b` and `14cf4ae2` in six paired mounted trials and eight paired admin CLI trials. Every trial completed and cleanup passed.
+- [x] (2026-12-05) Verified the source scan regression and committed the parser-based fix (`97c7670a`). The adapter-facing restore view streams counters and events directly from the dump, including during retained authority replay (`ad50ab0e`).
+- [x] (2026-12-05) Added the default `postgres` feature and a CI compile check for adapter-free builds. The local engine, snapshot, DSN, and janitor factories returned typed refusals in the focused feature-off test.
+- [ ] Rebuild the candidate after the review commits and rerun all compatibility, mounted, encryption, and performance gates.
 - [ ] The strict +5% ceiling remains unverified for mounted write tails. The A/B results show slower medium-file write tails with overlapping ranges and mixed directions across pairs.
 
 ## Surprises & Discoveries
@@ -69,9 +72,11 @@ PostgreSQL remains the default and only production backend. Persisted formats, t
 
 - Decision (2026-12-05, Codex). Keep the baseline pinned to published v0.2.5. Read the expected successor version from the root Cargo.toml and record it in the mixed-release provenance. Require the candidate to report that exact version in the 0.2.x line above 0.2.5. Use `--mixed-baseline-workspace` for new invocations and retain `--mixed-025-026` as an alias.
 
+- Decision (2026-12-05, Codex). Parse Rust modules to isolate inline test blocks. Use a borrowed, repeatable row source for dump restore. Compile the neutral replication policy with the driver disabled, preserving its internal helpers for adapter builds.
+
 ## Outcomes & Retrospective
 
-The CLI guard reports 0 PostgreSQL references, down from 48 hits in 8 files at `3911558b` using its exact terms and exclusions. See the reproduction command in the [adapter guide](../../docs/architecture/backend-adapter-guide.md#4-parity-measurements-sfs-1039). The inline SQL count fell from 26 to 0. Shared and domain modules have 0 production references to `pg_engine::`, down from 10 lines in 4 files. The scans enforce a module boundary. `studiofs-meta` still requires `tokio-postgres` and compiles the PostgreSQL adapter unconditionally. Persisted formats, the dump format, and CLI flags are unchanged. No publication, replication, or schema SQL was edited. The prior SFS-1019 forward matrix passed 8/8 and the checker counted 14 statements per batch in both SQL-marker categories.
+The CLI guard reports 0 PostgreSQL references, down from 48 hits in 8 files at `3911558b` using its exact terms and exclusions. See the reproduction command in the [adapter guide](../../docs/architecture/backend-adapter-guide.md#4-parity-measurements-sfs-1039). The inline SQL count fell from 26 to 0. Shared and domain modules have 0 production references to `pg_engine::`, down from 10 lines in 4 files. The default `postgres` feature selects the adapter and its driver and TLS dependencies. CI uses `cargo check -p studiofs-meta --no-default-features --locked` to compile the local engine and shared policies without the adapter. PostgreSQL factories in that build return a typed refusal. Persisted formats, the dump format, and CLI flags are unchanged. No publication, replication, or schema SQL was edited. The prior SFS-1019 forward matrix passed 8/8 and the checker counted 14 statements per batch in both SQL-marker categories.
 
 Direct PostgreSQL admin failures report the operation and SQLSTATE or a fixed connection diagnostic. Typed errors such as `MetaError::UpgradeRequired` remain available to callers. `destroy` drops the client and waits for the connection task after `DELETE`, surfacing transport errors through its existing error category.
 
@@ -138,7 +143,7 @@ Live PostgreSQL (needs `STUDIOFS_TEST_PG_DSN` from `.env`, loaded without printi
 
 ## Validation and Acceptance
 
-The CLI guard finds zero production references to `tokio_postgres` or `pg_engine`. The CLI builds with `tokio-postgres` only in dev-dependencies. The shared and domain source scan finds no driver or adapter references. The PostgreSQL adapter still builds unconditionally in `studiofs-meta`. All listed gates pass where their required services are reachable.
+The CLI guard finds zero production references to `tokio_postgres` or `pg_engine`. The CLI builds with `tokio-postgres` only in dev-dependencies. The shared and domain source scan finds no driver or adapter references. The PostgreSQL adapter builds by default. The no-default-features check compiles the shared modules with the PostgreSQL dependencies disabled. All listed gates pass where their required services are reachable.
 
 ## Idempotence and Recovery
 

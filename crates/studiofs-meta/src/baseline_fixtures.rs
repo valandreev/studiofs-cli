@@ -18,6 +18,7 @@ use crate::schema::{
     PayloadRefState, PostgresConfig, ROOT_INO, SliceId, SliceOrder, SliceRange, SliceRecord,
     UploadState, counters,
 };
+use crate::shared_metadata::replication::local_state::LOCAL_PG_VERSION_COUNTER;
 use crate::snapshot::ServingCheckpoint;
 use crate::trash::{CompressionPolicy, MetaVolumeSettings, TrashPolicy, VolumeSettings};
 use std::path::{Path, PathBuf};
@@ -403,10 +404,7 @@ fn replayed_engine(path: &Path) -> RedbMetaEngine {
         .apply_replica_serving_state(&events)
         .expect("serving");
     engine
-        .set_counter(
-            crate::pg_engine::LOCAL_PG_VERSION_COUNTER,
-            FIXTURE_REPLAY_CURSOR,
-        )
+        .set_counter(LOCAL_PG_VERSION_COUNTER, FIXTURE_REPLAY_CURSOR)
         .expect("replay cursor");
     engine
 }
@@ -742,7 +740,7 @@ fn baseline_clean_cache_has_no_unpublished_journal() {
     let engine = RedbMetaEngine::open(&path).expect("open clean cache");
     assert_published_namespace(&engine);
     assert_eq!(
-        read_counter(&engine, crate::pg_engine::LOCAL_PG_VERSION_COUNTER),
+        read_counter(&engine, LOCAL_PG_VERSION_COUNTER),
         FIXTURE_REPLAY_CURSOR
     );
     // Both positions are exclusive ends, normalized as the publisher reads them.
@@ -787,7 +785,7 @@ fn baseline_dirty_cache_keeps_unpublished_journal() {
     let engine = RedbMetaEngine::open(&path).expect("open dirty cache");
     assert_published_namespace(&engine);
     assert_eq!(
-        read_counter(&engine, crate::pg_engine::LOCAL_PG_VERSION_COUNTER),
+        read_counter(&engine, LOCAL_PG_VERSION_COUNTER),
         FIXTURE_REPLAY_CURSOR
     );
     assert_eq!(
@@ -845,7 +843,7 @@ fn local_state(path: &Path) -> LocalCacheState {
         format_info: serde_json::to_value(engine.get_format_info().unwrap()).unwrap(),
         local_revision,
         counters: [
-            read_counter(&engine, crate::pg_engine::LOCAL_PG_VERSION_COUNTER),
+            read_counter(&engine, LOCAL_PG_VERSION_COUNTER),
             read_counter(&engine, counters::LOCAL_EVENT_LOG_PRUNED_THROUGH_SEQ),
             local_end,
             acknowledged,

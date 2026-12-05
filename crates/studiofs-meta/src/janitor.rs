@@ -178,6 +178,10 @@ pub struct JanitorSweepScope<'a> {
 /// A categorized error from the standalone janitor's read-only metadata gate.
 #[derive(Debug, thiserror::Error)]
 pub enum JanitorMetadataError {
+    /// The requested backend is excluded from this build.
+    #[cfg(not(feature = "postgres"))]
+    #[error(transparent)]
+    Backend(#[from] crate::MetaError),
     /// The current shared policy refuses this maintenance operation.
     #[error(transparent)]
     Policy(#[from] crate::volume_protocol::ProtocolRejection),

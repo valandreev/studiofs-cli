@@ -146,8 +146,8 @@ A new backend also needs:
   `shared_metadata/**`, `redb_engine/**`, and the domain modules for
   the words `tokio_postgres`, `postgres_types`, `pg_engine`, `pg_transport`,
   `pg_dsn`, `classify_postgres_error`, `PgMetaEngine`, `PgSnapshotBackend`,
-  `PgJanitorSession`, and `connect_studiofs_postgres`. It skips comments and a
-  trailing inline `#[cfg(test)] mod tests { ... }` block only.
+  `PgJanitorSession`, and `connect_studiofs_postgres`. It skips comments and inline
+  `#[cfg(test)] mod tests { ... }` blocks and continues scanning after them.
 - `coordination_modules_contain_no_postgres_or_sql` and
   `lifecycle_modules_contain_no_postgres_or_sql`
   (`shared_metadata/tests.rs`) also reject SQL keywords.
@@ -163,10 +163,11 @@ A new backend also needs:
   declared only under `cfg(test)`. `tokio-postgres` is only a dev-dependency of
   `crates/studiofs`, so the compiler also rejects direct production imports
   from the driver there.
-- The shared/domain boundary is module-level. `studiofs-meta` still requires
-  `tokio-postgres` and compiles its PostgreSQL adapter unconditionally. The
-  source scan checks that the shared and domain modules avoid driver and
-  adapter references within that crate.
+- The default `postgres` feature selects the adapter, PostgreSQL driver and
+  TLS dependencies. CI runs `cargo check -p studiofs-meta --no-default-features --locked`
+  to compile the shared modules and local engine without those dependencies.
+  A PostgreSQL backend request in that build returns a typed
+  `MetaError::PostgresSupportDisabled`.
 
 Direct PostgreSQL admin failures carry an operation label and SQLSTATE when
 available. Connection failures carry a fixed diagnostic. The CLI retains typed

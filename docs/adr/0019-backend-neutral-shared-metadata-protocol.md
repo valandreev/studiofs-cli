@@ -368,9 +368,12 @@ replaces the PostgreSQL branch in `JanitorMetadataSession::open`.
 
 `lib.rs` is the only shared code that names `pg_engine`. `pg_engine/`,
 `pg_dsn.rs`, and `pg_transport.rs` hold the PostgreSQL adapter.
-`tokio-postgres` is a dev-dependency of the `studiofs` CLI crate and remains
-a required dependency of `studiofs-meta`, which compiles the PostgreSQL
-adapter unconditionally. The isolation is a module boundary. The source scans
+`tokio-postgres` is a dev-dependency of the `studiofs` CLI crate. The default
+`postgres` feature in `studiofs-meta` enables the adapter, driver, and TLS
+dependencies. CI compiles the shared modules and local engine with
+`cargo check -p studiofs-meta --no-default-features --locked`. The persisted
+PostgreSQL backend variant remains readable and its factories return
+`MetaError::PostgresSupportDisabled` in that build. The source scans
 `shared_and_domain_modules_have_no_postgres_dependencies` (in
 `pg_engine_test_layout.rs`) and
 `cli_production_code_has_no_postgres_driver_or_adapter_dependency` (in

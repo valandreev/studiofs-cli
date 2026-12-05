@@ -1319,7 +1319,8 @@ These source and manifest checks run without external services.
   domain, and local-engine production source for driver and adapter references.
   `boundary_scan_helpers_match_words_and_skip_only_inline_test_modules` checks
   identifier boundaries and visibility or whitespace variants of inline test
-  modules while keeping the scan active after out-of-line declarations.
+  modules. `boundary_scan_checks_production_after_inline_tests` verifies that
+  the scan resumes after the inline module.
 - `cli_production_code_has_no_postgres_driver_or_adapter_dependency` scans
   CLI production sources. `studiofs_binary_keeps_postgres_driver_out_of_production_dependencies`
   checks the CLI manifest. `test_only_cli_files_are_declared_only_under_cfg_test`
@@ -1327,6 +1328,7 @@ These source and manifest checks run without external services.
 
 ```bash
 cargo test -p studiofs-meta --test pg_engine_test_layout
+cargo check -p studiofs-meta --no-default-features --locked
 cargo test -p studiofs --test architecture_vocabulary_test
 ```
 

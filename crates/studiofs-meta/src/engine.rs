@@ -322,6 +322,10 @@ pub enum MetaError {
     #[error("is a directory: inode {0}")]
     IsADirectory(Ino),
 
+    /// This build excludes the PostgreSQL metadata adapter.
+    #[error("studiofs-meta was built without postgres support")]
+    PostgresSupportDisabled,
+
     /// Backend-specific storage or transport failure.
     #[error("storage error: {0}")]
     Storage(String),
