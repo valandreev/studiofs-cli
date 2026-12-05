@@ -34,6 +34,7 @@ A contributor can verify this outcome by confirming zero `tokio_postgres`, `post
 - [x] (2026-12-05) Reproduced both CI failures from run 47509998935 at HEAD `a3be2aab`. Added focused red tests for PostgreSQL storage error text, compatible checkpoint selection, persisted session expiry, and the local backend's session capability profile.
 - [x] (2026-12-05) Addressed the CI and Kilo findings in PR #1119. Fixed public rustdoc links, preserved PostgreSQL storage diagnostics, reused compatible checkpoint selection, returned the server's lease expiry, consumed event rows during snapshot replay, and resolved session capabilities and baseline requirements using the selected backend.
 - [x] (2026-12-05) Passed the crate quality gates and focused unit tests, all 65 exact-name PostgreSQL cases, and the five-case PostgreSQL rerun on the final replay build.
+- [x] (2026-12-05) Addressed the second Kilo round on PR #1119. Reproduced the oversized child-purge group defect with two red unit tests (one oversized member, oversized group total): only `17..18` of the `17..21` group was rejected. Batch splitting now reports the whole projected group span, and the flush handler rejects every local sequence in that span in one ledger update. The PostgreSQL head port now reports `policy: None` for a missing `volume_protocol` row. Passed fmt, diff, doc, check, Clippy, `cargo test -p studiofs-meta --tests` (1205 lib, 2 + 3 + 3 integration), and 16 exact-name ignored PostgreSQL cases.
 
 ## Surprises & Discoveries
 
@@ -56,10 +57,16 @@ A contributor can verify this outcome by confirming zero `tokio_postgres`, `post
 
 ## Decision Log
 
+- Decision: Reject an oversized retained child-purge group as one unit. `split_projected_event_batches` reports the projected span `start..start + group_len` for both an oversized member and an oversized group total, and `LocalJournal::flush_pending_claimed_batch` maps every index in the span to its local sequence and calls `reject_local_event_ranges` once. A single event still reports a one-element span, so its rejection is unchanged.
+  Rationale: Rejecting one member left the rest selectable; the next projection no longer recognized the group, so its mutations could publish without the retained receipt fence. This fixes behavior that predates the extraction.
+  Date/Author: 2026-12-05 / Claude
+- Decision: In the PostgreSQL `read_head_state` port, report `policy: None` when the left-joined `volume_protocol` row is missing (epoch and requirements both NULL), after still checking the volume format. A partial row still fails as `ProtocolRejection::Missing`. Keep `read_event_page` identical to `main`, which fails with `Missing`.
+  Rationale: This matches `read_volume_protocol`. `read_head_state` has no mounted PostgreSQL caller; only its ignored adapter test calls it, so mounted behavior is unchanged.
+  Date/Author: 2026-12-05 / Claude
 - Decision: Reuse the compatible checkpoint expression in the PostgreSQL head port, with the existing baseline fallback when the optional encodings table is absent. Keep baseline publication state and freshness counters tied to the baseline slot.
 - Decision: Preserve PostgreSQL storage diagnostic punctuation through the existing redacted message boundary. Keep credential screening for classified PostgreSQL storage messages and the strict redaction constructor for external text.
 - Decision: Pass backend identity into the session manager and read and write the lease expiry using the existing PostgreSQL session statements. Consume owned driver rows during conversion and release encoded replay rows before applying decoded events.
-- Decision: Keep the libtest multi-filter command and the missing-policy replay classification. The command passes its filters after `--`, and missing policy is classified identically to `main` in `metadata_sync.rs`. Defer partial rejection of oversized child-purge groups because the behavior is already present in `main` in `metadata_io.rs`.
+- Decision: Keep the libtest multi-filter command and the missing-policy replay classification. The command passes its filters after `--`, and missing policy is classified identically to `main` in `metadata_sync.rs`. Partial rejection of oversized child-purge groups was first deferred as pre-existing on `main` (`metadata_io.rs`); it is now fixed in the shared coordinator (see the later oversized child-purge group decision).
 - Decision: Place the backend-neutral replication coordinator under `crates/studiofs-meta/src/shared_metadata/replication/` (exposed via `crates/studiofs-meta/src/shared_metadata/replication.rs`) and delete `crates/studiofs-meta/src/pg_engine/remote_apply.rs` rather than keeping a duplicate.
   Rationale: Directly fulfills SFS-1035 acceptance criteria ("no second implementation of conflict resolution is introduced; move, don't duplicate; delete the old copy") and groups the coordinator cleanly beside the SFS-1034 port traits it consumes.
   Date/Author: 2026-12-05 / Antigravity
