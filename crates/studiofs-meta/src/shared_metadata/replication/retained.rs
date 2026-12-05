@@ -19,7 +19,7 @@ use crate::shared_metadata::{
 use crate::snapshot::ServingCheckpoint;
 use crate::trash::{
     MetaVolumeSettings, RETAINED_RECEIPT_XATTR, RetainedEntry, RetainedEntryState,
-    RetainedPurgeReason,
+    RetainedPurgeReason, decode_retained_entry,
 };
 use crate::types::{FileType, Ino, InodeAttr};
 use crate::version::{SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA};
@@ -397,7 +397,7 @@ pub(crate) async fn classify_losing_retained_terminal_records_via_ports(
         } = event
             && name == RETAINED_RECEIPT_XATTR
         {
-            let entry = RedbMetaEngine::decode_retained_entry(*ino, value)?;
+            let entry = decode_retained_entry(*ino, value)?;
             if entry.state != RetainedEntryState::Retained {
                 candidates.push(Candidate::Terminal { index, entry });
             } else if let Some(span) = RedbMetaEngine::child_purge_event_span(events, index) {

@@ -1,9 +1,43 @@
 //! Platform-neutral retention policy. Native trash views must use this policy
 //! rather than deriving expiry from OS-specific sidecar files.
 
+use crate::engine::{MetaError, MetaResult};
+use crate::schema::ROOT_INO;
+use crate::types::Ino;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const RETAINED_RECEIPT_XATTR: &[u8] = b"system.studiofs.retained.v1";
+
+pub(crate) fn decode_retained_entry(receipt: Ino, bytes: &[u8]) -> MetaResult<RetainedEntry> {
+    let entry: RetainedEntry = serde_json::from_slice(bytes)
+        .map_err(|error| MetaError::Serialization(error.to_string()))?;
+    let expected_revision = u64::from(!matches!(entry.state, RetainedEntryState::Retained));
+    let valid_component = |name: &[u8]| {
+        !name.is_empty()
+            && name != b"."
+            && name != b".."
+            && !name.contains(&0)
+            && !name.contains(&b'/')
+    };
+    let valid_destination = match &entry.state {
+        RetainedEntryState::Restored { parent, name } => {
+            *parent >= ROOT_INO && valid_component(name)
+        }
+        _ => true,
+    };
+    if entry.version != 1
+        || entry.revision != expected_revision
+        || entry.receipt != receipt
+        || receipt <= ROOT_INO
+        || entry.inode <= ROOT_INO
+        || entry.original_parent < ROOT_INO
+        || !valid_component(&entry.original_name)
+        || !valid_destination
+    {
+        return Err(MetaError::Storage("invalid retained entry receipt".into()));
+    }
+    Ok(entry)
+}
 
 /// Neutral receipt stored on a private per-entry directory, never an OS sidecar.
 /// The directory's `data` link owns the retained namespace reference.

@@ -81,8 +81,8 @@ pub use engine::{
 pub use events::MetaEvent;
 pub use janitor::{
     JANITOR_DELETION_CLAIM_LEASE_SECS, JanitorDeletionSettlement, JanitorEligibility,
-    JanitorMetadataError, JanitorMetadataSession, JanitorProtection, JanitorSweepCheckpoint,
-    JanitorSweepScope, MAX_JANITOR_ELIGIBILITY_BATCH,
+    JanitorMetadataError, JanitorMetadataSession, JanitorProtection, JanitorRemoteBackend,
+    JanitorSweepCheckpoint, JanitorSweepScope, MAX_JANITOR_ELIGIBILITY_BATCH,
 };
 pub use pg_dsn::{
     STUDIOFS_METADATA_DB, StudioPgDsns, ensure_studiofs_database, resolve_studiofs_pg_dsns,
@@ -95,6 +95,79 @@ pub use pg_transport::connect_studiofs_postgres;
 pub use read_only::ReadOnlyMetaEngine;
 pub use redb_engine::{RedbMetaEngine, layout::fold_dentry_name};
 pub use types::*;
+
+/// Errors preparing remote snapshot access for a local volume.
+#[derive(Debug, thiserror::Error)]
+pub enum RemoteSnapshotAccessError {
+    /// The volume is local-only.
+    #[error("snapshots require a PostgreSQL-backed volume")]
+    LocalOnly,
+    /// The volume has no remote connection metadata.
+    #[error("PostgreSQL connection metadata is missing")]
+    MissingBinding,
+    /// The metadata backend failed to read the shared format or open snapshot access.
+    #[error(transparent)]
+    Backend(#[from] MetaError),
+}
+
+fn snapshot_postgres_binding(
+    format_info: &schema::FormatInfo,
+) -> Result<&schema::PostgresConfig, RemoteSnapshotAccessError> {
+    match format_info.metadata.backend {
+        schema::MetadataBackend::Postgres => format_info
+            .metadata
+            .postgres
+            .as_ref()
+            .ok_or(RemoteSnapshotAccessError::MissingBinding),
+        schema::MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
+    }
+}
+
+/// Reads authoritative format metadata without opening a snapshot command pool.
+pub fn read_remote_snapshot_format_info(
+    format_info: &schema::FormatInfo,
+) -> Result<(i64, Option<schema::FormatInfo>), RemoteSnapshotAccessError> {
+    let pg = snapshot_postgres_binding(format_info)?;
+    let shared = pg_engine::read_shared_volume_format_info(&pg.url, pg.volume_id)?;
+    Ok((pg.volume_id, shared))
+}
+
+/// Opens a backend-neutral remote Snapshot v2 backend from `format_info`
+/// without opening the volume's live local `redb` database.
+pub fn open_remote_snapshot_backend(
+    format_info: &schema::FormatInfo,
+) -> Result<
+    Arc<dyn shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend>,
+    RemoteSnapshotAccessError,
+> {
+    let pg = snapshot_postgres_binding(format_info)?;
+    let backend = PgSnapshotBackend::open(&pg.url, pg.volume_id)?;
+    Ok(backend)
+}
+
+/// Connects a shared volume admin session using a local volume's binding.
+pub async fn open_shared_volume_admin_backend(
+    format_info: &schema::FormatInfo,
+) -> MetaResult<Box<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
+    if format_info.metadata.backend != schema::MetadataBackend::Postgres {
+        return Err(MetaError::Storage(
+            "volume settings require a PostgreSQL-backed volume".to_owned(),
+        ));
+    }
+    let pg = format_info.metadata.postgres.as_ref().ok_or_else(|| {
+        MetaError::Storage("This volume has no PostgreSQL authority binding".to_owned())
+    })?;
+    open_shared_volume_admin_backend_by_dsn(&pg.url).await
+}
+
+/// Connects a shared volume admin session using a resolved metadata DSN.
+pub async fn open_shared_volume_admin_backend_by_dsn(
+    metadata_dsn: &str,
+) -> MetaResult<Box<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
+    Ok(Box::new(
+        pg_engine::PgVolumeAdminBackend::connect(metadata_dsn).await?,
+    ))
+}
 
 #[derive(serde::Deserialize)]
 struct FormatVersionOnly {
@@ -456,6 +529,25 @@ mod tests {
                 Err(MetaError::Serialization(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn shared_volume_admin_backend_rejects_local_only_volume_before_connecting() {
+        let mut format_info = baseline_fixtures::fixture_format_info();
+        format_info.metadata.backend = schema::MetadataBackend::RedbLocal;
+        // An unparseable DSN would surface a different error if a connection were attempted.
+        format_info.metadata.postgres = Some(schema::PostgresConfig {
+            url: "not a dsn".to_owned(),
+            volume_id: 1,
+        });
+        let Err(error) = open_shared_volume_admin_backend(&format_info).await else {
+            panic!("local-only volume must be rejected");
+        };
+        assert!(
+            matches!(&error, MetaError::Storage(message)
+                if message == "volume settings require a PostgreSQL-backed volume"),
+            "{error:?}"
+        );
     }
 
     fn baseline_format_info_json() -> serde_json::Value {

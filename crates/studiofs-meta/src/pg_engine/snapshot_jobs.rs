@@ -2,8 +2,7 @@ use super::{PgMetaEngine, SnapshotBackendAccess};
 use crate::engine::{MetaError, MetaResult};
 use crate::snapshot::{
     SnapshotArtifactDescriptor, SnapshotCatalogEntry, SnapshotCreationJob, SnapshotCreationLease,
-    SnapshotCreationState, SnapshotCut, SnapshotId, SnapshotLifecycle, SnapshotRetention,
-    SnapshotVolumeContext,
+    SnapshotCreationState, SnapshotCut, SnapshotId, SnapshotLifecycle, SnapshotVolumeContext,
 };
 use crate::snapshot_ports::{
     SnapshotClaimOrFollow, SnapshotFailure, SnapshotJobClaim, SnapshotJobStore,
@@ -18,16 +17,10 @@ const STALE_LEASE: &str = "snapshot lease fenced";
 const SNAPSHOT_NOT_FOUND: &str = "snapshot job not found";
 
 fn lease_millis(lease_for: Duration) -> Result<f64, SnapshotPortError> {
-    let millis = i64::try_from(lease_for.as_millis()).map_err(|_| {
-        SnapshotPortError::permanent("invalid_lease", "lease duration is too large")
-    })?;
-    if millis <= 0 {
-        return Err(SnapshotPortError::permanent(
-            "invalid_lease",
-            "lease duration must be positive",
-        ));
-    }
-    Ok(millis as f64)
+    crate::shared_metadata::lifecycle::snapshot_policy::validate_snapshot_lease_duration_ms(
+        lease_for,
+    )
+    .map(|millis| millis as f64)
 }
 
 fn is_rejection(error: &MetaError) -> bool {
@@ -51,53 +44,10 @@ fn pg_failure(operation: &'static str) -> MetaError {
     MetaError::RemoteUnavailable(format!("snapshot PostgreSQL operation failed: {operation}"))
 }
 
-fn parse_creation_state(value: &str) -> MetaResult<SnapshotCreationState> {
-    match value {
-        "queued" => Ok(SnapshotCreationState::Queued),
-        "running" => Ok(SnapshotCreationState::Running),
-        "retry_wait" => Ok(SnapshotCreationState::RetryWait),
-        "completed" => Ok(SnapshotCreationState::Completed),
-        "failed" => Ok(SnapshotCreationState::Failed),
-        _ => Err(MetaError::Storage("invalid snapshot job state".to_string())),
-    }
-}
-
-fn parse_lifecycle(value: &str) -> MetaResult<SnapshotLifecycle> {
-    match value {
-        "creating" => Ok(SnapshotLifecycle::Creating),
-        "ready" => Ok(SnapshotLifecycle::Ready),
-        "failed" => Ok(SnapshotLifecycle::Failed),
-        "deleting" => Ok(SnapshotLifecycle::Deleting),
-        "deleted" => Ok(SnapshotLifecycle::Deleted),
-        _ => Err(MetaError::Storage("invalid snapshot lifecycle".to_string())),
-    }
-}
-
-fn parse_origin(value: &str) -> MetaResult<crate::snapshot::SnapshotOrigin> {
-    value
-        .parse()
-        .map_err(|_| MetaError::Storage("invalid snapshot origin".to_string()))
-}
-
-fn parse_retention(
-    origin: crate::snapshot::SnapshotOrigin,
-    seconds: Option<i64>,
-) -> MetaResult<SnapshotRetention> {
-    let retention = match seconds {
-        Some(seconds) if seconds > 0 => SnapshotRetention::manual(Some(Duration::from_secs(
-            u64::try_from(seconds)
-                .map_err(|_| MetaError::Storage("invalid snapshot retention".to_string()))?,
-        )))
-        .map_err(|_| MetaError::Storage("invalid snapshot retention".to_string()))?,
-        Some(_) => return Err(MetaError::Storage("invalid snapshot retention".to_string())),
-        None => SnapshotRetention::manual(None)
-            .map_err(|_| MetaError::Storage("invalid snapshot retention".to_string()))?,
-    };
-    retention
-        .validate_for_origin(origin)
-        .map_err(|_| MetaError::Storage("snapshot retention does not match origin".to_string()))?;
-    Ok(retention)
-}
+use crate::shared_metadata::lifecycle::snapshot_policy::{
+    parse_snapshot_creation_state, parse_snapshot_lifecycle, parse_snapshot_origin,
+    parse_snapshot_retention,
+};
 
 async fn load_job<C>(
     client: &C,
@@ -127,7 +77,7 @@ where
     let lease_expires_at = owner.as_ref().and_then(|_| row.get(5));
     Ok(SnapshotCreationJob {
         snapshot_id,
-        state: parse_creation_state(&state)?,
+        state: parse_snapshot_creation_state(&state)?,
         retry_count,
         owner,
         lease_expires_at,
@@ -150,16 +100,16 @@ fn parse_catalog_row(row: &Row, volume_id: i64) -> MetaResult<SnapshotCatalogEnt
     let volume =
         SnapshotVolumeContext::new(volume_id, row.get::<_, String>(1), row.get::<_, String>(2))
             .map_err(|_| MetaError::Storage("invalid snapshot volume identity".to_string()))?;
-    let origin = parse_origin(row.get(3))?;
+    let origin = parse_snapshot_origin(row.get(3))?;
     let captured_at: DateTime<Utc> = row.get(5);
     let cut = SnapshotCut::new(volume_id, row.get(4), captured_at)
         .map_err(|_| MetaError::Storage("invalid snapshot cut".to_string()))?;
-    let lifecycle = parse_lifecycle(row.get(6))?;
-    let retention = parse_retention(origin, row.get(7))?;
+    let lifecycle = parse_snapshot_lifecycle(row.get(6))?;
+    let retention = parse_snapshot_retention(origin, row.get(7))?;
     let job_state: &str = row
         .get::<_, Option<&str>>(18)
         .ok_or_else(|| MetaError::Storage(SNAPSHOT_NOT_FOUND.to_string()))?;
-    let creation_state = parse_creation_state(job_state)?;
+    let creation_state = parse_snapshot_creation_state(job_state)?;
     let job_failure: Option<String> = row.get(19);
     let artifact = match row.get::<_, Option<String>>(12) {
         None => None,

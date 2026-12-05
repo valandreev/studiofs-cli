@@ -136,6 +136,24 @@ from its validated maintenance authority.
 | `JanitorMetadataSession::claim_deletions` and `UploadedFragmentLedger::claim_uploaded_object_deletion` | Verify maintenance epoch and capabilities in the same commit as reachability checks and deletion claims. | `janitor.rs` and `snapshot_reachability.rs` use `fence_maintenance`; claim triggers enforce the fence in `schema.rs`. |
 | `SnapshotCleanupStore::{claim_next, renew_lease, finalize_deleted}` | Verify maintenance epoch and capabilities atomically with lease admission, renewal, or destructive finalization. Renewal and finalization also verify the current cleanup lease. | `snapshot_cleanup.rs` uses `fence_maintenance`; cleanup lease and Deleting-to-Deleted triggers enforce it in `schema.rs`. |
 
+### Shared Lifecycle Policies, Remote Snapshot Factory, and Janitor Backend (SFS-1038)
+
+The helpers and contracts in `crates/studiofs-meta/src/shared_metadata/lifecycle/` have no SQL or PostgreSQL driver dependencies.
+
+| Module | Extracted Policy / Contract |
+| --- | --- |
+| `lifecycle/snapshot_policy.rs` | Snapshot v2 catalog and job parsing, lease duration validation, automatic policy generation CAS and wake scheduling, and the `RemoteSnapshotBackend` factory for commands that must avoid reopening local `redb`. |
+| `lifecycle/janitor_policy.rs` | Sweep key validation, `JanitorRemoteProtection`, and `evaluate_janitor_eligibility`. The `JanitorRemoteBackend` trait lets `JanitorMetadataSession` use a backend supplied by the caller. |
+| `lifecycle/trash_authority.rs` | Single-winner retained-entry CAS, expiry settings-revision checks, receipt removal candidate collection, and checkpoint and event extraction for authority seeding. |
+| `lifecycle/volume_settings.rs` | Settings CAS, S3 patch validation, and the `SharedVolumeAdminBackend` session contract. Each CLI command uses one session for lookup and mutation. |
+| `lifecycle/acl.rs` | Ordered `AclProjectionOp` extraction (`collect_acl_projection_ops`), consumed by PostgreSQL's `pg_engine/acl_projection.rs` mirror helper inside `publish_event_batch`. |
+| `lifecycle/crypto.rs` | Redacted `VolumeCryptoKeyRecord`, `ACTIVE_CRYPTO_KEY_STATE`, and `validate_volume_crypto_provisioning` for `studiofs init`. |
+
+The PostgreSQL adapter enforces payload watermark monotonicity, deletion-fence
+and GC-queue pruning, snapshot reachability pins and mount admission, retention
+expiry, and cleanup lease blockers atomically in SQL. Future backends must
+provide equivalent atomic guarantees under the port contracts.
+
 ---
 
 ## 3. Mapping to Current PostgreSQL Implementation

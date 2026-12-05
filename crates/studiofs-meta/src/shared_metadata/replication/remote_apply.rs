@@ -11,6 +11,7 @@ use crate::redb_engine::layout::{
 use crate::redb_engine::{RedbMetaEngine, RedbWriteTransaction};
 use crate::schema::{DEFAULT_CHUNK_SIZE, chunk_start_offset};
 use crate::shared_metadata::ReplayedEventRow;
+use crate::trash::decode_retained_entry;
 use crate::types::*;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -458,7 +459,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             && events.iter().any(|event| {
                 matches!(event, MetaEvent::SetXattr { ino, name, value, .. }
                 if name == crate::trash::RETAINED_RECEIPT_XATTR
-                    && RedbMetaEngine::decode_retained_entry(*ino, value).is_ok_and(|entry|
+                    && decode_retained_entry(*ino, value).is_ok_and(|entry|
                         matches!(entry.state, crate::trash::RetainedEntryState::Restored { .. })))
             });
         let remote_events = if pending_restore {
@@ -2968,8 +2969,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                                 ino, name, value, ..
                             } = event
                                 && name == crate::trash::RETAINED_RECEIPT_XATTR
-                                && let Ok(winner) =
-                                    RedbMetaEngine::decode_retained_entry(*ino, value)
+                                && let Ok(winner) = decode_retained_entry(*ino, value)
                                 && winner.state != crate::trash::RetainedEntryState::Retained
                             {
                                 reconciled_child_purge |=

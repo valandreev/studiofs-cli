@@ -38,6 +38,8 @@ pub mod coordination;
 pub mod diagnostics;
 /// Typed, redacted error surface (`SharedMetadataError`).
 pub mod error;
+/// Backend-neutral Snapshot v2, Janitor/GC, trash authority, volume settings, ACL, and crypto policies (SFS-1038).
+pub mod lifecycle;
 /// Object-safe asynchronous shared metadata port traits (no default bodies).
 pub mod ports;
 /// Backend-neutral replication coordinator, event projection, and bounded replay (SFS-1035).

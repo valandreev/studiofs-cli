@@ -120,48 +120,15 @@ async fn prepare_statements<const N: usize>(
     Ok(sql.map(|sql| cache[sql].clone()))
 }
 
-pub(crate) struct PgJanitorProtection {
-    pub(crate) referenced: HashSet<u64>,
-    pub(crate) snapshot_pins: HashSet<u64>,
-    pub(crate) gc_candidates: HashMap<u64, (i64, bool)>,
-}
+pub(crate) type PgJanitorProtection =
+    crate::shared_metadata::lifecycle::janitor_policy::JanitorRemoteProtection;
 
 pub(crate) const PG_JANITOR_CANDIDATE_PAGE_SIZE: usize = crate::MAX_JANITOR_ELIGIBILITY_BATCH;
 
-fn canonical_sweep_object_id(prefix: &str, key: &str) -> Option<u64> {
-    let suffix = key.strip_prefix(prefix)?;
-    let mut parts = suffix.split('/');
-    let shard = parts.next()?;
-    let object_id = parts.next()?;
-    let canonical_hex = |part: &str, length| {
-        part.len() == length
-            && part
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    };
-    if !canonical_hex(shard, 4) || !canonical_hex(object_id, 16) {
-        return None;
-    }
-    let object_id = u64::from_str_radix(object_id, 16).ok()?;
-    if u16::from_str_radix(shard, 16).ok()? != object_id as u16 {
-        return None;
-    }
-    match (parts.next(), parts.next()) {
-        (None, None) => Some(object_id),
-        (Some("0"), None) => Some(object_id),
-        _ => None,
-    }
-}
-
-fn safe_sweep_key(prefix: &str, key: &str) -> bool {
-    let Some(suffix) = key.strip_prefix(prefix) else {
-        return false;
-    };
-    !suffix.is_empty()
-        && key.len() <= 1024
-        && !key.bytes().any(|byte| byte.is_ascii_control())
-        && !suffix.split('/').any(|part| matches!(part, "." | ".."))
-}
+use crate::shared_metadata::lifecycle::janitor_policy::{
+    JANITOR_DELETION_FENCE_PRUNE_BATCH_ROWS, JANITOR_DELETION_FENCE_PRUNE_MAX_BATCHES,
+    canonical_sweep_object_id, safe_sweep_key,
+};
 
 /// PostgreSQL is the reference authority, so a local replica behind it is safe;
 /// one ahead means PostgreSQL lost history (e.g. a restored backup).
@@ -931,7 +898,7 @@ impl PgJanitorSession {
         let object_ids = janitor_object_ids(object_ids)?;
         let statements = &mut self.statements;
         let volume_id = self.volume_id;
-        let lease_secs = super::snapshot_reachability::SNAPSHOT_UPLOADED_FRAGMENT_LEASE_SECS as f64;
+        let lease_secs = crate::JANITOR_DELETION_CLAIM_LEASE_SECS as f64;
         let result = runtime.block_on(async {
             tokio::time::timeout(self.command_timeout, async {
                 let [claim] =
@@ -1133,8 +1100,8 @@ impl PgJanitorSession {
     /// number of pruned rows. Registration and publication treat a row-less ID
     /// below the watermark as fenced, so pruning keeps the deleted ID fenced.
     pub(crate) fn prune_object_deletion_fences(&mut self) -> Result<u64, JanitorMetadataError> {
-        const BATCH_ROWS: i64 = 1_024;
-        const MAX_BATCHES: usize = 64;
+        const BATCH_ROWS: i64 = JANITOR_DELETION_FENCE_PRUNE_BATCH_ROWS as i64;
+        const MAX_BATCHES: usize = JANITOR_DELETION_FENCE_PRUNE_MAX_BATCHES;
         let (Some(client), Some(runtime)) = (self.client.as_mut(), self.runtime.as_ref()) else {
             return Err(JanitorMetadataError::UnsafeToDelete(
                 "PostgreSQL janitor lock is not held",
@@ -1194,6 +1161,111 @@ impl PgJanitorSession {
     }
 }
 
+impl crate::janitor::JanitorRemoteBackend for PgJanitorSession {
+    fn try_acquire_global_janitor_lock(&mut self) -> Result<bool, JanitorMetadataError> {
+        PgJanitorSession::try_acquire_global_janitor_lock(self).map_err(|error| match error {
+            MetaError::VolumeProtocolRejected(reason) => reason.into(),
+            _ => JanitorMetadataError::BackendUnavailable(
+                "PostgreSQL janitor metadata is unavailable".into(),
+            ),
+        })
+    }
+
+    fn verify_payload_gc_schema(&mut self) -> Result<(), JanitorMetadataError> {
+        PgJanitorSession::verify_payload_gc_schema(self)
+    }
+
+    fn release_global_janitor_lock(&mut self) -> Result<(), JanitorMetadataError> {
+        PgJanitorSession::release_global_janitor_lock(self).map_err(|_| {
+            JanitorMetadataError::BackendUnavailable(
+                "PostgreSQL janitor metadata is unavailable".into(),
+            )
+        })
+    }
+
+    fn lock_is_held(&self) -> bool {
+        PgJanitorSession::lock_is_held(self)
+    }
+
+    fn validate_protection(
+        &mut self,
+        format_info: &FormatInfo,
+        local_version: u64,
+    ) -> Result<(), JanitorMetadataError> {
+        PgJanitorSession::validate_protection(self, format_info, local_version)
+    }
+
+    fn retire_abandoned_uploads(
+        &mut self,
+        marked: &[(u64, i64)],
+        dry_run: bool,
+    ) -> Result<u64, JanitorMetadataError> {
+        PgJanitorSession::retire_abandoned_uploads(self, marked, dry_run)
+    }
+
+    fn check_eligibility(
+        &mut self,
+        format_info: &FormatInfo,
+        local_version: u64,
+        object_ids: &[u64],
+        eligible_before: i64,
+    ) -> Result<PgJanitorProtection, JanitorMetadataError> {
+        PgJanitorSession::check_eligibility(
+            self,
+            format_info,
+            local_version,
+            object_ids,
+            eligible_before,
+        )
+    }
+
+    fn claim_object_deletions(
+        &mut self,
+        object_ids: &[u64],
+        owner: &str,
+    ) -> Result<HashMap<u64, i64>, JanitorMetadataError> {
+        PgJanitorSession::claim_object_deletions(self, object_ids, owner)
+    }
+
+    fn settle_object_deletions(
+        &mut self,
+        settlements: &[JanitorDeletionSettlement],
+        owner: &str,
+    ) -> Result<HashSet<u64>, JanitorMetadataError> {
+        PgJanitorSession::settle_object_deletions(self, settlements, owner)
+    }
+
+    fn gc_candidate_page(
+        &mut self,
+        after: Option<(i64, u64)>,
+        limit: usize,
+        eligible_before: i64,
+        backfill: bool,
+    ) -> Result<Vec<(u64, i64)>, JanitorMetadataError> {
+        PgJanitorSession::gc_candidate_page(self, after, limit, eligible_before, backfill)
+    }
+
+    fn prune_object_deletion_fences(&mut self) -> Result<u64, JanitorMetadataError> {
+        PgJanitorSession::prune_object_deletion_fences(self)
+    }
+
+    fn load_sweep_checkpoint(
+        &mut self,
+        scope: JanitorSweepScope<'_>,
+        persist_initial: bool,
+    ) -> Result<JanitorSweepCheckpoint, JanitorMetadataError> {
+        PgJanitorSession::load_sweep_checkpoint(self, scope, persist_initial)
+    }
+
+    fn save_sweep_checkpoint(
+        &mut self,
+        scope: JanitorSweepScope<'_>,
+        checkpoint: &JanitorSweepCheckpoint,
+    ) -> Result<(), JanitorMetadataError> {
+        PgJanitorSession::save_sweep_checkpoint(self, scope, checkpoint)
+    }
+}
+
 fn janitor_object_ids<'a>(
     object_ids: impl IntoIterator<Item = &'a u64>,
 ) -> Result<Vec<i64>, JanitorMetadataError> {
@@ -1242,7 +1314,7 @@ pub(super) async fn claim_object_deletion_in(
     object_id: i64,
     owner: &str,
 ) -> MetaResult<Option<i64>> {
-    let lease_secs = super::snapshot_reachability::SNAPSHOT_UPLOADED_FRAGMENT_LEASE_SECS as f64;
+    let lease_secs = crate::JANITOR_DELETION_CLAIM_LEASE_SECS as f64;
     fence_maintenance(tx, volume_id).await?;
     let claimed = tx
         .query_opt(

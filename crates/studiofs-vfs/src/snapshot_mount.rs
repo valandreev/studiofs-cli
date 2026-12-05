@@ -333,13 +333,12 @@ impl SnapshotMountSession {
         config: SnapshotMountConfig,
     ) -> Result<Self, SnapshotMountError> {
         let format_info = meta.get_format_info().map_err(map_metadata_open_error)?;
-        let postgres = format_info
+        let volume_id = format_info
             .metadata
-            .postgres
+            .shared_volume_id()
             .ok_or(SnapshotMountError::InvalidConfig)?;
-        let volume =
-            SnapshotVolumeContext::new(postgres.volume_id, format_info.name, format_info.uuid)
-                .map_err(|_| SnapshotMountError::InvalidConfig)?;
+        let volume = SnapshotVolumeContext::new(volume_id, format_info.name, format_info.uuid)
+            .map_err(|_| SnapshotMountError::InvalidConfig)?;
         let jobs = meta
             .snapshot_job_store()
             .ok_or(SnapshotMountError::InvalidConfig)?;

@@ -289,6 +289,69 @@ mutate shared state or release a successor's lease:
 - PostgreSQL acquire/renew/release read the clock after `SELECT ... FOR UPDATE`,
   and `LISTEN` is bounded by the subscribe deadline.
 
+### 10. Shared snapshot, janitor, GC, trash, settings, ACL, and crypto lifecycle policies (SFS-1038)
+
+`crates/studiofs-meta/src/shared_metadata/lifecycle/` provides backend-neutral
+helpers and contracts for Snapshot v2, Janitor/GC, recoverable trash authority,
+mutable `VolumeSettings` / `umeta`, ACL projection deltas, and crypto
+provisioning. The `lifecycle_modules_contain_no_postgres_or_sql` test checks
+this boundary.
+
+- **Snapshot v2 (`lifecycle/snapshot_policy.rs`)**: catalog/job/origin/retention
+  parsing, lease duration validation, automatic policy generation CAS and wake
+  scheduling, and the `RemoteSnapshotBackend` trait opened via
+  `studiofs_meta::open_remote_snapshot_backend`. `cli/snapshot.rs` uses this
+  factory after reading the shared format with `read_remote_snapshot_format_info`.
+  Both operations use remote metadata directly.
+  `SnapshotMountSession::from_meta_engine` resolves the volume ID through
+  `MetadataConfig::shared_volume_id()`.
+- **Janitor/GC (`lifecycle/janitor_policy.rs`, `janitor.rs`)** covers sweep key
+  validation and eligibility evaluation. `JanitorMetadataSession` uses
+  `Box<dyn JanitorRemoteBackend>`, which PostgreSQL implements with
+  `PgJanitorSession`. Tests can supply a backend via `open_with_backend`.
+- **Recoverable trash (`lifecycle/trash_authority.rs`)**: single-winner CAS
+  transitions (`Retained -> Restored | PurgeRequested`), expiry
+  `settings_revision` checks, receipt-removal rejection, and checkpoint and event
+  extraction for `seed_retained_authority` during `studiofs load`.
+  `run_retained_lifecycle_once` lists authority records through
+  `SharedRetainedAuthorityPort` and passes them to `apply_retained_lifecycle_sweep`
+  in `shared_metadata/replication/retained.rs`.
+- **Mutable `VolumeSettings` & `umeta` (`lifecycle/volume_settings.rs`)**:
+  pure revision CAS + `ensure_publishable` evaluation, `umeta` S3 patch
+  validation, and a `SharedVolumeAdminBackend` session shared by lookup and
+  mutation within one command. The session factories keep SQL and the PostgreSQL
+  driver inside the adapter.
+- **ACL projection (`lifecycle/acl.rs`)**: `collect_acl_projection_ops` extracts
+  ordered `AclProjectionOp` deltas; PostgreSQL's `acl_rules` mirror SQL lives in
+  `pg_engine/acl_projection.rs`.
+- **Crypto provisioning (`lifecycle/crypto.rs`)** provides a redacted
+  `VolumeCryptoKeyRecord` and `validate_volume_crypto_provisioning` for
+  `cli/init.rs`. The CLI maps range failures to its PostgreSQL diagnostics.
+
+The PostgreSQL adapter enforces payload watermark monotonicity and deletion-fence
+and GC-queue pruning atomically in SQL. Snapshot retention, reachability, and
+cleanup selection criteria intentionally remain atomic SQL in the PostgreSQL
+adapter. The shared layer orchestrates cleanup through `SnapshotCleanupStore`.
+Any new backend must implement equivalent atomic guarantees under the port
+contract: payload watermark monotonicity, deletion-fence and GC-queue pruning,
+snapshot pins, and snapshot retention, reachability, and cleanup selection.
+
+SFS-1039 tracks completion of adapter separation. These PostgreSQL-only seams
+remain:
+
+- The composition-root functions `read_remote_snapshot_format_info` (used by
+  `cli/snapshot.rs`), `open_remote_snapshot_backend`,
+  `open_shared_volume_admin_backend`, and
+  `open_shared_volume_admin_backend_by_dsn` (used by `cli/umeta.rs`) in
+  `studiofs-meta/src/lib.rs`, and `JanitorMetadataSession::open` in
+  `janitor.rs`, dispatch to `pg_engine` directly.
+- `cli/init.rs` provisions a volume with SQL through a `tokio_postgres::Client`,
+  writing the `volumes` and `volume_crypto_keys` rows.
+
+The `lifecycle_modules_contain_no_postgres_or_sql` test scans only
+`shared_metadata/lifecycle.rs` and `shared_metadata/lifecycle/`; it does not
+cover these seams.
+
 ## Consequences
 
 - **No foreground regression:** Local `redb` serving and offline write

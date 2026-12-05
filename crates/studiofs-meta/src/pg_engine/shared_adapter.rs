@@ -15,7 +15,6 @@ use crate::client_sessions::ClientSession;
 use crate::compat::ClientCapabilities;
 use crate::engine::{MetaError, MetaResult, UpgradeRequiredReason};
 use crate::events::MetaEvent;
-use crate::redb_engine::RedbMetaEngine;
 use crate::schema::FormatInfo;
 use crate::shared_metadata::SharedBackendProfile;
 use crate::shared_metadata::error::{
@@ -34,7 +33,7 @@ use crate::shared_metadata::types::{
     VolumeSettingsCasRequest,
 };
 use crate::snapshot::ServingCheckpoint;
-use crate::trash::{RetainedEntry, VolumeSettings};
+use crate::trash::{RetainedEntry, VolumeSettings, decode_retained_entry};
 use crate::types::Ino;
 use crate::version::{SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA};
 use crate::volume_protocol::{
@@ -859,52 +858,14 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                                     })?;
                                 }
 
-                                for encoded in &batch.events {
-                                    match &encoded.event {
-                                        MetaEvent::SetAclRule {
-                                            ino,
-                                            principal,
-                                            access_level,
-                                        } => {
-                                            tx.execute(
-                                                r#"
-                                                INSERT INTO acl_rules (vol, ino, principal, access_level, updated_at)
-                                                VALUES ($1, $2, $3, $4, now())
-                                                ON CONFLICT (vol, ino, principal) DO UPDATE
-                                                SET access_level = EXCLUDED.access_level,
-                                                    updated_at = now()
-                                                "#,
-                                                &[
-                                                    &volume_id,
-                                                    &(*ino as i64),
-                                                    principal,
-                                                    &(*access_level as i16),
-                                                ],
-                                            )
-                                            .await
-                                            .map_err(|e| {
-                                                PgMetaEngine::classify_pg_error(
-                                                    "postgres acl_rules upsert failed",
-                                                    e,
-                                                )
-                                            })?;
-                                        }
-                                        MetaEvent::RemoveAclRule { ino, principal } => {
-                                            tx.execute(
-                                                "DELETE FROM acl_rules WHERE vol=$1 AND ino=$2 AND principal=$3",
-                                                &[&volume_id, &(*ino as i64), principal],
-                                            )
-                                            .await
-                                            .map_err(|e| {
-                                                PgMetaEngine::classify_pg_error(
-                                                    "postgres acl_rules delete failed",
-                                                    e,
-                                                )
-                                            })?;
-                                        }
-                                        _ => {}
-                                    }
-                                }
+                                let acl_ops =
+                                    crate::shared_metadata::lifecycle::acl::collect_acl_projection_ops(
+                                        &batch_domain_events,
+                                    );
+                                super::acl_projection::apply_pg_acl_projection(
+                                    &tx, volume_id, acl_ops,
+                                )
+                                .await?;
 
                                 super::snapshot_reachability::apply_object_lifetime_changes(
                                     &tx,
@@ -1951,7 +1912,7 @@ impl SharedRetainedAuthorityPort for PgSharedMetadataAdapter {
                                     MetaError::Storage("invalid shared trash receipt".into())
                                 })?;
                                 let bytes: Vec<u8> = row.get(1);
-                                entries.push(RedbMetaEngine::decode_retained_entry(receipt, &bytes)?);
+                                entries.push(decode_retained_entry(receipt, &bytes)?);
                             }
                             Ok(entries)
                         })
@@ -2012,7 +1973,7 @@ impl SharedRetainedAuthorityPort for PgSharedMetadataAdapter {
                                     MetaError::Storage("invalid shared trash receipt".into())
                                 })?;
                                 let bytes: Vec<u8> = row.get(1);
-                                entries.push(RedbMetaEngine::decode_retained_entry(receipt, &bytes)?);
+                                entries.push(decode_retained_entry(receipt, &bytes)?);
                             }
                             Ok(entries)
                         })

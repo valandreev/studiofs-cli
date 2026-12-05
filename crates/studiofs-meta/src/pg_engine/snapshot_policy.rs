@@ -1,5 +1,5 @@
 use super::{PgMetaEngine, SnapshotBackendAccess, snapshot_control};
-use crate::engine::{MetaError, MetaResult};
+use crate::engine::MetaError;
 use crate::snapshot::{
     SnapshotDailyPolicy, SnapshotOrigin, SnapshotPolicyEvaluation, SnapshotPolicyEvaluatorLease,
     SnapshotPolicyRecord, SnapshotPolicySlot,
@@ -7,7 +7,9 @@ use crate::snapshot::{
 use crate::snapshot_ports::{
     SnapshotPolicyEvaluatorId, SnapshotPolicyStore, SnapshotPortError, SnapshotPortFuture,
 };
-use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Utc};
+#[cfg(test)]
+use chrono::{NaiveDate, NaiveTime};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,72 +48,11 @@ fn pg_failure(operation: &'static str) -> MetaError {
     MetaError::RemoteUnavailable(format!("snapshot PostgreSQL operation failed: {operation}"))
 }
 
-fn retention_seconds(policy: &SnapshotDailyPolicy) -> Result<i64, SnapshotPortError> {
-    policy
-        .retention()
-        .validate_for_origin(crate::snapshot::SnapshotOrigin::Automatic)
-        .map_err(|_| {
-            SnapshotPortError::permanent("invalid_policy", "policy retention is invalid")
-        })?;
-    i64::try_from(policy.retention().ttl().map_or(0, |ttl| ttl.as_secs())).map_err(|_| {
-        SnapshotPortError::permanent("invalid_policy", "policy retention is too large")
-    })
-}
-
-fn lease_millis(lease_for: Duration) -> Result<i64, SnapshotPortError> {
-    let millis = i64::try_from(lease_for.as_millis()).map_err(|_| {
-        SnapshotPortError::permanent("invalid_lease", "lease duration is too large")
-    })?;
-    if millis <= 0 {
-        return Err(SnapshotPortError::permanent(
-            "invalid_lease",
-            "lease duration must be positive",
-        ));
-    }
-    Ok(millis)
-}
-
-fn next_poll(now: DateTime<Utc>) -> DateTime<Utc> {
-    now + ChronoDuration::seconds(30)
-}
-
-fn next_policy_wake(
-    policy: &SnapshotDailyPolicy,
-    local_date: NaiveDate,
-    now: DateTime<Utc>,
-) -> DateTime<Utc> {
-    local_date
-        .succ_opt()
-        .and_then(|next_date| policy.resolve_local_slot(next_date).ok())
-        .and_then(|slot| match slot {
-            SnapshotPolicySlot::Due { due_at, .. } if due_at > now => Some(due_at),
-            _ => None,
-        })
-        .unwrap_or_else(|| next_poll(now))
-}
-
-fn parse_policy_row(
-    generation: i64,
-    daily_at: NaiveTime,
-    timezone: String,
-    retention_seconds: i64,
-) -> MetaResult<SnapshotPolicyRecord> {
-    if generation <= 0 || retention_seconds <= 0 {
-        return Err(MetaError::Storage(
-            "invalid snapshot policy row".to_string(),
-        ));
-    }
-    let policy = SnapshotDailyPolicy::new(
-        daily_at,
-        timezone,
-        Duration::from_secs(
-            u64::try_from(retention_seconds)
-                .map_err(|_| MetaError::Storage("invalid snapshot policy retention".to_string()))?,
-        ),
-    )
-    .map_err(|_| MetaError::Storage("invalid snapshot policy row".to_string()))?;
-    Ok(SnapshotPolicyRecord { generation, policy })
-}
+use crate::shared_metadata::lifecycle::snapshot_policy::{
+    SnapshotPolicyGenerationConflict, evaluate_snapshot_policy_generation_cas,
+    next_snapshot_policy_poll, next_snapshot_policy_wake, parse_snapshot_policy_record,
+    validate_snapshot_lease_duration_ms, validate_snapshot_policy_retention_secs,
+};
 
 impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
     fn set_policy<'a>(
@@ -124,7 +65,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
-            let retention_seconds = retention_seconds(&policy)?;
+            let retention_seconds = validate_snapshot_policy_retention_secs(&policy)?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
@@ -151,15 +92,18 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                                 .await
                                 .map_err(|_| pg_failure("read policy generation"))?
                                 .map(|row| row.get::<_, i64>(0));
-                            if let Some(expected_generation) = expected_generation
-                                && current != Some(expected_generation)
-                            {
-                                return Err(MetaError::Storage(STALE_POLICY.to_string()));
-                            }
-                            let generation = current
-                                .unwrap_or(0)
-                                .checked_add(1)
-                                .ok_or_else(|| MetaError::Storage("policy generation overflow".to_string()))?;
+                            let generation =
+                                evaluate_snapshot_policy_generation_cas(current, expected_generation)
+                                    .map_err(|conflict| match conflict {
+                                        SnapshotPolicyGenerationConflict::StaleGeneration { .. } => {
+                                            MetaError::Storage(STALE_POLICY.to_string())
+                                        }
+                                        SnapshotPolicyGenerationConflict::Overflow => {
+                                            MetaError::Storage(
+                                                "policy generation overflow".to_string(),
+                                            )
+                                        }
+                                    })?;
                             let daily_at = policy.daily_at();
                             let timezone = policy.timezone().to_string();
                             tx.execute(
@@ -206,7 +150,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                             .await
                             .map_err(|_| pg_failure("load snapshot policy"))?;
                         row.map(|row| {
-                            parse_policy_row(
+                            parse_snapshot_policy_record(
                                 row.get(0),
                                 row.get(1),
                                 row.get(2),
@@ -275,7 +219,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                     "snapshot policy volume context does not match engine",
                 ));
             }
-            let lease_ms = lease_millis(lease_for)?;
+            let lease_ms = validate_snapshot_lease_duration_ms(lease_for)?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
@@ -316,7 +260,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
         let volume_id = self.snapshot_volume_id();
         let lease = lease.clone();
         Box::pin(async move {
-            let lease_ms = lease_millis(lease_for)?;
+            let lease_ms = validate_snapshot_lease_duration_ms(lease_for)?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
@@ -399,11 +343,11 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                                 .map_err(|_| pg_failure("load active snapshot policy"))?
                             else {
                                 return Ok(SnapshotPolicyEvaluation::NoPolicy {
-                                    next_wake_at: next_poll(now),
+                                    next_wake_at: next_snapshot_policy_poll(now),
                                 });
                             };
                             let generation: i64 = row.get(0);
-                            let policy = parse_policy_row(
+                            let policy = parse_snapshot_policy_record(
                                 generation,
                                 row.get(1),
                                 row.get(2),
@@ -412,12 +356,12 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                             let latest_completed: Option<DateTime<Utc>> = row.get(4);
                             let Some(slot) = policy.policy.latest_due_slot(now, latest_completed) else {
                                 return Ok(SnapshotPolicyEvaluation::NoPolicy {
-                                    next_wake_at: next_poll(now),
+                                    next_wake_at: next_snapshot_policy_poll(now),
                                 });
                             };
                             match slot {
                                 SnapshotPolicySlot::SkippedDstGap { local_date } => {
-                                    let next_wake_at = next_policy_wake(&policy.policy, local_date, now);
+                                    let next_wake_at = next_snapshot_policy_wake(&policy.policy, local_date, now);
                                     let inserted = tx
                                         .execute(
                                             "INSERT INTO snapshot_policy_slots (vol, generation, local_date, daily_at, slot_kind) VALUES ($1, $2, $3, $4, 'skipped_dst_gap') ON CONFLICT (vol, generation, local_date, daily_at) DO NOTHING",
@@ -457,7 +401,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                                             ));
                                         }
                                         return Ok(SnapshotPolicyEvaluation::Followed {
-                                            next_wake_at: next_poll(now),
+                                            next_wake_at: next_snapshot_policy_poll(now),
                                         });
                                     }
                                     let entry = snapshot_control::capture_snapshot_in_transaction(
@@ -477,7 +421,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                                     .await
                                     .map_err(|_| pg_failure("link snapshot policy slot"))?;
                                     Ok(SnapshotPolicyEvaluation::Created {
-                                        next_wake_at: next_poll(now),
+                                        next_wake_at: next_snapshot_policy_poll(now),
                                     })
                                 }
                             }
@@ -568,7 +512,7 @@ mod tests {
             .expect("valid UTC now");
 
         assert_eq!(
-            next_policy_wake(
+            next_snapshot_policy_wake(
                 &policy,
                 NaiveDate::from_ymd_opt(2026, 3, 8).expect("valid local date"),
                 now,

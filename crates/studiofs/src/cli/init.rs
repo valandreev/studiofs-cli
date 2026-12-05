@@ -24,7 +24,11 @@ use tracing::info;
 use uuid::Uuid;
 
 const INITIAL_METADATA_STATE_VERSION: i64 = 0;
-const ACTIVE_CRYPTO_KEY_STATE: &str = "active";
+#[cfg(test)]
+use studiofs_meta::shared_metadata::lifecycle::crypto::VolumeCryptoKeyRecord;
+use studiofs_meta::shared_metadata::lifecycle::crypto::{
+    VolumeCryptoProvisioningError, validate_volume_crypto_provisioning,
+};
 /// Serializes schema setup and volume row creation between `init` and `load`.
 pub(super) const INIT_SCHEMA_ADVISORY_LOCK: i64 =
     studiofs_meta::pg_engine::migrations::SCHEMA_ADVISORY_LOCK;
@@ -326,22 +330,6 @@ fn provision_pg_schema(rt: &tokio::runtime::Runtime, dsn: &str) -> anyhow::Resul
     }))
 }
 
-struct ActiveCryptoKeyRow<'a> {
-    algorithm: &'static str,
-    key_material: &'a [u8],
-    state: &'static str,
-}
-
-impl<'a> ActiveCryptoKeyRow<'a> {
-    fn from_encryption(encryption: &'a EncryptionConfig) -> Self {
-        Self {
-            algorithm: encryption.algorithm.as_str(),
-            key_material: &encryption.volume_master_key,
-            state: ACTIVE_CRYPTO_KEY_STATE,
-        }
-    }
-}
-
 fn init_pg_volume_upsert_sql() -> &'static str {
     r#"
                 INSERT INTO volumes (
@@ -391,23 +379,27 @@ fn init_pg_schema_and_volume(
     encryption: &EncryptionConfig,
 ) -> anyhow::Result<i64> {
     rt.block_on(async {
-        let block_size_i32 = i32::try_from(block_size).map_err(|_| {
-            anyhow::anyhow!("block size {block_size} exceeds PostgreSQL INTEGER range")
-        })?;
-        let active_key_id_i32 = i32::try_from(encryption.active_key_id).map_err(|_| {
-            anyhow::anyhow!(
-                "active encryption key id {} exceeds PostgreSQL INTEGER range",
-                encryption.active_key_id
-            )
-        })?;
-        let encryption_format_version_i16 =
-            i16::try_from(encryption.format_version).map_err(|_| {
-                anyhow::anyhow!(
-                    "encryption format version {} exceeds PostgreSQL SMALLINT range",
-                    encryption.format_version
-                )
-            })?;
-        let active_key = ActiveCryptoKeyRow::from_encryption(encryption);
+        let provisioning = validate_volume_crypto_provisioning(block_size, encryption).map_err(
+            |error| match error {
+                VolumeCryptoProvisioningError::BlockSize(size) => {
+                    anyhow::anyhow!("block size {size} exceeds PostgreSQL INTEGER range")
+                }
+                VolumeCryptoProvisioningError::ActiveKeyId(id) => {
+                    anyhow::anyhow!(
+                        "active encryption key id {id} exceeds PostgreSQL INTEGER range"
+                    )
+                }
+                VolumeCryptoProvisioningError::FormatVersion(version) => {
+                    anyhow::anyhow!(
+                        "encryption format version {version} exceeds PostgreSQL SMALLINT range"
+                    )
+                }
+            },
+        )?;
+        let block_size_i32 = i32::try_from(provisioning.block_size)?;
+        let active_key_id_i32 = i32::try_from(provisioning.active_key.key_id)?;
+        let encryption_format_version_i16 = i16::try_from(provisioning.encryption_format_version)?;
+        let active_key = provisioning.active_key;
         with_postgres_client(dsn, |mut client| async move {
             let tx = client.transaction().await?;
 
@@ -1053,8 +1045,7 @@ mod tests {
     #[test]
     fn active_crypto_key_row_uses_format_encryption_config() {
         let encryption = EncryptionConfig::new([0xC7; studiofs_meta::ENCRYPTION_KEY_LENGTH]);
-        let row = ActiveCryptoKeyRow::from_encryption(&encryption);
-
+        let row = VolumeCryptoKeyRecord::from_encryption(&encryption);
         assert_eq!(row.algorithm, "xchacha20poly1305-v1");
         assert_eq!(
             row.key_material,

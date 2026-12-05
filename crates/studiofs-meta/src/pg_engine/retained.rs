@@ -1,17 +1,16 @@
 use super::*;
 use crate::events::MetaEvent;
-use crate::trash::{
-    RETAINED_RECEIPT_XATTR, RetainedEntryState, RetainedPurgeReason, VolumeSettings,
+use crate::shared_metadata::lifecycle::trash_authority::{
+    RetainedAuthorityAction, advance_volume_settings_from_event,
+    collect_removed_receipt_candidates, evaluate_retained_authority_transition,
+    extract_checkpoint_retained_entries, retained_receipt_removal_error,
+    verify_expiry_settings_revision,
 };
+use crate::trash::{RETAINED_RECEIPT_XATTR, VolumeSettings, decode_retained_entry};
 
+pub(super) use crate::shared_metadata::replication::batching::is_retained_publication_rejection;
 #[cfg(test)]
 pub(super) use crate::shared_metadata::replication::batching::lost_terminal_records_in_txn;
-pub(super) use crate::shared_metadata::replication::batching::{
-    RETAINED_CONFLICTING_TRANSITION as CONFLICTING_TRANSITION,
-    RETAINED_NO_SHARED_ADMISSION as NO_SHARED_ADMISSION,
-    RETAINED_RECEIPT_REMOVAL as RECEIPT_REMOVAL, RETAINED_STALE_EXPIRY as STALE_EXPIRY,
-    is_retained_publication_rejection,
-};
 
 /// Called after the publication's format-fenced metadata row lock. All receipt
 /// comparisons and their namespace events commit in the same PG transaction.
@@ -34,7 +33,7 @@ pub(super) async fn apply_retained_authority(
         if name != RETAINED_RECEIPT_XATTR {
             continue;
         }
-        let incoming = RedbMetaEngine::decode_retained_entry(*ino, value)?;
+        let incoming = decode_retained_entry(*ino, value)?;
         let receipt = i64::try_from(*ino)
             .map_err(|_| MetaError::Storage("trash receipt exceeds shared inode range".into()))?;
         // This transaction already holds the row lock and knows its record: an identical
@@ -49,45 +48,49 @@ pub(super) async fn apply_retained_authority(
             )
             .await
             .map_err(|error| PgMetaEngine::classify_pg_error("read retained authority", error))?;
-        if let Some(row) = row {
-            let bytes: Vec<u8> = row.get(0);
-            let current = RedbMetaEngine::decode_retained_entry(*ino, &bytes)?;
-            if current == incoming {
+        let current = match row {
+            Some(row) => {
+                let bytes: Vec<u8> = row.get(0);
+                Some(decode_retained_entry(*ino, &bytes)?)
+            }
+            None => None,
+        };
+        match evaluate_retained_authority_transition(
+            *ino,
+            current.as_ref(),
+            &incoming,
+            validate_expiry,
+        )? {
+            RetainedAuthorityAction::AlreadyCurrent => {
                 locked.insert(receipt, incoming);
-                continue;
             }
-            let mut transitioned = current.clone();
-            transitioned.state = incoming.state.clone();
-            transitioned.revision = incoming.revision;
-            if current.state != RetainedEntryState::Retained
-                || incoming.revision != 1
-                || transitioned != incoming
-            {
-                return Err(MetaError::Storage(format!(
-                    "retained entry {ino} {CONFLICTING_TRANSITION}"
-                )));
+            RetainedAuthorityAction::Settle {
+                required_expiry_settings_revision,
+            } => {
+                if let Some(required_revision) = required_expiry_settings_revision {
+                    check_expiry_revision(tx, volume, *ino, required_revision).await?;
+                }
+                tx.execute(
+                    "UPDATE trash_entry_authority SET record=$3 WHERE vol=$1 AND receipt=$2",
+                    &[&volume, &receipt, value],
+                )
+                .await
+                .map_err(|error| {
+                    PgMetaEngine::classify_pg_error("settle retained authority", error)
+                })?;
+                locked.insert(receipt, incoming);
             }
-            if validate_expiry {
-                check_expiry_revision(tx, volume, *ino, &incoming.state).await?;
+            RetainedAuthorityAction::Admit => {
+                tx.execute(
+                    "INSERT INTO trash_entry_authority(vol,receipt,record) VALUES($1,$2,$3)",
+                    &[&volume, &receipt, value],
+                )
+                .await
+                .map_err(|error| {
+                    PgMetaEngine::classify_pg_error("admit retained authority", error)
+                })?;
+                locked.insert(receipt, incoming);
             }
-            tx.execute(
-                "UPDATE trash_entry_authority SET record=$3 WHERE vol=$1 AND receipt=$2",
-                &[&volume, &receipt, value],
-            )
-            .await
-            .map_err(|error| PgMetaEngine::classify_pg_error("settle retained authority", error))?;
-            locked.insert(receipt, incoming);
-        } else {
-            if incoming.state != RetainedEntryState::Retained || incoming.revision != 0 {
-                return Err(MetaError::Storage(NO_SHARED_ADMISSION.into()));
-            }
-            tx.execute(
-                "INSERT INTO trash_entry_authority(vol,receipt,record) VALUES($1,$2,$3)",
-                &[&volume, &receipt, value],
-            )
-            .await
-            .map_err(|error| PgMetaEngine::classify_pg_error("admit retained authority", error))?;
-            locked.insert(receipt, incoming);
         }
     }
     reject_receipt_removal(tx, volume, events).await
@@ -101,14 +104,8 @@ async fn check_expiry_revision(
     tx: &tokio_postgres::Transaction<'_>,
     volume: i64,
     receipt: Ino,
-    state: &RetainedEntryState,
+    required_revision: u64,
 ) -> MetaResult<()> {
-    let RetainedEntryState::PurgeRequested {
-        reason: RetainedPurgeReason::Expired { settings_revision },
-    } = state
-    else {
-        return Ok(());
-    };
     let row = tx
         .query_one(
             "SELECT volume_settings FROM metadata_state WHERE vol=$1",
@@ -117,12 +114,11 @@ async fn check_expiry_revision(
         .await
         .map_err(|error| PgMetaEngine::classify_pg_error("read retained expiry revision", error))?;
     let bytes: Option<Vec<u8>> = row.get(0);
-    if shared_settings(bytes.as_deref())?.revision != *settings_revision {
-        return Err(MetaError::Storage(format!(
-            "retained entry {receipt} {STALE_EXPIRY}"
-        )));
-    }
-    Ok(())
+    verify_expiry_settings_revision(
+        receipt,
+        required_revision,
+        shared_settings(bytes.as_deref())?.revision,
+    )
 }
 
 /// The shared settings (absent settings mean the disabled default).
@@ -131,6 +127,11 @@ fn shared_settings(bytes: Option<&[u8]>) -> MetaResult<VolumeSettings> {
         .map(VolumeSettings::decode_json)
         .transpose()?
         .unwrap_or_default())
+}
+
+fn checkpoint_receipt_id(ino: Ino) -> MetaResult<i64> {
+    i64::try_from(ino)
+        .map_err(|_| MetaError::Storage("trash receipt exceeds shared inode range".into()))
 }
 
 /// Rebuild the receipt authority projection inside the transaction that
@@ -151,20 +152,12 @@ pub async fn seed_retained_authority(
     let checkpoint = crate::snapshot::ServingCheckpoint::decode(checkpoint).map_err(|error| {
         MetaError::Serialization(format!("serving checkpoint decode failed: {error}"))
     })?;
-    for (key, value) in &checkpoint.xattrs {
-        let Some((ino, name)) = key.split_first_chunk::<8>() else {
-            continue;
-        };
-        if name != RETAINED_RECEIPT_XATTR {
-            continue;
-        }
-        let ino = u64::from_le_bytes(*ino);
-        RedbMetaEngine::decode_retained_entry(ino, value)?;
-        let receipt = i64::try_from(ino)
-            .map_err(|_| MetaError::Storage("trash receipt exceeds shared inode range".into()))?;
+    for entry in extract_checkpoint_retained_entries(&checkpoint.xattrs) {
+        let (ino, value) = entry?;
+        let receipt = checkpoint_receipt_id(ino)?;
         tx.execute(
             "INSERT INTO trash_entry_authority(vol,receipt,record) VALUES($1,$2,$3)",
-            &[&volume, &receipt, value],
+            &[&volume, &receipt, &value],
         )
         .await
         .map_err(|error| PgMetaEngine::classify_pg_error("seed retained authority", error))?;
@@ -177,11 +170,7 @@ pub async fn seed_retained_authority(
             continue;
         }
         let event = crate::events::decode_event_with_type(event_type, payload)?;
-        if let MetaEvent::SetVolumeSettings { settings: next } = &event
-            && settings.is_superseded_by(next)?
-        {
-            settings = *next;
-        }
+        advance_volume_settings_from_event(&mut settings, &event)?;
         batch.push(event);
         if events.get(index + 1).is_none_or(|next| next.0 != *version) {
             apply_retained_authority(tx, volume, &batch, false, &mut locked).await?;
@@ -214,25 +203,10 @@ async fn reject_receipt_removal(
     volume: i64,
     events: &[MetaEvent],
 ) -> MetaResult<()> {
-    let removed_receipt_error = |ino: &dyn std::fmt::Display| {
-        MetaError::Storage(format!("retained entry {ino} {RECEIPT_REMOVAL}"))
-    };
-    let mut removed = Vec::new();
-    for event in events {
-        match event {
-            MetaEvent::RemoveXattr { ino, name } if name == RETAINED_RECEIPT_XATTR => {
-                return Err(removed_receipt_error(ino));
-            }
-            MetaEvent::RemoveAttr { ino }
-            | MetaEvent::RenameEntry {
-                displaced_remove_attr_ino: Some(ino),
-                ..
-            } => removed.push(i64::try_from(*ino).map_err(|_| {
-                MetaError::Storage(format!("inode {ino} exceeds the shared BIGINT range"))
-            })?),
-            _ => {}
-        }
-    }
+    let removed = collect_removed_receipt_candidates(events, |ino| {
+        i64::try_from(ino)
+            .map_err(|_| MetaError::Storage(format!("inode {ino} exceeds the shared BIGINT range")))
+    })?;
     if removed.is_empty() {
         return Ok(());
     }
@@ -245,7 +219,7 @@ async fn reject_receipt_removal(
         .await
         .map_err(|error| PgMetaEngine::classify_pg_error("read removed retained receipts", error))?;
     match row {
-        Some(row) => Err(removed_receipt_error(&row.get::<_, i64>(0))),
+        Some(row) => Err(retained_receipt_removal_error(row.get::<_, i64>(0))),
         None => Ok(()),
     }
 }
@@ -427,5 +401,41 @@ impl PgMetaEngine {
             )
             .await
         })
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_retained_tests {
+    use super::*;
+
+    #[test]
+    fn retained_checkpoint_range_error_precedes_later_decode_error() {
+        let ino = i64::MAX as u64 + 1;
+        let key = |ino: Ino| [ino.to_le_bytes().as_slice(), RETAINED_RECEIPT_XATTR].concat();
+        let receipt = crate::trash::RetainedEntry {
+            version: 1,
+            revision: 0,
+            receipt: ino,
+            inode: 100,
+            original_parent: 1,
+            original_name: b"clip.mov".to_vec(),
+            deleted_at_unix_secs: 1_700_000_000,
+            state: crate::trash::RetainedEntryState::Retained,
+        };
+        let xattrs = [
+            (key(ino), serde_json::to_vec(&receipt).unwrap()),
+            (key(50), b"invalid json".to_vec()),
+        ];
+
+        let validate = || -> MetaResult<()> {
+            for entry in extract_checkpoint_retained_entries(&xattrs) {
+                checkpoint_receipt_id(entry?.0)?;
+            }
+            Ok(())
+        };
+        assert!(matches!(
+            validate(),
+            Err(MetaError::Storage(message)) if message == "trash receipt exceeds shared inode range"
+        ));
     }
 }
