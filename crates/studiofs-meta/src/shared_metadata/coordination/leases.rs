@@ -246,20 +246,24 @@ pub fn evaluate_exclusive_lease_renew(
 
 /// Pure policy for releasing a single-flight exclusive fenced lease.
 ///
-/// Returns `true` only when the stored lease matches `expected.owner` and
-/// `expected.fencing_token` (whether live or not yet overwritten), ensuring a
-/// stale holder can never delete a successor's lease.
+/// Returns the record to persist only when the stored lease is live and matches
+/// `expected.owner` and `expected.fencing_token`, so a stale or expired holder
+/// can never delete a successor's lease. The record is an expired tombstone that
+/// keeps the token, so the next acquisition advances past it and an old token
+/// can never match a later lease.
 #[must_use]
 pub fn evaluate_exclusive_lease_release(
     current: Option<&LeaseToken>,
     expected: &LeaseToken,
-) -> bool {
-    matches!(
-        current,
-        Some(active)
-            if active.owner == expected.owner
-                && active.fencing_token == expected.fencing_token
-    )
+    now: DateTime<Utc>,
+) -> Option<LeaseToken> {
+    validate_lease_fence(current, &expected.owner, expected.fencing_token, now).then(|| {
+        LeaseToken {
+            owner: expected.owner.clone(),
+            fencing_token: expected.fencing_token,
+            expires_at: now,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -325,12 +329,23 @@ mod tests {
             t_expired
         ));
         assert!(evaluate_exclusive_lease_renew(Some(&second), &first, t_expired, t2).is_none());
-        assert!(!evaluate_exclusive_lease_release(Some(&second), &first));
+        assert!(evaluate_exclusive_lease_release(Some(&second), &first, t_expired).is_none());
 
         // Active owner can renew and release.
         let renewed = evaluate_exclusive_lease_renew(Some(&second), &second, t_expired, t2)
             .expect("active owner renews");
         assert_eq!(renewed.fencing_token, 2);
-        assert!(evaluate_exclusive_lease_release(Some(&renewed), &renewed));
+        let tombstone = evaluate_exclusive_lease_release(Some(&renewed), &renewed, t_expired)
+            .expect("active owner releases");
+
+        // The released token is retired: reacquiring by the same owner advances it,
+        // and releasing an already expired lease reports failure.
+        let ExclusiveLeaseAcquireDecision::Acquired(reacquired) =
+            evaluate_exclusive_lease_acquire(Some(&tombstone), &renewed.owner, t_expired, t2)
+        else {
+            panic!("reacquire after release");
+        };
+        assert!(reacquired.fencing_token > renewed.fencing_token);
+        assert!(evaluate_exclusive_lease_release(Some(&reacquired), &reacquired, t2).is_none());
     }
 }

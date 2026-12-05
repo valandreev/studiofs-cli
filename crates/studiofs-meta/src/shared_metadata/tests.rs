@@ -1068,12 +1068,15 @@ impl SharedJanitorLockPort for InMemorySharedMetadataAdapter {
                 "release_janitor_lock",
             )?;
             let mut guard = self.state.lock().expect("state lock");
-            let released = coordination::leases::evaluate_exclusive_lease_release(
+            let now = Utc::now() + chrono::Duration::milliseconds(guard.clock_offset_ms);
+            let tombstone = coordination::leases::evaluate_exclusive_lease_release(
                 guard.janitor_lock.as_ref(),
                 lease,
+                now,
             );
-            if released {
-                guard.janitor_lock = None;
+            let released = tombstone.is_some();
+            if tombstone.is_some() {
+                guard.janitor_lock = tombstone;
             }
             Ok(released)
         })
@@ -1084,7 +1087,7 @@ impl SharedChangeNotificationPort for InMemorySharedMetadataAdapter {
     fn subscribe<'a>(
         &'a self,
         _volume_id: i64,
-        _scope: ChangeNotificationScope,
+        scope: ChangeNotificationScope,
         ctx: &'a RemoteCallContext,
     ) -> SharedMetadataFuture<'a, Box<dyn SharedChangeSubscription>> {
         Box::pin(async move {
@@ -1092,7 +1095,23 @@ impl SharedChangeNotificationPort for InMemorySharedMetadataAdapter {
             self.profile
                 .require(SharedBackendPrimitive::ChangeNotification, "subscribe")?;
             let mut guard = self.state.lock().expect("state lock");
-            let queue = std::mem::take(&mut guard.notifications);
+            // Drain only this scope's hints so metadata and file-lock subscribers never
+            // consume each other's notifications.
+            let (queue, rest) = std::mem::take(&mut guard.notifications)
+                .into_iter()
+                .partition(|notification| {
+                    matches!(
+                        (scope, &notification.kind),
+                        (
+                            ChangeNotificationScope::FileLocks,
+                            ChangeNotificationKind::FileLockChanged { .. }
+                        ) | (
+                            ChangeNotificationScope::Metadata,
+                            ChangeNotificationKind::MetadataChanged { .. }
+                        )
+                    )
+                });
+            guard.notifications = rest;
             Ok(Box::new(InMemorySubscription { queue }) as Box<dyn SharedChangeSubscription>)
         })
     }

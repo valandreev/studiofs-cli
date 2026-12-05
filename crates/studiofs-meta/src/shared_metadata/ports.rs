@@ -467,7 +467,9 @@ pub trait SharedJanitorLockPort: Send + Sync {
     /// `lease.fencing_token` still match.
     ///
     /// Returns `Ok(true)` if released, or `Ok(false)` if the lease was already
-    /// expired, absent, or owned by another holder/fencing token.
+    /// expired, absent, or owned by another holder/fencing token. A released
+    /// lease keeps its token as an expired record, so the next acquisition
+    /// advances it and an old token never matches a later lease.
     fn release_janitor_lock<'a>(
         &'a self,
         volume_id: i64,
