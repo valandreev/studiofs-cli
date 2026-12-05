@@ -51,7 +51,7 @@ pub use diagnostics::{
 };
 pub use error::{
     CancellationCause, MaintenanceFenceReason, PublicationFenceReason, RedactedBackendMessage,
-    SharedMetadataError, SharedMetadataResult,
+    RetainedAuthorityRejection, SharedMetadataError, SharedMetadataResult,
 };
 pub use ports::{
     SharedAllocatorPort, SharedChangeNotificationPort, SharedChangeSubscription,

@@ -165,8 +165,20 @@ pub(super) const SELECT_PUBLICATION_GATES: &str = "
     FROM metadata_state WHERE vol = $1";
 
 pub(super) const SELECT_METADATA_REPLAY_STATE: &str = r#"
-    SELECT m.metadata_format_version, m.checkpoint_version, m.event_log_prune_floor,
-           m.checkpoint_publication_state, p.policy_epoch, m.write_requirement,
+    SELECT m.version,
+           m.checkpoint_version,
+           m.total_event_payload_bytes,
+           m.checkpoint_total_event_bytes,
+           GREATEST(
+               (EXTRACT(EPOCH FROM (clock_timestamp() - m.checkpoint_updated_at)) * 1000)::BIGINT,
+               0::BIGINT
+           ) AS checkpoint_age_ms,
+           octet_length(m.format_info) > 0 AS format_info_present,
+           m.metadata_format_version,
+           m.event_log_prune_floor,
+           m.checkpoint_publication_state,
+           p.policy_epoch,
+           m.write_requirement,
            p.requirements::TEXT AS policy_requirements
     FROM metadata_state m LEFT JOIN volume_protocol p ON p.vol = m.vol
     WHERE m.vol = $1

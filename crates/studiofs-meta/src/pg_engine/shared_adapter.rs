@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use uuid::Uuid;
 
 use crate::allocator_state::MAX_NAMESPACE;
@@ -20,8 +20,8 @@ use crate::redb_engine::RedbMetaEngine;
 use crate::schema::FormatInfo;
 use crate::shared_metadata::SharedBackendProfile;
 use crate::shared_metadata::error::{
-    MaintenanceFenceReason, PublicationFenceReason, RedactedBackendMessage, SharedMetadataError,
-    SharedMetadataResult,
+    MaintenanceFenceReason, PAYLOAD_PUBLICATION_FENCED_MESSAGE, PublicationFenceReason,
+    RedactedBackendMessage, RetainedAuthorityRejection, SharedMetadataError, SharedMetadataResult,
 };
 use crate::shared_metadata::ports::{
     SharedAllocatorPort, SharedEventLogPort, SharedMetadataFuture, SharedRetainedAuthorityPort,
@@ -43,9 +43,11 @@ use crate::volume_protocol::{
 };
 
 use super::client_sessions::{
-    CLOSE_OWNER, PRUNE_EXPIRED, REGISTER, RENEW, SELECT_VOLUME_PROTOCOL_FOR_SESSION,
-    classify_session_pg_error, read_client_sessions,
+    SELECT_VOLUME_PROTOCOL_FOR_SESSION, classify_session_pg_error, close_session_row,
+    prune_expired_client_sessions_with_limit, read_client_sessions, register_session_row,
+    renew_session_row,
 };
+use super::inode_allocator::reserve_client_slot_with_client;
 use super::janitor::pg_event_log_prune_lock_key;
 use super::metadata_io::{
     MISSING_RETAINED_PUBLICATION_STATE, checkpoint_freshness_observation_from_row,
@@ -53,9 +55,12 @@ use super::metadata_io::{
 };
 use super::runtime::{self, PgConnectionPool};
 use super::volume_protocol::PUBLICATION_WRITE_REQUIREMENT;
+use super::volume_settings::{
+    S3VolumeSettingsUpdate, compare_and_set_volume_settings_with_client, update_shared_s3_settings,
+};
 use super::{
-    PG_EVENT_INSERT_CHUNK_SIZE, PG_NEXT_ALLOCATOR_NAMESPACE_COUNTER, PG_NEXT_CLIENT_SLOT_COUNTER,
-    PG_RETIRED_INODE_COUNTER, PgMetaEngine, decode_shared_format_info, sql,
+    PG_EVENT_INSERT_CHUNK_SIZE, PG_NEXT_ALLOCATOR_NAMESPACE_COUNTER, PG_RETIRED_INODE_COUNTER,
+    PgMetaEngine, decode_shared_format_info, sql,
 };
 
 const MISSING_REPLAY_STATE: &str = "postgres metadata replay state row missing";
@@ -82,6 +87,25 @@ impl PgSharedMetadataAdapter {
                 detail: RedactedBackendMessage::new("operation deadline elapsed before execution"),
             })
     }
+
+    async fn race_cancel<T, F>(
+        ctx: &RemoteCallContext,
+        operation: &'static str,
+        fut: F,
+    ) -> SharedMetadataResult<T>
+    where
+        F: std::future::Future<Output = SharedMetadataResult<T>>,
+    {
+        ctx.check(operation)?;
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => Err(SharedMetadataError::Cancelled {
+                operation,
+                cause: ctx.cancel_cause,
+            }),
+            result = fut => result,
+        }
+    }
 }
 
 /// Converts a PostgreSQL `MetaError` into the typed [`SharedMetadataError`] surface,
@@ -105,6 +129,21 @@ pub(super) fn meta_error_to_shared(
                 supported,
             })
         }
+        MetaError::UpgradeRequired { reason } => SharedMetadataError::UpgradeRequired { reason },
+        MetaError::NeedsMigration { found } => SharedMetadataError::NeedsMigration { found },
+        MetaError::RepairRequired(detail) => SharedMetadataError::RepairRequired {
+            detail: RedactedBackendMessage::new(detail),
+        },
+        MetaError::InvalidCheckpointDescriptor { reason } => {
+            SharedMetadataError::InvalidCheckpointDescriptor { reason }
+        }
+        MetaError::BootstrapCheckpointDescriptorMissing => SharedMetadataError::NotFound {
+            resource: "bootstrap_checkpoint_descriptor",
+        },
+        MetaError::UnsupportedCheckpointEncoding { format, schema } => {
+            SharedMetadataError::UnsupportedCheckpointEncoding { format, schema }
+        }
+        MetaError::InvalidFormatConfig(error) => SharedMetadataError::InvalidFormatConfig(error),
         MetaError::VolumeProtocolRejected(ProtocolRejection::EpochConflict { expected, found }) => {
             SharedMetadataError::PolicyEpochConflict { expected, found }
         }
@@ -123,11 +162,14 @@ pub(super) fn meta_error_to_shared(
             })
         }
         MetaError::VolumeProtocolRejected(ProtocolRejection::MaintenanceForbidden {
+            reason: "maintenance_capability_missing",
             capability,
-            ..
         }) => SharedMetadataError::MaintenanceFenced(MaintenanceFenceReason::CapabilityMissing {
             capability,
         }),
+        MetaError::VolumeProtocolRejected(rejection) => {
+            SharedMetadataError::ProtocolRejected(rejection)
+        }
         MetaError::ReplayGap {
             local_version,
             first_available_version,
@@ -170,6 +212,20 @@ pub(super) fn meta_error_to_shared(
             operation,
             detail: RedactedBackendMessage::new(detail),
         },
+        MetaError::Storage(detail) => {
+            if detail == PAYLOAD_PUBLICATION_FENCED_MESSAGE {
+                SharedMetadataError::PublicationFenced(PublicationFenceReason::PayloadObjectFenced)
+            } else if let Some(reason) = RetainedAuthorityRejection::parse(&detail) {
+                SharedMetadataError::PublicationFenced(
+                    PublicationFenceReason::RetainedAuthorityRejected { reason },
+                )
+            } else {
+                SharedMetadataError::Storage {
+                    operation,
+                    detail: RedactedBackendMessage::new(detail),
+                }
+            }
+        }
         MetaError::Serialization(detail) => SharedMetadataError::Integrity {
             operation,
             detail: RedactedBackendMessage::new(detail),
@@ -194,47 +250,50 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "resolve_volume")?;
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "read shared format info",
-                move |client| {
-                    Box::pin(async move {
-                        let row = client
-                            .query_one(
-                                "SELECT v.uuid, ms.metadata_format_version, ms.format_info FROM volumes v JOIN metadata_state ms ON ms.vol=v.vol WHERE v.vol=$1",
-                                &[&volume_id],
-                            )
-                            .await
-                            .map_err(|error| {
-                                PgMetaEngine::classify_pg_error("read shared format info", error)
-                            })?;
-                        let uuid: String = row.get(0);
-                        let format_version: Option<i16> = row.get(1);
-                        let bytes: Vec<u8> = row.get(2);
-                        let format_info = decode_shared_format_info(&uuid, &bytes)?;
-                        Ok((uuid, format_version, format_info))
+            Self::race_cancel(ctx, "resolve_volume", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "read shared format info",
+                    move |client| {
+                        Box::pin(async move {
+                            let row = client
+                                .query_one(
+                                    "SELECT v.uuid, ms.metadata_format_version, ms.format_info FROM volumes v JOIN metadata_state ms ON ms.vol=v.vol WHERE v.vol=$1",
+                                    &[&volume_id],
+                                )
+                                .await
+                                .map_err(|error| {
+                                    PgMetaEngine::classify_pg_error("read shared format info", error)
+                                })?;
+                            let uuid: String = row.get(0);
+                            let format_version: Option<i16> = row.get(1);
+                            let bytes: Vec<u8> = row.get(2);
+                            let format_info = decode_shared_format_info(&uuid, &bytes)?;
+                            Ok((uuid, format_version, format_info))
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("resolve_volume", error))
+                .and_then(|(uuid, format_version, format_info)| {
+                    let Some(format_info) = format_info else {
+                        return Err(SharedMetadataError::NotFound {
+                            resource: "shared_format_info",
+                        });
+                    };
+                    let metadata_format_version = format_version
+                        .and_then(|v| u16::try_from(v).ok())
+                        .unwrap_or(format_info.format_version);
+                    Ok(SharedVolumeIdentity {
+                        volume_id,
+                        volume_uuid: uuid,
+                        metadata_format_version,
+                        format_info,
                     })
-                },
-            )
-            .await
-            .map_err(|error| meta_error_to_shared("resolve_volume", error))
-            .and_then(|(uuid, format_version, format_info)| {
-                let Some(format_info) = format_info else {
-                    return Err(SharedMetadataError::NotFound {
-                        resource: "shared_format_info",
-                    });
-                };
-                let metadata_format_version = format_version
-                    .and_then(|v| u16::try_from(v).ok())
-                    .unwrap_or(format_info.format_version);
-                Ok(SharedVolumeIdentity {
-                    volume_id,
-                    volume_uuid: uuid,
-                    metadata_format_version,
-                    format_info,
                 })
             })
+            .await
         })
     }
 
@@ -246,32 +305,38 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "read_volume_protocol")?;
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "read volume protocol for session",
-                move |client| {
-                    Box::pin(async move {
-                        let row = client
-                            .query_opt(SELECT_VOLUME_PROTOCOL_FOR_SESSION, &[&volume_id])
-                            .await
-                            .map_err(|error| {
-                                classify_session_pg_error("read volume protocol for session", error)
-                            })?;
-                        let Some(row) = row else {
-                            return Ok(None);
-                        };
-                        let epoch: i64 = row.get(0);
-                        let write_requirement: i16 = row.get(1);
-                        let requirements: String = row.get(2);
-                        let protocol =
-                            VolumeProtocol::decode(epoch, write_requirement, &requirements)?;
-                        Ok(Some(protocol))
-                    })
-                },
-            )
+            Self::race_cancel(ctx, "read_volume_protocol", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "read volume protocol for session",
+                    move |client| {
+                        Box::pin(async move {
+                            let row = client
+                                .query_opt(SELECT_VOLUME_PROTOCOL_FOR_SESSION, &[&volume_id])
+                                .await
+                                .map_err(|error| {
+                                    classify_session_pg_error(
+                                        "read volume protocol for session",
+                                        error,
+                                    )
+                                })?;
+                            let Some(row) = row else {
+                                return Ok(None);
+                            };
+                            let epoch: i64 = row.get(0);
+                            let write_requirement: i16 = row.get(1);
+                            let requirements: String = row.get(2);
+                            let protocol =
+                                VolumeProtocol::decode(epoch, write_requirement, &requirements)?;
+                            Ok(Some(protocol))
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("read_volume_protocol", error))
+            })
             .await
-            .map_err(|error| meta_error_to_shared("read_volume_protocol", error))
         })
     }
 
@@ -289,21 +354,24 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
         let local = local.clone();
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "inspect_cutover_dry_run")?;
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "inspect cutover dry run",
-                move |client| {
-                    Box::pin(async move {
-                        super::volume_protocol::inspect_cutover_dry_run(
-                            client, volume_id, &request, &actor, &local,
-                        )
-                        .await
-                    })
-                },
-            )
+            Self::race_cancel(ctx, "inspect_cutover_dry_run", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "inspect cutover dry run",
+                    move |client| {
+                        Box::pin(async move {
+                            super::volume_protocol::inspect_cutover_dry_run(
+                                client, volume_id, &request, &actor, &local,
+                            )
+                            .await
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("inspect_cutover_dry_run", error))
+            })
             .await
-            .map_err(|error| meta_error_to_shared("inspect_cutover_dry_run", error))
         })
     }
 
@@ -324,27 +392,30 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
         let local = local.clone();
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "execute_feature_cutover")?;
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "execute feature cutover",
-                move |client| {
-                    Box::pin(async move {
-                        super::volume_protocol::execute_feature_cutover(
-                            client,
-                            volume_id,
-                            Some(expected_epoch),
-                            &request,
-                            &actor,
-                            &actor_id,
-                            &local,
-                        )
-                        .await
-                    })
-                },
-            )
+            Self::race_cancel(ctx, "execute_feature_cutover", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "execute feature cutover",
+                    move |client| {
+                        Box::pin(async move {
+                            super::volume_protocol::execute_feature_cutover(
+                                client,
+                                volume_id,
+                                Some(expected_epoch),
+                                &request,
+                                &actor,
+                                &actor_id,
+                                &local,
+                            )
+                            .await
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("execute_feature_cutover", error))
+            })
             .await
-            .map_err(|error| meta_error_to_shared("execute_feature_cutover", error))
         })
     }
 
@@ -358,18 +429,68 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
         let query = query.clone();
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "read_compatible_checkpoint")?;
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "read compatible checkpoint",
-                move |client| {
-                    Box::pin(async move {
-                        read_compatible_checkpoint_with_query(client, volume_id, &query).await
-                    })
-                },
-            )
+            Self::race_cancel(ctx, "read_compatible_checkpoint", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "read compatible checkpoint",
+                    move |client| {
+                        Box::pin(async move {
+                            let tx = client
+                                .build_transaction()
+                                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+                                .read_only(true)
+                                .start()
+                                .await
+                                .map_err(|error| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "bootstrap checkpoint descriptor",
+                                        error,
+                                    )
+                                })?;
+                            let read = async {
+                                let compatible =
+                                    read_compatible_checkpoint_with_query(&tx, volume_id, &query)
+                                        .await?;
+                                super::check_volume_read_policy(
+                                    &tx,
+                                    volume_id,
+                                    Some(&compatible.descriptor),
+                                )
+                                .await?;
+                                Ok(compatible)
+                            }
+                            .await;
+                            runtime::finish_pooled_transaction(
+                                tx,
+                                read,
+                                |error| {
+                                    matches!(
+                                        error,
+                                        MetaError::InvalidCheckpointDescriptor { .. }
+                                            | MetaError::BootstrapCheckpointDescriptorMissing
+                                            | MetaError::NeedCompatibleCheckpoint { .. }
+                                            | MetaError::UnsupportedCheckpointEncoding { .. }
+                                    ) || super::volume_protocol::is_volume_read_policy_rejection(
+                                        error,
+                                    )
+                                },
+                                |error| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "bootstrap checkpoint descriptor",
+                                        error,
+                                    )
+                                },
+                            )
+                            .await
+                        })
+                    },
+                )
+                .await
+                .and_then(|inner| inner)
+                .map_err(|error| meta_error_to_shared("read_compatible_checkpoint", error))
+            })
             .await
-            .map_err(|error| meta_error_to_shared("read_compatible_checkpoint", error))
         })
     }
 }
@@ -413,7 +534,8 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                 .map(|digest| digest.to_vec());
             let payload_watermark = request.payload_watermark;
 
-            let result = PgMetaEngine::with_postgres_client_timeout(
+            Self::race_cancel(ctx, "publish_event_batch", async move {
+                let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
                 "push event log batch",
@@ -802,6 +924,8 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                 Ok((Err(error), None)) => Err(meta_error_to_shared("publish_event_batch", error)),
                 Err(error) => Err(meta_error_to_shared("publish_event_batch", error)),
             }
+            })
+            .await
         })
     }
 
@@ -813,61 +937,67 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "read_head_state")?;
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "read volume head state",
-                move |client| {
-                    Box::pin(async move {
-                        let row = client
-                            .query_opt(sql::SELECT_METADATA_REPLAY_STATE, &[&volume_id])
-                            .await
-                            .map_err(|e| {
-                                PgMetaEngine::classify_pg_error(
-                                    "postgres metadata replay state read failed",
-                                    e,
+            Self::race_cancel(ctx, "read_head_state", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "read volume head state",
+                    move |client| {
+                        Box::pin(async move {
+                            let row = client
+                                .query_opt(sql::SELECT_METADATA_REPLAY_STATE, &[&volume_id])
+                                .await
+                                .map_err(|e| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "postgres metadata replay state read failed",
+                                        e,
+                                    )
+                                })?
+                                .ok_or_else(|| {
+                                    MetaError::Storage(MISSING_REPLAY_STATE.to_owned())
+                                })?;
+                            let obs = checkpoint_freshness_observation_from_row(&row)?;
+                            let format_version =
+                                row.get::<_, Option<i16>>("metadata_format_version");
+                            let policy = super::volume_protocol::decode_volume_policy(
+                                format_version,
+                                row.get("policy_epoch"),
+                                row.get("write_requirement"),
+                                row.get("policy_requirements"),
+                            )?;
+                            let event_log_prune_floor: i64 = row.get("event_log_prune_floor");
+                            let publication_state: String = row.get("checkpoint_publication_state");
+                            let checkpoint_total_event_bytes = obs
+                                .total_event_payload_bytes
+                                .saturating_sub(obs.event_payload_bytes);
+                            Ok(VolumeHeadState {
+                                metadata_format_version: format_version
+                                    .and_then(|v| u16::try_from(v).ok())
+                                    .unwrap_or(crate::version::SHARED_VOLUME_FORMAT.current),
+                                head_version: i64::try_from(obs.head_version).unwrap_or(i64::MAX),
+                                checkpoint_version: i64::try_from(obs.checkpoint_version)
+                                    .unwrap_or(i64::MAX),
+                                checkpoint_published: publication_state == "published",
+                                event_log_prune_floor,
+                                total_event_payload_bytes: i64::try_from(
+                                    obs.total_event_payload_bytes,
                                 )
-                            })?
-                            .ok_or_else(|| MetaError::Storage(MISSING_REPLAY_STATE.to_owned()))?;
-                        let head_row = client
-                            .query_opt(sql::SELECT_METADATA_VERSION, &[&volume_id])
-                            .await
-                            .map_err(|e| {
-                                PgMetaEngine::classify_pg_error(
-                                    "postgres metadata head version read failed",
-                                    e,
+                                .unwrap_or(i64::MAX),
+                                checkpoint_total_event_bytes: i64::try_from(
+                                    checkpoint_total_event_bytes,
                                 )
-                            })?
-                            .ok_or_else(|| MetaError::Storage(MISSING_REPLAY_STATE.to_owned()))?;
-                        let head_version: i64 = head_row.get(0);
-                        let format_version = row.get::<_, Option<i16>>("metadata_format_version");
-                        let policy = super::volume_protocol::decode_volume_policy(
-                            format_version,
-                            row.get("policy_epoch"),
-                            row.get("write_requirement"),
-                            row.get("policy_requirements"),
-                        )?;
-                        let checkpoint_version: i64 = row.get("checkpoint_version");
-                        let event_log_prune_floor: i64 = row.get("event_log_prune_floor");
-                        let publication_state: String = row.get("checkpoint_publication_state");
-                        Ok(VolumeHeadState {
-                            metadata_format_version: format_version
-                                .and_then(|v| u16::try_from(v).ok())
-                                .unwrap_or(crate::version::SHARED_VOLUME_FORMAT.current),
-                            head_version,
-                            checkpoint_version,
-                            checkpoint_published: publication_state == "published",
-                            event_log_prune_floor,
-                            total_event_payload_bytes: 0,
-                            checkpoint_total_event_bytes: 0,
-                            checkpoint_age_ms: 0,
-                            policy: Some(policy),
+                                .unwrap_or(i64::MAX),
+                                checkpoint_age_ms: i64::try_from(obs.checkpoint_age.as_millis())
+                                    .unwrap_or(i64::MAX),
+                                policy: Some(policy),
+                            })
                         })
-                    })
-                },
-            )
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("read_head_state", error))
+            })
             .await
-            .map_err(|error| meta_error_to_shared("read_head_state", error))
         })
     }
 
@@ -895,7 +1025,8 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
             let last_batch_version = request.after_version;
             let target_version = request.target_version;
 
-            PgMetaEngine::with_postgres_client_timeout(
+            Self::race_cancel(ctx, "read_event_page", async move {
+                PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
                 "pull foreign events",
@@ -1095,6 +1226,8 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
             .await
             .map_err(|error| meta_error_to_shared("read_event_page", error))?
             .map_err(|error| meta_error_to_shared("read_event_page", error))
+            })
+            .await
         })
     }
 }
@@ -1129,49 +1262,45 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
             let build = request.build;
             let volume_id = request.volume_id;
 
-            let outcome = PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "register client session",
-                move |client| {
-                    Box::pin(async move {
-                        let row = client
-                            .query_opt(
-                                REGISTER,
-                                &[
-                                    &volume_id,
-                                    &session_id_text,
-                                    &owner,
-                                    &build,
-                                    &capabilities_json,
-                                    &policy_epoch,
-                                    &lease_seconds,
-                                ],
+            Self::race_cancel(ctx, "register_session", async move {
+                let outcome = PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "register client session",
+                    move |client| {
+                        Box::pin(async move {
+                            register_session_row(
+                                client,
+                                volume_id,
+                                &session_id_text,
+                                &owner,
+                                &build,
+                                &capabilities_json,
+                                policy_epoch,
+                                lease_seconds,
                             )
                             .await
-                            .map_err(|error| {
-                                classify_session_pg_error("register client session", error)
-                            })?;
-                        Ok(row.map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1))))
-                    })
-                },
-            )
-            .await
-            .map_err(|error| meta_error_to_shared("register_session", error))?;
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("register_session", error))?;
 
-            let Some((fencing_token, returned_epoch)) = outcome else {
-                return Err(SharedMetadataError::LeaseLost {
-                    lease_kind: "client_session",
-                    detail: RedactedBackendMessage::new("client session ownership changed"),
-                });
-            };
-            Ok(SessionLease {
-                session_id,
-                owner: owner_ret,
-                fencing_token,
-                policy_epoch: u64::try_from(returned_epoch).unwrap_or_default(),
-                expires_at: Utc::now() + chrono::Duration::seconds(i64::from(lease_seconds)),
+                let Some((fencing_token, returned_epoch)) = outcome else {
+                    return Err(SharedMetadataError::LeaseLost {
+                        lease_kind: "client_session",
+                        detail: RedactedBackendMessage::new("client session ownership changed"),
+                    });
+                };
+                Ok(SessionLease {
+                    session_id,
+                    owner: owner_ret,
+                    fencing_token,
+                    policy_epoch: u64::try_from(returned_epoch).unwrap_or_default(),
+                    expires_at: Utc::now() + chrono::Duration::seconds(i64::from(lease_seconds)),
+                })
             })
+            .await
         })
     }
 
@@ -1198,48 +1327,44 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
                 })?;
             let lease_seconds = i32::try_from(ttl.as_secs().max(1)).unwrap_or(60);
 
-            let outcome = PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "refresh client session",
-                move |client| {
-                    Box::pin(async move {
-                        let row = client
-                            .query_opt(
-                                RENEW,
-                                &[
-                                    &volume_id,
-                                    &session_id_text,
-                                    &owner,
-                                    &expected_token,
-                                    &validated_epoch,
-                                    &lease_seconds,
-                                ],
+            Self::race_cancel(ctx, "renew_session", async move {
+                let outcome = PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "refresh client session",
+                    move |client| {
+                        Box::pin(async move {
+                            renew_session_row(
+                                client,
+                                volume_id,
+                                &session_id_text,
+                                &owner,
+                                expected_token,
+                                validated_epoch,
+                                lease_seconds,
                             )
                             .await
-                            .map_err(|error| {
-                                classify_session_pg_error("refresh client session", error)
-                            })?;
-                        Ok(row.map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1))))
-                    })
-                },
-            )
-            .await
-            .map_err(|error| meta_error_to_shared("renew_session", error))?;
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("renew_session", error))?;
 
-            let Some((fencing_token, returned_epoch)) = outcome else {
-                return Err(SharedMetadataError::LeaseLost {
-                    lease_kind: "client_session",
-                    detail: RedactedBackendMessage::new("client session ownership changed"),
-                });
-            };
-            Ok(SessionLease {
-                session_id,
-                owner: owner_ret,
-                fencing_token,
-                policy_epoch: u64::try_from(returned_epoch).unwrap_or_default(),
-                expires_at: Utc::now() + chrono::Duration::seconds(i64::from(lease_seconds)),
+                let Some((fencing_token, returned_epoch)) = outcome else {
+                    return Err(SharedMetadataError::LeaseLost {
+                        lease_kind: "client_session",
+                        detail: RedactedBackendMessage::new("client session ownership changed"),
+                    });
+                };
+                Ok(SessionLease {
+                    session_id,
+                    owner: owner_ret,
+                    fencing_token,
+                    policy_epoch: u64::try_from(returned_epoch).unwrap_or_default(),
+                    expires_at: Utc::now() + chrono::Duration::seconds(i64::from(lease_seconds)),
+                })
             })
+            .await
         })
     }
 
@@ -1258,33 +1383,29 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
             let capabilities =
                 crate::shared_metadata::replication::sessions::encode_session_capabilities_json()
                     .map_err(|e| meta_error_to_shared("close_session", e))?;
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "close client session",
-                move |client| {
-                    Box::pin(async move {
-                        client
-                            .execute(
-                                CLOSE_OWNER,
-                                &[
-                                    &volume_id,
-                                    &session_id_text,
-                                    &owner,
-                                    &crate::version::CLIENT_RELEASE,
-                                    &capabilities,
-                                ],
+            Self::race_cancel(ctx, "close_session", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "close client session",
+                    move |client| {
+                        Box::pin(async move {
+                            close_session_row(
+                                client,
+                                volume_id,
+                                &session_id_text,
+                                &owner,
+                                crate::version::CLIENT_RELEASE,
+                                &capabilities,
                             )
                             .await
-                            .map_err(|error| {
-                                classify_session_pg_error("close client session", error)
-                            })?;
-                        Ok(())
-                    })
-                },
-            )
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("close_session", error))
+            })
             .await
-            .map_err(|error| meta_error_to_shared("close_session", error))
         })
     }
 
@@ -1296,16 +1417,19 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "list_sessions")?;
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "read client sessions",
-                move |client| {
-                    Box::pin(async move { read_client_sessions(client, volume_id).await })
-                },
-            )
+            Self::race_cancel(ctx, "list_sessions", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "read client sessions",
+                    move |client| {
+                        Box::pin(async move { read_client_sessions(client, volume_id).await })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("list_sessions", error))
+            })
             .await
-            .map_err(|error| meta_error_to_shared("list_sessions", error))
         })
     }
 
@@ -1321,23 +1445,27 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
             let timeout = Self::effective_timeout(ctx, "prune_expired_sessions")?;
             let retention_seconds = i32::try_from(retention.as_secs()).unwrap_or(i32::MAX);
             let limit = i64::try_from(max_sessions).unwrap_or(128);
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "prune expired client sessions",
-                move |client| {
-                    Box::pin(async move {
-                        client
-                            .execute(PRUNE_EXPIRED, &[&volume_id, &retention_seconds, &limit])
+            Self::race_cancel(ctx, "prune_expired_sessions", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "prune expired client sessions",
+                    move |client| {
+                        Box::pin(async move {
+                            prune_expired_client_sessions_with_limit(
+                                client,
+                                volume_id,
+                                retention_seconds,
+                                limit,
+                            )
                             .await
-                            .map_err(|error| {
-                                classify_session_pg_error("prune expired client sessions", error)
-                            })
-                    })
-                },
-            )
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("prune_expired_sessions", error))
+            })
             .await
-            .map_err(|error| meta_error_to_shared("prune_expired_sessions", error))
         })
     }
 }
@@ -1351,56 +1479,21 @@ impl SharedAllocatorPort for PgSharedMetadataAdapter {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "reserve_client_slot")?;
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "reserve client slot",
-                move |client| {
-                    Box::pin(async move {
-                        let tx = client.transaction().await.map_err(|error| {
-                            PgMetaEngine::classify_pg_error(
-                                "postgres client-slot transaction failed",
-                                error,
-                            )
-                        })?;
-                        tx.execute(
-                            "INSERT INTO counters (vol, name, value) VALUES ($1, $2, 0) ON CONFLICT (vol, name) DO NOTHING",
-                            &[&volume_id, &PG_NEXT_CLIENT_SLOT_COUNTER],
+            Self::race_cancel(ctx, "reserve_client_slot", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "reserve client slot",
+                    move |client| {
+                        Box::pin(
+                            async move { reserve_client_slot_with_client(client, volume_id).await },
                         )
-                        .await
-                        .map_err(|error| {
-                            PgMetaEngine::classify_pg_error(
-                                "postgres client-slot seed failed",
-                                error,
-                            )
-                        })?;
-                        let row = tx
-                            .query_one(
-                                "UPDATE counters SET value = value + 1 WHERE vol = $1 AND name = $2 RETURNING value - 1",
-                                &[&volume_id, &PG_NEXT_CLIENT_SLOT_COUNTER],
-                            )
-                            .await
-                            .map_err(|error| {
-                                PgMetaEngine::classify_pg_error(
-                                    "postgres client-slot reservation failed",
-                                    error,
-                                )
-                            })?;
-                        tx.commit().await.map_err(|error| {
-                            PgMetaEngine::classify_pg_error(
-                                "postgres client-slot commit failed",
-                                error,
-                            )
-                        })?;
-                        let slot: i64 = row.get(0);
-                        u64::try_from(slot).map_err(|_| {
-                            MetaError::Storage(format!("invalid negative pg client slot: {slot}"))
-                        })
-                    })
-                },
-            )
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("reserve_client_slot", error))
+            })
             .await
-            .map_err(|error| meta_error_to_shared("reserve_client_slot", error))
         })
     }
 
@@ -1412,84 +1505,89 @@ impl SharedAllocatorPort for PgSharedMetadataAdapter {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "reserve_allocator_namespaces")?;
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "mint allocator namespaces",
-                move |client| {
-                    Box::pin(async move {
-                        let tx = client.transaction().await.map_err(|error| {
-                            PgMetaEngine::classify_pg_error(
-                                "postgres allocator transaction failed",
-                                error,
+            Self::race_cancel(ctx, "reserve_allocator_namespaces", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "mint allocator namespaces",
+                    move |client| {
+                        Box::pin(async move {
+                            let tx = client.transaction().await.map_err(|error| {
+                                PgMetaEngine::classify_pg_error(
+                                    "postgres allocator transaction failed",
+                                    error,
+                                )
+                            })?;
+                            tx.execute(
+                                "DELETE FROM counters WHERE vol = $1 AND name = $2",
+                                &[&volume_id, &PG_RETIRED_INODE_COUNTER],
                             )
-                        })?;
-                        tx.execute(
-                            "DELETE FROM counters WHERE vol = $1 AND name = $2",
-                            &[&volume_id, &PG_RETIRED_INODE_COUNTER],
-                        )
-                        .await
-                        .map_err(|error| {
-                            PgMetaEngine::classify_pg_error(
-                                "postgres retired allocator cleanup failed",
-                                error,
-                            )
-                        })?;
-                        tx.execute(
-                            "INSERT INTO counters (vol, name, value) VALUES ($1, $2, 1) ON CONFLICT (vol, name) DO NOTHING",
-                            &[&volume_id, &PG_NEXT_ALLOCATOR_NAMESPACE_COUNTER],
-                        )
-                        .await
-                        .map_err(|error| {
-                            PgMetaEngine::classify_pg_error(
-                                "postgres allocator namespace seed failed",
-                                error,
-                            )
-                        })?;
-                        let row = tx
-                            .query_one(
-                                "UPDATE counters SET value = value + 2 WHERE vol = $1 AND name = $2 RETURNING value - 2, value - 1",
+                            .await
+                            .map_err(|error| {
+                                PgMetaEngine::classify_pg_error(
+                                    "postgres retired allocator cleanup failed",
+                                    error,
+                                )
+                            })?;
+                            tx.execute(
+                                "INSERT INTO counters (vol, name, value) VALUES ($1, $2, 1) ON CONFLICT (vol, name) DO NOTHING",
                                 &[&volume_id, &PG_NEXT_ALLOCATOR_NAMESPACE_COUNTER],
                             )
                             .await
                             .map_err(|error| {
                                 PgMetaEngine::classify_pg_error(
-                                    "postgres allocator namespace reservation failed",
+                                    "postgres allocator namespace seed failed",
                                     error,
                                 )
                             })?;
-                        let inode: i64 = row.get(0);
-                        let payload: i64 = row.get(1);
-                        let inode_namespace = u32::try_from(inode).map_err(|_| {
-                            MetaError::Storage("invalid allocator inode namespace".to_string())
-                        })?;
-                        let payload_namespace = u32::try_from(payload).map_err(|_| {
-                            MetaError::Storage("invalid allocator payload namespace".to_string())
-                        })?;
-                        if inode_namespace == 0
-                            || payload_namespace == 0
-                            || inode_namespace > MAX_NAMESPACE
-                            || payload_namespace > MAX_NAMESPACE
-                        {
-                            return Err(MetaError::Storage(
-                                "postgres allocator namespace exhausted".to_string(),
-                            ));
-                        }
-                        tx.commit().await.map_err(|error| {
-                            PgMetaEngine::classify_pg_error(
-                                "postgres allocator namespace commit failed",
-                                error,
-                            )
-                        })?;
-                        Ok(AllocatorNamespacePair {
-                            inode_namespace,
-                            payload_namespace,
+                            let row = tx
+                                .query_one(
+                                    "UPDATE counters SET value = value + 2 WHERE vol = $1 AND name = $2 RETURNING value - 2, value - 1",
+                                    &[&volume_id, &PG_NEXT_ALLOCATOR_NAMESPACE_COUNTER],
+                                )
+                                .await
+                                .map_err(|error| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "postgres allocator namespace reservation failed",
+                                        error,
+                                    )
+                                })?;
+                            let inode: i64 = row.get(0);
+                            let payload: i64 = row.get(1);
+                            let inode_namespace = u32::try_from(inode).map_err(|_| {
+                                MetaError::Storage("invalid allocator inode namespace".to_string())
+                            })?;
+                            let payload_namespace = u32::try_from(payload).map_err(|_| {
+                                MetaError::Storage(
+                                    "invalid allocator payload namespace".to_string(),
+                                )
+                            })?;
+                            if inode_namespace == 0
+                                || payload_namespace == 0
+                                || inode_namespace > MAX_NAMESPACE
+                                || payload_namespace > MAX_NAMESPACE
+                            {
+                                return Err(MetaError::Storage(
+                                    "postgres allocator namespace exhausted".to_string(),
+                                ));
+                            }
+                            tx.commit().await.map_err(|error| {
+                                PgMetaEngine::classify_pg_error(
+                                    "postgres allocator namespace commit failed",
+                                    error,
+                                )
+                            })?;
+                            Ok(AllocatorNamespacePair {
+                                inode_namespace,
+                                payload_namespace,
+                            })
                         })
-                    })
-                },
-            )
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("reserve_allocator_namespaces", error))
+            })
             .await
-            .map_err(|error| meta_error_to_shared("reserve_allocator_namespaces", error))
         })
     }
 
@@ -1513,33 +1611,36 @@ impl SharedAllocatorPort for PgSharedMetadataAdapter {
                     detail: RedactedBackendMessage::new("payload watermark exceeds BIGINT"),
                 }
             })?;
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "advance payload upload watermark",
-                move |client| {
-                    Box::pin(async move {
-                        let row = client
-                            .query_one(
-                                "INSERT INTO snapshot_payload_upload_watermarks (vol, payload_namespace, acked_through) VALUES ($1, $2, $3) ON CONFLICT (vol, payload_namespace) DO UPDATE SET acked_through = GREATEST(snapshot_payload_upload_watermarks.acked_through, EXCLUDED.acked_through), updated_at = now() RETURNING acked_through",
-                                &[&volume_id, &payload_namespace, &acked_through],
-                            )
-                            .await
-                            .map_err(|error| {
-                                PgMetaEngine::classify_pg_error(
-                                    "postgres payload upload watermark advance failed",
-                                    error,
+            Self::race_cancel(ctx, "advance_payload_upload_watermark", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "advance payload upload watermark",
+                    move |client| {
+                        Box::pin(async move {
+                            let row = client
+                                .query_one(
+                                    "INSERT INTO snapshot_payload_upload_watermarks (vol, payload_namespace, acked_through) VALUES ($1, $2, $3) ON CONFLICT (vol, payload_namespace) DO UPDATE SET acked_through = GREATEST(snapshot_payload_upload_watermarks.acked_through, EXCLUDED.acked_through), updated_at = now() RETURNING acked_through",
+                                    &[&volume_id, &payload_namespace, &acked_through],
                                 )
-                            })?;
-                        let persisted: i64 = row.get(0);
-                        u64::try_from(persisted).map_err(|_| {
-                            MetaError::Storage("negative payload upload watermark".to_owned())
+                                .await
+                                .map_err(|error| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "postgres payload upload watermark advance failed",
+                                        error,
+                                    )
+                                })?;
+                            let persisted: i64 = row.get(0);
+                            u64::try_from(persisted).map_err(|_| {
+                                MetaError::Storage("negative payload upload watermark".to_owned())
+                            })
                         })
-                    })
-                },
-            )
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("advance_payload_upload_watermark", error))
+            })
             .await
-            .map_err(|error| meta_error_to_shared("advance_payload_upload_watermark", error))
         })
     }
 }
@@ -1553,75 +1654,127 @@ impl SharedVolumeSettingsPort for PgSharedMetadataAdapter {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "read_volume_settings")?;
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "read shared retention period",
-                move |client| {
-                    Box::pin(async move {
-                        let row = client
-                            .query_opt(
-                                "SELECT volume_settings FROM metadata_state WHERE vol=$1",
-                                &[&volume_id],
-                            )
-                            .await
-                            .map_err(|error| {
+            Self::race_cancel(ctx, "read_volume_settings", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "read shared retention period",
+                    move |client| {
+                        Box::pin(async move {
+                            let row = client
+                                .query_opt(
+                                    "SELECT volume_settings FROM metadata_state WHERE vol=$1",
+                                    &[&volume_id],
+                                )
+                                .await
+                                .map_err(|error| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "read shared retention period",
+                                        error,
+                                    )
+                                })?
+                                .ok_or_else(|| {
+                                    MetaError::Storage(
+                                        "read shared retention period: query returned an unexpected number of rows"
+                                            .to_string(),
+                                    )
+                                })?;
+                            let bytes: Option<Vec<u8>> = row.try_get(0).map_err(|error| {
                                 PgMetaEngine::classify_pg_error(
                                     "read shared retention period",
                                     error,
                                 )
-                            })?
-                            .ok_or_else(|| {
-                                MetaError::Storage(
-                                    "read shared retention period: query returned an unexpected number of rows"
-                                        .to_string(),
-                                )
                             })?;
-                        let bytes: Option<Vec<u8>> = row.try_get(0).map_err(|error| {
-                            PgMetaEngine::classify_pg_error("read shared retention period", error)
-                        })?;
-                        Ok(bytes
-                            .as_deref()
-                            .map(VolumeSettings::decode_json)
-                            .transpose()?
-                            .unwrap_or_default())
-                    })
-                },
-            )
+                            Ok(bytes
+                                .as_deref()
+                                .map(VolumeSettings::decode_json)
+                                .transpose()?
+                                .unwrap_or_default())
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("read_volume_settings", error))
+            })
             .await
-            .map_err(|error| meta_error_to_shared("read_volume_settings", error))
         })
     }
 
     fn compare_and_set_volume_settings<'a>(
         &'a self,
-        _request: &'a VolumeSettingsCasRequest,
+        request: &'a VolumeSettingsCasRequest,
         ctx: &'a RemoteCallContext,
     ) -> SharedMetadataFuture<'a, VolumeSettingsCasOutcome> {
+        let pool = Arc::clone(&self.command_pool);
+        let request = request.clone();
         Box::pin(async move {
-            ctx.check("compare_and_set_volume_settings")?;
-            Err(SharedMetadataError::Integrity {
-                operation: "compare_and_set_volume_settings",
-                detail: RedactedBackendMessage::new(
-                    "volume settings CAS uses dedicated CLI entrypoints",
-                ),
+            let timeout = Self::effective_timeout(ctx, "compare_and_set_volume_settings")?;
+            Self::race_cancel(ctx, "compare_and_set_volume_settings", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "update volume settings",
+                    move |client| {
+                        Box::pin(async move {
+                            compare_and_set_volume_settings_with_client(
+                                client,
+                                request.volume_id,
+                                request.expected_revision,
+                                request.next_settings,
+                                &request.client_id,
+                                request.client_timestamp_ms,
+                            )
+                            .await
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("compare_and_set_volume_settings", error))
             })
+            .await
         })
     }
 
     fn update_shared_s3_settings<'a>(
         &'a self,
-        _request: &'a SharedS3SettingsUpdateRequest,
+        request: &'a SharedS3SettingsUpdateRequest,
         ctx: &'a RemoteCallContext,
     ) -> SharedMetadataFuture<'a, FormatInfo> {
+        let pool = Arc::clone(&self.command_pool);
+        let request = request.clone();
         Box::pin(async move {
-            ctx.check("update_shared_s3_settings")?;
-            Err(SharedMetadataError::Integrity {
-                operation: "update_shared_s3_settings",
-                detail: RedactedBackendMessage::new(
-                    "shared S3 settings update uses dedicated CLI entrypoints",
-                ),
+            let timeout = Self::effective_timeout(ctx, "update_shared_s3_settings")?;
+            Self::race_cancel(ctx, "update_shared_s3_settings", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "update shared S3 settings",
+                    move |client| {
+                        Box::pin(async move {
+                            let update = S3VolumeSettingsUpdate {
+                                endpoint: request.patch.endpoint.as_deref(),
+                                bucket: request.patch.bucket.as_deref(),
+                                access_key: request.patch.access_key.as_deref(),
+                                secret_key: request.patch.secret_key.as_deref(),
+                                region: request.patch.region.as_deref(),
+                                trash_days: request.patch.trash_days,
+                            };
+                            update_shared_s3_settings(
+                                client,
+                                request.volume_id,
+                                &request.expected_uuid,
+                                update,
+                                &request.client_id,
+                                request.client_timestamp_ms,
+                            )
+                            .await
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("update_shared_s3_settings", error))
             })
+            .await
         })
     }
 }
@@ -1635,38 +1788,41 @@ impl SharedRetainedAuthorityPort for PgSharedMetadataAdapter {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "list_retained_authority")?;
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "read retained lifecycle candidates",
-                move |client| {
-                    Box::pin(async move {
-                        let rows = client
-                            .query(
-                                "SELECT receipt, record FROM trash_entry_authority WHERE vol=$1 ORDER BY receipt",
-                                &[&volume_id],
-                            )
-                            .await
-                            .map_err(|error| {
-                                PgMetaEngine::classify_pg_error(
-                                    "read retained lifecycle candidates",
-                                    error,
+            Self::race_cancel(ctx, "list_retained_authority", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "read retained lifecycle candidates",
+                    move |client| {
+                        Box::pin(async move {
+                            let rows = client
+                                .query(
+                                    "SELECT receipt, record FROM trash_entry_authority WHERE vol=$1 ORDER BY receipt",
+                                    &[&volume_id],
                                 )
-                            })?;
-                        let mut entries = Vec::with_capacity(rows.len());
-                        for row in rows {
-                            let receipt = Ino::try_from(row.get::<_, i64>(0)).map_err(|_| {
-                                MetaError::Storage("invalid shared trash receipt".into())
-                            })?;
-                            let bytes: Vec<u8> = row.get(1);
-                            entries.push(RedbMetaEngine::decode_retained_entry(receipt, &bytes)?);
-                        }
-                        Ok(entries)
-                    })
-                },
-            )
+                                .await
+                                .map_err(|error| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "read retained lifecycle candidates",
+                                        error,
+                                    )
+                                })?;
+                            let mut entries = Vec::with_capacity(rows.len());
+                            for row in rows {
+                                let receipt = Ino::try_from(row.get::<_, i64>(0)).map_err(|_| {
+                                    MetaError::Storage("invalid shared trash receipt".into())
+                                })?;
+                                let bytes: Vec<u8> = row.get(1);
+                                entries.push(RedbMetaEngine::decode_retained_entry(receipt, &bytes)?);
+                            }
+                            Ok(entries)
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("list_retained_authority", error))
+            })
             .await
-            .map_err(|error| meta_error_to_shared("list_retained_authority", error))
         })
     }
 
@@ -1692,41 +1848,340 @@ impl SharedRetainedAuthorityPort for PgSharedMetadataAdapter {
             if receipts.is_empty() {
                 return Ok(Vec::new());
             }
-            PgMetaEngine::with_postgres_client_timeout(
-                pool,
-                timeout,
-                "read retained authority conflicts",
-                move |client| {
-                    Box::pin(async move {
-                        let rows = client
-                            .query(
-                                "SELECT receipt, record FROM trash_entry_authority WHERE vol=$1 AND receipt=ANY($2::BIGINT[])",
-                                &[&volume_id, &receipts],
-                            )
-                            .await
-                            .map_err(|error| {
-                                PgMetaEngine::classify_pg_error(
-                                    "read retained authority conflicts",
-                                    error,
+            Self::race_cancel(ctx, "read_retained_authority_receipts", async move {
+                PgMetaEngine::with_postgres_client_timeout(
+                    pool,
+                    timeout,
+                    "read retained authority conflicts",
+                    move |client| {
+                        Box::pin(async move {
+                            let rows = client
+                                .query(
+                                    "SELECT receipt, record FROM trash_entry_authority WHERE vol=$1 AND receipt=ANY($2::BIGINT[])",
+                                    &[&volume_id, &receipts],
                                 )
-                            })?;
-                        let mut entries = Vec::with_capacity(rows.len());
-                        for row in rows {
-                            let receipt = Ino::try_from(row.get::<_, i64>(0)).map_err(|_| {
-                                MetaError::Storage("invalid shared trash receipt".into())
-                            })?;
-                            let bytes: Vec<u8> = row.get(1);
-                            entries.push(RedbMetaEngine::decode_retained_entry(receipt, &bytes)?);
-                        }
-                        Ok(entries)
-                    })
-                },
-            )
+                                .await
+                                .map_err(|error| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "read retained authority conflicts",
+                                        error,
+                                    )
+                                })?;
+                            let mut entries = Vec::with_capacity(rows.len());
+                            for row in rows {
+                                let receipt = Ino::try_from(row.get::<_, i64>(0)).map_err(|_| {
+                                    MetaError::Storage("invalid shared trash receipt".into())
+                                })?;
+                                let bytes: Vec<u8> = row.get(1);
+                                entries.push(RedbMetaEngine::decode_retained_entry(receipt, &bytes)?);
+                            }
+                            Ok(entries)
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared("read_retained_authority_receipts", error))
+            })
             .await
-            .map_err(|error| meta_error_to_shared("read_retained_authority_receipts", error))
         })
     }
 }
 
-// Keep `DateTime<Utc>` import used for future lease expiry conversions.
-const _: Option<DateTime<Utc>> = None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{CheckpointDescriptorFailure, PgSyncFailure};
+    use crate::pg_engine::volume_protocol::is_volume_read_policy_rejection;
+    use crate::shared_metadata::error::{
+        RETAINED_CONFLICTING_TRANSITION, RETAINED_NO_SHARED_ADMISSION, RETAINED_RECEIPT_REMOVAL,
+        RETAINED_STALE_EXPIRY,
+    };
+    use crate::shared_metadata::replication::batching::is_retained_publication_rejection;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn meta_error_round_trip_preserves_classifiers_and_user_visible_text() {
+        let cases: Vec<(&str, MetaError, bool)> = vec![
+            (
+                "unsupported_format",
+                MetaError::UnsupportedFormatVersion {
+                    found: 99,
+                    expected: 7,
+                },
+                true,
+            ),
+            (
+                "upgrade_write_requirement",
+                MetaError::UpgradeRequired {
+                    reason: UpgradeRequiredReason::WriteRequirementNewer {
+                        found: 9,
+                        supported: 1,
+                    },
+                },
+                true,
+            ),
+            (
+                "upgrade_protocol_unknown",
+                MetaError::UpgradeRequired {
+                    reason: UpgradeRequiredReason::VolumeProtocolUnknown {
+                        detail: "unknown field `future_flag`".to_owned(),
+                    },
+                },
+                true,
+            ),
+            (
+                "upgrade_schema_component",
+                MetaError::UpgradeRequired {
+                    reason: UpgradeRequiredReason::SchemaComponentNewer {
+                        component: "core".to_owned(),
+                        found: 99,
+                        known: 2,
+                    },
+                },
+                true,
+            ),
+            (
+                "upgrade_unknown_format_field",
+                MetaError::UpgradeRequired {
+                    reason: UpgradeRequiredReason::UnknownFormatInfoField {
+                        field: "new_field".to_owned(),
+                    },
+                },
+                true,
+            ),
+            (
+                "protocol_missing",
+                MetaError::VolumeProtocolRejected(ProtocolRejection::Missing),
+                true,
+            ),
+            (
+                "protocol_epoch_conflict",
+                MetaError::VolumeProtocolRejected(ProtocolRejection::EpochConflict {
+                    expected: 2,
+                    found: 5,
+                }),
+                true,
+            ),
+            (
+                "protocol_event_not_representable",
+                MetaError::VolumeProtocolRejected(ProtocolRejection::EventNotRepresentable {
+                    kind: "set_volume_settings_v3",
+                    capability: "volume_settings_v3",
+                }),
+                true,
+            ),
+            (
+                "protocol_maintenance_forbidden_default",
+                MetaError::VolumeProtocolRejected(ProtocolRejection::MaintenanceForbidden {
+                    reason: "maintenance_capability_missing",
+                    capability: "payload_gc_v2".to_owned(),
+                }),
+                true,
+            ),
+            (
+                "protocol_maintenance_forbidden_other_reason",
+                MetaError::VolumeProtocolRejected(ProtocolRejection::MaintenanceForbidden {
+                    reason: "unsupported_schema",
+                    capability: "payload_gc".to_owned(),
+                }),
+                true,
+            ),
+            (
+                "protocol_inconsistent",
+                MetaError::VolumeProtocolRejected(ProtocolRejection::Inconsistent(
+                    "cap_x".to_owned(),
+                )),
+                true,
+            ),
+            (
+                "protocol_unknown_capability",
+                MetaError::VolumeProtocolRejected(ProtocolRejection::UnknownCapability(
+                    "future_cap".to_owned(),
+                )),
+                true,
+            ),
+            (
+                "needs_migration",
+                MetaError::NeedsMigration { found: 6 },
+                true,
+            ),
+            (
+                "repair_required",
+                MetaError::RepairRequired("stored volume protocol: inconsistent".to_owned()),
+                true,
+            ),
+            (
+                "payload_publication_fenced",
+                MetaError::Storage(PAYLOAD_PUBLICATION_FENCED_MESSAGE.to_owned()),
+                true,
+            ),
+            (
+                "retained_no_shared_admission",
+                MetaError::Storage(RETAINED_NO_SHARED_ADMISSION.to_owned()),
+                true,
+            ),
+            (
+                "retained_conflicting_transition",
+                MetaError::Storage(format!(
+                    "retained entry 42 {RETAINED_CONFLICTING_TRANSITION}"
+                )),
+                true,
+            ),
+            (
+                "retained_stale_expiry",
+                MetaError::Storage(format!("retained entry 99 {RETAINED_STALE_EXPIRY}")),
+                true,
+            ),
+            (
+                "retained_receipt_removal",
+                MetaError::Storage(format!("retained entry 7 {RETAINED_RECEIPT_REMOVAL}")),
+                true,
+            ),
+            (
+                "generic_storage",
+                MetaError::Storage(MISSING_REPLAY_STATE.to_owned()),
+                true,
+            ),
+            (
+                "remote_unavailable",
+                MetaError::RemoteUnavailable("connection refused".to_owned()),
+                false,
+            ),
+            (
+                "timeout",
+                MetaError::Timeout("statement timed out".to_owned()),
+                false,
+            ),
+            (
+                "worker_shutdown_cancelled",
+                MetaError::WorkerShutdownCancelled,
+                true,
+            ),
+            (
+                "operation_cancelled",
+                MetaError::OperationCancelled {
+                    operation: "read_head_state",
+                },
+                true,
+            ),
+            (
+                "invalid_checkpoint_descriptor",
+                MetaError::InvalidCheckpointDescriptor {
+                    reason: CheckpointDescriptorFailure::Checksum,
+                },
+                true,
+            ),
+            (
+                "bootstrap_checkpoint_missing",
+                MetaError::BootstrapCheckpointDescriptorMissing,
+                true,
+            ),
+            (
+                "unsupported_checkpoint_encoding",
+                MetaError::UnsupportedCheckpointEncoding {
+                    format: 9,
+                    schema: 9,
+                },
+                true,
+            ),
+            (
+                "need_compatible_checkpoint",
+                MetaError::NeedCompatibleCheckpoint { replay_floor: 12 },
+                true,
+            ),
+            (
+                "replay_gap",
+                MetaError::ReplayGap {
+                    local_version: 5,
+                    first_available_version: 8,
+                    target_version: 10,
+                },
+                true,
+            ),
+            (
+                "rebootstrap_required",
+                MetaError::RebootstrapRequired {
+                    local_version: 1,
+                    retained_floor: 5,
+                    checkpoint_version: 6,
+                    target_version: 10,
+                },
+                true,
+            ),
+            (
+                "event_too_large",
+                MetaError::EventTooLarge {
+                    estimated: 10_000,
+                    limit: 4_096,
+                },
+                true,
+            ),
+        ];
+
+        for (label, original, expect_exact_text) in cases {
+            let shared = meta_error_to_shared("test_op", original.clone());
+            let round_tripped = shared.into_meta_error();
+
+            assert_eq!(
+                is_volume_read_policy_rejection(&round_tripped),
+                is_volume_read_policy_rejection(&original),
+                "is_volume_read_policy_rejection mismatch for {label}: {round_tripped:?}"
+            );
+            assert_eq!(
+                is_retained_publication_rejection(&round_tripped),
+                is_retained_publication_rejection(&original),
+                "is_retained_publication_rejection mismatch for {label}: {round_tripped:?}"
+            );
+            assert_eq!(
+                round_tripped.is_reachability_error(),
+                original.is_reachability_error(),
+                "is_reachability_error mismatch for {label}: {round_tripped:?}"
+            );
+            assert_eq!(
+                PgSyncFailure::from_error(&round_tripped),
+                PgSyncFailure::from_error(&original),
+                "PgSyncFailure mismatch for {label}: {round_tripped:?}"
+            );
+            if expect_exact_text {
+                assert_eq!(
+                    round_tripped.to_string(),
+                    original.to_string(),
+                    "user-visible text changed for {label}"
+                );
+            }
+        }
+
+        // Verify secret redaction still holds for Storage / RepairRequired.
+        let secret_storage = MetaError::Storage(
+            "connect failed for postgres://user:supersecret@db.internal:5432/app".to_owned(),
+        );
+        let shared = meta_error_to_shared("test_op", secret_storage);
+        let rendered = format!("{shared:?} {shared}");
+        assert!(!rendered.contains("supersecret"));
+        assert!(!rendered.contains("postgres://"));
+    }
+
+    #[tokio::test]
+    async fn race_cancel_aborts_pending_future_on_cancellation() {
+        let cancel = CancellationToken::new();
+        let ctx = RemoteCallContext::with_timeout(Duration::from_secs(10), cancel.clone());
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            trigger.cancel();
+        });
+        let result: SharedMetadataResult<()> = PgSharedMetadataAdapter::race_cancel(
+            &ctx,
+            "test_cancel_op",
+            std::future::pending::<SharedMetadataResult<()>>(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SharedMetadataError::Cancelled {
+                operation: "test_cancel_op",
+                cause: crate::shared_metadata::CancellationCause::Caller,
+            })
+        ));
+    }
+}

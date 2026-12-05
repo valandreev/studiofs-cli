@@ -10,6 +10,36 @@ pub(super) use crate::shared_metadata::replication::allocator::AllocatorRuntime;
 use std::sync::atomic::Ordering;
 use tracing::warn;
 
+pub(super) async fn reserve_client_slot_with_client(
+    client: &mut tokio_postgres::Client,
+    volume_id: i64,
+) -> MetaResult<u64> {
+    let tx = client.transaction().await.map_err(|error| {
+        PgMetaEngine::classify_pg_error("postgres client-slot transaction failed", error)
+    })?;
+    tx.execute(
+        "INSERT INTO counters (vol, name, value) VALUES ($1, $2, 0) ON CONFLICT (vol, name) DO NOTHING",
+        &[&volume_id, &PG_NEXT_CLIENT_SLOT_COUNTER],
+    )
+    .await
+    .map_err(|error| PgMetaEngine::classify_pg_error("postgres client-slot seed failed", error))?;
+    let row = tx
+        .query_one(
+            "UPDATE counters SET value = value + 1 WHERE vol = $1 AND name = $2 RETURNING value - 1",
+            &[&volume_id, &PG_NEXT_CLIENT_SLOT_COUNTER],
+        )
+        .await
+        .map_err(|error| {
+            PgMetaEngine::classify_pg_error("postgres client-slot reservation failed", error)
+        })?;
+    tx.commit().await.map_err(|error| {
+        PgMetaEngine::classify_pg_error("postgres client-slot commit failed", error)
+    })?;
+    let slot: i64 = row.get(0);
+    u64::try_from(slot)
+        .map_err(|_| MetaError::Storage(format!("invalid negative pg client slot: {slot}")))
+}
+
 impl PgMetaEngine {
     /// Captures `reserved_through` as the payload upload watermark when nothing
     /// below it can still be registered: no payload ID was handed out by this
@@ -63,25 +93,7 @@ impl PgMetaEngine {
                 "reserve client slot",
                 move |mut client| {
                     Box::pin(async move {
-                        let tx = client.transaction().await.map_err(|error| {
-                            Self::classify_pg_error("postgres client-slot transaction failed", error)
-                        })?;
-                        tx.execute(
-                            "INSERT INTO counters (vol, name, value) VALUES ($1, $2, 0) ON CONFLICT (vol, name) DO NOTHING",
-                            &[&volume_id, &PG_NEXT_CLIENT_SLOT_COUNTER],
-                        )
-                        .await
-                        .map_err(|error| Self::classify_pg_error("postgres client-slot seed failed", error))?;
-                        let row = tx
-                            .query_one(
-                                "UPDATE counters SET value = value + 1 WHERE vol = $1 AND name = $2 RETURNING value - 1",
-                                &[&volume_id, &PG_NEXT_CLIENT_SLOT_COUNTER],
-                            )
-                            .await
-                            .map_err(|error| Self::classify_pg_error("postgres client-slot reservation failed", error))?;
-                        tx.commit().await.map_err(|error| Self::classify_pg_error("postgres client-slot commit failed", error))?;
-                        let slot: i64 = row.get(0);
-                        u64::try_from(slot).map_err(|_| MetaError::Storage(format!("invalid negative pg client slot: {slot}")))
+                        reserve_client_slot_with_client(&mut client, volume_id).await
                     })
                 },
             )

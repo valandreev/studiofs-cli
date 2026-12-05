@@ -3,10 +3,70 @@
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::engine::{MetaError, UpgradeRequiredReason};
+use crate::engine::{CheckpointDescriptorFailure, MetaError, UpgradeRequiredReason};
+use crate::schema::FormatInfoError;
+use crate::types::Ino;
 use crate::volume_protocol::ProtocolRejection;
 
 use super::capabilities::SharedBackendPrimitive;
+
+/// Exact user-visible storage error message when payload publication is fenced by terminal deletion.
+pub(crate) const PAYLOAD_PUBLICATION_FENCED_MESSAGE: &str =
+    "snapshot payload publication requires a new object id after deletion has started";
+
+pub(crate) const RETAINED_CONFLICTING_TRANSITION: &str =
+    "has a conflicting shared transition; accepted local data and journal remain pending";
+pub(crate) const RETAINED_STALE_EXPIRY: &str = "expiry was judged under superseded shared settings; the stale proposal is retired and the entry stays retained";
+pub(crate) const RETAINED_RECEIPT_REMOVAL: &str = "receipt cannot be removed from shared metadata; accepted local data and journal remain pending";
+pub(crate) const RETAINED_NO_SHARED_ADMISSION: &str =
+    "retained transition has no shared admission; preserve this cache and retry publication";
+
+/// Typed reason why retained trash authority rejected a publication batch.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RetainedAuthorityRejection {
+    /// Retained transition has no shared admission row yet.
+    #[error("{RETAINED_NO_SHARED_ADMISSION}")]
+    NoSharedAdmission,
+    /// Retained entry already settled or moved to a conflicting shared transition.
+    #[error("retained entry {ino} {RETAINED_CONFLICTING_TRANSITION}")]
+    ConflictingTransition {
+        /// Receipt or entry inode.
+        ino: Ino,
+    },
+    /// Retained expiry proposal was evaluated under superseded shared settings.
+    #[error("retained entry {receipt} {RETAINED_STALE_EXPIRY}")]
+    StaleExpiry {
+        /// Retained receipt inode.
+        receipt: Ino,
+    },
+    /// Attempted to remove a retained receipt from shared metadata.
+    #[error("retained entry {ino} {RETAINED_RECEIPT_REMOVAL}")]
+    ReceiptRemoval {
+        /// Retained receipt inode.
+        ino: Ino,
+    },
+    /// Other redacted retained-authority rejection detail.
+    #[error("{0}")]
+    Other(RedactedBackendMessage),
+}
+
+impl RetainedAuthorityRejection {
+    /// Parses a canonical retained-authority rejection storage message into its typed form.
+    #[must_use]
+    pub fn parse(message: &str) -> Option<Self> {
+        if message == RETAINED_NO_SHARED_ADMISSION {
+            return Some(Self::NoSharedAdmission);
+        }
+        let (ino_str, reason) = message.strip_prefix("retained entry ")?.split_once(' ')?;
+        let ino = ino_str.parse::<Ino>().ok()?;
+        match reason {
+            RETAINED_CONFLICTING_TRANSITION => Some(Self::ConflictingTransition { ino }),
+            RETAINED_STALE_EXPIRY => Some(Self::StaleExpiry { receipt: ino }),
+            RETAINED_RECEIPT_REMOVAL => Some(Self::ReceiptRemoval { ino }),
+            _ => None,
+        }
+    }
+}
 
 /// A sanitized backend diagnostic message safe to expose in logs and errors.
 ///
@@ -164,10 +224,10 @@ pub enum PublicationFenceReason {
         capability: &'static str,
     },
     /// Retained trash authority rejected the transition (already settled, stale expiry, or receipt removal).
-    #[error("retained authority fence rejected publication: {detail}")]
+    #[error("retained authority fence rejected publication: {reason}")]
     RetainedAuthorityRejected {
-        /// Redacted reason detail.
-        detail: RedactedBackendMessage,
+        /// Typed retained authority rejection reason.
+        reason: RetainedAuthorityRejection,
     },
 }
 
@@ -351,6 +411,60 @@ pub enum SharedMetadataError {
         detail: RedactedBackendMessage,
     },
 
+    /// Persisted shared state requires a newer binary release.
+    #[error("upgrade required: {reason}")]
+    UpgradeRequired {
+        /// Typed upgrade requirement reason.
+        reason: UpgradeRequiredReason,
+    },
+
+    /// A volume protocol policy or operation was rejected.
+    #[error("volume protocol rejected: {0}")]
+    ProtocolRejected(ProtocolRejection),
+
+    /// A legacy shared volume format requires explicit migration.
+    #[error("metadata format {found} needs migration")]
+    NeedsMigration {
+        /// Stored legacy format version.
+        found: u16,
+    },
+
+    /// Shared metadata state requires repair before use.
+    #[error("metadata repair required: {detail}")]
+    RepairRequired {
+        /// Redacted repair diagnostic.
+        detail: RedactedBackendMessage,
+    },
+
+    /// Serving checkpoint descriptor violates its publication contract.
+    #[error("checkpoint descriptor is invalid: {reason}")]
+    InvalidCheckpointDescriptor {
+        /// Specific descriptor invariant that failed.
+        reason: CheckpointDescriptorFailure,
+    },
+
+    /// Persisted checkpoint declares an unsupported format or schema.
+    #[error("unsupported serving checkpoint format {format} or schema {schema}")]
+    UnsupportedCheckpointEncoding {
+        /// Persisted byte format.
+        format: i16,
+        /// Persisted serving-state schema.
+        schema: i16,
+    },
+
+    /// Persisted format metadata violates the format contract.
+    #[error("invalid format config: {0}")]
+    InvalidFormatConfig(FormatInfoError),
+
+    /// Non-integrity backend storage failure (for example missing row or constraint violation).
+    #[error("shared metadata storage failure ({operation}): {detail}")]
+    Storage {
+        /// Fixed operation name.
+        operation: &'static str,
+        /// Redacted diagnostic detail.
+        detail: RedactedBackendMessage,
+    },
+
     /// Checksum, decode, schema, or structural integrity failure on persisted shared data.
     #[error("shared metadata integrity failure ({operation}): {detail}")]
     Integrity {
@@ -420,17 +534,17 @@ impl SharedMetadataError {
                 PublicationFenceReason::SessionFenceLost => {
                     MetaError::Storage("publication session lease or fencing token lost".to_owned())
                 }
-                PublicationFenceReason::PayloadObjectFenced => MetaError::Storage(
-                    "payload object is fenced for deletion and cannot be published".to_owned(),
-                ),
+                PublicationFenceReason::PayloadObjectFenced => {
+                    MetaError::Storage(PAYLOAD_PUBLICATION_FENCED_MESSAGE.to_owned())
+                }
                 PublicationFenceReason::EventNotRepresentable { kind, capability } => {
                     MetaError::VolumeProtocolRejected(ProtocolRejection::EventNotRepresentable {
                         kind,
                         capability,
                     })
                 }
-                PublicationFenceReason::RetainedAuthorityRejected { detail } => {
-                    MetaError::Storage(format!("retained authority rejected: {detail}"))
+                PublicationFenceReason::RetainedAuthorityRejected { reason } => {
+                    MetaError::Storage(reason.to_string())
                 }
             },
             Self::MaintenanceFenced(reason) => match reason {
@@ -493,6 +607,9 @@ impl SharedMetadataError {
             } => MetaError::Storage(format!(
                 "shared metadata backend lacks required primitive `{primitive}` for {operation}"
             )),
+            Self::NotFound {
+                resource: "bootstrap_checkpoint_descriptor",
+            } => MetaError::BootstrapCheckpointDescriptorMissing,
             Self::NotFound { resource } => {
                 MetaError::Storage(format!("shared metadata resource not found: {resource}"))
             }
@@ -513,6 +630,18 @@ impl SharedMetadataError {
             Self::Unavailable { operation, detail } => {
                 MetaError::RemoteUnavailable(format!("{operation}: {detail}"))
             }
+            Self::UpgradeRequired { reason } => MetaError::UpgradeRequired { reason },
+            Self::ProtocolRejected(rejection) => MetaError::VolumeProtocolRejected(rejection),
+            Self::NeedsMigration { found } => MetaError::NeedsMigration { found },
+            Self::RepairRequired { detail } => MetaError::RepairRequired(detail.to_string()),
+            Self::InvalidCheckpointDescriptor { reason } => {
+                MetaError::InvalidCheckpointDescriptor { reason }
+            }
+            Self::UnsupportedCheckpointEncoding { format, schema } => {
+                MetaError::UnsupportedCheckpointEncoding { format, schema }
+            }
+            Self::InvalidFormatConfig(error) => MetaError::InvalidFormatConfig(error),
+            Self::Storage { detail, .. } => MetaError::Storage(detail.to_string()),
             Self::Integrity { operation, detail } => {
                 MetaError::Serialization(format!("{operation}: {detail}"))
             }

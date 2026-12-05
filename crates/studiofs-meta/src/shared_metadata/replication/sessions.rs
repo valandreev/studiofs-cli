@@ -146,16 +146,31 @@ pub(crate) fn evaluate_protocol_for_role(
 }
 
 /// Validates a volume's protocol policy through [`SharedVolumeBootstrapPort`].
+///
+/// Undecodable or structurally invalid policy records (for example an unknown
+/// future policy field or negative epoch) are reported as
+/// [`PolicyValidation::Incompatible`] so background session heartbeats stay
+/// alive at epoch 0 while publication refuses with the typed error.
 pub(crate) async fn validate_volume_protocol_via_port(
     bootstrap: &dyn SharedVolumeBootstrapPort,
     volume_id: i64,
     role: SessionRole,
     ctx: &RemoteCallContext,
 ) -> MetaResult<PolicyValidation> {
-    let protocol = bootstrap
-        .read_volume_protocol(volume_id, ctx)
-        .await
-        .map_err(SharedMetadataError::into_meta_error)?;
+    let protocol = match bootstrap.read_volume_protocol(volume_id, ctx).await {
+        Ok(protocol) => protocol,
+        Err(
+            error @ (SharedMetadataError::UpgradeRequired { .. }
+            | SharedMetadataError::RepairRequired { .. }
+            | SharedMetadataError::ProtocolRejected(_)
+            | SharedMetadataError::NeedsMigration { .. }
+            | SharedMetadataError::PublicationFenced(_)
+            | SharedMetadataError::Integrity { .. }),
+        ) => {
+            return Ok(PolicyValidation::Incompatible(error.into_meta_error()));
+        }
+        Err(error) => return Err(error.into_meta_error()),
+    };
     let Some(protocol) = protocol else {
         return Ok(PolicyValidation::Compatible(
             0,

@@ -394,6 +394,12 @@ pub(crate) fn should_flush_due_interval(
     true
 }
 
+/// Internal remote step result for [`publish_projected_event_batches_via_port`].
+pub(crate) enum PublishRemoteOutcome {
+    Published(PublishEventBatchResponse),
+    PolicyEpoch(u64),
+}
+
 /// Publishes projected local events through [`SharedEventLogPort::publish_event_batch`],
 /// enforcing:
 /// 1. No `SetVolumeSettings` event is published via the batch event path.
@@ -432,13 +438,12 @@ where
             Box<
                 dyn std::future::Future<
                         Output = MetaResult<
-                            crate::shared_metadata::SharedMetadataResult<PublishEventBatchResponse>,
+                            crate::shared_metadata::SharedMetadataResult<PublishRemoteOutcome>,
                         >,
                     > + Send,
             >,
         >,
-    )
-        -> MetaResult<crate::shared_metadata::SharedMetadataResult<PublishEventBatchResponse>>,
+    ) -> MetaResult<crate::shared_metadata::SharedMetadataResult<PublishRemoteOutcome>>,
     M: FnOnce(MetaResult<PublishEventBatchResponse>) -> MetaResult<PublishEventBatchResponse>,
 {
     if events
@@ -468,6 +473,7 @@ where
         let mut session = acquire_session()?;
 
         let mut attempt = 0_u8;
+        let mut refreshed_for_negotiation = false;
         loop {
             if let Err(negotiation_error) = crate::events::ensure_publishable(
                 batches
@@ -475,12 +481,38 @@ where
                     .flat_map(|batch| batch.events.iter().map(|ev| &ev.event)),
                 session.protocol(),
             ) {
-                // Re-check once against a freshly validated policy epoch in case the
-                // volume policy was upgraded since this session last refreshed.
-                if attempt == 0 {
-                    attempt += 1;
-                    session = force_refresh_session(&session)?;
-                    continue;
+                if !refreshed_for_negotiation {
+                    // Check whether the volume's policy epoch actually moved before
+                    // refreshing the session. If the epoch is still current, return
+                    // EventNotRepresentable immediately without forcing a refresh or
+                    // consuming the publish-fence retry budget.
+                    let port = Arc::clone(&event_log_port);
+                    let remote_epoch = match run_async(Box::pin(async move {
+                        let ctx = RemoteCallContext::with_timeout(
+                            command_timeout,
+                            tokio_util::sync::CancellationToken::new(),
+                        );
+                        Ok(port.read_head_state(volume_id, &ctx).await.map(|head| {
+                            PublishRemoteOutcome::PolicyEpoch(
+                                head.policy.as_ref().map_or(0, |policy| policy.epoch),
+                            )
+                        }))
+                    }))?
+                    .map_err(SharedMetadataError::into_meta_error)?
+                    {
+                        PublishRemoteOutcome::PolicyEpoch(epoch) => epoch,
+                        PublishRemoteOutcome::Published(_) => {
+                            return Err(MetaError::Storage(
+                                "unexpected publish outcome during policy epoch check".into(),
+                            ));
+                        }
+                    };
+                    let session_epoch = u64::try_from(session.validated_epoch()).unwrap_or(0);
+                    if remote_epoch != session_epoch {
+                        refreshed_for_negotiation = true;
+                        session = force_refresh_session(&session)?;
+                        continue;
+                    }
                 }
                 return Err(negotiation_error);
             }
@@ -504,10 +536,18 @@ where
                     command_timeout,
                     tokio_util::sync::CancellationToken::new(),
                 );
-                Ok(port.publish_event_batch(&request, &ctx).await)
+                Ok(port
+                    .publish_event_batch(&request, &ctx)
+                    .await
+                    .map(PublishRemoteOutcome::Published))
             }))?;
             match outcome {
-                Ok(response) => return Ok(response),
+                Ok(PublishRemoteOutcome::Published(response)) => return Ok(response),
+                Ok(PublishRemoteOutcome::PolicyEpoch(_)) => {
+                    return Err(MetaError::Storage(
+                        "unexpected policy epoch outcome during batch publication".into(),
+                    ));
+                }
                 Err(
                     error @ SharedMetadataError::PublicationFenced(
                         PublicationFenceReason::SessionFenceLost

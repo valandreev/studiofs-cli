@@ -154,6 +154,101 @@ pub(super) async fn validate_volume_protocol_for_role<C: GenericClient + Sync>(
     }
 }
 
+/// Registers a client session row (INSERT-only) and returns `(fencing_token, policy_epoch)`
+/// or `None` when the session was already registered/closed by another owner.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors REGISTER SQL bind parameters"
+)]
+pub(super) async fn register_session_row<C: GenericClient + Sync>(
+    client: &C,
+    volume: i64,
+    session_id: &str,
+    owner: &str,
+    build: &str,
+    capabilities_json: &str,
+    validated_epoch: i64,
+    lease_seconds: i32,
+) -> MetaResult<Option<(i64, i64)>> {
+    let row = client
+        .query_opt(
+            REGISTER,
+            &[
+                &volume,
+                &session_id,
+                &owner,
+                &build,
+                &capabilities_json,
+                &validated_epoch,
+                &lease_seconds,
+            ],
+        )
+        .await
+        .map_err(|error| classify_session_pg_error("register client session", error))?;
+    Ok(row.map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1))))
+}
+
+/// Renews an active client session row (fenced UPDATE-only) and returns
+/// `(fencing_token, policy_epoch)` or `None` when ownership/token changed.
+pub(super) async fn renew_session_row<C: GenericClient + Sync>(
+    client: &C,
+    volume: i64,
+    session_id: &str,
+    owner: &str,
+    expected_token: i64,
+    validated_epoch: i64,
+    lease_seconds: i32,
+) -> MetaResult<Option<(i64, i64)>> {
+    let row = client
+        .query_opt(
+            RENEW,
+            &[
+                &volume,
+                &session_id,
+                &owner,
+                &expected_token,
+                &validated_epoch,
+                &lease_seconds,
+            ],
+        )
+        .await
+        .map_err(|error| classify_session_pg_error("refresh client session", error))?;
+    Ok(row.map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1))))
+}
+
+/// Permanently closes a client session owner row.
+pub(super) async fn close_session_row<C: GenericClient + Sync>(
+    client: &C,
+    volume: i64,
+    session_id: &str,
+    owner: &str,
+    build: &str,
+    capabilities_json: &str,
+) -> MetaResult<()> {
+    client
+        .execute(
+            CLOSE_OWNER,
+            &[&volume, &session_id, &owner, &build, &capabilities_json],
+        )
+        .await
+        .map_err(|error| classify_session_pg_error("close client session", error))?;
+    Ok(())
+}
+
+/// Prunes expired `client_sessions` rows older than `retention_seconds` in a
+/// single bounded batch up to `limit`.
+pub(super) async fn prune_expired_client_sessions_with_limit<C: GenericClient + Sync>(
+    client: &C,
+    volume: i64,
+    retention_seconds: i32,
+    limit: i64,
+) -> MetaResult<u64> {
+    client
+        .execute(PRUNE_EXPIRED, &[&volume, &retention_seconds, &limit])
+        .await
+        .map_err(|error| classify_session_pg_error("prune expired client sessions", error))
+}
+
 /// Prunes expired `client_sessions` rows older than `retention_seconds` in a
 /// single bounded batch. Preserves recently expired sessions for inspection.
 pub(super) async fn prune_expired_client_sessions<C: GenericClient + Sync>(
@@ -161,13 +256,13 @@ pub(super) async fn prune_expired_client_sessions<C: GenericClient + Sync>(
     volume: i64,
     retention_seconds: i32,
 ) -> MetaResult<u64> {
-    client
-        .execute(
-            PRUNE_EXPIRED,
-            &[&volume, &retention_seconds, &PRUNE_INACTIVE_BATCH_LIMIT],
-        )
-        .await
-        .map_err(|error| classify_session_pg_error("prune expired client sessions", error))
+    prune_expired_client_sessions_with_limit(
+        client,
+        volume,
+        retention_seconds,
+        PRUNE_INACTIVE_BATCH_LIMIT,
+    )
+    .await
 }
 
 impl SessionOwner {
@@ -225,51 +320,35 @@ impl SessionOwner {
             };
         let id_text = self.id().to_owned();
         let owner_text = self.owner().to_owned();
-        let row = match expected_token {
+        let (fencing_token, returned_epoch) = match expected_token {
             None => {
                 let capabilities = encode_capabilities().map_err(HeartbeatError::Other)?;
-                client
-                    .query_opt(
-                        REGISTER,
-                        &[
-                            &volume,
-                            &id_text,
-                            &owner_text,
-                            &CLIENT_RELEASE,
-                            &capabilities,
-                            &validated_epoch,
-                            &LEASE_SECONDS,
-                        ],
-                    )
-                    .await
-                    .map_err(|error| {
-                        HeartbeatError::Other(classify_session_pg_error(
-                            "register client session",
-                            error,
-                        ))
-                    })?
-                    .ok_or(HeartbeatError::Fenced)?
-            }
-            Some(token) => client
-                .query_opt(
-                    RENEW,
-                    &[
-                        &volume,
-                        &id_text,
-                        &owner_text,
-                        &token,
-                        &validated_epoch,
-                        &LEASE_SECONDS,
-                    ],
+                register_session_row(
+                    client,
+                    volume,
+                    &id_text,
+                    &owner_text,
+                    CLIENT_RELEASE,
+                    &capabilities,
+                    validated_epoch,
+                    LEASE_SECONDS,
                 )
                 .await
-                .map_err(|error| {
-                    HeartbeatError::Other(classify_session_pg_error(
-                        "refresh client session",
-                        error,
-                    ))
-                })?
-                .ok_or(HeartbeatError::Fenced)?,
+                .map_err(HeartbeatError::Other)?
+                .ok_or(HeartbeatError::Fenced)?
+            }
+            Some(token) => renew_session_row(
+                client,
+                volume,
+                &id_text,
+                &owner_text,
+                token,
+                validated_epoch,
+                LEASE_SECONDS,
+            )
+            .await
+            .map_err(HeartbeatError::Other)?
+            .ok_or(HeartbeatError::Fenced)?,
         };
         if expected_token.is_none() {
             // Opportunistic bounded retention sweep on initial registration.
@@ -277,8 +356,6 @@ impl SessionOwner {
                 prune_expired_client_sessions(client, volume, INACTIVE_SESSION_RETENTION_SECONDS)
                     .await;
         }
-        let fencing_token: i64 = row.get(0);
-        let returned_epoch: i64 = row.get(1);
         let port_lease = crate::shared_metadata::SessionLease {
             session_id: self.uuid(),
             owner: self.owner().to_owned(),
@@ -307,22 +384,15 @@ impl SessionOwner {
         volume: i64,
     ) -> MetaResult<()> {
         let capabilities = encode_capabilities()?;
-        let id_text = self.id().to_owned();
-        let owner_text = self.owner().to_owned();
-        client
-            .execute(
-                CLOSE_OWNER,
-                &[
-                    &volume,
-                    &id_text,
-                    &owner_text,
-                    &CLIENT_RELEASE,
-                    &capabilities,
-                ],
-            )
-            .await
-            .map_err(|error| classify_session_pg_error("close client session", error))?;
-        Ok(())
+        close_session_row(
+            client,
+            volume,
+            self.id(),
+            self.owner(),
+            CLIENT_RELEASE,
+            &capabilities,
+        )
+        .await
     }
 
     pub(super) async fn close_on_pool(

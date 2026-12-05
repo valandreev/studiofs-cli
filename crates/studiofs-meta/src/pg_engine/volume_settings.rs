@@ -329,6 +329,45 @@ async fn update_volume_settings(
 const MISSING_VOLUME_SETTINGS_ROW: &str =
     "lock volume settings: query returned an unexpected number of rows";
 
+pub(super) async fn compare_and_set_volume_settings_with_client(
+    client: &mut tokio_postgres::Client,
+    volume: i64,
+    expected_revision: u64,
+    next_settings: VolumeSettings,
+    client_id: &str,
+    now_ms: i64,
+) -> MetaResult<crate::shared_metadata::VolumeSettingsCasOutcome> {
+    let tx = client
+        .transaction()
+        .await
+        .map_err(|error| PgMetaEngine::classify_pg_error("begin volume settings", error))?;
+    let session = PublicationSession::begin(&tx, volume).await?;
+    let outcome = update_volume_settings_in_tx_detailed(
+        &tx,
+        session.protocol(),
+        volume,
+        Some(expected_revision),
+        client_id,
+        now_ms,
+        |settings| {
+            let revision = settings.revision;
+            *settings = next_settings;
+            settings.revision = revision;
+        },
+    )
+    .await?;
+    if matches!(
+        outcome,
+        crate::shared_metadata::VolumeSettingsCasOutcome::Applied { .. }
+    ) {
+        session.finish(&tx, volume).await?;
+        tx.commit()
+            .await
+            .map_err(|error| PgMetaEngine::classify_pg_error("commit volume settings", error))?;
+    }
+    Ok(outcome)
+}
+
 async fn update_volume_settings_in_tx(
     tx: &tokio_postgres::Transaction<'_>,
     protocol: &crate::volume_protocol::VolumeProtocol,
@@ -338,6 +377,33 @@ async fn update_volume_settings_in_tx(
     now_ms: i64,
     update: impl FnOnce(&mut VolumeSettings),
 ) -> MetaResult<Option<VolumeSettings>> {
+    match update_volume_settings_in_tx_detailed(
+        tx,
+        protocol,
+        volume,
+        expected_revision,
+        client_id,
+        now_ms,
+        update,
+    )
+    .await?
+    {
+        crate::shared_metadata::VolumeSettingsCasOutcome::Applied { settings, .. } => {
+            Ok(Some(settings))
+        }
+        crate::shared_metadata::VolumeSettingsCasOutcome::RevisionConflict { .. } => Ok(None),
+    }
+}
+
+async fn update_volume_settings_in_tx_detailed(
+    tx: &tokio_postgres::Transaction<'_>,
+    protocol: &crate::volume_protocol::VolumeProtocol,
+    volume: i64,
+    expected_revision: Option<u64>,
+    client_id: &str,
+    now_ms: i64,
+    update: impl FnOnce(&mut VolumeSettings),
+) -> MetaResult<crate::shared_metadata::VolumeSettingsCasOutcome> {
     let row = tx
         .query_opt(
             "SELECT metadata_format_version, volume_settings FROM metadata_state WHERE vol=$1 FOR UPDATE",
@@ -359,7 +425,11 @@ async fn update_volume_settings_in_tx(
         .transpose()?
         .unwrap_or_default();
     if expected_revision.is_some_and(|expected| settings.revision != expected) {
-        return Ok(None);
+        return Ok(
+            crate::shared_metadata::VolumeSettingsCasOutcome::RevisionConflict {
+                current: settings,
+            },
+        );
     }
     settings.revision = settings
         .revision
@@ -420,7 +490,10 @@ async fn update_volume_settings_in_tx(
     )
     .await
     .map_err(|error| PgMetaEngine::classify_pg_error("notify volume settings", error))?;
-    Ok(Some(settings))
+    Ok(crate::shared_metadata::VolumeSettingsCasOutcome::Applied {
+        settings,
+        batch_version: version,
+    })
 }
 
 /// Atomically updates mutable object-store settings and, when requested, trash

@@ -35,7 +35,7 @@ pub const SNAPSHOT_UPLOADED_FRAGMENT_LEASE_SECS: i64 = 60;
 pub(super) const FINISH_UPLOADED_OBJECT_DELETION_SQL: &str = "UPDATE snapshot_payload_upload_objects SET closed_at = COALESCE(closed_at, clock_timestamp()), next_retry_at = NULL, last_error = $5, reconcile_owner = NULL, reconcile_lease_expires_at = NULL WHERE vol = $1 AND object_id = $2 AND reconcile_owner = $3 AND reconcile_fence = $4 AND state = 'delete_pending'";
 
 pub(super) const PAYLOAD_PUBLICATION_FENCED: &str =
-    "snapshot payload publication requires a new object id after deletion has started";
+    crate::shared_metadata::error::PAYLOAD_PUBLICATION_FENCED_MESSAGE;
 
 /// SQL predicate (parameter `$1` = vol): the object-ID column `id`'s counter is
 /// below the acknowledged watermark of its payload namespace

@@ -18,12 +18,10 @@ pub(crate) const EVENT_INSERT_CHUNK_SIZE: usize = 512;
 // conservative four-byte varlena header for each TEXT column.
 const EVENT_FIXED_RESPONSE_BYTES: i64 = 8 + 8 + 4 + 4;
 
-pub(crate) const RETAINED_CONFLICTING_TRANSITION: &str =
-    "has a conflicting shared transition; accepted local data and journal remain pending";
-pub(crate) const RETAINED_STALE_EXPIRY: &str = "expiry was judged under superseded shared settings; the stale proposal is retired and the entry stays retained";
-pub(crate) const RETAINED_RECEIPT_REMOVAL: &str = "receipt cannot be removed from shared metadata; accepted local data and journal remain pending";
-pub(crate) const RETAINED_NO_SHARED_ADMISSION: &str =
-    "retained transition has no shared admission; preserve this cache and retry publication";
+pub(crate) use crate::shared_metadata::error::{
+    RETAINED_CONFLICTING_TRANSITION, RETAINED_NO_SHARED_ADMISSION, RETAINED_RECEIPT_REMOVAL,
+    RETAINED_STALE_EXPIRY,
+};
 
 /// Conservative response byte estimate for one encoded event row.
 pub(crate) fn encoded_event_response_bytes(
