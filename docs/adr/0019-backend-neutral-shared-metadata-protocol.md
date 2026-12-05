@@ -349,11 +349,17 @@ because the restore must stay one atomic step. Typed `SharedAdminError` values
 carry an operation label and the backend error class code (the SQLSTATE on
 PostgreSQL) but no backend text. `MetaError` values, including
 `UpgradeRequired`, pass through unchanged so callers can still downcast them.
+`init` and `destroy` render plain storage, availability, and timeout failures as
+`<operation> failed: <backend detail>`, the wording used before SFS-1039,
+without the generic `MetaError` category prefix. The dump and restore records
+borrow the dump's bytes during `load`, and their `Debug` output shows byte
+lengths, never serialized `FormatInfo` (which holds S3 credentials and the
+metadata DSN), checkpoints, or event payloads.
 
 PostgreSQL implements the trait in `pg_engine/admin.rs`. The SQL text, statement
 order, and transaction boundaries moved unchanged from the CLI. The
 composition root `lib.rs` adds `prepare_shared_metadata_dsn`,
-`connect_shared_metadata_admin`, `open_shared_metadata_admin`,
+`resolve_shared_metadata_dsn` (used by `umeta`), `connect_shared_metadata_admin`, `open_shared_metadata_admin`,
 `validate_restore_schema_revisions`, and `open_janitor_remote_backend`, which
 replaces the PostgreSQL branch in `JanitorMetadataSession::open`.
 

@@ -78,8 +78,37 @@ flowchart TB
 
 Each row names the backend-neutral trait, where it is declared, and the
 PostgreSQL file that implements it today. A new adapter provides one
-implementation per row. No trait has a default method body, so a missing
-operation fails to compile.
+implementation per row.
+
+The ADR 0019 shared metadata ports in `shared_metadata/ports.rs` and the CLI
+administration port `SharedMetadataAdminBackend` have no default method
+bodies, so a missing operation fails to compile. Other traits in the table do
+have defaults. A new adapter must still review each default below and override
+it where the default would be wrong for a replicated shared backend:
+
+- `MetaEngineCore` (`engine.rs`): the scratch-layer methods
+  (`create_scratch_entry` through `ensure_known_file_lock_monitoring`), which
+  default to "unsupported" or no-op behavior;
+- `MetaInodes`: `logical_usage`, `next_inode_ids`, `get_attrs_batch`,
+  `list_inode_attrs`;
+- `MetaFsOps`: `rmdir`, `rename`, `link`;
+- `MetaPayloadObjects`: the regular-file overlay publication methods and
+  `compact_fragmented_regular_file_chunks`;
+- `MetaGc`: local storage compaction and diagnostics, pending deletions,
+  regular-file recovery, and the referenced-object queries;
+- `MetaReplication`: `note_open_handle`, `metadata_invalidation_notifier`,
+  `take_invalidation_batches`, `metadata_invalidation_diagnostics`,
+  `metadata_checkpoint_freshness_diagnostics`, `metadata_coherence_progress`,
+  `local_outbound_ack_snapshot`, `pg_sync_status`, `pg_sync_diagnostics`,
+  `prepare_for_close`;
+- `MetaEngine`: `register_shared_s3_credentials_observer`, `retained_store`,
+  and the snapshot store accessors (`snapshot_job_store`,
+  `snapshot_source_reader`, `snapshot_mount_store`, `snapshot_cleanup_store`,
+  `snapshot_policy_store`), which default to "not available";
+- `snapshot_ports.rs`: `UploadedFragmentLedger::{begin_fragment_uploads,
+  confirm_fragment_uploads, report_quiescent_payload_upload_watermark}`,
+  `SnapshotJobStore::list_catalog`, `SnapshotPayloadReader::stat_and_read_batch`,
+  and `SnapshotArtifactStore::list_locators`.
 
 | Concern | Trait (declared in) | PostgreSQL implementation |
 | --- | --- | --- |
@@ -115,16 +144,24 @@ A new backend also needs:
 - `shared_and_domain_modules_have_no_postgres_dependencies`
   (`crates/studiofs-meta/tests/pg_engine_test_layout.rs`) scans
   `shared_metadata/**`, `redb_engine/**`, and the domain modules for
-  `tokio_postgres`, `postgres_types`, `pg_engine::`, `PgMetaEngine`,
-  `PgSnapshotBackend`, `PgJanitorSession`, and `connect_studiofs_postgres`.
+  the words `tokio_postgres`, `postgres_types`, `pg_engine`, `pg_transport`,
+  `pg_dsn`, `classify_postgres_error`, `PgMetaEngine`, `PgSnapshotBackend`,
+  `PgJanitorSession`, and `connect_studiofs_postgres`. It skips comments and a
+  trailing inline `#[cfg(test)] mod tests { ... }` block only.
 - `coordination_modules_contain_no_postgres_or_sql` and
   `lifecycle_modules_contain_no_postgres_or_sql`
   (`shared_metadata/tests.rs`) also reject SQL keywords.
 - `cli_production_code_has_no_postgres_driver_or_adapter_dependency` and
   `studiofs_binary_keeps_postgres_driver_out_of_production_dependencies`
   (`crates/studiofs/tests/architecture_vocabulary_test.rs`) keep the CLI on the
-  ports. `tokio-postgres` is only a dev-dependency of `crates/studiofs`, so the
-  compiler also rejects new production use.
+  ports. The CLI scan rejects `tokio_postgres`, `pg_engine`, `pg_dsn`,
+  `pg_transport`, `connect_studiofs_postgres`, `ensure_studiofs_database`,
+  `resolve_studiofs_pg_dsns`, `PgMetaEngine`, `PgSnapshotBackend`, and
+  `PgOpenOptions` outside `#[cfg(test)]` items. It skips only
+  `cli/pg_test_schema.rs` and `cli/janitor/tests/`, and
+  `test_only_cli_files_are_declared_only_under_cfg_test` proves those are
+  declared only under `cfg(test)`. `tokio-postgres` is only a dev-dependency of
+  `crates/studiofs`, so the compiler also rejects new production use.
 
 ## 4. Parity measurements (SFS-1039)
 
@@ -132,20 +169,22 @@ Measured on branch `feature/sfs-1039-finish-postgresql-adapter-separation-and`.
 
 | Measure | Before SFS-1039 (`3911558b`) | After SFS-1039 |
 | --- | --- | --- |
-| PostgreSQL references (`tokio_postgres`, `pg_engine`, `connect_studiofs_postgres`, `ensure_studiofs_database`) in CLI production code | 46 in 7 files | 0 |
+| PostgreSQL references in CLI production code (the terms the CLI scan rejects) | 47 in 8 files | 0 |
 | Inline SQL statements in CLI production code | 26 | 0 |
 | `tokio-postgres` in `crates/studiofs` `[dependencies]` | yes | no (dev-dependency only) |
 | Production lines naming `pg_engine::` in shared/domain modules | 10 in 4 files (`janitor.rs`, `redb_engine/{format,replication,snapshots}.rs`) | 0 |
-| Backend-neutral `shared_metadata` (including `shared_metadata.rs`) | 38 files | 39 files, 20,458 lines |
-| PostgreSQL adapter files in `pg_engine/` (excluding `tests/`) | 36 files | 37 files; 24,781 production lines with `pg_engine.rs`, plus 839 lines in `pg_dsn.rs` and `pg_transport.rs` |
-| Unit tests in `shared_metadata` | 99 | 101 |
+| Backend-neutral `shared_metadata` (including `shared_metadata.rs`) | 38 files | 39 files, 20,669 lines |
+| PostgreSQL adapter files in `pg_engine/` (excluding `tests/`) | 36 files | 37 files; 24,775 production lines with `pg_engine.rs`, plus 839 lines in `pg_dsn.rs` and `pg_transport.rs` |
+| Unit tests in `shared_metadata` | 99 | 102 |
 | Tests in `pg_engine` (including `tests/`) | 734 | 740, 250 of them ignored without PostgreSQL |
 
 Behavioral parity evidence for this change is recorded in
 `.agent/execplans/sfs-1039-finish-pg-adapter-separation.md` (Outcomes): the
-live PostgreSQL CLI, destroy, dump/load, snapshot, and Janitor suites pass, and
-no publication, replication, or schema SQL changed, so the 14-statement
-publication budget is unchanged.
+live PostgreSQL CLI, destroy, dump/load, snapshot, and Janitor suites pass. No
+publication, replication, or schema SQL changed. The SFS-1019 forward matrix
+passed 8 of 8 cells on macOS (run `sfs1039-forward`, commit `3b0826dd`).
+`check_publication_statements.py` on its Compose log measured 14 statements
+per file-payload publication batch for v0.2.4 (2 batches) and 0.2.5 (1 batch).
 
 ## 5. Remaining PostgreSQL-specific surface
 

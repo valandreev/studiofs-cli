@@ -23,7 +23,9 @@ Nothing user-visible changes: PostgreSQL stays the default and only production b
 - [x] (2026-12-05) Milestone 2 (`33a4c964`): routed `init`, `discover`, `destroy`, `dump`/`load`, `compatibility`, `upgrade`, and `status` through the port; `tokio-postgres` is a dev-dependency of `crates/studiofs`; `with_postgres_client` moved to the test-only `pg_test_schema.rs`; SQL-text unit tests moved to `pg_engine/admin.rs`; added `cli_production_code_has_no_postgres_driver_or_adapter_dependency` and `studiofs_binary_keeps_postgres_driver_out_of_production_dependencies`. Both new guards were red-checked by injecting a forbidden reference.
 - [x] (2026-12-05) Milestone 4: wrote `docs/architecture/backend-adapter-guide.md` (Mermaid diagram, trait-to-file table, gates, parity measurements, remaining PostgreSQL surface); updated ADR 0019 §8/§10 and added §11, `pg-metadata-inventory.md` §3.1, `shared-metadata-protocol.md` §5, `docs/architecture.md`, `docs/architecture/README.md`.
 - [x] (2026-12-05) Milestone 5: local and live PostgreSQL gates (see Outcomes).
-- [ ] Environment-gated: `run_compat_matrix.py` (SFS-1019 forward matrix and `--mixed-025-026` SFS-1142 pair) and the `check_publication_statements.py` log it produces. The Docker daemon is not running on this host, so the Compose infrastructure is unavailable.
+- [x] (2026-12-05) Review round 1 (`81595c15`, `3a2fc911`, `3b0826dd`, plus this docs commit): redacting `Debug` and borrowed restore views; pre-SFS-1039 `init`/`destroy` error wording through `cli::utils::shared_admin_error`/`shared_admin_detail`; `umeta` uses `resolve_shared_metadata_dsn`; removed the unused `DestroyError::Join`; hardened both boundary scans (red-checked again); corrected the guide's default-body claim and listed the traits with defaults.
+- [x] (2026-12-05) SFS-1019 forward matrix with PostgreSQL statement logging: 8/8 cells passed; `check_publication_statements.py` measured 14 statements per batch for v0.2.4 and 0.2.5.
+- [ ] SFS-1142 `--mixed-025-026` cannot pass on this workspace: the runner's provenance check requires the successor `client_release` to be `0.2.6`, but the workspace version is `0.2.7` on `main` too. Not caused by this branch.
 
 ## Surprises & Discoveries
 
@@ -34,6 +36,9 @@ Nothing user-visible changes: PostgreSQL stays the default and only production b
 
 - Observation: the local PostgreSQL replication counter names (`LOCAL_PG_VERSION_COUNTER` and friends) already live in the neutral `shared_metadata/replication/local_state.rs`; `redb_engine` only imports them through the `pg_engine` re-export.
   Evidence: `rg -n "LOCAL_PG_VERSION_COUNTER" crates/studiofs-meta/src/shared_metadata/replication/local_state.rs` matches line 18.
+
+- Observation: `run_compat_matrix.py --mixed-025-026` fails before any cell runs because `crates/studiofs-e2e/src/scenario/workloads/forward_compat_matrix/mixed_release.rs:247` requires `client_release == "0.2.6"`, and the workspace `Cargo.toml` is `0.2.7` on `main` (`3911558b`) as well.
+  Evidence: `target/e2e-runs/sfs1039-mixed/report.json`: "binary provenance checks failed: successor client_release is not 0.2.6". This branch changes no e2e, tools, or version files.
 
 ## Decision Log
 
@@ -52,11 +57,11 @@ Nothing user-visible changes: PostgreSQL stays the default and only production b
 
 ## Outcomes & Retrospective
 
-The CLI admin commands reach shared metadata only through `SharedMetadataAdminBackend`. CLI production code has 0 PostgreSQL references and 0 inline SQL statements, down from 46 references and 26 statements in 7 files. Shared and domain modules have 0 `pg_engine::` production references, down from 10 lines in 4 files. `lib.rs` is the only shared code that names the adapter. Persisted formats, the dump format, CLI flags, and operator messages are unchanged. No publication, replication, or schema SQL was edited, so the 14-statement publication batch is structurally unchanged. The live statement count still needs the Compose matrix (environment-gated).
+The CLI admin commands reach shared metadata only through `SharedMetadataAdminBackend`. CLI production code has 0 PostgreSQL references and 0 inline SQL statements, down from 46 references and 26 statements in 7 files. Shared and domain modules have 0 `pg_engine::` production references, down from 10 lines in 4 files. `lib.rs` is the only shared code that names the adapter. Persisted formats, the dump format, CLI flags, and operator messages are unchanged. No publication, replication, or schema SQL was edited, so the 14-statement publication batch is structurally unchanged. The SFS-1019 forward matrix passed 8/8 and the live statement count is 14 for both releases.
 
-Small observable differences: `init`, `destroy`, `compatibility`, `upgrade`, and `status` failure details now render through `MetaError` (for example `storage error: postgres health query: ...`) instead of raw driver text, under the same top-level operator message. `destroy` aborts the connection task after a successful `DELETE` instead of awaiting a graceful close; the delete is already committed by then.
+Small observable differences: `init` and `destroy` render `<operation> failed: <backend detail>` with one label, as before SFS-1039. The detail now uses the adapter's redacted form (`<message> (sqlstate=<code>)` for statements PostgreSQL rejected) instead of the raw driver text. `destroy` aborts the connection task after a successful `DELETE` instead of awaiting a graceful close; the delete is already committed by then.
 
-Remaining work: run the compat matrix and the publication statement checker on a host with Docker; move the dump format and `PgMetaEngine` wrapper behind neutral types when a second backend exists (see `docs/architecture/backend-adapter-guide.md` §5).
+Remaining work: the SFS-1142 mixed matrix needs its harness updated for the 0.2.7 workspace (pre-existing on `main`); move the dump format and `PgMetaEngine` wrapper behind neutral types when a second backend exists (see `docs/architecture/backend-adapter-guide.md` §5).
 
 Lesson: per-step explicit open/run/close keeps connection lifetimes identical to the old `with_postgres_client` helper and avoids higher-ranked closure lifetimes.
 
@@ -134,6 +139,21 @@ Live PostgreSQL and S3 (`.env` loaded without printing it, `cargo build -p studi
     cargo test -p studiofs --test destroy_test --test dump_load_test -- --include-ignored --test-threads=1   -> 10 + 5 passed
     cargo test -p studiofs --test snapshot_cli_test -- --include-ignored --test-threads=1   -> 5 passed
     cargo test -p studiofs-meta --lib janitor -- --ignored --test-threads=1   -> 13 passed
+
+Review round 1 reruns (after `3b0826dd`):
+
+    cargo clippy -p studiofs-meta / -p studiofs --all-targets -- -D warnings; RUSTDOCFLAGS="-D warnings" cargo doc -p studiofs-meta --no-deps
+    cargo test -p studiofs-meta --lib shared_metadata            -> 102 passed
+    cargo test -p studiofs-meta --test pg_engine_test_layout     -> 5 passed
+    cargo test -p studiofs --test architecture_vocabulary_test   -> 56 passed
+    cargo test -p studiofs --bin studiofs cli::                  -> 488 passed, 21 ignored
+    cargo test -p studiofs --bin studiofs -- --ignored --test-threads=1 cli::dump_load cli::init   -> 9 passed
+    cargo test -p studiofs --test destroy_test --test dump_load_test -- --include-ignored --test-threads=1   -> 10 + 5 passed
+    STUDIOFS_E2E_COMPOSE_FILE="$PWD/target/sfs1039-stmt-compose.e2e.yml" python3 tools/test_successor/run_compat_matrix.py --run-id sfs1039-forward --retain always --port-range 36200-36219   -> Passed, 8/8 cells, source_dirty=false
+    python3 -B tools/test_successor/check_publication_statements.py target/e2e-runs/sfs1039-forward/artifacts/docker/compose.log   -> exit 0, {"0.2.4": {"14": 2}, "0.2.5": {"14": 1}}
+    python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs1039-mixed --retain always --port-range 36300-36319   -> Failed: provenance check "successor client_release is not 0.2.6" (pre-existing)
+
+`target/sfs1039-stmt-compose.e2e.yml` is `docker/compose.e2e.yml` with `command: ["postgres", "-c", "log_statement=all", "-c", "log_parameter_max_length=0", "-c", "log_parameter_max_length_on_error=0"]` under `services.postgres`.
 
 ## Interfaces and Dependencies
 
