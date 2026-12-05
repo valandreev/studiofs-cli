@@ -49,6 +49,8 @@ struct InMemoryState {
     file_locks: HashMap<Ino, FileLockLease>,
     watermarks: HashMap<u32, u64>,
     notifications: VecDeque<ChangeNotification>,
+    retained_authority: BTreeMap<Ino, crate::trash::RetainedEntry>,
+    fail_read_protocol: Option<SharedMetadataError>,
 }
 
 impl InMemoryState {
@@ -229,6 +231,9 @@ impl SharedVolumeBootstrapPort for InMemorySharedMetadataAdapter {
                 return Err(SharedMetadataError::NotFound { resource: "volume" });
             }
             let guard = self.state.lock().expect("state lock");
+            if let Some(error) = &guard.fail_read_protocol {
+                return Err(error.clone());
+            }
             Ok(guard.policy.clone())
         })
     }
@@ -1752,4 +1757,504 @@ fn default_body_scanner_rejects_every_default_body_form() {
     }
     let accepted = "pub trait T: Send {\n    fn f(&self) -> u8;\n    async fn g(&self);\n}\nimpl T for () {\n    fn f(&self) -> u8 { 0 }\n    async fn g(&self) {}\n}";
     assert_eq!(scan_trait_default_bodies(accepted), Ok((1, 2)));
+}
+
+impl SharedRetainedAuthorityPort for InMemorySharedMetadataAdapter {
+    fn list_retained_authority<'a>(
+        &'a self,
+        volume_id: i64,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Vec<crate::trash::RetainedEntry>> {
+        Box::pin(async move {
+            ctx.check("list_retained_authority")?;
+            if volume_id != self.volume_id {
+                return Err(SharedMetadataError::NotFound { resource: "volume" });
+            }
+            let guard = self.state.lock().expect("state lock");
+            Ok(guard.retained_authority.values().cloned().collect())
+        })
+    }
+
+    fn read_retained_authority_receipts<'a>(
+        &'a self,
+        volume_id: i64,
+        receipts: &'a [Ino],
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Vec<crate::trash::RetainedEntry>> {
+        Box::pin(async move {
+            ctx.check("read_retained_authority_receipts")?;
+            if volume_id != self.volume_id {
+                return Err(SharedMetadataError::NotFound { resource: "volume" });
+            }
+            let guard = self.state.lock().expect("state lock");
+            Ok(receipts
+                .iter()
+                .filter_map(|receipt| guard.retained_authority.get(receipt).cloned())
+                .collect())
+        })
+    }
+}
+
+#[test]
+fn validate_volume_protocol_undecodable_policy_registers_at_epoch_zero() {
+    use crate::shared_metadata::replication::sessions::{
+        ClientSessionManager, PolicyValidation, RefreshMode, SessionRole,
+        validate_volume_protocol_via_port,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+        SharedBackendProfile::postgres_baseline(),
+    ));
+    adapter.state.lock().expect("state lock").fail_read_protocol =
+        Some(SharedMetadataError::UpgradeRequired {
+            reason: UpgradeRequiredReason::VolumeProtocolUnknown {
+                detail: "unknown field `future_flag`".to_owned(),
+            },
+        });
+
+    let ctx = RemoteCallContext::with_timeout(Duration::from_secs(5), CancellationToken::new());
+    let validation = rt
+        .block_on(validate_volume_protocol_via_port(
+            adapter.as_ref(),
+            adapter.volume_id,
+            SessionRole::Mount,
+            &ctx,
+        ))
+        .expect("undecodable policy must not fail validation call");
+    assert!(matches!(
+        validation,
+        PolicyValidation::Incompatible(MetaError::UpgradeRequired {
+            reason: UpgradeRequiredReason::VolumeProtocolUnknown { .. }
+        })
+    ));
+
+    // Background heartbeat still registers the session at epoch 0 so it does not expire.
+    let manager = ClientSessionManager::new();
+    let shutdown = AtomicBool::new(false);
+    let lease = manager
+        .refresh_session(
+            Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+            Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+            adapter.volume_id,
+            Duration::from_secs(5),
+            &shutdown,
+            RefreshMode::Background,
+            |fut| rt.block_on(fut),
+        )
+        .expect("background heartbeat must succeed at epoch 0 on undecodable policy");
+    assert_eq!(lease.validated_epoch(), 0);
+    assert_eq!(adapter.state.lock().expect("state lock").sessions.len(), 1);
+
+    // Publication refresh refuses with the typed UpgradeRequired error.
+    let pub_err = manager
+        .refresh_session(
+            Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+            Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+            adapter.volume_id,
+            Duration::from_secs(5),
+            &shutdown,
+            RefreshMode::Publication,
+            |fut| rt.block_on(fut),
+        )
+        .err()
+        .expect("publication must be refused on undecodable policy");
+    assert!(matches!(
+        pub_err,
+        MetaError::UpgradeRequired {
+            reason: UpgradeRequiredReason::VolumeProtocolUnknown { .. }
+        }
+    ));
+}
+
+#[test]
+fn client_session_manager_refresh_and_fenced_rotation() {
+    use crate::shared_metadata::replication::sessions::{ClientSessionManager, RefreshMode};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+        SharedBackendProfile::postgres_baseline(),
+    ));
+    let manager = ClientSessionManager::new();
+    let shutdown = AtomicBool::new(false);
+
+    let first = manager
+        .refresh_session(
+            Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+            Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+            adapter.volume_id,
+            Duration::from_secs(5),
+            &shutdown,
+            RefreshMode::Publication,
+            |fut| rt.block_on(fut),
+        )
+        .expect("initial registration");
+    let first_id = first.owner().uuid();
+    let first_token = first.token();
+
+    // Simulate server fencing the session (e.g., ambiguous timeout bumped fencing token).
+    {
+        let mut guard = adapter.state.lock().expect("state lock");
+        let (session, _) = guard
+            .sessions
+            .get_mut(&first_id)
+            .expect("registered session");
+        session.fencing_token += 1;
+    }
+
+    let rotated = manager
+        .refresh_session(
+            Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+            Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+            adapter.volume_id,
+            Duration::from_secs(5),
+            &shutdown,
+            RefreshMode::ForcePublication(&first),
+            |fut| rt.block_on(fut),
+        )
+        .expect("fenced session must rotate to a new owner");
+    assert_ne!(
+        rotated.owner().uuid(),
+        first_id,
+        "fenced renewal must rotate to a new session id"
+    );
+    assert!(rotated.token() >= first_token);
+    let guard = adapter.state.lock().expect("state lock");
+    let (closed_session, closed_owner) = guard
+        .sessions
+        .get(&first_id)
+        .expect("closed session tombstone retained");
+    assert!(
+        !closed_session.active && closed_owner.is_empty(),
+        "old diverged session owner must be closed on rotation"
+    );
+    assert!(guard.sessions.contains_key(&rotated.owner().uuid()));
+}
+
+#[test]
+fn coordinator_publish_retries_on_session_fence_lost_and_policy_epoch_stale() {
+    use crate::redb_engine::RedbMetaEngine;
+    use crate::shared_metadata::replication::coordinator::publish_projected_event_batches_via_port;
+    use crate::shared_metadata::replication::sessions::{ClientSessionManager, RefreshMode};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let local = RedbMetaEngine::open(dir.path().join("meta.redb")).expect("open redb");
+    let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+        SharedBackendProfile::postgres_baseline(),
+    ));
+    let manager = ClientSessionManager::new();
+    let shutdown = AtomicBool::new(false);
+
+    // 1. Register initial session, then fence it so publish hits SessionFenceLost and retries once.
+    let initial = manager
+        .refresh_session(
+            Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+            Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+            adapter.volume_id,
+            Duration::from_secs(5),
+            &shutdown,
+            RefreshMode::Publication,
+            |fut| rt.block_on(fut),
+        )
+        .expect("initial session");
+    {
+        let mut guard = adapter.state.lock().expect("state lock");
+        let (session, _) = guard
+            .sessions
+            .get_mut(&initial.owner().uuid())
+            .expect("session");
+        session.fencing_token += 1;
+    }
+
+    let refresh_calls = AtomicUsize::new(0);
+    let mut oversized = None;
+    let event = MetaEvent::SetXattr {
+        ino: 1,
+        name: b"user.retry".to_vec(),
+        value: b"v1".to_vec(),
+        flags: 0,
+    };
+    let response = publish_projected_event_batches_via_port(
+        &local,
+        Arc::clone(&adapter) as Arc<dyn SharedEventLogPort>,
+        adapter.volume_id,
+        "client-slot:1",
+        1_000,
+        1024 * 1024,
+        Duration::from_secs(5),
+        vec![event.clone()],
+        None,
+        &mut oversized,
+        || Ok(initial.clone()),
+        |stale| {
+            refresh_calls.fetch_add(1, Ordering::Relaxed);
+            manager.refresh_session(
+                Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+                Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+                adapter.volume_id,
+                Duration::from_secs(5),
+                &shutdown,
+                RefreshMode::ForcePublication(stale),
+                |fut| rt.block_on(fut),
+            )
+        },
+        |fut| rt.block_on(fut),
+        |res| res,
+    )
+    .expect("publish must recover after single SessionFenceLost retry");
+    assert_eq!(refresh_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(response.last_batch_version, 1);
+
+    // 2. Bump policy epoch on the server so publish hits PolicyEpochStale and retries once.
+    let current_lease = manager
+        .refresh_session(
+            Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+            Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+            adapter.volume_id,
+            Duration::from_secs(5),
+            &shutdown,
+            RefreshMode::Publication,
+            |fut| rt.block_on(fut),
+        )
+        .expect("current lease");
+    {
+        let mut guard = adapter.state.lock().expect("state lock");
+        guard.policy.as_mut().expect("policy").epoch += 1;
+    }
+    let refresh_calls_epoch = AtomicUsize::new(0);
+    let response2 = publish_projected_event_batches_via_port(
+        &local,
+        Arc::clone(&adapter) as Arc<dyn SharedEventLogPort>,
+        adapter.volume_id,
+        "client-slot:1",
+        2_000,
+        1024 * 1024,
+        Duration::from_secs(5),
+        vec![event],
+        None,
+        &mut oversized,
+        || Ok(current_lease.clone()),
+        |stale| {
+            refresh_calls_epoch.fetch_add(1, Ordering::Relaxed);
+            manager.refresh_session(
+                Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+                Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+                adapter.volume_id,
+                Duration::from_secs(5),
+                &shutdown,
+                RefreshMode::ForcePublication(stale),
+                |fut| rt.block_on(fut),
+            )
+        },
+        |fut| rt.block_on(fut),
+        |res| res,
+    )
+    .expect("publish must recover after single PolicyEpochStale retry");
+    assert_eq!(refresh_calls_epoch.load(Ordering::Relaxed), 1);
+    assert_eq!(response2.last_batch_version, 2);
+}
+
+#[test]
+fn classify_losing_retained_terminal_records_via_in_memory_ports() {
+    use crate::shared_metadata::replication::local_state::LocalEventRange;
+    use crate::shared_metadata::replication::retained::classify_losing_retained_terminal_records_via_ports;
+    use crate::trash::{
+        RETAINED_RECEIPT_XATTR, RetainedEntry, RetainedEntryState, RetainedPurgeReason,
+    };
+    use std::sync::Arc;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+        SharedBackendProfile::postgres_baseline(),
+    ));
+    {
+        let mut guard = adapter.state.lock().expect("state lock");
+        guard.settings.revision = 5;
+        // Receipt 100 is already PurgeRequested(User) in shared authority -> local PurgeRequested(Expired) loses.
+        guard.retained_authority.insert(
+            100,
+            RetainedEntry {
+                version: 1,
+                revision: 1,
+                receipt: 100,
+                inode: 200,
+                original_parent: 1,
+                original_name: b"lost.bin".to_vec(),
+                deleted_at_unix_secs: 10,
+                state: RetainedEntryState::PurgeRequested {
+                    reason: RetainedPurgeReason::User,
+                },
+            },
+        );
+        // Receipt 101 is still Retained in shared authority, but local expiry used stale revision 2 < 5.
+        guard.retained_authority.insert(
+            101,
+            RetainedEntry {
+                version: 1,
+                revision: 0,
+                receipt: 101,
+                inode: 201,
+                original_parent: 1,
+                original_name: b"stale_expiry.bin".to_vec(),
+                deleted_at_unix_secs: 10,
+                state: RetainedEntryState::Retained,
+            },
+        );
+    }
+
+    let losing_entry = RetainedEntry {
+        version: 1,
+        revision: 1,
+        receipt: 100,
+        inode: 200,
+        original_parent: 1,
+        original_name: b"lost.bin".to_vec(),
+        deleted_at_unix_secs: 10,
+        state: RetainedEntryState::PurgeRequested {
+            reason: RetainedPurgeReason::Expired {
+                settings_revision: 5,
+            },
+        },
+    };
+    let stale_expiry_entry = RetainedEntry {
+        version: 1,
+        revision: 1,
+        receipt: 101,
+        inode: 201,
+        original_parent: 1,
+        original_name: b"stale_expiry.bin".to_vec(),
+        deleted_at_unix_secs: 10,
+        state: RetainedEntryState::PurgeRequested {
+            reason: RetainedPurgeReason::Expired {
+                settings_revision: 2,
+            },
+        },
+    };
+
+    let events = vec![
+        MetaEvent::SetXattr {
+            ino: 100,
+            name: RETAINED_RECEIPT_XATTR.to_vec(),
+            value: serde_json::to_vec(&losing_entry).expect("encode"),
+            flags: 0,
+        },
+        MetaEvent::SetXattr {
+            ino: 101,
+            name: RETAINED_RECEIPT_XATTR.to_vec(),
+            value: serde_json::to_vec(&stale_expiry_entry).expect("encode"),
+            flags: 0,
+        },
+    ];
+    let dir = tempfile::tempdir().expect("tempdir");
+    let local =
+        crate::redb_engine::RedbMetaEngine::open(dir.path().join("meta.redb")).expect("open redb");
+    let ranges = [LocalEventRange { start: 1, end: 3 }];
+    let ctx = RemoteCallContext::with_timeout(Duration::from_secs(5), CancellationToken::new());
+
+    let (losing_indices, stale_expiries) = rt
+        .block_on(classify_losing_retained_terminal_records_via_ports(
+            &local,
+            0,
+            adapter.volume_id,
+            &events,
+            &ranges,
+            64,
+            1024 * 1024,
+            adapter.as_ref(),
+            adapter.as_ref(),
+            adapter.as_ref(),
+            adapter.as_ref(),
+            &ctx,
+        ))
+        .expect("classify retained terminal records");
+
+    assert_eq!(losing_indices, vec![0, 1]);
+    assert_eq!(stale_expiries, vec![(101, 2)]);
+}
+
+#[test]
+fn apply_shared_s3_format_info_updates_local_and_notifies_observer() {
+    use crate::engine::MetaFormat;
+    use crate::redb_engine::RedbMetaEngine;
+    use crate::schema::FormatInfoDataStore;
+    use crate::shared_metadata::replication::s3_credentials::apply_shared_s3_format_info;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let local = RedbMetaEngine::open(dir.path().join("meta.redb")).expect("open redb");
+    let initial = FormatInfo::new(
+        "vol-s3-test".to_owned(),
+        "00000000-0000-0000-0000-000000000002".to_owned(),
+        FormatInfoDataStore {
+            endpoint: "http://old.example:9000".to_owned(),
+            bucket: "old-bucket".to_owned(),
+            access_key: "old-ak".to_owned(),
+            secret_key: "old-sk".to_owned(),
+            region: "us-east-1".to_owned(),
+        },
+        4,
+    )
+    .expect("format info");
+    local.set_format_info(&initial).expect("set initial format");
+
+    let observed = Arc::new(StdMutex::new(Vec::<(String, String)>::new()));
+    let observed_clone = Arc::clone(&observed);
+    let observer: StdMutex<Option<crate::engine::SharedS3CredentialsObserver>> =
+        StdMutex::new(Some(Arc::new(move |ak: &str, sk: &str| {
+            observed_clone
+                .lock()
+                .expect("observed lock")
+                .push((ak.to_owned(), sk.to_owned()));
+        })));
+
+    // 1. None is a no-op.
+    apply_shared_s3_format_info(&local, None, &observer).expect("none is no-op");
+    assert!(observed.lock().expect("lock").is_empty());
+
+    // 2. Endpoint-only change persists locally without notifying credentials observer.
+    let mut endpoint_only = initial.clone();
+    endpoint_only.endpoint = "http://new.example:9000".to_owned();
+    apply_shared_s3_format_info(&local, Some(endpoint_only.clone()), &observer)
+        .expect("endpoint update");
+    assert_eq!(
+        local.get_format_info().expect("get format").endpoint,
+        "http://new.example:9000"
+    );
+    assert!(observed.lock().expect("lock").is_empty());
+
+    // 3. Credential rotation persists locally and fires observer once.
+    let mut rotated = endpoint_only;
+    rotated.access_key = "new-ak".to_owned();
+    rotated.secret_key = "new-sk".to_owned();
+    apply_shared_s3_format_info(&local, Some(rotated), &observer).expect("credential rotation");
+    let after = local.get_format_info().expect("get format");
+    assert_eq!(after.access_key, "new-ak");
+    assert_eq!(after.secret_key, "new-sk");
+    assert_eq!(
+        *observed.lock().expect("lock"),
+        vec![("new-ak".to_owned(), "new-sk".to_owned())]
+    );
 }
