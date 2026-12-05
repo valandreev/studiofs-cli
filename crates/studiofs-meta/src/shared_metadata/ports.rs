@@ -47,9 +47,10 @@ use super::types::{
     AllocatorNamespacePair, ChangeNotification, ChangeNotificationScope, CheckpointPublishRequest,
     CheckpointPublishResponse, CompatibleCheckpointQuery, CompatibleCheckpointResult,
     EventLogPruneRequest, EventLogPruneResponse, LeaseToken, PayloadUploadWatermark,
-    PublishEventBatchRequest, PublishEventBatchResponse, RemoteCallContext, ReplayPage,
-    ReplayPageRequest, SessionLease, SessionRegistrationRequest, SharedS3SettingsUpdateRequest,
-    SharedVolumeIdentity, VolumeHeadState, VolumeSettingsCasOutcome, VolumeSettingsCasRequest,
+    PublicationFence, PublishEventBatchRequest, PublishEventBatchResponse, RemoteCallContext,
+    ReplayPage, ReplayPageRequest, SessionLease, SessionRegistrationRequest,
+    SharedS3SettingsUpdateRequest, SharedVolumeIdentity, VolumeHeadState, VolumeSettingsCasOutcome,
+    VolumeSettingsCasRequest,
 };
 
 /// Object-safe boxed future returned by asynchronous shared metadata port methods.
@@ -128,6 +129,15 @@ pub trait SharedVolumeBootstrapPort: Send + Sync {
 
 /// Atomic event-batch publication and bounded event-log replay port.
 pub trait SharedEventLogPort: Send + Sync {
+    /// Checks the live session and policy epoch after local encoding negotiation
+    /// fails, without publishing any events.
+    fn validate_publication_session<'a>(
+        &'a self,
+        volume_id: i64,
+        fence: &'a PublicationFence,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, ()>;
+
     /// Atomically verifies the publication fence, advances the dense monotonic
     /// per-volume head version, appends the single-client event batch(es),
     /// co-commits retained trash authority/receipts, ACL projection, payload

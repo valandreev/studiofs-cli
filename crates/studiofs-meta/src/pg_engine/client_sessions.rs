@@ -450,17 +450,15 @@ impl SessionLease {
         tx: &Transaction<'_>,
         volume: i64,
     ) -> Result<(), StampError> {
-        let id = self.owner().id();
-        let owner = self.owner().owner();
-        let token = self.token();
-        let epoch = self.validated_epoch();
-        self.stamp_query(
+        stamp_publication_session(
             tx,
-            sql::STAMP_PUBLICATION_SESSION,
-            &[&volume, &id, &owner, &token, &epoch],
+            volume,
+            self.owner().id(),
+            self.owner().owner(),
+            self.token(),
+            self.validated_epoch(),
         )
         .await
-        .map(|_| ())
     }
 
     #[cfg(test)]
@@ -475,51 +473,23 @@ impl SessionLease {
         let owner = self.owner().owner();
         let token = self.token();
         let epoch = self.validated_epoch();
-        let row = self
-            .stamp_query(
-                tx,
-                sql::STAMP_AND_BUMP_METADATA_VERSION,
-                &[
-                    &volume,
-                    &id,
-                    &owner,
-                    &token,
-                    &epoch,
-                    &format,
-                    &payload_bytes,
-                    &PUBLICATION_WRITE_REQUIREMENT,
-                ],
-            )
-            .await?;
+        let row = stamp_query(
+            tx,
+            sql::STAMP_AND_BUMP_METADATA_VERSION,
+            epoch,
+            &[
+                &volume,
+                &id,
+                &owner,
+                &token,
+                &epoch,
+                &format,
+                &payload_bytes,
+                &PUBLICATION_WRITE_REQUIREMENT,
+            ],
+        )
+        .await?;
         Ok(stamped_state_row(row))
-    }
-
-    async fn stamp_query(
-        &self,
-        tx: &Transaction<'_>,
-        query: &str,
-        params: &[&(dyn ToSql + Sync)],
-    ) -> Result<Row, StampError> {
-        let row = tx
-            .query_opt(query, params)
-            .await
-            .map_err(|error| {
-                StampError::Other(classify_session_pg_error(
-                    "stamp publication session and check publication state",
-                    error,
-                ))
-            })?
-            .ok_or(StampError::SessionInactive)?;
-        if !row.get::<_, bool>("lease_active") {
-            return Err(StampError::SessionInactive);
-        }
-        if !row.get::<_, bool>("policy_current") {
-            return Err(StampError::PolicyStale {
-                expected: self.validated_epoch(),
-                found: row.get("current_epoch"),
-            });
-        }
-        Ok(row)
     }
 
     pub(super) async fn stamp(&self, tx: &Transaction<'_>, volume: i64) -> MetaResult<()> {
@@ -527,6 +497,52 @@ impl SessionLease {
             .await
             .map_err(StampError::into_meta_error)
     }
+}
+
+pub(super) async fn stamp_publication_session(
+    tx: &Transaction<'_>,
+    volume: i64,
+    id: &str,
+    owner: &str,
+    token: i64,
+    epoch: i64,
+) -> Result<(), StampError> {
+    stamp_query(
+        tx,
+        sql::STAMP_PUBLICATION_SESSION,
+        epoch,
+        &[&volume, &id, &owner, &token, &epoch],
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn stamp_query(
+    tx: &Transaction<'_>,
+    query: &str,
+    epoch: i64,
+    params: &[&(dyn ToSql + Sync)],
+) -> Result<Row, StampError> {
+    let row = tx
+        .query_opt(query, params)
+        .await
+        .map_err(|error| {
+            StampError::Other(classify_session_pg_error(
+                "stamp publication session and check publication state",
+                error,
+            ))
+        })?
+        .ok_or(StampError::SessionInactive)?;
+    if !row.get::<_, bool>("lease_active") {
+        return Err(StampError::SessionInactive);
+    }
+    if !row.get::<_, bool>("policy_current") {
+        return Err(StampError::PolicyStale {
+            expected: epoch,
+            found: row.get("current_epoch"),
+        });
+    }
+    Ok(row)
 }
 
 /// A passed stamp joins the bumped or locked `metadata_state` row. Its

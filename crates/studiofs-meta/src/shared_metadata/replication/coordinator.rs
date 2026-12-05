@@ -397,7 +397,7 @@ pub(crate) fn should_flush_due_interval(
 /// Internal remote step result for [`publish_projected_event_batches_via_port`].
 pub(crate) enum PublishRemoteOutcome {
     Published(PublishEventBatchResponse),
-    PolicyEpoch(u64),
+    NegotiationRejected(MetaError),
 }
 
 /// Publishes projected local events through [`SharedEventLogPort::publish_event_batch`],
@@ -473,99 +473,64 @@ where
         let mut session = acquire_session()?;
 
         let mut attempt = 0_u8;
-        let mut refreshed_for_negotiation = false;
         loop {
-            if let Err(negotiation_error) = crate::events::ensure_publishable(
+            let publishable = crate::events::ensure_publishable(
                 batches
                     .iter()
                     .flat_map(|batch| batch.events.iter().map(|ev| &ev.event)),
                 session.protocol(),
-            ) {
-                if !refreshed_for_negotiation {
-                    // Check whether the volume's policy epoch actually moved before
-                    // refreshing the session. If the epoch is still current, return
-                    // EventNotRepresentable immediately without forcing a refresh or
-                    // consuming the publish-fence retry budget.
-                    let port = Arc::clone(&event_log_port);
-                    let remote_epoch = match run_async(Box::pin(async move {
-                        let ctx = RemoteCallContext::with_timeout(
-                            command_timeout,
-                            tokio_util::sync::CancellationToken::new(),
-                        );
-                        Ok(port.read_head_state(volume_id, &ctx).await.map(|head| {
-                            PublishRemoteOutcome::PolicyEpoch(
-                                head.policy.as_ref().map_or(0, |policy| policy.epoch),
-                            )
-                        }))
-                    }))?
-                    .map_err(SharedMetadataError::into_meta_error)?
-                    {
-                        PublishRemoteOutcome::PolicyEpoch(epoch) => epoch,
-                        PublishRemoteOutcome::Published(_) => {
-                            return Err(MetaError::Storage(
-                                "unexpected publish outcome during policy epoch check".into(),
-                            ));
-                        }
-                    };
-                    let session_epoch = u64::try_from(session.validated_epoch()).unwrap_or(0);
-                    if remote_epoch != session_epoch {
-                        refreshed_for_negotiation = true;
-                        session = force_refresh_session(&session)?;
-                        continue;
-                    }
-                }
-                return Err(negotiation_error);
-            }
-
+            );
             let fence = session.to_publication_fence(
                 SHARED_VOLUME_FORMAT.current,
                 SHARED_WRITE_REQUIREMENT.current,
             )?;
-            let request = PublishEventBatchRequest {
-                volume_id,
-                client_id: client_id.to_owned(),
-                client_timestamp_ms,
-                fence,
-                batches: batches.clone(),
-                retained_publication_digest,
-                payload_watermark,
-            };
             let port = Arc::clone(&event_log_port);
-            let outcome = run_async(Box::pin(async move {
-                let ctx = RemoteCallContext::with_timeout(
-                    command_timeout,
-                    tokio_util::sync::CancellationToken::new(),
-                );
-                Ok(port
-                    .publish_event_batch(&request, &ctx)
-                    .await
-                    .map(PublishRemoteOutcome::Published))
-            }))?;
+            let outcome = match publishable {
+                Err(negotiation_error) => run_async(Box::pin(async move {
+                    let ctx = RemoteCallContext::with_timeout(
+                        command_timeout,
+                        tokio_util::sync::CancellationToken::new(),
+                    );
+                    Ok(port
+                        .validate_publication_session(volume_id, &fence, &ctx)
+                        .await
+                        .map(|()| PublishRemoteOutcome::NegotiationRejected(negotiation_error)))
+                }))?,
+                Ok(()) => {
+                    let request = PublishEventBatchRequest {
+                        volume_id,
+                        client_id: client_id.to_owned(),
+                        client_timestamp_ms,
+                        fence,
+                        batches: batches.clone(),
+                        retained_publication_digest,
+                        payload_watermark,
+                    };
+                    run_async(Box::pin(async move {
+                        let ctx = RemoteCallContext::with_timeout(
+                            command_timeout,
+                            tokio_util::sync::CancellationToken::new(),
+                        );
+                        Ok(port
+                            .publish_event_batch(&request, &ctx)
+                            .await
+                            .map(PublishRemoteOutcome::Published))
+                    }))?
+                }
+            };
             match outcome {
                 Ok(PublishRemoteOutcome::Published(response)) => return Ok(response),
-                Ok(PublishRemoteOutcome::PolicyEpoch(_)) => {
-                    return Err(MetaError::Storage(
-                        "unexpected policy epoch outcome during batch publication".into(),
-                    ));
-                }
-                Err(
-                    error @ SharedMetadataError::PublicationFenced(
-                        PublicationFenceReason::SessionFenceLost
-                        | PublicationFenceReason::PolicyEpochStale { .. },
-                    ),
-                ) if attempt == 0 => {
+                Ok(PublishRemoteOutcome::NegotiationRejected(error)) => return Err(error),
+                Err(SharedMetadataError::PublicationFenced(
+                    PublicationFenceReason::SessionFenceLost
+                    | PublicationFenceReason::PolicyEpochStale { .. },
+                )) if attempt == 0 => {
                     attempt += 1;
-                    match force_refresh_session(&session) {
-                        Ok(refreshed) => {
-                            session = refreshed;
-                            continue;
-                        }
-                        Err(refresh_err) => {
-                            let _ = error;
-                            return Err(refresh_err);
-                        }
-                    }
+                    session = force_refresh_session(&session)?;
                 }
+                Err(SharedMetadataError::PublicationFenced(
+                    PublicationFenceReason::SessionFenceLost,
+                )) => return Err(super::sessions::StampError::SessionInactive.into_meta_error()),
                 Err(error) => return Err(error.into_meta_error()),
             }
         }

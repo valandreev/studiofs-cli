@@ -135,34 +135,40 @@ impl InMemorySharedMetadataAdapter {
             }
             .into());
         }
-        if let Some(policy) = &state.policy {
-            if fence.policy_epoch != policy.epoch {
-                return Err(PublicationFenceReason::PolicyEpochStale {
-                    expected: fence.policy_epoch,
-                    found: policy.epoch,
-                }
-                .into());
+        if let Some(policy) = &state.policy
+            && fence.write_requirement < policy.write_requirement
+        {
+            return Err(PublicationFenceReason::WriteRequirementNewer {
+                found: policy.write_requirement,
+                supported: fence.write_requirement,
             }
-            if fence.write_requirement < policy.write_requirement {
-                return Err(PublicationFenceReason::WriteRequirementNewer {
-                    found: policy.write_requirement,
-                    supported: fence.write_requirement,
-                }
-                .into());
-            }
+            .into());
         }
-        let session_active =
-            state
-                .sessions
-                .get(&fence.session_id)
-                .is_some_and(|(session, owner)| {
-                    owner == &fence.session_owner
-                        && session.fencing_token == fence.session_fencing_token
-                        && session.lease_expires_at > Utc::now()
-                        && u64::try_from(session.policy_epoch) == Ok(fence.policy_epoch)
-                });
-        if !session_active {
-            return Err(PublicationFenceReason::SessionFenceLost.into());
+        Self::check_publication_session(state, fence)
+    }
+
+    fn check_publication_session(
+        state: &InMemoryState,
+        fence: &PublicationFence,
+    ) -> SharedMetadataResult<()> {
+        let (session, _) = state
+            .sessions
+            .get(&fence.session_id)
+            .filter(|(session, owner)| {
+                owner == &fence.session_owner
+                    && session.fencing_token == fence.session_fencing_token
+                    && session.lease_expires_at > Utc::now()
+            })
+            .ok_or(PublicationFenceReason::SessionFenceLost)?;
+        let current_epoch = state.policy.as_ref().map_or(0, |policy| policy.epoch);
+        if fence.policy_epoch != current_epoch
+            || u64::try_from(session.policy_epoch) != Ok(current_epoch)
+        {
+            return Err(PublicationFenceReason::PolicyEpochStale {
+                expected: fence.policy_epoch,
+                found: current_epoch,
+            }
+            .into());
         }
         Ok(())
     }
@@ -346,6 +352,18 @@ impl SharedVolumeBootstrapPort for InMemorySharedMetadataAdapter {
 }
 
 impl SharedEventLogPort for InMemorySharedMetadataAdapter {
+    fn validate_publication_session<'a>(
+        &'a self,
+        _volume_id: i64,
+        fence: &'a PublicationFence,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, ()> {
+        Box::pin(async move {
+            ctx.check("validate_publication_session")?;
+            Self::check_publication_session(&self.state.lock().expect("state lock"), fence)
+        })
+    }
+
     fn publish_event_batch<'a>(
         &'a self,
         request: &'a PublishEventBatchRequest,

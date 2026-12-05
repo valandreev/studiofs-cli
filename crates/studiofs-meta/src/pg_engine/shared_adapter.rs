@@ -29,8 +29,8 @@ use crate::shared_metadata::ports::{
 };
 use crate::shared_metadata::types::{
     AllocatorNamespacePair, CompatibleCheckpointQuery, CompatibleCheckpointResult,
-    PayloadUploadWatermark, PublishEventBatchRequest, PublishEventBatchResponse, RemoteCallContext,
-    ReplayPage, ReplayPageRequest, SessionLease, SessionRegistrationRequest,
+    PayloadUploadWatermark, PublicationFence, PublishEventBatchRequest, PublishEventBatchResponse,
+    RemoteCallContext, ReplayPage, ReplayPageRequest, SessionLease, SessionRegistrationRequest,
     SharedS3SettingsUpdateRequest, SharedVolumeIdentity, VolumeHeadState, VolumeSettingsCasOutcome,
     VolumeSettingsCasRequest,
 };
@@ -43,9 +43,9 @@ use crate::volume_protocol::{
 };
 
 use super::client_sessions::{
-    SELECT_VOLUME_PROTOCOL_FOR_SESSION, classify_session_pg_error, close_session_row,
+    SELECT_VOLUME_PROTOCOL_FOR_SESSION, StampError, classify_session_pg_error, close_session_row,
     prune_expired_client_sessions_with_limit, read_client_sessions, register_session_row,
-    renew_session_row,
+    renew_session_row, stamp_publication_session,
 };
 use super::inode_allocator::reserve_client_slot_with_client;
 use super::janitor::pg_event_log_prune_lock_key;
@@ -53,7 +53,7 @@ use super::metadata_io::{
     MISSING_RETAINED_PUBLICATION_STATE, checkpoint_freshness_observation_from_row,
     pg_rows_to_replayed_rows, read_compatible_checkpoint_with_query, row_i64,
 };
-use super::runtime::{self, PgConnectionPool};
+use super::runtime::{self, PgClientFuture, PgConnectionPool};
 use super::volume_protocol::PUBLICATION_WRITE_REQUIREMENT;
 use super::volume_settings::{
     S3VolumeSettingsUpdate, compare_and_set_volume_settings_with_client, update_shared_s3_settings,
@@ -103,8 +103,35 @@ impl PgSharedMetadataAdapter {
                 operation,
                 cause: ctx.cancel_cause,
             }),
+            () = tokio::time::sleep_until(ctx.deadline.into()) => {
+                Err(SharedMetadataError::DeadlineExceeded {
+                    operation,
+                    detail: RedactedBackendMessage::new("operation deadline elapsed"),
+                })
+            },
             result = fut => result,
         }
+    }
+
+    async fn with_port_client<T, F>(
+        ctx: &RemoteCallContext,
+        pool: Arc<PgConnectionPool>,
+        timeout: Duration,
+        command: &'static str,
+        f: F,
+    ) -> MetaResult<T>
+    where
+        T: Send,
+        F: for<'a> FnOnce(&'a mut tokio_postgres::Client) -> PgClientFuture<'a, T>,
+    {
+        PgMetaEngine::with_postgres_client_timeout(pool, timeout, command, |client| {
+            // Checkout can become ready in the same poll in which the deadline elapses.
+            match ctx.check(command) {
+                Ok(()) => f(client),
+                Err(error) => Box::pin(async move { Err(error.into_meta_error()) }),
+            }
+        })
+        .await
     }
 }
 
@@ -251,7 +278,8 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "resolve_volume")?;
             Self::race_cancel(ctx, "resolve_volume", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "read shared format info",
@@ -306,7 +334,8 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "read_volume_protocol")?;
             Self::race_cancel(ctx, "read_volume_protocol", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "read volume protocol for session",
@@ -355,7 +384,8 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "inspect_cutover_dry_run")?;
             Self::race_cancel(ctx, "inspect_cutover_dry_run", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "inspect cutover dry run",
@@ -393,7 +423,8 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "execute_feature_cutover")?;
             Self::race_cancel(ctx, "execute_feature_cutover", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "execute feature cutover",
@@ -430,7 +461,8 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "read_compatible_checkpoint")?;
             Self::race_cancel(ctx, "read_compatible_checkpoint", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "read compatible checkpoint",
@@ -496,6 +528,79 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
 }
 
 impl SharedEventLogPort for PgSharedMetadataAdapter {
+    fn validate_publication_session<'a>(
+        &'a self,
+        volume_id: i64,
+        fence: &'a PublicationFence,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, ()> {
+        const OPERATION: &str = "validate_publication_session";
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, OPERATION)?;
+            let epoch = i64::try_from(fence.policy_epoch).map_err(|_| {
+                meta_error_to_shared(
+                    OPERATION,
+                    MetaError::Storage("shared policy epoch exceeds signed 64-bit range".into()),
+                )
+            })?;
+            let session_id = fence.session_id.to_string();
+            let owner = fence.session_owner.clone();
+            let token = fence.session_fencing_token;
+            Self::race_cancel(ctx, OPERATION, async move {
+                let stamp = Self::with_port_client(
+                    ctx,
+                    Arc::clone(&self.command_pool),
+                    timeout,
+                    "validate PostgreSQL publication session",
+                    move |client| {
+                        Box::pin(async move {
+                            let tx = client.transaction().await.map_err(|error| {
+                                PgMetaEngine::classify_pg_error(
+                                    "begin publication session check",
+                                    error,
+                                )
+                            })?;
+                            let stamp = stamp_publication_session(
+                                &tx,
+                                volume_id,
+                                &session_id,
+                                &owner,
+                                token,
+                                epoch,
+                            )
+                            .await;
+                            if let Err(StampError::Other(error)) = stamp {
+                                return Err(error);
+                            }
+                            tx.rollback().await.map_err(|error| {
+                                PgMetaEngine::classify_pg_error(
+                                    "finish publication session check",
+                                    error,
+                                )
+                            })?;
+                            Ok(stamp)
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| meta_error_to_shared(OPERATION, error))?;
+                stamp.map_err(|error| match error {
+                    StampError::SessionInactive => PublicationFenceReason::SessionFenceLost.into(),
+                    StampError::PolicyStale { expected, found } => {
+                        match (u64::try_from(expected), u64::try_from(found)) {
+                            (Ok(expected), Ok(found)) => {
+                                PublicationFenceReason::PolicyEpochStale { expected, found }.into()
+                            }
+                            _ => meta_error_to_shared(OPERATION, error.into_meta_error()),
+                        }
+                    }
+                    StampError::Other(error) => meta_error_to_shared(OPERATION, error),
+                })
+            })
+            .await
+        })
+    }
+
     fn publish_event_batch<'a>(
         &'a self,
         request: &'a PublishEventBatchRequest,
@@ -535,7 +640,8 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
             let payload_watermark = request.payload_watermark;
 
             Self::race_cancel(ctx, "publish_event_batch", async move {
-                let result = PgMetaEngine::with_postgres_client_timeout(
+                let result = Self::with_port_client(
+                ctx,
                 pool,
                 timeout,
                 "push event log batch",
@@ -938,7 +1044,8 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "read_head_state")?;
             Self::race_cancel(ctx, "read_head_state", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "read volume head state",
@@ -1026,7 +1133,8 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
             let target_version = request.target_version;
 
             Self::race_cancel(ctx, "read_event_page", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                ctx,
                 pool,
                 timeout,
                 "pull foreign events",
@@ -1263,7 +1371,8 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
             let volume_id = request.volume_id;
 
             Self::race_cancel(ctx, "register_session", async move {
-                let outcome = PgMetaEngine::with_postgres_client_timeout(
+                let outcome = Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "register client session",
@@ -1328,7 +1437,8 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
             let lease_seconds = i32::try_from(ttl.as_secs().max(1)).unwrap_or(60);
 
             Self::race_cancel(ctx, "renew_session", async move {
-                let outcome = PgMetaEngine::with_postgres_client_timeout(
+                let outcome = Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "refresh client session",
@@ -1384,24 +1494,19 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
                 crate::shared_metadata::replication::sessions::encode_session_capabilities_json()
                     .map_err(|e| meta_error_to_shared("close_session", e))?;
             Self::race_cancel(ctx, "close_session", async move {
-                PgMetaEngine::with_postgres_client_timeout(
-                    pool,
-                    timeout,
-                    "close client session",
-                    move |client| {
-                        Box::pin(async move {
-                            close_session_row(
-                                client,
-                                volume_id,
-                                &session_id_text,
-                                &owner,
-                                crate::version::CLIENT_RELEASE,
-                                &capabilities,
-                            )
-                            .await
-                        })
-                    },
-                )
+                Self::with_port_client(ctx, pool, timeout, "close client session", move |client| {
+                    Box::pin(async move {
+                        close_session_row(
+                            client,
+                            volume_id,
+                            &session_id_text,
+                            &owner,
+                            crate::version::CLIENT_RELEASE,
+                            &capabilities,
+                        )
+                        .await
+                    })
+                })
                 .await
                 .map_err(|error| meta_error_to_shared("close_session", error))
             })
@@ -1418,14 +1523,9 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "list_sessions")?;
             Self::race_cancel(ctx, "list_sessions", async move {
-                PgMetaEngine::with_postgres_client_timeout(
-                    pool,
-                    timeout,
-                    "read client sessions",
-                    move |client| {
-                        Box::pin(async move { read_client_sessions(client, volume_id).await })
-                    },
-                )
+                Self::with_port_client(ctx, pool, timeout, "read client sessions", move |client| {
+                    Box::pin(async move { read_client_sessions(client, volume_id).await })
+                })
                 .await
                 .map_err(|error| meta_error_to_shared("list_sessions", error))
             })
@@ -1446,7 +1546,8 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
             let retention_seconds = i32::try_from(retention.as_secs()).unwrap_or(i32::MAX);
             let limit = i64::try_from(max_sessions).unwrap_or(128);
             Self::race_cancel(ctx, "prune_expired_sessions", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "prune expired client sessions",
@@ -1480,16 +1581,11 @@ impl SharedAllocatorPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "reserve_client_slot")?;
             Self::race_cancel(ctx, "reserve_client_slot", async move {
-                PgMetaEngine::with_postgres_client_timeout(
-                    pool,
-                    timeout,
-                    "reserve client slot",
-                    move |client| {
-                        Box::pin(
-                            async move { reserve_client_slot_with_client(client, volume_id).await },
-                        )
-                    },
-                )
+                Self::with_port_client(ctx, pool, timeout, "reserve client slot", move |client| {
+                    Box::pin(
+                        async move { reserve_client_slot_with_client(client, volume_id).await },
+                    )
+                })
                 .await
                 .map_err(|error| meta_error_to_shared("reserve_client_slot", error))
             })
@@ -1506,7 +1602,8 @@ impl SharedAllocatorPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "reserve_allocator_namespaces")?;
             Self::race_cancel(ctx, "reserve_allocator_namespaces", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "mint allocator namespaces",
@@ -1612,7 +1709,8 @@ impl SharedAllocatorPort for PgSharedMetadataAdapter {
                 }
             })?;
             Self::race_cancel(ctx, "advance_payload_upload_watermark", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "advance payload upload watermark",
@@ -1655,7 +1753,8 @@ impl SharedVolumeSettingsPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "read_volume_settings")?;
             Self::race_cancel(ctx, "read_volume_settings", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "read shared retention period",
@@ -1710,7 +1809,8 @@ impl SharedVolumeSettingsPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "compare_and_set_volume_settings")?;
             Self::race_cancel(ctx, "compare_and_set_volume_settings", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "update volume settings",
@@ -1745,7 +1845,8 @@ impl SharedVolumeSettingsPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "update_shared_s3_settings")?;
             Self::race_cancel(ctx, "update_shared_s3_settings", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "update shared S3 settings",
@@ -1789,7 +1890,8 @@ impl SharedRetainedAuthorityPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = Self::effective_timeout(ctx, "list_retained_authority")?;
             Self::race_cancel(ctx, "list_retained_authority", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "read retained lifecycle candidates",
@@ -1849,7 +1951,8 @@ impl SharedRetainedAuthorityPort for PgSharedMetadataAdapter {
                 return Ok(Vec::new());
             }
             Self::race_cancel(ctx, "read_retained_authority_receipts", async move {
-                PgMetaEngine::with_postgres_client_timeout(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "read retained authority conflicts",
