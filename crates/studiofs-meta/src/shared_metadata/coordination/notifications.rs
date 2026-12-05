@@ -375,6 +375,11 @@ async fn run_file_lock_subscription_session(
                 match notification.kind {
                     ChangeNotificationKind::FileLockChanged { ino: Some(ino) } => {
                         refresh_one_inode(lock_port, cache, config, ino, cancel).await?;
+                        // A steady stream of targeted hints must not starve the safety sweep.
+                        if Instant::now() >= next_safety_refresh {
+                            refresh_cached_inodes(lock_port, cache, config, cancel, hooks).await?;
+                            next_safety_refresh = Instant::now() + config.safety_refresh_interval;
+                        }
                     }
                     ChangeNotificationKind::FileLockChanged { ino: None }
                     | ChangeNotificationKind::Reconnected => {

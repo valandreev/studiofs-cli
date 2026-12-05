@@ -3804,6 +3804,108 @@ mod coordination_tests {
     }
 
     #[test]
+    fn targeted_file_lock_hints_do_not_starve_safety_sweep() {
+        let adapter = InMemorySharedMetadataAdapter::new(SharedBackendProfile::postgres_baseline());
+        let client_b = FileLockLeaseCoordinator::new();
+        let ttl = Duration::from_secs(30);
+        let (stale_ino, hinted_ino) = (111, 112);
+
+        block_on(async {
+            adapter
+                .acquire_file_lock(
+                    1,
+                    stale_ino,
+                    "client-a",
+                    HardLockKind::Exclusive,
+                    ttl,
+                    &ctx(),
+                )
+                .await
+                .expect("a acquire");
+            client_b
+                .acquire(
+                    &adapter,
+                    1,
+                    stale_ino,
+                    "client-b",
+                    HardLockKind::Exclusive,
+                    ttl,
+                    &ctx(),
+                )
+                .await
+                .expect("b blocked");
+            // The release hint for `stale_ino` is lost; only a hint for another inode arrives.
+            adapter
+                .release_file_lock(1, stale_ino, "client-a", &ctx())
+                .await
+                .expect("a release");
+
+            let notify_port = ScriptedNotificationPort::new(vec![vec![
+                ScriptedStep::Yield(ChangeNotification {
+                    volume_id: 1,
+                    kind: ChangeNotificationKind::FileLockChanged {
+                        ino: Some(hinted_ino),
+                    },
+                }),
+                ScriptedStep::WaitCancelled,
+            ]]);
+            let shutdown = AtomicBool::new(false);
+            let cancel = CancellationToken::new();
+
+            struct SimpleHooks;
+            impl FileLockNotificationHooks for SimpleHooks {
+                fn is_alive(&self) -> bool {
+                    true
+                }
+                fn can_refresh(&self) -> bool {
+                    true
+                }
+            }
+
+            let cancel_stop = cancel.clone();
+            let cache_ref = client_b.cache();
+            let config = FileLockNotificationLoopConfig {
+                volume_id: 1,
+                connect_timeout: Duration::from_secs(1),
+                read_timeout: Duration::from_secs(1),
+                // Idle polls never elapse during the test: only the hint path can sweep.
+                idle_poll_interval: Duration::from_secs(60),
+                safety_refresh_interval: Duration::ZERO,
+                backoff: NotificationBackoffPolicy {
+                    min_delay: Duration::from_millis(5),
+                    max_delay: Duration::from_millis(20),
+                },
+            };
+
+            tokio::join!(
+                run_file_lock_notification_loop(
+                    &notify_port,
+                    &adapter,
+                    cache_ref,
+                    config,
+                    &shutdown,
+                    &cancel,
+                    &SimpleHooks,
+                ),
+                async move {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while cache_ref
+                        .get_live(stale_ino, Utc::now().timestamp_millis())
+                        .is_some()
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "a due safety sweep must run after a targeted hint"
+                        );
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    cancel_stop.cancel();
+                }
+            );
+        });
+    }
+
+    #[test]
     fn metadata_notification_reconnect_triggers_safety_refresh_and_converges_volume_settings_and_s3_observer()
      {
         let dir = studiofs_test_support::workspace_target_tempdir("sfs1037-notify-");

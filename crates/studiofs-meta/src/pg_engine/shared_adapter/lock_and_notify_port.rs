@@ -157,7 +157,6 @@ impl SharedFileLockPort for PgSharedMetadataAdapter {
                                     e,
                                 )
                             })?;
-                            let now_ms = PgMetaEngine::now_millis();
                             tx.execute(
                                 UPSERT_EMPTY_FILE_LOCK_ROW_SQL,
                                 &[&volume_id, &(ino as i64), &(HardLockKind::Shared as i16)],
@@ -198,6 +197,8 @@ impl SharedFileLockPort for PgSharedMetadataAdapter {
                                 )
                                 .await;
                             };
+                            // Read the clock after `FOR UPDATE` so a lock wait cannot use a stale time.
+                            let now_ms = PgMetaEngine::now_millis();
                             let raw_lease = PgMetaEngine::raw_file_lock_lease_from_row(row)?;
                             let decision = evaluate_file_lock_acquire(
                                 Some(&raw_lease),
@@ -270,7 +271,6 @@ impl SharedFileLockPort for PgSharedMetadataAdapter {
                                 e,
                             )
                         })?;
-                        let now_ms = PgMetaEngine::now_millis();
                         let row = tx
                             .query_opt(
                                 SELECT_FILE_LOCK_FOR_UPDATE_SQL,
@@ -283,6 +283,8 @@ impl SharedFileLockPort for PgSharedMetadataAdapter {
                                     e,
                                 )
                             })?;
+                        // Read the clock after `FOR UPDATE` so a lock wait cannot use a stale time.
+                        let now_ms = PgMetaEngine::now_millis();
                         let raw_lease = match row {
                             Some(row) => Some(PgMetaEngine::raw_file_lock_lease_from_row(row)?),
                             None => None,
@@ -357,7 +359,6 @@ impl SharedFileLockPort for PgSharedMetadataAdapter {
                                     e,
                                 )
                             })?;
-                            let now_ms = PgMetaEngine::now_millis();
                             let row = tx
                                 .query_opt(
                                     SELECT_FILE_LOCK_FOR_UPDATE_SQL,
@@ -370,6 +371,8 @@ impl SharedFileLockPort for PgSharedMetadataAdapter {
                                         e,
                                     )
                                 })?;
+                            // Read the clock after `FOR UPDATE` so a lock wait cannot use a stale time.
+                            let now_ms = PgMetaEngine::now_millis();
                             let raw_lease = match row {
                                 Some(row) => Some(PgMetaEngine::raw_file_lock_lease_from_row(row)?),
                                 None => None,
@@ -492,11 +495,14 @@ impl SharedChangeSubscription for PgChangeSubscription {
                                 }
                             }
                             ChangeNotificationScope::FileLocks => {
-                                ChangeNotificationKind::FileLockChanged {
-                                    ino: PgMetaEngine::parse_file_lock_notify_payload(
-                                        notification.payload(),
-                                    ),
-                                }
+                                // Malformed PG payloads are ignored, as before; the safety
+                                // refresh still reconciles any lease they referred to.
+                                let Some(ino) = PgMetaEngine::parse_file_lock_notify_payload(
+                                    notification.payload(),
+                                ) else {
+                                    continue;
+                                };
+                                ChangeNotificationKind::FileLockChanged { ino: Some(ino) }
                             }
                         };
                         return Ok(ChangeNotification {
