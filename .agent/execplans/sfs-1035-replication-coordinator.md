@@ -27,6 +27,11 @@ A contributor can verify this outcome by confirming zero `tokio_postgres`, `post
 - [x] (2026-12-05) Reproduced the final review findings before editing production code. Restored the live session check and shared retry budget for encoding negotiation. Bound pool checkout and command execution by the same adapter deadline.
 - [x] (2026-12-05) Passed final formatting, diff, compilation, and Clippy gates. Passed 27 shared metadata tests, 496 PostgreSQL engine unit tests with 245 ignored, and all 19 named live PostgreSQL cases listed below.
 
+- [x] (2026-12-05) Reproduced a stale publication token advancing the settings revision and writing an event batch on PostgreSQL. Both settings ports now check the caller's fence inside their write transaction. The initial focused regression passed after the fix.
+- [x] (2026-12-05) Moved flush scheduling, local journal selection and acknowledgment, bounded replay and atomic redb page application, allocator bootstrap retry, and reconnect policy decisions into shared replication. Restored the replay query from the base branch, reused the session stamp classifier, and restored separate PostgreSQL checkout and command budgets under the port deadline.
+- [x] (2026-12-05) Passed formatting, diff, check, and Clippy gates. The final `shared_metadata` filter passed 27 tests. The final `pg_engine` filter passed 497 tests with 246 ignored. The replication dependency scan found zero PostgreSQL or SQL references.
+- [x] (2026-12-05) Passed all 39 exact-name PostgreSQL cases below after the coordinator extraction. After strengthening the settings coverage and making the supplied CAS fence a required argument, reran the three exact settings-port cases on the final build. All three passed, including rollback before the conflict result and successful S3 rotation with a valid fence.
+
 ## Surprises & Discoveries
 
 - Observation: `crates/studiofs-meta/src/pg_engine/remote_apply.rs` (3,290 lines) has only three references to `tokio_postgres::Row` (`decode_foreign_batch`, `apply_event_rows`, `decode_event_rows`), and `local_state.rs` and `replication_flush.rs` have zero direct `tokio_postgres` or SQL references.
@@ -75,6 +80,19 @@ A contributor can verify this outcome by confirming zero `tokio_postgres`, `post
   Date/Author: 2026-12-05 / Codex
 - Decision: Defer `CutoverRefused` detail redaction in `meta_error_to_shared` to the SFS-1034 scope.
   Rationale: The mapping predates this coordinator extraction. The re-review remediation covers pooled connection lifecycle and focused regression coverage.
+  Date/Author: 2026-12-05 / Codex
+
+- Decision: Borrow the existing redb journal state and locks through `LocalJournal`. Move journal selection, durable acknowledgment, flush recovery, and page application into shared replication. Supply PostgreSQL I/O, diagnostics, and worker controls from the adapter.
+  Rationale: This preserves the order of the replication lock, local-position lock, pending-state lock, and open-inode registry. A replay page commits its serving state and cursors in the same redb transaction. The original counter keys and conflict resolver are reused.
+  Date/Author: 2026-12-05 / Codex
+- Decision: Move startup target capture, bounded page draining, and the recovery decision into the coordinator. Keep checkpoint import and rebootstrap internals in PostgreSQL for SFS-1036, along with pruning. Keep file lock leases in PostgreSQL for SFS-1037. Keep the PostgreSQL mount's post-target activation in its lifecycle wiring because it publishes the mount-specific authority state and clears the fresh-client marker only after slot and allocator activation.
+  Rationale: The replay coordinator can request a preserving checkpoint import without owning checkpoint storage or publication. Post-target activation still uses the shared allocator retry and keeps its existing marker and authority ordering.
+  Date/Author: 2026-12-05 / Codex
+- Decision: Stamp the caller's session for both settings port transactions and pin the metadata row while validating the requested format, maximum write requirement, and publication epoch. Use the original short-lived publication session for direct CLI settings changes and preserve managed-session behavior in the mounted settings path.
+  Rationale: The epoch can change while the request waits for the settings row. The locked epoch check also covers S3-only patches that never bump the event-log head.
+  Date/Author: 2026-12-05 / Codex
+- Decision: Give engine-originated port calls the configured pool checkout timeout plus command timeout. Keep the adapter's absolute deadline, post-checkout guard, and independent command cap. Leave replay-page queries on the original projection and use the freshness projection only to read head state.
+  Rationale: Checkout can consume its own wait budget without taking time away from the command, subject to the existing 24-hour shared context limit. Replay skips freshness work on each page.
   Date/Author: 2026-12-05 / Codex
 
 ## Outcomes & Retrospective
@@ -196,6 +214,39 @@ The final review uses the four static gates above and the focused `shared_metada
 - `cargo fmt --all -- --check` and `git diff --check` exit 0.
 - All non-ignored unit tests in `studiofs-meta` covering replication, remote apply, flush, replay, client sessions, allocator, retained trash, and shared metadata pass with nonzero test counts.
 - Any PostgreSQL-backed ignored tests are reported explicitly as environment-gated if a live PostgreSQL service is not running.
+
+### Review follow-up PostgreSQL cases
+
+The 19 cases above and the additional 20 cases below use the same exact-name
+command. Prefix each additional case with `pg_engine::tests::`.
+
+- `baseline_chaos::pg_startup_degraded_mode_serves_local_writes_and_recovers_on_reopen`
+- `inode_allocator::sfs623_pg_allocator_two_fresh_roots_receive_four_unique_namespaces`
+- `inode_allocator::sfs623_pg_allocator_untrustworthy_state_mints_fresh_pair_online`
+- `inode_allocator::sfs623_pg_allocator_invalid_namespace_does_not_commit`
+- `inode_allocator::sfs623_pg_allocator_watermarks_persist_monotonically_across_reopen`
+- `lifecycle::volume_settings_ports_reject_stale_session_token_without_writing`
+- `lifecycle::startup_catch_up_fault_before_page_fetch_reopens_from_original_cursor`
+- `lifecycle::startup_catch_up_fault_after_later_page_fetch_reopens_from_last_committed_page`
+- `lifecycle::startup_catch_up_fault_before_local_commit_reopens_without_partial_page`
+- `lifecycle::startup_catch_up_fault_after_local_commit_reopens_from_committed_page`
+- `lifecycle::startup_catch_up_single_oversized_batch_is_applied_atomically`
+- `lifecycle::startup_catch_up_reports_rebootstrap_below_retained_event_log_floor`
+- `lifecycle::startup_catch_up_reaches_live_at_frozen_target_while_remote_head_advances`
+- `lifecycle::retained_restore_split_batches_self_ack_and_restart_convergence`
+- `remote_apply::test_pg_own_flush_does_not_skip_earlier_foreign_batch`
+- `remote_apply::test_pg_reopen_after_same_dir_concurrent_writes_recovers_without_discover`
+- `remote_apply::test_pg_reopen_after_publish_before_local_persist_recovers_without_discover`
+- `remote_apply::test_pg_reopen_after_claimed_multi_event_batch_preserves_sequence_without_discover`
+- `replication_backlog::hidden_flush_tail_is_republished_in_next_batch_and_acknowledged_after_remount`
+- `volume_protocol::volume_protocol_waiting_update_rechecks_policy_epoch_on_live_postgres`
+
+All 39 exact-name cases passed in one serial run. The final build additionally
+passed `volume_settings_port_cas_conflict_releases_row_lock_before_returning`,
+`volume_settings_port_deadline_bounds_pool_checkout`, and
+`volume_settings_ports_reject_stale_session_token_without_writing` under
+`pg_engine::tests::lifecycle`. The final replay query matched the base branch
+byte-for-byte. The port traits and persisted cursor keys remained byte-identical.
 
 ## Idempotence and Recovery
 
