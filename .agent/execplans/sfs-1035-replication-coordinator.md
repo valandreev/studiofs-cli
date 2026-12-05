@@ -22,6 +22,9 @@ A contributor can verify this outcome by confirming zero `tokio_postgres`, `post
 - [x] (2026-12-05 09:20Z) Milestone 4: Ran full validation suite (`cargo fmt --all -- --check`, `cargo check -p studiofs-meta --all-targets`, `cargo clippy -p studiofs-meta --all-targets -- -D warnings`, 444 focused unit tests + 4 live PostgreSQL integration tests, grep audit for zero PG/SQL imports, `git diff --check`) — all passed.
 - [x] (2026-12-05 09:53Z) Review Remediation (Findings 1–8): Restored lossless `MetaError` <-> `SharedMetadataError` round-trip classification (`UpgradeRequired`, `ProtocolRejected`, `NeedsMigration`, `RepairRequired`, `PayloadObjectFenced`, `RetainedAuthorityRejected`, generic `Storage`, checkpoint/format errors), restored undecodable-policy heartbeat compatibility at epoch 0, restored `RepeatableRead` + `check_volume_read_policy` + exclusion retry in `shared_retained_content_epochs_via_ports`, added `race_cancel` across all 21 `PgSharedMetadataAdapter` port methods, unified `read_head_state` into one query with real freshness counters, delegated `SharedVolumeSettingsPort` CAS & S3 updates to `pg_engine/volume_settings.rs`, restored `ensure_publishable` epoch-check retry budget in `coordinator.rs`, deduplicated client-slot and session SQL, and added round-trip + backend-neutral in-memory tests. Re-validated with `cargo fmt`, `cargo check`, `cargo clippy -- -D warnings`, 25 `shared_metadata` unit tests, 496 `pg_engine` unit tests, and 9 live PostgreSQL integration tests — all passed.
 
+- [x] (2026-12-05) Reproduced both pooled-connection lifecycle findings with focused live PostgreSQL tests before changing production code. Made pooled connection release explicit, unified the adapter and CLI settings transaction, and added coordinator coverage for transient policy-read errors and independent negotiation and publication-fence retries.
+- [x] (2026-12-05) Passed formatting, diff, check, and Clippy gates. The focused `shared_metadata` run passed 27 tests, the `pg_engine` run passed 496 tests with 244 ignored, and exact-name live PostgreSQL runs passed 18 tests, including both regressions and the frozen-target and replay-gap catch-up cases.
+
 ## Surprises & Discoveries
 
 - Observation: `crates/studiofs-meta/src/pg_engine/remote_apply.rs` (3,290 lines) has only three references to `tokio_postgres::Row` (`decode_foreign_batch`, `apply_event_rows`, `decode_event_rows`), and `local_state.rs` and `replication_flush.rs` have zero direct `tokio_postgres` or SQL references.
@@ -36,6 +39,8 @@ A contributor can verify this outcome by confirming zero `tokio_postgres`, `post
   Evidence: Introducing typed `RetainedAuthorityRejection` variants in `PublicationFenceReason::RetainedAuthorityRejected` preserves byte-identical rejection messages and `is_retained_publication_rejection` without weakening `RedactedBackendMessage` redaction.
 - Observation: `VolumeProtocol::decode` returns `MetaError::UpgradeRequired(VolumeProtocolUnknown)` or `MetaError::RepairRequired` on undecodable/inconsistent policy rows; converting those back to `PolicyValidation::Incompatible` in `validate_volume_protocol_via_port` restores `main`'s behavior where background heartbeats stay alive at epoch 0 while publication is refused.
   Evidence: Verified by `shared_metadata::tests::validate_volume_protocol_undecodable_policy_registers_at_epoch_zero` and live PG `client_session_leases_validate_policy_epoch_and_role_capabilities`.
+- Observation: Cancellation after PostgreSQL opened a pooled transaction left the discard count at 0. A stale volume-settings CAS also returned while its transaction still held the settings row lock.
+  Evidence: Both live regression tests failed before the fixes. The pool test observed `left: 0, right: 1`. The CAS test used an independent `FOR UPDATE NOWAIT` probe while the original connection driver could not run, and reported `CAS must finish rolling back before returning a revision conflict`.
 
 ## Decision Log
 
@@ -57,6 +62,15 @@ A contributor can verify this outcome by confirming zero `tokio_postgres`, `post
 - Decision: Check `SharedEventLogPort::read_head_state` in `coordinator::publish_projected_event_batches_via_port` when `events::ensure_publishable` fails, refreshing the session only if the remote policy epoch moved and tracking that separately from the publish-fence retry counter (`attempt`).
   Rationale: Preserves `main`'s behavior of returning `EventNotRepresentable` immediately without forcing a session refresh when the policy epoch is current, and keeps the single publish-fence retry budget intact.
   Date/Author: 2026-12-05 / Antigravity
+- Decision: Return pooled PostgreSQL connections to idle explicitly after a successful command. Discard a checked-out connection when its command future is dropped.
+  Rationale: Adapter cancellation can drop a command while a query or transaction is in flight. The sole production checkout site can release a healthy connection after it receives a successful result.
+  Date/Author: 2026-12-05 / Codex
+- Decision: Share the transaction that opens a publication session between CLI settings updates and the shared-settings adapter. Wait for rollback before returning a revision conflict. Mounted updates retain their managed-session fencing and share the same settings CAS and SQL.
+  Rationale: A revision conflict is a successful port response. PostgreSQL must release its row lock before the connection can return to idle.
+  Date/Author: 2026-12-05 / Codex
+- Decision: Defer `CutoverRefused` detail redaction in `meta_error_to_shared` to the SFS-1034 scope.
+  Rationale: The mapping predates this coordinator extraction. The re-review remediation covers pooled connection lifecycle and focused regression coverage.
+  Date/Author: 2026-12-05 / Codex
 
 ## Outcomes & Retrospective
 
@@ -71,6 +85,8 @@ All SFS-1035 objectives were achieved:
 - Remaining ignored PostgreSQL integration tests (full ignored suite) were intentionally not run per repository policy; 4 representative live-PG smoke tests covering reachability, replay paging, client session leases, and retained trash conflict resolution passed against the local `.env` PostgreSQL instance.
 
 Plan revision note (2026-12-05): Updated `Progress`, `Surprises & Discoveries`, and `Outcomes & Retrospective` after completing Milestones 1–4 and validation.
+
+The re-review run confirmed that cancellation discards the active connection while successful commands still reuse a connection. It also confirmed that a stale CAS releases the PostgreSQL row lock before returning. The in-memory coordinator tests cover transient protocol-read errors, a current policy epoch with zero refreshes, and a moved policy epoch followed by a separate publication-fence retry.
 
 ## Context and Orientation
 
