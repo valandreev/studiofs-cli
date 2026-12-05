@@ -1,0 +1,164 @@
+# Shared Metadata Backend Adapter Guide
+
+> **Status:** SFS-1039. This page describes the module boundary after the
+> PostgreSQL adapter separation (SFS-1034 to SFS-1039). It lists what a
+> future non-PostgreSQL shared metadata backend must implement. PostgreSQL is
+> still the default and only production backend; no Redis/Kvrocks code exists.
+
+Read [ADR 0019](../adr/0019-backend-neutral-shared-metadata-protocol.md) and
+[shared-metadata-protocol.md](./shared-metadata-protocol.md) first. They define
+the per-operation invariants every adapter must keep.
+
+## 1. Layering
+
+Dependency direction is `domain <- ports <- application <- adapters`. Mounted
+foreground metadata operations use local `redb` only and never reach an
+adapter. The `lib.rs` composition root is the only shared code that names
+`pg_engine`.
+
+```mermaid
+flowchart TB
+    subgraph CLI["crates/studiofs (CLI binary)"]
+        admin_cmds["init, discover, destroy, dump/load,<br/>compatibility, upgrade, status"]
+        settings_cmds["trash-days, quota, compression, umeta"]
+        snapshot_cmds["snapshot, smount"]
+        janitor_cmd["janitor"]
+        mount_cmd["mount"]
+    end
+
+    subgraph ROOT["studiofs-meta composition root (lib.rs)"]
+        factories["open_meta_engine_with_options<br/>connect/open_shared_metadata_admin<br/>open_shared_volume_admin_backend<br/>open_remote_snapshot_backend<br/>open_janitor_remote_backend"]
+    end
+
+    subgraph NEUTRAL["backend-neutral (no tokio_postgres, no pg_engine)"]
+        ports["shared_metadata/ports.rs<br/>SharedEventLogPort, SharedCheckpointPort,<br/>SharedSessionPort, SharedFileLockPort, ..."]
+        admin_port["shared_metadata/admin.rs<br/>SharedMetadataAdminBackend"]
+        lifecycle["shared_metadata/lifecycle/*<br/>SharedVolumeAdminBackend,<br/>RemoteSnapshotBackend"]
+        maint["janitor.rs JanitorRemoteBackend<br/>snapshot_ports.rs stores"]
+        app["shared_metadata/replication,<br/>checkpoints, coordination<br/>(coordinator, policies, workers)"]
+        domain["schema, events, snapshot, trash, compat,<br/>version, volume_protocol, client_sessions"]
+        local["redb_engine (local serving view)"]
+    end
+
+    subgraph PG["PostgreSQL adapter"]
+        pg_engine["pg_engine.rs + pg_engine/*.rs<br/>SQL, schema, migrations, triggers,<br/>advisory locks, LISTEN/NOTIFY"]
+        pg_conn["pg_dsn.rs, pg_transport.rs"]
+    end
+
+    subgraph NEXT["future adapter (not implemented)"]
+        kv["kv_engine/* implementing the same traits"]
+    end
+
+    admin_cmds --> factories
+    settings_cmds --> factories
+    snapshot_cmds --> factories
+    janitor_cmd --> factories
+    mount_cmd --> factories
+    factories --> pg_engine
+    factories -.-> kv
+    pg_engine --> ports
+    pg_engine --> admin_port
+    pg_engine --> lifecycle
+    pg_engine --> maint
+    pg_engine --> app
+    pg_engine --> pg_conn
+    kv -.-> ports
+    kv -.-> admin_port
+    kv -.-> lifecycle
+    kv -.-> maint
+    app --> ports
+    app --> domain
+    app --> local
+    ports --> domain
+    admin_port --> domain
+    lifecycle --> domain
+```
+
+## 2. What a new adapter implements
+
+Each row names the backend-neutral trait, where it is declared, and the
+PostgreSQL file that implements it today. A new adapter provides one
+implementation per row. No trait has a default method body, so a missing
+operation fails to compile.
+
+| Concern | Trait (declared in) | PostgreSQL implementation |
+| --- | --- | --- |
+| Volume bootstrap, cutover readiness, policy epoch CAS | `SharedVolumeBootstrapPort` (`shared_metadata/ports.rs`) | `pg_engine/shared_adapter.rs` |
+| Atomic event-batch publication (14-statement budget on PostgreSQL) | `SharedEventLogPort` | `pg_engine/shared_adapter.rs` |
+| Checkpoint publish, lease, replay floor and pruning | `SharedCheckpointPort` | `pg_engine/shared_adapter/checkpoint_port.rs` |
+| Client session leases and fencing tokens | `SharedSessionPort` | `pg_engine/shared_adapter.rs` |
+| Cross-client file locks | `SharedFileLockPort` | `pg_engine/shared_adapter/lock_and_notify_port.rs` |
+| Change notifications (hints only) | `SharedChangeNotificationPort`, `SharedChangeSubscription` | `pg_engine/shared_adapter/lock_and_notify_port.rs` |
+| Allocators and payload upload watermark | `SharedAllocatorPort` | `pg_engine/shared_adapter.rs` |
+| Volume settings CAS | `SharedVolumeSettingsPort` | `pg_engine/shared_adapter.rs` |
+| Recoverable trash authority | `SharedRetainedAuthorityPort` | `pg_engine/shared_adapter.rs` |
+| Global Janitor lock | `SharedJanitorLockPort` | connection-bound advisory lock in `pg_engine/janitor.rs` |
+| CLI admin commands (init, discover, destroy, dump/load, compatibility, upgrade, status) | `SharedMetadataAdminBackend` (`shared_metadata/admin.rs`) | `pg_engine/admin.rs` |
+| `trash-days`, `quota`, `compression`, `umeta` | `SharedVolumeAdminBackend` (`shared_metadata/lifecycle/volume_settings.rs`) | `pg_engine/volume_settings.rs` |
+| Snapshot v2 CLI and mounts | `RemoteSnapshotBackend` (`shared_metadata/lifecycle/snapshot_policy.rs`) plus `SnapshotJobStore`, `SnapshotSourceReader`, `SnapshotPolicyStore`, `SnapshotMountStore`, `SnapshotCleanupStore`, `UploadedFragmentLedger` (`snapshot_ports.rs`) | `pg_engine/snapshot_{jobs,control,policy,mount_leases,cleanup,reachability}.rs` |
+| Destructive Janitor GC | `JanitorRemoteBackend` (`janitor.rs`) | `pg_engine/janitor.rs` |
+| Replicated metadata engine | `MetaEngine` and its capability traits (`engine.rs`) | `pg_engine.rs`, `pg_engine/{engine_core,local_traits,replication_api}.rs` delegating to the `shared_metadata::replication` coordinator |
+| Transport and DSN handling | none (adapter-private) | `pg_dsn.rs`, `pg_transport.rs`, `pg_engine/runtime.rs` |
+| Schema, migrations, server-side fences | none (adapter-private) | `pg_engine/{schema,migrations,startup_schema,sql}.rs` |
+
+A new backend also needs:
+
+- a `MetadataBackend` variant and binding in `schema.rs`. This changes the
+  persisted `FormatInfo` and must follow
+  [persisted-format-compatibility.md](../persisted-format-compatibility.md);
+- a branch in each `lib.rs` factory listed in section 1;
+- its `SharedBackendProfile` (`shared_metadata/capabilities.rs`) and schema
+  components through `compat::shared_schema_components`.
+
+## 3. Boundary gates
+
+- `shared_and_domain_modules_have_no_postgres_dependencies`
+  (`crates/studiofs-meta/tests/pg_engine_test_layout.rs`) scans
+  `shared_metadata/**`, `redb_engine/**`, and the domain modules for
+  `tokio_postgres`, `postgres_types`, `pg_engine::`, `PgMetaEngine`,
+  `PgSnapshotBackend`, `PgJanitorSession`, and `connect_studiofs_postgres`.
+- `coordination_modules_contain_no_postgres_or_sql` and
+  `lifecycle_modules_contain_no_postgres_or_sql`
+  (`shared_metadata/tests.rs`) also reject SQL keywords.
+- `cli_production_code_has_no_postgres_driver_or_adapter_dependency` and
+  `studiofs_binary_keeps_postgres_driver_out_of_production_dependencies`
+  (`crates/studiofs/tests/architecture_vocabulary_test.rs`) keep the CLI on the
+  ports. `tokio-postgres` is only a dev-dependency of `crates/studiofs`, so the
+  compiler also rejects new production use.
+
+## 4. Parity measurements (SFS-1039)
+
+Measured on branch `feature/sfs-1039-finish-postgresql-adapter-separation-and`.
+
+| Measure | Before SFS-1039 (`3911558b`) | After SFS-1039 |
+| --- | --- | --- |
+| PostgreSQL references (`tokio_postgres`, `pg_engine`, `connect_studiofs_postgres`, `ensure_studiofs_database`) in CLI production code | 46 in 7 files | 0 |
+| Inline SQL statements in CLI production code | 26 | 0 |
+| `tokio-postgres` in `crates/studiofs` `[dependencies]` | yes | no (dev-dependency only) |
+| Production lines naming `pg_engine::` in shared/domain modules | 10 in 4 files (`janitor.rs`, `redb_engine/{format,replication,snapshots}.rs`) | 0 |
+| Backend-neutral `shared_metadata` (including `shared_metadata.rs`) | 38 files | 39 files, 20,458 lines |
+| PostgreSQL adapter files in `pg_engine/` (excluding `tests/`) | 36 files | 37 files; 24,781 production lines with `pg_engine.rs`, plus 839 lines in `pg_dsn.rs` and `pg_transport.rs` |
+| Unit tests in `shared_metadata` | 99 | 101 |
+| Tests in `pg_engine` (including `tests/`) | 734 | 740, 250 of them ignored without PostgreSQL |
+
+Behavioral parity evidence for this change is recorded in
+`.agent/execplans/sfs-1039-finish-pg-adapter-separation.md` (Outcomes): the
+live PostgreSQL CLI, destroy, dump/load, snapshot, and Janitor suites pass, and
+no publication, replication, or schema SQL changed, so the 14-statement
+publication budget is unchanged.
+
+## 5. Remaining PostgreSQL-specific surface
+
+These parts stay PostgreSQL-specific by design or wait for a backend that
+needs them:
+
+- The metadata dump format (`studiofs dump`/`load`, dump version 5) stores
+  PostgreSQL schema component revisions and `metadata_state` columns. It is a
+  persisted format, so a second backend needs its own export mapping or a new
+  dump version.
+- `PgMetaEngine` is the replicated engine wrapper. Its replay, flush,
+  checkpoint, and worker policies live in `shared_metadata`, but a new backend
+  currently needs its own engine wrapper around `RedbMetaEngine` and the
+  shared coordinator.
+- Operator text still says "PostgreSQL" in CLI help and messages. Changing it
+  is a CLI surface change and is out of scope.

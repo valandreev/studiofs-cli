@@ -1,5 +1,5 @@
 //! PostgreSQL implementation of the backend-neutral CLI administration port
-//! [`SharedMetadataAdminBackend`] (SFS-1039).
+//! [`crate::shared_metadata::admin::SharedMetadataAdminBackend`] (SFS-1039).
 //!
 //! The SQL text here moved verbatim from `crates/studiofs/src/cli/{init,
 //! discovery,destroy,dump_load}.rs`; statement order and transaction

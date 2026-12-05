@@ -200,9 +200,8 @@ version policy. A backend supplies three atomic primitives through the ports:
 
 Bootstrap import into the local store stays engine-local. Mount does not
 become a mandatory full replay: a local view within the replayable window keeps
-replaying events. The `studiofs upgrade` CLI still calls the PostgreSQL cutover
-functions directly; routing it through `SharedVolumeBootstrapPort` is a
-follow-up.
+replaying events. The `studiofs upgrade` CLI reaches the cutover functions
+through `SharedMetadataAdminBackend` (section 11).
 
 ### 9. Distributed lock leases, fencing, and notification lifecycle (SFS-1037)
 
@@ -336,21 +335,37 @@ Any new backend must implement equivalent atomic guarantees under the port
 contract: payload watermark monotonicity, deletion-fence and GC-queue pruning,
 snapshot pins, and snapshot retention, reachability, and cleanup selection.
 
-SFS-1039 tracks completion of adapter separation. These PostgreSQL-only seams
-remain:
+SFS-1039 completed the adapter separation (section 11).
 
-- The composition-root functions `read_remote_snapshot_format_info` (used by
-  `cli/snapshot.rs`), `open_remote_snapshot_backend`,
-  `open_shared_volume_admin_backend`, and
-  `open_shared_volume_admin_backend_by_dsn` (used by `cli/umeta.rs`) in
-  `studiofs-meta/src/lib.rs`, and `JanitorMetadataSession::open` in
-  `janitor.rs`, dispatch to `pg_engine` directly.
-- `cli/init.rs` provisions a volume with SQL through a `tokio_postgres::Client`,
-  writing the `volumes` and `volume_crypto_keys` rows.
+### 11. CLI administration port and adapter isolation (SFS-1039)
 
-The `lifecycle_modules_contain_no_postgres_or_sql` test scans only
-`shared_metadata/lifecycle.rs` and `shared_metadata/lifecycle/`; it does not
-cover these seams.
+`crates/studiofs-meta/src/shared_metadata/admin.rs` defines
+`SharedMetadataAdminBackend`, an object-safe trait with boxed futures and no
+default bodies. `studiofs init`, `discover`, `destroy`, `dump`, `load`,
+`compatibility`, `upgrade`, and `status` use it for every shared metadata
+operation. The CLI keeps command orchestration, deadlines, prompts, and
+operator messages. `dump` export and `load` restore are single coarse calls
+because the restore must stay one atomic step. Typed `SharedAdminError` values
+carry an operation label and the backend error class code (the SQLSTATE on
+PostgreSQL) but no backend text. `MetaError` values, including
+`UpgradeRequired`, pass through unchanged so callers can still downcast them.
+
+PostgreSQL implements the trait in `pg_engine/admin.rs`. The SQL text, statement
+order, and transaction boundaries moved unchanged from the CLI. The
+composition root `lib.rs` adds `prepare_shared_metadata_dsn`,
+`connect_shared_metadata_admin`, `open_shared_metadata_admin`,
+`validate_restore_schema_revisions`, and `open_janitor_remote_backend`, which
+replaces the PostgreSQL branch in `JanitorMetadataSession::open`.
+
+`lib.rs` is the only shared code that names `pg_engine`. `pg_engine/`,
+`pg_dsn.rs`, and `pg_transport.rs` hold the PostgreSQL adapter.
+`tokio-postgres` is a dev-dependency of `crates/studiofs` only. The gates
+`shared_and_domain_modules_have_no_postgres_dependencies` (in
+`pg_engine_test_layout.rs`) and
+`cli_production_code_has_no_postgres_driver_or_adapter_dependency` (in
+`architecture_vocabulary_test.rs`) enforce this boundary.
+[backend-adapter-guide.md](../architecture/backend-adapter-guide.md) lists the
+traits and files a new backend must implement.
 
 ## Consequences
 

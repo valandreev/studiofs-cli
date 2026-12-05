@@ -2,7 +2,7 @@
 //!
 //! `studiofs init`, `discover`, `destroy`, `dump`, `load`, `compatibility`,
 //! `upgrade`, and `status` reach shared metadata only through
-//! [`SharedMetadataAdminBackend`]. The CLI keeps the command orchestration
+//! `SharedMetadataAdminBackend`. The CLI keeps the command orchestration
 //! (ordering, prompts, deadlines, operator messages); an adapter supplies the
 //! storage primitives. PostgreSQL implements the trait in `pg_engine/admin.rs`,
 //! and `crate::connect_shared_metadata_admin` / `crate::open_shared_metadata_admin`
