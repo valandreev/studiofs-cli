@@ -36,6 +36,7 @@ struct InMemoryState {
     checkpoint_encoding: Option<CheckpointEncoding>,
     snapshot_source_floor: Option<i64>,
     prune_floor: i64,
+    total_pruned_rows: u64,
     next_seq_id: i64,
     next_client_slot: u64,
     next_namespace: u32,
@@ -609,6 +610,10 @@ impl SharedCheckpointPort for InMemorySharedMetadataAdapter {
                 checkpoint_version: guard.checkpoint_version,
                 publication_generation: guard.checkpoint_generation,
                 head_version: guard.head_version,
+                total_event_payload_bytes: request.total_event_payload_bytes,
+                checkpoint_total_event_bytes: request.total_event_payload_bytes,
+                checkpoint_age_ms: 0,
+                format_info_present: true,
             })
         })
     }
@@ -617,7 +622,7 @@ impl SharedCheckpointPort for InMemorySharedMetadataAdapter {
         &'a self,
         request: &'a EventLogPruneRequest,
         ctx: &'a RemoteCallContext,
-    ) -> SharedMetadataFuture<'a, EventLogPruneResponse> {
+    ) -> SharedMetadataFuture<'a, Option<EventLogPruneResponse>> {
         Box::pin(async move {
             ctx.check("prune_event_log")?;
             self.profile.require(
@@ -656,6 +661,9 @@ impl SharedCheckpointPort for InMemorySharedMetadataAdapter {
                     ),
                 });
             }
+            if guard.prune_floor >= safe_target_floor {
+                return Ok(None);
+            }
 
             let eligible = guard
                 .events
@@ -680,12 +688,15 @@ impl SharedCheckpointPort for InMemorySharedMetadataAdapter {
             } else {
                 safe_target_floor
             };
-            Ok(EventLogPruneResponse {
-                pruned_rows: (before - guard.events.len()) as u64,
+            let pruned_rows = (before - guard.events.len()) as u64;
+            guard.total_pruned_rows += pruned_rows;
+            Ok(Some(EventLogPruneResponse {
+                pruned_rows,
+                total_pruned_rows: guard.total_pruned_rows,
                 new_prune_floor: guard.prune_floor,
                 safe_target_floor,
                 more_remaining,
-            })
+            }))
         })
     }
 }
@@ -1531,7 +1542,7 @@ async fn in_memory_stub_exercises_all_shared_metadata_ports() {
         head_version: 2,
         checkpoint_version: 2,
         total_event_payload_bytes: 0,
-        checkpoint_bytes: vec![],
+        checkpoint_bytes: std::sync::Arc::new(vec![]),
         checkpoint_sha256: [0; 32],
         format_info_bytes: vec![],
         encoding: CheckpointEncoding {
@@ -1577,7 +1588,8 @@ async fn in_memory_stub_exercises_all_shared_metadata_ports() {
     let first = adapter
         .prune_event_log(&prune, &ctx)
         .await
-        .expect("prune first batch");
+        .expect("prune first batch")
+        .expect("eligible batches");
     assert_eq!(first.safe_target_floor, 2);
     assert_eq!(first.new_prune_floor, 1);
     assert!(first.more_remaining);
@@ -1599,7 +1611,8 @@ async fn in_memory_stub_exercises_all_shared_metadata_ports() {
     let last = adapter
         .prune_event_log(&prune, &ctx)
         .await
-        .expect("prune last batch");
+        .expect("prune last batch")
+        .expect("eligible batch");
     assert_eq!(last.new_prune_floor, 2);
     assert!(!last.more_remaining);
 
@@ -2433,4 +2446,552 @@ fn apply_shared_s3_format_info_updates_local_and_notifies_observer() {
         *observed.lock().expect("lock"),
         vec![("new-ak".to_owned(), "new-sk".to_owned())]
     );
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1036: backend-neutral checkpoint generation, pruning, and recovery.
+// ---------------------------------------------------------------------------
+
+mod checkpoint_state_machine {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::shared_metadata::checkpoints::generation::{
+        CheckpointGeneration, publish_checkpoint_fenced, run_under_checkpoint_lease,
+    };
+    use crate::shared_metadata::checkpoints::pruning::{
+        UNKNOWN_MAINTENANCE_EPOCH, prune_event_log_fenced,
+    };
+    use crate::shared_metadata::replication::sessions::{ManagedSessionLease, SessionOwner};
+
+    fn ctx() -> RemoteCallContext {
+        RemoteCallContext::with_timeout(Duration::from_secs(5), CancellationToken::new())
+    }
+
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        futures::executor::block_on(future)
+    }
+
+    fn current_epoch(adapter: &InMemorySharedMetadataAdapter) -> u64 {
+        adapter
+            .state
+            .lock()
+            .expect("state lock")
+            .policy
+            .as_ref()
+            .expect("policy")
+            .epoch
+    }
+
+    /// Registers a session and wraps it as the managed lease the coordinators use.
+    fn managed_session(adapter: &InMemorySharedMetadataAdapter) -> ManagedSessionLease {
+        let owner = SessionOwner::new();
+        let epoch = current_epoch(adapter);
+        let lease = block_on(adapter.register_session(
+            &SessionRegistrationRequest {
+                volume_id: 1,
+                session_id: owner.uuid(),
+                owner: owner.owner().to_owned(),
+                build: "0.2.6".to_owned(),
+                capabilities: SessionCapabilities {
+                    volume_format_min: 7,
+                    volume_format_max: 7,
+                    write_requirement_max: 1,
+                    read: vec![],
+                    write: vec![],
+                    maintain: vec![],
+                },
+                policy_epoch: epoch,
+                ttl: Duration::from_secs(60),
+            },
+            &ctx(),
+        ))
+        .expect("register session");
+        let epoch = i64::try_from(epoch).expect("epoch");
+        ManagedSessionLease::from_parts(
+            owner,
+            lease,
+            epoch,
+            Arc::new(VolumeProtocol::baseline()),
+            epoch,
+        )
+    }
+
+    /// Re-reads the backend's current token for `stale`, as a forced refresh would.
+    fn refreshed(
+        adapter: &InMemorySharedMetadataAdapter,
+        stale: &ManagedSessionLease,
+    ) -> ManagedSessionLease {
+        let token = adapter
+            .state
+            .lock()
+            .expect("state lock")
+            .sessions
+            .get(&stale.owner().uuid())
+            .expect("session")
+            .0
+            .fencing_token;
+        let mut lease = stale.port_lease().clone();
+        lease.fencing_token = token;
+        ManagedSessionLease::from_parts(
+            stale.owner().clone(),
+            lease,
+            stale.validated_epoch(),
+            Arc::new(stale.protocol().clone()),
+            stale.validated_epoch(),
+        )
+    }
+
+    fn bump_session_token(adapter: &InMemorySharedMetadataAdapter, session: &ManagedSessionLease) {
+        adapter
+            .state
+            .lock()
+            .expect("state lock")
+            .sessions
+            .get_mut(&session.owner().uuid())
+            .expect("session")
+            .0
+            .fencing_token += 1;
+    }
+
+    fn publish_batches(
+        adapter: &InMemorySharedMetadataAdapter,
+        session: &ManagedSessionLease,
+        count: usize,
+    ) {
+        let event = MetaEvent::SetVolumeSettings {
+            settings: VolumeSettings::default(),
+        };
+        let payload = encode_event(&event).expect("encode event");
+        for _ in 0..count {
+            block_on(
+                adapter.publish_event_batch(
+                    &PublishEventBatchRequest {
+                        volume_id: 1,
+                        client_id: "client-slot:1".to_owned(),
+                        client_timestamp_ms: 1,
+                        fence: session
+                            .to_publication_fence(crate::version::SHARED_VOLUME_FORMAT.current, 1)
+                            .expect("fence"),
+                        batches: vec![EncodedEventBatch {
+                            payload_bytes: payload.len() as i64,
+                            events: vec![EncodedEvent {
+                                event: event.clone(),
+                                payload: payload.clone(),
+                            }],
+                        }],
+                        retained_publication_digest: None,
+                        payload_watermark: None,
+                    },
+                    &ctx(),
+                ),
+            )
+            .expect("publish batch");
+        }
+    }
+
+    fn checkpoint_request(
+        version: i64,
+        lease: &LeaseToken,
+        fence: PublicationFence,
+    ) -> CheckpointPublishRequest {
+        CheckpointPublishRequest {
+            volume_id: 1,
+            metadata_format_version: crate::version::SHARED_VOLUME_FORMAT.current,
+            head_version: version,
+            checkpoint_version: version,
+            total_event_payload_bytes: 0,
+            checkpoint_bytes: Arc::new(vec![1, 2, 3]),
+            checkpoint_sha256: [0; 32],
+            format_info_bytes: Vec::new(),
+            encoding: CheckpointEncoding {
+                format: 4,
+                schema: 1,
+            },
+            fence,
+            lease: lease.clone(),
+        }
+    }
+
+    /// Runs one full generation attempt for `owner` at `version`.
+    fn generate(
+        adapter: &Arc<InMemorySharedMetadataAdapter>,
+        session: &ManagedSessionLease,
+        owner: &str,
+        version: i64,
+        refreshes: &std::cell::Cell<u32>,
+    ) -> SharedMetadataResult<CheckpointGeneration<Option<CheckpointPublishResponse>>> {
+        run_under_checkpoint_lease(
+            || {
+                block_on(adapter.claim_checkpoint_lease(1, owner, Duration::from_secs(60), &ctx()))
+                    .map_err(SharedMetadataError::into_meta_error)
+            },
+            |lease: &LeaseToken| {
+                publish_checkpoint_fenced(
+                    Arc::clone(adapter) as Arc<dyn SharedCheckpointPort>,
+                    |fence| checkpoint_request(version, lease, fence),
+                    Duration::from_secs(5),
+                    || Ok(session.clone()),
+                    |stale| {
+                        refreshes.set(refreshes.get() + 1);
+                        Ok(refreshed(adapter, stale))
+                    },
+                    block_on,
+                )
+            },
+            |lease| {
+                block_on(adapter.release_checkpoint_lease(1, lease, &ctx()))
+                    .map_err(SharedMetadataError::into_meta_error)
+            },
+            || false,
+        )
+        .map_err(|error| SharedMetadataError::Integrity {
+            operation: "generate",
+            detail: RedactedBackendMessage::new(error.to_string()),
+        })
+    }
+
+    #[test]
+    fn checkpoint_generation_is_single_flight_and_never_reports_a_superseded_cut_as_published() {
+        let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+            SharedBackendProfile::postgres_baseline(),
+        ));
+        let session = managed_session(&adapter);
+        publish_batches(&adapter, &session, 3);
+        let refreshes = std::cell::Cell::new(0);
+
+        // A live lease held by another owner defers generation without building.
+        let other =
+            block_on(adapter.claim_checkpoint_lease(1, "other", Duration::from_secs(60), &ctx()))
+                .expect("claim")
+                .expect("free lease");
+        assert_eq!(
+            generate(&adapter, &session, "writer", 3, &refreshes).expect("contention"),
+            CheckpointGeneration::LeaseHeld
+        );
+        block_on(adapter.release_checkpoint_lease(1, &other, &ctx())).expect("release");
+
+        let published = generate(&adapter, &session, "writer", 3, &refreshes).expect("publish");
+        let CheckpointGeneration::Ran(Some(response)) = published else {
+            panic!("expected a published checkpoint, got {published:?}");
+        };
+        assert_eq!(response.checkpoint_version, 3);
+        assert_eq!(response.publication_generation, 1);
+
+        // The same cut again is superseded: no success and no new generation.
+        assert_eq!(
+            generate(&adapter, &session, "writer", 3, &refreshes).expect("superseded"),
+            CheckpointGeneration::Ran(None)
+        );
+        assert_eq!(
+            adapter.state.lock().expect("state").checkpoint_generation,
+            1
+        );
+        assert!(
+            adapter
+                .state
+                .lock()
+                .expect("state")
+                .checkpoint_lease
+                .is_none()
+        );
+        assert_eq!(refreshes.get(), 0);
+    }
+
+    #[test]
+    fn fenced_checkpoint_publication_refreshes_the_session_exactly_once() {
+        let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+            SharedBackendProfile::postgres_baseline(),
+        ));
+        let session = managed_session(&adapter);
+        publish_batches(&adapter, &session, 2);
+
+        // The cached lease lost its token; one refresh recovers it.
+        bump_session_token(&adapter, &session);
+        let refreshes = std::cell::Cell::new(0);
+        let outcome = generate(&adapter, &session, "writer", 2, &refreshes).expect("publish");
+        assert!(matches!(outcome, CheckpointGeneration::Ran(Some(_))));
+        assert_eq!(refreshes.get(), 1);
+
+        // A refresh that cannot restore authority fails after exactly one retry.
+        publish_batches(&adapter, &refreshed(&adapter, &session), 1);
+        let lease =
+            block_on(adapter.claim_checkpoint_lease(1, "writer", Duration::from_secs(60), &ctx()))
+                .expect("claim")
+                .expect("lease");
+        let refreshes = std::cell::Cell::new(0);
+        let error = publish_checkpoint_fenced(
+            Arc::clone(&adapter) as Arc<dyn SharedCheckpointPort>,
+            |fence| checkpoint_request(3, &lease, fence),
+            Duration::from_secs(5),
+            || Ok(session.clone()),
+            |stale| {
+                refreshes.set(refreshes.get() + 1);
+                Ok(stale.clone())
+            },
+            block_on,
+        )
+        .expect_err("stale authority must not publish");
+        assert!(
+            error
+                .to_string()
+                .contains("publication client session is inactive"),
+            "{error}"
+        );
+        assert_eq!(refreshes.get(), 1);
+        assert_eq!(adapter.state.lock().expect("state").checkpoint_version, 2);
+    }
+
+    #[test]
+    fn expired_checkpoint_lease_publication_is_a_coordination_miss() {
+        let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+            SharedBackendProfile::postgres_baseline(),
+        ));
+        let session = managed_session(&adapter);
+        publish_batches(&adapter, &session, 1);
+        let mut lease =
+            block_on(adapter.claim_checkpoint_lease(1, "writer", Duration::from_secs(60), &ctx()))
+                .expect("claim")
+                .expect("lease");
+        lease.fencing_token -= 1;
+        let outcome = publish_checkpoint_fenced(
+            Arc::clone(&adapter) as Arc<dyn SharedCheckpointPort>,
+            |fence| checkpoint_request(1, &lease, fence),
+            Duration::from_secs(5),
+            || Ok(session.clone()),
+            |_| panic!("lease loss is not a session fence"),
+            block_on,
+        )
+        .expect("lease loss is not an error");
+        assert_eq!(outcome, None);
+        assert_eq!(
+            adapter.state.lock().expect("state").checkpoint_generation,
+            0
+        );
+    }
+
+    /// Publishes a checkpoint at the current head through the shared state machine.
+    fn checkpoint_at_head(
+        adapter: &Arc<InMemorySharedMetadataAdapter>,
+        session: &ManagedSessionLease,
+    ) {
+        let head = adapter.state.lock().expect("state").head_version;
+        let outcome = generate(adapter, session, "writer", head, &std::cell::Cell::new(0))
+            .expect("checkpoint");
+        assert!(matches!(outcome, CheckpointGeneration::Ran(Some(_))));
+    }
+
+    #[test]
+    fn prune_between_head_read_and_page_read_surfaces_rebootstrap_not_a_short_page() {
+        let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+            SharedBackendProfile::postgres_baseline(),
+        ));
+        let session = managed_session(&adapter);
+        publish_batches(&adapter, &session, 4);
+
+        // A replay reader freezes its target, then a peer checkpoints and prunes.
+        let target = block_on(adapter.read_head_state(1, &ctx()))
+            .expect("head")
+            .head_version;
+        checkpoint_at_head(&adapter, &session);
+        let epoch = AtomicU64::new(UNKNOWN_MAINTENANCE_EPOCH);
+        let pruned = block_on(prune_event_log_fenced(
+            adapter.as_ref(),
+            adapter.as_ref(),
+            1,
+            16,
+            &ClientCapabilities::current(),
+            &epoch,
+            &ctx(),
+        ))
+        .expect("prune")
+        .expect("eligible");
+        assert_eq!(pruned.new_prune_floor, 4);
+        assert_eq!(pruned.total_pruned_rows, 4);
+        assert_eq!(epoch.load(Ordering::Acquire), current_epoch(&adapter));
+
+        // The reader's cursor is now below the floor: typed rebootstrap, no rows.
+        let error = block_on(adapter.read_event_page(
+            &ReplayPageRequest {
+                volume_id: 1,
+                after_version: 1,
+                target_version: target,
+                max_batches: 16,
+                max_response_bytes: 1 << 20,
+            },
+            &ctx(),
+        ))
+        .expect_err("pruned history must not replay");
+        assert!(matches!(
+            error,
+            SharedMetadataError::RebootstrapRequired {
+                local_version: 1,
+                retained_floor: 4,
+                checkpoint_version: 4,
+                ..
+            }
+        ));
+        assert!(matches!(
+            crate::shared_metadata::replication::coordinator::validate_replay_cursor_against_floor(
+                "shared", 1, 4, 4, target,
+            ),
+            Err(crate::engine::MetaError::RebootstrapRequired { .. })
+        ));
+
+        // Nothing is left to prune: no fabricated progress.
+        assert_eq!(
+            block_on(prune_event_log_fenced(
+                adapter.as_ref(),
+                adapter.as_ref(),
+                1,
+                16,
+                &ClientCapabilities::current(),
+                &epoch,
+                &ctx(),
+            ))
+            .expect("idle prune"),
+            None
+        );
+    }
+
+    #[test]
+    fn prune_respects_retained_snapshot_sources_and_partial_steps() {
+        let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+            SharedBackendProfile::postgres_baseline(),
+        ));
+        let session = managed_session(&adapter);
+        publish_batches(&adapter, &session, 5);
+        checkpoint_at_head(&adapter, &session);
+        adapter.state.lock().expect("state").snapshot_source_floor = Some(3);
+        let epoch = AtomicU64::new(UNKNOWN_MAINTENANCE_EPOCH);
+        let prune = |max_batches| {
+            block_on(prune_event_log_fenced(
+                adapter.as_ref(),
+                adapter.as_ref(),
+                1,
+                max_batches,
+                &ClientCapabilities::current(),
+                &epoch,
+                &ctx(),
+            ))
+        };
+
+        let first = prune(2).expect("first step").expect("eligible");
+        assert_eq!(first.safe_target_floor, 3);
+        assert_eq!(first.new_prune_floor, 2);
+        assert!(first.more_remaining);
+        let second = prune(2).expect("second step").expect("eligible");
+        assert_eq!(second.new_prune_floor, 3);
+        assert!(!second.more_remaining);
+        assert_eq!(
+            prune(2).expect("retained source blocks further pruning"),
+            None
+        );
+
+        // The snapshot-retained batches stay replayable from the floor.
+        let page = block_on(adapter.read_event_page(
+            &ReplayPageRequest {
+                volume_id: 1,
+                after_version: 3,
+                target_version: 5,
+                max_batches: 16,
+                max_response_bytes: 1 << 20,
+            },
+            &ctx(),
+        ))
+        .expect("retained tail replays");
+        assert_eq!(page.first_batch_version, Some(4));
+        assert_eq!(page.last_batch_version, Some(5));
+    }
+
+    #[test]
+    fn stale_maintenance_epoch_refreshes_once_and_refusals_delete_nothing() {
+        let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+            SharedBackendProfile::postgres_baseline(),
+        ));
+        let session = managed_session(&adapter);
+        publish_batches(&adapter, &session, 2);
+        checkpoint_at_head(&adapter, &session);
+        let current = current_epoch(&adapter);
+
+        // A cached epoch from before a cutover is refreshed once, then succeeds.
+        let epoch = AtomicU64::new(current - 1);
+        let pruned = block_on(prune_event_log_fenced(
+            adapter.as_ref(),
+            adapter.as_ref(),
+            1,
+            16,
+            &ClientCapabilities::current(),
+            &epoch,
+            &ctx(),
+        ))
+        .expect("refreshed fence")
+        .expect("eligible");
+        assert_eq!(pruned.new_prune_floor, 2);
+        assert_eq!(epoch.load(Ordering::Acquire), current);
+
+        // A policy requiring a capability this actor lacks refuses pruning.
+        publish_batches(&adapter, &session, 2);
+        checkpoint_at_head(&adapter, &session);
+        adapter
+            .state
+            .lock()
+            .expect("state")
+            .policy
+            .as_mut()
+            .expect("policy")
+            .requirements
+            .maintain
+            .insert("future_gc_v9".to_owned());
+        let events_before = adapter.state.lock().expect("state").events.len();
+        let error = block_on(prune_event_log_fenced(
+            adapter.as_ref(),
+            adapter.as_ref(),
+            1,
+            16,
+            &ClientCapabilities::current(),
+            &epoch,
+            &ctx(),
+        ))
+        .expect_err("missing capability must refuse");
+        assert!(matches!(
+            error,
+            SharedMetadataError::MaintenanceFenced(
+                MaintenanceFenceReason::CapabilityMissing { .. }
+            )
+        ));
+        let state = adapter.state.lock().expect("state");
+        assert_eq!(state.events.len(), events_before);
+        assert_eq!(state.prune_floor, 2);
+    }
+
+    #[test]
+    fn backend_without_maintenance_fencing_fails_closed() {
+        let profile = SharedBackendProfile::new(
+            "partial",
+            SharedBackendPrimitive::ALL_REQUIRED_FOR_RW
+                .into_iter()
+                .filter(|primitive| {
+                    *primitive != SharedBackendPrimitive::ServerSideMaintenanceFencing
+                }),
+        );
+        let adapter = InMemorySharedMetadataAdapter::new(profile);
+        adapter.state.lock().expect("state").policy = Some(VolumeProtocol::baseline());
+        let epoch = AtomicU64::new(UNKNOWN_MAINTENANCE_EPOCH);
+        let error = block_on(prune_event_log_fenced(
+            &adapter,
+            &adapter,
+            1,
+            16,
+            &ClientCapabilities::current(),
+            &epoch,
+            &ctx(),
+        ))
+        .expect_err("unsupported primitive");
+        assert!(matches!(
+            error,
+            SharedMetadataError::UnsupportedCapability { .. }
+        ));
+    }
 }
