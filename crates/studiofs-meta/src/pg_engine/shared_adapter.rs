@@ -1086,12 +1086,22 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                             let obs = checkpoint_freshness_observation_from_row(&row)?;
                             let format_version =
                                 row.get::<_, Option<i16>>("metadata_format_version");
-                            let policy = super::volume_protocol::decode_volume_policy(
-                                format_version,
-                                row.get("policy_epoch"),
-                                row.get("write_requirement"),
-                                row.get("policy_requirements"),
-                            )?;
+                            let policy_epoch: Option<i64> = row.get("policy_epoch");
+                            let policy_requirements: Option<&str> = row.get("policy_requirements");
+                            // A missing volume_protocol row reports no policy, as
+                            // read_volume_protocol does; a partial row still fails.
+                            let policy = if policy_epoch.is_none() && policy_requirements.is_none()
+                            {
+                                crate::check_pg_volume_format(format_version)?;
+                                None
+                            } else {
+                                Some(super::volume_protocol::decode_volume_policy(
+                                    format_version,
+                                    policy_epoch,
+                                    row.get("write_requirement"),
+                                    policy_requirements,
+                                )?)
+                            };
                             let event_log_prune_floor: i64 = row.get("event_log_prune_floor");
                             let publication_state: String = row.get("checkpoint_publication_state");
                             let checkpoint_version: i64 = row.get("compatible_checkpoint_version");
@@ -1116,7 +1126,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                                 .unwrap_or(i64::MAX),
                                 checkpoint_age_ms: i64::try_from(obs.checkpoint_age.as_millis())
                                     .unwrap_or(i64::MAX),
-                                policy: Some(policy),
+                                policy,
                             })
                         })
                     },
