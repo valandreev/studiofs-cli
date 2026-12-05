@@ -50,6 +50,8 @@ PostgreSQL remains the default and only production backend. Persisted formats, t
 
 ## Decision Log
 
+- 2026-12-06 (PR #1123 re-review P1): a build without the `postgres` feature that opens an unclean PostgreSQL cache must still record the local graph-repair marker before returning `PostgresSupportDisabled`. The writable open already ran redb auto-repair, so a later PostgreSQL-enabled open would see a clean file and trust stale local state. `mark_unclean_pg_local_graph` now uses only the neutral `local_state` counters and runs in both builds; regression test `postgres_disabled_build_marks_unclean_postgres_cache_before_refusing` was red before the fix.
+
 - Decision: Add one object-safe trait, `SharedMetadataAdminBackend`, with boxed futures and no default method bodies, instead of one trait per command.
   Rationale: matches the SFS-1038 `SharedVolumeAdminBackend` pattern and ADR 0019 §3–§4, keeps one connection per CLI step, and gives a third backend one file to implement.
   Date/Author: 2026-12-05 / Claude

@@ -125,7 +125,7 @@ use crate::shared_metadata::replication::local_state::{
 pub(crate) use crate::shared_metadata::replication::local_state::{
     LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, LOCAL_PG_NAMESPACE_VERSION_COUNTER,
     LOCAL_PG_PUBLICATION_FENCE_COUNTER, LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER,
-    LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER, local_graph_survives_unclean_shutdown,
+    LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER,
 };
 pub use crate::shared_metadata::replication::local_state::{
     LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER, LOCAL_PG_VERSION_COUNTER,

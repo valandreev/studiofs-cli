@@ -620,10 +620,15 @@ pub fn open_meta_engine_with_options(
                 let info = redb.get_format_info()?;
                 ensure_supported_format_version(&info)?;
                 match info.metadata.backend {
-                    #[cfg(feature = "postgres")]
-                    MetadataBackend::Postgres => mark_unclean_pg_local_graph(&redb)?,
-                    #[cfg(not(feature = "postgres"))]
-                    MetadataBackend::Postgres => return Err(MetaError::PostgresSupportDisabled),
+                    // The writable open above already ran redb auto-repair, so
+                    // the next open sees a clean file. Record the graph-repair
+                    // decision now, even in a build that then refuses the
+                    // PostgreSQL backend, or it is lost for later clients.
+                    MetadataBackend::Postgres => {
+                        mark_unclean_pg_local_graph(&redb)?;
+                        #[cfg(not(feature = "postgres"))]
+                        return Err(MetaError::PostgresSupportDisabled);
+                    }
                     MetadataBackend::RedbLocal => {}
                 }
                 info
@@ -664,15 +669,19 @@ pub fn open_meta_engine_with_options(
 /// history and serves (and later flushes) its unpublished journal like a clean
 /// reopen. Otherwise the image may predate published local events, and repair
 /// rebuilds it from PostgreSQL before any local authority is trusted.
-#[cfg(feature = "postgres")]
 fn mark_unclean_pg_local_graph(redb: &RedbMetaEngine) -> MetaResult<()> {
-    if pg_engine::local_graph_survives_unclean_shutdown(redb)? {
+    use shared_metadata::replication::local_state::{
+        LOCAL_PG_NAMESPACE_VERSION_COUNTER, LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER,
+        LOCAL_PG_VERSION_COUNTER, local_graph_survives_unclean_shutdown,
+    };
+
+    if local_graph_survives_unclean_shutdown(redb)? {
         tracing::info!("redb recovered a fenced local graph; keeping local authority");
         return Ok(());
     }
-    redb.set_counter(pg_engine::LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER, 1)?;
-    redb.set_counter(pg_engine::LOCAL_PG_VERSION_COUNTER, 0)?;
-    redb.set_counter(pg_engine::LOCAL_PG_NAMESPACE_VERSION_COUNTER, 0)?;
+    redb.set_counter(LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER, 1)?;
+    redb.set_counter(LOCAL_PG_VERSION_COUNTER, 0)?;
+    redb.set_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER, 0)?;
     Ok(())
 }
 
@@ -722,6 +731,55 @@ mod tests {
                 MetaError::PostgresSupportDisabled
             ))
         ));
+    }
+
+    /// An unclean PostgreSQL cache opened by a build without PostgreSQL
+    /// support must still record the graph-repair marker before refusing:
+    /// the writable open already ran redb auto-repair, so the next
+    /// PostgreSQL-enabled open sees a clean file and cannot classify it again.
+    #[test]
+    #[cfg(not(feature = "postgres"))]
+    fn postgres_disabled_build_marks_unclean_postgres_cache_before_refusing() {
+        use crate::shared_metadata::replication::local_state::LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER;
+
+        let dir = studiofs_test_support::workspace_target_tempdir("postgres-disabled-unclean-");
+        let path = dir.path().join("meta.db");
+        let mut format = contract_harness::contract_format_info("postgres-disabled-unclean");
+        format.metadata.backend = MetadataBackend::Postgres;
+        format.metadata.postgres = Some(schema::PostgresConfig {
+            url: "not-loggable".into(),
+            volume_id: 1,
+        });
+        {
+            let local = RedbMetaEngine::open(&path).unwrap();
+            local.set_format_info(&format).unwrap();
+            local.set_counter(LOCAL_PG_VERSION_COUNTER, 42).unwrap();
+            local
+                .set_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER, 41)
+                .unwrap();
+            local.prepare_for_close().unwrap();
+        }
+        studiofs_test_support::mark_redb_repair_required(&path).unwrap();
+
+        assert!(matches!(
+            open_meta_engine(&path),
+            Err(MetaError::PostgresSupportDisabled)
+        ));
+
+        let reopened = RedbMetaEngine::open(&path).unwrap();
+        assert_eq!(
+            (
+                reopened
+                    .get_counter(LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER)
+                    .unwrap(),
+                reopened.get_counter(LOCAL_PG_VERSION_COUNTER).unwrap(),
+                reopened
+                    .get_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER)
+                    .unwrap(),
+            ),
+            (1, 0, 0),
+            "the unfenced unclean image must stay marked for PostgreSQL graph repair"
+        );
     }
 
     #[test]
