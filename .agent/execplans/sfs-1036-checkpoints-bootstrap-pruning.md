@@ -23,6 +23,7 @@ A contributor can see it working three ways. First, the backend-neutral unit tes
 - [x] (2026-12-05) Milestone 3: backend-neutral prune decisions and a maintenance-fenced prune driver; PostgreSQL implements `prune_event_log`.
 - [x] (2026-12-05) Milestone 4: backend-neutral volume version policy decisions (maintenance evaluation, cutover readiness gate, epoch advance, update CAS).
 - [x] (2026-12-05) Milestone 5: documentation of the atomicity and fencing contract, validation, PR.
+- [x] (2026-12-05) Review round 2 (PR #1120): moved the startup bootstrap decisions into `checkpoints::bootstrap`; replaced the misnamed race test and added a bounded stale-epoch retry test and a live PostgreSQL replay-reader lock test; gave each prune remote call its own deadline; restored the quiet idle prune for a volume without a policy row; limited the missed-turn mapping to the checkpoint lease; removed duplicate helpers; added the ADR 0019 section. The CLI cutover rewiring is descoped (see Decision Log).
 
 ## Surprises & Discoveries
 
@@ -51,6 +52,17 @@ A contributor can see it working three ways. First, the backend-neutral unit tes
 - Decision: Keep the CLI `studiofs upgrade` cutover calls on the public PostgreSQL functions. Only the backend-neutral decisions move into `checkpoints::volume_policy`.
   Rationale: the CLI connects with a one-shot client and accepts an optional expected epoch, while the port requires one. Rewiring the CLI is not needed to make the policy decisions reusable.
   Date/Author: 2026-12-05 / Claude
+- Decision: Review round 2 keeps the CLI descope. Routing `studiofs upgrade` through `SharedVolumeBootstrapPort` needs a public constructor for `PgSharedMetadataAdapter` from a CLI DSN (pool, TLS, bound volume), which is new public API, not a small change. A follow-up issue owns it.
+  Date/Author: 2026-12-05 / Claude
+- Decision: The startup checkpoint decisions (`should_download_startup_checkpoint` and the post-download recheck with the replay start version) live in `checkpoints::bootstrap` as pure functions. PostgreSQL calls them; the redb import stays engine-local. Behavior is unchanged.
+  Date/Author: 2026-12-05 / Claude
+- Decision: When the volume has no policy row, the prune driver still sends the request with the unknown-epoch sentinel and does not cache it. The backend answers its cheap "nothing to prune" check first, as `main` did, so an idle tick returns `None` quietly; when something is eligible, the backend fence refuses with `ProtocolRejected(Missing)` and nothing is deleted.
+  Rationale: restores `main`'s quiet background tick while keeping deletion fail-closed.
+  Date/Author: 2026-12-05 / Claude
+- Decision: `prune_event_log_fenced` takes a context factory, so each of up to four remote calls (policy read, prune, re-read, retry) gets its own full deadline, as the single prune transaction did on `main`.
+  Date/Author: 2026-12-05 / Claude
+- Decision: `publish_checkpoint_fenced` maps only `LeaseLost { lease_kind: "checkpoint" }` to a missed turn; a lost client session lease propagates.
+  Date/Author: 2026-12-05 / Claude
 - Decision: `CheckpointPublishRequest::checkpoint_bytes` becomes `Arc<Vec<u8>>`, `EventLogPruneResponse` gains `total_pruned_rows`, and the checkpoint upsert `RETURNING` list gains a trailing `checkpoint_generation` column.
   Rationale: the PostgreSQL port closure needs an owned request, and a shared payload makes that clone cheap and the session retry allocation-free. The pruned-rows total and generation were already reported by the engine; the persisted format and schema are unchanged.
   Date/Author: 2026-12-05 / Claude
@@ -62,9 +74,11 @@ A contributor can see it working three ways. First, the backend-neutral unit tes
 
 All five milestones are complete. The checkpoint state machine (freshness, generation, selection, pruning, volume policy) lives in `shared_metadata/checkpoints/` with no SQL, and the PostgreSQL engine reaches storage through `SharedCheckpointPort` and `SharedVolumeBootstrapPort`. Persisted PostgreSQL formats and schema are byte-identical; only a `RETURNING` column was added to the upsert.
 
-Seven new backend-neutral tests against the in-memory adapter cover single-flight generation and superseded publication, the one-refresh session fence, lease loss, a prune between a head read and a page read (typed `RebootstrapRequired`, no short page), retained Snapshot v2 sources with partial prune steps, stale maintenance epoch refresh and capability refusal, and fail-closed backends without maintenance fencing. The PostgreSQL ignored suites for pruning, volume protocol, paging, snapshot replay, and the checkpoint and rebootstrap lifecycle tests pass against the `.env` services (50 tests, plus 3 under `test-successor`).
+Seven new backend-neutral tests against the in-memory adapter cover single-flight generation and superseded publication, the one-refresh session fence, lease loss, a replay cursor below the prune floor (typed `RebootstrapRequired`, no short page), retained Snapshot v2 sources with partial prune steps, stale maintenance epoch refresh and capability refusal, and fail-closed backends without maintenance fencing. The PostgreSQL ignored suites for pruning, volume protocol, paging, snapshot replay, and the checkpoint and rebootstrap lifecycle tests pass against the `.env` services (50 tests, plus 3 under `test-successor`).
 
-Left out: the CLI `studiofs upgrade` path still calls the PostgreSQL cutover functions directly (see Decision Log). Mounted E2E scenarios were not run; this change does not alter mounted IO.
+Review round 2 renamed that test to `replay_cursor_below_prune_floor_surfaces_rebootstrap_not_a_short_page`, since it proves the floor check rather than a race, and added the real concurrency proofs: `persistent_stale_maintenance_epoch_retries_once_then_fails_typed` (exactly two prune calls, one policy re-read, typed error), `missing_volume_protocol_is_quiet_when_idle_and_refuses_deletion`, `non_checkpoint_lease_loss_propagates_from_publication`, bootstrap decision unit tests, and the live `pg_event_log_prune_defers_while_a_replay_reader_holds_the_shared_lock`, which holds the reader's `pg_advisory_xact_lock_shared` in a separate transaction, asserts the prune defers with nothing deleted, then releases and asserts it proceeds.
+
+Left out: the CLI `studiofs upgrade` path still calls the PostgreSQL cutover functions directly (see Decision Log; follow-up issue). Mounted E2E scenarios were not run; this change does not alter mounted IO.
 
 ## Context and Orientation
 
