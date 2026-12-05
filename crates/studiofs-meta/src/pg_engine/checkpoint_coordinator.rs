@@ -1,44 +1,38 @@
+//! PostgreSQL checkpoint worker: local source-cut capture and checkpoint
+//! encoding. Lease sequencing, fenced publication, and outcome classification
+//! are backend-neutral (`crate::shared_metadata::checkpoints::generation`) and
+//! reach PostgreSQL through `SharedCheckpointPort`.
+
+use super::PgMetaEngine;
 use super::metadata_io::CheckpointFreshnessObservation;
-use super::{PendingReplicationState, PgMetaEngine, sql};
-use crate::engine::{MetaError, MetaResult};
+use crate::compat::CheckpointDescriptor;
+use crate::engine::{CheckpointEncoding, MetaError, MetaResult};
 use crate::redb_engine::ServingCheckpointReadSnapshot;
+pub(super) use crate::shared_metadata::checkpoints::generation::CheckpointCoordinatorState;
+#[cfg(test)]
+pub(super) use crate::shared_metadata::checkpoints::generation::MAX_CHECKPOINT_RETRY_SECS;
+use crate::shared_metadata::checkpoints::generation::{
+    self, CheckpointGeneration, checkpoint_source_cut_is_eligible,
+    checkpoint_source_event_seq_if_clean, checkpoint_source_version_if_stable,
+    next_checkpoint_retry_delay, reset_checkpoint_retry_state, should_wait_for_checkpoint_wakeup,
+};
+use crate::shared_metadata::{
+    CheckpointPublishRequest, CheckpointPublishResponse, LeaseToken, RemoteCallContext,
+    SharedCheckpointPort, SharedMetadataError,
+};
+use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 pub(super) const DEFAULT_CHECKPOINT_LEASE_SECS: u64 = 300;
 pub(super) const DEFAULT_CHECKPOINT_RETRY_MS: u64 = 1_000;
-pub(super) const MAX_CHECKPOINT_RETRY_SECS: u64 = 30;
 const CHECKPOINT_LEASE_SECS_ENV_VAR: &str = "STUDIOFS_PG_CHECKPOINT_LEASE_SECS";
 const CHECKPOINT_RETRY_MS_ENV_VAR: &str = "STUDIOFS_PG_CHECKPOINT_RETRY_MS";
-
-/// Coalesces freshness notifications until the coordinator consumes a request.
-pub(super) struct CheckpointCoordinatorState {
-    requested: AtomicBool,
-}
-
-impl CheckpointCoordinatorState {
-    pub(super) fn new() -> Self {
-        Self {
-            requested: AtomicBool::new(false),
-        }
-    }
-
-    pub(super) fn request(&self) -> bool {
-        !self.requested.swap(true, Ordering::AcqRel)
-    }
-
-    pub(super) fn take_request(&self) -> bool {
-        self.requested.swap(false, Ordering::AcqRel)
-    }
-
-    pub(super) fn clear(&self) {
-        self.requested.store(false, Ordering::Release);
-    }
-}
 
 pub(super) struct CheckpointSourceCut {
     version: i64,
@@ -49,19 +43,55 @@ pub(super) struct CheckpointSourceCut {
 }
 
 struct BuiltCheckpoint {
-    metadata_format_version: i16,
+    metadata_format_version: u16,
     payload: Vec<u8>,
     checkpoint_sha256: [u8; 32],
     format_info: Vec<u8>,
-    #[cfg(feature = "test-successor")]
-    successor: Vec<u8>,
-    #[cfg(feature = "test-successor")]
-    successor_sha256: [u8; 32],
 }
 
+/// A claimed checkpoint lease: its fencing token and backend-clock expiry.
 #[derive(Clone, Copy)]
 pub(super) struct CheckpointLease {
     pub(super) fencing_token: i64,
+    pub(super) expires_at: DateTime<Utc>,
+}
+
+impl CheckpointLease {
+    fn token(self, owner: &str) -> LeaseToken {
+        LeaseToken {
+            owner: owner.to_owned(),
+            fencing_token: self.fencing_token,
+            expires_at: self.expires_at,
+        }
+    }
+}
+
+/// Validates a checkpoint lease duration as positive PostgreSQL milliseconds.
+pub(super) fn checkpoint_lease_millis(lease_for: Duration) -> MetaResult<i64> {
+    let lease_ms = i64::try_from(lease_for.as_millis()).map_err(|_| {
+        MetaError::Storage("checkpoint lease duration exceeds PostgreSQL BIGINT".to_string())
+    })?;
+    if lease_ms <= 0 {
+        return Err(MetaError::Storage(
+            "checkpoint lease duration must be positive".to_string(),
+        ));
+    }
+    Ok(lease_ms)
+}
+
+fn observation_from_publication(
+    response: CheckpointPublishResponse,
+) -> CheckpointFreshnessObservation {
+    let unsigned = |value: i64| u64::try_from(value).unwrap_or_default();
+    let total = unsigned(response.total_event_payload_bytes);
+    CheckpointFreshnessObservation {
+        head_version: unsigned(response.head_version),
+        checkpoint_version: unsigned(response.checkpoint_version),
+        total_event_payload_bytes: total,
+        format_info_present: response.format_info_present,
+        event_payload_bytes: total.saturating_sub(unsigned(response.checkpoint_total_event_bytes)),
+        checkpoint_age: Duration::from_millis(unsigned(response.checkpoint_age_ms)),
+    }
 }
 
 impl PgMetaEngine {
@@ -200,29 +230,27 @@ impl PgMetaEngine {
             return Ok(!self.checkpoint_freshness_diagnostics().refresh_needed);
         };
         let owner = self.current_client_id()?;
-        let Some(lease) = self.try_claim_checkpoint_lease(&owner, lease_duration)? else {
-            tracing::debug!(
-                volume_id = self.volume_id,
-                owner = %owner,
-                "checkpoint lease is currently held by another node; backing off"
-            );
-            return Ok(self.refresh_checkpoint_freshness_after_coordination_miss());
-        };
-
-        let result = self.build_and_publish_checkpoint(&owner, lease, cut);
-        if !self
-            .background_workers
-            .poll_shutdown_ref()
-            .load(Ordering::Acquire)
-            && let Err(error) = self.release_checkpoint_lease(&owner, lease)
-        {
-            warn!(
-                error = %error,
-                volume_id = self.volume_id,
-                "postgres checkpoint lease release failed; lease expiry will recover ownership"
-            );
+        let generation = generation::run_under_checkpoint_lease(
+            || self.try_claim_checkpoint_lease(&owner, lease_duration),
+            |lease| self.build_and_publish_checkpoint(&owner, *lease, cut),
+            |lease| self.release_checkpoint_lease(&owner, *lease),
+            || {
+                self.background_workers
+                    .poll_shutdown_ref()
+                    .load(Ordering::Acquire)
+            },
+        )?;
+        match generation {
+            CheckpointGeneration::Ran(published) => Ok(published),
+            CheckpointGeneration::LeaseHeld => {
+                tracing::debug!(
+                    volume_id = self.volume_id,
+                    owner = %owner,
+                    "checkpoint lease is currently held by another node; backing off"
+                );
+                Ok(self.refresh_checkpoint_freshness_after_coordination_miss())
+            }
         }
-        result
     }
 
     pub(super) fn refresh_checkpoint_freshness_after_coordination_miss(&self) -> bool {
@@ -255,9 +283,7 @@ impl PgMetaEngine {
         // The redb read transaction was captured with the source cut. Exporting
         // from it keeps the payload at that version while writes continue.
         let format_info = snapshot.format_info()?;
-        let metadata_format_version = i16::try_from(format_info.format_version).map_err(|_| {
-            MetaError::Storage("metadata format version exceeds PostgreSQL SMALLINT".to_string())
-        })?;
+        let metadata_format_version = format_info.format_version;
         let format_info = serde_json::to_vec(&format_info).map_err(|error| {
             MetaError::Serialization(format!("format info encode failed: {error}"))
         })?;
@@ -271,29 +297,11 @@ impl PgMetaEngine {
         let checkpoint_sha256: [u8; 32] = hash.finalize().into();
         check()?;
 
-        #[cfg(feature = "test-successor")]
-        let (successor, successor_sha256) = {
-            let successor = crate::snapshot::ServingCheckpoint::encode_successor(
-                &payload,
-                self.volume_id,
-                version,
-            );
-            let mut hash = Sha256::new();
-            for chunk in successor.chunks(64 * 1024) {
-                check()?;
-                hash.update(chunk);
-            }
-            (successor, hash.finalize().into())
-        };
         let checkpoint = BuiltCheckpoint {
             metadata_format_version,
             payload,
             checkpoint_sha256,
             format_info,
-            #[cfg(feature = "test-successor")]
-            successor,
-            #[cfg(feature = "test-successor")]
-            successor_sha256,
         };
         tracing::debug!(
             volume_id = self.volume_id,
@@ -437,63 +445,23 @@ impl PgMetaEngine {
         owner: &str,
         lease_for: Duration,
     ) -> MetaResult<Option<CheckpointLease>> {
-        let lease_ms = i64::try_from(lease_for.as_millis()).map_err(|_| {
-            MetaError::Storage("checkpoint lease duration exceeds PostgreSQL BIGINT".to_string())
-        })?;
-        if lease_ms <= 0 {
-            return Err(MetaError::Storage(
-                "checkpoint lease duration must be positive".to_string(),
-            ));
-        }
-        let command_pool = Arc::clone(&self.command_pool);
-        let command_timeout = self.command_timeout;
+        checkpoint_lease_millis(lease_for)?;
+        let adapter = self.shared_adapter();
+        let timeout = self.port_deadline_budget();
         let volume_id = self.volume_id;
-        let owner = owner.to_string();
+        let owner = owner.to_owned();
         let result = self.run_async(async move {
-            Self::with_postgres_client_timeout(
-                command_pool,
-                command_timeout,
-                "claim bootstrap checkpoint lease",
-                move |client| {
-                    Box::pin(async move {
-                        let row = client
-                            .query_opt(
-                                sql::CLAIM_BOOTSTRAP_CHECKPOINT_LEASE,
-                                &[&volume_id, &owner, &lease_ms],
-                            )
-                            .await
-                            .map_err(|error| {
-                                Self::classify_pg_error(
-                                    "postgres bootstrap checkpoint lease claim failed",
-                                    error,
-                                )
-                            })?;
-                        let Some(row) = row else {
-                            return Ok(None);
-                        };
-                        let actual_owner = row.try_get::<_, String>(0).map_err(|error| {
-                            Self::classify_pg_error(
-                                "postgres bootstrap checkpoint lease owner parse failed",
-                                error,
-                            )
-                        })?;
-                        if actual_owner != owner {
-                            return Err(MetaError::Storage(
-                                "postgres bootstrap checkpoint lease owner changed during claim"
-                                    .to_string(),
-                            ));
-                        }
-                        let fencing_token = row.try_get::<_, i64>(2).map_err(|error| {
-                            Self::classify_pg_error(
-                                "postgres bootstrap checkpoint lease fence parse failed",
-                                error,
-                            )
-                        })?;
-                        Ok(Some(CheckpointLease { fencing_token }))
+            let ctx = RemoteCallContext::with_timeout(timeout, CancellationToken::new());
+            adapter
+                .claim_checkpoint_lease(volume_id, &owner, lease_for, &ctx)
+                .await
+                .map(|lease| {
+                    lease.map(|lease| CheckpointLease {
+                        fencing_token: lease.fencing_token,
+                        expires_at: lease.expires_at,
                     })
-                },
-            )
-            .await
+                })
+                .map_err(SharedMetadataError::into_meta_error)
         });
         self.record_remote_operation_result(result)
     }
@@ -503,35 +471,16 @@ impl PgMetaEngine {
         owner: &str,
         lease: CheckpointLease,
     ) -> MetaResult<()> {
-        let command_pool = Arc::clone(&self.command_pool);
-        let command_timeout = self.command_timeout;
+        let adapter = self.shared_adapter();
+        let timeout = self.port_deadline_budget();
         let volume_id = self.volume_id;
-        let owner = owner.to_string();
-        let fencing_token = lease.fencing_token;
+        let lease = lease.token(owner);
         let result = self.run_async(async move {
-            Self::with_postgres_client_timeout(
-                command_pool,
-                command_timeout,
-                "release bootstrap checkpoint lease",
-                move |client| {
-                    Box::pin(async move {
-                        client
-                            .execute(
-                                sql::RELEASE_BOOTSTRAP_CHECKPOINT_LEASE,
-                                &[&volume_id, &owner, &fencing_token],
-                            )
-                            .await
-                            .map_err(|error| {
-                                Self::classify_pg_error(
-                                    "postgres bootstrap checkpoint lease release failed",
-                                    error,
-                                )
-                            })?;
-                        Ok(())
-                    })
-                },
-            )
-            .await
+            let ctx = RemoteCallContext::with_timeout(timeout, CancellationToken::new());
+            adapter
+                .release_checkpoint_lease(volume_id, &lease, &ctx)
+                .await
+                .map_err(SharedMetadataError::into_meta_error)
         });
         self.record_remote_operation_result(result)
     }
@@ -542,257 +491,40 @@ impl PgMetaEngine {
         lease: CheckpointLease,
         version: i64,
         total_event_payload_bytes: i64,
-        mut checkpoint: BuiltCheckpoint,
-    ) -> MetaResult<Option<super::metadata_io::CheckpointFreshnessObservation>> {
-        let mut session = match self.acquire_publication_session() {
-            Ok(session) => session,
-            Err(error) => return self.record_remote_operation_result(Err(error)),
-        };
-        let mut attempt = 0_u8;
-        let result = loop {
-            let command_pool = Arc::clone(&self.command_pool);
-            let command_timeout = self.command_timeout;
-            let volume_id = self.volume_id;
-            let owner = owner.to_string();
-            let fencing_token = lease.fencing_token;
-            let current_session = session.clone();
-            let current_checkpoint = checkpoint;
-            let outcome = self.run_async(async move {
-                Self::with_postgres_client_timeout(
-                    command_pool,
-                    command_timeout,
-                    "publish fenced bootstrap checkpoint",
-                    move |client| {
-                        Box::pin(async move {
-                            let tx = client.transaction().await.map_err(|error| {
-                                Self::classify_pg_error(
-                                    "begin bootstrap checkpoint publication",
-                                    error,
-                                )
-                            })?;
-                            match current_session.stamp_checked(&tx, volume_id).await {
-                                Ok(()) => {}
-                                Err(
-                                    error @ (super::client_sessions::StampError::SessionInactive
-                                    | super::client_sessions::StampError::PolicyStale {
-                                        ..
-                                    }),
-                                ) => {
-                                    tx.rollback().await.map_err(|error| {
-                                        Self::classify_pg_error(
-                                            "rollback stale checkpoint publication",
-                                            error,
-                                        )
-                                    })?;
-                                    return Ok(Err((error, current_checkpoint)));
-                                }
-                                Err(super::client_sessions::StampError::Other(error)) => {
-                                    return Err(error);
-                                }
-                            }
-                            let sha_slice: &[u8] = &current_checkpoint.checkpoint_sha256;
-                            let row = tx
-                                .query_opt(
-                                    sql::UPSERT_FENCED_METADATA_CHECKPOINT,
-                                    &[
-                                        &volume_id,
-                                        &current_checkpoint.metadata_format_version,
-                                        &version,
-                                        &version,
-                                        &total_event_payload_bytes,
-                                        &current_checkpoint.payload,
-                                        &sha_slice,
-                                        &current_checkpoint.format_info,
-                                        &owner,
-                                        &fencing_token,
-                                    ],
-                                )
-                                .await
-                                .map_err(|error| {
-                                    Self::classify_pg_error(
-                                        "postgres fenced checkpoint upsert failed",
-                                        error,
-                                    )
-                                })?;
-                            let observation = row
-                                .as_ref()
-                                .map(super::metadata_io::checkpoint_freshness_observation_from_row)
-                                .transpose()?;
-                            #[cfg(feature = "test-successor")]
-                            if observation.is_some() {
-                                publish_successor_encoding(
-                                    &tx,
-                                    volume_id,
-                                    version,
-                                    &current_checkpoint,
-                                )
-                                .await?;
-                            }
-                            tx.commit().await.map_err(|error| {
-                                Self::classify_pg_error(
-                                    "commit bootstrap checkpoint publication",
-                                    error,
-                                )
-                            })?;
-                            Ok(Ok(observation))
-                        })
-                    },
-                )
-                .await
-            });
-            match outcome {
-                Ok(Ok(observation)) => break Ok(observation),
-                Ok(Err((stamp_error, returned_checkpoint))) => {
-                    if attempt == 0 {
-                        attempt += 1;
-                        checkpoint = returned_checkpoint;
-                        match self.force_refresh_publication_session(&session) {
-                            Ok(refreshed) => {
-                                session = refreshed;
-                                continue;
-                            }
-                            Err(error) => break Err(error),
-                        }
-                    }
-                    break Err(stamp_error.into_meta_error());
-                }
-                Err(error) => break Err(error),
-            }
-        };
+        checkpoint: BuiltCheckpoint,
+    ) -> MetaResult<Option<CheckpointFreshnessObservation>> {
+        let adapter = self.shared_adapter();
+        let volume_id = self.volume_id;
+        let result = generation::publish_checkpoint_fenced(
+            adapter as Arc<dyn SharedCheckpointPort>,
+            |fence| CheckpointPublishRequest {
+                volume_id,
+                metadata_format_version: checkpoint.metadata_format_version,
+                head_version: version,
+                checkpoint_version: version,
+                total_event_payload_bytes,
+                checkpoint_bytes: Arc::new(checkpoint.payload),
+                checkpoint_sha256: checkpoint.checkpoint_sha256,
+                format_info_bytes: checkpoint.format_info,
+                encoding: CheckpointEncoding {
+                    format: CheckpointDescriptor::BASELINE.format as i16,
+                    schema: CheckpointDescriptor::BASELINE.schema as i16,
+                },
+                fence,
+                lease: lease.token(owner),
+            },
+            self.port_deadline_budget(),
+            || self.acquire_publication_session(),
+            |stale| self.force_refresh_publication_session(stale),
+            |future| self.run_async(future),
+        )
+        .map(|response| response.map(observation_from_publication));
         self.record_remote_operation_result(result)
     }
 }
 
-#[cfg(feature = "test-successor")]
-async fn publish_successor_encoding(
-    tx: &tokio_postgres::Transaction<'_>,
-    volume_id: i64,
-    version: i64,
-    checkpoint: &BuiltCheckpoint,
-) -> MetaResult<()> {
-    use crate::snapshot::ServingCheckpoint;
-
-    let classify =
-        |error| PgMetaEngine::classify_pg_error("publish successor checkpoint encoding", error);
-    if !tx
-        .query_one(sql::CHECKPOINT_ENCODINGS_AVAILABLE, &[])
-        .await
-        .map_err(classify)?
-        .try_get::<_, bool>(0)
-        .map_err(classify)?
-    {
-        return Ok(());
-    }
-    let format = ServingCheckpoint::FORMAT_VERSION;
-    let schema = ServingCheckpoint::SCHEMA_VERSION;
-    let checksum = checkpoint.successor_sha256.as_slice();
-    let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
-        &volume_id,
-        &version,
-        &format,
-        &schema,
-        &checkpoint.successor,
-        &checksum,
-    ];
-    let inserted = tx
-        .execute(sql::INSERT_CHECKPOINT_ENCODING, params)
-        .await
-        .map_err(classify)?;
-    if inserted == 0
-        && !tx
-            .query_one(sql::CHECK_EXISTING_CHECKPOINT_ENCODING, params)
-            .await
-            .map_err(classify)?
-            .try_get::<_, bool>(0)
-            .map_err(classify)?
-    {
-        return Err(MetaError::InvalidCheckpointDescriptor {
-            reason: crate::CheckpointDescriptorFailure::EnvelopeIdentity,
-        });
-    }
-    match super::volume_protocol::fence_maintenance(tx, volume_id).await {
-        Ok(()) => {
-            tx.execute(
-                sql::DELETE_SUPERSEDED_CHECKPOINT_ENCODINGS,
-                &[&volume_id, &version, &format, &schema],
-            )
-            .await
-            .map_err(classify)?;
-        }
-        // Publishing a new encoding is safe even if pruning must wait.
-        Err(MetaError::VolumeProtocolRejected(
-            crate::volume_protocol::ProtocolRejection::MaintenanceForbidden { .. },
-        )) => {}
-        Err(error) => return Err(error),
-    }
-    Ok(())
-}
-
-fn checkpoint_source_version_if_stable(observed: i64, current: i64) -> Option<i64> {
-    (observed == current).then_some(current)
-}
-
-fn checkpoint_source_cut_is_eligible(
-    freshness: &CheckpointFreshnessObservation,
-    local_version: u64,
-) -> bool {
-    // The byte baseline must correspond to the version captured in the checkpoint.
-    freshness.head_version == local_version
-        && (freshness.checkpoint_version < local_version || !freshness.format_info_present)
-}
-
 fn elapsed_micros(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
-}
-
-fn next_checkpoint_retry_delay(current: Duration, base: Duration) -> Duration {
-    let max_delay = base.max(Duration::from_secs(MAX_CHECKPOINT_RETRY_SECS));
-    let exponential = current
-        .max(base)
-        .checked_mul(2)
-        .map_or(max_delay, |delay| delay.min(max_delay));
-    let jitter_limit_ms =
-        u64::try_from((exponential.as_millis() / 4).min(u128::from(u64::MAX))).unwrap_or(u64::MAX);
-    if jitter_limit_ms == 0 {
-        return exponential;
-    }
-    let jitter_ms = if exponential == max_delay {
-        rand::random_range(1..=jitter_limit_ms)
-    } else {
-        rand::random_range(0..=jitter_limit_ms)
-    };
-    let jitter = Duration::from_millis(jitter_ms);
-    if exponential == max_delay {
-        exponential.saturating_sub(jitter)
-    } else {
-        exponential.saturating_add(jitter).min(max_delay)
-    }
-}
-
-fn checkpoint_source_event_seq_if_clean(
-    pending_state: PendingReplicationState,
-    next_event_seq: u64,
-    flushed_event_seq: u64,
-    inflight_replication_ops: u32,
-) -> Option<u64> {
-    let has_pending_state = pending_state.event_start.is_some() || pending_state.ops > 0;
-    if has_pending_state || inflight_replication_ops > 0 || next_event_seq > flushed_event_seq {
-        return None;
-    }
-    Some(next_event_seq)
-}
-
-fn reset_checkpoint_retry_state(
-    retry_pending: &mut bool,
-    retry_delay: &mut Duration,
-    retry_interval: Duration,
-) {
-    *retry_pending = false;
-    *retry_delay = retry_interval;
-}
-
-fn should_wait_for_checkpoint_wakeup(wakeup_set: bool, retry_pending: bool) -> bool {
-    !wakeup_set || retry_pending
 }
 
 #[cfg(test)]
@@ -861,109 +593,6 @@ mod tests {
             result.is_ok(),
             "close must cancel a checkpoint blocked on single-flight: {result:?}"
         );
-    }
-
-    #[test]
-    fn checkpoint_source_cut_requires_matching_freshness_coordinates() {
-        for (head, checkpoint, has_format_info, expected) in [
-            (10, 9, true, true),
-            (9, 8, true, false),
-            (11, 8, true, false),
-            (10, 10, true, false),
-            (10, 11, true, false),
-            (10, 10, false, true),
-        ] {
-            let freshness = CheckpointFreshnessObservation {
-                head_version: head,
-                checkpoint_version: checkpoint,
-                total_event_payload_bytes: 0,
-                format_info_present: has_format_info,
-                event_payload_bytes: 0,
-                checkpoint_age: Duration::ZERO,
-            };
-            assert_eq!(
-                checkpoint_source_cut_is_eligible(&freshness, 10),
-                expected,
-                "head={head}, checkpoint={checkpoint}, has_format_info={has_format_info}"
-            );
-        }
-    }
-
-    #[test]
-    fn request_state_can_be_rearmed_after_consumption() {
-        let state = CheckpointCoordinatorState::new();
-        assert!(state.request());
-        assert!(state.take_request());
-        assert!(state.request());
-        state.clear();
-        assert!(!state.take_request());
-    }
-
-    #[test]
-    fn retry_pending_does_not_skip_the_retry_interval_for_a_set_wakeup() {
-        assert!(should_wait_for_checkpoint_wakeup(true, true));
-        assert!(!should_wait_for_checkpoint_wakeup(true, false));
-        assert!(should_wait_for_checkpoint_wakeup(false, false));
-    }
-
-    #[test]
-    fn checkpoint_retry_delay_backs_off_with_a_bounded_jitter() {
-        let base = Duration::from_secs(1);
-        let next = next_checkpoint_retry_delay(base, base);
-
-        assert!(next >= Duration::from_secs(2));
-        assert!(next <= Duration::from_millis(2_500));
-        assert!(
-            next_checkpoint_retry_delay(Duration::from_secs(30), base) < Duration::from_secs(30)
-        );
-    }
-
-    #[test]
-    fn checkpoint_retry_delay_handles_zero_and_large_base() {
-        let next = next_checkpoint_retry_delay(Duration::ZERO, Duration::from_secs(1));
-        assert!(next >= Duration::from_secs(2));
-        assert!(next <= Duration::from_millis(2_500));
-
-        let next = next_checkpoint_retry_delay(Duration::from_secs(60), Duration::from_secs(60));
-        assert!(next >= Duration::from_secs(45));
-        assert!(next < Duration::from_secs(60));
-    }
-
-    #[test]
-    fn checkpoint_retry_state_resets_after_external_resolution() {
-        let retry_interval = Duration::from_secs(1);
-        let mut retry_pending = true;
-        let mut retry_delay = Duration::from_secs(30);
-
-        reset_checkpoint_retry_state(&mut retry_pending, &mut retry_delay, retry_interval);
-
-        assert!(!retry_pending);
-        assert_eq!(retry_delay, retry_interval);
-    }
-
-    #[test]
-    fn checkpoint_source_event_position_requires_a_clean_local_tail() {
-        let pending = PendingReplicationState::default();
-        assert_eq!(
-            checkpoint_source_event_seq_if_clean(pending, 7, 7, 0),
-            Some(7)
-        );
-
-        assert_eq!(checkpoint_source_event_seq_if_clean(pending, 8, 7, 0), None);
-
-        assert_eq!(checkpoint_source_event_seq_if_clean(pending, 7, 7, 1), None);
-
-        let pending = PendingReplicationState {
-            ops: 1,
-            ..PendingReplicationState::default()
-        };
-        assert_eq!(checkpoint_source_event_seq_if_clean(pending, 7, 7, 0), None);
-    }
-
-    #[test]
-    fn checkpoint_source_version_must_not_advance_during_freshness_read() {
-        assert_eq!(checkpoint_source_version_if_stable(7, 7), Some(7));
-        assert_eq!(checkpoint_source_version_if_stable(7, 8), None);
     }
 
     #[test]

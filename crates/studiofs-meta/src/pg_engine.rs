@@ -212,6 +212,8 @@ pub struct PgMetaEngine {
     sync_max_batches_per_page: i64,
     sync_max_response_bytes_per_page: i64,
     event_log_prune_batches: i64,
+    /// Policy epoch the last maintenance fence used (`u64::MAX` before the first read).
+    maintenance_policy_epoch: Arc<AtomicU64>,
     checkpoint_freshness_policy: checkpoint_freshness::CheckpointFreshnessPolicy,
     checkpoint_freshness_state: Mutex<checkpoint_freshness::CheckpointFreshnessState>,
     pg_sync_progress_state: Mutex<PgSyncProgressState>,
@@ -1495,6 +1497,9 @@ impl PgMetaEngine {
                 crate::schema::MetadataBackend::Postgres,
             ),
             checkpoint_coordinator_state: checkpoint_coordinator::CheckpointCoordinatorState::new(),
+            maintenance_policy_epoch: Arc::new(AtomicU64::new(
+                crate::shared_metadata::checkpoints::pruning::UNKNOWN_MAINTENANCE_EPOCH,
+            )),
             checkpoint_single_flight: Mutex::new(()),
             command_pool: Arc::new(runtime::PgConnectionPool::new(
                 pg.url.clone(),

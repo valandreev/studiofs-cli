@@ -178,6 +178,32 @@ backend-neutral type aliases (`SharedSyncLifecycle`, `SharedSyncStatus`,
 renaming them, preserving existing IPC, CLI status, and
 `architecture_vocabulary_test.rs` contracts.
 
+### 8. Checkpoints, bootstrap, pruning and volume policy (SFS-1036)
+
+`shared_metadata::checkpoints` owns the checkpoint decisions: freshness,
+lease-fenced generation, compatible checkpoint selection, startup bootstrap
+(download and post-download import checks), retention pruning, and volume
+version policy. A backend supplies three atomic primitives through the ports:
+
+- **Checkpoint publication** commits under a live, single-flight checkpoint
+  lease and an advancing version, or commits nothing. A lost checkpoint lease
+  or a superseded version is a missed turn (`None`), never success; any other
+  lost lease propagates.
+- **Event-log pruning** deletes complete batches up to a safe target and
+  advances the durable floor in one step, fenced by the caller's maintenance
+  epoch and capabilities. Every replay page read must observe the floor and
+  rows atomically and fail with `RebootstrapRequired` or `ReplayGap` instead of
+  returning a short page. PostgreSQL uses a shared advisory lock for readers
+  and an exclusive try-lock for the pruner, so a pruner defers while a reader
+  holds the lock.
+- **Volume policy updates** are compare-and-set on the policy epoch.
+
+Bootstrap import into the local store stays engine-local. Mount does not
+become a mandatory full replay: a local view within the replayable window keeps
+replaying events. The `studiofs upgrade` CLI still calls the PostgreSQL cutover
+functions directly; routing it through `SharedVolumeBootstrapPort` is a
+follow-up.
+
 ## Consequences
 
 - **No foreground regression:** Local `redb` serving and offline write

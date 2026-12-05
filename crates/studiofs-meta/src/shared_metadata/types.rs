@@ -349,8 +349,8 @@ pub struct CheckpointPublishRequest {
     pub checkpoint_version: i64,
     /// Cumulative event payload bytes through `checkpoint_version`.
     pub total_event_payload_bytes: i64,
-    /// Serialized serving checkpoint bytes.
-    pub checkpoint_bytes: Vec<u8>,
+    /// Serialized serving checkpoint bytes, shared so retries and adapters never copy them.
+    pub checkpoint_bytes: std::sync::Arc<Vec<u8>>,
     /// SHA-256 digest of `checkpoint_bytes`.
     pub checkpoint_sha256: [u8; 32],
     /// Serialized `FormatInfo` bytes (used only when the backend slot is empty).
@@ -388,6 +388,14 @@ pub struct CheckpointPublishResponse {
     pub publication_generation: i64,
     /// Volume head version observed after publication.
     pub head_version: i64,
+    /// Cumulative event payload bytes on the volume, observed in the same atomic step.
+    pub total_event_payload_bytes: i64,
+    /// Cumulative event payload bytes covered by the published checkpoint.
+    pub checkpoint_total_event_bytes: i64,
+    /// Age of the published checkpoint in milliseconds on the backend clock.
+    pub checkpoint_age_ms: i64,
+    /// Whether the backend checkpoint slot holds a `FormatInfo` record.
+    pub format_info_present: bool,
 }
 
 /// Maintenance-fenced request to prune obsolete event-log batches.
@@ -407,6 +415,8 @@ pub struct EventLogPruneRequest {
 pub struct EventLogPruneResponse {
     /// Number of event rows removed in this step.
     pub pruned_rows: u64,
+    /// Cumulative number of event rows pruned for the volume after this step.
+    pub total_pruned_rows: u64,
     /// Durable floor after this step. With eligible batches remaining, it is the
     /// maximum of the prior floor and the last deleted batch (or the prior floor
     /// if nothing was deleted). With none remaining, it advances to the safe target.

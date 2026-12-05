@@ -11,12 +11,16 @@ use tokio_postgres::GenericClient;
 
 use super::migrations::pg_failure;
 use super::{PgMetaEngine, sql};
-use crate::compat::{CheckpointDescriptor, ClientCapabilities, Operation, VolumeRequirements};
+use crate::compat::{CheckpointDescriptor, ClientCapabilities, VolumeRequirements};
 use crate::engine::{MetaError, MetaResult, UpgradeRequiredReason};
+use crate::shared_metadata::checkpoints::volume_policy::{
+    self, PolicyUpdate, advance_policy_epoch, maintenance_requirements_changed,
+    require_cutover_ready, resolve_policy_update,
+};
 use crate::version::SHARED_WRITE_REQUIREMENT;
 use crate::volume_protocol::{
     CutoverDryRunReport, CutoverLocalState, CutoverRequest, CutoverSharedState, ProtocolRejection,
-    VolumeProtocol, check_update, evaluate_cutover_readiness,
+    VolumeProtocol, evaluate_cutover_readiness,
 };
 
 const SELECT_PROTOCOL: &str = "
@@ -37,21 +41,11 @@ pub(super) async fn check_maintenance_policy<C: GenericClient + Sync>(
 }
 
 fn evaluate_maintenance(policy: &VolumeProtocol) -> MetaResult<()> {
-    let mut requirements = VolumeRequirements::baseline();
-    policy.apply_to(&mut requirements);
-    let decision = crate::compat::evaluate(
+    volume_policy::evaluate_maintenance(
+        policy,
         &ClientCapabilities::current(),
-        &requirements,
-        &Default::default(),
-    );
-    if let Some(refusal) = decision.refusal(Operation::Maintenance) {
-        return Err(ProtocolRejection::MaintenanceForbidden {
-            reason: refusal.reason.as_str(),
-            capability: refusal.subject.clone(),
-        }
-        .into());
-    }
-    Ok(())
+        VolumeRequirements::baseline(),
+    )
 }
 
 /// Authorizes and stamps maintenance on the volume in the caller's transaction.
@@ -65,8 +59,20 @@ fn evaluate_maintenance(policy: &VolumeProtocol) -> MetaResult<()> {
 /// Returns the policy refusal if this binary lacks a required capability, or a
 /// classified error if the policy cannot be locked, read, or stamped.
 pub async fn fence_maintenance<C: GenericClient + Sync>(tx: &C, volume: i64) -> MetaResult<()> {
-    let classify = |error| PgMetaEngine::classify_pg_error("fence maintenance", error);
     let capabilities: Vec<&str> = ClientCapabilities::current().maintain.into_iter().collect();
+    fence_maintenance_epoch(tx, volume, &capabilities)
+        .await
+        .map(|_| ())
+}
+
+/// [`fence_maintenance`] with the caller's declared maintenance `capabilities`
+/// stamped for the enforcement triggers; returns the locked policy epoch.
+pub(super) async fn fence_maintenance_epoch<C: GenericClient + Sync>(
+    tx: &C,
+    volume: i64,
+    capabilities: &[&str],
+) -> MetaResult<u64> {
+    let classify = |error| PgMetaEngine::classify_pg_error("fence maintenance", error);
     let row = tx
         .query_opt(
             "WITH locked AS MATERIALIZED (
@@ -96,7 +102,8 @@ pub async fn fence_maintenance<C: GenericClient + Sync>(tx: &C, volume: i64) -> 
     } else {
         decode_volume_policy(row.get(4), policy_epoch, row.get(2), row.get(3))?
     };
-    evaluate_maintenance(&policy)
+    evaluate_maintenance(&policy)?;
+    u64::try_from(epoch).map_err(|_| MetaError::Storage("postgres policy epoch is negative".into()))
 }
 
 fn epoch_i64(epoch: u64) -> MetaResult<i64> {
@@ -237,7 +244,7 @@ async fn apply_locked_volume_protocol_update(
     context: &str,
 ) -> MetaResult<VolumeProtocol> {
     let failed = |error| PgMetaEngine::classify_pg_error(context, error);
-    if current.requirements.maintain != proposed.requirements.maintain {
+    if maintenance_requirements_changed(current, proposed) {
         // Janitors hold this lock across S3 requests. Try it without waiting
         // because Janitors acquire it before taking the metadata row lock.
         let idle: bool = tx
@@ -273,13 +280,7 @@ async fn apply_locked_volume_protocol_update(
             return Err(ProtocolRejection::MaintenanceInProgress.into());
         }
     }
-    let next = VolumeProtocol {
-        epoch: current
-            .epoch
-            .checked_add(1)
-            .ok_or_else(|| MetaError::Storage("volume policy epoch overflow".into()))?,
-        ..proposed.clone()
-    };
+    let next = advance_policy_epoch(current, proposed)?;
     let epoch = epoch_i64(next.epoch)?;
     let write_requirement = requirement_i16(next.write_requirement)?;
     let requirements = next.encode_requirements()?;
@@ -312,7 +313,7 @@ async fn apply_locked_volume_protocol_update(
 }
 
 /// Replaces the policy with `proposed` (its `epoch` is ignored) when the
-/// stored epoch is `expected_epoch` and [`check_update`] accepts the change
+/// stored epoch is `expected_epoch` and [`check_update`](crate::volume_protocol::check_update) accepts the change
 /// for a binary declaring `actor`. The epoch rises by one, the write
 /// requirement and an audit row are written in the same transaction. A retry
 /// whose change already committed returns the stored policy; a change that
@@ -335,19 +336,8 @@ pub async fn update_volume_protocol(
     // Under READ COMMITTED a statement that waited for a row lock can still
     // have a stale snapshot of other tables. Read the policy in a new statement.
     let current = read_volume_protocol(tx, volume).await?;
-    let same = current.write_requirement == proposed.write_requirement
-        && current.requirements == proposed.requirements;
-    if current.epoch != expected_epoch {
-        if same {
-            return Ok(current);
-        }
-        return Err(ProtocolRejection::EpochConflict {
-            expected: expected_epoch,
-            found: current.epoch,
-        }
-        .into());
-    }
-    if !check_update(&current, proposed, actor)? {
+    if resolve_policy_update(&current, expected_epoch, proposed, actor)? == PolicyUpdate::Unchanged
+    {
         return Ok(current);
     }
     apply_locked_volume_protocol_update(
@@ -427,20 +417,7 @@ pub(super) fn check_read_operations(
     protocol: &VolumeProtocol,
     checkpoint: Option<&crate::BootstrapCheckpointDescriptor>,
 ) -> MetaResult<()> {
-    protocol.check_operations(
-        VolumeRequirements::baseline(),
-        checkpoint.map(|descriptor| {
-            descriptor.checkpoint_encoding.map_or(
-                crate::compat::CheckpointDescriptor::BASELINE,
-                |encoding| crate::compat::CheckpointDescriptor {
-                    format: encoding.format as u16,
-                    schema: encoding.schema as u16,
-                },
-            )
-        }),
-        &Default::default(),
-        &[Operation::Bootstrap, Operation::Replay],
-    )
+    volume_policy::check_read_operations(protocol, VolumeRequirements::baseline(), checkpoint)
 }
 
 /// Reads the stored policy plus head, checkpoint and maintenance state in
@@ -606,20 +583,7 @@ pub async fn execute_feature_cutover(
     }
     let sessions = super::client_sessions::read_client_sessions(&tx, volume).await?;
     let report = evaluate_cutover_readiness(&current, request, actor, &sessions, local, &shared);
-    if !report.is_ready() {
-        let summary = report
-            .blockers
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(ProtocolRejection::CutoverRefused(format!(
-            "`{}` ({}) blocked: {summary}",
-            request.feature,
-            request.phase.as_str()
-        ))
-        .into());
-    }
+    require_cutover_ready(&report, request)?;
     if let Some(proposed) = &report.proposed
         && report.next_epoch != report.current_epoch
     {

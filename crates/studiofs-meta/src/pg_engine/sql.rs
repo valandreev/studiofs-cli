@@ -372,7 +372,8 @@ macro_rules! checkpoint_upsert {
             0::BIGINT
         ) AS checkpoint_age_ms,
         octet_length(format_info) > 0 AS format_info_present,
-        metadata_format_version
+        metadata_format_version,
+        checkpoint_generation
     "#
         )
     };

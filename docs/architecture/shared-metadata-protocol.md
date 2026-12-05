@@ -45,8 +45,8 @@ method body**, and redacts all backend diagnostics through
 | `SharedEventLogPort::read_event_page` | Coordinated with event-log pruning (snapshot/lock consistency between `prune_floor` check and page read). | Cursor `< prune_floor` returns `RebootstrapRequired`; structural gap or empty window `< target` returns `ReplayGap`. | Strict `(batch_version ASC, seq_id ASC)`; never splits a `batch_version`; bounded by `max_batches` and `max_response_bytes`, except that the first complete batch is always returned even when it alone exceeds `max_response_bytes` (the page is then marked oversized), so replay always makes progress. | Remote read; caller commits local `redb` + cursor atomically after full page decode. | Bounded by `ctx`. | Pure read (idempotent). | On `RebootstrapRequired`: import compatible checkpoint preserving local overlay; on `Unavailable`: stay `local-ready` degraded. |
 | `SharedCheckpointPort::claim_checkpoint_lease` | Atomic single-flight lease upsert/takeover. | Only succeeds if unheld, held by same `owner`, or expired on server clock. | `fencing_token` increments on takeover/expiry; unchanged on live same-owner renewal. | Server-side lease commit. | Bounded by `ctx`. | Safe retry for same `owner`. | `Ok(None)` when another owner holds a live lease; caller defers without duplicating build. |
 | `SharedCheckpointPort::release_checkpoint_lease` | Atomic conditional release. | Matches `owner` and `fencing_token`. | N/A. | Server-side lease expiry. | Bounded by `ctx`. | Idempotent. | Best-effort on cancellation; expired lease still fenced by token. |
-| `SharedCheckpointPort::publish_checkpoint` | Atomic publication fence and lease checks with checkpoint upsert. | Verifies `PublicationFence` (format, write requirement, policy epoch, live session and token) and live checkpoint `LeaseToken` (owner, token, and server-clock expiry). Pruning superseded encodings additionally checks the maintenance epoch and capabilities atomically with deletion. | `checkpoint_version` strictly advances (unless `format_info` was empty); `publication_generation` increments monotonically. | Server-side checkpoint commit; SHA-256 verified. | Bounded by `ctx`. | Retry returns `CasConflict` if already published at `>= checkpoint_version`. | `PublicationFenced` on stale publication authority; `LeaseLost` on expired or superseded checkpoint lease. A maintenance policy refusal defers encoding pruning while allowing the fenced upsert. |
-| `SharedCheckpointPort::prune_event_log` | Atomic per-batch-group delete + floor advance, serialized against concurrent pruners and coordinated with replay readers. | `MaintenanceFence` (epoch, maintenance capabilities, schema guards) checked server-side; refuses pruning past active snapshot sources. | Deletes the oldest complete `batch_version` groups at or below the safe target, the minimum of the published checkpoint and any retained snapshot source floor. If eligible batches remain, advance to the greater of the old floor and the last deleted batch, or keep the old floor when none were deleted. Otherwise advance to the safe target, with no regression. | Server-side commit. | Bounded by `ctx`. | Bounded to `max_batches` per call; retry continues from durable progress. | `MaintenanceFenced` fails closed; contention yields retryable defer. |
+| `SharedCheckpointPort::publish_checkpoint` | Atomic publication fence and lease checks with checkpoint upsert. | Verifies `PublicationFence` (format, write requirement, policy epoch, live session and token) and live checkpoint `LeaseToken` (owner, token, and server-clock expiry). Pruning superseded encodings additionally checks the maintenance epoch and capabilities atomically with deletion. | `checkpoint_version` strictly advances (unless `format_info` was empty); `publication_generation` increments monotonically. | Server-side checkpoint commit; SHA-256 verified. | Bounded by `ctx`. | A retry at an already published `>= checkpoint_version` is rejected, never reported as a new publication. | `PublicationFenced` on stale publication authority; `LeaseLost` on an expired or superseded checkpoint lease or a superseded version (PostgreSQL cannot tell these apart from the empty upsert result); `CasConflict` is equivalent for backends that can. The shared state machine treats both as a coordination miss. A maintenance policy refusal defers encoding pruning while allowing the fenced upsert. |
+| `SharedCheckpointPort::prune_event_log` | Atomic per-batch-group delete + floor advance, serialized against concurrent pruners and coordinated with replay readers. | `MaintenanceFence` (epoch, maintenance capabilities, schema guards) checked server-side; refuses pruning past active snapshot sources. | Deletes the oldest complete `batch_version` groups at or below the safe target, the minimum of the published checkpoint and any retained snapshot source floor. If eligible batches remain, advance to the greater of the old floor and the last deleted batch, or keep the old floor when none were deleted. Otherwise advance to the safe target, with no regression. | Server-side commit. | Bounded by `ctx`. | Bounded to `max_batches` per call; retry continues from durable progress. | `Ok(None)` when nothing is eligible or another pruner holds the exclusion; `MaintenanceFenced` fails closed with nothing deleted. |
 | `SharedSessionPort::register_session` | Atomic session insert. | Uses server clock for `heartbeat_at` and `lease_expires_at`. | Initial `fencing_token = 1`. | Server-side commit. | Bounded by `ctx`. | Unique `session_id` per process; conflict is rejected. | Retryable on `Unavailable`. |
 | `SharedSessionPort::renew_session` | Atomic conditional update. | Matches `(session_id, owner, fencing_token)`. | Increments `fencing_token` if previously expired on server clock; `policy_epoch` only moves forward (`max`). | Server-side commit. | Bounded by `ctx`. | Caller updates cached `SessionLease` on return. | `LeaseLost` triggers re-registration or read-only fallback. |
 | `SharedSessionPort::close_session` | Atomic lease invalidation. | Matches `(session_id, owner)`. | Increments `fencing_token` and expires lease immediately on server clock. | Server-side commit. | Bounded by `ctx`. | Idempotent. | Fences any in-flight publications carrying the old token. |
@@ -60,6 +60,58 @@ method body**, and redacts all backend diagnostics through
 | `SharedVolumeSettingsPort::read_volume_settings` | Consistent read. | Fails closed with `UpgradeRequired` on unknown fields. | `revision` monotonic. | Remote read. | Bounded by `ctx`. | Pure read. | Retryable on `Unavailable`. |
 | `SharedVolumeSettingsPort::compare_and_set_volume_settings` | Atomic revision CAS + `volume_settings` update + head bump + `MetaEvent::SetVolumeSettings` append + post-commit notify. | `PublicationFence` + `expected_revision` CAS + `ensure_publishable` check. | `revision = expected_revision + 1`; assigns monotonic `batch_version`. | Server-side commit; notify after commit. | Bounded by `ctx`. | Stale retry returns `RevisionConflict { current }`. | Caller re-reads and retries on `RevisionConflict`. |
 | `SharedVolumeSettingsPort::update_shared_s3_settings` | Atomic `format_info` update (and optional `VolumeSettings` CAS + event + notify when `trash_days` is `Some`). | `PublicationFence` + `expected_uuid` verification. | S3-only emits **no** event/notify; `trash_days` advances `revision` and `head_version`. | Server-side commit. | Bounded by `ctx`. | Idempotent for S3-only fields. | Mounted clients pick up S3 changes via poll refresh (see §4). |
+
+### Checkpoint, Bootstrap, and Pruning State Machine (SFS-1036)
+
+The decisions around checkpoints live in
+`crates/studiofs-meta/src/shared_metadata/checkpoints/` and reach storage only
+through `SharedCheckpointPort` and `SharedVolumeBootstrapPort`. The module
+contains no SQL; PostgreSQL rows, advisory locks, and triggers stay in
+`pg_engine/`.
+
+| Module | Decision |
+| --- | --- |
+| `freshness.rs` | When a checkpoint refresh is needed (version lag, payload bytes, age, missing format info). |
+| `generation.rs` | Single-flight generation under the checkpoint lease, a stable source cut, retry backoff, and fenced publication with one session refresh. |
+| `selection.rs` | Bootstrap checkpoint selection across the baseline slot (format 4, schema 1) and the serving encodings, excluding a rejected candidate and retrying within a fixed budget before falling back to the baseline. |
+| `pruning.rs` | Safe prune floor, durable floor advance, and the maintenance-fenced prune driver. |
+| `volume_policy.rs` | Maintenance and bootstrap/replay admission, cutover readiness (`CutoverRefused`), maintenance-change detection (`MaintenanceInProgress` gating), and the policy epoch compare-and-set. |
+
+A backend adapter must provide these guarantees:
+
+1. **Atomic checkpoint publish.** One server-side commit checks the
+   `PublicationFence` and the checkpoint `LeaseToken`, requires a strictly
+   newer `checkpoint_version` (or a missing format info at the same version),
+   and stores the payload, checksum, and freshness counters. A refused publish
+   changes nothing and is never reported as success.
+2. **Fenced generation.** Only the live checkpoint-lease holder publishes. A
+   takeover or expiry advances the lease fencing token, so the old holder's
+   publish fails with `LeaseLost`. A stale publication session or policy epoch
+   is refreshed once; a second refusal fails closed.
+3. **Replay-vs-prune exclusion.** A prune deletes only complete batch groups
+   at or below the safe floor: the minimum of the published baseline
+   checkpoint and the oldest retained Snapshot v2 source. The deletion and the
+   floor advance commit together, and a replay page read never observes a
+   partial deletion. A reader whose cursor falls below the retained floor gets
+   typed `RebootstrapRequired` (or `ReplayGap` when the gap is detected inside
+   a page), never a short or empty page. Concurrent pruners exclude each
+   other; the loser returns `Ok(None)`.
+4. **Maintenance-fenced pruning.** Pruning is maintenance, not publication,
+   so it needs no publication session. It carries a `MaintenanceFence`
+   (policy epoch and maintenance capabilities) checked atomically with the
+   deletion. A stale epoch is refreshed once from the volume policy; a missing
+   capability or second stale epoch returns `MaintenanceFenced` with nothing
+   deleted.
+5. **Compare-version policy update.** A policy update compares the stored
+   epoch and commits the new policy at the next epoch. A stale expected epoch
+   succeeds only when the stored policy already equals the proposal (an
+   ambiguous retry). A change to maintenance requirements is refused with
+   `MaintenanceInProgress` until admitted maintenance has drained.
+
+PostgreSQL implements guarantees 1 and 2 with the fenced upsert and the
+`bootstrap_checkpoint_leases` row, 3 with the shared replay and exclusive
+prune advisory locks, 4 with `fence_maintenance_epoch` and the maintenance
+triggers, and 5 with the volume and `metadata_state` row locks.
 
 ### Maintenance Ports (Not Duplicated)
 
@@ -103,10 +155,10 @@ and the 14-statement event publication budget.
 | `SharedEventLogPort::publish_event_batch` | `metadata_io.rs` (`PgMetaEngine::push_event_log_batch_locked`, `push_projected_event_log_batch_locked`), `sql.rs` (`STAMP_AND_BUMP_METADATA_VERSION`, `STAMP_AND_LOCK_RETAINED_PUBLICATION`, `BUMP_METADATA_VERSION`, `INSERT_EVENT_LOG_BATCH`), `retained.rs` (`apply_retained_authority`), `snapshot_reachability.rs` (`apply_object_lifetime_changes`), `pg_notify` (`metadata_io.rs:1109`) |
 | `SharedEventLogPort::read_head_state` | `metadata_sync.rs` (`PgMetaEngine::sync_metadata_with_source`), `sql.rs` (`SELECT_METADATA_HEAD_AND_COMPATIBLE_CHECKPOINT_VERSION`, `SELECT_CHECKPOINT_FRESHNESS`, `SELECT_METADATA_REPLAY_STATE`) |
 | `SharedEventLogPort::read_event_page` | `metadata_io.rs` (`query_foreign_event_page`), called from `metadata_sync.rs`, `sql.rs` (`ACQUIRE_METADATA_REPLAY_ADVISORY_LOCK`, `SELECT_METADATA_REPLAY_STATE`, `SELECT_FOREIGN_EVENT_ROWS`) |
-| `SharedCheckpointPort::claim_checkpoint_lease` | `checkpoint_coordinator.rs` (`try_claim_checkpoint_lease`), `sql.rs` (`CLAIM_BOOTSTRAP_CHECKPOINT_LEASE`) |
-| `SharedCheckpointPort::release_checkpoint_lease` | `checkpoint_coordinator.rs` (`release_checkpoint_lease`), `sql.rs` (`RELEASE_BOOTSTRAP_CHECKPOINT_LEASE`) |
-| `SharedCheckpointPort::publish_checkpoint` | `checkpoint_coordinator.rs` (`publish_checkpoint_for_cut` calls `stamp_checked` in the transaction containing `UPSERT_FENCED_METADATA_CHECKPOINT`; the `test-successor` encoding path calls `fence_maintenance` before `DELETE_SUPERSEDED_CHECKPOINT_ENCODINGS`, deferring pruning on maintenance policy refusal). |
-| `SharedCheckpointPort::prune_event_log` | `event_log_pruning.rs` (`PgMetaEngine::run_event_log_prune_once`), `sql.rs` (`TRY_EVENT_LOG_PRUNE_ADVISORY_LOCK`, `SELECT_EVENT_LOG_PRUNE_STATE`, `SELECT_EVENT_LOG_SOURCE_PRUNE_FLOOR`, `DELETE_EVENT_LOG_PRUNE_BATCH`, `SELECT_EVENT_LOG_REMAINING_BELOW_FLOOR`, `UPDATE_EVENT_LOG_PRUNE_STATE`), `volume_protocol.rs` (`fence_maintenance`) |
+| `SharedCheckpointPort::claim_checkpoint_lease` | `shared_adapter/checkpoint_port.rs`, `sql.rs` (`CLAIM_BOOTSTRAP_CHECKPOINT_LEASE`); driven by `checkpoint_coordinator.rs` (`try_claim_checkpoint_lease`) |
+| `SharedCheckpointPort::release_checkpoint_lease` | `shared_adapter/checkpoint_port.rs`, `sql.rs` (`RELEASE_BOOTSTRAP_CHECKPOINT_LEASE`); driven by `checkpoint_coordinator.rs` (`release_checkpoint_lease`) |
+| `SharedCheckpointPort::publish_checkpoint` | `shared_adapter/checkpoint_port.rs` (`stamp_publication_session` in the transaction containing `UPSERT_FENCED_METADATA_CHECKPOINT`; the `test-successor` encoding path calls `fence_maintenance` before `DELETE_SUPERSEDED_CHECKPOINT_ENCODINGS`, deferring pruning on maintenance policy refusal); driven by `shared_metadata/checkpoints/generation.rs` (`publish_checkpoint_fenced`). |
+| `SharedCheckpointPort::prune_event_log` | `shared_adapter/checkpoint_port.rs` (`prune_once`), driven by `shared_metadata/checkpoints/pruning.rs` (`prune_event_log_fenced`) from `event_log_pruning.rs` (`PgMetaEngine::run_event_log_prune_once`), `sql.rs` (`TRY_EVENT_LOG_PRUNE_ADVISORY_LOCK`, `SELECT_EVENT_LOG_PRUNE_STATE`, `SELECT_EVENT_LOG_SOURCE_PRUNE_FLOOR`, `DELETE_EVENT_LOG_PRUNE_BATCH`, `SELECT_EVENT_LOG_REMAINING_BELOW_FLOOR`, `UPDATE_EVENT_LOG_PRUNE_STATE`), `volume_protocol.rs` (`fence_maintenance_epoch`) |
 | `SharedSessionPort::register_session` | `client_sessions.rs` (`REGISTER`, `SessionOwner::heartbeat` first registration; `PublicationSession::begin` for short-lived CLI writers) |
 | `SharedSessionPort::renew_session` | `client_sessions.rs` (`RENEW`, `SessionOwner::heartbeat` / `heartbeat_on_pool`, `PublicationSession::renew`) |
 | `SharedSessionPort::close_session` | `client_sessions.rs` (`CLOSE_OWNER`, `DELETE_SHORT_LIVED`, `SessionOwner::close` / `close_on_pool`, `PublicationSession::finish`) |

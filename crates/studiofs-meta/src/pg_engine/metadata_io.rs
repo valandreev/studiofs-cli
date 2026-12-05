@@ -5,13 +5,14 @@ use super::RemoteApplyCoordinator;
 use super::{
     PgMetaEngine, PgSnapshotBackend, SnapshotBackendAccess, StartupSnapshotImportMode, runtime, sql,
 };
-use crate::engine::{
-    BootstrapCheckpointDescriptor, CheckpointDescriptorFailure, CheckpointEncoding, MetaError,
-    MetaResult,
-};
+use crate::engine::{BootstrapCheckpointDescriptor, CheckpointEncoding, MetaError, MetaResult};
 use crate::events::MetaEvent;
 #[cfg(test)]
 use crate::events::encode_event;
+use crate::shared_metadata::checkpoints::bootstrap::{
+    RemoteHeadCheckpointState, downloaded_checkpoint_replay_start,
+    should_download_startup_checkpoint,
+};
 use crate::snapshot::ServingCheckpoint;
 #[cfg(test)]
 use crate::version::SHARED_VOLUME_FORMAT;
@@ -83,42 +84,9 @@ fn try_descriptor_from_row(row: &tokio_postgres::Row) -> MetaResult<BootstrapChe
     })
 }
 
-const MAX_ALTERNATIVE_CHECKPOINT_RETRIES: usize = 8;
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct ExcludedCheckpoint {
-    encoding: CheckpointEncoding,
-    version: i64,
-}
-
-#[derive(Clone, Copy)]
-enum CheckpointSelection<'a> {
-    Compatible { excluded: &'a [ExcludedCheckpoint] },
-    BaselineOnly,
-}
-
-fn check_bootstrap_descriptor_compatibility(
-    descriptor: &BootstrapCheckpointDescriptor,
-    replay_floor: i64,
-    incompatible_alternative: bool,
-) -> MetaResult<()> {
-    crate::check_volume_format(descriptor.metadata_format_version)?;
-    if !descriptor.format_info_bytes.is_empty()
-        && let Err(
-            error @ (MetaError::UnsupportedFormatVersion { .. }
-            | MetaError::UpgradeRequired { .. }
-            | MetaError::NeedsMigration { .. }),
-        ) = crate::decode_format_info(&descriptor.format_info_bytes)
-    {
-        return Err(error);
-    }
-    if incompatible_alternative
-        || (descriptor.checkpoint_version >= 0 && descriptor.checkpoint_version < replay_floor)
-    {
-        return Err(MetaError::NeedCompatibleCheckpoint { replay_floor });
-    }
-    Ok(())
-}
+use crate::shared_metadata::checkpoints::selection::{
+    CheckpointSelection, check_bootstrap_descriptor_compatibility, select_and_decode_checkpoint,
+};
 
 pub(super) async fn read_bootstrap_checkpoint_and_decode_with_pool(
     command_pool: Arc<runtime::PgConnectionPool>,
@@ -216,55 +184,19 @@ async fn read_checkpoint<C: tokio_postgres::GenericClient + Sync>(
         .await
         .map_err(descriptor_row_error)?
         .get(0);
-    let mut excluded = Vec::new();
-    loop {
-        let selection = if has_encodings && excluded.len() < MAX_ALTERNATIVE_CHECKPOINT_RETRIES {
-            CheckpointSelection::Compatible {
-                excluded: &excluded,
-            }
-        } else {
-            CheckpointSelection::BaselineOnly
-        };
-        let descriptor = select_bootstrap_checkpoint(client, volume_id, selection).await?;
-        match descriptor.validate_and_decode() {
-            Err(
-                MetaError::InvalidCheckpointDescriptor {
-                    reason:
-                        CheckpointDescriptorFailure::Checksum
-                        | CheckpointDescriptorFailure::CheckpointBytes
-                        | CheckpointDescriptorFailure::EnvelopeIdentity,
-                }
-                | MetaError::UnsupportedCheckpointEncoding { .. },
-            ) if descriptor.checkpoint_encoding.is_some() => {
-                if let Some(encoding) = descriptor.checkpoint_encoding {
-                    let rejected = ExcludedCheckpoint {
-                        encoding,
-                        version: descriptor.checkpoint_version,
-                    };
-                    if !excluded.contains(&rejected) {
-                        excluded.push(rejected);
-                        continue;
-                    }
-                }
-                // The baseline and alternatives share the caller's read snapshot.
-                let baseline = select_bootstrap_checkpoint(
-                    client,
-                    volume_id,
-                    CheckpointSelection::BaselineOnly,
-                )
-                .await?;
-                let checkpoint = baseline.validate_and_decode()?;
-                return Ok((baseline, checkpoint));
-            }
-            result => return result.map(|checkpoint| (descriptor, checkpoint)),
-        }
-    }
+    // Every candidate query shares the caller's read snapshot.
+    select_and_decode_checkpoint(
+        has_encodings,
+        |selection| select_bootstrap_checkpoint(client, volume_id, selection),
+        BootstrapCheckpointDescriptor::validate_and_decode,
+    )
+    .await
 }
 
 async fn select_bootstrap_checkpoint<C: tokio_postgres::GenericClient + Sync>(
     client: &C,
     volume_id: i64,
-    selection: CheckpointSelection<'_>,
+    selection: CheckpointSelection,
 ) -> MetaResult<BootstrapCheckpointDescriptor> {
     let row = checked_bootstrap_row(
         if let CheckpointSelection::Compatible { excluded } = selection {
@@ -495,31 +427,6 @@ async fn read_remote_metadata_head_version_with_pool(
     .await
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct RemoteHeadCheckpointState {
-    remote_head_version: i64,
-    checkpoint_version: i64,
-    replay_floor: i64,
-}
-
-fn should_download_startup_checkpoint(
-    local_version: i64,
-    head: RemoteHeadCheckpointState,
-) -> MetaResult<bool> {
-    if head.remote_head_version <= local_version {
-        return Ok(false);
-    }
-    if head.checkpoint_version < local_version {
-        if local_version < head.replay_floor {
-            return Err(MetaError::NeedCompatibleCheckpoint {
-                replay_floor: head.replay_floor,
-            });
-        }
-        return Ok(false);
-    }
-    Ok(true)
-}
-
 async fn read_remote_metadata_head_and_checkpoint_version_with_pool(
     command_pool: Arc<runtime::PgConnectionPool>,
     volume_id: i64,
@@ -613,15 +520,7 @@ async fn read_remote_metadata_head_and_checkpoint_version_with_pool(
     .await
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct CheckpointFreshnessObservation {
-    pub(super) head_version: u64,
-    pub(super) checkpoint_version: u64,
-    pub(super) total_event_payload_bytes: u64,
-    pub(super) format_info_present: bool,
-    pub(super) event_payload_bytes: u64,
-    pub(super) checkpoint_age: std::time::Duration,
-}
+pub(super) use crate::shared_metadata::checkpoints::freshness::CheckpointFreshnessObservation;
 
 fn nonnegative_counter(value: i64, name: &str) -> MetaResult<u64> {
     u64::try_from(value)
@@ -813,17 +712,13 @@ impl PgMetaEngine {
                 self.volume_id,
                 self.command_timeout,
             ))?;
-        if descriptor.remote_head_version <= local_version {
-            return Ok(false);
-        }
-        if descriptor.checkpoint_version < local_version {
-            return Ok(false);
-        }
-
-        let replay_start_version = super::common_local_state::snapshot_replay_start_version(
-            descriptor.checkpoint_version,
+        let Some(replay_start_version) = downloaded_checkpoint_replay_start(
+            local_version,
             descriptor.remote_head_version,
-        );
+            descriptor.checkpoint_version,
+        ) else {
+            return Ok(false);
+        };
         self.import_serving_checkpoint_locked(import_mode, &checkpoint, replay_start_version)?;
         Ok(true)
     }
@@ -1318,42 +1213,5 @@ mod tests {
             check_bootstrap_descriptor_compatibility(&descriptor, 8, true),
             Err(MetaError::NeedCompatibleCheckpoint { replay_floor: 8 })
         ));
-    }
-
-    #[test]
-    fn startup_checkpoint_decision_skips_stale_only_when_above_replay_floor() {
-        assert!(
-            !should_download_startup_checkpoint(
-                1,
-                RemoteHeadCheckpointState {
-                    remote_head_version: 2,
-                    checkpoint_version: 0,
-                    replay_floor: 0,
-                }
-            )
-            .unwrap()
-        );
-        assert!(matches!(
-            should_download_startup_checkpoint(
-                2,
-                RemoteHeadCheckpointState {
-                    remote_head_version: 6,
-                    checkpoint_version: 0,
-                    replay_floor: 5,
-                }
-            ),
-            Err(MetaError::NeedCompatibleCheckpoint { replay_floor: 5 })
-        ));
-        assert!(
-            should_download_startup_checkpoint(
-                2,
-                RemoteHeadCheckpointState {
-                    remote_head_version: 6,
-                    checkpoint_version: 5,
-                    replay_floor: 5,
-                }
-            )
-            .unwrap()
-        );
     }
 }

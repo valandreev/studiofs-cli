@@ -652,6 +652,9 @@ fn unit_pg_engine_from_local(local: Arc<RedbMetaEngine>) -> PgMetaEngine {
             crate::schema::MetadataBackend::Postgres,
         ),
         checkpoint_coordinator_state: checkpoint_coordinator::CheckpointCoordinatorState::new(),
+        maintenance_policy_epoch: Arc::new(std::sync::atomic::AtomicU64::new(
+            crate::shared_metadata::checkpoints::pruning::UNKNOWN_MAINTENANCE_EPOCH,
+        )),
         checkpoint_single_flight: Mutex::new(()),
         command_pool: Arc::new(
             PgConnectionPool::new(

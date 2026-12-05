@@ -7970,7 +7970,7 @@ fn pg_checkpoint_encodings_keep_baseline_and_successor_replayable() {
             .run_event_log_prune_once()
             .unwrap()
             .unwrap()
-            .durable_floor,
+            .new_prune_floor,
         first_cut
     );
 
@@ -8033,7 +8033,7 @@ fn pg_checkpoint_encodings_keep_baseline_and_successor_replayable() {
             .run_event_log_prune_once()
             .unwrap()
             .unwrap()
-            .durable_floor,
+            .new_prune_floor,
         head
     );
     let baseline = backend.read_bootstrap_checkpoint().unwrap();
