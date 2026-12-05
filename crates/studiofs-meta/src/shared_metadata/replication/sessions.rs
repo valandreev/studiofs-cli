@@ -79,6 +79,12 @@ pub(crate) enum StampError {
     Other(MetaError),
 }
 
+impl From<MetaError> for StampError {
+    fn from(error: MetaError) -> Self {
+        Self::Other(error)
+    }
+}
+
 impl StampError {
     pub(crate) fn into_meta_error(self) -> MetaError {
         match self {

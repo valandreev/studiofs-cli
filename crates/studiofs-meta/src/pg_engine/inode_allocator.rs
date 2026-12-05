@@ -136,7 +136,7 @@ impl PgMetaEngine {
         }
 
         let adapter = self.shared_adapter();
-        let command_timeout = self.command_timeout;
+        let command_timeout = self.port_deadline_budget();
         let volume_id = self.volume_id;
         Self::run_async_once(async move {
             let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(

@@ -18,7 +18,8 @@ use tracing::warn;
 const TOKIO_MAX_SEMAPHORE_PERMITS: usize = usize::MAX >> 3;
 
 type RuntimeJob = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
-pub(super) type PgClientFuture<'a, T> = Pin<Box<dyn Future<Output = MetaResult<T>> + Send + 'a>>;
+pub(super) type PgClientFuture<'a, T, E = MetaError> =
+    Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
 thread_local! {
     static WORKER_REMOTE_CANCELLATION: Cell<bool> = const { Cell::new(false) };
@@ -142,6 +143,10 @@ impl Drop for PooledPgConnection {
 }
 
 impl PgConnectionPool {
+    pub(super) fn port_deadline_budget(&self, command_timeout: Duration) -> Duration {
+        self.checkout_timeout.saturating_add(command_timeout)
+    }
+
     pub(super) fn new(
         postgres_url: String,
         connect_timeout: Duration,
@@ -517,11 +522,28 @@ impl PgMetaEngine {
         T: Send,
         F: for<'a> FnOnce(&'a mut tokio_postgres::Client) -> PgClientFuture<'a, T>,
     {
+        Self::with_pooled_command(command_pool, command_timeout, context, f).await
+    }
+
+    pub(super) async fn with_pooled_command<T, E, F>(
+        command_pool: Arc<PgConnectionPool>,
+        command_timeout: Duration,
+        context: &'static str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        T: Send,
+        E: From<MetaError>,
+        F: for<'a> FnOnce(&'a mut tokio_postgres::Client) -> PgClientFuture<'a, T, E>,
+    {
         let mut connection = command_pool.checkout(context).await?;
         let result = tokio::time::timeout(command_timeout, f(connection.client_mut()?))
             .await
             .map_err(|_| {
-                Self::pg_timeout_error(PgTimeoutContext::Command(context), command_timeout)
+                E::from(Self::pg_timeout_error(
+                    PgTimeoutContext::Command(context),
+                    command_timeout,
+                ))
             });
 
         match result {
@@ -579,6 +601,21 @@ mod tests {
     use std::sync::Arc;
     use std::thread::ThreadId;
     use std::time::Duration;
+
+    #[test]
+    fn port_deadline_budget_includes_checkout_and_command() {
+        let pool = PgConnectionPool::new(
+            "host=localhost".into(),
+            Duration::from_secs(2),
+            Duration::from_secs(7),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.port_deadline_budget(Duration::from_secs(10)),
+            Duration::from_secs(17)
+        );
+    }
 
     #[test]
     fn prepare_for_close_cancels_inflight_remote_step() {

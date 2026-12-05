@@ -43,9 +43,9 @@ use crate::volume_protocol::{
 };
 
 use super::client_sessions::{
-    SELECT_VOLUME_PROTOCOL_FOR_SESSION, StampError, classify_session_pg_error, close_session_row,
-    prune_expired_client_sessions_with_limit, read_client_sessions, register_session_row,
-    renew_session_row, stamp_publication_session,
+    SELECT_VOLUME_PROTOCOL_FOR_SESSION, StampError, classify_session_pg_error, classify_stamp_row,
+    close_session_row, prune_expired_client_sessions_with_limit, read_client_sessions,
+    register_session_row, renew_session_row, stamp_publication_session,
 };
 use super::inode_allocator::reserve_client_slot_with_client;
 use super::janitor::pg_event_log_prune_lock_key;
@@ -56,7 +56,8 @@ use super::metadata_io::{
 use super::runtime::{self, PgClientFuture, PgConnectionPool};
 use super::volume_protocol::PUBLICATION_WRITE_REQUIREMENT;
 use super::volume_settings::{
-    S3VolumeSettingsUpdate, compare_and_set_volume_settings_with_client, update_shared_s3_settings,
+    S3VolumeSettingsUpdate, compare_and_set_volume_settings_with_client,
+    update_shared_s3_settings_with_fence,
 };
 use super::{
     PG_EVENT_INSERT_CHUNK_SIZE, PG_NEXT_ALLOCATOR_NAMESPACE_COUNTER, PG_RETIRED_INODE_COUNTER,
@@ -69,19 +70,25 @@ const MISSING_REPLAY_STATE: &str = "postgres metadata replay state row missing";
 #[derive(Clone)]
 pub(super) struct PgSharedMetadataAdapter {
     command_pool: Arc<PgConnectionPool>,
+    command_timeout: Duration,
 }
 
 impl PgSharedMetadataAdapter {
-    pub(super) fn new(command_pool: Arc<PgConnectionPool>) -> Self {
-        Self { command_pool }
+    pub(super) fn new(command_pool: Arc<PgConnectionPool>, command_timeout: Duration) -> Self {
+        Self {
+            command_pool,
+            command_timeout,
+        }
     }
 
     fn effective_timeout(
+        &self,
         ctx: &RemoteCallContext,
         operation: &'static str,
     ) -> SharedMetadataResult<Duration> {
         ctx.check(operation)?;
         ctx.remaining()
+            .map(|remaining| remaining.min(self.command_timeout))
             .ok_or_else(|| SharedMetadataError::DeadlineExceeded {
                 operation,
                 detail: RedactedBackendMessage::new("operation deadline elapsed before execution"),
@@ -132,6 +139,26 @@ impl PgSharedMetadataAdapter {
             }
         })
         .await
+    }
+}
+
+fn stamp_fence_reason(error: &StampError) -> Option<PublicationFenceReason> {
+    match *error {
+        StampError::SessionInactive => Some(PublicationFenceReason::SessionFenceLost),
+        StampError::PolicyStale { expected, found } => {
+            Some(PublicationFenceReason::PolicyEpochStale {
+                expected: u64::try_from(expected).ok()?,
+                found: u64::try_from(found).ok()?,
+            })
+        }
+        StampError::Other(_) => None,
+    }
+}
+
+fn stamp_error_to_shared(operation: &'static str, error: StampError) -> SharedMetadataError {
+    match stamp_fence_reason(&error) {
+        Some(reason) => reason.into(),
+        None => meta_error_to_shared(operation, error.into_meta_error()),
     }
 }
 
@@ -276,7 +303,7 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
     ) -> SharedMetadataFuture<'a, SharedVolumeIdentity> {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "resolve_volume")?;
+            let timeout = self.effective_timeout(ctx, "resolve_volume")?;
             Self::race_cancel(ctx, "resolve_volume", async move {
                 Self::with_port_client(
                     ctx,
@@ -332,7 +359,7 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
     ) -> SharedMetadataFuture<'a, Option<VolumeProtocol>> {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "read_volume_protocol")?;
+            let timeout = self.effective_timeout(ctx, "read_volume_protocol")?;
             Self::race_cancel(ctx, "read_volume_protocol", async move {
                 Self::with_port_client(
                     ctx,
@@ -382,7 +409,7 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
         let actor = actor.clone();
         let local = local.clone();
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "inspect_cutover_dry_run")?;
+            let timeout = self.effective_timeout(ctx, "inspect_cutover_dry_run")?;
             Self::race_cancel(ctx, "inspect_cutover_dry_run", async move {
                 Self::with_port_client(
                     ctx,
@@ -421,7 +448,7 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
         let actor_id = actor_id.to_owned();
         let local = local.clone();
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "execute_feature_cutover")?;
+            let timeout = self.effective_timeout(ctx, "execute_feature_cutover")?;
             Self::race_cancel(ctx, "execute_feature_cutover", async move {
                 Self::with_port_client(
                     ctx,
@@ -459,7 +486,7 @@ impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
         let pool = Arc::clone(&self.command_pool);
         let query = query.clone();
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "read_compatible_checkpoint")?;
+            let timeout = self.effective_timeout(ctx, "read_compatible_checkpoint")?;
             Self::race_cancel(ctx, "read_compatible_checkpoint", async move {
                 Self::with_port_client(
                     ctx,
@@ -536,7 +563,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
     ) -> SharedMetadataFuture<'a, ()> {
         const OPERATION: &str = "validate_publication_session";
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, OPERATION)?;
+            let timeout = self.effective_timeout(ctx, OPERATION)?;
             let epoch = i64::try_from(fence.policy_epoch).map_err(|_| {
                 meta_error_to_shared(
                     OPERATION,
@@ -584,18 +611,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                 )
                 .await
                 .map_err(|error| meta_error_to_shared(OPERATION, error))?;
-                stamp.map_err(|error| match error {
-                    StampError::SessionInactive => PublicationFenceReason::SessionFenceLost.into(),
-                    StampError::PolicyStale { expected, found } => {
-                        match (u64::try_from(expected), u64::try_from(found)) {
-                            (Ok(expected), Ok(found)) => {
-                                PublicationFenceReason::PolicyEpochStale { expected, found }.into()
-                            }
-                            _ => meta_error_to_shared(OPERATION, error.into_meta_error()),
-                        }
-                    }
-                    StampError::Other(error) => meta_error_to_shared(OPERATION, error),
-                })
+                stamp.map_err(|error| stamp_error_to_shared(OPERATION, error))
             })
             .await
         })
@@ -609,7 +625,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
         let pool = Arc::clone(&self.command_pool);
         let request = request.clone();
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "publish_event_batch")?;
+            let timeout = self.effective_timeout(ctx, "publish_event_batch")?;
             let volume_id = request.volume_id;
             let expected_metadata_format_version =
                 i16::try_from(request.fence.expected_format_version).map_err(|_| {
@@ -688,37 +704,18 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                                 )
                             })?;
 
-                            let Some(stamp_row) = stamp_row else {
-                                retry_fence = Some(PublicationFenceReason::SessionFenceLost);
-                                return Err(MetaError::Storage(
-                                    "publication client session is inactive".into(),
-                                ));
-                            };
-                            if !stamp_row.get::<_, bool>("lease_active") {
-                                retry_fence = Some(PublicationFenceReason::SessionFenceLost);
-                                return Err(MetaError::Storage(
-                                    "publication client session is inactive".into(),
-                                ));
-                            }
-                            if !stamp_row.get::<_, bool>("policy_current") {
-                                let found_epoch: i64 = stamp_row.get("current_epoch");
-                                if let (Ok(expected), Ok(found)) =
-                                    (u64::try_from(validated_epoch), u64::try_from(found_epoch))
-                                {
-                                    retry_fence = Some(PublicationFenceReason::PolicyEpochStale {
-                                        expected,
-                                        found,
+                            let stamp_row = match classify_stamp_row(stamp_row, validated_epoch) {
+                                Ok(row) => row,
+                                Err(error) => {
+                                    retry_fence = stamp_fence_reason(&error);
+                                    return Err(match error {
+                                        StampError::PolicyStale { found, .. } if found < 0 => {
+                                            MetaError::Storage("postgres policy epoch is negative".into())
+                                        }
+                                        error => error.into_meta_error(),
                                     });
-                                    return Err(ProtocolRejection::EpochConflict {
-                                        expected,
-                                        found,
-                                    }
-                                    .into());
                                 }
-                                return Err(MetaError::Storage(
-                                    "postgres policy epoch is negative".into(),
-                                ));
-                            }
+                            };
                             let mut first_row = stamp_row
                                 .get::<_, Option<i64>>("version")
                                 .map(|_| stamp_row);
@@ -1042,7 +1039,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
     ) -> SharedMetadataFuture<'a, VolumeHeadState> {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "read_head_state")?;
+            let timeout = self.effective_timeout(ctx, "read_head_state")?;
             Self::race_cancel(ctx, "read_head_state", async move {
                 Self::with_port_client(
                     ctx,
@@ -1052,7 +1049,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                     move |client| {
                         Box::pin(async move {
                             let row = client
-                                .query_opt(sql::SELECT_METADATA_REPLAY_STATE, &[&volume_id])
+                                .query_opt(sql::SELECT_METADATA_HEAD_STATE, &[&volume_id])
                                 .await
                                 .map_err(|e| {
                                     PgMetaEngine::classify_pg_error(
@@ -1116,7 +1113,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
         let pool = Arc::clone(&self.command_pool);
         let request = *request;
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "read_event_page")?;
+            let timeout = self.effective_timeout(ctx, "read_event_page")?;
             let max_batches =
                 i64::try_from(request.max_batches).map_err(|_| SharedMetadataError::Integrity {
                     operation: "read_event_page",
@@ -1349,7 +1346,7 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
         let pool = Arc::clone(&self.command_pool);
         let request = request.clone();
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "register_session")?;
+            let timeout = self.effective_timeout(ctx, "register_session")?;
             let capabilities_json = serde_json::to_string(&request.capabilities).map_err(|e| {
                 SharedMetadataError::Integrity {
                     operation: "register_session",
@@ -1428,7 +1425,7 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
         let owner_ret = owner.clone();
         let expected_token = lease.fencing_token;
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "renew_session")?;
+            let timeout = self.effective_timeout(ctx, "renew_session")?;
             let validated_epoch =
                 i64::try_from(policy_epoch).map_err(|_| SharedMetadataError::Integrity {
                     operation: "renew_session",
@@ -1489,7 +1486,7 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
         let session_id_text = session_id.to_string();
         let owner = owner.to_owned();
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "close_session")?;
+            let timeout = self.effective_timeout(ctx, "close_session")?;
             let capabilities =
                 crate::shared_metadata::replication::sessions::encode_session_capabilities_json()
                     .map_err(|e| meta_error_to_shared("close_session", e))?;
@@ -1521,7 +1518,7 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
     ) -> SharedMetadataFuture<'a, Vec<ClientSession>> {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "list_sessions")?;
+            let timeout = self.effective_timeout(ctx, "list_sessions")?;
             Self::race_cancel(ctx, "list_sessions", async move {
                 Self::with_port_client(ctx, pool, timeout, "read client sessions", move |client| {
                     Box::pin(async move { read_client_sessions(client, volume_id).await })
@@ -1542,7 +1539,7 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
     ) -> SharedMetadataFuture<'a, u64> {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "prune_expired_sessions")?;
+            let timeout = self.effective_timeout(ctx, "prune_expired_sessions")?;
             let retention_seconds = i32::try_from(retention.as_secs()).unwrap_or(i32::MAX);
             let limit = i64::try_from(max_sessions).unwrap_or(128);
             Self::race_cancel(ctx, "prune_expired_sessions", async move {
@@ -1579,7 +1576,7 @@ impl SharedAllocatorPort for PgSharedMetadataAdapter {
     ) -> SharedMetadataFuture<'a, u64> {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "reserve_client_slot")?;
+            let timeout = self.effective_timeout(ctx, "reserve_client_slot")?;
             Self::race_cancel(ctx, "reserve_client_slot", async move {
                 Self::with_port_client(ctx, pool, timeout, "reserve client slot", move |client| {
                     Box::pin(
@@ -1600,7 +1597,7 @@ impl SharedAllocatorPort for PgSharedMetadataAdapter {
     ) -> SharedMetadataFuture<'a, AllocatorNamespacePair> {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "reserve_allocator_namespaces")?;
+            let timeout = self.effective_timeout(ctx, "reserve_allocator_namespaces")?;
             Self::race_cancel(ctx, "reserve_allocator_namespaces", async move {
                 Self::with_port_client(
                     ctx,
@@ -1696,7 +1693,7 @@ impl SharedAllocatorPort for PgSharedMetadataAdapter {
     ) -> SharedMetadataFuture<'a, u64> {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "advance_payload_upload_watermark")?;
+            let timeout = self.effective_timeout(ctx, "advance_payload_upload_watermark")?;
             let payload_namespace =
                 i32::try_from(watermark.namespace).map_err(|_| SharedMetadataError::Integrity {
                     operation: "advance_payload_upload_watermark",
@@ -1751,7 +1748,7 @@ impl SharedVolumeSettingsPort for PgSharedMetadataAdapter {
     ) -> SharedMetadataFuture<'a, VolumeSettings> {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "read_volume_settings")?;
+            let timeout = self.effective_timeout(ctx, "read_volume_settings")?;
             Self::race_cancel(ctx, "read_volume_settings", async move {
                 Self::with_port_client(
                     ctx,
@@ -1807,15 +1804,18 @@ impl SharedVolumeSettingsPort for PgSharedMetadataAdapter {
         let pool = Arc::clone(&self.command_pool);
         let request = request.clone();
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "compare_and_set_volume_settings")?;
+            let timeout = self.effective_timeout(ctx, "compare_and_set_volume_settings")?;
             Self::race_cancel(ctx, "compare_and_set_volume_settings", async move {
-                Self::with_port_client(
-                    ctx,
+                PgMetaEngine::with_pooled_command(
                     pool,
                     timeout,
                     "update volume settings",
                     move |client| {
+                        let ready = ctx
+                            .check("compare_and_set_volume_settings")
+                            .map_err(SharedMetadataError::into_meta_error);
                         Box::pin(async move {
+                            ready?;
                             compare_and_set_volume_settings_with_client(
                                 client,
                                 request.volume_id,
@@ -1823,13 +1823,14 @@ impl SharedVolumeSettingsPort for PgSharedMetadataAdapter {
                                 request.next_settings,
                                 &request.client_id,
                                 request.client_timestamp_ms,
+                                Some(&request.fence),
                             )
                             .await
                         })
                     },
                 )
                 .await
-                .map_err(|error| meta_error_to_shared("compare_and_set_volume_settings", error))
+                .map_err(|error| stamp_error_to_shared("compare_and_set_volume_settings", error))
             })
             .await
         })
@@ -1843,15 +1844,18 @@ impl SharedVolumeSettingsPort for PgSharedMetadataAdapter {
         let pool = Arc::clone(&self.command_pool);
         let request = request.clone();
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "update_shared_s3_settings")?;
+            let timeout = self.effective_timeout(ctx, "update_shared_s3_settings")?;
             Self::race_cancel(ctx, "update_shared_s3_settings", async move {
-                Self::with_port_client(
-                    ctx,
+                PgMetaEngine::with_pooled_command(
                     pool,
                     timeout,
                     "update shared S3 settings",
                     move |client| {
+                        let ready = ctx
+                            .check("update_shared_s3_settings")
+                            .map_err(SharedMetadataError::into_meta_error);
                         Box::pin(async move {
+                            ready?;
                             let update = S3VolumeSettingsUpdate {
                                 endpoint: request.patch.endpoint.as_deref(),
                                 bucket: request.patch.bucket.as_deref(),
@@ -1860,20 +1864,21 @@ impl SharedVolumeSettingsPort for PgSharedMetadataAdapter {
                                 region: request.patch.region.as_deref(),
                                 trash_days: request.patch.trash_days,
                             };
-                            update_shared_s3_settings(
+                            update_shared_s3_settings_with_fence(
                                 client,
                                 request.volume_id,
                                 &request.expected_uuid,
                                 update,
                                 &request.client_id,
                                 request.client_timestamp_ms,
+                                Some(&request.fence),
                             )
                             .await
                         })
                     },
                 )
                 .await
-                .map_err(|error| meta_error_to_shared("update_shared_s3_settings", error))
+                .map_err(|error| stamp_error_to_shared("update_shared_s3_settings", error))
             })
             .await
         })
@@ -1888,7 +1893,7 @@ impl SharedRetainedAuthorityPort for PgSharedMetadataAdapter {
     ) -> SharedMetadataFuture<'a, Vec<RetainedEntry>> {
         let pool = Arc::clone(&self.command_pool);
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "list_retained_authority")?;
+            let timeout = self.effective_timeout(ctx, "list_retained_authority")?;
             Self::race_cancel(ctx, "list_retained_authority", async move {
                 Self::with_port_client(
                     ctx,
@@ -1944,7 +1949,7 @@ impl SharedRetainedAuthorityPort for PgSharedMetadataAdapter {
             })
             .collect();
         Box::pin(async move {
-            let timeout = Self::effective_timeout(ctx, "read_retained_authority_receipts")?;
+            let timeout = self.effective_timeout(ctx, "read_retained_authority_receipts")?;
             let receipts = receipts_i64
                 .map_err(|error| meta_error_to_shared("read_retained_authority_receipts", error))?;
             if receipts.is_empty() {

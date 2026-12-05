@@ -165,6 +165,14 @@ pub(super) const SELECT_PUBLICATION_GATES: &str = "
     FROM metadata_state WHERE vol = $1";
 
 pub(super) const SELECT_METADATA_REPLAY_STATE: &str = r#"
+    SELECT m.metadata_format_version, m.checkpoint_version, m.event_log_prune_floor,
+           m.checkpoint_publication_state, p.policy_epoch, m.write_requirement,
+           p.requirements::TEXT AS policy_requirements
+    FROM metadata_state m LEFT JOIN volume_protocol p ON p.vol = m.vol
+    WHERE m.vol = $1
+    "#;
+
+pub(super) const SELECT_METADATA_HEAD_STATE: &str = r#"
     SELECT m.version,
            m.checkpoint_version,
            m.total_event_payload_bytes,

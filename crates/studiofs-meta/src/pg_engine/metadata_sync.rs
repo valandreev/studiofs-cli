@@ -233,6 +233,7 @@ impl PgMetaEngine {
         let volume_id = self.volume_id;
         let client_id = self.current_client_id()?;
         let command_timeout = self.command_timeout;
+        let deadline_budget = self.port_deadline_budget();
         let max_batches = usize::try_from(self.sync_max_batches_per_page).unwrap_or(64);
         let max_response_bytes =
             usize::try_from(self.sync_max_response_bytes_per_page).unwrap_or(8 * 1024 * 1024);
@@ -252,7 +253,7 @@ impl PgMetaEngine {
         };
         let page = self.run_async(async move {
             let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
-                command_timeout,
+                deadline_budget,
                 tokio_util::sync::CancellationToken::new(),
             );
             crate::shared_metadata::replication::coordinator::pull_event_page_via_port(

@@ -947,7 +947,7 @@ impl PgMetaEngine {
                 &client_id,
                 Self::now_millis(),
                 self.sync_max_response_bytes_per_page,
-                self.command_timeout,
+                self.port_deadline_budget(),
                 events,
                 None,
                 oversized_event_index,

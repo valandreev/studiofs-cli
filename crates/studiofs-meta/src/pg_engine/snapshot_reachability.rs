@@ -635,7 +635,7 @@ impl PgMetaEngine {
         };
         let adapter = self.shared_adapter();
         let volume_id = self.volume_id;
-        let command_timeout = self.command_timeout;
+        let command_timeout = self.port_deadline_budget();
         let watermark = crate::shared_metadata::PayloadUploadWatermark {
             namespace,
             acked_through: through,

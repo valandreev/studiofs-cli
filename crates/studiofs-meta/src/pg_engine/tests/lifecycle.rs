@@ -1825,7 +1825,8 @@ fn volume_settings_port_deadline_bounds_pool_checkout() {
         ));
         tokio::time::timeout(bound, held_rx).await.unwrap().unwrap();
 
-        let adapter = super::super::shared_adapter::PgSharedMetadataAdapter::new(Arc::clone(&pool));
+        let adapter =
+            super::super::shared_adapter::PgSharedMetadataAdapter::new(Arc::clone(&pool), bound);
         let request = VolumeSettingsCasRequest {
             volume_id: volume.volume_id,
             expected_revision: 0,
@@ -1881,6 +1882,118 @@ fn volume_settings_port_deadline_bounds_pool_checkout() {
 
 #[test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
+fn volume_settings_ports_reject_stale_session_token_without_writing() {
+    use crate::shared_metadata::{
+        PublicationFenceReason, RemoteCallContext, SharedMetadataError, SharedS3SettingsPatch,
+        SharedS3SettingsUpdateRequest, SharedVolumeBootstrapPort, SharedVolumeSettingsPort,
+        VolumeSettingsCasRequest,
+    };
+
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    let volume = PgTestVolume::new(&dsn, "pg-settings-port-fence");
+    let dir = studiofs_test_support::workspace_target_tempdir("pg-settings-port-fence-");
+    let path = dir.path().join("local.redb");
+    seed_local(&path, &volume.format_info());
+    let engine = PgMetaEngine::open_with_options(
+        &path,
+        PgOpenOptions {
+            background_poll: false,
+            ..PgOpenOptions::default()
+        },
+    )
+    .unwrap();
+    engine.write_checkpoint_with_lease().unwrap();
+    let mut fence = engine
+        .refresh_client_session()
+        .unwrap()
+        .to_publication_fence(
+            crate::version::SHARED_VOLUME_FORMAT.current,
+            crate::version::SHARED_WRITE_REQUIREMENT.current,
+        )
+        .unwrap();
+    fence.session_fencing_token += 1;
+    let adapter = engine.shared_adapter();
+    let volume_id = volume.volume_id;
+    run_async(async {
+        let ctx = RemoteCallContext::with_timeout(Duration::from_secs(10), Default::default());
+        let current = adapter.read_volume_settings(volume_id, &ctx).await.unwrap();
+        let bucket = adapter
+            .resolve_volume(volume_id, &ctx)
+            .await
+            .unwrap()
+            .format_info
+            .bucket;
+        let cas = adapter
+            .compare_and_set_volume_settings(
+                &VolumeSettingsCasRequest {
+                    volume_id,
+                    expected_revision: current.revision,
+                    next_settings: crate::trash::VolumeSettings {
+                        revision: current.revision + 1,
+                        logical_quota_bytes: Some(1024),
+                        ..current.clone()
+                    },
+                    client_id: "stale-settings-client".into(),
+                    client_timestamp_ms: 1_000,
+                    fence: fence.clone(),
+                },
+                &ctx,
+            )
+            .await;
+        let s3 = adapter
+            .update_shared_s3_settings(
+                &SharedS3SettingsUpdateRequest {
+                    volume_id,
+                    expected_uuid: volume.uuid.clone(),
+                    patch: SharedS3SettingsPatch {
+                        bucket: Some("stale-fence-bucket".into()),
+                        ..Default::default()
+                    },
+                    client_id: "stale-settings-client".into(),
+                    client_timestamp_ms: 1_000,
+                    fence,
+                },
+                &ctx,
+            )
+            .await;
+        assert!(
+            matches!(
+                &cas,
+                Err(SharedMetadataError::PublicationFenced(
+                    PublicationFenceReason::SessionFenceLost
+                ))
+            ),
+            "CAS accepted a stale token: {cas:?}"
+        );
+        assert!(
+            matches!(
+                &s3,
+                Err(SharedMetadataError::PublicationFenced(
+                    PublicationFenceReason::SessionFenceLost
+                ))
+            ),
+            "S3 update accepted a stale token: {s3:?}"
+        );
+        assert_eq!(
+            adapter.read_volume_settings(volume_id, &ctx).await.unwrap(),
+            current
+        );
+        assert_eq!(
+            adapter
+                .resolve_volume(volume_id, &ctx)
+                .await
+                .unwrap()
+                .format_info
+                .bucket,
+            bucket
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
 fn volume_settings_port_cas_conflict_releases_row_lock_before_returning() {
     use crate::shared_metadata::VolumeSettingsCasOutcome;
     use crate::trash::VolumeSettings;
@@ -1906,8 +2019,9 @@ fn volume_settings_port_cas_conflict_releases_row_lock_before_returning() {
                     VolumeSettings::default(),
                     "stale-client",
                     1_000,
+                    None,
                 )
-                .await?;
+                .await.map_err(super::super::client_sessions::StampError::into_meta_error)?;
                 assert!(matches!(
                     outcome,
                     VolumeSettingsCasOutcome::RevisionConflict { current }

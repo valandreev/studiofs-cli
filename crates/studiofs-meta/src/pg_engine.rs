@@ -547,23 +547,28 @@ impl Drop for AllocatorBootstrapAttemptGuard<'_> {
 }
 
 impl PgMetaEngine {
+    fn port_deadline_budget(&self) -> Duration {
+        self.command_pool.port_deadline_budget(self.command_timeout)
+    }
+
     fn shared_adapter(&self) -> Arc<shared_adapter::PgSharedMetadataAdapter> {
-        Arc::new(shared_adapter::PgSharedMetadataAdapter::new(Arc::clone(
-            &self.command_pool,
-        )))
+        Arc::new(shared_adapter::PgSharedMetadataAdapter::new(
+            Arc::clone(&self.command_pool),
+            self.command_timeout,
+        ))
     }
 
     pub(super) fn refresh_shared_s3_format_info(&self) -> MetaResult<()> {
         let adapter = self.shared_adapter();
         let local = Arc::clone(&self.local);
         let volume_id = self.volume_id;
-        let command_timeout = self.command_timeout;
+        let deadline_budget = self.port_deadline_budget();
         let shared = self.run_async(async move {
             use crate::shared_metadata::{
                 RemoteCallContext, SharedMetadataError, SharedVolumeBootstrapPort,
             };
             let ctx = RemoteCallContext::with_timeout(
-                command_timeout,
+                deadline_budget,
                 tokio_util::sync::CancellationToken::new(),
             );
             match adapter.resolve_volume(volume_id, &ctx).await {

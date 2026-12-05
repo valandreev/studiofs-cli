@@ -523,16 +523,17 @@ async fn stamp_query(
     epoch: i64,
     params: &[&(dyn ToSql + Sync)],
 ) -> Result<Row, StampError> {
-    let row = tx
-        .query_opt(query, params)
-        .await
-        .map_err(|error| {
-            StampError::Other(classify_session_pg_error(
-                "stamp publication session and check publication state",
-                error,
-            ))
-        })?
-        .ok_or(StampError::SessionInactive)?;
+    let row = tx.query_opt(query, params).await.map_err(|error| {
+        StampError::Other(classify_session_pg_error(
+            "stamp publication session and check publication state",
+            error,
+        ))
+    })?;
+    classify_stamp_row(row, epoch)
+}
+
+pub(super) fn classify_stamp_row(row: Option<Row>, epoch: i64) -> Result<Row, StampError> {
+    let row = row.ok_or(StampError::SessionInactive)?;
     if !row.get::<_, bool>("lease_active") {
         return Err(StampError::SessionInactive);
     }
@@ -696,7 +697,7 @@ impl PgMetaEngine {
             Arc::clone(&adapter) as Arc<dyn crate::shared_metadata::SharedSessionPort>,
             adapter as Arc<dyn crate::shared_metadata::SharedVolumeBootstrapPort>,
             self.volume_id,
-            self.command_timeout,
+            self.port_deadline_budget(),
             self.background_workers.poll_shutdown_ref(),
             mode,
             |future| self.run_async(future),

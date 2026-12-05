@@ -272,7 +272,7 @@ impl PgMetaEngine {
         }
         let adapter = self.shared_adapter();
         let volume_id = self.volume_id;
-        let command_timeout = self.command_timeout;
+        let command_timeout = self.port_deadline_budget();
         let shared_entries = self.run_async(async move {
             let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
                 command_timeout,
@@ -370,7 +370,7 @@ impl PgMetaEngine {
         let local = Arc::clone(&self.local);
         let flushed_event_seq = self.flushed_event_seq.load(Ordering::SeqCst);
         let volume_id = self.volume_id;
-        let command_timeout = self.command_timeout;
+        let command_timeout = self.port_deadline_budget();
         let max_batches = usize::try_from(self.sync_max_batches_per_page).unwrap_or(64);
         let max_bytes =
             usize::try_from(self.sync_max_response_bytes_per_page).unwrap_or(8 * 1024 * 1024);
@@ -406,7 +406,7 @@ impl PgMetaEngine {
     ) -> MetaResult<HashMap<Ino, u64>> {
         let adapter = self.shared_adapter();
         let volume_id = self.volume_id;
-        let command_timeout = self.command_timeout;
+        let command_timeout = self.port_deadline_budget();
         let max_batches = usize::try_from(self.sync_max_batches_per_page).unwrap_or(64);
         let max_bytes =
             usize::try_from(self.sync_max_response_bytes_per_page).unwrap_or(8 * 1024 * 1024);
