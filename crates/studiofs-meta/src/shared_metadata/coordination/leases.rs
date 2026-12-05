@@ -203,13 +203,17 @@ pub fn evaluate_exclusive_lease_acquire(
             fencing_token: 1,
             expires_at,
         }),
-        Some(active) if active.expires_at <= now => {
-            ExclusiveLeaseAcquireDecision::Acquired(LeaseToken {
+        Some(active) if active.expires_at <= now => match active.fencing_token.checked_add(1) {
+            Some(fencing_token) => ExclusiveLeaseAcquireDecision::Acquired(LeaseToken {
                 owner: owner.to_owned(),
-                fencing_token: active.fencing_token.saturating_add(1).max(1),
+                fencing_token: fencing_token.max(1),
                 expires_at,
-            })
-        }
+            }),
+            // An exhausted token space must never reissue the retired token.
+            None => ExclusiveLeaseAcquireDecision::HeldByOther {
+                current: active.clone(),
+            },
+        },
         Some(active) if active.owner == owner => {
             ExclusiveLeaseAcquireDecision::Acquired(LeaseToken {
                 owner: owner.to_owned(),
@@ -347,5 +351,14 @@ mod tests {
         };
         assert!(reacquired.fencing_token > renewed.fencing_token);
         assert!(evaluate_exclusive_lease_release(Some(&reacquired), &reacquired, t2).is_none());
+
+        let exhausted = LeaseToken {
+            fencing_token: i64::MAX,
+            ..tombstone
+        };
+        assert!(matches!(
+            evaluate_exclusive_lease_acquire(Some(&exhausted), &renewed.owner, t2, t2),
+            ExclusiveLeaseAcquireDecision::HeldByOther { .. }
+        ));
     }
 }

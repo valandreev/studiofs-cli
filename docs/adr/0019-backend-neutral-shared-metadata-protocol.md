@@ -281,8 +281,11 @@ mutate shared state or release a successor's lease:
   still tracked at the generation the renew used, so a stale renew racing a
   newer same-client acquire or upgrade cannot drop the live lease. An exclusive
   renew accepts a newer generation under the same owner (its own committed
-  write whose reply was lost), so retries are idempotent; a late `Renewed`
-  reply never rewinds the tracked generation or resurrects a released lease.
+  write whose reply was lost), so retries are retry-safe (each successful
+  retry still advances the generation and expiry); a late `Renewed` reply is
+  applied atomically and never rewinds the tracked generation or resurrects a
+  released lease. A same-owner renew may extend a lease the same client later
+  re-acquired or upgraded; that never crosses owners and renew mutates no data.
 - PostgreSQL acquire/renew/release read the clock after `SELECT ... FOR UPDATE`,
   and `LISTEN` is bounded by the subscribe deadline.
 

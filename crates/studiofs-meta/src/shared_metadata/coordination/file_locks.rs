@@ -364,6 +364,32 @@ impl HeldFileLockTracker {
         }
     }
 
+    /// Records a renew reply atomically, ignoring it when the lease is no longer held
+    /// (released meanwhile) or already tracked at a newer generation. Returns whether
+    /// the reply was applied.
+    pub(crate) fn remember_renewed(
+        &self,
+        ino: Ino,
+        lease_ttl: Duration,
+        generation: u64,
+        now: Instant,
+    ) -> bool {
+        let Ok(mut held) = self.held.lock() else {
+            return false;
+        };
+        match held.get_mut(&ino) {
+            Some(entry) if entry.generation <= generation => {
+                *entry = HeldFileLockEntry {
+                    lease_ttl,
+                    generation,
+                    next_renew_at: now + file_lock_renewal_interval(lease_ttl),
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Removes `ino` from the held set (called on release or lease loss).
     pub(crate) fn forget(&self, ino: Ino) {
         if let Ok(mut held) = self.held.lock() {
@@ -533,15 +559,12 @@ impl FileLockLeaseCoordinator {
     ) {
         match outcome {
             FileLockLeaseRenewOutcome::Renewed(snapshot) => {
-                // A late renew reply must not resurrect a released lease or move the
-                // tracked generation behind a newer same-client acquire or upgrade.
-                let held_generation = self.held.generation(ino);
-                if held_generation == 0 || held_generation > snapshot.generation {
-                    return;
+                if self
+                    .held
+                    .remember_renewed(snapshot.ino, lease_ttl, snapshot.generation, now)
+                {
+                    self.cache.insert(snapshot.clone());
                 }
-                self.held
-                    .remember(snapshot.ino, lease_ttl, snapshot.generation, now);
-                self.cache.insert(snapshot.clone());
             }
             FileLockLeaseRenewOutcome::Lost(snapshot) => {
                 self.held.forget_if_generation(ino, expected_generation);
