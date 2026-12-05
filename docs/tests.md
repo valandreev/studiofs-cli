@@ -1330,6 +1330,135 @@ cargo test -p studiofs-meta --test pg_engine_test_layout
 cargo test -p studiofs --test architecture_vocabulary_test
 ```
 
+### SFS-1039 PostgreSQL no-regression gate (macOS)
+
+Run on 2026-12-05 with arm64 macOS 27.2.1, macFUSE and local OrbStack Compose
+(PostgreSQL 18, RustFS and Toxiproxy). The release binaries came from clean
+`14cf4ae2` (candidate) and `3911558b` (main). Client roots, mount points
+and retained evidence were on the same external APFS volume. The runner
+provisioned fresh services and volumes for each run. The earlier
+`sfs1039-mixed-r2` report covers mounting and writing an existing 0.2.5 volume
+with a 0.2.7 candidate. The admin trials below used the default PostgreSQL
+backend and verified restored metadata by discovering it from a fresh root.
+
+```bash
+cargo build --release --locked -p studiofs -p studiofs-e2e
+git worktree add --detach target/sfs1039-main 3911558b
+(cd target/sfs1039-main && CARGO_TARGET_DIR=.. cargo build --release --locked -p studiofs -p studiofs-e2e)
+# Save each build's binaries before reusing target/release.
+# The historical bench script expects studiofs-0.2.5 (main) and studiofs-0.2.6 (candidate).
+# Record versions and SHA-256 hashes for both copies before running.
+runner=target/sfs1039/bin/studiofs-e2e
+bin=target/sfs1039/bin/studiofs-0.2.6
+export STUDIOFS_E2E_MOUNT_ROOT="$PWD/target/sfs1039/mounts"
+mkdir -p "$STUDIOFS_E2E_MOUNT_ROOT" "$PWD/target/sfs1039/encrypted-mounts"
+"$runner" list
+"$runner" run --scenario basic-multi-client-smoke,mounted-client-crash-restart-recovery,mounted-crash-before-write-acceptance,mounted-crash-after-partial-write-acceptance,mounted-crash-after-full-write-acceptance,mounted-stale-remount-cold-discover-catchup-convergence,mounted-cache-scrub,mounted-scratch-durability --studiofs-bin "$bin" --infra compose --retain always --run-id sfs1039-macos-e2e
+"$runner" run --scenario postgres-outage-multi-client-recovery,rustfs-outage-multi-client-recovery,janitor-postgres-restart-recovery,snapshot-materializer-takeover --studiofs-bin "$bin" --infra compose --retain always --run-id sfs1039-outage
+"$runner" run --scenario snapshot-manual-recovery --studiofs-bin "$bin" --infra compose --retain always --run-id sfs1039-snapshot
+"$runner" run --scenario mounted-macos-mmap-exec --studiofs-bin "$bin" --infra compose --retain always --run-id sfs1039-macos-smoke
+"$runner" run --scenario janitor-live-benchmark --studiofs-bin "$bin" --infra compose --retain always --run-id sfs1039-janitor
+STUDIOFS_E2E_MOUNT_ROOT="$PWD/target/sfs1039/encrypted-mounts" "$runner" run --scenario mounted-compression --studiofs-bin "$bin" --infra compose --retain always --port-range 40539-40555 --run-id sfs1039-encrypted-mount-r2
+```
+
+| Gate | Result | Evidence |
+|---|---|---|
+| Multi-client mount, write, read and delete, crash/restart, cold discover, cache scrub and scratch durability | 8/8 passed | `target/e2e-runs/sfs1039-macos-e2e/report.json` |
+| PostgreSQL and RustFS outages, standalone janitor during PostgreSQL stop/restart, snapshot materializer takeover | 4/4 passed | `target/e2e-runs/sfs1039-outage/report.json` |
+| Snapshot v2 create, list, mount and recover | 1/1 passed | `target/e2e-runs/sfs1039-snapshot/report.json` |
+| Native macFUSE mapping and execution smoke | 1/1 passed | `target/e2e-runs/sfs1039-macos-smoke/report.json` |
+| Standalone janitor CLI live benchmark | 1/1 passed. Deleted 500/500 orphans, with 0 live or foreground objects missing | `target/e2e-runs/sfs1039-janitor/report.json` |
+| Encrypted-at-rest contract, codec, live RustFS, VFS read and latency checks | 50 passed across 16 commands | `target/sfs1039/encryption/*.log` |
+| macFUSE with authenticated remote SFEC objects and cold peer reads | 1/1 passed | `target/e2e-runs/sfs1039-encrypted-mount-r2/report.json` and scenario `compression.json` |
+
+The first `sfs1039-encrypted-mount` attempt stopped before running the scenario.
+Preflight found the default Compose ports owned by the active outage run.
+The retry used a separate port range and authenticated four remote SFEC objects.
+The completed runner reports record zero skipped scenarios and clean teardown.
+
+The focused commands in the
+[SFS-357 gate](local-first-validation-matrix.md#sfs-357-final-encrypted-at-rest-acceptance-gate)
+ran with `--locked` and local Compose RustFS. The seven fetch checks used
+`-p studiofs-vfs --lib`. The live `put_and_get_by_key` was selected with
+`--exact --ignored`. The ignored ciphertext/cache check and two live VFS
+performance cases were also selected individually with `--exact --ignored`.
+The fixture regeneration test stayed ignored because it rewrites a pinned
+fixture. Linux FUSE and Windows WinFSP smoke require their native hosts.
+The macFUSE runs above exercised the native bridge on this host. The two
+workspace-wide SFS-357 sweeps are operator checks and were outside this
+focused gate.
+
+**Performance.** The SFS-1146 bench driver
+(`tools/release/sfs1144_mounted_bench.py`) used disposable Compose PostgreSQL
+and RustFS, with a `psql` shim that executed inside the PostgreSQL container.
+The archived launcher `target/sfs1039/perf.sh` runs the two rounds,
+`sfs1039-bench-a` and `sfs1039-bench-b`. It passes the disposable endpoint and credentials from
+the process environment. The equivalent commands with those overrides
+and the PostgreSQL shim on `PATH` are
+
+```bash
+python3 tools/release/sfs1144_mounted_bench.py sfs1039-bench-a --bin-dir target/sfs1039/bin
+python3 tools/release/sfs1144_mounted_bench.py sfs1039-bench-b --bin-dir target/sfs1039/reversed-bin
+```
+
+The second directory swaps the historic binary names to balance the
+starting order. Every trial uses a fresh volume and stops the mount before
+destroying the volume. The mounted values are
+medians of each trial's per-operation percentiles. The admin timings measure
+whole CLI processes on fresh volumes using `init`, `discover`, `dump`,
+`load` into an empty schema, and `destroy`. Admin p95 and p99 are interpolated
+from the per-command elapsed times and are descriptive at this sample size.
+All durations are in milliseconds and each cell is p50 / p95 / p99. All 12
+mounted trials observed upload activity and drained to idle. Each volume
+was destroyed after unmount, with 24 residual-handle checks passed. All
+16 admin trials passed the five commands and verified discovery of the
+restored volume. Each trial used its own fresh source and restore schemas.
+
+| Phase | Main `3911558b` | Candidate `14cf4ae2` | Δ |
+|---|---:|---:|---:|
+| Stat | 0.0556 / 0.0628 / 0.0689 | 0.0557 / 0.0629 / 0.0684 | +0.2% / +0.2% / -0.8% |
+| Small-file write | 39.7 / 148 / 218 | 40.3 / 151 / 219 | +1.3% / +1.9% / +0.4% |
+| Medium-file write | 43.8 / 134 / 190 | 44.3 / 149 / 250 | +1.1% / +11.0% / +31.7% |
+| Large-file write | 3.77e+03 / 3.77e+03 / 3.77e+03 | 3.79e+03 / 3.79e+03 / 3.79e+03 | +0.6% / +0.6% / +0.6% |
+| Read during upload | 3.63 / 13 / 15.7 | 3.64 / 12.9 / 15.8 | +0.2% / -0.7% / +0.5% |
+| First read | 3.04 / 3.73 / 4.73 | 3.05 / 3.78 / 4.24 | +0.5% / +1.4% / -10.4% |
+| Hot read | 2.99 / 3.71 / 4.19 | 3.06 / 3.76 / 4.06 | +2.1% / +1.3% / -3.0% |
+| Pseudo-random read | 2.91 / 3.55 / 3.79 | 2.94 / 3.69 / 4.68 | +0.9% / +4.0% / +23.3% |
+| Sequential medium read | 3.57 / 3.95 / 4.23 | 3.6 / 3.99 / 4.25 | +0.9% / +1.2% / +0.4% |
+| Large-file hot read | 4.01e+03 / 4.02e+03 / 4.02e+03 | 1.93e+03 / 1.93e+03 / 1.93e+03 | -51.9% / -51.9% / -51.9% |
+| init | 167 / 215 / 224 | 171 / 212 / 220 | +2.4% / -1.3% / -1.9% |
+| discover | 50.9 / 54.3 / 55.4 | 48.8 / 52.8 / 52.9 | -4.1% / -2.6% / -4.6% |
+| dump | 84.4 / 89.2 / 89.7 | 81.7 / 85.5 / 86.3 | -3.2% / -4.1% / -3.8% |
+| load | 74.5 / 498 / 679 | 73.7 / 77.1 / 77.2 | -1.1% / -84.5% / -88.6% |
+| destroy | 64.7 / 69 / 69.5 | 64.1 / 71.1 / 72.7 | -1.0% / +3.2% / +4.6% |
+
+Three mounted percentiles exceeded +5%. Medium-file write was +11.0% at
+p95 and +31.7% at p99, with the candidate slower in 4/6 pairs at each
+percentile. The per-trial ranges overlap (p95 108–207 ms on main and
+107–168 ms on the candidate, p99 147–326 ms and 163–260 ms). Across the
+480 operations per build, pooled medium write p95 was 141.6 → 151.6 ms
+(+7.1%) and p99 was 320.1 → 259.7 ms (−18.9%). The directional p95 signal
+remains uncertain with six trials. The large p99 delta is sensitive to how the
+slow writes cluster by trial. Pseudo-random read p99 was +23.3% across the
+medians, with the candidate slower in 4/6 pairs and a +1.4% median paired
+delta. Both builds saw slow p99 samples around 15–16 ms. These results
+establish the baseline and expose tail variability. The strict +5% ceiling
+for mounted write tails remains open. The sample leaves a branch effect
+and workload variance both possible.
+
+The apparent gain in large-file hot read reflects two timing bands
+(about 280 ms and 3.6–4.1 s). The faster band occurred in 1/6 main trials
+and 3/6 candidate trials. The `load` tail reduction is driven by one 725 ms
+main outlier. Each of the other seven main loads took 73–76 ms, compared
+with 70–77 ms on the candidate.
+
+Mounted reports and cleanup logs are under
+`target/sfs-1146/upgrade/sfs1039-bench-{a,b}/`. Admin timings are in
+`target/sfs-1146/upgrade/sfs1039-admin/times.json`, and the combined
+distribution summary and binary hashes are in `target/sfs1039/`.
+All run-owned Compose resources, mounts and the baseline worktree were
+removed.
+
 ### SFS-36 Snapshot Source Replay Regressions
 
 These focused PostgreSQL tests require `STUDIOFS_TEST_PG_DSN` with a local

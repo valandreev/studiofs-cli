@@ -28,6 +28,9 @@ PostgreSQL remains the default and only production backend. Persisted formats, t
 - [x] (2026-12-05) PR #1123 review round 2: preserved typed CLI errors and DSN resolution context, redacted direct admin failures, restored graceful destroy shutdown, made row decoding fallible, moved dump binding to the PostgreSQL adapter, hardened the metadata source scan, and updated the architecture evidence and regression register.
 - [x] (2026-12-05) Updated the SFS-1142 harness to compare the candidate's reported release with the workspace package version. Added regression coverage for the release check and both CLI flags.
 - [x] (2026-12-05) SFS-1142 passed all four mounted cells on macOS with published 0.2.5 and the clean 0.2.7 workspace candidate.
+- [x] (2026-12-05) Tested release build `14cf4ae2` on macOS. The mounted smoke and crash/restart group passed 8/8, outage and takeover passed 4/4, and snapshot recovery, macFUSE smoke, janitor CLI and mounted SFEC authentication each passed 1/1. The focused SFS-357 commands passed 50 tests.
+- [x] (2026-12-05) Compared clean release builds `3911558b` and `14cf4ae2` in six paired mounted trials and eight paired admin CLI trials. Every trial completed and cleanup passed.
+- [ ] The strict +5% ceiling remains unverified for mounted write tails. The A/B results show slower medium-file write tails with overlapping ranges and mixed directions across pairs.
 
 ## Surprises & Discoveries
 
@@ -77,6 +80,10 @@ Review round 2 verified the inline test-module regression fails on the old scann
 The SFS-1142 run `sfs1039-mixed-r2` passed 4/4 on macOS with macFUSE and isolated PostgreSQL and RustFS. Its `forward-compat-matrix.json` records published 0.2.5, candidate 0.2.7, expected workspace release 0.2.7, and clean source commit `c40231a6`. It lists passing results for `existing_volume_preflight`, `two_way_read_write`, `checkpoint_and_warm_replay`, and `dirty_restart_and_convergence`.
 
 The focused `cargo test -p studiofs-e2e --locked forward_compat_matrix` filter passed 11 tests. It checks the workspace release, rejects mismatched or unsupported releases, and retains dirty and synthetic build rejection. `python3 -m unittest tools.test_successor.test_run_compat_matrix tools.test_successor.test_build` passed 21 tests, including provenance from Cargo.toml and both spellings of the mixed flag. Cargo fmt, the diff check, and `cargo clippy -p studiofs-e2e --locked --all-targets -- -D warnings` passed.
+
+The remaining macOS functional evidence is in the [SFS-1039 PostgreSQL no-regression gate](../../docs/tests.md#sfs-1039-postgresql-no-regression-gate-macos). PostgreSQL and RustFS came from disposable Compose stacks. Snapshot v2 recovered data from its captured cut and a new materializer took over an expired claim. The standalone janitor completed after PostgreSQL restart, and its live benchmark deleted 500 orphan objects across two runs while preserving all 500 referenced objects and all foreground objects. The focused encryption checks included live ciphertext and plaintext-cache validation. A mounted SFEC preflight detected ports occupied by the outage run, and the scenario passed on a separate port range.
+
+All 16 admin cycles, including fresh-root discovery after restoration, passed. The five admin commands stayed within +5% at p50, p95 and p99. The 12 mounted benchmark trials passed, with no mount or handle leaks. Medium-file write median p95 and p99 were +11.0% and +31.7%, with the candidate slower in 4/6 pairs at both percentiles. Pooled write p99 moved in the opposite direction. Pseudo-random read median p99 was +23.3%, with both builds seeing intermittent slow samples and only +1.4% on the median paired comparison. The evidence leaves the strict mounted write-tail ceiling open.
 
 Moving the dump format and `PgMetaEngine` wrapper behind neutral types is deferred until a second backend exists (see `docs/architecture/backend-adapter-guide.md` §5).
 
