@@ -1,0 +1,183 @@
+# Extract Common Replication Coordinator, Event Projection, and Bounded Replay (SFS-1035)
+
+This ExecPlan is a living document. The sections `Progress`, `Surprises & Discoveries`, `Decision Log`, and `Outcomes & Retrospective` must be kept up to date as work proceeds.
+
+This document is maintained in accordance with `.agent/PLANS.md` from the repository root (`E:\dev\studiofs-cli`).
+
+## Purpose / Big Picture
+
+StudioFS uses a local-first metadata architecture: every mounted client serves foreground filesystem metadata from a local `redb` database while synchronizing deltas and checkpoints with a shared metadata backend. Today, all backend-independent replication orchestration—local journal projection, conflict reconciliation, durable cursor advancement, bounded event batching, retained-trash lifecycle orchestration, client session heartbeats and single-flight refresh, allocator window management, and S3 credential refresh notifications—lives inside `crates/studiofs-meta/src/pg_engine/` alongside PostgreSQL SQL statements and `tokio_postgres` transport code.
+
+After this change, all backend-independent replication logic lives in a new backend-neutral module `crates/studiofs-meta/src/shared_metadata/replication/` that compiles without any `tokio_postgres`, `postgres_types`, SQL strings, or `pg_engine` imports, driven through the SFS-1034 port traits in `crates/studiofs-meta/src/shared_metadata/ports.rs`. `PgMetaEngine` keeps only PostgreSQL transport, SQL, schema/migration, snapshot, janitor, and lock-worker plumbing, implementing the shared metadata port traits via a PostgreSQL adapter and delegating replication, projection, replay, session lifecycle, allocator runtime, retained-trash orchestration, and S3 credential refresh to the common module with unchanged observable behavior.
+
+A contributor can verify this outcome by confirming zero `tokio_postgres`, `postgres_types`, SQL, or `pg_engine` references inside `crates/studiofs-meta/src/shared_metadata/replication/`, building `studiofs-meta` cleanly with `cargo check` and `cargo clippy --all-targets -- -D warnings`, and running the existing `studiofs-meta` unit tests covering `remote_apply`, `replication_backlog`, `metadata_paging`, `client_session_leases`, `inode_allocator`, `lifecycle`, `runtime`, and `shared_metadata`.
+
+## Progress
+
+- [x] (2026-12-05 08:45Z) Audited `crates/studiofs-meta/src/shared_metadata/` (SFS-1034 ports, types, errors, capabilities) and `crates/studiofs-meta/src/pg_engine/` modules (`remote_apply.rs`, `local_state.rs`, `replication_flush.rs`, `metadata_sync.rs`, `metadata_io.rs`, `client_sessions.rs`, `retained.rs`, `inode_allocator.rs`, `lifecycle.rs`, `replication_api.rs`, `pg_engine.rs`).
+- [x] (2026-12-05 08:47Z) Verified clean baseline compilation with `cargo check -p studiofs-meta --all-targets`.
+- [x] (2026-12-05 08:54Z) Milestone 1: Added narrow `SharedRetainedAuthorityPort` to `shared_metadata/ports.rs` and created `shared_metadata/replication/` foundation (`local_state.rs`, `remote_apply.rs`, `batching.rs`), deleting `pg_engine/remote_apply.rs`.
+- [x] (2026-12-05 09:03Z) Milestone 2: Extracted backend-neutral `sessions.rs`, `allocator.rs`, `retained.rs`, and `s3_credentials.rs` into `shared_metadata/replication/` and wired `PgMetaEngine` through `pg_engine/shared_adapter.rs`.
+- [x] (2026-12-05 09:10Z) Milestone 3: Extracted backend-neutral flush orchestration, policy-epoch negotiation & retry, frozen-target catch-up, and bounded replay state machine into `shared_metadata/replication/coordinator.rs`, wiring `metadata_io.rs`, `metadata_sync.rs`, `lifecycle.rs`, and `replication_flush.rs` through `SharedEventLogPort`.
+- [x] (2026-12-05 09:20Z) Milestone 4: Ran full validation suite (`cargo fmt --all -- --check`, `cargo check -p studiofs-meta --all-targets`, `cargo clippy -p studiofs-meta --all-targets -- -D warnings`, 444 focused unit tests + 4 live PostgreSQL integration tests, grep audit for zero PG/SQL imports, `git diff --check`) — all passed.
+
+## Surprises & Discoveries
+
+- Observation: `crates/studiofs-meta/src/pg_engine/remote_apply.rs` (3,290 lines) has only three references to `tokio_postgres::Row` (`decode_foreign_batch`, `apply_event_rows`, `decode_event_rows`), and `local_state.rs` and `replication_flush.rs` have zero direct `tokio_postgres` or SQL references.
+  Evidence: `rg -c "tokio_postgres|postgres_types|with_postgres_client|PgConnectionPool|sql::|SELECT |INSERT |UPDATE |DELETE |pg_advisory|classify_pg_error"` reported 3 matches in `remote_apply.rs` and 0 in `local_state.rs` and `replication_flush.rs`.
+- Observation: `crates/studiofs-meta/src/shared_metadata/ports.rs` already defines `SharedEventLogPort`, `SharedVolumeBootstrapPort`, `SharedSessionPort`, `SharedAllocatorPort`, and `SharedVolumeSettingsPort`, but does not yet include a read-only port for listing/querying `trash_entry_authority` records needed by `run_retained_lifecycle_once` and `losing_retained_terminal_records`.
+  Evidence: Inspection of `crates/studiofs-meta/src/shared_metadata/ports.rs` lines 1-390.
+- Observation: Local pre-contact publication rejections (`EventTooLarge`, `SetVolumeSettings`, local durability fence failure) must return before invoking `record_remote_operation_result`; otherwise `record_remote_operation_result` clears `remote_format_validated` and forces subsequent oversized events in the same backlog drain to attempt remote re-validation instead of failing locally with `EventTooLarge`.
+  Evidence: Caught by 5 unit tests in `pg_engine::tests::replication_backlog` (line 407) and fixed by scoping `record_remote_result` inside `coordinator::publish_projected_event_batches_via_port` strictly to the remote phase after `local.sync_local_metadata()`.
+- Observation: `pg_engine::metadata_io::tests` asserts the exact prefix `"postgres replay state has invalid cursor ..."` from `validate_replay_cursor_against_floor`.
+  Evidence: Passing a `backend_label: &str` parameter into `coordinator::validate_replay_cursor_against_floor` keeps `coordinator.rs` backend-neutral while preserving PostgreSQL's exact error message.
+
+## Decision Log
+
+- Decision: Place the backend-neutral replication coordinator under `crates/studiofs-meta/src/shared_metadata/replication/` (exposed via `crates/studiofs-meta/src/shared_metadata/replication.rs`) and delete `crates/studiofs-meta/src/pg_engine/remote_apply.rs` rather than keeping a duplicate.
+  Rationale: Directly fulfills SFS-1035 acceptance criteria ("no second implementation of conflict resolution is introduced; move, don't duplicate; delete the old copy") and groups the coordinator cleanly beside the SFS-1034 port traits it consumes.
+  Date/Author: 2026-12-05 / Antigravity
+- Decision: Add a narrow `SharedRetainedAuthorityPort` trait (with two methods: `list_retained_authority` and `read_retained_authority_receipts`, no default bodies) to `crates/studiofs-meta/src/shared_metadata/ports.rs`.
+  Rationale: `run_retained_lifecycle_once` and `losing_retained_terminal_records` require reading shared retained-entry authority records without SQL. Adding a narrow two-method trait with no default bodies preserves `ports.rs` fail-closed rules and avoids broadening `SharedEventLogPort`.
+  Date/Author: 2026-12-05 / Antigravity
+- Decision: Keep all local redb counter keys byte-identical (`pgLastAppliedBatchVersion`, `pgLastAppliedNamespaceBatchVersion`, `pgClientSlotPlusOne`, `retainedRestoreOwner`, `pgRedbRepairLocalGraphRecoveryPending`, `pgRedbRepairSelfReplayEnd`, `pgPublicationDurabilityFence`, `pgFreshClientPending`, `pgInodeCurrentWindow*`, `pgInodePrefetchedWindow*`, and legacy counter names) and define them in `shared_metadata::replication::local_state`, re-exporting from `pg_engine` so existing callers and 0.2.5/0.2.6 caches remain 100% compatible.
+  Rationale: Required by the persisted-format compatibility contract (`docs/persisted-format-compatibility.md`) and SFS-1035 non-negotiable constraints.
+  Date/Author: 2026-12-05 / Antigravity
+- Decision: Keep PostgreSQL-specific transaction plumbing (`PgConnectionPool`, `PgRemoteRuntime`, `PgBackgroundWorkers`, `PgMetaEngine::open_with_options` startup schema validation, `snapshot_*`, `janitor.rs`, `lock_leases.rs`, `lock_workers.rs`, `metadata_notify.rs`, `checkpoint_coordinator.rs`, `event_log_pruning.rs`, `format_upgrade.rs`, `volume_protocol.rs` SQL, `volume_settings.rs` SQL, `PublicationSession` transactional CLI helper, and `seed_retained_authority` for `studiofs load`) in `pg_engine/`.
+  Rationale: Those modules are PostgreSQL transport, DDL/SQL, or owned by sibling extraction issues (SFS-1036 for checkpoints/pruning, SFS-1037 for cross-client file locks). Keeping them in `pg_engine/` avoids scope creep and behavior risk.
+  Date/Author: 2026-12-05 / Antigravity
+
+## Outcomes & Retrospective
+
+All SFS-1035 objectives were achieved:
+
+- Created `crates/studiofs-meta/src/shared_metadata/replication.rs` with 8 backend-neutral submodules (`local_state.rs`, `remote_apply.rs`, `batching.rs`, `sessions.rs`, `allocator.rs`, `retained.rs`, `s3_credentials.rs`, `coordinator.rs`).
+- Deleted `crates/studiofs-meta/src/pg_engine/remote_apply.rs` (zero duplicate conflict-resolution implementations).
+- Added narrow `SharedRetainedAuthorityPort` (2 read-only methods, no default bodies) to `crates/studiofs-meta/src/shared_metadata/ports.rs`.
+- Added `crates/studiofs-meta/src/pg_engine/shared_adapter.rs` (`PgSharedMetadataAdapter`) implementing `SharedVolumeBootstrapPort`, `SharedEventLogPort`, `SharedSessionPort`, `SharedAllocatorPort`, `SharedVolumeSettingsPort`, and `SharedRetainedAuthorityPort` over PostgreSQL.
+- Verified zero `tokio_postgres`, `postgres_types`, `pg_engine`, or SQL strings inside `crates/studiofs-meta/src/shared_metadata/replication.rs` and `crates/studiofs-meta/src/shared_metadata/replication/` (grep exit code 1).
+- All 444 focused unit tests and 4 focused live-PostgreSQL integration tests passed, with `cargo fmt --all -- --check`, `cargo check -p studiofs-meta --all-targets`, `cargo clippy -p studiofs-meta --all-targets -- -D warnings`, and `git diff --check` all exiting 0.
+- Remaining ignored PostgreSQL integration tests (full ignored suite) were intentionally not run per repository policy; 4 representative live-PG smoke tests covering reachability, replay paging, client session leases, and retained trash conflict resolution passed against the local `.env` PostgreSQL instance.
+
+Plan revision note (2026-12-05): Updated `Progress`, `Surprises & Discoveries`, and `Outcomes & Retrospective` after completing Milestones 1–4 and validation.
+
+## Context and Orientation
+
+The workspace root is `E:\dev\studiofs-cli`. The target crate is `crates/studiofs-meta`.
+
+Key existing files in `crates/studiofs-meta/src/`:
+
+- `shared_metadata.rs` and `shared_metadata/{ports,types,error,capabilities,diagnostics,tests}.rs`: SFS-1034 backend-neutral port traits and domain types (`SharedEventLogPort`, `SharedVolumeBootstrapPort`, `SharedSessionPort`, `SharedAllocatorPort`, `SharedVolumeSettingsPort`, `RemoteCallContext`, `ReplayPage`, `ReplayedEventRow`, `PublishEventBatchRequest`, `PublishEventBatchResponse`, `EncodedEventBatch`, `EncodedEvent`, `PublicationFence`, `SessionLease`, `PayloadUploadWatermark`, `AllocatorNamespacePair`).
+- `pg_engine.rs`: `PgMetaEngine` struct definition, local counter constants, sync lifecycle state machine, `refresh_shared_s3_format_info`, `open_with_options`, and `mutate_with_hint`.
+- `pg_engine/remote_apply.rs`: `RemoteApplyCoordinator`, `HiddenWindowProjection`, `VisibleWindowProjection`, `OverlayConflictSets`, `RecentFlush`, `DecodedReplayBatch`, `RemoteReplayApplyContext`, `RemoteReplayApplyOutcome`, `RemoteReplayExecution`, and `validate_event_batch_client`.
+- `pg_engine/local_state.rs`: `LocalEventRange` interval algebra (`merge_local_event_ranges`, `subtract_local_event_ranges`, `flushed_event_seq_for_progress`), lock acquisition helper (`lock_with_replay_execution`), and local cursor persistence helpers.
+- `pg_engine/replication_flush.rs`: local event window tracking, flush claiming, `PendingServingReplay`, repair recovery helpers, and `flush_pending_claimed_batch` / `flush_due_pending`.
+- `pg_engine/metadata_sync.rs`: `frozen_sync_target_version`, `pull_foreign_events_locked_to_target`, `apply_replay_page_atomically_locked`, `pull_and_reconcile_foreign_events_locked`, and `record_metadata_sync_result`.
+- `pg_engine/metadata_io.rs`: PostgreSQL SQL execution for `push_projected_event_log_batch_locked`, `query_foreign_event_page`, `projected_child_purge_group_len`, `split_projected_event_batches`, and bootstrap checkpoint reads.
+- `pg_engine/client_sessions.rs`: `SessionOwner`, `SessionLease`, `ClientSessionState`, single-flight refresh with `RefreshMode`, `StampError`, `HeartbeatError`, `PolicyValidation`, and PostgreSQL SQL for `client_sessions`.
+- `pg_engine/retained.rs`: `publication_digest`, `is_retained_publication_rejection`, `RetainedLifecycleSweep`, `run_retained_lifecycle_once`, `finalize_deferred_orphans_batch`, `losing_retained_terminal_records`, `shared_retained_content_epochs`, `lost_terminal_records_in_txn`, and PostgreSQL SQL for `trash_entry_authority`.
+- `pg_engine/inode_allocator.rs`: `AllocatorRuntime`, `capture_quiescent_payload_watermark`, local batch window management (`allocate_with`, `take_from_batch`), client slot persistence, and PostgreSQL SQL for reserving client slots and allocator namespaces.
+- `pg_engine/lifecycle.rs`: `drain_startup_catch_up_pages`, `rebootstrap_startup_target`, `PgBackgroundWorkers`, `run_startup_catch_up_session`, and `start_background_poll`.
+
+Lock ordering invariant (enforced across all edits): when acquiring multiple metadata locks, always acquire `local_position_lock` before `pending_state`, and `pending_state` before `active_open_inodes`. For client sessions, always acquire `client_session_refresh` before `client_session_state`, and never hold `client_session_state` across remote I/O.
+
+## Plan of Work
+
+### Milestone 1: Foundation, Conflict Resolution, Local Cursor State, and Bounded Batching
+
+1. In `crates/studiofs-meta/src/shared_metadata/ports.rs`, add `SharedRetainedAuthorityPort` with `list_retained_authority` and `read_retained_authority_receipts` (no default bodies) and re-export it from `shared_metadata.rs`.
+2. Create `crates/studiofs-meta/src/shared_metadata/replication.rs` exposing submodules `local_state`, `remote_apply`, `batching`, `sessions`, `allocator`, `retained`, `s3_credentials`, and `coordinator`.
+3. Move `LocalEventRange`, `LocalEventProgress`, `PendingReplicationState`, `PendingHiddenWindow`, `PendingVisibleWindow`, `ClaimedPendingBatch`, `PendingMutationHint`, `StartupSnapshotImportMode`, all local counter constants (byte-identical), `local_graph_survives_unclean_shutdown`, `is_local_pg_snapshot_state_counter`, interval algebra (`merge_local_event_ranges`, `subtract_local_event_ranges`, `trim_local_event_ranges_before`, `flushed_event_seq_for_progress`, `flushed_event_seq_after_completed_ranges`), and `lock_with_replay_execution` into `shared_metadata/replication/local_state.rs`.
+4. Move the entire `pg_engine/remote_apply.rs` into `shared_metadata/replication/remote_apply.rs` and delete `pg_engine/remote_apply.rs`. Replace the three `tokio_postgres::Row` decoding functions with backend-neutral `decode_replayed_batch(&[ReplayedEventRow], ...)` and `decode_replayed_rows(&[ReplayedEventRow], client_id)` over `crate::shared_metadata::ReplayedEventRow`. Keep a tiny `tokio_postgres::Row -> ReplayedEventRow` conversion helper in `pg_engine/metadata_io.rs` for PostgreSQL callers and tests.
+5. Create `shared_metadata/replication/batching.rs` by moving `projected_child_purge_group_len`, `encoded_event_response_bytes`, `split_projected_event_batches` (returning `Vec<EncodedEventBatch>`), `publication_digest` (returning `Option<[u8; 32]>`), `is_retained_publication_rejection`, and `lost_terminal_records_in_txn`.
+6. Update `pg_engine` to import these types and functions from `crate::shared_metadata::replication` and verify `cargo check -p studiofs-meta --all-targets`.
+
+### Milestone 2: Client Sessions, Allocator Runtime, Retained Trash Orchestration, S3 Credentials Observer, and PG Port Adapter
+
+1. Create `shared_metadata/replication/sessions.rs` containing `HEARTBEAT_INTERVAL`, `FAILED_REFRESH_BACKOFF`, `LEASE_TTL`, `INACTIVE_SESSION_RETENTION`, `PRUNE_INACTIVE_BATCH_LIMIT`, `SessionRole`, `PolicyValidation`, `HeartbeatError`, `StampError`, `SessionOwner`, `ManagedSessionLease`, `ClientSessionState`, `RefreshMode`, `current_session_capabilities`, `evaluate_protocol_for_role`, and `ClientSessionManager` driving registration, renewal, rotation on `Fenced`, single-flight refresh, policy-epoch revalidation, and release through `&dyn SharedSessionPort` + `&dyn SharedVolumeBootstrapPort`.
+2. Create `shared_metadata/replication/allocator.rs` containing `AllocatorRuntime`, `AllocatorBootstrapRetryState`, `AllocatorBootstrapOutcome`, `next_allocator_bootstrap_retry_delay`, `capture_quiescent_payload_watermark`, `pending_payload_watermark`, `clear_published_payload_watermark`, local window management (`take_from_batch`, `take_ids_from_batch`, `take_id_from_batch`, `allocate_with`), client slot persistence (`load_persisted_client_slot`, `persist_client_slot`, `ensure_client_slot` via `&dyn SharedAllocatorPort`), and paired namespace minting via `SharedAllocatorPort::reserve_allocator_namespaces`.
+3. Create `shared_metadata/replication/retained.rs` containing `RetainedLifecycleSweep`, `RETAINED_LIFECYCLE_INTERVAL`, `ORPHAN_FINALIZE_BATCH`, `take_fair_orphan_batch`, `run_retained_lifecycle_once`, `finalize_deferred_orphans_batch`, `losing_retained_terminal_records`, and `shared_retained_content_epochs`, driven via `SharedRetainedAuthorityPort`, `SharedVolumeSettingsPort`, `SharedVolumeBootstrapPort`, and `SharedEventLogPort`.
+4. Create `shared_metadata/replication/s3_credentials.rs` containing `apply_shared_s3_format_info` and `refresh_shared_s3_format_info` delivering `SharedS3CredentialsObserver` callbacks when shared S3 credentials change on metadata refresh.
+5. Create `pg_engine/shared_adapter.rs` implementing `SharedEventLogPort`, `SharedVolumeBootstrapPort`, `SharedSessionPort`, `SharedAllocatorPort`, `SharedVolumeSettingsPort`, and `SharedRetainedAuthorityPort` over `PgConnectionPool` + existing PostgreSQL SQL, preserving exact error classifications and transaction semantics.
+6. Delegate `PgMetaEngine`'s session, allocator, retained-trash, and S3-credential methods to `shared_metadata::replication` + `PgSharedMetadataAdapter`.
+
+### Milestone 3: Flush Orchestration and Pull/Replay State Machine
+
+1. Create `shared_metadata/replication/coordinator.rs` moving the backend-independent flush orchestration (`PendingServingReplay`, `PendingServingReplayMode`, `SelectedLocalEvents`, `local_event_range_contains`, `selected_local_event_seq`, `attrs_match_repair_identity`, `attrs_match_repair_candidate`, `attrs_are_repair_candidate_baseline`, `push_repaired_overlay_events`, `restorable_recovery_dentries`, `should_flush_due_interval`, `publish_projected_batches_with_retry` using `events::ensure_publishable` + `StampError` single-flight refresh & retry + `SharedEventLogPort::publish_event_batch` + payload watermark publication) and the backend-independent pull/replay state machine (`MetadataSyncSource`, `SharedSyncProgressState`, `SharedSyncProgressSnapshot`, `replay_cancelled`, `drain_startup_catch_up_pages`, `rebootstrap_startup_target`, `validate_replay_cursor_against_floor`, `frozen_sync_target_version`, `pull_and_decode_replay_page` via `SharedEventLogPort::read_event_page`, `apply_replay_page_atomically_locked`, `pull_and_reconcile_foreign_events`).
+2. Wire `pg_engine/replication_flush.rs`, `pg_engine/metadata_sync.rs`, `pg_engine/lifecycle.rs`, and `pg_engine/metadata_io.rs` to call the coordinator functions through `PgSharedMetadataAdapter`, removing duplicated logic from `pg_engine/`.
+
+### Milestone 4: Validation, Grep Audit, and Focused Commits
+
+1. Run `cargo fmt --all -- --check` (or `cargo fmt` on changed files).
+2. Run `cargo check -p studiofs-meta --all-targets`.
+3. Run `cargo clippy -p studiofs-meta --all-targets -- -D warnings`.
+4. Run focused `cargo test -p studiofs-meta` suites covering `shared_metadata`, `remote_apply`, `replication_backlog`, `metadata_paging`, `client_session_leases`, `inode_allocator`, `lifecycle`, `runtime`, `lock_order`, and `local_state`.
+5. Run grep check proving zero `tokio_postgres`, `postgres_types`, `pg_engine`, or SQL queries inside `crates/studiofs-meta/src/shared_metadata/replication/`.
+6. Run `git diff --check`.
+7. Update this ExecPlan's `Progress` and `Outcomes & Retrospective` sections and commit in focused commits with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+
+## Concrete Steps
+
+All commands run from repository root `E:\dev\studiofs-cli`:
+
+    cargo check -p studiofs-meta --all-targets
+    cargo clippy -p studiofs-meta --all-targets -- -D warnings
+    cargo fmt --all -- --check
+    cargo test -p studiofs-meta --lib shared_metadata
+    cargo test -p studiofs-meta --lib pg_engine::tests::remote_apply
+    cargo test -p studiofs-meta --lib pg_engine::tests::replication_backlog
+    cargo test -p studiofs-meta --lib pg_engine::tests::metadata_paging
+    cargo test -p studiofs-meta --lib pg_engine::tests::client_session_leases
+    cargo test -p studiofs-meta --lib pg_engine::tests::inode_allocator
+    cargo test -p studiofs-meta --lib pg_engine::tests::lifecycle
+    cargo test -p studiofs-meta --lib pg_engine::tests::runtime
+    rg -n "tokio_postgres|postgres_types|pg_engine|SELECT |INSERT |UPDATE |DELETE " crates/studiofs-meta/src/shared_metadata/replication/
+    git diff --check
+
+## Validation and Acceptance
+
+- `rg -n "tokio_postgres|postgres_types|pg_engine|SELECT |INSERT |UPDATE |DELETE " crates/studiofs-meta/src/shared_metadata/replication/` exits with code 1 (zero matches).
+- `cargo check -p studiofs-meta --all-targets` and `cargo clippy -p studiofs-meta --all-targets -- -D warnings` exit 0 with zero warnings.
+- `cargo fmt --all -- --check` and `git diff --check` exit 0.
+- All non-ignored unit tests in `studiofs-meta` covering replication, remote apply, flush, replay, client sessions, allocator, retained trash, and shared metadata pass with nonzero test counts.
+- Any PostgreSQL-backed ignored tests are reported explicitly as environment-gated if a live PostgreSQL service is not running.
+
+## Idempotence and Recovery
+
+Every milestone is an additive extraction followed by mechanical rewiring and deletion of the old copy in `pg_engine/`. Because we never modify persisted redb counter keys, wire formats, or SQL schema, every step is safely repeatable and reversible via `git diff` / `git checkout` of individual files if needed (never using destructive resets).
+
+## Artifacts and Notes
+
+(Recorded during implementation and validation.)
+
+## Interfaces and Dependencies
+
+In `crates/studiofs-meta/src/shared_metadata/ports.rs`, add:
+
+    pub trait SharedRetainedAuthorityPort: Send + Sync {
+        fn list_retained_authority<'a>(
+            &'a self,
+            volume_id: i64,
+            ctx: &'a RemoteCallContext,
+        ) -> SharedMetadataFuture<'a, Vec<crate::trash::RetainedEntry>>;
+
+        fn read_retained_authority_receipts<'a>(
+            &'a self,
+            volume_id: i64,
+            receipts: &'a [Ino],
+            ctx: &'a RemoteCallContext,
+        ) -> SharedMetadataFuture<'a, Vec<crate::trash::RetainedEntry>>;
+    }
+
+In `crates/studiofs-meta/src/shared_metadata/replication.rs`, expose:
+
+    pub mod allocator;
+    pub mod batching;
+    pub mod coordinator;
+    pub mod local_state;
+    pub mod remote_apply;
+    pub mod retained;
+    pub mod s3_credentials;
+    pub mod sessions;
+
+No new external crate dependencies are added.
