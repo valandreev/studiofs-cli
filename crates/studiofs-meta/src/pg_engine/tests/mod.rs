@@ -3,9 +3,11 @@ use crate::allocator_state::{AllocatorRecord, AllocatorStateV1, COUNTER_LIMIT};
 use crate::events::encode_event;
 use crate::pg_dsn::ensure_studiofs_database;
 use crate::pg_engine::inode_allocator::AllocatorRuntime;
-use crate::pg_engine::lifecycle::{drain_startup_catch_up_pages, rebootstrap_startup_target};
 use crate::pg_engine::runtime::{PgConnectionPool, PgRemoteRuntime};
 use crate::schema::counters::{LOCAL_PG_FLUSHED_EVENT_SEQ, NEXT_EVENT_SEQ};
+use crate::shared_metadata::replication::coordinator::{
+    drain_startup_catch_up_pages, rebootstrap_startup_target,
+};
 use sha2::{Digest, Sha256};
 use studiofs_test_support::IsolatedPgSchema;
 use uuid::Uuid;
@@ -569,7 +571,7 @@ pub(crate) fn temp_pg_engine_for_unit() -> (tempfile::TempDir, PgMetaEngine) {
         .expect("enable remote namespace visibility filter");
     let engine = unit_pg_engine_from_local(local);
 
-    PgMetaEngine::persist_client_slot(&engine.local, 0).expect("persist unit test client slot");
+    common_allocator::persist_client_slot(&engine.local, 0).expect("persist unit test client slot");
     let allocator_state = AllocatorStateV1::new(
         AllocatorRecord::new(1, 0).expect("inode namespace"),
         AllocatorRecord::new(2, 0).expect("payload namespace"),
@@ -603,11 +605,11 @@ pub(crate) fn reopen_unit_pg_engine_for_test(path: &Path) -> PgMetaEngine {
 
 fn unit_pg_engine_from_local(local: Arc<RedbMetaEngine>) -> PgMetaEngine {
     let local_version =
-        PgMetaEngine::load_persisted_local_version(&local).expect("read local version");
-    let namespace_version =
-        PgMetaEngine::load_persisted_namespace_version(&local).expect("read namespace version");
-    let flushed_event_seq =
-        PgMetaEngine::load_persisted_flushed_event_seq(&local).expect("read flushed event seq");
+        common_local_state::load_persisted_local_version(&local).expect("read local version");
+    let namespace_version = common_local_state::load_persisted_namespace_version(&local)
+        .expect("read namespace version");
+    let flushed_event_seq = common_local_state::load_persisted_flushed_event_seq(&local)
+        .expect("read flushed event seq");
     let flushed_event_seq = if flushed_event_seq == 0 && local_version == 0 {
         let root_seq = local
             .get_counter(NEXT_EVENT_SEQ)
@@ -666,7 +668,7 @@ fn unit_pg_engine_from_local(local: Arc<RedbMetaEngine>) -> PgMetaEngine {
             .expect("unit test remote runtime"),
         allocator_runtime: Mutex::new(AllocatorRuntime::default()),
         allocator_refill_lock: Mutex::new(()),
-        allocator_bootstrap_retry_state: Mutex::new(AllocatorBootstrapRetryState::default()),
+        allocator_bootstrap_retry_state: common_allocator::AllocatorBootstrapRetry::default(),
         inode_id_headroom_available: AtomicBool::new(false),
         object_id_headroom_available: AtomicBool::new(false),
         pg_sync_lifecycle: AtomicU8::new(PgSyncLifecycle::LocalReady as u8),
@@ -752,7 +754,8 @@ fn acknowledge_local_prefix_from_self_batch(
     if let Some(next_flushed_event_seq) = RemoteApplyCoordinator::new(&pg.local)
         .acknowledge_local_prefix_from_self_batch(batch_events, flushed_event_seq, next_event_seq)?
     {
-        pg.persist_flushed_event_seq(next_flushed_event_seq)?;
+        pg.local_journal()
+            .persist_flushed_event_seq(next_flushed_event_seq)?;
     }
     Ok(())
 }
@@ -766,7 +769,7 @@ fn apply_decoded_foreign_batches_locked(
     let coordinator = RemoteApplyCoordinator::new(&pg.local);
     let flushed_event_seq = pg.flushed_event_seq.load(Ordering::SeqCst);
     let next_event_seq = pg.local.get_counter(NEXT_EVENT_SEQ)?;
-    let initial_overlay = pg.local_overlay_conflicts()?;
+    let initial_overlay = pg.local_journal().local_overlay_conflicts()?;
     let outcome = coordinator.apply_decoded_batches(
         batches,
         recent_flush,
@@ -778,7 +781,7 @@ fn apply_decoded_foreign_batches_locked(
             initial_overlay,
         },
     )?;
-    pg.persist_replay_position(&outcome)?;
+    pg.local_journal().persist_replay_position(&outcome)?;
     Ok(outcome.changed)
 }
 

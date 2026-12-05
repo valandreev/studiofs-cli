@@ -21,10 +21,13 @@ pub(crate) mod allocator;
 pub(crate) mod batching;
 /// Backend-neutral flush orchestration, frozen-target catch-up, and bounded replay state machine.
 pub(crate) mod coordinator;
+mod flush;
+pub(crate) mod journal;
 /// Backend-neutral local journal cursor, range algebra, and pending window state.
 pub(crate) mod local_state;
 /// Backend-neutral local journal projection, conflict resolution, and replay application.
 pub(crate) mod remote_apply;
+pub(crate) mod replay;
 /// Backend-neutral retained trash lifecycle sweeps and terminal conflict classification.
 pub(crate) mod retained;
 /// Backend-neutral shared S3 credential refresh and observer delivery.

@@ -3,13 +3,15 @@
 //! bounded replay state machine (SFS-1035).
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashSet;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::engine::{
-    MetaError, MetaInodes, MetaNamespace, MetaResult, PgSyncFailure, PgSyncPageDiagnostics,
+    MetaError, MetaInodes, MetaNamespace, MetaResult, PgSyncFailure, PgSyncLifecycle,
+    PgSyncPageDiagnostics,
 };
 use crate::events::MetaEvent;
 use crate::redb_engine::{PendingRecoveryDentry, RedbMetaEngine};
@@ -101,6 +103,195 @@ pub(crate) fn validate_replay_cursor_against_floor(
         });
     }
     Ok(())
+}
+
+pub(crate) fn frozen_sync_target_version(
+    startup_target: &AtomicI64,
+    remote_head: &AtomicI64,
+    read_head: impl FnOnce() -> MetaResult<i64>,
+    current_lifecycle: impl FnOnce() -> PgSyncLifecycle,
+) -> MetaResult<i64> {
+    let current_target = startup_target.load(Ordering::Acquire);
+    if current_target >= 0 {
+        return Ok(current_target);
+    }
+
+    let observed = read_head()?;
+    remote_head.store(observed, Ordering::Release);
+    if matches!(
+        current_lifecycle(),
+        PgSyncLifecycle::CatchingUp | PgSyncLifecycle::Degraded
+    ) {
+        return Ok(
+            match startup_target.compare_exchange(-1, observed, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => observed,
+                Err(existing) => existing,
+            },
+        );
+    }
+    Ok(observed)
+}
+
+pub(crate) fn is_volume_read_policy_rejection(error: &MetaError) -> bool {
+    matches!(
+        error,
+        MetaError::UnsupportedFormatVersion { .. }
+            | MetaError::UpgradeRequired { .. }
+            | MetaError::NeedsMigration { .. }
+            | MetaError::VolumeProtocolRejected(_)
+            | MetaError::RepairRequired(_)
+    )
+}
+
+pub(crate) enum MountPolicyUpdate<'a> {
+    Observe { epoch: u64, writable: bool },
+    WriteCompatible,
+    ReadOnlyRecovery,
+    Freeze(PgSyncLifecycle),
+    RecordFailure(&'a MetaError),
+}
+
+pub(crate) fn revalidate_mount_policy(
+    observe_head: bool,
+    format_validated: &AtomicBool,
+    read_policy: impl FnOnce() -> MetaResult<(i64, u64, MetaResult<()>)>,
+    rebootstrap_required: impl FnOnce() -> bool,
+    mut apply: impl FnMut(MountPolicyUpdate<'_>),
+) -> MetaResult<Option<i64>> {
+    if !observe_head && format_validated.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let (head, epoch, write_policy) = match read_policy() {
+        Ok(policy) => policy,
+        Err(error) => {
+            if is_volume_read_policy_rejection(&error) {
+                apply(MountPolicyUpdate::Freeze(PgSyncLifecycle::Degraded));
+            }
+            return Err(error);
+        }
+    };
+    apply(MountPolicyUpdate::Observe {
+        epoch,
+        writable: write_policy.is_ok(),
+    });
+    match write_policy {
+        Ok(()) => apply(MountPolicyUpdate::WriteCompatible),
+        Err(error) => {
+            if rebootstrap_required() {
+                // A readable policy permits recovering the replay cursor while
+                // the allocator stays fenced.
+                apply(MountPolicyUpdate::ReadOnlyRecovery);
+            } else {
+                apply(MountPolicyUpdate::Freeze(
+                    PgSyncLifecycle::ReadOnlyCompatible,
+                ));
+            }
+            apply(MountPolicyUpdate::RecordFailure(&error));
+        }
+    }
+    Ok(Some(head))
+}
+
+pub(crate) fn lifecycle_after_writable_policy(current: PgSyncLifecycle) -> PgSyncLifecycle {
+    match current {
+        PgSyncLifecycle::ReadOnlyCompatible => PgSyncLifecycle::CatchingUp,
+        current => current,
+    }
+}
+
+pub(crate) struct StartupReplay<'a> {
+    pub(crate) replication_lock: &'a Mutex<()>,
+    pub(crate) local_version: &'a AtomicI64,
+    pub(crate) caller_shutdown: &'a AtomicBool,
+    pub(crate) worker_shutdown: &'a AtomicBool,
+}
+
+pub(crate) fn run_startup_replay(
+    scope: StartupReplay<'_>,
+    validate_remote: impl FnOnce() -> MetaResult<()>,
+    current_lifecycle: impl Fn() -> PgSyncLifecycle,
+    frozen_target: impl Fn() -> MetaResult<i64>,
+    pull_page_to_target: impl Fn(i64) -> MetaResult<bool>,
+    import_checkpoint: impl FnOnce() -> MetaResult<bool>,
+    reset_after_stall: impl FnOnce(),
+) -> (MetaResult<bool>, bool) {
+    let remote_operation_recorded = Cell::new(false);
+    let result = (|| {
+        validate_remote()?;
+        let _guard = scope
+            .replication_lock
+            .lock()
+            .map_err(|_| MetaError::Storage("pg replication lock poisoned".to_string()))?;
+        if scope.caller_shutdown.load(Ordering::Acquire)
+            || !matches!(
+                current_lifecycle(),
+                PgSyncLifecycle::CatchingUp | PgSyncLifecycle::Degraded
+            )
+        {
+            return Ok(false);
+        }
+
+        // Keep target capture, snapshot transfer, and every page pull under
+        // one lock so a concurrent NOTIFY sync cannot clear the target
+        // mid-session. Page draining is bounded by the startup catch-up page budget.
+        let target_version = match frozen_target() {
+            Ok(target_version) => target_version,
+            Err(error) => {
+                remote_operation_recorded.set(true);
+                return Err(error);
+            }
+        };
+        let pull_page = |target_version| {
+            let result = pull_page_to_target(target_version);
+            if result.is_err() {
+                remote_operation_recorded.set(true);
+            }
+            result
+        };
+        let drain_to_target = |target_version| {
+            drain_startup_catch_up_pages(
+                target_version,
+                || scope.local_version.load(Ordering::Acquire),
+                || {
+                    !replay_cancelled(scope.worker_shutdown, Some(scope.caller_shutdown))
+                        && matches!(
+                            current_lifecycle(),
+                            PgSyncLifecycle::CatchingUp | PgSyncLifecycle::Degraded
+                        )
+                },
+                || pull_page(target_version),
+            )
+        };
+        let changed = match drain_to_target(target_version) {
+            Ok(changed) => changed,
+            Err(
+                rebootstrap_error @ (MetaError::RebootstrapRequired { .. }
+                | MetaError::ReplayGap { .. }),
+            ) => {
+                let result =
+                    rebootstrap_startup_target(rebootstrap_error, import_checkpoint, frozen_target);
+                if result.is_err() {
+                    remote_operation_recorded.set(true);
+                }
+                let target_version = result?;
+                remote_operation_recorded.set(false);
+                drain_to_target(target_version)?;
+                true
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(changed)
+    })();
+    let result = if result.is_ok() && current_lifecycle() == PgSyncLifecycle::Fatal {
+        Err(MetaError::LifecycleFatal)
+    } else {
+        result
+    };
+    if matches!(result, Err(MetaError::CatchUpStalled { .. })) {
+        reset_after_stall();
+    }
+    (result, remote_operation_recorded.get())
 }
 
 /// Drain bounded replay pages until the local cursor reaches a frozen target.

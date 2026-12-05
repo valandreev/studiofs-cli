@@ -332,7 +332,7 @@ pub(super) async fn compare_and_set_volume_settings_with_client(
     next_settings: VolumeSettings,
     client_id: &str,
     now_ms: i64,
-    fence: Option<&PublicationFence>,
+    fence: &PublicationFence,
 ) -> Result<VolumeSettingsCasOutcome, StampError> {
     update_volume_settings_with_session(
         client,
@@ -340,7 +340,7 @@ pub(super) async fn compare_and_set_volume_settings_with_client(
         Some(expected_revision),
         client_id,
         now_ms,
-        fence,
+        Some(fence),
         |settings| {
             let revision = settings.revision;
             *settings = next_settings;

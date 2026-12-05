@@ -120,22 +120,23 @@ impl PgSharedMetadataAdapter {
         }
     }
 
-    async fn with_port_client<T, F>(
+    async fn with_port_client<T, E, F>(
         ctx: &RemoteCallContext,
         pool: Arc<PgConnectionPool>,
         timeout: Duration,
         command: &'static str,
         f: F,
-    ) -> MetaResult<T>
+    ) -> Result<T, E>
     where
         T: Send,
-        F: for<'a> FnOnce(&'a mut tokio_postgres::Client) -> PgClientFuture<'a, T>,
+        E: From<MetaError> + Send,
+        F: for<'a> FnOnce(&'a mut tokio_postgres::Client) -> PgClientFuture<'a, T, E>,
     {
-        PgMetaEngine::with_postgres_client_timeout(pool, timeout, command, |client| {
+        PgMetaEngine::with_pooled_command(pool, timeout, command, |client| {
             // Checkout can become ready in the same poll in which the deadline elapses.
             match ctx.check(command) {
                 Ok(()) => f(client),
-                Err(error) => Box::pin(async move { Err(error.into_meta_error()) }),
+                Err(error) => Box::pin(async move { Err(E::from(error.into_meta_error())) }),
             }
         })
         .await
@@ -1806,16 +1807,13 @@ impl SharedVolumeSettingsPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = self.effective_timeout(ctx, "compare_and_set_volume_settings")?;
             Self::race_cancel(ctx, "compare_and_set_volume_settings", async move {
-                PgMetaEngine::with_pooled_command(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "update volume settings",
                     move |client| {
-                        let ready = ctx
-                            .check("compare_and_set_volume_settings")
-                            .map_err(SharedMetadataError::into_meta_error);
                         Box::pin(async move {
-                            ready?;
                             compare_and_set_volume_settings_with_client(
                                 client,
                                 request.volume_id,
@@ -1823,7 +1821,7 @@ impl SharedVolumeSettingsPort for PgSharedMetadataAdapter {
                                 request.next_settings,
                                 &request.client_id,
                                 request.client_timestamp_ms,
-                                Some(&request.fence),
+                                &request.fence,
                             )
                             .await
                         })
@@ -1846,16 +1844,13 @@ impl SharedVolumeSettingsPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = self.effective_timeout(ctx, "update_shared_s3_settings")?;
             Self::race_cancel(ctx, "update_shared_s3_settings", async move {
-                PgMetaEngine::with_pooled_command(
+                Self::with_port_client(
+                    ctx,
                     pool,
                     timeout,
                     "update shared S3 settings",
                     move |client| {
-                        let ready = ctx
-                            .check("update_shared_s3_settings")
-                            .map_err(SharedMetadataError::into_meta_error);
                         Box::pin(async move {
-                            ready?;
                             let update = S3VolumeSettingsUpdate {
                                 endpoint: request.patch.endpoint.as_deref(),
                                 bucket: request.patch.bucket.as_deref(),

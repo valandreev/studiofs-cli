@@ -41,32 +41,6 @@ pub(super) async fn reserve_client_slot_with_client(
 }
 
 impl PgMetaEngine {
-    /// Captures `reserved_through` as the payload upload watermark when nothing
-    /// below it can still be registered: no payload ID was handed out by this
-    /// engine and the local upload ledger holds no unreplicated begin.
-    pub(super) fn capture_quiescent_payload_watermark(&self) -> MetaResult<Option<u64>> {
-        AllocatorRuntime::capture_quiescent_payload_watermark(&self.local, &self.allocator_runtime)
-    }
-
-    pub(super) fn pending_payload_watermark(&self) -> MetaResult<Option<(u32, u64)>> {
-        AllocatorRuntime::pending_payload_watermark(&self.allocator_runtime)
-    }
-
-    pub(super) fn clear_published_payload_watermark(
-        &self,
-        published: (u32, u64),
-    ) -> MetaResult<()> {
-        AllocatorRuntime::clear_published_payload_watermark(&self.allocator_runtime, published)
-    }
-
-    pub(super) fn load_persisted_client_slot(local: &RedbMetaEngine) -> MetaResult<Option<u64>> {
-        common_allocator::load_persisted_client_slot(local)
-    }
-
-    pub(super) fn persist_client_slot(local: &RedbMetaEngine, slot: u64) -> MetaResult<()> {
-        common_allocator::persist_client_slot(local, slot)
-    }
-
     pub(super) fn cache_client_slot(&self, slot: u64) -> MetaResult<()> {
         self.client_slot_plus_one
             .store(slot.saturating_add(1), Ordering::Release);
@@ -106,11 +80,11 @@ impl PgMetaEngine {
         postgres_url: &str,
         volume_id: i64,
     ) -> MetaResult<u64> {
-        if let Some(slot) = Self::load_persisted_client_slot(local)? {
+        if let Some(slot) = common_allocator::load_persisted_client_slot(local)? {
             return Ok(slot);
         }
         let slot = Self::reserve_global_client_slot(postgres_url, volume_id)?;
-        Self::persist_client_slot(local, slot)?;
+        common_allocator::persist_client_slot(local, slot)?;
         Ok(slot)
     }
 
@@ -161,29 +135,13 @@ impl PgMetaEngine {
         local_state: MetaResult<Option<AllocatorStateV1>>,
         allow_remote_recovery: bool,
     ) -> MetaResult<()> {
-        let mint_and_persist = || {
-            self.mint_allocator_state().and_then(|state| {
-                self.local.replace_allocator_state(state)?;
-                Ok(state)
-            })
-        };
-        let (allocator_state, loaded_state_result) = match local_state {
-            Ok(Some(state)) => ("trusted", Ok(state)),
-            Ok(None) if allow_remote_recovery => ("new", mint_and_persist()),
-            Ok(None) => (
-                "missing",
-                Err(MetaError::Storage(
-                    "local allocator state is unavailable while remote bootstrap is deferred"
-                        .to_string(),
-                )),
-            ),
-            Err(_error) if allow_remote_recovery => ("untrustworthy", mint_and_persist()),
-            Err(error) => ("untrustworthy", Err(error)),
-        };
-        let result = loaded_state_result.and_then(|state| {
-            self.activate_allocator_state(state)?;
-            Ok(())
-        });
+        let (allocator_state, loaded_state_result) = common_allocator::load_or_bootstrap_state(
+            &self.local,
+            local_state,
+            allow_remote_recovery,
+            || self.mint_allocator_state(),
+        );
+        let result = loaded_state_result.and_then(|state| self.activate_allocator_state(state));
         if let Err(error) = &result {
             self.inode_id_headroom_available
                 .store(false, Ordering::Release);
@@ -207,9 +165,7 @@ impl PgMetaEngine {
             .allocator_runtime
             .lock()
             .map_err(|_| MetaError::Storage("allocator runtime lock poisoned".to_string()))?;
-        runtime.state = Some(state);
-        runtime.inode_batch = 0..0;
-        runtime.payload_batch = 0..0;
+        runtime.activate(state);
         drop(runtime);
         self.inode_id_headroom_available
             .store(inode_id_headroom, Ordering::Release);

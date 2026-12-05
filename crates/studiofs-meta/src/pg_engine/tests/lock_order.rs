@@ -41,7 +41,10 @@ fn replay_page_apply_and_local_ack_share_the_canonical_lock_order() {
         current_namespace_version: pg.namespace_version.load(Ordering::SeqCst),
         flushed_event_seq: pg.flushed_event_seq.load(Ordering::SeqCst),
         next_event_seq: event_end,
-        initial_overlay: pg.local_overlay_conflicts().expect("local overlays"),
+        initial_overlay: pg
+            .local_journal()
+            .local_overlay_conflicts()
+            .expect("local overlays"),
     };
     let remote_ino = ROOT_INO + 900;
     let batch = DecodedReplayBatch {
@@ -98,7 +101,10 @@ fn replay_page_apply_and_local_ack_share_the_canonical_lock_order() {
         replay_ready_tx
             .send(())
             .expect("signal replay worker ready");
-        let result = replay_pg.apply_replay_page_atomically(vec![batch], None, context);
+        let result =
+            replay_pg
+                .local_journal()
+                .apply_replay_page_atomically(vec![batch], None, context);
         replay_tx.send(result).expect("send replay result");
     });
     replay_start.wait();
@@ -138,8 +144,9 @@ fn replay_page_apply_and_local_ack_share_the_canonical_lock_order() {
         ack_ready_tx
             .send(contending)
             .expect("signal acknowledgement lock state");
-        let result =
-            ack_pg.acknowledge_pending_state_if_unchanged(expected_state, event_start, event_end);
+        let result = ack_pg
+            .local_journal()
+            .acknowledge_pending_state_if_unchanged(expected_state, event_start, event_end);
         ack_tx.send(result).expect("send acknowledgement result");
     });
     ack_start.wait();
@@ -281,8 +288,9 @@ fn checkpoint_import_and_local_ack_share_the_canonical_lock_order() {
         ack_ready_tx
             .send(contending)
             .expect("signal acknowledgement lock state");
-        let result =
-            ack_pg.acknowledge_pending_state_if_unchanged(expected_state, event_start, event_end);
+        let result = ack_pg
+            .local_journal()
+            .acknowledge_pending_state_if_unchanged(expected_state, event_start, event_end);
         ack_tx.send(result).expect("send acknowledgement result");
     });
     ack_start.wait();
@@ -369,7 +377,11 @@ fn restore_pending_state_and_local_ack_share_the_canonical_lock_order() {
             .send(())
             .expect("signal restore worker ready");
         restore_tx
-            .send(restore_pg.restore_pending_state_from_local_log())
+            .send(
+                restore_pg
+                    .local_journal()
+                    .restore_pending_state_from_local_log(),
+            )
             .expect("send restore result");
     });
     restore_start.wait();
@@ -419,8 +431,9 @@ fn restore_pending_state_and_local_ack_share_the_canonical_lock_order() {
         ack_ready_tx
             .send(contending)
             .expect("signal acknowledgement lock state");
-        let result =
-            ack_pg.acknowledge_pending_state_if_unchanged(expected_state, event_start, event_end);
+        let result = ack_pg
+            .local_journal()
+            .acknowledge_pending_state_if_unchanged(expected_state, event_start, event_end);
         ack_tx.send(result).expect("send acknowledgement result");
     });
     ack_start.wait();

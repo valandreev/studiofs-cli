@@ -3,10 +3,7 @@ use super::{
     PgMetaEngine,
 };
 use crate::engine::{MetaError, MetaResult, PgSyncLifecycle};
-pub(super) use crate::shared_metadata::replication::coordinator::{
-    drain_startup_catch_up_pages, rebootstrap_startup_target, retained_lifecycle_due,
-};
-use std::cell::Cell;
+pub(super) use crate::shared_metadata::replication::coordinator::retained_lifecycle_due;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -389,96 +386,24 @@ impl PgMetaEngine {
         source: MetadataSyncSource,
         shutdown: &AtomicBool,
     ) -> MetaResult<bool> {
-        let remote_operation_recorded = Cell::new(false);
-        let result = (|| {
-            self.ensure_remote_format_validated()?;
-            let _guard = self
-                .replication_lock
-                .lock()
-                .map_err(|_| MetaError::Storage("pg replication lock poisoned".to_string()))?;
-            if shutdown.load(Ordering::Acquire)
-                || !matches!(
-                    self.current_pg_sync_lifecycle(),
-                    PgSyncLifecycle::CatchingUp | PgSyncLifecycle::Degraded
-                )
-            {
-                return Ok(false);
-            }
-
-            // Keep target capture, snapshot transfer, and every page pull under
-            // one lock so a concurrent NOTIFY sync cannot clear the target
-            // mid-session. Each PostgreSQL command is bounded by
-            // `command_timeout`, and page draining is bounded by the startup
-            // catch-up page budget.
-            let target_version = match self.frozen_sync_target_version() {
-                Ok(target_version) => target_version,
-                Err(error) => {
-                    remote_operation_recorded.set(true);
-                    return Err(error);
-                }
-            };
-            let pull_page = |target_version| {
-                let result =
-                    self.pull_foreign_events_locked_to_target(None, target_version, Some(shutdown));
-                if result.is_err() {
-                    remote_operation_recorded.set(true);
-                }
-                result
-            };
-            let worker_shutdown = self.background_workers.poll_shutdown_ref();
-            let drain_to_target = |target_version| {
-                drain_startup_catch_up_pages(
-                    target_version,
-                    || self.local_version.load(Ordering::Acquire),
-                    || {
-                        !super::metadata_sync::replay_cancelled(worker_shutdown, Some(shutdown))
-                            && matches!(
-                                self.current_pg_sync_lifecycle(),
-                                PgSyncLifecycle::CatchingUp | PgSyncLifecycle::Degraded
-                            )
-                    },
-                    || pull_page(target_version),
-                )
-            };
-            let changed = match drain_to_target(target_version) {
-                Ok(changed) => changed,
-                Err(
-                    rebootstrap_error @ (MetaError::RebootstrapRequired { .. }
-                    | MetaError::ReplayGap { .. }),
-                ) => {
-                    let result = rebootstrap_startup_target(
-                        rebootstrap_error,
-                        || {
-                            self.pull_snapshot_locked(
-                                super::StartupSnapshotImportMode::PreserveLocalState,
-                            )
-                        },
-                        || self.frozen_sync_target_version(),
-                    );
-                    if result.is_err() {
-                        remote_operation_recorded.set(true);
-                    }
-                    let target_version = result?;
-                    remote_operation_recorded.set(false);
-                    drain_to_target(target_version)?;
-                    true
-                }
-                Err(error) => return Err(error),
-            };
-            Ok(changed)
-        })();
-        let result = if result.is_ok() && self.current_pg_sync_lifecycle() == PgSyncLifecycle::Fatal
-        {
-            Err(MetaError::LifecycleFatal)
-        } else {
-            result
-        };
-        if matches!(result, Err(MetaError::CatchUpStalled { .. })) {
-            self.reset_startup_catch_up_after_stall();
-        }
+        use crate::shared_metadata::replication::coordinator::{StartupReplay, run_startup_replay};
+        let (result, remote_operation_recorded) = run_startup_replay(
+            StartupReplay {
+                replication_lock: &self.replication_lock,
+                local_version: &self.local_version,
+                caller_shutdown: shutdown,
+                worker_shutdown: self.background_workers.poll_shutdown_ref(),
+            },
+            || self.ensure_remote_format_validated(),
+            || self.current_pg_sync_lifecycle(),
+            || self.frozen_sync_target_version(),
+            |target| self.pull_foreign_events_locked_to_target(None, target, Some(shutdown)),
+            || self.pull_snapshot_locked(super::StartupSnapshotImportMode::PreserveLocalState),
+            || self.reset_startup_catch_up_after_stall(),
+        );
         // Fresh-client completion reacquires replication_lock, so record the
         // aggregate session result only after the page-drain lock is released.
-        self.record_metadata_sync_result(source, &result, remote_operation_recorded.get());
+        self.record_metadata_sync_result(source, &result, remote_operation_recorded);
         result
     }
 

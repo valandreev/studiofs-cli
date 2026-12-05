@@ -531,7 +531,9 @@ impl PgMetaEngine {
     /// `replication_lock` through this operation.
     pub(super) fn retire_abandoned_uploads(&self) -> MetaResult<()> {
         let object_ids = {
-            let (_position, _pending) = self.lock_local_position_and_pending_state()?;
+            let (_position, _pending) = self
+                .local_journal()
+                .lock_local_position_and_pending_state()?;
             let tail = self
                 .local
                 .get_counter(crate::schema::counters::NEXT_EVENT_SEQ)?;
@@ -630,7 +632,11 @@ impl PgMetaEngine {
 
     /// Stores a captured quiescent watermark; it stays pending until the shared backend accepts it.
     fn publish_pending_payload_watermark(&self) -> MetaResult<()> {
-        let Some((namespace, through)) = self.pending_payload_watermark()? else {
+        let Some((namespace, through)) =
+            super::inode_allocator::AllocatorRuntime::pending_payload_watermark(
+                &self.allocator_runtime,
+            )?
+        else {
             return Ok(());
         };
         let adapter = self.shared_adapter();
@@ -654,7 +660,10 @@ impl PgMetaEngine {
             .await
             .map(|_| ())
         })?;
-        self.clear_published_payload_watermark((namespace, through))
+        super::inode_allocator::AllocatorRuntime::clear_published_payload_watermark(
+            &self.allocator_runtime,
+            (namespace, through),
+        )
     }
 
     pub(super) fn load_pg_current_reference_object_ids(&self) -> MetaResult<HashSet<u64>> {
@@ -1697,7 +1706,11 @@ impl UploadedFragmentLedger for PgMetaEngine {
     }
 
     fn report_quiescent_payload_upload_watermark(&self) -> MetaResult<Option<u64>> {
-        let captured = self.capture_quiescent_payload_watermark()?;
+        let captured =
+            super::inode_allocator::AllocatorRuntime::capture_quiescent_payload_watermark(
+                &self.local,
+                &self.allocator_runtime,
+            )?;
         if captured.is_some() {
             self.signal_poll_wakeup();
         }

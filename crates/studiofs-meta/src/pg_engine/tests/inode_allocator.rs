@@ -30,12 +30,12 @@ fn persisted_pg_client_slot_roundtrips_in_local_counter() {
     local.init_root(0, 0).expect("init root");
 
     assert_eq!(
-        PgMetaEngine::load_persisted_client_slot(&local).expect("initial slot"),
+        common_allocator::load_persisted_client_slot(&local).expect("initial slot"),
         None
     );
-    PgMetaEngine::persist_client_slot(&local, 7).expect("persist slot");
+    common_allocator::persist_client_slot(&local, 7).expect("persist slot");
     assert_eq!(
-        PgMetaEngine::load_persisted_client_slot(&local).expect("reloaded slot"),
+        common_allocator::load_persisted_client_slot(&local).expect("reloaded slot"),
         Some(7)
     );
 }
@@ -438,10 +438,10 @@ fn sfs623_pg_allocator_two_fresh_roots_receive_four_unique_namespaces() {
     namespaces.dedup();
 
     assert_eq!(namespaces.len(), 4, "two fresh roots need four namespaces");
-    let a_slot = PgMetaEngine::load_persisted_client_slot(&a.local)
+    let a_slot = common_allocator::load_persisted_client_slot(&a.local)
         .expect("a slot")
         .expect("persisted a slot");
-    let b_slot = PgMetaEngine::load_persisted_client_slot(&b.local)
+    let b_slot = common_allocator::load_persisted_client_slot(&b.local)
         .expect("b slot")
         .expect("persisted b slot");
     assert_ne!(

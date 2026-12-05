@@ -818,7 +818,7 @@ impl PgMetaEngine {
             return Ok(false);
         }
 
-        let replay_start_version = Self::snapshot_replay_start_version(
+        let replay_start_version = super::common_local_state::snapshot_replay_start_version(
             descriptor.checkpoint_version,
             descriptor.remote_head_version,
         );
@@ -832,7 +832,9 @@ impl PgMetaEngine {
         checkpoint: &ServingCheckpoint,
         replay_start_version: i64,
     ) -> MetaResult<()> {
-        let (_position_guard, _pending_state) = self.lock_local_position_and_pending_state()?;
+        let (_position_guard, _pending_state) = self
+            .local_journal()
+            .lock_local_position_and_pending_state()?;
         let _active_open_inodes_guard =
             if import_mode == StartupSnapshotImportMode::PreserveLocalState {
                 Some(self.active_open_inodes.lock().map_err(|_| {
@@ -850,7 +852,8 @@ impl PgMetaEngine {
         match import_mode {
             StartupSnapshotImportMode::ReplaceLocalState => {
                 self.local.import_serving_checkpoint(checkpoint)?;
-                self.reset_local_event_progress_after_state_replacement_locked()?;
+                self.local_journal()
+                    .reset_local_event_progress_after_state_replacement_locked()?;
             }
             StartupSnapshotImportMode::ReplaceLocalStatePreservingEventLog => {
                 self.local
@@ -868,7 +871,8 @@ impl PgMetaEngine {
             (import_mode == StartupSnapshotImportMode::PreserveLocalState)
                 .then_some(&active_open_inodes),
         )?;
-        self.persist_local_version_locked(replay_start_version)?;
+        self.local_journal()
+            .persist_local_version_locked(replay_start_version)?;
         Ok(())
     }
 

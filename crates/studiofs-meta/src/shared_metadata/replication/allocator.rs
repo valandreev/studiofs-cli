@@ -2,8 +2,8 @@
 //! namespace bootstrap retry, and quiescent payload watermark capture (SFS-1035).
 
 use std::ops::Range;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tracing::warn;
@@ -35,6 +35,126 @@ impl Default for AllocatorBootstrapRetryState {
             retry_delay: Duration::from_millis(DEFAULT_ALLOCATOR_BOOTSTRAP_RETRY_MS),
             attempt_in_flight: false,
             retry_suppressed: false,
+        }
+    }
+}
+
+/// Single-flight retry controller for paired namespace bootstrap.
+#[derive(Default)]
+pub(crate) struct AllocatorBootstrapRetry(Mutex<AllocatorBootstrapRetryState>);
+
+impl AllocatorBootstrapRetry {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, AllocatorBootstrapRetryState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn reset(&self) {
+        *self.lock() = AllocatorBootstrapRetryState::default();
+    }
+
+    pub(crate) fn bootstrap(
+        &self,
+        local: &RedbMetaEngine,
+        runtime_state_missing: impl FnOnce() -> bool,
+        bootstrap: impl FnOnce(MetaResult<Option<AllocatorStateV1>>) -> MetaResult<()>,
+        observe_result: impl FnOnce(&MetaResult<()>),
+        record_recovered: impl FnOnce(),
+        finish_attempt: impl FnOnce(),
+    ) -> AllocatorBootstrapOutcome {
+        let local_state = local.read_allocator_state();
+        if matches!(&local_state, Ok(Some(_))) {
+            return self.finish(
+                bootstrap(local_state),
+                None,
+                observe_result,
+                record_recovered,
+            );
+        }
+        if !runtime_state_missing() {
+            self.reset();
+            record_recovered();
+            return AllocatorBootstrapOutcome::Recovered;
+        }
+
+        let delay = {
+            let mut retry = self.lock();
+            if retry.retry_suppressed {
+                return AllocatorBootstrapOutcome::Failed;
+            }
+            if retry.attempt_in_flight
+                || retry
+                    .next_attempt_at
+                    .is_some_and(|next_attempt_at| Instant::now() < next_attempt_at)
+            {
+                return AllocatorBootstrapOutcome::BackoffDeferred;
+            }
+
+            let delay = retry
+                .retry_delay
+                .max(Duration::from_millis(DEFAULT_ALLOCATOR_BOOTSTRAP_RETRY_MS));
+            retry.retry_delay = delay;
+            retry.attempt_in_flight = true;
+            retry.next_attempt_at = None;
+            delay
+        };
+
+        let _attempt = AllocatorBootstrapAttemptGuard {
+            retry: self,
+            finish_attempt: Some(finish_attempt),
+        };
+        self.finish(
+            bootstrap(local_state),
+            Some(delay),
+            observe_result,
+            record_recovered,
+        )
+    }
+
+    fn finish(
+        &self,
+        result: MetaResult<()>,
+        retry_delay: Option<Duration>,
+        observe_result: impl FnOnce(&MetaResult<()>),
+        record_recovered: impl FnOnce(),
+    ) -> AllocatorBootstrapOutcome {
+        observe_result(&result);
+        let mut retry = self.lock();
+        retry.attempt_in_flight = false;
+        match result {
+            Ok(()) => {
+                *retry = AllocatorBootstrapRetryState::default();
+                drop(retry);
+                record_recovered();
+                AllocatorBootstrapOutcome::Recovered
+            }
+            Err(error) => {
+                retry.next_attempt_at = None;
+                retry.retry_suppressed = true;
+                if error.is_reachability_error()
+                    && let Some(delay) = retry_delay
+                {
+                    retry.next_attempt_at = Some(Instant::now() + delay);
+                    retry.retry_delay = next_allocator_bootstrap_retry_delay(delay);
+                    retry.retry_suppressed = false;
+                }
+                AllocatorBootstrapOutcome::Failed
+            }
+        }
+    }
+}
+
+struct AllocatorBootstrapAttemptGuard<'a, F: FnOnce()> {
+    retry: &'a AllocatorBootstrapRetry,
+    finish_attempt: Option<F>,
+}
+
+impl<F: FnOnce()> Drop for AllocatorBootstrapAttemptGuard<'_, F> {
+    fn drop(&mut self) {
+        self.retry.lock().attempt_in_flight = false;
+        if let Some(finish_attempt) = self.finish_attempt.take() {
+            finish_attempt();
         }
     }
 }
@@ -88,6 +208,12 @@ pub(crate) struct AllocatorRuntime {
 }
 
 impl AllocatorRuntime {
+    pub(crate) fn activate(&mut self, state: AllocatorStateV1) {
+        self.state = Some(state);
+        self.inode_batch = 0..0;
+        self.payload_batch = 0..0;
+    }
+
     /// Captures `reserved_through` as the payload upload watermark when nothing
     /// below it can still be registered: no payload ID was handed out by this
     /// engine and the local upload ledger holds no unreplicated begin.
@@ -330,6 +456,33 @@ pub(crate) fn persist_client_slot(local: &RedbMetaEngine, slot: u64) -> MetaResu
         slot.checked_add(1)
             .ok_or_else(|| MetaError::Storage("client slot overflow".to_string()))?,
     )
+}
+
+pub(crate) fn load_or_bootstrap_state(
+    local: &RedbMetaEngine,
+    local_state: MetaResult<Option<AllocatorStateV1>>,
+    allow_remote_recovery: bool,
+    mint: impl FnOnce() -> MetaResult<AllocatorStateV1>,
+) -> (&'static str, MetaResult<AllocatorStateV1>) {
+    let mint_and_persist = || {
+        mint().and_then(|state| {
+            local.replace_allocator_state(state)?;
+            Ok(state)
+        })
+    };
+    match local_state {
+        Ok(Some(state)) => ("trusted", Ok(state)),
+        Ok(None) if allow_remote_recovery => ("new", mint_and_persist()),
+        Ok(None) => (
+            "missing",
+            Err(MetaError::Storage(
+                "local allocator state is unavailable while remote bootstrap is deferred"
+                    .to_string(),
+            )),
+        ),
+        Err(_error) if allow_remote_recovery => ("untrustworthy", mint_and_persist()),
+        Err(error) => ("untrustworthy", Err(error)),
+    }
 }
 
 /// Mints a paired `(inode, payload)` [`AllocatorStateV1`] through [`SharedAllocatorPort`].

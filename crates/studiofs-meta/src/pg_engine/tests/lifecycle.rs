@@ -1903,7 +1903,7 @@ fn volume_settings_ports_reject_stale_session_token_without_writing() {
     )
     .unwrap();
     engine.write_checkpoint_with_lease().unwrap();
-    let mut fence = engine
+    let valid_fence = engine
         .refresh_client_session()
         .unwrap()
         .to_publication_fence(
@@ -1911,7 +1911,8 @@ fn volume_settings_ports_reject_stale_session_token_without_writing() {
             crate::version::SHARED_WRITE_REQUIREMENT.current,
         )
         .unwrap();
-    fence.session_fencing_token += 1;
+    let mut stale_fence = valid_fence.clone();
+    stale_fence.session_fencing_token += 1;
     let adapter = engine.shared_adapter();
     let volume_id = volume.volume_id;
     run_async(async {
@@ -1931,11 +1932,11 @@ fn volume_settings_ports_reject_stale_session_token_without_writing() {
                     next_settings: crate::trash::VolumeSettings {
                         revision: current.revision + 1,
                         logical_quota_bytes: Some(1024),
-                        ..current.clone()
+                        ..current
                     },
                     client_id: "stale-settings-client".into(),
                     client_timestamp_ms: 1_000,
-                    fence: fence.clone(),
+                    fence: stale_fence.clone(),
                 },
                 &ctx,
             )
@@ -1951,7 +1952,7 @@ fn volume_settings_ports_reject_stale_session_token_without_writing() {
                     },
                     client_id: "stale-settings-client".into(),
                     client_timestamp_ms: 1_000,
-                    fence,
+                    fence: stale_fence,
                 },
                 &ctx,
             )
@@ -1987,6 +1988,24 @@ fn volume_settings_ports_reject_stale_session_token_without_writing() {
                 .bucket,
             bucket
         );
+        let updated = adapter
+            .update_shared_s3_settings(
+                &SharedS3SettingsUpdateRequest {
+                    volume_id,
+                    expected_uuid: volume.uuid.clone(),
+                    patch: SharedS3SettingsPatch {
+                        bucket: Some("valid-fence-bucket".into()),
+                        ..Default::default()
+                    },
+                    client_id: "valid-settings-client".into(),
+                    client_timestamp_ms: 2_000,
+                    fence: valid_fence,
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.bucket, "valid-fence-bucket");
         Ok(())
     })
     .unwrap();
@@ -1995,11 +2014,34 @@ fn volume_settings_ports_reject_stale_session_token_without_writing() {
 #[test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
 fn volume_settings_port_cas_conflict_releases_row_lock_before_returning() {
-    use crate::shared_metadata::VolumeSettingsCasOutcome;
+    use crate::shared_metadata::{
+        RemoteCallContext, SharedVolumeSettingsPort, VolumeSettingsCasOutcome,
+        VolumeSettingsCasRequest,
+    };
     use crate::trash::VolumeSettings;
 
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let volume = PgTestVolume::new(&dsn, "pg-settings-port-cas-conflict");
+    let dir = studiofs_test_support::workspace_target_tempdir("pg-settings-port-cas-conflict-");
+    let path = dir.path().join("local.redb");
+    seed_local(&path, &volume.format_info());
+    let engine = PgMetaEngine::open_with_options(
+        &path,
+        PgOpenOptions {
+            background_poll: false,
+            ..PgOpenOptions::default()
+        },
+    )
+    .unwrap();
+    let fence = engine
+        .refresh_client_session()
+        .unwrap()
+        .to_publication_fence(
+            crate::version::SHARED_VOLUME_FORMAT.current,
+            crate::version::SHARED_WRITE_REQUIREMENT.current,
+        )
+        .unwrap();
+    let adapter = engine.shared_adapter();
     let dsn = dsn.as_str();
     let volume_id = volume.volume_id;
     let timeout = Duration::from_secs(10);
@@ -2011,17 +2053,19 @@ fn volume_settings_port_cas_conflict_releases_row_lock_before_returning() {
     runtime.block_on(async {
         tokio::time::timeout(
             timeout,
-            with_pg_test_client(dsn, |mut client| async move {
-                let outcome = super::super::volume_settings::compare_and_set_volume_settings_with_client(
-                    &mut client,
-                    volume_id,
-                    1,
-                    VolumeSettings::default(),
-                    "stale-client",
-                    1_000,
-                    None,
-                )
-                .await.map_err(super::super::client_sessions::StampError::into_meta_error)?;
+            async move {
+                let ctx = RemoteCallContext::with_timeout(timeout, Default::default());
+                let outcome = adapter.compare_and_set_volume_settings(
+                    &VolumeSettingsCasRequest {
+                        volume_id,
+                        expected_revision: 1,
+                        next_settings: VolumeSettings::default(),
+                        client_id: "stale-client".into(),
+                        client_timestamp_ms: 1_000,
+                        fence,
+                    },
+                    &ctx,
+                ).await.unwrap();
                 assert!(matches!(
                     outcome,
                     VolumeSettingsCasOutcome::RevisionConflict { current }
@@ -2061,8 +2105,8 @@ fn volume_settings_port_cas_conflict_releases_row_lock_before_returning() {
                     lock_available,
                     "CAS must finish rolling back before returning a revision conflict"
                 );
-                Ok(())
-            }),
+                Ok::<(), MetaError>(())
+            },
         )
         .await
         .expect("CAS timed out")
@@ -3337,7 +3381,8 @@ fn startup_catch_up_fault_hook(
 
 fn persisted_startup_catch_up_cursor(path: &std::path::Path) -> i64 {
     let local = RedbMetaEngine::open(path).expect("open local metadata for cursor check");
-    PgMetaEngine::load_persisted_local_version(&local).expect("read persisted catch-up cursor")
+    common_local_state::load_persisted_local_version(&local)
+        .expect("read persisted catch-up cursor")
 }
 
 fn startup_catch_up_fault_resume(fixture: &mut StartupCatchUpFaultFixture, expected_cursor: i64) {
@@ -3693,7 +3738,7 @@ fn stale_local_open_does_not_replay_remote_event_tail() {
     let db = dir.path().join("meta.redb");
     seed_local(&db, &volume.format_info());
     let local = RedbMetaEngine::open(&db).expect("open seeded local metadata");
-    PgMetaEngine::persist_client_slot(&local, 0).expect("persist client slot");
+    common_allocator::persist_client_slot(&local, 0).expect("persist client slot");
     local
         .set_counter(LOCAL_PG_VERSION_COUNTER, 1)
         .expect("persist stale replay cursor");
@@ -3797,7 +3842,7 @@ fn startup_catch_up_reports_rebootstrap_below_retained_event_log_floor() {
     let db = dir.path().join("stale.redb");
     seed_local(&db, &volume.format_info());
     let local = RedbMetaEngine::open(&db).expect("open seeded local metadata");
-    PgMetaEngine::persist_client_slot(&local, 0).expect("persist client slot");
+    common_allocator::persist_client_slot(&local, 0).expect("persist client slot");
     local
         .set_counter(LOCAL_PG_VERSION_COUNTER, 5)
         .expect("persist cursor below retained floor");
@@ -3898,7 +3943,7 @@ fn stale_client_rebootstrap_without_pending_overlay_reaches_live_and_replays_tai
     let stale_db = stale_dir.path().join("stale.redb");
     seed_local(&stale_db, &volume.format_info());
     let local = RedbMetaEngine::open(&stale_db).expect("open stale local metadata");
-    PgMetaEngine::persist_client_slot(&local, 0).expect("persist stale client slot");
+    common_allocator::persist_client_slot(&local, 0).expect("persist stale client slot");
     local
         .set_counter(LOCAL_PG_VERSION_COUNTER, 1)
         .expect("persist cursor below retained floor");
@@ -4009,7 +4054,7 @@ fn startup_catch_up_rebases_stale_client_from_replay_gap_preserving_pending_over
     local
         .create_dir(ROOT_INO, b"pending-local", 0, 0, 0o755)
         .expect("create pending local overlay");
-    PgMetaEngine::persist_client_slot(&local, 0).expect("persist stale client slot");
+    common_allocator::persist_client_slot(&local, 0).expect("persist stale client slot");
     local
         .set_counter(LOCAL_PG_VERSION_COUNTER, 1)
         .expect("persist stale replay cursor");
@@ -4108,7 +4153,7 @@ fn stale_client_rebootstrap_failure_preserves_old_base_until_valid_checkpoint_is
     local
         .create_file(ROOT_INO, b"unflushed-pending.bin", 0, 0, 0o644)
         .expect("create unflushed pending overlay");
-    PgMetaEngine::persist_client_slot(&local, 0).expect("persist stale client slot");
+    common_allocator::persist_client_slot(&local, 0).expect("persist stale client slot");
     local
         .set_counter(LOCAL_PG_VERSION_COUNTER, 0)
         .expect("persist stale replay cursor");
@@ -4591,7 +4636,7 @@ fn fresh_client_empty_volume_reaches_live_at_zero_target() {
         1
     );
     assert_eq!(
-        PgMetaEngine::load_persisted_client_slot(&fresh.local)
+        common_allocator::load_persisted_client_slot(&fresh.local)
             .expect("read missing fresh-client slot"),
         None
     );
@@ -4610,7 +4655,7 @@ fn fresh_client_empty_volume_reaches_live_at_zero_target() {
         0
     );
     assert!(
-        PgMetaEngine::load_persisted_client_slot(&fresh.local)
+        common_allocator::load_persisted_client_slot(&fresh.local)
             .expect("read assigned fresh-client slot")
             .is_some()
     );
@@ -5604,7 +5649,7 @@ fn open_fails_when_pending_local_event_log_is_corrupt() {
             1,
         ))
         .expect("set format info");
-    PgMetaEngine::persist_client_slot(&local, 5).expect("persist client slot");
+    common_allocator::persist_client_slot(&local, 5).expect("persist client slot");
     local
         .replace_allocator_state(
             AllocatorStateV1::new(
@@ -5690,11 +5735,12 @@ fn startup_snapshot_preserves_local_overlay_when_local_overlay_exists() {
         .expect("create local draft");
 
     assert!(
-        PgMetaEngine::has_any_local_overlay_mutation(&pg.local).expect("local overlay mutation"),
+        common_local_state::has_any_local_overlay_mutation(&pg.local)
+            .expect("local overlay mutation"),
         "local draft namespace should register as a local overlay mutation"
     );
     assert_eq!(
-        PgMetaEngine::startup_snapshot_import_mode(&pg.local, 0)
+        common_local_state::startup_snapshot_import_mode(&pg.local, 0)
             .expect("startup snapshot decision"),
         Some(super::StartupSnapshotImportMode::PreserveLocalState),
         "startup snapshot must preserve a local overlay after crash/restart"
@@ -5783,7 +5829,7 @@ fn fresh_client_startup_failure_is_degraded_and_marker_survives_reopen() {
             1,
         ))
         .expect("set format info");
-    PgMetaEngine::persist_client_slot(&local, 5).expect("persist client slot");
+    common_allocator::persist_client_slot(&local, 5).expect("persist client slot");
     drop(local);
 
     let fresh = PgMetaEngine::open_with_options(
@@ -6130,7 +6176,7 @@ fn established_zero_version_startup_failure_is_degraded() {
             1,
         ))
         .expect("set format info");
-    PgMetaEngine::persist_client_slot(&local, 5).expect("persist client slot");
+    common_allocator::persist_client_slot(&local, 5).expect("persist client slot");
     drop(local);
 
     let opened = PgMetaEngine::open_with_options(
@@ -6160,7 +6206,7 @@ fn deferred_mount_startup_uses_trusted_local_state_without_remote_probe() {
             1,
         ))
         .expect("set format info");
-    PgMetaEngine::persist_client_slot(&local, 5).expect("persist client slot");
+    common_allocator::persist_client_slot(&local, 5).expect("persist client slot");
     local
         .replace_allocator_state(
             AllocatorStateV1::new(
@@ -6233,7 +6279,7 @@ fn fresh_client_startup_without_client_slot_is_degraded_and_marker_survives_reop
         "failed fresh startup must retain its durable write gate"
     );
     assert_eq!(
-        PgMetaEngine::load_persisted_client_slot(&fresh.local).expect("read client slot"),
+        common_allocator::load_persisted_client_slot(&fresh.local).expect("read client slot"),
         None,
         "unavailable PostgreSQL must not fabricate a client slot"
     );
@@ -6253,7 +6299,7 @@ fn fresh_client_startup_without_client_slot_is_degraded_and_marker_survives_reop
         "ordinary reopen must retain the unfinished fresh bootstrap state"
     );
     assert_eq!(
-        PgMetaEngine::load_persisted_client_slot(&reopened.local).expect("read client slot"),
+        common_allocator::load_persisted_client_slot(&reopened.local).expect("read client slot"),
         None,
         "reopen must not reserve a slot while PostgreSQL remains unavailable"
     );
@@ -6863,10 +6909,7 @@ fn poisoned_allocator_retry_state_preserves_backoff() {
     let poisoned_engine = std::sync::Arc::clone(&engine);
     std::thread::spawn(move || {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = poisoned_engine
-                .allocator_bootstrap_retry_state
-                .lock()
-                .expect("allocator retry state lock");
+            let _guard = poisoned_engine.allocator_bootstrap_retry_state.lock();
             panic!("poison allocator retry state");
         }));
     })
@@ -6897,10 +6940,10 @@ fn poisoned_allocator_retry_state_preserves_backoff() {
 
 #[test]
 fn allocator_bootstrap_retry_delay_is_bounded() {
-    let next = PgMetaEngine::next_allocator_bootstrap_retry_delay(Duration::from_secs(1));
+    let next = common_allocator::next_allocator_bootstrap_retry_delay(Duration::from_secs(1));
     assert!(next >= Duration::from_secs(2));
     assert!(next <= Duration::from_millis(2_500));
-    let capped = PgMetaEngine::next_allocator_bootstrap_retry_delay(Duration::from_secs(30));
+    let capped = common_allocator::next_allocator_bootstrap_retry_delay(Duration::from_secs(30));
     assert!(capped >= Duration::from_millis(22_500));
     assert!(capped < Duration::from_secs(30));
 }
@@ -7078,7 +7121,7 @@ fn degraded_fresh_client_without_client_slot_stays_degraded_at_remote_head() {
         1
     );
     assert_eq!(
-        PgMetaEngine::load_persisted_client_slot(&engine.local).expect("read client slot"),
+        common_allocator::load_persisted_client_slot(&engine.local).expect("read client slot"),
         None
     );
 }
@@ -7219,7 +7262,7 @@ fn startup_snapshot_preserves_local_overlay_when_only_acl_changed() {
         .expect("seed imported base");
 
     assert!(
-        !PgMetaEngine::has_any_local_overlay_mutation(&pg.local)
+        !common_local_state::has_any_local_overlay_mutation(&pg.local)
             .expect("no local overlay mutation before ACL edit")
     );
 
@@ -7228,7 +7271,8 @@ fn startup_snapshot_preserves_local_overlay_when_only_acl_changed() {
         .expect("set local ACL overlay");
 
     assert!(
-        PgMetaEngine::has_any_local_overlay_mutation(&pg.local).expect("ACL overlay mutation"),
+        common_local_state::has_any_local_overlay_mutation(&pg.local)
+            .expect("ACL overlay mutation"),
         "ACL-only local changes should require preserve-local-state startup import"
     );
 }
@@ -7237,11 +7281,13 @@ fn startup_snapshot_preserves_local_overlay_when_only_acl_changed() {
 fn persisted_pg_version_roundtrips_in_local_counter() {
     let (_dir, pg) = temp_pg_engine_for_unit();
 
-    pg.persist_local_version(42).expect("persist local version");
+    pg.local_journal()
+        .persist_local_version(42)
+        .expect("persist local version");
 
     assert_eq!(pg.local_version.load(Ordering::SeqCst), 42);
     assert_eq!(
-        PgMetaEngine::load_persisted_local_version(&pg.local).expect("reload local version"),
+        common_local_state::load_persisted_local_version(&pg.local).expect("reload local version"),
         42
     );
 }
@@ -7250,10 +7296,12 @@ fn persisted_pg_version_roundtrips_in_local_counter() {
 fn startup_snapshot_is_skipped_for_existing_local_graph() {
     let (_dir, pg) = temp_pg_engine_for_unit();
 
-    pg.persist_local_version(42).expect("persist local version");
+    pg.local_journal()
+        .persist_local_version(42)
+        .expect("persist local version");
 
     assert!(
-        PgMetaEngine::startup_snapshot_import_mode(&pg.local, 42)
+        common_local_state::startup_snapshot_import_mode(&pg.local, 42)
             .expect("startup snapshot decision")
             .is_none(),
         "an existing local graph must catch up from its own cursor without importing a checkpoint"
@@ -7267,11 +7315,12 @@ fn startup_snapshot_replaces_acknowledged_local_overlay() {
         .create_dir(ROOT_INO, b"acknowledged", 0, 0, 0o755)
         .expect("create local directory");
     let event_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event end");
-    pg.persist_flushed_event_seq(event_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(event_end)
         .expect("acknowledge local events");
 
     assert_eq!(
-        PgMetaEngine::startup_snapshot_import_mode(&pg.local, 0)
+        common_local_state::startup_snapshot_import_mode(&pg.local, 0)
             .expect("startup snapshot decision"),
         Some(super::StartupSnapshotImportMode::ReplaceLocalState),
         "acknowledged local events must not hide the authoritative remote snapshot"
@@ -7292,7 +7341,8 @@ fn replacing_local_state_resets_the_in_memory_prune_cursor() {
             .expect("create acknowledged local directory");
     }
     let old_cursor = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    pg.persist_flushed_event_seq(old_cursor)
+    pg.local_journal()
+        .persist_flushed_event_seq(old_cursor)
         .expect("acknowledge old local events");
 
     pg.import_serving_checkpoint_locked(
@@ -7342,7 +7392,7 @@ fn replacing_local_state_succeeds_when_event_progress_lock_is_poisoned() {
 #[test]
 fn startup_snapshot_replay_starts_from_snapshot_epoch_not_pg_head() {
     assert_eq!(
-        PgMetaEngine::snapshot_replay_start_version(3, 9),
+        common_local_state::snapshot_replay_start_version(3, 9),
         3,
         "metadata_state.version is the remote head; serving import must resume from checkpoint_version"
     );
@@ -7351,7 +7401,7 @@ fn startup_snapshot_replay_starts_from_snapshot_epoch_not_pg_head() {
 #[test]
 fn startup_snapshot_replay_caps_snapshot_epoch_to_pg_head() {
     assert_eq!(
-        PgMetaEngine::snapshot_replay_start_version(12, 9),
+        common_local_state::snapshot_replay_start_version(12, 9),
         9,
         "a checkpoint cursor must not advance past the advertised PG head"
     );
@@ -7360,7 +7410,7 @@ fn startup_snapshot_replay_caps_snapshot_epoch_to_pg_head() {
 #[test]
 fn startup_snapshot_replay_uses_previous_epoch_when_snapshot_has_no_cursor() {
     assert_eq!(
-        PgMetaEngine::snapshot_replay_start_version(0, 9),
+        common_local_state::snapshot_replay_start_version(0, 9),
         0,
         "a serving checkpoint always carries an explicit checkpoint version"
     );
@@ -8491,7 +8541,7 @@ fn remote_snapshot_does_not_export_local_pg_state() {
     let path = dir.path().join("meta.redb");
     let local = RedbMetaEngine::open(&path).expect("open local redb");
     local.init_root(0, 0).expect("init root");
-    PgMetaEngine::persist_client_slot(&local, 7).expect("persist client slot");
+    common_allocator::persist_client_slot(&local, 7).expect("persist client slot");
     local
         .write_counters(|counters| {
             counters.set(LOCAL_PG_FLUSHED_EVENT_SEQ, 150)?;
@@ -8541,7 +8591,7 @@ fn import_remote_snapshot_drops_legacy_local_pg_state() {
     let path = dir.path().join("meta.redb");
     let local = RedbMetaEngine::open(&path).expect("open local redb");
     local.init_root(0, 0).expect("init root");
-    PgMetaEngine::persist_client_slot(&local, 3).expect("persist reserved local slot");
+    common_allocator::persist_client_slot(&local, 3).expect("persist reserved local slot");
     local
         .set_counter(
             crate::schema::counters::LOCAL_EVENT_LOG_PRUNED_THROUGH_SEQ,
@@ -8591,7 +8641,7 @@ fn import_remote_snapshot_drops_legacy_local_pg_state() {
         .expect("import legacy remote snapshot");
 
     assert_eq!(
-        PgMetaEngine::load_persisted_client_slot(&local).expect("load client slot"),
+        common_allocator::load_persisted_client_slot(&local).expect("load client slot"),
         None,
         "remote snapshot import must not reuse the checkpoint writer slot"
     );
@@ -8739,7 +8789,8 @@ fn snapshot_rebootstrap_preserves_active_open_inode_binding() {
         ])
         .expect("publish file metadata to base");
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack published setup");
     pg.note_active_open_inode(file.ino);
     assert!(
@@ -8813,15 +8864,16 @@ fn persisted_pg_flushed_event_seq_roundtrips_in_local_counter() {
     let (_dir, pg) = temp_pg_engine_for_unit();
 
     assert_eq!(
-        PgMetaEngine::load_persisted_flushed_event_seq(&pg.local)
+        common_local_state::load_persisted_flushed_event_seq(&pg.local)
             .expect("initial flushed event seq"),
         0
     );
-    pg.persist_flushed_event_seq(19)
+    pg.local_journal()
+        .persist_flushed_event_seq(19)
         .expect("persist flushed event seq");
     assert_eq!(pg.flushed_event_seq.load(Ordering::SeqCst), 19);
     assert_eq!(
-        PgMetaEngine::load_persisted_flushed_event_seq(&pg.local)
+        common_local_state::load_persisted_flushed_event_seq(&pg.local)
             .expect("reload flushed event seq"),
         19
     );
@@ -8832,7 +8884,7 @@ fn persisted_pg_flushed_event_seq_roundtrips_in_local_counter() {
         )
         .expect("persist local prune floor");
     assert_eq!(
-        PgMetaEngine::load_persisted_flushed_event_seq(&pg.local)
+        common_local_state::load_persisted_flushed_event_seq(&pg.local)
             .expect("reload cursor after pruned history"),
         25,
         "restart must not move the replay cursor behind durably pruned history"
@@ -8843,33 +8895,40 @@ fn persisted_pg_flushed_event_seq_roundtrips_in_local_counter() {
 fn local_position_leaf_persistence_is_monotonic() {
     let (_dir, pg) = temp_pg_engine_for_unit();
 
-    pg.persist_local_version(42).expect("persist local version");
-    pg.persist_local_version(17)
+    pg.local_journal()
+        .persist_local_version(42)
+        .expect("persist local version");
+    pg.local_journal()
+        .persist_local_version(17)
         .expect("ignore older local version");
     assert_eq!(pg.local_version.load(Ordering::SeqCst), 42);
     assert_eq!(
-        PgMetaEngine::load_persisted_local_version(&pg.local).expect("reload local version"),
+        common_local_state::load_persisted_local_version(&pg.local).expect("reload local version"),
         42
     );
 
-    pg.persist_namespace_version(23)
+    pg.local_journal()
+        .persist_namespace_version(23)
         .expect("persist namespace version");
-    pg.persist_namespace_version(11)
+    pg.local_journal()
+        .persist_namespace_version(11)
         .expect("ignore older namespace version");
     assert_eq!(pg.namespace_version.load(Ordering::SeqCst), 23);
     assert_eq!(
-        PgMetaEngine::load_persisted_namespace_version(&pg.local)
+        common_local_state::load_persisted_namespace_version(&pg.local)
             .expect("reload namespace version"),
         23
     );
 
-    pg.persist_flushed_event_seq(25)
+    pg.local_journal()
+        .persist_flushed_event_seq(25)
         .expect("persist flushed event seq");
-    pg.persist_flushed_event_seq(19)
+    pg.local_journal()
+        .persist_flushed_event_seq(19)
         .expect("ignore older flushed event seq");
     assert_eq!(pg.flushed_event_seq.load(Ordering::SeqCst), 25);
     assert_eq!(
-        PgMetaEngine::load_persisted_flushed_event_seq(&pg.local)
+        common_local_state::load_persisted_flushed_event_seq(&pg.local)
             .expect("reload flushed event seq"),
         25
     );
@@ -8879,21 +8938,23 @@ fn local_position_leaf_persistence_is_monotonic() {
 fn replay_position_does_not_regress_flushed_event_seq() {
     let (_dir, pg) = temp_pg_engine_for_unit();
 
-    pg.persist_flushed_event_seq(25)
+    pg.local_journal()
+        .persist_flushed_event_seq(25)
         .expect("persist newer flushed event seq");
-    pg.persist_replay_position(&RemoteReplayApplyOutcome {
-        changed: true,
-        max_version: 7,
-        max_namespace_version: 3,
-        flushed_event_seq: Some(19),
-        serving_reconciled: true,
-        scratch_reconciliation: Default::default(),
-    })
-    .expect("persist replay position");
+    pg.local_journal()
+        .persist_replay_position(&RemoteReplayApplyOutcome {
+            changed: true,
+            max_version: 7,
+            max_namespace_version: 3,
+            flushed_event_seq: Some(19),
+            serving_reconciled: true,
+            scratch_reconciliation: Default::default(),
+        })
+        .expect("persist replay position");
 
     assert_eq!(pg.flushed_event_seq.load(Ordering::SeqCst), 25);
     assert_eq!(
-        PgMetaEngine::load_persisted_flushed_event_seq(&pg.local)
+        common_local_state::load_persisted_flushed_event_seq(&pg.local)
             .expect("reload flushed event seq"),
         25,
         "replay position persistence must not move the local flushed cursor backwards"
@@ -9419,7 +9480,8 @@ fn pg_checkpoint_publishes_captured_cut_while_local_writes_continue_and_replays_
         publisher
             .replay_local_upload_ledger()
             .expect("replay local upload ledger before event-tail publication");
-        let recent_flush = if let Some(batch) = publisher.claim_pending_batch(true) {
+        let recent_flush = if let Some(batch) = publisher.local_journal().claim_pending_batch(true)
+        {
             publisher
                 .flush_pending_claimed_batch_with_restore(batch)
                 .expect("publish the local event tail after the checkpoint")
@@ -9663,7 +9725,7 @@ fn pg_checkpoint_coordinator_skips_unflushed_local_batch() {
     );
     {
         let mut pending_state = pg.pending_state.lock().expect("pending state");
-        PgMetaEngine::clear_pending_state(&mut pending_state);
+        LocalJournal::clear_pending_state(&mut pending_state);
     }
     assert!(
         !pg.run_checkpoint_refresh_once(Duration::from_secs(60))
@@ -12129,7 +12191,10 @@ fn retained_losing_child_purge_keeps_published_unacked_span(restart_before_send:
             .unwrap(),
         RetainedChildPurgeOutcome::Removed(_)
     ));
-    let batch = first.claim_pending_batch(true).expect("claim child purge");
+    let batch = first
+        .local_journal()
+        .claim_pending_batch(true)
+        .expect("claim child purge");
     first
         .flush_pending_claimed_batch_with_restore(batch)
         .unwrap();
@@ -12181,7 +12246,10 @@ fn retained_losing_child_purge_keeps_published_unacked_span(restart_before_send:
         // Push before any replay, so the flush classifier (not foreign apply) handles
         // the loss, then crash before the recovery pull: the in-memory published
         // ledger is gone and only the journal can prove the first span's ownership.
-        let batch = first.claim_pending_batch(true).expect("claim losing purge");
+        let batch = first
+            .local_journal()
+            .claim_pending_batch(true)
+            .expect("claim losing purge");
         assert!(
             first.flush_pending_claimed_batch(batch).is_err(),
             "the fence must conflict with the peer's restore"
@@ -13093,7 +13161,9 @@ fn retained_child_purge_seq_survives_repair_checkpoint_import_and_defers_orphan_
         .export_serving_checkpoint()
         .unwrap();
     let flushed = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    pg.persist_flushed_event_seq(flushed).unwrap();
+    pg.local_journal()
+        .persist_flushed_event_seq(flushed)
+        .unwrap();
 
     // Unacknowledged child purge keeps a deferred delete and raises LOCAL_RETAINED_CHILD_PURGE_SEQ.
     assert!(matches!(
@@ -13110,7 +13180,9 @@ fn retained_child_purge_seq_survives_repair_checkpoint_import_and_defers_orphan_
         0,
     )
     .unwrap();
-    pg.restore_pending_state_from_local_log().unwrap();
+    pg.local_journal()
+        .restore_pending_state_from_local_log()
+        .unwrap();
 
     // Guarded finalization with UnackedChildPurges must defer rather than dropping child payload.
     assert_eq!(
@@ -13288,7 +13360,7 @@ fn deferred_orphan_sweep_batch_wraps_and_respects_concurrent_open_handle_recheck
     pg.note_open_handle(open_high.ino, true);
     // Simulate PG having already acknowledged local deletes so healthy_high is eligible.
     let seq = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    pg.persist_flushed_event_seq(seq).unwrap();
+    pg.local_journal().persist_flushed_event_seq(seq).unwrap();
 
     // Pass 1 (batch_limit = 3): visits [100, 101, 102] only (bounded work = 3).
     let mut sweep1 = crate::pg_engine::retained::RetainedLifecycleSweep::default();
@@ -13318,7 +13390,7 @@ fn deferred_orphan_sweep_batch_wraps_and_respects_concurrent_open_handle_recheck
     let wrap_healthy = create_published_small_file(&pg, dir.ino, b"wrap_healthy", 66_102);
     pg.unlink_open_handle(dir.ino, b"wrap_healthy").unwrap();
     let seq = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    pg.persist_flushed_event_seq(seq).unwrap();
+    pg.local_journal().persist_flushed_event_seq(seq).unwrap();
 
     let (t1, t2) = std::thread::scope(|scope| {
         let h1 = scope.spawn(|| {
