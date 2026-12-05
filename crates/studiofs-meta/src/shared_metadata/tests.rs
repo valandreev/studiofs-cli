@@ -4315,4 +4315,47 @@ mod coordination_tests {
             }
         }
     }
+
+    #[test]
+    fn lifecycle_modules_contain_no_postgres_or_sql() {
+        let sources = [
+            ("lifecycle.rs", include_str!("lifecycle.rs")),
+            ("lifecycle/acl.rs", include_str!("lifecycle/acl.rs")),
+            ("lifecycle/crypto.rs", include_str!("lifecycle/crypto.rs")),
+            (
+                "lifecycle/janitor_policy.rs",
+                include_str!("lifecycle/janitor_policy.rs"),
+            ),
+            (
+                "lifecycle/snapshot_policy.rs",
+                include_str!("lifecycle/snapshot_policy.rs"),
+            ),
+            (
+                "lifecycle/trash_authority.rs",
+                include_str!("lifecycle/trash_authority.rs"),
+            ),
+            (
+                "lifecycle/volume_settings.rs",
+                include_str!("lifecycle/volume_settings.rs"),
+            ),
+        ];
+        let forbidden = [
+            "tokio_postgres",
+            "pg_notify",
+            "SELECT ",
+            "INSERT INTO ",
+            "UPDATE ",
+            "DELETE FROM ",
+            "LISTEN ",
+            "FOR UPDATE",
+        ];
+        for (file, source) in sources {
+            for needle in forbidden {
+                assert!(
+                    !source.contains(needle),
+                    "{file} must remain backend-neutral and must not contain `{needle}`"
+                );
+            }
+        }
+    }
 }
