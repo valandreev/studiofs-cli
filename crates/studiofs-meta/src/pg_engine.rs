@@ -19,7 +19,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -108,33 +108,33 @@ fn resolve_pg_pool_size(configured: usize) -> MetaResult<usize> {
     Ok(configured)
 }
 
-/// Local redb counter holding the last applied PostgreSQL metadata version.
-pub const LOCAL_PG_VERSION_COUNTER: &str = "pgLastAppliedBatchVersion";
-pub(crate) const LOCAL_PG_NAMESPACE_VERSION_COUNTER: &str = "pgLastAppliedNamespaceBatchVersion";
-const LOCAL_PG_CLIENT_SLOT_COUNTER: &str = "pgClientSlotPlusOne";
-/// Per-volume restore-stage owner tag; a replace that wiped it would orphan old stages.
-pub const LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER: &str = "retainedRestoreOwner";
-const LOCAL_EVENT_LOG_PRUNE_BATCH_ROWS: usize = 256;
-const LOCAL_EVENT_LOG_PRUNE_MAX_BATCHES_PER_POLL: usize = 16;
-pub(crate) const LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER: &str =
-    "pgRedbRepairLocalGraphRecoveryPending";
-pub(crate) const LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER: &str = "pgRedbRepairSelfReplayEnd";
+use crate::shared_metadata::replication::local_state::{
+    ClaimedPendingBatch, LOCAL_EVENT_LOG_PRUNE_BATCH_ROWS,
+    LOCAL_EVENT_LOG_PRUNE_MAX_BATCHES_PER_POLL, LocalEventProgress, LocalEventRange,
+    PendingHiddenWindow, PendingMutationHint, PendingReplicationState, PendingVisibleWindow,
+    StartupSnapshotImportMode,
+};
+#[cfg(test)]
+use crate::shared_metadata::replication::local_state::{
+    LEGACY_LOCAL_PG_INODE_ACTIVE_RANGE_END_COUNTER,
+    LEGACY_LOCAL_PG_INODE_ACTIVE_RANGE_START_COUNTER,
+    LEGACY_LOCAL_PG_INODE_RESERVED_RANGE_END_COUNTER, LOCAL_PG_CLIENT_SLOT_COUNTER,
+    LOCAL_PG_INODE_CURRENT_WINDOW_END_COUNTER, LOCAL_PG_INODE_CURRENT_WINDOW_START_COUNTER,
+    LOCAL_PG_INODE_PREFETCHED_WINDOW_END_COUNTER, LOCAL_PG_INODE_PREFETCHED_WINDOW_NEXT_COUNTER,
+    LOCAL_PG_INODE_PREFETCHED_WINDOW_START_COUNTER,
+};
+pub(crate) use crate::shared_metadata::replication::local_state::{
+    LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, LOCAL_PG_NAMESPACE_VERSION_COUNTER,
+    LOCAL_PG_PUBLICATION_FENCE_COUNTER, LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER,
+    LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER, is_local_pg_snapshot_state_counter,
+    local_graph_survives_unclean_shutdown,
+};
+pub use crate::shared_metadata::replication::local_state::{
+    LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER, LOCAL_PG_VERSION_COUNTER,
+};
 const OFFLINE_AUTHORITY_INELIGIBLE: u8 = 0;
 const OFFLINE_AUTHORITY_ELIGIBLE: u8 = 1;
 const OFFLINE_AUTHORITY_GRANTED: u8 = 2;
-/// Set by every open of this binary, which makes local events durable before
-/// publishing them. A legacy image without it may predate its own published
-/// events after an unclean shutdown.
-pub(crate) const LOCAL_PG_PUBLICATION_FENCE_COUNTER: &str = "pgPublicationDurabilityFence";
-pub(crate) const LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER: &str = "pgFreshClientPending";
-const LEGACY_LOCAL_PG_INODE_ACTIVE_RANGE_START_COUNTER: &str = "pgInodeActiveRangeStart";
-const LEGACY_LOCAL_PG_INODE_ACTIVE_RANGE_END_COUNTER: &str = "pgInodeActiveRangeEnd";
-const LEGACY_LOCAL_PG_INODE_RESERVED_RANGE_END_COUNTER: &str = "pgInodeReservedRangeEnd";
-const LOCAL_PG_INODE_CURRENT_WINDOW_START_COUNTER: &str = "pgInodeCurrentWindowStart";
-const LOCAL_PG_INODE_CURRENT_WINDOW_END_COUNTER: &str = "pgInodeCurrentWindowEnd";
-const LOCAL_PG_INODE_PREFETCHED_WINDOW_START_COUNTER: &str = "pgInodePrefetchedWindowStart";
-const LOCAL_PG_INODE_PREFETCHED_WINDOW_NEXT_COUNTER: &str = "pgInodePrefetchedWindowNext";
-const LOCAL_PG_INODE_PREFETCHED_WINDOW_END_COUNTER: &str = "pgInodePrefetchedWindowEnd";
 const PG_NEXT_CLIENT_SLOT_COUNTER: &str = "next_client_slot";
 const PG_RETIRED_INODE_COUNTER: &str = "next_inode";
 const PG_NEXT_ALLOCATOR_NAMESPACE_COUNTER: &str = "next_allocator_namespace";
@@ -146,48 +146,10 @@ const DEFAULT_PG_EVENT_LOG_PRUNE_BATCHES: i64 = 64;
 const PG_CHECKPOINT_MAX_VERSION_LAG_ENV_VAR: &str = "STUDIOFS_PG_CHECKPOINT_MAX_VERSION_LAG";
 const PG_CHECKPOINT_MAX_EVENT_BYTES_ENV_VAR: &str = "STUDIOFS_PG_CHECKPOINT_MAX_EVENT_BYTES";
 const PG_CHECKPOINT_MAX_AGE_SECS_ENV_VAR: &str = "STUDIOFS_PG_CHECKPOINT_MAX_AGE_SECS";
-const PG_EVENT_INSERT_CHUNK_SIZE: usize = 512;
+const PG_EVENT_INSERT_CHUNK_SIZE: usize =
+    crate::shared_metadata::replication::batching::EVENT_INSERT_CHUNK_SIZE;
 const DEFAULT_PG_CONNECT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_PG_COMMAND_TIMEOUT_MS: u64 = 30_000;
-const DEFAULT_ALLOCATOR_BOOTSTRAP_RETRY_MS: u64 = 1_000;
-const MAX_ALLOCATOR_BOOTSTRAP_RETRY_SECS: u64 = 30;
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum StartupSnapshotImportMode {
-    ReplaceLocalState,
-    ReplaceLocalStatePreservingEventLog,
-    PreserveLocalState,
-}
-
-/// Whether a recovered (unclean) redb image is still this client's local
-/// authority: the publication fence was active and no graph repair was pending.
-pub(crate) fn local_graph_survives_unclean_shutdown(local: &RedbMetaEngine) -> MetaResult<bool> {
-    Ok(local.get_counter(LOCAL_PG_PUBLICATION_FENCE_COUNTER)? != 0
-        && local.get_counter(LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER)? == 0)
-}
-
-pub(crate) fn is_local_pg_snapshot_state_counter(name: &str) -> bool {
-    matches!(
-        name,
-        crate::schema::counters::LOCAL_PG_FLUSHED_EVENT_SEQ
-            | crate::schema::counters::LOCAL_EVENT_LOG_PRUNED_THROUGH_SEQ
-            | crate::schema::counters::LOCAL_DENTRY_MUTATION_BASELINE_VERSION
-            | crate::schema::counters::LOCAL_RETAINED_CHILD_PURGE_SEQ
-            | LOCAL_PG_CLIENT_SLOT_COUNTER
-            | LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER
-            | LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER
-            | LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER
-            | LOCAL_PG_PUBLICATION_FENCE_COUNTER
-            | LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER
-            | LEGACY_LOCAL_PG_INODE_ACTIVE_RANGE_START_COUNTER
-            | LEGACY_LOCAL_PG_INODE_ACTIVE_RANGE_END_COUNTER
-            | LEGACY_LOCAL_PG_INODE_RESERVED_RANGE_END_COUNTER
-            | LOCAL_PG_INODE_CURRENT_WINDOW_START_COUNTER
-            | LOCAL_PG_INODE_CURRENT_WINDOW_END_COUNTER
-            | LOCAL_PG_INODE_PREFETCHED_WINDOW_START_COUNTER
-            | LOCAL_PG_INODE_PREFETCHED_WINDOW_NEXT_COUNTER
-            | LOCAL_PG_INODE_PREFETCHED_WINDOW_END_COUNTER
-    )
-}
 
 /// Owns PostgreSQL worker cancellation state and handles.
 struct PgBackgroundWorkers {
@@ -253,10 +215,7 @@ pub struct PgMetaEngine {
     checkpoint_freshness_policy: checkpoint_freshness::CheckpointFreshnessPolicy,
     checkpoint_freshness_state: Mutex<checkpoint_freshness::CheckpointFreshnessState>,
     pg_sync_progress_state: Mutex<PgSyncProgressState>,
-    client_session_state: Mutex<client_sessions::ClientSessionState>,
-    /// Single-flight guard for client session refreshes; acquire before
-    /// `client_session_state`, never while holding it.
-    client_session_refresh: Mutex<()>,
+    client_session_manager: client_sessions::ClientSessionManager,
     checkpoint_coordinator_state: checkpoint_coordinator::CheckpointCoordinatorState,
     checkpoint_single_flight: Mutex<()>,
     command_pool: Arc<runtime::PgConnectionPool>,
@@ -271,7 +230,7 @@ pub struct PgMetaEngine {
     remote_runtime: runtime::PgRemoteRuntime,
     allocator_runtime: Mutex<inode_allocator::AllocatorRuntime>,
     allocator_refill_lock: Mutex<()>,
-    allocator_bootstrap_retry_state: Mutex<AllocatorBootstrapRetryState>,
+    allocator_bootstrap_retry_state: common_allocator::AllocatorBootstrapRetry,
     inode_id_headroom_available: AtomicBool,
     object_id_headroom_available: AtomicBool,
     pg_sync_lifecycle: AtomicU8,
@@ -447,77 +406,6 @@ impl Default for PgOpenOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum PendingMutationHint {
-    Unknown,
-    LocalOnly,
-    LocalOnlyDeletion,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct PendingReplicationState {
-    ops: u32,
-    started_at: Option<Instant>,
-    last_mutation_at: Option<Instant>,
-    force_flush: bool,
-    event_start: Option<u64>,
-    event_end: u64,
-}
-
-/// Cached projection of the pending event window `[event_start, event_end)`.
-/// It is valid only while the pending state still names exactly that window.
-struct PendingHiddenWindow {
-    event_start: u64,
-    event_end: u64,
-    projection: remote_apply::HiddenWindowProjection,
-}
-
-/// Cached projection of a remote-visible pending event window
-/// `[event_start, event_end)`, valid under the same rule as
-/// [`PendingHiddenWindow`].
-struct PendingVisibleWindow {
-    event_start: u64,
-    event_end: u64,
-    projection: remote_apply::VisibleWindowProjection,
-}
-
-/// Half-open local journal sequence range: `start` is included and `end` is excluded.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LocalEventRange {
-    start: u64,
-    end: u64,
-}
-
-/// In-memory dispositions for local journal ranges not covered by the cursor.
-///
-/// These markers let a live engine skip work already rejected, locally retired,
-/// or published while the contiguous durable cursor remains behind a gap.
-/// They are discarded on restart; replay reloads the durable cursor and
-/// reevaluates the remaining local journal under the current limits.
-#[derive(Clone, Default)]
-struct LocalEventProgress {
-    /// Ranges whose current publication failed because an event was too large.
-    rejected: Vec<LocalEventRange>,
-    /// Ranges fully retired locally, including applied publication prefixes.
-    completed: Vec<LocalEventRange>,
-    /// Completed without publication; PG cannot restore their local namespace.
-    local_only_completed: Vec<LocalEventRange>,
-    /// Ranges committed to PostgreSQL and awaiting local self-acknowledgment.
-    published: Vec<LocalEventRange>,
-    /// Complete projected prefixes, gated by the last batch of their publication.
-    published_prefixes: Vec<(i64, Vec<LocalEventRange>)>,
-}
-
-#[derive(Clone, Copy)]
-struct ClaimedPendingBatch {
-    ops: u32,
-    started_at: Option<Instant>,
-    last_mutation_at: Option<Instant>,
-    force_flush: bool,
-    event_start: u64,
-    event_end: u64,
-}
-
 #[path = "pg_engine/checkpoint_coordinator.rs"]
 mod checkpoint_coordinator;
 #[path = "pg_engine/checkpoint_freshness.rs"]
@@ -553,9 +441,8 @@ mod metadata_notify;
 mod metadata_sync;
 /// Ordered, checksummed PostgreSQL schema migration registry (SFS-1005).
 pub mod migrations;
+use crate::shared_metadata::replication::remote_apply;
 pub use metadata_io::{read_compatible_checkpoint, validate_checkpoint_replay};
-#[path = "pg_engine/remote_apply.rs"]
-mod remote_apply;
 pub use remote_apply::validate_event_batch_client;
 #[path = "pg_engine/replication_api.rs"]
 mod replication_api;
@@ -567,6 +454,8 @@ mod retained;
 mod runtime;
 /// Canonical PostgreSQL schema definition and provisioning helper.
 pub mod schema;
+#[path = "pg_engine/shared_adapter.rs"]
+mod shared_adapter;
 #[path = "pg_engine/snapshot_cleanup.rs"]
 mod snapshot_cleanup;
 /// PostgreSQL Snapshot v2 capture and control-plane queries.
@@ -592,7 +481,6 @@ use janitor::PgJanitorLock;
 use remote_apply::DecodedReplayBatch;
 use remote_apply::{
     OverlayConflictSets, RecentFlush, RemoteApplyCoordinator, RemoteReplayApplyContext,
-    RemoteReplayApplyOutcome, RemoteReplayExecution,
 };
 pub use retained::{RetainedLifecycleSweep, seed_retained_authority};
 pub use volume_protocol::{
@@ -605,119 +493,62 @@ pub use volume_settings::{
     set_shared_logical_quota_bytes, set_shared_trash_days, update_shared_s3_settings,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MetadataSyncSource {
-    Manual,
-    Notify,
-    FallbackPoll,
-}
+use crate::shared_metadata::replication::coordinator::{
+    MetadataSyncSource, SharedSyncProgressSnapshot as PgSyncProgressSnapshot,
+    SharedSyncProgressState as PgSyncProgressState,
+};
 
+use crate::shared_metadata::replication::allocator as common_allocator;
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum CatchUpFaultPoint {
-    BeforePageFetch {
-        cursor: i64,
-    },
-    AfterPageFetch {
-        cursor: i64,
-        first_batch_version: Option<i64>,
-        last_batch_version: Option<i64>,
-    },
-    AfterLocalPositionLockAcquired,
-    AfterPendingStateRestore,
-    BeforeLocalCommit {
-        last_batch_version: i64,
-    },
-    BeforeFreshClientMarkerClear,
-    /// Models a process interruption after the redb commit but before the
-    /// in-memory cursor publication; drop and reopen the engine before retrying.
-    AfterLocalCommit {
-        last_batch_version: i64,
-    },
-}
-
+use crate::shared_metadata::replication::journal::{CatchUpFaultHook, CatchUpFaultPoint};
+use crate::shared_metadata::replication::local_state as common_local_state;
 #[cfg(test)]
-/// Hook failures follow normal catch-up error handling and may update lifecycle state.
-type CatchUpFaultHook = Arc<dyn Fn(CatchUpFaultPoint) -> MetaResult<()> + Send + Sync>;
+use crate::shared_metadata::replication::{
+    journal::LocalJournal,
+    remote_apply::{RemoteReplayApplyOutcome, RemoteReplayExecution},
+};
 
 #[cfg(test)]
 type AllocatorBootstrapHook = Arc<dyn Fn() -> MetaResult<AllocatorStateV1> + Send + Sync>;
 
-struct AllocatorBootstrapAttemptGuard<'a>(&'a PgMetaEngine);
-
-impl Drop for AllocatorBootstrapAttemptGuard<'_> {
-    fn drop(&mut self) {
-        self.0
-            .lock_allocator_bootstrap_retry_state()
-            .attempt_in_flight = false;
-        if self.0.current_pg_sync_lifecycle() == PgSyncLifecycle::TargetReached {
-            self.0
-                .transition_pg_sync_lifecycle(PgSyncLifecycle::Degraded);
-        }
-    }
-}
-
 impl PgMetaEngine {
+    fn port_deadline_budget(&self) -> Duration {
+        self.command_pool.port_deadline_budget(self.command_timeout)
+    }
+
+    fn shared_adapter(&self) -> Arc<shared_adapter::PgSharedMetadataAdapter> {
+        Arc::new(shared_adapter::PgSharedMetadataAdapter::new(
+            Arc::clone(&self.command_pool),
+            self.command_timeout,
+        ))
+    }
+
     pub(super) fn refresh_shared_s3_format_info(&self) -> MetaResult<()> {
-        let current = self.local.get_format_info()?;
-        let command_pool = Arc::clone(&self.command_pool);
-        let command_timeout = self.command_timeout;
+        let adapter = self.shared_adapter();
+        let local = Arc::clone(&self.local);
         let volume_id = self.volume_id;
+        let deadline_budget = self.port_deadline_budget();
         let shared = self.run_async(async move {
-            Self::with_postgres_client_timeout(
-                command_pool,
-                command_timeout,
-                "read shared format info",
-                move |client| {
-                    Box::pin(async move {
-                        let row = client
-                            .query_one(
-                                "SELECT v.uuid, ms.format_info FROM volumes v JOIN metadata_state ms ON ms.vol=v.vol WHERE v.vol=$1",
-                                &[&volume_id],
-                            )
-                            .await
-                            .map_err(|error| Self::classify_pg_error("read shared format info", error))?;
-                        let uuid: String = row.get(0);
-                        let bytes: Vec<u8> = row.get(1);
-                        decode_shared_format_info(&uuid, &bytes)
-                    })
-                },
-            )
-            .await
-        })?;
-        // No checkpoint has published a shared format yet; keep the local settings.
-        let Some(shared) = shared else {
-            return Ok(());
-        };
-        if shared.uuid != current.uuid || shared.name != current.name {
-            return Err(MetaError::Storage("shared volume identity mismatch".into()));
-        }
-        crate::ensure_supported_format_version(&shared)?;
-        let mut updated = current.clone();
-        updated.endpoint = shared.endpoint;
-        updated.bucket = shared.bucket;
-        updated.access_key = shared.access_key;
-        updated.secret_key = shared.secret_key;
-        updated.region = shared.region;
-        if updated.endpoint != current.endpoint
-            || updated.bucket != current.bucket
-            || updated.access_key != current.access_key
-            || updated.secret_key != current.secret_key
-            || updated.region != current.region
-        {
-            self.local.set_format_info(&updated)?;
-            if (updated.access_key != current.access_key
-                || updated.secret_key != current.secret_key)
-                && let Some(observer) = self
-                    .shared_s3_credentials_observer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-            {
-                observer(&updated.access_key, &updated.secret_key);
+            use crate::shared_metadata::{
+                RemoteCallContext, SharedMetadataError, SharedVolumeBootstrapPort,
+            };
+            let ctx = RemoteCallContext::with_timeout(
+                deadline_budget,
+                tokio_util::sync::CancellationToken::new(),
+            );
+            match adapter.resolve_volume(volume_id, &ctx).await {
+                Ok(identity) => Ok(Some(identity.format_info)),
+                Err(SharedMetadataError::NotFound {
+                    resource: "shared_format_info",
+                }) => Ok(None),
+                Err(error) => Err(error.into_meta_error()),
             }
-        }
-        Ok(())
+        })?;
+        crate::shared_metadata::replication::s3_credentials::apply_shared_s3_format_info(
+            &local,
+            shared,
+            &self.shared_s3_credentials_observer,
+        )
     }
 }
 
@@ -756,18 +587,6 @@ impl PgMetaEngine {
             .expect("catch-up fault hook lock") = Some(hook);
     }
 
-    pub(super) fn run_catch_up_fault_hook(&self, point: CatchUpFaultPoint) -> MetaResult<()> {
-        let hook = self
-            .catch_up_fault_hook
-            .lock()
-            .map_err(|_| MetaError::Storage("catch-up fault hook lock poisoned".to_string()))?
-            .clone();
-        if let Some(hook) = hook {
-            hook(point)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn set_allocator_bootstrap_hook(&self, hook: AllocatorBootstrapHook) {
         *self
             .allocator_bootstrap_hook
@@ -776,7 +595,7 @@ impl PgMetaEngine {
     }
 
     pub(super) fn retry_allocator_bootstrap_now_for_test(&self) {
-        let mut retry = self.lock_allocator_bootstrap_retry_state();
+        let mut retry = self.allocator_bootstrap_retry_state.lock();
         retry.next_attempt_at = None;
     }
 }
@@ -798,47 +617,7 @@ struct HeldFileLockLease {
     next_renew_at: Instant,
 }
 
-struct AllocatorBootstrapRetryState {
-    next_attempt_at: Option<Instant>,
-    retry_delay: Duration,
-    attempt_in_flight: bool,
-    retry_suppressed: bool,
-}
-
-impl Default for AllocatorBootstrapRetryState {
-    fn default() -> Self {
-        Self {
-            next_attempt_at: None,
-            retry_delay: Duration::from_millis(DEFAULT_ALLOCATOR_BOOTSTRAP_RETRY_MS),
-            attempt_in_flight: false,
-            retry_suppressed: false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AllocatorBootstrapOutcome {
-    BackoffDeferred,
-    Failed,
-    Recovered,
-}
-
-#[derive(Default)]
-struct PgSyncProgressState {
-    current_page: Option<PgSyncPageDiagnostics>,
-    last_page: Option<PgSyncPageDiagnostics>,
-    last_sync_error: Option<PgSyncFailure>,
-    rebootstrap_required: bool,
-    last_progress_log_at: Option<Instant>,
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct PgSyncProgressSnapshot {
-    pub(super) current_page: Option<PgSyncPageDiagnostics>,
-    pub(super) last_page: Option<PgSyncPageDiagnostics>,
-    pub(super) last_sync_error: Option<PgSyncFailure>,
-    pub(super) rebootstrap_required: bool,
-}
+use crate::shared_metadata::replication::allocator::AllocatorBootstrapOutcome;
 
 impl PgMetaEngine {
     const LOCK_NOTIFY_IDLE_POLL_INTERVAL_MS: u64 = 250;
@@ -896,7 +675,7 @@ impl PgMetaEngine {
 
     pub(super) fn record_pg_sync_success(&self) {
         let allocator_retry_suppressed =
-            self.lock_allocator_bootstrap_retry_state().retry_suppressed;
+            self.allocator_bootstrap_retry_state.lock().retry_suppressed;
         if let Ok(mut progress) = self.pg_sync_progress_state.lock() {
             // A refused publication stays visible until a publication succeeds.
             if !allocator_retry_suppressed
@@ -1043,91 +822,23 @@ impl PgMetaEngine {
     }
 
     fn bootstrap_allocator_state_with_retry(&self) -> AllocatorBootstrapOutcome {
-        let local_state = self.local.read_allocator_state();
-        if matches!(&local_state, Ok(Some(_))) {
-            let result = self.bootstrap_allocator_state_with_local_state(local_state, true);
-            return self.finish_allocator_bootstrap_attempt(result, None);
-        }
-        if !self.allocator_runtime_state_missing() {
-            self.reset_allocator_bootstrap_retry();
-            self.record_pg_sync_success();
-            return AllocatorBootstrapOutcome::Recovered;
-        }
-
-        let delay = {
-            let mut retry = self.lock_allocator_bootstrap_retry_state();
-            if retry.retry_suppressed {
-                return AllocatorBootstrapOutcome::Failed;
-            }
-            if retry.attempt_in_flight
-                || retry
-                    .next_attempt_at
-                    .is_some_and(|next_attempt_at| Instant::now() < next_attempt_at)
-            {
-                return AllocatorBootstrapOutcome::BackoffDeferred;
-            }
-
-            let delay = retry
-                .retry_delay
-                .max(Duration::from_millis(DEFAULT_ALLOCATOR_BOOTSTRAP_RETRY_MS));
-            retry.retry_delay = delay;
-            retry.attempt_in_flight = true;
-            retry.next_attempt_at = None;
-            delay
-        };
-
-        let _attempt_guard = AllocatorBootstrapAttemptGuard(self);
-        let result = self.bootstrap_allocator_state_with_local_state(local_state, true);
-        self.finish_allocator_bootstrap_attempt(result, Some(delay))
-    }
-
-    fn finish_allocator_bootstrap_attempt(
-        &self,
-        result: MetaResult<()>,
-        retry_delay: Option<Duration>,
-    ) -> AllocatorBootstrapOutcome {
-        self.record_metadata_source_result(&result);
-        if let Err(error) = &result {
-            self.record_pg_sync_failure(error);
-        }
-        let mut retry = self.lock_allocator_bootstrap_retry_state();
-        retry.attempt_in_flight = false;
-        match result {
-            Ok(()) => {
-                retry.next_attempt_at = None;
-                retry.retry_delay = Duration::from_millis(DEFAULT_ALLOCATOR_BOOTSTRAP_RETRY_MS);
-                retry.retry_suppressed = false;
-                drop(retry);
-                self.record_pg_sync_success();
-                AllocatorBootstrapOutcome::Recovered
-            }
-            Err(error) => {
-                retry.next_attempt_at = None;
-                retry.retry_suppressed = true;
-                if error.is_reachability_error()
-                    && let Some(delay) = retry_delay
-                {
-                    retry.next_attempt_at = Some(Instant::now() + delay);
-                    retry.retry_delay = Self::next_allocator_bootstrap_retry_delay(delay);
-                    retry.retry_suppressed = false;
+        self.allocator_bootstrap_retry_state.bootstrap(
+            &self.local,
+            || self.allocator_runtime_state_missing(),
+            |local_state| self.bootstrap_allocator_state_with_local_state(local_state, true),
+            |result| {
+                self.record_metadata_source_result(result);
+                if let Err(error) = result {
+                    self.record_pg_sync_failure(error);
                 }
-                AllocatorBootstrapOutcome::Failed
-            }
-        }
-    }
-
-    fn lock_allocator_bootstrap_retry_state(&self) -> MutexGuard<'_, AllocatorBootstrapRetryState> {
-        self.allocator_bootstrap_retry_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn reset_allocator_bootstrap_retry(&self) {
-        let mut retry = self.lock_allocator_bootstrap_retry_state();
-        retry.next_attempt_at = None;
-        retry.retry_delay = Duration::from_millis(DEFAULT_ALLOCATOR_BOOTSTRAP_RETRY_MS);
-        retry.attempt_in_flight = false;
-        retry.retry_suppressed = false;
+            },
+            || self.record_pg_sync_success(),
+            || {
+                if self.current_pg_sync_lifecycle() == PgSyncLifecycle::TargetReached {
+                    self.transition_pg_sync_lifecycle(PgSyncLifecycle::Degraded);
+                }
+            },
+        )
     }
 
     /// Complete local catch-up after a successful sync has reached the frozen
@@ -1239,12 +950,13 @@ impl PgMetaEngine {
                 return Ok(());
             }
         } else {
-            self.reset_allocator_bootstrap_retry();
+            self.allocator_bootstrap_retry_state.reset();
             self.refresh_pg_sync_lifecycle_for_allocator();
         }
         if fresh_client_pending {
             #[cfg(test)]
             let marker_clear_result = self
+                .local_journal()
                 .run_catch_up_fault_hook(CatchUpFaultPoint::BeforeFreshClientMarkerClear)
                 .and_then(|()| {
                     self.local
@@ -1266,31 +978,6 @@ impl PgMetaEngine {
         self.metadata_startup_target_version
             .store(-1, Ordering::Release);
         Ok(())
-    }
-
-    fn next_allocator_bootstrap_retry_delay(current: Duration) -> Duration {
-        let max_delay = Duration::from_secs(MAX_ALLOCATOR_BOOTSTRAP_RETRY_SECS);
-        let exponential = current
-            .max(Duration::from_millis(DEFAULT_ALLOCATOR_BOOTSTRAP_RETRY_MS))
-            .checked_mul(2)
-            .map_or(max_delay, |delay| delay.min(max_delay));
-        let jitter_limit_ms =
-            u64::try_from((exponential.as_millis() / 4).min(u128::from(u64::MAX)))
-                .unwrap_or(u64::MAX);
-        if jitter_limit_ms == 0 {
-            return exponential;
-        }
-        let jitter_ms = if exponential == max_delay {
-            rand::random_range(1..=jitter_limit_ms)
-        } else {
-            rand::random_range(0..=jitter_limit_ms)
-        };
-        let jitter = Duration::from_millis(jitter_ms);
-        if exponential == max_delay {
-            exponential.saturating_sub(jitter)
-        } else {
-            exponential.saturating_add(jitter).min(max_delay)
-        }
     }
 
     fn env_duration_ms(key: &str, default_ms: u64) -> Duration {
@@ -1419,40 +1106,35 @@ impl PgMetaEngine {
             .remote_validation_lock
             .lock()
             .map_err(|_| MetaError::Storage("pg remote validation lock poisoned".to_string()))?;
-        let mut observed_head = None;
-        if observe_head || !self.remote_format_validated.load(Ordering::Acquire) {
-            let (head, epoch, write_policy) = match self.read_remote_mount_policy() {
-                Ok(policy) => policy,
-                Err(error) => {
-                    if volume_protocol::is_volume_read_policy_rejection(&error) {
-                        self.freeze_mount_policy(PgSyncLifecycle::Degraded);
-                    }
-                    return self.record_remote_operation_result(Err(error));
+        use crate::shared_metadata::replication::coordinator::{
+            MountPolicyUpdate, lifecycle_after_writable_policy, revalidate_mount_policy,
+        };
+        let observed_head = match revalidate_mount_policy(
+            observe_head,
+            &self.remote_format_validated,
+            || self.read_remote_mount_policy(),
+            || self.pg_sync_progress_snapshot().rebootstrap_required,
+            |update| match update {
+                MountPolicyUpdate::Observe { epoch, writable } => {
+                    self.observe_session_policy(epoch, writable)
                 }
-            };
-            observed_head = Some(head);
-            self.observe_session_policy(epoch, write_policy.is_ok());
-            match write_policy {
-                Ok(()) => {
+                MountPolicyUpdate::WriteCompatible => {
                     self.remote_write_compatible.store(true, Ordering::Release);
-                    if self.update_pg_sync_lifecycle(|current| match current {
-                        PgSyncLifecycle::ReadOnlyCompatible => PgSyncLifecycle::CatchingUp,
-                        current => current,
-                    }) {
+                    if self.update_pg_sync_lifecycle(lifecycle_after_writable_policy) {
                         self.metadata_invalidation_notify.notify_one();
                     }
                 }
-                Err(error) => {
-                    if self.pg_sync_progress_snapshot().rebootstrap_required {
-                        // A readable policy still permits recovering the local
-                        // replay cursor. The allocator remains fenced.
-                        self.remote_write_compatible.store(false, Ordering::Release);
-                    } else {
-                        self.freeze_mount_policy(PgSyncLifecycle::ReadOnlyCompatible);
-                    }
-                    self.record_pg_sync_failure(&error);
+                MountPolicyUpdate::ReadOnlyRecovery => {
+                    self.remote_write_compatible.store(false, Ordering::Release);
                 }
-            }
+                MountPolicyUpdate::Freeze(lifecycle) => self.freeze_mount_policy(lifecycle),
+                MountPolicyUpdate::RecordFailure(error) => self.record_pg_sync_failure(error),
+            },
+        ) {
+            Ok(head) => head,
+            Err(error) => return self.record_remote_operation_result(Err(error)),
+        };
+        if observed_head.is_some() {
             self.remote_transport_unavailable
                 .store(false, Ordering::Release);
             self.remote_format_validated.store(true, Ordering::Release);
@@ -1738,7 +1420,7 @@ impl PgMetaEngine {
         let remote_format_validated = !defer_remote_startup_probes && !remote_transport_unavailable;
         // Shared S3 settings are refreshed by the background metadata poll.
         let remote_identity_validated = false;
-        let persisted_client_slot = Self::load_persisted_client_slot(&local)?;
+        let persisted_client_slot = common_allocator::load_persisted_client_slot(&local)?;
         let offline_write_authority = if persisted_client_slot.is_none()
             || fresh_client_pending
             || repair_local_graph_recovery_pending
@@ -1756,20 +1438,23 @@ impl PgMetaEngine {
             None if defer_remote_startup_probes => None,
             None => Some(Self::ensure_client_slot(&local, &pg.url, pg.volume_id)?),
         };
-        let restored_local_version = Self::load_persisted_local_version(&local)?;
-        let restored_namespace_version = Self::load_persisted_namespace_version(&local)?;
-        let restored_flushed_event_seq = Self::load_persisted_flushed_event_seq(&local)?;
+        let restored_local_version = common_local_state::load_persisted_local_version(&local)?;
+        let restored_namespace_version =
+            common_local_state::load_persisted_namespace_version(&local)?;
         let restored_flushed_event_seq =
-            if restored_flushed_event_seq == 0 && !Self::has_any_local_overlay_mutation(&local)? {
-                local.get_counter(crate::schema::counters::NEXT_EVENT_SEQ)?
-            } else {
-                restored_flushed_event_seq
-            };
+            common_local_state::load_persisted_flushed_event_seq(&local)?;
+        let restored_flushed_event_seq = if restored_flushed_event_seq == 0
+            && !common_local_state::has_any_local_overlay_mutation(&local)?
+        {
+            local.get_counter(crate::schema::counters::NEXT_EVENT_SEQ)?
+        } else {
+            restored_flushed_event_seq
+        };
         let startup_snapshot_import_mode =
             if repair_local_graph_recovery_pending || defer_remote_startup_probes {
                 None
             } else {
-                Self::startup_snapshot_import_mode(&local, restored_local_version)?
+                common_local_state::startup_snapshot_import_mode(&local, restored_local_version)?
             };
         let metadata_invalidation_notify = Arc::clone(&local.invalidation_notify);
         let engine = Arc::new(Self {
@@ -1806,8 +1491,9 @@ impl PgMetaEngine {
                 checkpoint_freshness::CheckpointFreshnessState::new(&checkpoint_freshness_policy),
             ),
             pg_sync_progress_state: Mutex::new(PgSyncProgressState::default()),
-            client_session_state: Mutex::new(client_sessions::ClientSessionState::new()),
-            client_session_refresh: Mutex::new(()),
+            client_session_manager: client_sessions::ClientSessionManager::new(
+                crate::schema::MetadataBackend::Postgres,
+            ),
             checkpoint_coordinator_state: checkpoint_coordinator::CheckpointCoordinatorState::new(),
             checkpoint_single_flight: Mutex::new(()),
             command_pool: Arc::new(runtime::PgConnectionPool::new(
@@ -1823,7 +1509,7 @@ impl PgMetaEngine {
             remote_runtime: runtime::PgRemoteRuntime::new("studiofs-pg-remote-runtime")?,
             allocator_runtime: Mutex::new(inode_allocator::AllocatorRuntime::default()),
             allocator_refill_lock: Mutex::new(()),
-            allocator_bootstrap_retry_state: Mutex::new(AllocatorBootstrapRetryState::default()),
+            allocator_bootstrap_retry_state: common_allocator::AllocatorBootstrapRetry::default(),
             inode_id_headroom_available: AtomicBool::new(false),
             object_id_headroom_available: AtomicBool::new(false),
             pg_sync_lifecycle: AtomicU8::new(PgSyncLifecycle::LocalReady as u8),
@@ -1887,7 +1573,9 @@ impl PgMetaEngine {
                 LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER,
                 u64::try_from(self_replay_end).unwrap_or(0),
             )?;
-            engine.restore_pending_state_from_local_log()?;
+            engine
+                .local_journal()
+                .restore_pending_state_from_local_log()?;
             // The checkpoint can predate published parents of recovery rows; judge
             // the rows at head, before workers or the VFS startup scan can run.
             // Bounded below the CLI's 60s mount-record wait; on expiry the rows
@@ -1917,8 +1605,9 @@ impl PgMetaEngine {
                     }
                 }
             };
-            let recovery_resolved =
-                engine.restore_acknowledged_uploaded_regular_file_overlays_after_redb_repair()?;
+            let recovery_resolved = engine
+                .local_journal()
+                .restore_acknowledged_uploaded_regular_file_overlays_after_redb_repair()?;
             if recovery_resolved {
                 engine
                     .local
@@ -1968,7 +1657,9 @@ impl PgMetaEngine {
             } else {
                 true
             };
-            engine.restore_pending_state_from_local_log()?;
+            engine
+                .local_journal()
+                .restore_pending_state_from_local_log()?;
             bootstrap_succeeded
         };
         let startup_target_observed = if defer_remote_startup_probes
@@ -2144,7 +1835,10 @@ impl PgMetaEngine {
             .local
             .get_counter(crate::schema::counters::NEXT_EVENT_SEQ)?;
         drop(pending_guard);
-        if self.mark_pending_after_mutation(before_seq, after_seq, hint)? {
+        if self
+            .local_journal()
+            .mark_pending_after_mutation(before_seq, after_seq, hint)?
+        {
             self.signal_poll_wakeup();
         }
         Ok(result)

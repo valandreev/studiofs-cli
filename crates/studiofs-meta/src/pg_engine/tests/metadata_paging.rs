@@ -54,8 +54,82 @@ fn metadata_replay_state_query_uses_shared_replay_lock() {
     assert!(sql::SELECT_METADATA_REPLAY_STATE.contains("event_log_prune_floor"));
     assert!(sql::SELECT_METADATA_REPLAY_STATE.contains("checkpoint_version"));
     assert!(!sql::SELECT_METADATA_REPLAY_STATE.contains("FOR SHARE"));
+    assert!(!sql::SELECT_METADATA_REPLAY_STATE.contains("checkpoint_age_ms"));
+    assert!(sql::SELECT_METADATA_HEAD_STATE.contains("checkpoint_age_ms"));
     assert!(sql::ACQUIRE_METADATA_REPLAY_ADVISORY_LOCK.contains("pg_advisory_xact_lock_shared"));
     assert!(sql::ACQUIRE_METADATA_REPLAY_ADVISORY_LOCK.contains("$1::BIGINT"));
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL instance"]
+fn pg_head_state_uses_newest_compatible_checkpoint() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::pg_engine::runtime::PgConnectionPool;
+    use crate::pg_engine::shared_adapter::PgSharedMetadataAdapter;
+    use crate::shared_metadata::{
+        RemoteCallContext, SharedEventLogPort, SharedVolumeBootstrapPort,
+    };
+    use crate::version::{SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA};
+
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    let schema = super::IsolatedPgSchema::new(&dsn);
+    let dsn = schema.dsn();
+    let volume = PgTestVolume::new(dsn, "head-compatible-checkpoint");
+    let vol = volume.volume_id;
+    let timeout = Duration::from_secs(10);
+    let adapter = PgSharedMetadataAdapter::new(
+        Arc::new(PgConnectionPool::new(dsn.to_owned(), timeout, timeout, 1).expect("pool")),
+        timeout,
+    );
+    run_async(async {
+        let (client, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        let _connection = tokio::spawn(connection);
+        client.execute("UPDATE metadata_state SET version = 8, checkpoint_version = 2 WHERE vol = $1", &[&vol])
+            .await.expect("set baseline checkpoint");
+        let format = SERVING_CHECKPOINT_FORMAT.current as i16;
+        let next_format = format + 1;
+        let schema_version = SERVING_CHECKPOINT_SCHEMA.current as i16;
+        client.execute(
+            "INSERT INTO serving_checkpoint_encodings
+             (vol, checkpoint_version, checkpoint_format, checkpoint_schema, publication_generation,
+              snapshot, checkpoint_sha256)
+             SELECT vol, candidate.version, candidate.format, $4::SMALLINT, 1, snapshot, checkpoint_sha256
+             FROM metadata_state CROSS JOIN (VALUES (6::BIGINT, $2::SMALLINT), (8, $3))
+             AS candidate(version, format) WHERE vol = $1",
+            &[&vol, &format, &next_format, &schema_version],
+        ).await.expect("insert compatible and incompatible encodings");
+        let ctx = RemoteCallContext::with_timeout(timeout, tokio_util::sync::CancellationToken::new());
+        let head = adapter.read_head_state(vol, &ctx).await.expect("read volume head");
+        assert_eq!(head.head_version, 8);
+        assert_eq!(head.checkpoint_version, 6);
+
+        client
+            .batch_execute("ALTER TABLE serving_checkpoint_encodings RENAME TO hidden_encodings")
+            .await
+            .expect("hide the optional checkpoint encodings table");
+        let head = adapter.read_head_state(vol, &ctx).await.expect("read baseline-only head");
+        assert_eq!(head.checkpoint_version, 2);
+        assert!(head.policy.is_some(), "an adopted policy is reported");
+
+        client
+            .execute("DELETE FROM volume_protocol WHERE vol = $1", &[&vol])
+            .await
+            .expect("drop the volume protocol row");
+        let head = adapter
+            .read_head_state(vol, &ctx)
+            .await
+            .expect("a missing volume protocol row must not fail the head read");
+        assert_eq!(head.policy, None, "match read_volume_protocol's missing-row result");
+        assert_eq!(
+            adapter.read_volume_protocol(vol, &ctx).await.expect("read volume protocol"),
+            None
+        );
+        Ok(())
+    }).unwrap();
 }
 
 #[test]
@@ -451,7 +525,10 @@ fn pg_foreign_event_batch_rejects_mixed_client_identities() {
         let page =
             PgMetaEngine::query_foreign_event_page(&client, volume.volume_id, 0, 1, 8, 1_000)
                 .await?;
-        let error = super::RemoteApplyCoordinator::decode_foreign_batch(&page.rows, 0, "local")
+        let error = super::metadata_io::pg_rows_to_replayed_rows(page.rows)
+            .and_then(|replayed| {
+                super::RemoteApplyCoordinator::decode_replayed_batch(&replayed, 0, "local")
+            })
             .expect_err("mixed client identities must fail closed");
         assert!(matches!(
             error,
@@ -497,7 +574,10 @@ fn pg_foreign_event_decode_error_identifies_the_event_log_row() {
             PgMetaEngine::query_foreign_event_page(&client, volume.volume_id, 0, 1, 8, 1_000)
                 .await?;
         let seq_id: i64 = page.rows[0].get("seq_id");
-        let error = super::RemoteApplyCoordinator::decode_foreign_batch(&page.rows, 0, "local")
+        let error = super::metadata_io::pg_rows_to_replayed_rows(page.rows)
+            .and_then(|replayed| {
+                super::RemoteApplyCoordinator::decode_replayed_batch(&replayed, 0, "local")
+            })
             .expect_err("corrupt event payload must fail closed");
         assert!(matches!(&error, crate::engine::MetaError::Serialization(_)));
         let message = error.to_string();

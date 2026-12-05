@@ -1,6 +1,9 @@
+use super::client_sessions::{StampError, stamp_publication_session};
 use super::*;
 use crate::MetaEvent;
+use crate::shared_metadata::{PublicationFence, VolumeSettingsCasOutcome};
 use crate::trash::{MetaVolumeSettings, VolumeSettings};
+use crate::volume_protocol::VolumeProtocol;
 
 #[derive(Default)]
 /// Optional mutable S3 and trash values applied in one shared metadata transaction.
@@ -302,12 +305,66 @@ async fn update_volume_settings(
     now_ms: i64,
     update: impl FnOnce(&mut VolumeSettings),
 ) -> MetaResult<Option<VolumeSettings>> {
+    match update_volume_settings_with_session(
+        client,
+        volume,
+        expected_revision,
+        client_id,
+        now_ms,
+        None,
+        update,
+    )
+    .await
+    .map_err(StampError::into_meta_error)?
+    {
+        VolumeSettingsCasOutcome::Applied { settings, .. } => Ok(Some(settings)),
+        VolumeSettingsCasOutcome::RevisionConflict { .. } => Ok(None),
+    }
+}
+
+const MISSING_VOLUME_SETTINGS_ROW: &str =
+    "lock volume settings: query returned an unexpected number of rows";
+
+pub(super) async fn compare_and_set_volume_settings_with_client(
+    client: &mut tokio_postgres::Client,
+    volume: i64,
+    expected_revision: u64,
+    next_settings: VolumeSettings,
+    client_id: &str,
+    now_ms: i64,
+    fence: &PublicationFence,
+) -> Result<VolumeSettingsCasOutcome, StampError> {
+    update_volume_settings_with_session(
+        client,
+        volume,
+        Some(expected_revision),
+        client_id,
+        now_ms,
+        Some(fence),
+        |settings| {
+            let revision = settings.revision;
+            *settings = next_settings;
+            settings.revision = revision;
+        },
+    )
+    .await
+}
+
+async fn update_volume_settings_with_session(
+    client: &mut tokio_postgres::Client,
+    volume: i64,
+    expected_revision: Option<u64>,
+    client_id: &str,
+    now_ms: i64,
+    fence: Option<&PublicationFence>,
+    update: impl FnOnce(&mut VolumeSettings),
+) -> Result<VolumeSettingsCasOutcome, StampError> {
     let tx = client
         .transaction()
         .await
         .map_err(|error| PgMetaEngine::classify_pg_error("begin volume settings", error))?;
-    let session = PublicationSession::begin(&tx, volume).await?;
-    let accepted = update_volume_settings_in_tx(
+    let session = SettingsPublication::begin(&tx, volume, fence).await?;
+    let outcome = update_volume_settings_in_tx_detailed(
         &tx,
         session.protocol(),
         volume,
@@ -317,17 +374,110 @@ async fn update_volume_settings(
         update,
     )
     .await?;
-    if accepted.is_some() {
-        session.finish(&tx, volume).await?;
-        tx.commit()
-            .await
-            .map_err(|error| PgMetaEngine::classify_pg_error("commit volume settings", error))?;
+    match &outcome {
+        VolumeSettingsCasOutcome::Applied { .. } => {
+            session.finish(&tx, volume).await?;
+            tx.commit().await.map_err(|error| {
+                PgMetaEngine::classify_pg_error("commit volume settings", error)
+            })?;
+        }
+        VolumeSettingsCasOutcome::RevisionConflict { .. } => {
+            tx.rollback().await.map_err(|error| {
+                PgMetaEngine::classify_pg_error("rollback stale volume settings revision", error)
+            })?;
+        }
     }
-    Ok(accepted)
+    Ok(outcome)
 }
 
-const MISSING_VOLUME_SETTINGS_ROW: &str =
-    "lock volume settings: query returned an unexpected number of rows";
+enum SettingsPublication {
+    ShortLived(PublicationSession),
+    Fenced(VolumeProtocol),
+}
+
+impl SettingsPublication {
+    async fn begin(
+        tx: &tokio_postgres::Transaction<'_>,
+        volume: i64,
+        fence: Option<&PublicationFence>,
+    ) -> Result<Self, StampError> {
+        let Some(fence) = fence else {
+            return Ok(Self::ShortLived(
+                PublicationSession::begin(tx, volume).await?,
+            ));
+        };
+        let epoch = i64::try_from(fence.policy_epoch)
+            .map_err(|_| MetaError::Storage("policy epoch exceeds BIGINT".into()))?;
+        stamp_publication_session(
+            tx,
+            volume,
+            &fence.session_id.to_string(),
+            &fence.session_owner,
+            fence.session_fencing_token,
+            epoch,
+        )
+        .await?;
+
+        // Lock the publication gates after pinning the session. Recheck the
+        // epoch after any wait for a concurrent policy activation, including
+        // S3-only changes that do not bump the event-log head.
+        let row = tx
+            .query_opt(
+                "SELECT metadata_format_version, write_requirement, publication_epoch FROM metadata_state WHERE vol=$1 FOR UPDATE",
+                &[&volume],
+            )
+            .await
+            .map_err(|error| PgMetaEngine::classify_pg_error("lock settings publication gates", error))?
+            .ok_or_else(|| MetaError::Storage(MISSING_VOLUME_SETTINGS_ROW.into()))?;
+        let format: Option<i16> = row.get(0);
+        crate::check_pg_volume_format(format)?;
+        if let Some(found) = format.and_then(|value| u16::try_from(value).ok())
+            && found != fence.expected_format_version
+        {
+            return Err(MetaError::UnsupportedFormatVersion {
+                found,
+                expected: fence.expected_format_version,
+            }
+            .into());
+        }
+        let write_requirement: i16 = row.get(1);
+        let found = u16::try_from(write_requirement)
+            .map_err(|_| MetaError::Storage("shared write requirement is negative".into()))?;
+        if found > fence.write_requirement {
+            return Err(MetaError::UpgradeRequired {
+                reason: crate::engine::UpgradeRequiredReason::WriteRequirementNewer {
+                    found,
+                    supported: fence.write_requirement,
+                },
+            }
+            .into());
+        }
+        let found: i64 = row.get(2);
+        if found != epoch {
+            return Err(StampError::PolicyStale {
+                expected: epoch,
+                found,
+            });
+        }
+        let (policy, _) = super::volume_protocol::read_volume_policy_and_head(tx, volume).await?;
+        client_sessions::evaluate_protocol_for_role(&policy, client_sessions::SessionRole::Mount)?;
+        Ok(Self::Fenced(policy))
+    }
+
+    fn protocol(&self) -> &VolumeProtocol {
+        match self {
+            Self::ShortLived(session) => session.protocol(),
+            Self::Fenced(policy) => policy,
+        }
+    }
+
+    async fn finish(self, tx: &tokio_postgres::Transaction<'_>, volume: i64) -> MetaResult<()> {
+        if let Self::ShortLived(session) = self {
+            session.finish(tx, volume).await?;
+        }
+        Ok(())
+    }
+}
 
 async fn update_volume_settings_in_tx(
     tx: &tokio_postgres::Transaction<'_>,
@@ -338,6 +488,31 @@ async fn update_volume_settings_in_tx(
     now_ms: i64,
     update: impl FnOnce(&mut VolumeSettings),
 ) -> MetaResult<Option<VolumeSettings>> {
+    match update_volume_settings_in_tx_detailed(
+        tx,
+        protocol,
+        volume,
+        expected_revision,
+        client_id,
+        now_ms,
+        update,
+    )
+    .await?
+    {
+        VolumeSettingsCasOutcome::Applied { settings, .. } => Ok(Some(settings)),
+        VolumeSettingsCasOutcome::RevisionConflict { .. } => Ok(None),
+    }
+}
+
+async fn update_volume_settings_in_tx_detailed(
+    tx: &tokio_postgres::Transaction<'_>,
+    protocol: &crate::volume_protocol::VolumeProtocol,
+    volume: i64,
+    expected_revision: Option<u64>,
+    client_id: &str,
+    now_ms: i64,
+    update: impl FnOnce(&mut VolumeSettings),
+) -> MetaResult<VolumeSettingsCasOutcome> {
     let row = tx
         .query_opt(
             "SELECT metadata_format_version, volume_settings FROM metadata_state WHERE vol=$1 FOR UPDATE",
@@ -359,7 +534,7 @@ async fn update_volume_settings_in_tx(
         .transpose()?
         .unwrap_or_default();
     if expected_revision.is_some_and(|expected| settings.revision != expected) {
-        return Ok(None);
+        return Ok(VolumeSettingsCasOutcome::RevisionConflict { current: settings });
     }
     settings.revision = settings
         .revision
@@ -420,7 +595,10 @@ async fn update_volume_settings_in_tx(
     )
     .await
     .map_err(|error| PgMetaEngine::classify_pg_error("notify volume settings", error))?;
-    Ok(Some(settings))
+    Ok(VolumeSettingsCasOutcome::Applied {
+        settings,
+        batch_version: version,
+    })
 }
 
 /// Atomically updates mutable object-store settings and, when requested, trash
@@ -434,11 +612,33 @@ pub async fn update_shared_s3_settings(
     client_id: &str,
     now_ms: i64,
 ) -> MetaResult<crate::FormatInfo> {
+    update_shared_s3_settings_with_fence(
+        client,
+        volume,
+        expected_uuid,
+        update,
+        client_id,
+        now_ms,
+        None,
+    )
+    .await
+    .map_err(StampError::into_meta_error)
+}
+
+pub(super) async fn update_shared_s3_settings_with_fence(
+    client: &mut tokio_postgres::Client,
+    volume: i64,
+    expected_uuid: &str,
+    update: S3VolumeSettingsUpdate<'_>,
+    client_id: &str,
+    now_ms: i64,
+    fence: Option<&PublicationFence>,
+) -> Result<crate::FormatInfo, StampError> {
     let tx = client
         .transaction()
         .await
         .map_err(|error| PgMetaEngine::classify_pg_error("begin shared volume update", error))?;
-    let session = PublicationSession::begin(&tx, volume).await?;
+    let session = SettingsPublication::begin(&tx, volume, fence).await?;
     let row = tx
         .query_one(
             "SELECT ms.metadata_format_version, ms.format_info, v.uuid FROM metadata_state ms JOIN volumes v ON v.vol=ms.vol WHERE ms.vol=$1 FOR UPDATE OF ms",
@@ -449,12 +649,12 @@ pub async fn update_shared_s3_settings(
     crate::check_pg_volume_format(row.get(0))?;
     let uuid: String = row.get(2);
     if uuid != expected_uuid {
-        return Err(MetaError::Storage("shared volume identity mismatch".into()));
+        return Err(MetaError::Storage("shared volume identity mismatch".into()).into());
     }
     let current: Vec<u8> = row.get(1);
     let mut format = crate::decode_format_info(&current)?;
     if format.uuid != expected_uuid {
-        return Err(MetaError::Storage("shared format identity mismatch".into()));
+        return Err(MetaError::Storage("shared format identity mismatch".into()).into());
     }
     if let Some(value) = update.endpoint {
         format.endpoint = value.to_string();

@@ -47,9 +47,10 @@ use super::types::{
     AllocatorNamespacePair, ChangeNotification, ChangeNotificationScope, CheckpointPublishRequest,
     CheckpointPublishResponse, CompatibleCheckpointQuery, CompatibleCheckpointResult,
     EventLogPruneRequest, EventLogPruneResponse, LeaseToken, PayloadUploadWatermark,
-    PublishEventBatchRequest, PublishEventBatchResponse, RemoteCallContext, ReplayPage,
-    ReplayPageRequest, SessionLease, SessionRegistrationRequest, SharedS3SettingsUpdateRequest,
-    SharedVolumeIdentity, VolumeHeadState, VolumeSettingsCasOutcome, VolumeSettingsCasRequest,
+    PublicationFence, PublishEventBatchRequest, PublishEventBatchResponse, RemoteCallContext,
+    ReplayPage, ReplayPageRequest, SessionLease, SessionRegistrationRequest,
+    SharedS3SettingsUpdateRequest, SharedVolumeIdentity, VolumeHeadState, VolumeSettingsCasOutcome,
+    VolumeSettingsCasRequest,
 };
 
 /// Object-safe boxed future returned by asynchronous shared metadata port methods.
@@ -128,6 +129,15 @@ pub trait SharedVolumeBootstrapPort: Send + Sync {
 
 /// Atomic event-batch publication and bounded event-log replay port.
 pub trait SharedEventLogPort: Send + Sync {
+    /// Checks the live session and policy epoch after local encoding negotiation
+    /// fails, without publishing any events.
+    fn validate_publication_session<'a>(
+        &'a self,
+        volume_id: i64,
+        fence: &'a PublicationFence,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, ()>;
+
     /// Atomically verifies the publication fence, advances the dense monotonic
     /// per-volume head version, appends the single-client event batch(es),
     /// co-commits retained trash authority/receipts, ACL projection, payload
@@ -387,4 +397,28 @@ pub trait SharedVolumeSettingsPort: Send + Sync {
         request: &'a SharedS3SettingsUpdateRequest,
         ctx: &'a RemoteCallContext,
     ) -> SharedMetadataFuture<'a, FormatInfo>;
+}
+
+/// Shared recoverable-trash authority inspection port.
+///
+/// Atomic admission and transition of retained-entry authority rows happen
+/// inside [`SharedEventLogPort::publish_event_batch`]. This narrow read-only
+/// port lets the backend-neutral retained lifecycle sweep and conflict
+/// classifier inspect authoritative retained records without SQL.
+pub trait SharedRetainedAuthorityPort: Send + Sync {
+    /// Lists all authoritative retained-entry records for `volume_id` in
+    /// ascending receipt order.
+    fn list_retained_authority<'a>(
+        &'a self,
+        volume_id: i64,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Vec<crate::trash::RetainedEntry>>;
+
+    /// Reads the authoritative retained-entry records matching `receipts`.
+    fn read_retained_authority_receipts<'a>(
+        &'a self,
+        volume_id: i64,
+        receipts: &'a [Ino],
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Vec<crate::trash::RetainedEntry>>;
 }

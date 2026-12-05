@@ -62,14 +62,17 @@ fn pg_engine_data_path_modules_document_private_ownership_boundaries() {
     for (module, ownership) in [
         ("engine_core.rs", "//! Owns trait delegation"),
         ("metadata_io.rs", "//! Owns remote metadata snapshot"),
-        ("replication_flush.rs", "//! Owns local event replication"),
+        (
+            "replication_flush.rs",
+            "//! PostgreSQL runtime wiring for local replication flushes",
+        ),
         (
             "inode_allocator.rs",
             "//! Owns PG-backed inode and client-slot allocation",
         ),
         (
             "metadata_sync.rs",
-            "//! Owns foreign metadata catch-up orchestration",
+            "//! PostgreSQL transport and diagnostics wiring for the shared replay coordinator",
         ),
     ] {
         let source = fs::read_to_string(src_dir.join(module)).expect("read pg_engine module");
@@ -80,42 +83,51 @@ fn pg_engine_data_path_modules_document_private_ownership_boundaries() {
     }
 }
 
+fn replication_src_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("shared_metadata")
+        .join("replication")
+}
+
 #[test]
-fn metadata_sync_delegates_atomic_replay_position_to_local_state() {
-    let src_dir = pg_engine_src_dir();
-    let local_state =
-        fs::read_to_string(src_dir.join("local_state.rs")).expect("read local_state module");
+fn replay_delegates_atomic_replay_position_to_local_state() {
+    let src_dir = replication_src_dir();
+    let read =
+        |module: &str| fs::read_to_string(src_dir.join(module)).expect("read replication module");
     assert!(
-        local_state.contains("fn write_replay_position_in_txn("),
-        "local_state.rs should own atomic replay counter writes"
+        read("local_state.rs").contains("fn write_replay_position_in_txn("),
+        "replication/local_state.rs should own atomic replay counter writes"
     );
     assert!(
-        local_state.contains("fn publish_replay_position("),
-        "local_state.rs should own post-commit replay position publication"
+        read("journal.rs").contains("fn publish_replay_position("),
+        "replication/journal.rs should own post-commit replay position publication"
     );
 
-    let metadata_sync =
-        fs::read_to_string(src_dir.join("metadata_sync.rs")).expect("read metadata_sync module");
+    let replay = read("replay.rs");
     assert!(
-        metadata_sync.contains("Self::write_replay_position_in_txn(&txn, &outcome)"),
-        "metadata_sync.rs should delegate atomic replay counter writes to local_state.rs"
+        replay.contains("write_replay_position_in_txn(&txn, &outcome)"),
+        "replay.rs should write replay counters inside the apply transaction"
     );
     assert!(
-        metadata_sync.contains("self.publish_replay_position(&outcome)"),
-        "metadata_sync.rs should delegate post-commit replay publication to local_state.rs"
-    );
-    assert!(
-        !metadata_sync.contains("self.persist_replay_position("),
-        "metadata_sync.rs should not use the obsolete non-atomic replay helper"
+        replay.contains("self.publish_replay_position(&outcome)"),
+        "replay.rs should publish the replay position only after commit"
     );
     for direct_call in [
-        "self.persist_local_version(",
-        "self.persist_namespace_version(",
-        "self.persist_flushed_event_seq(",
+        "persist_replay_position(",
+        "persist_local_version(",
+        "persist_namespace_version(",
+        "persist_flushed_event_seq(",
     ] {
         assert!(
-            !metadata_sync.contains(direct_call),
-            "metadata_sync.rs should not call {direct_call} directly"
+            !replay.contains(direct_call),
+            "replay.rs should not use the non-atomic helper {direct_call}"
         );
     }
+    let metadata_sync = fs::read_to_string(pg_engine_src_dir().join("metadata_sync.rs"))
+        .expect("read metadata_sync module");
+    assert!(
+        !metadata_sync.contains("persist_replay_position("),
+        "pg_engine/metadata_sync.rs should not persist replay positions itself"
+    );
 }

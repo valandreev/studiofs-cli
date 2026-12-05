@@ -3,22 +3,24 @@
 #[cfg(test)]
 use super::RemoteApplyCoordinator;
 use super::{
-    PG_EVENT_INSERT_CHUNK_SIZE, PgMetaEngine, PgSnapshotBackend, SnapshotBackendAccess,
-    StartupSnapshotImportMode, runtime, sql,
+    PgMetaEngine, PgSnapshotBackend, SnapshotBackendAccess, StartupSnapshotImportMode, runtime, sql,
 };
 use crate::engine::{
     BootstrapCheckpointDescriptor, CheckpointDescriptorFailure, CheckpointEncoding, MetaError,
     MetaResult,
 };
-use crate::events::{MetaEvent, encode_event};
+use crate::events::MetaEvent;
+#[cfg(test)]
+use crate::events::encode_event;
 use crate::snapshot::ServingCheckpoint;
-use crate::version::{SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA, SHARED_VOLUME_FORMAT};
-use crate::volume_protocol::ProtocolRejection;
+#[cfg(test)]
+use crate::version::SHARED_VOLUME_FORMAT;
+use crate::version::{SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-const MISSING_RETAINED_PUBLICATION_STATE: &str =
+pub(super) const MISSING_RETAINED_PUBLICATION_STATE: &str =
     "lock retained publication: metadata state missing";
 
 fn descriptor_row_error(error: tokio_postgres::Error) -> MetaError {
@@ -190,7 +192,8 @@ pub async fn validate_checkpoint_replay(
             8 * 1024 * 1024,
         )
         .await?;
-        let batches = super::RemoteApplyCoordinator::decode_event_rows(page.rows, "")?;
+        let replayed = pg_rows_to_replayed_rows(page.rows)?;
+        let batches = super::RemoteApplyCoordinator::decode_replayed_rows(&replayed, "")?;
         let Some(last) = batches.last() else {
             return Err(MetaError::ReplayGap {
                 local_version: cursor,
@@ -302,6 +305,56 @@ async fn select_bootstrap_checkpoint<C: tokio_postgres::GenericClient + Sync>(
     Ok(descriptor)
 }
 
+pub(super) async fn read_compatible_checkpoint_with_query<
+    C: tokio_postgres::GenericClient + Sync,
+>(
+    client: &C,
+    volume_id: i64,
+    query: &crate::shared_metadata::CompatibleCheckpointQuery,
+) -> MetaResult<crate::shared_metadata::CompatibleCheckpointResult> {
+    let has_encodings: bool = client
+        .query_one(sql::CHECKPOINT_ENCODINGS_AVAILABLE, &[])
+        .await
+        .map_err(descriptor_row_error)?
+        .get(0);
+    let row = checked_bootstrap_row(if has_encodings {
+        let excluded_formats: Vec<i16> = query.excluded.iter().map(|item| item.0).collect();
+        let excluded_schemas: Vec<i16> = query.excluded.iter().map(|item| item.1).collect();
+        let excluded_versions: Vec<i64> = query.excluded.iter().map(|item| item.2).collect();
+        client
+            .query_opt(
+                sql::SELECT_COMPATIBLE_CHECKPOINT_DESCRIPTOR,
+                &[
+                    &volume_id,
+                    &query.min_format,
+                    &query.max_format,
+                    &query.min_schema,
+                    &query.max_schema,
+                    &excluded_formats,
+                    &excluded_schemas,
+                    &excluded_versions,
+                ],
+            )
+            .await
+    } else {
+        client
+            .query_opt(sql::SELECT_BOOTSTRAP_CHECKPOINT_DESCRIPTOR, &[&volume_id])
+            .await
+    })?;
+    let descriptor = try_descriptor_from_row(&row)?;
+    let replay_floor: i64 = row
+        .try_get("event_log_prune_floor")
+        .map_err(descriptor_row_error)?;
+    let incompatible_alternative: bool = row
+        .try_get("incompatible_alternative_present")
+        .map_err(descriptor_row_error)?;
+    check_bootstrap_descriptor_compatibility(&descriptor, replay_floor, incompatible_alternative)?;
+    Ok(crate::shared_metadata::CompatibleCheckpointResult {
+        descriptor,
+        event_log_prune_floor: replay_floor,
+    })
+}
+
 fn checked_bootstrap_row(
     row: Result<Option<tokio_postgres::Row>, tokio_postgres::Error>,
 ) -> MetaResult<tokio_postgres::Row> {
@@ -338,16 +391,69 @@ pub(super) struct ForeignEventPage {
     pub(super) first_batch_version: Option<i64>,
     pub(super) last_batch_version: Option<i64>,
     pub(super) batch_count: i64,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "asserted by metadata_paging tests")
+    )]
     pub(super) event_count: i64,
     pub(super) response_bytes: i64,
     pub(super) has_more: bool,
     pub(super) oversized: bool,
 }
 
-struct EncodedRemoteEventBatch {
-    events: Vec<MetaEvent>,
-    payloads: Vec<Vec<u8>>,
-    payload_bytes: i64,
+/// Converts PostgreSQL `event_log` rows into backend-neutral [`crate::shared_metadata::ReplayedEventRow`]s,
+/// preserving mixed-client-identity validation (including NULL `client_id` rows).
+pub(super) fn pg_rows_to_replayed_rows(
+    rows: Vec<tokio_postgres::Row>,
+) -> MetaResult<Vec<crate::shared_metadata::ReplayedEventRow>> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut current_batch_version: Option<i64> = None;
+    let mut current_batch_client: Option<Option<String>> = None;
+
+    // Decode each driver's row into an owned record, then release its buffers
+    // before moving on to the next row.
+    for row in rows {
+        let batch_version: i64 = row.try_get("batch_version").map_err(|error| {
+            MetaError::Storage(format!(
+                "postgres foreign event batch_version decode failed: {error}"
+            ))
+        })?;
+        let row_client: Option<String> = row.try_get("client_id").map_err(|error| {
+            MetaError::Storage(format!(
+                "postgres foreign event client_id decode failed: {error}"
+            ))
+        })?;
+        if current_batch_version == Some(batch_version) {
+            let expected = current_batch_client.as_ref().and_then(Option::as_deref);
+            super::validate_event_batch_client(expected, row_client.as_deref())?;
+        } else {
+            current_batch_version = Some(batch_version);
+            current_batch_client = Some(row_client.clone());
+        }
+        let seq_id: i64 = row.try_get("seq_id").map_err(|error| {
+            MetaError::Storage(format!(
+                "postgres foreign event seq_id decode failed: {error}"
+            ))
+        })?;
+        let event_type: String = row.try_get("event_type").map_err(|error| {
+            MetaError::Storage(format!(
+                "postgres foreign event event_type decode failed: {error}"
+            ))
+        })?;
+        let event_payload: Vec<u8> = row.try_get("event_payload").map_err(|error| {
+            MetaError::Storage(format!(
+                "postgres foreign event event_payload decode failed: {error}"
+            ))
+        })?;
+        out.push(crate::shared_metadata::ReplayedEventRow {
+            batch_version,
+            seq_id,
+            event_type,
+            event_payload,
+            client_id: row_client.unwrap_or_default(),
+        });
+    }
+    Ok(out)
 }
 
 async fn read_remote_metadata_head_version_with_pool(
@@ -522,7 +628,7 @@ fn nonnegative_counter(value: i64, name: &str) -> MetaResult<u64> {
         .map_err(|_| MetaError::Storage(format!("postgres {name} must be nonnegative")))
 }
 
-fn row_i64(row: &tokio_postgres::Row, index: usize, name: &str) -> MetaResult<i64> {
+pub(super) fn row_i64(row: &tokio_postgres::Row, index: usize, name: &str) -> MetaResult<i64> {
     row.try_get(index).map_err(|error| {
         PgMetaEngine::classify_pg_error(format!("postgres {name} row parse failed"), error)
     })
@@ -625,28 +731,10 @@ async fn read_checkpoint_freshness_with_pool(
     })
 }
 
-// Match the page query's sizing expression: two BIGINT columns plus a
-// conservative four-byte varlena header for each TEXT column.
-const PG_EVENT_FIXED_RESPONSE_BYTES: i64 = 8 + 8 + 4 + 4;
-
-fn encoded_event_response_bytes(
-    event_type: &str,
-    payload_len: usize,
-    client_id: &str,
-) -> MetaResult<i64> {
-    let payload_len = i64::try_from(payload_len)
-        .map_err(|_| MetaError::Storage("event payload length exceeds BIGINT".to_string()))?;
-    let event_type_len = i64::try_from(event_type.len())
-        .map_err(|_| MetaError::Storage("event type length exceeds BIGINT".to_string()))?;
-    let client_id_len = i64::try_from(client_id.len())
-        .map_err(|_| MetaError::Storage("client ID length exceeds BIGINT".to_string()))?;
-
-    PG_EVENT_FIXED_RESPONSE_BYTES
-        .checked_add(event_type_len)
-        .and_then(|bytes| bytes.checked_add(client_id_len))
-        .and_then(|bytes| bytes.checked_add(payload_len))
-        .ok_or_else(|| MetaError::Storage("event response size exceeds BIGINT".to_string()))
-}
+#[cfg(test)]
+use crate::shared_metadata::replication::batching::{
+    encoded_event_response_bytes, split_projected_event_batches,
+};
 
 impl ForeignEventPage {
     fn empty(rows: Vec<tokio_postgres::Row>) -> Self {
@@ -670,25 +758,13 @@ impl PgMetaEngine {
         checkpoint_version: i64,
         target_version: i64,
     ) -> MetaResult<()> {
-        if local_version < 0
-            || retained_floor < 0
-            || checkpoint_version < 0
-            || target_version < 0
-            || retained_floor > checkpoint_version
-        {
-            return Err(MetaError::Storage(format!(
-                "postgres replay state has invalid cursor ({local_version}), retention floor ({retained_floor}), checkpoint ({checkpoint_version}), or target ({target_version})"
-            )));
-        }
-        if local_version < retained_floor {
-            return Err(MetaError::RebootstrapRequired {
-                local_version,
-                retained_floor,
-                checkpoint_version,
-                target_version,
-            });
-        }
-        Ok(())
+        crate::shared_metadata::replication::coordinator::validate_replay_cursor_against_floor(
+            "postgres",
+            local_version,
+            retained_floor,
+            checkpoint_version,
+            target_version,
+        )
     }
 
     pub(super) fn read_remote_checkpoint_freshness(
@@ -744,7 +820,7 @@ impl PgMetaEngine {
             return Ok(false);
         }
 
-        let replay_start_version = Self::snapshot_replay_start_version(
+        let replay_start_version = super::common_local_state::snapshot_replay_start_version(
             descriptor.checkpoint_version,
             descriptor.remote_head_version,
         );
@@ -758,7 +834,9 @@ impl PgMetaEngine {
         checkpoint: &ServingCheckpoint,
         replay_start_version: i64,
     ) -> MetaResult<()> {
-        let (_position_guard, _pending_state) = self.lock_local_position_and_pending_state()?;
+        let (_position_guard, _pending_state) = self
+            .local_journal()
+            .lock_local_position_and_pending_state()?;
         let _active_open_inodes_guard =
             if import_mode == StartupSnapshotImportMode::PreserveLocalState {
                 Some(self.active_open_inodes.lock().map_err(|_| {
@@ -776,7 +854,8 @@ impl PgMetaEngine {
         match import_mode {
             StartupSnapshotImportMode::ReplaceLocalState => {
                 self.local.import_serving_checkpoint(checkpoint)?;
-                self.reset_local_event_progress_after_state_replacement_locked()?;
+                self.local_journal()
+                    .reset_local_event_progress_after_state_replacement_locked()?;
             }
             StartupSnapshotImportMode::ReplaceLocalStatePreservingEventLog => {
                 self.local
@@ -794,7 +873,8 @@ impl PgMetaEngine {
             (import_mode == StartupSnapshotImportMode::PreserveLocalState)
                 .then_some(&active_open_inodes),
         )?;
-        self.persist_local_version_locked(replay_start_version)?;
+        self.local_journal()
+            .persist_local_version_locked(replay_start_version)?;
         Ok(())
     }
 
@@ -848,23 +928,15 @@ impl PgMetaEngine {
     #[cfg(test)]
     pub(super) fn push_event_log_batch_locked(&self, events: &[MetaEvent]) -> MetaResult<i64> {
         let projected = RemoteApplyCoordinator::project_local_batch(events);
-        let mut oversized_event_index = None;
-        self.push_projected_event_log_batch_locked(projected.events, &mut oversized_event_index)
+        let mut oversized_event_span = None;
+        self.push_projected_event_log_batch_locked(projected.events, &mut oversized_event_span)
     }
 
     pub(super) fn push_projected_event_log_batch_locked(
         &self,
         events: Vec<MetaEvent>,
-        oversized_event_index: &mut Option<usize>,
+        oversized_event_span: &mut Option<std::ops::Range<usize>>,
     ) -> MetaResult<i64> {
-        if events
-            .iter()
-            .any(|event| matches!(event, MetaEvent::SetVolumeSettings { .. }))
-        {
-            return Err(MetaError::Storage(
-                "volume settings require the online authoritative compare-and-set".into(),
-            ));
-        }
         if events.is_empty() {
             return Ok(self.local_version.load(Ordering::SeqCst));
         }
@@ -872,461 +944,51 @@ impl PgMetaEngine {
         self.ensure_remote_format_validated()?;
 
         let client_id = self.current_client_id()?;
-        let retained_digest = super::retained::publication_digest(&client_id, &events)?;
-        let mut batches = Self::split_projected_event_batches(
-            events,
-            &client_id,
-            self.sync_max_response_bytes_per_page,
-            oversized_event_index,
-        )?;
-        // Publication fence: an unclean shutdown keeps only durable commits, so
-        // make the published journal durable first. A recovered image then
-        // holds every event peers can see and stays this client's authority.
-        self.local.sync_local_metadata()?;
-        // Local rejections (oversized event, failed fence) must win before PostgreSQL is contacted.
-        let mut session = match self.acquire_publication_session() {
-            Ok(session) => session,
-            Err(error) => return self.record_remote_operation_result(Err(error)),
-        };
-        let expected_metadata_format_version = i16::try_from(SHARED_VOLUME_FORMAT.current)
-            .map_err(|_| {
-                MetaError::Storage(
-                    "metadata format version exceeds PostgreSQL SMALLINT".to_string(),
-                )
-            })?;
-
-        let mut attempt = 0_u8;
-        let result = loop {
-            let command_pool = self.command_pool.clone();
-            let volume_id = self.volume_id;
-            let now_ms = Self::now_millis();
-            let command_timeout = self.command_timeout;
-            let current_session = session.clone();
-            let current_client_id = client_id.clone();
-            let current_retained_digest = retained_digest.clone();
-            let current_batches = batches;
-            let outcome = self.run_async(async move {
-                Self::with_postgres_client_timeout(
-                    command_pool,
-                    command_timeout,
-                    "push event log batch",
-                    move |client| {
-                        Box::pin(async move {
-                            let tx = client
-                                .transaction()
-                                .await
-                                .map_err(|e| Self::classify_pg_error("postgres begin tx failed", e))?;
-
-                            let mut retry = false;
-                            let outcome = async {
-                                let first_batch = current_batches.first().ok_or_else(|| {
-                                    MetaError::Storage("encoded event batches unexpectedly empty".into())
-                                })?;
-                                let publishable = crate::events::ensure_publishable(
-                                    current_batches.iter().flat_map(|batch| &batch.events),
-                                    current_session.protocol(),
-                                );
-                                // Negotiate every event before writing. The SQL stamp accepts
-                                // exactly the epoch that this encoding check used.
-                                let first_row = if publishable.is_err() {
-                                    current_session.stamp_checked(&tx, volume_id).await.map(|()| None)
-                                } else if current_retained_digest.is_some() {
-                                    current_session.stamp_and_lock_retained(&tx, volume_id).await
-                                } else {
-                                    current_session.stamp_and_bump(
-                                        &tx, volume_id, expected_metadata_format_version, first_batch.payload_bytes,
-                                    ).await
-                                };
-                                let mut first_row = match first_row {
-                                    Ok(row) => row,
-                                    Err(error @ (super::client_sessions::StampError::SessionInactive
-                                        | super::client_sessions::StampError::PolicyStale { .. })) => {
-                                        retry = true;
-                                        return Err(error.into_meta_error());
-                                    }
-                                    Err(super::client_sessions::StampError::Other(error)) => {
-                                        return Err(error);
-                                    }
-                                };
-                                publishable?;
-
-                                let mut last_batch_version = None;
-                                let mut retained_locked = std::collections::HashMap::new();
-                                let mut last_observation = None;
-                                if let Some(digest) = &current_retained_digest {
-                                    // After locking, a fresh statement snapshot must see any
-                                    // receipt committed by the previous lock holder.
-                                    let row = first_row.take().ok_or_else(|| {
-                                        MetaError::Storage(MISSING_RETAINED_PUBLICATION_STATE.to_owned())
-                                    })?;
-                                    crate::check_pg_volume_format(row.get::<_, Option<i16>>("metadata_format_version"))?;
-                                    if let Some(receipt) = tx.query_opt(
-                                        "SELECT version FROM trash_publication_receipts WHERE vol=$1 AND digest=$2",
-                                        &[&volume_id, digest],
-                                    ).await.map_err(|e| Self::classify_pg_error("read retained publication receipt", e))? {
-                                        let observation = checkpoint_freshness_observation_from_row(&row)?;
-                                        let version = receipt.get::<_, i64>(0);
-                                        return Ok((version, observation));
-                                    }
-                                }
-                                for (index, batch) in current_batches.iter().enumerate() {
-                                    let batch_version_row = if index == 0 && current_retained_digest.is_none() {
-                                        first_row.take()
-                                    } else {
-                                        tx
-                                        .query_opt(
-                                            sql::BUMP_METADATA_VERSION,
-                                            &[
-                                                &volume_id,
-                                                &expected_metadata_format_version,
-                                                &batch.payload_bytes,
-                                                &super::volume_protocol::PUBLICATION_WRITE_REQUIREMENT,
-                                            ],
-                                        )
-                                        .await
-                                        .map_err(|e| {
-                                            Self::classify_pg_error(
-                                                "postgres metadata_state bump failed",
-                                                e,
-                                            )
-                                        })?
-                                    };
-                                    let Some(batch_version_row) = batch_version_row else {
-                                        let error =
-                                            super::volume_protocol::refused_publication(&tx, volume_id).await;
-                                        if matches!(
-                                            error,
-                                            MetaError::VolumeProtocolRejected(ProtocolRejection::EpochConflict { .. })
-                                        ) {
-                                            retry = true;
-                                        }
-                                        return Err(error);
-                                    };
-                                    let batch_version = row_i64(
-                                        &batch_version_row,
-                                        0,
-                                        "postgres metadata batch version",
-                                    )?;
-                                    let batch_observation =
-                                        checkpoint_freshness_observation_from_row(&batch_version_row)?;
-                                    last_observation = Some(batch_observation);
-
-                                    super::retained::apply_retained_authority(&tx, volume_id, &batch.events, true, &mut retained_locked).await?;
-
-                                    for (event_chunk, payload_chunk) in batch
-                                        .events
-                                        .chunks(PG_EVENT_INSERT_CHUNK_SIZE)
-                                        .zip(batch.payloads.chunks(PG_EVENT_INSERT_CHUNK_SIZE))
-                                    {
-                                        let event_types: Vec<&str> =
-                                            event_chunk.iter().map(|event| event.kind()).collect();
-                                        let payloads = payload_chunk;
-                                        tx.execute(
-                                            sql::INSERT_EVENT_LOG_BATCH,
-                                            &[
-                                                &volume_id,
-                                                &batch_version,
-                                                &current_client_id,
-                                                &now_ms,
-                                                &event_types,
-                                                &payloads,
-                                            ],
-                                        )
-                                        .await
-                                        .map_err(|e| {
-                                            Self::classify_pg_error(
-                                                "postgres event_log batch insert failed",
-                                                e,
-                                            )
-                                        })?;
-                                    }
-
-                                    for event in &batch.events {
-                                        match event {
-                                            MetaEvent::SetAclRule {
-                                                ino,
-                                                principal,
-                                                access_level,
-                                            } => {
-                                                tx.execute(
-                                                    r#"
-                                                    INSERT INTO acl_rules (vol, ino, principal, access_level, updated_at)
-                                                    VALUES ($1, $2, $3, $4, now())
-                                                    ON CONFLICT (vol, ino, principal) DO UPDATE
-                                                    SET access_level = EXCLUDED.access_level,
-                                                        updated_at = now()
-                                                    "#,
-                                                    &[&volume_id, &(*ino as i64), principal, &(*access_level as i16)],
-                                                )
-                                                .await
-                                                .map_err(|e| {
-                                                    Self::classify_pg_error(
-                                                        "postgres acl_rules upsert failed",
-                                                        e,
-                                                    )
-                                                })?;
-                                            }
-                                            MetaEvent::RemoveAclRule { ino, principal } => {
-                                                tx.execute(
-                                                    "DELETE FROM acl_rules WHERE vol=$1 AND ino=$2 AND principal=$3",
-                                                    &[&volume_id, &(*ino as i64), principal],
-                                                )
-                                                .await
-                                                .map_err(|e| {
-                                                    Self::classify_pg_error(
-                                                        "postgres acl_rules delete failed",
-                                                        e,
-                                                    )
-                                                })?;
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-
-                                    super::snapshot_reachability::apply_object_lifetime_changes(
-                                        &tx,
-                                        volume_id,
-                                        batch_version,
-                                        &batch.events,
-                                    )
-                                    .await?;
-                                    last_batch_version = Some(batch_version);
-                                }
-
-                                let last_batch_version = last_batch_version.ok_or_else(|| {
-                                    MetaError::Storage("encoded event batches unexpectedly empty".to_string())
-                                })?;
-
-                                let channel = Self::metadata_notify_channel(volume_id);
-                                if let Some(digest) = &current_retained_digest {
-                                    tx.execute(
-                                        "INSERT INTO trash_publication_receipts(vol,digest,version) VALUES($1,$2,$3)",
-                                        &[&volume_id, digest, &last_batch_version],
-                                    ).await.map_err(|e| Self::classify_pg_error("record retained publication receipt", e))?;
-                                }
-                                let _ = tx
-                                    .execute(
-                                        "SELECT pg_notify($1, $2)",
-                                        &[&channel, &last_batch_version.to_string()],
-                                    )
-                                    .await;
-
-                                let observation = last_observation.ok_or_else(|| {
-                                    MetaError::Storage(
-                                        "metadata publication did not return checkpoint freshness state"
-                                            .to_string(),
-                                    )
-                                })?;
-
-                                Ok((last_batch_version, observation))
-                            }.await;
-                            let outcome = runtime::finish_pooled_transaction(
-                                tx, outcome, |error| {
-                                    retry
-                                        || super::volume_protocol::is_volume_read_policy_rejection(error)
-                                        || super::retained::is_retained_publication_rejection(error)
-                                        || matches!(error, MetaError::Storage(message)
-                                            if matches!(message.as_str(),
-                                                super::snapshot_reachability::PAYLOAD_PUBLICATION_FENCED
-                                                    | MISSING_RETAINED_PUBLICATION_STATE))
-                                },
-                                |error| Self::classify_pg_error("finish PostgreSQL publication", error),
-                            ).await?;
-                            match outcome {
-                                Err(error) if retry => Ok(Err((error, current_batches))),
-                                outcome => Ok(Ok(outcome)),
-                            }
-                        })
-                    },
-                )
-                .await
-            });
-            match outcome {
-                Ok(Ok(done)) => break done,
-                Ok(Err((retry_error, returned_batches))) => {
-                    if attempt == 0 {
-                        attempt += 1;
-                        batches = returned_batches;
-                        match self.force_refresh_publication_session(&session) {
-                            Ok(refreshed) => {
-                                session = refreshed;
-                                continue;
-                            }
-                            Err(error) => break Err(error),
-                        }
-                    }
-                    break Err(retry_error);
-                }
-                Err(error) => break Err(error),
-            }
-        };
-        let result = self.record_remote_operation_result(result);
-        if let Ok((_, observation)) = &result {
+        let adapter = self.shared_adapter();
+        let result =
+            crate::shared_metadata::replication::coordinator::publish_projected_event_batches_via_port(
+                &self.local,
+                adapter as Arc<dyn crate::shared_metadata::SharedEventLogPort>,
+                self.volume_id,
+                &client_id,
+                Self::now_millis(),
+                self.sync_max_response_bytes_per_page,
+                self.port_deadline_budget(),
+                events,
+                None,
+                oversized_event_span,
+                || self.acquire_publication_session(),
+                |stale| self.force_refresh_publication_session(stale),
+                |future| self.run_async(future),
+                |remote| self.record_remote_operation_result(remote),
+            );
+        if let Ok(resp) = &result {
             self.record_publication_success();
-            self.record_checkpoint_freshness_observation(*observation);
+            let total_bytes = u64::try_from(resp.total_event_payload_bytes.max(0)).unwrap_or(0);
+            let checkpoint_bytes =
+                u64::try_from(resp.checkpoint_total_event_bytes.max(0)).unwrap_or(0);
+            self.record_checkpoint_freshness_observation(CheckpointFreshnessObservation {
+                head_version: u64::try_from(resp.head_version.max(0)).unwrap_or(0),
+                checkpoint_version: u64::try_from(resp.checkpoint_version.max(0)).unwrap_or(0),
+                total_event_payload_bytes: total_bytes,
+                format_info_present: true,
+                event_payload_bytes: total_bytes.saturating_sub(checkpoint_bytes),
+                checkpoint_age: std::time::Duration::from_millis(
+                    u64::try_from(resp.checkpoint_age_ms.max(0)).unwrap_or(0),
+                ),
+            });
         }
-        result.map(|(version, _)| version)
+        result.map(|resp| resp.last_batch_version)
     }
 
-    fn projected_child_purge_group_len(events: &[MetaEvent], start: usize) -> usize {
-        let Some(MetaEvent::SetXattr {
-            ino, name, value, ..
-        }) = events.get(start)
-        else {
-            return 1;
-        };
-        if name != crate::trash::RETAINED_RECEIPT_XATTR {
-            return 1;
-        }
-        let Ok(entry) = crate::redb_engine::RedbMetaEngine::decode_retained_entry(*ino, value)
-        else {
-            return 1;
-        };
-        if entry.state != crate::trash::RetainedEntryState::Retained {
-            return 1;
-        }
-        let receipt = entry.receipt;
-        let Some(tail) = events.get(start + 1..) else {
-            return 1;
-        };
-        match tail {
-            [
-                MetaEvent::SetAttr { attr: p_attr },
-                MetaEvent::RemoveAttr { ino: c_ino },
-                MetaEvent::RemoveEntry { parent, .. },
-                ..,
-            ] if p_attr.kind == crate::FileType::Directory
-                && *parent == p_attr.ino
-                && *c_ino != receipt =>
-            {
-                4
-            }
-            [
-                MetaEvent::RemoveEntry { parent, .. },
-                MetaEvent::SetAttr { attr: c_attr },
-                MetaEvent::SetAttr { attr: p_attr },
-                ..,
-            ] if *parent == p_attr.ino
-                && p_attr.kind == crate::FileType::Directory
-                && c_attr.ino != *parent =>
-            {
-                4
-            }
-            [
-                MetaEvent::RemoveEntry { parent, .. },
-                MetaEvent::RemoveAttr { .. },
-                MetaEvent::SetAttr { attr: p_attr },
-                ..,
-            ] if *parent == p_attr.ino && p_attr.kind == crate::FileType::Directory => 4,
-            [
-                MetaEvent::RemoveEntry { parent, .. },
-                MetaEvent::PublishRegularFileBaseSlices { ino: c1, .. },
-                MetaEvent::SetAttr { attr: c2 },
-                ..,
-            ] if *c1 == c2.ino && *parent != receipt => 4,
-            [
-                MetaEvent::PublishRegularFileBaseSlices { ino: c1, .. },
-                MetaEvent::SetAttr { attr: c2 },
-                ..,
-            ] if *c1 == c2.ino => 3,
-            _ => 1,
-        }
-    }
-
+    #[cfg(test)]
     fn split_projected_event_batches(
         events: Vec<MetaEvent>,
         client_id: &str,
         max_response_bytes: i64,
-        oversized_event_index: &mut Option<usize>,
-    ) -> MetaResult<Vec<EncodedRemoteEventBatch>> {
-        let mut batches = Vec::new();
-        let batch_capacity = events.len().min(PG_EVENT_INSERT_CHUNK_SIZE);
-        let mut batch_events = Vec::with_capacity(batch_capacity);
-        let mut batch_payloads = Vec::with_capacity(batch_capacity);
-        let mut batch_response_bytes = 0_i64;
-        let mut batch_payload_bytes = 0_i64;
-
-        let mut event_index = 0usize;
-        while event_index < events.len() {
-            let group_len = Self::projected_child_purge_group_len(&events, event_index);
-            let mut group_encoded = Vec::with_capacity(group_len);
-            let mut group_response_bytes = 0_i64;
-            let mut group_payload_bytes = 0_i64;
-            for offset in 0..group_len {
-                let idx = event_index + offset;
-                let event = &events[idx];
-                let payload = encode_event(event)?;
-                let payload_len = i64::try_from(payload.len()).map_err(|_| {
-                    MetaError::Storage("event payload length exceeds BIGINT".to_string())
-                })?;
-                let event_response_bytes =
-                    encoded_event_response_bytes(event.kind(), payload.len(), client_id)?;
-                if event_response_bytes > max_response_bytes {
-                    *oversized_event_index = Some(idx);
-                    return Err(MetaError::EventTooLarge {
-                        estimated: event_response_bytes,
-                        limit: max_response_bytes,
-                    });
-                }
-                group_response_bytes = group_response_bytes
-                    .checked_add(event_response_bytes)
-                    .ok_or_else(|| {
-                        MetaError::Storage("event response size exceeds BIGINT".to_string())
-                    })?;
-                group_payload_bytes =
-                    group_payload_bytes
-                        .checked_add(payload_len)
-                        .ok_or_else(|| {
-                            MetaError::Storage("event payload size exceeds BIGINT".to_string())
-                        })?;
-                group_encoded.push(payload);
-            }
-            if group_response_bytes > max_response_bytes {
-                *oversized_event_index = Some(event_index);
-                return Err(MetaError::EventTooLarge {
-                    estimated: group_response_bytes,
-                    limit: max_response_bytes,
-                });
-            }
-
-            let would_exceed = batch_response_bytes
-                .checked_add(group_response_bytes)
-                .is_none_or(|bytes| bytes > max_response_bytes);
-            if !batch_events.is_empty() && would_exceed {
-                batches.push(EncodedRemoteEventBatch {
-                    events: std::mem::take(&mut batch_events),
-                    payloads: std::mem::take(&mut batch_payloads),
-                    payload_bytes: batch_payload_bytes,
-                });
-                batch_response_bytes = 0;
-                batch_payload_bytes = 0;
-            }
-
-            batch_response_bytes = batch_response_bytes
-                .checked_add(group_response_bytes)
-                .ok_or_else(|| {
-                    MetaError::Storage("event response size exceeds BIGINT".to_string())
-                })?;
-            batch_payload_bytes = batch_payload_bytes
-                .checked_add(group_payload_bytes)
-                .ok_or_else(|| {
-                    MetaError::Storage("event payload size exceeds BIGINT".to_string())
-                })?;
-            for (offset, payload) in group_encoded.into_iter().enumerate() {
-                batch_events.push(events[event_index + offset].clone());
-                batch_payloads.push(payload);
-            }
-            event_index += group_len;
-        }
-
-        if !batch_events.is_empty() {
-            batches.push(EncodedRemoteEventBatch {
-                events: batch_events,
-                payloads: batch_payloads,
-                payload_bytes: batch_payload_bytes,
-            });
-        }
-        Ok(batches)
+        oversized_event_span: &mut Option<std::ops::Range<usize>>,
+    ) -> MetaResult<Vec<crate::shared_metadata::EncodedEventBatch>> {
+        split_projected_event_batches(events, client_id, max_response_bytes, oversized_event_span)
     }
 
     fn validate_foreign_event_page_continuity(
@@ -1462,12 +1124,12 @@ mod tests {
             .map(|event| encode_event(event).expect("test event should encode").len() as i64)
             .sum::<i64>();
 
-        let mut oversized_event_index = None;
+        let mut oversized_event_span = None;
         let batches = PgMetaEngine::split_projected_event_batches(
             events,
             "client-slot:1",
             i64::MAX,
-            &mut oversized_event_index,
+            &mut oversized_event_span,
         )
         .expect("test events should fit in one batch");
 
@@ -1498,12 +1160,12 @@ mod tests {
         assert!(response_bytes > 2 * 1024 * 1024);
         assert!(response_bytes <= 8 * 1024 * 1024);
 
-        let mut oversized_event_index = None;
+        let mut oversized_event_span = None;
         let batches = PgMetaEngine::split_projected_event_batches(
             vec![event],
             "client-slot:1",
             super::super::DEFAULT_PG_SYNC_MAX_RESPONSE_BYTES_PER_PAGE,
-            &mut oversized_event_index,
+            &mut oversized_event_span,
         )
         .expect("a valid publication event must fit the default replay cap");
         assert_eq!(batches.len(), 1);
