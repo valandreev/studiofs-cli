@@ -11,11 +11,12 @@ use uuid::Uuid;
 use crate::client_sessions::SessionCapabilities;
 use crate::compat::{ClientCapabilities, Operation, VolumeRequirements};
 use crate::engine::{MetaError, MetaResult};
+use crate::schema::MetadataBackend;
 use crate::shared_metadata::{
     PublicationFence, RemoteCallContext, SessionLease as PortSessionLease,
     SessionRegistrationRequest, SharedMetadataError, SharedSessionPort, SharedVolumeBootstrapPort,
 };
-use crate::version::{CLIENT_RELEASE, SHARED_VOLUME_FORMAT, SHARED_WRITE_REQUIREMENT};
+use crate::version::{CLIENT_RELEASE, SHARED_WRITE_REQUIREMENT};
 use crate::volume_protocol::VolumeProtocol;
 
 /// Interval between background client session heartbeats.
@@ -104,11 +105,11 @@ impl StampError {
 }
 
 /// Builds the current binary's declared [`SessionCapabilities`].
-pub(crate) fn current_session_capabilities() -> SessionCapabilities {
-    let capabilities = ClientCapabilities::current();
+pub(crate) fn current_session_capabilities(backend: MetadataBackend) -> SessionCapabilities {
+    let capabilities = session_backend_capabilities(backend);
     SessionCapabilities {
-        volume_format_min: SHARED_VOLUME_FORMAT.min_supported,
-        volume_format_max: SHARED_VOLUME_FORMAT.current,
+        volume_format_min: capabilities.volume_format.min_supported,
+        volume_format_max: capabilities.volume_format.current,
         write_requirement_max: SHARED_WRITE_REQUIREMENT.current,
         read: capabilities.read.into_iter().map(str::to_owned).collect(),
         write: capabilities.write.into_iter().map(str::to_owned).collect(),
@@ -120,9 +121,27 @@ pub(crate) fn current_session_capabilities() -> SessionCapabilities {
     }
 }
 
+fn session_backend_capabilities(backend: MetadataBackend) -> ClientCapabilities {
+    ClientCapabilities::for_backend(backend)
+}
+
+#[test]
+fn session_capabilities_match_non_postgres_backend() {
+    let backend = MetadataBackend::RedbLocal;
+    let capabilities = session_backend_capabilities(backend);
+    assert_eq!(capabilities, ClientCapabilities::for_backend(backend));
+    assert!(capabilities.schema_components.is_empty());
+    evaluate_protocol_for_role(
+        &VolumeProtocol::baseline_for(backend),
+        SessionRole::Mount,
+        backend,
+    )
+    .expect("session policy must accept the local backend schema profile");
+}
+
 /// Encodes [`current_session_capabilities`] as JSON for backends that persist it as text/JSONB.
-pub(crate) fn encode_session_capabilities_json() -> MetaResult<String> {
-    serde_json::to_string(&current_session_capabilities())
+pub(crate) fn encode_session_capabilities_json(backend: MetadataBackend) -> MetaResult<String> {
+    serde_json::to_string(&current_session_capabilities(backend))
         .map_err(|error| MetaError::Serialization(error.to_string()))
 }
 
@@ -130,6 +149,7 @@ pub(crate) fn encode_session_capabilities_json() -> MetaResult<String> {
 pub(crate) fn evaluate_protocol_for_role(
     protocol: &VolumeProtocol,
     role: SessionRole,
+    backend: MetadataBackend,
 ) -> Result<(), MetaError> {
     let required_ops: &[Operation] = match role {
         SessionRole::Mount => &[
@@ -143,8 +163,9 @@ pub(crate) fn evaluate_protocol_for_role(
             Operation::Maintenance,
         ],
     };
-    protocol.check_operations(
-        VolumeRequirements::baseline(),
+    protocol.check_operations_with_client(
+        &session_backend_capabilities(backend),
+        VolumeRequirements::baseline_for(backend),
         None,
         &BTreeMap::new(),
         required_ops,
@@ -161,6 +182,7 @@ pub(crate) async fn validate_volume_protocol_via_port(
     bootstrap: &dyn SharedVolumeBootstrapPort,
     volume_id: i64,
     role: SessionRole,
+    backend: MetadataBackend,
     ctx: &RemoteCallContext,
 ) -> MetaResult<PolicyValidation> {
     let protocol = match bootstrap.read_volume_protocol(volume_id, ctx).await {
@@ -180,12 +202,12 @@ pub(crate) async fn validate_volume_protocol_via_port(
     let Some(protocol) = protocol else {
         return Ok(PolicyValidation::Compatible(
             0,
-            Arc::new(VolumeProtocol::baseline()),
+            Arc::new(VolumeProtocol::baseline_for(backend)),
         ));
     };
     let epoch = i64::try_from(protocol.epoch)
         .map_err(|_| MetaError::Storage("volume policy epoch exceeds BIGINT".into()))?;
-    match evaluate_protocol_for_role(&protocol, role) {
+    match evaluate_protocol_for_role(&protocol, role, backend) {
         Ok(()) => Ok(PolicyValidation::Compatible(epoch, Arc::new(protocol))),
         Err(error) => Ok(PolicyValidation::Incompatible(error)),
     }
@@ -311,18 +333,27 @@ pub(crate) async fn heartbeat_via_port(
     bootstrap_port: &dyn SharedVolumeBootstrapPort,
     volume_id: i64,
     expected_lease: Option<&PortSessionLease>,
-    role: SessionRole,
+    backend: MetadataBackend,
     ctx: &RemoteCallContext,
 ) -> Result<(ManagedSessionLease, Option<MetaError>), HeartbeatError> {
-    let (validated_epoch, protocol, policy_error) =
-        match validate_volume_protocol_via_port(bootstrap_port, volume_id, role, ctx).await {
-            Ok(PolicyValidation::Compatible(epoch, protocol)) => (epoch, protocol, None),
-            // Publication refuses with `policy_error` before it uses this lease.
-            Ok(PolicyValidation::Incompatible(error)) => {
-                (0, Arc::new(VolumeProtocol::baseline()), Some(error))
-            }
-            Err(error) => return Err(HeartbeatError::Other(error)),
-        };
+    let (validated_epoch, protocol, policy_error) = match validate_volume_protocol_via_port(
+        bootstrap_port,
+        volume_id,
+        SessionRole::Mount,
+        backend,
+        ctx,
+    )
+    .await
+    {
+        Ok(PolicyValidation::Compatible(epoch, protocol)) => (epoch, protocol, None),
+        // Publication refuses with `policy_error` before it uses this lease.
+        Ok(PolicyValidation::Incompatible(error)) => (
+            0,
+            Arc::new(VolumeProtocol::baseline_for(backend)),
+            Some(error),
+        ),
+        Err(error) => return Err(HeartbeatError::Other(error)),
+    };
     let validated_epoch_u64 = u64::try_from(validated_epoch)
         .map_err(|_| HeartbeatError::Other(MetaError::Storage("policy epoch negative".into())))?;
 
@@ -333,7 +364,7 @@ pub(crate) async fn heartbeat_via_port(
                 session_id: owner.uuid(),
                 owner: owner.owner().to_owned(),
                 build: CLIENT_RELEASE.to_owned(),
-                capabilities: current_session_capabilities(),
+                capabilities: current_session_capabilities(backend),
                 policy_epoch: validated_epoch_u64,
                 ttl: LEASE_TTL,
             };
@@ -430,19 +461,15 @@ pub(crate) enum RefreshMode<'a> {
 /// network I/O; `release_session` never acquires `refresh_lock` so close is
 /// never blocked by in-flight heartbeats.
 pub(crate) struct ClientSessionManager {
+    backend: MetadataBackend,
     state: Mutex<ClientSessionState>,
     refresh_lock: Mutex<()>,
 }
 
-impl Default for ClientSessionManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ClientSessionManager {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(backend: MetadataBackend) -> Self {
         Self {
+            backend,
             state: Mutex::new(ClientSessionState::new()),
             refresh_lock: Mutex::new(()),
         }
@@ -574,6 +601,7 @@ impl ClientSessionManager {
         // Never hold `state` across remote network I/O.
         let session_port_for_io = Arc::clone(&session_port);
         let bootstrap_port_for_io = Arc::clone(&bootstrap_port);
+        let backend = self.backend;
         let network_result = run_async(Box::pin(async move {
             let ctx = RemoteCallContext::with_timeout(
                 command_timeout,
@@ -585,7 +613,7 @@ impl ClientSessionManager {
                 bootstrap_port_for_io.as_ref(),
                 volume_id,
                 expected_lease.as_ref(),
-                SessionRole::Mount,
+                backend,
                 &ctx,
             )
             .await
@@ -604,7 +632,7 @@ impl ClientSessionManager {
                         bootstrap_port_for_io.as_ref(),
                         volume_id,
                         None,
-                        SessionRole::Mount,
+                        backend,
                         &ctx,
                     )
                     .await

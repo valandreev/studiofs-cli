@@ -102,6 +102,47 @@ impl RedactedBackendMessage {
         }
     }
 
+    /// Carries an existing PostgreSQL storage diagnostic across the adapter seam.
+    /// The PostgreSQL classifier has already selected what to expose from its
+    /// error. Preserve its text and punctuation while still rejecting connection
+    /// strings and explicit credential markers.
+    pub(crate) fn from_postgres_storage(message: String) -> Self {
+        let lower = message.to_ascii_lowercase();
+        let credential_assignment = lower.split(['=', ':']).rev().skip(1).any(|part| {
+            let key = part
+                .trim_end_matches(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .next();
+            matches!(key, Some("token" | "user" | "dbname" | "hostaddr" | "dsn"))
+        });
+        if message.contains(['@', '?', '&'])
+            || message.contains("://")
+            || credential_assignment
+            || [
+                "password",
+                "secret",
+                "bearer",
+                "authorization",
+                "credential",
+                "access_key",
+                "access key",
+                "accesskey",
+                "signature",
+                "api key",
+                "api_key",
+                "apikey",
+                "private key",
+                "private_key",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        {
+            Self(Self::FALLBACK.to_owned())
+        } else {
+            Self(message)
+        }
+    }
+
     /// Returns the sanitized message text.
     #[must_use]
     pub fn as_str(&self) -> &str {

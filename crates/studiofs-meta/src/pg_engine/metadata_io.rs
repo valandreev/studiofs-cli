@@ -192,7 +192,7 @@ pub async fn validate_checkpoint_replay(
             8 * 1024 * 1024,
         )
         .await?;
-        let replayed = pg_rows_to_replayed_rows(&page.rows)?;
+        let replayed = pg_rows_to_replayed_rows(page.rows)?;
         let batches = super::RemoteApplyCoordinator::decode_replayed_rows(&replayed, "")?;
         let Some(last) = batches.last() else {
             return Err(MetaError::ReplayGap {
@@ -404,12 +404,14 @@ pub(super) struct ForeignEventPage {
 /// Converts PostgreSQL `event_log` rows into backend-neutral [`crate::shared_metadata::ReplayedEventRow`]s,
 /// preserving mixed-client-identity validation (including NULL `client_id` rows).
 pub(super) fn pg_rows_to_replayed_rows(
-    rows: &[tokio_postgres::Row],
+    rows: Vec<tokio_postgres::Row>,
 ) -> MetaResult<Vec<crate::shared_metadata::ReplayedEventRow>> {
     let mut out = Vec::with_capacity(rows.len());
     let mut current_batch_version: Option<i64> = None;
     let mut current_batch_client: Option<Option<String>> = None;
 
+    // Decode each driver's row into an owned record, then release its buffers
+    // before moving on to the next row.
     for row in rows {
         let batch_version: i64 = row.try_get("batch_version").map_err(|error| {
             MetaError::Storage(format!(

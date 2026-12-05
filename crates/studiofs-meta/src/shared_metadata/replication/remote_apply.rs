@@ -3188,12 +3188,13 @@ impl<'a> RemoteApplyCoordinator<'a> {
 
     pub(crate) fn apply_replayed_rows(
         &self,
-        rows: &[ReplayedEventRow],
+        rows: Vec<ReplayedEventRow>,
         recent_flush: Option<&RecentFlush>,
         client_id: &str,
         context: RemoteReplayApplyContext,
     ) -> MetaResult<RemoteReplayApplyOutcome> {
-        let batches = Self::decode_replayed_rows(rows, client_id)?;
+        let batches = Self::decode_replayed_rows(&rows, client_id)?;
+        drop(rows);
         self.apply_decoded_batches(batches, recent_flush, context)
     }
 

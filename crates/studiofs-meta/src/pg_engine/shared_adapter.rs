@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use uuid::Uuid;
 
 use crate::allocator_state::MAX_NAMESPACE;
@@ -44,8 +43,8 @@ use crate::volume_protocol::{
 
 use super::client_sessions::{
     SELECT_VOLUME_PROTOCOL_FOR_SESSION, StampError, classify_session_pg_error, classify_stamp_row,
-    close_session_row, prune_expired_client_sessions_with_limit, read_client_sessions,
-    register_session_row, renew_session_row, stamp_publication_session,
+    close_session_row, encode_capabilities, prune_expired_client_sessions_with_limit,
+    read_client_sessions, register_session_row, renew_session_row, stamp_publication_session,
 };
 use super::inode_allocator::reserve_client_slot_with_client;
 use super::janitor::pg_event_log_prune_lock_key;
@@ -277,7 +276,7 @@ pub(super) fn meta_error_to_shared(
             } else {
                 SharedMetadataError::Storage {
                     operation,
-                    detail: RedactedBackendMessage::new(detail),
+                    detail: RedactedBackendMessage::from_postgres_storage(detail),
                 }
             }
         }
@@ -1049,18 +1048,41 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                     "read volume head state",
                     move |client| {
                         Box::pin(async move {
-                            let row = client
-                                .query_opt(sql::SELECT_METADATA_HEAD_STATE, &[&volume_id])
+                            let row = match client
+                                .query_opt(
+                                    sql::SELECT_METADATA_HEAD_STATE,
+                                    &[
+                                        &volume_id,
+                                        &(SERVING_CHECKPOINT_FORMAT.min_supported as i16),
+                                        &ServingCheckpoint::FORMAT_VERSION,
+                                        &(SERVING_CHECKPOINT_SCHEMA.min_supported as i16),
+                                        &ServingCheckpoint::SCHEMA_VERSION,
+                                    ],
+                                )
                                 .await
-                                .map_err(|e| {
-                                    PgMetaEngine::classify_pg_error(
-                                        "postgres metadata replay state read failed",
-                                        e,
-                                    )
-                                })?
-                                .ok_or_else(|| {
-                                    MetaError::Storage(MISSING_REPLAY_STATE.to_owned())
-                                })?;
+                            {
+                                Err(error)
+                                    if error.code()
+                                        == Some(
+                                            &tokio_postgres::error::SqlState::UNDEFINED_TABLE,
+                                        ) =>
+                                {
+                                    client
+                                        .query_opt(
+                                            sql::SELECT_METADATA_HEAD_STATE_BASELINE,
+                                            &[&volume_id],
+                                        )
+                                        .await
+                                }
+                                result => result,
+                            }
+                            .map_err(|e| {
+                                PgMetaEngine::classify_pg_error(
+                                    "postgres metadata replay state read failed",
+                                    e,
+                                )
+                            })?
+                            .ok_or_else(|| MetaError::Storage(MISSING_REPLAY_STATE.to_owned()))?;
                             let obs = checkpoint_freshness_observation_from_row(&row)?;
                             let format_version =
                                 row.get::<_, Option<i16>>("metadata_format_version");
@@ -1072,6 +1094,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                             )?;
                             let event_log_prune_floor: i64 = row.get("event_log_prune_floor");
                             let publication_state: String = row.get("checkpoint_publication_state");
+                            let checkpoint_version: i64 = row.get("compatible_checkpoint_version");
                             let checkpoint_total_event_bytes = obs
                                 .total_event_payload_bytes
                                 .saturating_sub(obs.event_payload_bytes);
@@ -1080,8 +1103,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                                     .and_then(|v| u16::try_from(v).ok())
                                     .unwrap_or(crate::version::SHARED_VOLUME_FORMAT.current),
                                 head_version: i64::try_from(obs.head_version).unwrap_or(i64::MAX),
-                                checkpoint_version: i64::try_from(obs.checkpoint_version)
-                                    .unwrap_or(i64::MAX),
+                                checkpoint_version,
                                 checkpoint_published: publication_state == "published",
                                 event_log_prune_floor,
                                 total_event_payload_bytes: i64::try_from(
@@ -1290,7 +1312,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                                 max_response_bytes,
                             )
                             .await?;
-                            let rows = pg_rows_to_replayed_rows(&page.rows)?;
+                            let rows = pg_rows_to_replayed_rows(page.rows)?;
                             Ok(ReplayPage {
                                 rows,
                                 first_batch_version: page.first_batch_version,
@@ -1393,7 +1415,7 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
                 .await
                 .map_err(|error| meta_error_to_shared("register_session", error))?;
 
-                let Some((fencing_token, returned_epoch)) = outcome else {
+                let Some((fencing_token, returned_epoch, expires_at)) = outcome else {
                     return Err(SharedMetadataError::LeaseLost {
                         lease_kind: "client_session",
                         detail: RedactedBackendMessage::new("client session ownership changed"),
@@ -1404,7 +1426,7 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
                     owner: owner_ret,
                     fencing_token,
                     policy_epoch: u64::try_from(returned_epoch).unwrap_or_default(),
-                    expires_at: Utc::now() + chrono::Duration::seconds(i64::from(lease_seconds)),
+                    expires_at,
                 })
             })
             .await
@@ -1458,7 +1480,7 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
                 .await
                 .map_err(|error| meta_error_to_shared("renew_session", error))?;
 
-                let Some((fencing_token, returned_epoch)) = outcome else {
+                let Some((fencing_token, returned_epoch, expires_at)) = outcome else {
                     return Err(SharedMetadataError::LeaseLost {
                         lease_kind: "client_session",
                         detail: RedactedBackendMessage::new("client session ownership changed"),
@@ -1469,7 +1491,7 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
                     owner: owner_ret,
                     fencing_token,
                     policy_epoch: u64::try_from(returned_epoch).unwrap_or_default(),
-                    expires_at: Utc::now() + chrono::Duration::seconds(i64::from(lease_seconds)),
+                    expires_at,
                 })
             })
             .await
@@ -1489,8 +1511,7 @@ impl SharedSessionPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = self.effective_timeout(ctx, "close_session")?;
             let capabilities =
-                crate::shared_metadata::replication::sessions::encode_session_capabilities_json()
-                    .map_err(|e| meta_error_to_shared("close_session", e))?;
+                encode_capabilities().map_err(|e| meta_error_to_shared("close_session", e))?;
             Self::race_cancel(ctx, "close_session", async move {
                 Self::with_port_client(ctx, pool, timeout, "close client session", move |client| {
                     Box::pin(async move {

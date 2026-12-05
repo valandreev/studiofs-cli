@@ -1843,6 +1843,7 @@ fn validate_volume_protocol_undecodable_policy_registers_at_epoch_zero() {
             adapter.as_ref(),
             adapter.volume_id,
             SessionRole::Mount,
+            crate::schema::MetadataBackend::Postgres,
             &ctx,
         ))
         .expect("undecodable policy must not fail validation call");
@@ -1854,7 +1855,7 @@ fn validate_volume_protocol_undecodable_policy_registers_at_epoch_zero() {
     ));
 
     // Background heartbeat still registers the session at epoch 0 so it does not expire.
-    let manager = ClientSessionManager::new();
+    let manager = ClientSessionManager::new(crate::schema::MetadataBackend::Postgres);
     let shutdown = AtomicBool::new(false);
     let lease = manager
         .refresh_session(
@@ -1909,6 +1910,7 @@ fn validate_volume_protocol_propagates_transient_remote_errors() {
             &adapter,
             adapter.volume_id,
             SessionRole::Mount,
+            crate::schema::MetadataBackend::Postgres,
             &ctx,
         ))
     };
@@ -1943,7 +1945,7 @@ fn client_session_manager_refresh_and_fenced_rotation() {
     let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
         SharedBackendProfile::postgres_baseline(),
     ));
-    let manager = ClientSessionManager::new();
+    let manager = ClientSessionManager::new(crate::schema::MetadataBackend::Postgres);
     let shutdown = AtomicBool::new(false);
 
     let first = manager
@@ -2017,7 +2019,7 @@ fn coordinator_publish_retries_on_session_fence_lost_and_policy_epoch_stale() {
     let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
         SharedBackendProfile::postgres_baseline(),
     ));
-    let manager = ClientSessionManager::new();
+    let manager = ClientSessionManager::new(crate::schema::MetadataBackend::Postgres);
     let shutdown = AtomicBool::new(false);
 
     // 1. Register initial session, then fence it so publish hits SessionFenceLost and retries once.
@@ -2161,7 +2163,7 @@ fn coordinator_negotiation_validates_session_and_shares_retry_budget() {
     let original_epoch = narrowed.epoch;
     adapter.state.lock().unwrap().policy = Some(narrowed);
 
-    let manager = ClientSessionManager::new();
+    let manager = ClientSessionManager::new(crate::schema::MetadataBackend::Postgres);
     let shutdown = AtomicBool::new(false);
     let timeout = Duration::from_secs(5);
     let refresh = |mode: RefreshMode<'_>| {

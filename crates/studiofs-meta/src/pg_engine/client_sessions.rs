@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use tokio_postgres::{GenericClient, Row, Transaction, types::ToSql};
 use uuid::Uuid;
 
@@ -11,12 +12,13 @@ use super::sql;
 use super::volume_protocol::PUBLICATION_WRITE_REQUIREMENT;
 use crate::client_sessions::ClientSession;
 use crate::engine::{MetaError, MetaResult};
+use crate::schema::MetadataBackend;
+use crate::shared_metadata::replication::sessions;
 #[cfg(test)]
 pub(super) use crate::shared_metadata::replication::sessions::REFRESH_IO_HOOK;
 pub(super) use crate::shared_metadata::replication::sessions::{
     ClientSessionManager, HEARTBEAT_INTERVAL, HeartbeatError, ManagedSessionLease as SessionLease,
     PolicyValidation, RefreshMode, SessionOwner, SessionRole, StampError,
-    encode_session_capabilities_json as encode_capabilities, evaluate_protocol_for_role,
 };
 use crate::version::CLIENT_RELEASE;
 use crate::volume_protocol::VolumeProtocol;
@@ -59,7 +61,7 @@ pub(super) const REGISTER: &str = "
            1, observed.now_ts, observed.now_ts + ($7::INT * interval '1 second')
     FROM observed
     ON CONFLICT (vol, session_id) DO NOTHING
-    RETURNING fencing_token, policy_epoch";
+    RETURNING fencing_token, policy_epoch, lease_expires_at";
 
 pub(super) const RENEW: &str = "
     WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS now_ts)
@@ -71,7 +73,7 @@ pub(super) const RENEW: &str = "
         policy_epoch = GREATEST(s.policy_epoch, $5)
     FROM observed
     WHERE s.vol = $1 AND s.session_id = $2 AND s.owner = $3 AND s.fencing_token = $4
-    RETURNING s.fencing_token, s.policy_epoch";
+    RETURNING s.fencing_token, s.policy_epoch, s.lease_expires_at";
 
 #[cfg(test)]
 const RELEASE_LEASE: &str = "
@@ -126,6 +128,17 @@ pub(super) fn classify_session_pg_error(context: &str, error: tokio_postgres::Er
     PgMetaEngine::classify_pg_error(context, error)
 }
 
+pub(super) fn encode_capabilities() -> MetaResult<String> {
+    sessions::encode_session_capabilities_json(MetadataBackend::Postgres)
+}
+
+pub(super) fn evaluate_protocol_for_role(
+    protocol: &VolumeProtocol,
+    role: SessionRole,
+) -> MetaResult<()> {
+    sessions::evaluate_protocol_for_role(protocol, role, MetadataBackend::Postgres)
+}
+
 pub(super) async fn validate_volume_protocol_for_role<C: GenericClient + Sync>(
     client: &C,
     volume: i64,
@@ -154,7 +167,7 @@ pub(super) async fn validate_volume_protocol_for_role<C: GenericClient + Sync>(
     }
 }
 
-/// Registers a client session row (INSERT-only) and returns `(fencing_token, policy_epoch)`
+/// Registers a client session row (INSERT-only) and returns the token, epoch, and expiry
 /// or `None` when the session was already registered/closed by another owner.
 #[expect(
     clippy::too_many_arguments,
@@ -169,7 +182,7 @@ pub(super) async fn register_session_row<C: GenericClient + Sync>(
     capabilities_json: &str,
     validated_epoch: i64,
     lease_seconds: i32,
-) -> MetaResult<Option<(i64, i64)>> {
+) -> MetaResult<Option<(i64, i64, DateTime<Utc>)>> {
     let row = client
         .query_opt(
             REGISTER,
@@ -185,11 +198,11 @@ pub(super) async fn register_session_row<C: GenericClient + Sync>(
         )
         .await
         .map_err(|error| classify_session_pg_error("register client session", error))?;
-    Ok(row.map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1))))
+    Ok(row.map(|row| (row.get(0), row.get(1), row.get(2))))
 }
 
 /// Renews an active client session row (fenced UPDATE-only) and returns
-/// `(fencing_token, policy_epoch)` or `None` when ownership/token changed.
+/// the token, epoch, and expiry or `None` when ownership/token changed.
 pub(super) async fn renew_session_row<C: GenericClient + Sync>(
     client: &C,
     volume: i64,
@@ -198,7 +211,7 @@ pub(super) async fn renew_session_row<C: GenericClient + Sync>(
     expected_token: i64,
     validated_epoch: i64,
     lease_seconds: i32,
-) -> MetaResult<Option<(i64, i64)>> {
+) -> MetaResult<Option<(i64, i64, DateTime<Utc>)>> {
     let row = client
         .query_opt(
             RENEW,
@@ -213,7 +226,7 @@ pub(super) async fn renew_session_row<C: GenericClient + Sync>(
         )
         .await
         .map_err(|error| classify_session_pg_error("refresh client session", error))?;
-    Ok(row.map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1))))
+    Ok(row.map(|row| (row.get(0), row.get(1), row.get(2))))
 }
 
 /// Permanently closes a client session owner row.
@@ -320,7 +333,7 @@ impl SessionOwner {
             };
         let id_text = self.id().to_owned();
         let owner_text = self.owner().to_owned();
-        let (fencing_token, returned_epoch) = match expected_token {
+        let (fencing_token, returned_epoch, expires_at) = match expected_token {
             None => {
                 let capabilities = encode_capabilities().map_err(HeartbeatError::Other)?;
                 register_session_row(
@@ -361,7 +374,7 @@ impl SessionOwner {
             owner: self.owner().to_owned(),
             fencing_token,
             policy_epoch: u64::try_from(returned_epoch).unwrap_or_default(),
-            expires_at: chrono::Utc::now() + chrono::Duration::seconds(i64::from(LEASE_SECONDS)),
+            expires_at,
         };
         Ok((
             SessionLease::from_parts(
@@ -599,7 +612,7 @@ impl PublicationSession {
             owner: owner.owner().to_owned(),
             fencing_token,
             policy_epoch: u64::try_from(returned_epoch).unwrap_or_default(),
-            expires_at: chrono::Utc::now() + chrono::Duration::seconds(i64::from(LEASE_SECONDS)),
+            expires_at: row.get(2),
         };
         let lease = SessionLease::from_parts(
             owner,
@@ -636,6 +649,7 @@ impl PublicationSession {
         updated_port.fencing_token = row.get(0);
         let returned_epoch: i64 = row.get(1);
         updated_port.policy_epoch = u64::try_from(returned_epoch).unwrap_or_default();
+        updated_port.expires_at = row.get(2);
         self.0 = SessionLease::from_parts(
             self.0.owner().clone(),
             updated_port,

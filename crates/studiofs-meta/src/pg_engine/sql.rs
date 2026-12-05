@@ -3,9 +3,9 @@ pub(super) const SELECT_METADATA_VERSION: &str = "SELECT version FROM metadata_s
 pub(super) const SELECT_METADATA_HEAD_AND_CHECKPOINT_VERSION: &str =
     "SELECT version, checkpoint_version, event_log_prune_floor FROM metadata_state WHERE vol=$1";
 
-pub(super) const SELECT_METADATA_HEAD_AND_COMPATIBLE_CHECKPOINT_VERSION: &str = r#"
-    SELECT
-        ms.version,
+macro_rules! compatible_checkpoint_version {
+    () => {
+        r#"
         GREATEST(
             ms.checkpoint_version,
             COALESCE((
@@ -16,11 +16,15 @@ pub(super) const SELECT_METADATA_HEAD_AND_COMPATIBLE_CHECKPOINT_VERSION: &str = 
                   AND enc.checkpoint_format BETWEEN $2 AND $3
                   AND enc.checkpoint_schema BETWEEN $4 AND $5
             ), -1)
-        ) AS checkpoint_version,
-        ms.event_log_prune_floor
-    FROM metadata_state AS ms
-    WHERE ms.vol = $1
-    "#;
+        )"#
+    };
+}
+
+pub(super) const SELECT_METADATA_HEAD_AND_COMPATIBLE_CHECKPOINT_VERSION: &str = concat!(
+    "SELECT ms.version, ",
+    compatible_checkpoint_version!(),
+    " AS checkpoint_version, ms.event_log_prune_floor FROM metadata_state AS ms WHERE ms.vol = $1",
+);
 
 macro_rules! checkpoint_freshness_columns {
     () => {
@@ -172,14 +176,27 @@ pub(super) const SELECT_METADATA_REPLAY_STATE: &str = r#"
     WHERE m.vol = $1
     "#;
 
-pub(super) const SELECT_METADATA_HEAD_STATE: &str = concat!(
-    "SELECT ",
-    checkpoint_freshness_columns!(),
-    r#", m.event_log_prune_floor, m.checkpoint_publication_state,
-         p.policy_epoch, m.write_requirement, p.requirements::TEXT AS policy_requirements
-        FROM metadata_state m LEFT JOIN volume_protocol p ON p.vol = m.vol
-        WHERE m.vol = $1"#,
-);
+macro_rules! metadata_head_state {
+    ($checkpoint:expr) => {
+        concat!(
+            "SELECT ",
+            checkpoint_freshness_columns!(),
+            ", ",
+            $checkpoint,
+            r#" AS compatible_checkpoint_version, ms.event_log_prune_floor,
+                ms.checkpoint_publication_state, p.policy_epoch, ms.write_requirement,
+                p.requirements::TEXT AS policy_requirements
+                FROM metadata_state ms LEFT JOIN volume_protocol p ON p.vol = ms.vol
+                WHERE ms.vol = $1"#,
+        )
+    };
+}
+
+pub(super) const SELECT_METADATA_HEAD_STATE: &str =
+    metadata_head_state!(compatible_checkpoint_version!());
+
+pub(super) const SELECT_METADATA_HEAD_STATE_BASELINE: &str =
+    metadata_head_state!("ms.checkpoint_version");
 
 pub(super) const ACQUIRE_METADATA_REPLAY_ADVISORY_LOCK: &str =
     "SELECT pg_advisory_xact_lock_shared($1::BIGINT)";

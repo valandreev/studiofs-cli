@@ -1491,7 +1491,9 @@ impl PgMetaEngine {
                 checkpoint_freshness::CheckpointFreshnessState::new(&checkpoint_freshness_policy),
             ),
             pg_sync_progress_state: Mutex::new(PgSyncProgressState::default()),
-            client_session_manager: client_sessions::ClientSessionManager::new(),
+            client_session_manager: client_sessions::ClientSessionManager::new(
+                crate::schema::MetadataBackend::Postgres,
+            ),
             checkpoint_coordinator_state: checkpoint_coordinator::CheckpointCoordinatorState::new(),
             checkpoint_single_flight: Mutex::new(()),
             command_pool: Arc::new(runtime::PgConnectionPool::new(

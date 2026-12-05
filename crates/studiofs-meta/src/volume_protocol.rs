@@ -22,6 +22,7 @@ use crate::compat::{
     ClientCapabilities, VolumeRequirements,
 };
 use crate::engine::{MetaError, MetaResult, UpgradeRequiredReason};
+use crate::schema::MetadataBackend;
 use crate::version::SHARED_WRITE_REQUIREMENT;
 
 /// Epoch of a freshly provisioned policy.
@@ -170,7 +171,11 @@ impl VolumeProtocol {
     /// `required`; nothing else is known or active.
     #[must_use]
     pub fn baseline() -> Self {
-        let base = VolumeRequirements::baseline();
+        Self::baseline_for(MetadataBackend::Postgres)
+    }
+
+    pub(crate) fn baseline_for(backend: MetadataBackend) -> Self {
+        let base = VolumeRequirements::baseline_for(backend);
         let features = [
             CAP_EVENT_CODEC_V1,
             CAP_PAYLOAD_STFS_V2,
@@ -292,6 +297,23 @@ impl VolumeProtocol {
         local: &BTreeMap<String, u16>,
         operations: &[crate::compat::Operation],
     ) -> crate::MetaResult<()> {
+        self.check_operations_with_client(
+            &ClientCapabilities::current(),
+            volume,
+            actual_checkpoint,
+            local,
+            operations,
+        )
+    }
+
+    pub(crate) fn check_operations_with_client(
+        &self,
+        client: &ClientCapabilities,
+        volume: VolumeRequirements,
+        actual_checkpoint: Option<CheckpointDescriptor>,
+        local: &BTreeMap<String, u16>,
+        operations: &[crate::compat::Operation],
+    ) -> crate::MetaResult<()> {
         use crate::{MetaError, UpgradeRequiredReason};
         self.validate()?;
         if operations.contains(&crate::compat::Operation::Publication)
@@ -299,12 +321,7 @@ impl VolumeProtocol {
         {
             return Err(MetaError::UpgradeRequired { reason });
         }
-        let decision = self.compatibility_decision(
-            &ClientCapabilities::current(),
-            volume,
-            actual_checkpoint,
-            local,
-        );
+        let decision = self.compatibility_decision(client, volume, actual_checkpoint, local);
         for &operation in operations {
             if let Some(refusal) = decision.refusal(operation) {
                 return Err(MetaError::UpgradeRequired {
