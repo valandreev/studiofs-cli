@@ -20,6 +20,7 @@ A contributor can verify this outcome by confirming zero `tokio_postgres`, `post
 - [x] (2026-12-05 09:03Z) Milestone 2: Extracted backend-neutral `sessions.rs`, `allocator.rs`, `retained.rs`, and `s3_credentials.rs` into `shared_metadata/replication/` and wired `PgMetaEngine` through `pg_engine/shared_adapter.rs`.
 - [x] (2026-12-05 09:10Z) Milestone 3: Extracted backend-neutral flush orchestration, policy-epoch negotiation & retry, frozen-target catch-up, and bounded replay state machine into `shared_metadata/replication/coordinator.rs`, wiring `metadata_io.rs`, `metadata_sync.rs`, `lifecycle.rs`, and `replication_flush.rs` through `SharedEventLogPort`.
 - [x] (2026-12-05 09:20Z) Milestone 4: Ran full validation suite (`cargo fmt --all -- --check`, `cargo check -p studiofs-meta --all-targets`, `cargo clippy -p studiofs-meta --all-targets -- -D warnings`, 444 focused unit tests + 4 live PostgreSQL integration tests, grep audit for zero PG/SQL imports, `git diff --check`) — all passed.
+- [x] (2026-12-05 09:53Z) Review Remediation (Findings 1–8): Restored lossless `MetaError` <-> `SharedMetadataError` round-trip classification (`UpgradeRequired`, `ProtocolRejected`, `NeedsMigration`, `RepairRequired`, `PayloadObjectFenced`, `RetainedAuthorityRejected`, generic `Storage`, checkpoint/format errors), restored undecodable-policy heartbeat compatibility at epoch 0, restored `RepeatableRead` + `check_volume_read_policy` + exclusion retry in `shared_retained_content_epochs_via_ports`, added `race_cancel` across all 21 `PgSharedMetadataAdapter` port methods, unified `read_head_state` into one query with real freshness counters, delegated `SharedVolumeSettingsPort` CAS & S3 updates to `pg_engine/volume_settings.rs`, restored `ensure_publishable` epoch-check retry budget in `coordinator.rs`, deduplicated client-slot and session SQL, and added round-trip + backend-neutral in-memory tests. Re-validated with `cargo fmt`, `cargo check`, `cargo clippy -- -D warnings`, 25 `shared_metadata` unit tests, 496 `pg_engine` unit tests, and 9 live PostgreSQL integration tests — all passed.
 
 ## Surprises & Discoveries
 
@@ -31,6 +32,10 @@ A contributor can verify this outcome by confirming zero `tokio_postgres`, `post
   Evidence: Caught by 5 unit tests in `pg_engine::tests::replication_backlog` (line 407) and fixed by scoping `record_remote_result` inside `coordinator::publish_projected_event_batches_via_port` strictly to the remote phase after `local.sync_local_metadata()`.
 - Observation: `pg_engine::metadata_io::tests` asserts the exact prefix `"postgres replay state has invalid cursor ..."` from `validate_replay_cursor_against_floor`.
   Evidence: Passing a `backend_label: &str` parameter into `coordinator::validate_replay_cursor_against_floor` keeps `coordinator.rs` backend-neutral while preserving PostgreSQL's exact error message.
+- Observation: All four canonical retained-authority rejection messages contain semicolons (`;`), which `RedactedBackendMessage::new` strips. Passing retained rejections through `RedactedBackendMessage` broke `is_retained_publication_rejection`.
+  Evidence: Introducing typed `RetainedAuthorityRejection` variants in `PublicationFenceReason::RetainedAuthorityRejected` preserves byte-identical rejection messages and `is_retained_publication_rejection` without weakening `RedactedBackendMessage` redaction.
+- Observation: `VolumeProtocol::decode` returns `MetaError::UpgradeRequired(VolumeProtocolUnknown)` or `MetaError::RepairRequired` on undecodable/inconsistent policy rows; converting those back to `PolicyValidation::Incompatible` in `validate_volume_protocol_via_port` restores `main`'s behavior where background heartbeats stay alive at epoch 0 while publication is refused.
+  Evidence: Verified by `shared_metadata::tests::validate_volume_protocol_undecodable_policy_registers_at_epoch_zero` and live PG `client_session_leases_validate_policy_epoch_and_role_capabilities`.
 
 ## Decision Log
 
@@ -45,6 +50,12 @@ A contributor can verify this outcome by confirming zero `tokio_postgres`, `post
   Date/Author: 2026-12-05 / Antigravity
 - Decision: Keep PostgreSQL-specific transaction plumbing (`PgConnectionPool`, `PgRemoteRuntime`, `PgBackgroundWorkers`, `PgMetaEngine::open_with_options` startup schema validation, `snapshot_*`, `janitor.rs`, `lock_leases.rs`, `lock_workers.rs`, `metadata_notify.rs`, `checkpoint_coordinator.rs`, `event_log_pruning.rs`, `format_upgrade.rs`, `volume_protocol.rs` SQL, `volume_settings.rs` SQL, `PublicationSession` transactional CLI helper, and `seed_retained_authority` for `studiofs load`) in `pg_engine/`.
   Rationale: Those modules are PostgreSQL transport, DDL/SQL, or owned by sibling extraction issues (SFS-1036 for checkpoints/pruning, SFS-1037 for cross-client file locks). Keeping them in `pg_engine/` avoids scope creep and behavior risk.
+  Date/Author: 2026-12-05 / Antigravity
+- Decision: Add minimal backend-neutral typed variants to `SharedMetadataError` (`UpgradeRequired`, `ProtocolRejected`, `NeedsMigration`, `RepairRequired`, `InvalidCheckpointDescriptor`, `UnsupportedCheckpointEncoding`, `InvalidFormatConfig`, `Storage`) and typed `RetainedAuthorityRejection` inside `PublicationFenceReason::RetainedAuthorityRejected` so every PostgreSQL `MetaError` round-trips with unchanged classifiers and user-visible text while keeping secrets redacted.
+  Rationale: Prevents lossy `Integrity -> Serialization` fallback from breaking `is_volume_read_policy_rejection`, `is_retained_publication_rejection`, `PAYLOAD_PUBLICATION_FENCED`, and `PgSyncFailure::from_error`.
+  Date/Author: 2026-12-05 / Antigravity
+- Decision: Check `SharedEventLogPort::read_head_state` in `coordinator::publish_projected_event_batches_via_port` when `events::ensure_publishable` fails, refreshing the session only if the remote policy epoch moved and tracking that separately from the publish-fence retry counter (`attempt`).
+  Rationale: Preserves `main`'s behavior of returning `EventNotRepresentable` immediately without forcing a session refresh when the policy epoch is current, and keeps the single publish-fence retry budget intact.
   Date/Author: 2026-12-05 / Antigravity
 
 ## Outcomes & Retrospective
