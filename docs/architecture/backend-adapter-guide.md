@@ -164,7 +164,7 @@ A new backend also needs:
   `crates/studiofs`, so the compiler also rejects direct production imports
   from the driver there.
 - The default `postgres` feature selects the adapter, PostgreSQL driver and
-  TLS dependencies. CI runs `cargo check -p studiofs-meta --no-default-features --locked`
+  TLS dependencies. CI runs `cargo check -p studiofs-meta --no-default-features --all-targets --locked`
   to compile the shared modules and local engine without those dependencies.
   A PostgreSQL backend request in that build returns a typed
   `MetaError::PostgresSupportDisabled`.

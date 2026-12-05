@@ -99,13 +99,12 @@ pub use pg_dsn::{
     STUDIOFS_METADATA_DB, StudioPgDsns, ensure_studiofs_database, resolve_studiofs_pg_dsns,
 };
 #[cfg(feature = "postgres")]
-pub use pg_engine::{
-    LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER, PgMetaEngine, PgOpenOptions, PgSnapshotBackend,
-};
+pub use pg_engine::{PgMetaEngine, PgOpenOptions, PgSnapshotBackend};
 #[cfg(feature = "postgres")]
 pub use pg_transport::connect_studiofs_postgres;
 pub use read_only::ReadOnlyMetaEngine;
 pub use redb_engine::{RedbMetaEngine, layout::fold_dentry_name};
+pub use shared_metadata::replication::local_state::LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER;
 pub use types::*;
 
 /// Default number of PostgreSQL command connections per client.

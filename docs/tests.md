@@ -1328,7 +1328,7 @@ These source and manifest checks run without external services.
 
 ```bash
 cargo test -p studiofs-meta --test pg_engine_test_layout
-cargo check -p studiofs-meta --no-default-features --locked
+cargo check -p studiofs-meta --no-default-features --all-targets --locked
 cargo test -p studiofs --test architecture_vocabulary_test
 ```
 

@@ -46,7 +46,9 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: Check metadata without the PostgreSQL adapter
-        run: cargo check -p studiofs-meta --no-default-features --locked
+        run: |
+          cargo check -p studiofs-meta --no-default-features --all-targets --locked
+          cargo test -p studiofs-meta --no-default-features --locked --lib postgres_factories_return_a_typed_refusal_without_support
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo clippy (all features)
