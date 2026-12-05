@@ -65,6 +65,8 @@ use super::{
 
 #[path = "shared_adapter/checkpoint_port.rs"]
 mod checkpoint_port;
+#[path = "shared_adapter/lock_and_notify_port.rs"]
+mod lock_and_notify_port;
 
 const MISSING_REPLAY_STATE: &str = "postgres metadata replay state row missing";
 

@@ -678,8 +678,9 @@ fn unit_pg_engine_from_local(local: Arc<RedbMetaEngine>) -> PgMetaEngine {
         object_id_headroom_available: AtomicBool::new(false),
         pg_sync_lifecycle: AtomicU8::new(PgSyncLifecycle::LocalReady as u8),
         janitor_lock: Mutex::new(None),
-        file_lock_cache: Mutex::new(HashMap::new()),
-        held_file_locks: Mutex::new(HashMap::new()),
+        file_lock_coordinator: Arc::new(
+            crate::shared_metadata::coordination::file_locks::FileLockLeaseCoordinator::new(),
+        ),
         active_open_inodes: Mutex::new(HashMap::new()),
         open_handle_inodes: Mutex::new(HashMap::new()),
         retained_orphan_cursor: AtomicU64::new(0),

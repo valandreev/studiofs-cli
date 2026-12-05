@@ -428,3 +428,50 @@ pub trait SharedRetainedAuthorityPort: Send + Sync {
         ctx: &'a RemoteCallContext,
     ) -> SharedMetadataFuture<'a, Vec<crate::trash::RetainedEntry>>;
 }
+
+/// Global per-volume janitor exclusion lease port (SFS-1037).
+///
+/// PostgreSQL retains its session-scoped advisory lock (`pg_janitor_lock_key`)
+/// in `pg_engine/janitor.rs` because the lock is bound directly to the janitor
+/// session's TCP connection. Non-SQL shared metadata backends (such as
+/// Redis/Kvrocks) lack session-bound advisory locks and implement this port as
+/// a renewable, monotonically fenced single-flight lease using the policy in
+/// [`crate::shared_metadata::coordination::leases`].
+pub trait SharedJanitorLockPort: Send + Sync {
+    /// Attempts to claim the per-volume janitor lock lease for `owner` with `ttl`.
+    ///
+    /// Returns `Ok(None)` when another owner holds a live lease. When a prior
+    /// lease has expired, the backend MUST advance `fencing_token` monotonically
+    /// before granting ownership so stale holders remain fenced.
+    fn try_acquire_janitor_lock<'a>(
+        &'a self,
+        volume_id: i64,
+        owner: &'a str,
+        ttl: Duration,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Option<LeaseToken>>;
+
+    /// Renews a held janitor lock lease only if `lease.owner` and
+    /// `lease.fencing_token` still match and the lease has not expired.
+    ///
+    /// Returns `Ok(None)` when ownership or fencing was lost.
+    fn renew_janitor_lock<'a>(
+        &'a self,
+        volume_id: i64,
+        lease: &'a LeaseToken,
+        ttl: Duration,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Option<LeaseToken>>;
+
+    /// Releases a held janitor lock lease only if `lease.owner` and
+    /// `lease.fencing_token` still match.
+    ///
+    /// Returns `Ok(true)` if released, or `Ok(false)` if the lease was already
+    /// expired, absent, or owned by another holder/fencing token.
+    fn release_janitor_lock<'a>(
+        &'a self,
+        volume_id: i64,
+        lease: &'a LeaseToken,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, bool>;
+}
