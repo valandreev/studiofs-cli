@@ -20,6 +20,7 @@ A contributor can verify the result three ways. First, backend-neutral unit test
 - [x] (2026-12-05 13:43Z) Milestone 2: Implemented `SharedFileLockPort` and `SharedChangeNotificationPort` on `PgSharedMetadataAdapter`, and delegated `pg_engine` lock operations, notification listeners, lock-renew worker, and `PgBackgroundWorkers` to `shared_metadata::coordination`.
 - [x] (2026-12-05 13:53Z) Milestone 3: Upgraded `InMemorySharedMetadataAdapter` and added 12 backend-neutral unit tests (80 total passing in `shared_metadata`); verified focused unit tests (`lock`: 50 passed, `metadata_notify`: 2 passed) and all 16 live PostgreSQL ignored tests (`lock_leases`: 8, `lock_workers`: 2, `metadata_notify`: 6).
 - [x] (2026-12-05 13:55Z) Milestone 4: Extended ADR 0019 with Section 9 (distributed lease inventory, fencing, and notification contract), updated this ExecPlan, and ran all formatting, check, clippy, and diff gates.
+- [x] (2026-12-05) Review rounds 2-3 (GPT-6.2 Sol Spec/Standards, Kilo Code): clock read after `FOR UPDATE`, sweep not starved by hints, idempotent exclusive renew retries, late renew replies ignored, `LISTEN` deadline, lock calls use `port_deadline_budget`, janitor tokens retired on release and expired releases rejected, in-memory hints scoped. `shared_metadata`: 84 passed. Deferred: file-lock generation reset after final release (pre-existing on main; preserving it changes the persisted row lifecycle, see SFS-1039).
 
 ## Surprises & Discoveries
 
@@ -62,7 +63,7 @@ All four milestones are complete. Distributed file-lock lease policy (shared/exc
 PostgreSQL retains `file_lock_leases` `FOR UPDATE` row locks, `SELECT pg_notify(...)`, `LISTEN` connections, and the `pg_janitor_lock_key` session advisory lock inside `pg_engine`, delegating all policy decisions and notification/worker loops to `shared_metadata::coordination`. Persisted formats and SQL schema are unchanged.
 
 Validation summary:
-- `cargo test -p studiofs-meta --lib shared_metadata`: 80 passed, 0 failed (12 new coordination/lease/notification/worker tests).
+- `cargo test -p studiofs-meta --lib shared_metadata`: 84 passed, 0 failed after review rounds (Milestone 3 snapshot: 80 passed with 12 new tests).
 - `cargo test -p studiofs-meta --lib lock`: 50 passed, 0 failed (24 PG-ignored).
 - `cargo test -p studiofs-meta --lib metadata_notify`: 2 passed, 0 failed (6 PG-ignored).
 - Live PostgreSQL ignored suites against `.env`: `lock_leases` (8 passed), `lock_workers` (2 passed), `metadata_notify` (6 passed) — 16 passed, 0 failed.

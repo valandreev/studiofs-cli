@@ -241,7 +241,8 @@ mutate shared state or release a successor's lease:
    single-flight fenced lease policy (`coordination::leases`) define the
    renewable fenced lease contract required by non-SQL backends. PostgreSQL
    retains its connection-bound session advisory lock (`pg_janitor_lock_key`)
-   in `pg_engine/janitor.rs`.
+   in `pg_engine/janitor.rs`. Release keeps the token as an expired record, so
+   the next acquisition advances it and an expired holder cannot release.
 
 #### File-lock fencing and generation monotonicity
 
