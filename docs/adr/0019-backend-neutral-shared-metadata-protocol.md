@@ -261,11 +261,10 @@ mutate shared state or release a successor's lease:
 - Push subscriptions (`SharedChangeNotificationPort` /
   `SharedChangeSubscription`) deliver at-least-once hints only; Pub/Sub is
   never treated as durable truth.
-- `coordination::notifications` runs an exponential reconnect loop. The
-  metadata loop forces a safety refresh immediately after the initial subscribe
-  and after every reconnect; the file-lock loop refreshes cached inodes after a
-  reconnect or `ChangeNotificationKind::Reconnected` (its cache is empty before
-  the first subscribe).
+- `coordination::notifications` runs an exponential reconnect loop and forces a
+  safety refresh immediately after every subscribe (initial and reconnect) and
+  on every `ChangeNotificationKind::Reconnected`. The file-lock loop also runs a
+  due safety sweep after targeted hints so a hint stream cannot starve it.
 - Metadata notifications wake `sync_metadata_with_source`, which replays
   `MetaEvent` batches including `MetaEvent::SetVolumeSettings` (trash-days,
   quota, compression) and signals VFS invalidation. Periodic fallback polling
@@ -279,7 +278,12 @@ mutate shared state or release a successor's lease:
   connections it opens are driven by the listener thread's runtime.
 - A renew that returns `Lost` only forgets the locally held lease while it is
   still tracked at the generation the renew used, so a stale renew racing a
-  newer same-client acquire or upgrade cannot drop the live lease.
+  newer same-client acquire or upgrade cannot drop the live lease. An exclusive
+  renew accepts a newer generation under the same owner (its own committed
+  write whose reply was lost), so retries are idempotent; a late `Renewed`
+  reply never rewinds the tracked generation or resurrects a released lease.
+- PostgreSQL acquire/renew/release read the clock after `SELECT ... FOR UPDATE`,
+  and `LISTEN` is bounded by the subscribe deadline.
 
 ## Consequences
 
