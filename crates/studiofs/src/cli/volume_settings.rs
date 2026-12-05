@@ -3,7 +3,9 @@
 use anyhow::Context;
 use std::time::Duration;
 use studiofs_meta::MetaError;
-use studiofs_meta::shared_metadata::lifecycle::volume_settings::VolumeSettingsChange;
+use studiofs_meta::shared_metadata::lifecycle::volume_settings::{
+    SharedVolumeSettingsReadError, VolumeSettingsChange,
+};
 use studiofs_meta::trash::{CompressionPolicy, VolumeSettings};
 use tokio::time::timeout;
 
@@ -79,7 +81,10 @@ pub(super) fn read_or_update_shared_settings(
             timeout(SETTINGS_TIMEOUT, async {
                 let mut session = studiofs_meta::open_shared_volume_admin_backend(&format).await?;
                 let result = async {
-                    let current = session.read_verified_volume_settings(volume, uuid).await?;
+                    let current = session
+                        .read_verified_volume_settings(volume, uuid)
+                        .await
+                        .map_err(settings_read_error)?;
                     let Some(update) = update else {
                         return Ok(current);
                     };
@@ -124,9 +129,30 @@ pub(super) fn read_or_update_shared_settings(
     }
 }
 
+/// Unwraps decode errors so `UpgradeRequired` stays downcastable to `MetaError`, as on `main`.
+fn settings_read_error(error: SharedVolumeSettingsReadError) -> anyhow::Error {
+    match error {
+        SharedVolumeSettingsReadError::Metadata(error) => error.into(),
+        other => other.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_read_error_keeps_upgrade_required_downcastable() {
+        let error = settings_read_error(SharedVolumeSettingsReadError::Metadata(
+            MetaError::UpgradeRequired {
+                reason: studiofs_meta::UpgradeRequiredReason::LocalRedbUpgradePending,
+            },
+        ));
+        assert!(matches!(
+            error.downcast_ref::<MetaError>(),
+            Some(MetaError::UpgradeRequired { .. })
+        ));
+    }
 
     #[test]
     fn volume_settings_updates_preserve_command_revision_checks() {
