@@ -274,9 +274,15 @@ backward compatible.
    allocator/slot counters) implemented via a future `SharedMetadataAdminPort`
    so a volume dumped from PostgreSQL can be inspected or restored without
    exposing SQL table layouts to `crates/studiofs/src/cli/dump_load.rs`.
+   SFS-1039 implemented this port as `SharedMetadataAdminBackend`
+   (`shared_metadata/admin.rs`): `export_volume` and `restore_volume` carry
+   typed records, and `crates/studiofs/src/cli/dump_load.rs` no longer contains
+   SQL. The dump file itself (dump version 5) still records PostgreSQL schema
+   component revisions and is unchanged.
 
 4. **Encryption key table (`volume_crypto_keys`):**
-   `SharedMetadataAdminPort::init_volume` carries active volume key-material
+   `SharedMetadataAdminPort::init_volume` (implemented in SFS-1039 as
+   `SharedMetadataAdminBackend::create_volume`) carries active volume key-material
    persistence explicitly as part of volume provisioning, while runtime
    continues to read active encryption metadata from `FormatInfo`. Non-SQL
    backends must store key material under the same transport-encryption

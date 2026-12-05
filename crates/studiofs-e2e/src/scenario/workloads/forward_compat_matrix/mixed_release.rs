@@ -1,4 +1,4 @@
-//! Released 0.2.5 and workspace 0.2.6 on a format-7 volume that 0.2.5 creates
+//! Published 0.2.5 and the workspace release on a format-7 volume that 0.2.5 creates
 //! and populates earlier in the same run.
 
 use super::super::namespace_collision::bytes_sha256;
@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 use studiofs_meta::{BootstrapCheckpointDescriptor, CheckpointEncoding};
 
 pub(super) const INPUTS_ENV: &str = "STUDIOFS_E2E_MIXED_RELEASE_INPUTS";
-pub(super) const PAIR_ID: &str = "0.2.5-published-vs-0.2.6-workspace";
+pub(super) const PAIR_ID: &str = "0.2.5-published-vs-workspace";
 const BASE: &str = "release-025";
-const CANDIDATE: &str = "candidate-026";
+const CANDIDATE: &str = "workspace";
 const COLD_BASE: &str = "cold-025";
-const COLD_CANDIDATE: &str = "cold-026";
+const COLD_CANDIDATE: &str = "cold-workspace";
 const ALL_CLIENTS: [&str; 4] = [BASE, CANDIDATE, COLD_BASE, COLD_CANDIDATE];
 /// Bound for one PostgreSQL observation query.
 const PG_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(15);
@@ -120,6 +120,7 @@ struct FaultRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct BinaryProvenance {
     candidate_path: PathBuf,
+    candidate_release: String,
     candidate_sha256: String,
     candidate_commit: String,
     candidate_dirty: bool,
@@ -155,7 +156,7 @@ pub(super) fn run(
 ) -> Result<(), ScenarioError> {
     let binaries: BinaryProvenance = serde_json::from_str(raw_inputs)?;
     let baseline = query_version_identities(&config.studiofs_bin, "published-v0.2.5")?;
-    let successor = query_version_identities(&binaries.candidate_path, "workspace-0.2.6")?;
+    let successor = query_version_identities(&binaries.candidate_path, "workspace")?;
     let manifest: RunManifest =
         serde_json::from_slice(&fs::read(context.sandbox.join("run.json"))?)?;
     let evidence = RunEvidence {
@@ -233,19 +234,31 @@ fn missing_gap_event_types(observed: &[String]) -> Vec<&'static str> {
 }
 
 /// Names every failed provenance check; empty when the pair is the expected
-/// published 0.2.5 and clean workspace 0.2.6 build.
+/// published 0.2.5 and clean workspace build.
 fn binary_check_failures(
     pair: &ReleasePairReport,
     provenance: &BinaryProvenance,
 ) -> Vec<&'static str> {
+    let supported_successor = provenance
+        .candidate_release
+        .strip_prefix("0.2.")
+        .is_some_and(|patch| {
+            !patch.starts_with('0')
+                && patch.bytes().all(|byte| byte.is_ascii_digit())
+                && patch.parse::<u64>().is_ok_and(|patch| patch > 5)
+        });
     [
         (
             pair.baseline.client_release == "0.2.5",
             "baseline client_release is not 0.2.5",
         ),
         (
-            pair.successor.client_release == "0.2.6",
-            "successor client_release is not 0.2.6",
+            pair.successor.client_release == provenance.candidate_release,
+            "successor client_release does not match the workspace version",
+        ),
+        (
+            supported_successor,
+            "workspace version must be a 0.2.x release newer than 0.2.5",
         ),
         (
             pair.baseline.successor_build.is_none(),
@@ -570,7 +583,7 @@ fn run_cell_with_contract(
             }
             controller.init_first_client()?;
             controller.mount(BASE)?;
-            let seed = b"published by v0.2.5 before the first 0.2.6 mount";
+            let seed = b"published by v0.2.5 before the first workspace client mount";
             publish_marker(config, controller, BASE, "existing-volume.txt", seed)?;
             controller.unmount(BASE)?;
             let protocol = observe_protocol_state(config)?;
@@ -610,7 +623,7 @@ fn run_cell_with_contract(
                 serde_json::to_string(&contract)?,
             );
             original = Some(contract);
-            Ok("Published 0.2.5 seeded the volume and 0.2.6 read it after a no-op dry run".into())
+            Ok("Published 0.2.5 seeded the volume and the workspace client read it after a no-op dry run".into())
         },
     )?;
     original.ok_or_else(|| io::Error::other("missing initial volume contract").into())
@@ -1352,7 +1365,7 @@ mod tests {
         let pair = ReleasePairReport {
             pair_id: PAIR_ID.into(),
             baseline: identity("0.2.5", "a"),
-            successor: identity("0.2.6", "b"),
+            successor: identity("0.2.7", "b"),
             observed_protocol: ObservedProtocolState {
                 checkpoint_formats_observed: vec![4],
                 event_types_observed: REQUIRED_GAP_EVENT_TYPES
@@ -1396,6 +1409,7 @@ mod tests {
             mixed_release: Some(RunEvidence {
                 binaries: BinaryProvenance {
                     candidate_path: PathBuf::from("target/debug/studiofs"),
+                    candidate_release: "0.2.7".into(),
                     candidate_sha256: "b".repeat(64),
                     candidate_commit: "candidate-commit".into(),
                     candidate_dirty: false,
@@ -1442,6 +1456,26 @@ mod tests {
             report
         );
         assert!(validate_matrix_report(&report).is_empty());
+
+        let mut pair = report.pairs[0].clone();
+        let mut provenance = report.mixed_release.as_ref().unwrap().binaries.clone();
+        for release in ["0.2.6", "0.2.5", "0.2.8"] {
+            pair.successor.client_release = release.into();
+            assert_eq!(
+                binary_check_failures(&pair, &provenance),
+                ["successor client_release does not match the workspace version"],
+                "{release}"
+            );
+        }
+        for release in ["0.2.5", "0.2.4", "0.3.0", "0.2.7-dev.1", "0.2.07", "0.2.+7"] {
+            pair.successor.client_release = release.into();
+            provenance.candidate_release = release.into();
+            assert_eq!(
+                binary_check_failures(&pair, &provenance),
+                ["workspace version must be a 0.2.x release newer than 0.2.5"],
+                "{release}"
+            );
+        }
 
         let mut synthetic = report.clone();
         synthetic.pairs[0].successor.successor_build = Some(EXPECTED_SUCCESSOR_MARKER.into());
@@ -1590,13 +1624,13 @@ mod tests {
             [
                 PREFLIGHT_OP,
                 "release-025_rw",
-                "candidate-026_rw",
+                "workspace_rw",
                 "release-025_checkpoint",
                 "release-025_warm_replay",
-                "candidate-026_checkpoint",
-                "candidate-026_warm_replay",
+                "workspace_checkpoint",
+                "workspace_warm_replay",
                 "release-025_dirty_restart",
-                "candidate-026_dirty_restart",
+                "workspace_dirty_restart",
                 FINAL_OP,
             ]
         );

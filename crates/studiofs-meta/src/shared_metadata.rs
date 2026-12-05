@@ -28,6 +28,8 @@
 //!   [`crate::janitor::JanitorMetadataSession`] and share the same
 //!   [`MaintenanceFence`](crate::shared_metadata::MaintenanceFence) contract.
 
+/// Backend-neutral administration port for the CLI admin commands (SFS-1039).
+pub mod admin;
 /// Backend-primitive capability descriptor (`SharedBackendProfile`).
 pub mod capabilities;
 /// Backend-neutral checkpoints, bootstrap selection, pruning, and volume policy (SFS-1036).

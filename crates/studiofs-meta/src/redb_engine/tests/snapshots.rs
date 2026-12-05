@@ -649,6 +649,7 @@ fn postgres_test_format_info() -> FormatInfo {
     format_info
 }
 
+use crate::shared_metadata::replication::local_state::{LOCAL_PG_VERSION_COUNTER, LOCAL_PG_NAMESPACE_VERSION_COUNTER, LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER};
 use crate::CheckpointDescriptorFailure;
 
 #[test]
@@ -666,18 +667,18 @@ fn initialize_discovered_postgres_checkpoint_persists_ready_local_state() {
 
     assert_eq!(target.get_attr(ROOT_INO).unwrap().kind, FileType::Directory);
     assert_eq!(
-        target.get_counter(crate::pg_engine::LOCAL_PG_VERSION_COUNTER).unwrap(),
+        target.get_counter(LOCAL_PG_VERSION_COUNTER).unwrap(),
         42
     );
     assert_eq!(
         target
-            .get_counter(crate::pg_engine::LOCAL_PG_NAMESPACE_VERSION_COUNTER)
+            .get_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER)
             .unwrap(),
         42
     );
     assert_eq!(
         target
-            .get_counter(crate::pg_engine::LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER)
+            .get_counter(LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER)
             .unwrap(),
         1
     );
@@ -805,7 +806,7 @@ fn initialize_discovered_postgres_checkpoint_rejects_unusable_format_and_version
 fn import_remote_snapshot_preserves_fresh_client_pending_marker() {
     let local = temp_engine();
     local
-        .set_counter(crate::pg_engine::LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, 1)
+        .set_counter(LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, 1)
         .unwrap();
 
     let source = temp_engine();
@@ -814,7 +815,7 @@ fn import_remote_snapshot_preserves_fresh_client_pending_marker() {
 
     assert_eq!(
         local
-            .get_counter(crate::pg_engine::LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER)
+            .get_counter(LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER)
             .unwrap(),
         1,
         "remote serving checkpoint import must retain the unresolved fresh-client gate"
@@ -842,7 +843,7 @@ fn import_remote_snapshot_preserving_local_state_keeps_local_overlay_and_event_l
     local.set_counter("pgClientSlotPlusOne", 8).unwrap();
     local
         .set_counter(
-            crate::pg_engine::LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER,
+            LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER,
             77,
         )
         .unwrap();
@@ -868,7 +869,7 @@ fn import_remote_snapshot_preserving_local_state_keeps_local_overlay_and_event_l
     source.set_counter("pgClientSlotPlusOne", 99).unwrap();
     source
         .set_counter(
-            crate::pg_engine::LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER,
+            LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER,
             99,
         )
         .unwrap();
@@ -902,7 +903,7 @@ fn import_remote_snapshot_preserving_local_state_keeps_local_overlay_and_event_l
     assert_eq!(local.get_counter("pgClientSlotPlusOne").unwrap(), 8);
     assert_eq!(
         local
-            .get_counter(crate::pg_engine::LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER)
+            .get_counter(LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER)
             .unwrap(),
         77
     );

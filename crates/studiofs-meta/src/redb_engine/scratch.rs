@@ -4814,6 +4814,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "postgres")]
     fn foreign_apply_preserves_local_authority_when_tracked_entry_was_locally_unlinked() {
         use crate::events::MetaEvent;
         use crate::pg_engine::{ScratchTestReplayInput, apply_decoded_batches_for_scratch_test};
@@ -5140,6 +5141,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "postgres")]
     fn replay_parent_rename_and_adr_0012_directory_merge_carry_and_reparent_scratch_children() {
         use crate::events::MetaEvent;
         use crate::pg_engine::{ScratchTestReplayInput, apply_decoded_batches_for_scratch_test};

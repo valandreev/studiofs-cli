@@ -1267,3 +1267,55 @@ mod tests {
         assert!(!is_process_running(pid));
     }
 }
+
+/// Detail text of a shared metadata admin failure without the generic
+/// `MetaError` category prefix, so CLI messages keep their pre-SFS-1039
+/// wording for failures. The adapter supplies redacted diagnostics.
+pub(crate) fn shared_admin_detail(error: &studiofs_meta::MetaError) -> String {
+    shared_admin_plain_detail(error).map_or_else(|| error.to_string(), str::to_owned)
+}
+
+fn shared_admin_plain_detail(error: &studiofs_meta::MetaError) -> Option<&str> {
+    match error {
+        studiofs_meta::MetaError::Storage(detail)
+        | studiofs_meta::MetaError::RemoteUnavailable(detail)
+        | studiofs_meta::MetaError::Timeout(detail) => Some(detail),
+        _ => None,
+    }
+}
+
+/// Converts a shared metadata admin failure into an operator error with
+/// [`shared_admin_detail`] wording. Typed errors other than plain storage,
+/// availability, and timeout text stay downcastable to `MetaError`.
+pub(crate) fn shared_admin_error(error: studiofs_meta::MetaError) -> anyhow::Error {
+    if let Some(detail) = shared_admin_plain_detail(&error) {
+        anyhow::Error::msg(detail.to_owned())
+    } else {
+        error.into()
+    }
+}
+
+#[cfg(test)]
+mod shared_admin_error_tests {
+    use super::*;
+
+    #[test]
+    fn shared_admin_error_keeps_one_operation_label() {
+        let error = shared_admin_error(studiofs_meta::MetaError::Storage(
+            "postgres health query failed: connection refused".to_owned(),
+        ));
+        assert_eq!(
+            error.to_string(),
+            "postgres health query failed: connection refused"
+        );
+    }
+
+    #[test]
+    fn shared_admin_error_keeps_typed_errors_downcastable() {
+        let error = shared_admin_error(studiofs_meta::MetaError::RedbDatabaseBusy);
+        assert!(matches!(
+            error.downcast_ref::<studiofs_meta::MetaError>(),
+            Some(studiofs_meta::MetaError::RedbDatabaseBusy)
+        ));
+    }
+}

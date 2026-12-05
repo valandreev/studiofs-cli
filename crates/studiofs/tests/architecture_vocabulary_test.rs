@@ -2642,3 +2642,135 @@ fn active_vfs_code_drops_legacy_handle_writer_data_plane() {
         hits.join("\n")
     );
 }
+
+/// Files compiled only under `cfg(test)`: each is declared solely from a
+/// `#[cfg(test)]` item of its parent module (see
+/// `test_only_cli_files_are_declared_only_under_cfg_test`).
+const TEST_ONLY_CLI_PATHS: [&str; 2] = [
+    "crates/studiofs/src/cli/pg_test_schema.rs",
+    "crates/studiofs/src/cli/janitor/tests/",
+];
+
+/// Production source files under `crates/studiofs/src`. Inline test code is
+/// removed later by `strip_cfg_test_items`; only files listed in
+/// `TEST_ONLY_CLI_PATHS` are skipped here.
+fn studiofs_production_sources() -> Vec<String> {
+    let root = repo_root().join("crates/studiofs/src");
+    let mut stack = vec![root];
+    let mut sources = Vec::new();
+    while let Some(current) = stack.pop() {
+        if current.is_dir() {
+            for entry in fs::read_dir(&current).expect("read studiofs source dir") {
+                stack.push(entry.expect("read studiofs source entry").path());
+            }
+            continue;
+        }
+        if current.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+            continue;
+        }
+        let relative = current
+            .strip_prefix(repo_root())
+            .unwrap_or(current.as_path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        if TEST_ONLY_CLI_PATHS
+            .iter()
+            .any(|test_only| relative == *test_only || relative.starts_with(test_only))
+        {
+            continue;
+        }
+        sources.push(relative);
+    }
+    sources.sort();
+    sources
+}
+
+#[test]
+fn test_only_cli_files_are_declared_only_under_cfg_test() {
+    // Each skipped file's `mod` declaration must disappear once cfg(test)
+    // items are stripped from its parent, proving it never builds in production.
+    for (parent, declaration, full_source_marker) in [
+        (
+            "crates/studiofs/src/cli/mod.rs",
+            "mod pg_test_schema;",
+            "mod pg_test_schema;",
+        ),
+        (
+            "crates/studiofs/src/cli/janitor.rs",
+            "mod adversarial",
+            "mod adversarial_live;",
+        ),
+    ] {
+        let source = read_workspace_file(parent);
+        assert!(
+            source.contains(full_source_marker),
+            "{parent} should still declare `{full_source_marker}`"
+        );
+        assert!(
+            !strip_cfg_test_items(&source).contains(declaration),
+            "{parent} must declare `{declaration}` only inside a #[cfg(test)] item"
+        );
+    }
+    let adversarial_live =
+        read_workspace_file("crates/studiofs/src/cli/janitor/tests/adversarial_live.rs");
+    assert!(
+        adversarial_live.contains("mod process;"),
+        "janitor/tests/adversarial_live/process.rs is reached only through the test module"
+    );
+}
+
+#[test]
+fn cli_production_code_has_no_postgres_driver_or_adapter_dependency() {
+    // SFS-1039: CLI admin commands reach shared metadata only through
+    // `studiofs_meta::shared_metadata::admin` and the lib.rs factories.
+    let terms = [
+        "tokio_postgres",
+        "pg_engine",
+        "connect_studiofs_postgres",
+        "ensure_studiofs_database",
+        "PgMetaEngine",
+        "PgSnapshotBackend",
+        "PgOpenOptions",
+        "pg_dsn",
+        "pg_transport",
+        "resolve_studiofs_pg_dsns",
+    ];
+    let sources = studiofs_production_sources();
+    assert!(
+        sources
+            .iter()
+            .any(|path| path.ends_with("cli/dump_load.rs")),
+        "the production source walk must include the CLI modules"
+    );
+    let hits: Vec<_> = sources
+        .iter()
+        .flat_map(|path| collect_term_hits_outside_test_modules(path, &terms))
+        .collect();
+    assert!(
+        hits.is_empty(),
+        "production CLI code must use backend-neutral studiofs-meta admin ports:\n{}",
+        hits.join("\n")
+    );
+}
+
+#[test]
+fn studiofs_binary_keeps_postgres_driver_out_of_production_dependencies() {
+    let manifest = read_workspace_file("crates/studiofs/Cargo.toml");
+    let parsed: toml::Value = toml::from_str(&manifest).expect("parse studiofs manifest");
+    let production = parsed
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .expect("studiofs has production dependencies");
+    assert!(
+        !production.contains_key("tokio-postgres"),
+        "tokio-postgres must stay a dev-dependency of the studiofs binary (SFS-1039)"
+    );
+    let targets = parsed.get("target").and_then(toml::Value::as_table);
+    for (target, table) in targets.into_iter().flatten() {
+        let deps = table.get("dependencies").and_then(toml::Value::as_table);
+        assert!(
+            !deps.is_some_and(|deps| deps.contains_key("tokio-postgres")),
+            "target {target} must not add tokio-postgres as a production dependency"
+        );
+    }
+}

@@ -14,7 +14,9 @@ Persisted-format boundaries and the 0.2.5 forward-compatibility policy live in
 
 The backend-neutral shared metadata protocol and capability contracts live in
 [shared-metadata-protocol.md](./architecture/shared-metadata-protocol.md) and
-[ADR 0019](./adr/0019-backend-neutral-shared-metadata-protocol.md).
+[ADR 0019](./adr/0019-backend-neutral-shared-metadata-protocol.md). The files a
+future non-PostgreSQL backend must implement, with a layering diagram, are
+listed in [backend-adapter-guide.md](./architecture/backend-adapter-guide.md).
 
 ## System Design
 

@@ -1497,9 +1497,9 @@ mod payload_objects;
 mod recovery;
 mod replication;
 pub(crate) use replication::ReplayLocalJournal;
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres"))]
 pub(crate) use replication::take_pending_serving_replays;
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres"))]
 pub(crate) use tests::take_case_fallback_merged_scans;
 #[cfg(test)]
 impl RedbMetaEngine {

@@ -2,9 +2,9 @@
 
 use clap::Args;
 use std::path::Path;
+use studiofs_meta::shared_metadata::admin::SharedAdminError;
 use studiofs_meta::{
-    FormatInfo, RedbMetaEngine, connect_studiofs_postgres,
-    decode_format_info as decode_persisted_format_info, ensure_studiofs_database,
+    FormatInfo, RedbMetaEngine, decode_format_info as decode_persisted_format_info,
 };
 use thiserror::Error;
 
@@ -61,41 +61,20 @@ struct DiscoveredState {
     format_info: FormatInfo,
 }
 
-const FETCH_REMOTE_VOLUME_ID_QUERY: &str = r#"
-    SELECT v.vol
-    FROM volumes v
-    INNER JOIN metadata_state ms ON ms.vol = v.vol
-    WHERE v.name = $1
-    ORDER BY v.vol DESC
-    LIMIT 1
-    "#;
-
 fn load_remote_discovery_state(name: &str, meta_dsn: &str) -> DiscoveryResult<DiscoveredState> {
     let (postgres_dsn, descriptor) = crate::runtime_bridge::block_on(async move {
-        let postgres_dsn = ensure_studiofs_database(meta_dsn).await?.metadata_dsn;
-        let (mut client, connection) = connect_studiofs_postgres(&postgres_dsn).await?;
-        let conn_task = tokio::spawn(connection);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let tx = client
-                .build_transaction()
-                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-                .read_only(true)
-                .start()
-                .await
-                .map_err(discovery_query_error)?;
-            let volume_id = fetch_remote_volume_id(name, &tx).await?;
-            let descriptor =
-                studiofs_meta::pg_engine::read_compatible_checkpoint(&tx, volume_id).await?;
-            studiofs_meta::pg_engine::validate_checkpoint_replay(&tx, &descriptor).await?;
-            tx.commit().await.map_err(discovery_query_error)?;
-            Ok::<_, DiscoveryError>(descriptor)
-        })
+        let connection = studiofs_meta::connect_shared_metadata_admin(meta_dsn).await?;
+        let postgres_dsn = connection.metadata_dsn;
+        let mut admin = connection.backend;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            admin.read_discovery_checkpoint(name),
+        )
         .await;
-        drop(client);
-        conn_task.abort();
-        let _ = conn_task.await;
-        let descriptor =
-            result.map_err(|_| DiscoveryError::Message("discovery timed out".into()))??;
+        admin.abort().await;
+        let descriptor = result
+            .map_err(|_| DiscoveryError::Message("discovery timed out".into()))?
+            .map_err(discovery_error)?;
         Ok::<_, DiscoveryError>((postgres_dsn, descriptor))
     })?;
     let mut format_info = decode_persisted_format_info(&descriptor.format_info_bytes)?;
@@ -112,27 +91,18 @@ fn load_remote_discovery_state(name: &str, meta_dsn: &str) -> DiscoveryResult<Di
     })
 }
 
-fn discovery_query_error(error: tokio_postgres::Error) -> DiscoveryError {
-    let code = error
-        .code()
-        .map_or("connection error", |state| state.code());
-    DiscoveryError::Message(format!("discover query failed ({code})"))
-}
-
-async fn fetch_remote_volume_id(
-    name: &str,
-    tx: &tokio_postgres::Transaction<'_>,
-) -> DiscoveryResult<i64> {
-    let row = tx
-        .query_opt(FETCH_REMOTE_VOLUME_ID_QUERY, &[&name])
-        .await
-        .map_err(discovery_query_error)?;
-    let row = row.ok_or_else(|| {
-        DiscoveryError::Message(format!(
+fn discovery_error(error: SharedAdminError) -> DiscoveryError {
+    match error {
+        SharedAdminError::Operation(failure) => DiscoveryError::Message(format!(
+            "discover query failed ({})",
+            failure.code.as_deref().unwrap_or("connection error")
+        )),
+        SharedAdminError::VolumeNameNotFound { name } => DiscoveryError::Message(format!(
             "volume '{name}' not found or not initialized in metadata_state (run init + first sync)"
-        ))
-    })?;
-    row.try_get("vol").map_err(discovery_query_error)
+        )),
+        SharedAdminError::Meta(error) => DiscoveryError::Meta(error),
+        other => DiscoveryError::Message(other.to_string()),
+    }
 }
 
 fn install_staged_database(staged_db_path: &Path, active_db_path: &Path) -> DiscoveryResult<()> {
@@ -284,12 +254,6 @@ mod tests {
             }
             other => panic!("expected Discover, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn discover_volume_query_requires_metadata_state() {
-        assert!(FETCH_REMOTE_VOLUME_ID_QUERY.contains("INNER JOIN metadata_state"));
-        assert!(FETCH_REMOTE_VOLUME_ID_QUERY.contains("ms.vol = v.vol"));
     }
 
     fn test_discovered_state(serving_checkpoint: Vec<u8>) -> DiscoveredState {

@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
 /// Default maximum number of PostgreSQL command connections per client.
-pub const DEFAULT_PG_POOL_SIZE: usize = 4;
+pub use crate::DEFAULT_PG_POOL_SIZE;
 
 const PG_POOL_SIZE_ENV_VAR: &str = "STUDIOFS_PG_POOL_SIZE";
 const PG_SYNC_MAX_BATCHES_PER_PAGE_ENV_VAR: &str = "STUDIOFS_PG_SYNC_MAX_BATCHES_PER_PAGE";
@@ -125,8 +125,7 @@ use crate::shared_metadata::replication::local_state::{
 pub(crate) use crate::shared_metadata::replication::local_state::{
     LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, LOCAL_PG_NAMESPACE_VERSION_COUNTER,
     LOCAL_PG_PUBLICATION_FENCE_COUNTER, LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER,
-    LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER, is_local_pg_snapshot_state_counter,
-    local_graph_survives_unclean_shutdown,
+    LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER,
 };
 pub use crate::shared_metadata::replication::local_state::{
     LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER, LOCAL_PG_VERSION_COUNTER,
@@ -408,6 +407,9 @@ impl Default for PgOpenOptions {
 
 #[path = "pg_engine/acl_projection.rs"]
 mod acl_projection;
+/// PostgreSQL implementation of the CLI administration port (SFS-1039).
+#[path = "pg_engine/admin.rs"]
+mod admin;
 #[path = "pg_engine/checkpoint_coordinator.rs"]
 mod checkpoint_coordinator;
 #[path = "pg_engine/checkpoint_freshness.rs"]
@@ -476,6 +478,7 @@ mod sql;
 mod startup_schema;
 mod volume_protocol;
 mod volume_settings;
+pub(crate) use admin::PgMetadataAdminBackend;
 pub use client_sessions::{PublicationSession, read_client_sessions};
 pub use format_upgrade::{upgrade_shared_format5, upgrade_shared_format6};
 use janitor::PgJanitorLock;
@@ -1900,55 +1903,6 @@ pub(crate) fn apply_decoded_batches_for_scratch_test(
             initial_overlay,
         },
     )?;
-    Ok(())
-}
-
-pub(crate) fn project_local_events_for_replay_inner(
-    events: &[crate::events::MetaEvent],
-) -> Vec<crate::events::MetaEvent> {
-    RemoteApplyCoordinator::project_local_batch(events).events
-}
-
-pub(crate) fn replay_ordered_batches_with_adr_0012_inner(
-    local: &RedbMetaEngine,
-    batches: Vec<(i64, Vec<crate::events::MetaEvent>, bool)>,
-    last_seq: i64,
-    flushed_event_seq: u64,
-    next_event_seq: u64,
-) -> MetaResult<()> {
-    let pending_events = if next_event_seq > flushed_event_seq {
-        local.read_events_range(flushed_event_seq, next_event_seq)?
-    } else {
-        Vec::new()
-    };
-    let initial_overlay = RemoteApplyCoordinator::overlay_conflicts_for_events(&pending_events);
-    let decoded = batches
-        .into_iter()
-        .map(
-            |(batch_version, events, is_self_batch)| remote_apply::DecodedReplayBatch {
-                batch_version,
-                events,
-                is_self_batch,
-            },
-        )
-        .collect();
-    let outcome = RemoteApplyCoordinator::new(local).apply_decoded_batches(
-        decoded,
-        None,
-        remote_apply::RemoteReplayApplyContext {
-            last_seq,
-            current_namespace_version: last_seq,
-            flushed_event_seq,
-            next_event_seq,
-            initial_overlay,
-        },
-    )?;
-    if let Some(acked_seq) = outcome.flushed_event_seq {
-        local.set_counter(
-            crate::schema::counters::LOCAL_PG_FLUSHED_EVENT_SEQ,
-            acked_seq,
-        )?;
-    }
     Ok(())
 }
 

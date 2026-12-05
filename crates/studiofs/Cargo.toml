@@ -29,7 +29,6 @@ studiofs-vfs.workspace = true
 clap.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-tokio-postgres.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
@@ -84,6 +83,9 @@ studiofs-linux-fuse.workspace = true
 tray-icon = { version = "0.26.1", default-features = false, features = ["ksni"] }
 
 [dev-dependencies]
+# PostgreSQL fixtures only: production CLI code reaches shared metadata through
+# `studiofs_meta::shared_metadata::admin` (SFS-1039).
+tokio-postgres.workspace = true
 dotenvy.workspace = true
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full"] }

@@ -134,6 +134,8 @@
 
 ### 3.1 Direct `tokio_postgres` / `pg_engine` Usage in `crates/studiofs/src/cli/**`
 
+> **Resolved in SFS-1039.** CLI production code no longer uses `tokio_postgres` or `pg_engine`; the commands below call `studiofs_meta::shared_metadata::admin::SharedMetadataAdminBackend` (PostgreSQL implementation: `crates/studiofs-meta/src/pg_engine/admin.rs`), and `tokio-postgres` is only a dev-dependency of `crates/studiofs`. The table records the SFS-1033 baseline. See [backend-adapter-guide.md](./backend-adapter-guide.md).
+
 | File | Scope | Verified Call Sites | Operations Performed |
 | --- | --- | --- | --- |
 | `crates/studiofs/src/cli/init.rs` | Prod + tests | `init.rs:16,20,30,34-39` (`with_postgres_client`), `319,323,368,416,421,453,478,481,525,641` | Shared `with_postgres_client` helper; `ensure_studiofs_database`; `pg_advisory_xact_lock(SCHEMA_ADVISORY_LOCK)`; `ensure_studiofs_pg_schema`; `INSERT INTO volume_crypto_keys`; `insert_initial_volume_protocol`; `PublicationSession`; `INSERT INTO metadata_state`; `set_shared_initial_volume_settings`. |

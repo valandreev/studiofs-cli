@@ -7,6 +7,7 @@ use crate::schema::{
     InodeAttr, InodeLifecycleRecord, InodeLifecycleState, MetadataConfig, ROOT_INO,
     RenameAtomicResult,
 };
+use crate::shared_metadata::replication::remote_apply::{self, RemoteApplyCoordinator};
 use crate::{
     MetaError, MetaFormat, MetaFsOps, MetaInodes, MetaNamespace, MetaPayloadObjects, MetaRecovery,
     MetaResult, RedbMetaEngine,
@@ -858,27 +859,55 @@ impl ContractTempDir {
     }
 }
 
-/// Project local journal events through the production PostgreSQL batch projection rules.
-pub fn project_local_events_for_replay(events: &[crate::MetaEvent]) -> Vec<crate::MetaEvent> {
-    crate::pg_engine::project_local_events_for_replay_inner(events)
+/// Project local journal events through the shared batch projection rules.
+pub fn project_local_events_for_replay(
+    events: &[crate::events::MetaEvent],
+) -> Vec<crate::events::MetaEvent> {
+    RemoteApplyCoordinator::project_local_batch(events).events
 }
 
-/// Replay ordered `(batch_version, events, is_self_batch)` batches through ADR 0012
-/// canonicalization and serving-state reconciliation on a local `RedbMetaEngine`.
+/// Replay ordered batches through ADR 0012 canonicalization and serving-state reconciliation.
 pub fn replay_ordered_batches_with_adr_0012(
     local: &RedbMetaEngine,
-    batches: Vec<(i64, Vec<crate::MetaEvent>, bool)>,
+    batches: Vec<(i64, Vec<crate::events::MetaEvent>, bool)>,
     last_seq: i64,
     flushed_event_seq: u64,
     next_event_seq: u64,
 ) -> MetaResult<()> {
-    crate::pg_engine::replay_ordered_batches_with_adr_0012_inner(
-        local,
-        batches,
-        last_seq,
-        flushed_event_seq,
-        next_event_seq,
-    )
+    let pending_events = if next_event_seq > flushed_event_seq {
+        local.read_events_range(flushed_event_seq, next_event_seq)?
+    } else {
+        Vec::new()
+    };
+    let initial_overlay = RemoteApplyCoordinator::overlay_conflicts_for_events(&pending_events);
+    let decoded = batches
+        .into_iter()
+        .map(
+            |(batch_version, events, is_self_batch)| remote_apply::DecodedReplayBatch {
+                batch_version,
+                events,
+                is_self_batch,
+            },
+        )
+        .collect();
+    let outcome = RemoteApplyCoordinator::new(local).apply_decoded_batches(
+        decoded,
+        None,
+        remote_apply::RemoteReplayApplyContext {
+            last_seq,
+            current_namespace_version: last_seq,
+            flushed_event_seq,
+            next_event_seq,
+            initial_overlay,
+        },
+    )?;
+    if let Some(acked_seq) = outcome.flushed_event_seq {
+        local.set_counter(
+            crate::schema::counters::LOCAL_PG_FLUSHED_EVENT_SEQ,
+            acked_seq,
+        )?;
+    }
+    Ok(())
 }
 
 fn sanitize_label(label: &str) -> String {
@@ -954,7 +983,11 @@ mod tests {
                 "local recovery snapshot must not contain removed field {forbidden}"
             );
         }
+    }
 
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn snapshot_v2_postgres_schema_preserves_replay_ranges() {
         let ddl = crate::pg_engine::schema::studiofs_pg_schema_sql();
         assert!(ddl.contains("CREATE TABLE IF NOT EXISTS snapshot_source_checkpoints"));
         assert!(ddl.contains("checkpoint_version BIGINT"));

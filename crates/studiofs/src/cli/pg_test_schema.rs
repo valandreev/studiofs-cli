@@ -49,15 +49,32 @@ fn schema_dsn(base_dsn: &str, name: &str) -> anyhow::Result<String> {
     }
 }
 
+/// Test-only PostgreSQL client helper; production CLI code goes through
+/// `studiofs_meta::shared_metadata::admin` instead.
+async fn with_postgres_client<T, F, Fut>(dsn: &str, f: F) -> anyhow::Result<T>
+where
+    F: FnOnce(tokio_postgres::Client) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let (client, connection) = studiofs_meta::connect_studiofs_postgres(dsn).await?;
+    let conn_task = tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            tracing::warn!("postgres connection task ended: {error}");
+        }
+    });
+
+    let result = f(client).await;
+    conn_task.abort();
+    let _ = conn_task.await;
+    result
+}
+
 fn execute(dsn: &str, sql: &str) -> anyhow::Result<()> {
-    crate::runtime_bridge::block_on(super::init::with_postgres_client(
-        dsn,
-        |client| async move {
-            client.batch_execute("SET lock_timeout = '5s'").await?;
-            client.batch_execute(sql).await?;
-            Ok(())
-        },
-    ))
+    crate::runtime_bridge::block_on(with_postgres_client(dsn, |client| async move {
+        client.batch_execute("SET lock_timeout = '5s'").await?;
+        client.batch_execute(sql).await?;
+        Ok(())
+    }))
 }
 
 #[test]

@@ -324,7 +324,7 @@ impl RedbMetaEngine {
                 let unpublished_events = local_event_end.saturating_sub(durable_cursor);
                 let version = Self::read_counter_from_read_txn(
                     txn,
-                    crate::pg_engine::LOCAL_PG_VERSION_COUNTER,
+                    crate::shared_metadata::replication::local_state::LOCAL_PG_VERSION_COUNTER,
                 )?;
                 crate::volume_protocol::CutoverLocalState {
                     unpublished_events,

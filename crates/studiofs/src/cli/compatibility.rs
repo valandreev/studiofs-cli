@@ -14,17 +14,13 @@ use studiofs_meta::compat::{
     CheckpointDescriptor, ClientCapabilities, Compatibility, CompatibilityDecision, Operation,
     ReasonCode, VolumeRequirements,
 };
-use studiofs_meta::pg_engine::migrations::{
-    Migration, RecordedComponent, registered_schema_status,
-};
-use studiofs_meta::pg_engine::{collect_cutover_shared_state, read_client_sessions};
 use studiofs_meta::schema::{CURRENT_FORMAT_VERSION, FormatInfo, MetadataBackend};
+use studiofs_meta::shared_metadata::admin::{SchemaComponentRecord, SharedMetadataAdminBackend};
 use studiofs_meta::version::{LOCAL_METADATA_LAYOUT, SHARED_WRITE_REQUIREMENT};
 use studiofs_meta::volume_protocol::{
     CutoverLocalState, ProtocolRejection, VolumeProtocol, missing_capabilities_for_session,
 };
 use studiofs_meta::{MetaError, RedbMetaEngine};
-use tokio_postgres::GenericClient;
 
 const SESSION_ACTION: &str = "upgrade or unmount that client";
 const UNPUBLISHED_ACTION: &str = "do not reinitialize or clear this cache; mount it with a compatible release so it publishes, or keep it until upgraded";
@@ -64,8 +60,9 @@ pub(crate) enum SharedPolicy {
 
 /// Shared PostgreSQL facts from one bounded block.
 pub(crate) struct SharedFacts {
-    pub(crate) recorded: Vec<RecordedComponent>,
-    pub(crate) pending: Vec<Migration>,
+    pub(crate) recorded: Vec<SchemaComponentRecord>,
+    /// Display names of the schema migration steps an upgrade would apply.
+    pub(crate) pending: Vec<String>,
     /// A schema component newer than this binary maintains; versions only.
     pub(crate) schema_newer: Option<String>,
     /// `None` when the volume has no shared row.
@@ -96,40 +93,32 @@ pub(crate) fn read_local_facts(path: &Path) -> anyhow::Result<LocalFacts> {
 }
 
 /// Reads the shared side of the report. `repair_schema` matches `upgrade --repair-schema`.
-pub(crate) async fn read_shared_facts<C: GenericClient + Sync>(
-    client: &C,
+pub(crate) async fn read_shared_facts(
+    admin: &mut dyn SharedMetadataAdminBackend,
     volume: i64,
     repair_schema: bool,
 ) -> anyhow::Result<SharedFacts> {
-    let (recorded, pending, schema_newer) =
-        match registered_schema_status(client, repair_schema).await {
-            Ok((recorded, pending)) => (recorded, pending, None),
-            Err(MetaError::UpgradeRequired { reason }) => {
-                (Vec::new(), Vec::new(), Some(reason.to_string()))
-            }
-            Err(error) => return Err(error.into()),
-        };
+    let (recorded, pending, schema_newer) = match admin.schema_status(repair_schema).await {
+        Ok(status) => (status.recorded, status.pending, None),
+        Err(MetaError::UpgradeRequired { reason }) => {
+            (Vec::new(), Vec::new(), Some(reason.to_string()))
+        }
+        Err(error) => return Err(error.into()),
+    };
     // Backend error text may echo connection data; keep only the operation.
-    let row = client
-        .query_opt(
-            "SELECT metadata_format_version, version FROM metadata_state WHERE vol=$1",
-            &[&volume],
-        )
+    let head = admin
+        .read_volume_head(volume)
         .await
         .map_err(|_| anyhow!("reading the shared volume format failed"))?;
-    let (shared_format, remote_head) = match row {
-        Some(row) => (
-            row.get::<_, Option<i16>>(0)
-                .and_then(|format| u16::try_from(format).ok()),
-            Some(row.get::<_, i64>(1)),
-        ),
+    let (shared_format, remote_head) = match head {
+        Some(head) => (head.format, Some(head.head_version)),
         None => (None, None),
     };
     let schema_ready = pending.is_empty() && schema_newer.is_none();
     let policy = if !schema_ready || shared_format != Some(CURRENT_FORMAT_VERSION) {
         SharedPolicy::NotRead
     } else {
-        match collect_cutover_shared_state(client, volume).await {
+        match admin.collect_cutover_shared_state(volume).await {
             Ok((policy, state)) => SharedPolicy::Read {
                 policy,
                 checkpoints: state.available_checkpoints,
@@ -142,7 +131,7 @@ pub(crate) async fn read_shared_facts<C: GenericClient + Sync>(
         }
     };
     let sessions = if schema_ready {
-        read_client_sessions(client, volume).await.ok()
+        admin.read_client_sessions(volume).await.ok()
     } else {
         None
     };
@@ -499,18 +488,17 @@ impl CompatibilityArgs {
         let runtime = tokio::runtime::Runtime::new()?;
         let report = runtime
             .block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(45),
-                    super::init::with_postgres_client(&pg.url, |client| async move {
-                        let shared = read_shared_facts(&client, pg.volume_id, false).await?;
-                        Ok(format_report(
-                            &ClientCapabilities::for_backend(local.format.metadata.backend),
-                            env!("STUDIOFS_BUILD_VERSION"),
-                            local,
-                            &shared,
-                        ))
-                    }),
-                )
+                tokio::time::timeout(Duration::from_secs(45), async {
+                    let mut admin = studiofs_meta::open_shared_metadata_admin(&pg.url).await?;
+                    let shared = read_shared_facts(admin.as_mut(), pg.volume_id, false).await;
+                    admin.abort().await;
+                    Ok::<_, anyhow::Error>(format_report(
+                        &ClientCapabilities::for_backend(local.format.metadata.backend),
+                        env!("STUDIOFS_BUILD_VERSION"),
+                        local,
+                        &shared?,
+                    ))
+                })
                 .await
             })
             .context("Compatibility check timed out; nothing was changed")?
@@ -588,10 +576,9 @@ mod tests {
 
     fn healthy_shared() -> SharedFacts {
         SharedFacts {
-            recorded: vec![RecordedComponent {
+            recorded: vec![SchemaComponentRecord {
                 component: POSTGRES_PAYLOAD_GC_SCHEMA.name.to_owned(),
                 version: i32::from(POSTGRES_PAYLOAD_GC_SCHEMA.current),
-                checksum: None,
             }],
             pending: Vec::new(),
             schema_newer: None,

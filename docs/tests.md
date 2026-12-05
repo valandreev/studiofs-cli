@@ -480,23 +480,25 @@ or Windows signal-delivery acceptance. See the living
 [SFS-978 plan](exec-plans/SFS-978-adversarial-janitor.md) for exact verified
 coverage and outstanding platform gates.
 
-### SFS-1142 Released 0.2.5 and Workspace 0.2.6 Matrix
+### SFS-1142 Published 0.2.5 and Workspace Release Matrix
 
 Run the same registered scenario in its released-client mode with Python 3.11+
 and a native host with Docker Compose and a supported mount driver.
 
 ```sh
-python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs-1142-matrix --retain always
+python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --run-id sfs-1142-matrix --retain always
 ```
 
 The wrapper verifies the host's published v0.2.5 archive by SHA-256 and
-builds the 0.2.6 candidate with `--locked` as the workspace debug build
-(`target/debug/studiofs`) from a clean commit; the report fails validation
-for a dirty tree. All non-dev `redb` dependencies of the workspace must
-resolve to one 5.x version. Release-profile and packaged-artifact
-verification is covered by SFS-1144, SFS-1145 and SFS-1146, not by this
-matrix. The 0.2.5 client creates and populates the shared volume in the same
-run before 0.2.6 joins. Each mount uses its own cache and metadata database.
+builds the current workspace debug client (`target/debug/studiofs`) with
+`--locked` from a clean commit. The candidate's `client_release` must match
+`[workspace.package].version` in the root `Cargo.toml` and be a 0.2.x release
+newer than 0.2.5. The provenance records the expected release. The report
+rejects dirty and synthetic builds. All non-dev `redb` dependencies of the
+workspace must resolve to one 5.x version. `--mixed-025-026` remains an
+alias. SFS-1144, SFS-1145 and SFS-1146 cover release profiles and packaged
+artifacts. The 0.2.5 client creates and populates the shared volume before
+the workspace client joins. Each mount uses its own cache and metadata database.
 Both clients must pass
 `compatibility` and `upgrade --dry-run` before the first candidate mount
 and after final convergence.
@@ -1210,7 +1212,7 @@ cargo test --locked -p studiofs-e2e --lib large_history_fixture::
 The baseline filter includes `baseline_serving_checkpoint_reencodes_byte_for_byte`
 and `baseline_local_postcard_values_reencode_byte_for_byte`. The focused checks
 use immutable fixtures and include truncated-input rejection. Run the
-[mixed-release matrix](#sfs-1142-released-025-and-workspace-026-matrix) with
+[mixed-release matrix](#sfs-1142-published-025-and-workspace-release-matrix) with
 the candidate build to verify native interoperability.
 
 ### SFS-971 CLI Janitor Budget Regressions
@@ -1308,6 +1310,133 @@ refuses default bodies on port trait methods.
 cargo test -p studiofs-meta --lib shared_metadata
 cargo test -p studiofs-meta --lib compat::
 ```
+
+### SFS-1039 Shared Metadata Adapter Boundaries
+
+These source and manifest checks run without external services.
+
+- `shared_and_domain_modules_have_no_postgres_dependencies` checks shared,
+  domain, and local-engine production source for driver and adapter references.
+  `boundary_scan_helpers_match_words_and_skip_only_inline_test_modules` checks
+  identifier boundaries and visibility or whitespace variants of inline test
+  modules. `boundary_scan_checks_production_after_inline_tests` verifies that
+  the scan resumes after the inline module.
+- `cli_production_code_has_no_postgres_driver_or_adapter_dependency` scans
+  CLI production sources. `studiofs_binary_keeps_postgres_driver_out_of_production_dependencies`
+  checks the CLI manifest. `test_only_cli_files_are_declared_only_under_cfg_test`
+  verifies the source walk's exclusions are test-only.
+
+```bash
+cargo test -p studiofs-meta --test pg_engine_test_layout
+cargo check -p studiofs-meta --no-default-features --all-targets --locked
+cargo test -p studiofs --test architecture_vocabulary_test
+```
+
+### SFS-1039 PostgreSQL no-regression gate (macOS)
+
+The tested source was `f7b2e430955caeefcbc7cd597111cb97d934e48f`. The baseline
+was `3911558b7a9269f80633d50c272e0f733c63ff3c`. These December 5–6 runs
+used clean builds on arm64 macOS 27.2.1 with macFUSE, OrbStack Compose (PostgreSQL 18, RustFS
+and Toxiproxy), and an external APFS volume for the client roots and mounts.
+The runner provisioned disposable services and volumes.
+
+```bash
+export GITHUB_SHA="$(git rev-parse HEAD)"
+cargo build --release --locked -p studiofs -p studiofs-e2e
+git worktree add --detach target/sfs1039-main-final 3911558b
+(cd target/sfs1039-main-final && GITHUB_SHA="$(git rev-parse HEAD)" CARGO_TARGET_DIR=.. cargo build --release --locked -p studiofs -p studiofs-e2e)
+# Save each build's binaries before reusing target/release.
+# The historical bench script expects studiofs-0.2.5 (main) and studiofs-0.2.6 (candidate).
+# Record versions and SHA-256 hashes for both copies before running.
+runner=target/sfs1039-final/bin/studiofs-e2e
+bin=target/sfs1039-final/bin/studiofs-0.2.6
+export STUDIOFS_E2E_MOUNT_ROOT="$PWD/target/sfs1039-final/mounts"
+mkdir -p "$STUDIOFS_E2E_MOUNT_ROOT" "$PWD/target/sfs1039-final/encrypted-mounts"
+"$runner" list
+STUDIOFS_E2E_COMPOSE_FILE="$PWD/target/sfs1039-stmt-compose.e2e.yml" python3 tools/test_successor/run_compat_matrix.py --run-id sfs1039-forward-final --retain always --port-range 36200-36219
+python3 -B tools/test_successor/check_publication_statements.py target/e2e-runs/sfs1039-forward-final/artifacts/docker/compose.log
+python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --run-id sfs1039-mixed-final --retain always --port-range 36300-36319
+"$runner" run --scenario basic-multi-client-smoke,mounted-client-crash-restart-recovery,mounted-crash-before-write-acceptance,mounted-crash-after-partial-write-acceptance,mounted-crash-after-full-write-acceptance,mounted-stale-remount-cold-discover-catchup-convergence,mounted-cache-scrub,mounted-scratch-durability --studiofs-bin "$bin" --infra compose --retain always --run-id sfs1039-macos-e2e-final
+"$runner" run --scenario postgres-outage-multi-client-recovery,rustfs-outage-multi-client-recovery,janitor-postgres-restart-recovery,snapshot-materializer-takeover --studiofs-bin "$bin" --infra compose --retain always --run-id sfs1039-outage-final
+"$runner" run --scenario snapshot-manual-recovery --studiofs-bin "$bin" --infra compose --retain always --run-id sfs1039-snapshot-final
+"$runner" run --scenario mounted-macos-mmap-exec --studiofs-bin "$bin" --infra compose --retain always --run-id sfs1039-macos-smoke-final
+"$runner" run --scenario janitor-live-benchmark --studiofs-bin "$bin" --infra compose --retain always --run-id sfs1039-janitor-final
+STUDIOFS_E2E_MOUNT_ROOT="$PWD/target/sfs1039-final/encrypted-mounts" "$runner" run --scenario mounted-compression --studiofs-bin "$bin" --infra compose --retain always --port-range 40539-40555 --run-id sfs1039-encrypted-mount-final
+```
+
+| Gate | Result | Run ID |
+|---|---|---|
+| SFS-1019 forward matrix | 8/8. Exactly 14 statements in each comparable publication batch, two in the 0.2.4 marker group and one in the 0.2.5 marker group | `sfs1039-forward-final` |
+| SFS-1142 published 0.2.5 ↔ workspace 0.2.7 | 4/4 | `sfs1039-mixed-final` |
+| Multi-client mount, crash recovery, cold discover, cache scrub and scratch durability | 8/8 | `sfs1039-macos-e2e-final` |
+| PostgreSQL and RustFS outages, janitor restart recovery and snapshot materializer takeover | 4/4 | `sfs1039-outage-final` |
+| Snapshot v2 create, list, mount and recover | 1/1 | `sfs1039-snapshot-final` |
+| macFUSE mapping and execution | 1/1 | `sfs1039-macos-smoke-final` |
+| Janitor CLI | 1/1. Deleted all 500 orphans. Zero referenced or foreground objects missing | `sfs1039-janitor-final` |
+| SFEC mount | 1/1. Authenticated four remote objects and verified cold peer reads | `sfs1039-encrypted-mount-final` |
+| SFS-357 encryption checks | 50 passed across 16 focused commands with local RustFS | `sfs1039-encryption-final` |
+
+Mounted reports are under `target/e2e-runs/<run-id>/report.json`. The focused
+[SFS-357 commands](local-first-validation-matrix.md#sfs-357-final-encrypted-at-rest-acceptance-gate)
+and teardown logs are under `target/sfs1039-final/encryption/`. The fixture
+generator, workspace-wide sweeps, Linux FUSE and Windows WinFSP were outside
+this macOS gate.
+
+#### Performance
+
+The release comparison used four rounds of
+`tools/release/sfs1144_mounted_bench.py` with three pairs per round. Rounds
+`b` and `d` swapped the historical binary filenames to balance run order.
+Each trial created a fresh volume with the same Compose settings and destroyed
+it after unmounting. All 24 trials observed activity during upload and drained
+to idle. All 48 residual-handle checks passed.
+
+The first two columns report the median of the trial percentiles in
+milliseconds. Within each cell, values are p50 / p95 / p99. The Δ column uses
+the median of the 12 paired percentage changes and a pointwise 95% interval
+from 20,000 bootstrap resamples stratified by run order.
+
+| Phase | Main ms | Candidate ms | Paired median Δ (95% CI) |
+|---|---:|---:|---:|
+| Stat | 0.0549 / 0.0622 / 0.0689 | 0.0551 / 0.0631 / 0.071 | +0.5% [-0.2, +1.1] / +1.7% [-3.2, +3.9] / +6.0% [-2.2, +8.7] |
+| Small-file write | 40.6 / 149 / 216 | 40.9 / 150 / 217 | +1.9% [-1.1, +3.4] / +1.1% [-0.8, +3.2] / +0.6% [-3.9, +3.2] |
+| Medium-file write | 42 / 131 / 193 | 42 / 136 / 174 | -0.4% [-7.4, +4.6] / +9.2% [+2.1, +19.3] / -16.4% [-30.7, +6.8] |
+| Large-file write | 3.75e+03 / 3.75e+03 / 3.75e+03 | 3.75e+03 / 3.75e+03 / 3.75e+03 | +0.3% [-1.7, +1.6] / +0.3% [-1.7, +1.6] / +0.3% [-1.7, +1.6] |
+| Read during upload | 3.59 / 12.9 / 15.7 | 3.55 / 12.9 / 15.7 | -0.4% [-2.0, +1.0] / +0.8% [-4.1, +3.1] / +0.4% [-1.1, +2.0] |
+| First read | 3 / 3.68 / 4.13 | 3.01 / 3.69 / 4.18 | +0.5% [-2.0, +1.1] / +1.5% [-3.7, +2.7] / +0.3% [-7.9, +4.7] |
+| Hot read | 2.96 / 3.65 / 4.06 | 3.01 / 3.66 / 3.94 | +0.8% [-1.1, +2.7] / +1.0% [-3.0, +95.9] / -0.1% [-7.9, +90.7] |
+| Pseudo-random read | 3.19 / 3.77 / 4.72 | 3.31 / 3.82 / 4.62 | +0.6% [-14.7, +18.8] / +1.9% [-39.9, +8.4] / +2.2% [-44.7, +112.4] |
+| Sequential medium read | 3.55 / 3.81 / 4.05 | 3.58 / 3.87 / 4.09 | +0.4% [-0.7, +0.9] / +2.2% [-1.2, +4.3] / -0.2% [-1.6, +4.4] |
+| Large-file hot read | 2.91e+03 / 2.91e+03 / 2.91e+03 | 3.25e+03 / 3.25e+03 / 3.25e+03 | -2.5% [-58.2, +971.9] / -2.5% [-58.1, +982.8] / -2.5% [-58.1, +982.8] |
+
+No mounted percentile met the significance threshold for a regression above
++5% in the one-sided paired sign tests with Holm adjustment across 30
+comparisons. The strict +5% ceiling remains unverified. Medium-file write p95
+had a +9.2% paired median with a 95% interval of +2.1% to +19.3% and unadjusted
+p = 0.194 against the +5% threshold. Its median was +16.6% when main ran first
+and −13.5% when the candidate ran first. Medium-file write p99 and
+pseudo-random read p99 both had intervals spanning +5%. These data leave
+material uncertainty about the tail latencies.
+
+The admin trials measured whole CLI processes and verified restored discovery
+from a fresh client root. All 16 trials passed with fresh source and restore
+schemas. The p95 and p99 values are descriptive at eight
+observations per build. The last column is the paired median elapsed-time
+change.
+
+| Command | Main ms (p50 / p95 / p99) | Candidate ms (p50 / p95 / p99) | Paired median Δ |
+|---|---:|---:|---:|
+| init | 166 / 190 / 197 | 166 / 204 / 219 | -0.5% |
+| discover | 51.3 / 58.9 / 60.9 | 49.8 / 54.2 / 54.4 | -3.9% |
+| dump | 85.2 / 89.3 / 90.3 | 81.2 / 87.1 / 88.1 | -1.7% |
+| load | 73.4 / 76.9 / 77.9 | 71.4 / 81.5 / 82.7 | -3.0% |
+| destroy | 64.2 / 69 / 69.6 | 62.9 / 65.5 / 66 | -0.9% |
+
+Mounted reports are under `target/sfs-1146/upgrade/sfs1039-bench-{a,b,c,d}-final/`,
+and admin results are under `target/sfs-1146/upgrade/sfs1039-admin-final/`.
+Launchers, binary hashes, paired data, and `cleanup.log` are in
+`target/sfs1039-final/`. The final inventory found zero run-owned containers,
+networks, volumes, mounts, and temporary worktrees.
 
 ### SFS-36 Snapshot Source Replay Regressions
 

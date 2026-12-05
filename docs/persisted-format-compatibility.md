@@ -262,7 +262,7 @@ Use separate local caches for concurrent mounts. For rollback on the same
 cache, stop its mount cleanly and follow the sequential rollback procedure
 above. Pending work belongs to its original cache until it publishes.
 
-The [SFS-1142 mounted matrix](tests.md#sfs-1142-released-025-and-workspace-026-matrix)
+The [SFS-1142 mounted matrix](tests.md#sfs-1142-published-025-and-workspace-release-matrix)
 runs both releases side by side on a volume that 0.2.5 creates and populates
 earlier in the same run. Each mount has its own cache. The matrix also mounts
 each release on a fresh cache that bootstraps from the other release's

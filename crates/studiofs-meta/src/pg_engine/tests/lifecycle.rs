@@ -1095,8 +1095,14 @@ fn test_pg_retained_seeded_authority_matches_publication() {
                 .iter()
                 .map(|(version, kind, payload)| (*version, kind.as_str(), payload.as_slice()))
                 .collect::<Vec<_>>();
-            super::retained::seed_retained_authority(&tx, volume_id, &checkpoint, cut, &events)
-                .await?;
+            super::retained::seed_retained_authority(
+                &tx,
+                volume_id,
+                &checkpoint,
+                cut,
+                &mut events.iter().copied(),
+            )
+            .await?;
             tx.commit()
                 .await
                 .map_err(|error| MetaError::Storage(error.to_string()))

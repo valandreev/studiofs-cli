@@ -8,6 +8,13 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(
+    not(feature = "postgres"),
+    allow(
+        dead_code,
+        reason = "Keep shared replication policies compiled without an adapter caller"
+    )
+)]
 
 pub(crate) mod allocator_state;
 
@@ -28,10 +35,13 @@ pub mod events;
 /// Metadata protection snapshots for standalone object cleanup.
 pub mod janitor;
 /// PostgreSQL DSN helpers for StudioFS metadata databases.
+#[cfg(feature = "postgres")]
 pub mod pg_dsn;
 /// PostgreSQL-backed metadata engine implementation.
+#[cfg(feature = "postgres")]
 pub mod pg_engine;
 /// TLS-aware PostgreSQL transport helpers.
+#[cfg(feature = "postgres")]
 pub mod pg_transport;
 /// Read-only metadata adapter used by immutable snapshot mounts.
 pub mod read_only;
@@ -84,17 +94,21 @@ pub use janitor::{
     JanitorMetadataError, JanitorMetadataSession, JanitorProtection, JanitorRemoteBackend,
     JanitorSweepCheckpoint, JanitorSweepScope, MAX_JANITOR_ELIGIBILITY_BATCH,
 };
+#[cfg(feature = "postgres")]
 pub use pg_dsn::{
     STUDIOFS_METADATA_DB, StudioPgDsns, ensure_studiofs_database, resolve_studiofs_pg_dsns,
 };
-pub use pg_engine::{
-    DEFAULT_PG_POOL_SIZE, LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER, PgMetaEngine, PgOpenOptions,
-    PgSnapshotBackend,
-};
+#[cfg(feature = "postgres")]
+pub use pg_engine::{PgMetaEngine, PgOpenOptions, PgSnapshotBackend};
+#[cfg(feature = "postgres")]
 pub use pg_transport::connect_studiofs_postgres;
 pub use read_only::ReadOnlyMetaEngine;
 pub use redb_engine::{RedbMetaEngine, layout::fold_dentry_name};
+pub use shared_metadata::replication::local_state::LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER;
 pub use types::*;
+
+/// Default number of PostgreSQL command connections per client.
+pub const DEFAULT_PG_POOL_SIZE: usize = 4;
 
 /// Errors preparing remote snapshot access for a local volume.
 #[derive(Debug, thiserror::Error)]
@@ -110,6 +124,7 @@ pub enum RemoteSnapshotAccessError {
     Backend(#[from] MetaError),
 }
 
+#[cfg(feature = "postgres")]
 fn snapshot_postgres_binding(
     format_info: &schema::FormatInfo,
 ) -> Result<&schema::PostgresConfig, RemoteSnapshotAccessError> {
@@ -127,9 +142,19 @@ fn snapshot_postgres_binding(
 pub fn read_remote_snapshot_format_info(
     format_info: &schema::FormatInfo,
 ) -> Result<(i64, Option<schema::FormatInfo>), RemoteSnapshotAccessError> {
-    let pg = snapshot_postgres_binding(format_info)?;
-    let shared = pg_engine::read_shared_volume_format_info(&pg.url, pg.volume_id)?;
-    Ok((pg.volume_id, shared))
+    #[cfg(feature = "postgres")]
+    {
+        let pg = snapshot_postgres_binding(format_info)?;
+        let shared = pg_engine::read_shared_volume_format_info(&pg.url, pg.volume_id)?;
+        Ok((pg.volume_id, shared))
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        match format_info.metadata.backend {
+            MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled.into()),
+            MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
+        }
+    }
 }
 
 /// Opens a backend-neutral remote Snapshot v2 backend from `format_info`
@@ -140,9 +165,19 @@ pub fn open_remote_snapshot_backend(
     Arc<dyn shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend>,
     RemoteSnapshotAccessError,
 > {
-    let pg = snapshot_postgres_binding(format_info)?;
-    let backend = PgSnapshotBackend::open(&pg.url, pg.volume_id)?;
-    Ok(backend)
+    #[cfg(feature = "postgres")]
+    {
+        let pg = snapshot_postgres_binding(format_info)?;
+        let backend = PgSnapshotBackend::open(&pg.url, pg.volume_id)?;
+        Ok(backend)
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        match format_info.metadata.backend {
+            MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled.into()),
+            MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
+        }
+    }
 }
 
 /// Connects a shared volume admin session using a local volume's binding.
@@ -154,19 +189,157 @@ pub async fn open_shared_volume_admin_backend(
             "volume settings require a PostgreSQL-backed volume".to_owned(),
         ));
     }
-    let pg = format_info.metadata.postgres.as_ref().ok_or_else(|| {
-        MetaError::Storage("This volume has no PostgreSQL authority binding".to_owned())
-    })?;
-    open_shared_volume_admin_backend_by_dsn(&pg.url).await
+    #[cfg(feature = "postgres")]
+    {
+        let pg = format_info.metadata.postgres.as_ref().ok_or_else(|| {
+            MetaError::Storage("This volume has no PostgreSQL authority binding".to_owned())
+        })?;
+        open_shared_volume_admin_backend_by_dsn(&pg.url).await
+    }
+    #[cfg(not(feature = "postgres"))]
+    Err(MetaError::PostgresSupportDisabled)
 }
 
 /// Connects a shared volume admin session using a resolved metadata DSN.
 pub async fn open_shared_volume_admin_backend_by_dsn(
     metadata_dsn: &str,
 ) -> MetaResult<Box<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
-    Ok(Box::new(
-        pg_engine::PgVolumeAdminBackend::connect(metadata_dsn).await?,
-    ))
+    #[cfg(feature = "postgres")]
+    {
+        Ok(Box::new(
+            pg_engine::PgVolumeAdminBackend::connect(metadata_dsn).await?,
+        ))
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = metadata_dsn;
+        Err(MetaError::PostgresSupportDisabled)
+    }
+}
+
+/// Resolves an operator-supplied shared metadata server DSN to the StudioFS
+/// metadata DSN, creating the StudioFS metadata database when it is missing.
+///
+/// PostgreSQL is the default and only production shared backend; the returned
+/// DSN may carry credentials and must not be printed.
+pub async fn prepare_shared_metadata_dsn(server_dsn: &str) -> MetaResult<String> {
+    #[cfg(feature = "postgres")]
+    {
+        Ok(ensure_studiofs_database(server_dsn).await?.metadata_dsn)
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = server_dsn;
+        Err(MetaError::PostgresSupportDisabled)
+    }
+}
+
+/// Resolves an operator-supplied shared metadata server DSN to the StudioFS
+/// metadata DSN without contacting the server or creating anything.
+///
+/// The returned DSN may carry credentials and must not be printed.
+pub fn resolve_shared_metadata_dsn(server_dsn: &str) -> MetaResult<String> {
+    #[cfg(feature = "postgres")]
+    {
+        Ok(resolve_studiofs_pg_dsns(server_dsn)?.metadata_dsn)
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = server_dsn;
+        Err(MetaError::PostgresSupportDisabled)
+    }
+}
+
+/// A connected CLI admin session plus the resolved metadata DSN it uses.
+///
+/// Not `Debug`: `metadata_dsn` may carry credentials.
+pub struct SharedMetadataAdminConnection {
+    /// Resolved StudioFS metadata DSN, suitable for a local volume binding.
+    pub metadata_dsn: String,
+    /// Admin session on that DSN.
+    pub backend: Box<dyn shared_metadata::admin::SharedMetadataAdminBackend>,
+}
+
+/// Resolves `server_dsn` with [`prepare_shared_metadata_dsn`] and opens a CLI
+/// admin session on the result.
+pub async fn connect_shared_metadata_admin(
+    server_dsn: &str,
+) -> MetaResult<SharedMetadataAdminConnection> {
+    let metadata_dsn = prepare_shared_metadata_dsn(server_dsn).await?;
+    let backend = open_shared_metadata_admin(&metadata_dsn).await?;
+    Ok(SharedMetadataAdminConnection {
+        metadata_dsn,
+        backend,
+    })
+}
+
+/// Opens a CLI admin session on an already resolved metadata DSN, such as the
+/// binding stored in a local volume's [`FormatInfo`].
+pub async fn open_shared_metadata_admin(
+    metadata_dsn: &str,
+) -> MetaResult<Box<dyn shared_metadata::admin::SharedMetadataAdminBackend>> {
+    #[cfg(feature = "postgres")]
+    {
+        Ok(Box::new(
+            pg_engine::PgMetadataAdminBackend::connect(metadata_dsn).await?,
+        ))
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = metadata_dsn;
+        Err(MetaError::PostgresSupportDisabled)
+    }
+}
+
+/// Checks the backend schema component revisions recorded in a metadata dump
+/// against what this build can restore, before any connection is opened.
+pub fn validate_restore_schema_revisions(
+    revisions: &std::collections::BTreeMap<String, i32>,
+) -> MetaResult<()> {
+    #[cfg(feature = "postgres")]
+    {
+        pg_engine::migrations::validate_restore_revisions(revisions)
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = revisions;
+        Err(MetaError::PostgresSupportDisabled)
+    }
+}
+
+/// Opens the shared-metadata side of a destructive Janitor session for a
+/// local volume, adopting rotated S3 credentials from a matching shared format.
+pub(crate) fn open_janitor_remote_backend(
+    format_info: &mut FormatInfo,
+) -> Result<Box<dyn JanitorRemoteBackend>, JanitorMetadataError> {
+    match format_info.metadata.backend {
+        #[cfg(feature = "postgres")]
+        schema::MetadataBackend::Postgres => {
+            let config = format_info.metadata.postgres.as_ref().ok_or(
+                JanitorMetadataError::UnsafeToDelete(
+                    "PostgreSQL metadata is required for destructive janitor work",
+                ),
+            )?;
+            // Adopt rotated credentials and region only from a valid matching shared format.
+            // The endpoint and bucket stay local so `validate_protection` still fails closed
+            // while the local copy and the shared storage binding disagree.
+            let (url, volume_id) = (config.url.clone(), config.volume_id);
+            if let Ok(Some(shared)) = pg_engine::read_shared_volume_format_info(&url, volume_id)
+                && shared.uuid == format_info.uuid
+                && shared.name == format_info.name
+            {
+                format_info.access_key = shared.access_key;
+                format_info.secret_key = shared.secret_key;
+                format_info.region = shared.region;
+            }
+            Ok(Box::new(pg_engine::PgJanitorSession::new(url, volume_id)))
+        }
+        #[cfg(not(feature = "postgres"))]
+        schema::MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled.into()),
+        schema::MetadataBackend::RedbLocal => Err(JanitorMetadataError::UnsafeToDelete(
+            "shared remote metadata is required for destructive janitor work",
+        )),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -379,9 +552,12 @@ pub fn open_meta_engine_with_options(
     path: impl AsRef<Path>,
     options: MetaOpenOptions,
 ) -> MetaResult<Arc<dyn MetaEngine>> {
+    #[cfg(not(feature = "postgres"))]
+    let _ = options;
     let path = path.as_ref();
     match RedbMetaEngine::read_format_info_readonly(path) {
         Ok(info) => match info.metadata.backend {
+            #[cfg(feature = "postgres")]
             MetadataBackend::Postgres => {
                 ensure_supported_format_version(&info)?;
                 let pg = PgMetaEngine::open_with_options(
@@ -402,6 +578,8 @@ pub fn open_meta_engine_with_options(
                 }
                 Ok(pg)
             }
+            #[cfg(not(feature = "postgres"))]
+            MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled),
             MetadataBackend::RedbLocal => {
                 ensure_supported_format_version(&info)?;
                 let redb = RedbMetaEngine::open(path)?;
@@ -442,13 +620,22 @@ pub fn open_meta_engine_with_options(
                 let info = redb.get_format_info()?;
                 ensure_supported_format_version(&info)?;
                 match info.metadata.backend {
-                    MetadataBackend::Postgres => mark_unclean_pg_local_graph(&redb)?,
+                    // The writable open above already ran redb auto-repair, so
+                    // the next open sees a clean file. Record the graph-repair
+                    // decision now, even in a build that then refuses the
+                    // PostgreSQL backend, or it is lost for later clients.
+                    MetadataBackend::Postgres => {
+                        mark_unclean_pg_local_graph(&redb)?;
+                        #[cfg(not(feature = "postgres"))]
+                        return Err(MetaError::PostgresSupportDisabled);
+                    }
                     MetadataBackend::RedbLocal => {}
                 }
                 info
                 // redb dropped here — releases file lock
             };
             match info.metadata.backend {
+                #[cfg(feature = "postgres")]
                 MetadataBackend::Postgres => {
                     let pg = PgMetaEngine::open_with_options(
                         path,
@@ -461,6 +648,8 @@ pub fn open_meta_engine_with_options(
                     )?;
                     Ok(pg)
                 }
+                #[cfg(not(feature = "postgres"))]
+                MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled),
                 MetadataBackend::RedbLocal => {
                     let redb = RedbMetaEngine::open(path)?;
                     Ok(Arc::new(redb))
@@ -481,13 +670,31 @@ pub fn open_meta_engine_with_options(
 /// reopen. Otherwise the image may predate published local events, and repair
 /// rebuilds it from PostgreSQL before any local authority is trusted.
 fn mark_unclean_pg_local_graph(redb: &RedbMetaEngine) -> MetaResult<()> {
-    if pg_engine::local_graph_survives_unclean_shutdown(redb)? {
+    use shared_metadata::replication::local_state::{
+        LOCAL_PG_NAMESPACE_VERSION_COUNTER, LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER,
+        LOCAL_PG_VERSION_COUNTER, local_graph_survives_unclean_shutdown,
+    };
+
+    // The caller's writable open already cleared redb's unclean state, so a
+    // failed classification must not return before the marker is stored: a
+    // retry would take the clean-open path. Fall back to the repair.
+    let survives = match local_graph_survives_unclean_shutdown(redb) {
+        Ok(survives) => survives,
+        Err(error) => {
+            tracing::warn!(
+                "could not classify the recovered redb image ({error}); \
+                 scheduling PostgreSQL local graph repair"
+            );
+            false
+        }
+    };
+    if survives {
         tracing::info!("redb recovered a fenced local graph; keeping local authority");
         return Ok(());
     }
-    redb.set_counter(pg_engine::LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER, 1)?;
-    redb.set_counter(pg_engine::LOCAL_PG_VERSION_COUNTER, 0)?;
-    redb.set_counter(pg_engine::LOCAL_PG_NAMESPACE_VERSION_COUNTER, 0)?;
+    redb.set_counter(LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER, 1)?;
+    redb.set_counter(LOCAL_PG_VERSION_COUNTER, 0)?;
+    redb.set_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER, 0)?;
     Ok(())
 }
 
@@ -497,6 +704,96 @@ mod baseline_fixtures;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared_metadata::replication::local_state::{
+        LOCAL_PG_NAMESPACE_VERSION_COUNTER, LOCAL_PG_VERSION_COUNTER,
+    };
+
+    #[test]
+    #[cfg(not(feature = "postgres"))]
+    fn postgres_factories_return_a_typed_refusal_without_support() {
+        let dir = studiofs_test_support::workspace_target_tempdir("postgres-disabled-");
+        let path = dir.path().join("meta.db");
+        let mut format = contract_harness::contract_format_info("postgres-disabled");
+        format.metadata.backend = MetadataBackend::Postgres;
+        format.metadata.postgres = Some(schema::PostgresConfig {
+            url: "not-loggable".into(),
+            volume_id: 1,
+        });
+        {
+            let local = RedbMetaEngine::open(&path).unwrap();
+            local.set_format_info(&format).unwrap();
+        }
+
+        assert!(matches!(
+            open_meta_engine(&path),
+            Err(MetaError::PostgresSupportDisabled)
+        ));
+        assert!(matches!(
+            open_remote_snapshot_backend(&format),
+            Err(RemoteSnapshotAccessError::Backend(
+                MetaError::PostgresSupportDisabled
+            ))
+        ));
+        assert!(matches!(
+            resolve_shared_metadata_dsn("not-loggable"),
+            Err(MetaError::PostgresSupportDisabled)
+        ));
+        assert!(matches!(
+            open_janitor_remote_backend(&mut format),
+            Err(JanitorMetadataError::Backend(
+                MetaError::PostgresSupportDisabled
+            ))
+        ));
+    }
+
+    /// An unclean PostgreSQL cache opened by a build without PostgreSQL
+    /// support must still record the graph-repair marker before refusing:
+    /// the writable open already ran redb auto-repair, so the next
+    /// PostgreSQL-enabled open sees a clean file and cannot classify it again.
+    #[test]
+    #[cfg(not(feature = "postgres"))]
+    fn postgres_disabled_build_marks_unclean_postgres_cache_before_refusing() {
+        use crate::shared_metadata::replication::local_state::LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER;
+
+        let dir = studiofs_test_support::workspace_target_tempdir("postgres-disabled-unclean-");
+        let path = dir.path().join("meta.db");
+        let mut format = contract_harness::contract_format_info("postgres-disabled-unclean");
+        format.metadata.backend = MetadataBackend::Postgres;
+        format.metadata.postgres = Some(schema::PostgresConfig {
+            url: "not-loggable".into(),
+            volume_id: 1,
+        });
+        {
+            let local = RedbMetaEngine::open(&path).unwrap();
+            local.set_format_info(&format).unwrap();
+            local.set_counter(LOCAL_PG_VERSION_COUNTER, 42).unwrap();
+            local
+                .set_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER, 41)
+                .unwrap();
+            local.prepare_for_close().unwrap();
+        }
+        studiofs_test_support::mark_redb_repair_required(&path).unwrap();
+
+        assert!(matches!(
+            open_meta_engine(&path),
+            Err(MetaError::PostgresSupportDisabled)
+        ));
+
+        let reopened = RedbMetaEngine::open(&path).unwrap();
+        assert_eq!(
+            (
+                reopened
+                    .get_counter(LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER)
+                    .unwrap(),
+                reopened.get_counter(LOCAL_PG_VERSION_COUNTER).unwrap(),
+                reopened
+                    .get_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER)
+                    .unwrap(),
+            ),
+            (1, 0, 0),
+            "the unfenced unclean image must stay marked for PostgreSQL graph repair"
+        );
+    }
 
     #[test]
     fn pg_sync_format_validator_rejects_missing_or_legacy_values() {
@@ -913,27 +1210,27 @@ mod tests {
         let path = dir.path().join("pg-repair-reset.db");
         let redb = RedbMetaEngine::open(&path).expect("open redb");
 
-        redb.set_counter(crate::pg_engine::LOCAL_PG_VERSION_COUNTER, 42)
+        redb.set_counter(LOCAL_PG_VERSION_COUNTER, 42)
             .expect("seed pg replay position");
-        redb.set_counter(crate::pg_engine::LOCAL_PG_NAMESPACE_VERSION_COUNTER, 41)
+        redb.set_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER, 41)
             .expect("seed pg namespace position");
         redb.set_counter(crate::schema::counters::LOCAL_PG_FLUSHED_EVENT_SEQ, 7)
             .expect("seed local flush position");
         redb.set_counter("pgClientSlotPlusOne", 3)
             .expect("seed client slot");
 
-        redb.set_counter(crate::pg_engine::LOCAL_PG_VERSION_COUNTER, 0)
+        redb.set_counter(LOCAL_PG_VERSION_COUNTER, 0)
             .expect("reset pg replay position");
-        redb.set_counter(crate::pg_engine::LOCAL_PG_NAMESPACE_VERSION_COUNTER, 0)
+        redb.set_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER, 0)
             .expect("reset pg namespace position");
 
         assert_eq!(
-            redb.get_counter(crate::pg_engine::LOCAL_PG_VERSION_COUNTER)
+            redb.get_counter(LOCAL_PG_VERSION_COUNTER)
                 .expect("pg replay position"),
             0
         );
         assert_eq!(
-            redb.get_counter(crate::pg_engine::LOCAL_PG_NAMESPACE_VERSION_COUNTER)
+            redb.get_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER)
                 .expect("pg namespace position"),
             0
         );
@@ -951,6 +1248,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     fn unclean_pg_image(name: &str, fence: u64, repair: u64) -> (impl Sized, RedbMetaEngine) {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let redb = RedbMetaEngine::open(dir.path().join(name)).expect("open redb");
@@ -961,25 +1259,26 @@ mod tests {
             repair,
         )
         .expect("seed repair marker");
-        redb.set_counter(crate::pg_engine::LOCAL_PG_VERSION_COUNTER, 42)
+        redb.set_counter(LOCAL_PG_VERSION_COUNTER, 42)
             .expect("seed pg replay position");
-        redb.set_counter(crate::pg_engine::LOCAL_PG_NAMESPACE_VERSION_COUNTER, 41)
+        redb.set_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER, 41)
             .expect("seed pg namespace position");
         (dir, redb)
     }
 
+    #[cfg(feature = "postgres")]
     fn repair_state(redb: &RedbMetaEngine) -> (u64, u64, u64) {
         (
             redb.get_counter(crate::pg_engine::LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER)
                 .unwrap(),
-            redb.get_counter(crate::pg_engine::LOCAL_PG_VERSION_COUNTER)
-                .unwrap(),
-            redb.get_counter(crate::pg_engine::LOCAL_PG_NAMESPACE_VERSION_COUNTER)
+            redb.get_counter(LOCAL_PG_VERSION_COUNTER).unwrap(),
+            redb.get_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER)
                 .unwrap(),
         )
     }
 
     #[test]
+    #[cfg(feature = "postgres")]
     fn fenced_unclean_pg_image_keeps_local_graph_without_postgres_repair() {
         let (_dir, redb) = unclean_pg_image("fenced.db", 1, 0);
         mark_unclean_pg_local_graph(&redb).expect("classify unclean image");
@@ -991,6 +1290,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "postgres")]
     fn unfenced_or_repairing_unclean_pg_image_still_requires_repair() {
         for (name, fence, repair) in [("legacy.db", 0, 0), ("repairing.db", 1, 1)] {
             let (_dir, redb) = unclean_pg_image(name, fence, repair);

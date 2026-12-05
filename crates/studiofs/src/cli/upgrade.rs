@@ -8,8 +8,6 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 use studiofs_meta::RedbMetaEngine;
 use studiofs_meta::compat::ClientCapabilities;
-use studiofs_meta::pg_engine::migrations::migrate_registered_schema;
-use studiofs_meta::pg_engine::{execute_feature_cutover, inspect_cutover_dry_run};
 use studiofs_meta::schema::{FormatInfo, PostgresConfig};
 use studiofs_meta::volume_protocol::{
     CapabilityRole, CutoverDryRunReport, CutoverPhase, CutoverRequest, OfflineClientPolicy,
@@ -162,15 +160,21 @@ impl UpgradeArgs {
         let uuid = &format.uuid;
         let repair_schema = self.repair_schema;
         let shared = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(45), super::init::with_postgres_client(&pg.url, |mut client| async move {
-                for step in migrate_registered_schema(&mut client, repair_schema).await? {
-                    println!("Applied schema migration {step}.");
+            tokio::time::timeout(Duration::from_secs(45), async {
+                let mut admin = studiofs_meta::open_shared_metadata_admin(&pg.url).await?;
+                let result = async {
+                    for step in admin.migrate_schema(repair_schema).await? {
+                        println!("Applied schema migration {step}.");
+                    }
+                    if format.format_version == 5 {
+                        admin.upgrade_shared_format5(pg.volume_id, uuid).await?;
+                    }
+                    Ok::<_, anyhow::Error>(admin.upgrade_shared_format6(pg.volume_id, uuid).await?)
                 }
-                if format.format_version == 5 {
-                    studiofs_meta::pg_engine::upgrade_shared_format5(&mut client, pg.volume_id, uuid).await?;
-                }
-                Ok(studiofs_meta::pg_engine::upgrade_shared_format6(&mut client, pg.volume_id, uuid).await?)
-            })).await.context("Upgrade timed out; retry the same command to complete safely")?
+                .await;
+                admin.abort().await;
+                result
+            }).await.context("Upgrade timed out; retry the same command to complete safely")?
         }).context("Shared upgrade did not complete locally. Committed schema migrations stay applied and a failed one is rolled back. Stop all volume mounts and janitors, verify database connectivity and schema privileges, then retry this command. Accepted local data is preserved.")?;
         finish_local_upgrade(&local, &format, &shared, &layout.redb_index_path)
             .context("Shared format is upgraded; local completion failed. Keep this cache and retry upgrade; do not reinitialize or clear it")?;
@@ -207,19 +211,14 @@ impl UpgradeArgs {
         if self.dry_run {
             let report = runtime
                 .block_on(async {
-                    tokio::time::timeout(
-                        Duration::from_secs(45),
-                        super::init::with_postgres_client(&pg.url, |client| async move {
-                            Ok(inspect_cutover_dry_run(
-                                &client,
-                                pg.volume_id,
-                                &request,
-                                &actor,
-                                &local_state,
-                            )
-                            .await?)
-                        }),
-                    )
+                    tokio::time::timeout(Duration::from_secs(45), async {
+                        let mut admin = studiofs_meta::open_shared_metadata_admin(&pg.url).await?;
+                        let result = admin
+                            .inspect_feature_cutover(pg.volume_id, &request, &actor, &local_state)
+                            .await;
+                        admin.abort().await;
+                        Ok::<_, anyhow::Error>(result?)
+                    })
                     .await
                 })
                 .context("Feature cutover dry-run timed out; nothing was changed")?
@@ -231,11 +230,10 @@ impl UpgradeArgs {
         let actor_id = cutover_actor_id(&request);
         let report = runtime
             .block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(45),
-                    super::init::with_postgres_client(&pg.url, |mut client| async move {
-                        Ok(execute_feature_cutover(
-                            &mut client,
+                tokio::time::timeout(Duration::from_secs(45), async {
+                    let mut admin = studiofs_meta::open_shared_metadata_admin(&pg.url).await?;
+                    let result = admin
+                        .execute_feature_cutover(
                             pg.volume_id,
                             expected_epoch,
                             &request,
@@ -243,9 +241,10 @@ impl UpgradeArgs {
                             &actor_id,
                             &local_state,
                         )
-                        .await?)
-                    }),
-                )
+                        .await;
+                    admin.abort().await;
+                    Ok::<_, anyhow::Error>(result?)
+                })
                 .await
             })
             .context("Feature cutover timed out")?
@@ -354,39 +353,40 @@ async fn dry_run_report(
     pg: &PostgresConfig,
     repair_schema: bool,
 ) -> anyhow::Result<String> {
-    super::init::with_postgres_client(&pg.url, |client| async move {
-        let shared = compatibility::read_shared_facts(&client, pg.volume_id, repair_schema).await?;
-        let mut report = String::from("Dry run: nothing was changed.\nSchema components:\n");
-        for row in &shared.recorded {
-            report.push_str(&format!("  {} = {}\n", row.component, row.version));
-        }
-        if shared.recorded.is_empty() {
-            report.push_str("  none recorded\n");
-        }
-        report.push_str("Schema migrations to apply:\n");
-        for step in &shared.pending {
-            report.push_str(&format!("  {step}\n"));
-        }
-        if shared.pending.is_empty() {
-            report.push_str("  none\n");
-        }
-        report.push_str(&format!(
-            "Volume format: local {}, shared {}; upgrade writes {}.\n",
-            local.format.format_version,
-            shared
-                .shared_format
-                .map_or_else(|| "missing".to_owned(), |v| v.to_string()),
-            studiofs_meta::schema::CURRENT_FORMAT_VERSION
-        ));
-        report.push_str(&compatibility::format_report(
-            &ClientCapabilities::for_backend(local.format.metadata.backend),
-            env!("STUDIOFS_BUILD_VERSION"),
-            local,
-            &shared,
-        ));
-        Ok(report)
-    })
-    .await
+    let mut admin = studiofs_meta::open_shared_metadata_admin(&pg.url).await?;
+    let shared =
+        compatibility::read_shared_facts(admin.as_mut(), pg.volume_id, repair_schema).await;
+    admin.abort().await;
+    let shared = shared?;
+    let mut report = String::from("Dry run: nothing was changed.\nSchema components:\n");
+    for row in &shared.recorded {
+        report.push_str(&format!("  {} = {}\n", row.component, row.version));
+    }
+    if shared.recorded.is_empty() {
+        report.push_str("  none recorded\n");
+    }
+    report.push_str("Schema migrations to apply:\n");
+    for step in &shared.pending {
+        report.push_str(&format!("  {step}\n"));
+    }
+    if shared.pending.is_empty() {
+        report.push_str("  none\n");
+    }
+    report.push_str(&format!(
+        "Volume format: local {}, shared {}; upgrade writes {}.\n",
+        local.format.format_version,
+        shared
+            .shared_format
+            .map_or_else(|| "missing".to_owned(), |v| v.to_string()),
+        studiofs_meta::schema::CURRENT_FORMAT_VERSION
+    ));
+    report.push_str(&compatibility::format_report(
+        &ClientCapabilities::for_backend(local.format.metadata.backend),
+        env!("STUDIOFS_BUILD_VERSION"),
+        local,
+        &shared,
+    ));
+    Ok(report)
 }
 
 #[cfg(test)]

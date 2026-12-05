@@ -178,6 +178,10 @@ pub struct JanitorSweepScope<'a> {
 /// A categorized error from the standalone janitor's read-only metadata gate.
 #[derive(Debug, thiserror::Error)]
 pub enum JanitorMetadataError {
+    /// The requested backend is excluded from this build.
+    #[cfg(not(feature = "postgres"))]
+    #[error(transparent)]
+    Backend(#[from] crate::MetaError),
     /// The current shared policy refuses this maintenance operation.
     #[error(transparent)]
     Policy(#[from] crate::volume_protocol::ProtocolRejection),
@@ -228,36 +232,7 @@ impl JanitorMetadataSession {
             JanitorMetadataError::UnsafeToDelete("local volume format is unsupported")
         })?;
         let local = RedbMetaEngine::open_read_only(path.as_ref()).map_err(backend_unavailable)?;
-        let remote: Box<dyn JanitorRemoteBackend> = match format_info.metadata.backend {
-            crate::schema::MetadataBackend::Postgres => {
-                let config = format_info.metadata.postgres.as_ref().ok_or(
-                    JanitorMetadataError::UnsafeToDelete(
-                        "PostgreSQL metadata is required for destructive janitor work",
-                    ),
-                )?;
-                // Adopt rotated credentials and region only from a valid matching shared format.
-                // The endpoint and bucket stay local so `validate_protection` still fails closed
-                // while the local copy and the shared storage binding disagree.
-                if let Ok(Some(shared)) =
-                    crate::pg_engine::read_shared_volume_format_info(&config.url, config.volume_id)
-                    && shared.uuid == format_info.uuid
-                    && shared.name == format_info.name
-                {
-                    format_info.access_key = shared.access_key;
-                    format_info.secret_key = shared.secret_key;
-                    format_info.region = shared.region;
-                }
-                Box::new(crate::pg_engine::PgJanitorSession::new(
-                    config.url.clone(),
-                    config.volume_id,
-                ))
-            }
-            crate::schema::MetadataBackend::RedbLocal => {
-                return Err(JanitorMetadataError::UnsafeToDelete(
-                    "shared remote metadata is required for destructive janitor work",
-                ));
-            }
-        };
+        let remote = crate::open_janitor_remote_backend(&mut format_info)?;
         Ok(Self::from_parts(local, format_info, remote))
     }
 

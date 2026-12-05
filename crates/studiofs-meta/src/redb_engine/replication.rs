@@ -907,7 +907,7 @@ impl RedbMetaEngine {
         for (name, value) in snapshot.counters.drain(..) {
             check()?;
             if name.as_str() != crate::schema::counters::NEXT_EVENT_SEQ
-                && !crate::pg_engine::is_local_pg_snapshot_state_counter(&name)
+                && !crate::shared_metadata::replication::local_state::is_local_pg_snapshot_state_counter(&name)
             {
                 counters.push((name, value));
             }

@@ -11,8 +11,8 @@
 4. Runs `studiofs-e2e run mounted-forward-compat-matrix --infra compose` and
    prints the path to the published `forward-compat-matrix.json` artifact.
 
-With --mixed-025-026, run only the published v0.2.5 and production workspace
-0.2.6 pair. The synthetic successor and pre-baseline releases are omitted.
+With --mixed-baseline-workspace, run only the published v0.2.5 and current
+workspace build. --mixed-025-026 is an alias for this mode.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from pathlib import Path
 V025_TAG = "v0.2.5"
 V024_TAG = "v0.2.4"
 V022_TAG = "v0.2.2"
-# JSON provenance for the published 0.2.5 / workspace 0.2.6 pair, read by the mixed-release scenario.
+# JSON provenance for the published 0.2.5 and workspace pair.
 MIXED_RELEASE_INPUTS_ENV = "STUDIOFS_E2E_MIXED_RELEASE_INPUTS"
 
 # Published release assets per (tag, OS, CPU) with their release SHA-256 digests.
@@ -267,6 +267,10 @@ def workspace_redb(metadata: dict) -> str:
 
 
 def mixed_pair_inputs(repo: Path) -> tuple[Path, dict]:
+    import tomllib
+
+    with (repo / "Cargo.toml").open("rb") as manifest:
+        candidate_release = tomllib.load(manifest)["workspace"]["package"]["version"]
     baseline = ensure_published_binary(repo, V025_TAG, None, False)
     if baseline is None:
         raise ValueError(f"the required v0.2.5 release asset is unavailable for {host_key()}")
@@ -294,9 +298,10 @@ def mixed_pair_inputs(repo: Path) -> tuple[Path, dict]:
         ["cargo", "metadata", "--locked", "--format-version", "1"], cwd=repo
     )))
     if not candidate_redb.startswith("5."):
-        raise ValueError(f"production 0.2.6 crates resolve redb {candidate_redb}, expected 5.x")
+        raise ValueError(f"workspace {candidate_release} crates resolve redb {candidate_redb}, expected 5.x")
     provenance = {
         "candidate_path": str(candidate),
+        "candidate_release": candidate_release,
         "candidate_sha256": sha256_file(candidate),
         "candidate_commit": git("rev-parse", "HEAD").decode().strip(),
         "candidate_dirty": bool(git("status", "--porcelain").strip()),
@@ -336,14 +341,14 @@ def main() -> int:
         "--crash-rollback", action="store_true", help="enable SFS-1020 fault injection"
     )
     parser.add_argument(
-        "--mixed-025-026", action="store_true",
-        help="run only the published 0.2.5 and real workspace 0.2.6 pair (requires Python 3.11+)",
+        "--mixed-baseline-workspace", "--mixed-025-026", action="store_true",
+        help="run only the published 0.2.5 and current workspace pair (requires Python 3.11+)",
     )
     args = parser.parse_args()
-    if args.mixed_025_026 and any((args.crash_rollback, args.v024_bin, args.v022_bin, args.skip_v024, args.skip_v022)):
-        parser.error("--mixed-025-026 runs independently of the synthetic and legacy cells")
-    if args.mixed_025_026 and args.skip_build:
-        parser.error("--mixed-025-026 builds the candidate from the current locked workspace")
+    if args.mixed_baseline_workspace and any((args.crash_rollback, args.v024_bin, args.v022_bin, args.skip_v024, args.skip_v022)):
+        parser.error("--mixed-baseline-workspace runs independently of the synthetic and legacy cells")
+    if args.mixed_baseline_workspace and args.skip_build:
+        parser.error("--mixed-baseline-workspace builds the candidate from the current locked workspace")
 
     repo = Path(__file__).resolve().parents[2]
     manifest_path = repo / "target" / "test-successor" / "manifest.json"
@@ -351,7 +356,7 @@ def main() -> int:
     env = os.environ.copy()
     env.pop(MIXED_RELEASE_INPUTS_ENV, None)
     published_binaries = []
-    if args.mixed_025_026:
+    if args.mixed_baseline_workspace:
         baseline_bin, provenance = mixed_pair_inputs(repo)
         env[MIXED_RELEASE_INPUTS_ENV] = json.dumps(provenance)
         published_binaries.append(baseline_bin)

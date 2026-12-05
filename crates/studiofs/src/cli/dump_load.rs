@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use studiofs_meta::compat::{CheckpointDescriptor, Operation, VolumeRequirements};
-use studiofs_meta::pg_engine::{
-    migrations::{ensure_registered_schema, recorded_schema_revisions, validate_restore_revisions},
-    read_volume_protocol, validate_event_batch_client,
+use studiofs_meta::shared_metadata::admin::{
+    RestoreTargetStateKind, SharedAdminError, SharedCounterView, SharedEventView,
+    SharedMetadataStateView, SharedVolumeRestore, SharedVolumeRestoreRows,
+    validate_event_batch_client,
 };
 use studiofs_meta::version::{
     EVENT_CODEC_WIRE, LOCAL_METADATA_LAYOUT, SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA,
@@ -16,8 +17,8 @@ use studiofs_meta::version::{
 use studiofs_meta::volume_protocol::VolumeProtocol;
 use studiofs_meta::{
     BootstrapCheckpointDescriptor, CheckpointEncoding, MetaError, RedbMetaEngine,
-    check_pg_volume_format, connect_studiofs_postgres, decode_format_info,
-    ensure_studiofs_database, open_meta_engine, validate_checkpoint_descriptor,
+    check_pg_volume_format, decode_format_info, open_meta_engine, validate_checkpoint_descriptor,
+    validate_restore_schema_revisions,
 };
 use thiserror::Error;
 
@@ -192,42 +193,37 @@ pub enum DumpLoadError {
     Message(String),
 }
 
-/// Snapshot v2 tables whose rows describe snapshots of the load target.
-const SNAPSHOT_V2_TABLES: [&str; 2] = ["snapshot_catalog", "snapshot_policies"];
-
-/// Version-keyed reachability accounting, the payload upload ledger and the
-/// payload GC queue and sweep checkpoint. A dump
-/// carries none of them, so rows retained for the target would describe a
-/// different history than the restored metadata and could let GC delete live
-/// payloads.
-const ACCOUNTING_TABLES: [&str; 8] = [
-    "snapshot_current_references",
-    "snapshot_object_reachability",
-    "snapshot_reachability_batches",
-    "snapshot_reachability_bootstrap",
-    "snapshot_payload_upload_objects",
-    "snapshot_payload_upload_watermarks",
-    "snapshot_payload_gc_candidates",
-    "snapshot_payload_sweep_checkpoints",
-];
-
-/// Shared receipt authority and exact-retry receipts. Load rebuilds the
-/// authority from the dump; stale rows could contradict it or turn a new
-/// publication into a skipped "retry".
-const TRASH_AUTHORITY_TABLES: [&str; 2] = ["trash_entry_authority", "trash_publication_receipts"];
-
 type DumpLoadResult<T> = std::result::Result<T, DumpLoadError>;
 
-fn postgres_operation(
-    operation: impl Into<String>,
-    source: tokio_postgres::Error,
-) -> DumpLoadError {
-    DumpLoadError::PostgresOperation {
-        operation: operation.into(),
-        diagnostic: source.code().map_or_else(
-            || "connection error".to_owned(),
-            |code| format!("SQLSTATE {}", code.code()),
-        ),
+impl From<SharedAdminError> for DumpLoadError {
+    fn from(error: SharedAdminError) -> Self {
+        match error {
+            SharedAdminError::Operation(failure) => Self::PostgresOperation {
+                operation: failure.operation,
+                diagnostic: failure.code.map_or_else(
+                    || "connection error".to_owned(),
+                    |code| format!("SQLSTATE {code}"),
+                ),
+            },
+            SharedAdminError::Meta(error) => Self::Meta(error),
+            SharedAdminError::UnboundFormat => {
+                Self::Message("dump format is not postgres-backed".to_owned())
+            }
+            SharedAdminError::VolumeNotFound { volume } => {
+                Self::Message(format!("volume {volume} not found in postgres"))
+            }
+            SharedAdminError::CheckpointNotPublished { volume, state } => {
+                Self::CheckpointNotPublished { volume, state }
+            }
+            SharedAdminError::RestoreTargetHasState { kind, tables } => match kind {
+                RestoreTargetStateKind::SnapshotV2 => Self::TargetHasSnapshotV2State { tables },
+                RestoreTargetStateKind::Accounting => Self::TargetHasAccountingState { tables },
+                RestoreTargetStateKind::TrashAuthority => {
+                    Self::TargetHasTrashAuthorityState { tables }
+                }
+            },
+            other => Self::Message(other.to_string()),
+        }
     }
 }
 
@@ -274,160 +270,65 @@ fn load_remote_dump(
     volume_id: i64,
     local_revision: u16,
 ) -> DumpLoadResult<MetadataDump> {
-    crate::runtime_bridge::block_on(async move {
-        let metadata_dsn = ensure_studiofs_database(meta_dsn).await?.metadata_dsn;
-        let (mut client, connection) = connect_studiofs_postgres(&metadata_dsn).await?;
-        let connection_task = tokio::spawn(connection);
-
-        let dump = async {
-            // Keep checkpoint, counters, and event rows on one MVCC snapshot.
-            let transaction = client
-                .build_transaction()
-                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-                .read_only(true)
-                .start()
-                .await
-                .map_err(|source| postgres_operation("start dump snapshot transaction", source))?;
-
-            let row = transaction
-                .query_opt(
-                    r#"
-            SELECT
-                v.name,
-                v.uuid,
-                v.block_size,
-                ms.metadata_format_version,
-                ms.version,
-                ms.checkpoint_version,
-                ms.snapshot,
-                ms.checkpoint_sha256,
-                ms.format_info,
-                ms.checkpoint_publication_state,
-                ms.checkpoint_generation
-            FROM volumes v
-            JOIN metadata_state ms ON ms.vol = v.vol
-            WHERE v.vol = $1
-                    "#,
-                    &[&volume_id],
-                )
-                .await
-                .map_err(|source| postgres_operation("query metadata_state", source))?
-                .ok_or_else(|| {
-                    DumpLoadError::Message(format!("volume {volume_id} not found in postgres"))
-                })?;
-            let decode_state_row = |source| postgres_operation("decode metadata_state row", source);
-            let publication_state: String = row.try_get(9).map_err(decode_state_row)?;
-            // Alternate serving encodings are coordinator caches; only the
-            // published baseline slot is authoritative backup content.
-            if publication_state != "published" {
-                return Err(DumpLoadError::CheckpointNotPublished {
-                    volume: volume_id,
-                    state: publication_state,
-                });
-            }
-            let volume = DumpVolume {
-                vol: volume_id,
-                name: row.try_get(0).map_err(decode_state_row)?,
-                uuid: row.try_get(1).map_err(decode_state_row)?,
-                block_size: row.try_get(2).map_err(decode_state_row)?,
-            };
-            let state_checkpoint_version: i64 = row.try_get(5).map_err(decode_state_row)?;
-            let volume_protocol = read_volume_protocol(&transaction, volume_id).await?;
-            let schema_revisions = recorded_schema_revisions(&transaction).await?;
-
-            let counter_rows = transaction
-                .query(
-                    "SELECT name, value FROM counters WHERE vol = $1 ORDER BY name",
-                    &[&volume.vol],
-                )
-                .await
-                .map_err(|source| postgres_operation("query counters", source))?;
-            let counters = counter_rows
-                .into_iter()
-                .map(|row| {
-                    Ok(DumpCounter {
-                        name: row.try_get(0)?,
-                        value: row.try_get(1)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, tokio_postgres::Error>>()
-                .map_err(|source| postgres_operation("decode counter rows", source))?;
-
-            let event_rows = transaction
-                .query(
-                    r#"
-            SELECT batch_version, event_type, event_payload, client_id, client_timestamp
-            FROM event_log
-            WHERE vol = $1 AND batch_version > $2
-            ORDER BY seq_id
-                    "#,
-                    &[&volume.vol, &state_checkpoint_version],
-                )
-                .await
-                .map_err(|source| postgres_operation("query event_log", source))?;
-            let event_log = event_rows
-                .into_iter()
-                .map(|row| {
-                    Ok(DumpEvent {
-                        batch_version: row.try_get(0)?,
-                        event_type: row.try_get(1)?,
-                        event_payload: row.try_get(2)?,
-                        client_id: row.try_get(3)?,
-                        client_timestamp: row.try_get(4)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, tokio_postgres::Error>>()
-                .map_err(|source| postgres_operation("decode event_log rows", source))?;
-
-            let mut dump = MetadataDump {
-                dump_version: DUMP_VERSION,
-                manifest: DumpManifest {
-                    schema_revisions,
-                    volume_protocol,
-                    // Filled from the validated checkpoint bytes below.
-                    checkpoint: CheckpointEncoding {
-                        format: 0,
-                        schema: 0,
-                    },
-                    event_codec_revisions: dump_event_revisions(&event_log)?,
-                    source_local_redb_revision: local_revision,
-                },
-                volume,
-                metadata_state_format_version: row.try_get(3).map_err(decode_state_row)?,
-                metadata_state_version: row.try_get(4).map_err(decode_state_row)?,
-                metadata_state_checkpoint_version: state_checkpoint_version,
-                metadata_state_snapshot: row.try_get(6).map_err(decode_state_row)?,
-                metadata_state_checkpoint_sha256: row.try_get(7).map_err(decode_state_row)?,
-                metadata_state_format_info: row.try_get(8).map_err(decode_state_row)?,
-                metadata_state_publication_state: publication_state,
-                metadata_state_generation: row.try_get(10).map_err(decode_state_row)?,
-                counters,
-                event_log,
-            };
-            dump.manifest.checkpoint = dump_checkpoint(&dump).validated_encoding()?;
-            transaction
-                .commit()
-                .await
-                .map_err(|source| postgres_operation("commit dump snapshot transaction", source))?;
-            Ok(dump)
-        }
-        .await;
-
-        drop(client);
-        connection_task.abort();
-        let _ = connection_task.await;
-        dump
-    })
-}
-
-fn rebind_postgres_volume_id(format_info_bytes: &[u8], volume_id: i64) -> DumpLoadResult<Vec<u8>> {
-    let mut format_info = decode_format_info(format_info_bytes)?;
-    let postgres =
-        format_info.metadata.postgres.as_mut().ok_or_else(|| {
-            DumpLoadError::Message("dump format is not postgres-backed".to_string())
-        })?;
-    postgres.volume_id = volume_id;
-    Ok(serde_json::to_vec(&format_info)?)
+    let export = crate::runtime_bridge::block_on(async move {
+        let mut admin = studiofs_meta::connect_shared_metadata_admin(meta_dsn)
+            .await?
+            .backend;
+        let export = admin.export_volume(volume_id).await;
+        admin.abort().await;
+        Ok::<_, DumpLoadError>(export?)
+    })?;
+    let event_log = export
+        .events
+        .into_iter()
+        .map(|event| DumpEvent {
+            batch_version: event.batch_version,
+            event_type: event.event_type,
+            event_payload: event.event_payload,
+            client_id: event.client_id,
+            client_timestamp: event.client_timestamp,
+        })
+        .collect::<Vec<_>>();
+    let state = export.state;
+    let mut dump = MetadataDump {
+        dump_version: DUMP_VERSION,
+        manifest: DumpManifest {
+            schema_revisions: export.schema_revisions,
+            volume_protocol: export.volume_protocol,
+            // Filled from the validated checkpoint bytes below.
+            checkpoint: CheckpointEncoding {
+                format: 0,
+                schema: 0,
+            },
+            event_codec_revisions: dump_event_revisions(&event_log)?,
+            source_local_redb_revision: local_revision,
+        },
+        volume: DumpVolume {
+            vol: export.volume.volume_id,
+            name: export.volume.name,
+            uuid: export.volume.uuid,
+            block_size: export.volume.block_size,
+        },
+        metadata_state_format_version: state.format_version,
+        metadata_state_version: state.head_version,
+        metadata_state_checkpoint_version: state.checkpoint_version,
+        metadata_state_snapshot: state.checkpoint,
+        metadata_state_checkpoint_sha256: state.checkpoint_sha256,
+        metadata_state_format_info: state.format_info,
+        metadata_state_publication_state: state.publication_state,
+        metadata_state_generation: state.generation,
+        counters: export
+            .counters
+            .into_iter()
+            .map(|counter| DumpCounter {
+                name: counter.name,
+                value: counter.value,
+            })
+            .collect(),
+        event_log,
+    };
+    dump.manifest.checkpoint = dump_checkpoint(&dump).validated_encoding()?;
+    Ok(dump)
 }
 
 pub fn dump(name: &str, meta_dir: &Path, output: &Path) -> DumpLoadResult<()> {
@@ -480,264 +381,58 @@ fn write_dump_output(output: &Path, dump: &MetadataDump) -> DumpLoadResult<()> {
     })
 }
 
-fn apply_dump(postgres_address: &str, dump: &MetadataDump) -> DumpLoadResult<i64> {
-    crate::runtime_bridge::block_on(async move {
-        let metadata_dsn = ensure_studiofs_database(postgres_address)
-            .await?
-            .metadata_dsn;
-        let (mut client, connection) = connect_studiofs_postgres(&metadata_dsn).await?;
-        let connection_task = tokio::spawn(connection);
+impl SharedVolumeRestoreRows for MetadataDump {
+    fn counters(&self) -> Box<dyn ExactSizeIterator<Item = SharedCounterView<'_>> + Send + '_> {
+        Box::new(self.counters.iter().map(|counter| SharedCounterView {
+            name: &counter.name,
+            value: counter.value,
+        }))
+    }
 
-        let result = async {
-            // Short schema transaction: DDL table locks must not span the load.
-            let schema_tx = client
-                .transaction()
-                .await
-                .map_err(|source| postgres_operation("start schema transaction", source))?;
-            ensure_registered_schema(&schema_tx).await?;
-            schema_tx
-                .commit()
-                .await
-                .map_err(|source| postgres_operation("commit schema transaction", source))?;
-            let tx = client
-                .transaction()
-                .await
-                .map_err(|source| postgres_operation("start load transaction", source))?;
-            tx.execute(
-                "SELECT pg_advisory_xact_lock($1)",
-                &[&super::init::INIT_SCHEMA_ADVISORY_LOCK],
-            )
-                .await
-                .map_err(|source| postgres_operation("acquire load advisory lock", source))?;
-
-            let row = tx
-                .query_one(
-                    r#"
-            INSERT INTO volumes (name, uuid, block_size)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (uuid) DO UPDATE
-            SET name = EXCLUDED.name,
-                block_size = EXCLUDED.block_size
-            RETURNING vol
-            "#,
-                    &[&dump.volume.name, &dump.volume.uuid, &dump.volume.block_size],
-                )
-                .await
-                .map_err(|source| postgres_operation("upsert volume", source))?;
-            let target_vol: i64 = row
-                .try_get(0)
-                .map_err(|source| postgres_operation("decode upserted volume row", source))?;
-            // Fence new FK-backed accounting rows until the replacement commits.
-            tx.query_one("SELECT vol FROM volumes WHERE vol = $1 FOR UPDATE", &[&target_vol])
-                .await
-                .map_err(|source| postgres_operation("lock load target volume", source))?;
-            let previous_state = tx
-                .query_opt(
-                    "SELECT metadata_format_version FROM metadata_state WHERE vol = $1 FOR UPDATE",
-                    &[&target_vol],
-                )
-                .await
-                .map_err(|source| postgres_operation("lock load target format", source))?;
-            let protocol = &dump.manifest.volume_protocol;
-            if let Some(row) = &previous_state {
-                check_pg_volume_format(row.get(0))?;
-                let target = read_volume_protocol(&tx, target_vol).await?;
-                if target.requirements != protocol.requirements
-                    || target.write_requirement != protocol.write_requirement
-                {
-                    return Err(DumpLoadError::Message(
-                        "restore policy conflicts with the destination volume; use an empty metadata database".into()
-                    ));
-                }
-            }
-            let format_info_bytes =
-                rebind_postgres_volume_id(&dump.metadata_state_format_info, target_vol)?;
-
-            let snapshot_v2_tables =
-                tables_with_volume_rows(&tx, target_vol, &SNAPSHOT_V2_TABLES).await?;
-            if !snapshot_v2_tables.is_empty() {
-                return Err(DumpLoadError::TargetHasSnapshotV2State {
-                    tables: snapshot_v2_tables,
-                });
-            }
-            let accounting_tables =
-                tables_with_volume_rows(&tx, target_vol, &ACCOUNTING_TABLES).await?;
-            if !accounting_tables.is_empty() {
-                return Err(DumpLoadError::TargetHasAccountingState {
-                    tables: accounting_tables,
-                });
-            }
-
-            let trash_tables =
-                tables_with_volume_rows(&tx, target_vol, &TRASH_AUTHORITY_TABLES).await?;
-            if !trash_tables.is_empty() {
-                return Err(DumpLoadError::TargetHasTrashAuthorityState {
-                    tables: trash_tables,
-                });
-            }
-
-            if previous_state.is_none() {
-                studiofs_meta::pg_engine::insert_restored_volume_protocol(
-                    &tx, target_vol, protocol, "studiofs load",
-                ).await?;
-            } else {
-                studiofs_meta::pg_engine::fence_maintenance(&tx, target_vol).await?;
-            }
-            let write_requirement = protocol.write_requirement as i16;
-            let mut session =
-                studiofs_meta::pg_engine::PublicationSession::begin(&tx, target_vol).await?;
-            // The volume row lock blocks new FK-backed rows, so the guarded
-            // snapshot and accounting tables stay empty until commit.
-            tx.execute("DELETE FROM counters WHERE vol = $1", &[&target_vol])
-                .await
-                .map_err(|source| postgres_operation("clear counters", source))?;
-            tx.execute("DELETE FROM event_log WHERE vol = $1", &[&target_vol])
-                .await
-                .map_err(|source| postgres_operation("clear event log", source))?;
-            tx.execute("DELETE FROM metadata_state WHERE vol = $1", &[&target_vol])
-                .await
-                .map_err(|source| postgres_operation("clear metadata_state", source))?;
-            tx.execute(
-                "INSERT INTO metadata_state (vol, metadata_format_version, version, checkpoint_version, snapshot, checkpoint_sha256, format_info, checkpoint_publication_state, checkpoint_generation, write_requirement, event_log_prune_floor) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $4)",
-                &[
-                    &target_vol,
-                    &dump.metadata_state_format_version,
-                    &dump.metadata_state_version,
-                    &dump.metadata_state_checkpoint_version,
-                    &dump.metadata_state_snapshot,
-                    &dump.metadata_state_checkpoint_sha256,
-                    &format_info_bytes,
-                    &dump.metadata_state_publication_state,
-                    &dump.metadata_state_generation,
-                    &write_requirement,
-                ],
-            )
-            .await
-            .map_err(|source| postgres_operation("insert metadata_state", source))?;
-
-            // A previously interrupted initialization can leave a policy without
-            // a metadata_state row. Verify that the inserted state uses that policy
-            // only when the backup requires the same capabilities.
-            if previous_state.is_none()
-                && read_volume_protocol(&tx, target_vol).await?.requirements != protocol.requirements
-            {
-                return Err(DumpLoadError::Message(
-                    "restore policy conflicts with the destination volume; use an empty metadata database".into()
-                ));
-            }
-
-            for counter in &dump.counters {
-                tx.execute(
-                    "INSERT INTO counters (vol, name, value) VALUES ($1, $2, $3)",
-                    &[&target_vol, &counter.name, &counter.value],
-                )
-                .await
-                .map_err(|source| {
-                    postgres_operation(format!("insert counter '{}'", counter.name), source)
-                })?;
-            }
-
-            let mut renewed_at = std::time::Instant::now();
-            for event in &dump.event_log {
-                // The restore owns the uncommitted lease row until commit, so it
-                // renews well inside the lease instead of once per event.
-                if renewed_at.elapsed() >= RESTORE_LEASE_RENEW_INTERVAL {
-                    session.renew(&tx, target_vol).await?;
-                    renewed_at = std::time::Instant::now();
-                }
-                tx.execute(
-                    r#"
-            INSERT INTO event_log (vol, batch_version, event_type, event_payload, client_id, client_timestamp)
-            VALUES ($1, $2, $3, $4, $5, $6)
-            "#,
-                    &[
-                        &target_vol,
-                        &event.batch_version,
-                        &event.event_type,
-                        &event.event_payload,
-                        &event.client_id,
-                        &event.client_timestamp,
-                    ],
-                )
-                .await
-                .map_err(|source| {
-                    postgres_operation(
-                        format!(
-                            "insert event_log row for vol={target_vol} batch_version={} event_type={}",
-                            event.batch_version, event.event_type
-                        ),
-                        source,
-                    )
-                })?;
-            }
-
-            let events = dump
-                .event_log
-                .iter()
-                .map(|event| {
-                    (
-                        event.batch_version,
-                        event.event_type.as_str(),
-                        event.event_payload.as_slice(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            studiofs_meta::pg_engine::seed_retained_authority(
-                &tx,
-                target_vol,
-                &dump.metadata_state_snapshot,
-                dump.metadata_state_checkpoint_version,
-                &events,
-            )
-            .await?;
-
-            session.finish(&tx, target_vol).await?;
-            tx.commit()
-                .await
-                .map_err(|source| postgres_operation("commit load transaction", source))?;
-
-            Ok::<i64, DumpLoadError>(target_vol)
-        }
-        .await;
-
-        drop(client);
-        connection_task.abort();
-        let _ = connection_task.await;
-        result
-    })
+    fn events(&self) -> Box<dyn ExactSizeIterator<Item = SharedEventView<'_>> + Send + '_> {
+        Box::new(self.event_log.iter().map(|event| SharedEventView {
+            batch_version: event.batch_version,
+            event_type: &event.event_type,
+            event_payload: &event.event_payload,
+            client_id: event.client_id.as_deref(),
+            client_timestamp: event.client_timestamp,
+        }))
+    }
 }
 
-/// Returns the tables that hold at least one row for `vol`, in input order.
-async fn tables_with_volume_rows(
-    tx: &tokio_postgres::Transaction<'_>,
-    vol: i64,
-    tables: &[&'static str],
-) -> DumpLoadResult<Vec<&'static str>> {
-    // Table names are compile-time constants, never user input.
-    let probes = tables
-        .iter()
-        .map(|table| format!("EXISTS (SELECT 1 FROM {table} WHERE vol = $1)"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let row = tx
-        .query_one(&format!("SELECT {probes}"), &[&vol])
-        .await
-        .map_err(|source| {
-            postgres_operation(
-                format!("check load target rows in {}", tables.join(", ")),
-                source,
-            )
-        })?;
-    let mut populated = Vec::new();
-    for (index, table) in tables.iter().enumerate() {
-        let has_rows: bool = row.try_get(index).map_err(|source| {
-            postgres_operation(format!("decode load target row check for {table}"), source)
-        })?;
-        if has_rows {
-            populated.push(*table);
+impl MetadataDump {
+    fn restore_view(&self) -> SharedVolumeRestore<'_> {
+        SharedVolumeRestore {
+            name: &self.volume.name,
+            uuid: &self.volume.uuid,
+            block_size: self.volume.block_size,
+            state: SharedMetadataStateView {
+                format_version: self.metadata_state_format_version,
+                head_version: self.metadata_state_version,
+                checkpoint_version: self.metadata_state_checkpoint_version,
+                checkpoint: &self.metadata_state_snapshot,
+                checkpoint_sha256: &self.metadata_state_checkpoint_sha256,
+                format_info: &self.metadata_state_format_info,
+                publication_state: &self.metadata_state_publication_state,
+                generation: self.metadata_state_generation,
+            },
+            volume_protocol: &self.manifest.volume_protocol,
+            rows: self,
+            lease_renew_interval: RESTORE_LEASE_RENEW_INTERVAL,
         }
     }
-    Ok(populated)
+}
+
+fn apply_dump(postgres_address: &str, dump: &MetadataDump) -> DumpLoadResult<i64> {
+    let restore = dump.restore_view();
+    crate::runtime_bridge::block_on(async move {
+        let mut admin = studiofs_meta::connect_shared_metadata_admin(postgres_address)
+            .await?
+            .backend;
+        let result = admin.restore_volume(restore).await;
+        admin.abort().await;
+        Ok::<_, DumpLoadError>(result?)
+    })
 }
 
 fn dump_event_revisions(events: &[DumpEvent]) -> DumpLoadResult<BTreeSet<u8>> {
@@ -792,7 +487,7 @@ fn validate_manifest(dump: &MetadataDump, for_restore: bool) -> DumpLoadResult<(
     let manifest = &dump.manifest;
     // Declared versions come first so a newer dump names the component that
     // needs an upgrade instead of failing later while decoding its payload.
-    validate_restore_revisions(&manifest.schema_revisions)?;
+    validate_restore_schema_revisions(&manifest.schema_revisions)?;
     // A negative PostgreSQL smallint is corrupt; report it as unsupported.
     let checkpoint = CheckpointDescriptor {
         format: u16::try_from(manifest.checkpoint.format).unwrap_or(0),
@@ -982,6 +677,8 @@ fn parse_dump(input: &Path, bytes: &[u8]) -> DumpLoadResult<MetadataDump> {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+    use studiofs_meta::pg_engine::migrations::ensure_registered_schema;
+    use studiofs_meta::{connect_studiofs_postgres, ensure_studiofs_database};
 
     /// Pinned version 4 dump in the pre-0.2.5 layout; `load` must refuse it.
     fn baseline_dump_fixture() -> PathBuf {
@@ -1203,6 +900,40 @@ mod tests {
     }
 
     #[test]
+    fn restore_rows_borrow_dump_fields_in_log_order() {
+        let mut dump = test_dump();
+        dump.counters.push(DumpCounter {
+            name: "restore-counter".into(),
+            value: 42,
+        });
+        dump.event_log.extend([3, 4].map(|batch_version| DumpEvent {
+            batch_version,
+            event_type: "Create".into(),
+            event_payload: vec![11, 22],
+            client_id: Some("writer".into()),
+            client_timestamp: Some(150),
+        }));
+
+        let restore = dump.restore_view();
+        let counter = restore.rows.counters().last().unwrap();
+        assert!(std::ptr::eq(
+            counter.name,
+            dump.counters.last().unwrap().name.as_str()
+        ));
+        assert_eq!(counter.value, 42);
+        for (event, original) in restore.rows.events().zip(&dump.event_log) {
+            assert!(std::ptr::eq(
+                event.event_payload,
+                original.event_payload.as_slice()
+            ));
+            assert_eq!(event.batch_version, original.batch_version);
+            assert_eq!(event.client_id, original.client_id.as_deref());
+            assert_eq!(event.client_timestamp, original.client_timestamp);
+        }
+        assert_eq!(restore.rows.events().len(), dump.event_log.len());
+    }
+
+    #[test]
     fn dump_output_replaces_previous_backup_with_valid_dump() {
         let directory = studiofs_test_support::workspace_target_tempdir("sfs-870-");
         let output = directory.path().join("dump.json");
@@ -1335,34 +1066,6 @@ mod tests {
                 reason: studiofs_meta::CheckpointDescriptorFailure::PublicationState
             })
         ));
-    }
-
-    #[test]
-    fn load_rebinds_persisted_postgres_volume_id() {
-        let mut format_info = studiofs_meta::FormatInfo::new(
-            "test".to_string(),
-            "test-uuid".to_string(),
-            studiofs_meta::FormatInfoDataStore {
-                endpoint: "http://localhost:9000".to_string(),
-                bucket: "test-bucket".to_string(),
-                access_key: "test".to_string(),
-                secret_key: "test".to_string(),
-                region: "us-east-1".to_string(),
-            },
-            4,
-        )
-        .unwrap();
-        format_info.metadata.backend = studiofs_meta::MetadataBackend::Postgres;
-        format_info.metadata.postgres = Some(studiofs_meta::PostgresConfig {
-            url: "postgres://localhost".to_string(),
-            volume_id: 7,
-        });
-        let bytes = serde_json::to_vec(&format_info).unwrap();
-
-        let rebound = rebind_postgres_volume_id(&bytes, 42).unwrap();
-        let rebound = studiofs_meta::decode_format_info(&rebound).unwrap();
-
-        assert_eq!(rebound.metadata.postgres.unwrap().volume_id, 42);
     }
 
     #[test]
