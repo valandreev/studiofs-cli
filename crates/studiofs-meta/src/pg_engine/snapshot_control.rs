@@ -473,9 +473,11 @@ impl PgSnapshotBackend {
         local
             .import_serving_checkpoint(&checkpoint)
             .map_err(SnapshotSourceError::local)?;
+        let replayed_rows = super::metadata_io::pg_rows_to_replayed_rows(&loaded.event_rows)
+            .map_err(SnapshotSourceError::local)?;
         let outcome = RemoteApplyCoordinator::new(&local)
-            .apply_event_rows(
-                loaded.event_rows,
+            .apply_replayed_rows(
+                &replayed_rows,
                 None,
                 "\0studiofs-snapshot-replay",
                 RemoteReplayApplyContext {

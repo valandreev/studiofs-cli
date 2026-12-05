@@ -3,110 +3,14 @@ use super::{
     PgMetaEngine,
 };
 use crate::engine::{MetaError, MetaResult, PgSyncLifecycle};
+pub(super) use crate::shared_metadata::replication::coordinator::{
+    drain_startup_catch_up_pages, rebootstrap_startup_target, retained_lifecycle_due,
+};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tracing::warn;
-
-/// Maximum number of replay pages a startup session may apply while holding
-/// `replication_lock`; a later poll resumes from the durable local cursor.
-const MAX_STARTUP_CATCH_UP_PAGES: usize = 16;
-
-/// Drain bounded replay pages until the local cursor reaches a frozen target.
-///
-/// The continuation callback is checked before each page, so cancellation or
-/// a lifecycle transition stops the session cleanly. A successful page must
-/// advance the local cursor unless it reaches the target; otherwise the
-/// helper returns `MetaError::CatchUpStalled` instead of spinning.
-pub(super) fn drain_startup_catch_up_pages(
-    target_version: i64,
-    mut local_version: impl FnMut() -> i64,
-    mut should_continue: impl FnMut() -> bool,
-    mut pull_page: impl FnMut() -> MetaResult<bool>,
-) -> MetaResult<bool> {
-    if target_version < 0 {
-        return Err(MetaError::Storage(
-            "postgres startup catch-up target must not be negative".to_string(),
-        ));
-    }
-
-    let mut changed = false;
-    let mut pages = 0;
-    let mut current = local_version();
-    while current < target_version {
-        if !should_continue() {
-            return Ok(changed);
-        }
-        if pages >= MAX_STARTUP_CATCH_UP_PAGES {
-            return Err(MetaError::CatchUpBudgetExceeded {
-                local_version: current,
-                target_version,
-                pages,
-            });
-        }
-
-        changed |= pull_page()?;
-        pages += 1;
-        let next = local_version();
-        if next >= target_version {
-            return Ok(changed);
-        }
-        if next <= current {
-            return Err(MetaError::CatchUpStalled {
-                local_version: next,
-                target_version,
-            });
-        }
-        current = next;
-    }
-    Ok(changed)
-}
-
-/// Require a serving snapshot to be imported before refreshing the catch-up target.
-pub(super) fn rebootstrap_startup_target(
-    rebootstrap_error: MetaError,
-    import_snapshot: impl FnOnce() -> MetaResult<bool>,
-    frozen_target: impl FnOnce() -> MetaResult<i64>,
-) -> MetaResult<i64> {
-    if !import_snapshot()? {
-        match &rebootstrap_error {
-            MetaError::RebootstrapRequired {
-                local_version,
-                retained_floor,
-                checkpoint_version,
-                target_version,
-            } => {
-                tracing::warn!(
-                    local_version = *local_version,
-                    retained_floor = *retained_floor,
-                    checkpoint_version = *checkpoint_version,
-                    target_version = *target_version,
-                    "serving snapshot import returned false during rebootstrap; checkpoint may not be newer than local cursor"
-                );
-            }
-            MetaError::ReplayGap {
-                local_version,
-                first_available_version,
-                target_version,
-            } => {
-                tracing::warn!(
-                    local_version = *local_version,
-                    first_available_version = *first_available_version,
-                    target_version = *target_version,
-                    "serving snapshot import returned false during replay-gap recovery"
-                );
-            }
-            _ => {
-                tracing::warn!(
-                    "serving snapshot import returned false during unexpected metadata recovery"
-                );
-            }
-        }
-        return Err(rebootstrap_error);
-    }
-    frozen_target()
-}
 
 impl PgBackgroundWorkers {
     pub(super) fn new() -> Self {
@@ -751,73 +655,5 @@ impl PgMetaEngine {
             .map_err(|error| {
                 MetaError::Storage(format!("failed to spawn pg-meta-poll thread: {error}"))
             })
-    }
-}
-
-/// Gate for the poll loop's retained-trash sweep: only a `Live` engine (write
-/// authority) sweeps, and at most once per `interval` since the last attempt.
-/// An attempt counts even if the sweep errors, so failures wait for the next
-/// interval rather than retrying in a loop.
-fn retained_lifecycle_due(
-    state_is_live: bool,
-    last_run: Option<Instant>,
-    now: Instant,
-    interval: Duration,
-) -> bool {
-    state_is_live && last_run.is_none_or(|last| now.saturating_duration_since(last) >= interval)
-}
-
-#[cfg(test)]
-mod retained_lifecycle_gate_tests {
-    use super::retained_lifecycle_due;
-    use std::time::{Duration, Instant};
-
-    const INTERVAL: Duration = Duration::from_secs(60);
-
-    #[test]
-    fn retained_lifecycle_due_is_false_unless_live() {
-        let base = Instant::now();
-        assert!(!retained_lifecycle_due(false, None, base, INTERVAL));
-        assert!(!retained_lifecycle_due(
-            false,
-            Some(base),
-            base + INTERVAL,
-            INTERVAL
-        ));
-    }
-
-    #[test]
-    fn retained_lifecycle_due_runs_when_live_and_never_run() {
-        let base = Instant::now();
-        assert!(retained_lifecycle_due(true, None, base, INTERVAL));
-    }
-
-    #[test]
-    fn retained_lifecycle_due_waits_inside_interval() {
-        let base = Instant::now();
-        assert!(!retained_lifecycle_due(true, Some(base), base, INTERVAL));
-        assert!(!retained_lifecycle_due(
-            true,
-            Some(base),
-            base + Duration::from_secs(59),
-            INTERVAL
-        ));
-    }
-
-    #[test]
-    fn retained_lifecycle_due_runs_at_exact_interval_boundary() {
-        let base = Instant::now();
-        assert!(retained_lifecycle_due(
-            true,
-            Some(base),
-            base + INTERVAL,
-            INTERVAL
-        ));
-        assert!(retained_lifecycle_due(
-            true,
-            Some(base),
-            base + Duration::from_secs(61),
-            INTERVAL
-        ));
     }
 }

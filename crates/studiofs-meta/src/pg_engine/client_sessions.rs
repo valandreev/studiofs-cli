@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,22 +6,23 @@ use uuid::Uuid;
 
 use super::PgMetaEngine;
 use super::runtime::PgConnectionPool;
-use super::{sql, volume_protocol::PUBLICATION_WRITE_REQUIREMENT};
-use crate::client_sessions::{ClientSession, SessionCapabilities};
-use crate::compat::{ClientCapabilities, Operation, VolumeRequirements};
+use super::sql;
+#[cfg(test)]
+use super::volume_protocol::PUBLICATION_WRITE_REQUIREMENT;
+use crate::client_sessions::ClientSession;
 use crate::engine::{MetaError, MetaResult};
-use crate::version::{CLIENT_RELEASE, SHARED_VOLUME_FORMAT, SHARED_WRITE_REQUIREMENT};
+#[cfg(test)]
+pub(super) use crate::shared_metadata::replication::sessions::REFRESH_IO_HOOK;
+pub(super) use crate::shared_metadata::replication::sessions::{
+    ClientSessionManager, HEARTBEAT_INTERVAL, HeartbeatError, ManagedSessionLease as SessionLease,
+    PolicyValidation, RefreshMode, SessionOwner, SessionRole, StampError,
+    encode_session_capabilities_json as encode_capabilities, evaluate_protocol_for_role,
+};
+use crate::version::CLIENT_RELEASE;
 use crate::volume_protocol::VolumeProtocol;
 
-pub(super) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
-const FAILED_REFRESH_BACKOFF: Duration = Duration::from_millis(250);
 const LEASE_SECONDS: i32 = 60;
 pub(super) const INACTIVE_SESSION_RETENTION_SECONDS: i32 = 86_400;
-
-/// Test hook run before refresh network I/O, used to force refresh interleavings.
-#[cfg(test)]
-pub(super) static REFRESH_IO_HOOK: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>> =
-    std::sync::Mutex::new(None);
 const PRUNE_INACTIVE_BATCH_LIMIT: i64 = 128;
 
 pub(super) const SCHEMA: &str = "
@@ -41,7 +41,7 @@ pub(super) const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS idx_client_sessions_vol_lease_expires_at
         ON client_sessions (vol, lease_expires_at);";
 
-const SELECT_VOLUME_PROTOCOL_FOR_SESSION: &str = "
+pub(super) const SELECT_VOLUME_PROTOCOL_FOR_SESSION: &str = "
     SELECT p.policy_epoch,
            COALESCE(m.write_requirement, 1::SMALLINT),
            p.requirements::TEXT
@@ -49,7 +49,7 @@ const SELECT_VOLUME_PROTOCOL_FOR_SESSION: &str = "
     LEFT JOIN metadata_state m ON m.vol = p.vol
     WHERE p.vol = $1";
 
-const REGISTER: &str = "
+pub(super) const REGISTER: &str = "
     WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS now_ts)
     INSERT INTO client_sessions (
         vol, session_id, owner, build, capabilities, policy_epoch,
@@ -61,7 +61,7 @@ const REGISTER: &str = "
     ON CONFLICT (vol, session_id) DO NOTHING
     RETURNING fencing_token, policy_epoch";
 
-const RENEW: &str = "
+pub(super) const RENEW: &str = "
     WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS now_ts)
     UPDATE client_sessions AS s
     SET fencing_token = s.fencing_token
@@ -83,7 +83,7 @@ const RELEASE_LEASE: &str = "
     FROM observed
     WHERE s.vol = $1 AND s.session_id = $2 AND s.owner = $3 AND s.fencing_token = $4";
 
-const CLOSE_OWNER: &str = "
+pub(super) const CLOSE_OWNER: &str = "
     WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS now_ts)
     INSERT INTO client_sessions AS s (
         vol, session_id, owner, build, capabilities, policy_epoch,
@@ -101,7 +101,7 @@ const DELETE_SHORT_LIVED: &str = "
     DELETE FROM client_sessions
     WHERE vol = $1 AND session_id = $2 AND owner = $3 AND fencing_token = $4";
 
-const PRUNE_EXPIRED: &str = "
+pub(super) const PRUNE_EXPIRED: &str = "
     WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS now_ts),
     expired AS (
         SELECT s.vol, s.session_id
@@ -117,108 +117,13 @@ const PRUNE_EXPIRED: &str = "
       -- Rechecked on the latest row version so a concurrent renewal survives.
       AND s.lease_expires_at < observed.now_ts - ($2::INT * interval '1 second')";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SessionRole {
-    Mount,
-    Maintenance,
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum PolicyValidation {
-    /// The validated epoch (0 without a policy row) and the policy publication
-    /// negotiates event encodings against.
-    Compatible(i64, Arc<VolumeProtocol>),
-    Incompatible(MetaError),
-}
-
-#[derive(Debug)]
-pub(super) enum HeartbeatError {
-    Fenced,
-    Other(MetaError),
-}
-
-impl HeartbeatError {
-    pub(super) fn into_meta_error(self) -> MetaError {
-        match self {
-            Self::Fenced => MetaError::Storage("client session ownership changed".into()),
-            Self::Other(error) => error,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(super) enum StampError {
-    SessionInactive,
-    PolicyStale { expected: i64, found: i64 },
-    Other(MetaError),
-}
-
-impl StampError {
-    pub(super) fn into_meta_error(self) -> MetaError {
-        match self {
-            Self::SessionInactive => {
-                MetaError::Storage("publication client session is inactive".into())
-            }
-            Self::PolicyStale { expected, found } => {
-                let (Ok(expected), Ok(found)) = (u64::try_from(expected), u64::try_from(found))
-                else {
-                    return MetaError::Storage("postgres policy epoch is negative".into());
-                };
-                crate::volume_protocol::ProtocolRejection::EpochConflict { expected, found }.into()
-            }
-            Self::Other(error) => error,
-        }
-    }
-}
-
-fn classify_session_pg_error(context: &str, error: tokio_postgres::Error) -> MetaError {
+pub(super) fn classify_session_pg_error(context: &str, error: tokio_postgres::Error) -> MetaError {
     if error.code().is_some_and(|code| code.code() == "42P01") {
         return MetaError::Storage(format!(
             "{context} failed: client_sessions schema is missing (SQLSTATE 42P01); stop mounts and janitors, then run `studiofs upgrade NAME` (add `--repair-schema` to restore dropped tables)"
         ));
     }
     PgMetaEngine::classify_pg_error(context, error)
-}
-
-fn encode_capabilities() -> MetaResult<String> {
-    let capabilities = ClientCapabilities::current();
-    serde_json::to_string(&SessionCapabilities {
-        volume_format_min: SHARED_VOLUME_FORMAT.min_supported,
-        volume_format_max: SHARED_VOLUME_FORMAT.current,
-        write_requirement_max: SHARED_WRITE_REQUIREMENT.current,
-        read: capabilities.read.into_iter().map(str::to_owned).collect(),
-        write: capabilities.write.into_iter().map(str::to_owned).collect(),
-        maintain: capabilities
-            .maintain
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-    })
-    .map_err(|error| MetaError::Serialization(error.to_string()))
-}
-
-pub(super) fn evaluate_protocol_for_role(
-    protocol: &VolumeProtocol,
-    role: SessionRole,
-) -> Result<(), MetaError> {
-    let required_ops: &[Operation] = match role {
-        SessionRole::Mount => &[
-            Operation::Bootstrap,
-            Operation::Replay,
-            Operation::Publication,
-        ],
-        SessionRole::Maintenance => &[
-            Operation::Bootstrap,
-            Operation::Replay,
-            Operation::Maintenance,
-        ],
-    };
-    protocol.check_operations(
-        VolumeRequirements::baseline(),
-        None,
-        &BTreeMap::new(),
-        required_ops,
-    )
 }
 
 pub(super) async fn validate_volume_protocol_for_role<C: GenericClient + Sync>(
@@ -265,25 +170,7 @@ pub(super) async fn prune_expired_client_sessions<C: GenericClient + Sync>(
         .map_err(|error| classify_session_pg_error("prune expired client sessions", error))
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct SessionOwner {
-    id: String,
-    owner: String,
-}
-
 impl SessionOwner {
-    pub(super) fn new() -> Self {
-        Self {
-            id: Uuid::new_v4().to_string(),
-            owner: Uuid::new_v4().to_string(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn id(&self) -> &str {
-        &self.id
-    }
-
     pub(super) async fn heartbeat_on_pool(
         &self,
         pool: Arc<PgConnectionPool>,
@@ -336,6 +223,8 @@ impl SessionOwner {
                 }
                 Err(error) => return Err(HeartbeatError::Other(error)),
             };
+        let id_text = self.id().to_owned();
+        let owner_text = self.owner().to_owned();
         let row = match expected_token {
             None => {
                 let capabilities = encode_capabilities().map_err(HeartbeatError::Other)?;
@@ -344,8 +233,8 @@ impl SessionOwner {
                         REGISTER,
                         &[
                             &volume,
-                            &self.id,
-                            &self.owner,
+                            &id_text,
+                            &owner_text,
                             &CLIENT_RELEASE,
                             &capabilities,
                             &validated_epoch,
@@ -366,8 +255,8 @@ impl SessionOwner {
                     RENEW,
                     &[
                         &volume,
-                        &self.id,
-                        &self.owner,
+                        &id_text,
+                        &owner_text,
                         &token,
                         &validated_epoch,
                         &LEASE_SECONDS,
@@ -388,15 +277,24 @@ impl SessionOwner {
                 prune_expired_client_sessions(client, volume, INACTIVE_SESSION_RETENTION_SECONDS)
                     .await;
         }
+        let fencing_token: i64 = row.get(0);
+        let returned_epoch: i64 = row.get(1);
+        let port_lease = crate::shared_metadata::SessionLease {
+            session_id: self.uuid(),
+            owner: self.owner().to_owned(),
+            fencing_token,
+            policy_epoch: u64::try_from(returned_epoch).unwrap_or_default(),
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds(i64::from(LEASE_SECONDS)),
+        };
         Ok((
-            SessionLease {
-                owner: self.clone(),
-                token: row.get(0),
+            SessionLease::from_parts(
+                self.clone(),
+                port_lease,
                 validated_epoch,
                 protocol,
                 #[cfg(test)]
-                policy_epoch: row.get(1),
-            },
+                returned_epoch,
+            ),
             policy_error,
         ))
     }
@@ -409,13 +307,15 @@ impl SessionOwner {
         volume: i64,
     ) -> MetaResult<()> {
         let capabilities = encode_capabilities()?;
+        let id_text = self.id().to_owned();
+        let owner_text = self.owner().to_owned();
         client
             .execute(
                 CLOSE_OWNER,
                 &[
                     &volume,
-                    &self.id,
-                    &self.owner,
+                    &id_text,
+                    &owner_text,
                     &CLIENT_RELEASE,
                     &capabilities,
                 ],
@@ -442,38 +342,7 @@ impl SessionOwner {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct SessionLease {
-    owner: SessionOwner,
-    token: i64,
-    /// Epoch of `protocol`; a stamp under any other epoch is stale.
-    validated_epoch: i64,
-    protocol: Arc<VolumeProtocol>,
-    #[cfg(test)]
-    policy_epoch: i64,
-}
-
 impl SessionLease {
-    pub(super) fn token(&self) -> i64 {
-        self.token
-    }
-
-    /// Policy this lease validated. After a successful stamp it is the
-    /// volume's current policy for the rest of the transaction's checks.
-    pub(super) fn protocol(&self) -> &VolumeProtocol {
-        &self.protocol
-    }
-
-    #[cfg(test)]
-    pub(super) fn owner(&self) -> &SessionOwner {
-        &self.owner
-    }
-
-    #[cfg(test)]
-    pub(super) fn policy_epoch(&self) -> i64 {
-        self.policy_epoch
-    }
-
     /// Releases this exact generation; a stale token cannot release a newer one.
     #[cfg(test)]
     pub(super) async fn release<C: GenericClient + Sync>(
@@ -481,11 +350,11 @@ impl SessionLease {
         client: &C,
         volume: i64,
     ) -> MetaResult<()> {
+        let id = self.owner().id();
+        let owner = self.owner().owner();
+        let token = self.token();
         client
-            .execute(
-                RELEASE_LEASE,
-                &[&volume, &self.owner.id, &self.owner.owner, &self.token],
-            )
+            .execute(RELEASE_LEASE, &[&volume, &id, &owner, &token])
             .await
             .map_err(|error| classify_session_pg_error("release client session", error))?;
         Ok(())
@@ -496,11 +365,11 @@ impl SessionLease {
         client: &C,
         volume: i64,
     ) -> MetaResult<()> {
+        let id = self.owner().id();
+        let owner = self.owner().owner();
+        let token = self.token();
         client
-            .execute(
-                DELETE_SHORT_LIVED,
-                &[&volume, &self.owner.id, &self.owner.owner, &self.token],
-            )
+            .execute(DELETE_SHORT_LIVED, &[&volume, &id, &owner, &token])
             .await
             .map_err(|error| classify_session_pg_error("remove publication session", error))?;
         Ok(())
@@ -511,15 +380,20 @@ impl SessionLease {
         tx: &Transaction<'_>,
         volume: i64,
     ) -> Result<(), StampError> {
+        let id = self.owner().id();
+        let owner = self.owner().owner();
+        let token = self.token();
+        let epoch = self.validated_epoch();
         self.stamp_query(
             tx,
             sql::STAMP_PUBLICATION_SESSION,
-            &self.stamp_params(&volume),
+            &[&volume, &id, &owner, &token, &epoch],
         )
         .await
         .map(|_| ())
     }
 
+    #[cfg(test)]
     pub(super) async fn stamp_and_bump(
         &self,
         tx: &Transaction<'_>,
@@ -527,44 +401,27 @@ impl SessionLease {
         format: i16,
         payload_bytes: i64,
     ) -> Result<Option<Row>, StampError> {
+        let id = self.owner().id();
+        let owner = self.owner().owner();
+        let token = self.token();
+        let epoch = self.validated_epoch();
         let row = self
             .stamp_query(
                 tx,
                 sql::STAMP_AND_BUMP_METADATA_VERSION,
                 &[
-                    &self.stamp_params(&volume)[..],
-                    &[&format, &payload_bytes, &PUBLICATION_WRITE_REQUIREMENT],
-                ]
-                .concat(),
+                    &volume,
+                    &id,
+                    &owner,
+                    &token,
+                    &epoch,
+                    &format,
+                    &payload_bytes,
+                    &PUBLICATION_WRITE_REQUIREMENT,
+                ],
             )
             .await?;
         Ok(stamped_state_row(row))
-    }
-
-    pub(super) async fn stamp_and_lock_retained(
-        &self,
-        tx: &Transaction<'_>,
-        volume: i64,
-    ) -> Result<Option<Row>, StampError> {
-        let row = self
-            .stamp_query(
-                tx,
-                sql::STAMP_AND_LOCK_RETAINED_PUBLICATION,
-                &self.stamp_params(&volume),
-            )
-            .await?;
-        Ok(stamped_state_row(row))
-    }
-
-    /// Parameters shared by every publication stamp statement (`$1..$5`).
-    fn stamp_params<'a>(&'a self, volume: &'a i64) -> [&'a (dyn ToSql + Sync); 5] {
-        [
-            volume,
-            &self.owner.id,
-            &self.owner.owner,
-            &self.token,
-            &self.validated_epoch,
-        ]
     }
 
     async fn stamp_query(
@@ -588,7 +445,7 @@ impl SessionLease {
         }
         if !row.get::<_, bool>("policy_current") {
             return Err(StampError::PolicyStale {
-                expected: self.validated_epoch,
+                expected: self.validated_epoch(),
                 found: row.get("current_epoch"),
             });
         }
@@ -605,48 +462,9 @@ impl SessionLease {
 /// A passed stamp joins the bumped or locked `metadata_state` row. Its
 /// `version` column is NULL when the stamp passed but no row matched the
 /// publication predicate.
+#[cfg(test)]
 fn stamped_state_row(row: Row) -> Option<Row> {
     row.get::<_, Option<i64>>("version").map(|_| row)
-}
-
-pub(super) struct ClientSessionState {
-    owner: SessionOwner,
-    lease: Option<SessionLease>,
-    next_heartbeat: Option<Instant>,
-    retry_after: Option<Instant>,
-    registration_attempted: bool,
-    closed: bool,
-    last_error: Option<MetaError>,
-    policy_error: Option<MetaError>,
-}
-
-impl Default for ClientSessionState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ClientSessionState {
-    pub(super) fn new() -> Self {
-        Self {
-            owner: SessionOwner::new(),
-            lease: None,
-            next_heartbeat: None,
-            retry_after: None,
-            registration_attempted: false,
-            closed: false,
-            last_error: None,
-            policy_error: None,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum RefreshMode<'a> {
-    Background,
-    Publication,
-    /// Refresh past `stale` unless a concurrent refresh already replaced it.
-    ForcePublication(&'a SessionLease),
 }
 
 /// A short-lived session for a command publishing within one transaction.
@@ -669,13 +487,15 @@ impl PublicationSession {
             };
         let owner = SessionOwner::new();
         let capabilities = encode_capabilities()?;
+        let id = owner.id().to_owned();
+        let owner_text = owner.owner().to_owned();
         let row = tx
             .query_opt(
                 REGISTER,
                 &[
                     &volume,
-                    &owner.id,
-                    &owner.owner,
+                    &id,
+                    &owner_text,
                     &CLIENT_RELEASE,
                     &capabilities,
                     &validated_epoch,
@@ -685,14 +505,23 @@ impl PublicationSession {
             .await
             .map_err(|error| classify_session_pg_error("register publication session", error))?
             .ok_or_else(|| MetaError::Storage("publication session identity conflict".into()))?;
-        let lease = SessionLease {
+        let fencing_token: i64 = row.get(0);
+        let returned_epoch: i64 = row.get(1);
+        let port_lease = crate::shared_metadata::SessionLease {
+            session_id: owner.uuid(),
+            owner: owner.owner().to_owned(),
+            fencing_token,
+            policy_epoch: u64::try_from(returned_epoch).unwrap_or_default(),
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds(i64::from(LEASE_SECONDS)),
+        };
+        let lease = SessionLease::from_parts(
             owner,
-            token: row.get(0),
+            port_lease,
             validated_epoch,
             protocol,
             #[cfg(test)]
-            policy_epoch: row.get(1),
-        };
+            returned_epoch,
+        );
         lease.stamp(tx, volume).await?;
         Ok(Self(lease))
     }
@@ -704,24 +533,31 @@ impl PublicationSession {
     /// Returns an error if the session lost ownership, its policy epoch is
     /// stale, or PostgreSQL rejects the renewal or stamp.
     pub async fn renew(&mut self, tx: &Transaction<'_>, volume: i64) -> MetaResult<()> {
-        let lease = &mut self.0;
+        let id = self.0.owner().id().to_owned();
+        let owner_text = self.0.owner().owner().to_owned();
+        let token = self.0.token();
+        let epoch = self.0.validated_epoch();
         let row = tx
             .query_opt(
                 RENEW,
-                &[
-                    &volume,
-                    &lease.owner.id,
-                    &lease.owner.owner,
-                    &lease.token,
-                    &lease.validated_epoch,
-                    &LEASE_SECONDS,
-                ],
+                &[&volume, &id, &owner_text, &token, &epoch, &LEASE_SECONDS],
             )
             .await
             .map_err(|error| classify_session_pg_error("renew publication session", error))?
             .ok_or_else(|| HeartbeatError::Fenced.into_meta_error())?;
-        lease.token = row.get(0);
-        lease.stamp(tx, volume).await
+        let mut updated_port = self.0.port_lease().clone();
+        updated_port.fencing_token = row.get(0);
+        let returned_epoch: i64 = row.get(1);
+        updated_port.policy_epoch = u64::try_from(returned_epoch).unwrap_or_default();
+        self.0 = SessionLease::from_parts(
+            self.0.owner().clone(),
+            updated_port,
+            epoch,
+            Arc::new(self.0.protocol().clone()),
+            #[cfg(test)]
+            returned_epoch,
+        );
+        self.0.stamp(tx, volume).await
     }
 
     /// Removes the short-lived transactional session row after its last write
@@ -742,19 +578,8 @@ impl PublicationSession {
 
 impl PgMetaEngine {
     pub(super) fn observe_session_policy(&self, epoch: u64, write_allowed: bool) {
-        let mut state = self
-            .client_session_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if (write_allowed && state.policy_error.is_some())
-            || (state.policy_error.is_none()
-                && state
-                    .lease
-                    .as_ref()
-                    .is_some_and(|lease| lease.protocol.epoch != epoch))
-        {
-            state.next_heartbeat = None;
-        }
+        self.client_session_manager
+            .observe_session_policy(epoch, write_allowed);
     }
 
     pub(super) fn heartbeat_client_session(&self) {
@@ -780,205 +605,26 @@ impl PgMetaEngine {
     }
 
     fn refresh_client_session_inner(&self, mode: RefreshMode<'_>) -> MetaResult<SessionLease> {
-        // Single-flight: concurrent refreshes would fence each other and race
-        // their state writes. Waiters re-check the fast path below and reuse
-        // the lease the previous refresh produced. `release_client_session`
-        // never takes this guard, so close is not blocked by in-flight I/O.
-        let _refresh = self
-            .client_session_refresh
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (initial_owner, expected_token) = {
-            let mut state = self
-                .client_session_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.closed
-                || self
-                    .background_workers
-                    .poll_shutdown_ref()
-                    .load(std::sync::atomic::Ordering::Acquire)
-            {
-                return Err(MetaError::WorkerShutdownCancelled);
-            }
-            let now = Instant::now();
-            match mode {
-                RefreshMode::Background => {
-                    if state.next_heartbeat.is_some_and(|next| now < next) {
-                        if let Some(lease) = state.lease.clone() {
-                            return Ok(lease);
-                        }
-                        return Err(state.last_error.clone().unwrap_or_else(|| {
-                            MetaError::RemoteUnavailable(
-                                "client session refresh is backing off".into(),
-                            )
-                        }));
-                    }
-                }
-                RefreshMode::Publication => {
-                    if state.next_heartbeat.is_some_and(|next| now < next)
-                        && let Some(lease) = state.lease.clone()
-                    {
-                        if let Some(policy_error) = state.policy_error.clone() {
-                            return Err(policy_error);
-                        }
-                        return Ok(lease);
-                    }
-                    if state.lease.is_none() && state.retry_after.is_some_and(|retry| now < retry) {
-                        return Err(state.last_error.clone().unwrap_or_else(|| {
-                            MetaError::RemoteUnavailable(
-                                "client session refresh is backing off".into(),
-                            )
-                        }));
-                    }
-                }
-                RefreshMode::ForcePublication(stale) => {
-                    if state.next_heartbeat.is_some_and(|next| now < next)
-                        && let Some(lease) = state.lease.clone()
-                        && (lease.owner != stale.owner || lease.token != stale.token)
-                    {
-                        if let Some(policy_error) = state.policy_error.clone() {
-                            return Err(policy_error);
-                        }
-                        return Ok(lease);
-                    }
-                }
-            }
-            state.registration_attempted = true;
-            (
-                state.owner.clone(),
-                state.lease.as_ref().map(SessionLease::token),
-            )
-        };
-
-        #[cfg(test)]
-        if let Some(hook) = REFRESH_IO_HOOK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
-            hook();
-        }
-
-        // Never hold `client_session_state` across PostgreSQL network I/O.
-        let pool = self.command_pool.clone();
-        let volume = self.volume_id;
-        let timeout = self.command_timeout;
-        let network_result = self.run_async(async move {
-            match initial_owner
-                .heartbeat_on_pool(
-                    pool.clone(),
-                    timeout,
-                    volume,
-                    expected_token,
-                    SessionRole::Mount,
-                )
-                .await
-            {
-                Ok(ok) => Ok((initial_owner, ok)),
-                Err(HeartbeatError::Fenced) => {
-                    // Generation diverged (e.g., ambiguous timeout bumped server token).
-                    // Close the diverged owner and rotate to a fresh session identity.
-                    let _ = initial_owner
-                        .close_on_pool(pool.clone(), timeout, volume)
-                        .await;
-                    let rotated = SessionOwner::new();
-                    let ok = rotated
-                        .heartbeat_on_pool(pool, timeout, volume, None, SessionRole::Mount)
-                        .await
-                        .map_err(HeartbeatError::into_meta_error)?;
-                    Ok((rotated, ok))
-                }
-                Err(HeartbeatError::Other(error)) => Err(error),
-            }
-        });
-
-        let (close_orphan, result) = {
-            let mut state = self
-                .client_session_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let shutting_down = state.closed
-                || self
-                    .background_workers
-                    .poll_shutdown_ref()
-                    .load(std::sync::atomic::Ordering::Acquire);
-            if shutting_down {
-                let orphan = match &network_result {
-                    Ok((used_owner, _)) => Some(used_owner.clone()),
-                    Err(_) => None,
-                };
-                (orphan, Err(MetaError::WorkerShutdownCancelled))
-            } else {
-                let now = Instant::now();
-                match network_result {
-                    Ok((used_owner, (lease, policy_error))) => {
-                        state.owner = used_owner;
-                        state.lease = Some(lease.clone());
-                        state.next_heartbeat = Some(now + HEARTBEAT_INTERVAL);
-                        state.retry_after = None;
-                        state.last_error = None;
-                        state.policy_error = policy_error.clone();
-                        let out = if !matches!(mode, RefreshMode::Background) {
-                            if let Some(error) = policy_error {
-                                Err(error)
-                            } else {
-                                Ok(lease)
-                            }
-                        } else {
-                            Ok(lease)
-                        };
-                        (None, out)
-                    }
-                    Err(error) => {
-                        tracing::debug!(%error, "client session heartbeat deferred");
-                        state.next_heartbeat = Some(now + HEARTBEAT_INTERVAL);
-                        state.retry_after = Some(now + FAILED_REFRESH_BACKOFF);
-                        state.last_error = Some(error.clone());
-                        (None, Err(error))
-                    }
-                }
-            }
-        };
-
-        if let Some(orphan) = close_orphan {
-            let pool = self.command_pool.clone();
-            let volume = self.volume_id;
-            let timeout = self.command_timeout.min(Duration::from_secs(2));
-            let _ =
-                self.run_async(async move { orphan.close_on_pool(pool, timeout, volume).await });
-        }
-        result
+        let adapter = self.shared_adapter();
+        self.client_session_manager.refresh_session(
+            Arc::clone(&adapter) as Arc<dyn crate::shared_metadata::SharedSessionPort>,
+            adapter as Arc<dyn crate::shared_metadata::SharedVolumeBootstrapPort>,
+            self.volume_id,
+            self.command_timeout,
+            self.background_workers.poll_shutdown_ref(),
+            mode,
+            |future| self.run_async(future),
+        )
     }
 
     pub(super) fn release_client_session(&self, deadline: Instant) {
-        let (owner, should_close) = {
-            let mut state = self
-                .client_session_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.closed = true;
-            let should_close = state.registration_attempted || state.lease.is_some();
-            state.lease = None;
-            (state.owner.clone(), should_close)
-        };
-        if !should_close {
-            return;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return;
-        }
-        let pool = self.command_pool.clone();
-        let volume = self.volume_id;
-        let result = self.run_async(async move {
-            tokio::time::timeout(remaining, owner.close_on_pool(pool, remaining, volume))
-                .await
-                .map_err(|_| MetaError::Timeout("release client session".into()))?
-        });
-        if let Err(error) = result {
-            tracing::debug!(%error, "client session will expire on the server clock");
-        }
+        let adapter = self.shared_adapter();
+        self.client_session_manager.release_session(
+            adapter as Arc<dyn crate::shared_metadata::SharedSessionPort>,
+            self.volume_id,
+            deadline,
+            |future| self.run_async(future),
+        );
     }
 }
 

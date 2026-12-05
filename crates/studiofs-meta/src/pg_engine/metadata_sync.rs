@@ -1,27 +1,20 @@
-//! Owns foreign metadata catch-up orchestration and local replay application.
+//! Owns foreign metadata catch-up orchestration and local replay application,
+//! delegating backend-neutral page fetches and replay decoding to
+//! [`crate::shared_metadata::replication`].
 
 use super::{
     MetadataSyncSource, OverlayConflictSets, PgMetaEngine, RecentFlush, RemoteApplyCoordinator,
-    RemoteReplayExecution, janitor::pg_event_log_prune_lock_key, sql,
+    RemoteReplayExecution,
 };
 use crate::engine::{MetaError, MetaInodes, MetaResult, PgSyncLifecycle, PgSyncPageDiagnostics};
-use crate::snapshot::ServingCheckpoint;
+pub(super) use crate::shared_metadata::replication::coordinator::{
+    elapsed_micros, replay_cancelled,
+};
 use crate::types::{FileType, Ino};
-use crate::version::{SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tracing::warn;
-
-const MISSING_REPLAY_STATE: &str = "postgres metadata replay state row missing";
-
-pub(super) fn replay_cancelled(
-    worker_shutdown: &AtomicBool,
-    caller_shutdown: Option<&AtomicBool>,
-) -> bool {
-    worker_shutdown.load(Ordering::Acquire)
-        || caller_shutdown.is_some_and(|shutdown| shutdown.load(Ordering::Acquire))
-}
 
 impl PgMetaEngine {
     pub(super) fn frozen_sync_target_version(&self) -> MetaResult<i64> {
@@ -236,12 +229,13 @@ impl PgMetaEngine {
             return Ok(false);
         }
 
-        let command_pool = self.command_pool.clone();
+        let adapter = self.shared_adapter();
         let volume_id = self.volume_id;
         let client_id = self.current_client_id()?;
         let command_timeout = self.command_timeout;
-        let sync_max_batches_per_page = self.sync_max_batches_per_page;
-        let sync_max_response_bytes_per_page = self.sync_max_response_bytes_per_page;
+        let max_batches = usize::try_from(self.sync_max_batches_per_page).unwrap_or(64);
+        let max_response_bytes =
+            usize::try_from(self.sync_max_response_bytes_per_page).unwrap_or(8 * 1024 * 1024);
 
         #[cfg(test)]
         self.run_catch_up_fault_hook(super::CatchUpFaultPoint::BeforePageFetch {
@@ -249,175 +243,24 @@ impl PgMetaEngine {
         })?;
 
         let page_started = Instant::now();
+        let request = crate::shared_metadata::ReplayPageRequest {
+            volume_id,
+            after_version: last_batch_version,
+            target_version,
+            max_batches,
+            max_response_bytes,
+        };
         let page = self.run_async(async move {
-            Self::with_postgres_client_timeout(
-                command_pool,
+            let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
                 command_timeout,
-                "pull foreign events",
-                move |client| {
-                    Box::pin(async move {
-                        let tx = client.transaction().await.map_err(|e| {
-                            Self::classify_pg_error("postgres begin pull transaction failed", e)
-                        })?;
-                        let outcome = async {
-                            let lock_key = pg_event_log_prune_lock_key(volume_id);
-                            tx.query_one(sql::ACQUIRE_METADATA_REPLAY_ADVISORY_LOCK, &[&lock_key])
-                                .await
-                                .map_err(|e| {
-                                    Self::classify_pg_error(
-                                        "postgres metadata replay advisory lock failed",
-                                        e,
-                                    )
-                                })?;
-                            let replay_state = tx
-                                .query_opt(sql::SELECT_METADATA_REPLAY_STATE, &[&volume_id])
-                                .await
-                                .map_err(|e| {
-                                    Self::classify_pg_error(
-                                        "postgres metadata replay state revalidation failed",
-                                        e,
-                                    )
-                                })?;
-                            let replay_state = replay_state.ok_or_else(|| {
-                                MetaError::Storage(MISSING_REPLAY_STATE.to_owned())
-                            })?;
-                            let format_version = replay_state
-                                .try_get::<_, Option<i16>>("metadata_format_version")
-                                .map_err(|e| {
-                                    Self::classify_pg_error(
-                                        "postgres metadata format version read failed",
-                                        e,
-                                    )
-                                })?;
-                            let policy = super::volume_protocol::decode_volume_policy(
-                                format_version,
-                                replay_state.get("policy_epoch"),
-                                replay_state.get("write_requirement"),
-                                replay_state.get("policy_requirements"),
-                            )?;
-                            super::volume_protocol::check_read_operations(&policy, None)?;
-                            let baseline_checkpoint_version = replay_state
-                                .try_get::<_, i64>("checkpoint_version")
-                                .map_err(|e| {
-                                    Self::classify_pg_error(
-                                        "postgres checkpoint version read failed",
-                                        e,
-                                    )
-                                })?;
-                            let retained_floor = replay_state
-                                .try_get::<_, i64>("event_log_prune_floor")
-                                .map_err(|e| {
-                                    Self::classify_pg_error(
-                                        "postgres event-log retention floor read failed",
-                                        e,
-                                    )
-                                })?;
-                            let publication_state = replay_state
-                                .try_get::<_, String>("checkpoint_publication_state")
-                                .map_err(|e| {
-                                    Self::classify_pg_error(
-                                        "postgres checkpoint publication state read failed",
-                                        e,
-                                    )
-                                })?;
-                            let mut effective_checkpoint = if publication_state == "published" {
-                                baseline_checkpoint_version
-                            } else {
-                                -1
-                            };
-                            if effective_checkpoint < retained_floor {
-                                let has_encodings = tx
-                                    .query_one(sql::CHECKPOINT_ENCODINGS_AVAILABLE, &[])
-                                    .await
-                                    .map_err(|e| {
-                                        Self::classify_pg_error(
-                                            "postgres checkpoint encodings probe failed",
-                                            e,
-                                        )
-                                    })?
-                                    .try_get::<_, bool>(0)
-                                    .map_err(|e| {
-                                        Self::classify_pg_error(
-                                            "postgres checkpoint encodings probe parse failed",
-                                            e,
-                                        )
-                                    })?;
-                                if has_encodings {
-                                    let alt_version = tx
-                                        .query_one(
-                                            sql::SELECT_COMPATIBLE_CHECKPOINT_MAX_VERSION,
-                                            &[
-                                                &volume_id,
-                                                &retained_floor,
-                                                &(SERVING_CHECKPOINT_FORMAT.min_supported as i16),
-                                                &ServingCheckpoint::FORMAT_VERSION,
-                                                &(SERVING_CHECKPOINT_SCHEMA.min_supported as i16),
-                                                &ServingCheckpoint::SCHEMA_VERSION,
-                                            ],
-                                        )
-                                        .await
-                                        .map_err(|e| {
-                                            Self::classify_pg_error(
-                                                "postgres compatible checkpoint version read failed",
-                                                e,
-                                            )
-                                        })?
-                                        .try_get::<_, Option<i64>>(0)
-                                        .map_err(|e| {
-                                            Self::classify_pg_error(
-                                                "postgres compatible checkpoint version parse failed",
-                                                e,
-                                            )
-                                        })?;
-                                    if let Some(alt_version) = alt_version {
-                                        effective_checkpoint = effective_checkpoint.max(alt_version);
-                                    }
-                                }
-                                if effective_checkpoint < retained_floor
-                                    && last_batch_version >= 0
-                                    && retained_floor >= 0
-                                    && target_version >= 0
-                                    && last_batch_version < retained_floor
-                                {
-                                    return Err(MetaError::NeedCompatibleCheckpoint {
-                                        replay_floor: retained_floor,
-                                    });
-                                }
-                            }
-                            let checkpoint_version = if effective_checkpoint >= 0 {
-                                effective_checkpoint
-                            } else {
-                                baseline_checkpoint_version
-                            };
-                            Self::validate_replay_cursor_against_floor(
-                                last_batch_version,
-                                retained_floor,
-                                checkpoint_version,
-                                target_version,
-                            )?;
-
-                            let page = Self::query_foreign_event_page(
-                                &tx,
-                                volume_id,
-                                last_batch_version,
-                                target_version,
-                                sync_max_batches_per_page,
-                                sync_max_response_bytes_per_page,
-                            )
-                            .await?;
-                            Ok(page)
-                        }.await;
-                        super::runtime::finish_pooled_transaction(tx, outcome, |error| {
-                            super::volume_protocol::is_volume_read_policy_rejection(error)
-                                || matches!(error, MetaError::NeedCompatibleCheckpoint { .. } | MetaError::RebootstrapRequired { .. } | MetaError::ReplayGap { .. })
-                                || matches!(error, MetaError::Storage(message) if message == MISSING_REPLAY_STATE)
-                        }, |e| {
-                            Self::classify_pg_error("postgres pull transaction commit failed", e)
-                        }).await
-                    })
-                },
+                tokio_util::sync::CancellationToken::new(),
+            );
+            crate::shared_metadata::replication::coordinator::pull_event_page_via_port(
+                adapter.as_ref(),
+                &request,
+                &ctx,
             )
-            .await?
+            .await
         })?;
         let query_duration_us = elapsed_micros(page_started);
 
@@ -434,6 +277,7 @@ impl PgMetaEngine {
             return Ok(false);
         }
 
+        let event_count = page.rows.len();
         let page_diagnostics = PgSyncPageDiagnostics {
             first_batch_version: page
                 .first_batch_version
@@ -442,7 +286,7 @@ impl PgMetaEngine {
                 .last_batch_version
                 .and_then(|value| value.try_into().ok()),
             batch_count: page.batch_count.try_into().unwrap_or_default(),
-            event_count: page.event_count.try_into().unwrap_or_default(),
+            event_count: event_count.try_into().unwrap_or_default(),
             response_bytes: page.response_bytes.try_into().unwrap_or_default(),
             has_more: page.has_more,
             oversized: page.oversized,
@@ -461,11 +305,11 @@ impl PgMetaEngine {
                 first_batch_version = ?page.first_batch_version,
                 last_batch_version = ?page.last_batch_version,
                 batch_count = page.batch_count,
-                event_count = page.event_count,
+                event_count,
                 response_bytes = page.response_bytes,
                 has_more = page.has_more,
                 oversized = page.oversized,
-                "postgres foreign event page selected"
+                "shared foreign event page selected"
             );
         }
         if page.oversized {
@@ -474,11 +318,11 @@ impl PgMetaEngine {
                 batch_version = ?page.first_batch_version,
                 response_bytes = page.response_bytes,
                 max_response_bytes = self.sync_max_response_bytes_per_page,
-                "postgres foreign event page contains an oversized atomic batch"
+                "shared foreign event page contains an oversized atomic batch"
             );
         }
 
-        let batches = RemoteApplyCoordinator::decode_event_rows(page.rows, client_id.as_str())?;
+        let batches = RemoteApplyCoordinator::decode_replayed_rows(&page.rows, client_id.as_str())?;
         RemoteApplyCoordinator::validate_decoded_batch_continuity(
             last_batch_version,
             &batches,
@@ -703,8 +547,4 @@ impl PgMetaEngine {
         )?;
         Ok(changed)
     }
-}
-
-fn elapsed_micros(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }

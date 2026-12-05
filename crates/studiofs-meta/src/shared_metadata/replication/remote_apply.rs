@@ -1,5 +1,7 @@
-use super::LocalEventRange;
-use super::local_state::{merge_local_event_ranges, subtract_local_event_ranges};
+use super::local_state::{
+    LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER, LocalEventRange, merge_local_event_ranges,
+    subtract_local_event_ranges,
+};
 use crate::engine::{MetaError, MetaResult};
 use crate::events::{MetaEvent, decode_event_with_type};
 use crate::redb_engine::layout::{
@@ -8,6 +10,7 @@ use crate::redb_engine::layout::{
 };
 use crate::redb_engine::{RedbMetaEngine, RedbWriteTransaction};
 use crate::schema::{DEFAULT_CHUNK_SIZE, chunk_start_offset};
+use crate::shared_metadata::ReplayedEventRow;
 use crate::types::*;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -27,9 +30,9 @@ pub fn validate_event_batch_client(expected: Option<&str>, actual: Option<&str>)
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static LOCAL_PROJECTION_TREE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static LOCAL_PROJECTION_OWNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static LOCAL_PROJECTION_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static LOCAL_PROJECTION_TREE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static LOCAL_PROJECTION_OWNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static LOCAL_PROJECTION_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Copy, Default)]
@@ -55,12 +58,12 @@ impl RegularFileProjectionState {
 /// own projectable events belong to hidden inodes, which lets the pending-state
 /// tracker extend the window without decoding it again.
 #[derive(Clone, Default)]
-pub(super) struct HiddenWindowProjection {
+pub(crate) struct HiddenWindowProjection {
     states: HashMap<Ino, RegularFileProjectionState>,
 }
 
 impl HiddenWindowProjection {
-    pub(super) fn from_events(events: &[MetaEvent]) -> Self {
+    pub(crate) fn from_events(events: &[MetaEvent]) -> Self {
         let mut states = HashMap::new();
         for event in events {
             RemoteApplyCoordinator::update_local_projection_state(&mut states, event);
@@ -71,7 +74,7 @@ impl HiddenWindowProjection {
     /// Folds `suffix` into the window when it provably adds no remote-visible
     /// operation and cannot let the window be acknowledged; returns `false`
     /// and leaves the window unchanged otherwise.
-    pub(super) fn extend_if_suffix_stays_hidden(&mut self, suffix: &[MetaEvent]) -> bool {
+    pub(crate) fn extend_if_suffix_stays_hidden(&mut self, suffix: &[MetaEvent]) -> bool {
         let mut touched: HashMap<Ino, RegularFileProjectionState> = HashMap::new();
         for event in suffix {
             let Some(ino) = RemoteApplyCoordinator::projection_event_inode(event) else {
@@ -129,7 +132,7 @@ impl HiddenWindowProjection {
 /// This keeps the pending-state tracker from decoding the whole window again
 /// on every mutation while concurrent writers extend it.
 #[derive(Clone)]
-pub(super) struct VisibleWindowProjection {
+pub(crate) struct VisibleWindowProjection {
     states: HashMap<Ino, RegularFileProjectionState>,
     visible_ops: u32,
     needs_eager_flush: bool,
@@ -139,7 +142,7 @@ pub(super) struct VisibleWindowProjection {
 }
 
 impl VisibleWindowProjection {
-    pub(super) fn from_events(events: &[MetaEvent], projected: &ProjectedRemoteBatch) -> Self {
+    pub(crate) fn from_events(events: &[MetaEvent], projected: &ProjectedRemoteBatch) -> Self {
         let mut states = HashMap::new();
         for event in events {
             RemoteApplyCoordinator::update_local_projection_state(&mut states, event);
@@ -152,11 +155,11 @@ impl VisibleWindowProjection {
         }
     }
 
-    pub(super) fn visible_ops(&self) -> u32 {
+    pub(crate) fn visible_ops(&self) -> u32 {
         self.visible_ops
     }
 
-    pub(super) fn needs_eager_flush(&self) -> bool {
+    pub(crate) fn needs_eager_flush(&self) -> bool {
         self.needs_eager_flush
     }
 
@@ -170,7 +173,7 @@ impl VisibleWindowProjection {
     /// Folds `suffix` into the window when the window's earlier events keep
     /// their projection; returns `false` and leaves the window unchanged
     /// otherwise, so the caller re-projects the whole window.
-    pub(super) fn extend(&mut self, suffix: &[MetaEvent]) -> bool {
+    pub(crate) fn extend(&mut self, suffix: &[MetaEvent]) -> bool {
         let mut touched: HashMap<Ino, RegularFileProjectionState> = HashMap::new();
         for event in suffix {
             let Some(ino) = RemoteApplyCoordinator::projection_event_inode(event) else {
@@ -228,67 +231,67 @@ impl VisibleWindowProjection {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct OverlayConflictSets {
-    pub(super) block_inodes: HashSet<Ino>,
-    pub(super) attr_inodes: HashSet<Ino>,
-    pub(super) remove_attr_inodes: HashSet<Ino>,
-    pub(super) dentry_keys: HashSet<Vec<u8>>,
-    pub(super) symlink_inodes: HashSet<Ino>,
-    pub(super) xattr_inodes: HashSet<Ino>,
-    pub(super) xattr_keys: HashSet<Vec<u8>>,
-    pub(super) acl_keys: HashSet<Vec<u8>>,
+pub(crate) struct OverlayConflictSets {
+    pub(crate) block_inodes: HashSet<Ino>,
+    pub(crate) attr_inodes: HashSet<Ino>,
+    pub(crate) remove_attr_inodes: HashSet<Ino>,
+    pub(crate) dentry_keys: HashSet<Vec<u8>>,
+    pub(crate) symlink_inodes: HashSet<Ino>,
+    pub(crate) xattr_inodes: HashSet<Ino>,
+    pub(crate) xattr_keys: HashSet<Vec<u8>>,
+    pub(crate) acl_keys: HashSet<Vec<u8>>,
 }
 
-pub(super) struct RecentFlush {
-    pub(super) batch_version: i64,
-    pub(super) overlay: OverlayConflictSets,
+pub(crate) struct RecentFlush {
+    pub(crate) batch_version: i64,
+    pub(crate) overlay: OverlayConflictSets,
 }
 
-pub(super) struct DecodedReplayBatch {
-    pub(super) batch_version: i64,
-    pub(super) events: Vec<MetaEvent>,
-    pub(super) is_self_batch: bool,
+pub(crate) struct DecodedReplayBatch {
+    pub(crate) batch_version: i64,
+    pub(crate) events: Vec<MetaEvent>,
+    pub(crate) is_self_batch: bool,
 }
 
-pub(super) struct RemoteApplyBatchOutcome {
-    pub(super) changed: bool,
-    pub(super) protected_overlay: OverlayConflictSets,
+pub(crate) struct RemoteApplyBatchOutcome {
+    pub(crate) changed: bool,
+    pub(crate) protected_overlay: OverlayConflictSets,
 }
 
-pub(super) struct RemoteReplayApplyOutcome {
-    pub(super) changed: bool,
-    pub(super) max_version: i64,
-    pub(super) max_namespace_version: i64,
-    pub(super) flushed_event_seq: Option<u64>,
+pub(crate) struct RemoteReplayApplyOutcome {
+    pub(crate) changed: bool,
+    pub(crate) max_version: i64,
+    pub(crate) max_namespace_version: i64,
+    pub(crate) flushed_event_seq: Option<u64>,
     /// Whether applying the page changed the local serving view, which the
     /// coherence contract makes observable as a journaled invalidation.
-    pub(super) serving_reconciled: bool,
-    pub(super) scratch_reconciliation: crate::redb_engine::ScratchReconciliationOutcome,
+    pub(crate) serving_reconciled: bool,
+    pub(crate) scratch_reconciliation: crate::redb_engine::ScratchReconciliationOutcome,
 }
 
-pub(super) struct RemoteReplayApplyContext {
-    pub(super) last_seq: i64,
-    pub(super) current_namespace_version: i64,
-    pub(super) flushed_event_seq: u64,
-    pub(super) next_event_seq: u64,
-    pub(super) initial_overlay: OverlayConflictSets,
+pub(crate) struct RemoteReplayApplyContext {
+    pub(crate) last_seq: i64,
+    pub(crate) current_namespace_version: i64,
+    pub(crate) flushed_event_seq: u64,
+    pub(crate) next_event_seq: u64,
+    pub(crate) initial_overlay: OverlayConflictSets,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct RemoteReplayExecution<'a> {
+pub(crate) struct RemoteReplayExecution<'a> {
     deadline: Instant,
     cancelled: &'a dyn Fn() -> bool,
 }
 
 impl<'a> RemoteReplayExecution<'a> {
-    pub(super) fn new(deadline: Instant, cancelled: &'a dyn Fn() -> bool) -> Self {
+    pub(crate) fn new(deadline: Instant, cancelled: &'a dyn Fn() -> bool) -> Self {
         Self {
             deadline,
             cancelled,
         }
     }
 
-    pub(super) fn check(&self) -> MetaResult<()> {
+    pub(crate) fn check(&self) -> MetaResult<()> {
         if (self.cancelled)() {
             return Err(MetaError::CatchUpCancelled);
         }
@@ -298,7 +301,7 @@ impl<'a> RemoteReplayExecution<'a> {
         Ok(())
     }
 
-    pub(super) fn wait_for_lock_retry(&self) {
+    pub(crate) fn wait_for_lock_retry(&self) {
         std::thread::park_timeout(
             self.deadline
                 .saturating_duration_since(Instant::now())
@@ -307,12 +310,12 @@ impl<'a> RemoteReplayExecution<'a> {
     }
 }
 
-pub(super) struct ProjectedRemoteBatch {
-    pub(super) events: Vec<MetaEvent>,
-    pub(super) visible_ops: u32,
-    pub(super) needs_eager_flush: bool,
-    pub(super) needs_local_replay: bool,
-    pub(super) overlay: OverlayConflictSets,
+pub(crate) struct ProjectedRemoteBatch {
+    pub(crate) events: Vec<MetaEvent>,
+    pub(crate) visible_ops: u32,
+    pub(crate) needs_eager_flush: bool,
+    pub(crate) needs_local_replay: bool,
+    pub(crate) overlay: OverlayConflictSets,
 }
 
 struct SelfBatchPrepareInput<'a> {
@@ -323,8 +326,8 @@ struct SelfBatchPrepareInput<'a> {
     next_event_seq: u64,
 }
 
-pub(super) struct RemoteApplyCoordinator<'a> {
-    pub(super) local: &'a RedbMetaEngine,
+pub(crate) struct RemoteApplyCoordinator<'a> {
+    pub(crate) local: &'a RedbMetaEngine,
     local_event_ack_barrier: Option<u64>,
     local_event_overlay_exclusions: Vec<LocalEventRange>,
     published_prefixes: Vec<(i64, Vec<LocalEventRange>)>,
@@ -333,7 +336,7 @@ pub(super) struct RemoteApplyCoordinator<'a> {
 }
 
 impl<'a> RemoteApplyCoordinator<'a> {
-    pub(super) fn new(local: &'a RedbMetaEngine) -> Self {
+    pub(crate) fn new(local: &'a RedbMetaEngine) -> Self {
         Self {
             local,
             local_event_ack_barrier: None,
@@ -345,22 +348,22 @@ impl<'a> RemoteApplyCoordinator<'a> {
     }
 
     /// Local journal ranges already committed to PG but not yet acknowledged.
-    pub(super) fn with_published_ranges(mut self, ranges: Vec<LocalEventRange>) -> Self {
+    pub(crate) fn with_published_ranges(mut self, ranges: Vec<LocalEventRange>) -> Self {
         self.published_ranges = ranges;
         self
     }
 
-    pub(super) fn with_local_event_ack_barrier(mut self, barrier: Option<u64>) -> Self {
+    pub(crate) fn with_local_event_ack_barrier(mut self, barrier: Option<u64>) -> Self {
         self.local_event_ack_barrier = barrier;
         self
     }
 
-    pub(super) fn with_local_only_completed(mut self, ranges: Vec<LocalEventRange>) -> Self {
+    pub(crate) fn with_local_only_completed(mut self, ranges: Vec<LocalEventRange>) -> Self {
         self.local_only_completed = ranges;
         self
     }
 
-    pub(super) fn with_local_event_overlay_exclusions(
+    pub(crate) fn with_local_event_overlay_exclusions(
         mut self,
         ranges: Vec<LocalEventRange>,
     ) -> Self {
@@ -370,7 +373,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
 
     /// Published local prefixes keyed by PG batch version. Prefixes above the
     /// replayed version still represent local state the base view lacks.
-    pub(super) fn with_published_prefixes(
+    pub(crate) fn with_published_prefixes(
         mut self,
         prefixes: Vec<(i64, Vec<LocalEventRange>)>,
     ) -> Self {
@@ -379,7 +382,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
     }
 
     #[cfg(test)]
-    pub(super) fn project_remote_events(events: &[MetaEvent]) -> Vec<MetaEvent> {
+    pub(crate) fn project_remote_events(events: &[MetaEvent]) -> Vec<MetaEvent> {
         events
             .iter()
             .filter_map(Self::project_remote_event)
@@ -418,11 +421,11 @@ impl<'a> RemoteApplyCoordinator<'a> {
         }
     }
 
-    pub(super) fn project_local_batch(events: &[MetaEvent]) -> ProjectedRemoteBatch {
+    pub(crate) fn project_local_batch(events: &[MetaEvent]) -> ProjectedRemoteBatch {
         Self::project_local_batch_inner(events, None)
     }
 
-    pub(super) fn project_local_batch_with_event_sources(
+    pub(crate) fn project_local_batch_with_event_sources(
         events: &[MetaEvent],
         source_event_indices: &mut Vec<usize>,
     ) -> ProjectedRemoteBatch {
@@ -687,7 +690,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         })
     }
 
-    pub(super) fn overlay_conflicts_for_events(events: &[MetaEvent]) -> OverlayConflictSets {
+    pub(crate) fn overlay_conflicts_for_events(events: &[MetaEvent]) -> OverlayConflictSets {
         let mut overlay = OverlayConflictSets::default();
         for event in events {
             Self::add_event_overlay_conflicts(&mut overlay, event);
@@ -739,7 +742,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         }
     }
 
-    pub(super) fn add_event_overlay_conflicts(
+    pub(crate) fn add_event_overlay_conflicts(
         overlay: &mut OverlayConflictSets,
         event: &MetaEvent,
     ) {
@@ -810,7 +813,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         }
     }
 
-    pub(super) fn merge_overlay_conflicts(
+    pub(crate) fn merge_overlay_conflicts(
         base: &OverlayConflictSets,
         extra: &OverlayConflictSets,
     ) -> OverlayConflictSets {
@@ -832,14 +835,14 @@ impl<'a> RemoteApplyCoordinator<'a> {
         base.acl_keys.extend(extra.acl_keys.iter().cloned());
     }
 
-    pub(super) fn collect_replay_reconcile_inodes(
+    pub(crate) fn collect_replay_reconcile_inodes(
         candidates: &mut HashSet<Ino>,
         batch_events: &[MetaEvent],
     ) {
         candidates.extend(Self::regular_file_serving_reconcile_inodes(batch_events));
     }
 
-    pub(super) fn collect_replay_reconcile_dentries(
+    pub(crate) fn collect_replay_reconcile_dentries(
         txn: &RedbWriteTransaction<'_>,
         candidates: &mut HashSet<Vec<u8>>,
         batch_events: &[MetaEvent],
@@ -902,7 +905,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         protected_overlay
     }
 
-    pub(super) fn event_has_aux_apply_effect(event: &MetaEvent) -> bool {
+    pub(crate) fn event_has_aux_apply_effect(event: &MetaEvent) -> bool {
         match event {
             MetaEvent::SetVolumeSettings { .. } => true,
             MetaEvent::RemoveAttr { .. }
@@ -924,7 +927,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         }
     }
 
-    pub(super) fn aux_event_conflicts_with_overlay(
+    pub(crate) fn aux_event_conflicts_with_overlay(
         event: &MetaEvent,
         overlay: &OverlayConflictSets,
         removed_inodes: &HashSet<Ino>,
@@ -983,7 +986,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         }
     }
 
-    pub(super) fn serving_event_conflicts_with_overlay(
+    pub(crate) fn serving_event_conflicts_with_overlay(
         event: &MetaEvent,
         overlay: &OverlayConflictSets,
         removed_inodes: &HashSet<Ino>,
@@ -1041,7 +1044,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         }
     }
 
-    pub(super) fn regular_file_serving_reconcile_inodes(events: &[MetaEvent]) -> HashSet<Ino> {
+    pub(crate) fn regular_file_serving_reconcile_inodes(events: &[MetaEvent]) -> HashSet<Ino> {
         events
             .iter()
             .filter_map(|event| match event {
@@ -1054,7 +1057,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             .collect()
     }
 
-    pub(super) fn partial_regular_file_publish_inodes(batch_events: &[MetaEvent]) -> HashSet<Ino> {
+    pub(crate) fn partial_regular_file_publish_inodes(batch_events: &[MetaEvent]) -> HashSet<Ino> {
         let mut ready_sizes = HashMap::new();
         let mut publish_inodes = HashSet::new();
         for event in batch_events {
@@ -1113,7 +1116,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         removed
     }
 
-    pub(super) fn local_regular_file_state_needs_foreign_protection(
+    pub(crate) fn local_regular_file_state_needs_foreign_protection(
         &self,
         ino: Ino,
     ) -> MetaResult<bool> {
@@ -1174,7 +1177,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
     }
 
     #[cfg(test)]
-    pub(super) fn current_regular_file_overlay_conflicts_for_batch(
+    pub(crate) fn current_regular_file_overlay_conflicts_for_batch(
         &self,
         batch_events: &[MetaEvent],
     ) -> MetaResult<OverlayConflictSets> {
@@ -1324,7 +1327,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         Ok(events)
     }
 
-    pub(super) fn batch_publish_covers_committed_extent(
+    pub(crate) fn batch_publish_covers_committed_extent(
         batch_events: &[MetaEvent],
         target_ino: Ino,
         committed_size: u64,
@@ -1710,63 +1713,33 @@ impl<'a> RemoteApplyCoordinator<'a> {
         Ok(merged)
     }
 
-    pub(super) fn decode_foreign_batch(
-        rows: &[tokio_postgres::Row],
+    pub(crate) fn decode_replayed_batch(
+        rows: &[ReplayedEventRow],
         start_idx: usize,
         client_id: &str,
     ) -> MetaResult<(i64, usize, Vec<MetaEvent>, bool)> {
-        let batch_version: i64 = rows[start_idx].try_get("batch_version").map_err(|error| {
-            MetaError::Storage(format!(
-                "postgres foreign event batch_version decode failed: {error}"
-            ))
-        })?;
-        let batch_client: Option<&str> = rows[start_idx].try_get("client_id").map_err(|error| {
-            MetaError::Storage(format!(
-                "postgres foreign event client_id decode failed: {error}"
-            ))
-        })?;
+        let batch_version = rows[start_idx].batch_version;
+        let batch_client = Some(rows[start_idx].client_id.as_str());
         let is_self_batch = batch_client == Some(client_id);
         let mut idx = start_idx;
         let mut batch_events = Vec::new();
 
         while idx < rows.len() {
-            let row_batch_version: i64 = rows[idx].try_get("batch_version").map_err(|error| {
-                MetaError::Storage(format!(
-                    "postgres foreign event batch_version decode failed: {error}"
-                ))
-            })?;
-            let row_client: Option<&str> = rows[idx].try_get("client_id").map_err(|error| {
-                MetaError::Storage(format!(
-                    "postgres foreign event client_id decode failed: {error}"
-                ))
-            })?;
-            if row_batch_version != batch_version {
+            let row = &rows[idx];
+            if row.batch_version != batch_version {
                 break;
             }
-            validate_event_batch_client(batch_client, row_client)?;
-            let seq_id: i64 = rows[idx].try_get("seq_id").map_err(|error| {
-                MetaError::Storage(format!(
-                    "postgres foreign event seq_id decode failed: {error}"
-                ))
-            })?;
-            let event_type: &str = rows[idx].try_get("event_type").map_err(|error| {
-                MetaError::Storage(format!(
-                    "postgres foreign event event_type decode failed: {error}"
-                ))
-            })?;
-            let payload: &[u8] = rows[idx].try_get("event_payload").map_err(|error| {
-                MetaError::Storage(format!(
-                    "postgres foreign event event_payload decode failed: {error}"
-                ))
-            })?;
-            let event = decode_event_with_type(event_type, payload).map_err(|error| {
-                match error {
-                    MetaError::Serialization(_) => MetaError::Serialization(format!(
-                        "postgres event_log decode failed (seq_id={seq_id}, batch_version={row_batch_version}, event_type={event_type}): {error}"
-                    )),
-                    other => other,
-                }
-            })?;
+            validate_event_batch_client(batch_client, Some(row.client_id.as_str()))?;
+            let event =
+                decode_event_with_type(&row.event_type, &row.event_payload).map_err(|error| {
+                    match error {
+                        MetaError::Serialization(_) => MetaError::Serialization(format!(
+                            "event_log payload decode failed (seq_id={}, batch_version={}, event_type={}): {error}",
+                            row.seq_id, row.batch_version, row.event_type
+                        )),
+                        other => other,
+                    }
+                })?;
             batch_events.push(event);
             idx += 1;
         }
@@ -1775,7 +1748,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
     }
 
     #[cfg(test)]
-    pub(super) fn apply_foreign_batch(
+    pub(crate) fn apply_foreign_batch(
         &self,
         batch_events: &[MetaEvent],
         overlay: &OverlayConflictSets,
@@ -2104,7 +2077,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
     }
 
     #[cfg(test)]
-    pub(super) fn apply_visible_self_batch(&self, batch_events: &[MetaEvent]) -> MetaResult<bool> {
+    pub(crate) fn apply_visible_self_batch(&self, batch_events: &[MetaEvent]) -> MetaResult<bool> {
         let txn = self.local.begin_write_txn()?;
         let result = self.apply_visible_self_batch_in_txn(
             &txn,
@@ -2290,7 +2263,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         Ok(stale)
     }
 
-    pub(super) fn overlay_conflicts_for_local_range(
+    pub(crate) fn overlay_conflicts_for_local_range(
         local: &RedbMetaEngine,
         start: u64,
         end: u64,
@@ -2325,7 +2298,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
     }
 
     #[cfg(test)]
-    pub(super) fn acknowledge_local_prefix_from_self_batch(
+    pub(crate) fn acknowledge_local_prefix_from_self_batch(
         &self,
         batch_events: &[MetaEvent],
         flushed_event_seq: u64,
@@ -2409,7 +2382,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             || execution.map_or(Ok(()), RemoteReplayExecution::check),
         )?;
         // After a restart the in-memory retirement is gone; only base proves a loss.
-        let lost = super::retained::lost_terminal_records_in_txn(txn, &local_events)?;
+        let lost = super::batching::lost_terminal_records_in_txn(txn, &local_events)?;
         let consumed = if pending_self_batches.is_empty() {
             Self::matching_local_prefix_omitting(&local_events, batch_events, &lost, execution)?
         } else {
@@ -2500,7 +2473,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         Ok((acknowledged, superseded))
     }
 
-    pub(super) fn matching_local_prefix(
+    pub(crate) fn matching_local_prefix(
         local_events: &[MetaEvent],
         batch_events: &[MetaEvent],
         execution: Option<&RemoteReplayExecution<'_>>,
@@ -2516,7 +2489,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
     /// `lost` holds local indices proven to have lost their shared outcome
     /// (see `retained::lost_terminal_records_in_txn`). No successful self batch
     /// can carry them, so they are never visible and never compared.
-    pub(super) fn matching_local_prefix_omitting(
+    pub(crate) fn matching_local_prefix_omitting(
         local_events: &[MetaEvent],
         batch_events: &[MetaEvent],
         lost: &BTreeSet<usize>,
@@ -2645,7 +2618,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         }
     }
 
-    pub(super) fn effective_replay_overlay(
+    pub(crate) fn effective_replay_overlay(
         overlay: &OverlayConflictSets,
         recent_flush: Option<&RecentFlush>,
         batch_version: i64,
@@ -2658,13 +2631,13 @@ impl<'a> RemoteApplyCoordinator<'a> {
         overlay.clone()
     }
 
-    pub(super) fn protected_base_inodes_for_replay(
+    pub(crate) fn protected_base_inodes_for_replay(
         recent_flush: Option<&RecentFlush>,
     ) -> Option<&HashSet<Ino>> {
         recent_flush.map(|recent_flush| &recent_flush.overlay.block_inodes)
     }
 
-    pub(super) fn reconcile_regular_file_serving_from_base_with_overlay(
+    pub(crate) fn reconcile_regular_file_serving_from_base_with_overlay(
         &self,
         inodes: &HashSet<Ino>,
         overlay: &OverlayConflictSets,
@@ -2723,7 +2696,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         )
     }
 
-    pub(super) fn reconcile_serving_dentries_from_base_with_overlay(
+    pub(crate) fn reconcile_serving_dentries_from_base_with_overlay(
         &self,
         dentry_keys: &HashSet<Vec<u8>>,
         overlay: &OverlayConflictSets,
@@ -2794,7 +2767,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         )
     }
 
-    pub(super) fn apply_decoded_batches(
+    pub(crate) fn apply_decoded_batches(
         &self,
         batches: Vec<DecodedReplayBatch>,
         recent_flush: Option<&RecentFlush>,
@@ -2817,7 +2790,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         }
     }
 
-    pub(super) fn apply_decoded_batches_in_txn(
+    pub(crate) fn apply_decoded_batches_in_txn(
         &self,
         txn: &RedbWriteTransaction<'_>,
         batches: Vec<DecodedReplayBatch>,
@@ -2915,8 +2888,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         if let Some(inodes) = self_removed_inodes {
             txn.exempt_from_serving_corrections(inodes);
         }
-        let repair_self_replay_end =
-            txn.get_counter(super::LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER)?;
+        let repair_self_replay_end = txn.get_counter(LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER)?;
         let mut pending_self = RedbMetaEngine::read_pending_self_replay_in_txn(txn)?;
         let initial_pending_self_empty = pending_self.batches.is_empty();
         if pending_self.cursor != context.flushed_event_seq {
@@ -3214,26 +3186,26 @@ impl<'a> RemoteApplyCoordinator<'a> {
         })
     }
 
-    pub(super) fn apply_event_rows(
+    pub(crate) fn apply_replayed_rows(
         &self,
-        rows: Vec<tokio_postgres::Row>,
+        rows: &[ReplayedEventRow],
         recent_flush: Option<&RecentFlush>,
         client_id: &str,
         context: RemoteReplayApplyContext,
     ) -> MetaResult<RemoteReplayApplyOutcome> {
-        let batches = Self::decode_event_rows(rows, client_id)?;
+        let batches = Self::decode_replayed_rows(rows, client_id)?;
         self.apply_decoded_batches(batches, recent_flush, context)
     }
 
-    pub(super) fn decode_event_rows(
-        rows: Vec<tokio_postgres::Row>,
+    pub(crate) fn decode_replayed_rows(
+        rows: &[ReplayedEventRow],
         client_id: &str,
     ) -> MetaResult<Vec<DecodedReplayBatch>> {
         let mut batches = Vec::new();
         let mut idx = 0;
         while idx < rows.len() {
             let (batch_version, next_idx, events, is_self_batch) =
-                Self::decode_foreign_batch(&rows, idx, client_id)?;
+                Self::decode_replayed_batch(rows, idx, client_id)?;
             idx = next_idx;
             batches.push(DecodedReplayBatch {
                 batch_version,
@@ -3245,7 +3217,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
     }
 
     /// Rejects a decoded replay page that skips any batch after the local cursor.
-    pub(super) fn validate_decoded_batch_continuity(
+    pub(crate) fn validate_decoded_batch_continuity(
         cursor_batch_version: i64,
         batches: &[DecodedReplayBatch],
         target_batch_version: i64,
@@ -3268,7 +3240,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         Ok(())
     }
 
-    pub(super) fn reconcile_recent_flush(
+    pub(crate) fn reconcile_recent_flush(
         &self,
         recent_flush: Option<&RecentFlush>,
         local_version: i64,

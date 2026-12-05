@@ -388,3 +388,27 @@ pub trait SharedVolumeSettingsPort: Send + Sync {
         ctx: &'a RemoteCallContext,
     ) -> SharedMetadataFuture<'a, FormatInfo>;
 }
+
+/// Shared recoverable-trash authority inspection port.
+///
+/// Atomic admission and transition of retained-entry authority rows happen
+/// inside [`SharedEventLogPort::publish_event_batch`]. This narrow read-only
+/// port lets the backend-neutral retained lifecycle sweep and conflict
+/// classifier inspect authoritative retained records without SQL.
+pub trait SharedRetainedAuthorityPort: Send + Sync {
+    /// Lists all authoritative retained-entry records for `volume_id` in
+    /// ascending receipt order.
+    fn list_retained_authority<'a>(
+        &'a self,
+        volume_id: i64,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Vec<crate::trash::RetainedEntry>>;
+
+    /// Reads the authoritative retained-entry records matching `receipts`.
+    fn read_retained_authority_receipts<'a>(
+        &'a self,
+        volume_id: i64,
+        receipts: &'a [Ino],
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Vec<crate::trash::RetainedEntry>>;
+}

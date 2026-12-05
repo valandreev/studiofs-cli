@@ -451,7 +451,10 @@ fn pg_foreign_event_batch_rejects_mixed_client_identities() {
         let page =
             PgMetaEngine::query_foreign_event_page(&client, volume.volume_id, 0, 1, 8, 1_000)
                 .await?;
-        let error = super::RemoteApplyCoordinator::decode_foreign_batch(&page.rows, 0, "local")
+        let error = super::metadata_io::pg_rows_to_replayed_rows(&page.rows)
+            .and_then(|replayed| {
+                super::RemoteApplyCoordinator::decode_replayed_batch(&replayed, 0, "local")
+            })
             .expect_err("mixed client identities must fail closed");
         assert!(matches!(
             error,
@@ -497,7 +500,10 @@ fn pg_foreign_event_decode_error_identifies_the_event_log_row() {
             PgMetaEngine::query_foreign_event_page(&client, volume.volume_id, 0, 1, 8, 1_000)
                 .await?;
         let seq_id: i64 = page.rows[0].get("seq_id");
-        let error = super::RemoteApplyCoordinator::decode_foreign_batch(&page.rows, 0, "local")
+        let error = super::metadata_io::pg_rows_to_replayed_rows(&page.rows)
+            .and_then(|replayed| {
+                super::RemoteApplyCoordinator::decode_replayed_batch(&replayed, 0, "local")
+            })
             .expect_err("corrupt event payload must fail closed");
         assert!(matches!(&error, crate::engine::MetaError::Serialization(_)));
         let message = error.to_string();

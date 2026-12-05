@@ -1,98 +1,19 @@
+#[cfg(test)]
+use super::LOCAL_PG_NAMESPACE_VERSION_COUNTER;
 use super::{
     LOCAL_EVENT_LOG_PRUNE_BATCH_ROWS, LOCAL_EVENT_LOG_PRUNE_MAX_BATCHES_PER_POLL,
-    LOCAL_PG_NAMESPACE_VERSION_COUNTER, LOCAL_PG_VERSION_COUNTER, LocalEventRange,
-    PendingReplicationState, PgMetaEngine, StartupSnapshotImportMode,
+    LOCAL_PG_VERSION_COUNTER, LocalEventRange, PendingReplicationState, PgMetaEngine,
+    StartupSnapshotImportMode,
 };
 use crate::engine::{MetaError, MetaInodes, MetaResult};
 use crate::redb_engine::{LocalEventLogPruneBatch, RedbMetaEngine};
 use crate::schema::counters::LOCAL_PG_FLUSHED_EVENT_SEQ;
+use crate::shared_metadata::replication::local_state as common_local_state;
+pub(super) use common_local_state::{
+    flushed_event_seq_for_progress, lock_with_replay_execution, merge_local_event_ranges,
+    subtract_local_event_ranges, trim_local_event_ranges_before,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
-
-/// Sort ranges and merge overlaps or adjacency without replacing the vector.
-pub(super) fn merge_local_event_ranges(ranges: &mut Vec<LocalEventRange>) {
-    if ranges.len() < 2 {
-        return;
-    }
-    ranges.sort_unstable_by_key(|range| (range.start, range.end));
-    let mut write_index = 0;
-    for read_index in 1..ranges.len() {
-        let range = ranges[read_index];
-        if range.start <= ranges[write_index].end {
-            ranges[write_index].end = ranges[write_index].end.max(range.end);
-        } else {
-            write_index += 1;
-            ranges[write_index] = range;
-        }
-    }
-    ranges.truncate(write_index + 1);
-}
-
-/// Remove acknowledged intervals and clip a remaining interval at `cursor`.
-fn trim_local_event_ranges_before(ranges: &mut Vec<LocalEventRange>, cursor: u64) {
-    ranges.retain(|range| range.end > cursor);
-    for range in ranges.iter_mut() {
-        range.start = range.start.max(cursor);
-    }
-}
-
-/// Remove applied intervals from a sorted range set.
-pub(super) fn subtract_local_event_ranges(
-    ranges: &[LocalEventRange],
-    applied: &[LocalEventRange],
-) -> Vec<LocalEventRange> {
-    let mut remaining = Vec::new();
-    for range in ranges {
-        let mut cursor = range.start;
-        for applied_range in applied {
-            if applied_range.end <= cursor {
-                continue;
-            }
-            if applied_range.start >= range.end {
-                break;
-            }
-            if applied_range.start > cursor {
-                remaining.push(LocalEventRange {
-                    start: cursor,
-                    end: applied_range.start.min(range.end),
-                });
-            }
-            cursor = cursor.max(applied_range.end);
-            if cursor >= range.end {
-                break;
-            }
-        }
-        if cursor < range.end {
-            remaining.push(LocalEventRange {
-                start: cursor,
-                end: range.end,
-            });
-        }
-    }
-    remaining
-}
-
-fn flushed_event_seq_for_progress(
-    cursor: u64,
-    applied_version: i64,
-    progress: &super::LocalEventProgress,
-    completed: &[LocalEventRange],
-) -> u64 {
-    // A completed range cannot jump over a mapped publication whose PG version
-    // has not replayed locally; once applied, that prefix counts as completed.
-    // Unmapped publications are not barriers, so they cannot pin the cursor.
-    let mut barriers = progress.rejected.clone();
-    let mut completed = completed.to_vec();
-    for (version, ranges) in &progress.published_prefixes {
-        if *version <= applied_version {
-            completed.extend_from_slice(ranges);
-        } else {
-            barriers.extend_from_slice(ranges);
-        }
-    }
-    merge_local_event_ranges(&mut barriers);
-    merge_local_event_ranges(&mut completed);
-    flushed_event_seq_after_completed_ranges(cursor, &completed, &barriers)
-}
 
 impl PgMetaEngine {
     /// Acquire the local replay position and pending mutation state together.
@@ -135,13 +56,11 @@ impl PgMetaEngine {
     }
 
     pub(super) fn load_persisted_local_version(local: &RedbMetaEngine) -> MetaResult<i64> {
-        let version = local.get_counter(LOCAL_PG_VERSION_COUNTER)?;
-        Ok(version.min(i64::MAX as u64) as i64)
+        common_local_state::load_persisted_local_version(local)
     }
 
     pub(super) fn load_persisted_namespace_version(local: &RedbMetaEngine) -> MetaResult<i64> {
-        let version = local.get_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER)?;
-        Ok(version.min(i64::MAX as u64) as i64)
+        common_local_state::load_persisted_namespace_version(local)
     }
 
     #[cfg(test)]
@@ -186,14 +105,7 @@ impl PgMetaEngine {
     }
 
     pub(super) fn load_persisted_flushed_event_seq(local: &RedbMetaEngine) -> MetaResult<u64> {
-        let flushed = local.get_counter(LOCAL_PG_FLUSHED_EVENT_SEQ)?;
-        let pruned_through =
-            local.get_counter(crate::schema::counters::LOCAL_EVENT_LOG_PRUNED_THROUGH_SEQ)?;
-        Ok(if pruned_through == 0 {
-            flushed
-        } else {
-            flushed.max(pruned_through.saturating_add(1))
-        })
+        common_local_state::load_persisted_flushed_event_seq(local)
     }
 
     pub(super) fn reset_local_event_progress_after_state_replacement_locked(
@@ -463,19 +375,7 @@ impl PgMetaEngine {
         txn: &redb::WriteTransaction,
         outcome: &super::RemoteReplayApplyOutcome,
     ) -> MetaResult<()> {
-        let positions = [
-            (
-                LOCAL_PG_VERSION_COUNTER,
-                (outcome.max_version >= 0).then_some(outcome.max_version as u64),
-            ),
-            (
-                LOCAL_PG_NAMESPACE_VERSION_COUNTER,
-                (outcome.max_namespace_version >= 0)
-                    .then_some(outcome.max_namespace_version as u64),
-            ),
-            (LOCAL_PG_FLUSHED_EVENT_SEQ, outcome.flushed_event_seq),
-        ];
-        RedbMetaEngine::update_counters_in_txn(txn, &positions)
+        common_local_state::write_replay_position_in_txn(txn, outcome)
     }
 
     pub(super) fn publish_replay_position(&self, outcome: &super::RemoteReplayApplyOutcome) {
@@ -494,129 +394,23 @@ impl PgMetaEngine {
     }
 
     pub(super) fn has_any_local_overlay_mutation(local: &RedbMetaEngine) -> MetaResult<bool> {
-        Ok(!local.local_overlay_inodes()?.is_empty()
-            || !local.local_overlay_attr_inodes()?.is_empty()
-            || !local.local_overlay_dentries()?.is_empty()
-            || !local.local_overlay_symlink_inodes()?.is_empty()
-            || !local.local_overlay_xattr_keys()?.is_empty()
-            || !local.local_overlay_acl_keys()?.is_empty())
+        common_local_state::has_any_local_overlay_mutation(local)
     }
 
     pub(super) fn startup_snapshot_import_mode(
         local: &RedbMetaEngine,
         persisted_version: i64,
     ) -> MetaResult<Option<StartupSnapshotImportMode>> {
-        if persisted_version > 0 {
-            return Ok(None);
-        }
-        let has_unflushed_local_events = Self::load_persisted_flushed_event_seq(local)?
-            < local.get_counter(crate::schema::counters::NEXT_EVENT_SEQ)?;
-        if has_unflushed_local_events && Self::has_any_local_overlay_mutation(local)? {
-            return Ok(Some(StartupSnapshotImportMode::PreserveLocalState));
-        }
-        Ok(Some(StartupSnapshotImportMode::ReplaceLocalState))
+        common_local_state::startup_snapshot_import_mode(local, persisted_version)
     }
 
     pub(super) fn snapshot_replay_start_version(
         checkpoint_version: i64,
         advertised_head_version: i64,
     ) -> i64 {
-        checkpoint_version
-            .max(0)
-            .min(advertised_head_version.max(0))
-    }
-}
-
-fn lock_with_replay_execution<'a, T>(
-    mutex: &'a std::sync::Mutex<T>,
-    execution: Option<&super::remote_apply::RemoteReplayExecution<'_>>,
-    poison_message: &'static str,
-) -> MetaResult<std::sync::MutexGuard<'a, T>> {
-    if let Some(execution) = execution {
-        loop {
-            execution.check()?;
-            match mutex.try_lock() {
-                Ok(guard) => return Ok(guard),
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    return Err(MetaError::Storage(poison_message.to_string()));
-                }
-                Err(std::sync::TryLockError::WouldBlock) => execution.wait_for_lock_retry(),
-            }
-        }
-    }
-
-    mutex
-        .lock()
-        .map_err(|_| MetaError::Storage(poison_message.to_string()))
-}
-
-/// Advance through completed intervals without crossing any rejected interval.
-fn flushed_event_seq_after_completed_ranges(
-    cursor: u64,
-    completed: &[LocalEventRange],
-    rejected: &[LocalEventRange],
-) -> u64 {
-    let mut next = cursor.max(1);
-    let mut completed_index = completed.partition_point(|range| range.end <= next);
-    let mut rejected_index = rejected.partition_point(|range| range.end <= next);
-
-    loop {
-        if rejected
-            .get(rejected_index)
-            .is_some_and(|range| range.start <= next)
-        {
-            break;
-        }
-        let Some(completed_range) = completed.get(completed_index) else {
-            break;
-        };
-        if completed_range.start > next {
-            break;
-        }
-        if let Some(rejected_range) = rejected.get(rejected_index)
-            && rejected_range.start < completed_range.end
-        {
-            next = rejected_range.start;
-            break;
-        }
-
-        next = completed_range.end;
-        completed_index += 1;
-        while rejected
-            .get(rejected_index)
-            .is_some_and(|range| range.end <= next)
-        {
-            rejected_index += 1;
-        }
-    }
-    next
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn merge_local_event_ranges_reuses_capacity_and_coalesces_intervals() {
-        let mut ranges = Vec::with_capacity(16);
-        ranges.extend([
-            LocalEventRange { start: 9, end: 12 },
-            LocalEventRange { start: 1, end: 3 },
-            LocalEventRange { start: 3, end: 5 },
-            LocalEventRange { start: 4, end: 10 },
-            LocalEventRange { start: 15, end: 17 },
-        ]);
-        let capacity = ranges.capacity();
-
-        merge_local_event_ranges(&mut ranges);
-
-        assert_eq!(
-            ranges,
-            vec![
-                LocalEventRange { start: 1, end: 12 },
-                LocalEventRange { start: 15, end: 17 },
-            ]
-        );
-        assert_eq!(ranges.capacity(), capacity);
+        common_local_state::snapshot_replay_start_version(
+            checkpoint_version,
+            advertised_head_version,
+        )
     }
 }

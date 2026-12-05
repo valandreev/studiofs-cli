@@ -108,33 +108,33 @@ fn resolve_pg_pool_size(configured: usize) -> MetaResult<usize> {
     Ok(configured)
 }
 
-/// Local redb counter holding the last applied PostgreSQL metadata version.
-pub const LOCAL_PG_VERSION_COUNTER: &str = "pgLastAppliedBatchVersion";
-pub(crate) const LOCAL_PG_NAMESPACE_VERSION_COUNTER: &str = "pgLastAppliedNamespaceBatchVersion";
-const LOCAL_PG_CLIENT_SLOT_COUNTER: &str = "pgClientSlotPlusOne";
-/// Per-volume restore-stage owner tag; a replace that wiped it would orphan old stages.
-pub const LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER: &str = "retainedRestoreOwner";
-const LOCAL_EVENT_LOG_PRUNE_BATCH_ROWS: usize = 256;
-const LOCAL_EVENT_LOG_PRUNE_MAX_BATCHES_PER_POLL: usize = 16;
-pub(crate) const LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER: &str =
-    "pgRedbRepairLocalGraphRecoveryPending";
-pub(crate) const LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER: &str = "pgRedbRepairSelfReplayEnd";
+use crate::shared_metadata::replication::local_state::{
+    ClaimedPendingBatch, LOCAL_EVENT_LOG_PRUNE_BATCH_ROWS,
+    LOCAL_EVENT_LOG_PRUNE_MAX_BATCHES_PER_POLL, LocalEventProgress, LocalEventRange,
+    PendingHiddenWindow, PendingMutationHint, PendingReplicationState, PendingVisibleWindow,
+    StartupSnapshotImportMode,
+};
+#[cfg(test)]
+use crate::shared_metadata::replication::local_state::{
+    LEGACY_LOCAL_PG_INODE_ACTIVE_RANGE_END_COUNTER,
+    LEGACY_LOCAL_PG_INODE_ACTIVE_RANGE_START_COUNTER,
+    LEGACY_LOCAL_PG_INODE_RESERVED_RANGE_END_COUNTER, LOCAL_PG_CLIENT_SLOT_COUNTER,
+    LOCAL_PG_INODE_CURRENT_WINDOW_END_COUNTER, LOCAL_PG_INODE_CURRENT_WINDOW_START_COUNTER,
+    LOCAL_PG_INODE_PREFETCHED_WINDOW_END_COUNTER, LOCAL_PG_INODE_PREFETCHED_WINDOW_NEXT_COUNTER,
+    LOCAL_PG_INODE_PREFETCHED_WINDOW_START_COUNTER,
+};
+pub(crate) use crate::shared_metadata::replication::local_state::{
+    LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, LOCAL_PG_NAMESPACE_VERSION_COUNTER,
+    LOCAL_PG_PUBLICATION_FENCE_COUNTER, LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER,
+    LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER, is_local_pg_snapshot_state_counter,
+    local_graph_survives_unclean_shutdown,
+};
+pub use crate::shared_metadata::replication::local_state::{
+    LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER, LOCAL_PG_VERSION_COUNTER,
+};
 const OFFLINE_AUTHORITY_INELIGIBLE: u8 = 0;
 const OFFLINE_AUTHORITY_ELIGIBLE: u8 = 1;
 const OFFLINE_AUTHORITY_GRANTED: u8 = 2;
-/// Set by every open of this binary, which makes local events durable before
-/// publishing them. A legacy image without it may predate its own published
-/// events after an unclean shutdown.
-pub(crate) const LOCAL_PG_PUBLICATION_FENCE_COUNTER: &str = "pgPublicationDurabilityFence";
-pub(crate) const LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER: &str = "pgFreshClientPending";
-const LEGACY_LOCAL_PG_INODE_ACTIVE_RANGE_START_COUNTER: &str = "pgInodeActiveRangeStart";
-const LEGACY_LOCAL_PG_INODE_ACTIVE_RANGE_END_COUNTER: &str = "pgInodeActiveRangeEnd";
-const LEGACY_LOCAL_PG_INODE_RESERVED_RANGE_END_COUNTER: &str = "pgInodeReservedRangeEnd";
-const LOCAL_PG_INODE_CURRENT_WINDOW_START_COUNTER: &str = "pgInodeCurrentWindowStart";
-const LOCAL_PG_INODE_CURRENT_WINDOW_END_COUNTER: &str = "pgInodeCurrentWindowEnd";
-const LOCAL_PG_INODE_PREFETCHED_WINDOW_START_COUNTER: &str = "pgInodePrefetchedWindowStart";
-const LOCAL_PG_INODE_PREFETCHED_WINDOW_NEXT_COUNTER: &str = "pgInodePrefetchedWindowNext";
-const LOCAL_PG_INODE_PREFETCHED_WINDOW_END_COUNTER: &str = "pgInodePrefetchedWindowEnd";
 const PG_NEXT_CLIENT_SLOT_COUNTER: &str = "next_client_slot";
 const PG_RETIRED_INODE_COUNTER: &str = "next_inode";
 const PG_NEXT_ALLOCATOR_NAMESPACE_COUNTER: &str = "next_allocator_namespace";
@@ -146,48 +146,12 @@ const DEFAULT_PG_EVENT_LOG_PRUNE_BATCHES: i64 = 64;
 const PG_CHECKPOINT_MAX_VERSION_LAG_ENV_VAR: &str = "STUDIOFS_PG_CHECKPOINT_MAX_VERSION_LAG";
 const PG_CHECKPOINT_MAX_EVENT_BYTES_ENV_VAR: &str = "STUDIOFS_PG_CHECKPOINT_MAX_EVENT_BYTES";
 const PG_CHECKPOINT_MAX_AGE_SECS_ENV_VAR: &str = "STUDIOFS_PG_CHECKPOINT_MAX_AGE_SECS";
-const PG_EVENT_INSERT_CHUNK_SIZE: usize = 512;
+const PG_EVENT_INSERT_CHUNK_SIZE: usize =
+    crate::shared_metadata::replication::batching::EVENT_INSERT_CHUNK_SIZE;
 const DEFAULT_PG_CONNECT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_PG_COMMAND_TIMEOUT_MS: u64 = 30_000;
-const DEFAULT_ALLOCATOR_BOOTSTRAP_RETRY_MS: u64 = 1_000;
-const MAX_ALLOCATOR_BOOTSTRAP_RETRY_SECS: u64 = 30;
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum StartupSnapshotImportMode {
-    ReplaceLocalState,
-    ReplaceLocalStatePreservingEventLog,
-    PreserveLocalState,
-}
-
-/// Whether a recovered (unclean) redb image is still this client's local
-/// authority: the publication fence was active and no graph repair was pending.
-pub(crate) fn local_graph_survives_unclean_shutdown(local: &RedbMetaEngine) -> MetaResult<bool> {
-    Ok(local.get_counter(LOCAL_PG_PUBLICATION_FENCE_COUNTER)? != 0
-        && local.get_counter(LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER)? == 0)
-}
-
-pub(crate) fn is_local_pg_snapshot_state_counter(name: &str) -> bool {
-    matches!(
-        name,
-        crate::schema::counters::LOCAL_PG_FLUSHED_EVENT_SEQ
-            | crate::schema::counters::LOCAL_EVENT_LOG_PRUNED_THROUGH_SEQ
-            | crate::schema::counters::LOCAL_DENTRY_MUTATION_BASELINE_VERSION
-            | crate::schema::counters::LOCAL_RETAINED_CHILD_PURGE_SEQ
-            | LOCAL_PG_CLIENT_SLOT_COUNTER
-            | LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER
-            | LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER
-            | LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER
-            | LOCAL_PG_PUBLICATION_FENCE_COUNTER
-            | LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER
-            | LEGACY_LOCAL_PG_INODE_ACTIVE_RANGE_START_COUNTER
-            | LEGACY_LOCAL_PG_INODE_ACTIVE_RANGE_END_COUNTER
-            | LEGACY_LOCAL_PG_INODE_RESERVED_RANGE_END_COUNTER
-            | LOCAL_PG_INODE_CURRENT_WINDOW_START_COUNTER
-            | LOCAL_PG_INODE_CURRENT_WINDOW_END_COUNTER
-            | LOCAL_PG_INODE_PREFETCHED_WINDOW_START_COUNTER
-            | LOCAL_PG_INODE_PREFETCHED_WINDOW_NEXT_COUNTER
-            | LOCAL_PG_INODE_PREFETCHED_WINDOW_END_COUNTER
-    )
-}
+const DEFAULT_ALLOCATOR_BOOTSTRAP_RETRY_MS: u64 =
+    crate::shared_metadata::replication::allocator::DEFAULT_ALLOCATOR_BOOTSTRAP_RETRY_MS;
 
 /// Owns PostgreSQL worker cancellation state and handles.
 struct PgBackgroundWorkers {
@@ -253,10 +217,7 @@ pub struct PgMetaEngine {
     checkpoint_freshness_policy: checkpoint_freshness::CheckpointFreshnessPolicy,
     checkpoint_freshness_state: Mutex<checkpoint_freshness::CheckpointFreshnessState>,
     pg_sync_progress_state: Mutex<PgSyncProgressState>,
-    client_session_state: Mutex<client_sessions::ClientSessionState>,
-    /// Single-flight guard for client session refreshes; acquire before
-    /// `client_session_state`, never while holding it.
-    client_session_refresh: Mutex<()>,
+    client_session_manager: client_sessions::ClientSessionManager,
     checkpoint_coordinator_state: checkpoint_coordinator::CheckpointCoordinatorState,
     checkpoint_single_flight: Mutex<()>,
     command_pool: Arc<runtime::PgConnectionPool>,
@@ -447,77 +408,6 @@ impl Default for PgOpenOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum PendingMutationHint {
-    Unknown,
-    LocalOnly,
-    LocalOnlyDeletion,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct PendingReplicationState {
-    ops: u32,
-    started_at: Option<Instant>,
-    last_mutation_at: Option<Instant>,
-    force_flush: bool,
-    event_start: Option<u64>,
-    event_end: u64,
-}
-
-/// Cached projection of the pending event window `[event_start, event_end)`.
-/// It is valid only while the pending state still names exactly that window.
-struct PendingHiddenWindow {
-    event_start: u64,
-    event_end: u64,
-    projection: remote_apply::HiddenWindowProjection,
-}
-
-/// Cached projection of a remote-visible pending event window
-/// `[event_start, event_end)`, valid under the same rule as
-/// [`PendingHiddenWindow`].
-struct PendingVisibleWindow {
-    event_start: u64,
-    event_end: u64,
-    projection: remote_apply::VisibleWindowProjection,
-}
-
-/// Half-open local journal sequence range: `start` is included and `end` is excluded.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LocalEventRange {
-    start: u64,
-    end: u64,
-}
-
-/// In-memory dispositions for local journal ranges not covered by the cursor.
-///
-/// These markers let a live engine skip work already rejected, locally retired,
-/// or published while the contiguous durable cursor remains behind a gap.
-/// They are discarded on restart; replay reloads the durable cursor and
-/// reevaluates the remaining local journal under the current limits.
-#[derive(Clone, Default)]
-struct LocalEventProgress {
-    /// Ranges whose current publication failed because an event was too large.
-    rejected: Vec<LocalEventRange>,
-    /// Ranges fully retired locally, including applied publication prefixes.
-    completed: Vec<LocalEventRange>,
-    /// Completed without publication; PG cannot restore their local namespace.
-    local_only_completed: Vec<LocalEventRange>,
-    /// Ranges committed to PostgreSQL and awaiting local self-acknowledgment.
-    published: Vec<LocalEventRange>,
-    /// Complete projected prefixes, gated by the last batch of their publication.
-    published_prefixes: Vec<(i64, Vec<LocalEventRange>)>,
-}
-
-#[derive(Clone, Copy)]
-struct ClaimedPendingBatch {
-    ops: u32,
-    started_at: Option<Instant>,
-    last_mutation_at: Option<Instant>,
-    force_flush: bool,
-    event_start: u64,
-    event_end: u64,
-}
-
 #[path = "pg_engine/checkpoint_coordinator.rs"]
 mod checkpoint_coordinator;
 #[path = "pg_engine/checkpoint_freshness.rs"]
@@ -553,9 +443,8 @@ mod metadata_notify;
 mod metadata_sync;
 /// Ordered, checksummed PostgreSQL schema migration registry (SFS-1005).
 pub mod migrations;
+use crate::shared_metadata::replication::remote_apply;
 pub use metadata_io::{read_compatible_checkpoint, validate_checkpoint_replay};
-#[path = "pg_engine/remote_apply.rs"]
-mod remote_apply;
 pub use remote_apply::validate_event_batch_client;
 #[path = "pg_engine/replication_api.rs"]
 mod replication_api;
@@ -567,6 +456,8 @@ mod retained;
 mod runtime;
 /// Canonical PostgreSQL schema definition and provisioning helper.
 pub mod schema;
+#[path = "pg_engine/shared_adapter.rs"]
+mod shared_adapter;
 #[path = "pg_engine/snapshot_cleanup.rs"]
 mod snapshot_cleanup;
 /// PostgreSQL Snapshot v2 capture and control-plane queries.
@@ -605,12 +496,10 @@ pub use volume_settings::{
     set_shared_logical_quota_bytes, set_shared_trash_days, update_shared_s3_settings,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MetadataSyncSource {
-    Manual,
-    Notify,
-    FallbackPoll,
-}
+use crate::shared_metadata::replication::coordinator::{
+    MetadataSyncSource, SharedSyncProgressSnapshot as PgSyncProgressSnapshot,
+    SharedSyncProgressState as PgSyncProgressState,
+};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -658,66 +547,38 @@ impl Drop for AllocatorBootstrapAttemptGuard<'_> {
 }
 
 impl PgMetaEngine {
+    fn shared_adapter(&self) -> Arc<shared_adapter::PgSharedMetadataAdapter> {
+        Arc::new(shared_adapter::PgSharedMetadataAdapter::new(Arc::clone(
+            &self.command_pool,
+        )))
+    }
+
     pub(super) fn refresh_shared_s3_format_info(&self) -> MetaResult<()> {
-        let current = self.local.get_format_info()?;
-        let command_pool = Arc::clone(&self.command_pool);
-        let command_timeout = self.command_timeout;
+        let adapter = self.shared_adapter();
+        let local = Arc::clone(&self.local);
         let volume_id = self.volume_id;
+        let command_timeout = self.command_timeout;
         let shared = self.run_async(async move {
-            Self::with_postgres_client_timeout(
-                command_pool,
+            use crate::shared_metadata::{
+                RemoteCallContext, SharedMetadataError, SharedVolumeBootstrapPort,
+            };
+            let ctx = RemoteCallContext::with_timeout(
                 command_timeout,
-                "read shared format info",
-                move |client| {
-                    Box::pin(async move {
-                        let row = client
-                            .query_one(
-                                "SELECT v.uuid, ms.format_info FROM volumes v JOIN metadata_state ms ON ms.vol=v.vol WHERE v.vol=$1",
-                                &[&volume_id],
-                            )
-                            .await
-                            .map_err(|error| Self::classify_pg_error("read shared format info", error))?;
-                        let uuid: String = row.get(0);
-                        let bytes: Vec<u8> = row.get(1);
-                        decode_shared_format_info(&uuid, &bytes)
-                    })
-                },
-            )
-            .await
-        })?;
-        // No checkpoint has published a shared format yet; keep the local settings.
-        let Some(shared) = shared else {
-            return Ok(());
-        };
-        if shared.uuid != current.uuid || shared.name != current.name {
-            return Err(MetaError::Storage("shared volume identity mismatch".into()));
-        }
-        crate::ensure_supported_format_version(&shared)?;
-        let mut updated = current.clone();
-        updated.endpoint = shared.endpoint;
-        updated.bucket = shared.bucket;
-        updated.access_key = shared.access_key;
-        updated.secret_key = shared.secret_key;
-        updated.region = shared.region;
-        if updated.endpoint != current.endpoint
-            || updated.bucket != current.bucket
-            || updated.access_key != current.access_key
-            || updated.secret_key != current.secret_key
-            || updated.region != current.region
-        {
-            self.local.set_format_info(&updated)?;
-            if (updated.access_key != current.access_key
-                || updated.secret_key != current.secret_key)
-                && let Some(observer) = self
-                    .shared_s3_credentials_observer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-            {
-                observer(&updated.access_key, &updated.secret_key);
+                tokio_util::sync::CancellationToken::new(),
+            );
+            match adapter.resolve_volume(volume_id, &ctx).await {
+                Ok(identity) => Ok(Some(identity.format_info)),
+                Err(SharedMetadataError::NotFound {
+                    resource: "shared_format_info",
+                }) => Ok(None),
+                Err(error) => Err(error.into_meta_error()),
             }
-        }
-        Ok(())
+        })?;
+        crate::shared_metadata::replication::s3_credentials::apply_shared_s3_format_info(
+            &local,
+            shared,
+            &self.shared_s3_credentials_observer,
+        )
     }
 }
 
@@ -798,47 +659,9 @@ struct HeldFileLockLease {
     next_renew_at: Instant,
 }
 
-struct AllocatorBootstrapRetryState {
-    next_attempt_at: Option<Instant>,
-    retry_delay: Duration,
-    attempt_in_flight: bool,
-    retry_suppressed: bool,
-}
-
-impl Default for AllocatorBootstrapRetryState {
-    fn default() -> Self {
-        Self {
-            next_attempt_at: None,
-            retry_delay: Duration::from_millis(DEFAULT_ALLOCATOR_BOOTSTRAP_RETRY_MS),
-            attempt_in_flight: false,
-            retry_suppressed: false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AllocatorBootstrapOutcome {
-    BackoffDeferred,
-    Failed,
-    Recovered,
-}
-
-#[derive(Default)]
-struct PgSyncProgressState {
-    current_page: Option<PgSyncPageDiagnostics>,
-    last_page: Option<PgSyncPageDiagnostics>,
-    last_sync_error: Option<PgSyncFailure>,
-    rebootstrap_required: bool,
-    last_progress_log_at: Option<Instant>,
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct PgSyncProgressSnapshot {
-    pub(super) current_page: Option<PgSyncPageDiagnostics>,
-    pub(super) last_page: Option<PgSyncPageDiagnostics>,
-    pub(super) last_sync_error: Option<PgSyncFailure>,
-    pub(super) rebootstrap_required: bool,
-}
+use crate::shared_metadata::replication::allocator::{
+    AllocatorBootstrapOutcome, AllocatorBootstrapRetryState, next_allocator_bootstrap_retry_delay,
+};
 
 impl PgMetaEngine {
     const LOCK_NOTIFY_IDLE_POLL_INTERVAL_MS: u64 = 250;
@@ -1269,28 +1092,7 @@ impl PgMetaEngine {
     }
 
     fn next_allocator_bootstrap_retry_delay(current: Duration) -> Duration {
-        let max_delay = Duration::from_secs(MAX_ALLOCATOR_BOOTSTRAP_RETRY_SECS);
-        let exponential = current
-            .max(Duration::from_millis(DEFAULT_ALLOCATOR_BOOTSTRAP_RETRY_MS))
-            .checked_mul(2)
-            .map_or(max_delay, |delay| delay.min(max_delay));
-        let jitter_limit_ms =
-            u64::try_from((exponential.as_millis() / 4).min(u128::from(u64::MAX)))
-                .unwrap_or(u64::MAX);
-        if jitter_limit_ms == 0 {
-            return exponential;
-        }
-        let jitter_ms = if exponential == max_delay {
-            rand::random_range(1..=jitter_limit_ms)
-        } else {
-            rand::random_range(0..=jitter_limit_ms)
-        };
-        let jitter = Duration::from_millis(jitter_ms);
-        if exponential == max_delay {
-            exponential.saturating_sub(jitter)
-        } else {
-            exponential.saturating_add(jitter).min(max_delay)
-        }
+        next_allocator_bootstrap_retry_delay(current)
     }
 
     fn env_duration_ms(key: &str, default_ms: u64) -> Duration {
@@ -1806,8 +1608,7 @@ impl PgMetaEngine {
                 checkpoint_freshness::CheckpointFreshnessState::new(&checkpoint_freshness_policy),
             ),
             pg_sync_progress_state: Mutex::new(PgSyncProgressState::default()),
-            client_session_state: Mutex::new(client_sessions::ClientSessionState::new()),
-            client_session_refresh: Mutex::new(()),
+            client_session_manager: client_sessions::ClientSessionManager::new(),
             checkpoint_coordinator_state: checkpoint_coordinator::CheckpointCoordinatorState::new(),
             checkpoint_single_flight: Mutex::new(()),
             command_pool: Arc::new(runtime::PgConnectionPool::new(

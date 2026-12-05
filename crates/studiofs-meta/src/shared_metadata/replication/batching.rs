@@ -1,0 +1,295 @@
+//! Backend-neutral bounded event batching, retained child-purge grouping,
+//! publication retry digests, and retained terminal record classification.
+
+use std::collections::BTreeSet;
+
+use sha2::{Digest, Sha256};
+
+use crate::engine::{MetaError, MetaResult};
+use crate::events::{MetaEvent, encode_event};
+use crate::redb_engine::{RedbMetaEngine, RedbWriteTransaction};
+use crate::shared_metadata::{EncodedEvent, EncodedEventBatch};
+use crate::trash::{RETAINED_RECEIPT_XATTR, RetainedEntryState};
+
+/// Default chunk size used to size batch allocations.
+pub(crate) const EVENT_INSERT_CHUNK_SIZE: usize = 512;
+
+// Match the page query's sizing expression: two BIGINT columns plus a
+// conservative four-byte varlena header for each TEXT column.
+const EVENT_FIXED_RESPONSE_BYTES: i64 = 8 + 8 + 4 + 4;
+
+pub(crate) const RETAINED_CONFLICTING_TRANSITION: &str =
+    "has a conflicting shared transition; accepted local data and journal remain pending";
+pub(crate) const RETAINED_STALE_EXPIRY: &str = "expiry was judged under superseded shared settings; the stale proposal is retired and the entry stays retained";
+pub(crate) const RETAINED_RECEIPT_REMOVAL: &str = "receipt cannot be removed from shared metadata; accepted local data and journal remain pending";
+pub(crate) const RETAINED_NO_SHARED_ADMISSION: &str =
+    "retained transition has no shared admission; preserve this cache and retry publication";
+
+/// Conservative response byte estimate for one encoded event row.
+pub(crate) fn encoded_event_response_bytes(
+    event_type: &str,
+    payload_len: usize,
+    client_id: &str,
+) -> MetaResult<i64> {
+    let payload_len = i64::try_from(payload_len)
+        .map_err(|_| MetaError::Storage("event payload length exceeds BIGINT".to_string()))?;
+    let event_type_len = i64::try_from(event_type.len())
+        .map_err(|_| MetaError::Storage("event type length exceeds BIGINT".to_string()))?;
+    let client_id_len = i64::try_from(client_id.len())
+        .map_err(|_| MetaError::Storage("client ID length exceeds BIGINT".to_string()))?;
+
+    EVENT_FIXED_RESPONSE_BYTES
+        .checked_add(event_type_len)
+        .and_then(|bytes| bytes.checked_add(client_id_len))
+        .and_then(|bytes| bytes.checked_add(payload_len))
+        .ok_or_else(|| MetaError::Storage("event response size exceeds BIGINT".to_string()))
+}
+
+/// Retry identity of one publication. The publisher is part of it: an identical
+/// batch from a peer is its own publication, which must reach the event log under
+/// that peer's client id rather than being absorbed by the first client's receipt.
+pub(crate) fn publication_digest(
+    client_id: &str,
+    events: &[MetaEvent],
+) -> MetaResult<Option<[u8; 32]>> {
+    if !events.iter().any(
+        |event| matches!(event, MetaEvent::SetXattr { name, .. } if name == RETAINED_RECEIPT_XATTR),
+    ) {
+        return Ok(None);
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"studiofs-retained-publication-v2");
+    digest.update((client_id.len() as u64).to_le_bytes());
+    digest.update(client_id.as_bytes());
+    for event in events {
+        let bytes = encode_event(event)?;
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    }
+    Ok(Some(digest.finalize().into()))
+}
+
+/// Returns `true` if `error` represents a retained-entry authority rejection.
+pub(crate) fn is_retained_publication_rejection(error: &MetaError) -> bool {
+    let MetaError::Storage(message) = error else {
+        return false;
+    };
+    message == RETAINED_NO_SHARED_ADMISSION
+        || message
+            .strip_prefix("retained entry ")
+            .and_then(|message| message.split_once(' '))
+            .is_some_and(|(_, reason)| {
+                matches!(
+                    reason,
+                    RETAINED_CONFLICTING_TRANSITION
+                        | RETAINED_STALE_EXPIRY
+                        | RETAINED_RECEIPT_REMOVAL
+                )
+            })
+}
+
+/// Length of an atomic retained child-purge group starting at `start` so batch
+/// splitting never separates a child-purge fence from its paired mutation events
+/// across `batch_version` boundaries.
+pub(crate) fn projected_child_purge_group_len(events: &[MetaEvent], start: usize) -> usize {
+    let Some(MetaEvent::SetXattr {
+        ino, name, value, ..
+    }) = events.get(start)
+    else {
+        return 1;
+    };
+    if name != RETAINED_RECEIPT_XATTR {
+        return 1;
+    }
+    let Ok(entry) = RedbMetaEngine::decode_retained_entry(*ino, value) else {
+        return 1;
+    };
+    if entry.state != RetainedEntryState::Retained {
+        return 1;
+    }
+    let receipt = entry.receipt;
+    let Some(tail) = events.get(start + 1..) else {
+        return 1;
+    };
+    match tail {
+        [
+            MetaEvent::SetAttr { attr: p_attr },
+            MetaEvent::RemoveAttr { ino: c_ino },
+            MetaEvent::RemoveEntry { parent, .. },
+            ..,
+        ] if p_attr.kind == crate::FileType::Directory
+            && *parent == p_attr.ino
+            && *c_ino != receipt =>
+        {
+            4
+        }
+        [
+            MetaEvent::RemoveEntry { parent, .. },
+            MetaEvent::SetAttr { attr: c_attr },
+            MetaEvent::SetAttr { attr: p_attr },
+            ..,
+        ] if *parent == p_attr.ino
+            && p_attr.kind == crate::FileType::Directory
+            && c_attr.ino != *parent =>
+        {
+            4
+        }
+        [
+            MetaEvent::RemoveEntry { parent, .. },
+            MetaEvent::RemoveAttr { .. },
+            MetaEvent::SetAttr { attr: p_attr },
+            ..,
+        ] if *parent == p_attr.ino && p_attr.kind == crate::FileType::Directory => 4,
+        [
+            MetaEvent::RemoveEntry { parent, .. },
+            MetaEvent::PublishRegularFileBaseSlices { ino: c1, .. },
+            MetaEvent::SetAttr { attr: c2 },
+            ..,
+        ] if *c1 == c2.ino && *parent != receipt => 4,
+        [
+            MetaEvent::PublishRegularFileBaseSlices { ino: c1, .. },
+            MetaEvent::SetAttr { attr: c2 },
+            ..,
+        ] if *c1 == c2.ino => 3,
+        _ => 1,
+    }
+}
+
+/// Splits projected events into replay-bounded [`EncodedEventBatch`]es while
+/// keeping every retained child-purge group atomic within a single batch.
+pub(crate) fn split_projected_event_batches(
+    events: Vec<MetaEvent>,
+    client_id: &str,
+    max_response_bytes: i64,
+    oversized_event_index: &mut Option<usize>,
+) -> MetaResult<Vec<EncodedEventBatch>> {
+    let mut batches = Vec::new();
+    let batch_capacity = events.len().min(EVENT_INSERT_CHUNK_SIZE);
+    let mut batch_events = Vec::with_capacity(batch_capacity);
+    let mut batch_response_bytes = 0_i64;
+    let mut batch_payload_bytes = 0_i64;
+
+    let mut event_index = 0usize;
+    while event_index < events.len() {
+        let group_len = projected_child_purge_group_len(&events, event_index);
+        let mut group_encoded = Vec::with_capacity(group_len);
+        let mut group_response_bytes = 0_i64;
+        let mut group_payload_bytes = 0_i64;
+        for offset in 0..group_len {
+            let idx = event_index + offset;
+            let event = &events[idx];
+            let payload = encode_event(event)?;
+            let payload_len = i64::try_from(payload.len()).map_err(|_| {
+                MetaError::Storage("event payload length exceeds BIGINT".to_string())
+            })?;
+            let event_response_bytes =
+                encoded_event_response_bytes(event.kind(), payload.len(), client_id)?;
+            if event_response_bytes > max_response_bytes {
+                *oversized_event_index = Some(idx);
+                return Err(MetaError::EventTooLarge {
+                    estimated: event_response_bytes,
+                    limit: max_response_bytes,
+                });
+            }
+            group_response_bytes = group_response_bytes
+                .checked_add(event_response_bytes)
+                .ok_or_else(|| {
+                    MetaError::Storage("event response size exceeds BIGINT".to_string())
+                })?;
+            group_payload_bytes =
+                group_payload_bytes
+                    .checked_add(payload_len)
+                    .ok_or_else(|| {
+                        MetaError::Storage("event payload size exceeds BIGINT".to_string())
+                    })?;
+            group_encoded.push(payload);
+        }
+        if group_response_bytes > max_response_bytes {
+            *oversized_event_index = Some(event_index);
+            return Err(MetaError::EventTooLarge {
+                estimated: group_response_bytes,
+                limit: max_response_bytes,
+            });
+        }
+
+        let would_exceed = batch_response_bytes
+            .checked_add(group_response_bytes)
+            .is_none_or(|bytes| bytes > max_response_bytes);
+        if !batch_events.is_empty() && would_exceed {
+            batches.push(EncodedEventBatch {
+                events: std::mem::take(&mut batch_events),
+                payload_bytes: batch_payload_bytes,
+            });
+            batch_response_bytes = 0;
+            batch_payload_bytes = 0;
+        }
+
+        batch_response_bytes = batch_response_bytes
+            .checked_add(group_response_bytes)
+            .ok_or_else(|| MetaError::Storage("event response size exceeds BIGINT".to_string()))?;
+        batch_payload_bytes = batch_payload_bytes
+            .checked_add(group_payload_bytes)
+            .ok_or_else(|| MetaError::Storage("event payload size exceeds BIGINT".to_string()))?;
+        for (offset, payload) in group_encoded.into_iter().enumerate() {
+            batch_events.push(EncodedEvent {
+                event: events[event_index + offset].clone(),
+                payload,
+            });
+        }
+        event_index += group_len;
+    }
+
+    if !batch_events.is_empty() {
+        batches.push(EncodedEventBatch {
+            events: batch_events,
+            payload_bytes: batch_payload_bytes,
+        });
+    }
+    Ok(batches)
+}
+
+/// Indices of local terminal receipt records that provably lost: base already
+/// holds a different terminal record for the same receipt. The only shared
+/// writer commits that winner with its own publication, so base replays it
+/// before any later self batch is matched, and no successful self batch can
+/// carry the loser. A rejected or still unclassified record has no such proof
+/// and stays pending.
+pub(crate) fn lost_terminal_records_in_txn(
+    txn: &RedbWriteTransaction<'_>,
+    events: &[MetaEvent],
+) -> MetaResult<BTreeSet<usize>> {
+    let terminal = |ino, bytes: &[u8]| {
+        RedbMetaEngine::decode_retained_entry(ino, bytes)
+            .ok()
+            .filter(|entry| entry.state != RetainedEntryState::Retained)
+    };
+    let mut lost = BTreeSet::new();
+    for (index, event) in events.iter().enumerate() {
+        let MetaEvent::SetXattr {
+            ino, name, value, ..
+        } = event
+        else {
+            continue;
+        };
+        if name != RETAINED_RECEIPT_XATTR {
+            continue;
+        }
+        if let Some(local) = terminal(*ino, value) {
+            if RedbMetaEngine::base_retained_record_in_txn(txn, *ino)?
+                .and_then(|bytes| terminal(*ino, &bytes))
+                .is_some_and(|winner| winner != local)
+            {
+                lost.insert(index);
+            }
+        } else if let Some(span) = RedbMetaEngine::child_purge_event_span(events, index)
+            && RedbMetaEngine::base_retained_record_in_txn(txn, span.receipt)?
+                .and_then(|bytes| terminal(span.receipt, &bytes))
+                .is_some()
+        {
+            for pos in index..=span.end {
+                lost.insert(pos);
+            }
+        }
+    }
+    Ok(lost)
+}

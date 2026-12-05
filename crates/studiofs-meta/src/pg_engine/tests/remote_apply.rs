@@ -1008,7 +1008,8 @@ fn remote_apply_coordinator_does_not_capture_pg_engine_state() {
     let source = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
-            .join("pg_engine")
+            .join("shared_metadata")
+            .join("replication")
             .join("remote_apply.rs"),
     )
     .expect("read remote_apply source");

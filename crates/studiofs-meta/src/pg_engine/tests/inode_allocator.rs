@@ -486,9 +486,11 @@ fn sfs623_pg_allocator_two_fresh_roots_receive_four_unique_namespaces() {
         .expect("read self-authored batch")
     };
     let a_client_id = a.current_client_id().expect("a client id");
-    let (_, _, _, is_self_batch) =
-        RemoteApplyCoordinator::decode_foreign_batch(&rows, 0, &a_client_id)
-            .expect("decode self-authored batch");
+    let (_, _, _, is_self_batch) = super::metadata_io::pg_rows_to_replayed_rows(&rows)
+        .and_then(|replayed| {
+            RemoteApplyCoordinator::decode_replayed_batch(&replayed, 0, &a_client_id)
+        })
+        .expect("decode self-authored batch");
     assert!(
         is_self_batch,
         "a batch carrying the persisted client identity must be classified as self-authored"

@@ -1,0 +1,1732 @@
+//! PostgreSQL adapter implementing the backend-neutral SFS-1034 shared metadata ports.
+//!
+//! All `tokio_postgres` transport and SQL execution for the common replication
+//! coordinator (`crate::shared_metadata::replication`) lives here and in its
+//! sibling `pg_engine` SQL helpers.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+use crate::allocator_state::MAX_NAMESPACE;
+use crate::client_sessions::ClientSession;
+use crate::compat::ClientCapabilities;
+use crate::engine::{MetaError, MetaResult, UpgradeRequiredReason};
+use crate::events::MetaEvent;
+use crate::redb_engine::RedbMetaEngine;
+use crate::schema::FormatInfo;
+use crate::shared_metadata::SharedBackendProfile;
+use crate::shared_metadata::error::{
+    MaintenanceFenceReason, PublicationFenceReason, RedactedBackendMessage, SharedMetadataError,
+    SharedMetadataResult,
+};
+use crate::shared_metadata::ports::{
+    SharedAllocatorPort, SharedEventLogPort, SharedMetadataFuture, SharedRetainedAuthorityPort,
+    SharedSessionPort, SharedVolumeBootstrapPort, SharedVolumeSettingsPort,
+};
+use crate::shared_metadata::types::{
+    AllocatorNamespacePair, CompatibleCheckpointQuery, CompatibleCheckpointResult,
+    PayloadUploadWatermark, PublishEventBatchRequest, PublishEventBatchResponse, RemoteCallContext,
+    ReplayPage, ReplayPageRequest, SessionLease, SessionRegistrationRequest,
+    SharedS3SettingsUpdateRequest, SharedVolumeIdentity, VolumeHeadState, VolumeSettingsCasOutcome,
+    VolumeSettingsCasRequest,
+};
+use crate::snapshot::ServingCheckpoint;
+use crate::trash::{RetainedEntry, VolumeSettings};
+use crate::types::Ino;
+use crate::version::{SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA};
+use crate::volume_protocol::{
+    CutoverDryRunReport, CutoverLocalState, CutoverRequest, ProtocolRejection, VolumeProtocol,
+};
+
+use super::client_sessions::{
+    CLOSE_OWNER, PRUNE_EXPIRED, REGISTER, RENEW, SELECT_VOLUME_PROTOCOL_FOR_SESSION,
+    classify_session_pg_error, read_client_sessions,
+};
+use super::janitor::pg_event_log_prune_lock_key;
+use super::metadata_io::{
+    MISSING_RETAINED_PUBLICATION_STATE, checkpoint_freshness_observation_from_row,
+    pg_rows_to_replayed_rows, read_compatible_checkpoint_with_query, row_i64,
+};
+use super::runtime::{self, PgConnectionPool};
+use super::volume_protocol::PUBLICATION_WRITE_REQUIREMENT;
+use super::{
+    PG_EVENT_INSERT_CHUNK_SIZE, PG_NEXT_ALLOCATOR_NAMESPACE_COUNTER, PG_NEXT_CLIENT_SLOT_COUNTER,
+    PG_RETIRED_INODE_COUNTER, PgMetaEngine, decode_shared_format_info, sql,
+};
+
+const MISSING_REPLAY_STATE: &str = "postgres metadata replay state row missing";
+
+/// PostgreSQL adapter implementing the SFS-1034 shared metadata ports over a [`PgConnectionPool`].
+#[derive(Clone)]
+pub(super) struct PgSharedMetadataAdapter {
+    command_pool: Arc<PgConnectionPool>,
+}
+
+impl PgSharedMetadataAdapter {
+    pub(super) fn new(command_pool: Arc<PgConnectionPool>) -> Self {
+        Self { command_pool }
+    }
+
+    fn effective_timeout(
+        ctx: &RemoteCallContext,
+        operation: &'static str,
+    ) -> SharedMetadataResult<Duration> {
+        ctx.check(operation)?;
+        ctx.remaining()
+            .ok_or_else(|| SharedMetadataError::DeadlineExceeded {
+                operation,
+                detail: RedactedBackendMessage::new("operation deadline elapsed before execution"),
+            })
+    }
+}
+
+/// Converts a PostgreSQL `MetaError` into the typed [`SharedMetadataError`] surface,
+/// preserving every protocol, fencing, replay, and transport error category.
+pub(super) fn meta_error_to_shared(
+    operation: &'static str,
+    error: MetaError,
+) -> SharedMetadataError {
+    match error {
+        MetaError::UnsupportedFormatVersion { found, expected } => {
+            SharedMetadataError::PublicationFenced(PublicationFenceReason::FormatMismatch {
+                expected,
+                found,
+            })
+        }
+        MetaError::UpgradeRequired {
+            reason: UpgradeRequiredReason::WriteRequirementNewer { found, supported },
+        } => {
+            SharedMetadataError::PublicationFenced(PublicationFenceReason::WriteRequirementNewer {
+                found,
+                supported,
+            })
+        }
+        MetaError::VolumeProtocolRejected(ProtocolRejection::EpochConflict { expected, found }) => {
+            SharedMetadataError::PolicyEpochConflict { expected, found }
+        }
+        MetaError::VolumeProtocolRejected(ProtocolRejection::CutoverRefused(detail)) => {
+            SharedMetadataError::CutoverRefused {
+                detail: RedactedBackendMessage::new(detail),
+            }
+        }
+        MetaError::VolumeProtocolRejected(ProtocolRejection::EventNotRepresentable {
+            kind,
+            capability,
+        }) => {
+            SharedMetadataError::PublicationFenced(PublicationFenceReason::EventNotRepresentable {
+                kind,
+                capability,
+            })
+        }
+        MetaError::VolumeProtocolRejected(ProtocolRejection::MaintenanceForbidden {
+            capability,
+            ..
+        }) => SharedMetadataError::MaintenanceFenced(MaintenanceFenceReason::CapabilityMissing {
+            capability,
+        }),
+        MetaError::ReplayGap {
+            local_version,
+            first_available_version,
+            target_version,
+        } => SharedMetadataError::ReplayGap {
+            local_version,
+            first_available_version,
+            target_version,
+        },
+        MetaError::RebootstrapRequired {
+            local_version,
+            retained_floor,
+            checkpoint_version,
+            target_version,
+        } => SharedMetadataError::RebootstrapRequired {
+            local_version,
+            retained_floor,
+            checkpoint_version,
+            target_version,
+        },
+        MetaError::NeedCompatibleCheckpoint { replay_floor } => {
+            SharedMetadataError::NeedCompatibleCheckpoint { replay_floor }
+        }
+        MetaError::EventTooLarge { estimated, limit } => {
+            SharedMetadataError::EventTooLarge { estimated, limit }
+        }
+        MetaError::Timeout(detail) => SharedMetadataError::DeadlineExceeded {
+            operation,
+            detail: RedactedBackendMessage::new(detail),
+        },
+        MetaError::WorkerShutdownCancelled => SharedMetadataError::Cancelled {
+            operation,
+            cause: crate::shared_metadata::CancellationCause::WorkerShutdown,
+        },
+        MetaError::OperationCancelled { operation: op } => SharedMetadataError::Cancelled {
+            operation: op,
+            cause: crate::shared_metadata::CancellationCause::Caller,
+        },
+        MetaError::RemoteUnavailable(detail) => SharedMetadataError::Unavailable {
+            operation,
+            detail: RedactedBackendMessage::new(detail),
+        },
+        MetaError::Serialization(detail) => SharedMetadataError::Integrity {
+            operation,
+            detail: RedactedBackendMessage::new(detail),
+        },
+        other => SharedMetadataError::Integrity {
+            operation,
+            detail: RedactedBackendMessage::new(other.to_string()),
+        },
+    }
+}
+
+impl SharedVolumeBootstrapPort for PgSharedMetadataAdapter {
+    fn backend_profile(&self) -> SharedBackendProfile {
+        SharedBackendProfile::postgres_baseline()
+    }
+
+    fn resolve_volume<'a>(
+        &'a self,
+        volume_id: i64,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, SharedVolumeIdentity> {
+        let pool = Arc::clone(&self.command_pool);
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "resolve_volume")?;
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "read shared format info",
+                move |client| {
+                    Box::pin(async move {
+                        let row = client
+                            .query_one(
+                                "SELECT v.uuid, ms.metadata_format_version, ms.format_info FROM volumes v JOIN metadata_state ms ON ms.vol=v.vol WHERE v.vol=$1",
+                                &[&volume_id],
+                            )
+                            .await
+                            .map_err(|error| {
+                                PgMetaEngine::classify_pg_error("read shared format info", error)
+                            })?;
+                        let uuid: String = row.get(0);
+                        let format_version: Option<i16> = row.get(1);
+                        let bytes: Vec<u8> = row.get(2);
+                        let format_info = decode_shared_format_info(&uuid, &bytes)?;
+                        Ok((uuid, format_version, format_info))
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("resolve_volume", error))
+            .and_then(|(uuid, format_version, format_info)| {
+                let Some(format_info) = format_info else {
+                    return Err(SharedMetadataError::NotFound {
+                        resource: "shared_format_info",
+                    });
+                };
+                let metadata_format_version = format_version
+                    .and_then(|v| u16::try_from(v).ok())
+                    .unwrap_or(format_info.format_version);
+                Ok(SharedVolumeIdentity {
+                    volume_id,
+                    volume_uuid: uuid,
+                    metadata_format_version,
+                    format_info,
+                })
+            })
+        })
+    }
+
+    fn read_volume_protocol<'a>(
+        &'a self,
+        volume_id: i64,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Option<VolumeProtocol>> {
+        let pool = Arc::clone(&self.command_pool);
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "read_volume_protocol")?;
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "read volume protocol for session",
+                move |client| {
+                    Box::pin(async move {
+                        let row = client
+                            .query_opt(SELECT_VOLUME_PROTOCOL_FOR_SESSION, &[&volume_id])
+                            .await
+                            .map_err(|error| {
+                                classify_session_pg_error("read volume protocol for session", error)
+                            })?;
+                        let Some(row) = row else {
+                            return Ok(None);
+                        };
+                        let epoch: i64 = row.get(0);
+                        let write_requirement: i16 = row.get(1);
+                        let requirements: String = row.get(2);
+                        let protocol =
+                            VolumeProtocol::decode(epoch, write_requirement, &requirements)?;
+                        Ok(Some(protocol))
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("read_volume_protocol", error))
+        })
+    }
+
+    fn inspect_cutover_dry_run<'a>(
+        &'a self,
+        volume_id: i64,
+        request: &'a CutoverRequest,
+        actor: &'a ClientCapabilities,
+        local: &'a CutoverLocalState,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, CutoverDryRunReport> {
+        let pool = Arc::clone(&self.command_pool);
+        let request = request.clone();
+        let actor = actor.clone();
+        let local = local.clone();
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "inspect_cutover_dry_run")?;
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "inspect cutover dry run",
+                move |client| {
+                    Box::pin(async move {
+                        super::volume_protocol::inspect_cutover_dry_run(
+                            client, volume_id, &request, &actor, &local,
+                        )
+                        .await
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("inspect_cutover_dry_run", error))
+        })
+    }
+
+    fn execute_feature_cutover<'a>(
+        &'a self,
+        volume_id: i64,
+        expected_epoch: u64,
+        request: &'a CutoverRequest,
+        actor: &'a ClientCapabilities,
+        actor_id: &'a str,
+        local: &'a CutoverLocalState,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, CutoverDryRunReport> {
+        let pool = Arc::clone(&self.command_pool);
+        let request = request.clone();
+        let actor = actor.clone();
+        let actor_id = actor_id.to_owned();
+        let local = local.clone();
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "execute_feature_cutover")?;
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "execute feature cutover",
+                move |client| {
+                    Box::pin(async move {
+                        super::volume_protocol::execute_feature_cutover(
+                            client,
+                            volume_id,
+                            Some(expected_epoch),
+                            &request,
+                            &actor,
+                            &actor_id,
+                            &local,
+                        )
+                        .await
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("execute_feature_cutover", error))
+        })
+    }
+
+    fn read_compatible_checkpoint<'a>(
+        &'a self,
+        volume_id: i64,
+        query: &'a CompatibleCheckpointQuery,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, CompatibleCheckpointResult> {
+        let pool = Arc::clone(&self.command_pool);
+        let query = query.clone();
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "read_compatible_checkpoint")?;
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "read compatible checkpoint",
+                move |client| {
+                    Box::pin(async move {
+                        read_compatible_checkpoint_with_query(client, volume_id, &query).await
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("read_compatible_checkpoint", error))
+        })
+    }
+}
+
+impl SharedEventLogPort for PgSharedMetadataAdapter {
+    fn publish_event_batch<'a>(
+        &'a self,
+        request: &'a PublishEventBatchRequest,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, PublishEventBatchResponse> {
+        let pool = Arc::clone(&self.command_pool);
+        let request = request.clone();
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "publish_event_batch")?;
+            let volume_id = request.volume_id;
+            let expected_metadata_format_version =
+                i16::try_from(request.fence.expected_format_version).map_err(|_| {
+                    SharedMetadataError::Integrity {
+                        operation: "publish_event_batch",
+                        detail: RedactedBackendMessage::new(
+                            "metadata format version exceeds SMALLINT",
+                        ),
+                    }
+                })?;
+            let write_requirement = i16::try_from(request.fence.write_requirement)
+                .unwrap_or(PUBLICATION_WRITE_REQUIREMENT);
+            let validated_epoch = i64::try_from(request.fence.policy_epoch).map_err(|_| {
+                SharedMetadataError::Integrity {
+                    operation: "publish_event_batch",
+                    detail: RedactedBackendMessage::new("policy epoch exceeds BIGINT"),
+                }
+            })?;
+            let session_id_text = request.fence.session_id.to_string();
+            let session_owner = request.fence.session_owner.clone();
+            let session_token = request.fence.session_fencing_token;
+            let current_client_id = request.client_id.clone();
+            let now_ms = request.client_timestamp_ms;
+            let current_batches = request.batches;
+            let current_retained_digest = request
+                .retained_publication_digest
+                .map(|digest| digest.to_vec());
+            let payload_watermark = request.payload_watermark;
+
+            let result = PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "push event log batch",
+                move |client| {
+                    Box::pin(async move {
+                        let tx = client.transaction().await.map_err(|e| {
+                            PgMetaEngine::classify_pg_error("postgres begin tx failed", e)
+                        })?;
+
+                        let mut retry_fence: Option<PublicationFenceReason> = None;
+                        let outcome: MetaResult<PublishEventBatchResponse> = async {
+                            let first_batch = current_batches.first().ok_or_else(|| {
+                                MetaError::Storage("encoded event batches unexpectedly empty".into())
+                            })?;
+
+                            let stamp_params: [&(dyn tokio_postgres::types::ToSql + Sync); 5] = [
+                                &volume_id,
+                                &session_id_text,
+                                &session_owner,
+                                &session_token,
+                                &validated_epoch,
+                            ];
+                            let stamp_row = if current_retained_digest.is_some() {
+                                tx.query_opt(sql::STAMP_AND_LOCK_RETAINED_PUBLICATION, &stamp_params)
+                                    .await
+                            } else {
+                                let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+                                    &volume_id,
+                                    &session_id_text,
+                                    &session_owner,
+                                    &session_token,
+                                    &validated_epoch,
+                                    &expected_metadata_format_version,
+                                    &first_batch.payload_bytes,
+                                    &write_requirement,
+                                ];
+                                tx.query_opt(sql::STAMP_AND_BUMP_METADATA_VERSION, &params)
+                                    .await
+                            }
+                            .map_err(|error| {
+                                classify_session_pg_error(
+                                    "stamp publication session and check publication state",
+                                    error,
+                                )
+                            })?;
+
+                            let Some(stamp_row) = stamp_row else {
+                                retry_fence = Some(PublicationFenceReason::SessionFenceLost);
+                                return Err(MetaError::Storage(
+                                    "publication client session is inactive".into(),
+                                ));
+                            };
+                            if !stamp_row.get::<_, bool>("lease_active") {
+                                retry_fence = Some(PublicationFenceReason::SessionFenceLost);
+                                return Err(MetaError::Storage(
+                                    "publication client session is inactive".into(),
+                                ));
+                            }
+                            if !stamp_row.get::<_, bool>("policy_current") {
+                                let found_epoch: i64 = stamp_row.get("current_epoch");
+                                if let (Ok(expected), Ok(found)) =
+                                    (u64::try_from(validated_epoch), u64::try_from(found_epoch))
+                                {
+                                    retry_fence = Some(PublicationFenceReason::PolicyEpochStale {
+                                        expected,
+                                        found,
+                                    });
+                                    return Err(ProtocolRejection::EpochConflict {
+                                        expected,
+                                        found,
+                                    }
+                                    .into());
+                                }
+                                return Err(MetaError::Storage(
+                                    "postgres policy epoch is negative".into(),
+                                ));
+                            }
+                            let mut first_row = stamp_row
+                                .get::<_, Option<i64>>("version")
+                                .map(|_| stamp_row);
+
+                            let mut last_batch_version = None;
+                            let mut retained_locked = HashMap::new();
+                            let mut last_observation = None;
+                            if let Some(digest) = &current_retained_digest {
+                                let row = first_row.take().ok_or_else(|| {
+                                    MetaError::Storage(
+                                        MISSING_RETAINED_PUBLICATION_STATE.to_owned(),
+                                    )
+                                })?;
+                                crate::check_pg_volume_format(
+                                    row.get::<_, Option<i16>>("metadata_format_version"),
+                                )?;
+                                if let Some(receipt) = tx
+                                    .query_opt(
+                                        "SELECT version FROM trash_publication_receipts WHERE vol=$1 AND digest=$2",
+                                        &[&volume_id, digest],
+                                    )
+                                    .await
+                                    .map_err(|e| {
+                                        PgMetaEngine::classify_pg_error(
+                                            "read retained publication receipt",
+                                            e,
+                                        )
+                                    })?
+                                {
+                                    let obs = checkpoint_freshness_observation_from_row(&row)?;
+                                    let version: i64 = receipt.get(0);
+                                    return Ok(PublishEventBatchResponse {
+                                        last_batch_version: version,
+                                        head_version: i64::try_from(obs.head_version)
+                                            .unwrap_or(i64::MAX),
+                                        checkpoint_version: i64::try_from(obs.checkpoint_version)
+                                            .unwrap_or(i64::MAX),
+                                        total_event_payload_bytes: i64::try_from(
+                                            obs.total_event_payload_bytes,
+                                        )
+                                        .unwrap_or(i64::MAX),
+                                        checkpoint_total_event_bytes: i64::try_from(
+                                            obs.total_event_payload_bytes
+                                                .saturating_sub(obs.event_payload_bytes),
+                                        )
+                                        .unwrap_or(i64::MAX),
+                                        checkpoint_age_ms: i64::try_from(
+                                            obs.checkpoint_age.as_millis(),
+                                        )
+                                        .unwrap_or(i64::MAX),
+                                        deduplicated: true,
+                                    });
+                                }
+                            }
+
+                            for (index, batch) in current_batches.iter().enumerate() {
+                                let batch_version_row =
+                                    if index == 0 && current_retained_digest.is_none() {
+                                        first_row.take()
+                                    } else {
+                                        tx.query_opt(
+                                            sql::BUMP_METADATA_VERSION,
+                                            &[
+                                                &volume_id,
+                                                &expected_metadata_format_version,
+                                                &batch.payload_bytes,
+                                                &write_requirement,
+                                            ],
+                                        )
+                                        .await
+                                        .map_err(|e| {
+                                            PgMetaEngine::classify_pg_error(
+                                                "postgres metadata_state bump failed",
+                                                e,
+                                            )
+                                        })?
+                                    };
+                                let Some(batch_version_row) = batch_version_row else {
+                                    let error =
+                                        super::volume_protocol::refused_publication(&tx, volume_id)
+                                            .await;
+                                    if let MetaError::VolumeProtocolRejected(
+                                        ProtocolRejection::EpochConflict { expected, found },
+                                    ) = &error
+                                    {
+                                        retry_fence =
+                                            Some(PublicationFenceReason::PolicyEpochStale {
+                                                expected: *expected,
+                                                found: *found,
+                                            });
+                                    }
+                                    return Err(error);
+                                };
+                                let batch_version = row_i64(
+                                    &batch_version_row,
+                                    0,
+                                    "postgres metadata batch version",
+                                )?;
+                                let batch_observation =
+                                    checkpoint_freshness_observation_from_row(&batch_version_row)?;
+                                last_observation = Some(batch_observation);
+
+                                let batch_domain_events: Vec<MetaEvent> =
+                                    batch.events.iter().map(|ev| ev.event.clone()).collect();
+                                super::retained::apply_retained_authority(
+                                    &tx,
+                                    volume_id,
+                                    &batch_domain_events,
+                                    true,
+                                    &mut retained_locked,
+                                )
+                                .await?;
+
+                                for chunk in batch.events.chunks(PG_EVENT_INSERT_CHUNK_SIZE) {
+                                    let event_types: Vec<&str> =
+                                        chunk.iter().map(|ev| ev.event.kind()).collect();
+                                    let payloads: Vec<&[u8]> =
+                                        chunk.iter().map(|ev| ev.payload.as_slice()).collect();
+                                    tx.execute(
+                                        sql::INSERT_EVENT_LOG_BATCH,
+                                        &[
+                                            &volume_id,
+                                            &batch_version,
+                                            &current_client_id,
+                                            &now_ms,
+                                            &event_types,
+                                            &payloads,
+                                        ],
+                                    )
+                                    .await
+                                    .map_err(|e| {
+                                        PgMetaEngine::classify_pg_error(
+                                            "postgres event_log batch insert failed",
+                                            e,
+                                        )
+                                    })?;
+                                }
+
+                                for encoded in &batch.events {
+                                    match &encoded.event {
+                                        MetaEvent::SetAclRule {
+                                            ino,
+                                            principal,
+                                            access_level,
+                                        } => {
+                                            tx.execute(
+                                                r#"
+                                                INSERT INTO acl_rules (vol, ino, principal, access_level, updated_at)
+                                                VALUES ($1, $2, $3, $4, now())
+                                                ON CONFLICT (vol, ino, principal) DO UPDATE
+                                                SET access_level = EXCLUDED.access_level,
+                                                    updated_at = now()
+                                                "#,
+                                                &[
+                                                    &volume_id,
+                                                    &(*ino as i64),
+                                                    principal,
+                                                    &(*access_level as i16),
+                                                ],
+                                            )
+                                            .await
+                                            .map_err(|e| {
+                                                PgMetaEngine::classify_pg_error(
+                                                    "postgres acl_rules upsert failed",
+                                                    e,
+                                                )
+                                            })?;
+                                        }
+                                        MetaEvent::RemoveAclRule { ino, principal } => {
+                                            tx.execute(
+                                                "DELETE FROM acl_rules WHERE vol=$1 AND ino=$2 AND principal=$3",
+                                                &[&volume_id, &(*ino as i64), principal],
+                                            )
+                                            .await
+                                            .map_err(|e| {
+                                                PgMetaEngine::classify_pg_error(
+                                                    "postgres acl_rules delete failed",
+                                                    e,
+                                                )
+                                            })?;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+
+                                super::snapshot_reachability::apply_object_lifetime_changes(
+                                    &tx,
+                                    volume_id,
+                                    batch_version,
+                                    &batch_domain_events,
+                                )
+                                .await?;
+                                last_batch_version = Some(batch_version);
+                            }
+
+                            let last_batch_version = last_batch_version.ok_or_else(|| {
+                                MetaError::Storage(
+                                    "encoded event batches unexpectedly empty".to_string(),
+                                )
+                            })?;
+
+                            if let Some(digest) = &current_retained_digest {
+                                tx.execute(
+                                    "INSERT INTO trash_publication_receipts(vol,digest,version) VALUES($1,$2,$3)",
+                                    &[&volume_id, digest, &last_batch_version],
+                                )
+                                .await
+                                .map_err(|e| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "record retained publication receipt",
+                                        e,
+                                    )
+                                })?;
+                            }
+
+                            if let Some(watermark) = payload_watermark {
+                                let ns = i32::try_from(watermark.namespace).map_err(|_| {
+                                    MetaError::Storage(
+                                        "payload watermark namespace is invalid".to_owned(),
+                                    )
+                                })?;
+                                let acked = i64::try_from(watermark.acked_through).map_err(|_| {
+                                    MetaError::Storage("payload watermark exceeds BIGINT".to_owned())
+                                })?;
+                                tx.execute(
+                                    "INSERT INTO snapshot_payload_upload_watermarks (vol, payload_namespace, acked_through) VALUES ($1, $2, $3) ON CONFLICT (vol, payload_namespace) DO UPDATE SET acked_through = GREATEST(snapshot_payload_upload_watermarks.acked_through, EXCLUDED.acked_through), updated_at = now()",
+                                    &[&volume_id, &ns, &acked],
+                                )
+                                .await
+                                .map_err(|e| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "postgres payload upload watermark advance failed",
+                                        e,
+                                    )
+                                })?;
+                            }
+
+                            let channel = PgMetaEngine::metadata_notify_channel(volume_id);
+                            let _ = tx
+                                .execute(
+                                    "SELECT pg_notify($1, $2)",
+                                    &[&channel, &last_batch_version.to_string()],
+                                )
+                                .await;
+
+                            let obs = last_observation.ok_or_else(|| {
+                                MetaError::Storage(
+                                    "metadata publication did not return checkpoint freshness state"
+                                        .to_string(),
+                                )
+                            })?;
+
+                            Ok(PublishEventBatchResponse {
+                                last_batch_version,
+                                head_version: i64::try_from(obs.head_version).unwrap_or(i64::MAX),
+                                checkpoint_version: i64::try_from(obs.checkpoint_version)
+                                    .unwrap_or(i64::MAX),
+                                total_event_payload_bytes: i64::try_from(
+                                    obs.total_event_payload_bytes,
+                                )
+                                .unwrap_or(i64::MAX),
+                                checkpoint_total_event_bytes: i64::try_from(
+                                    obs.total_event_payload_bytes
+                                        .saturating_sub(obs.event_payload_bytes),
+                                )
+                                .unwrap_or(i64::MAX),
+                                checkpoint_age_ms: i64::try_from(obs.checkpoint_age.as_millis())
+                                    .unwrap_or(i64::MAX),
+                                deduplicated: false,
+                            })
+                        }
+                        .await;
+
+                        let finished = runtime::finish_pooled_transaction(
+                            tx,
+                            outcome,
+                            |error| {
+                                retry_fence.is_some()
+                                    || super::volume_protocol::is_volume_read_policy_rejection(
+                                        error,
+                                    )
+                                    || super::retained::is_retained_publication_rejection(error)
+                                    || matches!(error, MetaError::Storage(message)
+                                        if matches!(
+                                            message.as_str(),
+                                            super::snapshot_reachability::PAYLOAD_PUBLICATION_FENCED
+                                                | MISSING_RETAINED_PUBLICATION_STATE
+                                        ))
+                            },
+                            |error| {
+                                PgMetaEngine::classify_pg_error(
+                                    "finish PostgreSQL publication",
+                                    error,
+                                )
+                            },
+                        )
+                        .await?;
+                        Ok((finished, retry_fence))
+                    })
+                },
+            )
+            .await;
+
+            match result {
+                Ok((Ok(response), _)) => Ok(response),
+                Ok((Err(_), Some(fence_reason))) => {
+                    Err(SharedMetadataError::PublicationFenced(fence_reason))
+                }
+                Ok((Err(error), None)) => Err(meta_error_to_shared("publish_event_batch", error)),
+                Err(error) => Err(meta_error_to_shared("publish_event_batch", error)),
+            }
+        })
+    }
+
+    fn read_head_state<'a>(
+        &'a self,
+        volume_id: i64,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, VolumeHeadState> {
+        let pool = Arc::clone(&self.command_pool);
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "read_head_state")?;
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "read volume head state",
+                move |client| {
+                    Box::pin(async move {
+                        let row = client
+                            .query_opt(sql::SELECT_METADATA_REPLAY_STATE, &[&volume_id])
+                            .await
+                            .map_err(|e| {
+                                PgMetaEngine::classify_pg_error(
+                                    "postgres metadata replay state read failed",
+                                    e,
+                                )
+                            })?
+                            .ok_or_else(|| MetaError::Storage(MISSING_REPLAY_STATE.to_owned()))?;
+                        let head_row = client
+                            .query_opt(sql::SELECT_METADATA_VERSION, &[&volume_id])
+                            .await
+                            .map_err(|e| {
+                                PgMetaEngine::classify_pg_error(
+                                    "postgres metadata head version read failed",
+                                    e,
+                                )
+                            })?
+                            .ok_or_else(|| MetaError::Storage(MISSING_REPLAY_STATE.to_owned()))?;
+                        let head_version: i64 = head_row.get(0);
+                        let format_version = row.get::<_, Option<i16>>("metadata_format_version");
+                        let policy = super::volume_protocol::decode_volume_policy(
+                            format_version,
+                            row.get("policy_epoch"),
+                            row.get("write_requirement"),
+                            row.get("policy_requirements"),
+                        )?;
+                        let checkpoint_version: i64 = row.get("checkpoint_version");
+                        let event_log_prune_floor: i64 = row.get("event_log_prune_floor");
+                        let publication_state: String = row.get("checkpoint_publication_state");
+                        Ok(VolumeHeadState {
+                            metadata_format_version: format_version
+                                .and_then(|v| u16::try_from(v).ok())
+                                .unwrap_or(crate::version::SHARED_VOLUME_FORMAT.current),
+                            head_version,
+                            checkpoint_version,
+                            checkpoint_published: publication_state == "published",
+                            event_log_prune_floor,
+                            total_event_payload_bytes: 0,
+                            checkpoint_total_event_bytes: 0,
+                            checkpoint_age_ms: 0,
+                            policy: Some(policy),
+                        })
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("read_head_state", error))
+        })
+    }
+
+    fn read_event_page<'a>(
+        &'a self,
+        request: &'a ReplayPageRequest,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, ReplayPage> {
+        let pool = Arc::clone(&self.command_pool);
+        let request = *request;
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "read_event_page")?;
+            let max_batches =
+                i64::try_from(request.max_batches).map_err(|_| SharedMetadataError::Integrity {
+                    operation: "read_event_page",
+                    detail: RedactedBackendMessage::new("max_batches exceeds BIGINT"),
+                })?;
+            let max_response_bytes = i64::try_from(request.max_response_bytes).map_err(|_| {
+                SharedMetadataError::Integrity {
+                    operation: "read_event_page",
+                    detail: RedactedBackendMessage::new("max_response_bytes exceeds BIGINT"),
+                }
+            })?;
+            let volume_id = request.volume_id;
+            let last_batch_version = request.after_version;
+            let target_version = request.target_version;
+
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "pull foreign events",
+                move |client| {
+                    Box::pin(async move {
+                        let tx = client.transaction().await.map_err(|e| {
+                            PgMetaEngine::classify_pg_error(
+                                "postgres begin pull transaction failed",
+                                e,
+                            )
+                        })?;
+                        let outcome = async {
+                            let lock_key = pg_event_log_prune_lock_key(volume_id);
+                            tx.query_one(sql::ACQUIRE_METADATA_REPLAY_ADVISORY_LOCK, &[&lock_key])
+                                .await
+                                .map_err(|e| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "postgres metadata replay advisory lock failed",
+                                        e,
+                                    )
+                                })?;
+                            let replay_state = tx
+                                .query_opt(sql::SELECT_METADATA_REPLAY_STATE, &[&volume_id])
+                                .await
+                                .map_err(|e| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "postgres metadata replay state revalidation failed",
+                                        e,
+                                    )
+                                })?
+                                .ok_or_else(|| {
+                                    MetaError::Storage(MISSING_REPLAY_STATE.to_owned())
+                                })?;
+                            let format_version = replay_state
+                                .try_get::<_, Option<i16>>("metadata_format_version")
+                                .map_err(|e| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "postgres metadata format version read failed",
+                                        e,
+                                    )
+                                })?;
+                            let policy = super::volume_protocol::decode_volume_policy(
+                                format_version,
+                                replay_state.get("policy_epoch"),
+                                replay_state.get("write_requirement"),
+                                replay_state.get("policy_requirements"),
+                            )?;
+                            super::volume_protocol::check_read_operations(&policy, None)?;
+                            let baseline_checkpoint_version = replay_state
+                                .try_get::<_, i64>("checkpoint_version")
+                                .map_err(|e| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "postgres checkpoint version read failed",
+                                        e,
+                                    )
+                                })?;
+                            let retained_floor = replay_state
+                                .try_get::<_, i64>("event_log_prune_floor")
+                                .map_err(|e| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "postgres event-log retention floor read failed",
+                                        e,
+                                    )
+                                })?;
+                            let publication_state = replay_state
+                                .try_get::<_, String>("checkpoint_publication_state")
+                                .map_err(|e| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "postgres checkpoint publication state read failed",
+                                        e,
+                                    )
+                                })?;
+                            let mut effective_checkpoint = if publication_state == "published" {
+                                baseline_checkpoint_version
+                            } else {
+                                -1
+                            };
+                            if effective_checkpoint < retained_floor {
+                                let has_encodings = tx
+                                    .query_one(sql::CHECKPOINT_ENCODINGS_AVAILABLE, &[])
+                                    .await
+                                    .map_err(|e| {
+                                        PgMetaEngine::classify_pg_error(
+                                            "postgres checkpoint encodings probe failed",
+                                            e,
+                                        )
+                                    })?
+                                    .try_get::<_, bool>(0)
+                                    .map_err(|e| {
+                                        PgMetaEngine::classify_pg_error(
+                                            "postgres checkpoint encodings probe parse failed",
+                                            e,
+                                        )
+                                    })?;
+                                if has_encodings {
+                                    let alt_version = tx
+                                        .query_one(
+                                            sql::SELECT_COMPATIBLE_CHECKPOINT_MAX_VERSION,
+                                            &[
+                                                &volume_id,
+                                                &retained_floor,
+                                                &(SERVING_CHECKPOINT_FORMAT.min_supported as i16),
+                                                &ServingCheckpoint::FORMAT_VERSION,
+                                                &(SERVING_CHECKPOINT_SCHEMA.min_supported as i16),
+                                                &ServingCheckpoint::SCHEMA_VERSION,
+                                            ],
+                                        )
+                                        .await
+                                        .map_err(|e| {
+                                            PgMetaEngine::classify_pg_error(
+                                                "postgres compatible checkpoint version read failed",
+                                                e,
+                                            )
+                                        })?
+                                        .try_get::<_, Option<i64>>(0)
+                                        .map_err(|e| {
+                                            PgMetaEngine::classify_pg_error(
+                                                "postgres compatible checkpoint version parse failed",
+                                                e,
+                                            )
+                                        })?;
+                                    if let Some(alt_version) = alt_version {
+                                        effective_checkpoint = effective_checkpoint.max(alt_version);
+                                    }
+                                }
+                                if effective_checkpoint < retained_floor
+                                    && last_batch_version >= 0
+                                    && retained_floor >= 0
+                                    && target_version >= 0
+                                    && last_batch_version < retained_floor
+                                {
+                                    return Err(MetaError::NeedCompatibleCheckpoint {
+                                        replay_floor: retained_floor,
+                                    });
+                                }
+                            }
+                            let checkpoint_version = if effective_checkpoint >= 0 {
+                                effective_checkpoint
+                            } else {
+                                baseline_checkpoint_version
+                            };
+                            PgMetaEngine::validate_replay_cursor_against_floor(
+                                last_batch_version,
+                                retained_floor,
+                                checkpoint_version,
+                                target_version,
+                            )?;
+
+                            let page = PgMetaEngine::query_foreign_event_page(
+                                &tx,
+                                volume_id,
+                                last_batch_version,
+                                target_version,
+                                max_batches,
+                                max_response_bytes,
+                            )
+                            .await?;
+                            let rows = pg_rows_to_replayed_rows(&page.rows)?;
+                            Ok(ReplayPage {
+                                rows,
+                                first_batch_version: page.first_batch_version,
+                                last_batch_version: page.last_batch_version,
+                                batch_count: usize::try_from(page.batch_count).unwrap_or_default(),
+                                response_bytes: usize::try_from(page.response_bytes)
+                                    .unwrap_or_default(),
+                                has_more: page.has_more,
+                                oversized: page.oversized,
+                                event_log_prune_floor: retained_floor,
+                                checkpoint_version,
+                            })
+                        }
+                        .await;
+                        runtime::finish_pooled_transaction(
+                            tx,
+                            outcome,
+                            |error| {
+                                super::volume_protocol::is_volume_read_policy_rejection(error)
+                                    || matches!(
+                                        error,
+                                        MetaError::NeedCompatibleCheckpoint { .. }
+                                            | MetaError::RebootstrapRequired { .. }
+                                            | MetaError::ReplayGap { .. }
+                                    )
+                                    || matches!(error, MetaError::Storage(message) if message == MISSING_REPLAY_STATE)
+                            },
+                            |e| {
+                                PgMetaEngine::classify_pg_error(
+                                    "postgres pull transaction commit failed",
+                                    e,
+                                )
+                            },
+                        )
+                        .await
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("read_event_page", error))?
+            .map_err(|error| meta_error_to_shared("read_event_page", error))
+        })
+    }
+}
+
+impl SharedSessionPort for PgSharedMetadataAdapter {
+    fn register_session<'a>(
+        &'a self,
+        request: &'a SessionRegistrationRequest,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, SessionLease> {
+        let pool = Arc::clone(&self.command_pool);
+        let request = request.clone();
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "register_session")?;
+            let capabilities_json = serde_json::to_string(&request.capabilities).map_err(|e| {
+                SharedMetadataError::Integrity {
+                    operation: "register_session",
+                    detail: RedactedBackendMessage::new(e.to_string()),
+                }
+            })?;
+            let policy_epoch = i64::try_from(request.policy_epoch).map_err(|_| {
+                SharedMetadataError::Integrity {
+                    operation: "register_session",
+                    detail: RedactedBackendMessage::new("policy epoch exceeds BIGINT"),
+                }
+            })?;
+            let lease_seconds = i32::try_from(request.ttl.as_secs().max(1)).unwrap_or(60);
+            let session_id = request.session_id;
+            let session_id_text = session_id.to_string();
+            let owner = request.owner;
+            let owner_ret = owner.clone();
+            let build = request.build;
+            let volume_id = request.volume_id;
+
+            let outcome = PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "register client session",
+                move |client| {
+                    Box::pin(async move {
+                        let row = client
+                            .query_opt(
+                                REGISTER,
+                                &[
+                                    &volume_id,
+                                    &session_id_text,
+                                    &owner,
+                                    &build,
+                                    &capabilities_json,
+                                    &policy_epoch,
+                                    &lease_seconds,
+                                ],
+                            )
+                            .await
+                            .map_err(|error| {
+                                classify_session_pg_error("register client session", error)
+                            })?;
+                        Ok(row.map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1))))
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("register_session", error))?;
+
+            let Some((fencing_token, returned_epoch)) = outcome else {
+                return Err(SharedMetadataError::LeaseLost {
+                    lease_kind: "client_session",
+                    detail: RedactedBackendMessage::new("client session ownership changed"),
+                });
+            };
+            Ok(SessionLease {
+                session_id,
+                owner: owner_ret,
+                fencing_token,
+                policy_epoch: u64::try_from(returned_epoch).unwrap_or_default(),
+                expires_at: Utc::now() + chrono::Duration::seconds(i64::from(lease_seconds)),
+            })
+        })
+    }
+
+    fn renew_session<'a>(
+        &'a self,
+        volume_id: i64,
+        lease: &'a SessionLease,
+        policy_epoch: u64,
+        ttl: Duration,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, SessionLease> {
+        let pool = Arc::clone(&self.command_pool);
+        let session_id = lease.session_id;
+        let session_id_text = session_id.to_string();
+        let owner = lease.owner.clone();
+        let owner_ret = owner.clone();
+        let expected_token = lease.fencing_token;
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "renew_session")?;
+            let validated_epoch =
+                i64::try_from(policy_epoch).map_err(|_| SharedMetadataError::Integrity {
+                    operation: "renew_session",
+                    detail: RedactedBackendMessage::new("policy epoch exceeds BIGINT"),
+                })?;
+            let lease_seconds = i32::try_from(ttl.as_secs().max(1)).unwrap_or(60);
+
+            let outcome = PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "refresh client session",
+                move |client| {
+                    Box::pin(async move {
+                        let row = client
+                            .query_opt(
+                                RENEW,
+                                &[
+                                    &volume_id,
+                                    &session_id_text,
+                                    &owner,
+                                    &expected_token,
+                                    &validated_epoch,
+                                    &lease_seconds,
+                                ],
+                            )
+                            .await
+                            .map_err(|error| {
+                                classify_session_pg_error("refresh client session", error)
+                            })?;
+                        Ok(row.map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1))))
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("renew_session", error))?;
+
+            let Some((fencing_token, returned_epoch)) = outcome else {
+                return Err(SharedMetadataError::LeaseLost {
+                    lease_kind: "client_session",
+                    detail: RedactedBackendMessage::new("client session ownership changed"),
+                });
+            };
+            Ok(SessionLease {
+                session_id,
+                owner: owner_ret,
+                fencing_token,
+                policy_epoch: u64::try_from(returned_epoch).unwrap_or_default(),
+                expires_at: Utc::now() + chrono::Duration::seconds(i64::from(lease_seconds)),
+            })
+        })
+    }
+
+    fn close_session<'a>(
+        &'a self,
+        volume_id: i64,
+        session_id: Uuid,
+        owner: &'a str,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, ()> {
+        let pool = Arc::clone(&self.command_pool);
+        let session_id_text = session_id.to_string();
+        let owner = owner.to_owned();
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "close_session")?;
+            let capabilities =
+                crate::shared_metadata::replication::sessions::encode_session_capabilities_json()
+                    .map_err(|e| meta_error_to_shared("close_session", e))?;
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "close client session",
+                move |client| {
+                    Box::pin(async move {
+                        client
+                            .execute(
+                                CLOSE_OWNER,
+                                &[
+                                    &volume_id,
+                                    &session_id_text,
+                                    &owner,
+                                    &crate::version::CLIENT_RELEASE,
+                                    &capabilities,
+                                ],
+                            )
+                            .await
+                            .map_err(|error| {
+                                classify_session_pg_error("close client session", error)
+                            })?;
+                        Ok(())
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("close_session", error))
+        })
+    }
+
+    fn list_sessions<'a>(
+        &'a self,
+        volume_id: i64,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Vec<ClientSession>> {
+        let pool = Arc::clone(&self.command_pool);
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "list_sessions")?;
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "read client sessions",
+                move |client| {
+                    Box::pin(async move { read_client_sessions(client, volume_id).await })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("list_sessions", error))
+        })
+    }
+
+    fn prune_expired_sessions<'a>(
+        &'a self,
+        volume_id: i64,
+        retention: Duration,
+        max_sessions: usize,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, u64> {
+        let pool = Arc::clone(&self.command_pool);
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "prune_expired_sessions")?;
+            let retention_seconds = i32::try_from(retention.as_secs()).unwrap_or(i32::MAX);
+            let limit = i64::try_from(max_sessions).unwrap_or(128);
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "prune expired client sessions",
+                move |client| {
+                    Box::pin(async move {
+                        client
+                            .execute(PRUNE_EXPIRED, &[&volume_id, &retention_seconds, &limit])
+                            .await
+                            .map_err(|error| {
+                                classify_session_pg_error("prune expired client sessions", error)
+                            })
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("prune_expired_sessions", error))
+        })
+    }
+}
+
+impl SharedAllocatorPort for PgSharedMetadataAdapter {
+    fn reserve_client_slot<'a>(
+        &'a self,
+        volume_id: i64,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, u64> {
+        let pool = Arc::clone(&self.command_pool);
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "reserve_client_slot")?;
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "reserve client slot",
+                move |client| {
+                    Box::pin(async move {
+                        let tx = client.transaction().await.map_err(|error| {
+                            PgMetaEngine::classify_pg_error(
+                                "postgres client-slot transaction failed",
+                                error,
+                            )
+                        })?;
+                        tx.execute(
+                            "INSERT INTO counters (vol, name, value) VALUES ($1, $2, 0) ON CONFLICT (vol, name) DO NOTHING",
+                            &[&volume_id, &PG_NEXT_CLIENT_SLOT_COUNTER],
+                        )
+                        .await
+                        .map_err(|error| {
+                            PgMetaEngine::classify_pg_error(
+                                "postgres client-slot seed failed",
+                                error,
+                            )
+                        })?;
+                        let row = tx
+                            .query_one(
+                                "UPDATE counters SET value = value + 1 WHERE vol = $1 AND name = $2 RETURNING value - 1",
+                                &[&volume_id, &PG_NEXT_CLIENT_SLOT_COUNTER],
+                            )
+                            .await
+                            .map_err(|error| {
+                                PgMetaEngine::classify_pg_error(
+                                    "postgres client-slot reservation failed",
+                                    error,
+                                )
+                            })?;
+                        tx.commit().await.map_err(|error| {
+                            PgMetaEngine::classify_pg_error(
+                                "postgres client-slot commit failed",
+                                error,
+                            )
+                        })?;
+                        let slot: i64 = row.get(0);
+                        u64::try_from(slot).map_err(|_| {
+                            MetaError::Storage(format!("invalid negative pg client slot: {slot}"))
+                        })
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("reserve_client_slot", error))
+        })
+    }
+
+    fn reserve_allocator_namespaces<'a>(
+        &'a self,
+        volume_id: i64,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, AllocatorNamespacePair> {
+        let pool = Arc::clone(&self.command_pool);
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "reserve_allocator_namespaces")?;
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "mint allocator namespaces",
+                move |client| {
+                    Box::pin(async move {
+                        let tx = client.transaction().await.map_err(|error| {
+                            PgMetaEngine::classify_pg_error(
+                                "postgres allocator transaction failed",
+                                error,
+                            )
+                        })?;
+                        tx.execute(
+                            "DELETE FROM counters WHERE vol = $1 AND name = $2",
+                            &[&volume_id, &PG_RETIRED_INODE_COUNTER],
+                        )
+                        .await
+                        .map_err(|error| {
+                            PgMetaEngine::classify_pg_error(
+                                "postgres retired allocator cleanup failed",
+                                error,
+                            )
+                        })?;
+                        tx.execute(
+                            "INSERT INTO counters (vol, name, value) VALUES ($1, $2, 1) ON CONFLICT (vol, name) DO NOTHING",
+                            &[&volume_id, &PG_NEXT_ALLOCATOR_NAMESPACE_COUNTER],
+                        )
+                        .await
+                        .map_err(|error| {
+                            PgMetaEngine::classify_pg_error(
+                                "postgres allocator namespace seed failed",
+                                error,
+                            )
+                        })?;
+                        let row = tx
+                            .query_one(
+                                "UPDATE counters SET value = value + 2 WHERE vol = $1 AND name = $2 RETURNING value - 2, value - 1",
+                                &[&volume_id, &PG_NEXT_ALLOCATOR_NAMESPACE_COUNTER],
+                            )
+                            .await
+                            .map_err(|error| {
+                                PgMetaEngine::classify_pg_error(
+                                    "postgres allocator namespace reservation failed",
+                                    error,
+                                )
+                            })?;
+                        let inode: i64 = row.get(0);
+                        let payload: i64 = row.get(1);
+                        let inode_namespace = u32::try_from(inode).map_err(|_| {
+                            MetaError::Storage("invalid allocator inode namespace".to_string())
+                        })?;
+                        let payload_namespace = u32::try_from(payload).map_err(|_| {
+                            MetaError::Storage("invalid allocator payload namespace".to_string())
+                        })?;
+                        if inode_namespace == 0
+                            || payload_namespace == 0
+                            || inode_namespace > MAX_NAMESPACE
+                            || payload_namespace > MAX_NAMESPACE
+                        {
+                            return Err(MetaError::Storage(
+                                "postgres allocator namespace exhausted".to_string(),
+                            ));
+                        }
+                        tx.commit().await.map_err(|error| {
+                            PgMetaEngine::classify_pg_error(
+                                "postgres allocator namespace commit failed",
+                                error,
+                            )
+                        })?;
+                        Ok(AllocatorNamespacePair {
+                            inode_namespace,
+                            payload_namespace,
+                        })
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("reserve_allocator_namespaces", error))
+        })
+    }
+
+    fn advance_payload_upload_watermark<'a>(
+        &'a self,
+        volume_id: i64,
+        watermark: PayloadUploadWatermark,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, u64> {
+        let pool = Arc::clone(&self.command_pool);
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "advance_payload_upload_watermark")?;
+            let payload_namespace =
+                i32::try_from(watermark.namespace).map_err(|_| SharedMetadataError::Integrity {
+                    operation: "advance_payload_upload_watermark",
+                    detail: RedactedBackendMessage::new("payload watermark namespace is invalid"),
+                })?;
+            let acked_through = i64::try_from(watermark.acked_through).map_err(|_| {
+                SharedMetadataError::Integrity {
+                    operation: "advance_payload_upload_watermark",
+                    detail: RedactedBackendMessage::new("payload watermark exceeds BIGINT"),
+                }
+            })?;
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "advance payload upload watermark",
+                move |client| {
+                    Box::pin(async move {
+                        let row = client
+                            .query_one(
+                                "INSERT INTO snapshot_payload_upload_watermarks (vol, payload_namespace, acked_through) VALUES ($1, $2, $3) ON CONFLICT (vol, payload_namespace) DO UPDATE SET acked_through = GREATEST(snapshot_payload_upload_watermarks.acked_through, EXCLUDED.acked_through), updated_at = now() RETURNING acked_through",
+                                &[&volume_id, &payload_namespace, &acked_through],
+                            )
+                            .await
+                            .map_err(|error| {
+                                PgMetaEngine::classify_pg_error(
+                                    "postgres payload upload watermark advance failed",
+                                    error,
+                                )
+                            })?;
+                        let persisted: i64 = row.get(0);
+                        u64::try_from(persisted).map_err(|_| {
+                            MetaError::Storage("negative payload upload watermark".to_owned())
+                        })
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("advance_payload_upload_watermark", error))
+        })
+    }
+}
+
+impl SharedVolumeSettingsPort for PgSharedMetadataAdapter {
+    fn read_volume_settings<'a>(
+        &'a self,
+        volume_id: i64,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, VolumeSettings> {
+        let pool = Arc::clone(&self.command_pool);
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "read_volume_settings")?;
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "read shared retention period",
+                move |client| {
+                    Box::pin(async move {
+                        let row = client
+                            .query_opt(
+                                "SELECT volume_settings FROM metadata_state WHERE vol=$1",
+                                &[&volume_id],
+                            )
+                            .await
+                            .map_err(|error| {
+                                PgMetaEngine::classify_pg_error(
+                                    "read shared retention period",
+                                    error,
+                                )
+                            })?
+                            .ok_or_else(|| {
+                                MetaError::Storage(
+                                    "read shared retention period: query returned an unexpected number of rows"
+                                        .to_string(),
+                                )
+                            })?;
+                        let bytes: Option<Vec<u8>> = row.try_get(0).map_err(|error| {
+                            PgMetaEngine::classify_pg_error("read shared retention period", error)
+                        })?;
+                        Ok(bytes
+                            .as_deref()
+                            .map(VolumeSettings::decode_json)
+                            .transpose()?
+                            .unwrap_or_default())
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("read_volume_settings", error))
+        })
+    }
+
+    fn compare_and_set_volume_settings<'a>(
+        &'a self,
+        _request: &'a VolumeSettingsCasRequest,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, VolumeSettingsCasOutcome> {
+        Box::pin(async move {
+            ctx.check("compare_and_set_volume_settings")?;
+            Err(SharedMetadataError::Integrity {
+                operation: "compare_and_set_volume_settings",
+                detail: RedactedBackendMessage::new(
+                    "volume settings CAS uses dedicated CLI entrypoints",
+                ),
+            })
+        })
+    }
+
+    fn update_shared_s3_settings<'a>(
+        &'a self,
+        _request: &'a SharedS3SettingsUpdateRequest,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, FormatInfo> {
+        Box::pin(async move {
+            ctx.check("update_shared_s3_settings")?;
+            Err(SharedMetadataError::Integrity {
+                operation: "update_shared_s3_settings",
+                detail: RedactedBackendMessage::new(
+                    "shared S3 settings update uses dedicated CLI entrypoints",
+                ),
+            })
+        })
+    }
+}
+
+impl SharedRetainedAuthorityPort for PgSharedMetadataAdapter {
+    fn list_retained_authority<'a>(
+        &'a self,
+        volume_id: i64,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Vec<RetainedEntry>> {
+        let pool = Arc::clone(&self.command_pool);
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "list_retained_authority")?;
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "read retained lifecycle candidates",
+                move |client| {
+                    Box::pin(async move {
+                        let rows = client
+                            .query(
+                                "SELECT receipt, record FROM trash_entry_authority WHERE vol=$1 ORDER BY receipt",
+                                &[&volume_id],
+                            )
+                            .await
+                            .map_err(|error| {
+                                PgMetaEngine::classify_pg_error(
+                                    "read retained lifecycle candidates",
+                                    error,
+                                )
+                            })?;
+                        let mut entries = Vec::with_capacity(rows.len());
+                        for row in rows {
+                            let receipt = Ino::try_from(row.get::<_, i64>(0)).map_err(|_| {
+                                MetaError::Storage("invalid shared trash receipt".into())
+                            })?;
+                            let bytes: Vec<u8> = row.get(1);
+                            entries.push(RedbMetaEngine::decode_retained_entry(receipt, &bytes)?);
+                        }
+                        Ok(entries)
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("list_retained_authority", error))
+        })
+    }
+
+    fn read_retained_authority_receipts<'a>(
+        &'a self,
+        volume_id: i64,
+        receipts: &'a [Ino],
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Vec<RetainedEntry>> {
+        let pool = Arc::clone(&self.command_pool);
+        let receipts_i64: MetaResult<Vec<i64>> = receipts
+            .iter()
+            .map(|&receipt| {
+                i64::try_from(receipt).map_err(|_| {
+                    MetaError::Storage("trash receipt exceeds shared inode range".into())
+                })
+            })
+            .collect();
+        Box::pin(async move {
+            let timeout = Self::effective_timeout(ctx, "read_retained_authority_receipts")?;
+            let receipts = receipts_i64
+                .map_err(|error| meta_error_to_shared("read_retained_authority_receipts", error))?;
+            if receipts.is_empty() {
+                return Ok(Vec::new());
+            }
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "read retained authority conflicts",
+                move |client| {
+                    Box::pin(async move {
+                        let rows = client
+                            .query(
+                                "SELECT receipt, record FROM trash_entry_authority WHERE vol=$1 AND receipt=ANY($2::BIGINT[])",
+                                &[&volume_id, &receipts],
+                            )
+                            .await
+                            .map_err(|error| {
+                                PgMetaEngine::classify_pg_error(
+                                    "read retained authority conflicts",
+                                    error,
+                                )
+                            })?;
+                        let mut entries = Vec::with_capacity(rows.len());
+                        for row in rows {
+                            let receipt = Ino::try_from(row.get::<_, i64>(0)).map_err(|_| {
+                                MetaError::Storage("invalid shared trash receipt".into())
+                            })?;
+                            let bytes: Vec<u8> = row.get(1);
+                            entries.push(RedbMetaEngine::decode_retained_entry(receipt, &bytes)?);
+                        }
+                        Ok(entries)
+                    })
+                },
+            )
+            .await
+            .map_err(|error| meta_error_to_shared("read_retained_authority_receipts", error))
+        })
+    }
+}
+
+// Keep `DateTime<Utc>` import used for future lease expiry conversions.
+const _: Option<DateTime<Utc>> = None;

@@ -6,11 +6,16 @@ use super::{
     PendingReplicationState, PendingVisibleWindow, PgMetaEngine, RecentFlush,
     RemoteApplyCoordinator,
 };
-use crate::engine::{MetaError, MetaInodes, MetaNamespace, MetaResult};
+use crate::engine::{MetaError, MetaInodes, MetaResult};
 use crate::events::MetaEvent;
-use crate::redb_engine::PendingRecoveryDentry;
-use crate::schema::{ROOT_INO, RegularFileOverlayState, UploadState};
-use crate::types::{DirEntryValue, FileType, Ino, InodeAttr};
+use crate::schema::{ROOT_INO, UploadState};
+use crate::shared_metadata::replication::coordinator::{
+    PendingServingReplay, PendingServingReplayMode, SelectedLocalEvents,
+    attrs_are_repair_candidate_baseline, attrs_match_repair_candidate, local_event_range_contains,
+    push_repaired_overlay_events, restorable_recovery_dentries, should_flush_due_interval,
+};
+use crate::shared_metadata::replication::retained::selected_local_event_seq;
+use crate::types::{FileType, Ino};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::MutexGuard;
@@ -19,153 +24,6 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 
 const LOCAL_ONLY_SUFFIX_CONTEXT_EVENTS: u64 = 16;
-
-/// Whether restoring pending state also re-applies unflushed local events to serving state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PendingServingReplay {
-    /// Serving state may have been rewritten from base: startup import or
-    /// repair, or a replay page that reconciled serving keys.
-    Replay,
-    /// Only local journal progress changed since the local mutations wrote
-    /// serving state themselves, as after a flush push or rejection.
-    Skip,
-}
-
-/// How a pending-state restore decides on [`PendingServingReplay`].
-#[derive(Clone, Copy)]
-enum PendingServingReplayMode<'a> {
-    Fixed(PendingServingReplay),
-    /// Replay only when a pending event touches one of these inodes.
-    UnlessTouching(&'a HashSet<Ino>),
-}
-
-impl PendingServingReplayMode<'_> {
-    fn resolve(self, pending_events: &[MetaEvent]) -> PendingServingReplay {
-        match self {
-            Self::Fixed(serving_replay) => serving_replay,
-            Self::UnlessTouching(inodes) if inodes.is_empty() => PendingServingReplay::Skip,
-            Self::UnlessTouching(inodes) => {
-                if pending_events
-                    .iter()
-                    .any(|event| event_touches_any_inode(event, inodes))
-                {
-                    PendingServingReplay::Replay
-                } else {
-                    PendingServingReplay::Skip
-                }
-            }
-        }
-    }
-}
-
-fn event_touches_any_inode(event: &MetaEvent, inodes: &HashSet<Ino>) -> bool {
-    let mut keys = super::remote_apply::OverlayConflictSets::default();
-    RemoteApplyCoordinator::add_event_overlay_conflicts(&mut keys, event);
-    let entry_ino = match event {
-        MetaEvent::AddEntry { entry, .. } | MetaEvent::RenameEntry { entry, .. } => Some(entry.ino),
-        _ => None,
-    };
-    keys.attr_inodes
-        .iter()
-        .chain(&keys.block_inodes)
-        .chain(&keys.remove_attr_inodes)
-        .chain(&keys.symlink_inodes)
-        .chain(&keys.xattr_inodes)
-        .chain(entry_ino.iter())
-        .any(|ino| inodes.contains(ino))
-}
-
-struct SelectedLocalEvents<'a> {
-    events: Cow<'a, [MetaEvent]>,
-    ranges: Vec<LocalEventRange>,
-}
-
-fn local_event_range_contains(ranges: &[LocalEventRange], seq: u64) -> bool {
-    let index = ranges.partition_point(|range| range.start <= seq);
-    index > 0 && seq < ranges[index - 1].end
-}
-
-fn attrs_match_repair_identity(left: &InodeAttr, right: &InodeAttr) -> bool {
-    left.ino == right.ino
-        && left.kind == right.kind
-        && left.crtime == right.crtime
-        && left.content_epoch == right.content_epoch
-        && left.committed_size == right.committed_size
-        && left.committed_content_epoch == right.committed_content_epoch
-        && left.upload_state == right.upload_state
-}
-
-fn attrs_match_repair_candidate(current: &InodeAttr, candidate: &InodeAttr) -> bool {
-    attrs_match_repair_identity(current, candidate)
-        && (current.size == candidate.size || current.size == candidate.committed_size)
-}
-
-/// Peers never see a pending attr, so head can hold exactly the published state the row's
-/// pending epoch was written over. That is the row's own base, not a conflicting identity.
-fn attrs_are_repair_candidate_baseline(current: &InodeAttr, candidate: &InodeAttr) -> bool {
-    current.ino == candidate.ino
-        && current.kind == candidate.kind
-        && current.crtime == candidate.crtime
-        && current.upload_state == UploadState::Ready
-        && candidate.is_upload_pending()
-        && current.size == candidate.committed_size
-        && current.committed_size == candidate.committed_size
-        && current.content_epoch == candidate.committed_content_epoch
-        && current.committed_content_epoch == candidate.committed_content_epoch
-}
-
-fn push_repaired_overlay_events(
-    events: &mut Vec<MetaEvent>,
-    attr: InodeAttr,
-    overlay: RegularFileOverlayState,
-    dentries: &[PendingRecoveryDentry],
-) {
-    let ino = attr.ino;
-    events.push(MetaEvent::SetAttr { attr });
-    for (parent, name) in dentries {
-        events.push(MetaEvent::AddEntry {
-            parent: *parent,
-            name: name.clone(),
-            entry: DirEntryValue {
-                ino,
-                kind: FileType::RegularFile,
-            },
-        });
-    }
-    events.push(MetaEvent::SetRegularFileOverlaySlices {
-        ino,
-        chunk_slices: overlay
-            .chunks
-            .into_iter()
-            .map(|(chunk_id, chunk)| (chunk_id, chunk.slices.into_values().collect()))
-            .collect(),
-    });
-}
-
-fn restorable_recovery_dentries(
-    local: &crate::redb_engine::RedbMetaEngine,
-    ino: Ino,
-    dentries: &[PendingRecoveryDentry],
-) -> MetaResult<Option<Vec<PendingRecoveryDentry>>> {
-    let mut missing = Vec::new();
-    for (parent, name) in dentries {
-        let parent_attr = match local.get_attr(*parent) {
-            Ok(attr) => attr,
-            Err(MetaError::InodeNotFound(_)) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        if parent_attr.kind != FileType::Directory {
-            return Ok(None);
-        }
-        match local.lookup(*parent, name) {
-            Ok(entry) if entry.ino == ino && entry.kind == FileType::RegularFile => {}
-            Ok(_) => return Ok(None),
-            Err(MetaError::EntryNotFound { .. }) => missing.push((*parent, name.clone())),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(Some(missing))
-}
 
 impl PgMetaEngine {
     fn select_unprocessed_local_events<'a>(
@@ -230,16 +88,9 @@ impl PgMetaEngine {
 
     pub(super) fn selected_local_event_seq(
         ranges: &[LocalEventRange],
-        mut selected_index: usize,
+        selected_index: usize,
     ) -> Option<u64> {
-        for range in ranges {
-            let range_len = usize::try_from(range.end.saturating_sub(range.start)).ok()?;
-            if selected_index < range_len {
-                return range.start.checked_add(u64::try_from(selected_index).ok()?);
-            }
-            selected_index -= range_len;
-        }
-        None
+        selected_local_event_seq(ranges, selected_index)
     }
 
     pub(super) fn acknowledge_pending_state_if_unchanged(
@@ -1093,16 +944,7 @@ impl PgMetaEngine {
         idle_grace: Duration,
         interval: Duration,
     ) -> bool {
-        if state.ops == 0 {
-            return false;
-        }
-        if let Some(t0) = state.last_mutation_at {
-            return t0.elapsed() >= idle_grace;
-        }
-        if let Some(t0) = state.started_at {
-            return t0.elapsed() >= interval;
-        }
-        true
+        should_flush_due_interval(state, idle_grace, interval)
     }
 
     pub(super) fn claim_pending_batch(&self, force: bool) -> Option<ClaimedPendingBatch> {
@@ -1367,67 +1209,5 @@ impl PgMetaEngine {
         let recent_flush = self.flush_pending_claimed_batch_with_restore(batch)?;
         let _ = self.pull_and_reconcile_foreign_events_locked(recent_flush.as_ref())?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod repair_tests {
-    use super::*;
-
-    #[test]
-    fn repair_candidate_matches_exact_attr() {
-        let attr = InodeAttr::new_file(42, 1, 0, 0, 0o644);
-
-        assert!(attrs_match_repair_candidate(&attr, &attr));
-    }
-
-    #[test]
-    fn repair_candidate_matches_remote_projection_size() {
-        let mut candidate = InodeAttr::new_file(42, 1, 0, 0, 0o644);
-        candidate.size = 128;
-        candidate.committed_size = 64;
-        let mut remote_projection = candidate.clone();
-        remote_projection.size = candidate.committed_size;
-
-        assert!(attrs_match_repair_candidate(&remote_projection, &candidate));
-    }
-
-    #[test]
-    fn repair_identity_ignores_namespace_metadata() {
-        let left = InodeAttr::new_file(42, 1, 0, 0, 0o644);
-        let mut right = left.clone();
-        right.nlink = right.nlink.saturating_add(1);
-        right.ctime = right.ctime.saturating_add(1);
-
-        assert!(attrs_match_repair_identity(&left, &right));
-
-        right.content_epoch = right.content_epoch.saturating_add(1);
-        assert!(!attrs_match_repair_identity(&left, &right));
-    }
-
-    #[test]
-    fn repaired_overlay_events_preserve_attr_before_slices() {
-        let attr = InodeAttr::new_file(42, 1, 0, 0, 0o644);
-        let mut events = Vec::new();
-
-        push_repaired_overlay_events(
-            &mut events,
-            attr.clone(),
-            RegularFileOverlayState {
-                chunks: std::collections::BTreeMap::new(),
-            },
-            &[],
-        );
-
-        assert_eq!(events.len(), 2);
-        assert!(matches!(
-            &events[0],
-            MetaEvent::SetAttr { attr: actual } if actual == &attr
-        ));
-        assert!(matches!(
-            &events[1],
-            MetaEvent::SetRegularFileOverlaySlices { ino: 42, chunk_slices }
-                if chunk_slices.is_empty()
-        ));
     }
 }

@@ -628,41 +628,31 @@ impl PgMetaEngine {
         Ok(())
     }
 
-    /// Stores a captured quiescent watermark; it stays pending until PostgreSQL accepts it.
+    /// Stores a captured quiescent watermark; it stays pending until the shared backend accepts it.
     fn publish_pending_payload_watermark(&self) -> MetaResult<()> {
         let Some((namespace, through)) = self.pending_payload_watermark()? else {
             return Ok(());
         };
-        let payload_namespace = i32::try_from(namespace)
-            .map_err(|_| MetaError::Storage("payload watermark namespace is invalid".to_owned()))?;
-        let acked_through = checked_i64(through, "payload watermark")?;
-        let command_pool = self.command_pool.clone();
+        let adapter = self.shared_adapter();
         let volume_id = self.volume_id;
         let command_timeout = self.command_timeout;
+        let watermark = crate::shared_metadata::PayloadUploadWatermark {
+            namespace,
+            acked_through: through,
+        };
         self.run_async(async move {
-            Self::with_postgres_client_timeout(
-                command_pool,
+            let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
                 command_timeout,
-                "advance payload upload watermark",
-                move |client| {
-                    Box::pin(async move {
-                        // The row update waits for registrations holding FOR SHARE on it.
-                        client
-                            .execute(
-                                "INSERT INTO snapshot_payload_upload_watermarks (vol, payload_namespace, acked_through) VALUES ($1, $2, $3) ON CONFLICT (vol, payload_namespace) DO UPDATE SET acked_through = GREATEST(snapshot_payload_upload_watermarks.acked_through, EXCLUDED.acked_through), updated_at = now()",
-                                &[&volume_id, &payload_namespace, &acked_through],
-                            )
-                            .await
-                            .map_err(|error| {
-                                Self::classify_pg_error(
-                                    "postgres payload upload watermark advance failed",
-                                    error,
-                                )
-                            })
-                    })
-                },
+                tokio_util::sync::CancellationToken::new(),
+            );
+            crate::shared_metadata::replication::allocator::publish_payload_watermark_via_port(
+                adapter.as_ref(),
+                volume_id,
+                watermark,
+                &ctx,
             )
             .await
+            .map(|_| ())
         })?;
         self.clear_published_payload_watermark((namespace, through))
     }

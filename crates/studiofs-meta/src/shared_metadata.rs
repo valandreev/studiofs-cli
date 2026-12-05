@@ -36,6 +36,8 @@ pub mod diagnostics;
 pub mod error;
 /// Object-safe asynchronous shared metadata port traits (no default bodies).
 pub mod ports;
+/// Backend-neutral replication coordinator, event projection, and bounded replay (SFS-1035).
+pub mod replication;
 /// Request, response, fence, and call-context domain types.
 pub mod types;
 
@@ -54,7 +56,8 @@ pub use error::{
 pub use ports::{
     SharedAllocatorPort, SharedChangeNotificationPort, SharedChangeSubscription,
     SharedCheckpointPort, SharedEventLogPort, SharedFileLockPort, SharedMetadataFuture,
-    SharedSessionPort, SharedVolumeBootstrapPort, SharedVolumeSettingsPort,
+    SharedRetainedAuthorityPort, SharedSessionPort, SharedVolumeBootstrapPort,
+    SharedVolumeSettingsPort,
 };
 pub use types::{
     AllocatorNamespacePair, ChangeNotification, ChangeNotificationKind, ChangeNotificationScope,
