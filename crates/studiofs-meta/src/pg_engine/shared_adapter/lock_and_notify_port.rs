@@ -30,7 +30,7 @@ use crate::shared_metadata::types::{
 };
 use crate::types::Ino;
 
-use super::super::{PgMetaEngine, PgTimeoutContext, runtime, sql};
+use super::super::{PgMetaEngine, PgTimeoutContext, runtime};
 use super::{PgSharedMetadataAdapter, meta_error_to_shared};
 
 const SELECT_FILE_LOCK_FOR_UPDATE_SQL: &str = r#"
@@ -645,12 +645,3 @@ impl SharedChangeNotificationPort for PgSharedMetadataAdapter {
         })
     }
 }
-
-#[allow(dead_code)]
-fn _assert_pg_adapter_lock_and_notify_ports(adapter: &PgSharedMetadataAdapter) {
-    let _: &dyn SharedFileLockPort = adapter;
-    let _: &dyn SharedChangeNotificationPort = adapter;
-}
-
-// Keep unused import check clean when sql module is referenced by sibling helpers.
-const _: &str = sql::SELECT_FILE_LOCK_LEASE;

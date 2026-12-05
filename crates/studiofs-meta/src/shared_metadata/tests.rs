@@ -3591,13 +3591,34 @@ mod coordination_tests {
                 .remove(&ino_lost);
 
             let future_now = Instant::now() + Duration::from_secs(6);
-            client_a
-                .renew_due_leases(&adapter, 1, "client-a", future_now, ctx)
-                .await;
+            for (ino, lease_ttl, _) in client_a.held().due_renewals(future_now) {
+                client_a
+                    .renew(&adapter, 1, ino, "client-a", lease_ttl, &ctx())
+                    .await
+                    .expect("renew");
+            }
 
             assert_eq!(client_a.held().generation(ino_kept), 2);
             assert_eq!(client_a.held().generation(ino_lost), 0);
         });
+    }
+
+    #[test]
+    fn stale_lost_renew_does_not_forget_newer_same_client_generation() {
+        let client_a = FileLockLeaseCoordinator::new();
+        let ttl = Duration::from_secs(10);
+        let ino = 93;
+        let now = Instant::now();
+
+        // The renew worker read generation 1, then a same-client upgrade advanced to 2
+        // before the stale renew came back as `Lost`.
+        client_a.held().remember(ino, ttl, 1, now);
+        client_a.held().remember(ino, ttl, 2, now);
+        client_a.record_renew(ino, &FileLockLeaseRenewOutcome::Lost(None), ttl, 1, now);
+        assert_eq!(client_a.held().generation(ino), 2);
+
+        client_a.record_renew(ino, &FileLockLeaseRenewOutcome::Lost(None), ttl, 2, now);
+        assert_eq!(client_a.held().generation(ino), 0);
     }
 
     /// Scripted notification port that can inject stream errors, silent drops,

@@ -166,7 +166,7 @@ impl BackgroundWorkerRegistry {
                 self.signal_stop();
                 reap_worker_handles(vec![(worker, handle)]);
                 return Err(MetaError::Storage(
-                    "pg background worker state poisoned".to_string(),
+                    "shared metadata background worker state poisoned".to_string(),
                 ));
             }
         };
@@ -187,7 +187,7 @@ impl BackgroundWorkerRegistry {
                 reap_worker_handles(vec![(worker, handle)]);
             }
             return Err(MetaError::Storage(
-                "pg background workers are closing or already shut down".to_string(),
+                "shared metadata background workers are closing or already shut down".to_string(),
             ));
         }
         let slot = worker_slot_mut(&mut state, worker);
@@ -196,7 +196,7 @@ impl BackgroundWorkerRegistry {
             drop(state);
             reap_worker_handles(vec![(worker, handle)]);
             return Err(MetaError::Storage(format!(
-                "pg background worker handle already installed: {}",
+                "shared metadata background worker handle already installed: {}",
                 worker.label()
             )));
         }
@@ -248,7 +248,7 @@ impl BackgroundWorkerRegistry {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(MetaError::Timeout(
-                        "pg background worker shutdown is still in progress; worker handles remain owned and metadata storage stays open".to_string(),
+                        "shared metadata background worker shutdown is still in progress; worker handles remain owned and metadata storage stays open".to_string(),
                     ));
                 }
                 let (next_state, _) = self
@@ -365,12 +365,12 @@ fn join_worker_until(
             let worker_label = worker.label();
             warn!(
                 worker = worker_label,
-                "pg background thread did not stop before shutdown join timeout"
+                "shared metadata background thread did not stop before shutdown join timeout"
             );
             return WorkerJoinResult::TimedOut(
                 handle,
                 MetaError::Timeout(format!(
-                    "pg {worker_label} background thread did not stop before shutdown join timeout; its handle remains owned and metadata storage stays open"
+                    "shared metadata {worker_label} background thread did not stop before shutdown join timeout; its handle remains owned and metadata storage stays open"
                 )),
             );
         }
@@ -448,9 +448,12 @@ fn reap_worker_handles(handles: Vec<(BackgroundWorkerKind, std::thread::JoinHand
 
 fn join_worker(handle: std::thread::JoinHandle<()>, worker: &str) -> MetaResult<()> {
     handle.join().map_err(|_| {
-        warn!(worker, "pg background thread panicked during shutdown join");
+        warn!(
+            worker,
+            "shared metadata background thread panicked during shutdown join"
+        );
         MetaError::Storage(format!(
-            "pg {worker} background thread panicked during shutdown join"
+            "shared metadata {worker} background thread panicked during shutdown join"
         ))
     })
 }

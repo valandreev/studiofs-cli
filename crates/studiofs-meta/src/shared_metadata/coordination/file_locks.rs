@@ -369,6 +369,18 @@ impl HeldFileLockTracker {
         }
     }
 
+    /// Removes `ino` only while it is still tracked at `generation`, so a stale
+    /// renew racing a newer same-client acquire cannot drop the live lease.
+    pub(crate) fn forget_if_generation(&self, ino: Ino, generation: u64) {
+        if let Ok(mut held) = self.held.lock()
+            && held
+                .get(&ino)
+                .is_some_and(|entry| entry.generation == generation)
+        {
+            held.remove(&ino);
+        }
+    }
+
     /// Returns the last tracked generation for `ino`, or `0` if not locally held.
     #[must_use]
     pub(crate) fn generation(&self, ino: Ino) -> u64 {
@@ -498,7 +510,13 @@ impl FileLockLeaseCoordinator {
         let outcome = port
             .renew_file_lock(volume_id, ino, owner, expected_generation, lease_ttl, ctx)
             .await?;
-        self.record_renew(ino, &outcome, lease_ttl, Instant::now());
+        self.record_renew(
+            ino,
+            &outcome,
+            lease_ttl,
+            expected_generation,
+            Instant::now(),
+        );
         Ok(outcome)
     }
 
@@ -508,6 +526,7 @@ impl FileLockLeaseCoordinator {
         ino: Ino,
         outcome: &FileLockLeaseRenewOutcome,
         lease_ttl: Duration,
+        expected_generation: u64,
         now: Instant,
     ) {
         match outcome {
@@ -517,7 +536,7 @@ impl FileLockLeaseCoordinator {
                 self.cache.insert(snapshot.clone());
             }
             FileLockLeaseRenewOutcome::Lost(snapshot) => {
-                self.held.forget(ino);
+                self.held.forget_if_generation(ino, expected_generation);
                 self.cache.upsert(ino, snapshot.clone());
             }
         }
@@ -559,45 +578,6 @@ impl FileLockLeaseCoordinator {
         let snapshot = port.read_file_lock(volume_id, ino, ctx).await?;
         self.cache.upsert(ino, snapshot.clone());
         Ok(snapshot)
-    }
-
-    /// Refreshes every inode currently present in the local cache (safety refresh).
-    pub async fn refresh_all_cached(
-        &self,
-        port: &dyn SharedFileLockPort,
-        volume_id: i64,
-        ctx: &RemoteCallContext,
-    ) -> SharedMetadataResult<usize> {
-        let inodes = self.cache.cached_inodes();
-        for ino in &inodes {
-            self.refresh_inode(port, volume_id, *ino, ctx).await?;
-        }
-        Ok(inodes.len())
-    }
-
-    /// Runs one renewal sweep over all due held leases.
-    pub async fn renew_due_leases(
-        &self,
-        port: &dyn SharedFileLockPort,
-        volume_id: i64,
-        owner: &str,
-        now: Instant,
-        mut make_ctx: impl FnMut() -> RemoteCallContext,
-    ) {
-        let due = self.held.due_renewals(now);
-        for (ino, lease_ttl, expected_generation) in due {
-            let ctx = make_ctx();
-            if ctx.is_cancelled() {
-                break;
-            }
-            match port
-                .renew_file_lock(volume_id, ino, owner, expected_generation, lease_ttl, &ctx)
-                .await
-            {
-                Ok(outcome) => self.record_renew(ino, &outcome, lease_ttl, Instant::now()),
-                Err(_) => self.held.schedule_retry(ino, lease_ttl, Instant::now()),
-            }
-        }
     }
 }
 
