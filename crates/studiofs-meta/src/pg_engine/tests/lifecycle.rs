@@ -1797,6 +1797,83 @@ fn test_pg_volume_settings_authoritative_cas_converges_two_clients() {
 
 #[test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
+fn volume_settings_port_cas_conflict_releases_row_lock_before_returning() {
+    use crate::shared_metadata::VolumeSettingsCasOutcome;
+    use crate::trash::VolumeSettings;
+
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    let volume = PgTestVolume::new(&dsn, "pg-settings-port-cas-conflict");
+    let dsn = dsn.as_str();
+    let volume_id = volume.volume_id;
+    let timeout = Duration::from_secs(10);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    runtime.block_on(async {
+        tokio::time::timeout(
+            timeout,
+            with_pg_test_client(dsn, |mut client| async move {
+                let outcome = super::super::volume_settings::compare_and_set_volume_settings_with_client(
+                    &mut client,
+                    volume_id,
+                    1,
+                    VolumeSettings::default(),
+                    "stale-client",
+                    1_000,
+                )
+                .await?;
+                assert!(matches!(
+                    outcome,
+                    VolumeSettingsCasOutcome::RevisionConflict { current }
+                        if current.revision == 0
+                ));
+
+                // The first connection driver cannot send a queued rollback while
+                // this current-thread runtime is blocked on the independent probe.
+                let lock_available = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            run_async(async {
+                                tokio::time::timeout(
+                                    timeout,
+                                    with_pg_test_client(dsn, |observer| async move {
+                                        match observer
+                                            .query_one(
+                                                "SELECT vol FROM metadata_state WHERE vol=$1 FOR UPDATE NOWAIT",
+                                                &[&volume_id],
+                                            )
+                                            .await
+                                        {
+                                            Ok(_) => Ok(true),
+                                            Err(error) if error.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) => Ok(false),
+                                            Err(error) => Err(PgMetaEngine::classify_pg_error("probe volume settings row lock", error)),
+                                        }
+                                    }),
+                                )
+                                .await
+                                .expect("row-lock probe timed out")
+                            })
+                        })
+                        .join()
+                        .unwrap()
+                })?;
+                assert!(
+                    lock_available,
+                    "CAS must finish rolling back before returning a revision conflict"
+                );
+                Ok(())
+            }),
+        )
+        .await
+        .expect("CAS timed out")
+        .unwrap();
+    });
+}
+
+#[test]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
 fn test_pg_compression_policy_cas_checkpoint_and_replication() {
     use crate::trash::{CompressionPolicy, MetaVolumeSettings};
 
@@ -10033,6 +10110,77 @@ fn command_pool_reuses_connection_for_repeated_remote_metadata_queries() {
         0,
         "serial repeated queries should not wait for a saturated command pool"
     );
+}
+
+#[test]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
+fn command_pool_discards_client_after_cancellation_and_reuses_success() {
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    let dir = studiofs_test_support::workspace_target_tempdir("test-");
+    let db = dir.path().join("meta.redb");
+    let volume = PgTestVolume::new(&dsn, "pg-command-pool-cancelled-command");
+    seed_local(&db, &volume.format_info());
+    let engine = PgMetaEngine::open_with_options(
+        &db,
+        PgOpenOptions {
+            background_poll: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let pool = engine.command_pool.clone();
+    let before = pool.stats();
+    let timeout = Duration::from_secs(10);
+    engine
+        .run_async(async move {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let mut operation = Box::pin(PgMetaEngine::with_postgres_client_timeout(
+                pool.clone(),
+                timeout,
+                "cancel pooled transaction",
+                |client| {
+                    Box::pin(async move {
+                        let tx = client.transaction().await.map_err(|error| {
+                            PgMetaEngine::classify_pg_error("begin cancellation test", error)
+                        })?;
+                        started_tx.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                        tx.rollback().await.map_err(|error| {
+                            PgMetaEngine::classify_pg_error("rollback cancellation test", error)
+                        })
+                    })
+                },
+            ));
+            tokio::select! {
+                started = tokio::time::timeout(timeout, started_rx) => {
+                    started.expect("transaction start timed out").unwrap();
+                }
+                result = &mut operation => panic!("transaction ended early: {result:?}"),
+            }
+            let checked_out = pool.stats();
+            drop(operation);
+            let after = pool.stats();
+            assert_eq!(
+                after.discarded,
+                before.discarded + 1,
+                "cancelled connection must be discarded"
+            );
+            assert_eq!(after.total + 1, checked_out.total);
+            Ok(())
+        })
+        .unwrap();
+
+    engine.remote_metadata_head_version().unwrap();
+    let after_success = engine.command_pool_stats();
+    engine.remote_metadata_head_version().unwrap();
+    let after_reuse = engine.command_pool_stats();
+    assert_eq!(
+        after_reuse.connection_creations,
+        after_success.connection_creations
+    );
+    assert_eq!(after_reuse.discarded, after_success.discarded);
+    assert_eq!(after_reuse.checkouts, after_success.checkouts + 1);
 }
 
 #[test]

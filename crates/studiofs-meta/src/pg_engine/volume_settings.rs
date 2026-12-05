@@ -1,5 +1,6 @@
 use super::*;
 use crate::MetaEvent;
+use crate::shared_metadata::VolumeSettingsCasOutcome;
 use crate::trash::{MetaVolumeSettings, VolumeSettings};
 
 #[derive(Default)]
@@ -302,28 +303,19 @@ async fn update_volume_settings(
     now_ms: i64,
     update: impl FnOnce(&mut VolumeSettings),
 ) -> MetaResult<Option<VolumeSettings>> {
-    let tx = client
-        .transaction()
-        .await
-        .map_err(|error| PgMetaEngine::classify_pg_error("begin volume settings", error))?;
-    let session = PublicationSession::begin(&tx, volume).await?;
-    let accepted = update_volume_settings_in_tx(
-        &tx,
-        session.protocol(),
+    match update_volume_settings_with_session(
+        client,
         volume,
         expected_revision,
         client_id,
         now_ms,
         update,
     )
-    .await?;
-    if accepted.is_some() {
-        session.finish(&tx, volume).await?;
-        tx.commit()
-            .await
-            .map_err(|error| PgMetaEngine::classify_pg_error("commit volume settings", error))?;
+    .await?
+    {
+        VolumeSettingsCasOutcome::Applied { settings, .. } => Ok(Some(settings)),
+        VolumeSettingsCasOutcome::RevisionConflict { .. } => Ok(None),
     }
-    Ok(accepted)
 }
 
 const MISSING_VOLUME_SETTINGS_ROW: &str =
@@ -336,15 +328,9 @@ pub(super) async fn compare_and_set_volume_settings_with_client(
     next_settings: VolumeSettings,
     client_id: &str,
     now_ms: i64,
-) -> MetaResult<crate::shared_metadata::VolumeSettingsCasOutcome> {
-    let tx = client
-        .transaction()
-        .await
-        .map_err(|error| PgMetaEngine::classify_pg_error("begin volume settings", error))?;
-    let session = PublicationSession::begin(&tx, volume).await?;
-    let outcome = update_volume_settings_in_tx_detailed(
-        &tx,
-        session.protocol(),
+) -> MetaResult<VolumeSettingsCasOutcome> {
+    update_volume_settings_with_session(
+        client,
         volume,
         Some(expected_revision),
         client_id,
@@ -355,15 +341,44 @@ pub(super) async fn compare_and_set_volume_settings_with_client(
             settings.revision = revision;
         },
     )
+    .await
+}
+
+async fn update_volume_settings_with_session(
+    client: &mut tokio_postgres::Client,
+    volume: i64,
+    expected_revision: Option<u64>,
+    client_id: &str,
+    now_ms: i64,
+    update: impl FnOnce(&mut VolumeSettings),
+) -> MetaResult<VolumeSettingsCasOutcome> {
+    let tx = client
+        .transaction()
+        .await
+        .map_err(|error| PgMetaEngine::classify_pg_error("begin volume settings", error))?;
+    let session = PublicationSession::begin(&tx, volume).await?;
+    let outcome = update_volume_settings_in_tx_detailed(
+        &tx,
+        session.protocol(),
+        volume,
+        expected_revision,
+        client_id,
+        now_ms,
+        update,
+    )
     .await?;
-    if matches!(
-        outcome,
-        crate::shared_metadata::VolumeSettingsCasOutcome::Applied { .. }
-    ) {
-        session.finish(&tx, volume).await?;
-        tx.commit()
-            .await
-            .map_err(|error| PgMetaEngine::classify_pg_error("commit volume settings", error))?;
+    match &outcome {
+        VolumeSettingsCasOutcome::Applied { .. } => {
+            session.finish(&tx, volume).await?;
+            tx.commit().await.map_err(|error| {
+                PgMetaEngine::classify_pg_error("commit volume settings", error)
+            })?;
+        }
+        VolumeSettingsCasOutcome::RevisionConflict { .. } => {
+            tx.rollback().await.map_err(|error| {
+                PgMetaEngine::classify_pg_error("rollback stale volume settings revision", error)
+            })?;
+        }
     }
     Ok(outcome)
 }
@@ -388,10 +403,8 @@ async fn update_volume_settings_in_tx(
     )
     .await?
     {
-        crate::shared_metadata::VolumeSettingsCasOutcome::Applied { settings, .. } => {
-            Ok(Some(settings))
-        }
-        crate::shared_metadata::VolumeSettingsCasOutcome::RevisionConflict { .. } => Ok(None),
+        VolumeSettingsCasOutcome::Applied { settings, .. } => Ok(Some(settings)),
+        VolumeSettingsCasOutcome::RevisionConflict { .. } => Ok(None),
     }
 }
 
@@ -403,7 +416,7 @@ async fn update_volume_settings_in_tx_detailed(
     client_id: &str,
     now_ms: i64,
     update: impl FnOnce(&mut VolumeSettings),
-) -> MetaResult<crate::shared_metadata::VolumeSettingsCasOutcome> {
+) -> MetaResult<VolumeSettingsCasOutcome> {
     let row = tx
         .query_opt(
             "SELECT metadata_format_version, volume_settings FROM metadata_state WHERE vol=$1 FOR UPDATE",
@@ -425,11 +438,7 @@ async fn update_volume_settings_in_tx_detailed(
         .transpose()?
         .unwrap_or_default();
     if expected_revision.is_some_and(|expected| settings.revision != expected) {
-        return Ok(
-            crate::shared_metadata::VolumeSettingsCasOutcome::RevisionConflict {
-                current: settings,
-            },
-        );
+        return Ok(VolumeSettingsCasOutcome::RevisionConflict { current: settings });
     }
     settings.revision = settings
         .revision
@@ -490,7 +499,7 @@ async fn update_volume_settings_in_tx_detailed(
     )
     .await
     .map_err(|error| PgMetaEngine::classify_pg_error("notify volume settings", error))?;
-    Ok(crate::shared_metadata::VolumeSettingsCasOutcome::Applied {
+    Ok(VolumeSettingsCasOutcome::Applied {
         settings,
         batch_version: version,
     })

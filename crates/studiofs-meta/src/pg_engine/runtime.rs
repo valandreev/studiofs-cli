@@ -121,21 +121,22 @@ impl PooledPgConnection {
         Ok(&mut idle.client)
     }
 
-    fn discard(mut self) {
-        if let Some(idle) = self.idle.take() {
-            self.pool.discard_idle(idle);
-        }
-    }
-}
-
-impl Drop for PooledPgConnection {
-    fn drop(&mut self) {
+    fn release(mut self) {
         if let Some(idle) = self.idle.take() {
             if idle.client.is_closed() || idle.task.is_finished() {
                 self.pool.discard_idle(idle);
             } else {
                 self.pool.put_back_idle(idle);
             }
+        }
+    }
+}
+
+impl Drop for PooledPgConnection {
+    fn drop(&mut self) {
+        // A dropped command future may leave a query or transaction in flight.
+        if let Some(idle) = self.idle.take() {
+            self.pool.discard_idle(idle);
         }
     }
 }
@@ -525,17 +526,10 @@ impl PgMetaEngine {
 
         match result {
             Ok(Ok(value)) => {
-                drop(connection);
+                connection.release();
                 Ok(value)
             }
-            Ok(Err(error)) => {
-                connection.discard();
-                Err(error)
-            }
-            Err(error) => {
-                connection.discard();
-                Err(error)
-            }
+            Ok(Err(error)) | Err(error) => Err(error),
         }
     }
 
