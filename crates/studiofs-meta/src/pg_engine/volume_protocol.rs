@@ -313,7 +313,7 @@ async fn apply_locked_volume_protocol_update(
 }
 
 /// Replaces the policy with `proposed` (its `epoch` is ignored) when the
-/// stored epoch is `expected_epoch` and [`check_update`] accepts the change
+/// stored epoch is `expected_epoch` and [`check_update`](crate::volume_protocol::check_update) accepts the change
 /// for a binary declaring `actor`. The epoch rises by one, the write
 /// requirement and an audit row are written in the same transaction. A retry
 /// whose change already committed returns the stored policy; a change that
