@@ -98,6 +98,13 @@ fn pg_event_log_prune_missing_policy_does_not_discard_connection() {
     .expect("open pg engine");
 
     let volume_id = volume.volume_id;
+    // Idle volume without a policy row: the background tick stays quiet.
+    run_async(with_pg_test_client(&dsn, move |client| async move {
+        drop_volume_protocol(&client, volume_id).await
+    }))
+    .expect("remove the isolated volume policy before any checkpoint");
+    assert!(matches!(engine.run_event_log_prune_once(), Ok(None)));
+
     run_async(with_pg_test_client(&dsn, move |mut client| async move {
         let tx = client
             .transaction()
@@ -207,8 +214,8 @@ fn pg_event_log_prune_deletes_complete_batches_in_bounded_transactions() {
         let first = engine
             .run_event_log_prune_once()?
             .expect("published metadata state should be prunable");
-        assert_eq!(first.safe_floor, 3);
-        assert_eq!(first.durable_floor, 1);
+        assert_eq!(first.safe_target_floor, 3);
+        assert_eq!(first.new_prune_floor, 1);
         assert_eq!(first.pruned_rows, 2);
         assert_eq!(first.total_pruned_rows, 2);
 
@@ -228,13 +235,13 @@ fn pg_event_log_prune_deletes_complete_batches_in_bounded_transactions() {
         let second = engine
             .run_event_log_prune_once()?
             .expect("published metadata state should be prunable");
-        assert_eq!(second.durable_floor, 2);
+        assert_eq!(second.new_prune_floor, 2);
         assert_eq!(second.pruned_rows, 2);
 
         let third = engine
             .run_event_log_prune_once()?
             .expect("published metadata state should be prunable");
-        assert_eq!(third.durable_floor, 3);
+        assert_eq!(third.new_prune_floor, 3);
         assert_eq!(third.pruned_rows, 2);
         assert_eq!(third.total_pruned_rows, 6);
         assert!(
@@ -305,6 +312,95 @@ fn pg_event_log_prune_defers_when_its_lock_is_contended() {
         Ok::<(), crate::engine::MetaError>(())
     })
     .expect("contended pruning should defer without waiting for the lock");
+}
+
+#[test]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
+fn pg_event_log_prune_defers_while_a_replay_reader_holds_the_shared_lock() {
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required for this ignored test");
+    let schema = IsolatedPgSchema::new(&dsn);
+    let dsn = schema.dsn().to_owned();
+    let volume = PgTestVolume::new(&dsn, "pg-event-log-prune-replay-reader");
+    let dir = studiofs_test_support::workspace_target_tempdir("test-");
+    let db = dir.path().join("meta.redb");
+    seed_local(&db, &volume.format_info());
+    let engine = PgMetaEngine::open_with_options(
+        &db,
+        PgOpenOptions {
+            background_poll: false,
+            ..Default::default()
+        },
+    )
+    .expect("open pg engine");
+
+    run_async(async {
+        let storage = |error: tokio_postgres::Error| crate::engine::MetaError::Storage(error.to_string());
+        let (mut client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+            .await
+            .map_err(storage)?;
+        let connection_task = tokio::spawn(connection);
+        let seed_tx = client.transaction().await.map_err(storage)?;
+        let session = crate::pg_engine::PublicationSession::begin(&seed_tx, volume.volume_id).await?;
+        for batch_version in 1_i64..=3 {
+            seed_tx
+                .execute(
+                    "INSERT INTO event_log (vol, batch_version, event_type, event_payload, client_id) VALUES ($1, $2, 'test', decode('00', 'hex'), 'replay-reader-prune-test')",
+                    &[&volume.volume_id, &batch_version],
+                )
+                .await
+                .map_err(storage)?;
+        }
+        seed_tx
+            .execute(
+                "UPDATE metadata_state SET version = 3, checkpoint_version = 3 WHERE vol = $1",
+                &[&volume.volume_id],
+            )
+            .await
+            .map_err(storage)?;
+        session.finish(&seed_tx, volume.volume_id).await?;
+        seed_tx.commit().await.map_err(storage)?;
+
+        async fn state(
+            client: &tokio_postgres::Client,
+            volume_id: i64,
+        ) -> Result<(i64, i64), crate::engine::MetaError> {
+            let row = client
+                .query_one(
+                    "SELECT (SELECT count(*)::BIGINT FROM event_log WHERE vol = $1), event_log_prune_floor FROM metadata_state WHERE vol = $1",
+                    &[&volume_id],
+                )
+                .await
+                .map_err(|error| crate::engine::MetaError::Storage(error.to_string()))?;
+            Ok((row.get(0), row.get(1)))
+        }
+
+        // A replay page read holds the shared lock on the pruner's key.
+        let reader = client.transaction().await.map_err(storage)?;
+        reader
+            .query_one(
+                sql::ACQUIRE_METADATA_REPLAY_ADVISORY_LOCK,
+                &[&pg_event_log_prune_lock_key(volume.volume_id)],
+            )
+            .await
+            .map_err(storage)?;
+        assert!(
+            engine.run_event_log_prune_once()?.is_none(),
+            "prune must defer while a replay reader holds the shared lock"
+        );
+        reader.rollback().await.map_err(storage)?;
+        assert_eq!(state(&client, volume.volume_id).await?, (3, 0), "nothing deleted while deferred");
+
+        let pruned = engine
+            .run_event_log_prune_once()?
+            .expect("prune proceeds once the reader releases the lock");
+        assert_eq!(pruned.new_prune_floor, 3);
+        assert_eq!(pruned.pruned_rows, 3);
+        assert_eq!(state(&client, volume.volume_id).await?, (0, 3));
+
+        connection_task.abort();
+        Ok::<(), crate::engine::MetaError>(())
+    })
+    .expect("pruning should defer to a replay reader and then proceed");
 }
 
 #[test]
@@ -389,8 +485,8 @@ fn pg_event_log_prune_preserves_retained_snapshot_source_events() {
         let result = engine
             .run_event_log_prune_once()?
             .expect("published metadata state should be prunable");
-        assert_eq!(result.safe_floor, 2);
-        assert_eq!(result.durable_floor, 2);
+        assert_eq!(result.safe_target_floor, 2);
+        assert_eq!(result.new_prune_floor, 2);
         assert_eq!(result.pruned_rows, 2);
 
         let remaining = client
@@ -444,8 +540,8 @@ fn pg_event_log_prune_preserves_retained_snapshot_source_events() {
         let released = engine
             .run_event_log_prune_once()?
             .expect("published metadata state should be prunable after source release");
-        assert_eq!(released.safe_floor, 5);
-        assert_eq!(released.durable_floor, 5);
+        assert_eq!(released.safe_target_floor, 5);
+        assert_eq!(released.new_prune_floor, 5);
         assert_eq!(released.pruned_rows, 3);
         assert_eq!(released.total_pruned_rows, 5);
 

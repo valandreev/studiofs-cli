@@ -52,6 +52,10 @@ struct InMemoryState {
     notifications: VecDeque<ChangeNotification>,
     retained_authority: BTreeMap<Ino, crate::trash::RetainedEntry>,
     fail_read_protocol: Option<SharedMetadataError>,
+    /// Makes every `prune_event_log` call report a stale maintenance epoch.
+    force_stale_prune: bool,
+    prune_calls: usize,
+    protocol_reads: usize,
 }
 
 impl InMemoryState {
@@ -237,7 +241,8 @@ impl SharedVolumeBootstrapPort for InMemorySharedMetadataAdapter {
             if volume_id != self.volume_id {
                 return Err(SharedMetadataError::NotFound { resource: "volume" });
             }
-            let guard = self.state.lock().expect("state lock");
+            let mut guard = self.state.lock().expect("state lock");
+            guard.protocol_reads += 1;
             if let Some(error) = &guard.fail_read_protocol {
                 return Err(error.clone());
             }
@@ -630,25 +635,40 @@ impl SharedCheckpointPort for InMemorySharedMetadataAdapter {
                 "prune_event_log",
             )?;
             let mut guard = self.state.lock().expect("state lock");
-            if let Some(policy) = &guard.policy {
-                if request.fence.policy_epoch != policy.epoch {
-                    return Err(MaintenanceFenceReason::PolicyEpochStale {
-                        expected: request.fence.policy_epoch,
-                        found: policy.epoch,
-                    }
-                    .into());
+            guard.prune_calls += 1;
+            if guard.force_stale_prune {
+                return Err(MaintenanceFenceReason::PolicyEpochStale {
+                    expected: request.fence.policy_epoch,
+                    found: request.fence.policy_epoch.wrapping_add(1),
                 }
-                if let Some(capability) = policy
-                    .requirements
-                    .maintain
-                    .difference(&request.fence.capabilities)
-                    .next()
-                {
-                    return Err(MaintenanceFenceReason::CapabilityMissing {
-                        capability: capability.clone(),
-                    }
-                    .into());
+                .into());
+            }
+            // Mirrors the PostgreSQL order: the cheap no-op check precedes the fence.
+            if guard.prune_floor >= guard.checkpoint_version {
+                return Ok(None);
+            }
+            let Some(policy) = &guard.policy else {
+                return Err(SharedMetadataError::ProtocolRejected(
+                    ProtocolRejection::Missing,
+                ));
+            };
+            if request.fence.policy_epoch != policy.epoch {
+                return Err(MaintenanceFenceReason::PolicyEpochStale {
+                    expected: request.fence.policy_epoch,
+                    found: policy.epoch,
                 }
+                .into());
+            }
+            if let Some(capability) = policy
+                .requirements
+                .maintain
+                .difference(&request.fence.capabilities)
+                .next()
+            {
+                return Err(MaintenanceFenceReason::CapabilityMissing {
+                    capability: capability.clone(),
+                }
+                .into());
             }
             let checkpoint_version = guard.checkpoint_version;
             let safe_target_floor =
@@ -2771,6 +2791,33 @@ mod checkpoint_state_machine {
         );
     }
 
+    #[test]
+    fn non_checkpoint_lease_loss_propagates_from_publication() {
+        let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+            SharedBackendProfile::postgres_baseline(),
+        ));
+        let session = managed_session(&adapter);
+        let lease =
+            block_on(adapter.claim_checkpoint_lease(1, "writer", Duration::from_secs(60), &ctx()))
+                .expect("claim")
+                .expect("lease");
+        let error = publish_checkpoint_fenced(
+            Arc::clone(&adapter) as Arc<dyn SharedCheckpointPort>,
+            |fence| checkpoint_request(1, &lease, fence),
+            Duration::from_secs(5),
+            || Ok(session.clone()),
+            |_| panic!("session lease loss is not a session fence"),
+            |_publication| {
+                Ok(Err(SharedMetadataError::LeaseLost {
+                    lease_kind: "client_session",
+                    detail: RedactedBackendMessage::new("session expired"),
+                }))
+            },
+        )
+        .expect_err("a lost client session lease is not a missed checkpoint turn");
+        assert!(error.to_string().contains("client_session"), "{error}");
+    }
+
     /// Publishes a checkpoint at the current head through the shared state machine.
     fn checkpoint_at_head(
         adapter: &Arc<InMemorySharedMetadataAdapter>,
@@ -2783,7 +2830,7 @@ mod checkpoint_state_machine {
     }
 
     #[test]
-    fn prune_between_head_read_and_page_read_surfaces_rebootstrap_not_a_short_page() {
+    fn replay_cursor_below_prune_floor_surfaces_rebootstrap_not_a_short_page() {
         let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
             SharedBackendProfile::postgres_baseline(),
         ));
@@ -2803,7 +2850,7 @@ mod checkpoint_state_machine {
             16,
             &ClientCapabilities::current(),
             &epoch,
-            &ctx(),
+            ctx,
         ))
         .expect("prune")
         .expect("eligible");
@@ -2848,7 +2895,7 @@ mod checkpoint_state_machine {
                 16,
                 &ClientCapabilities::current(),
                 &epoch,
-                &ctx(),
+                ctx,
             ))
             .expect("idle prune"),
             None
@@ -2873,7 +2920,7 @@ mod checkpoint_state_machine {
                 max_batches,
                 &ClientCapabilities::current(),
                 &epoch,
-                &ctx(),
+                ctx,
             ))
         };
 
@@ -2924,7 +2971,7 @@ mod checkpoint_state_machine {
             16,
             &ClientCapabilities::current(),
             &epoch,
-            &ctx(),
+            ctx,
         ))
         .expect("refreshed fence")
         .expect("eligible");
@@ -2952,7 +2999,7 @@ mod checkpoint_state_machine {
             16,
             &ClientCapabilities::current(),
             &epoch,
-            &ctx(),
+            ctx,
         ))
         .expect_err("missing capability must refuse");
         assert!(matches!(
@@ -2964,6 +3011,80 @@ mod checkpoint_state_machine {
         let state = adapter.state.lock().expect("state");
         assert_eq!(state.events.len(), events_before);
         assert_eq!(state.prune_floor, 2);
+    }
+
+    #[test]
+    fn persistent_stale_maintenance_epoch_retries_once_then_fails_typed() {
+        let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+            SharedBackendProfile::postgres_baseline(),
+        ));
+        let session = managed_session(&adapter);
+        publish_batches(&adapter, &session, 2);
+        checkpoint_at_head(&adapter, &session);
+        {
+            let mut state = adapter.state.lock().expect("state");
+            state.force_stale_prune = true;
+            state.prune_calls = 0;
+            state.protocol_reads = 0;
+        }
+        let epoch = AtomicU64::new(current_epoch(&adapter));
+        let error = block_on(prune_event_log_fenced(
+            adapter.as_ref(),
+            adapter.as_ref(),
+            1,
+            16,
+            &ClientCapabilities::current(),
+            &epoch,
+            ctx,
+        ))
+        .expect_err("a persistently stale epoch must fail");
+        assert!(matches!(
+            error,
+            SharedMetadataError::MaintenanceFenced(MaintenanceFenceReason::PolicyEpochStale { .. })
+        ));
+        let state = adapter.state.lock().expect("state");
+        assert_eq!(state.prune_calls, 2, "one retry after the stale epoch");
+        assert_eq!(state.protocol_reads, 1, "one policy re-read");
+        assert_eq!(state.prune_floor, 0, "nothing deleted");
+    }
+
+    #[test]
+    fn missing_volume_protocol_is_quiet_when_idle_and_refuses_deletion() {
+        let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+            SharedBackendProfile::postgres_baseline(),
+        ));
+        let session = managed_session(&adapter);
+        publish_batches(&adapter, &session, 2);
+        adapter.state.lock().expect("state").policy = None;
+        let epoch = AtomicU64::new(UNKNOWN_MAINTENANCE_EPOCH);
+        let prune = || {
+            block_on(prune_event_log_fenced(
+                adapter.as_ref(),
+                adapter.as_ref(),
+                1,
+                16,
+                &ClientCapabilities::current(),
+                &epoch,
+                ctx,
+            ))
+        };
+
+        // No checkpoint yet: nothing to prune, so no policy error.
+        assert_eq!(prune().expect("idle prune is quiet"), None);
+        // Restore the policy only to publish the checkpoint, then remove it.
+        adapter.state.lock().expect("state").policy = Some(VolumeProtocol::baseline());
+        checkpoint_at_head(&adapter, &session);
+        adapter.state.lock().expect("state").policy = None;
+        let events_before = adapter.state.lock().expect("state").events.len();
+        let error = prune().expect_err("deletion without a policy row must refuse");
+        assert!(matches!(
+            error,
+            SharedMetadataError::ProtocolRejected(ProtocolRejection::Missing)
+        ));
+        assert_eq!(epoch.load(Ordering::Acquire), UNKNOWN_MAINTENANCE_EPOCH);
+        let state = adapter.state.lock().expect("state");
+        assert_eq!(state.events.len(), events_before);
+        assert_eq!(state.prune_floor, 0);
     }
 
     #[test]
@@ -2986,7 +3107,7 @@ mod checkpoint_state_machine {
             16,
             &ClientCapabilities::current(),
             &epoch,
-            &ctx(),
+            ctx,
         ))
         .expect_err("unsupported primitive");
         assert!(matches!(

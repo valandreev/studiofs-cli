@@ -213,8 +213,14 @@ where
         }))?;
         match outcome {
             Ok(response) => return Ok(Some(response)),
+            // Only a lost checkpoint lease is a missed turn; a lost client
+            // session lease propagates.
             Err(
-                SharedMetadataError::CasConflict { .. } | SharedMetadataError::LeaseLost { .. },
+                SharedMetadataError::CasConflict { .. }
+                | SharedMetadataError::LeaseLost {
+                    lease_kind: "checkpoint",
+                    ..
+                },
             ) => {
                 return Ok(None);
             }

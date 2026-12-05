@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 
 use crate::engine::{MetaError, MetaResult};
 use crate::shared_metadata::checkpoints::pruning::{
-    calculate_safe_prune_floor, durable_prune_floor, should_skip_event_log_prune,
+    calculate_safe_prune_floor, durable_prune_floor, nonnegative, should_skip_event_log_prune,
 };
 use crate::shared_metadata::error::{
     MaintenanceFenceReason, RedactedBackendMessage, SharedMetadataError, SharedMetadataResult,
@@ -33,15 +33,6 @@ use super::super::janitor::pg_event_log_prune_lock_key;
 use super::super::metadata_io::checkpoint_freshness_observation_from_row;
 use super::super::{PgMetaEngine, sql};
 use super::{PgSharedMetadataAdapter, meta_error_to_shared, stamp_error_to_shared};
-
-fn nonnegative(value: i64, name: &str) -> MetaResult<i64> {
-    if value < 0 {
-        return Err(MetaError::Storage(format!(
-            "postgres {name} must be nonnegative"
-        )));
-    }
-    Ok(value)
-}
 
 fn get_i64(row: &tokio_postgres::Row, index: usize, context: &'static str) -> MetaResult<i64> {
     row.try_get(index)
@@ -260,10 +251,6 @@ impl SharedCheckpointPort for PgSharedMetadataAdapter {
                                     let total =
                                         i64::try_from(observation.total_event_payload_bytes)
                                             .unwrap_or(i64::MAX);
-                                    let covered = total.saturating_sub(
-                                        i64::try_from(observation.event_payload_bytes)
-                                            .unwrap_or(i64::MAX),
-                                    );
                                     MetaResult::Ok(CheckpointPublishResponse {
                                         checkpoint_version: i64::try_from(
                                             observation.checkpoint_version,
@@ -277,7 +264,11 @@ impl SharedCheckpointPort for PgSharedMetadataAdapter {
                                         head_version: i64::try_from(observation.head_version)
                                             .unwrap_or(i64::MAX),
                                         total_event_payload_bytes: total,
-                                        checkpoint_total_event_bytes: covered,
+                                        checkpoint_total_event_bytes: get_i64(
+                                            row,
+                                            3,
+                                            "postgres checkpoint byte counter parse failed",
+                                        )?,
                                         checkpoint_age_ms: i64::try_from(
                                             observation.checkpoint_age.as_millis(),
                                         )

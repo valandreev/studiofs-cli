@@ -29,7 +29,6 @@ use crate::shared_metadata::types::{
     EventLogPruneRequest, EventLogPruneResponse, MaintenanceFence, RemoteCallContext,
 };
 use crate::version::SHARED_VOLUME_FORMAT;
-use crate::volume_protocol::ProtocolRejection;
 
 /// Legacy deletion-claim format declared by maintenance actors of this binary.
 pub(crate) const MAINTENANCE_DELETION_FORMAT: u16 = 6;
@@ -37,7 +36,7 @@ pub(crate) const MAINTENANCE_DELETION_FORMAT: u16 = 6;
 /// Sentinel for "no maintenance epoch cached yet".
 pub(crate) const UNKNOWN_MAINTENANCE_EPOCH: u64 = u64::MAX;
 
-fn nonnegative(value: i64, name: &str) -> MetaResult<i64> {
+pub(crate) fn nonnegative(value: i64, name: &str) -> MetaResult<i64> {
     if value < 0 {
         return Err(MetaError::Storage(format!("{name} must be nonnegative")));
     }
@@ -107,7 +106,11 @@ pub(crate) fn maintenance_fence(policy_epoch: u64, actor: &ClientCapabilities) -
 /// The fence epoch comes from `cached_epoch` when known; otherwise, and once
 /// after the backend reports a stale maintenance epoch, the current policy is
 /// read through `bootstrap_port`. A second stale epoch, a missing capability,
-/// or any other refusal is returned without deleting anything.
+/// or any other refusal is returned without deleting anything. A volume
+/// without a policy row still sends the request with the unknown-epoch
+/// sentinel: the backend answers its cheap "nothing to prune" check first and
+/// its fence refuses any actual deletion. `new_ctx` gives every remote call
+/// its own deadline.
 pub(crate) async fn prune_event_log_fenced(
     checkpoint_port: &dyn SharedCheckpointPort,
     bootstrap_port: &dyn SharedVolumeBootstrapPort,
@@ -115,19 +118,17 @@ pub(crate) async fn prune_event_log_fenced(
     max_batches: usize,
     actor: &ClientCapabilities,
     cached_epoch: &AtomicU64,
-    ctx: &RemoteCallContext,
+    new_ctx: impl Fn() -> RemoteCallContext,
 ) -> SharedMetadataResult<Option<EventLogPruneResponse>> {
     let mut refreshed = false;
     loop {
         let mut epoch = cached_epoch.load(Ordering::Acquire);
-        if epoch == UNKNOWN_MAINTENANCE_EPOCH {
-            epoch = bootstrap_port
-                .read_volume_protocol(volume_id, ctx)
+        if epoch == UNKNOWN_MAINTENANCE_EPOCH
+            && let Some(policy) = bootstrap_port
+                .read_volume_protocol(volume_id, &new_ctx())
                 .await?
-                .ok_or(SharedMetadataError::ProtocolRejected(
-                    ProtocolRejection::Missing,
-                ))?
-                .epoch;
+        {
+            epoch = policy.epoch;
             cached_epoch.store(epoch, Ordering::Release);
         }
         let request = EventLogPruneRequest {
@@ -135,7 +136,7 @@ pub(crate) async fn prune_event_log_fenced(
             max_batches,
             fence: maintenance_fence(epoch, actor),
         };
-        match checkpoint_port.prune_event_log(&request, ctx).await {
+        match checkpoint_port.prune_event_log(&request, &new_ctx()).await {
             Err(SharedMetadataError::MaintenanceFenced(
                 MaintenanceFenceReason::PolicyEpochStale { .. },
             )) if !refreshed => {
