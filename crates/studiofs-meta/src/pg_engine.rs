@@ -353,6 +353,37 @@ impl PgSnapshotBackend {
     }
 }
 
+impl crate::shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend
+    for PgSnapshotBackend
+{
+    fn validate_snapshot_volume_context(
+        &self,
+        hint: &crate::snapshot::SnapshotVolumeIdentityHint,
+    ) -> MetaResult<crate::snapshot::SnapshotVolumeContext> {
+        PgSnapshotBackend::validate_snapshot_volume_context(self, hint)
+    }
+
+    fn read_shared_format_info(&self) -> MetaResult<Option<crate::schema::FormatInfo>> {
+        read_shared_volume_format_info(&self.postgres_url, self.volume_id)
+    }
+
+    fn as_job_store(self: Arc<Self>) -> Arc<dyn crate::snapshot_ports::SnapshotJobStore> {
+        self
+    }
+
+    fn as_source_reader(self: Arc<Self>) -> Arc<dyn crate::snapshot_ports::SnapshotSourceReader> {
+        self
+    }
+
+    fn as_policy_store(self: Arc<Self>) -> Arc<dyn crate::snapshot_ports::SnapshotPolicyStore> {
+        self
+    }
+
+    fn as_mount_store(self: Arc<Self>) -> Arc<dyn crate::snapshot_ports::SnapshotMountStore> {
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 /// Options that control how a [`PgMetaEngine`] instance is opened.
 pub struct PgOpenOptions {
@@ -380,6 +411,8 @@ impl Default for PgOpenOptions {
     }
 }
 
+#[path = "pg_engine/acl_projection.rs"]
+mod acl_projection;
 #[path = "pg_engine/checkpoint_coordinator.rs"]
 mod checkpoint_coordinator;
 #[path = "pg_engine/checkpoint_freshness.rs"]
@@ -462,6 +495,7 @@ pub use volume_protocol::{
     fence_maintenance, insert_initial_volume_protocol, insert_restored_volume_protocol,
     inspect_cutover_dry_run, read_volume_protocol, update_volume_protocol,
 };
+pub(crate) use volume_settings::PgVolumeAdminBackend;
 pub use volume_settings::{
     S3VolumeSettingsUpdate, set_shared_compression, set_shared_initial_volume_settings,
     set_shared_logical_quota_bytes, set_shared_trash_days, update_shared_s3_settings,

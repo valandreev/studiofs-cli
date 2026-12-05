@@ -205,9 +205,8 @@ pub fn safe_sweep_key(prefix: &str, key: &str) -> bool {
         return false;
     };
     !suffix.is_empty()
-        && !suffix
-            .bytes()
-            .any(|byte| byte == 0 || byte.is_ascii_control())
+        && key.len() <= 1024
+        && !key.bytes().any(|byte| byte == 0 || byte.is_ascii_control())
         && suffix
             .split('/')
             .all(|segment| !segment.is_empty() && segment != "." && segment != "..")

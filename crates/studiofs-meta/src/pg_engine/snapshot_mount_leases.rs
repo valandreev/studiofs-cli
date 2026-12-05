@@ -2,7 +2,6 @@ use super::{runtime::finish_pooled_transaction, volume_protocol::is_volume_read_
 use crate::engine::MetaError;
 use crate::snapshot::{SnapshotId, SnapshotMountLease, SnapshotSha256};
 use crate::snapshot_ports::{SnapshotMountStore, SnapshotPortError, SnapshotPortFuture};
-use std::sync::Arc;
 use std::time::Duration;
 
 const STALE_LEASE: &str = "snapshot mount lease fenced";
@@ -10,16 +9,10 @@ const SNAPSHOT_NOT_FOUND: &str = "snapshot mount snapshot not found";
 const SNAPSHOT_NOT_READY: &str = "snapshot mount snapshot not ready";
 
 fn lease_millis(lease_for: Duration) -> Result<f64, SnapshotPortError> {
-    let millis = i64::try_from(lease_for.as_millis()).map_err(|_| {
-        SnapshotPortError::permanent("invalid_lease", "lease duration is too large")
-    })?;
-    if millis <= 0 {
-        return Err(SnapshotPortError::permanent(
-            "invalid_lease",
-            "lease duration must be positive",
-        ));
-    }
-    Ok(millis as f64)
+    crate::shared_metadata::lifecycle::snapshot_policy::validate_snapshot_lease_duration_ms(
+        lease_for,
+    )
+    .map(|millis| millis as f64)
 }
 
 fn map_error(operation: &'static str, error: MetaError) -> SnapshotPortError {
@@ -72,7 +65,7 @@ fn lease_from_row(
     }
 }
 
-impl SnapshotMountStore for super::PgMetaEngine {
+impl<T: super::SnapshotBackendAccess + Send + Sync> SnapshotMountStore for T {
     fn acquire<'a>(
         &'a self,
         snapshot_id: &'a SnapshotId,
@@ -85,9 +78,9 @@ impl SnapshotMountStore for super::PgMetaEngine {
         let owner = owner.to_string();
         let cache_volume_uuid = cache_volume_uuid.to_string();
         let cache_sha256 = *cache_sha256;
-        let pool = Arc::clone(&self.command_pool);
-        let timeout = self.command_timeout;
-        let volume_id = self.volume_id;
+        let pool = self.snapshot_command_pool();
+        let timeout = self.snapshot_command_timeout();
+        let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
             let lease_ms = lease_millis(lease_for)?;
             if owner.trim().is_empty() || cache_volume_uuid.trim().is_empty() {
@@ -194,9 +187,9 @@ impl SnapshotMountStore for super::PgMetaEngine {
         lease_for: Duration,
     ) -> SnapshotPortFuture<'a, SnapshotMountLease> {
         let lease = lease.clone();
-        let pool = Arc::clone(&self.command_pool);
-        let timeout = self.command_timeout;
-        let volume_id = self.volume_id;
+        let pool = self.snapshot_command_pool();
+        let timeout = self.snapshot_command_timeout();
+        let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
             let lease_ms = lease_millis(lease_for)?;
             let cache_sha256 = *lease.cache_sha256.as_bytes();
@@ -301,9 +294,9 @@ impl SnapshotMountStore for super::PgMetaEngine {
 
     fn release<'a>(&'a self, lease: &'a SnapshotMountLease) -> SnapshotPortFuture<'a, ()> {
         let lease = lease.clone();
-        let pool = Arc::clone(&self.command_pool);
-        let timeout = self.command_timeout;
-        let volume_id = self.volume_id;
+        let pool = self.snapshot_command_pool();
+        let timeout = self.snapshot_command_timeout();
+        let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
             let cache_sha256 = *lease.cache_sha256.as_bytes();
             let result = super::PgMetaEngine::with_postgres_client_timeout(
@@ -363,9 +356,9 @@ impl SnapshotMountStore for super::PgMetaEngine {
         let snapshot_id = snapshot_id.clone();
         let cache_volume_uuid = cache_volume_uuid.to_string();
         let cache_sha256 = *cache_sha256.as_bytes();
-        let pool = Arc::clone(&self.command_pool);
-        let timeout = self.command_timeout;
-        let volume_id = self.volume_id;
+        let pool = self.snapshot_command_pool();
+        let timeout = self.snapshot_command_timeout();
+        let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
             let result = super::PgMetaEngine::with_postgres_client_timeout(
                 pool,

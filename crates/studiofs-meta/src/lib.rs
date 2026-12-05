@@ -81,8 +81,8 @@ pub use engine::{
 pub use events::MetaEvent;
 pub use janitor::{
     JANITOR_DELETION_CLAIM_LEASE_SECS, JanitorDeletionSettlement, JanitorEligibility,
-    JanitorMetadataError, JanitorMetadataSession, JanitorProtection, JanitorSweepCheckpoint,
-    JanitorSweepScope, MAX_JANITOR_ELIGIBILITY_BATCH,
+    JanitorMetadataError, JanitorMetadataSession, JanitorProtection, JanitorRemoteBackend,
+    JanitorSweepCheckpoint, JanitorSweepScope, MAX_JANITOR_ELIGIBILITY_BATCH,
 };
 pub use pg_dsn::{
     STUDIOFS_METADATA_DB, StudioPgDsns, ensure_studiofs_database, resolve_studiofs_pg_dsns,
@@ -95,6 +95,59 @@ pub use pg_transport::connect_studiofs_postgres;
 pub use read_only::ReadOnlyMetaEngine;
 pub use redb_engine::{RedbMetaEngine, layout::fold_dentry_name};
 pub use types::*;
+
+/// Opens a backend-neutral remote Snapshot v2 backend from `format_info`
+/// without opening the volume's live local `redb` database.
+pub fn open_remote_snapshot_backend(
+    format_info: &schema::FormatInfo,
+) -> MetaResult<Arc<dyn shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend>> {
+    match format_info.metadata.backend {
+        schema::MetadataBackend::Postgres => {
+            let pg = format_info.metadata.postgres.as_ref().ok_or_else(|| {
+                MetaError::Storage("PostgreSQL connection metadata is missing".to_owned())
+            })?;
+            let backend = PgSnapshotBackend::open(&pg.url, pg.volume_id)?;
+            Ok(backend)
+        }
+        schema::MetadataBackend::RedbLocal => Err(MetaError::Storage(
+            "snapshots require a shared remote metadata backend".to_owned(),
+        )),
+    }
+}
+
+/// Opens a backend-neutral shared volume admin backend from `format_info` for
+/// CLI `volume-settings` and `umeta --disk` operations.
+pub fn open_shared_volume_admin_backend(
+    format_info: &schema::FormatInfo,
+) -> MetaResult<Arc<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
+    match format_info.metadata.backend {
+        schema::MetadataBackend::Postgres => {
+            let pg = format_info.metadata.postgres.as_ref().ok_or_else(|| {
+                MetaError::Storage("This volume has no PostgreSQL authority binding".to_owned())
+            })?;
+            Ok(Arc::new(pg_engine::PgVolumeAdminBackend::new(
+                pg.url.clone(),
+            )))
+        }
+        schema::MetadataBackend::RedbLocal => Err(MetaError::Storage(
+            "This volume has no shared remote metadata authority binding".to_owned(),
+        )),
+    }
+}
+
+/// Opens a backend-neutral shared volume admin backend from a raw metadata DSN
+/// (for example `studiofs umeta --meta <DSN>`).
+pub fn open_shared_volume_admin_backend_by_dsn(
+    raw_dsn: &str,
+    resolve_metadata_db: bool,
+) -> MetaResult<Arc<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
+    let dsn = if resolve_metadata_db {
+        resolve_studiofs_pg_dsns(raw_dsn)?.metadata_dsn
+    } else {
+        raw_dsn.to_owned()
+    };
+    Ok(Arc::new(pg_engine::PgVolumeAdminBackend::new(dsn)))
+}
 
 #[derive(serde::Deserialize)]
 struct FormatVersionOnly {

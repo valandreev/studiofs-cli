@@ -859,52 +859,14 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                                     })?;
                                 }
 
-                                for encoded in &batch.events {
-                                    match &encoded.event {
-                                        MetaEvent::SetAclRule {
-                                            ino,
-                                            principal,
-                                            access_level,
-                                        } => {
-                                            tx.execute(
-                                                r#"
-                                                INSERT INTO acl_rules (vol, ino, principal, access_level, updated_at)
-                                                VALUES ($1, $2, $3, $4, now())
-                                                ON CONFLICT (vol, ino, principal) DO UPDATE
-                                                SET access_level = EXCLUDED.access_level,
-                                                    updated_at = now()
-                                                "#,
-                                                &[
-                                                    &volume_id,
-                                                    &(*ino as i64),
-                                                    principal,
-                                                    &(*access_level as i16),
-                                                ],
-                                            )
-                                            .await
-                                            .map_err(|e| {
-                                                PgMetaEngine::classify_pg_error(
-                                                    "postgres acl_rules upsert failed",
-                                                    e,
-                                                )
-                                            })?;
-                                        }
-                                        MetaEvent::RemoveAclRule { ino, principal } => {
-                                            tx.execute(
-                                                "DELETE FROM acl_rules WHERE vol=$1 AND ino=$2 AND principal=$3",
-                                                &[&volume_id, &(*ino as i64), principal],
-                                            )
-                                            .await
-                                            .map_err(|e| {
-                                                PgMetaEngine::classify_pg_error(
-                                                    "postgres acl_rules delete failed",
-                                                    e,
-                                                )
-                                            })?;
-                                        }
-                                        _ => {}
-                                    }
-                                }
+                                let acl_ops =
+                                    crate::shared_metadata::lifecycle::acl::collect_acl_projection_ops(
+                                        batch.events.iter().map(|encoded| &encoded.event),
+                                    );
+                                super::acl_projection::apply_pg_acl_projection(
+                                    &tx, volume_id, &acl_ops,
+                                )
+                                .await?;
 
                                 super::snapshot_reachability::apply_object_lifetime_changes(
                                     &tx,
