@@ -115,7 +115,10 @@ pub struct SharedVolumeRecord {
 }
 
 /// The shared metadata state of one volume: head, baseline checkpoint and format.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` prints byte lengths only: `format_info` holds serialized
+/// [`FormatInfo`], which carries S3 credentials and the metadata DSN.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SharedMetadataStateRecord {
     /// Stored volume format version.
     pub format_version: i16,
@@ -135,6 +138,67 @@ pub struct SharedMetadataStateRecord {
     pub generation: i64,
 }
 
+impl SharedMetadataStateRecord {
+    /// Borrows this record for a restore without copying its byte fields.
+    pub fn view(&self) -> SharedMetadataStateView<'_> {
+        SharedMetadataStateView {
+            format_version: self.format_version,
+            head_version: self.head_version,
+            checkpoint_version: self.checkpoint_version,
+            checkpoint: &self.checkpoint,
+            checkpoint_sha256: &self.checkpoint_sha256,
+            format_info: &self.format_info,
+            publication_state: &self.publication_state,
+            generation: self.generation,
+        }
+    }
+}
+
+impl std::fmt::Debug for SharedMetadataStateRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.view(), formatter)
+    }
+}
+
+/// Borrowed shared metadata state to install during a restore.
+///
+/// `Debug` prints byte lengths only, as for [`SharedMetadataStateRecord`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SharedMetadataStateView<'a> {
+    /// Stored volume format version.
+    pub format_version: i16,
+    /// Shared head version.
+    pub head_version: i64,
+    /// Version of the baseline checkpoint.
+    pub checkpoint_version: i64,
+    /// Baseline serving checkpoint bytes.
+    pub checkpoint: &'a [u8],
+    /// SHA-256 of [`Self::checkpoint`].
+    pub checkpoint_sha256: &'a [u8],
+    /// Serialized shared [`FormatInfo`].
+    pub format_info: &'a [u8],
+    /// Checkpoint publication state.
+    pub publication_state: &'a str,
+    /// Checkpoint publication generation.
+    pub generation: i64,
+}
+
+impl std::fmt::Debug for SharedMetadataStateView<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SharedMetadataState")
+            .field("format_version", &self.format_version)
+            .field("head_version", &self.head_version)
+            .field("checkpoint_version", &self.checkpoint_version)
+            .field("checkpoint_len", &self.checkpoint.len())
+            .field("checkpoint_sha256_len", &self.checkpoint_sha256.len())
+            .field("format_info_len", &self.format_info.len())
+            .field("publication_state", &self.publication_state)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
 /// One shared counter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedCounterRecord {
@@ -144,8 +208,17 @@ pub struct SharedCounterRecord {
     pub value: i64,
 }
 
-/// One shared event-log row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One borrowed shared counter to install during a restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedCounterView<'a> {
+    /// Counter name.
+    pub name: &'a str,
+    /// Counter value.
+    pub value: i64,
+}
+
+/// One shared event-log row. `Debug` prints the payload length only.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SharedEventRecord {
     /// Batch (head) version the event belongs to.
     pub batch_version: i64,
@@ -159,8 +232,52 @@ pub struct SharedEventRecord {
     pub client_timestamp: Option<i64>,
 }
 
+impl std::fmt::Debug for SharedEventRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SharedEventRecord")
+            .field("batch_version", &self.batch_version)
+            .field("event_type", &self.event_type)
+            .field("event_payload_len", &self.event_payload.len())
+            .field("client_id", &self.client_id)
+            .field("client_timestamp", &self.client_timestamp)
+            .finish()
+    }
+}
+
+/// One borrowed shared event-log row to install during a restore.
+/// `Debug` prints the payload length only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SharedEventView<'a> {
+    /// Batch (head) version the event belongs to.
+    pub batch_version: i64,
+    /// Persisted event type tag.
+    pub event_type: &'a str,
+    /// Persisted event payload.
+    pub event_payload: &'a [u8],
+    /// Publishing client, when recorded.
+    pub client_id: Option<&'a str>,
+    /// Publishing client's timestamp, when recorded.
+    pub client_timestamp: Option<i64>,
+}
+
+impl std::fmt::Debug for SharedEventView<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SharedEventView")
+            .field("batch_version", &self.batch_version)
+            .field("event_type", &self.event_type)
+            .field("event_payload_len", &self.event_payload.len())
+            .field("client_id", &self.client_id)
+            .field("client_timestamp", &self.client_timestamp)
+            .finish()
+    }
+}
+
 /// Everything `studiofs dump` reads, taken from one consistent backend snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` summarizes the byte-bearing parts; see [`SharedMetadataStateRecord`].
+#[derive(Clone, PartialEq, Eq)]
 pub struct SharedVolumeExport {
     /// Volume row.
     pub volume: SharedVolumeRecord,
@@ -176,8 +293,23 @@ pub struct SharedVolumeExport {
     pub events: Vec<SharedEventRecord>,
 }
 
-/// One validated dump to restore with `studiofs load`.
-#[derive(Debug, Clone, Copy)]
+impl std::fmt::Debug for SharedVolumeExport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SharedVolumeExport")
+            .field("volume", &self.volume)
+            .field("state", &self.state)
+            .field("volume_protocol_epoch", &self.volume_protocol.epoch)
+            .field("schema_revisions", &self.schema_revisions)
+            .field("counters", &self.counters.len())
+            .field("events", &self.events.len())
+            .finish()
+    }
+}
+
+/// One validated dump to restore with `studiofs load`. Every field borrows,
+/// so a restore never copies checkpoint, format, or event payload bytes.
+#[derive(Clone, Copy)]
 pub struct SharedVolumeRestore<'a> {
     /// Volume name.
     pub name: &'a str,
@@ -186,15 +318,31 @@ pub struct SharedVolumeRestore<'a> {
     /// Block size in bytes.
     pub block_size: i32,
     /// Shared metadata state to install; its format is rebound to the target ID.
-    pub state: &'a SharedMetadataStateRecord,
+    pub state: SharedMetadataStateView<'a>,
     /// Volume policy recorded in the dump.
     pub volume_protocol: &'a VolumeProtocol,
     /// Shared counters to install.
-    pub counters: &'a [SharedCounterRecord],
+    pub counters: &'a [SharedCounterView<'a>],
     /// Event-log rows to install.
-    pub events: &'a [SharedEventRecord],
+    pub events: &'a [SharedEventView<'a>],
     /// How often the restore renews its publication lease while writing events.
     pub lease_renew_interval: Duration,
+}
+
+impl std::fmt::Debug for SharedVolumeRestore<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SharedVolumeRestore")
+            .field("name", &self.name)
+            .field("uuid", &self.uuid)
+            .field("block_size", &self.block_size)
+            .field("state", &self.state)
+            .field("volume_protocol_epoch", &self.volume_protocol.epoch)
+            .field("counters", &self.counters.len())
+            .field("events", &self.events.len())
+            .field("lease_renew_interval", &self.lease_renew_interval)
+            .finish()
+    }
 }
 
 /// Shared head of one volume.
@@ -395,6 +543,69 @@ mod tests {
             code: None,
         };
         assert!(connection.to_string().ends_with("(connection error)"));
+    }
+
+    #[test]
+    fn byte_bearing_records_debug_as_lengths_only() {
+        let secret = b"{\"secret_key\":\"do-not-print\",\"url\":\"postgres://u:p@h/db\"}";
+        let state = SharedMetadataStateRecord {
+            format_version: 6,
+            head_version: 3,
+            checkpoint_version: 2,
+            checkpoint: secret.to_vec(),
+            checkpoint_sha256: vec![7; 32],
+            format_info: secret.to_vec(),
+            publication_state: "published".to_owned(),
+            generation: 1,
+        };
+        let event = SharedEventRecord {
+            batch_version: 3,
+            event_type: "Create".to_owned(),
+            event_payload: secret.to_vec(),
+            client_id: None,
+            client_timestamp: None,
+        };
+        let export = SharedVolumeExport {
+            volume: SharedVolumeRecord {
+                volume_id: 1,
+                name: "v".to_owned(),
+                uuid: "u".to_owned(),
+                block_size: 4096,
+            },
+            state: state.clone(),
+            volume_protocol: VolumeProtocol::baseline(),
+            schema_revisions: BTreeMap::new(),
+            counters: Vec::new(),
+            events: vec![event.clone()],
+        };
+        let views = [SharedEventView {
+            batch_version: 3,
+            event_type: "Create",
+            event_payload: secret,
+            client_id: None,
+            client_timestamp: None,
+        }];
+        let restore = SharedVolumeRestore {
+            name: "v",
+            uuid: "u",
+            block_size: 4096,
+            state: state.view(),
+            volume_protocol: &export.volume_protocol,
+            counters: &[],
+            events: &views,
+            lease_renew_interval: Duration::ZERO,
+        };
+        for rendered in [
+            format!("{state:?}"),
+            format!("{event:?}"),
+            format!("{export:?}"),
+            format!("{restore:?}"),
+            format!("{:?}", views[0]),
+        ] {
+            assert!(!rendered.contains("do-not-print"), "{rendered}");
+            assert!(!rendered.contains("postgres://"), "{rendered}");
+            assert!(!rendered.contains("115, 101, 99"), "{rendered}");
+        }
     }
 
     #[test]

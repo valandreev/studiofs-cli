@@ -156,7 +156,7 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
             self.client
                 .query_one("SELECT 1", &[])
                 .await
-                .map_err(|error| classify_postgres_error("postgres health query", error))?;
+                .map_err(|error| classify_postgres_error("postgres health query failed", error))?;
             Ok(())
         })
     }
@@ -180,7 +180,7 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
                 .client
                 .query_one("SELECT to_regclass('volumes') IS NOT NULL", &[])
                 .await
-                .map_err(|error| classify_postgres_error("postgres schema probe", error))?;
+                .map_err(|error| classify_postgres_error("postgres schema probe failed", error))?;
             let has_volumes_table: bool = has_volumes_table.get(0);
             if !has_volumes_table {
                 return Ok(false);
@@ -190,7 +190,7 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
                 .client
                 .query_opt("SELECT vol FROM volumes WHERE name = $1 LIMIT 1", &[&name])
                 .await
-                .map_err(|error| classify_postgres_error("postgres volume lookup", error))?;
+                .map_err(|error| classify_postgres_error("postgres volume lookup failed", error))?;
 
             Ok(row.is_some())
         })
@@ -366,7 +366,7 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
             self.client
                 .execute("DELETE FROM volumes WHERE vol = $1", &[&volume_id])
                 .await
-                .map_err(|error| classify_postgres_error("delete postgres volume rows", error))
+                .map_err(|error| classify_postgres_error("delete volume rows", error))
         })
     }
 
@@ -713,7 +713,7 @@ async fn restore_volume(
         }
     }
     let state = restore.state;
-    let format_info_bytes = rebind_shared_volume_id(&state.format_info, target_vol)?;
+    let format_info_bytes = rebind_shared_volume_id(state.format_info, target_vol)?;
 
     for (kind, tables) in [
         (RestoreTargetStateKind::SnapshotV2, &SNAPSHOT_V2_TABLES[..]),
@@ -828,18 +828,12 @@ async fn restore_volume(
     let events = restore
         .events
         .iter()
-        .map(|event| {
-            (
-                event.batch_version,
-                event.event_type.as_str(),
-                event.event_payload.as_slice(),
-            )
-        })
+        .map(|event| (event.batch_version, event.event_type, event.event_payload))
         .collect::<Vec<_>>();
     super::seed_retained_authority(
         &tx,
         target_vol,
-        &state.checkpoint,
+        state.checkpoint,
         state.checkpoint_version,
         &events,
     )

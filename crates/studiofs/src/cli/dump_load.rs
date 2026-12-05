@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use studiofs_meta::compat::{CheckpointDescriptor, Operation, VolumeRequirements};
 use studiofs_meta::shared_metadata::admin::{
-    RestoreTargetStateKind, SharedAdminError, SharedCounterRecord, SharedEventRecord,
-    SharedMetadataStateRecord, SharedVolumeRestore, validate_event_batch_client,
+    RestoreTargetStateKind, SharedAdminError, SharedCounterView, SharedEventView,
+    SharedMetadataStateView, SharedVolumeRestore, validate_event_batch_client,
 };
 use studiofs_meta::version::{
     EVENT_CODEC_WIRE, LOCAL_METADATA_LAYOUT, SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA,
@@ -388,32 +388,33 @@ fn write_dump_output(output: &Path, dump: &MetadataDump) -> DumpLoadResult<()> {
 }
 
 fn apply_dump(postgres_address: &str, dump: &MetadataDump) -> DumpLoadResult<i64> {
-    let state = SharedMetadataStateRecord {
+    // Borrowed views: the restore never copies checkpoint, format or payload bytes.
+    let state = SharedMetadataStateView {
         format_version: dump.metadata_state_format_version,
         head_version: dump.metadata_state_version,
         checkpoint_version: dump.metadata_state_checkpoint_version,
-        checkpoint: dump.metadata_state_snapshot.clone(),
-        checkpoint_sha256: dump.metadata_state_checkpoint_sha256.clone(),
-        format_info: dump.metadata_state_format_info.clone(),
-        publication_state: dump.metadata_state_publication_state.clone(),
+        checkpoint: &dump.metadata_state_snapshot,
+        checkpoint_sha256: &dump.metadata_state_checkpoint_sha256,
+        format_info: &dump.metadata_state_format_info,
+        publication_state: &dump.metadata_state_publication_state,
         generation: dump.metadata_state_generation,
     };
     let counters = dump
         .counters
         .iter()
-        .map(|counter| SharedCounterRecord {
-            name: counter.name.clone(),
+        .map(|counter| SharedCounterView {
+            name: &counter.name,
             value: counter.value,
         })
         .collect::<Vec<_>>();
     let events = dump
         .event_log
         .iter()
-        .map(|event| SharedEventRecord {
+        .map(|event| SharedEventView {
             batch_version: event.batch_version,
-            event_type: event.event_type.clone(),
-            event_payload: event.event_payload.clone(),
-            client_id: event.client_id.clone(),
+            event_type: &event.event_type,
+            event_payload: &event.event_payload,
+            client_id: event.client_id.as_deref(),
             client_timestamp: event.client_timestamp,
         })
         .collect::<Vec<_>>();
@@ -421,7 +422,7 @@ fn apply_dump(postgres_address: &str, dump: &MetadataDump) -> DumpLoadResult<i64
         name: &dump.volume.name,
         uuid: &dump.volume.uuid,
         block_size: dump.volume.block_size,
-        state: &state,
+        state,
         volume_protocol: &dump.manifest.volume_protocol,
         counters: &counters,
         events: &events,
