@@ -9,9 +9,9 @@ use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveTime, Utc};
 use crate::engine::{MetaError, MetaResult};
 use crate::schema::FormatInfo;
 use crate::snapshot::{
-    SnapshotCreationState, SnapshotDailyPolicy, SnapshotLifecycle, SnapshotOrigin,
-    SnapshotPolicyRecord, SnapshotPolicySlot, SnapshotRetention, SnapshotVolumeContext,
-    SnapshotVolumeIdentityHint,
+    SnapshotCatalogEntry, SnapshotCreationState, SnapshotDailyPolicy, SnapshotId,
+    SnapshotLifecycle, SnapshotOrigin, SnapshotPolicyRecord, SnapshotPolicySlot, SnapshotRetention,
+    SnapshotVolumeContext, SnapshotVolumeIdentityHint,
 };
 use crate::snapshot_ports::{
     SnapshotJobStore, SnapshotMountStore, SnapshotPolicyStore, SnapshotPortError,
@@ -68,6 +68,16 @@ pub trait RemoteSnapshotBackend:
 
     /// Reads the shared [`FormatInfo`] for this volume, if published.
     fn read_shared_format_info(&self) -> MetaResult<Option<FormatInfo>>;
+
+    /// Registers a new Snapshot v2 catalog entry and creation job.
+    fn create_snapshot_v2(
+        &self,
+        origin: SnapshotOrigin,
+        retention: SnapshotRetention,
+    ) -> MetaResult<SnapshotCatalogEntry>;
+
+    /// Requests asynchronous deletion of an existing Snapshot v2 catalog entry.
+    fn delete_snapshot_v2(&self, snapshot_id: &SnapshotId) -> MetaResult<SnapshotCatalogEntry>;
 
     /// Upcasts this backend to an `Arc<dyn SnapshotJobStore>`.
     fn as_job_store(self: Arc<Self>) -> Arc<dyn SnapshotJobStore>;

@@ -367,6 +367,21 @@ impl crate::shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend
         read_shared_volume_format_info(&self.postgres_url, self.volume_id)
     }
 
+    fn create_snapshot_v2(
+        &self,
+        origin: crate::snapshot::SnapshotOrigin,
+        retention: crate::snapshot::SnapshotRetention,
+    ) -> MetaResult<crate::snapshot::SnapshotCatalogEntry> {
+        PgSnapshotBackend::create_snapshot_v2(self, origin, retention)
+    }
+
+    fn delete_snapshot_v2(
+        &self,
+        snapshot_id: &crate::snapshot::SnapshotId,
+    ) -> MetaResult<crate::snapshot::SnapshotCatalogEntry> {
+        PgSnapshotBackend::delete_snapshot_v2(self, snapshot_id)
+    }
+
     fn as_job_store(self: Arc<Self>) -> Arc<dyn crate::snapshot_ports::SnapshotJobStore> {
         self
     }

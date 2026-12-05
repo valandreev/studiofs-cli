@@ -12,11 +12,12 @@ use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
 use studiofs_data::{DataStore, DataStoreConfig};
+use studiofs_meta::shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend;
 use studiofs_meta::snapshot::{
     SnapshotCatalogEntry, SnapshotDailyPolicy, SnapshotId, SnapshotLifecycle, SnapshotOrigin,
     SnapshotRetention, SnapshotVolumeContext, SnapshotVolumeIdentityHint,
 };
-use studiofs_meta::{FormatInfo, MetadataBackend, PgMetaEngine, PgSnapshotBackend, RedbMetaEngine};
+use studiofs_meta::{FormatInfo, RedbMetaEngine};
 use studiofs_vfs::{
     DataStoreSnapshotArtifactStore, DataStoreSnapshotPayloadReader, SnapshotWorker,
     SnapshotWorkerConfig, SystemSnapshotClock,
@@ -210,7 +211,7 @@ impl SnapshotArgs {
 struct ResolvedVolume {
     meta_dir: PathBuf,
     format_info: FormatInfo,
-    engine: Arc<PgSnapshotBackend>,
+    engine: Arc<dyn RemoteSnapshotBackend>,
     context: SnapshotVolumeContext,
 }
 
@@ -242,18 +243,19 @@ fn resolve_volume(client_root: &Path, volume_name: &str) -> Result<ResolvedVolum
             "local volume identity does not match the requested volume name",
         ));
     }
-    if info.metadata.backend != MetadataBackend::Postgres {
+    if !info.metadata.backend.is_shared_remote() {
         return Err(snapshot_context_error(
             &path,
-            "snapshots require a PostgreSQL-backed volume",
+            "snapshots require a shared remote metadata backend",
         ));
     }
-    let postgres = info.metadata.postgres.as_ref().ok_or_else(|| {
-        snapshot_context_error(&path, "PostgreSQL connection metadata is missing")
+    let volume_id = info.metadata.shared_volume_id().ok_or_else(|| {
+        snapshot_context_error(&path, "shared metadata connection details are missing")
     })?;
-    let postgres_url = postgres.url.clone();
-    let volume_id = postgres.volume_id;
-    let shared = studiofs_meta::pg_engine::read_shared_volume_format_info(&postgres_url, volume_id)
+    let engine = studiofs_meta::open_remote_snapshot_backend(&info)
+        .map_err(|error| snapshot_context_error(&path, error))?;
+    let shared = engine
+        .read_shared_format_info()
         .map_err(|error| snapshot_context_error(&path, error))?;
     // Without a published shared format the local S3 settings are the newest ones.
     if let Some(shared) = shared {
@@ -269,14 +271,12 @@ fn resolve_volume(client_root: &Path, volume_name: &str) -> Result<ResolvedVolum
         .map_err(|error| {
             snapshot_context_error(&path, format!("local volume identity is invalid: {error}"))
         })?;
-    let engine = PgMetaEngine::open_snapshot_backend(&postgres_url, volume_id)
-        .map_err(|error| snapshot_context_error(&path, error))?;
     let context = engine
         .validate_snapshot_volume_context(&hint)
         .map_err(|error| {
             snapshot_context_error(
                 &path,
-                format!("PostgreSQL volume identity validation failed: {error}"),
+                format!("shared volume identity validation failed: {error}"),
             )
         })?;
     Ok(ResolvedVolume {
@@ -428,8 +428,7 @@ fn set_policy(volume: &ResolvedVolume, args: PolicySetArgs, runtime: &Runtime) -
         .unwrap_or_else(|| SnapshotDailyPolicy::DEFAULT_TIMEZONE.to_string());
     let policy = SnapshotDailyPolicy::new(args.daily_at, timezone, args.retention)
         .map_err(|error| anyhow!("invalid snapshot policy: {error}"))?;
-    let store =
-        volume.engine.clone() as Arc<dyn studiofs_meta::snapshot_ports::SnapshotPolicyStore>;
+    let store = volume.engine.clone().as_policy_store();
     let current = runtime
         .block_on(store.load_policy())
         .map_err(|error| anyhow!("could not load snapshot policy: {error}"))?;
@@ -448,8 +447,7 @@ fn set_policy(volume: &ResolvedVolume, args: PolicySetArgs, runtime: &Runtime) -
 }
 
 fn show_policy(volume: &ResolvedVolume, runtime: &Runtime) -> Result<()> {
-    let store =
-        volume.engine.clone() as Arc<dyn studiofs_meta::snapshot_ports::SnapshotPolicyStore>;
+    let store = volume.engine.clone().as_policy_store();
     match runtime
         .block_on(store.load_policy())
         .map_err(|error| anyhow!("could not load snapshot policy: {error}"))?
@@ -467,8 +465,7 @@ fn show_policy(volume: &ResolvedVolume, runtime: &Runtime) -> Result<()> {
 }
 
 fn cancel_policy(volume: &ResolvedVolume, runtime: &Runtime) -> Result<()> {
-    let store =
-        volume.engine.clone() as Arc<dyn studiofs_meta::snapshot_ports::SnapshotPolicyStore>;
+    let store = volume.engine.clone().as_policy_store();
     let Some(record) = runtime
         .block_on(store.load_policy())
         .map_err(|error| anyhow!("could not load snapshot policy: {error}"))?
@@ -485,8 +482,7 @@ fn cancel_policy(volume: &ResolvedVolume, runtime: &Runtime) -> Result<()> {
 
 fn build_worker(volume: &ResolvedVolume) -> Result<Arc<SnapshotWorker>> {
     let jobs = snapshot_jobs(volume)?;
-    let sources =
-        volume.engine.clone() as Arc<dyn studiofs_meta::snapshot_ports::SnapshotSourceReader>;
+    let sources = volume.engine.clone().as_source_reader();
     let data_store = Arc::new(
         DataStore::new(&DataStoreConfig::from(&volume.format_info))
             .map_err(|error| anyhow!("snapshot object storage is unavailable: {error}"))?,
@@ -526,7 +522,7 @@ fn build_worker(volume: &ResolvedVolume) -> Result<Arc<SnapshotWorker>> {
 fn snapshot_jobs(
     volume: &ResolvedVolume,
 ) -> Result<Arc<dyn studiofs_meta::snapshot_ports::SnapshotJobStore>> {
-    Ok(volume.engine.clone() as Arc<dyn studiofs_meta::snapshot_ports::SnapshotJobStore>)
+    Ok(volume.engine.clone().as_job_store())
 }
 
 fn load_catalog(

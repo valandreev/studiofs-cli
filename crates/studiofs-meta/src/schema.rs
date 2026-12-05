@@ -1856,6 +1856,18 @@ pub struct MetadataConfig {
     pub postgres: Option<PostgresConfig>,
 }
 
+impl MetadataConfig {
+    /// Returns the shared remote volume identifier when configured for a
+    /// replicated metadata backend.
+    #[must_use]
+    pub fn shared_volume_id(&self) -> Option<i64> {
+        match self.backend {
+            MetadataBackend::Postgres => self.postgres.as_ref().map(|pg| pg.volume_id),
+            MetadataBackend::RedbLocal => None,
+        }
+    }
+}
+
 /// Connection details for PostgreSQL metadata backend.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
