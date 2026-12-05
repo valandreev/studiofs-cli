@@ -675,7 +675,20 @@ fn mark_unclean_pg_local_graph(redb: &RedbMetaEngine) -> MetaResult<()> {
         LOCAL_PG_VERSION_COUNTER, local_graph_survives_unclean_shutdown,
     };
 
-    if local_graph_survives_unclean_shutdown(redb)? {
+    // The caller's writable open already cleared redb's unclean state, so a
+    // failed classification must not return before the marker is stored: a
+    // retry would take the clean-open path. Fall back to the repair.
+    let survives = match local_graph_survives_unclean_shutdown(redb) {
+        Ok(survives) => survives,
+        Err(error) => {
+            tracing::warn!(
+                "could not classify the recovered redb image ({error}); \
+                 scheduling PostgreSQL local graph repair"
+            );
+            false
+        }
+    };
+    if survives {
         tracing::info!("redb recovered a fenced local graph; keeping local authority");
         return Ok(());
     }

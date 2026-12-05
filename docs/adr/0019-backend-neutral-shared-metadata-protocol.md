@@ -371,7 +371,9 @@ replaces the PostgreSQL branch in `JanitorMetadataSession::open`.
 `tokio-postgres` is a dev-dependency of the `studiofs` CLI crate. The default
 `postgres` feature in `studiofs-meta` enables the adapter, driver, and TLS
 dependencies. CI compiles the shared modules and local engine with
-`cargo check -p studiofs-meta --no-default-features --all-targets --locked`. The persisted
+`cargo check -p studiofs-meta --no-default-features --all-targets --locked`
+(production targets are PostgreSQL-free; test targets still reach the driver
+through the `studiofs-test-support` dev-dependency). The persisted
 PostgreSQL backend variant remains readable and its factories return
 `MetaError::PostgresSupportDisabled` in that build. The source scans
 `shared_and_domain_modules_have_no_postgres_dependencies` (in

@@ -166,6 +166,9 @@ A new backend also needs:
 - The default `postgres` feature selects the adapter, PostgreSQL driver and
   TLS dependencies. CI runs `cargo check -p studiofs-meta --no-default-features --all-targets --locked`
   to compile the shared modules and local engine without those dependencies.
+  The feature is off for the library and its production code; test targets
+  still reach `tokio-postgres` through the `studiofs-test-support`
+  dev-dependency, so the compile-time guarantee covers production targets only.
   A PostgreSQL backend request in that build returns a typed
   `MetaError::PostgresSupportDisabled`.
 
