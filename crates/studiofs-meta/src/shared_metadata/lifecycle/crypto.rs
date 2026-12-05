@@ -6,7 +6,6 @@
 
 use std::fmt;
 
-use crate::engine::{MetaError, MetaResult};
 use crate::schema::EncryptionConfig;
 
 /// Canonical lifecycle state for a newly provisioned active volume crypto key.
@@ -68,31 +67,32 @@ pub struct VolumeIdentityProvisioning {
     pub active_key: VolumeCryptoKeyRecord,
 }
 
-/// Validates volume identity and encryption provisioning parameters before
-/// persisting them to a shared metadata backend.
+/// Provisioning values that exceed the shared signed storage widths.
+#[derive(Debug, thiserror::Error)]
+pub enum VolumeCryptoProvisioningError {
+    /// The block size exceeds the signed 32-bit range.
+    #[error("block size {0} exceeds the shared signed 32-bit range")]
+    BlockSize(u32),
+    /// The active key ID exceeds the signed 32-bit range.
+    #[error("active encryption key id {0} exceeds the shared signed 32-bit range")]
+    ActiveKeyId(u32),
+    /// The encryption format version exceeds the signed 16-bit range.
+    #[error("encryption format version {0} exceeds the shared signed 16-bit range")]
+    FormatVersion(u16),
+}
+
+/// Validates volume and encryption provisioning parameters before persistence.
 pub fn validate_volume_crypto_provisioning(
     name: &str,
     uuid: &str,
     block_size: u32,
     encryption: &EncryptionConfig,
-) -> MetaResult<VolumeIdentityProvisioning> {
-    if i32::try_from(block_size).is_err() {
-        return Err(MetaError::Storage(format!(
-            "block size {block_size} is out of valid shared metadata range"
-        )));
-    }
-    if i32::try_from(encryption.active_key_id).is_err() {
-        return Err(MetaError::Storage(format!(
-            "active encryption key id {} exceeds shared integer range",
-            encryption.active_key_id
-        )));
-    }
-    if i16::try_from(encryption.format_version).is_err() {
-        return Err(MetaError::Storage(format!(
-            "encryption format version {} exceeds shared smallint range",
-            encryption.format_version
-        )));
-    }
+) -> Result<VolumeIdentityProvisioning, VolumeCryptoProvisioningError> {
+    i32::try_from(block_size).map_err(|_| VolumeCryptoProvisioningError::BlockSize(block_size))?;
+    i32::try_from(encryption.active_key_id)
+        .map_err(|_| VolumeCryptoProvisioningError::ActiveKeyId(encryption.active_key_id))?;
+    i16::try_from(encryption.format_version)
+        .map_err(|_| VolumeCryptoProvisioningError::FormatVersion(encryption.format_version))?;
     let active_key = VolumeCryptoKeyRecord::from_encryption(encryption);
     Ok(VolumeIdentityProvisioning {
         name: name.to_owned(),
@@ -102,29 +102,6 @@ pub fn validate_volume_crypto_provisioning(
         encryption_format_version: encryption.format_version,
         active_key,
     })
-}
-
-/// Verifies that a shared backend's stored volume UUID and name match the
-/// expected local or requested volume identity byte-for-byte.
-pub fn validate_volume_identity_match(
-    expected_uuid: &str,
-    expected_name: Option<&str>,
-    actual_uuid: &str,
-    actual_name: Option<&str>,
-) -> MetaResult<()> {
-    if actual_uuid != expected_uuid {
-        return Err(MetaError::Storage(
-            "shared volume identity mismatch".to_owned(),
-        ));
-    }
-    if let (Some(expected), Some(actual)) = (expected_name, actual_name)
-        && actual != expected
-    {
-        return Err(MetaError::Storage(
-            "shared volume identity mismatch".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -158,13 +135,5 @@ mod tests {
         enc.active_key_id = 0;
         assert!(validate_volume_crypto_provisioning("", "", 0, &enc).is_ok());
         assert!(validate_volume_crypto_provisioning("vol", "uuid-1", u32::MAX, &enc).is_err());
-    }
-
-    #[test]
-    fn volume_identity_match_checks_uuid_and_optional_name() {
-        assert!(validate_volume_identity_match("u1", Some("vol"), "u1", Some("vol")).is_ok());
-        assert!(validate_volume_identity_match("u1", None, "u1", Some("vol")).is_ok());
-        assert!(validate_volume_identity_match("u1", Some("vol"), "u2", Some("vol")).is_err());
-        assert!(validate_volume_identity_match("u1", Some("vol"), "u1", Some("other")).is_err());
     }
 }

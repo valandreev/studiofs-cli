@@ -96,23 +96,53 @@ pub use read_only::ReadOnlyMetaEngine;
 pub use redb_engine::{RedbMetaEngine, layout::fold_dentry_name};
 pub use types::*;
 
+/// Errors preparing remote snapshot access for a local volume.
+#[derive(Debug, thiserror::Error)]
+pub enum RemoteSnapshotAccessError {
+    /// The volume is local-only.
+    #[error("snapshots require a PostgreSQL-backed volume")]
+    LocalOnly,
+    /// The volume has no remote connection metadata.
+    #[error("PostgreSQL connection metadata is missing")]
+    MissingBinding,
+    /// The metadata backend failed to read the shared format or open snapshot access.
+    #[error(transparent)]
+    Backend(#[from] MetaError),
+}
+
+fn snapshot_postgres_binding(
+    format_info: &schema::FormatInfo,
+) -> Result<&schema::PostgresConfig, RemoteSnapshotAccessError> {
+    match format_info.metadata.backend {
+        schema::MetadataBackend::Postgres => format_info
+            .metadata
+            .postgres
+            .as_ref()
+            .ok_or(RemoteSnapshotAccessError::MissingBinding),
+        schema::MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
+    }
+}
+
+/// Reads authoritative format metadata without opening a snapshot command pool.
+pub fn read_remote_snapshot_format_info(
+    format_info: &schema::FormatInfo,
+) -> Result<(i64, Option<schema::FormatInfo>), RemoteSnapshotAccessError> {
+    let pg = snapshot_postgres_binding(format_info)?;
+    let shared = pg_engine::read_shared_volume_format_info(&pg.url, pg.volume_id)?;
+    Ok((pg.volume_id, shared))
+}
+
 /// Opens a backend-neutral remote Snapshot v2 backend from `format_info`
 /// without opening the volume's live local `redb` database.
 pub fn open_remote_snapshot_backend(
     format_info: &schema::FormatInfo,
-) -> MetaResult<Arc<dyn shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend>> {
-    match format_info.metadata.backend {
-        schema::MetadataBackend::Postgres => {
-            let pg = format_info.metadata.postgres.as_ref().ok_or_else(|| {
-                MetaError::Storage("PostgreSQL connection metadata is missing".to_owned())
-            })?;
-            let backend = PgSnapshotBackend::open(&pg.url, pg.volume_id)?;
-            Ok(backend)
-        }
-        schema::MetadataBackend::RedbLocal => Err(MetaError::Storage(
-            "snapshots require a shared remote metadata backend".to_owned(),
-        )),
-    }
+) -> Result<
+    Arc<dyn shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend>,
+    RemoteSnapshotAccessError,
+> {
+    let pg = snapshot_postgres_binding(format_info)?;
+    let backend = PgSnapshotBackend::open(&pg.url, pg.volume_id)?;
+    Ok(backend)
 }
 
 /// Connects a shared volume admin session using a local volume's binding.

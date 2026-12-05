@@ -363,10 +363,6 @@ impl crate::shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend
         PgSnapshotBackend::validate_snapshot_volume_context(self, hint)
     }
 
-    fn read_shared_format_info(&self) -> MetaResult<Option<crate::schema::FormatInfo>> {
-        read_shared_volume_format_info(&self.postgres_url, self.volume_id)
-    }
-
     fn create_snapshot_v2(
         &self,
         origin: crate::snapshot::SnapshotOrigin,

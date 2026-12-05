@@ -166,6 +166,20 @@ pub enum SharedVolumeLookupError {
     IdentityMismatch,
 }
 
+/// Diagnostic returned when reading settings for a bound volume.
+#[derive(Debug, thiserror::Error)]
+pub enum SharedVolumeSettingsReadError {
+    /// The shared volume UUID differs from the local binding.
+    #[error("shared volume identity mismatch")]
+    IdentityMismatch,
+    /// The backend query failed. Keep the original driver diagnostic.
+    #[error(transparent)]
+    Query(Box<dyn std::error::Error + Send + Sync>),
+    /// The stored settings could not be decoded.
+    #[error(transparent)]
+    Metadata(#[from] MetaError),
+}
+
 /// Boxed future returned by an object-safe volume admin session.
 pub type VolumeAdminFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -182,7 +196,7 @@ pub trait SharedVolumeAdminBackend: Send {
         &'a mut self,
         volume_id: i64,
         expected_uuid: &'a str,
-    ) -> VolumeAdminFuture<'a, MetaResult<VolumeSettings>>;
+    ) -> VolumeAdminFuture<'a, Result<VolumeSettings, SharedVolumeSettingsReadError>>;
 
     /// Applies one settings change. Returns `Ok(None)` on revision CAS conflict.
     fn update_volume_settings<'a>(

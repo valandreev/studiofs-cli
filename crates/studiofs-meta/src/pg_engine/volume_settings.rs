@@ -2,9 +2,9 @@ use super::client_sessions::{StampError, stamp_publication_session};
 use super::*;
 use crate::MetaEvent;
 use crate::shared_metadata::lifecycle::volume_settings::{
-    ResolvedSharedVolumeRef, SharedVolumeAdminBackend, SharedVolumeLookupError, VolumeAdminFuture,
-    VolumeSettingsCasEvaluation, VolumeSettingsChange, apply_shared_s3_settings_patch,
-    evaluate_volume_settings_cas,
+    ResolvedSharedVolumeRef, SharedVolumeAdminBackend, SharedVolumeLookupError,
+    SharedVolumeSettingsReadError, VolumeAdminFuture, VolumeSettingsCasEvaluation,
+    VolumeSettingsChange, apply_shared_s3_settings_patch, evaluate_volume_settings_cas,
 };
 use crate::shared_metadata::{PublicationFence, SharedS3SettingsPatch, VolumeSettingsCasOutcome};
 use crate::trash::{MetaVolumeSettings, VolumeSettings};
@@ -759,7 +759,7 @@ impl SharedVolumeAdminBackend for PgVolumeAdminBackend {
         &'a mut self,
         volume_id: i64,
         expected_uuid: &'a str,
-    ) -> VolumeAdminFuture<'a, MetaResult<VolumeSettings>> {
+    ) -> VolumeAdminFuture<'a, Result<VolumeSettings, SharedVolumeSettingsReadError>> {
         Box::pin(async move {
             let row = self.client
                 .query_one(
@@ -767,9 +767,9 @@ impl SharedVolumeAdminBackend for PgVolumeAdminBackend {
                     &[&volume_id],
                 )
                 .await
-                .map_err(|error| PgMetaEngine::classify_pg_error("read verified volume settings", error))?;
+                .map_err(|error| SharedVolumeSettingsReadError::Query(Box::new(error)))?;
             if row.get::<_, String>(0) != expected_uuid {
-                return Err(MetaError::Storage("shared volume identity mismatch".into()));
+                return Err(SharedVolumeSettingsReadError::IdentityMismatch);
             }
             let bytes: Option<Vec<u8>> = row.get(1);
             Ok(bytes

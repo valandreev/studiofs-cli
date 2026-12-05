@@ -137,24 +137,18 @@ pub fn collect_removed_receipt_candidates<T>(
     Ok(removed)
 }
 
-/// Extracts and validates all retained-entry authority records present in a
-/// serving checkpoint's xattr table for `studiofs load` (`seed_retained_authority`).
+/// Borrows and validates one retained checkpoint entry at a time, in xattr order.
 pub fn extract_checkpoint_retained_entries(
     xattrs: &[(Vec<u8>, Vec<u8>)],
-) -> MetaResult<Vec<(Ino, Vec<u8>)>> {
-    let mut entries = Vec::new();
-    for (key, value) in xattrs {
-        let Some((ino_bytes, name)) = key.split_first_chunk::<8>() else {
-            continue;
-        };
+) -> impl Iterator<Item = MetaResult<(Ino, &[u8])>> {
+    xattrs.iter().filter_map(|(key, value)| {
+        let (ino_bytes, name) = key.split_first_chunk::<8>()?;
         if name != RETAINED_RECEIPT_XATTR {
-            continue;
+            return None;
         }
         let ino = u64::from_le_bytes(*ino_bytes);
-        RedbMetaEngine::decode_retained_entry(ino, value)?;
-        entries.push((ino, value.clone()));
-    }
-    Ok(entries)
+        Some(RedbMetaEngine::decode_retained_entry(ino, value).map(|_| (ino, value.as_slice())))
+    })
 }
 
 /// Advances `settings` by replaying any newer `MetaEvent::SetVolumeSettings`

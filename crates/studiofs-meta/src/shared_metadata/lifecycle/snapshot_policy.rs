@@ -5,7 +5,6 @@ use std::time::Duration;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveTime, Utc};
 
 use crate::engine::{MetaError, MetaResult};
-use crate::schema::FormatInfo;
 use crate::snapshot::{
     SnapshotCatalogEntry, SnapshotCreationState, SnapshotDailyPolicy, SnapshotId,
     SnapshotLifecycle, SnapshotOrigin, SnapshotPolicyRecord, SnapshotPolicySlot, SnapshotRetention,
@@ -45,9 +44,6 @@ pub trait RemoteSnapshotBackend:
         &self,
         hint: &SnapshotVolumeIdentityHint,
     ) -> MetaResult<SnapshotVolumeContext>;
-
-    /// Reads the shared [`FormatInfo`] for this volume, if published.
-    fn read_shared_format_info(&self) -> MetaResult<Option<FormatInfo>>;
 
     /// Registers a new Snapshot v2 catalog entry and creation job.
     fn create_snapshot_v2(

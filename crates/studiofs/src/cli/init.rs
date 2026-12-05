@@ -26,7 +26,9 @@ use uuid::Uuid;
 const INITIAL_METADATA_STATE_VERSION: i64 = 0;
 #[cfg(test)]
 use studiofs_meta::shared_metadata::lifecycle::crypto::VolumeCryptoKeyRecord;
-use studiofs_meta::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
+use studiofs_meta::shared_metadata::lifecycle::crypto::{
+    VolumeCryptoProvisioningError, validate_volume_crypto_provisioning,
+};
 /// Serializes schema setup and volume row creation between `init` and `load`.
 pub(super) const INIT_SCHEMA_ADVISORY_LOCK: i64 =
     studiofs_meta::pg_engine::migrations::SCHEMA_ADVISORY_LOCK;
@@ -377,7 +379,22 @@ fn init_pg_schema_and_volume(
     encryption: &EncryptionConfig,
 ) -> anyhow::Result<i64> {
     rt.block_on(async {
-        let provisioning = validate_volume_crypto_provisioning(name, uuid, block_size, encryption)?;
+        let provisioning = validate_volume_crypto_provisioning(name, uuid, block_size, encryption)
+            .map_err(|error| match error {
+                VolumeCryptoProvisioningError::BlockSize(size) => {
+                    anyhow::anyhow!("block size {size} exceeds PostgreSQL INTEGER range")
+                }
+                VolumeCryptoProvisioningError::ActiveKeyId(id) => {
+                    anyhow::anyhow!(
+                        "active encryption key id {id} exceeds PostgreSQL INTEGER range"
+                    )
+                }
+                VolumeCryptoProvisioningError::FormatVersion(version) => {
+                    anyhow::anyhow!(
+                        "encryption format version {version} exceeds PostgreSQL SMALLINT range"
+                    )
+                }
+            })?;
         let block_size_i32 = i32::try_from(provisioning.block_size)?;
         let active_key_id_i32 = i32::try_from(provisioning.active_key.key_id)?;
         let encryption_format_version_i16 = i16::try_from(provisioning.encryption_format_version)?;

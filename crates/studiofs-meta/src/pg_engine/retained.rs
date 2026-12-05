@@ -129,6 +129,11 @@ fn shared_settings(bytes: Option<&[u8]>) -> MetaResult<VolumeSettings> {
         .unwrap_or_default())
 }
 
+fn checkpoint_receipt_id(ino: Ino) -> MetaResult<i64> {
+    i64::try_from(ino)
+        .map_err(|_| MetaError::Storage("trash receipt exceeds shared inode range".into()))
+}
+
 /// Rebuild the receipt authority projection inside the transaction that
 /// replaces a volume's checkpoint and event log wholesale (`studiofs load`).
 /// The caller must hold the volume lock and have proven the projection empty.
@@ -147,9 +152,9 @@ pub async fn seed_retained_authority(
     let checkpoint = crate::snapshot::ServingCheckpoint::decode(checkpoint).map_err(|error| {
         MetaError::Serialization(format!("serving checkpoint decode failed: {error}"))
     })?;
-    for (ino, value) in extract_checkpoint_retained_entries(&checkpoint.xattrs)? {
-        let receipt = i64::try_from(ino)
-            .map_err(|_| MetaError::Storage("trash receipt exceeds shared inode range".into()))?;
+    for entry in extract_checkpoint_retained_entries(&checkpoint.xattrs) {
+        let (ino, value) = entry?;
+        let receipt = checkpoint_receipt_id(ino)?;
         tx.execute(
             "INSERT INTO trash_entry_authority(vol,receipt,record) VALUES($1,$2,$3)",
             &[&volume, &receipt, &value],
@@ -396,5 +401,41 @@ impl PgMetaEngine {
             )
             .await
         })
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_retained_tests {
+    use super::*;
+
+    #[test]
+    fn retained_checkpoint_range_error_precedes_later_decode_error() {
+        let ino = i64::MAX as u64 + 1;
+        let key = |ino: Ino| [ino.to_le_bytes().as_slice(), RETAINED_RECEIPT_XATTR].concat();
+        let receipt = crate::trash::RetainedEntry {
+            version: 1,
+            revision: 0,
+            receipt: ino,
+            inode: 100,
+            original_parent: 1,
+            original_name: b"clip.mov".to_vec(),
+            deleted_at_unix_secs: 1_700_000_000,
+            state: crate::trash::RetainedEntryState::Retained,
+        };
+        let xattrs = [
+            (key(ino), serde_json::to_vec(&receipt).unwrap()),
+            (key(50), b"invalid json".to_vec()),
+        ];
+
+        let validate = || -> MetaResult<()> {
+            for entry in extract_checkpoint_retained_entries(&xattrs) {
+                checkpoint_receipt_id(entry?.0)?;
+            }
+            Ok(())
+        };
+        assert!(matches!(
+            validate(),
+            Err(MetaError::Storage(message)) if message == "trash receipt exceeds shared inode range"
+        ));
     }
 }

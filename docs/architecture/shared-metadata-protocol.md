@@ -147,7 +147,7 @@ The helpers and contracts in `crates/studiofs-meta/src/shared_metadata/lifecycle
 | `lifecycle/trash_authority.rs` | Single-winner retained-entry CAS, expiry settings-revision checks, receipt removal candidate collection, and checkpoint and event extraction for authority seeding. |
 | `lifecycle/volume_settings.rs` | Settings CAS, S3 patch validation, and the `SharedVolumeAdminBackend` session contract. Each CLI command uses one session for lookup and mutation. |
 | `lifecycle/acl.rs` | Ordered `AclProjectionOp` extraction (`collect_acl_projection_ops`), consumed by PostgreSQL's `pg_engine/acl_projection.rs` mirror helper inside `publish_event_batch`. |
-| `lifecycle/crypto.rs` | Redacted `VolumeCryptoKeyRecord`, `ACTIVE_CRYPTO_KEY_STATE`, `validate_volume_crypto_provisioning`, and `validate_volume_identity_match`. |
+| `lifecycle/crypto.rs` | Redacted `VolumeCryptoKeyRecord`, `ACTIVE_CRYPTO_KEY_STATE`, and `validate_volume_crypto_provisioning` for `studiofs init`. |
 
 The PostgreSQL adapter enforces payload watermark monotonicity, deletion-fence
 and GC-queue pruning, snapshot reachability pins and mount admission, retention

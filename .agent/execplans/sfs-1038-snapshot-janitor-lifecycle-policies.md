@@ -36,7 +36,7 @@ The PostgreSQL adapter enforces watermark monotonicity, deletion-fence and GC-qu
 - Decision: Generalize `JanitorMetadataSession` via an object-safe `JanitorRemoteBackend` trait in `crates/studiofs-meta/src/janitor.rs` (implemented by `PgJanitorSession` in `pg_engine/janitor.rs`) while keeping `JanitorMetadataSession::open(path)` backward-compatible and adding `JanitorMetadataSession::open_with_backend(...)`.
   Rationale: Preserves all existing `cli/janitor.rs` call sites without churn while removing direct `PgJanitorSession` coupling from `janitor.rs` and enabling in-memory/non-SQL backend testing.
   Date/Author: 2026-12-05 / Antigravity
-- Decision: Expose a backend-neutral `RemoteSnapshotBackend` trait (supertrait of `SnapshotJobStore + SnapshotSourceReader + SnapshotPolicyStore + SnapshotMountStore` plus `validate_snapshot_volume_context` and `read_shared_format_info`) and factory `open_remote_snapshot_backend(format_info: &FormatInfo)` that never opens local `redb`.
+- Decision: Expose a backend-neutral `RemoteSnapshotBackend` trait (supertrait of `SnapshotJobStore + SnapshotSourceReader + SnapshotPolicyStore + SnapshotMountStore` plus `validate_snapshot_volume_context`) and factory `open_remote_snapshot_backend(format_info: &FormatInfo)` that never opens local `redb`.
   Rationale: Replaces direct `PgSnapshotBackend` usage in `crates/studiofs/src/cli/snapshot.rs` while preserving the invariant that snapshot CLI commands must not open a live volume's `redb` database a second time.
   Date/Author: 2026-12-05 / Antigravity
 - Decision: Provide a backend-neutral `SharedVolumeLifecycleClient` (backed by `PgSharedMetadataAdapter` / PG short-lived session helpers for PostgreSQL) in `shared_metadata::lifecycle::volume_settings` for `cli/volume_settings.rs` and `cli/umeta.rs`, keeping `SharedVolumeSettingsPort` and `SharedVolumeBootstrapPort` free of default method bodies.
@@ -50,6 +50,14 @@ The PostgreSQL adapter enforces watermark monotonicity, deletion-fence and GC-qu
 - Removed unused Rust duplicates for watermark advancement, deletion-fence and GC-queue pruning, payload ID decomposition, snapshot pinning, mount admission, retention expiry and cleanup blockers, and publication receipt lookup. Their tests and orphaned types/constants were removed. The PostgreSQL SQL enforcing these guarantees was preserved.
 - Used direct snapshot trait coercion and reused `VolumeSettingsChange::Initial` in PostgreSQL init.
 - Formatting, diff checks, and Clippy for `studiofs-meta`, `studiofs-vfs`, and `studiofs` passed. Focused metadata tests passed for `shared_metadata` (100), `janitor` (7), `snapshot` (100), and `trash` (12). Focused CLI tests passed for `umeta` (5), `volume_settings` (1), `snapshot` (39), and `init` (12). Live PostgreSQL tests were deferred to the parent run.
+
+### Review round 2
+
+- Stream retained receipt records from checkpoint xattrs, borrowing each payload through its insert. The new precedence test reproduces the regression on the eager implementation and checks that the first record's inode range error precedes a later JSON decode error.
+- Read the shared snapshot format and verify the local identity hint before opening the PostgreSQL command pool. Restore the local-only, missing binding, and PostgreSQL identity diagnostics.
+- Preserve the UUID mismatch and original driver diagnostics for reads of shared volume settings. Map typed crypto provisioning range errors to the original PostgreSQL diagnostics in `init`.
+- Remove the unused volume identity helper and its test. Verify the ADR section 10 usage claims against their callers and update the documentation.
+- Formatting, diff checks, and Clippy passed for the requested scope. Focused metadata tests passed for `shared_metadata` (99), `trash` (12), `retained` (39), and `snapshot` (100). Focused CLI tests passed for `snapshot` (39), `volume_settings` (1), `umeta` (5), and `init` (12). Live PostgreSQL tests are deferred to the parent run.
 
 ## Outcomes & Retrospective
 
@@ -143,7 +151,7 @@ In `crates/studiofs-meta/src/shared_metadata/lifecycle/`:
 - `trash_authority.rs` provides retained authority transitions, revision checks, receipt removal candidates, and checkpoint/event seeding helpers.
 - `volume_settings.rs` provides `VolumeSettingsChange`, revision CAS, S3 patch application, and the `SharedVolumeAdminBackend` session contract.
 - `acl.rs`: `AclProjectionOp`, `collect_acl_projection_ops`.
-- `crypto.rs`: `ACTIVE_CRYPTO_KEY_STATE`, `VolumeCryptoKeyRecord`, `VolumeIdentityProvisioning`, `validate_volume_identity_match`, `validate_volume_crypto_provisioning`.
+- `crypto.rs`: `ACTIVE_CRYPTO_KEY_STATE`, `VolumeCryptoKeyRecord`, `VolumeIdentityProvisioning`, `validate_volume_crypto_provisioning`.
 
 In `crates/studiofs-meta/src/janitor.rs`:
 - `JanitorRemoteBackend` trait (implemented by `PgJanitorSession` and usable by in-memory/non-SQL backends).

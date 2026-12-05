@@ -244,19 +244,7 @@ fn resolve_volume(client_root: &Path, volume_name: &str) -> Result<ResolvedVolum
             "local volume identity does not match the requested volume name",
         ));
     }
-    if !info.metadata.backend.is_shared_remote() {
-        return Err(snapshot_context_error(
-            &path,
-            "snapshots require a shared remote metadata backend",
-        ));
-    }
-    let volume_id = info.metadata.shared_volume_id().ok_or_else(|| {
-        snapshot_context_error(&path, "shared metadata connection details are missing")
-    })?;
-    let engine = studiofs_meta::open_remote_snapshot_backend(&info)
-        .map_err(|error| snapshot_context_error(&path, error))?;
-    let shared = engine
-        .read_shared_format_info()
+    let (volume_id, shared) = studiofs_meta::read_remote_snapshot_format_info(&info)
         .map_err(|error| snapshot_context_error(&path, error))?;
     // Without a published shared format the local S3 settings are the newest ones.
     if let Some(shared) = shared {
@@ -272,12 +260,14 @@ fn resolve_volume(client_root: &Path, volume_name: &str) -> Result<ResolvedVolum
         .map_err(|error| {
             snapshot_context_error(&path, format!("local volume identity is invalid: {error}"))
         })?;
+    let engine = studiofs_meta::open_remote_snapshot_backend(&info)
+        .map_err(|error| snapshot_context_error(&path, error))?;
     let context = engine
         .validate_snapshot_volume_context(&hint)
         .map_err(|error| {
             snapshot_context_error(
                 &path,
-                format!("shared volume identity validation failed: {error}"),
+                format!("PostgreSQL volume identity validation failed: {error}"),
             )
         })?;
     Ok(ResolvedVolume {
