@@ -31,6 +31,9 @@ A contributor can verify this outcome by confirming zero `tokio_postgres`, `post
 - [x] (2026-12-05) Moved flush scheduling, local journal selection and acknowledgment, bounded replay and atomic redb page application, allocator bootstrap retry, and reconnect policy decisions into shared replication. Restored the replay query from the base branch, reused the session stamp classifier, and restored separate PostgreSQL checkout and command budgets under the port deadline.
 - [x] (2026-12-05) Passed formatting, diff, check, and Clippy gates. The final `shared_metadata` filter passed 27 tests. The final `pg_engine` filter passed 497 tests with 246 ignored. The replication dependency scan found zero PostgreSQL or SQL references.
 - [x] (2026-12-05) Passed all 39 exact-name PostgreSQL cases below after the coordinator extraction. After strengthening the settings coverage and making the supplied CAS fence a required argument, reran the three exact settings-port cases on the final build. All three passed, including rollback before the conflict result and successful S3 rotation with a valid fence.
+- [x] (2026-12-05) Reproduced both CI failures from run 47509998935 at HEAD `a3be2aab`. Added focused red tests for PostgreSQL storage error text, compatible checkpoint selection, persisted session expiry, and the local backend's session capability profile.
+- [x] (2026-12-05) Addressed the CI and Kilo findings in PR #1119. Fixed public rustdoc links, preserved PostgreSQL storage diagnostics, reused compatible checkpoint selection, returned the server's lease expiry, consumed event rows during snapshot replay, and resolved session capabilities and baseline requirements using the selected backend.
+- [x] (2026-12-05) Passed the crate quality gates and focused unit tests, all 65 exact-name PostgreSQL cases, and the five-case PostgreSQL rerun on the final replay build.
 
 ## Surprises & Discoveries
 
@@ -48,9 +51,15 @@ A contributor can verify this outcome by confirming zero `tokio_postgres`, `post
   Evidence: Verified by `shared_metadata::tests::validate_volume_protocol_undecodable_policy_registers_at_epoch_zero` and live PG `client_session_leases_validate_policy_epoch_and_role_capabilities`.
 - Observation: Cancellation after PostgreSQL opened a pooled transaction left the discard count at 0. A stale volume-settings CAS also returned while its transaction still held the settings row lock.
   Evidence: Both live regression tests failed before the fixes. The pool test observed `left: 0, right: 1`. The CAS test used an independent `FOR UPDATE NOWAIT` probe while the original connection driver could not run, and reported `CAS must finish rolling back before returning a revision conflict`.
+- Observation: The quality job runs `cargo doc --workspace --no-deps` with `RUSTDOCFLAGS=-Dwarnings`. Its crate-scoped reproduction failed on a public link to the private retained coordinator. On live PostgreSQL, the injected abort came back as `Storage("shared metadata operation failed")` instead of including `sqlstate=40001`.
+- Observation: A volume with baseline checkpoint `2`, compatible encoding `6`, and unsupported encoding `8` returned `2` from the head port. A backend trigger that shifted the persisted expiry by one hour exposed the use of the client clock. The local backend capability test saw the PostgreSQL payload GC schema component.
 
 ## Decision Log
 
+- Decision: Reuse the compatible checkpoint expression in the PostgreSQL head port, with the existing baseline fallback when the optional encodings table is absent. Keep baseline publication state and freshness counters tied to the baseline slot.
+- Decision: Preserve PostgreSQL storage diagnostic punctuation through the existing redacted message boundary. Keep credential screening for classified PostgreSQL storage messages and the strict redaction constructor for external text.
+- Decision: Pass backend identity into the session manager and read and write the lease expiry using the existing PostgreSQL session statements. Consume owned driver rows during conversion and release encoded replay rows before applying decoded events.
+- Decision: Keep the libtest multi-filter command and the missing-policy replay classification. The command passes its filters after `--`, and missing policy is classified identically to `main` in `metadata_sync.rs`. Defer partial rejection of oversized child-purge groups because the behavior is already present in `main` in `metadata_io.rs`.
 - Decision: Place the backend-neutral replication coordinator under `crates/studiofs-meta/src/shared_metadata/replication/` (exposed via `crates/studiofs-meta/src/shared_metadata/replication.rs`) and delete `crates/studiofs-meta/src/pg_engine/remote_apply.rs` rather than keeping a duplicate.
   Rationale: Directly fulfills SFS-1035 acceptance criteria ("no second implementation of conflict resolution is introduced; move, don't duplicate; delete the old copy") and groups the coordinator cleanly beside the SFS-1034 port traits it consumes.
   Date/Author: 2026-12-05 / Antigravity
@@ -110,6 +119,13 @@ All SFS-1035 objectives were achieved:
 Plan revision note (2026-12-05): Updated `Progress`, `Surprises & Discoveries`, and `Outcomes & Retrospective` after completing Milestones 1–4 and validation.
 
 The re-review run confirmed that cancellation discards the active connection while successful commands still reuse a connection. It also confirmed that a stale CAS releases the PostgreSQL row lock before returning. The final review regressions reproduced an unchanged-epoch session loss with zero refreshes (`left: []`, `right: [1]`) and a one-slot checkout whose caller only completed via the test's outer timer (`Err(Elapsed(()))`). The updated coordinator tests cover a live session with zero refreshes, a lost token at the same epoch with one refresh, and a stale epoch that consumes the single retry even if the subsequent publication is fenced. The live PostgreSQL tests cover lease expiry during an unchanged policy and a settings CAS that reaches its deadline while the sole pool slot is still held.
+
+The CI and Kilo follow-up restored the injected serialization-abort diagnostic
+and verified exact checkpoint and session-expiry values against PostgreSQL.
+Snapshot replay now releases each driver row during conversion and the encoded
+rows before applying decoded events. The supported driver decodes bytea into an
+owned buffer, so the review verified ownership and replay behavior without a
+peak-memory measurement.
 
 ## Context and Orientation
 
@@ -247,6 +263,68 @@ passed `volume_settings_port_cas_conflict_releases_row_lock_before_returning`,
 `volume_settings_ports_reject_stale_session_token_without_writing` under
 `pg_engine::tests::lifecycle`. The final replay query matched the base branch
 byte-for-byte. The port traits and persisted cursor keys remained byte-identical.
+
+### PR #1119 CI and Kilo follow-up
+
+The workflow's rustdoc command is `cargo doc --workspace --no-deps` with
+`RUSTDOCFLAGS=-Dwarnings`. The equivalent crate-scoped Windows check passed with
+`RUSTFLAGS=-Dwarnings`, `RUSTDOCFLAGS=-Dwarnings`, and
+`cargo +1.95.0 doc -p studiofs-meta --no-deps`.
+
+On the final implementation, formatting, `git diff --check`, crate check,
+Clippy with default and all features, and the coordinator dependency scan passed.
+The `shared_metadata` filter passed 28 tests. The `pg_engine` filter passed 497
+tests with 248 ignored. The `test-successor` filter passed six tests and the
+release-profile guard rejected that feature as expected. The four Python quality
+scripts passed 37 tests in total. Three required a native retry because the
+Windows sandbox denied access to Python temporary directories.
+
+The service selection combines the 39 cases above, the remaining two
+`baseline_chaos` cases, the new checkpoint and session-expiry regressions, the two
+snapshot reconstruction cases, and named cases with diagnostic text assertions.
+The CLI and integration assertions selected by the same CI job refer to CLI
+accounting, checkpoint availability, and CLI shutdown diagnostics outside the
+adapter's converted storage errors. The PostgreSQL fixture loads `.env` without
+printing it.
+
+    $names = Get-Content target/sfs1035-review-live-names.txt
+    cargo test -p studiofs-meta --lib -- --ignored --exact --test-threads=1 @names
+
+The name list and per-test results are in `target/sfs1035-review-live-names.txt`
+and `target/sfs1035-review-live.log`. All 65 cases passed on the first fixed
+build. The final build reran the serialization abort, lease expiry, checkpoint
+selection including its baseline fallback, and both snapshot reconstruction
+cases. All five passed in `target/sfs1035-review-final-live.log`.
+
+To rebuild the name list, combine the previous 39 exact names with these 26
+additional cases, prefixing each with `pg_engine::tests::`.
+
+- `baseline_chaos::pg_aborted_publish_transaction_preserves_cursor_and_retries_cleanly`
+- `baseline_chaos::pg_connection_loss_recovers_pooled_publish_and_sync`
+- `client_session_leases::client_session_leases_failed_heartbeat_preserves_local_reads_and_recovers`
+- `client_session_leases::client_session_leases_fence_expired_generations_on_live_postgres`
+- `client_session_leases::client_session_leases_register_and_close_janitor`
+- `client_session_leases::pg_session_port_returns_persisted_lease_expiry`
+- `janitor::janitor_refuses_missing_interrupted_drifted_or_unsupported_gc_schema`
+- `lock_leases::test_pg_foreground_file_lock_does_not_repair_missing_schema`
+- `lock_leases::test_pg_open_rejects_missing_file_lock_lease_table`
+- `metadata_paging::pg_foreign_event_batch_rejects_mixed_client_identities`
+- `metadata_paging::pg_foreign_event_decode_error_identifies_the_event_log_row`
+- `metadata_paging::pg_head_state_uses_newest_compatible_checkpoint`
+- `migrations::migration_registry_applies_resumes_and_refuses_drift_on_live_postgres`
+- `snapshot_control::missing_snapshot_does_not_discard_healthy_pool_connection`
+- `snapshot_control::mount_renewal_is_fenced_by_active_cleanup_claim`
+- `snapshot_policy::concurrent_release_and_expired_claim_preserve_fencing`
+- `snapshot_policy::policy_slot_claim_and_job_insert_are_one_transaction`
+- `snapshot_policy::snapshot_job_claim_renew_release_is_fenced`
+- `snapshot_policy::snapshot_publish_ready_stores_all_payload_proofs`
+- `snapshot_reachability::uploaded_fragment_ledger_batches_preserve_recovery_rows`
+- `snapshot_replay::captured_checkpoint_bytes_survive_serving_checkpoint_replacement`
+- `snapshot_replay::reconstructs_exact_cut_and_excludes_later_events`
+- `startup_schema::startup_schema_command_timeout_falls_back_to_local_first`
+- `startup_schema::startup_schema_distinguishes_additive_optional_absent_and_incompatible_schemas`
+- `startup_schema::startup_schema_refuses_damaged_event_publication_fence_until_repair`
+- `volume_protocol::contract_ddl_step_refused_while_any_volume_needs_feature_and_allowed_once_retired_or_available`
 
 ## Idempotence and Recovery
 

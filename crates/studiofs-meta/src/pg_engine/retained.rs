@@ -258,7 +258,7 @@ use crate::shared_metadata::replication::retained::RetainedLosses;
 impl PgMetaEngine {
     /// Background trash lifecycle. Candidates come from the shared authority
     /// rows, never from scanning local xattrs. Delegated to the backend-neutral
-    /// coordinator in [`crate::shared_metadata::replication::retained`] via
+    /// coordinator in `crate::shared_metadata::replication::retained` via
     /// [`crate::shared_metadata::SharedRetainedAuthorityPort`].
     pub fn run_retained_lifecycle_once(
         &self,

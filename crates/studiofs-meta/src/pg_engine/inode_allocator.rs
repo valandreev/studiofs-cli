@@ -1,5 +1,5 @@
 //! Owns PG-backed inode and client-slot allocation, delegating backend-neutral
-//! local window management and watermark capture to [`crate::shared_metadata::replication::allocator`].
+//! local window management and watermark capture to `crate::shared_metadata::replication::allocator`.
 
 use super::{PG_NEXT_CLIENT_SLOT_COUNTER, PgMetaEngine};
 use crate::allocator_state::{AllocatorStateV1, COUNTER_LIMIT};
