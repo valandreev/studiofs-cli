@@ -50,10 +50,8 @@ fn pg_failure(operation: &'static str) -> MetaError {
 
 use crate::shared_metadata::lifecycle::snapshot_policy::{
     SnapshotPolicyGenerationConflict, evaluate_snapshot_policy_generation_cas,
-    next_snapshot_policy_poll as next_poll, next_snapshot_policy_wake as next_policy_wake,
-    parse_snapshot_policy_record as parse_policy_row,
-    validate_snapshot_lease_duration_ms as lease_millis,
-    validate_snapshot_policy_retention_secs as retention_seconds,
+    next_snapshot_policy_poll, next_snapshot_policy_wake, parse_snapshot_policy_record,
+    validate_snapshot_lease_duration_ms, validate_snapshot_policy_retention_secs,
 };
 
 impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
@@ -67,7 +65,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
-            let retention_seconds = retention_seconds(&policy)?;
+            let retention_seconds = validate_snapshot_policy_retention_secs(&policy)?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
@@ -152,7 +150,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                             .await
                             .map_err(|_| pg_failure("load snapshot policy"))?;
                         row.map(|row| {
-                            parse_policy_row(
+                            parse_snapshot_policy_record(
                                 row.get(0),
                                 row.get(1),
                                 row.get(2),
@@ -221,7 +219,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                     "snapshot policy volume context does not match engine",
                 ));
             }
-            let lease_ms = lease_millis(lease_for)?;
+            let lease_ms = validate_snapshot_lease_duration_ms(lease_for)?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
@@ -262,7 +260,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
         let volume_id = self.snapshot_volume_id();
         let lease = lease.clone();
         Box::pin(async move {
-            let lease_ms = lease_millis(lease_for)?;
+            let lease_ms = validate_snapshot_lease_duration_ms(lease_for)?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
@@ -345,11 +343,11 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                                 .map_err(|_| pg_failure("load active snapshot policy"))?
                             else {
                                 return Ok(SnapshotPolicyEvaluation::NoPolicy {
-                                    next_wake_at: next_poll(now),
+                                    next_wake_at: next_snapshot_policy_poll(now),
                                 });
                             };
                             let generation: i64 = row.get(0);
-                            let policy = parse_policy_row(
+                            let policy = parse_snapshot_policy_record(
                                 generation,
                                 row.get(1),
                                 row.get(2),
@@ -358,12 +356,12 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                             let latest_completed: Option<DateTime<Utc>> = row.get(4);
                             let Some(slot) = policy.policy.latest_due_slot(now, latest_completed) else {
                                 return Ok(SnapshotPolicyEvaluation::NoPolicy {
-                                    next_wake_at: next_poll(now),
+                                    next_wake_at: next_snapshot_policy_poll(now),
                                 });
                             };
                             match slot {
                                 SnapshotPolicySlot::SkippedDstGap { local_date } => {
-                                    let next_wake_at = next_policy_wake(&policy.policy, local_date, now);
+                                    let next_wake_at = next_snapshot_policy_wake(&policy.policy, local_date, now);
                                     let inserted = tx
                                         .execute(
                                             "INSERT INTO snapshot_policy_slots (vol, generation, local_date, daily_at, slot_kind) VALUES ($1, $2, $3, $4, 'skipped_dst_gap') ON CONFLICT (vol, generation, local_date, daily_at) DO NOTHING",
@@ -403,7 +401,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                                             ));
                                         }
                                         return Ok(SnapshotPolicyEvaluation::Followed {
-                                            next_wake_at: next_poll(now),
+                                            next_wake_at: next_snapshot_policy_poll(now),
                                         });
                                     }
                                     let entry = snapshot_control::capture_snapshot_in_transaction(
@@ -423,7 +421,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                                     .await
                                     .map_err(|_| pg_failure("link snapshot policy slot"))?;
                                     Ok(SnapshotPolicyEvaluation::Created {
-                                        next_wake_at: next_poll(now),
+                                        next_wake_at: next_snapshot_policy_poll(now),
                                     })
                                 }
                             }
@@ -514,7 +512,7 @@ mod tests {
             .expect("valid UTC now");
 
         assert_eq!(
-            next_policy_wake(
+            next_snapshot_policy_wake(
                 &policy,
                 NaiveDate::from_ymd_opt(2026, 3, 8).expect("valid local date"),
                 now,

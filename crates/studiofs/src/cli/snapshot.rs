@@ -1,4 +1,4 @@
-//! `studiofs snapshot` — PostgreSQL-authoritative Snapshot v2 operations.
+//! `studiofs snapshot` — Snapshot v2 operations through the shared remote snapshot backend.
 
 use anyhow::{Context, Result, anyhow};
 use chrono::NaiveTime;

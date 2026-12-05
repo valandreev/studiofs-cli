@@ -15,7 +15,7 @@ const SNAPSHOT_NOT_DELETING: &str = "snapshot is not deleting";
 const ACTIVE_MOUNT_LEASE: &str = "snapshot cleanup blocked by active mount lease";
 const ACTIVE_CREATION_LEASE: &str = "snapshot cleanup blocked by active creation lease";
 
-use crate::shared_metadata::lifecycle::snapshot_policy::validate_snapshot_lease_duration_ms as lease_millis;
+use crate::shared_metadata::lifecycle::snapshot_policy::validate_snapshot_lease_duration_ms;
 
 fn is_rejection(error: &MetaError) -> bool {
     super::volume_protocol::is_volume_read_policy_rejection(error)
@@ -106,7 +106,7 @@ impl SnapshotCleanupStore for PgMetaEngine {
         let timeout = self.command_timeout;
         let volume_id = self.volume_id;
         Box::pin(async move {
-            let lease_ms = lease_millis(lease_for)?;
+            let lease_ms = validate_snapshot_lease_duration_ms(lease_for)?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
@@ -225,7 +225,7 @@ impl SnapshotCleanupStore for PgMetaEngine {
         let timeout = self.command_timeout;
         let volume_id = self.volume_id;
         Box::pin(async move {
-            let lease_ms = lease_millis(lease_for)?;
+            let lease_ms = validate_snapshot_lease_duration_ms(lease_for)?;
             let snapshot_id = claim.catalog.snapshot_id.to_string();
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,

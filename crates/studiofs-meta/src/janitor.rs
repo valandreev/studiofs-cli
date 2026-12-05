@@ -12,7 +12,7 @@ pub const MAX_JANITOR_ELIGIBILITY_BATCH: usize = 1_000;
 
 /// Seconds a deletion claim stays leased; an object's deletes must finish inside it.
 pub const JANITOR_DELETION_CLAIM_LEASE_SECS: i64 =
-    crate::shared_metadata::lifecycle::janitor_policy::DEFAULT_JANITOR_DELETION_CLAIM_LEASE_SECS;
+    crate::shared_metadata::lifecycle::janitor_policy::JANITOR_DELETION_CLAIM_LEASE_SECS;
 
 /// Backend-neutral remote metadata contract for standalone CLI Janitor sessions.
 ///
@@ -262,6 +262,7 @@ impl JanitorMetadataSession {
     }
 
     /// Opens local metadata read-only paired with an explicit [`JanitorRemoteBackend`].
+    #[cfg(test)]
     pub fn open_with_backend(
         path: impl AsRef<Path>,
         remote: Box<dyn JanitorRemoteBackend>,

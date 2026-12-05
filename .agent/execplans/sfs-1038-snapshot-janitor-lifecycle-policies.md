@@ -49,7 +49,7 @@ The PostgreSQL adapter enforces watermark monotonicity, deletion-fence and GC-qu
 - Kept lookup and publication on the same PostgreSQL session. `umeta` starts its timeout after connecting. Both commands close and join the connection task after the timed operation.
 - Removed unused Rust duplicates for watermark advancement, deletion-fence and GC-queue pruning, payload ID decomposition, snapshot pinning, mount admission, retention expiry and cleanup blockers, and publication receipt lookup. Their tests and orphaned types/constants were removed. The PostgreSQL SQL enforcing these guarantees was preserved.
 - Used direct snapshot trait coercion and reused `VolumeSettingsChange::Initial` in PostgreSQL init.
-- Formatting, diff checks, and Clippy for `studiofs-meta`, `studiofs-vfs`, and `studiofs` passed. Focused metadata tests passed for `shared_metadata` (100), `janitor` (7), `snapshot` (100), and `trash` (12). Focused CLI tests passed for `umeta` (5), `volume_settings` (1), `snapshot` (39), and `init` (12). Live PostgreSQL tests were deferred to the parent run.
+- Formatting, diff checks, and Clippy for `studiofs-meta`, `studiofs-vfs`, and `studiofs` passed. Focused metadata tests passed for `shared_metadata` (100), `janitor` (7), `snapshot` (100), and `trash` (12). Focused CLI tests passed for `umeta` (5), `volume_settings` (1), `snapshot` (39), and `init` (12). Live PostgreSQL results are recorded in Outcomes & Retrospective.
 
 ### Review round 2
 
@@ -57,7 +57,7 @@ The PostgreSQL adapter enforces watermark monotonicity, deletion-fence and GC-qu
 - Read the shared snapshot format and verify the local identity hint before opening the PostgreSQL command pool. Restore the local-only, missing binding, and PostgreSQL identity diagnostics.
 - Preserve the UUID mismatch and original driver diagnostics for reads of shared volume settings. Map typed crypto provisioning range errors to the original PostgreSQL diagnostics in `init`.
 - Remove the unused volume identity helper and its test. Verify the ADR section 10 usage claims against their callers and update the documentation.
-- Formatting, diff checks, and Clippy passed for the requested scope. Focused metadata tests passed for `shared_metadata` (99), `trash` (12), `retained` (39), and `snapshot` (100). Focused CLI tests passed for `snapshot` (39), `volume_settings` (1), `umeta` (5), and `init` (12). Live PostgreSQL tests are deferred to the parent run.
+- Formatting, diff checks, and Clippy passed for the requested scope. Focused metadata tests passed for `shared_metadata` (99), `trash` (12), `retained` (39), and `snapshot` (100). Focused CLI tests passed for `snapshot` (39), `volume_settings` (1), `umeta` (5), and `init` (12). Live PostgreSQL results are recorded in Outcomes & Retrospective.
 
 ### Review round 3
 
@@ -67,6 +67,17 @@ The PostgreSQL adapter enforces watermark monotonicity, deletion-fence and GC-qu
 - Stream ACL projection operations in event order with borrowed principals.
 - Formatting, diff checks, and Clippy passed for the requested scope. Focused metadata tests passed for `shared_metadata` (99), `janitor` (7), `trash` (12), `retained` (39), `acl` (6), and `redb_engine::retained` (25). Focused CLI tests passed for `janitor` (59), `volume_settings` (1), and `umeta` (5).
 
+### Code review (/code-review)
+
+- Removed the unread `name`, `uuid`, and `encryption_enabled` fields from `VolumeIdentityProvisioning` and the matching `validate_volume_crypto_provisioning` parameters. `ACTIVE_CRYPTO_KEY_STATE` is now `pub(crate)`. `init` keeps its PostgreSQL range diagnostics.
+- `JanitorMetadataSession::open_with_backend` is `#[cfg(test)]` because only tests call it; `open` is unchanged.
+- `pg_engine/snapshot_policy.rs`, `snapshot_jobs.rs`, and `snapshot_cleanup.rs` call the lifecycle functions by their real names instead of `as` aliases.
+- Renamed `DEFAULT_JANITOR_DELETION_CLAIM_LEASE_SECS` to `JANITOR_DELETION_CLAIM_LEASE_SECS` because nothing overrides it.
+- Reworded the `cli/snapshot.rs` module doc to be backend-neutral.
+- ADR 0019 section 10 now lists every atomic guarantee a new backend must provide and the PostgreSQL-only seams deferred to SFS-1039.
+- Skipped: the Middle Man forwarding in `impl RemoteSnapshotBackend for PgSnapshotBackend`, and the four `MetadataBackend` to PostgreSQL binding checks with distinct error texts. Both stay as they are so the messages remain exact.
+- `cargo fmt --all`, `git diff --check`, workspace Clippy (default and `--all-features`), and `RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps` passed. Focused metadata tests passed for `shared_metadata` (99), `janitor` (7), and `snapshot` (100). Focused CLI tests passed for `init` (12), `snapshot` (39), and `janitor` (59).
+
 ## Outcomes & Retrospective
 
 The shared lifecycle modules cover snapshot catalog and job parsing, automatic policy scheduling, Janitor eligibility and sweep key validation, retained-entry transitions, mutable volume settings, ACL extraction, and crypto provisioning. `lifecycle_modules_contain_no_postgres_or_sql` checks the module boundary.
@@ -75,7 +86,7 @@ The shared lifecycle modules cover snapshot catalog and job parsing, automatic p
 
 Snapshot retention, reachability, and cleanup selection criteria intentionally remain atomic SQL in the PostgreSQL adapter. The shared layer orchestrates cleanup through `SnapshotCleanupStore`. Any new backend must implement equivalent atomic selection criteria under the port contract. SFS-1039 tracks completion of adapter separation.
 
-Live PostgreSQL integration tests are deferred to the parent run.
+Live PostgreSQL results on `e47d3a08`: `cargo test -p studiofs-meta pg_engine::tests:: --lib -- --ignored --test-threads=1 --skip checkpoint_scalability` passed 248 tests. `cargo test -p studiofs --bin studiofs cli:: -- --ignored --test-threads=1` passed 13 tests; 8 Janitor process tests failed only because `target/debug/studiofs.exe` had not been built. After `cargo build -p studiofs`, `cli::janitor::tests:: --ignored` passed 12 tests. On GitHub, every required check passed except Quality gates, which failed on broken `cargo doc` intra-doc links; `0fc3dd3e` fixed them.
 
 ## Context and Orientation
 

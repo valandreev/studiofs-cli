@@ -379,8 +379,8 @@ fn init_pg_schema_and_volume(
     encryption: &EncryptionConfig,
 ) -> anyhow::Result<i64> {
     rt.block_on(async {
-        let provisioning = validate_volume_crypto_provisioning(name, uuid, block_size, encryption)
-            .map_err(|error| match error {
+        let provisioning = validate_volume_crypto_provisioning(block_size, encryption).map_err(
+            |error| match error {
                 VolumeCryptoProvisioningError::BlockSize(size) => {
                     anyhow::anyhow!("block size {size} exceeds PostgreSQL INTEGER range")
                 }
@@ -394,7 +394,8 @@ fn init_pg_schema_and_volume(
                         "encryption format version {version} exceeds PostgreSQL SMALLINT range"
                     )
                 }
-            })?;
+            },
+        )?;
         let block_size_i32 = i32::try_from(provisioning.block_size)?;
         let active_key_id_i32 = i32::try_from(provisioning.active_key.key_id)?;
         let encryption_format_version_i16 = i16::try_from(provisioning.encryption_format_version)?;

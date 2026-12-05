@@ -45,9 +45,8 @@ fn pg_failure(operation: &'static str) -> MetaError {
 }
 
 use crate::shared_metadata::lifecycle::snapshot_policy::{
-    parse_snapshot_creation_state as parse_creation_state,
-    parse_snapshot_lifecycle as parse_lifecycle, parse_snapshot_origin as parse_origin,
-    parse_snapshot_retention as parse_retention,
+    parse_snapshot_creation_state, parse_snapshot_lifecycle, parse_snapshot_origin,
+    parse_snapshot_retention,
 };
 
 async fn load_job<C>(
@@ -78,7 +77,7 @@ where
     let lease_expires_at = owner.as_ref().and_then(|_| row.get(5));
     Ok(SnapshotCreationJob {
         snapshot_id,
-        state: parse_creation_state(&state)?,
+        state: parse_snapshot_creation_state(&state)?,
         retry_count,
         owner,
         lease_expires_at,
@@ -101,16 +100,16 @@ fn parse_catalog_row(row: &Row, volume_id: i64) -> MetaResult<SnapshotCatalogEnt
     let volume =
         SnapshotVolumeContext::new(volume_id, row.get::<_, String>(1), row.get::<_, String>(2))
             .map_err(|_| MetaError::Storage("invalid snapshot volume identity".to_string()))?;
-    let origin = parse_origin(row.get(3))?;
+    let origin = parse_snapshot_origin(row.get(3))?;
     let captured_at: DateTime<Utc> = row.get(5);
     let cut = SnapshotCut::new(volume_id, row.get(4), captured_at)
         .map_err(|_| MetaError::Storage("invalid snapshot cut".to_string()))?;
-    let lifecycle = parse_lifecycle(row.get(6))?;
-    let retention = parse_retention(origin, row.get(7))?;
+    let lifecycle = parse_snapshot_lifecycle(row.get(6))?;
+    let retention = parse_snapshot_retention(origin, row.get(7))?;
     let job_state: &str = row
         .get::<_, Option<&str>>(18)
         .ok_or_else(|| MetaError::Storage(SNAPSHOT_NOT_FOUND.to_string()))?;
-    let creation_state = parse_creation_state(job_state)?;
+    let creation_state = parse_snapshot_creation_state(job_state)?;
     let job_failure: Option<String> = row.get(19);
     let artifact = match row.get::<_, Option<String>>(12) {
         None => None,

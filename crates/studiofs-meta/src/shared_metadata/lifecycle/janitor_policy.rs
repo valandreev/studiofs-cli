@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::janitor::{JanitorEligibility, JanitorProtection};
 
 /// Default seconds a deletion claim stays leased; an object's deletes must finish inside it.
-pub const DEFAULT_JANITOR_DELETION_CLAIM_LEASE_SECS: i64 = 60;
+pub const JANITOR_DELETION_CLAIM_LEASE_SECS: i64 = 60;
 
 /// Maximum finished deletion fence rows pruned per atomic janitor batch.
 pub const JANITOR_DELETION_FENCE_PRUNE_BATCH_ROWS: usize = 1_024;

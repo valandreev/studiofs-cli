@@ -9,7 +9,7 @@ use std::fmt;
 use crate::schema::EncryptionConfig;
 
 /// Canonical lifecycle state for a newly provisioned active volume crypto key.
-pub const ACTIVE_CRYPTO_KEY_STATE: &str = "active";
+pub(crate) const ACTIVE_CRYPTO_KEY_STATE: &str = "active";
 
 /// Active volume encryption key record persisted during volume initialization.
 ///
@@ -53,14 +53,8 @@ impl<'a> VolumeCryptoKeyRecord<'a> {
 /// Validated backend-neutral volume provisioning record for shared metadata backends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeIdentityProvisioning<'a> {
-    /// Human-readable volume name.
-    pub name: String,
-    /// Immutable volume UUID.
-    pub uuid: String,
     /// Block size in bytes (validated within signed 32-bit storage bounds).
     pub block_size: u32,
-    /// Whether client-side payload encryption is enabled.
-    pub encryption_enabled: bool,
     /// Persisted encryption format version.
     pub encryption_format_version: u16,
     /// Active key record when encryption is enabled.
@@ -83,8 +77,6 @@ pub enum VolumeCryptoProvisioningError {
 
 /// Validates volume and encryption provisioning parameters before persistence.
 pub fn validate_volume_crypto_provisioning<'a>(
-    name: &str,
-    uuid: &str,
     block_size: u32,
     encryption: &'a EncryptionConfig,
 ) -> Result<VolumeIdentityProvisioning<'a>, VolumeCryptoProvisioningError> {
@@ -95,10 +87,7 @@ pub fn validate_volume_crypto_provisioning<'a>(
         .map_err(|_| VolumeCryptoProvisioningError::FormatVersion(encryption.format_version))?;
     let active_key = VolumeCryptoKeyRecord::from_encryption(encryption);
     Ok(VolumeIdentityProvisioning {
-        name: name.to_owned(),
-        uuid: uuid.to_owned(),
         block_size,
-        encryption_enabled: encryption.enabled,
         encryption_format_version: encryption.format_version,
         active_key,
     })
@@ -134,7 +123,7 @@ mod tests {
         let mut enc = sample_encryption();
         enc.volume_master_key = [0; 32];
         enc.active_key_id = 0;
-        assert!(validate_volume_crypto_provisioning("", "", 0, &enc).is_ok());
-        assert!(validate_volume_crypto_provisioning("vol", "uuid-1", u32::MAX, &enc).is_err());
+        assert!(validate_volume_crypto_provisioning(0, &enc).is_ok());
+        assert!(validate_volume_crypto_provisioning(u32::MAX, &enc).is_err());
     }
 }
