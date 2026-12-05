@@ -24,6 +24,8 @@ A contributor can verify this outcome by confirming zero `tokio_postgres`, `post
 
 - [x] (2026-12-05) Reproduced both pooled-connection lifecycle findings with focused live PostgreSQL tests before changing production code. Made pooled connection release explicit, unified the adapter and CLI settings transaction, and added coordinator coverage for transient policy-read errors and independent negotiation and publication-fence retries.
 - [x] (2026-12-05) Passed formatting, diff, check, and Clippy gates. The focused `shared_metadata` run passed 27 tests, the `pg_engine` run passed 496 tests with 244 ignored, and exact-name live PostgreSQL runs passed 18 tests, including both regressions and the frozen-target and replay-gap catch-up cases.
+- [x] (2026-12-05) Reproduced the final review findings before editing production code. Restored the live session check and shared retry budget for encoding negotiation. Bound pool checkout and command execution by the same adapter deadline.
+- [x] (2026-12-05) Passed final formatting, diff, compilation, and Clippy gates. Passed 27 shared metadata tests, 496 PostgreSQL engine unit tests with 245 ignored, and all 19 named live PostgreSQL cases listed below.
 
 ## Surprises & Discoveries
 
@@ -59,9 +61,12 @@ A contributor can verify this outcome by confirming zero `tokio_postgres`, `post
 - Decision: Add minimal backend-neutral typed variants to `SharedMetadataError` (`UpgradeRequired`, `ProtocolRejected`, `NeedsMigration`, `RepairRequired`, `InvalidCheckpointDescriptor`, `UnsupportedCheckpointEncoding`, `InvalidFormatConfig`, `Storage`) and typed `RetainedAuthorityRejection` inside `PublicationFenceReason::RetainedAuthorityRejected` so every PostgreSQL `MetaError` round-trips with unchanged classifiers and user-visible text while keeping secrets redacted.
   Rationale: Prevents lossy `Integrity -> Serialization` fallback from breaking `is_volume_read_policy_rejection`, `is_retained_publication_rejection`, `PAYLOAD_PUBLICATION_FENCED`, and `PgSyncFailure::from_error`.
   Date/Author: 2026-12-05 / Antigravity
-- Decision: Check `SharedEventLogPort::read_head_state` in `coordinator::publish_projected_event_batches_via_port` when `events::ensure_publishable` fails, refreshing the session only if the remote policy epoch moved and tracking that separately from the publish-fence retry counter (`attempt`).
-  Rationale: Preserves `main`'s behavior of returning `EventNotRepresentable` immediately without forcing a session refresh when the policy epoch is current, and keeps the single publish-fence retry budget intact.
-  Date/Author: 2026-12-05 / Antigravity
+- Decision: Use `SharedEventLogPort::validate_publication_session` when encoding negotiation rejects a batch. The PostgreSQL adapter reuses the session stamp and rolls back before releasing the pooled connection.
+  Rationale: A current epoch is compatible with an expired lease or an advanced fencing token. As on `main`, a live session at the current epoch returns the negotiation error, and inactive or stale sessions use the same one-retry budget as batch publication.
+  Date/Author: 2026-12-05 / Codex
+- Decision: Race adapter calls against the absolute port deadline and check the deadline again immediately after pool checkout.
+  Rationale: Time spent waiting for the pool counts against the caller's deadline. The second check covers a checkout that becomes ready in a poll as the deadline elapses. Engine commands outside the shared adapter keep their existing pool and command timeouts.
+  Date/Author: 2026-12-05 / Codex
 - Decision: Return pooled PostgreSQL connections to idle explicitly after a successful command. Discard a checked-out connection when its command future is dropped.
   Rationale: Adapter cancellation can drop a command while a query or transaction is in flight. The sole production checkout site can release a healthy connection after it receives a successful result.
   Date/Author: 2026-12-05 / Codex
@@ -86,7 +91,7 @@ All SFS-1035 objectives were achieved:
 
 Plan revision note (2026-12-05): Updated `Progress`, `Surprises & Discoveries`, and `Outcomes & Retrospective` after completing Milestones 1–4 and validation.
 
-The re-review run confirmed that cancellation discards the active connection while successful commands still reuse a connection. It also confirmed that a stale CAS releases the PostgreSQL row lock before returning. The in-memory coordinator tests cover transient protocol-read errors, a current policy epoch with zero refreshes, and a moved policy epoch followed by a separate publication-fence retry.
+The re-review run confirmed that cancellation discards the active connection while successful commands still reuse a connection. It also confirmed that a stale CAS releases the PostgreSQL row lock before returning. The final review regressions reproduced an unchanged-epoch session loss with zero refreshes (`left: []`, `right: [1]`) and a one-slot checkout whose caller only completed via the test's outer timer (`Err(Elapsed(()))`). The updated coordinator tests cover a live session with zero refreshes, a lost token at the same epoch with one refresh, and a stale epoch that consumes the single retry even if the subsequent publication is fenced. The live PostgreSQL tests cover lease expiry during an unchanged policy and a settings CAS that reaches its deadline while the sole pool slot is still held.
 
 ## Context and Orientation
 
@@ -162,6 +167,29 @@ All commands run from repository root `E:\dev\studiofs-cli`:
     git diff --check
 
 ## Validation and Acceptance
+
+The final review uses the four static gates above and the focused `shared_metadata` and `pg_engine` filters. Run the 19 named PostgreSQL cases with the command below. The PostgreSQL fixtures load `.env` directly without printing it.
+
+    cargo test -p studiofs-meta --lib -- --ignored --exact --test-threads=1 `
+        pg_engine::tests::lifecycle::command_pool_discards_client_after_cancellation_and_reuses_success `
+        pg_engine::tests::lifecycle::volume_settings_port_cas_conflict_releases_row_lock_before_returning `
+        pg_engine::tests::lifecycle::command_pool_capacity_is_bounded_by_configured_pool_size `
+        pg_engine::tests::lifecycle::command_pool_reuses_connection_for_repeated_remote_metadata_queries `
+        pg_engine::tests::lifecycle::command_pool_discards_client_after_application_error `
+        pg_engine::tests::lifecycle::test_pg_volume_settings_authoritative_cas_converges_two_clients `
+        pg_engine::tests::lifecycle::test_pg_compression_policy_cas_checkpoint_and_replication `
+        pg_engine::tests::volume_protocol::mount_policy_change_freezes_local_writer `
+        pg_engine::tests::volume_protocol::pending_events_stay_unpublished_while_the_policy_cannot_represent_them `
+        pg_engine::tests::volume_protocol::compatible_epoch_change_during_publication_keeps_local_writer `
+        pg_engine::tests::client_session_leases::client_session_leases_validate_policy_epoch_and_role_capabilities `
+        pg_engine::tests::client_session_leases::client_session_leases_register_renew_and_close_pg_engines `
+        pg_engine::tests::lifecycle::test_pg_retained_restore_purge_conflict_preserves_local_loser `
+        pg_engine::tests::lifecycle::test_pg_retained_stale_expiry_after_period_raise_is_retired `
+        pg_engine::tests::metadata_paging::pg_foreign_event_page_rejects_a_pruned_replay_gap `
+        pg_engine::tests::replication_backlog::oversized_event_gap_survives_local_delete_and_retries_after_restart `
+        pg_engine::tests::lifecycle::startup_catch_up_rebases_stale_client_from_replay_gap_preserving_pending_overlay `
+        pg_engine::tests::lifecycle::startup_catch_up_retry_keeps_frozen_target_while_remote_head_advances `
+        pg_engine::tests::lifecycle::volume_settings_port_deadline_bounds_pool_checkout
 
 - `rg -n "tokio_postgres|postgres_types|pg_engine|SELECT |INSERT |UPDATE |DELETE " crates/studiofs-meta/src/shared_metadata/replication/` exits with code 1 (zero matches).
 - `cargo check -p studiofs-meta --all-targets` and `cargo clippy -p studiofs-meta --all-targets -- -D warnings` exit 0 with zero warnings.
