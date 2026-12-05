@@ -339,10 +339,12 @@ snapshot pins, and snapshot retention, reachability, and cleanup selection.
 SFS-1039 tracks completion of adapter separation. These PostgreSQL-only seams
 remain:
 
-- The composition-root factories `open_remote_snapshot_backend` and
-  `open_shared_volume_admin_backend` in `studiofs-meta/src/lib.rs`, and
-  `JanitorMetadataSession::open` in `janitor.rs`, dispatch to `pg_engine`
-  directly.
+- The composition-root functions `read_remote_snapshot_format_info` (used by
+  `cli/snapshot.rs`), `open_remote_snapshot_backend`,
+  `open_shared_volume_admin_backend`, and
+  `open_shared_volume_admin_backend_by_dsn` (used by `cli/umeta.rs`) in
+  `studiofs-meta/src/lib.rs`, and `JanitorMetadataSession::open` in
+  `janitor.rs`, dispatch to `pg_engine` directly.
 - `cli/init.rs` provisions a volume with SQL through a `tokio_postgres::Client`,
   writing the `volumes` and `volume_crypto_keys` rows.
 
