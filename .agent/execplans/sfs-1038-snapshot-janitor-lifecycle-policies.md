@@ -59,13 +59,23 @@ The PostgreSQL adapter enforces watermark monotonicity, deletion-fence and GC-qu
 - Remove the unused volume identity helper and its test. Verify the ADR section 10 usage claims against their callers and update the documentation.
 - Formatting, diff checks, and Clippy passed for the requested scope. Focused metadata tests passed for `shared_metadata` (99), `trash` (12), `retained` (39), and `snapshot` (100). Focused CLI tests passed for `snapshot` (39), `volume_settings` (1), `umeta` (5), and `init` (12). Live PostgreSQL tests are deferred to the parent run.
 
+### Review round 3
+
+- Use the same 60-second deletion claim lease in the CLI's S3 deletion guard and both PostgreSQL claim paths.
+- Move the retained receipt decoder to the backend-neutral trash module, preserving validation and error mapping.
+- Restore the PostgreSQL connection warning and include connection shutdown in the 30-second `volume_settings` deadline. `umeta` keeps the timeout scope from `main`.
+- Stream ACL projection operations in event order with borrowed principals.
+- Formatting, diff checks, and Clippy passed for the requested scope. Focused metadata tests passed for `shared_metadata` (99), `janitor` (7), `trash` (12), `retained` (39), `acl` (6), and `redb_engine::retained` (25). Focused CLI tests passed for `janitor` (59), `volume_settings` (1), and `umeta` (5).
+
 ## Outcomes & Retrospective
 
 The shared lifecycle modules cover snapshot catalog and job parsing, automatic policy scheduling, Janitor eligibility and sweep key validation, retained-entry transitions, mutable volume settings, ACL extraction, and crypto provisioning. `lifecycle_modules_contain_no_postgres_or_sql` checks the module boundary.
 
 `JanitorMetadataSession` is generalized over `Box<dyn JanitorRemoteBackend>` (verified with an in-memory backend unit test), `cli/snapshot.rs` uses `studiofs_meta::open_remote_snapshot_backend` without opening live local `redb`, `cli/volume_settings.rs` and `cli/umeta.rs` have zero direct SQL or `tokio_postgres` imports, and PostgreSQL retains all SQL queries, schema, triggers, and advisory locks inside `pg_engine` with zero persisted format or schema changes.
 
-Environment-gated note: `.env` and a live PostgreSQL service are not present in this worktree, so `#[ignore]` PostgreSQL integration tests were not executed and remain environment-gated. Full PG adapter separation (`SFS-1039`) remains cleanly scoped for the next issue.
+Snapshot retention, reachability, and cleanup selection criteria intentionally remain atomic SQL in the PostgreSQL adapter. The shared layer orchestrates cleanup through `SnapshotCleanupStore`. Any new backend must implement equivalent atomic selection criteria under the port contract. SFS-1039 tracks completion of adapter separation.
+
+Live PostgreSQL integration tests are deferred to the parent run.
 
 ## Context and Orientation
 

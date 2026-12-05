@@ -328,10 +328,12 @@ this boundary.
   `VolumeCryptoKeyRecord` and `validate_volume_crypto_provisioning` for
   `cli/init.rs`. The CLI maps range failures to its PostgreSQL diagnostics.
 
-The PostgreSQL adapter enforces payload watermark monotonicity, deletion-fence
-and GC-queue pruning, snapshot reachability pins and mount admission, retention
-expiry, and cleanup lease blockers atomically in SQL. Future backends must
-provide equivalent atomic guarantees under the port contracts.
+The PostgreSQL adapter enforces payload watermark monotonicity and deletion-fence
+and GC-queue pruning atomically in SQL. Snapshot retention, reachability, and
+cleanup selection criteria intentionally remain atomic SQL in the PostgreSQL
+adapter. The shared layer orchestrates cleanup through `SnapshotCleanupStore`.
+Any new backend must implement equivalent atomic selection criteria under the
+port contract. SFS-1039 tracks completion of adapter separation.
 
 ## Consequences
 

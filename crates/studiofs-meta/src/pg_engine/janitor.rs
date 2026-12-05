@@ -898,7 +898,7 @@ impl PgJanitorSession {
         let object_ids = janitor_object_ids(object_ids)?;
         let statements = &mut self.statements;
         let volume_id = self.volume_id;
-        let lease_secs = super::snapshot_reachability::SNAPSHOT_UPLOADED_FRAGMENT_LEASE_SECS as f64;
+        let lease_secs = crate::JANITOR_DELETION_CLAIM_LEASE_SECS as f64;
         let result = runtime.block_on(async {
             tokio::time::timeout(self.command_timeout, async {
                 let [claim] =
@@ -1314,7 +1314,7 @@ pub(super) async fn claim_object_deletion_in(
     object_id: i64,
     owner: &str,
 ) -> MetaResult<Option<i64>> {
-    let lease_secs = super::snapshot_reachability::SNAPSHOT_UPLOADED_FRAGMENT_LEASE_SECS as f64;
+    let lease_secs = crate::JANITOR_DELETION_CLAIM_LEASE_SECS as f64;
     fence_maintenance(tx, volume_id).await?;
     let claimed = tx
         .query_opt(

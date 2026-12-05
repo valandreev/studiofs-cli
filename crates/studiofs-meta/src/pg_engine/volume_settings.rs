@@ -708,7 +708,9 @@ impl PgVolumeAdminBackend {
     pub(crate) async fn connect(dsn: &str) -> MetaResult<Self> {
         let (client, connection) = crate::connect_studiofs_postgres(dsn).await?;
         let connection_task = tokio::spawn(async move {
-            let _ = connection.await;
+            if let Err(error) = connection.await {
+                tracing::warn!("postgres connection task ended: {error}");
+            }
         });
         Ok(Self {
             client,

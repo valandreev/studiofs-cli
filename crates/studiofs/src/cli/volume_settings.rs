@@ -5,7 +5,7 @@ use std::time::Duration;
 use studiofs_meta::MetaError;
 use studiofs_meta::shared_metadata::lifecycle::volume_settings::VolumeSettingsChange;
 use studiofs_meta::trash::{CompressionPolicy, VolumeSettings};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::timeout;
 
 const SETTINGS_TIMEOUT: Duration = Duration::from_secs(30);
 const SETTINGS_TIMEOUT_MESSAGE: &str =
@@ -74,40 +74,43 @@ pub(super) fn read_or_update_shared_settings(
         .volume_id;
     let uuid = &format.uuid;
     let runtime = tokio::runtime::Runtime::new()?;
-    let result = runtime.block_on(async {
-        let deadline = Instant::now() + SETTINGS_TIMEOUT;
-        let mut session = match timeout_at(
-            deadline,
-            studiofs_meta::open_shared_volume_admin_backend(&format),
-        )
-        .await
-        .context(SETTINGS_TIMEOUT_MESSAGE)?
-        {
-            Ok(session) => session,
-            Err(error) => return Ok(Err(error.into())),
-        };
-        let result = timeout_at(deadline, async {
-            let current = session.read_verified_volume_settings(volume, uuid).await?;
-            let Some(update) = update else {
-                return Ok(current);
-            };
-            let client_id = format!("{}-{}", update.client_id_prefix(), uuid::Uuid::new_v4());
-            let now_ms = i64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_millis(),
-            )?;
-            let missing = update.missing_result_context();
-            let (change, expected_revision) = update.into_change_and_expected_revision(&current);
-            session
-                .update_volume_settings(volume, expected_revision, change, &client_id, now_ms)
-                .await?
-                .context(missing)
+    let result = runtime
+        .block_on(async {
+            timeout(SETTINGS_TIMEOUT, async {
+                let mut session = studiofs_meta::open_shared_volume_admin_backend(&format).await?;
+                let result = async {
+                    let current = session.read_verified_volume_settings(volume, uuid).await?;
+                    let Some(update) = update else {
+                        return Ok(current);
+                    };
+                    let client_id =
+                        format!("{}-{}", update.client_id_prefix(), uuid::Uuid::new_v4());
+                    let now_ms = i64::try_from(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_millis(),
+                    )?;
+                    let missing = update.missing_result_context();
+                    let (change, expected_revision) =
+                        update.into_change_and_expected_revision(&current);
+                    session
+                        .update_volume_settings(
+                            volume,
+                            expected_revision,
+                            change,
+                            &client_id,
+                            now_ms,
+                        )
+                        .await?
+                        .context(missing)
+                }
+                .await;
+                session.close().await;
+                result
+            })
+            .await
         })
-        .await;
-        session.close().await;
-        result.context(SETTINGS_TIMEOUT_MESSAGE)
-    })?;
+        .context(SETTINGS_TIMEOUT_MESSAGE)?;
     match result {
         Err(error)
             if matches!(

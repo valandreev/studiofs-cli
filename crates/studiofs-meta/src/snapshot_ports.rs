@@ -563,7 +563,10 @@ pub trait SnapshotJobStore: Send + Sync {
     }
 }
 
-/// PostgreSQL-authoritative deletion, expiry, and cleanup operations.
+/// Authoritative deletion, expiry, and cleanup operations.
+///
+/// Implementations must apply equivalent retention, reachability, and cleanup
+/// selection criteria atomically with the lifecycle transition or claim they guard.
 pub trait SnapshotCleanupStore: Send + Sync {
     /// Enters Deleting through a lifecycle CAS and cancels future creation work.
     fn request_delete<'a>(

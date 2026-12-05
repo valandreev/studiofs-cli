@@ -15,7 +15,6 @@ use crate::client_sessions::ClientSession;
 use crate::compat::ClientCapabilities;
 use crate::engine::{MetaError, MetaResult, UpgradeRequiredReason};
 use crate::events::MetaEvent;
-use crate::redb_engine::RedbMetaEngine;
 use crate::schema::FormatInfo;
 use crate::shared_metadata::SharedBackendProfile;
 use crate::shared_metadata::error::{
@@ -34,7 +33,7 @@ use crate::shared_metadata::types::{
     VolumeSettingsCasRequest,
 };
 use crate::snapshot::ServingCheckpoint;
-use crate::trash::{RetainedEntry, VolumeSettings};
+use crate::trash::{RetainedEntry, VolumeSettings, decode_retained_entry};
 use crate::types::Ino;
 use crate::version::{SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA};
 use crate::volume_protocol::{
@@ -861,10 +860,10 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
 
                                 let acl_ops =
                                     crate::shared_metadata::lifecycle::acl::collect_acl_projection_ops(
-                                        batch.events.iter().map(|encoded| &encoded.event),
+                                        &batch_domain_events,
                                     );
                                 super::acl_projection::apply_pg_acl_projection(
-                                    &tx, volume_id, &acl_ops,
+                                    &tx, volume_id, acl_ops,
                                 )
                                 .await?;
 
@@ -1913,7 +1912,7 @@ impl SharedRetainedAuthorityPort for PgSharedMetadataAdapter {
                                     MetaError::Storage("invalid shared trash receipt".into())
                                 })?;
                                 let bytes: Vec<u8> = row.get(1);
-                                entries.push(RedbMetaEngine::decode_retained_entry(receipt, &bytes)?);
+                                entries.push(decode_retained_entry(receipt, &bytes)?);
                             }
                             Ok(entries)
                         })
@@ -1974,7 +1973,7 @@ impl SharedRetainedAuthorityPort for PgSharedMetadataAdapter {
                                     MetaError::Storage("invalid shared trash receipt".into())
                                 })?;
                                 let bytes: Vec<u8> = row.get(1);
-                                entries.push(RedbMetaEngine::decode_retained_entry(receipt, &bytes)?);
+                                entries.push(decode_retained_entry(receipt, &bytes)?);
                             }
                             Ok(entries)
                         })

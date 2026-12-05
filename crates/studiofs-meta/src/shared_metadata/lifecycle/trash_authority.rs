@@ -6,13 +6,13 @@
 
 use crate::engine::{MetaError, MetaResult};
 use crate::events::MetaEvent;
-use crate::redb_engine::RedbMetaEngine;
 use crate::shared_metadata::replication::batching::{
     RETAINED_CONFLICTING_TRANSITION, RETAINED_NO_SHARED_ADMISSION, RETAINED_RECEIPT_REMOVAL,
     RETAINED_STALE_EXPIRY,
 };
 use crate::trash::{
     RETAINED_RECEIPT_XATTR, RetainedEntry, RetainedEntryState, RetainedPurgeReason, VolumeSettings,
+    decode_retained_entry,
 };
 use crate::types::Ino;
 
@@ -147,7 +147,7 @@ pub fn extract_checkpoint_retained_entries(
             return None;
         }
         let ino = u64::from_le_bytes(*ino_bytes);
-        Some(RedbMetaEngine::decode_retained_entry(ino, value).map(|_| (ino, value.as_slice())))
+        Some(decode_retained_entry(ino, value).map(|_| (ino, value.as_slice())))
     })
 }
 

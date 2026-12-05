@@ -1,4 +1,5 @@
 use super::*;
+use crate::trash::decode_retained_entry;
 
 fn retained_test_source_fences(
     engine: &PgMetaEngine,
@@ -607,7 +608,7 @@ fn test_pg_retained_expiry_conflicts_with_offline_restore_like_purge() {
             Ok(row.get::<_, Vec<u8>>(0))
         }))
         .unwrap();
-        let shared = RedbMetaEngine::decode_retained_entry(receipt, &shared).unwrap();
+        let shared = decode_retained_entry(receipt, &shared).unwrap();
         assert_eq!(
             matches!(
                 shared.state,
@@ -1329,7 +1330,7 @@ fn test_pg_retained_restore_purge_conflict_preserves_local_loser() {
             version, winner_version,
             "rejected transition must roll back the version bump and event inserts"
         );
-        let record = RedbMetaEngine::decode_retained_entry(receipt, &record).unwrap();
+        let record = decode_retained_entry(receipt, &record).unwrap();
         assert_eq!(
             matches!(record.state, RetainedEntryState::PurgeRequested { .. }),
             purge_first
@@ -1435,7 +1436,7 @@ fn test_pg_retained_restore_purge_conflict_preserves_local_loser() {
         }))
         .unwrap();
         assert_eq!(
-            RedbMetaEngine::decode_retained_entry(receipt, &shared).unwrap(),
+            decode_retained_entry(receipt, &shared).unwrap(),
             record,
             "shared receipt authority is never overwritten by the loser"
         );
@@ -1641,10 +1642,7 @@ fn test_pg_retained_restore_purge_conflict_preserves_local_loser() {
             Ok(row.get::<_, Vec<u8>>(0))
         }))
         .unwrap();
-        assert_eq!(
-            RedbMetaEngine::decode_retained_entry(receipt, &shared).unwrap(),
-            record
-        );
+        assert_eq!(decode_retained_entry(receipt, &shared).unwrap(), record);
         // The loser replays the cold batch and still never republishes.
         loser.sync_metadata().unwrap();
         loser.request_eager_flush();

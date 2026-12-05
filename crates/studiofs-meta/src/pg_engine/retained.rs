@@ -6,7 +6,7 @@ use crate::shared_metadata::lifecycle::trash_authority::{
     extract_checkpoint_retained_entries, retained_receipt_removal_error,
     verify_expiry_settings_revision,
 };
-use crate::trash::{RETAINED_RECEIPT_XATTR, VolumeSettings};
+use crate::trash::{RETAINED_RECEIPT_XATTR, VolumeSettings, decode_retained_entry};
 
 pub(super) use crate::shared_metadata::replication::batching::is_retained_publication_rejection;
 #[cfg(test)]
@@ -33,7 +33,7 @@ pub(super) async fn apply_retained_authority(
         if name != RETAINED_RECEIPT_XATTR {
             continue;
         }
-        let incoming = RedbMetaEngine::decode_retained_entry(*ino, value)?;
+        let incoming = decode_retained_entry(*ino, value)?;
         let receipt = i64::try_from(*ino)
             .map_err(|_| MetaError::Storage("trash receipt exceeds shared inode range".into()))?;
         // This transaction already holds the row lock and knows its record: an identical
@@ -51,7 +51,7 @@ pub(super) async fn apply_retained_authority(
         let current = match row {
             Some(row) => {
                 let bytes: Vec<u8> = row.get(0);
-                Some(RedbMetaEngine::decode_retained_entry(*ino, &bytes)?)
+                Some(decode_retained_entry(*ino, &bytes)?)
             }
             None => None,
         };

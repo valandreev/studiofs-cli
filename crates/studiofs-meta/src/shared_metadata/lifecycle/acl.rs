@@ -13,13 +13,13 @@ use crate::types::Ino;
 
 /// One mirrored ACL projection mutation derived from a committed event batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AclProjectionOp {
+pub enum AclProjectionOp<'a> {
     /// Upsert an ACL rule for `(ino, principal)` with `access_level`.
     Upsert {
         /// Target inode.
         ino: Ino,
         /// Principal identifier.
-        principal: String,
+        principal: &'a str,
         /// Access level assigned to `(ino, principal)`.
         access_level: AccessLevel,
     },
@@ -28,7 +28,7 @@ pub enum AclProjectionOp {
         /// Target inode.
         ino: Ino,
         /// Principal identifier.
-        principal: String,
+        principal: &'a str,
     },
 }
 
@@ -36,30 +36,25 @@ pub enum AclProjectionOp {
 ///
 /// Order is preserved so later rules in the same batch supersede earlier ones
 /// for the same `(ino, principal)`.
-#[must_use]
 pub fn collect_acl_projection_ops<'a>(
     events: impl IntoIterator<Item = &'a MetaEvent>,
-) -> Vec<AclProjectionOp> {
-    let mut ops = Vec::new();
-    for event in events {
-        match event {
-            MetaEvent::SetAclRule {
-                ino,
-                principal,
-                access_level,
-            } => ops.push(AclProjectionOp::Upsert {
-                ino: *ino,
-                principal: principal.clone(),
-                access_level: *access_level,
-            }),
-            MetaEvent::RemoveAclRule { ino, principal } => ops.push(AclProjectionOp::Remove {
-                ino: *ino,
-                principal: principal.clone(),
-            }),
-            _ => {}
-        }
-    }
-    ops
+) -> impl Iterator<Item = AclProjectionOp<'a>> {
+    events.into_iter().filter_map(|event| match event {
+        MetaEvent::SetAclRule {
+            ino,
+            principal,
+            access_level,
+        } => Some(AclProjectionOp::Upsert {
+            ino: *ino,
+            principal,
+            access_level: *access_level,
+        }),
+        MetaEvent::RemoveAclRule { ino, principal } => Some(AclProjectionOp::Remove {
+            ino: *ino,
+            principal,
+        }),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -85,22 +80,22 @@ mod tests {
                 access_level: AccessLevel::ReadOnly,
             },
         ];
-        let ops = collect_acl_projection_ops(&events);
+        let ops: Vec<_> = collect_acl_projection_ops(&events).collect();
         assert_eq!(
             ops,
             vec![
                 AclProjectionOp::Upsert {
                     ino: 42,
-                    principal: "alice".to_owned(),
+                    principal: "alice",
                     access_level: AccessLevel::ReadWrite,
                 },
                 AclProjectionOp::Remove {
                     ino: 42,
-                    principal: "bob".to_owned(),
+                    principal: "bob",
                 },
                 AclProjectionOp::Upsert {
                     ino: 42,
-                    principal: "alice".to_owned(),
+                    principal: "alice",
                     access_level: AccessLevel::ReadOnly,
                 },
             ]

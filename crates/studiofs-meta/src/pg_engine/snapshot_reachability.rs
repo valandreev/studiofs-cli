@@ -26,7 +26,7 @@ use tracing::{debug, warn};
 pub const SNAPSHOT_UPLOADED_FRAGMENT_SCAN_LIMIT: i64 = 256;
 
 /// Lease duration used by uploaded-fragment reconciliation.
-pub const SNAPSHOT_UPLOADED_FRAGMENT_LEASE_SECS: i64 = 60;
+pub const SNAPSHOT_UPLOADED_FRAGMENT_LEASE_SECS: i64 = crate::JANITOR_DELETION_CLAIM_LEASE_SECS;
 
 /// Completes an object deletion claim only while the owner and fence are current.
 /// Parameters: vol, object_id, owner, fence, last_error.

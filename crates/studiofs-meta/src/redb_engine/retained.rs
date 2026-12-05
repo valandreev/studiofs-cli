@@ -1,5 +1,7 @@
 use super::*;
-use crate::trash::{RetainedEntry, RetainedEntryState, RetainedPurgeReason, VolumeSettings};
+use crate::trash::{
+    RetainedEntry, RetainedEntryState, RetainedPurgeReason, VolumeSettings, decode_retained_entry,
+};
 
 // Only the private receipt directory carries this record; native drafts never do.
 use crate::trash::RETAINED_RECEIPT_XATTR as RECEIPT_XATTR;
@@ -272,7 +274,7 @@ impl RedbMetaEngine {
     /// Read a neutral receipt for an application-authorized native view.
     pub fn retained_entry(&self, receipt: Ino) -> MetaResult<Option<RetainedEntry>> {
         self.get_xattr(receipt, RECEIPT_XATTR)?
-            .map(|bytes| Self::decode_retained_entry(receipt, &bytes))
+            .map(|bytes| decode_retained_entry(receipt, &bytes))
             .transpose()
     }
 
@@ -338,7 +340,7 @@ impl RedbMetaEngine {
         let bytes = Self::stored_receipt_record_in_txn(txn, receipt)?
             .ok_or(MetaError::InodeNotFound(receipt))?;
         let bytes = decode_xattr_value_from_storage_owned(RECEIPT_XATTR, bytes);
-        Self::decode_retained_entry(receipt, &bytes)
+        decode_retained_entry(receipt, &bytes)
     }
 
     /// A shared terminal receipt record is final, but a retired local loser
@@ -363,7 +365,7 @@ impl RedbMetaEngine {
                     .and_then(|bytes| bytes.try_into().ok())
                     .ok_or_else(|| MetaError::Storage("corrupt receipt xattr key".into()))?,
             );
-            Ok(Self::decode_retained_entry(receipt, &shared)
+            Ok(decode_retained_entry(receipt, &shared)
                 .is_ok_and(|entry| entry.state != RetainedEntryState::Retained)
                 .then_some(shared))
         };
@@ -416,44 +418,13 @@ impl RedbMetaEngine {
             }))
     }
 
-    pub(crate) fn decode_retained_entry(receipt: Ino, bytes: &[u8]) -> MetaResult<RetainedEntry> {
-        let entry: RetainedEntry = serde_json::from_slice(bytes)
-            .map_err(|error| MetaError::Serialization(error.to_string()))?;
-        let expected_revision = u64::from(!matches!(entry.state, RetainedEntryState::Retained));
-        let valid_component = |name: &[u8]| {
-            !name.is_empty()
-                && name != b"."
-                && name != b".."
-                && !name.contains(&0)
-                && !name.contains(&b'/')
-        };
-        let valid_destination = match &entry.state {
-            RetainedEntryState::Restored { parent, name } => {
-                *parent >= ROOT_INO && valid_component(name)
-            }
-            _ => true,
-        };
-        if entry.version != 1
-            || entry.revision != expected_revision
-            || entry.receipt != receipt
-            || receipt <= ROOT_INO
-            || entry.inode <= ROOT_INO
-            || entry.original_parent < ROOT_INO
-            || !valid_component(&entry.original_name)
-            || !valid_destination
-        {
-            return Err(MetaError::Storage("invalid retained entry receipt".into()));
-        }
-        Ok(entry)
-    }
-
     fn write_retained_entry_in_txn(
         txn: &RedbWriteTransaction<'_>,
         entry: &RetainedEntry,
     ) -> MetaResult<()> {
         let value = serde_json::to_vec(entry)
             .map_err(|error| MetaError::Serialization(error.to_string()))?;
-        Self::decode_retained_entry(entry.receipt, &value)?;
+        decode_retained_entry(entry.receipt, &value)?;
         Self::set_xattr_in_txn(txn, entry.receipt, RECEIPT_XATTR, &value)?;
         Self::append_event_in_txn(
             txn,
@@ -700,11 +671,14 @@ impl RedbMetaEngine {
                 })
                 .collect::<MetaResult<Vec<_>>>()?
         };
-        let Some(start) = rows.iter().position(|(_, event)| matches!(event,
+        let Some(start) = rows.iter().position(|(_, event)| {
+            matches!(event,
             crate::MetaEvent::SetXattr { ino, name, value, .. }
                 if *ino == loser.receipt && name == RECEIPT_XATTR
-                    && Self::decode_retained_entry(*ino, value).is_ok_and(|record| record == *loser)))
-            else { return Ok(()); };
+                    && decode_retained_entry(*ino, value).is_ok_and(|record| record == *loser))
+        }) else {
+            return Ok(());
+        };
         // The stage root is the last postorder deletion in the same restore txn.
         let end = rows[start + 1..]
             .iter()
@@ -1094,7 +1068,7 @@ impl RedbMetaEngine {
                     .try_into()
                     .map_err(|_| MetaError::Serialization("invalid receipt key".into()))?,
             );
-            let entry = Self::decode_retained_entry(receipt, value.value())?;
+            let entry = decode_retained_entry(receipt, value.value())?;
             let RetainedEntryState::Restored { parent, name } = entry.state else {
                 continue;
             };
@@ -1254,7 +1228,7 @@ impl RedbMetaEngine {
     ) -> MetaResult<RetainedSettlement> {
         let txn = self.begin_write_txn()?;
         let shared = Self::base_retained_record_in_txn(&txn, receipt)?
-            .map(|bytes| Self::decode_retained_entry(receipt, &bytes))
+            .map(|bytes| decode_retained_entry(receipt, &bytes))
             .transpose()?;
         let Some(entry) =
             shared.filter(|entry| matches!(entry.state, RetainedEntryState::PurgeRequested { .. }))
@@ -1346,13 +1320,13 @@ impl RedbMetaEngine {
         let Some(overlay) = overlay else {
             return Ok(());
         };
-        let overlay = Self::decode_retained_entry(receipt, &overlay)?;
+        let overlay = decode_retained_entry(receipt, &overlay)?;
         let stale = overlay.state
             == RetainedEntryState::PurgeRequested {
                 reason: RetainedPurgeReason::Expired { settings_revision },
             };
         let base_retained = Self::base_retained_record_in_txn(&txn, receipt)?
-            .map(|bytes| Self::decode_retained_entry(receipt, &bytes))
+            .map(|bytes| decode_retained_entry(receipt, &bytes))
             .transpose()?
             .is_some_and(|base| base.state == RetainedEntryState::Retained);
         if stale && base_retained {
@@ -1560,7 +1534,7 @@ impl RedbMetaEngine {
         if name != RECEIPT_XATTR {
             return None;
         }
-        let entry = Self::decode_retained_entry(*ino, value).ok()?;
+        let entry = decode_retained_entry(*ino, value).ok()?;
         if entry.state != RetainedEntryState::Retained {
             return None;
         }
@@ -3088,7 +3062,7 @@ mod tests {
                 crate::MetaEvent::SetXattr { ino, name, value, .. }
                     if *ino == receipt
                         && name == RECEIPT_XATTR
-                        && RedbMetaEngine::decode_retained_entry(*ino, value)
+                        && decode_retained_entry(*ino, value)
                             .is_ok_and(|entry| matches!(entry.state, RetainedEntryState::Restored { .. }))))
             .expect("restore receipt journal marker");
         let adopted_payload = events

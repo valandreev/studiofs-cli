@@ -10,7 +10,7 @@ use crate::engine::{MetaError, MetaResult};
 use crate::events::{MetaEvent, encode_event};
 use crate::redb_engine::{RedbMetaEngine, RedbWriteTransaction};
 use crate::shared_metadata::{EncodedEvent, EncodedEventBatch};
-use crate::trash::{RETAINED_RECEIPT_XATTR, RetainedEntryState};
+use crate::trash::{RETAINED_RECEIPT_XATTR, RetainedEntryState, decode_retained_entry};
 
 /// Default chunk size used to size batch allocations.
 pub(crate) const EVENT_INSERT_CHUNK_SIZE: usize = 512;
@@ -100,7 +100,7 @@ pub(crate) fn projected_child_purge_group_len(events: &[MetaEvent], start: usize
     if name != RETAINED_RECEIPT_XATTR {
         return 1;
     }
-    let Ok(entry) = RedbMetaEngine::decode_retained_entry(*ino, value) else {
+    let Ok(entry) = decode_retained_entry(*ino, value) else {
         return 1;
     };
     if entry.state != RetainedEntryState::Retained {
@@ -262,7 +262,7 @@ pub(crate) fn lost_terminal_records_in_txn(
     events: &[MetaEvent],
 ) -> MetaResult<BTreeSet<usize>> {
     let terminal = |ino, bytes: &[u8]| {
-        RedbMetaEngine::decode_retained_entry(ino, bytes)
+        decode_retained_entry(ino, bytes)
             .ok()
             .filter(|entry| entry.state != RetainedEntryState::Retained)
     };

@@ -9,12 +9,12 @@ use crate::shared_metadata::lifecycle::acl::AclProjectionOp;
 
 use super::PgMetaEngine;
 
-/// Applies an ordered list of [`AclProjectionOp`] mutations to PostgreSQL's
+/// Applies an ordered stream of [`AclProjectionOp`] mutations to PostgreSQL's
 /// `acl_rules` projection table within the caller's publication transaction.
-pub(super) async fn apply_pg_acl_projection(
+pub(super) async fn apply_pg_acl_projection<'a>(
     tx: &tokio_postgres::Transaction<'_>,
     volume_id: i64,
-    ops: &[AclProjectionOp],
+    ops: impl IntoIterator<Item = AclProjectionOp<'a>>,
 ) -> MetaResult<()> {
     for op in ops {
         match op {
@@ -33,9 +33,9 @@ pub(super) async fn apply_pg_acl_projection(
                     "#,
                     &[
                         &volume_id,
-                        &(*ino as i64),
-                        principal,
-                        &(*access_level as i16),
+                        &(ino as i64),
+                        &principal,
+                        &(access_level as i16),
                     ],
                 )
                 .await
@@ -46,7 +46,7 @@ pub(super) async fn apply_pg_acl_projection(
             AclProjectionOp::Remove { ino, principal } => {
                 tx.execute(
                     "DELETE FROM acl_rules WHERE vol=$1 AND ino=$2 AND principal=$3",
-                    &[&volume_id, &(*ino as i64), principal],
+                    &[&volume_id, &(ino as i64), &principal],
                 )
                 .await
                 .map_err(|e| {
