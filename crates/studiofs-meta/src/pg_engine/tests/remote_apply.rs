@@ -16,22 +16,23 @@ fn removed_xattr_stays_absent_when_earlier_self_set_replays() {
     assert_eq!(pg.get_xattr(ROOT_INO, b"user.attribute_0").unwrap(), None);
 
     let replay = |version, events, flushed_event_seq| {
-        pg.apply_replay_page_atomically(
-            vec![DecodedReplayBatch {
-                batch_version: version,
-                events,
-                is_self_batch: true,
-            }],
-            None,
-            RemoteReplayApplyContext {
-                last_seq: version - 1,
-                current_namespace_version: 0,
-                flushed_event_seq,
-                next_event_seq: pg.local.get_counter(NEXT_EVENT_SEQ).unwrap(),
-                initial_overlay: OverlayConflictSets::default(),
-            },
-        )
-        .unwrap();
+        pg.local_journal()
+            .apply_replay_page_atomically(
+                vec![DecodedReplayBatch {
+                    batch_version: version,
+                    events,
+                    is_self_batch: true,
+                }],
+                None,
+                RemoteReplayApplyContext {
+                    last_seq: version - 1,
+                    current_namespace_version: 0,
+                    flushed_event_seq,
+                    next_event_seq: pg.local.get_counter(NEXT_EVENT_SEQ).unwrap(),
+                    initial_overlay: OverlayConflictSets::default(),
+                },
+            )
+            .unwrap();
     };
     replay(1, sets, start);
     assert_eq!(
@@ -69,6 +70,7 @@ fn acknowledged_self_removals_retire_xattr_tombstones() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let replay = |version: i64, start, end| {
         let outcome = pg
+            .local_journal()
             .apply_replay_page_atomically(
                 vec![DecodedReplayBatch {
                     batch_version: version,
@@ -180,7 +182,7 @@ fn aborted_replay_page_does_not_persist_state_or_cursor() {
             None,
         )
         .unwrap();
-    PgMetaEngine::write_replay_position_in_txn(&txn, &outcome).unwrap();
+    common_local_state::write_replay_position_in_txn(&txn, &outcome).unwrap();
     txn.abort().unwrap();
 
     assert_eq!(pg.local.get_counter(LOCAL_PG_VERSION_COUNTER).unwrap(), 0);
@@ -207,7 +209,7 @@ fn failed_replay_page_does_not_persist_state_or_cursor() {
         payload: None,
         payload_state: PayloadRefState::LocalOnly,
     };
-    let result = pg.apply_replay_page_atomically(
+    let result = pg.local_journal().apply_replay_page_atomically(
         vec![DecodedReplayBatch {
             batch_version: 1,
             events: vec![
@@ -265,16 +267,17 @@ fn cleanup_row_read_failure_rolls_back_replay_page_and_cursor() {
             flags: 0,
         });
     }
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 1,
-            events: seed,
-            is_self_batch: false,
-        }],
-        None,
-        context(0),
-    )
-    .unwrap();
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 1,
+                events: seed,
+                is_self_batch: false,
+            }],
+            None,
+            context(0),
+        )
+        .unwrap();
     let namespace_version = pg.namespace_version.load(Ordering::SeqCst);
     let namespace_counter = pg
         .local
@@ -298,7 +301,9 @@ fn cleanup_row_read_failure_rolls_back_replay_page_and_cursor() {
         crate::redb_engine::RedbRowReadScan::RemoveAttrBaseXattrs,
         1,
     );
-    let result = pg.apply_replay_page_atomically(removal(), None, context(1));
+    let result = pg
+        .local_journal()
+        .apply_replay_page_atomically(removal(), None, context(1));
 
     assert!(
         matches!(result, Err(MetaError::Storage(message)) if message == "injected redb row read error")
@@ -324,7 +329,8 @@ fn cleanup_row_read_failure_rolls_back_replay_page_and_cursor() {
         );
     }
 
-    pg.apply_replay_page_atomically(removal(), None, context(1))
+    pg.local_journal()
+        .apply_replay_page_atomically(removal(), None, context(1))
         .unwrap();
     assert_eq!(pg.local.get_counter(LOCAL_PG_VERSION_COUNTER).unwrap(), 2);
     assert!(pg.local.get_attr(ino).is_err());
@@ -342,28 +348,30 @@ fn expired_replay_page_deadline_rolls_back_without_advancing_cursor() {
     let cancelled = || false;
     let execution = RemoteReplayExecution::new(Instant::now(), &cancelled);
 
-    let result = pg.apply_replay_page_atomically_with_execution(
-        vec![DecodedReplayBatch {
-            batch_version: 1,
-            events: vec![MetaEvent::SetAttr {
-                attr: InodeAttr::new_dir(ino, ROOT_INO, 0, 0, 0o755),
+    let result = pg
+        .local_journal()
+        .apply_replay_page_atomically_with_execution(
+            vec![DecodedReplayBatch {
+                batch_version: 1,
+                events: vec![MetaEvent::SetAttr {
+                    attr: InodeAttr::new_dir(ino, ROOT_INO, 0, 0, 0o755),
+                }],
+                is_self_batch: false,
             }],
-            is_self_batch: false,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 0,
-            current_namespace_version: 0,
-            flushed_event_seq: next_event_seq,
-            next_event_seq,
-            initial_overlay: OverlayConflictSets::default(),
-        },
-        Some(&execution),
-    );
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 0,
+                current_namespace_version: 0,
+                flushed_event_seq: next_event_seq,
+                next_event_seq,
+                initial_overlay: OverlayConflictSets::default(),
+            },
+            Some(&execution),
+        );
 
     assert!(matches!(result, Err(MetaError::CatchUpDeadlineExceeded)));
     assert_eq!(
-        PgMetaEngine::load_persisted_local_version(&pg.local).unwrap(),
+        common_local_state::load_persisted_local_version(&pg.local).unwrap(),
         0
     );
     assert_eq!(pg.local_version.load(Ordering::SeqCst), 0);
@@ -398,24 +406,26 @@ fn replay_lock_acquisition_observes_cancellation_while_lock_is_held() {
                     Instant::now() + std::time::Duration::from_secs(30),
                     &cancelled_by_test,
                 );
-                let result = pg.apply_replay_page_atomically_with_execution(
-                    vec![DecodedReplayBatch {
-                        batch_version: 1,
-                        events: vec![MetaEvent::SetAttr {
-                            attr: InodeAttr::new_dir(inode, ROOT_INO, 0, 0, 0o755),
+                let result = pg
+                    .local_journal()
+                    .apply_replay_page_atomically_with_execution(
+                        vec![DecodedReplayBatch {
+                            batch_version: 1,
+                            events: vec![MetaEvent::SetAttr {
+                                attr: InodeAttr::new_dir(inode, ROOT_INO, 0, 0, 0o755),
+                            }],
+                            is_self_batch: false,
                         }],
-                        is_self_batch: false,
-                    }],
-                    None,
-                    RemoteReplayApplyContext {
-                        last_seq: 0,
-                        current_namespace_version: 0,
-                        flushed_event_seq: next_event_seq,
-                        next_event_seq,
-                        initial_overlay: OverlayConflictSets::default(),
-                    },
-                    Some(&execution),
-                );
+                        None,
+                        RemoteReplayApplyContext {
+                            last_seq: 0,
+                            current_namespace_version: 0,
+                            flushed_event_seq: next_event_seq,
+                            next_event_seq,
+                            initial_overlay: OverlayConflictSets::default(),
+                        },
+                        Some(&execution),
+                    );
                 result_tx
                     .send(matches!(result, Err(MetaError::CatchUpCancelled)))
                     .expect("report replay result");
@@ -467,28 +477,30 @@ fn cancellation_after_replay_position_write_aborts_before_commit() {
         RemoteReplayExecution::new(Instant::now() + Duration::from_secs(60), &cancelled);
     let next_event_seq = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
 
-    let result = pg.apply_replay_page_atomically_with_execution(
-        vec![DecodedReplayBatch {
-            batch_version: 1,
-            events: vec![MetaEvent::SetAttr {
-                attr: InodeAttr::new_dir(ino, ROOT_INO, 0, 0, 0o755),
+    let result = pg
+        .local_journal()
+        .apply_replay_page_atomically_with_execution(
+            vec![DecodedReplayBatch {
+                batch_version: 1,
+                events: vec![MetaEvent::SetAttr {
+                    attr: InodeAttr::new_dir(ino, ROOT_INO, 0, 0, 0o755),
+                }],
+                is_self_batch: false,
             }],
-            is_self_batch: false,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 0,
-            current_namespace_version: 0,
-            flushed_event_seq: next_event_seq,
-            next_event_seq,
-            initial_overlay: OverlayConflictSets::default(),
-        },
-        Some(&execution),
-    );
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 0,
+                current_namespace_version: 0,
+                flushed_event_seq: next_event_seq,
+                next_event_seq,
+                initial_overlay: OverlayConflictSets::default(),
+            },
+            Some(&execution),
+        );
 
     assert!(matches!(result, Err(MetaError::CatchUpCancelled)));
     assert_eq!(
-        PgMetaEngine::load_persisted_local_version(&pg.local).unwrap(),
+        common_local_state::load_persisted_local_version(&pg.local).unwrap(),
         0
     );
     assert_eq!(pg.local_version.load(Ordering::SeqCst), 0);
@@ -509,29 +521,31 @@ fn cancellation_after_serving_state_reconciliation_rolls_back_before_commit() {
     let execution =
         RemoteReplayExecution::new(Instant::now() + Duration::from_secs(60), &cancelled);
     let next_event_seq = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    let result = pg.apply_replay_page_atomically_with_execution(
-        vec![DecodedReplayBatch {
-            batch_version: 1,
-            events: vec![MetaEvent::SetAttr {
-                attr: InodeAttr::new_dir(ino, ROOT_INO, 0, 0, 0o755),
+    let result = pg
+        .local_journal()
+        .apply_replay_page_atomically_with_execution(
+            vec![DecodedReplayBatch {
+                batch_version: 1,
+                events: vec![MetaEvent::SetAttr {
+                    attr: InodeAttr::new_dir(ino, ROOT_INO, 0, 0, 0o755),
+                }],
+                is_self_batch: false,
             }],
-            is_self_batch: false,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 0,
-            current_namespace_version: 0,
-            flushed_event_seq: next_event_seq,
-            next_event_seq,
-            initial_overlay: OverlayConflictSets::default(),
-        },
-        Some(&execution),
-    );
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 0,
+                current_namespace_version: 0,
+                flushed_event_seq: next_event_seq,
+                next_event_seq,
+                initial_overlay: OverlayConflictSets::default(),
+            },
+            Some(&execution),
+        );
 
     assert!(matches!(result, Err(MetaError::CatchUpCancelled)));
     assert_eq!(checks.get(), 3, "cancel after the reconciliation checks");
     assert_eq!(
-        PgMetaEngine::load_persisted_local_version(&pg.local).unwrap(),
+        common_local_state::load_persisted_local_version(&pg.local).unwrap(),
         0
     );
     assert_eq!(pg.local_version.load(Ordering::Acquire), 0);
@@ -585,7 +599,7 @@ fn cancelled_replay_page_rolls_back_self_ack_and_reapplies_entire_page() {
         current_namespace_version: 0,
         flushed_event_seq: flushed_before,
         next_event_seq,
-        initial_overlay: pg.local_overlay_conflicts().unwrap(),
+        initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
     };
     let checked = Cell::new(false);
     // `replace` returns the old value: apply batch 1, then cancel before batch 2.
@@ -593,15 +607,12 @@ fn cancelled_replay_page_rolls_back_self_ack_and_reapplies_entire_page() {
     let execution =
         RemoteReplayExecution::new(Instant::now() + Duration::from_secs(60), &cancelled);
 
-    let result = pg.apply_replay_page_atomically_with_execution(
-        batches(),
-        None,
-        context(),
-        Some(&execution),
-    );
+    let result = pg
+        .local_journal()
+        .apply_replay_page_atomically_with_execution(batches(), None, context(), Some(&execution));
     assert!(matches!(result, Err(MetaError::CatchUpCancelled)));
     assert_eq!(
-        PgMetaEngine::load_persisted_local_version(&pg.local).unwrap(),
+        common_local_state::load_persisted_local_version(&pg.local).unwrap(),
         0
     );
     assert_eq!(pg.local_version.load(Ordering::SeqCst), 0);
@@ -616,12 +627,13 @@ fn cancelled_replay_page_rolls_back_self_ack_and_reapplies_entire_page() {
     let ready = || false;
     let retry = RemoteReplayExecution::new(Instant::now() + Duration::from_secs(60), &ready);
     let outcome = pg
+        .local_journal()
         .apply_replay_page_atomically_with_execution(batches(), None, context(), Some(&retry))
         .expect("retry full page from previous cursor");
     assert_eq!(outcome.max_version, 2);
     assert_eq!(outcome.flushed_event_seq, Some(next_event_seq));
     assert_eq!(
-        PgMetaEngine::load_persisted_local_version(&pg.local).unwrap(),
+        common_local_state::load_persisted_local_version(&pg.local).unwrap(),
         2
     );
     assert_eq!(pg.flushed_event_seq.load(Ordering::SeqCst), next_event_seq);
@@ -666,22 +678,24 @@ fn cancelled_replay_stops_while_scanning_local_journal() {
     };
     let execution =
         RemoteReplayExecution::new(Instant::now() + Duration::from_secs(60), &cancelled);
-    let result = pg.apply_replay_page_atomically_with_execution(
-        vec![DecodedReplayBatch {
-            batch_version: 1,
-            events: self_events,
-            is_self_batch: true,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 0,
-            current_namespace_version: 0,
-            flushed_event_seq,
-            next_event_seq,
-            initial_overlay: OverlayConflictSets::default(),
-        },
-        Some(&execution),
-    );
+    let result = pg
+        .local_journal()
+        .apply_replay_page_atomically_with_execution(
+            vec![DecodedReplayBatch {
+                batch_version: 1,
+                events: self_events,
+                is_self_batch: true,
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 0,
+                current_namespace_version: 0,
+                flushed_event_seq,
+                next_event_seq,
+                initial_overlay: OverlayConflictSets::default(),
+            },
+            Some(&execution),
+        );
 
     assert!(matches!(result, Err(MetaError::CatchUpCancelled)));
     assert_eq!(
@@ -694,7 +708,7 @@ fn cancelled_replay_stops_while_scanning_local_journal() {
         "do not scan the full journal twice"
     );
     assert_eq!(
-        PgMetaEngine::load_persisted_local_version(&pg.local).unwrap(),
+        common_local_state::load_persisted_local_version(&pg.local).unwrap(),
         0
     );
     assert_eq!(pg.local_version.load(Ordering::SeqCst), 0);
@@ -739,6 +753,7 @@ fn cancelled_replay_stops_while_preparing_local_overlay() {
 fn empty_replay_page_returns_without_advancing_replay_state() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let outcome = pg
+        .local_journal()
         .apply_replay_page_atomically(
             Vec::new(),
             None,
@@ -794,6 +809,7 @@ fn committed_replay_pages_persist_state_and_resume_from_next_version() {
     };
 
     let first = pg
+        .local_journal()
         .apply_replay_page_atomically(
             page(1, first_ino, b"page-one"),
             None,
@@ -824,7 +840,7 @@ fn committed_replay_pages_persist_state_and_resume_from_next_version() {
         first_ino
     );
 
-    let persisted_version = PgMetaEngine::load_persisted_local_version(&pg.local).unwrap();
+    let persisted_version = common_local_state::load_persisted_local_version(&pg.local).unwrap();
     assert_eq!(persisted_version, 1);
 
     let txn = pg.local.begin_write_txn().unwrap();
@@ -843,7 +859,7 @@ fn committed_replay_pages_persist_state_and_resume_from_next_version() {
             None,
         )
         .unwrap();
-    PgMetaEngine::write_replay_position_in_txn(&txn, &failed_page).unwrap();
+    common_local_state::write_replay_position_in_txn(&txn, &failed_page).unwrap();
     txn.abort().unwrap();
     assert_eq!(pg.local.get_counter(LOCAL_PG_VERSION_COUNTER).unwrap(), 1);
     assert_eq!(pg.local_version.load(Ordering::SeqCst), first.max_version);
@@ -854,6 +870,7 @@ fn committed_replay_pages_persist_state_and_resume_from_next_version() {
     assert!(pg.local.lookup(ROOT_INO, b"page-two").is_err());
 
     let second = pg
+        .local_journal()
         .apply_replay_page_atomically(
             page(2, second_ino, b"page-two"),
             None,
@@ -1008,7 +1025,8 @@ fn remote_apply_coordinator_does_not_capture_pg_engine_state() {
     let source = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
-            .join("pg_engine")
+            .join("shared_metadata")
+            .join("replication")
             .join("remote_apply.rs"),
     )
     .expect("read remote_apply source");
@@ -1176,7 +1194,7 @@ fn project_local_batch_hides_uncommitted_regular_file_namespace_from_local_log()
     );
 
     assert!(
-        pg.claim_pending_batch(true).is_none(),
+        pg.local_journal().claim_pending_batch(true).is_none(),
         "an unpublished draft must not schedule a PG batch"
     );
 }
@@ -2096,7 +2114,8 @@ fn self_batch_acknowledges_projected_prefix_with_filtered_overlay_events() {
         .expect("create file");
     set_file_state(&pg, file.ino, 4096, 1);
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack setup events");
 
     let payload = PayloadRef::new_partial(77_004, 4096);
@@ -2245,7 +2264,10 @@ fn self_batch_reconcile_uses_overlay_after_ack_for_dentries() {
             },
         }])
         .expect("simulate stale serving dentry before self replay");
-    let initial_overlay = pg.local_overlay_conflicts().expect("initial overlay");
+    let initial_overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("initial overlay");
     assert!(
         initial_overlay.dentry_keys.contains(&dentry_key),
         "unacknowledged local dentry must be protected before self-batch replay"
@@ -2469,7 +2491,8 @@ fn self_replay_ack_clears_stale_foreign_regular_file_protection_after_repair() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let file = create_published_small_file(&pg, ROOT_INO, b"repaired-self-publish.bin", 77_101);
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("acknowledge setup");
 
     let foreign_attr = pg.get_attr(file.ino).expect("foreign ready attr");
@@ -2578,12 +2601,16 @@ fn foreign_unlink_after_local_rename_removes_destination_alias() {
 
     let file = create_published_small_file(&pg, ROOT_INO, b"file.txt", 77_010);
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack published setup");
 
     pg.rename(ROOT_INO, b"file.txt", ROOT_INO, b"renamed.txt")
         .expect("local rename");
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     assert!(pg.lookup(ROOT_INO, b"renamed.txt").is_ok());
 
     apply_foreign_batch(
@@ -2613,7 +2640,9 @@ fn foreign_unlink_reconciles_published_rename_alias_while_inode_is_open() {
         let (_dir, pg) = temp_pg_engine_for_unit();
         let file = create_published_small_file(&pg, ROOT_INO, b"file.txt", 77_013);
         let gap_start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("gap start");
-        pg.persist_flushed_event_seq(gap_start).expect("ack setup");
+        pg.local_journal()
+            .persist_flushed_event_seq(gap_start)
+            .expect("ack setup");
         if with_gap {
             pg.local
                 .set_xattr(ROOT_INO, b"user.cursor-gap", b"local", 0)
@@ -2621,21 +2650,24 @@ fn foreign_unlink_reconciles_published_rename_alias_while_inode_is_open() {
         }
         let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("rename start");
         if with_gap {
-            pg.reject_local_event_ranges(&[LocalEventRange {
-                start: gap_start,
-                end: start,
-            }])
-            .expect("retain cursor barrier");
+            pg.local_journal()
+                .reject_local_event_ranges(&[LocalEventRange {
+                    start: gap_start,
+                    end: start,
+                }])
+                .expect("retain cursor barrier");
         }
         pg.rename(ROOT_INO, b"file.txt", ROOT_INO, b"renamed.txt")
             .expect("local rename");
         let end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("rename end");
         let range = LocalEventRange { start, end };
         // Production completes a visible range only after publishing it.
-        pg.mark_local_event_ranges_published(&[range])
+        pg.local_journal()
+            .mark_local_event_ranges_published(&[range])
             .expect("publish rename");
         if completed {
-            pg.complete_local_event_ranges(&[range])
+            pg.local_journal()
+                .complete_local_event_ranges(&[range])
                 .expect("complete rename");
         }
         pg.link(file.ino, ROOT_INO, b"pending-link.txt")
@@ -2643,7 +2675,10 @@ fn foreign_unlink_reconciles_published_rename_alias_while_inode_is_open() {
         pg.note_active_open_inode(file.ino);
         let next_event_seq = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event end");
         let flushed_event_seq = pg.flushed_event_seq.load(Ordering::SeqCst);
-        let initial_overlay = pg.local_overlay_conflicts().expect("overlay");
+        let initial_overlay = pg
+            .local_journal()
+            .local_overlay_conflicts()
+            .expect("overlay");
         assert!(initial_overlay.remove_attr_inodes.contains(&file.ino));
         assert!(
             !initial_overlay
@@ -2652,28 +2687,29 @@ fn foreign_unlink_reconciles_published_rename_alias_while_inode_is_open() {
         );
         journaled_invalidation_intents(&pg);
 
-        pg.apply_replay_page_atomically(
-            vec![DecodedReplayBatch {
-                batch_version: 1,
-                events: vec![
-                    MetaEvent::RemoveAttr { ino: file.ino },
-                    MetaEvent::RemoveEntry {
-                        parent: ROOT_INO,
-                        name: b"file.txt".to_vec(),
-                    },
-                ],
-                is_self_batch: false,
-            }],
-            None,
-            RemoteReplayApplyContext {
-                last_seq: 0,
-                current_namespace_version: 0,
-                flushed_event_seq,
-                next_event_seq,
-                initial_overlay,
-            },
-        )
-        .expect("replay foreign unlink");
+        pg.local_journal()
+            .apply_replay_page_atomically(
+                vec![DecodedReplayBatch {
+                    batch_version: 1,
+                    events: vec![
+                        MetaEvent::RemoveAttr { ino: file.ino },
+                        MetaEvent::RemoveEntry {
+                            parent: ROOT_INO,
+                            name: b"file.txt".to_vec(),
+                        },
+                    ],
+                    is_self_batch: false,
+                }],
+                None,
+                RemoteReplayApplyContext {
+                    last_seq: 0,
+                    current_namespace_version: 0,
+                    flushed_event_seq,
+                    next_event_seq,
+                    initial_overlay,
+                },
+            )
+            .expect("replay foreign unlink");
 
         assert!(pg.lookup(ROOT_INO, b"file.txt").is_err());
         assert!(
@@ -2718,11 +2754,12 @@ fn foreign_rename_removes_published_local_loser_across_cursor_gap() {
             .set_xattr(ROOT_INO, b"user.cursor-gap", b"local", 0)
             .expect("append cursor barrier");
         let published_start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("publish start");
-        pg.reject_local_event_ranges(&[LocalEventRange {
-            start: gap_start,
-            end: published_start,
-        }])
-        .expect("retain cursor barrier");
+        pg.local_journal()
+            .reject_local_event_ranges(&[LocalEventRange {
+                start: gap_start,
+                end: published_start,
+            }])
+            .expect("retain cursor barrier");
         let file = create_published_small_file(&pg, ROOT_INO, b"source.txt", 77_011);
         pg.rename(ROOT_INO, b"source.txt", ROOT_INO, b"renamed-a.txt")
             .expect("local rename");
@@ -2732,48 +2769,54 @@ fn foreign_rename_removes_published_local_loser_across_cursor_gap() {
             end: published_end,
         };
         // Production completes a visible range only after publishing it.
-        pg.mark_local_event_ranges_published(&[range])
+        pg.local_journal()
+            .mark_local_event_ranges_published(&[range])
             .expect("publish range");
         if completed {
-            pg.complete_local_event_ranges(&[range])
+            pg.local_journal()
+                .complete_local_event_ranges(&[range])
                 .expect("complete range");
         }
         pg.link(file.ino, ROOT_INO, b"pending-link.txt")
             .expect("create pending local hardlink");
         let next_event_seq = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event end");
-        let initial_overlay = pg.local_overlay_conflicts().expect("overlay");
+        let initial_overlay = pg
+            .local_journal()
+            .local_overlay_conflicts()
+            .expect("overlay");
         journaled_invalidation_intents(&pg);
 
-        pg.apply_replay_page_atomically(
-            vec![DecodedReplayBatch {
-                batch_version: 1,
-                events: vec![MetaEvent::RenameEntry {
-                    parent: ROOT_INO,
-                    name: b"source.txt".to_vec(),
-                    new_parent: ROOT_INO,
-                    new_name: b"renamed-b.txt".to_vec(),
-                    entry: DirEntryValue {
-                        ino: file.ino,
-                        kind: FileType::RegularFile,
-                    },
-                    displaced_set_attr: Box::new(None),
-                    displaced_remove_attr_ino: None,
-                    moved_dir_attr: Box::new(None),
-                    old_parent_attr: Box::new(None),
-                    new_parent_attr: Box::new(None),
+        pg.local_journal()
+            .apply_replay_page_atomically(
+                vec![DecodedReplayBatch {
+                    batch_version: 1,
+                    events: vec![MetaEvent::RenameEntry {
+                        parent: ROOT_INO,
+                        name: b"source.txt".to_vec(),
+                        new_parent: ROOT_INO,
+                        new_name: b"renamed-b.txt".to_vec(),
+                        entry: DirEntryValue {
+                            ino: file.ino,
+                            kind: FileType::RegularFile,
+                        },
+                        displaced_set_attr: Box::new(None),
+                        displaced_remove_attr_ino: None,
+                        moved_dir_attr: Box::new(None),
+                        old_parent_attr: Box::new(None),
+                        new_parent_attr: Box::new(None),
+                    }],
+                    is_self_batch: false,
                 }],
-                is_self_batch: false,
-            }],
-            None,
-            RemoteReplayApplyContext {
-                last_seq: 0,
-                current_namespace_version: 0,
-                flushed_event_seq: gap_start,
-                next_event_seq,
-                initial_overlay,
-            },
-        )
-        .expect("apply foreign rename winner");
+                None,
+                RemoteReplayApplyContext {
+                    last_seq: 0,
+                    current_namespace_version: 0,
+                    flushed_event_seq: gap_start,
+                    next_event_seq,
+                    initial_overlay,
+                },
+            )
+            .expect("apply foreign rename winner");
 
         assert!(pg.lookup(ROOT_INO, b"source.txt").is_err());
         assert!(
@@ -2808,7 +2851,8 @@ fn foreign_unlink_during_local_append_removes_serving_dentry() {
 
     let file = create_published_small_file(&pg, ROOT_INO, b"append-target.txt", 77_011);
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack published setup");
 
     set_file_state(&pg, file.ino, 64 + u64::from(DEFAULT_BLOCK_SIZE), 2);
@@ -2816,7 +2860,10 @@ fn foreign_unlink_during_local_append_removes_serving_dentry() {
     pg.stage_payload_slice(file.ino, 1, &local_tail)
         .expect("stage local append overlay");
     let local_append_start = pg.flushed_event_seq.load(Ordering::SeqCst);
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     assert!(overlay.block_inodes.contains(&file.ino));
     assert!(pg.lookup(ROOT_INO, b"append-target.txt").is_ok());
     let batch = [
@@ -2883,11 +2930,15 @@ fn foreign_unlink_during_active_open_handle_preserves_inode_binding() {
 
     let file = create_published_small_file(&pg, ROOT_INO, b"open-target.txt", 77_210);
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack published setup");
     pg.note_active_open_inode(file.ino);
 
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     assert!(overlay.remove_attr_inodes.contains(&file.ino));
     assert!(!overlay.attr_inodes.contains(&file.ino));
     assert!(!overlay.block_inodes.contains(&file.ino));
@@ -2916,7 +2967,10 @@ fn foreign_unlink_during_active_open_handle_preserves_inode_binding() {
     );
 
     pg.note_inactive_open_inode(file.ino);
-    let overlay = pg.local_overlay_conflicts().expect("overlay after close");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay after close");
     assert!(!overlay.remove_attr_inodes.contains(&file.ino));
     assert!(!overlay.attr_inodes.contains(&file.ino));
     assert!(!overlay.block_inodes.contains(&file.ino));
@@ -2928,11 +2982,15 @@ fn active_open_handle_can_flush_dirty_attr_after_foreign_unlink() {
 
     let file = create_published_small_file(&pg, ROOT_INO, b"open-target.txt", 77_212);
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack published setup");
     pg.note_active_open_inode(file.ino);
 
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     let batch = [
         MetaEvent::RemoveEntry {
             parent: ROOT_INO,
@@ -2964,7 +3022,8 @@ fn active_open_handle_does_not_hide_foreign_content_publish() {
 
     let file = create_published_small_file(&pg, ROOT_INO, b"publish-target.txt", 77_211);
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack published setup");
     pg.note_active_open_inode(file.ino);
 
@@ -2991,7 +3050,10 @@ fn active_open_handle_does_not_hide_foreign_content_publish() {
         )],
     };
 
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     apply_foreign_batch(
         &pg,
         &[MetaEvent::SetAttr { attr: remote_attr }, remote_publish],
@@ -3012,7 +3074,8 @@ fn foreign_rename_replace_during_local_append_removes_source_dentry() {
     let source = create_published_small_file(&pg, ROOT_INO, b"slot-3.txt", 77_112);
     let target = create_published_small_file(&pg, ROOT_INO, b"slot-3-renamed.txt", 77_113);
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack published setup");
 
     set_file_state(&pg, source.ino, 227, 2);
@@ -3020,7 +3083,10 @@ fn foreign_rename_replace_during_local_append_removes_source_dentry() {
     pg.stage_payload_slice(source.ino, 1, &local_tail)
         .expect("stage local append overlay");
     let local_append_start = pg.flushed_event_seq.load(Ordering::SeqCst);
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     assert!(overlay.block_inodes.contains(&source.ino));
     assert!(pg.lookup(ROOT_INO, b"slot-3.txt").is_ok());
 
@@ -3090,14 +3156,18 @@ fn foreign_unlink_during_local_uploading_preserves_writer_dentry() {
 
     let file = create_published_small_file(&pg, ROOT_INO, b"uploading-target.txt", 77_014);
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack published setup");
 
     set_file_state(&pg, file.ino, 64, 2);
     let local_payload = PayloadRef::new_partial(77_015, 64);
     pg.stage_payload_slice(file.ino, 0, &local_payload)
         .expect("stage active local upload overlay");
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     assert!(overlay.block_inodes.contains(&file.ino));
     assert!(pg.lookup(ROOT_INO, b"uploading-target.txt").is_ok());
 
@@ -3145,7 +3215,10 @@ fn foreign_unlink_during_unpublished_local_uploading_preserves_writer_dentry() {
     let local_payload = PayloadRef::new_partial(77_016, 64);
     pg.stage_payload_slice(file.ino, 0, &local_payload)
         .expect("stage unpublished local upload overlay");
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     assert!(overlay.block_inodes.contains(&file.ino));
     assert!(pg.lookup(ROOT_INO, b"new-uploading-target.txt").is_ok());
 
@@ -3178,7 +3251,10 @@ fn recent_flush_dentry_reconcile_applies_deferred_foreign_base_entry() {
     // Acknowledgement can release a published file, never a private empty draft.
     let local_file = create_published_small_file(&pg, ROOT_INO, b"slot.txt", 91_100);
     let local_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("local end");
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     let slot_key = encode_dentry_key(ROOT_INO, b"slot.txt");
     assert!(
         overlay.dentry_keys.contains(&slot_key),
@@ -3216,9 +3292,13 @@ fn recent_flush_dentry_reconcile_applies_deferred_foreign_base_entry() {
         "conflicting foreign AddEntry must not replace the local serving key yet"
     );
 
-    pg.persist_flushed_event_seq(local_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(local_end)
         .expect("ack local create");
-    let overlay_after_ack = pg.local_overlay_conflicts().expect("overlay after ack");
+    let overlay_after_ack = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay after ack");
     assert!(
         !overlay_after_ack.dentry_keys.contains(&slot_key),
         "the local dentry key should be safe to reconcile after self-ack"
@@ -3281,7 +3361,10 @@ fn dentry_reconcile_preserves_unpublished_local_payload_after_self_ack() {
     pg.stage_payload_slice(local_file.ino, 0, &PayloadRef::new_partial(91_101, 4096))
         .expect("stage local-only payload");
 
-    let overlay_after_ack = pg.local_overlay_conflicts().expect("overlay after ack");
+    let overlay_after_ack = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay after ack");
     assert!(
         !overlay_after_ack.dentry_keys.contains(&key),
         "self-ack should clear the flushed dentry key from the local event overlay"
@@ -3340,7 +3423,8 @@ fn dentry_reconcile_preserves_unpublished_local_payload_after_self_ack() {
         "published self-ack should advance through the publication events"
     );
     assert!(
-        !pg.local_overlay_conflicts()
+        !pg.local_journal()
+            .local_overlay_conflicts()
             .expect("overlay after publication")
             .dentry_keys
             .contains(&key),
@@ -3354,7 +3438,10 @@ fn dentry_reconcile_preserves_unpublished_local_payload_after_self_ack() {
         "published local name should remain visible after self-ack"
     );
 
-    let overlay_after_publish = pg.local_overlay_conflicts().expect("overlay after publish");
+    let overlay_after_publish = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay after publish");
     assert!(
         RemoteApplyCoordinator::new(&pg.local)
             .reconcile_serving_dentries_from_base_with_overlay(
@@ -3379,7 +3466,8 @@ fn foreign_unready_add_entry_does_not_hide_visible_local_regular_file() {
 
     let local_file = create_published_small_file(&pg, ROOT_INO, b"slot.txt", 77_018);
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack published setup");
 
     let remote_ino = 77_019;
@@ -3485,14 +3573,18 @@ fn foreign_base_publish_preserves_unflushed_local_overlay_payload() {
 
     let file = create_published_small_file(&pg, ROOT_INO, b"payload.txt", 77_020);
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack published setup");
 
     set_file_state(&pg, file.ino, 64, 2);
     let local_payload = PayloadRef::new_partial(77_021, 64);
     pg.stage_payload_slice(file.ino, 0, &local_payload)
         .expect("stage local payload");
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     assert!(overlay.block_inodes.contains(&file.ino));
 
     let remote_payload = PayloadRef::new_partial(77_022, 64);
@@ -3534,7 +3626,8 @@ fn decoded_replay_coalesces_regular_file_serving_reconciliation() {
     let first = create_published_small_file(&pg, ROOT_INO, b"first.bin", 77_023);
     let second = create_published_small_file(&pg, ROOT_INO, b"second.bin", 77_024);
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack published setup");
 
     let mut first_remote = pg.get_attr(first.ino).expect("first attr");
@@ -3944,7 +4037,10 @@ fn protected_foreign_publish_can_clear_committed_serving_overlay() {
     pg.set_attr(&attr).expect("seed committed attr");
     pg.stage_payload_tombstone(file.ino, 1)
         .expect("stage stale serving tombstone");
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     assert!(overlay.block_inodes.contains(&file.ino));
 
     let remote_tail = PayloadRef::new_partial(77_051, DEFAULT_BLOCK_SIZE);
@@ -4375,7 +4471,10 @@ fn newer_ready_foreign_publish_replaces_protected_committed_base_graph() {
         "local head publish should succeed"
     );
 
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     assert!(
         overlay.block_inodes.contains(&file.ino),
         "unacknowledged local publish should protect the inode before the remote winner arrives"
@@ -4459,7 +4558,10 @@ fn growing_ready_foreign_publish_replaces_higher_epoch_protected_base_graph() {
         "local head publish should succeed"
     );
 
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     assert!(
         overlay.block_inodes.contains(&file.ino),
         "unacknowledged local publish should protect the inode before the remote growth arrives"
@@ -4556,7 +4658,10 @@ fn ready_foreign_overwrite_replaces_larger_same_epoch_protected_base_graph() {
         "local append publish should succeed"
     );
 
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     assert!(
         overlay.block_inodes.contains(&file.ino),
         "unacknowledged local append should protect the inode before the remote overwrite arrives"
@@ -4710,7 +4815,9 @@ fn same_epoch_complete_publications_follow_pg_order_after_self_ack() {
         let (_dir, pg) = temp_pg_engine_for_unit();
         let file = create_published_small_file(&pg, ROOT_INO, b"same-epoch.txt", 77_095);
         let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-        pg.persist_flushed_event_seq(setup_end).unwrap();
+        pg.local_journal()
+            .persist_flushed_event_seq(setup_end)
+            .unwrap();
 
         set_file_state(&pg, file.ino, 402, 3);
         let local_payload = PayloadRef::new_partial(77_096, 402);
@@ -4724,20 +4831,21 @@ fn same_epoch_complete_publications_follow_pg_order_after_self_ack() {
         let local_events = pg.local.read_events_range(setup_end, end).unwrap();
         let projected = RemoteApplyCoordinator::project_local_batch(&local_events);
         let self_version = if self_first { 21 } else { 22 };
-        pg.mark_local_event_ranges_published_with_prefix(
-            &[LocalEventRange {
-                start: setup_end,
-                end,
-            }],
-            Some((
-                self_version,
-                vec![LocalEventRange {
+        pg.local_journal()
+            .mark_local_event_ranges_published_with_prefix(
+                &[LocalEventRange {
                     start: setup_end,
                     end,
                 }],
-            )),
-        )
-        .unwrap();
+                Some((
+                    self_version,
+                    vec![LocalEventRange {
+                        start: setup_end,
+                        end,
+                    }],
+                )),
+            )
+            .unwrap();
         let recent_flush = RecentFlush {
             batch_version: self_version,
             overlay: projected.overlay,
@@ -4786,19 +4894,22 @@ fn same_epoch_complete_publications_follow_pg_order_after_self_ack() {
             },
         ];
         batches.sort_by_key(|batch| batch.batch_version);
-        pg.apply_replay_page_atomically(
-            batches,
-            Some(&recent_flush),
-            RemoteReplayApplyContext {
-                last_seq: 20,
-                current_namespace_version: 20,
-                flushed_event_seq: setup_end,
-                next_event_seq: end,
-                initial_overlay: pg.local_overlay_conflicts().unwrap(),
-            },
-        )
-        .unwrap();
-        pg.restore_pending_state_from_local_log().unwrap();
+        pg.local_journal()
+            .apply_replay_page_atomically(
+                batches,
+                Some(&recent_flush),
+                RemoteReplayApplyContext {
+                    last_seq: 20,
+                    current_namespace_version: 20,
+                    flushed_event_seq: setup_end,
+                    next_event_seq: end,
+                    initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
+                },
+            )
+            .unwrap();
+        pg.local_journal()
+            .restore_pending_state_from_local_log()
+            .unwrap();
         let attr = pg.get_attr(file.ino).unwrap();
         let (size, object_id) = if self_first {
             (205, 77_097)
@@ -4848,7 +4959,7 @@ fn later_same_epoch_complete_foreign_publish_wins_with_older_timestamps() {
     RemoteApplyCoordinator::new(&pg.local)
         .apply_visible_self_batch(&RemoteApplyCoordinator::project_local_batch(&setup).events)
         .unwrap();
-    pg.persist_flushed_event_seq(end).unwrap();
+    pg.local_journal().persist_flushed_event_seq(end).unwrap();
     let mut updating = pg.get_attr(file.ino).unwrap();
     updating.size = 0;
     updating.committed_size = 0;
@@ -4872,29 +4983,30 @@ fn later_same_epoch_complete_foreign_publish_wins_with_older_timestamps() {
             payload_state: PayloadRefState::Published,
         })
         .collect();
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 21,
-            is_self_batch: false,
-            events: vec![
-                MetaEvent::SetAttr { attr: updating },
-                MetaEvent::PublishRegularFileBaseSlices {
-                    ino: file.ino,
-                    chunk_slices: vec![(ChunkId(0), slices)],
-                },
-                MetaEvent::SetAttr { attr: ready },
-            ],
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 20,
-            current_namespace_version: 20,
-            flushed_event_seq: end,
-            next_event_seq: end,
-            initial_overlay: pg.local_overlay_conflicts().unwrap(),
-        },
-    )
-    .unwrap();
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 21,
+                is_self_batch: false,
+                events: vec![
+                    MetaEvent::SetAttr { attr: updating },
+                    MetaEvent::PublishRegularFileBaseSlices {
+                        ino: file.ino,
+                        chunk_slices: vec![(ChunkId(0), slices)],
+                    },
+                    MetaEvent::SetAttr { attr: ready },
+                ],
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 20,
+                current_namespace_version: 20,
+                flushed_event_seq: end,
+                next_event_seq: end,
+                initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
+            },
+        )
+        .unwrap();
     assert_eq!(
         pg.get_attr(file.ino).unwrap().size,
         406,
@@ -5288,7 +5400,10 @@ fn publish_without_ready_attr_preserves_protected_base_graph() {
         "local head publish should succeed"
     );
 
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     let remote_head = PayloadRef::new_partial(77_081, 231);
     let remote_tail = PayloadRef::new_partial(77_082, 231);
     let remote_publish = MetaEvent::PublishRegularFileBaseSlices {
@@ -5341,7 +5456,7 @@ fn unpublished_name_protection_uses_canonical_parents() {
         }
         let draft = pg.create_file(canonical, b"private", 0, 0, 0o644).unwrap();
         let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-        pg.persist_flushed_event_seq(end).unwrap();
+        pg.local_journal().persist_flushed_event_seq(end).unwrap();
         let mut batches = Vec::new();
         if merge_in_page {
             batches.push(DecodedReplayBatch {
@@ -5355,18 +5470,19 @@ fn unpublished_name_protection_uses_canonical_parents() {
             is_self_batch: false,
             events: create_dir_events(ROOT_INO + 9_601, alias, b"private"),
         });
-        pg.apply_replay_page_atomically(
-            batches,
-            None,
-            RemoteReplayApplyContext {
-                last_seq: if merge_in_page { 1 } else { 2 },
-                current_namespace_version: 1,
-                flushed_event_seq: end,
-                next_event_seq: end,
-                initial_overlay: pg.local_overlay_conflicts().unwrap(),
-            },
-        )
-        .unwrap();
+        pg.local_journal()
+            .apply_replay_page_atomically(
+                batches,
+                None,
+                RemoteReplayApplyContext {
+                    last_seq: if merge_in_page { 1 } else { 2 },
+                    current_namespace_version: 1,
+                    flushed_event_seq: end,
+                    next_event_seq: end,
+                    initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
+                },
+            )
+            .unwrap();
         assert_eq!(
             pg.lookup(canonical, b"private")
                 .expect("canonical private binding")
@@ -5389,22 +5505,23 @@ fn acknowledged_unpublished_namespace_stays_local_until_publication() {
     let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
     let events = pg.local.read_events_range(start, end).unwrap();
     let projected = RemoteApplyCoordinator::project_local_batch(&events);
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 1,
-            events: projected.events,
-            is_self_batch: true,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 0,
-            current_namespace_version: 0,
-            flushed_event_seq: start,
-            next_event_seq: end,
-            initial_overlay: pg.local_overlay_conflicts().unwrap(),
-        },
-    )
-    .unwrap();
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 1,
+                events: projected.events,
+                is_self_batch: true,
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 0,
+                current_namespace_version: 0,
+                flushed_event_seq: start,
+                next_event_seq: end,
+                initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
+            },
+        )
+        .unwrap();
     assert_eq!(pg.flushed_event_seq.load(Ordering::SeqCst), end);
 
     let recent = RecentFlush {
@@ -5415,7 +5532,11 @@ fn acknowledged_unpublished_namespace_stays_local_until_publication() {
         },
     };
     RemoteApplyCoordinator::new(&pg.local)
-        .reconcile_recent_flush(Some(&recent), 1, &pg.local_overlay_conflicts().unwrap())
+        .reconcile_recent_flush(
+            Some(&recent),
+            1,
+            &pg.local_journal().local_overlay_conflicts().unwrap(),
+        )
         .unwrap();
     assert_eq!(
         pg.lookup(ROOT_INO, b"local-only")
@@ -5424,34 +5545,35 @@ fn acknowledged_unpublished_namespace_stays_local_until_publication() {
         draft.ino
     );
 
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 2,
-            is_self_batch: false,
-            events: vec![
-                MetaEvent::SetAttr {
-                    attr: InodeAttr::new_dir(88_401, ROOT_INO, 0, 0, 0o755),
-                },
-                MetaEvent::AddEntry {
-                    parent: ROOT_INO,
-                    name: b"local-only".to_vec(),
-                    entry: DirEntryValue {
-                        ino: 88_401,
-                        kind: FileType::Directory,
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 2,
+                is_self_batch: false,
+                events: vec![
+                    MetaEvent::SetAttr {
+                        attr: InodeAttr::new_dir(88_401, ROOT_INO, 0, 0, 0o755),
                     },
-                },
-            ],
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 1,
-            current_namespace_version: 1,
-            flushed_event_seq: end,
-            next_event_seq: end,
-            initial_overlay: pg.local_overlay_conflicts().unwrap(),
-        },
-    )
-    .unwrap();
+                    MetaEvent::AddEntry {
+                        parent: ROOT_INO,
+                        name: b"local-only".to_vec(),
+                        entry: DirEntryValue {
+                            ino: 88_401,
+                            kind: FileType::Directory,
+                        },
+                    },
+                ],
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 1,
+                current_namespace_version: 1,
+                flushed_event_seq: end,
+                next_event_seq: end,
+                initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
+            },
+        )
+        .unwrap();
     assert_eq!(
         pg.lookup(ROOT_INO, b"local-only")
             .expect("next page keeps private name")
@@ -5474,37 +5596,39 @@ fn acknowledged_unpublished_namespace_stays_local_until_publication() {
         start: end,
         end: publish_end,
     };
-    pg.mark_local_event_ranges_published_with_prefix(&[range], Some((3, vec![range])))
+    pg.local_journal()
+        .mark_local_event_ranges_published_with_prefix(&[range], Some((3, vec![range])))
         .unwrap();
-    pg.apply_replay_page_atomically(
-        vec![
-            DecodedReplayBatch {
-                batch_version: 3,
-                events: projected.events,
-                is_self_batch: true,
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![
+                DecodedReplayBatch {
+                    batch_version: 3,
+                    events: projected.events,
+                    is_self_batch: true,
+                },
+                DecodedReplayBatch {
+                    batch_version: 4,
+                    events: vec![
+                        MetaEvent::RemoveEntry {
+                            parent: ROOT_INO,
+                            name: b"local-only".to_vec(),
+                        },
+                        MetaEvent::RemoveAttr { ino: draft.ino },
+                    ],
+                    is_self_batch: false,
+                },
+            ],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 2,
+                current_namespace_version: 2,
+                flushed_event_seq: end,
+                next_event_seq: publish_end,
+                initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
             },
-            DecodedReplayBatch {
-                batch_version: 4,
-                events: vec![
-                    MetaEvent::RemoveEntry {
-                        parent: ROOT_INO,
-                        name: b"local-only".to_vec(),
-                    },
-                    MetaEvent::RemoveAttr { ino: draft.ino },
-                ],
-                is_self_batch: false,
-            },
-        ],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 2,
-            current_namespace_version: 2,
-            flushed_event_seq: end,
-            next_event_seq: publish_end,
-            initial_overlay: pg.local_overlay_conflicts().unwrap(),
-        },
-    )
-    .unwrap();
+        )
+        .unwrap();
     assert!(
         matches!(
             pg.lookup(ROOT_INO, b"local-only"),
@@ -5518,7 +5642,9 @@ fn acknowledged_unpublished_namespace_stays_local_until_publication() {
 fn self_ack_preserves_recreated_draft_hidden_inside_published_batch() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start).expect("ack setup");
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
+        .expect("ack setup");
     create_published_small_file(&pg, ROOT_INO, b"NEWPCB.PPT", 77_402);
     pg.rename_atomic(
         ROOT_INO,
@@ -5550,24 +5676,29 @@ fn self_ack_preserves_recreated_draft_hidden_inside_published_batch() {
         "the trailing visible operation makes self ack consume the hidden draft"
     );
     let range = LocalEventRange { start, end };
-    pg.mark_local_event_ranges_published_with_prefix(&[range], Some((1, vec![range])))
+    pg.local_journal()
+        .mark_local_event_ranges_published_with_prefix(&[range], Some((1, vec![range])))
         .expect("publish projected batch");
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 1,
-            events: projected.events,
-            is_self_batch: true,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 0,
-            current_namespace_version: 0,
-            flushed_event_seq: start,
-            next_event_seq: end,
-            initial_overlay: pg.local_overlay_conflicts().expect("overlay"),
-        },
-    )
-    .expect("self replay");
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 1,
+                events: projected.events,
+                is_self_batch: true,
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 0,
+                current_namespace_version: 0,
+                flushed_event_seq: start,
+                next_event_seq: end,
+                initial_overlay: pg
+                    .local_journal()
+                    .local_overlay_conflicts()
+                    .expect("overlay"),
+            },
+        )
+        .expect("self replay");
     assert_eq!(
         pg.lookup(ROOT_INO, b"NEWPCB.PPT")
             .expect("hidden draft after self ack")
@@ -5580,7 +5711,9 @@ fn self_ack_preserves_recreated_draft_hidden_inside_published_batch() {
 fn hidden_uploading_rename_survives_recent_flush_reconciliation() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start).expect("ack setup");
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
+        .expect("ack setup");
     let file = pg
         .create_file(ROOT_INO, b"NEWTIPS.PPT", 0, 0, 0o644)
         .expect("create");
@@ -5606,7 +5739,8 @@ fn hidden_uploading_rename_survives_recent_flush_reconciliation() {
         )),
         "uploading inode must remain absent from the remote base"
     );
-    pg.mark_local_event_ranges_published(&[LocalEventRange { start, end }])
+    pg.local_journal()
+        .mark_local_event_ranges_published(&[LocalEventRange { start, end }])
         .expect("mark published");
     let recent = RecentFlush {
         batch_version: 1,
@@ -5617,7 +5751,9 @@ fn hidden_uploading_rename_survives_recent_flush_reconciliation() {
         projected.events,
         start,
         end,
-        pg.local_overlay_conflicts().expect("overlay"),
+        pg.local_journal()
+            .local_overlay_conflicts()
+            .expect("overlay"),
     );
     assert_eq!(
         pg.lookup(ROOT_INO, b"PPTC241.TMP")
@@ -5625,8 +5761,11 @@ fn hidden_uploading_rename_survives_recent_flush_reconciliation() {
             .ino,
         file.ino
     );
-    pg.persist_local_version(1).expect("replay position");
+    pg.local_journal()
+        .persist_local_version(1)
+        .expect("replay position");
     let overlay = pg
+        .local_journal()
         .local_overlay_conflicts()
         .expect("overlay before publication");
     let mut ready = pg.get_attr(file.ino).expect("uploading attrs");
@@ -5663,7 +5802,8 @@ fn repair_snapshot_and_pending_replay_keeps_uploading_renamed_entry_lifecycle_an
         .read_events_range(setup_start, setup_end)
         .expect("setup events");
     let projected_setup = RemoteApplyCoordinator::project_local_batch(&setup_events);
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack setup flush");
     apply_visible_self_batch(&pg, &projected_setup.events).expect("self replay setup");
     remote
@@ -5708,7 +5848,8 @@ fn repair_snapshot_and_pending_replay_keeps_uploading_renamed_entry_lifecycle_an
     pg.local
         .import_remote_snapshot_preserving_local_event_log(&pre_crash_remote_snapshot)
         .expect("import pre-crash remote snapshot preserving local event log");
-    pg.restore_pending_state_from_local_log()
+    pg.local_journal()
+        .restore_pending_state_from_local_log()
         .expect("restore pending state from local log");
 
     let replayed_lifecycle = pg
@@ -5737,17 +5878,20 @@ fn repair_snapshot_and_pending_replay_keeps_uploading_renamed_entry_lifecycle_an
             .any(|event| matches!(event, MetaEvent::SetAttr { attr } if attr.ino == file.ino)),
         "uploading inode must stay hidden from remote base"
     );
-    pg.mark_local_event_ranges_published(&[LocalEventRange {
-        start: setup_end,
-        end,
-    }])
-    .expect("mark pending range published");
+    pg.local_journal()
+        .mark_local_event_ranges_published(&[LocalEventRange {
+            start: setup_end,
+            end,
+        }])
+        .expect("mark pending range published");
     apply_self_replay(
         &pg,
         projected.events,
         setup_end,
         end,
-        pg.local_overlay_conflicts().expect("overlay"),
+        pg.local_journal()
+            .local_overlay_conflicts()
+            .expect("overlay"),
     );
 
     assert_eq!(
@@ -5794,7 +5938,8 @@ fn pending_replay_preserves_deleted_before_publish_lifecycle_and_deferred_cleanu
         .read_events_range(setup_start, setup_end)
         .expect("setup events");
     let projected_setup = RemoteApplyCoordinator::project_local_batch(&setup_events);
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack setup flush");
     apply_visible_self_batch(&pg, &projected_setup.events).expect("self replay setup");
     remote
@@ -5834,7 +5979,8 @@ fn pending_replay_preserves_deleted_before_publish_lifecycle_and_deferred_cleanu
     pg.local
         .import_remote_snapshot_preserving_local_event_log(&pre_crash_remote_snapshot)
         .expect("import pre-crash remote snapshot preserving local event log");
-    pg.restore_pending_state_from_local_log()
+    pg.local_journal()
+        .restore_pending_state_from_local_log()
         .expect("restore pending state from local log");
 
     let after_replay = pg
@@ -5864,7 +6010,8 @@ fn pending_replay_preserves_deleted_before_publish_for_published_file_edited_bef
         .read_events_range(setup_start, setup_end)
         .expect("setup events");
     let projected_setup = RemoteApplyCoordinator::project_local_batch(&setup_events);
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack setup flush");
     apply_visible_self_batch(&pg, &projected_setup.events).expect("self replay setup");
     remote
@@ -5902,7 +6049,8 @@ fn pending_replay_preserves_deleted_before_publish_for_published_file_edited_bef
     pg.local
         .import_remote_snapshot_preserving_local_event_log(&pre_crash_remote_snapshot)
         .expect("import pre-crash remote snapshot preserving local event log");
-    pg.restore_pending_state_from_local_log()
+    pg.local_journal()
+        .restore_pending_state_from_local_log()
         .expect("restore pending state from local log");
 
     let after_replay = pg
@@ -5931,7 +6079,8 @@ fn catch_up_checkpoint_preserve_local_state_keeps_deleted_before_publish_and_hid
         .read_events_range(setup_start, setup_end)
         .expect("setup events");
     let projected_setup = RemoteApplyCoordinator::project_local_batch(&setup_events);
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack setup flush");
     apply_visible_self_batch(&pg, &projected_setup.events).expect("self replay setup");
     remote
@@ -6006,7 +6155,8 @@ fn replay_reconcile_resets_stale_regular_file_serving_attr() {
         .local
         .read_events_range(events_start, events_end)
         .expect("read local events");
-    pg.persist_flushed_event_seq(events_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(events_end)
         .expect("mark local publish flushed");
 
     let mut remote_attr = pg.get_attr(file.ino).expect("load published attr");
@@ -6026,24 +6176,28 @@ fn replay_reconcile_resets_stale_regular_file_serving_attr() {
             &RemoteApplyCoordinator::project_remote_events(&local_events),
         ),
     };
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 7,
-            is_self_batch: false,
-            events: vec![MetaEvent::SetAttr {
-                attr: remote_attr.clone(),
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 7,
+                is_self_batch: false,
+                events: vec![MetaEvent::SetAttr {
+                    attr: remote_attr.clone(),
+                }],
             }],
-        }],
-        Some(&recent_flush),
-        RemoteReplayApplyContext {
-            last_seq: 6,
-            current_namespace_version: 6,
-            flushed_event_seq: events_end,
-            next_event_seq: events_end,
-            initial_overlay: pg.local_overlay_conflicts().expect("overlay"),
-        },
-    )
-    .expect("replay authoritative base attr");
+            Some(&recent_flush),
+            RemoteReplayApplyContext {
+                last_seq: 6,
+                current_namespace_version: 6,
+                flushed_event_seq: events_end,
+                next_event_seq: events_end,
+                initial_overlay: pg
+                    .local_journal()
+                    .local_overlay_conflicts()
+                    .expect("overlay"),
+            },
+        )
+        .expect("replay authoritative base attr");
 
     assert_eq!(
         pg.get_attr(file.ino).expect("load reconciled attr").size,
@@ -6363,7 +6517,10 @@ fn unit_remote_projection_keeps_published_file_visible_when_unpublished_epoch_is
         RemoteApplyCoordinator::project_local_batch(&pending).events,
         upload_start,
         delete_end,
-        writer.local_overlay_conflicts().expect("rollback overlay"),
+        writer
+            .local_journal()
+            .local_overlay_conflicts()
+            .expect("rollback overlay"),
     );
     writer
         .local
@@ -8334,7 +8491,10 @@ fn test_pg_reopen_after_claimed_batch_crash_flushes_without_discover() {
 
     a.create_dir(ROOT_INO, b"draft.txt", 0, 0, 0o755)
         .expect("create local draft");
-    let claimed = a.claim_pending_batch(true).expect("claim pending batch");
+    let claimed = a
+        .local_journal()
+        .claim_pending_batch(true)
+        .expect("claim pending batch");
     assert!(claimed.event_end > claimed.event_start);
     drop(a);
 
@@ -8381,7 +8541,10 @@ fn test_pg_reopen_after_claimed_multi_event_batch_preserves_sequence_without_dis
         .expect("create temp dir");
     a.rename(dir.ino, b"temp.txt", dir.ino, b"final.txt")
         .expect("rename temp to final");
-    let claimed = a.claim_pending_batch(true).expect("claim pending batch");
+    let claimed = a
+        .local_journal()
+        .claim_pending_batch(true)
+        .expect("claim pending batch");
     assert!(claimed.event_end > claimed.event_start);
     drop(a);
 
@@ -8882,7 +9045,8 @@ fn sparse_ready_foreign_publish_preserves_disjoint_base_ranges_when_not_complete
     acknowledge_local_prefix_from_self_batch(&pg, &projected_self_batch)
         .expect("ack local sparse publish");
     assert!(
-        pg.local_overlay_conflicts()
+        pg.local_journal()
+            .local_overlay_conflicts()
             .expect("overlay conflicts")
             .block_inodes
             .is_empty(),
@@ -9312,7 +9476,7 @@ fn older_self_publish_preserves_later_local_same_epoch_same_size_graph() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let file = create_published_small_file(&pg, ROOT_INO, b"same-epoch-local-rewrite.bin", 77_316);
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    pg.persist_flushed_event_seq(start).unwrap();
+    pg.local_journal().persist_flushed_event_seq(start).unwrap();
     let mut first_end = 0;
     for object_id in [77_317, 77_318] {
         if object_id == 77_318 {
@@ -9341,22 +9505,23 @@ fn older_self_publish_preserves_later_local_same_epoch_same_size_graph() {
     let batch = RemoteApplyCoordinator::project_local_batch(
         &pg.local.read_events_range(start, first_end).unwrap(),
     );
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 20,
-            events: batch.events,
-            is_self_batch: true,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 19,
-            current_namespace_version: 0,
-            flushed_event_seq: start,
-            next_event_seq: pg.local.get_counter(NEXT_EVENT_SEQ).unwrap(),
-            initial_overlay: OverlayConflictSets::default(),
-        },
-    )
-    .unwrap();
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 20,
+                events: batch.events,
+                is_self_batch: true,
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 19,
+                current_namespace_version: 0,
+                flushed_event_seq: start,
+                next_event_seq: pg.local.get_counter(NEXT_EVENT_SEQ).unwrap(),
+                initial_overlay: OverlayConflictSets::default(),
+            },
+        )
+        .unwrap();
     assert_eq!(
         pg.local.get_base_attr(file.ino).unwrap(),
         Some(latest_attr),
@@ -9570,7 +9735,10 @@ fn ready_complete_publish_preserved_base_ranges_sets_remote_serving_size() {
         "local payload publish should succeed"
     );
 
-    let overlay = pg.local_overlay_conflicts().expect("overlay conflicts");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay conflicts");
     let remote_full = PayloadRef::new_partial(77_084, 227);
     let remote_publish = MetaEvent::PublishRegularFileBaseSlices {
         ino: file.ino,
@@ -9711,7 +9879,8 @@ fn unit_remote_projection_converges_nested_rename_overwrite_to_source_inode() {
 fn self_ack_of_local_create_keeps_later_unlink_visible_as_absent() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start)
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
         .expect("ack initial local state");
 
     let file = pg
@@ -9736,7 +9905,10 @@ fn self_ack_of_local_create_keeps_later_unlink_visible_as_absent() {
         .expect("unlink local copy");
     let end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("unlink end");
     assert!(pg.local.lookup(ROOT_INO, b"copy-chain.0").is_err());
-    let overlay = pg.local_overlay_conflicts().expect("local suffix overlay");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("local suffix overlay");
     assert!(
         overlay
             .dentry_keys
@@ -9749,7 +9921,8 @@ fn self_ack_of_local_create_keeps_later_unlink_visible_as_absent() {
         matches!(pg.get_attr(file.ino), Err(MetaError::InodeNotFound(_))),
         "self-acknowledging the create must not restore the later unlinked inode"
     );
-    pg.persist_flushed_event_seq(end)
+    pg.local_journal()
+        .persist_flushed_event_seq(end)
         .expect("ack the later local unlink after base replay");
     assert!(
         matches!(
@@ -9764,7 +9937,8 @@ fn self_ack_of_local_create_keeps_later_unlink_visible_as_absent() {
 fn self_ack_uses_event_bound_refreshed_in_replay_transaction() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start)
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
         .expect("ack initial local state");
 
     let captured_next_event_seq = pg.local.get_counter(NEXT_EVENT_SEQ).expect("captured end");
@@ -9816,7 +9990,8 @@ fn self_replay_of_draft_unlink_does_not_emit_entry_invalidation() {
 
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start)
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
         .expect("ack initial local state");
     let file = pg
         .create_file(ROOT_INO, b"draft-unlink-no-invalidation", 0, 0, 0o644)
@@ -9843,7 +10018,9 @@ fn self_replay_of_draft_unlink_does_not_emit_entry_invalidation() {
         self_create,
         start,
         pg.local.get_counter(NEXT_EVENT_SEQ).expect("unlink end"),
-        pg.local_overlay_conflicts().expect("pending overlay"),
+        pg.local_journal()
+            .local_overlay_conflicts()
+            .expect("pending overlay"),
     );
 
     assert!(
@@ -9862,7 +10039,8 @@ fn self_replay_of_draft_unlink_does_not_emit_entry_invalidation() {
 fn self_apply_with_mismatched_local_prefix_keeps_later_unlink_absent() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start)
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
         .expect("ack initial local state");
 
     let file = pg
@@ -9915,7 +10093,10 @@ fn self_apply_with_mismatched_local_prefix_keeps_later_unlink_absent() {
                 current_namespace_version: 0,
                 flushed_event_seq: start,
                 next_event_seq: end,
-                initial_overlay: pg.local_overlay_conflicts().expect("pending overlay"),
+                initial_overlay: pg
+                    .local_journal()
+                    .local_overlay_conflicts()
+                    .expect("pending overlay"),
             },
         )
         .expect("apply mismatched self batch");
@@ -9933,7 +10114,8 @@ fn self_apply_with_mismatched_local_prefix_keeps_later_unlink_absent() {
 fn self_ack_of_local_create_preserves_later_rename_source_and_destination() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start)
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
         .expect("ack initial local state");
 
     let file = pg
@@ -9966,7 +10148,10 @@ fn self_ack_of_local_create_preserves_later_rename_source_and_destination() {
     let end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("rename end");
     assert!(pg.local.lookup(ROOT_INO, b"copy-chain.from").is_err());
     assert!(pg.local.lookup(ROOT_INO, b"copy-chain.last").is_ok());
-    let overlay = pg.local_overlay_conflicts().expect("local suffix overlay");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("local suffix overlay");
 
     apply_self_replay(&pg, self_create, start, end, overlay);
 
@@ -9990,7 +10175,8 @@ fn self_ack_of_local_create_preserves_later_rename_source_and_destination() {
 fn self_replay_of_rename_away_keeps_recreated_source_and_unlinked_destination() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start)
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
         .expect("ack initial local state");
 
     let old = pg
@@ -10031,7 +10217,10 @@ fn self_replay_of_rename_away_keeps_recreated_source_and_unlinked_destination() 
     pg.unlink(ROOT_INO, b"PPTC241.TMP")
         .expect("unlink rename destination locally");
     let end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("suffix end");
-    let overlay = pg.local_overlay_conflicts().expect("local suffix overlay");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("local suffix overlay");
 
     apply_self_replay(&pg, published, start, end, overlay);
 
@@ -10064,7 +10253,8 @@ fn pending_replay_of_open_unlink_write_and_close_hides_echoed_rename_destination
 fn assert_local_unlink_hides_echoed_destination(open_handle: bool) {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start)
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
         .expect("ack initial local state");
 
     let file = pg
@@ -10119,7 +10309,10 @@ fn assert_local_unlink_hides_echoed_destination(open_handle: bool) {
             .expect("unlink rename destination locally");
     }
     let end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("suffix end");
-    let overlay = pg.local_overlay_conflicts().expect("local suffix overlay");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("local suffix overlay");
     apply_self_replay(&pg, published, start, end, overlay);
 
     assert!(
@@ -10167,7 +10360,9 @@ fn assert_local_unlink_hides_echoed_destination(open_handle: bool) {
         projected_suffix,
         prefix_end,
         end,
-        pg.local_overlay_conflicts().expect("suffix overlay"),
+        pg.local_journal()
+            .local_overlay_conflicts()
+            .expect("suffix overlay"),
     );
     assert!(
         matches!(
@@ -10200,7 +10395,8 @@ fn assert_local_unlink_hides_echoed_destination(open_handle: bool) {
     );
 
     if !open_handle {
-        pg.persist_flushed_event_seq(end)
+        pg.local_journal()
+            .persist_flushed_event_seq(end)
             .expect("ack local journal");
         pg.local
             .get_attr(file.ino)
@@ -10242,7 +10438,8 @@ fn assert_local_unlink_hides_echoed_destination(open_handle: bool) {
 fn self_replay_uses_local_namespace_events_committed_after_context_capture() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start)
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
         .expect("ack initial local state");
 
     let file = pg
@@ -10262,7 +10459,10 @@ fn self_replay_uses_local_namespace_events_committed_after_context_capture() {
         .expect("read local create events");
     let self_create = RemoteApplyCoordinator::project_local_batch(&create_events).events;
     assert!(!self_create.is_empty(), "create prefix must be publishable");
-    let captured_overlay = pg.local_overlay_conflicts().expect("capture overlay");
+    let captured_overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("capture overlay");
 
     pg.rename_atomic(
         ROOT_INO,
@@ -10306,7 +10506,8 @@ fn self_replay_uses_local_namespace_events_committed_after_context_capture() {
 fn self_replay_rebases_later_published_rename_not_yet_replayed() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start)
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
         .expect("ack initial local state");
 
     let file = pg
@@ -10341,17 +10542,26 @@ fn self_replay_rebases_later_published_rename_not_yet_replayed() {
         start: create_end,
         end,
     };
-    pg.mark_local_event_ranges_published_with_prefix(
-        &[rename_range],
-        Some((2, vec![rename_range])),
-    )
-    .expect("record published rename");
-    let overlay = pg.local_overlay_conflicts().expect("local suffix overlay");
+    pg.local_journal()
+        .mark_local_event_ranges_published_with_prefix(
+            &[rename_range],
+            Some((2, vec![rename_range])),
+        )
+        .expect("record published rename");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("local suffix overlay");
 
-    let progress = pg.unprocessed_local_event_progress().expect("progress");
+    let progress = pg
+        .local_journal()
+        .unprocessed_local_event_progress()
+        .expect("progress");
     RemoteApplyCoordinator::new(&pg.local)
         .with_local_event_overlay_exclusions(
-            pg.local_event_overlay_exclusions().expect("exclusions"),
+            pg.local_journal()
+                .local_event_overlay_exclusions()
+                .expect("exclusions"),
         )
         .with_published_prefixes(progress.published_prefixes)
         .apply_decoded_batches(
@@ -10395,7 +10605,8 @@ fn self_replay_of_published_directory_rename_preserves_local_only_replacement() 
         .create_dir(ROOT_INO, b"X.457", 0, 0, 0o755)
         .expect("create setup directory");
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("acknowledge setup");
 
     let rename_start = setup_end;
@@ -10412,11 +10623,12 @@ fn self_replay_of_published_directory_rename_preserves_local_only_replacement() 
         .read_events_range(rename_start, rename_end)
         .expect("read rename prefix");
     let prefix = RemoteApplyCoordinator::project_local_batch(&prefix_events).events;
-    pg.mark_local_event_ranges_published_with_prefix(
-        &[prefix_range],
-        Some((1, vec![prefix_range])),
-    )
-    .expect("record published rename prefix");
+    pg.local_journal()
+        .mark_local_event_ranges_published_with_prefix(
+            &[prefix_range],
+            Some((1, vec![prefix_range])),
+        )
+        .expect("record published rename prefix");
 
     let draft_start = rename_end;
     let draft = pg
@@ -10434,33 +10646,38 @@ fn self_replay_of_published_directory_rename_preserves_local_only_replacement() 
             .is_empty(),
         "the replacement has no PG batch to restore its name"
     );
-    pg.complete_local_event_ranges(&[LocalEventRange {
-        start: draft_start,
-        end: draft_end,
-    }])
-    .expect("complete local-only draft suffix");
+    pg.local_journal()
+        .complete_local_event_ranges(&[LocalEventRange {
+            start: draft_start,
+            end: draft_end,
+        }])
+        .expect("complete local-only draft suffix");
     assert_eq!(
         pg.flushed_event_seq.load(Ordering::SeqCst),
         setup_end,
         "the older unpublished-to-base prefix must pin the local cursor"
     );
 
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 1,
-            events: prefix,
-            is_self_batch: true,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 0,
-            current_namespace_version: 0,
-            flushed_event_seq: setup_end,
-            next_event_seq: draft_end,
-            initial_overlay: pg.local_overlay_conflicts().expect("local overlay"),
-        },
-    )
-    .expect("replay published rename through production page wrapper");
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 1,
+                events: prefix,
+                is_self_batch: true,
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 0,
+                current_namespace_version: 0,
+                flushed_event_seq: setup_end,
+                next_event_seq: draft_end,
+                initial_overlay: pg
+                    .local_journal()
+                    .local_overlay_conflicts()
+                    .expect("local overlay"),
+            },
+        )
+        .expect("replay published rename through production page wrapper");
 
     assert_eq!(
         pg.local
@@ -10477,7 +10694,8 @@ fn self_replay_of_published_directory_rename_preserves_local_only_replacement() 
         directory.ino
     );
     assert!(
-        pg.unprocessed_local_event_progress()
+        pg.local_journal()
+            .unprocessed_local_event_progress()
             .expect("completed replay progress")
             .local_only_completed
             .is_empty(),
@@ -10493,7 +10711,8 @@ fn self_replay_keeps_local_only_replacement_over_later_unreplayed_rename() {
         .create_dir(ROOT_INO, b"X.457", 0, 0, 0o755)
         .expect("create setup directory");
     let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(setup_end)
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("acknowledge setup");
 
     let first_start = setup_end;
@@ -10510,7 +10729,8 @@ fn self_replay_keeps_local_only_replacement_over_later_unreplayed_rename() {
         .read_events_range(first_start, first_end)
         .expect("read first prefix");
     let first = RemoteApplyCoordinator::project_local_batch(&first_events).events;
-    pg.mark_local_event_ranges_published_with_prefix(&[first_range], Some((1, vec![first_range])))
+    pg.local_journal()
+        .mark_local_event_ranges_published_with_prefix(&[first_range], Some((1, vec![first_range])))
         .expect("record first published prefix");
 
     let rename_start = first_end;
@@ -10522,11 +10742,12 @@ fn self_replay_keeps_local_only_replacement_over_later_unreplayed_rename() {
         start: rename_start,
         end: rename_end,
     };
-    pg.mark_local_event_ranges_published_with_prefix(
-        &[rename_range],
-        Some((2, vec![rename_range])),
-    )
-    .expect("record later published rename prefix");
+    pg.local_journal()
+        .mark_local_event_ranges_published_with_prefix(
+            &[rename_range],
+            Some((2, vec![rename_range])),
+        )
+        .expect("record later published rename prefix");
 
     let draft_start = rename_end;
     let draft = pg
@@ -10534,28 +10755,33 @@ fn self_replay_keeps_local_only_replacement_over_later_unreplayed_rename() {
         .create_file(ROOT_INO, b"X.457", 0, 0, 0o644)
         .expect("create local-only replacement draft");
     let draft_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("draft end");
-    pg.complete_local_event_ranges(&[LocalEventRange {
-        start: draft_start,
-        end: draft_end,
-    }])
-    .expect("complete local-only draft suffix");
+    pg.local_journal()
+        .complete_local_event_ranges(&[LocalEventRange {
+            start: draft_start,
+            end: draft_end,
+        }])
+        .expect("complete local-only draft suffix");
 
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 1,
-            events: first,
-            is_self_batch: true,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 0,
-            current_namespace_version: 0,
-            flushed_event_seq: setup_end,
-            next_event_seq: draft_end,
-            initial_overlay: pg.local_overlay_conflicts().expect("local overlay"),
-        },
-    )
-    .expect("replay first published prefix");
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 1,
+                events: first,
+                is_self_batch: true,
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 0,
+                current_namespace_version: 0,
+                flushed_event_seq: setup_end,
+                next_event_seq: draft_end,
+                initial_overlay: pg
+                    .local_journal()
+                    .local_overlay_conflicts()
+                    .expect("local overlay"),
+            },
+        )
+        .expect("replay first published prefix");
 
     assert_eq!(
         pg.local
@@ -10578,7 +10804,9 @@ fn self_replay_keeps_local_only_replacement_over_later_unreplayed_rename() {
 fn foreign_create_over_local_only_draft(with_self_batch: bool) -> (Ino, Ino) {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start).expect("ack setup");
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
+        .expect("ack setup");
 
     pg.local
         .create_dir(ROOT_INO, b"other", 0, 0, 0o755)
@@ -10593,22 +10821,24 @@ fn foreign_create_over_local_only_draft(with_self_batch: bool) -> (Ino, Ino) {
         .read_events_range(start, published_end)
         .expect("read published prefix");
     let published = RemoteApplyCoordinator::project_local_batch(&published_events).events;
-    pg.mark_local_event_ranges_published_with_prefix(
-        &[published_range],
-        Some((2, vec![published_range])),
-    )
-    .expect("record published prefix that pins the cursor");
+    pg.local_journal()
+        .mark_local_event_ranges_published_with_prefix(
+            &[published_range],
+            Some((2, vec![published_range])),
+        )
+        .expect("record published prefix that pins the cursor");
 
     let draft = pg
         .local
         .create_file(ROOT_INO, b"draft", 0, 0, 0o644)
         .expect("create local-only draft");
     let draft_end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("draft end");
-    pg.complete_local_event_ranges(&[LocalEventRange {
-        start: published_end,
-        end: draft_end,
-    }])
-    .expect("complete local-only draft");
+    pg.local_journal()
+        .complete_local_event_ranges(&[LocalEventRange {
+            start: published_end,
+            end: draft_end,
+        }])
+        .expect("complete local-only draft");
 
     let remote_ino = ROOT_INO + 9_101;
     let mut batches = vec![DecodedReplayBatch {
@@ -10635,18 +10865,22 @@ fn foreign_create_over_local_only_draft(with_self_batch: bool) -> (Ino, Ino) {
             is_self_batch: true,
         });
     }
-    pg.apply_replay_page_atomically(
-        batches,
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 0,
-            current_namespace_version: 0,
-            flushed_event_seq: start,
-            next_event_seq: draft_end,
-            initial_overlay: pg.local_overlay_conflicts().expect("local overlay"),
-        },
-    )
-    .expect("replay page");
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            batches,
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 0,
+                current_namespace_version: 0,
+                flushed_event_seq: start,
+                next_event_seq: draft_end,
+                initial_overlay: pg
+                    .local_journal()
+                    .local_overlay_conflicts()
+                    .expect("local overlay"),
+            },
+        )
+        .expect("replay page");
     let served = pg
         .local
         .lookup(ROOT_INO, b"draft")
@@ -10671,7 +10905,8 @@ fn local_only_draft_wins_over_foreign_create_next_to_self_batch() {
 fn pending_inode_removal_keeps_name_rebound_by_excluded_rename() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start)
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
         .expect("ack initial local state");
 
     let old = create_published_small_file(&pg, ROOT_INO, b"linked.k", 77_301);
@@ -10735,7 +10970,8 @@ fn pending_inode_removal_keeps_name_rebound_by_excluded_rename() {
 fn local_completion_does_not_advance_past_unapplied_published_prefix() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start)
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
         .expect("ack initial local state");
     for name in [
         b"completed-prefix-a".as_slice(),
@@ -10751,16 +10987,19 @@ fn local_completion_does_not_advance_past_unapplied_published_prefix() {
         start: start + 2,
         end: end - 2,
     };
-    pg.mark_local_event_ranges_published_with_prefix(
-        &[published_range],
-        Some((1, vec![published_range])),
-    )
-    .expect("record published but unapplied prefix");
+    pg.local_journal()
+        .mark_local_event_ranges_published_with_prefix(
+            &[published_range],
+            Some((1, vec![published_range])),
+        )
+        .expect("record published but unapplied prefix");
     // Completion spans local-only events around a published interior range.
-    pg.complete_local_event_ranges(&[completed_range])
+    pg.local_journal()
+        .complete_local_event_ranges(&[completed_range])
         .expect("complete local-only work");
     assert_eq!(
-        pg.unprocessed_local_event_progress()
+        pg.local_journal()
+            .unprocessed_local_event_progress()
             .expect("local-only completion progress")
             .local_only_completed,
         vec![LocalEventRange {
@@ -10776,20 +11015,22 @@ fn local_completion_does_not_advance_past_unapplied_published_prefix() {
         "cursor may advance through the local-only prefix, then must stop at the publication"
     );
     assert_eq!(
-        pg.flushed_event_seq_after_completed_ranges_locked(
-            pg.flushed_event_seq.load(Ordering::SeqCst),
-            0,
-        )
-        .expect("cursor before published batch applies"),
+        pg.local_journal()
+            .flushed_event_seq_after_completed_ranges_locked(
+                pg.flushed_event_seq.load(Ordering::SeqCst),
+                0,
+            )
+            .expect("cursor before published batch applies"),
         published_range.start,
         "the unapplied published interval must remain a barrier"
     );
     assert_eq!(
-        pg.flushed_event_seq_after_completed_ranges_locked(
-            pg.flushed_event_seq.load(Ordering::SeqCst),
-            1,
-        )
-        .expect("cursor after published batch applies"),
+        pg.local_journal()
+            .flushed_event_seq_after_completed_ranges_locked(
+                pg.flushed_event_seq.load(Ordering::SeqCst),
+                1,
+            )
+            .expect("cursor after published batch applies"),
         end,
         "the interior interval may advance once its PG version applies"
     );
@@ -10799,7 +11040,8 @@ fn local_completion_does_not_advance_past_unapplied_published_prefix() {
 fn local_only_unlink_does_not_ack_unapplied_published_prefix() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start)
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
         .expect("ack initial local state");
     let file = pg
         .create_file(ROOT_INO, b"published-then-canceled", 0, 0, 0o644)
@@ -10816,11 +11058,12 @@ fn local_only_unlink_does_not_ack_unapplied_published_prefix() {
         start,
         end: published_end,
     };
-    pg.mark_local_event_ranges_published_with_prefix(
-        &[published_range],
-        Some((1, vec![published_range])),
-    )
-    .expect("record published but unapplied prefix");
+    pg.local_journal()
+        .mark_local_event_ranges_published_with_prefix(
+            &[published_range],
+            Some((1, vec![published_range])),
+        )
+        .expect("record published but unapplied prefix");
 
     // This models a canceled pending window after publication, before its self page applies.
     {
@@ -10851,7 +11094,8 @@ fn local_only_unlink_does_not_ack_unapplied_published_prefix() {
 fn self_ack_of_local_create_preserves_later_recreated_name() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start)
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
         .expect("ack initial local state");
 
     let original = pg
@@ -10892,7 +11136,10 @@ fn self_ack_of_local_create_preserves_later_recreated_name() {
         .local
         .get_counter(NEXT_EVENT_SEQ)
         .expect("replacement end");
-    let overlay = pg.local_overlay_conflicts().expect("local suffix overlay");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("local suffix overlay");
 
     apply_self_replay(&pg, self_create, start, end, overlay);
 
@@ -10912,7 +11159,8 @@ fn self_replay_of_unlinked_empty_draft_keeps_remaining_hardlink() {
     // lock name to it, then unlink the original name (SFS-932).
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start)
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
         .expect("ack initial local state");
 
     let draft = pg
@@ -10940,7 +11188,10 @@ fn self_replay_of_unlinked_empty_draft_keeps_remaining_hardlink() {
         "unlinking one of two names must not publish inode removal: {:?}",
         projected.events
     );
-    let overlay = pg.local_overlay_conflicts().expect("local suffix overlay");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("local suffix overlay");
 
     apply_self_replay(&pg, projected.events, start, end, overlay);
 
@@ -10985,14 +11236,19 @@ fn self_replay_of_replaced_file_does_not_journal_unchanged_serving_state() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     create_published_small_file(&pg, ROOT_INO, b"replaced.dat", 77_201);
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    pg.persist_flushed_event_seq(start).expect("ack setup");
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
+        .expect("ack setup");
 
     pg.unlink(ROOT_INO, b"replaced.dat").expect("unlink old");
     create_published_small_file(&pg, ROOT_INO, b"replaced.dat", 77_202);
     let end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event end");
     let events = pg.local.read_events_range(start, end).expect("read events");
     let projected = RemoteApplyCoordinator::project_local_batch(&events);
-    let initial_overlay = pg.local_overlay_conflicts().expect("overlay");
+    let initial_overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay");
     journaled_invalidation_intents(&pg);
 
     apply_self_replay(&pg, projected.events, start, end, initial_overlay);
@@ -11026,7 +11282,10 @@ fn self_replay_still_journals_when_serving_dentry_diverged_from_base() {
             },
         }])
         .expect("simulate stale serving dentry before self replay");
-    let initial_overlay = pg.local_overlay_conflicts().expect("overlay");
+    let initial_overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay");
     journaled_invalidation_intents(&pg);
 
     apply_self_replay(&pg, projected.events, start, end, initial_overlay);
@@ -11066,7 +11325,8 @@ fn restoring_pending_local_state_does_not_journal_the_mounts_own_writes() {
     }
     journaled_invalidation_intents(&pg);
 
-    pg.restore_pending_state_from_local_log()
+    pg.local_journal()
+        .restore_pending_state_from_local_log()
         .expect("restore pending state");
 
     let intents = journaled_invalidation_intents(&pg);
@@ -11093,7 +11353,8 @@ fn restoring_pending_local_state_still_journals_a_real_serving_correction() {
         .expect("regress serving attr");
     journaled_invalidation_intents(&pg);
 
-    pg.restore_pending_state_from_local_log()
+    pg.local_journal()
+        .restore_pending_state_from_local_log()
         .expect("restore pending state");
 
     assert_eq!(pg.get_attr(file.ino).expect("attr").size, 64);
@@ -11114,18 +11375,19 @@ fn foreign_page(batch_version: i64, events: Vec<MetaEvent>) -> Vec<DecodedReplay
 
 fn replay_foreign_page(pg: &PgMetaEngine, batch_version: i64, events: Vec<MetaEvent>) {
     let next_event_seq = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    pg.apply_replay_page_atomically(
-        foreign_page(batch_version, events),
-        None,
-        RemoteReplayApplyContext {
-            last_seq: batch_version - 1,
-            current_namespace_version: batch_version - 1,
-            flushed_event_seq: next_event_seq,
-            next_event_seq,
-            initial_overlay: OverlayConflictSets::default(),
-        },
-    )
-    .unwrap();
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            foreign_page(batch_version, events),
+            None,
+            RemoteReplayApplyContext {
+                last_seq: batch_version - 1,
+                current_namespace_version: batch_version - 1,
+                flushed_event_seq: next_event_seq,
+                next_event_seq,
+                initial_overlay: OverlayConflictSets::default(),
+            },
+        )
+        .unwrap();
 }
 
 fn create_dir_events(ino: Ino, parent: Ino, name: &[u8]) -> Vec<MetaEvent> {
@@ -11342,22 +11604,25 @@ fn self_replay_of_merged_directory_acknowledges_and_keeps_local_subtree() {
         current_namespace_version: last_seq,
         flushed_event_seq: pg.flushed_event_seq.load(Ordering::SeqCst),
         next_event_seq: self_end,
-        initial_overlay: pg.local_overlay_conflicts().unwrap(),
+        initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
     };
-    pg.apply_replay_page_atomically(foreign_page(1, peer_a), None, context(0, &pg))
+    pg.local_journal()
+        .apply_replay_page_atomically(foreign_page(1, peer_a), None, context(0, &pg))
         .unwrap();
     assert_eq!(
         pg.lookup(ROOT_INO, b"shared").unwrap().ino,
         alias.ino,
         "unpublished local authority keeps serving its own directory"
     );
-    pg.mark_local_event_ranges_published(&[LocalEventRange {
-        start: event_start,
-        end: self_end,
-    }])
-    .unwrap();
+    pg.local_journal()
+        .mark_local_event_ranges_published(&[LocalEventRange {
+            start: event_start,
+            end: self_end,
+        }])
+        .unwrap();
 
     let outcome = pg
+        .local_journal()
         .apply_replay_page_atomically(
             vec![DecodedReplayBatch {
                 batch_version: 2,
@@ -11483,27 +11748,29 @@ fn deferred_create_shadows_replayed_directory_and_merges_on_self_replay() {
     let self_end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
     let self_events = pg.local.read_events_range(event_start, self_end).unwrap();
     let self_batch = RemoteApplyCoordinator::project_local_batch(&self_events).events;
-    pg.mark_local_event_ranges_published(&[LocalEventRange {
-        start: event_start,
-        end: self_end,
-    }])
-    .unwrap();
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 2,
-            events: self_batch,
-            is_self_batch: true,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 1,
-            current_namespace_version: 1,
-            flushed_event_seq: event_start,
-            next_event_seq: self_end,
-            initial_overlay: pg.local_overlay_conflicts().unwrap(),
-        },
-    )
-    .unwrap();
+    pg.local_journal()
+        .mark_local_event_ranges_published(&[LocalEventRange {
+            start: event_start,
+            end: self_end,
+        }])
+        .unwrap();
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 2,
+                events: self_batch,
+                is_self_batch: true,
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 1,
+                current_namespace_version: 1,
+                flushed_event_seq: event_start,
+                next_event_seq: self_end,
+                initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
+            },
+        )
+        .unwrap();
 
     assert_eq!(pg.lookup(ROOT_INO, b"shared").unwrap().ino, canonical);
     assert!(pg.lookup(canonical, b"from-a").is_ok());
@@ -11605,38 +11872,44 @@ fn pending_restore_preserves_published_content_across_unprocessed_create_gap() {
     let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
     let publication = pg.local.read_events_range(create_end, end).unwrap();
     let projected = RemoteApplyCoordinator::project_local_batch(&publication);
-    pg.mark_local_event_ranges_published_with_prefix(
-        &[LocalEventRange {
-            start: create_end,
-            end,
-        }],
-        Some((
-            12,
-            vec![LocalEventRange {
+    pg.local_journal()
+        .mark_local_event_ranges_published_with_prefix(
+            &[LocalEventRange {
                 start: create_end,
                 end,
             }],
-        )),
-    )
-    .unwrap();
-    pg.restore_pending_state_from_local_log().unwrap();
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 12,
-            events: projected.events,
-            is_self_batch: true,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 11,
-            current_namespace_version: 11,
-            flushed_event_seq: pg.flushed_event_seq.load(Ordering::SeqCst),
-            next_event_seq: end,
-            initial_overlay: pg.local_overlay_conflicts().unwrap(),
-        },
-    )
-    .unwrap();
-    pg.restore_pending_state_from_local_log().unwrap();
+            Some((
+                12,
+                vec![LocalEventRange {
+                    start: create_end,
+                    end,
+                }],
+            )),
+        )
+        .unwrap();
+    pg.local_journal()
+        .restore_pending_state_from_local_log()
+        .unwrap();
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 12,
+                events: projected.events,
+                is_self_batch: true,
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 11,
+                current_namespace_version: 11,
+                flushed_event_seq: pg.flushed_event_seq.load(Ordering::SeqCst),
+                next_event_seq: end,
+                initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
+            },
+        )
+        .unwrap();
+    pg.local_journal()
+        .restore_pending_state_from_local_log()
+        .unwrap();
     let attr = pg.get_attr(file.ino).unwrap();
     assert_eq!(
         (
@@ -11667,7 +11940,9 @@ fn later_complete_foreign_publish_does_not_leave_protected_intermediate_attr() {
         &RemoteApplyCoordinator::project_local_batch(&setup).events,
     )
     .unwrap();
-    pg.persist_flushed_event_seq(setup_end).unwrap();
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
+        .unwrap();
     set_file_state(&pg, file.ino, 237, 3);
     pg.stage_payload_slice(file.ino, 0, &PayloadRef::new_partial(77_107, 237))
         .unwrap();
@@ -11681,55 +11956,60 @@ fn later_complete_foreign_publish_does_not_leave_protected_intermediate_attr() {
     let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
     let publication = pg.local.read_events_range(upload_end, end).unwrap();
     let projected = RemoteApplyCoordinator::project_local_batch(&publication);
-    pg.mark_local_event_ranges_published_with_prefix(
-        &[LocalEventRange {
-            start: setup_end,
-            end: upload_start,
-        }],
-        Some((
-            19,
-            vec![LocalEventRange {
+    pg.local_journal()
+        .mark_local_event_ranges_published_with_prefix(
+            &[LocalEventRange {
                 start: setup_end,
                 end: upload_start,
             }],
-        )),
-    )
-    .unwrap();
-    pg.mark_local_event_ranges_published_with_prefix(
-        &[LocalEventRange {
-            start: upload_end,
-            end,
-        }],
-        Some((
-            20,
-            vec![LocalEventRange {
+            Some((
+                19,
+                vec![LocalEventRange {
+                    start: setup_end,
+                    end: upload_start,
+                }],
+            )),
+        )
+        .unwrap();
+    pg.local_journal()
+        .mark_local_event_ranges_published_with_prefix(
+            &[LocalEventRange {
                 start: upload_end,
                 end,
             }],
-        )),
-    )
-    .unwrap();
+            Some((
+                20,
+                vec![LocalEventRange {
+                    start: upload_end,
+                    end,
+                }],
+            )),
+        )
+        .unwrap();
     let recent = RecentFlush {
         batch_version: 20,
         overlay: projected.overlay,
     };
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 20,
-            events: projected.events,
-            is_self_batch: true,
-        }],
-        Some(&recent),
-        RemoteReplayApplyContext {
-            last_seq: 19,
-            current_namespace_version: 19,
-            flushed_event_seq: pg.flushed_event_seq.load(Ordering::SeqCst),
-            next_event_seq: end,
-            initial_overlay: pg.local_overlay_conflicts().unwrap(),
-        },
-    )
-    .unwrap();
-    pg.restore_pending_state_from_local_log().unwrap();
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 20,
+                events: projected.events,
+                is_self_batch: true,
+            }],
+            Some(&recent),
+            RemoteReplayApplyContext {
+                last_seq: 19,
+                current_namespace_version: 19,
+                flushed_event_seq: pg.flushed_event_seq.load(Ordering::SeqCst),
+                next_event_seq: end,
+                initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
+            },
+        )
+        .unwrap();
+    pg.local_journal()
+        .restore_pending_state_from_local_log()
+        .unwrap();
     let mut updating = pg.get_attr(file.ino).unwrap();
     updating.content_epoch = 2;
     updating.committed_content_epoch = 1;
@@ -11754,30 +12034,33 @@ fn later_complete_foreign_publish_does_not_leave_protected_intermediate_attr() {
             payload_state: PayloadRefState::Published,
         })
         .collect();
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 21,
-            is_self_batch: false,
-            events: vec![
-                MetaEvent::SetAttr { attr: updating },
-                MetaEvent::PublishRegularFileBaseSlices {
-                    ino: file.ino,
-                    chunk_slices: vec![(ChunkId(0), slices)],
-                },
-                MetaEvent::SetAttr { attr: ready },
-            ],
-        }],
-        Some(&recent),
-        RemoteReplayApplyContext {
-            last_seq: 20,
-            current_namespace_version: 20,
-            flushed_event_seq: pg.flushed_event_seq.load(Ordering::SeqCst),
-            next_event_seq: end,
-            initial_overlay: pg.local_overlay_conflicts().unwrap(),
-        },
-    )
-    .unwrap();
-    pg.restore_pending_state_from_local_log().unwrap();
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 21,
+                is_self_batch: false,
+                events: vec![
+                    MetaEvent::SetAttr { attr: updating },
+                    MetaEvent::PublishRegularFileBaseSlices {
+                        ino: file.ino,
+                        chunk_slices: vec![(ChunkId(0), slices)],
+                    },
+                    MetaEvent::SetAttr { attr: ready },
+                ],
+            }],
+            Some(&recent),
+            RemoteReplayApplyContext {
+                last_seq: 20,
+                current_namespace_version: 20,
+                flushed_event_seq: pg.flushed_event_seq.load(Ordering::SeqCst),
+                next_event_seq: end,
+                initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
+            },
+        )
+        .unwrap();
+    pg.local_journal()
+        .restore_pending_state_from_local_log()
+        .unwrap();
     let attr = pg.get_attr(file.ino).unwrap();
     assert_eq!(
         (
@@ -11804,7 +12087,9 @@ fn renamed_empty_draft_stays_out_of_pg_after_local_unlink() {
         .create_dir(ROOT_INO, b"stress.0", 0, 0, 0o755)
         .expect("mkdir stress dir");
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start).expect("ack setup");
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
+        .expect("ack setup");
 
     pg.create_file(dir.ino, b"entry.1", 0, 0, 0o644)
         .expect("create empty draft");
@@ -11826,12 +12111,16 @@ fn renamed_empty_draft_stays_out_of_pg_after_local_unlink() {
         .expect("unlink renamed draft");
     let end = pg.local.get_counter(NEXT_EVENT_SEQ).expect("unlink end");
     // The flusher retires the draft-only unlink window without publishing it.
-    pg.complete_local_event_ranges(&[LocalEventRange {
-        start: rename_end,
-        end,
-    }])
-    .expect("retire local-only unlink");
-    let overlay = pg.local_overlay_conflicts().expect("overlay");
+    pg.local_journal()
+        .complete_local_event_ranges(&[LocalEventRange {
+            start: rename_end,
+            end,
+        }])
+        .expect("retire local-only unlink");
+    let overlay = pg
+        .local_journal()
+        .local_overlay_conflicts()
+        .expect("overlay");
     apply_self_replay(&pg, projected.events, start, end, overlay);
 
     pg.rmdir(ROOT_INO, b"stress.0")
@@ -11846,7 +12135,9 @@ fn empty_draft_renamed_over_published_file_publishes_only_the_removal() {
         .expect("mkdir stress dir");
     let published = create_published_small_file(&pg, dir.ino, b"entry.2", 77_301);
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
-    pg.persist_flushed_event_seq(start).expect("ack setup");
+    pg.local_journal()
+        .persist_flushed_event_seq(start)
+        .expect("ack setup");
 
     pg.create_file(dir.ino, b"entry.1", 0, 0, 0o644)
         .expect("create empty draft");
@@ -11932,7 +12223,7 @@ fn superseded_self_publish_keeps_serving_attr_while_later_publish_is_unreplayed(
     let (_dir, pg) = temp_pg_engine_for_unit();
     let file = create_published_small_file(&pg, ROOT_INO, b"unreplayed-later-publish.bin", 77_320);
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    pg.persist_flushed_event_seq(start).unwrap();
+    pg.local_journal().persist_flushed_event_seq(start).unwrap();
     let mut first_end = 0;
     for (object_id, epoch, size) in [(77_321, 2, 152), (77_322, 3, 304)] {
         set_file_state(&pg, file.ino, size, epoch);
@@ -11962,29 +12253,32 @@ fn superseded_self_publish_keeps_serving_attr_while_later_publish_is_unreplayed(
         start: first_end,
         end,
     };
-    pg.mark_local_event_ranges_published_with_prefix(&[first], Some((20, vec![first])))
+    pg.local_journal()
+        .mark_local_event_ranges_published_with_prefix(&[first], Some((20, vec![first])))
         .unwrap();
-    pg.mark_local_event_ranges_published_with_prefix(&[later], Some((21, vec![later])))
+    pg.local_journal()
+        .mark_local_event_ranges_published_with_prefix(&[later], Some((21, vec![later])))
         .unwrap();
     let batch = RemoteApplyCoordinator::project_local_batch(
         &pg.local.read_events_range(start, first_end).unwrap(),
     );
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 20,
-            events: batch.events,
-            is_self_batch: true,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 19,
-            current_namespace_version: 0,
-            flushed_event_seq: start,
-            next_event_seq: end,
-            initial_overlay: OverlayConflictSets::default(),
-        },
-    )
-    .unwrap();
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 20,
+                events: batch.events,
+                is_self_batch: true,
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 19,
+                current_namespace_version: 0,
+                flushed_event_seq: start,
+                next_event_seq: end,
+                initial_overlay: OverlayConflictSets::default(),
+            },
+        )
+        .unwrap();
     assert_eq!(
         pg.get_attr(file.ino).unwrap(),
         latest_attr,
@@ -11995,42 +12289,44 @@ fn superseded_self_publish_keeps_serving_attr_while_later_publish_is_unreplayed(
     let batch = RemoteApplyCoordinator::project_local_batch(
         &pg.local.read_events_range(first_end, end).unwrap(),
     );
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: 21,
-            events: batch.events,
-            is_self_batch: true,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: 20,
-            current_namespace_version: 0,
-            flushed_event_seq: first_end,
-            next_event_seq: end,
-            initial_overlay: OverlayConflictSets::default(),
-        },
-    )
-    .unwrap();
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 21,
+                events: batch.events,
+                is_self_batch: true,
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 20,
+                current_namespace_version: 0,
+                flushed_event_seq: first_end,
+                next_event_seq: end,
+                initial_overlay: OverlayConflictSets::default(),
+            },
+        )
+        .unwrap();
     assert_eq!(pg.local.get_base_attr(file.ino).unwrap(), Some(latest_attr));
 }
 
 fn replay_self_batch(pg: &PgMetaEngine, version: i64, events: Vec<MetaEvent>, flushed: u64) {
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: version,
-            events,
-            is_self_batch: true,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: version - 1,
-            current_namespace_version: 0,
-            flushed_event_seq: flushed,
-            next_event_seq: pg.local.get_counter(NEXT_EVENT_SEQ).unwrap(),
-            initial_overlay: OverlayConflictSets::default(),
-        },
-    )
-    .unwrap();
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: version,
+                events,
+                is_self_batch: true,
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: version - 1,
+                current_namespace_version: 0,
+                flushed_event_seq: flushed,
+                next_event_seq: pg.local.get_counter(NEXT_EVENT_SEQ).unwrap(),
+                initial_overlay: OverlayConflictSets::default(),
+            },
+        )
+        .unwrap();
 }
 
 #[test]
@@ -12038,7 +12334,7 @@ fn self_publish_without_journal_boundary_preserves_later_local_graph() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let file = create_published_small_file(&pg, ROOT_INO, b"no-boundary-rewrite.bin", 77_340);
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    pg.persist_flushed_event_seq(start).unwrap();
+    pg.local_journal().persist_flushed_event_seq(start).unwrap();
     let mut first_end = 0;
     for object_id in [77_341, 77_342] {
         set_file_state(&pg, file.ino, 152, 2);
@@ -12069,7 +12365,7 @@ fn self_publish_without_journal_boundary_still_applies_its_own_graph() {
         .unwrap();
     let file = create_published_small_file(&pg, ROOT_INO, b"no-boundary-own.bin", 77_343);
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    pg.persist_flushed_event_seq(start).unwrap();
+    pg.local_journal().persist_flushed_event_seq(start).unwrap();
     set_file_state(&pg, file.ino, 152, 2);
     pg.stage_payload_slice(file.ino, 0, &PayloadRef::new_partial(77_344, 152))
         .unwrap();
@@ -12099,7 +12395,7 @@ fn assert_self_publish_stays_out_of_truncated_chunk(new_size: u32) {
         .unwrap();
     let chunk = u64::from(DEFAULT_CHUNK_SIZE);
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    pg.persist_flushed_event_seq(start).unwrap();
+    pg.local_journal().persist_flushed_event_seq(start).unwrap();
     set_file_state(&pg, file.ino, chunk + 4096, 2);
     pg.stage_payload_slice(file.ino, 0, &PayloadRef::new_partial(77_350, 4096))
         .unwrap();
@@ -12214,22 +12510,23 @@ struct ConflictingPublications {
 
 fn replay_conflict_batch(pg: &PgMetaEngine, version: i64, events: &[MetaEvent], is_self: bool) {
     let next_event_seq = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    pg.apply_replay_page_atomically(
-        vec![DecodedReplayBatch {
-            batch_version: version,
-            events: events.to_vec(),
-            is_self_batch: is_self,
-        }],
-        None,
-        RemoteReplayApplyContext {
-            last_seq: version - 1,
-            current_namespace_version: 0,
-            flushed_event_seq: pg.flushed_event_seq.load(Ordering::SeqCst),
-            next_event_seq,
-            initial_overlay: pg.local_overlay_conflicts().unwrap(),
-        },
-    )
-    .unwrap();
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: version,
+                events: events.to_vec(),
+                is_self_batch: is_self,
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: version - 1,
+                current_namespace_version: 0,
+                flushed_event_seq: pg.flushed_event_seq.load(Ordering::SeqCst),
+                next_event_seq,
+                initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
+            },
+        )
+        .unwrap();
 }
 
 /// Returns each client that does not end on the later PostgreSQL publication.
@@ -12250,11 +12547,17 @@ fn conflicting_publication_mismatches(case: ConflictingPublications) -> Vec<Stri
     )
     .events;
     replay_conflict_batch(&first, 10, &seed, true);
-    first.persist_flushed_event_seq(seed_end).unwrap();
+    first
+        .local_journal()
+        .persist_flushed_event_seq(seed_end)
+        .unwrap();
     replay_conflict_batch(&second, 10, &seed, false);
     replay_conflict_batch(&peer, 10, &seed, false);
     let second_start = second.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    second.persist_flushed_event_seq(second_start).unwrap();
+    second
+        .local_journal()
+        .persist_flushed_event_seq(second_start)
+        .unwrap();
 
     let stage_second = || {
         set_file_state(
@@ -12339,6 +12642,7 @@ fn conflicting_publication_mismatches(case: ConflictingPublications) -> Vec<Stri
                 end: second_end,
             };
             second
+                .local_journal()
                 .mark_local_event_ranges_published_with_prefix(
                     &[range],
                     Some((SECOND_VERSION, vec![range])),
@@ -12416,7 +12720,10 @@ const RACED_NAME: &[u8] = b"slot.txt";
 /// replaying the batch hides any other writer's `RACED_NAME` from before its flush.
 fn racing_rename_batch(first: &PgMetaEngine) -> Vec<MetaEvent> {
     let first_start = first.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    first.persist_flushed_event_seq(first_start).unwrap();
+    first
+        .local_journal()
+        .persist_flushed_event_seq(first_start)
+        .unwrap();
     let first_file = first
         .create_file(ROOT_INO, RACED_NAME, 0, 0, 0o644)
         .unwrap();
@@ -12493,7 +12800,10 @@ fn self_replay_announces_a_name_that_foreign_replay_hid() {
         // Different clients allocate inodes from different ranges in production.
         second.next_inode().unwrap();
         let second_start = second.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-        second.persist_flushed_event_seq(second_start).unwrap();
+        second
+            .local_journal()
+            .persist_flushed_event_seq(second_start)
+            .unwrap();
 
         let first_batch = racing_rename_batch(&first);
         let created = create_published_small_file(&second, ROOT_INO, RACED_NAME, 77_411);
@@ -12511,6 +12821,7 @@ fn self_replay_announces_a_name_that_foreign_replay_hid() {
                 end: second_end,
             };
             second
+                .local_journal()
                 .mark_local_event_ranges_published_with_prefix(&[range], Some((21, vec![range])))
                 .unwrap();
         }
@@ -12539,7 +12850,10 @@ fn self_replay_announces_a_hidden_name_restored_by_an_unreplayed_prefix() {
     let (_second_dir, second) = temp_pg_engine_for_unit();
     second.next_inode().unwrap();
     let start = second.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-    second.persist_flushed_event_seq(start).unwrap();
+    second
+        .local_journal()
+        .persist_flushed_event_seq(start)
+        .unwrap();
 
     let first_batch = racing_rename_batch(&first);
     create_published_small_file(&second, ROOT_INO, b"earlier.txt", 77_412);
@@ -12567,6 +12881,7 @@ fn self_replay_announces_a_hidden_name_restored_by_an_unreplayed_prefix() {
         ),
     ] {
         second
+            .local_journal()
             .mark_local_event_ranges_published_with_prefix(&[range], Some((version, vec![range])))
             .unwrap();
     }
@@ -12710,7 +13025,8 @@ fn rename_ordered_after_foreign_unlink_does_not_resurrect_bodyless_inode() {
     let setup_start = a.local.get_counter(NEXT_EVENT_SEQ).expect("setup start");
     let file = create_published_small_file(&a, ROOT_INO, b"file.txt", 77_100);
     let setup_end = a.local.get_counter(NEXT_EVENT_SEQ).expect("setup end");
-    a.persist_flushed_event_seq(setup_end)
+    a.local_journal()
+        .persist_flushed_event_seq(setup_end)
         .expect("ack published setup");
     apply_projected_remote_range(&a, &b, setup_start, setup_end);
     apply_projected_remote_range(&a, &c, setup_start, setup_end);
@@ -12749,11 +13065,12 @@ fn rename_ordered_after_foreign_unlink_does_not_resurrect_bodyless_inode() {
         ]
     };
     apply_decoded_foreign_batches_locked(&c, page(false), None, 1).expect("replica replay");
-    a.mark_local_event_ranges_published(&[LocalEventRange {
-        start: rename_start,
-        end: rename_end,
-    }])
-    .expect("publish rename");
+    a.local_journal()
+        .mark_local_event_ranges_published(&[LocalEventRange {
+            start: rename_start,
+            end: rename_end,
+        }])
+        .expect("publish rename");
     let mut renamer_page = page(true);
     let self_page = renamer_page.split_off(1);
     // The renamer may replay the unlink before its own batch arrives.

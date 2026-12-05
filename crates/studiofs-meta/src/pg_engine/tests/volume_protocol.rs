@@ -788,7 +788,10 @@ fn pending_events_stay_unpublished_while_the_policy_cannot_represent_them() {
     let pending = pg.replication_backlog().pending_ops;
     assert!(pending > 0);
 
-    let batch = pg.claim_pending_batch(true).expect("pending batch");
+    let batch = pg
+        .local_journal()
+        .claim_pending_batch(true)
+        .expect("pending batch");
     let discarded = pg.command_pool_stats().discarded;
     let refused = pg.flush_pending_claimed_batch_with_restore(batch).err();
     assert!(
@@ -815,6 +818,33 @@ fn pending_events_stay_unpublished_while_the_policy_cannot_represent_them() {
     assert_eq!(pg.pg_sync_progress_snapshot().last_sync_error, blocked);
 
     assert_eq!(pg.command_pool_stats().discarded, discarded);
+
+    let active_sessions = "SELECT count(*) FROM client_sessions
+                           WHERE vol = $1 AND lease_expires_at > clock_timestamp()";
+    assert_eq!(
+        sql_i64(
+            schema.dsn(),
+            "WITH expired AS (
+                UPDATE client_sessions SET lease_expires_at = clock_timestamp() - interval '1 second'
+                WHERE vol = $1 AND lease_expires_at > clock_timestamp() RETURNING 1
+             ) SELECT count(*) FROM expired",
+            vol,
+            None,
+        ),
+        Some(1)
+    );
+    let batch = pg
+        .local_journal()
+        .claim_pending_batch(true)
+        .expect("retained batch");
+    assert!(matches!(
+        pg.flush_pending_claimed_batch_with_restore(batch),
+        Err(MetaError::VolumeProtocolRejected(
+            ProtocolRejection::EventNotRepresentable { .. }
+        ))
+    ));
+    assert_eq!(sql_i64(schema.dsn(), active_sessions, vol, None), Some(1));
+    assert_eq!(sql_i64(schema.dsn(), events, vol, None), Some(0));
 
     use crate::trash::MetaVolumeSettings;
     assert!(matches!(
@@ -858,7 +888,10 @@ fn pending_events_stay_unpublished_while_the_policy_cannot_represent_them() {
 
     // Once the policy can carry the encoding again, the retained journal publishes.
     assert_eq!(set_policy(3, &VolumeProtocol::baseline()), Some(3));
-    let batch = pg.claim_pending_batch(true).expect("retained batch");
+    let batch = pg
+        .local_journal()
+        .claim_pending_batch(true)
+        .expect("retained batch");
     pg.flush_pending_claimed_batch_with_restore(batch)
         .expect("publish retained journal");
     assert_eq!(pg.replication_backlog().pending_ops, 0);

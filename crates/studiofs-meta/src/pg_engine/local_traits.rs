@@ -387,7 +387,7 @@ impl MetaPayloadObjects for PgMetaEngine {
             )
         });
         if matches!(result, Ok(ref marked) if !marked.is_empty()) {
-            self.request_pending_flush();
+            self.local_journal().request_pending_flush();
         }
         result
     }
@@ -407,7 +407,7 @@ impl MetaPayloadObjects for PgMetaEngine {
     fn compact_fragmented_regular_file_chunks(&self, max_chunks: usize) -> MetaResult<usize> {
         let result = self.mutate(|local| local.compact_fragmented_regular_file_chunks(max_chunks));
         if matches!(result, Ok(count) if count > 0) {
-            self.request_pending_flush();
+            self.local_journal().request_pending_flush();
         }
         result
     }

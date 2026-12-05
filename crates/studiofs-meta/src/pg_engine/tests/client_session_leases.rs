@@ -12,6 +12,80 @@ use crate::volume_protocol::{FeatureState, VolumeProtocol};
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL instance"]
+fn pg_session_port_returns_persisted_lease_expiry() {
+    use crate::pg_engine::shared_adapter::PgSharedMetadataAdapter;
+    use crate::shared_metadata::{
+        RemoteCallContext, SessionRegistrationRequest, SharedSessionPort,
+    };
+
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    let schema = IsolatedPgSchema::new(&dsn);
+    let dsn = schema.dsn();
+    let volume = PgTestVolume::new(dsn, "session-port-expiry");
+    let vol = volume.volume_id;
+    let timeout = Duration::from_secs(10);
+    let adapter = PgSharedMetadataAdapter::new(
+        Arc::new(PgConnectionPool::new(dsn.to_owned(), timeout, timeout, 1).expect("pool")),
+        timeout,
+    );
+    run_async(async {
+        let (client, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        let _connection = tokio::spawn(connection);
+        client
+            .batch_execute(
+                "CREATE FUNCTION shift_lease_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     NEW.lease_expires_at := NEW.lease_expires_at + interval '1 hour';
+                     RETURN NEW;
+                 END $$;
+                 CREATE TRIGGER shift_lease_expiry BEFORE INSERT OR UPDATE ON client_sessions
+                 FOR EACH ROW EXECUTE FUNCTION shift_lease_expiry();",
+            )
+            .await
+            .expect("shift server expiry away from the client clock");
+        let ctx =
+            RemoteCallContext::with_timeout(timeout, tokio_util::sync::CancellationToken::new());
+        let request = SessionRegistrationRequest {
+            volume_id: vol,
+            session_id: uuid::Uuid::new_v4(),
+            owner: "session-port-test".into(),
+            build: crate::version::CLIENT_RELEASE.into(),
+            capabilities:
+                crate::shared_metadata::replication::sessions::current_session_capabilities(
+                    crate::schema::MetadataBackend::Postgres,
+                ),
+            policy_epoch: 0,
+            ttl: Duration::from_secs(60),
+        };
+        let registered = adapter
+            .register_session(&request, &ctx)
+            .await
+            .expect("register");
+        let stored = read_client_sessions(&client, vol)
+            .await?
+            .pop()
+            .expect("session row");
+        assert_eq!(registered.expires_at, stored.lease_expires_at);
+
+        let renewed = adapter
+            .renew_session(vol, &registered, 0, Duration::from_secs(120), &ctx)
+            .await
+            .expect("renew");
+        let stored = read_client_sessions(&client, vol)
+            .await?
+            .pop()
+            .expect("session row");
+        assert_eq!(renewed.expires_at, stored.lease_expires_at);
+        assert!(renewed.expires_at > registered.expires_at);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL instance"]
 fn client_session_leases_fence_expired_generations_on_live_postgres() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);

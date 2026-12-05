@@ -3,110 +3,11 @@ use super::{
     PgMetaEngine,
 };
 use crate::engine::{MetaError, MetaResult, PgSyncLifecycle};
-use std::cell::Cell;
+pub(super) use crate::shared_metadata::replication::coordinator::retained_lifecycle_due;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tracing::warn;
-
-/// Maximum number of replay pages a startup session may apply while holding
-/// `replication_lock`; a later poll resumes from the durable local cursor.
-const MAX_STARTUP_CATCH_UP_PAGES: usize = 16;
-
-/// Drain bounded replay pages until the local cursor reaches a frozen target.
-///
-/// The continuation callback is checked before each page, so cancellation or
-/// a lifecycle transition stops the session cleanly. A successful page must
-/// advance the local cursor unless it reaches the target; otherwise the
-/// helper returns `MetaError::CatchUpStalled` instead of spinning.
-pub(super) fn drain_startup_catch_up_pages(
-    target_version: i64,
-    mut local_version: impl FnMut() -> i64,
-    mut should_continue: impl FnMut() -> bool,
-    mut pull_page: impl FnMut() -> MetaResult<bool>,
-) -> MetaResult<bool> {
-    if target_version < 0 {
-        return Err(MetaError::Storage(
-            "postgres startup catch-up target must not be negative".to_string(),
-        ));
-    }
-
-    let mut changed = false;
-    let mut pages = 0;
-    let mut current = local_version();
-    while current < target_version {
-        if !should_continue() {
-            return Ok(changed);
-        }
-        if pages >= MAX_STARTUP_CATCH_UP_PAGES {
-            return Err(MetaError::CatchUpBudgetExceeded {
-                local_version: current,
-                target_version,
-                pages,
-            });
-        }
-
-        changed |= pull_page()?;
-        pages += 1;
-        let next = local_version();
-        if next >= target_version {
-            return Ok(changed);
-        }
-        if next <= current {
-            return Err(MetaError::CatchUpStalled {
-                local_version: next,
-                target_version,
-            });
-        }
-        current = next;
-    }
-    Ok(changed)
-}
-
-/// Require a serving snapshot to be imported before refreshing the catch-up target.
-pub(super) fn rebootstrap_startup_target(
-    rebootstrap_error: MetaError,
-    import_snapshot: impl FnOnce() -> MetaResult<bool>,
-    frozen_target: impl FnOnce() -> MetaResult<i64>,
-) -> MetaResult<i64> {
-    if !import_snapshot()? {
-        match &rebootstrap_error {
-            MetaError::RebootstrapRequired {
-                local_version,
-                retained_floor,
-                checkpoint_version,
-                target_version,
-            } => {
-                tracing::warn!(
-                    local_version = *local_version,
-                    retained_floor = *retained_floor,
-                    checkpoint_version = *checkpoint_version,
-                    target_version = *target_version,
-                    "serving snapshot import returned false during rebootstrap; checkpoint may not be newer than local cursor"
-                );
-            }
-            MetaError::ReplayGap {
-                local_version,
-                first_available_version,
-                target_version,
-            } => {
-                tracing::warn!(
-                    local_version = *local_version,
-                    first_available_version = *first_available_version,
-                    target_version = *target_version,
-                    "serving snapshot import returned false during replay-gap recovery"
-                );
-            }
-            _ => {
-                tracing::warn!(
-                    "serving snapshot import returned false during unexpected metadata recovery"
-                );
-            }
-        }
-        return Err(rebootstrap_error);
-    }
-    frozen_target()
-}
 
 impl PgBackgroundWorkers {
     pub(super) fn new() -> Self {
@@ -485,96 +386,24 @@ impl PgMetaEngine {
         source: MetadataSyncSource,
         shutdown: &AtomicBool,
     ) -> MetaResult<bool> {
-        let remote_operation_recorded = Cell::new(false);
-        let result = (|| {
-            self.ensure_remote_format_validated()?;
-            let _guard = self
-                .replication_lock
-                .lock()
-                .map_err(|_| MetaError::Storage("pg replication lock poisoned".to_string()))?;
-            if shutdown.load(Ordering::Acquire)
-                || !matches!(
-                    self.current_pg_sync_lifecycle(),
-                    PgSyncLifecycle::CatchingUp | PgSyncLifecycle::Degraded
-                )
-            {
-                return Ok(false);
-            }
-
-            // Keep target capture, snapshot transfer, and every page pull under
-            // one lock so a concurrent NOTIFY sync cannot clear the target
-            // mid-session. Each PostgreSQL command is bounded by
-            // `command_timeout`, and page draining is bounded by the startup
-            // catch-up page budget.
-            let target_version = match self.frozen_sync_target_version() {
-                Ok(target_version) => target_version,
-                Err(error) => {
-                    remote_operation_recorded.set(true);
-                    return Err(error);
-                }
-            };
-            let pull_page = |target_version| {
-                let result =
-                    self.pull_foreign_events_locked_to_target(None, target_version, Some(shutdown));
-                if result.is_err() {
-                    remote_operation_recorded.set(true);
-                }
-                result
-            };
-            let worker_shutdown = self.background_workers.poll_shutdown_ref();
-            let drain_to_target = |target_version| {
-                drain_startup_catch_up_pages(
-                    target_version,
-                    || self.local_version.load(Ordering::Acquire),
-                    || {
-                        !super::metadata_sync::replay_cancelled(worker_shutdown, Some(shutdown))
-                            && matches!(
-                                self.current_pg_sync_lifecycle(),
-                                PgSyncLifecycle::CatchingUp | PgSyncLifecycle::Degraded
-                            )
-                    },
-                    || pull_page(target_version),
-                )
-            };
-            let changed = match drain_to_target(target_version) {
-                Ok(changed) => changed,
-                Err(
-                    rebootstrap_error @ (MetaError::RebootstrapRequired { .. }
-                    | MetaError::ReplayGap { .. }),
-                ) => {
-                    let result = rebootstrap_startup_target(
-                        rebootstrap_error,
-                        || {
-                            self.pull_snapshot_locked(
-                                super::StartupSnapshotImportMode::PreserveLocalState,
-                            )
-                        },
-                        || self.frozen_sync_target_version(),
-                    );
-                    if result.is_err() {
-                        remote_operation_recorded.set(true);
-                    }
-                    let target_version = result?;
-                    remote_operation_recorded.set(false);
-                    drain_to_target(target_version)?;
-                    true
-                }
-                Err(error) => return Err(error),
-            };
-            Ok(changed)
-        })();
-        let result = if result.is_ok() && self.current_pg_sync_lifecycle() == PgSyncLifecycle::Fatal
-        {
-            Err(MetaError::LifecycleFatal)
-        } else {
-            result
-        };
-        if matches!(result, Err(MetaError::CatchUpStalled { .. })) {
-            self.reset_startup_catch_up_after_stall();
-        }
+        use crate::shared_metadata::replication::coordinator::{StartupReplay, run_startup_replay};
+        let (result, remote_operation_recorded) = run_startup_replay(
+            StartupReplay {
+                replication_lock: &self.replication_lock,
+                local_version: &self.local_version,
+                caller_shutdown: shutdown,
+                worker_shutdown: self.background_workers.poll_shutdown_ref(),
+            },
+            || self.ensure_remote_format_validated(),
+            || self.current_pg_sync_lifecycle(),
+            || self.frozen_sync_target_version(),
+            |target| self.pull_foreign_events_locked_to_target(None, target, Some(shutdown)),
+            || self.pull_snapshot_locked(super::StartupSnapshotImportMode::PreserveLocalState),
+            || self.reset_startup_catch_up_after_stall(),
+        );
         // Fresh-client completion reacquires replication_lock, so record the
         // aggregate session result only after the page-drain lock is released.
-        self.record_metadata_sync_result(source, &result, remote_operation_recorded.get());
+        self.record_metadata_sync_result(source, &result, remote_operation_recorded);
         result
     }
 
@@ -751,73 +580,5 @@ impl PgMetaEngine {
             .map_err(|error| {
                 MetaError::Storage(format!("failed to spawn pg-meta-poll thread: {error}"))
             })
-    }
-}
-
-/// Gate for the poll loop's retained-trash sweep: only a `Live` engine (write
-/// authority) sweeps, and at most once per `interval` since the last attempt.
-/// An attempt counts even if the sweep errors, so failures wait for the next
-/// interval rather than retrying in a loop.
-fn retained_lifecycle_due(
-    state_is_live: bool,
-    last_run: Option<Instant>,
-    now: Instant,
-    interval: Duration,
-) -> bool {
-    state_is_live && last_run.is_none_or(|last| now.saturating_duration_since(last) >= interval)
-}
-
-#[cfg(test)]
-mod retained_lifecycle_gate_tests {
-    use super::retained_lifecycle_due;
-    use std::time::{Duration, Instant};
-
-    const INTERVAL: Duration = Duration::from_secs(60);
-
-    #[test]
-    fn retained_lifecycle_due_is_false_unless_live() {
-        let base = Instant::now();
-        assert!(!retained_lifecycle_due(false, None, base, INTERVAL));
-        assert!(!retained_lifecycle_due(
-            false,
-            Some(base),
-            base + INTERVAL,
-            INTERVAL
-        ));
-    }
-
-    #[test]
-    fn retained_lifecycle_due_runs_when_live_and_never_run() {
-        let base = Instant::now();
-        assert!(retained_lifecycle_due(true, None, base, INTERVAL));
-    }
-
-    #[test]
-    fn retained_lifecycle_due_waits_inside_interval() {
-        let base = Instant::now();
-        assert!(!retained_lifecycle_due(true, Some(base), base, INTERVAL));
-        assert!(!retained_lifecycle_due(
-            true,
-            Some(base),
-            base + Duration::from_secs(59),
-            INTERVAL
-        ));
-    }
-
-    #[test]
-    fn retained_lifecycle_due_runs_at_exact_interval_boundary() {
-        let base = Instant::now();
-        assert!(retained_lifecycle_due(
-            true,
-            Some(base),
-            base + INTERVAL,
-            INTERVAL
-        ));
-        assert!(retained_lifecycle_due(
-            true,
-            Some(base),
-            base + Duration::from_secs(61),
-            INTERVAL
-        ));
     }
 }

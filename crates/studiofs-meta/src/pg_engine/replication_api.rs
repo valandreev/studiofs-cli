@@ -36,14 +36,7 @@ impl MetaReplication for PgMetaEngine {
                 .replication_lock
                 .lock()
                 .map_err(|_| MetaError::Storage("pg replication lock poisoned".to_string()))?;
-            self.ensure_remote_format_validated()?;
-            self.replay_local_upload_ledger()?;
-            let recent_flush = if let Some(batch) = self.claim_pending_batch(true) {
-                self.flush_pending_claimed_batch_with_restore(batch)?
-            } else {
-                None
-            };
-            let _ = self.pull_and_reconcile_foreign_events_locked(recent_flush.as_ref())?;
+            self.flush_local_replication(true)?;
             self.retire_abandoned_uploads_or_warn();
         }
         self.write_checkpoint_with_lease()?;
@@ -55,7 +48,7 @@ impl MetaReplication for PgMetaEngine {
     }
 
     fn request_eager_flush(&self) {
-        self.request_pending_flush();
+        self.local_journal().request_pending_flush();
         self.signal_poll_wakeup();
     }
 
@@ -193,7 +186,10 @@ impl MetaReplication for PgMetaEngine {
     }
 
     fn local_outbound_ack_snapshot(&self) -> Option<LocalOutboundAckSnapshot> {
-        let (_position_guard, pending_state) = self.lock_local_position_and_pending_state().ok()?;
+        let (_position_guard, pending_state) = self
+            .local_journal()
+            .lock_local_position_and_pending_state()
+            .ok()?;
         let (local_event_end, durable_cursor) = self.local.local_outbound_ack_positions().ok()?;
         Some(LocalOutboundAckSnapshot {
             local_event_end,

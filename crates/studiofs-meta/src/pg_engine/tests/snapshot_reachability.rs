@@ -1364,6 +1364,7 @@ fn abandoned_uploaded_objects_retire_only_after_local_publication_is_settled() {
     create_published_small_file(&engine, ROOT_INO, b"retirement-policy-barrier", 77);
     let _replication = engine.replication_lock.lock().expect("lock replication");
     let batch = engine
+        .local_journal()
         .claim_pending_batch(true)
         .expect("claim outbound metadata");
     let recent_flush = engine
@@ -1465,9 +1466,10 @@ fn quiescent_payload_watermark_captures_reserved_through_below_later_handouts() 
         Some(8_192)
     );
     assert_eq!(
-        engine
-            .pending_payload_watermark()
-            .expect("pending watermark"),
+        super::super::inode_allocator::AllocatorRuntime::pending_payload_watermark(
+            &engine.allocator_runtime
+        )
+        .expect("pending watermark"),
         Some((31, 8_192))
     );
     // One capture per engine: another caller's payload store was never checked.
@@ -1507,9 +1509,10 @@ fn reserved_unbegun_payload_id_blocks_the_watermark() {
         None
     );
     assert_eq!(
-        engine
-            .pending_payload_watermark()
-            .expect("pending watermark"),
+        super::super::inode_allocator::AllocatorRuntime::pending_payload_watermark(
+            &engine.allocator_runtime
+        )
+        .expect("pending watermark"),
         None
     );
 }
@@ -1538,9 +1541,10 @@ fn pending_local_upload_ledger_entry_blocks_the_watermark() {
         "an unreplicated begin below the counter must block the watermark"
     );
     assert_eq!(
-        engine
-            .pending_payload_watermark()
-            .expect("pending watermark"),
+        super::super::inode_allocator::AllocatorRuntime::pending_payload_watermark(
+            &engine.allocator_runtime
+        )
+        .expect("pending watermark"),
         None
     );
 }
@@ -1558,9 +1562,10 @@ fn unpublished_payload_watermark_stays_pending_without_stalling_ledger_replay() 
         .replay_local_upload_ledger()
         .expect("watermark publication failure must not fail ledger replay");
     assert_eq!(
-        engine
-            .pending_payload_watermark()
-            .expect("pending watermark"),
+        super::super::inode_allocator::AllocatorRuntime::pending_payload_watermark(
+            &engine.allocator_runtime
+        )
+        .expect("pending watermark"),
         Some((37, 4_096))
     );
 }
@@ -1646,9 +1651,10 @@ fn reported_payload_watermark_bounds_cli_janitor_fences() {
             i64::try_from(reserved_through).expect("counter fits")
         );
         assert_eq!(
-            engine
-                .pending_payload_watermark()
-                .expect("pending watermark"),
+            super::super::inode_allocator::AllocatorRuntime::pending_payload_watermark(
+                &engine.allocator_runtime
+            )
+            .expect("pending watermark"),
             None
         );
         assert_eq!(janitor.prune_object_deletion_fences().expect("prune"), 100);

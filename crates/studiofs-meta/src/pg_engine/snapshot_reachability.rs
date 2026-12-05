@@ -35,7 +35,7 @@ pub const SNAPSHOT_UPLOADED_FRAGMENT_LEASE_SECS: i64 = 60;
 pub(super) const FINISH_UPLOADED_OBJECT_DELETION_SQL: &str = "UPDATE snapshot_payload_upload_objects SET closed_at = COALESCE(closed_at, clock_timestamp()), next_retry_at = NULL, last_error = $5, reconcile_owner = NULL, reconcile_lease_expires_at = NULL WHERE vol = $1 AND object_id = $2 AND reconcile_owner = $3 AND reconcile_fence = $4 AND state = 'delete_pending'";
 
 pub(super) const PAYLOAD_PUBLICATION_FENCED: &str =
-    "snapshot payload publication requires a new object id after deletion has started";
+    crate::shared_metadata::error::PAYLOAD_PUBLICATION_FENCED_MESSAGE;
 
 /// SQL predicate (parameter `$1` = vol): the object-ID column `id`'s counter is
 /// below the acknowledged watermark of its payload namespace
@@ -531,7 +531,9 @@ impl PgMetaEngine {
     /// `replication_lock` through this operation.
     pub(super) fn retire_abandoned_uploads(&self) -> MetaResult<()> {
         let object_ids = {
-            let (_position, _pending) = self.lock_local_position_and_pending_state()?;
+            let (_position, _pending) = self
+                .local_journal()
+                .lock_local_position_and_pending_state()?;
             let tail = self
                 .local
                 .get_counter(crate::schema::counters::NEXT_EVENT_SEQ)?;
@@ -628,43 +630,40 @@ impl PgMetaEngine {
         Ok(())
     }
 
-    /// Stores a captured quiescent watermark; it stays pending until PostgreSQL accepts it.
+    /// Stores a captured quiescent watermark; it stays pending until the shared backend accepts it.
     fn publish_pending_payload_watermark(&self) -> MetaResult<()> {
-        let Some((namespace, through)) = self.pending_payload_watermark()? else {
+        let Some((namespace, through)) =
+            super::inode_allocator::AllocatorRuntime::pending_payload_watermark(
+                &self.allocator_runtime,
+            )?
+        else {
             return Ok(());
         };
-        let payload_namespace = i32::try_from(namespace)
-            .map_err(|_| MetaError::Storage("payload watermark namespace is invalid".to_owned()))?;
-        let acked_through = checked_i64(through, "payload watermark")?;
-        let command_pool = self.command_pool.clone();
+        let adapter = self.shared_adapter();
         let volume_id = self.volume_id;
-        let command_timeout = self.command_timeout;
+        let command_timeout = self.port_deadline_budget();
+        let watermark = crate::shared_metadata::PayloadUploadWatermark {
+            namespace,
+            acked_through: through,
+        };
         self.run_async(async move {
-            Self::with_postgres_client_timeout(
-                command_pool,
+            let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
                 command_timeout,
-                "advance payload upload watermark",
-                move |client| {
-                    Box::pin(async move {
-                        // The row update waits for registrations holding FOR SHARE on it.
-                        client
-                            .execute(
-                                "INSERT INTO snapshot_payload_upload_watermarks (vol, payload_namespace, acked_through) VALUES ($1, $2, $3) ON CONFLICT (vol, payload_namespace) DO UPDATE SET acked_through = GREATEST(snapshot_payload_upload_watermarks.acked_through, EXCLUDED.acked_through), updated_at = now()",
-                                &[&volume_id, &payload_namespace, &acked_through],
-                            )
-                            .await
-                            .map_err(|error| {
-                                Self::classify_pg_error(
-                                    "postgres payload upload watermark advance failed",
-                                    error,
-                                )
-                            })
-                    })
-                },
+                tokio_util::sync::CancellationToken::new(),
+            );
+            crate::shared_metadata::replication::allocator::publish_payload_watermark_via_port(
+                adapter.as_ref(),
+                volume_id,
+                watermark,
+                &ctx,
             )
             .await
+            .map(|_| ())
         })?;
-        self.clear_published_payload_watermark((namespace, through))
+        super::inode_allocator::AllocatorRuntime::clear_published_payload_watermark(
+            &self.allocator_runtime,
+            (namespace, through),
+        )
     }
 
     pub(super) fn load_pg_current_reference_object_ids(&self) -> MetaResult<HashSet<u64>> {
@@ -1707,7 +1706,11 @@ impl UploadedFragmentLedger for PgMetaEngine {
     }
 
     fn report_quiescent_payload_upload_watermark(&self) -> MetaResult<Option<u64>> {
-        let captured = self.capture_quiescent_payload_watermark()?;
+        let captured =
+            super::inode_allocator::AllocatorRuntime::capture_quiescent_payload_watermark(
+                &self.local,
+                &self.allocator_runtime,
+            )?;
         if captured.is_some() {
             self.signal_poll_wakeup();
         }

@@ -411,16 +411,7 @@ where
     MetaError::Storage("postgres metadata version bump requires a current policy stamp".into())
 }
 
-pub(super) fn is_volume_read_policy_rejection(error: &MetaError) -> bool {
-    matches!(
-        error,
-        MetaError::UnsupportedFormatVersion { .. }
-            | MetaError::UpgradeRequired { .. }
-            | MetaError::NeedsMigration { .. }
-            | MetaError::VolumeProtocolRejected(_)
-            | MetaError::RepairRequired(_)
-    )
-}
+pub(super) use crate::shared_metadata::replication::coordinator::is_volume_read_policy_rejection;
 
 /// Verify the read policy at bootstrap or snapshot acquisition.
 pub async fn check_volume_read_policy<C: GenericClient + Sync>(
