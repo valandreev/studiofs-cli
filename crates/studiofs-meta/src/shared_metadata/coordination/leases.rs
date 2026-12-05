@@ -174,9 +174,11 @@ pub enum ExclusiveLeaseAcquireDecision {
     /// Grant the lease with the returned token (monotonically advancing
     /// `fencing_token` on takeover or fresh acquisition).
     Acquired(LeaseToken),
-    /// Another owner currently holds an unexpired lease.
+    /// The lease cannot be granted: another owner holds an unexpired lease, or
+    /// the expired lease's fencing token is exhausted (`i64::MAX`) and must not
+    /// be reissued.
     HeldByOther {
-        /// Current live lease held by another owner.
+        /// Current lease record that blocks the grant.
         current: LeaseToken,
     },
 }
@@ -185,8 +187,10 @@ pub enum ExclusiveLeaseAcquireDecision {
 ///
 /// - If no lease exists, grants `fencing_token = 1`.
 /// - If the existing lease has expired (`expires_at <= now`), grants ownership
-///   to `owner` with `fencing_token = current.fencing_token.saturating_add(1)`
-///   so the expired holder is strictly fenced.
+///   to `owner` with `fencing_token = current.fencing_token + 1` so the expired
+///   holder is strictly fenced. When the token is already `i64::MAX` the grant
+///   fails closed with `HeldByOther` instead of reissuing the retired token;
+///   this is permanent exhaustion, not ordinary contention.
 /// - If the same `owner` already holds the live lease, extends `expires_at`
 ///   while preserving its `fencing_token`.
 /// - If a different owner holds a live lease, returns `HeldByOther`.
