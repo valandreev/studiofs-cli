@@ -14,10 +14,10 @@ After this change, all backend-independent decision logic lives in `crates/studi
 
 - [x] (2026-12-05 17:45Z) Created feature branch `feature/sfs-1038-extract-shared-snapshot-janitor-gc` from `d56168d8`. Audited `pg_engine/*`, `shared_metadata/*`, `janitor.rs`, `snapshot_ports.rs`, `cli/volume_settings.rs`, `cli/umeta.rs`, `cli/snapshot.rs`, `cli/smount.rs`, `cli/mount/session.rs`, `cli/init.rs`. Verified baseline `cargo test -p studiofs-meta --lib shared_metadata` passes (84 passed).
 - [x] (2026-12-05 17:48Z) Wrote initial living ExecPlan at `.agent/execplans/sfs-1038-snapshot-janitor-lifecycle-policies.md`.
-- [ ] Phase 1: Create `crates/studiofs-meta/src/shared_metadata/lifecycle/` (`snapshot_policy.rs`, `janitor_policy.rs`, `trash_authority.rs`, `volume_settings.rs`, `acl.rs`, `crypto.rs`) and backend-neutral ports/factories, plus in-memory unit tests and SQL-free source-scan test.
-- [ ] Phase 2: Delegate `pg_engine/{retained.rs, volume_settings.rs, shared_adapter.rs, acl_projection.rs, snapshot_jobs.rs, snapshot_cleanup.rs, snapshot_policy.rs, snapshot_mount_leases.rs, snapshot_control.rs, janitor.rs}` and generalize `crates/studiofs-meta/src/janitor.rs` over `JanitorRemoteBackend`.
-- [ ] Phase 3: Remove direct SQL and `PgSnapshotBackend` coupling from `crates/studiofs/src/cli/{volume_settings.rs, umeta.rs, snapshot.rs, smount.rs, mount/session.rs, init.rs}`.
-- [ ] Phase 4: Update `docs/architecture/shared-metadata-protocol.md` and `docs/adr/0019-backend-neutral-shared-metadata-protocol.md`, finalize this ExecPlan, and run all formatting, check, clippy, and test gates.
+- [x] (2026-12-05 17:54Z) Phase 1 (`2c92f805`): Created `crates/studiofs-meta/src/shared_metadata/lifecycle/` (`snapshot_policy.rs`, `janitor_policy.rs`, `trash_authority.rs`, `volume_settings.rs`, `acl.rs`, `crypto.rs`) with 20 new unit tests + `lifecycle_modules_contain_no_postgres_or_sql` source scan (`shared_metadata`: 104 passed, clippy clean).
+- [x] (2026-12-05 18:01Z) Phase 2 (`cd32afda`): Delegated `pg_engine/{retained.rs, volume_settings.rs, shared_adapter.rs, acl_projection.rs, snapshot_jobs.rs, snapshot_cleanup.rs, snapshot_policy.rs, snapshot_mount_leases.rs, janitor.rs}` to `shared_metadata::lifecycle`, generalized `JanitorMetadataSession` over `JanitorRemoteBackend` with in-memory test, and added `open_remote_snapshot_backend` / `open_shared_volume_admin_backend` factories in `lib.rs`.
+- [x] (2026-12-05 18:08Z) Phase 3 (`da77e0e3`): Removed direct SQL, `tokio_postgres`, and `PgSnapshotBackend` coupling from `crates/studiofs/src/cli/{volume_settings.rs, umeta.rs, snapshot.rs}`, generalized `SnapshotMountSession::from_meta_engine` via `MetadataConfig::shared_volume_id()`, and reused `lifecycle::crypto` in `cli/init.rs`.
+- [x] (2026-12-05 18:10Z) Phase 4: Updated `docs/architecture/shared-metadata-protocol.md`, ADR 0019 Section 10, and this ExecPlan; ran all formatting, check, clippy, and focused test gates.
 
 ## Surprises & Discoveries
 
@@ -43,7 +43,11 @@ After this change, all backend-independent decision logic lives in `crates/studi
 
 ## Outcomes & Retrospective
 
-(To be completed at the end of Phase 4.)
+All four phases are complete. Backend-independent Snapshot v2 catalog/job/cleanup/retention/policy/reachability policies, Janitor/GC eligibility/watermark/deletion-fence pruning policies, recoverable trash authority CAS/expiry/receipt-removal/seeding policies, mutable `VolumeSettings` / `umeta` CAS and admin contracts, ACL projection delta extraction, and redacted crypto key / volume identity policies now live in `crates/studiofs-meta/src/shared_metadata/lifecycle/` with zero `tokio_postgres` or SQL dependencies (enforced by `lifecycle_modules_contain_no_postgres_or_sql`).
+
+`JanitorMetadataSession` is generalized over `Box<dyn JanitorRemoteBackend>` (verified with an in-memory backend unit test), `cli/snapshot.rs` uses `studiofs_meta::open_remote_snapshot_backend` without opening live local `redb`, `cli/volume_settings.rs` and `cli/umeta.rs` have zero direct SQL or `tokio_postgres` imports, and PostgreSQL retains all SQL queries, schema, triggers, and advisory locks inside `pg_engine` with zero persisted format or schema changes.
+
+Environment-gated note: `.env` and a live PostgreSQL service are not present in this worktree, so `#[ignore]` PostgreSQL integration tests were not executed and remain environment-gated. Full PG adapter separation (`SFS-1039`) remains cleanly scoped for the next issue.
 
 ## Context and Orientation
 
