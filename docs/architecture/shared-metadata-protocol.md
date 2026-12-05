@@ -351,3 +351,7 @@ primitives (declared via `SharedBackendProfile`):
    perform a mandatory safety poll refresh. If a backend omits this primitive,
    `SharedBackendProfile::require(ChangeNotification, ...)` fails closed and
    callers fall back explicitly to bounded polling.
+
+SFS-1040 measured these primitives against pinned Kvrocks, Redis OSS and
+Valkey servers. The verdict, the matrix and the resulting design rules are in
+`docs/architecture/redis-compatible-backend-feasibility.md`.

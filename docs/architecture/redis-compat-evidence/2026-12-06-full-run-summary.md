@@ -1,0 +1,278 @@
+# SFS-1040 harness run 20261205T235132Z-atomicity+durability+limits+pubsub_streams+script_isolation+server_semantics+smoke
+
+Docker: 29.8.2 linux/arm64
+
+| Requirement | Server | Profile | Status | Observed |
+| --- | --- | --- | --- | --- |
+| R1.1 | kvrocks | sync | INFO | EXEC with runtime WRONGTYPE: GET a=b'1', GET b=b'2'; SET a/SET b applied despite error=True (no rollback) |
+| R1.2 | kvrocks | sync | INFO | queue-time arity error on SET; EXEC -> error(EXECABORT Transaction discarded); GET a=None; nothing applied=True |
+| R1.3 | kvrocks | sync | PASS | WATCH conflict: EXEC -> None; final value=b'from-b'; A's write absent=True |
+| R1.4 | kvrocks | sync | LIMIT | Lua runtime error after SET: reply=error(ERR running script (call to f_d8743b48b5b007d57422e33db8277beaf1cdb974): @user_script:1: Invalid argument: WRONGTYPE Operation against a key holding the wrong kind of value), x persisted=True, y persisted=False; error_reply after SET: reply=error(fenced), x persisted=True (no rollback; scripts must validate before writing) |
+| R1.5a | kvrocks | sync | PASS | success publication reply=[b'ok', 1]; checks={'reply ok,1': True, 'head=1': True, 'stream ids': True, 'stream payloads': True, 'receipt->1': True, 'reachable': True, 'watermark=1': True} |
+| R1.5b | kvrocks | sync | PASS | bad format_version: refused=True zero_writes=True (error(FENCED format_version)); write requirement > client caps: refused=True zero_writes=True (error(FENCED write_requirement)); bad publication_epoch: refused=True zero_writes=True (error(FENCED publication_epoch)); wrong fencing token: refused=True zero_writes=True (error(FENCED fencing_token)); expired lease: refused=True zero_writes=True (error(FENCED lease_expired)); referenced object pending delete: refused=True zero_writes=True (error(FENCED delete_pending)) |
+| R1.5c | kvrocks | sync | PASS | first=[b'ok', 1]; duplicate receipt=[b'duplicate', 1]; zero new writes=True |
+| R1.5d | kvrocks | sync | PASS | 259 binary events (all 0x00..0xff single bytes, full 256-byte sequences, zero-padded); round-trip exact=True; ids 1-1..1-259=True; mismatches=[] |
+| R1.6 | kvrocks | sync | FAIL | 2 threads x 300 publications in 1.09s; ok replies=593/600; head=b'590'; receipts=584; XLEN=1166; errors=7; checks={'no errors': True, 'all publications ok': False, 'head==600': False, 'versions dense 1..600': False, 'stream XLEN==1200': False, 'stream ids unique': True, 'stream version set 1..600': False, 'receipts==600': False, 'reachable==600': False} |
+| R1.7a | kvrocks | sync | PASS | EVAL over 2000 declared KEYS: reply=2000 in 1.098s; last key=b'v' |
+| R1.7b | kvrocks | sync | PASS | 8 MiB ARGV -> SET+STRLEN reply=8388608 in 0.018s; 64 MiB ARGV -> SET+STRLEN reply=67108864 in 0.156s; proto-max-bulk-len=[b'proto-max-bulk-len', b'536870912'] |
+| R1.7c | kvrocks | sync | INFO | pre-kill EVALSHA=b'loaded-ok'; after kill9+restart EVALSHA still returns loaded-ok (script cache survived) |
+| R1.7d | kvrocks | sync | PASS | FUNCTION LOAD ok; pre-kill FCALL=b'fn-ok'; after kill9+restart FCALL=b'fn-ok'; FUNCTION LIST=[[b'library_name', b'sfslib']] |
+| R1.7e | kvrocks | sync | INFO | second client PING answered 'PONG' after 0.0s while EVAL was still running (no BUSY); SCRIPT KILL -> error(ERR Unknown SCRIPT subcommand or wrong number of arguments); EVAL -> 19435585 |
+| R1.1 | redis | aof-always | INFO | EXEC with runtime WRONGTYPE: GET a=b'1', GET b=b'2'; SET a/SET b applied despite error=True (no rollback) |
+| R1.2 | redis | aof-always | INFO | queue-time arity error on SET; EXEC -> error(EXECABORT Transaction discarded because of previous errors.); GET a=None; nothing applied=True |
+| R1.3 | redis | aof-always | PASS | WATCH conflict: EXEC -> None; final value=b'from-b'; A's write absent=True |
+| R1.4 | redis | aof-always | LIMIT | Lua runtime error after SET: reply=error(WRONGTYPE Operation against a key holding the wrong kind of value script: d8743b48b5b007d57422e33db8277beaf1cdb974, on @user_script:1.), x persisted=True, y persisted=False; error_reply after SET: reply=error(ERR fenced), x persisted=True (no rollback; scripts must validate before writing) |
+| R1.5a | redis | aof-always | PASS | success publication reply=[b'ok', 1]; checks={'reply ok,1': True, 'head=1': True, 'stream ids': True, 'stream payloads': True, 'receipt->1': True, 'reachable': True, 'watermark=1': True} |
+| R1.5b | redis | aof-always | PASS | bad format_version: refused=True zero_writes=True (error(FENCED format_version)); write requirement > client caps: refused=True zero_writes=True (error(FENCED write_requirement)); bad publication_epoch: refused=True zero_writes=True (error(FENCED publication_epoch)); wrong fencing token: refused=True zero_writes=True (error(FENCED fencing_token)); expired lease: refused=True zero_writes=True (error(FENCED lease_expired)); referenced object pending delete: refused=True zero_writes=True (error(FENCED delete_pending)) |
+| R1.5c | redis | aof-always | PASS | first=[b'ok', 1]; duplicate receipt=[b'duplicate', 1]; zero new writes=True |
+| R1.5d | redis | aof-always | PASS | 259 binary events (all 0x00..0xff single bytes, full 256-byte sequences, zero-padded); round-trip exact=True; ids 1-1..1-259=True; mismatches=[] |
+| R1.6 | redis | aof-always | PASS | 2 threads x 300 publications in 0.32s; ok replies=600/600; head=b'600'; receipts=600; XLEN=1200; errors=0; checks={'no errors': True, 'all publications ok': True, 'head==600': True, 'versions dense 1..600': True, 'stream XLEN==1200': True, 'stream ids unique': True, 'stream version set 1..600': True, 'receipts==600': True, 'reachable==600': True} |
+| R1.7a | redis | aof-always | PASS | EVAL over 2000 declared KEYS: reply=2000 in 0.003s; last key=b'v' |
+| R1.7b | redis | aof-always | PASS | 8 MiB ARGV -> SET+STRLEN reply=8388608 in 0.017s; 64 MiB ARGV -> SET+STRLEN reply=67108864 in 0.12s; proto-max-bulk-len=[b'proto-max-bulk-len', b'536870912'] |
+| R1.7c | redis | aof-always | INFO | pre-kill EVALSHA=b'loaded-ok'; after kill9+restart EVALSHA -> error(NOSCRIPT No matching script. Please use EVAL.) (script cache not durable) |
+| R1.7d | redis | aof-always | PASS | FUNCTION LOAD ok; pre-kill FCALL=b'fn-ok'; after kill9+restart FCALL=b'fn-ok'; FUNCTION LIST=[[b'library_name', b'sfslib', b'engine', b'LUA', b'functions', [[b'name', b'sfs_fn', b'description', None, b'flags', []]]]] |
+| R1.7e | redis | aof-always | INFO | second client PING during 8s read-only EVAL got error(BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.) after 5.002s; SCRIPT KILL -> 'OK'; EVAL -> error(ERR Script killed by user with SCRIPT KILL... script: 8b52e093924691dd269bb9234a0b42785f3d0d10, on @user_script:10.) |
+| R1.1 | valkey | aof-always | INFO | EXEC with runtime WRONGTYPE: GET a=b'1', GET b=b'2'; SET a/SET b applied despite error=True (no rollback) |
+| R1.2 | valkey | aof-always | INFO | queue-time arity error on SET; EXEC -> error(EXECABORT Transaction discarded because of previous errors.); GET a=None; nothing applied=True |
+| R1.3 | valkey | aof-always | PASS | WATCH conflict: EXEC -> None; final value=b'from-b'; A's write absent=True |
+| R1.4 | valkey | aof-always | LIMIT | Lua runtime error after SET: reply=error(WRONGTYPE Operation against a key holding the wrong kind of value script: d8743b48b5b007d57422e33db8277beaf1cdb974, on @user_script:1.), x persisted=True, y persisted=False; error_reply after SET: reply=error(ERR fenced), x persisted=True (no rollback; scripts must validate before writing) |
+| R1.5a | valkey | aof-always | PASS | success publication reply=[b'ok', 1]; checks={'reply ok,1': True, 'head=1': True, 'stream ids': True, 'stream payloads': True, 'receipt->1': True, 'reachable': True, 'watermark=1': True} |
+| R1.5b | valkey | aof-always | PASS | bad format_version: refused=True zero_writes=True (error(FENCED format_version)); write requirement > client caps: refused=True zero_writes=True (error(FENCED write_requirement)); bad publication_epoch: refused=True zero_writes=True (error(FENCED publication_epoch)); wrong fencing token: refused=True zero_writes=True (error(FENCED fencing_token)); expired lease: refused=True zero_writes=True (error(FENCED lease_expired)); referenced object pending delete: refused=True zero_writes=True (error(FENCED delete_pending)) |
+| R1.5c | valkey | aof-always | PASS | first=[b'ok', 1]; duplicate receipt=[b'duplicate', 1]; zero new writes=True |
+| R1.5d | valkey | aof-always | PASS | 259 binary events (all 0x00..0xff single bytes, full 256-byte sequences, zero-padded); round-trip exact=True; ids 1-1..1-259=True; mismatches=[] |
+| R1.6 | valkey | aof-always | PASS | 2 threads x 300 publications in 0.41s; ok replies=600/600; head=b'600'; receipts=600; XLEN=1200; errors=0; checks={'no errors': True, 'all publications ok': True, 'head==600': True, 'versions dense 1..600': True, 'stream XLEN==1200': True, 'stream ids unique': True, 'stream version set 1..600': True, 'receipts==600': True, 'reachable==600': True} |
+| R1.7a | valkey | aof-always | PASS | EVAL over 2000 declared KEYS: reply=2000 in 0.003s; last key=b'v' |
+| R1.7b | valkey | aof-always | PASS | 8 MiB ARGV -> SET+STRLEN reply=8388608 in 0.014s; 64 MiB ARGV -> SET+STRLEN reply=67108864 in 0.098s; proto-max-bulk-len=[b'proto-max-bulk-len', b'536870912'] |
+| R1.7c | valkey | aof-always | INFO | pre-kill EVALSHA=b'loaded-ok'; after kill9+restart EVALSHA -> error(NOSCRIPT No matching script.) (script cache not durable) |
+| R1.7d | valkey | aof-always | PASS | FUNCTION LOAD ok; pre-kill FCALL=b'fn-ok'; after kill9+restart FCALL=b'fn-ok'; FUNCTION LIST=[[b'library_name', b'sfslib', b'engine', b'LUA', b'functions', [[b'name', b'sfs_fn', b'description', None, b'flags', []]]]] |
+| R1.7e | valkey | aof-always | INFO | second client PING during 8s read-only EVAL got error(BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.) after 5.005s; SCRIPT KILL -> 'OK'; EVAL -> error(ERR Script killed by user with SCRIPT KILL. script: 8b52e093924691dd269bb9234a0b42785f3d0d10, on @user_script:10.) |
+| R2.1 | kvrocks | sync | PASS | lost ACKed batches 0/1000 over 5 SIGKILL-after-last-ACK rounds; per-round lost=[0, 0, 0, 0, 0]; torn rounds=0; rounds with events beyond head=0 |
+| R2.2 | kvrocks | sync | INFO | fsync-family syscalls=1501 over 300 ACKed single-batch writes (5.00 per write); counts={'fsync': 0, 'fdatasync': 1501, 'sync_file_range': 0}; attach=cap-add SYS_PTRACE |
+| R2.1 | kvrocks | nosync | PASS | lost ACKed batches 0/1000 over 5 SIGKILL-after-last-ACK rounds; per-round lost=[0, 0, 0, 0, 0]; torn rounds=0; rounds with events beyond head=0 |
+| R2.2 | kvrocks | nosync | INFO | fsync-family syscalls=0 over 300 ACKed single-batch writes (0.00 per write); counts={'fsync': 0, 'fdatasync': 0, 'sync_file_range': 0}; attach=cap-add SYS_PTRACE |
+| R2.1 | redis | aof-always | PASS | lost ACKed batches 0/1000 over 5 SIGKILL-after-last-ACK rounds; per-round lost=[0, 0, 0, 0, 0]; torn rounds=0; rounds with events beyond head=0 |
+| R2.2 | redis | aof-always | INFO | fsync-family syscalls=300 over 300 ACKed single-batch writes (1.00 per write); counts={'fsync': 0, 'fdatasync': 300, 'sync_file_range': 0}; attach=cap-add SYS_PTRACE |
+| R2.1 | redis | aof-everysec | PASS | lost ACKed batches 0/1000 over 5 SIGKILL-after-last-ACK rounds; per-round lost=[0, 0, 0, 0, 0]; torn rounds=0; rounds with events beyond head=0 |
+| R2.2 | redis | aof-everysec | INFO | fsync-family syscalls=2 over 300 ACKed single-batch writes (0.01 per write); counts={'fsync': 0, 'fdatasync': 2, 'sync_file_range': 0}; attach=cap-add SYS_PTRACE |
+| R2.1 | redis | volatile | FAIL | lost ACKed batches 1000/1000 over 5 SIGKILL-after-last-ACK rounds; per-round lost=[200, 200, 200, 200, 200]; torn rounds=0; rounds with events beyond head=0 |
+| R2.2 | redis | volatile | INFO | fsync-family syscalls=0 over 300 ACKed single-batch writes (0.00 per write); counts={'fsync': 0, 'fdatasync': 0, 'sync_file_range': 0}; attach=cap-add SYS_PTRACE |
+| R2.1 | valkey | aof-always | PASS | lost ACKed batches 0/1000 over 5 SIGKILL-after-last-ACK rounds; per-round lost=[0, 0, 0, 0, 0]; torn rounds=0; rounds with events beyond head=0 |
+| R2.2 | valkey | aof-always | INFO | fsync-family syscalls=300 over 300 ACKed single-batch writes (1.00 per write); counts={'fsync': 0, 'fdatasync': 300, 'sync_file_range': 0}; attach=cap-add SYS_PTRACE |
+| R2.1 | valkey | aof-everysec | PASS | lost ACKed batches 0/1000 over 5 SIGKILL-after-last-ACK rounds; per-round lost=[0, 0, 0, 0, 0]; torn rounds=0; rounds with events beyond head=0 |
+| R2.2 | valkey | aof-everysec | INFO | fsync-family syscalls=2 over 300 ACKed single-batch writes (0.01 per write); counts={'fsync': 0, 'fdatasync': 2, 'sync_file_range': 0}; attach=cap-add SYS_PTRACE |
+| R2.1 | valkey | volatile | FAIL | lost ACKed batches 1000/1000 over 5 SIGKILL-after-last-ACK rounds; per-round lost=[200, 200, 200, 200, 200]; torn rounds=0; rounds with events beyond head=0 |
+| R2.2 | valkey | volatile | INFO | fsync-family syscalls=0 over 300 ACKed single-batch writes (0.00 per write); counts={'fsync': 0, 'fdatasync': 0, 'sync_file_range': 0}; attach=cap-add SYS_PTRACE |
+| R2.3 | kvrocks | sync | FAIL | trial 1 in flight (busy observed): head=0 keys=149 PARTIAL/RESTART-FAIL; trial 2 in flight (busy observed): head=0 keys=520 PARTIAL/RESTART-FAIL; trial 3 in flight (busy observed): head=0 keys=186 PARTIAL/RESTART-FAIL |
+| R2.4 | kvrocks | sync | PASS | exactly-once in 10/10; first attempt applied before crash=10, not applied (reply and request lost)=0; retry outcomes duplicate=10, ok=0 |
+| R2.3 | redis | aof-always | PASS | trial 1 after reply: head=1 keys=20000 atomic; trial 2 after reply: head=1 keys=20000 atomic; trial 3 after reply: head=1 keys=20000 atomic |
+| R2.4 | redis | aof-always | PASS | exactly-once in 10/10; first attempt applied before crash=10, not applied (reply and request lost)=0; retry outcomes duplicate=10, ok=0 |
+| R2.3 | valkey | aof-always | PASS | trial 1 after reply: head=1 keys=20000 atomic; trial 2 after reply: head=1 keys=20000 atomic; trial 3 after reply: head=1 keys=20000 atomic |
+| R2.4 | valkey | aof-always | PASS | exactly-once in 10/10; first attempt applied before crash=10, not applied (reply and request lost)=0; retry outcomes duplicate=10, ok=0 |
+| R8.1 | kvrocks | sync | INFO | proto-max-bulk-len = 536870912; bulk/proto-named params: {'proto-max-bulk-len': '536870912', 'tls-protocols': ''} |
+| R8.6 | kvrocks | sync | UNSUPPORTED | CONFIG GET maxmemory-policy -> empty reply (parameter not exposed); CONFIG GET maxmemory -> empty reply (parameter not exposed); adapter cannot verify noeviction through CONFIG GET |
+| R8.2 | kvrocks | sync | PASS | 1 MiB single key: SET 0.00s (max PING 0.3 ms, 1 pings), GET 0.00s (max PING 0.2 ms), sha256 match |
+| R8.2 | kvrocks | sync | PASS | 16 MiB single key: SET 0.02s (max PING 0.3 ms, 3 pings), GET 0.01s (max PING 0.3 ms), sha256 match |
+| R8.2 | kvrocks | sync | PASS | 64 MiB single key: SET 0.10s (max PING 1.1 ms, 9 pings), GET 0.03s (max PING 0.4 ms), sha256 match |
+| R8.2 | kvrocks | sync | PASS | 256 MiB single key: SET 0.99s (max PING 22.0 ms, 77 pings), GET 0.40s (max PING 1.1 ms), sha256 match |
+| R8.3 | kvrocks | sync | PASS | 64 MiB as 64 x 1 MiB keys, pipeline 8: SET 0.40s (max PING 4.8 ms, 32 pings), GET 0.06s (max PING 1.1 ms), reassembly sha256 match |
+| R8.3 | kvrocks | sync | PASS | 256 MiB as 256 x 1 MiB keys, pipeline 8: SET 1.37s (max PING 8.7 ms, 113 pings), GET 0.27s (max PING 1.0 ms), reassembly sha256 match |
+| R8.1 | redis | aof-always | INFO | proto-max-bulk-len = 536870912; bulk/proto-named params: {'proto-max-bulk-len': '536870912', 'tls-protocols': ''} |
+| R8.6 | redis | aof-always | INFO | maxmemory-policy = noeviction; maxmemory = 0; adapter can read the policy via CONFIG GET |
+| R8.2 | redis | aof-always | PASS | 1 MiB single key: SET 0.00s (max PING 0.3 ms, 1 pings), GET 0.00s (max PING 0.2 ms), sha256 match |
+| R8.2 | redis | aof-always | PASS | 16 MiB single key: SET 0.02s (max PING 6.6 ms, 2 pings), GET 0.01s (max PING 0.3 ms), sha256 match |
+| R8.2 | redis | aof-always | PASS | 64 MiB single key: SET 0.06s (max PING 25.2 ms, 4 pings), GET 0.02s (max PING 1.2 ms), sha256 match |
+| R8.2 | redis | aof-always | PASS | 256 MiB single key: SET 0.24s (max PING 125.5 ms, 11 pings), GET 0.08s (max PING 2.5 ms), sha256 match |
+| R8.3 | redis | aof-always | PASS | 64 MiB as 64 x 1 MiB keys, pipeline 8: SET 0.11s (max PING 4.3 ms, 9 pings), GET 0.04s (max PING 0.6 ms), reassembly sha256 match |
+| R8.3 | redis | aof-always | PASS | 256 MiB as 256 x 1 MiB keys, pipeline 8: SET 0.51s (max PING 22.7 ms, 36 pings), GET 0.18s (max PING 1.4 ms), reassembly sha256 match |
+| R8.1 | valkey | aof-always | INFO | proto-max-bulk-len = 536870912; bulk/proto-named params: {'proto-max-bulk-len': '536870912', 'tls-protocols': ''} |
+| R8.6 | valkey | aof-always | INFO | maxmemory-policy = noeviction; maxmemory = 0; adapter can read the policy via CONFIG GET |
+| R8.2 | valkey | aof-always | PASS | 1 MiB single key: SET 0.00s (max PING 0.2 ms, 1 pings), GET 0.00s (max PING 0.2 ms), sha256 match |
+| R8.2 | valkey | aof-always | PASS | 16 MiB single key: SET 0.01s (max PING 1.8 ms, 2 pings), GET 0.01s (max PING 0.3 ms), sha256 match |
+| R8.2 | valkey | aof-always | PASS | 64 MiB single key: SET 0.04s (max PING 19.9 ms, 3 pings), GET 0.02s (max PING 1.9 ms), sha256 match |
+| R8.2 | valkey | aof-always | PASS | 256 MiB single key: SET 0.17s (max PING 83.1 ms, 8 pings), GET 0.08s (max PING 3.2 ms), sha256 match |
+| R8.3 | valkey | aof-always | PASS | 64 MiB as 64 x 1 MiB keys, pipeline 8: SET 0.20s (max PING 8.1 ms, 14 pings), GET 0.06s (max PING 0.9 ms), reassembly sha256 match |
+| R8.3 | valkey | aof-always | PASS | 256 MiB as 256 x 1 MiB keys, pipeline 8: SET 0.63s (max PING 6.6 ms, 44 pings), GET 0.19s (max PING 1.4 ms), reassembly sha256 match |
+| R8.4 | kvrocks | sync-lowram | PASS | [kvrocks sync-lowram mem=700m] 64 MiB single key: SET 64 MiB ok in 0.08s (max PING 35.2 ms) \| container running \| MemUsage 147.2MiB / 700MiB \| verify: 1 values hash-checked (sampled) |
+| R8.4 | kvrocks | sync-lowram | FAIL | [kvrocks sync-lowram mem=700m] 256 MiB single key: SET 256 MiB failed after 0.20s: ConnectionClosed: server closed connection \| container EXITED (OOMKilled=True, ExitCode=137) \| MemUsage n/a \| verify: skipped: container not running |
+| R8.4 | kvrocks | sync-lowram | PASS | [kvrocks sync-lowram mem=700m] 256 MiB chunked (1 MiB keys): 256 x 1 MiB chunks SET in 0.81s (max PING 100.0 ms) \| container running \| MemUsage 48.79MiB / 700MiB \| verify: 3 values hash-checked (sampled) \| FRESH container: previous one exited, earlier data absent |
+| R8.4 | kvrocks | sync-lowram | PASS | [kvrocks sync-lowram mem=700m] ~1.5 GiB dataset (1 MiB keys): 1536 x 1 MiB chunks SET in 7.11s (max PING 318.6 ms) \| container running \| MemUsage 95.26MiB / 700MiB \| verify: 6 values hash-checked (sampled) |
+| R8.4 | kvrocks | sync-lowram | PASS | [kvrocks sync-lowram mem=512m] 64 MiB single key: SET 64 MiB ok in 0.11s (max PING 53.8 ms) \| container running \| MemUsage 147.5MiB / 512MiB \| verify: 1 values hash-checked (sampled) |
+| R8.4 | kvrocks | sync-lowram | FAIL | [kvrocks sync-lowram mem=512m] 256 MiB single key: SET 256 MiB failed after 0.22s: ConnectionClosed: server closed connection \| container EXITED (OOMKilled=True, ExitCode=137) \| MemUsage n/a \| verify: skipped: container not running |
+| R8.4 | kvrocks | sync-lowram | PASS | [kvrocks sync-lowram mem=512m] 256 MiB chunked (1 MiB keys): 256 x 1 MiB chunks SET in 0.89s (max PING 1.6 ms) \| container running \| MemUsage 50MiB / 512MiB \| verify: 3 values hash-checked (sampled) \| FRESH container: previous one exited, earlier data absent |
+| R8.4 | kvrocks | sync-lowram | PASS | [kvrocks sync-lowram mem=512m] ~1.5 GiB dataset (1 MiB keys): 1536 x 1 MiB chunks SET in 6.25s (max PING 152.9 ms) \| container running \| MemUsage 71.54MiB / 512MiB \| verify: 6 values hash-checked (sampled) |
+| R8.4 | redis | aof-always | PASS | [redis aof-always mem=700m maxmemory=450mb noeviction] 64 MiB single key: SET 64 MiB ok in 0.07s (max PING 36.6 ms) \| container running \| MemUsage 70.05MiB / 700MiB \| verify: 1 values hash-checked (sampled) |
+| R8.4 | redis | aof-always | LIMIT | [redis aof-always mem=700m maxmemory=450mb noeviction] 256 MiB single key: SET 256 MiB failed after 0.14s: RespError: OOM command not allowed when used memory > 'maxmemory'. \| container running \| MemUsage 69.92MiB / 700MiB \| verify: 1 values hash-checked (sampled) |
+| R8.4 | redis | aof-always | PASS | [redis aof-always mem=700m maxmemory=450mb noeviction] 256 MiB chunked (1 MiB keys): 256 x 1 MiB chunks SET in 1.62s (max PING 157.1 ms) \| container running \| MemUsage 357.6MiB / 700MiB \| verify: 4 values hash-checked (sampled) |
+| R8.4 | redis | aof-always | LIMIT | [redis aof-always mem=700m maxmemory=450mb noeviction] ~1.5 GiB dataset (1 MiB keys): 38/1536 x 1 MiB chunks SET in 0.12s before error: RespError: OOM command not allowed when used memory > 'maxmemory'. \| container running \| MemUsage 398.8MiB / 700MiB \| verify: 7 values hash-checked (sampled) |
+| R8.4 | valkey | aof-always | PASS | [valkey aof-always mem=700m maxmemory=450mb noeviction] 64 MiB single key: SET 64 MiB ok in 0.07s (max PING 36.1 ms) \| container running \| MemUsage 70.23MiB / 700MiB \| verify: 1 values hash-checked (sampled) |
+| R8.4 | valkey | aof-always | LIMIT | [valkey aof-always mem=700m maxmemory=450mb noeviction] 256 MiB single key: SET 256 MiB failed after 0.12s: RespError: OOM command not allowed when used memory > 'maxmemory'. \| container running \| MemUsage 69.84MiB / 700MiB \| verify: 1 values hash-checked (sampled) |
+| R8.4 | valkey | aof-always | PASS | [valkey aof-always mem=700m maxmemory=450mb noeviction] 256 MiB chunked (1 MiB keys): 256 x 1 MiB chunks SET in 0.71s (max PING 41.4 ms) \| container running \| MemUsage 356.2MiB / 700MiB \| verify: 4 values hash-checked (sampled) |
+| R8.4 | valkey | aof-always | LIMIT | [valkey aof-always mem=700m maxmemory=450mb noeviction] ~1.5 GiB dataset (1 MiB keys): 38/1536 x 1 MiB chunks SET in 0.11s before error: RespError: OOM command not allowed when used memory > 'maxmemory'. \| container running \| MemUsage 397.4MiB / 700MiB \| verify: 7 values hash-checked (sampled) |
+| R8.5 | kvrocks | sync | INFO | [kvrocks sync mem=2g (default block cache)] rocksdb.block_cache_size = 4096 |
+| R8.5 | kvrocks | sync | PASS | [kvrocks sync mem=2g (default block cache)] write 1 GiB (1 MiB keys): 1024 x 1 MiB chunks SET in 3.34s (max PING 57.4 ms) \| container running \| MemUsage 124.7MiB / 2GiB \| verify: 3 values hash-checked (sampled) |
+| R8.5 | kvrocks | sync | PASS | [kvrocks sync mem=2g (default block cache)] read back 1 GiB: read back in 2.20s (max PING 4.9 ms): 1024 values hash-checked (full) \| container running \| MemUsage 1.364GiB / 2GiB \| verify: 3 values hash-checked (sampled) |
+| R8.5 | kvrocks | sync | INFO | [kvrocks sync mem=2g block_cache=512] rocksdb.block_cache_size = 512 |
+| R8.5 | kvrocks | sync | PASS | [kvrocks sync mem=2g block_cache=512] write 1 GiB (1 MiB keys): 1024 x 1 MiB chunks SET in 3.58s (max PING 7.3 ms) \| container running \| MemUsage 131.7MiB / 2GiB \| verify: 3 values hash-checked (sampled) |
+| R8.5 | kvrocks | sync | PASS | [kvrocks sync mem=2g block_cache=512] read back 1 GiB: read back in 1.99s (max PING 6.5 ms): 1024 values hash-checked (full) \| container running \| MemUsage 643.9MiB / 2GiB \| verify: 3 values hash-checked (sampled) |
+| R8.5 | redis | aof-always | PASS | [redis aof-always mem=2g maxmemory=1500mb noeviction] write 1 GiB (1 MiB keys): 1024 x 1 MiB chunks SET in 2.45s (max PING 107.3 ms) \| container running \| MemUsage 1.114GiB / 2GiB \| verify: 3 values hash-checked (sampled) |
+| R8.5 | redis | aof-always | PASS | [redis aof-always mem=2g maxmemory=1500mb noeviction] read back 1 GiB: read back in 1.36s (max PING 4.1 ms): 1024 values hash-checked (full) \| container running \| MemUsage 1.118GiB / 2GiB \| verify: 3 values hash-checked (sampled) |
+| R8.5 | valkey | aof-always | PASS | [valkey aof-always mem=2g maxmemory=1500mb noeviction] write 1 GiB (1 MiB keys): 1024 x 1 MiB chunks SET in 2.53s (max PING 231.9 ms) \| container running \| MemUsage 1.114GiB / 2GiB \| verify: 3 values hash-checked (sampled) |
+| R8.5 | valkey | aof-always | PASS | [valkey aof-always mem=2g maxmemory=1500mb noeviction] read back 1 GiB: read back in 1.33s (max PING 15.6 ms): 1024 values hash-checked (full) \| container running \| MemUsage 1.118GiB / 2GiB \| verify: 3 values hash-checked (sampled) |
+| R7.1 | kvrocks | sync | PASS | 100/100 messages delivered, order and bytes exact=True; PUBLISH receiver counts=[1] |
+| R7.2 | kvrocks | sync | PASS | SET+PUBLISH in one EVAL: script PUBLISH returned 1; subscriber got the message; SET visible from another conn after receipt=True |
+| R7.2 | kvrocks | sync | INFO | script that raises after SET+PUBLISH: EVAL reply='ERR running script (call to f_5f7e34d05c9395dda46f720ffba7142c6b5baac4): @user_script:1: user_script:1: boom'; message delivered=True; key after error=b'v-err' (writes are not rolled back when value is b'v-err') |
+| R7.3 | kvrocks | sync | INFO | 10 messages published while unsubscribed (receivers=[0]); after resubscribe the first message was the sentinel, so missed messages were lost |
+| R7.6 | kvrocks | sync | UNSUPPORTED | CONFIG SET notify-keyspace-events rejected: ERR CONFIG SET 'notify-keyspace-events' error: Unsupported CONFIG parameter: notify-keyspace-events |
+| R7.5 | kvrocks | sync | UNSUPPORTED | CONFIG SET client-output-buffer-limit rejected: ERR CONFIG SET 'client-output-buffer-limit' error: Unsupported CONFIG parameter: client-output-buffer-limit; published 320 x 64 KiB in 0.627s (last receiver count=1); subscriber dropped by server=False; subscriber then read 320 of the 64 KiB messages (+523 wait-probe messages) and saw read timeout 5s (socket still open from the client view) |
+| R7.4 | kvrocks | sync | INFO | SIGKILL: subscriber detection ConnectionClosed after 0.000s (server closed connection) |
+| R7.4 | kvrocks | sync | PASS | after SIGKILL+restart: resubscribe on a new connection, receivers=1, message delivered=True |
+| R7.4 | kvrocks | sync | INFO | SIGTERM: exited after 0.16s, ExitCode=0; subscriber detection ConnectionClosed after 0.000s (server closed connection) |
+| R7.4 | kvrocks | sync | PASS | after SIGTERM+restart: resubscribe on a new connection, receivers=1, message delivered=True |
+| R7.7a | kvrocks | sync | PASS | XRANGE '<v+1>-0'..'<t>-18446744073709551615' matched expected id lists for 6 (after,target] pairs; an end of '20-0' returns 60 of 60 entries (splits batch 20) |
+| R7.7b | kvrocks | sync | PASS | XADD with ids <= last id 50-0 rejected for 3 attempts; XLEN unchanged=True; replies=[('50-0', 'ERR Invalid argument: The ID specified in XADD is equal or smaller than the target stream top item'), ('49-0', 'ERR Invalid argument: The ID specified in XADD is equal or smaller than the target stream top item'), ('1-0', 'ERR Invalid argument: The ID specified in XADD is equal or smaller than the target stream top item')] |
+| R7.7c | kvrocks | sync | PASS | XLEN=150, full XRANGE=150, expected=150 |
+| R7.7d | kvrocks | sync | PASS | XTRIM MINID 20-0 removed 59 (expected 59); repeat removed 0; remaining ids equal versions 20..50 exactly=True (remaining 91) |
+| R7.7e | kvrocks | sync | PASS | XREAD BLOCK 2000 from 50-0: reply [[b'sfs1040:r7:stream', [[b'51-0', [b'payload', b'wake']]]]] 1.7 ms after XADD; reader observed blocked (cmd=xread, no reply yet) before XADD=True |
+| R7.8 | kvrocks | sync | PASS | ZRANGEBYSCORE (after,target] matched for 4 ranges; ZREMRANGEBYSCORE -inf (20 removed 59 (expected 59); remaining ZCARD=91 members match=True |
+| R7.9 | kvrocks | sync | PASS | after SIGKILL+restart: stream XLEN 92 -> 92, zset ZCARD 91 -> 91, XRANGE and ZRANGE digests equal=True |
+| R7.1 | redis | aof-always | PASS | 100/100 messages delivered, order and bytes exact=True; PUBLISH receiver counts=[1] |
+| R7.2 | redis | aof-always | PASS | SET+PUBLISH in one EVAL: script PUBLISH returned 1; subscriber got the message; SET visible from another conn after receipt=True |
+| R7.2 | redis | aof-always | INFO | script that raises after SET+PUBLISH: EVAL reply='ERR user_script:1: boom script: 5f7e34d05c9395dda46f720ffba7142c6b5baac4, on @user_script:1.'; message delivered=True; key after error=b'v-err' (writes are not rolled back when value is b'v-err') |
+| R7.3 | redis | aof-always | INFO | 10 messages published while unsubscribed (receivers=[0]); after resubscribe the first message was the sentinel, so missed messages were lost |
+| R7.6 | redis | aof-always | PASS | keyspace notification delivered: channel=b'__keyspace@0__:sfs1040:r7:ks:key' payload=b'set' |
+| R7.5 | redis | aof-always | PASS | CONFIG SET client-output-buffer-limit accepted; published 101 x 64 KiB in 0.015s (last receiver count=0); subscriber dropped by server=True; subscriber then read 83 of the 64 KiB messages (+0 wait-probe messages) and saw ConnectionClosed after 0.00s |
+| R7.4 | redis | aof-always | INFO | SIGKILL: subscriber detection ConnectionClosed after 0.000s (server closed connection) |
+| R7.4 | redis | aof-always | PASS | after SIGKILL+restart: resubscribe on a new connection, receivers=1, message delivered=True |
+| R7.4 | redis | aof-always | INFO | SIGTERM: exited after 0.16s, ExitCode=0; subscriber detection ConnectionClosed after 0.000s (server closed connection) |
+| R7.4 | redis | aof-always | PASS | after SIGTERM+restart: resubscribe on a new connection, receivers=1, message delivered=True |
+| R7.7a | redis | aof-always | PASS | XRANGE '<v+1>-0'..'<t>-18446744073709551615' matched expected id lists for 6 (after,target] pairs; an end of '20-0' returns 60 of 60 entries (splits batch 20) |
+| R7.7b | redis | aof-always | PASS | XADD with ids <= last id 50-0 rejected for 3 attempts; XLEN unchanged=True; replies=[('50-0', 'ERR The ID specified in XADD is equal or smaller than the target stream top item'), ('49-0', 'ERR The ID specified in XADD is equal or smaller than the target stream top item'), ('1-0', 'ERR The ID specified in XADD is equal or smaller than the target stream top item')] |
+| R7.7c | redis | aof-always | PASS | XLEN=150, full XRANGE=150, expected=150 |
+| R7.7d | redis | aof-always | PASS | XTRIM MINID 20-0 removed 59 (expected 59); repeat removed 0; remaining ids equal versions 20..50 exactly=True (remaining 91) |
+| R7.7e | redis | aof-always | PASS | XREAD BLOCK 2000 from 50-0: reply [[b'sfs1040:r7:stream', [[b'51-0', [b'payload', b'wake']]]]] 1.2 ms after XADD; reader observed blocked (cmd=xread, no reply yet) before XADD=True |
+| R7.8 | redis | aof-always | PASS | ZRANGEBYSCORE (after,target] matched for 4 ranges; ZREMRANGEBYSCORE -inf (20 removed 59 (expected 59); remaining ZCARD=91 members match=True |
+| R7.9 | redis | aof-always | PASS | after SIGKILL+restart: stream XLEN 92 -> 92, zset ZCARD 91 -> 91, XRANGE and ZRANGE digests equal=True |
+| R7.1 | valkey | aof-always | PASS | 100/100 messages delivered, order and bytes exact=True; PUBLISH receiver counts=[1] |
+| R7.2 | valkey | aof-always | PASS | SET+PUBLISH in one EVAL: script PUBLISH returned 1; subscriber got the message; SET visible from another conn after receipt=True |
+| R7.2 | valkey | aof-always | INFO | script that raises after SET+PUBLISH: EVAL reply='ERR user_script:1: boom script: 5f7e34d05c9395dda46f720ffba7142c6b5baac4, on @user_script:1.'; message delivered=True; key after error=b'v-err' (writes are not rolled back when value is b'v-err') |
+| R7.3 | valkey | aof-always | INFO | 10 messages published while unsubscribed (receivers=[0]); after resubscribe the first message was the sentinel, so missed messages were lost |
+| R7.6 | valkey | aof-always | PASS | keyspace notification delivered: channel=b'__keyspace@0__:sfs1040:r7:ks:key' payload=b'set' |
+| R7.5 | valkey | aof-always | PASS | CONFIG SET client-output-buffer-limit accepted; published 101 x 64 KiB in 0.015s (last receiver count=0); subscriber dropped by server=True; subscriber then read 83 of the 64 KiB messages (+0 wait-probe messages) and saw ConnectionClosed after 0.00s |
+| R7.4 | valkey | aof-always | INFO | SIGKILL: subscriber detection ConnectionClosed after 0.000s (server closed connection) |
+| R7.4 | valkey | aof-always | PASS | after SIGKILL+restart: resubscribe on a new connection, receivers=1, message delivered=True |
+| R7.4 | valkey | aof-always | INFO | SIGTERM: exited after 0.15s, ExitCode=0; subscriber detection ConnectionClosed after 0.000s (server closed connection) |
+| R7.4 | valkey | aof-always | PASS | after SIGTERM+restart: resubscribe on a new connection, receivers=1, message delivered=True |
+| R7.7a | valkey | aof-always | PASS | XRANGE '<v+1>-0'..'<t>-18446744073709551615' matched expected id lists for 6 (after,target] pairs; an end of '20-0' returns 60 of 60 entries (splits batch 20) |
+| R7.7b | valkey | aof-always | PASS | XADD with ids <= last id 50-0 rejected for 3 attempts; XLEN unchanged=True; replies=[('50-0', 'ERR The ID specified in XADD is equal or smaller than the target stream top item'), ('49-0', 'ERR The ID specified in XADD is equal or smaller than the target stream top item'), ('1-0', 'ERR The ID specified in XADD is equal or smaller than the target stream top item')] |
+| R7.7c | valkey | aof-always | PASS | XLEN=150, full XRANGE=150, expected=150 |
+| R7.7d | valkey | aof-always | PASS | XTRIM MINID 20-0 removed 59 (expected 59); repeat removed 0; remaining ids equal versions 20..50 exactly=True (remaining 91) |
+| R7.7e | valkey | aof-always | PASS | XREAD BLOCK 2000 from 50-0: reply [[b'sfs1040:r7:stream', [[b'51-0', [b'payload', b'wake']]]]] 7.0 ms after XADD; reader observed blocked (cmd=xread, no reply yet) before XADD=True |
+| R7.8 | valkey | aof-always | PASS | ZRANGEBYSCORE (after,target] matched for 4 ranges; ZREMRANGEBYSCORE -inf (20 removed 59 (expected 59); remaining ZCARD=91 members match=True |
+| R7.9 | valkey | aof-always | PASS | after SIGKILL+restart: stream XLEN 92 -> 92, zset ZCARD 91 -> 91, XRANGE and ZRANGE digests equal=True |
+| R3.1-declared | kvrocks | sync | PASS | 4x500 scripts with declared keys: ok=2000 errors=0 duplicate versions=0 head=2000 XLEN=4000 receipts=2000 |
+| R3.1-undeclared | kvrocks | sync | FAIL | 4x500 scripts with undeclared keys: ok=1742 errors=258 duplicate versions=351 head=1392 XLEN=2492 receipts=1356; first error: ERR running script (call to f_bed05067d9a0b82351248f7d031c3d71283fa119): @user_script:3: Invalid argument: The ID specified in XADD is equal or smaller than the target stream top item |
+| R3.3 | kvrocks | sync | FAIL | another client read the script's uncommitted marker while it ran (dirty read) |
+| R3.3 | kvrocks | sync | FAIL | another client read the script's uncommitted marker while it ran (dirty read) |
+| R3.2 | kvrocks | - | FAIL | 2/2 kills landed mid-script; partial state persisted in 2 (marker present, completion counter absent) |
+| R3.4 | kvrocks | sync | INFO | 1500000-command EXEC polled 1 times at 1 ms: first key visible with last key absent in 0 samples; EXEC reply has 1500001 entries |
+| R3.1-declared | redis | aof-always | PASS | 4x500 scripts with declared keys: ok=2000 errors=0 duplicate versions=0 head=2000 XLEN=4000 receipts=2000 |
+| R3.1-undeclared | redis | aof-always | PASS | 4x500 scripts with undeclared keys: ok=2000 errors=0 duplicate versions=0 head=2000 XLEN=4000 receipts=2000 |
+| R3.3 | redis | aof-always | PASS | other clients blocked while the script ran: RespError('BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.') |
+| R3.3 | redis | aof-always | PASS | other clients blocked while the script ran: RespError('BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.') |
+| R3.2 | redis | - | PASS | 2/2 kills landed mid-script; no partial state survived restart |
+| R3.4 | redis | aof-always | INFO | 1500000-command EXEC polled 1 times at 1 ms: first key visible with last key absent in 0 samples; EXEC reply has 1500001 entries |
+| R3.1-declared | valkey | aof-always | PASS | 4x500 scripts with declared keys: ok=2000 errors=0 duplicate versions=0 head=2000 XLEN=4000 receipts=2000 |
+| R3.1-undeclared | valkey | aof-always | PASS | 4x500 scripts with undeclared keys: ok=2000 errors=0 duplicate versions=0 head=2000 XLEN=4000 receipts=2000 |
+| R3.3 | valkey | aof-always | PASS | other clients blocked while the script ran: RespError('BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.') |
+| R3.3 | valkey | aof-always | PASS | other clients blocked while the script ran: RespError('BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.') |
+| R3.2 | valkey | - | PASS | 2/2 kills landed mid-script; no partial state survived restart |
+| R3.4 | valkey | aof-always | INFO | 1500000-command EXEC polled 1 times at 1 ms: first key visible with last key absent in 0 samples; EXEC reply has 1500001 entries |
+| R4.1 | kvrocks | sync | PASS | EVAL with TIME then SET then return succeeded; SET value matches script TIME=True; script TIME minus client clock midpoint +0.3 ms (EVAL round trip 1.1 ms); TIME outside script minus script TIME +1.1 ms |
+| R4.2 | kvrocks | sync | PASS | tokens A=1 B=2 A=3; takeover 16 ms after A's last expiry (29 acquire attempts); stale renew=0, stale publish=0, stale holder after loss renew=0, publish=0; checks failed: none |
+| R4.8 | kvrocks | sync | PASS | shared A/B granted at gen 0; excl refused with shared present; releases -> gen 2; excl granted, shared/excl refused while held; excl granted 3 ms after shared lease expiry (gen 4); checks failed: none |
+| R4.3 | kvrocks | sync | LIMIT | DBSIZE immediately after 50 persistent SETs = 0; did NOT reach 50 within 5 s |
+| R4.3 | kvrocks | sync | LIMIT | DBSIZE = 0 before expiry (live 252) and 0 after expiry (live 50); stale-by-expiry keys counted: -50 |
+| R4.3 | kvrocks | sync | LIMIT | INFO keyspace db0 = keys=0,expires=0,avg_ttl=0,expired=0 (live expected 50 after expiry; counter matched live count before expiry=False) |
+| R4.3 | kvrocks | sync | PASS | KEYS r43:* returned 0 expired names and 50/50 live persistent keys (value reads not performed) |
+| R4.3 | kvrocks | sync | PASS | SCAN MATCH r43:* returned 0 expired names and 50/50 live persistent keys over full cursor walk |
+| R4.3 | kvrocks | sync | PASS | EXISTS r43:k = 0 after expiry |
+| R4.3 | kvrocks | sync | PASS | TTL r43:k = -2; PTTL r43:k = -2 (expected -2 for both) |
+| R4.3 | kvrocks | sync | PASS | EVAL redis.call('GET') on r43:k returned None |
+| R4.3 | kvrocks | sync | PASS | GET r43:k = None; GET r43:bulk:0 = None |
+| R4.4 | kvrocks | sync | PASS | 10/10 keys expired after PEXPIRE 1000; observed-minus-1000 ms: min 1.5, median 5.5, max 10.1; expired before 1000 ms: 0 |
+| R4.5 | kvrocks | sync | INFO | SELECT 0 -> 'OK' |
+| R4.5 | kvrocks | sync | INFO | SELECT 1 -> 'OK' |
+| R4.5 | kvrocks | sync | INFO | SELECT 15 -> 'OK' |
+| R4.5 | kvrocks | sync | FAIL | SELECT 1 accepted; after SET in db1 and SET in db0, db0 GET=b'db1' and db1 GET=b'db1'; isolated=False |
+| R4.5 | kvrocks | sync | INFO | admin NAMESPACE ADD ns1 tok1 -> 'OK' |
+| R4.5 | kvrocks | sync | PASS | AUTH tok1 SET/GET own=b'nsval'; ns GET of admin key=None; admin GET of ns key=None; admin GET of admin key='adminval' |
+| R4.6 | kvrocks | sync | INFO | admin CONFIG GET rocksdb.write_options.sync -> ['rocksdb.write_options.sync', 'yes'] |
+| R4.6 | kvrocks | sync | LIMIT | namespace user CONFIG GET rocksdb.write_options.sync denied: ERR admin permission required to perform the command |
+| R4.6 | kvrocks | sync | INFO | namespace user INFO readable (5633 bytes) |
+| R4.6 | kvrocks | sync | INFO | namespace user NAMESPACE GET ns1 -> error 'ERR admin permission required to perform the command' |
+| R4.7 | kvrocks | sync | UNSUPPORTED | WAITAOF 1 0 1000 -> error 'ERR unknown command `WAITAOF`, with args beginning with: `1`, `0`, `1000`' |
+| R4.1 | redis | aof-always | PASS | EVAL with TIME then SET then return succeeded; SET value matches script TIME=True; script TIME minus client clock midpoint +0.0 ms (EVAL round trip 1.4 ms); TIME outside script minus script TIME +1.4 ms |
+| R4.2 | redis | aof-always | PASS | tokens A=1 B=2 A=3; takeover 24 ms after A's last expiry (29 acquire attempts); stale renew=0, stale publish=0, stale holder after loss renew=0, publish=0; checks failed: none |
+| R4.8 | redis | aof-always | PASS | shared A/B granted at gen 0; excl refused with shared present; releases -> gen 2; excl granted, shared/excl refused while held; excl granted 6 ms after shared lease expiry (gen 4); checks failed: none |
+| R4.3 | redis | aof-always | PASS | DBSIZE immediately after 50 persistent SETs = 50; converged to 50 after 0.1 ms |
+| R4.3 | redis | aof-always | LIMIT | DBSIZE = 252 before expiry (live 252) and 251 after expiry (live 50); stale-by-expiry keys counted: 201 |
+| R4.3 | redis | aof-always | LIMIT | INFO keyspace db0 = keys=251,expires=201,avg_ttl=235,subexpiry=0 (live expected 50 after expiry; counter matched live count before expiry=True) |
+| R4.3 | redis | aof-always | PASS | KEYS r43:* returned 0 expired names and 50/50 live persistent keys (value reads not performed) |
+| R4.3 | redis | aof-always | PASS | SCAN MATCH r43:* returned 0 expired names and 50/50 live persistent keys over full cursor walk |
+| R4.3 | redis | aof-always | PASS | EXISTS r43:k = 0 after expiry |
+| R4.3 | redis | aof-always | PASS | TTL r43:k = -2; PTTL r43:k = -2 (expected -2 for both) |
+| R4.3 | redis | aof-always | PASS | EVAL redis.call('GET') on r43:k returned None |
+| R4.3 | redis | aof-always | PASS | GET r43:k = None; GET r43:bulk:0 = None |
+| R4.4 | redis | aof-always | PASS | 10/10 keys expired after PEXPIRE 1000; observed-minus-1000 ms: min 6.9, median 11.7, max 18.8; expired before 1000 ms: 0 |
+| R4.5 | redis | aof-always | INFO | SELECT 0 -> 'OK' |
+| R4.5 | redis | aof-always | INFO | SELECT 1 -> 'OK' |
+| R4.5 | redis | aof-always | INFO | SELECT 15 -> 'OK' |
+| R4.5 | redis | aof-always | PASS | SELECT 1 accepted; after SET in db1 and SET in db0, db0 GET=b'db0' and db1 GET=b'db1'; isolated=True |
+| R4.6 | redis | aof-always | INFO | app ACL WHOAMI -> 'app' |
+| R4.6 | redis | aof-always | LIMIT | CONFIG GET appendfsync denied to app: NOPERM User app has no permissions to run the 'config\|get' command |
+| R4.6 | redis | aof-always | LIMIT | CONFIG GET maxmemory-policy denied to app: NOPERM User app has no permissions to run the 'config\|get' command |
+| R4.6 | redis | aof-always | LIMIT | INFO persistence denied to app: NOPERM User app has no permissions to run the 'info' command |
+| R4.6 | redis | aof-always | LIMIT | INFO memory denied to app: NOPERM User app has no permissions to run the 'info' command |
+| R4.6 | redis | aof-always | INFO | OBJECT ENCODING r46:k for app -> 'embstr' |
+| R4.6 | redis | aof-always | LIMIT | DEBUG denied to app: ERR DEBUG command not allowed. If the enable-debug-command option is set to "local", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server. |
+| R4.6 | redis | aof-always | PASS | app WAITAOF 1 0 0 after SET returned [1, 0] (numlocal>=1: local AOF fsync confirmed without CONFIG access) |
+| R4.7 | redis | aof-always | PASS | WAITAOF 1 0 1000 -> [1, 0] (numlocal, numreplicas) |
+| R4.7 | redis | aof-everysec | PASS | WAITAOF 1 0 1000 -> [1, 0] (numlocal, numreplicas) |
+| R4.7 | redis | volatile | PASS | WAITAOF 1 0 1000 -> error 'ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.' |
+| R4.1 | valkey | aof-always | PASS | EVAL with TIME then SET then return succeeded; SET value matches script TIME=True; script TIME minus client clock midpoint -0.3 ms (EVAL round trip 1.8 ms); TIME outside script minus script TIME +1.9 ms |
+| R4.2 | valkey | aof-always | PASS | tokens A=1 B=2 A=3; takeover 18 ms after A's last expiry (29 acquire attempts); stale renew=0, stale publish=0, stale holder after loss renew=0, publish=0; checks failed: none |
+| R4.8 | valkey | aof-always | PASS | shared A/B granted at gen 0; excl refused with shared present; releases -> gen 2; excl granted, shared/excl refused while held; excl granted 16 ms after shared lease expiry (gen 4); checks failed: none |
+| R4.3 | valkey | aof-always | PASS | DBSIZE immediately after 50 persistent SETs = 50; converged to 50 after 0.1 ms |
+| R4.3 | valkey | aof-always | LIMIT | DBSIZE = 252 before expiry (live 252) and 251 after expiry (live 50); stale-by-expiry keys counted: 201 |
+| R4.3 | valkey | aof-always | LIMIT | INFO keyspace db0 = keys=251,expires=201,avg_ttl=232 (live expected 50 after expiry; counter matched live count before expiry=True) |
+| R4.3 | valkey | aof-always | PASS | KEYS r43:* returned 0 expired names and 50/50 live persistent keys (value reads not performed) |
+| R4.3 | valkey | aof-always | PASS | SCAN MATCH r43:* returned 0 expired names and 50/50 live persistent keys over full cursor walk |
+| R4.3 | valkey | aof-always | PASS | EXISTS r43:k = 0 after expiry |
+| R4.3 | valkey | aof-always | PASS | TTL r43:k = -2; PTTL r43:k = -2 (expected -2 for both) |
+| R4.3 | valkey | aof-always | PASS | EVAL redis.call('GET') on r43:k returned None |
+| R4.3 | valkey | aof-always | PASS | GET r43:k = None; GET r43:bulk:0 = None |
+| R4.4 | valkey | aof-always | PASS | 10/10 keys expired after PEXPIRE 1000; observed-minus-1000 ms: min 8.6, median 14.8, max 20.4; expired before 1000 ms: 0 |
+| R4.5 | valkey | aof-always | INFO | SELECT 0 -> 'OK' |
+| R4.5 | valkey | aof-always | INFO | SELECT 1 -> 'OK' |
+| R4.5 | valkey | aof-always | INFO | SELECT 15 -> 'OK' |
+| R4.5 | valkey | aof-always | PASS | SELECT 1 accepted; after SET in db1 and SET in db0, db0 GET=b'db0' and db1 GET=b'db1'; isolated=True |
+| R4.6 | valkey | aof-always | INFO | app ACL WHOAMI -> 'app' |
+| R4.6 | valkey | aof-always | LIMIT | CONFIG GET appendfsync denied to app: NOPERM User app has no permissions to run the 'config\|get' command |
+| R4.6 | valkey | aof-always | LIMIT | CONFIG GET maxmemory-policy denied to app: NOPERM User app has no permissions to run the 'config\|get' command |
+| R4.6 | valkey | aof-always | LIMIT | INFO persistence denied to app: NOPERM User app has no permissions to run the 'info' command |
+| R4.6 | valkey | aof-always | LIMIT | INFO memory denied to app: NOPERM User app has no permissions to run the 'info' command |
+| R4.6 | valkey | aof-always | INFO | OBJECT ENCODING r46:k for app -> 'embstr' |
+| R4.6 | valkey | aof-always | LIMIT | DEBUG denied to app: ERR DEBUG command not allowed. If the enable-debug-command option is set to "local", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server. |
+| R4.6 | valkey | aof-always | PASS | app WAITAOF 1 0 0 after SET returned [1, 0] (numlocal>=1: local AOF fsync confirmed without CONFIG access) |
+| R4.7 | valkey | aof-always | PASS | WAITAOF 1 0 1000 -> [1, 0] (numlocal, numreplicas) |
+| R4.7 | valkey | aof-everysec | PASS | WAITAOF 1 0 1000 -> [1, 0] (numlocal, numreplicas) |
+| R4.7 | valkey | volatile | PASS | WAITAOF 1 0 1000 -> error 'ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.' |
+| R0 pinned-server-boot | kvrocks | sync | PASS | version 2.12.1; binary SET/GET round-trip=True |
+| R0 pinned-server-boot | kvrocks | nosync | PASS | version 2.12.1; binary SET/GET round-trip=True |
+| R0 pinned-server-boot | kvrocks | sync-lowram | PASS | version 2.12.1; binary SET/GET round-trip=True |
+| R0 pinned-server-boot | redis | aof-always | PASS | version 8.0.3; binary SET/GET round-trip=True |
+| R0 pinned-server-boot | redis | aof-everysec | PASS | version 8.0.3; binary SET/GET round-trip=True |
+| R0 pinned-server-boot | redis | volatile | PASS | version 8.0.3; binary SET/GET round-trip=True |
+| R0 pinned-server-boot | valkey | aof-always | PASS | version 8.1.3; binary SET/GET round-trip=True |
+| R0 pinned-server-boot | valkey | aof-everysec | PASS | version 8.1.3; binary SET/GET round-trip=True |
+| R0 pinned-server-boot | valkey | volatile | PASS | version 8.1.3; binary SET/GET round-trip=True |
