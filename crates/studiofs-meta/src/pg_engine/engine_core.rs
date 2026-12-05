@@ -282,7 +282,7 @@ impl MetaEngineCore for PgMetaEngine {
         let coordinator = Arc::clone(&self.file_lock_coordinator);
         let volume_id = self.volume_id;
         let client_id = self.current_client_id()?;
-        let command_timeout = self.command_timeout;
+        let command_timeout = self.port_deadline_budget();
         self.run_async(async move {
             let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
                 command_timeout,
@@ -309,7 +309,7 @@ impl MetaEngineCore for PgMetaEngine {
         let coordinator = Arc::clone(&self.file_lock_coordinator);
         let volume_id = self.volume_id;
         let client_id = self.current_client_id()?;
-        let command_timeout = self.command_timeout;
+        let command_timeout = self.port_deadline_budget();
         self.run_async(async move {
             let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
                 command_timeout,
@@ -333,7 +333,7 @@ impl MetaEngineCore for PgMetaEngine {
         let coordinator = Arc::clone(&self.file_lock_coordinator);
         let volume_id = self.volume_id;
         let client_id = self.current_client_id()?;
-        let command_timeout = self.command_timeout;
+        let command_timeout = self.port_deadline_budget();
         self.run_async(async move {
             let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
                 command_timeout,
@@ -358,7 +358,7 @@ impl MetaEngineCore for PgMetaEngine {
         let adapter = self.shared_adapter();
         let coordinator = Arc::clone(&self.file_lock_coordinator);
         let volume_id = self.volume_id;
-        let command_timeout = self.command_timeout;
+        let command_timeout = self.port_deadline_budget();
         self.run_async(async move {
             let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
                 command_timeout,

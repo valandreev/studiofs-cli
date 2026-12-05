@@ -3621,6 +3621,85 @@ mod coordination_tests {
         assert_eq!(client_a.held().generation(ino), 0);
     }
 
+    #[test]
+    fn exclusive_renew_retry_after_committed_timeout_stays_idempotent() {
+        let adapter = InMemorySharedMetadataAdapter::new(SharedBackendProfile::postgres_baseline());
+        let client_a = FileLockLeaseCoordinator::new();
+        let ttl = Duration::from_secs(10);
+        let ino = 94;
+
+        block_on(async {
+            client_a
+                .acquire(
+                    &adapter,
+                    1,
+                    ino,
+                    "client-a",
+                    HardLockKind::Exclusive,
+                    ttl,
+                    &ctx(),
+                )
+                .await
+                .expect("acquire");
+            let stale_generation = client_a.held().generation(ino);
+            // The backend committed a renew whose reply never reached the client.
+            adapter
+                .renew_file_lock(1, ino, "client-a", stale_generation, ttl, &ctx())
+                .await
+                .expect("committed renew");
+
+            let retried = client_a
+                .renew(&adapter, 1, ino, "client-a", ttl, &ctx())
+                .await
+                .expect("retried renew");
+            assert!(matches!(retried, FileLockLeaseRenewOutcome::Renewed(_)));
+            assert!(client_a.held().generation(ino) > stale_generation);
+
+            // A peer still cannot renew with any generation.
+            let peer = adapter
+                .renew_file_lock(1, ino, "client-b", u64::MAX, ttl, &ctx())
+                .await
+                .expect("peer renew");
+            assert!(matches!(peer, FileLockLeaseRenewOutcome::Lost(_)));
+        });
+    }
+
+    #[test]
+    fn late_renewed_reply_does_not_rewind_or_resurrect_held_lease() {
+        let client_a = FileLockLeaseCoordinator::new();
+        let ttl = Duration::from_secs(10);
+        let ino = 95;
+        let now = Instant::now();
+        let lease = |generation| FileLockLease {
+            ino,
+            kind: HardLockKind::Exclusive,
+            exclusive_owner: Some("client-a".to_string()),
+            shared_owners: Default::default(),
+            lease_expires_at_unix_ms: i64::MAX,
+            generation,
+        };
+
+        client_a.held().remember(ino, ttl, 3, now);
+        client_a.record_renew(
+            ino,
+            &FileLockLeaseRenewOutcome::Renewed(lease(2)),
+            ttl,
+            1,
+            now,
+        );
+        assert_eq!(client_a.held().generation(ino), 3);
+
+        client_a.held().forget(ino);
+        client_a.record_renew(
+            ino,
+            &FileLockLeaseRenewOutcome::Renewed(lease(4)),
+            ttl,
+            3,
+            now,
+        );
+        assert_eq!(client_a.held().generation(ino), 0);
+    }
+
     /// Scripted notification port that can inject stream errors, silent drops,
     /// and reconnect events deterministically.
     enum ScriptedStep {

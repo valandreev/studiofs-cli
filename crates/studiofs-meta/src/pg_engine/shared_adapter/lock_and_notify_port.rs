@@ -603,6 +603,14 @@ impl SharedChangeNotificationPort for PgSharedMetadataAdapter {
                                 cause: ctx.cancel_cause,
                             });
                         }
+                        () = tokio::time::sleep_until(ctx.deadline.into()) => {
+                            return Err(SharedMetadataError::DeadlineExceeded {
+                                operation: OPERATION,
+                                detail: RedactedBackendMessage::new(
+                                    "LISTEN did not complete before the subscribe deadline",
+                                ),
+                            });
+                        }
                         r = &mut listen => {
                             r.map_err(|e| {
                                 meta_error_to_shared(

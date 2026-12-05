@@ -284,22 +284,18 @@ pub(crate) async fn run_file_lock_notification_loop(
     cancel: &CancellationToken,
     hooks: &dyn FileLockNotificationHooks,
 ) {
-    let mut attempted_subscribe = false;
     let mut reconnect_delay = config.backoff.min_delay;
 
     while !shutdown.load(Ordering::Acquire) && !cancel.is_cancelled() {
         if !hooks.is_alive() {
             break;
         }
-        let is_reconnect = attempted_subscribe;
-        attempted_subscribe = true;
 
         let session_result = run_file_lock_subscription_session(
             notify_port,
             lock_port,
             cache,
             config,
-            is_reconnect,
             shutdown,
             cancel,
             hooks,
@@ -327,16 +323,11 @@ pub(crate) async fn run_file_lock_notification_loop(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal session loop passing port references, config, and shutdown signals"
-)]
 async fn run_file_lock_subscription_session(
     notify_port: &dyn SharedChangeNotificationPort,
     lock_port: &dyn SharedFileLockPort,
     cache: &FileLockCache,
     config: FileLockNotificationLoopConfig,
-    refresh_on_connect: bool,
     shutdown: &AtomicBool,
     cancel: &CancellationToken,
     hooks: &dyn FileLockNotificationHooks,
@@ -354,7 +345,9 @@ async fn run_file_lock_subscription_session(
         return Ok(NotificationControl::Stop);
     }
 
-    if refresh_on_connect && hooks.can_refresh() {
+    // Direct lease reads can fill the cache before the first subscribe, so every
+    // (re)subscribe reconciles it; an empty cache makes this a no-op.
+    if hooks.can_refresh() {
         refresh_cached_inodes(lock_port, cache, config, cancel, hooks).await?;
     }
 

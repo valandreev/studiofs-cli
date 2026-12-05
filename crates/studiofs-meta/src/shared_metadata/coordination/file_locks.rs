@@ -90,9 +90,11 @@ pub(crate) fn is_file_lock_owner_fenced(
         return true;
     }
     match active.kind {
+        // A newer generation under the same owner is this client's own later write
+        // (e.g. a renew whose reply timed out after commit), so retries stay idempotent.
         HardLockKind::Exclusive => {
             active.exclusive_owner.as_deref() != Some(owner)
-                || active.generation != expected_generation
+                || active.generation < expected_generation
         }
         HardLockKind::Shared => {
             !active.shared_owners.contains(owner) || active.generation < expected_generation
@@ -531,6 +533,12 @@ impl FileLockLeaseCoordinator {
     ) {
         match outcome {
             FileLockLeaseRenewOutcome::Renewed(snapshot) => {
+                // A late renew reply must not resurrect a released lease or move the
+                // tracked generation behind a newer same-client acquire or upgrade.
+                let held_generation = self.held.generation(ino);
+                if held_generation == 0 || held_generation > snapshot.generation {
+                    return;
+                }
                 self.held
                     .remember(snapshot.ino, lease_ttl, snapshot.generation, now);
                 self.cache.insert(snapshot.clone());
