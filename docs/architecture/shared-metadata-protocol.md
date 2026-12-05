@@ -138,16 +138,21 @@ from its validated maintenance authority.
 
 ### Shared Lifecycle Policies, Remote Snapshot Factory, and Janitor Backend (SFS-1038)
 
-Backend-independent decision logic for Snapshot v2, Janitor/GC, recoverable trash authority, mutable `VolumeSettings` / `umeta`, ACL projection, and volume identity/crypto provisioning lives in `crates/studiofs-meta/src/shared_metadata/lifecycle/` with zero SQL or PostgreSQL driver dependencies:
+The helpers and contracts in `crates/studiofs-meta/src/shared_metadata/lifecycle/` have no SQL or PostgreSQL driver dependencies.
 
 | Module | Extracted Policy / Contract |
 | --- | --- |
-| `lifecycle/snapshot_policy.rs` | Snapshot v2 catalog/job/origin/retention parsing, positive lease duration validation, automatic policy generation CAS and wake scheduling, retention expiry and cleanup lease-blocker checks, mount admission, reachability pin predicate (`is_object_pinned_by_snapshot`), and the `RemoteSnapshotBackend` trait opened via `studiofs_meta::open_remote_snapshot_backend` (which avoids opening live local `redb`). |
-| `lifecycle/janitor_policy.rs` | Monotonic payload upload watermark advance (`advance_watermark_monotonic`), `(namespace, counter)` decomposition, pruned-fence predicate (`is_pruned_deletion_fence`), deletion-fence and GC-queue pruning policy (`is_deletion_fence_prunable`, `is_gc_queue_row_prunable`), canonical sweep key validation, `JanitorRemoteProtection`, and `evaluate_janitor_eligibility`. Paired with `JanitorRemoteBackend` in `crates/studiofs-meta/src/janitor.rs` so `JanitorMetadataSession` is decoupled from `PgJanitorSession`. |
-| `lifecycle/trash_authority.rs` | Single-winner `trash_entry_authority` CAS (`evaluate_retained_authority_transition`), expiry settings-revision check (`verify_expiry_settings_revision`), forbidden receipt removal collection (`collect_removed_receipt_candidates`), idempotent `trash_publication_receipts` check, and `seed_retained_authority` checkpoint/event extraction. |
-| `lifecycle/volume_settings.rs` | `VolumeSettingsChange`, pure revision CAS + protocol publishability evaluation (`evaluate_volume_settings_cas`), `umeta` S3 patch identity validation (`apply_shared_s3_settings_patch`), and `SharedVolumeAdminBackend` (opened via `open_shared_volume_admin_backend` / `open_shared_volume_admin_backend_by_dsn`) so `cli/volume_settings.rs` and `cli/umeta.rs` contain zero SQL or `tokio_postgres`. |
+| `lifecycle/snapshot_policy.rs` | Snapshot v2 catalog and job parsing, lease duration validation, automatic policy generation CAS and wake scheduling, and the `RemoteSnapshotBackend` factory for commands that must avoid reopening local `redb`. |
+| `lifecycle/janitor_policy.rs` | Sweep key validation, `JanitorRemoteProtection`, and `evaluate_janitor_eligibility`. The `JanitorRemoteBackend` trait lets `JanitorMetadataSession` use a backend supplied by the caller. |
+| `lifecycle/trash_authority.rs` | Single-winner retained-entry CAS, expiry settings-revision checks, receipt removal candidate collection, and checkpoint and event extraction for authority seeding. |
+| `lifecycle/volume_settings.rs` | Settings CAS, S3 patch validation, and the `SharedVolumeAdminBackend` session contract. Each CLI command uses one session for lookup and mutation. |
 | `lifecycle/acl.rs` | Ordered `AclProjectionOp` extraction (`collect_acl_projection_ops`), consumed by PostgreSQL's `pg_engine/acl_projection.rs` mirror helper inside `publish_event_batch`. |
 | `lifecycle/crypto.rs` | Redacted `VolumeCryptoKeyRecord`, `ACTIVE_CRYPTO_KEY_STATE`, `validate_volume_crypto_provisioning`, and `validate_volume_identity_match`. |
+
+The PostgreSQL adapter enforces payload watermark monotonicity, deletion-fence
+and GC-queue pruning, snapshot reachability pins and mount admission, retention
+expiry, and cleanup lease blockers atomically in SQL. Future backends must
+provide equivalent atomic guarantees under the port contracts.
 
 ---
 

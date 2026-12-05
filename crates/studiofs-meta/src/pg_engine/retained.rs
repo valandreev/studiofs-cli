@@ -198,18 +198,13 @@ async fn reject_receipt_removal(
     volume: i64,
     events: &[MetaEvent],
 ) -> MetaResult<()> {
-    let candidates = collect_removed_receipt_candidates(events)?;
-    if candidates.is_empty() {
+    let removed = collect_removed_receipt_candidates(events, |ino| {
+        i64::try_from(ino)
+            .map_err(|_| MetaError::Storage(format!("inode {ino} exceeds the shared BIGINT range")))
+    })?;
+    if removed.is_empty() {
         return Ok(());
     }
-    let removed: Vec<i64> = candidates
-        .into_iter()
-        .map(|ino| {
-            i64::try_from(ino).map_err(|_| {
-                MetaError::Storage(format!("inode {ino} exceeds the shared BIGINT range"))
-            })
-        })
-        .collect::<MetaResult<_>>()?;
     // Rows admitted earlier in this same batch are visible to this query.
     let row = tx
         .query_opt(

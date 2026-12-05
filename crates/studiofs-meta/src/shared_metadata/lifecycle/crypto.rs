@@ -18,7 +18,7 @@ pub const ACTIVE_CRYPTO_KEY_STATE: &str = "active";
 /// or error diagnostics.
 #[derive(Clone, PartialEq, Eq)]
 pub struct VolumeCryptoKeyRecord {
-    /// Positive key identifier (`active_crypto_key_id`).
+    /// Key identifier (`active_crypto_key_id`).
     pub key_id: u32,
     /// Cipher algorithm identifier (for example `aes-256-gcm`).
     pub algorithm: &'static str,
@@ -41,23 +41,13 @@ impl fmt::Debug for VolumeCryptoKeyRecord {
 
 impl VolumeCryptoKeyRecord {
     /// Builds an active key record from a validated [`EncryptionConfig`].
-    pub fn from_encryption(encryption: &EncryptionConfig) -> MetaResult<Self> {
-        if encryption.volume_master_key.iter().all(|&b| b == 0) {
-            return Err(MetaError::Storage(
-                "volume master key material must not be all zeros".to_owned(),
-            ));
-        }
-        if encryption.active_key_id == 0 {
-            return Err(MetaError::Storage(
-                "active encryption key id must be positive".to_owned(),
-            ));
-        }
-        Ok(Self {
+    pub fn from_encryption(encryption: &EncryptionConfig) -> Self {
+        Self {
             key_id: encryption.active_key_id,
             algorithm: encryption.algorithm.as_str(),
             key_material: encryption.volume_master_key.to_vec(),
             state: ACTIVE_CRYPTO_KEY_STATE,
-        })
+        }
     }
 }
 
@@ -86,17 +76,7 @@ pub fn validate_volume_crypto_provisioning(
     block_size: u32,
     encryption: &EncryptionConfig,
 ) -> MetaResult<VolumeIdentityProvisioning> {
-    if name.trim().is_empty() {
-        return Err(MetaError::Storage(
-            "volume name must not be empty".to_owned(),
-        ));
-    }
-    if uuid.trim().is_empty() {
-        return Err(MetaError::Storage(
-            "volume uuid must not be empty".to_owned(),
-        ));
-    }
-    if block_size == 0 || i32::try_from(block_size).is_err() {
+    if i32::try_from(block_size).is_err() {
         return Err(MetaError::Storage(format!(
             "block size {block_size} is out of valid shared metadata range"
         )));
@@ -113,7 +93,7 @@ pub fn validate_volume_crypto_provisioning(
             encryption.format_version
         )));
     }
-    let active_key = VolumeCryptoKeyRecord::from_encryption(encryption)?;
+    let active_key = VolumeCryptoKeyRecord::from_encryption(encryption);
     Ok(VolumeIdentityProvisioning {
         name: name.to_owned(),
         uuid: uuid.to_owned(),
@@ -164,8 +144,7 @@ mod tests {
 
     #[test]
     fn crypto_key_record_redacts_key_material_in_debug() {
-        let record = VolumeCryptoKeyRecord::from_encryption(&sample_encryption())
-            .expect("valid encryption config");
+        let record = VolumeCryptoKeyRecord::from_encryption(&sample_encryption());
         let rendered = format!("{record:?}");
         assert!(rendered.contains("<redacted>"));
         assert!(!rendered.contains("171"));
@@ -173,16 +152,12 @@ mod tests {
     }
 
     #[test]
-    fn provisioning_validation_rejects_invalid_bounds_and_empty_key() {
+    fn provisioning_validation_preserves_legacy_input_range() {
         let mut enc = sample_encryption();
         enc.volume_master_key = [0; 32];
-        assert!(validate_volume_crypto_provisioning("vol", "uuid-1", 4096, &enc).is_err());
-
-        let enc = sample_encryption();
-        assert!(validate_volume_crypto_provisioning("", "uuid-1", 4096, &enc).is_err());
-        assert!(validate_volume_crypto_provisioning("vol", "uuid-1", 0, &enc).is_err());
+        enc.active_key_id = 0;
+        assert!(validate_volume_crypto_provisioning("", "", 0, &enc).is_ok());
         assert!(validate_volume_crypto_provisioning("vol", "uuid-1", u32::MAX, &enc).is_err());
-        assert!(validate_volume_crypto_provisioning("vol", "uuid-1", 4096, &enc).is_ok());
     }
 
     #[test]

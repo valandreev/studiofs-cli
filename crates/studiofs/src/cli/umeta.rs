@@ -5,10 +5,7 @@ use clap::{ArgGroup, Args};
 use std::fmt;
 use std::time::Duration;
 use studiofs_data::normalize_s3_endpoint_transport;
-use studiofs_meta::shared_metadata::{
-    RemoteCallContext, SharedMetadataError, SharedS3SettingsPatch,
-};
-use tokio_util::sync::CancellationToken;
+use studiofs_meta::shared_metadata::SharedS3SettingsPatch;
 
 #[derive(Args)]
 #[command(
@@ -98,11 +95,11 @@ impl UmetaArgs {
             let format = super::trash::local_format_info(&name)?;
             let volume_id = format
                 .metadata
-                .shared_volume_id()
-                .context("This volume has no shared metadata authority binding")?;
-            let uuid = format.uuid.clone();
-            let backend = studiofs_meta::open_shared_volume_admin_backend(&format)?;
-            Some((backend, volume_id, uuid))
+                .postgres
+                .as_ref()
+                .context("This volume has no PostgreSQL authority binding")?
+                .volume_id;
+            Some((format, volume_id))
         } else {
             None
         };
@@ -144,36 +141,45 @@ impl UmetaArgs {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_millis(),
         )?;
-        let backend = match local_authority.as_ref() {
-            Some((backend, _, _)) => backend.clone(),
-            None => {
-                let dsn = self
-                    .meta
-                    .as_deref()
-                    .context("missing shared metadata connection source")?;
-                studiofs_meta::open_shared_volume_admin_backend_by_dsn(dsn, true)
-                    .map_err(|_| anyhow::anyhow!("could not resolve shared metadata database"))?
-            }
-        };
         let runtime = tokio::runtime::Runtime::new()?;
-        let lookup_name = name.clone();
-        runtime.block_on(async move {
-            let ctx =
-                RemoteCallContext::with_timeout(Duration::from_secs(30), CancellationToken::new());
-            let (volume, uuid) = if let Some((_, volume, uuid)) = local_authority {
-                (volume, uuid)
-            } else {
-                let resolved = backend
-                    .resolve_volume_by_name(&lookup_name, &ctx)
+        let lookup_name = &name;
+        runtime.block_on(async {
+            let mut session = match local_authority.as_ref() {
+                Some((format, _)) => studiofs_meta::open_shared_volume_admin_backend(format).await,
+                None => {
+                    let raw_dsn = self
+                        .meta
+                        .as_deref()
+                        .context("missing PostgreSQL connection source")?;
+                    let dsn = studiofs_meta::resolve_studiofs_pg_dsns(raw_dsn)
+                        .map_err(|_| {
+                            anyhow::anyhow!("could not resolve StudioFS PostgreSQL database")
+                        })?
+                        .metadata_dsn;
+                    studiofs_meta::open_shared_volume_admin_backend_by_dsn(&dsn).await
+                }
+            }
+            .map_err(|_| anyhow::anyhow!("could not connect to StudioFS PostgreSQL metadata"))?;
+            let timed_result = tokio::time::timeout(Duration::from_secs(30), async {
+                let (volume, uuid) = if let Some((format, volume)) = local_authority {
+                    (volume, format.uuid)
+                } else {
+                    let resolved = session.resolve_volume_by_name(lookup_name).await?;
+                    (resolved.volume_id, resolved.volume_uuid)
+                };
+                session
+                    .update_s3_settings(volume, &uuid, &patch, &client_id, now_ms)
                     .await
-                    .map_err(map_umeta_resolve_error)?;
-                (resolved.volume_id, resolved.volume_uuid)
-            };
-            backend
-                .update_s3_settings(volume, &uuid, &patch, &client_id, now_ms, &ctx)
-                .await
-                .map_err(map_umeta_update_error)?;
-            Ok::<_, anyhow::Error>(())
+                    .map_err(|_| anyhow::anyhow!("could not update shared volume settings"))?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            session.close().await;
+            timed_result.map_err(|_| {
+                anyhow::anyhow!(
+                    "PostgreSQL did not answer in time; nothing is confirmed, retry the command"
+                )
+            })?
         })?;
         println!(
             "Updated shared settings for volume '{name}': {}.",
@@ -183,27 +189,6 @@ impl UmetaArgs {
             "Upgraded running mounts pick up access/secret key changes after their next successful metadata poll; endpoint, bucket, and region changes need a remount."
         );
         Ok(())
-    }
-}
-
-fn map_umeta_resolve_error(error: SharedMetadataError) -> anyhow::Error {
-    match error {
-        SharedMetadataError::DeadlineExceeded { .. } => anyhow::anyhow!(
-            "Shared metadata backend did not answer in time; nothing is confirmed, retry the command"
-        ),
-        SharedMetadataError::Unavailable { .. } => {
-            anyhow::anyhow!("could not connect to shared metadata")
-        }
-        other => anyhow::anyhow!("{}", other.into_meta_error()),
-    }
-}
-
-fn map_umeta_update_error(error: SharedMetadataError) -> anyhow::Error {
-    match error {
-        SharedMetadataError::DeadlineExceeded { .. } => anyhow::anyhow!(
-            "Shared metadata backend did not answer in time; nothing is confirmed, retry the command"
-        ),
-        _ => anyhow::anyhow!("could not update shared volume settings"),
     }
 }
 

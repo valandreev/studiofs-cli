@@ -4,11 +4,12 @@ use anyhow::Context;
 use std::time::Duration;
 use studiofs_meta::MetaError;
 use studiofs_meta::shared_metadata::lifecycle::volume_settings::VolumeSettingsChange;
-use studiofs_meta::shared_metadata::{RemoteCallContext, SharedMetadataError};
 use studiofs_meta::trash::{CompressionPolicy, VolumeSettings};
-use tokio_util::sync::CancellationToken;
+use tokio::time::{Instant, timeout_at};
 
 const SETTINGS_TIMEOUT: Duration = Duration::from_secs(30);
+const SETTINGS_TIMEOUT_MESSAGE: &str =
+    "PostgreSQL did not answer in time; nothing is confirmed, retry the command";
 
 /// One shared settings change, applied after the volume identity check.
 pub(super) enum SettingsUpdate {
@@ -67,56 +68,81 @@ pub(super) fn read_or_update_shared_settings(
     let format = super::trash::local_format_info(name)?;
     let volume = format
         .metadata
-        .shared_volume_id()
-        .context("This volume has no shared metadata authority binding")?;
-    let uuid = format.uuid.clone();
-    let backend = studiofs_meta::open_shared_volume_admin_backend(&format)?;
+        .postgres
+        .as_ref()
+        .context("This volume has no PostgreSQL authority binding")?
+        .volume_id;
+    let uuid = &format.uuid;
     let runtime = tokio::runtime::Runtime::new()?;
-    let result: anyhow::Result<VolumeSettings> = runtime.block_on(async move {
-        let ctx = RemoteCallContext::with_timeout(SETTINGS_TIMEOUT, CancellationToken::new());
-        let current = backend
-            .read_verified_volume_settings(volume, &uuid, &ctx)
-            .await
-            .map_err(map_shared_settings_error)?;
-        let Some(update) = update else {
-            return Ok(current);
+    let result = runtime.block_on(async {
+        let deadline = Instant::now() + SETTINGS_TIMEOUT;
+        let mut session = match timeout_at(
+            deadline,
+            studiofs_meta::open_shared_volume_admin_backend(&format),
+        )
+        .await
+        .context(SETTINGS_TIMEOUT_MESSAGE)?
+        {
+            Ok(session) => session,
+            Err(error) => return Ok(Err(error.into())),
         };
-        let client_id = format!("{}-{}", update.client_id_prefix(), uuid::Uuid::new_v4());
-        let now_ms = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis(),
-        )?;
-        let missing = update.missing_result_context();
-        let (change, expected_revision) = update.into_change_and_expected_revision(&current);
-        backend
-            .update_volume_settings(volume, expected_revision, change, &client_id, now_ms, &ctx)
-            .await
-            .map_err(map_shared_settings_error)?
-            .context(missing)
-    });
+        let result = timeout_at(deadline, async {
+            let current = session.read_verified_volume_settings(volume, uuid).await?;
+            let Some(update) = update else {
+                return Ok(current);
+            };
+            let client_id = format!("{}-{}", update.client_id_prefix(), uuid::Uuid::new_v4());
+            let now_ms = i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis(),
+            )?;
+            let missing = update.missing_result_context();
+            let (change, expected_revision) = update.into_change_and_expected_revision(&current);
+            session
+                .update_volume_settings(volume, expected_revision, change, &client_id, now_ms)
+                .await?
+                .context(missing)
+        })
+        .await;
+        session.close().await;
+        result.context(SETTINGS_TIMEOUT_MESSAGE)
+    })?;
     match result {
         Err(error)
             if matches!(
                 error.downcast_ref::<MetaError>(),
-                Some(MetaError::UpgradeRequired { .. } | MetaError::Timeout(_))
+                Some(MetaError::UpgradeRequired { .. })
             ) =>
         {
-            if matches!(
-                error.downcast_ref::<MetaError>(),
-                Some(MetaError::Timeout(_))
-            ) {
-                Err(error).context(
-                    "Shared metadata backend did not answer in time; nothing is confirmed, retry the command",
-                )
-            } else {
-                Err(error)
-            }
+            Err(error)
         }
         other => other.context(unreachable_context),
     }
 }
 
-fn map_shared_settings_error(error: SharedMetadataError) -> anyhow::Error {
-    anyhow::Error::new(error.into_meta_error())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_settings_updates_preserve_command_revision_checks() {
+        let current = VolumeSettings {
+            revision: 7,
+            ..VolumeSettings::default()
+        };
+        let compression = CompressionPolicy::default();
+        assert_eq!(
+            SettingsUpdate::TrashDays(3).into_change_and_expected_revision(&current),
+            (VolumeSettingsChange::TrashDays(3), None)
+        );
+        assert_eq!(
+            SettingsUpdate::LogicalQuota(Some(1024)).into_change_and_expected_revision(&current),
+            (VolumeSettingsChange::LogicalQuotaBytes(Some(1024)), Some(7))
+        );
+        assert_eq!(
+            SettingsUpdate::Compression(compression).into_change_and_expected_revision(&current),
+            (VolumeSettingsChange::Compression(compression), Some(7))
+        );
+    }
 }

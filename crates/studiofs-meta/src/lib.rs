@@ -115,38 +115,23 @@ pub fn open_remote_snapshot_backend(
     }
 }
 
-/// Opens a backend-neutral shared volume admin backend from `format_info` for
-/// CLI `volume-settings` and `umeta --disk` operations.
-pub fn open_shared_volume_admin_backend(
+/// Connects a shared volume admin session using a local volume's binding.
+pub async fn open_shared_volume_admin_backend(
     format_info: &schema::FormatInfo,
-) -> MetaResult<Arc<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
-    match format_info.metadata.backend {
-        schema::MetadataBackend::Postgres => {
-            let pg = format_info.metadata.postgres.as_ref().ok_or_else(|| {
-                MetaError::Storage("This volume has no PostgreSQL authority binding".to_owned())
-            })?;
-            Ok(Arc::new(pg_engine::PgVolumeAdminBackend::new(
-                pg.url.clone(),
-            )))
-        }
-        schema::MetadataBackend::RedbLocal => Err(MetaError::Storage(
-            "This volume has no shared remote metadata authority binding".to_owned(),
-        )),
-    }
+) -> MetaResult<Box<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
+    let pg = format_info.metadata.postgres.as_ref().ok_or_else(|| {
+        MetaError::Storage("This volume has no PostgreSQL authority binding".to_owned())
+    })?;
+    open_shared_volume_admin_backend_by_dsn(&pg.url).await
 }
 
-/// Opens a backend-neutral shared volume admin backend from a raw metadata DSN
-/// (for example `studiofs umeta --meta <DSN>`).
-pub fn open_shared_volume_admin_backend_by_dsn(
-    raw_dsn: &str,
-    resolve_metadata_db: bool,
-) -> MetaResult<Arc<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
-    let dsn = if resolve_metadata_db {
-        resolve_studiofs_pg_dsns(raw_dsn)?.metadata_dsn
-    } else {
-        raw_dsn.to_owned()
-    };
-    Ok(Arc::new(pg_engine::PgVolumeAdminBackend::new(dsn)))
+/// Connects a shared volume admin session using a resolved metadata DSN.
+pub async fn open_shared_volume_admin_backend_by_dsn(
+    metadata_dsn: &str,
+) -> MetaResult<Box<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
+    Ok(Box::new(
+        pg_engine::PgVolumeAdminBackend::connect(metadata_dsn).await?,
+    ))
 }
 
 #[derive(serde::Deserialize)]

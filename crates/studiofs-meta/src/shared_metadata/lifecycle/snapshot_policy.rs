@@ -1,7 +1,5 @@
-//! Backend-neutral Snapshot v2 catalog, job, cleanup/retention, policy
-//! scheduling, reachability pinning, and remote backend contracts (SFS-1038).
+//! Backend-neutral Snapshot v2 catalog, job, policy scheduling, and remote backend contracts (SFS-1038).
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveTime, Utc};
@@ -20,24 +18,6 @@ use crate::snapshot_ports::{
 
 /// Default automatic-policy poll interval when no closer slot wake time exists.
 pub const SNAPSHOT_POLICY_FALLBACK_POLL_SECS: i64 = 30;
-
-/// Blocker preventing a `Deleting` snapshot from being finalized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SnapshotCleanupBlocker {
-    /// At least one active read-mount lease still protects this snapshot.
-    ActiveMountLease,
-    /// An active creation lease still owns this snapshot.
-    ActiveCreationLease,
-}
-
-/// Reason a snapshot mount lease acquisition is rejected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SnapshotMountRejection {
-    /// The snapshot is not in the `Ready` lifecycle state.
-    NotReady,
-    /// The snapshot's retention deadline has already passed on the backend clock.
-    Expired,
-}
 
 /// Conflict returned when a policy generation CAS fails or overflows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,18 +58,6 @@ pub trait RemoteSnapshotBackend:
 
     /// Requests asynchronous deletion of an existing Snapshot v2 catalog entry.
     fn delete_snapshot_v2(&self, snapshot_id: &SnapshotId) -> MetaResult<SnapshotCatalogEntry>;
-
-    /// Upcasts this backend to an `Arc<dyn SnapshotJobStore>`.
-    fn as_job_store(self: Arc<Self>) -> Arc<dyn SnapshotJobStore>;
-
-    /// Upcasts this backend to an `Arc<dyn SnapshotSourceReader>`.
-    fn as_source_reader(self: Arc<Self>) -> Arc<dyn SnapshotSourceReader>;
-
-    /// Upcasts this backend to an `Arc<dyn SnapshotPolicyStore>`.
-    fn as_policy_store(self: Arc<Self>) -> Arc<dyn SnapshotPolicyStore>;
-
-    /// Upcasts this backend to an `Arc<dyn SnapshotMountStore>`.
-    fn as_mount_store(self: Arc<Self>) -> Arc<dyn SnapshotMountStore>;
 }
 
 /// Validates a snapshot lease duration and returns its positive millisecond count.
@@ -239,76 +207,6 @@ pub fn evaluate_snapshot_policy_generation_cas(
         .ok_or(SnapshotPolicyGenerationConflict::Overflow)
 }
 
-/// Returns `true` when a snapshot is `Ready`, has been marked ready, and its
-/// retention deadline has elapsed at `now` (making it eligible to transition to
-/// `Deleting`).
-#[must_use]
-pub fn evaluate_snapshot_retention_expiry(
-    lifecycle: SnapshotLifecycle,
-    ready_at: Option<DateTime<Utc>>,
-    expires_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> bool {
-    lifecycle == SnapshotLifecycle::Ready
-        && ready_at.is_some()
-        && expires_at.is_some_and(|deadline| deadline <= now)
-}
-
-/// Checks whether active mount or creation leases block cleanup finalization of
-/// a `Deleting` snapshot.
-pub fn evaluate_snapshot_cleanup_blockers(
-    has_active_mount_lease: bool,
-    has_active_creation_lease: bool,
-) -> Result<(), SnapshotCleanupBlocker> {
-    if has_active_mount_lease {
-        return Err(SnapshotCleanupBlocker::ActiveMountLease);
-    }
-    if has_active_creation_lease {
-        return Err(SnapshotCleanupBlocker::ActiveCreationLease);
-    }
-    Ok(())
-}
-
-/// Evaluates whether a snapshot may admit a new read-mount lease at `now`.
-pub fn evaluate_snapshot_mount_admission(
-    lifecycle: SnapshotLifecycle,
-    expires_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> Result<(), SnapshotMountRejection> {
-    if lifecycle != SnapshotLifecycle::Ready {
-        return Err(SnapshotMountRejection::NotReady);
-    }
-    if expires_at.is_some_and(|deadline| deadline <= now) {
-        return Err(SnapshotMountRejection::Expired);
-    }
-    Ok(())
-}
-
-/// Pure Snapshot v2 payload reachability pin predicate matching `SNAPSHOT_PIN_QUERY`.
-///
-/// An object with reachability interval `[start_version, end_version)` is pinned
-/// by a snapshot at `cut_version` when the cut falls inside the interval and the
-/// snapshot is `Creating`, `Ready`, or `Deleting` with an active mount lease.
-#[must_use]
-pub fn is_object_pinned_by_snapshot(
-    cut_version: i64,
-    start_version: i64,
-    end_version: Option<i64>,
-    lifecycle: SnapshotLifecycle,
-    has_active_mount_lease: bool,
-) -> bool {
-    let in_interval =
-        cut_version >= start_version && end_version.is_none_or(|end| cut_version < end);
-    if !in_interval {
-        return false;
-    }
-    match lifecycle {
-        SnapshotLifecycle::Creating | SnapshotLifecycle::Ready => true,
-        SnapshotLifecycle::Deleting => has_active_mount_lease,
-        SnapshotLifecycle::Failed | SnapshotLifecycle::Deleted => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,112 +237,6 @@ mod tests {
         assert_eq!(
             evaluate_snapshot_policy_generation_cas(Some(i64::MAX), None),
             Err(SnapshotPolicyGenerationConflict::Overflow)
-        );
-    }
-
-    #[test]
-    fn retention_expiry_and_mount_admission_follow_lifecycle_and_clock() {
-        let now = Utc::now();
-        let past = now - ChronoDuration::seconds(1);
-        let future = now + ChronoDuration::seconds(60);
-
-        assert!(evaluate_snapshot_retention_expiry(
-            SnapshotLifecycle::Ready,
-            Some(past),
-            Some(now),
-            now,
-        ));
-        assert!(!evaluate_snapshot_retention_expiry(
-            SnapshotLifecycle::Ready,
-            Some(past),
-            Some(future),
-            now,
-        ));
-        assert!(!evaluate_snapshot_retention_expiry(
-            SnapshotLifecycle::Creating,
-            Some(past),
-            Some(past),
-            now,
-        ));
-
-        assert_eq!(
-            evaluate_snapshot_mount_admission(SnapshotLifecycle::Ready, Some(future), now),
-            Ok(())
-        );
-        assert_eq!(
-            evaluate_snapshot_mount_admission(SnapshotLifecycle::Ready, None, now),
-            Ok(())
-        );
-        assert_eq!(
-            evaluate_snapshot_mount_admission(SnapshotLifecycle::Ready, Some(now), now),
-            Err(SnapshotMountRejection::Expired)
-        );
-        assert_eq!(
-            evaluate_snapshot_mount_admission(SnapshotLifecycle::Deleting, Some(future), now),
-            Err(SnapshotMountRejection::NotReady)
-        );
-    }
-
-    #[test]
-    fn reachability_pin_rule_matches_interval_and_lifecycle_invariants() {
-        // Inside [10, 20)
-        assert!(is_object_pinned_by_snapshot(
-            10,
-            10,
-            Some(20),
-            SnapshotLifecycle::Ready,
-            false
-        ));
-        assert!(is_object_pinned_by_snapshot(
-            19,
-            10,
-            Some(20),
-            SnapshotLifecycle::Creating,
-            false
-        ));
-        // Half-open upper bound: cut_version == end_version is NOT pinned.
-        assert!(!is_object_pinned_by_snapshot(
-            20,
-            10,
-            Some(20),
-            SnapshotLifecycle::Ready,
-            false
-        ));
-        // Deleting only pins while a mount lease is active.
-        assert!(is_object_pinned_by_snapshot(
-            15,
-            10,
-            None,
-            SnapshotLifecycle::Deleting,
-            true
-        ));
-        assert!(!is_object_pinned_by_snapshot(
-            15,
-            10,
-            None,
-            SnapshotLifecycle::Deleting,
-            false
-        ));
-        // Failed / Deleted never pin.
-        assert!(!is_object_pinned_by_snapshot(
-            15,
-            10,
-            None,
-            SnapshotLifecycle::Deleted,
-            true
-        ));
-    }
-
-    #[test]
-    fn cleanup_blockers_prioritize_mount_then_creation_lease() {
-        assert_eq!(evaluate_snapshot_cleanup_blockers(false, false), Ok(()));
-        assert_eq!(
-            evaluate_snapshot_cleanup_blockers(true, true),
-            Err(SnapshotCleanupBlocker::ActiveMountLease)
-        );
-        assert_eq!(
-            evaluate_snapshot_cleanup_blockers(false, true),
-            Err(SnapshotCleanupBlocker::ActiveCreationLease)
         );
     }
 }

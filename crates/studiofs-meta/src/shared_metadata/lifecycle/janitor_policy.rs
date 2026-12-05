@@ -1,15 +1,8 @@
-//! Backend-neutral Janitor/GC eligibility, deletion-fence pruning, monotonic
-//! payload upload watermark, and sweep key validation policies (SFS-1038).
+//! Backend-neutral Janitor/GC eligibility and sweep key validation (SFS-1038).
 
 use std::collections::{HashMap, HashSet};
 
 use crate::janitor::{JanitorEligibility, JanitorProtection};
-
-/// Number of low bits holding the per-namespace payload object counter (`2^39`).
-pub const PAYLOAD_OBJECT_COUNTER_BITS: u32 = 39;
-
-/// Bitmask for the per-namespace payload object counter (`(1 << 39) - 1 = 549_755_813_887`).
-pub const PAYLOAD_OBJECT_COUNTER_MASK: u64 = (1_u64 << PAYLOAD_OBJECT_COUNTER_BITS) - 1;
 
 /// Default seconds a deletion claim stays leased; an object's deletes must finish inside it.
 pub const DEFAULT_JANITOR_DELETION_CLAIM_LEASE_SECS: i64 = 60;
@@ -32,112 +25,7 @@ pub struct JanitorRemoteProtection {
     pub gc_candidates: HashMap<u64, (i64, bool)>,
 }
 
-/// Lifecycle state of an upload-ledger object deletion fence row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeletionFenceState {
-    /// Active upload still in progress.
-    Uploading,
-    /// Upload completed, awaiting metadata publication.
-    Uploaded,
-    /// Waiting for reconciliation retry.
-    RetryWait,
-    /// Published into live metadata.
-    Published,
-    /// Terminal fence awaiting or undergoing remote deletion.
-    DeletePending,
-    /// Remote deletion confirmed.
-    Deleted,
-}
-
-/// Decomposes a namespaced payload object ID into `(payload_namespace, counter)`.
-#[must_use]
-pub const fn payload_object_namespace_and_counter(object_id: u64) -> (u32, u64) {
-    let namespace = (object_id >> PAYLOAD_OBJECT_COUNTER_BITS) as u32;
-    let counter = object_id & PAYLOAD_OBJECT_COUNTER_MASK;
-    (namespace, counter)
-}
-
-/// Computes the monotonic watermark advance `max(current, proposed)`.
-///
-/// Watermarks strictly never regress and are never deleted once persisted.
-#[must_use]
-pub const fn advance_watermark_monotonic(current: Option<u64>, proposed: u64) -> u64 {
-    match current {
-        Some(existing) if existing >= proposed => existing,
-        _ => proposed,
-    }
-}
-
-/// Returns `true` when `object_id`'s per-namespace counter is strictly below
-/// `watermark_acked_through`.
-///
-/// The owning client never allocates or registers a new object ID below its
-/// acknowledged watermark, so a row-less ID below the watermark may be a
-/// pruned deletion fence.
-#[must_use]
-pub const fn is_object_below_payload_watermark(
-    object_id: u64,
-    watermark_acked_through: u64,
-) -> bool {
-    (object_id & PAYLOAD_OBJECT_COUNTER_MASK) < watermark_acked_through
-}
-
-/// Pure pruned-fence predicate matching `snapshot_reachability::pruned_fence`.
-///
-/// A row-less object ID is treated as a pruned deletion fence (and therefore
-/// fenced against late upload registration or publication) if and only if it is
-/// below its namespace's acknowledged watermark and neither currently referenced
-/// nor pinned by any snapshot.
-#[must_use]
-pub const fn is_pruned_deletion_fence(
-    object_id: u64,
-    watermark_acked_through: Option<u64>,
-    is_referenced: bool,
-    is_snapshot_pinned: bool,
-) -> bool {
-    matches!(
-        watermark_acked_through,
-        Some(acked_through)
-            if is_object_below_payload_watermark(object_id, acked_through)
-                && !is_referenced
-                && !is_snapshot_pinned
-    )
-}
-
-/// Pure policy deciding whether an upload-ledger deletion fence row may be
-/// pruned by Janitor.
-///
-/// Only finished fences (`DeletePending` or `Deleted`) that have no active
-/// reconciliation owner, no recorded `last_error`, and lie strictly below their
-/// payload namespace watermark may be pruned.
-#[must_use]
-pub const fn is_deletion_fence_prunable(
-    state: DeletionFenceState,
-    has_reconcile_owner: bool,
-    has_last_error: bool,
-    below_watermark: bool,
-) -> bool {
-    matches!(
-        state,
-        DeletionFenceState::DeletePending | DeletionFenceState::Deleted
-    ) && !has_reconcile_owner
-        && !has_last_error
-        && below_watermark
-}
-
-/// Pure policy deciding whether a GC candidate queue row may be pruned.
-///
-/// An acknowledged queue row only stops backfill from re-enqueueing its fence;
-/// once the fence row itself has been pruned, the acknowledged queue row can be
-/// removed.
-#[must_use]
-pub const fn is_gc_queue_row_prunable(is_acknowledged: bool, fence_row_exists: bool) -> bool {
-    is_acknowledged && !fence_row_exists
-}
-
-/// Evaluates per-object janitor eligibility by combining local references,
-/// local pending deletion markers, and authoritative remote protection state.
-#[must_use]
+/// Combines local and remote protection to classify deletion eligibility.
 pub fn evaluate_janitor_eligibility(
     object_ids: &[u64],
     local_referenced: &HashSet<u64>,
@@ -198,7 +86,7 @@ pub fn canonical_sweep_object_id(prefix: &str, key: &str) -> Option<u64> {
 }
 
 /// Validates that a persisted sweep checkpoint key belongs to `prefix` and
-/// contains no control characters or empty/traversal path segments.
+/// contains no control characters or traversal path segments.
 #[must_use]
 pub fn safe_sweep_key(prefix: &str, key: &str) -> bool {
     let Some(suffix) = key.strip_prefix(prefix) else {
@@ -206,83 +94,13 @@ pub fn safe_sweep_key(prefix: &str, key: &str) -> bool {
     };
     !suffix.is_empty()
         && key.len() <= 1024
-        && !key.bytes().any(|byte| byte == 0 || byte.is_ascii_control())
-        && suffix
-            .split('/')
-            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+        && !key.bytes().any(|byte| byte.is_ascii_control())
+        && !suffix.split('/').any(|part| matches!(part, "." | ".."))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn watermark_monotonicity_never_regresses_and_matches_id_layout() {
-        assert_eq!(advance_watermark_monotonic(None, 10), 10);
-        assert_eq!(advance_watermark_monotonic(Some(10), 25), 25);
-        assert_eq!(advance_watermark_monotonic(Some(25), 24), 25);
-        assert_eq!(advance_watermark_monotonic(Some(25), 25), 25);
-
-        let object_id = (5_u64 << PAYLOAD_OBJECT_COUNTER_BITS) | 24_u64;
-        assert_eq!(payload_object_namespace_and_counter(object_id), (5, 24));
-        assert!(is_object_below_payload_watermark(object_id, 25));
-        assert!(!is_object_below_payload_watermark(object_id, 24));
-    }
-
-    #[test]
-    fn pruned_fence_and_deletion_fence_pruning_preserve_safety_invariants() {
-        let obj = (2_u64 << PAYLOAD_OBJECT_COUNTER_BITS) | 10_u64;
-        // Below watermark + unreferenced + unpinned => pruned fence.
-        assert!(is_pruned_deletion_fence(obj, Some(11), false, false));
-        // Referenced or snapshot-pinned => never a pruned fence.
-        assert!(!is_pruned_deletion_fence(obj, Some(11), true, false));
-        assert!(!is_pruned_deletion_fence(obj, Some(11), false, true));
-        // At or above watermark => not pruned.
-        assert!(!is_pruned_deletion_fence(obj, Some(10), false, false));
-        assert!(!is_pruned_deletion_fence(obj, None, false, false));
-
-        // Fence pruning requires finished state, no owner, no error, and below watermark.
-        assert!(is_deletion_fence_prunable(
-            DeletionFenceState::DeletePending,
-            false,
-            false,
-            true
-        ));
-        assert!(is_deletion_fence_prunable(
-            DeletionFenceState::Deleted,
-            false,
-            false,
-            true
-        ));
-        assert!(!is_deletion_fence_prunable(
-            DeletionFenceState::DeletePending,
-            true,
-            false,
-            true
-        ));
-        assert!(!is_deletion_fence_prunable(
-            DeletionFenceState::DeletePending,
-            false,
-            true,
-            true
-        ));
-        assert!(!is_deletion_fence_prunable(
-            DeletionFenceState::DeletePending,
-            false,
-            false,
-            false
-        ));
-        assert!(!is_deletion_fence_prunable(
-            DeletionFenceState::Published,
-            false,
-            false,
-            true
-        ));
-
-        assert!(is_gc_queue_row_prunable(true, false));
-        assert!(!is_gc_queue_row_prunable(true, true));
-        assert!(!is_gc_queue_row_prunable(false, false));
-    }
 
     #[test]
     fn janitor_eligibility_combines_local_and_remote_protection() {
@@ -322,6 +140,11 @@ mod tests {
                 pending_deletion: None
             }
         );
+    }
+
+    #[test]
+    fn sweep_checkpoint_accepts_empty_key_segment() {
+        assert!(safe_sweep_key("vol/objects/", "vol/objects/import//file"));
     }
 
     #[test]

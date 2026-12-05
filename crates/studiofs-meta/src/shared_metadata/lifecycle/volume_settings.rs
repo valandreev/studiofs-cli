@@ -4,9 +4,7 @@
 use crate::engine::{MetaError, MetaResult};
 use crate::events::MetaEvent;
 use crate::schema::FormatInfo;
-use crate::shared_metadata::lifecycle::crypto::validate_volume_identity_match;
-use crate::shared_metadata::ports::SharedMetadataFuture;
-use crate::shared_metadata::types::{RemoteCallContext, SharedS3SettingsPatch};
+use crate::shared_metadata::types::SharedS3SettingsPatch;
 use crate::trash::{CompressionPolicy, VolumeSettings};
 use crate::volume_protocol::VolumeProtocol;
 
@@ -112,34 +110,31 @@ pub fn evaluate_volume_settings_cas(
 /// Validates immutable volume identity and applies mutable S3 fields from `patch`
 /// to `current`, leaving volume UUID, name, and encryption fields untouched.
 pub fn apply_shared_s3_settings_patch(
-    current: &FormatInfo,
-    volume_uuid: &str,
+    mut current: FormatInfo,
     expected_uuid: &str,
     patch: &SharedS3SettingsPatch,
 ) -> MetaResult<FormatInfo> {
-    validate_volume_identity_match(expected_uuid, None, volume_uuid, None)?;
     if current.uuid != expected_uuid {
         return Err(MetaError::Storage(
             "shared format identity mismatch".to_owned(),
         ));
     }
-    let mut updated = current.clone();
     if let Some(value) = &patch.endpoint {
-        updated.endpoint = value.clone();
+        current.endpoint = value.clone();
     }
     if let Some(value) = &patch.bucket {
-        updated.bucket = value.clone();
+        current.bucket = value.clone();
     }
     if let Some(value) = &patch.access_key {
-        updated.access_key = value.clone();
+        current.access_key = value.clone();
     }
     if let Some(value) = &patch.secret_key {
-        updated.secret_key = value.clone();
+        current.secret_key = value.clone();
     }
     if let Some(value) = &patch.region {
-        updated.region = value.clone();
+        current.region = value.clone();
     }
-    Ok(updated)
+    Ok(current)
 }
 
 /// Resolved shared volume identity returned by [`SharedVolumeAdminBackend::resolve_volume_by_name`].
@@ -151,49 +146,66 @@ pub struct ResolvedSharedVolumeRef {
     pub volume_uuid: String,
 }
 
-/// Backend-neutral admin contract for CLI `volume-settings` and `umeta`
-/// commands so CLI modules never issue raw SQL or depend on a PostgreSQL driver.
-pub trait SharedVolumeAdminBackend: Send + Sync {
-    /// Resolves a unique volume by name, validating that its stored `FormatInfo`
-    /// UUID and name match.
-    fn resolve_volume_by_name<'a>(
-        &'a self,
-        name: &'a str,
-        ctx: &'a RemoteCallContext,
-    ) -> SharedMetadataFuture<'a, ResolvedSharedVolumeRef>;
+/// Errors reported when resolving the shared volume for `umeta --meta`.
+#[derive(Debug, thiserror::Error)]
+pub enum SharedVolumeLookupError {
+    /// The backend could not query shared volume metadata.
+    #[error("could not find shared volume metadata")]
+    Query,
+    /// No volume has the requested name.
+    #[error("volume was not found in shared PostgreSQL metadata")]
+    NotFound,
+    /// Multiple volumes have the requested name.
+    #[error("volume name is ambiguous in shared PostgreSQL metadata")]
+    Ambiguous,
+    /// The stored volume format could not be decoded.
+    #[error("shared volume format is invalid")]
+    InvalidFormat,
+    /// The format's identity differs from the volume row or the requested name.
+    #[error("shared volume identity mismatch")]
+    IdentityMismatch,
+}
 
-    /// Reads shared [`VolumeSettings`] for `volume_id`, verifying that the
-    /// volume's immutable UUID equals `expected_uuid`.
+/// Boxed future returned by an object-safe volume admin session.
+pub type VolumeAdminFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A short-lived admin session shared by lookup and mutation within one CLI command.
+pub trait SharedVolumeAdminBackend: Send {
+    /// Resolves a unique volume by name and verifies its stored format identity.
+    fn resolve_volume_by_name<'a>(
+        &'a mut self,
+        name: &'a str,
+    ) -> VolumeAdminFuture<'a, Result<ResolvedSharedVolumeRef, SharedVolumeLookupError>>;
+
+    /// Reads shared settings after verifying the volume UUID.
     fn read_verified_volume_settings<'a>(
-        &'a self,
+        &'a mut self,
         volume_id: i64,
         expected_uuid: &'a str,
-        ctx: &'a RemoteCallContext,
-    ) -> SharedMetadataFuture<'a, VolumeSettings>;
+    ) -> VolumeAdminFuture<'a, MetaResult<VolumeSettings>>;
 
-    /// Applies one [`VolumeSettingsChange`] using a short-lived CLI publication
-    /// session. Returns `Ok(None)` on revision CAS conflict.
+    /// Applies one settings change. Returns `Ok(None)` on revision CAS conflict.
     fn update_volume_settings<'a>(
-        &'a self,
+        &'a mut self,
         volume_id: i64,
         expected_revision: Option<u64>,
         change: VolumeSettingsChange,
         client_id: &'a str,
         now_ms: i64,
-        ctx: &'a RemoteCallContext,
-    ) -> SharedMetadataFuture<'a, Option<VolumeSettings>>;
+    ) -> VolumeAdminFuture<'a, MetaResult<Option<VolumeSettings>>>;
 
-    /// Atomically updates mutable S3 settings (and optionally `trash_days`)
-    /// using a short-lived CLI publication session.
+    /// Atomically updates mutable S3 settings and optional trash retention days.
     fn update_s3_settings<'a>(
-        &'a self,
+        &'a mut self,
         volume_id: i64,
         expected_uuid: &'a str,
         patch: &'a SharedS3SettingsPatch,
         client_id: &'a str,
         now_ms: i64,
-        ctx: &'a RemoteCallContext,
-    ) -> SharedMetadataFuture<'a, FormatInfo>;
+    ) -> VolumeAdminFuture<'a, MetaResult<FormatInfo>>;
+
+    /// Closes the session and waits for its connection task to stop.
+    fn close(self: Box<Self>) -> VolumeAdminFuture<'static, ()>;
 }
 
 #[cfg(test)]
@@ -291,10 +303,9 @@ mod tests {
             trash_days: Some(3),
         };
 
-        assert!(apply_shared_s3_settings_patch(&current, "uuid-2", "uuid-1", &patch).is_err());
-        assert!(apply_shared_s3_settings_patch(&current, "uuid-1", "uuid-2", &patch).is_err());
+        assert!(apply_shared_s3_settings_patch(current.clone(), "uuid-2", &patch).is_err());
 
-        let updated = apply_shared_s3_settings_patch(&current, "uuid-1", "uuid-1", &patch).unwrap();
+        let updated = apply_shared_s3_settings_patch(current.clone(), "uuid-1", &patch).unwrap();
         assert_eq!(updated.uuid, current.uuid);
         assert_eq!(updated.name, current.name);
         assert_eq!(updated.encryption, current.encryption);

@@ -1,8 +1,7 @@
 //! Backend-neutral recoverable trash authority policy (SFS-1038).
 //!
 //! Encapsulates the single-winner CAS rules for `trash_entry_authority`,
-//! expiry settings-revision validation, receipt removal rejection, idempotent
-//! `trash_publication_receipts` lookup, and `seed_retained_authority`
+//! expiry settings-revision validation, receipt removal rejection, and `seed_retained_authority`
 //! checkpoint/event extraction for `studiofs load`.
 
 use crate::engine::{MetaError, MetaResult};
@@ -114,10 +113,13 @@ pub fn retained_receipt_removal_error(ino: impl std::fmt::Display) -> MetaError 
 
 /// Inspects an event batch for forbidden retained-receipt removals.
 ///
-/// Immediately rejects any `RemoveXattr` targeting [`RETAINED_RECEIPT_XATTR`],
-/// and returns the candidate inodes from `RemoveAttr` / displaced `RenameEntry`
-/// that the backend must verify do not exist in `trash_entry_authority`.
-pub fn collect_removed_receipt_candidates(events: &[MetaEvent]) -> MetaResult<Vec<Ino>> {
+/// Validates candidate inodes as they are encountered, preserving event order
+/// when both candidate validation and receipt xattr removal would fail.
+/// The backend must verify the returned inodes have no authority row.
+pub fn collect_removed_receipt_candidates<T>(
+    events: &[MetaEvent],
+    mut validate_inode: impl FnMut(Ino) -> MetaResult<T>,
+) -> MetaResult<Vec<T>> {
     let mut removed = Vec::new();
     for event in events {
         match event {
@@ -128,18 +130,11 @@ pub fn collect_removed_receipt_candidates(events: &[MetaEvent]) -> MetaResult<Ve
             | MetaEvent::RenameEntry {
                 displaced_remove_attr_ino: Some(ino),
                 ..
-            } => removed.push(*ino),
+            } => removed.push(validate_inode(*ino)?),
             _ => {}
         }
     }
     Ok(removed)
-}
-
-/// Evaluates whether a `trash_publication_receipts` lookup indicates an
-/// already-committed idempotent publication.
-#[must_use]
-pub const fn check_retained_publication_receipt(existing_version: Option<i64>) -> Option<i64> {
-    existing_version
 }
 
 /// Extracts and validates all retained-entry authority records present in a
@@ -280,12 +275,12 @@ mod tests {
             ino: 50,
             name: RETAINED_RECEIPT_XATTR.to_vec(),
         }];
-        let err = collect_removed_receipt_candidates(&xattr_remove).unwrap_err();
+        let err = collect_removed_receipt_candidates(&xattr_remove, Ok).unwrap_err();
         assert!(err.to_string().contains(RETAINED_RECEIPT_REMOVAL));
 
         let attr_remove = vec![MetaEvent::RemoveAttr { ino: 50 }];
         assert_eq!(
-            collect_removed_receipt_candidates(&attr_remove).unwrap(),
+            collect_removed_receipt_candidates(&attr_remove, Ok).unwrap(),
             vec![50]
         );
     }

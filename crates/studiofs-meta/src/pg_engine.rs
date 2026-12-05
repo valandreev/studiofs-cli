@@ -381,22 +381,6 @@ impl crate::shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend
     ) -> MetaResult<crate::snapshot::SnapshotCatalogEntry> {
         PgSnapshotBackend::delete_snapshot_v2(self, snapshot_id)
     }
-
-    fn as_job_store(self: Arc<Self>) -> Arc<dyn crate::snapshot_ports::SnapshotJobStore> {
-        self
-    }
-
-    fn as_source_reader(self: Arc<Self>) -> Arc<dyn crate::snapshot_ports::SnapshotSourceReader> {
-        self
-    }
-
-    fn as_policy_store(self: Arc<Self>) -> Arc<dyn crate::snapshot_ports::SnapshotPolicyStore> {
-        self
-    }
-
-    fn as_mount_store(self: Arc<Self>) -> Arc<dyn crate::snapshot_ports::SnapshotMountStore> {
-        self
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

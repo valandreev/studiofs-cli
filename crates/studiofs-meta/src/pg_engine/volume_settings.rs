@@ -2,13 +2,11 @@ use super::client_sessions::{StampError, stamp_publication_session};
 use super::*;
 use crate::MetaEvent;
 use crate::shared_metadata::lifecycle::volume_settings::{
-    ResolvedSharedVolumeRef, SharedVolumeAdminBackend, VolumeSettingsCasEvaluation,
-    VolumeSettingsChange, apply_shared_s3_settings_patch, evaluate_volume_settings_cas,
+    ResolvedSharedVolumeRef, SharedVolumeAdminBackend, SharedVolumeLookupError, VolumeAdminFuture,
+    VolumeSettingsCasEvaluation, VolumeSettingsChange, apply_shared_s3_settings_patch,
+    evaluate_volume_settings_cas,
 };
-use crate::shared_metadata::{
-    PublicationFence, RedactedBackendMessage, RemoteCallContext, SharedMetadataError,
-    SharedMetadataFuture, SharedS3SettingsPatch, VolumeSettingsCasOutcome,
-};
+use crate::shared_metadata::{PublicationFence, SharedS3SettingsPatch, VolumeSettingsCasOutcome};
 use crate::trash::{MetaVolumeSettings, VolumeSettings};
 use crate::volume_protocol::VolumeProtocol;
 
@@ -252,11 +250,12 @@ pub async fn set_shared_initial_volume_settings(
     client_id: &str,
     now_ms: i64,
 ) -> MetaResult<Option<VolumeSettings>> {
+    let change = VolumeSettingsChange::Initial {
+        compression,
+        trash_days,
+    };
     update_volume_settings(client, volume, Some(0), client_id, now_ms, |settings| {
-        settings.compression = compression;
-        if trash_days > 0 {
-            settings.trash.set_days(trash_days);
-        }
+        change.apply_to(settings);
     })
     .await
 }
@@ -657,6 +656,9 @@ pub(super) async fn update_shared_s3_settings_with_fence(
         .map_err(|error| PgMetaEngine::classify_pg_error("lock shared volume update", error))?;
     crate::check_pg_volume_format(row.get(0))?;
     let uuid: String = row.get(2);
+    if uuid != expected_uuid {
+        return Err(MetaError::Storage("shared volume identity mismatch".into()).into());
+    }
     let current: Vec<u8> = row.get(1);
     let current_format = crate::decode_format_info(&current)?;
     let patch = SharedS3SettingsPatch {
@@ -667,7 +669,7 @@ pub(super) async fn update_shared_s3_settings_with_fence(
         region: update.region.map(ToOwned::to_owned),
         trash_days: update.trash_days,
     };
-    let format = apply_shared_s3_settings_patch(&current_format, &uuid, expected_uuid, &patch)?;
+    let format = apply_shared_s3_settings_patch(current_format, expected_uuid, &patch)?;
     let format_bytes =
         serde_json::to_vec(&format).map_err(|error| MetaError::Serialization(error.to_string()))?;
     tx.execute(
@@ -696,222 +698,136 @@ pub(super) async fn update_shared_s3_settings_with_fence(
     Ok(format)
 }
 
-/// PostgreSQL adapter implementing [`SharedVolumeAdminBackend`] for CLI
-/// `volume-settings` and `umeta` commands without leaking SQL or `tokio_postgres`
-/// into `crates/studiofs`.
+/// One PostgreSQL connection for a CLI volume admin command.
 pub(crate) struct PgVolumeAdminBackend {
-    dsn: String,
+    client: tokio_postgres::Client,
+    connection_task: tokio::task::JoinHandle<()>,
 }
 
 impl PgVolumeAdminBackend {
-    pub(crate) fn new(dsn: String) -> Self {
-        Self { dsn }
+    pub(crate) async fn connect(dsn: &str) -> MetaResult<Self> {
+        let (client, connection) = crate::connect_studiofs_postgres(dsn).await?;
+        let connection_task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok(Self {
+            client,
+            connection_task,
+        })
     }
+}
 
-    async fn run_with_client<T, F>(
-        &self,
-        operation: &'static str,
-        ctx: &RemoteCallContext,
-        f: F,
-    ) -> crate::shared_metadata::SharedMetadataResult<T>
-    where
-        F: for<'a> FnOnce(
-            &'a mut tokio_postgres::Client,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = MetaResult<T>> + Send + 'a>,
-        >,
-    {
-        ctx.check(operation)?;
-        let Some(remaining) = ctx.remaining() else {
-            return Err(SharedMetadataError::DeadlineExceeded {
-                operation,
-                detail: RedactedBackendMessage::new("operation deadline elapsed"),
-            });
-        };
-        let dsn = self.dsn.clone();
-        let fut = async move {
-            let (mut client, connection) =
-                crate::connect_studiofs_postgres(&dsn)
-                    .await
-                    .map_err(|error| SharedMetadataError::Unavailable {
-                        operation,
-                        detail: RedactedBackendMessage::new(error.to_string()),
-                    })?;
-            let conn_task = tokio::spawn(async move {
-                let _ = connection.await;
-            });
-            let result = f(&mut client).await;
-            conn_task.abort();
-            let _ = conn_task.await;
-            result.map_err(|error| super::shared_adapter::meta_error_to_shared(operation, error))
-        };
-        tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => Err(SharedMetadataError::Cancelled {
-                operation,
-                cause: ctx.cancel_cause,
-            }),
-            () = tokio::time::sleep(remaining) => Err(SharedMetadataError::DeadlineExceeded {
-                operation,
-                detail: RedactedBackendMessage::new("operation deadline elapsed"),
-            }),
-            res = fut => res,
-        }
+impl Drop for PgVolumeAdminBackend {
+    fn drop(&mut self) {
+        self.connection_task.abort();
     }
 }
 
 impl SharedVolumeAdminBackend for PgVolumeAdminBackend {
     fn resolve_volume_by_name<'a>(
-        &'a self,
+        &'a mut self,
         name: &'a str,
-        ctx: &'a RemoteCallContext,
-    ) -> SharedMetadataFuture<'a, ResolvedSharedVolumeRef> {
-        let name = name.to_owned();
+    ) -> VolumeAdminFuture<'a, Result<ResolvedSharedVolumeRef, SharedVolumeLookupError>> {
         Box::pin(async move {
-            self.run_with_client("resolve_volume_by_name", ctx, |client| {
-                Box::pin(async move {
-                    let rows = client
-                        .query(
-                            "SELECT v.vol, v.uuid, ms.format_info FROM volumes v JOIN metadata_state ms ON ms.vol=v.vol WHERE v.name=$1 LIMIT 2",
-                            &[&name],
-                        )
-                        .await
-                        .map_err(|error| {
-                            PgMetaEngine::classify_pg_error("find shared volume metadata", error)
-                        })?;
-                    let row = match rows.as_slice() {
-                        [] => {
-                            return Err(MetaError::Storage(
-                                "volume was not found in shared metadata".to_owned(),
-                            ));
-                        }
-                        [row] => row,
-                        _ => {
-                            return Err(MetaError::Storage(
-                                "volume name is ambiguous in shared metadata".to_owned(),
-                            ));
-                        }
-                    };
-                    let volume_id: i64 = row.get(0);
-                    let volume_uuid: String = row.get(1);
-                    let info = crate::decode_format_info(&row.get::<_, Vec<u8>>(2))?;
-                    crate::shared_metadata::lifecycle::crypto::validate_volume_identity_match(
-                        &volume_uuid,
-                        Some(&name),
-                        &info.uuid,
-                        Some(&info.name),
-                    )?;
-                    Ok(ResolvedSharedVolumeRef {
-                        volume_id,
-                        volume_uuid,
-                    })
-                })
+            let rows = self.client
+                .query(
+                    "SELECT v.vol, v.uuid, ms.format_info FROM volumes v JOIN metadata_state ms ON ms.vol=v.vol WHERE v.name=$1 LIMIT 2",
+                    &[&name],
+                )
+                .await
+                .map_err(|_| SharedVolumeLookupError::Query)?;
+            let row = match rows.as_slice() {
+                [] => return Err(SharedVolumeLookupError::NotFound),
+                [row] => row,
+                _ => return Err(SharedVolumeLookupError::Ambiguous),
+            };
+            let volume_id = row.get(0);
+            let volume_uuid: String = row.get(1);
+            let info = crate::decode_format_info(&row.get::<_, Vec<u8>>(2))
+                .map_err(|_| SharedVolumeLookupError::InvalidFormat)?;
+            if info.uuid != volume_uuid || info.name != name {
+                return Err(SharedVolumeLookupError::IdentityMismatch);
+            }
+            Ok(ResolvedSharedVolumeRef {
+                volume_id,
+                volume_uuid,
             })
-            .await
         })
     }
 
     fn read_verified_volume_settings<'a>(
-        &'a self,
+        &'a mut self,
         volume_id: i64,
         expected_uuid: &'a str,
-        ctx: &'a RemoteCallContext,
-    ) -> SharedMetadataFuture<'a, VolumeSettings> {
-        let expected_uuid = expected_uuid.to_owned();
+    ) -> VolumeAdminFuture<'a, MetaResult<VolumeSettings>> {
         Box::pin(async move {
-            self.run_with_client("read_verified_volume_settings", ctx, |client| {
-                Box::pin(async move {
-                    let row = client
-                        .query_one(
-                            "SELECT uuid, volume_settings FROM volumes v JOIN metadata_state ms ON ms.vol=v.vol WHERE v.vol=$1",
-                            &[&volume_id],
-                        )
-                        .await
-                        .map_err(|error| {
-                            PgMetaEngine::classify_pg_error("read verified volume settings", error)
-                        })?;
-                    let actual_uuid: String = row.get(0);
-                    crate::shared_metadata::lifecycle::crypto::validate_volume_identity_match(
-                        &expected_uuid,
-                        None,
-                        &actual_uuid,
-                        None,
-                    )?;
-                    let bytes: Option<Vec<u8>> = row.get(1);
-                    Ok(bytes
-                        .as_deref()
-                        .map(VolumeSettings::decode_json)
-                        .transpose()?
-                        .unwrap_or_default())
-                })
-            })
-            .await
+            let row = self.client
+                .query_one(
+                    "SELECT uuid, volume_settings FROM volumes v JOIN metadata_state ms ON ms.vol=v.vol WHERE v.vol=$1",
+                    &[&volume_id],
+                )
+                .await
+                .map_err(|error| PgMetaEngine::classify_pg_error("read verified volume settings", error))?;
+            if row.get::<_, String>(0) != expected_uuid {
+                return Err(MetaError::Storage("shared volume identity mismatch".into()));
+            }
+            let bytes: Option<Vec<u8>> = row.get(1);
+            Ok(bytes
+                .as_deref()
+                .map(VolumeSettings::decode_json)
+                .transpose()?
+                .unwrap_or_default())
         })
     }
 
     fn update_volume_settings<'a>(
-        &'a self,
+        &'a mut self,
         volume_id: i64,
         expected_revision: Option<u64>,
         change: VolumeSettingsChange,
         client_id: &'a str,
         now_ms: i64,
-        ctx: &'a RemoteCallContext,
-    ) -> SharedMetadataFuture<'a, Option<VolumeSettings>> {
-        let client_id = client_id.to_owned();
-        Box::pin(async move {
-            self.run_with_client("update_volume_settings", ctx, |client| {
-                Box::pin(async move {
-                    update_volume_settings(
-                        client,
-                        volume_id,
-                        expected_revision,
-                        &client_id,
-                        now_ms,
-                        |settings| change.apply_to(settings),
-                    )
-                    .await
-                })
-            })
-            .await
-        })
+    ) -> VolumeAdminFuture<'a, MetaResult<Option<VolumeSettings>>> {
+        Box::pin(update_volume_settings(
+            &mut self.client,
+            volume_id,
+            expected_revision,
+            client_id,
+            now_ms,
+            move |settings| change.apply_to(settings),
+        ))
     }
 
     fn update_s3_settings<'a>(
-        &'a self,
+        &'a mut self,
         volume_id: i64,
         expected_uuid: &'a str,
         patch: &'a SharedS3SettingsPatch,
         client_id: &'a str,
         now_ms: i64,
-        ctx: &'a RemoteCallContext,
-    ) -> SharedMetadataFuture<'a, crate::FormatInfo> {
-        let expected_uuid = expected_uuid.to_owned();
-        let patch = patch.clone();
-        let client_id = client_id.to_owned();
+    ) -> VolumeAdminFuture<'a, MetaResult<crate::FormatInfo>> {
+        let update = S3VolumeSettingsUpdate {
+            endpoint: patch.endpoint.as_deref(),
+            bucket: patch.bucket.as_deref(),
+            access_key: patch.access_key.as_deref(),
+            secret_key: patch.secret_key.as_deref(),
+            region: patch.region.as_deref(),
+            trash_days: patch.trash_days,
+        };
+        Box::pin(update_shared_s3_settings(
+            &mut self.client,
+            volume_id,
+            expected_uuid,
+            update,
+            client_id,
+            now_ms,
+        ))
+    }
+
+    fn close(mut self: Box<Self>) -> VolumeAdminFuture<'static, ()> {
+        self.connection_task.abort();
         Box::pin(async move {
-            self.run_with_client("update_s3_settings", ctx, |client| {
-                Box::pin(async move {
-                    let update = S3VolumeSettingsUpdate {
-                        endpoint: patch.endpoint.as_deref(),
-                        bucket: patch.bucket.as_deref(),
-                        access_key: patch.access_key.as_deref(),
-                        secret_key: patch.secret_key.as_deref(),
-                        region: patch.region.as_deref(),
-                        trash_days: patch.trash_days,
-                    };
-                    update_shared_s3_settings(
-                        client,
-                        volume_id,
-                        &expected_uuid,
-                        update,
-                        &client_id,
-                        now_ms,
-                    )
-                    .await
-                })
-            })
-            .await
+            let _ = (&mut self.connection_task).await;
         })
     }
 }

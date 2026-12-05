@@ -17,6 +17,7 @@ use studiofs_meta::snapshot::{
     SnapshotCatalogEntry, SnapshotDailyPolicy, SnapshotId, SnapshotLifecycle, SnapshotOrigin,
     SnapshotRetention, SnapshotVolumeContext, SnapshotVolumeIdentityHint,
 };
+use studiofs_meta::snapshot_ports::SnapshotPolicyStore;
 use studiofs_meta::{FormatInfo, RedbMetaEngine};
 use studiofs_vfs::{
     DataStoreSnapshotArtifactStore, DataStoreSnapshotPayloadReader, SnapshotWorker,
@@ -428,7 +429,7 @@ fn set_policy(volume: &ResolvedVolume, args: PolicySetArgs, runtime: &Runtime) -
         .unwrap_or_else(|| SnapshotDailyPolicy::DEFAULT_TIMEZONE.to_string());
     let policy = SnapshotDailyPolicy::new(args.daily_at, timezone, args.retention)
         .map_err(|error| anyhow!("invalid snapshot policy: {error}"))?;
-    let store = volume.engine.clone().as_policy_store();
+    let store: Arc<dyn SnapshotPolicyStore> = volume.engine.clone();
     let current = runtime
         .block_on(store.load_policy())
         .map_err(|error| anyhow!("could not load snapshot policy: {error}"))?;
@@ -447,7 +448,7 @@ fn set_policy(volume: &ResolvedVolume, args: PolicySetArgs, runtime: &Runtime) -
 }
 
 fn show_policy(volume: &ResolvedVolume, runtime: &Runtime) -> Result<()> {
-    let store = volume.engine.clone().as_policy_store();
+    let store: Arc<dyn SnapshotPolicyStore> = volume.engine.clone();
     match runtime
         .block_on(store.load_policy())
         .map_err(|error| anyhow!("could not load snapshot policy: {error}"))?
@@ -465,7 +466,7 @@ fn show_policy(volume: &ResolvedVolume, runtime: &Runtime) -> Result<()> {
 }
 
 fn cancel_policy(volume: &ResolvedVolume, runtime: &Runtime) -> Result<()> {
-    let store = volume.engine.clone().as_policy_store();
+    let store: Arc<dyn SnapshotPolicyStore> = volume.engine.clone();
     let Some(record) = runtime
         .block_on(store.load_policy())
         .map_err(|error| anyhow!("could not load snapshot policy: {error}"))?
@@ -482,7 +483,7 @@ fn cancel_policy(volume: &ResolvedVolume, runtime: &Runtime) -> Result<()> {
 
 fn build_worker(volume: &ResolvedVolume) -> Result<Arc<SnapshotWorker>> {
     let jobs = snapshot_jobs(volume)?;
-    let sources = volume.engine.clone().as_source_reader();
+    let sources = volume.engine.clone();
     let data_store = Arc::new(
         DataStore::new(&DataStoreConfig::from(&volume.format_info))
             .map_err(|error| anyhow!("snapshot object storage is unavailable: {error}"))?,
@@ -522,7 +523,7 @@ fn build_worker(volume: &ResolvedVolume) -> Result<Arc<SnapshotWorker>> {
 fn snapshot_jobs(
     volume: &ResolvedVolume,
 ) -> Result<Arc<dyn studiofs_meta::snapshot_ports::SnapshotJobStore>> {
-    Ok(volume.engine.clone().as_job_store())
+    Ok(volume.engine.clone())
 }
 
 fn load_catalog(

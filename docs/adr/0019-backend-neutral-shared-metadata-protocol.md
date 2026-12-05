@@ -291,44 +291,45 @@ mutate shared state or release a successor's lease:
 
 ### 10. Shared snapshot, janitor, GC, trash, settings, ACL, and crypto lifecycle policies (SFS-1038)
 
-`crates/studiofs-meta/src/shared_metadata/lifecycle/` owns the backend-neutral
-decision logic for Snapshot v2, Janitor/GC, recoverable trash authority,
+`crates/studiofs-meta/src/shared_metadata/lifecycle/` provides backend-neutral
+helpers and contracts for Snapshot v2, Janitor/GC, recoverable trash authority,
 mutable `VolumeSettings` / `umeta`, ACL projection deltas, and volume
 identity/crypto provisioning with zero `tokio_postgres` or SQL dependencies
 (enforced by `lifecycle_modules_contain_no_postgres_or_sql`):
 
 - **Snapshot v2 (`lifecycle/snapshot_policy.rs`)**: catalog/job/origin/retention
   parsing, lease duration validation, automatic policy generation CAS and wake
-  scheduling, retention expiry and cleanup lease blockers, mount admission,
-  reachability pinning, and the `RemoteSnapshotBackend` trait opened via
+  scheduling, and the `RemoteSnapshotBackend` trait opened via
   `studiofs_meta::open_remote_snapshot_backend`. `cli/snapshot.rs` uses this
   factory instead of `PgSnapshotBackend` while still avoiding opening live local
   `redb`, and `SnapshotMountSession::from_meta_engine` resolves the volume ID
   through `MetadataConfig::shared_volume_id()`.
-- **Janitor/GC & watermarks (`lifecycle/janitor_policy.rs`, `janitor.rs`)**:
-  monotonic `max(old, new)` payload upload watermark policy, `(namespace,
-  counter)` layout decomposition, pruned-fence and deletion-fence pruning
-  predicates (preserving non-regression and non-delete invariants), sweep key
-  validation, and eligibility evaluation. `JanitorMetadataSession` is
-  generalized over `Box<dyn JanitorRemoteBackend>` (implemented by
-  `PgJanitorSession` for PostgreSQL and testable via `open_with_backend`).
+- **Janitor/GC (`lifecycle/janitor_policy.rs`, `janitor.rs`)** covers sweep key
+  validation and eligibility evaluation. `JanitorMetadataSession` uses
+  `Box<dyn JanitorRemoteBackend>`, which PostgreSQL implements with
+  `PgJanitorSession`. Tests can supply a backend via `open_with_backend`.
 - **Recoverable trash (`lifecycle/trash_authority.rs`)**: single-winner CAS
   transitions (`Retained -> Restored | PurgeRequested`), expiry
-  `settings_revision` checks, receipt-removal rejection, idempotent publication
-  receipts, and `seed_retained_authority` extraction for `studiofs load`.
+  `settings_revision` checks, receipt-removal rejection, and checkpoint and event
+  extraction for `seed_retained_authority` during `studiofs load`.
   `run_retained_lifecycle_once` continues to drive candidate processing through
   `SharedRetainedAuthorityPort` (`shared_metadata/replication/retained.rs`).
 - **Mutable `VolumeSettings` & `umeta` (`lifecycle/volume_settings.rs`)**:
   pure revision CAS + `ensure_publishable` evaluation, `umeta` S3 patch
-  validation, and `SharedVolumeAdminBackend` (`open_shared_volume_admin_backend`
-  / `open_shared_volume_admin_backend_by_dsn`), removing all direct SQL and
-  `tokio_postgres` usage from `cli/volume_settings.rs` and `cli/umeta.rs`.
+  validation, and a `SharedVolumeAdminBackend` session shared by lookup and
+  mutation within one command. The session factories keep SQL and the PostgreSQL
+  driver inside the adapter.
 - **ACL projection (`lifecycle/acl.rs`)**: `collect_acl_projection_ops` extracts
   ordered `AclProjectionOp` deltas; PostgreSQL's `acl_rules` mirror SQL lives in
   `pg_engine/acl_projection.rs`.
 - **Crypto key & volume identity (`lifecycle/crypto.rs`)**: redacted
   `VolumeCryptoKeyRecord`, `validate_volume_crypto_provisioning`, and
   `validate_volume_identity_match`, reused by `cli/init.rs` and shared adapters.
+
+The PostgreSQL adapter enforces payload watermark monotonicity, deletion-fence
+and GC-queue pruning, snapshot reachability pins and mount admission, retention
+expiry, and cleanup lease blockers atomically in SQL. Future backends must
+provide equivalent atomic guarantees under the port contracts.
 
 ## Consequences
 

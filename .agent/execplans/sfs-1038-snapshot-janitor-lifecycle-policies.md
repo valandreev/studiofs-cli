@@ -8,7 +8,9 @@ This document is maintained in accordance with `.agent/PLANS.md` from the reposi
 
 StudioFS serves mounted filesystem operations locally from `redb` while a shared metadata backend coordinates snapshots, garbage collection (Janitor), recoverable trash authority, mutable volume settings, ACL mirroring, and encryption/volume identity. Before this change, backend-independent policies for Snapshot v2 (catalog/job parsing, lease duration validation, retention/cleanup eligibility, automatic policy scheduling and generation CAS, reachability pinning), Janitor/GC (deletion-fence pruning, monotonic payload upload watermark rules, sweep key validation, eligibility evaluation, and `JanitorMetadataSession` backend coupling), recoverable trash authority transitions (`trash_entry_authority` single-winner CAS, `check_expiry_revision`, `reject_receipt_removal`, `seed_retained_authority`), mutable `VolumeSettings` / `umeta` updates, ACL projection extraction, and crypto key/volume identity validation were embedded directly in `crates/studiofs-meta/src/pg_engine/` or executed via direct SQL in `crates/studiofs/src/cli/{volume_settings.rs, umeta.rs}` and direct `PgSnapshotBackend` usage in `crates/studiofs/src/cli/snapshot.rs`.
 
-After this change, all backend-independent decision logic lives in `crates/studiofs-meta/src/shared_metadata/lifecycle/` with zero `tokio_postgres` or SQL dependencies, `JanitorMetadataSession` is generalized over a backend-neutral `JanitorRemoteBackend` trait, `cli/snapshot.rs` uses a backend-neutral `RemoteSnapshotBackend` factory that avoids opening live `redb`, and `cli/volume_settings.rs` and `cli/umeta.rs` have zero direct SQL or `tokio_postgres` imports. All persisted metadata formats, snapshot artifacts, and PostgreSQL schemas remain 100% unchanged.
+The shared lifecycle modules provide catalog parsing, policy scheduling, sweep key validation, Janitor eligibility, trash authority transitions, settings CAS, ACL projection, and crypto provisioning helpers. `JanitorMetadataSession` uses the backend-neutral `JanitorRemoteBackend` trait. The snapshot CLI uses a remote backend factory that avoids opening live `redb`. The volume settings CLI and `umeta` use one admin session per command through the adapter.
+
+The PostgreSQL adapter enforces watermark monotonicity, deletion-fence and GC-queue pruning, snapshot reachability pins and mount admission, retention expiry, and cleanup lease blockers atomically in SQL. Future backends must provide equivalent atomic guarantees under the port contracts.
 
 ## Progress
 
@@ -41,9 +43,17 @@ After this change, all backend-independent decision logic lives in `crates/studi
   Rationale: Eliminates all `tokio_postgres` imports and raw SQL from `cli/volume_settings.rs` and `cli/umeta.rs` while keeping short-lived CLI publication session semantics and timeout/redaction behavior identical.
   Date/Author: 2026-12-05 / Antigravity
 
+### Review round 1
+
+- Restored legacy sweep checkpoint admission, CLI command deadlines and error mapping, UUID validation order, init provisioning bounds, and retained receipt removal error order.
+- Kept lookup and publication on the same PostgreSQL session. `umeta` starts its timeout after connecting. Both commands close and join the connection task after the timed operation.
+- Removed unused Rust duplicates for watermark advancement, deletion-fence and GC-queue pruning, payload ID decomposition, snapshot pinning, mount admission, retention expiry and cleanup blockers, and publication receipt lookup. Their tests and orphaned types/constants were removed. The PostgreSQL SQL enforcing these guarantees was preserved.
+- Used direct snapshot trait coercion and reused `VolumeSettingsChange::Initial` in PostgreSQL init.
+- Formatting, diff checks, and Clippy for `studiofs-meta`, `studiofs-vfs`, and `studiofs` passed. Focused metadata tests passed for `shared_metadata` (100), `janitor` (7), `snapshot` (100), and `trash` (12). Focused CLI tests passed for `umeta` (5), `volume_settings` (1), `snapshot` (39), and `init` (12). Live PostgreSQL tests were deferred to the parent run.
+
 ## Outcomes & Retrospective
 
-All four phases are complete. Backend-independent Snapshot v2 catalog/job/cleanup/retention/policy/reachability policies, Janitor/GC eligibility/watermark/deletion-fence pruning policies, recoverable trash authority CAS/expiry/receipt-removal/seeding policies, mutable `VolumeSettings` / `umeta` CAS and admin contracts, ACL projection delta extraction, and redacted crypto key / volume identity policies now live in `crates/studiofs-meta/src/shared_metadata/lifecycle/` with zero `tokio_postgres` or SQL dependencies (enforced by `lifecycle_modules_contain_no_postgres_or_sql`).
+The shared lifecycle modules cover snapshot catalog and job parsing, automatic policy scheduling, Janitor eligibility and sweep key validation, retained-entry transitions, mutable volume settings, ACL extraction, and crypto provisioning. `lifecycle_modules_contain_no_postgres_or_sql` checks the module boundary.
 
 `JanitorMetadataSession` is generalized over `Box<dyn JanitorRemoteBackend>` (verified with an in-memory backend unit test), `cli/snapshot.rs` uses `studiofs_meta::open_remote_snapshot_backend` without opening live local `redb`, `cli/volume_settings.rs` and `cli/umeta.rs` have zero direct SQL or `tokio_postgres` imports, and PostgreSQL retains all SQL queries, schema, triggers, and advisory locks inside `pg_engine` with zero persisted format or schema changes.
 
@@ -128,12 +138,12 @@ All changes are pure refactorings and additive backend-neutral modules with no d
 ## Interfaces and Dependencies
 
 In `crates/studiofs-meta/src/shared_metadata/lifecycle/`:
-- `snapshot_policy.rs`: `SnapshotCleanupBlocker`, `SnapshotMountRejection`, `SnapshotPolicyGenerationConflict`, `RemoteSnapshotBackend`, `open_remote_snapshot_backend`, `validate_snapshot_lease_duration_ms`, `parse_snapshot_creation_state`, `parse_snapshot_lifecycle`, `parse_snapshot_origin`, `parse_snapshot_retention`, `validate_snapshot_policy_retention_secs`, `parse_snapshot_policy_record`, `next_snapshot_policy_poll`, `next_snapshot_policy_wake`, `evaluate_snapshot_retention_expiry`, `evaluate_snapshot_cleanup_blockers`, `evaluate_snapshot_mount_admission`, `is_object_pinned_by_snapshot`, `evaluate_snapshot_policy_generation_cas`.
-- `janitor_policy.rs`: `JANITOR_DELETION_FENCE_PRUNE_BATCH_ROWS`, `JANITOR_DELETION_FENCE_PRUNE_MAX_BATCHES`, `DEFAULT_JANITOR_DELETION_CLAIM_LEASE_SECS`, `PAYLOAD_OBJECT_COUNTER_BITS`, `PAYLOAD_OBJECT_COUNTER_MASK`, `JanitorRemoteProtection`, `DeletionFenceState`, `payload_object_namespace_and_counter`, `advance_watermark_monotonic`, `is_object_below_payload_watermark`, `is_pruned_deletion_fence`, `is_deletion_fence_prunable`, `is_gc_queue_row_prunable`, `canonical_sweep_object_id`, `safe_sweep_key`, `evaluate_janitor_eligibility`.
-- `trash_authority.rs`: `RetainedAuthorityAction`, `evaluate_retained_authority_transition`, `collect_removed_receipt_candidates`, `check_retained_publication_receipt`, `extract_checkpoint_retained_entries`, `replay_volume_settings_from_events`.
-- `volume_settings.rs`: `VolumeSettingsChange`, `VolumeSettingsCasEvaluation`, `evaluate_volume_settings_cas`, `apply_shared_s3_settings_patch`, `SharedVolumeSettingsClient`, `open_shared_volume_settings_client`, `open_shared_volume_settings_client_by_dsn`.
+- `snapshot_policy.rs` provides `RemoteSnapshotBackend`, snapshot state parsing, lease duration checks, policy generation CAS, and wake scheduling.
+- `janitor_policy.rs` provides claim and batch sizing, remote protection inputs, sweep key checks, and `evaluate_janitor_eligibility`.
+- `trash_authority.rs` provides retained authority transitions, revision checks, receipt removal candidates, and checkpoint/event seeding helpers.
+- `volume_settings.rs` provides `VolumeSettingsChange`, revision CAS, S3 patch application, and the `SharedVolumeAdminBackend` session contract.
 - `acl.rs`: `AclProjectionOp`, `collect_acl_projection_ops`.
-- `crypto.rs`: `ACTIVE_CRYPTO_KEY_STATE`, `VolumeCryptoKeyRecord`, `VolumeIdentityRecord`, `validate_volume_identity_match`, `validate_volume_crypto_provisioning`.
+- `crypto.rs`: `ACTIVE_CRYPTO_KEY_STATE`, `VolumeCryptoKeyRecord`, `VolumeIdentityProvisioning`, `validate_volume_identity_match`, `validate_volume_crypto_provisioning`.
 
 In `crates/studiofs-meta/src/janitor.rs`:
 - `JanitorRemoteBackend` trait (implemented by `PgJanitorSession` and usable by in-memory/non-SQL backends).

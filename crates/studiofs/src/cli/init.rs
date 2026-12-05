@@ -1027,8 +1027,7 @@ mod tests {
     #[test]
     fn active_crypto_key_row_uses_format_encryption_config() {
         let encryption = EncryptionConfig::new([0xC7; studiofs_meta::ENCRYPTION_KEY_LENGTH]);
-        let row =
-            VolumeCryptoKeyRecord::from_encryption(&encryption).expect("valid encryption config");
+        let row = VolumeCryptoKeyRecord::from_encryption(&encryption);
         assert_eq!(row.algorithm, "xchacha20poly1305-v1");
         assert_eq!(
             row.key_material.as_slice(),
