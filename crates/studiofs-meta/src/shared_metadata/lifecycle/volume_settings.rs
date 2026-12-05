@@ -79,7 +79,7 @@ pub enum VolumeSettingsCasEvaluation {
 ///
 /// Checks `expected_revision` (when `Some`), increments `revision` with overflow
 /// protection, applies `change`, verifies protocol publishability via
-/// [`crate::events::ensure_publishable`], and encodes the event and JSON bytes.
+/// `crate::events::ensure_publishable`, and encodes the event and JSON bytes.
 pub fn evaluate_volume_settings_cas(
     mut current: VolumeSettings,
     expected_revision: Option<u64>,

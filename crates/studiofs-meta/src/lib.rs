@@ -149,6 +149,11 @@ pub fn open_remote_snapshot_backend(
 pub async fn open_shared_volume_admin_backend(
     format_info: &schema::FormatInfo,
 ) -> MetaResult<Box<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
+    if format_info.metadata.backend != schema::MetadataBackend::Postgres {
+        return Err(MetaError::Storage(
+            "volume settings require a PostgreSQL-backed volume".to_owned(),
+        ));
+    }
     let pg = format_info.metadata.postgres.as_ref().ok_or_else(|| {
         MetaError::Storage("This volume has no PostgreSQL authority binding".to_owned())
     })?;
@@ -524,6 +529,25 @@ mod tests {
                 Err(MetaError::Serialization(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn shared_volume_admin_backend_rejects_local_only_volume_before_connecting() {
+        let mut format_info = baseline_fixtures::fixture_format_info();
+        format_info.metadata.backend = schema::MetadataBackend::RedbLocal;
+        // An unparseable DSN would surface a different error if a connection were attempted.
+        format_info.metadata.postgres = Some(schema::PostgresConfig {
+            url: "not a dsn".to_owned(),
+            volume_id: 1,
+        });
+        let Err(error) = open_shared_volume_admin_backend(&format_info).await else {
+            panic!("local-only volume must be rejected");
+        };
+        assert!(
+            matches!(&error, MetaError::Storage(message)
+                if message == "volume settings require a PostgreSQL-backed volume"),
+            "{error:?}"
+        );
     }
 
     fn baseline_format_info_json() -> serde_json::Value {

@@ -1047,8 +1047,8 @@ mod tests {
         let row = VolumeCryptoKeyRecord::from_encryption(&encryption);
         assert_eq!(row.algorithm, "xchacha20poly1305-v1");
         assert_eq!(
-            row.key_material.as_slice(),
-            &[0xC7; studiofs_meta::ENCRYPTION_KEY_LENGTH]
+            row.key_material,
+            [0xC7; studiofs_meta::ENCRYPTION_KEY_LENGTH]
         );
         assert_eq!(row.state, "active");
     }

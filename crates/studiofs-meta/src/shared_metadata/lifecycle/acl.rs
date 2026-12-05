@@ -3,8 +3,8 @@
 //! Foreground ACL reads are served from local `redb` (populated from
 //! `MetaEvent::SetAclRule` / `MetaEvent::RemoveAclRule` and serving
 //! checkpoints). Backends that maintain a mirrored ACL projection (such as
-//! PostgreSQL's `acl_rules` table) consume [`AclProjectionOp`] values produced
-//! by [`collect_acl_projection_ops`] rather than inspecting raw event batches
+//! PostgreSQL's `acl_rules` table) consume [`AclProjectionOp`](crate::shared_metadata::lifecycle::acl::AclProjectionOp) values produced
+//! by [`collect_acl_projection_ops`](crate::shared_metadata::lifecycle::acl::collect_acl_projection_ops) rather than inspecting raw event batches
 //! inline with storage SQL.
 
 use crate::events::MetaEvent;

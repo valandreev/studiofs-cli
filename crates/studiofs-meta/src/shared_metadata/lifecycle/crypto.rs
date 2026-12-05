@@ -16,18 +16,18 @@ pub const ACTIVE_CRYPTO_KEY_STATE: &str = "active";
 /// [`fmt::Debug`] redacts `key_material` so secret bytes never appear in logs
 /// or error diagnostics.
 #[derive(Clone, PartialEq, Eq)]
-pub struct VolumeCryptoKeyRecord {
+pub struct VolumeCryptoKeyRecord<'a> {
     /// Key identifier (`active_crypto_key_id`).
     pub key_id: u32,
     /// Cipher algorithm identifier (for example `aes-256-gcm`).
     pub algorithm: &'static str,
-    /// Raw volume master key bytes.
-    pub key_material: Vec<u8>,
+    /// Raw volume master key bytes, borrowed from the zeroizing [`EncryptionConfig`].
+    pub key_material: &'a [u8],
     /// Lifecycle state (`"active"` for newly initialized volumes).
     pub state: &'static str,
 }
 
-impl fmt::Debug for VolumeCryptoKeyRecord {
+impl fmt::Debug for VolumeCryptoKeyRecord<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VolumeCryptoKeyRecord")
             .field("key_id", &self.key_id)
@@ -38,13 +38,13 @@ impl fmt::Debug for VolumeCryptoKeyRecord {
     }
 }
 
-impl VolumeCryptoKeyRecord {
+impl<'a> VolumeCryptoKeyRecord<'a> {
     /// Builds an active key record from a validated [`EncryptionConfig`].
-    pub fn from_encryption(encryption: &EncryptionConfig) -> Self {
+    pub fn from_encryption(encryption: &'a EncryptionConfig) -> Self {
         Self {
             key_id: encryption.active_key_id,
             algorithm: encryption.algorithm.as_str(),
-            key_material: encryption.volume_master_key.to_vec(),
+            key_material: &encryption.volume_master_key,
             state: ACTIVE_CRYPTO_KEY_STATE,
         }
     }
@@ -52,7 +52,7 @@ impl VolumeCryptoKeyRecord {
 
 /// Validated backend-neutral volume provisioning record for shared metadata backends.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VolumeIdentityProvisioning {
+pub struct VolumeIdentityProvisioning<'a> {
     /// Human-readable volume name.
     pub name: String,
     /// Immutable volume UUID.
@@ -64,7 +64,7 @@ pub struct VolumeIdentityProvisioning {
     /// Persisted encryption format version.
     pub encryption_format_version: u16,
     /// Active key record when encryption is enabled.
-    pub active_key: VolumeCryptoKeyRecord,
+    pub active_key: VolumeCryptoKeyRecord<'a>,
 }
 
 /// Provisioning values that exceed the shared signed storage widths.
@@ -82,12 +82,12 @@ pub enum VolumeCryptoProvisioningError {
 }
 
 /// Validates volume and encryption provisioning parameters before persistence.
-pub fn validate_volume_crypto_provisioning(
+pub fn validate_volume_crypto_provisioning<'a>(
     name: &str,
     uuid: &str,
     block_size: u32,
-    encryption: &EncryptionConfig,
-) -> Result<VolumeIdentityProvisioning, VolumeCryptoProvisioningError> {
+    encryption: &'a EncryptionConfig,
+) -> Result<VolumeIdentityProvisioning<'a>, VolumeCryptoProvisioningError> {
     i32::try_from(block_size).map_err(|_| VolumeCryptoProvisioningError::BlockSize(block_size))?;
     i32::try_from(encryption.active_key_id)
         .map_err(|_| VolumeCryptoProvisioningError::ActiveKeyId(encryption.active_key_id))?;
@@ -121,7 +121,8 @@ mod tests {
 
     #[test]
     fn crypto_key_record_redacts_key_material_in_debug() {
-        let record = VolumeCryptoKeyRecord::from_encryption(&sample_encryption());
+        let encryption = sample_encryption();
+        let record = VolumeCryptoKeyRecord::from_encryption(&encryption);
         let rendered = format!("{record:?}");
         assert!(rendered.contains("<redacted>"));
         assert!(!rendered.contains("171"));
