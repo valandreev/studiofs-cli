@@ -132,8 +132,9 @@ fn replay_delegates_atomic_replay_position_to_local_state() {
     );
 }
 
-/// Returns production source text: the trailing `#[cfg(test)] mod tests`
-/// block and `//` comment lines are removed.
+/// Returns production source text: an inline `#[cfg(test)] mod tests {`
+/// block (always the last item in these files) and `//` comment lines are
+/// removed. An out-of-line `mod tests;` declaration does not end the scan.
 fn production_text(source: &str) -> String {
     let mut kept = Vec::new();
     let mut lines = source.lines().peekable();
@@ -141,7 +142,7 @@ fn production_text(source: &str) -> String {
         if line == "#[cfg(test)]"
             && lines
                 .peek()
-                .is_some_and(|next| next.starts_with("mod tests"))
+                .is_some_and(|next| next.trim_end() == "mod tests {")
         {
             break;
         }
@@ -151,6 +152,30 @@ fn production_text(source: &str) -> String {
         kept.push(line);
     }
     kept.join("\n")
+}
+
+/// True when `needle` occurs in `text` delimited by non-identifier characters,
+/// so `pg_engine` matches `crate::pg_engine as backend` but not `my_pg_engine_x`.
+fn contains_word(text: &str, needle: &str) -> bool {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(needle).any(|(start, _)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + needle.len()..].chars().next();
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+    })
+}
+
+#[test]
+fn boundary_scan_helpers_match_words_and_skip_only_inline_test_modules() {
+    assert!(contains_word(
+        "use crate::pg_engine as backend;",
+        "pg_engine"
+    ));
+    assert!(!contains_word("let my_pg_engine_x = 1;", "pg_engine"));
+    let source = "#[cfg(test)]\nmod tests;\npub use crate::pg_engine::X as Y;\n#[cfg(test)]\nmod tests {\n    use crate::pg_engine;\n}\n";
+    let text = production_text(source);
+    assert!(text.contains("pub use crate::pg_engine::X as Y;"));
+    assert!(!text.contains("    use crate::pg_engine;"));
 }
 
 fn collect_rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -213,7 +238,10 @@ fn shared_and_domain_modules_have_no_postgres_dependencies() {
     let forbidden = [
         "tokio_postgres",
         "postgres_types",
-        "pg_engine::",
+        "pg_engine",
+        "pg_transport",
+        "pg_dsn",
+        "classify_postgres_error",
         "PgMetaEngine",
         "PgSnapshotBackend",
         "PgJanitorSession",
@@ -223,7 +251,7 @@ fn shared_and_domain_modules_have_no_postgres_dependencies() {
     for path in &sources {
         let text = production_text(&fs::read_to_string(path).expect("read source"));
         for needle in forbidden {
-            if text.contains(needle) {
+            if contains_word(&text, needle) {
                 hits.push(format!("{}: `{needle}`", path.display()));
             }
         }

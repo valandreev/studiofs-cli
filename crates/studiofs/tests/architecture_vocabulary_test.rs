@@ -2643,26 +2643,29 @@ fn active_vfs_code_drops_legacy_handle_writer_data_plane() {
     );
 }
 
-/// Production CLI files under `crates/studiofs/src`, excluding test-only
-/// modules (`pg_test_schema.rs` and any `tests/` directory, which are compiled
-/// only under `cfg(test)`).
+/// Files compiled only under `cfg(test)`: each is declared solely from a
+/// `#[cfg(test)]` item of its parent module (see
+/// `test_only_cli_files_are_declared_only_under_cfg_test`).
+const TEST_ONLY_CLI_PATHS: [&str; 2] = [
+    "crates/studiofs/src/cli/pg_test_schema.rs",
+    "crates/studiofs/src/cli/janitor/tests/",
+];
+
+/// Production source files under `crates/studiofs/src`. Inline test code is
+/// removed later by `strip_cfg_test_items`; only files listed in
+/// `TEST_ONLY_CLI_PATHS` are skipped here.
 fn studiofs_production_sources() -> Vec<String> {
     let root = repo_root().join("crates/studiofs/src");
     let mut stack = vec![root];
     let mut sources = Vec::new();
     while let Some(current) = stack.pop() {
         if current.is_dir() {
-            if current.file_name().and_then(|name| name.to_str()) == Some("tests") {
-                continue;
-            }
             for entry in fs::read_dir(&current).expect("read studiofs source dir") {
                 stack.push(entry.expect("read studiofs source entry").path());
             }
             continue;
         }
-        if current.extension().and_then(|ext| ext.to_str()) != Some("rs")
-            || current.file_name().and_then(|name| name.to_str()) == Some("pg_test_schema.rs")
-        {
+        if current.extension().and_then(|ext| ext.to_str()) != Some("rs") {
             continue;
         }
         let relative = current
@@ -2670,10 +2673,50 @@ fn studiofs_production_sources() -> Vec<String> {
             .unwrap_or(current.as_path())
             .to_string_lossy()
             .replace('\\', "/");
+        if TEST_ONLY_CLI_PATHS
+            .iter()
+            .any(|test_only| relative == *test_only || relative.starts_with(test_only))
+        {
+            continue;
+        }
         sources.push(relative);
     }
     sources.sort();
     sources
+}
+
+#[test]
+fn test_only_cli_files_are_declared_only_under_cfg_test() {
+    // Each skipped file's `mod` declaration must disappear once cfg(test)
+    // items are stripped from its parent, proving it never builds in production.
+    for (parent, declaration, full_source_marker) in [
+        (
+            "crates/studiofs/src/cli/mod.rs",
+            "mod pg_test_schema;",
+            "mod pg_test_schema;",
+        ),
+        (
+            "crates/studiofs/src/cli/janitor.rs",
+            "mod adversarial",
+            "mod adversarial_live;",
+        ),
+    ] {
+        let source = read_workspace_file(parent);
+        assert!(
+            source.contains(full_source_marker),
+            "{parent} should still declare `{full_source_marker}`"
+        );
+        assert!(
+            !strip_cfg_test_items(&source).contains(declaration),
+            "{parent} must declare `{declaration}` only inside a #[cfg(test)] item"
+        );
+    }
+    let adversarial_live =
+        read_workspace_file("crates/studiofs/src/cli/janitor/tests/adversarial_live.rs");
+    assert!(
+        adversarial_live.contains("mod process;"),
+        "janitor/tests/adversarial_live/process.rs is reached only through the test module"
+    );
 }
 
 #[test]
@@ -2687,6 +2730,10 @@ fn cli_production_code_has_no_postgres_driver_or_adapter_dependency() {
         "ensure_studiofs_database",
         "PgMetaEngine",
         "PgSnapshotBackend",
+        "PgOpenOptions",
+        "pg_dsn",
+        "pg_transport",
+        "resolve_studiofs_pg_dsns",
     ];
     let sources = studiofs_production_sources();
     assert!(
