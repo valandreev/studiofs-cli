@@ -421,7 +421,7 @@ impl HeldFileLockTracker {
 }
 
 /// Backend-neutral coordinator driving [`SharedFileLockPort`] while keeping
-/// [`FileLockCache`] and [`HeldFileLockTracker`] synchronized.
+/// `FileLockCache` and `HeldFileLockTracker` synchronized.
 pub struct FileLockLeaseCoordinator {
     cache: FileLockCache,
     held: HeldFileLockTracker,
