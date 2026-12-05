@@ -131,3 +131,106 @@ fn replay_delegates_atomic_replay_position_to_local_state() {
         "pg_engine/metadata_sync.rs should not persist replay positions itself"
     );
 }
+
+/// Returns production source text: the trailing `#[cfg(test)] mod tests`
+/// block and `//` comment lines are removed.
+fn production_text(source: &str) -> String {
+    let mut kept = Vec::new();
+    let mut lines = source.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line == "#[cfg(test)]"
+            && lines
+                .peek()
+                .is_some_and(|next| next.starts_with("mod tests"))
+        {
+            break;
+        }
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
+}
+
+fn collect_rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read source dir") {
+        let path = entry.expect("read source entry").path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if path.is_dir() {
+            if name != "tests" {
+                collect_rust_sources(&path, out);
+            }
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+            && name != "tests.rs"
+            && name != "test_support.rs"
+        {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn shared_and_domain_modules_have_no_postgres_dependencies() {
+    // SFS-1039: the PostgreSQL driver, SQL adapter types, and adapter module
+    // stay inside `pg_engine` (plus `pg_dsn.rs`/`pg_transport.rs` and the
+    // `lib.rs` composition root). Shared ports, policies, and the local engine
+    // must build without them.
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut sources = Vec::new();
+    collect_rust_sources(&src.join("shared_metadata"), &mut sources);
+    collect_rust_sources(&src.join("redb_engine"), &mut sources);
+    for module in [
+        "allocator_state.rs",
+        "async_engine.rs",
+        "client_sessions.rs",
+        "coherence.rs",
+        "compat.rs",
+        "engine.rs",
+        "events.rs",
+        "janitor.rs",
+        "read_only.rs",
+        "redb_engine.rs",
+        "schema.rs",
+        "shared_metadata.rs",
+        "snapshot.rs",
+        "snapshot_ports.rs",
+        "trash.rs",
+        "types.rs",
+        "version.rs",
+        "volume_protocol.rs",
+    ] {
+        sources.push(src.join(module));
+    }
+    assert!(
+        sources.len() > 40,
+        "boundary scan found too few files: {}",
+        sources.len()
+    );
+    let forbidden = [
+        "tokio_postgres",
+        "postgres_types",
+        "pg_engine::",
+        "PgMetaEngine",
+        "PgSnapshotBackend",
+        "PgJanitorSession",
+        "connect_studiofs_postgres",
+    ];
+    let mut hits = Vec::new();
+    for path in &sources {
+        let text = production_text(&fs::read_to_string(path).expect("read source"));
+        for needle in forbidden {
+            if text.contains(needle) {
+                hits.push(format!("{}: `{needle}`", path.display()));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "shared and domain modules must stay backend-neutral:\n{}",
+        hits.join("\n")
+    );
+}

@@ -169,6 +169,88 @@ pub async fn open_shared_volume_admin_backend_by_dsn(
     ))
 }
 
+/// Resolves an operator-supplied shared metadata server DSN to the StudioFS
+/// metadata DSN, creating the StudioFS metadata database when it is missing.
+///
+/// PostgreSQL is the default and only production shared backend; the returned
+/// DSN may carry credentials and must not be printed.
+pub async fn prepare_shared_metadata_dsn(server_dsn: &str) -> MetaResult<String> {
+    Ok(ensure_studiofs_database(server_dsn).await?.metadata_dsn)
+}
+
+/// A connected CLI admin session plus the resolved metadata DSN it uses.
+///
+/// Not `Debug`: `metadata_dsn` may carry credentials.
+pub struct SharedMetadataAdminConnection {
+    /// Resolved StudioFS metadata DSN, suitable for a local volume binding.
+    pub metadata_dsn: String,
+    /// Admin session on that DSN.
+    pub backend: Box<dyn shared_metadata::admin::SharedMetadataAdminBackend>,
+}
+
+/// Resolves `server_dsn` with [`prepare_shared_metadata_dsn`] and opens a CLI
+/// admin session on the result.
+pub async fn connect_shared_metadata_admin(
+    server_dsn: &str,
+) -> MetaResult<SharedMetadataAdminConnection> {
+    let metadata_dsn = prepare_shared_metadata_dsn(server_dsn).await?;
+    let backend = open_shared_metadata_admin(&metadata_dsn).await?;
+    Ok(SharedMetadataAdminConnection {
+        metadata_dsn,
+        backend,
+    })
+}
+
+/// Opens a CLI admin session on an already resolved metadata DSN, such as the
+/// binding stored in a local volume's [`FormatInfo`].
+pub async fn open_shared_metadata_admin(
+    metadata_dsn: &str,
+) -> MetaResult<Box<dyn shared_metadata::admin::SharedMetadataAdminBackend>> {
+    Ok(Box::new(
+        pg_engine::PgMetadataAdminBackend::connect(metadata_dsn).await?,
+    ))
+}
+
+/// Checks the backend schema component revisions recorded in a metadata dump
+/// against what this build can restore, before any connection is opened.
+pub fn validate_restore_schema_revisions(
+    revisions: &std::collections::BTreeMap<String, i32>,
+) -> MetaResult<()> {
+    pg_engine::migrations::validate_restore_revisions(revisions)
+}
+
+/// Opens the shared-metadata side of a destructive Janitor session for a
+/// local volume, adopting rotated S3 credentials from a matching shared format.
+pub(crate) fn open_janitor_remote_backend(
+    format_info: &mut FormatInfo,
+) -> Result<Box<dyn JanitorRemoteBackend>, JanitorMetadataError> {
+    match format_info.metadata.backend {
+        schema::MetadataBackend::Postgres => {
+            let config = format_info.metadata.postgres.as_ref().ok_or(
+                JanitorMetadataError::UnsafeToDelete(
+                    "PostgreSQL metadata is required for destructive janitor work",
+                ),
+            )?;
+            // Adopt rotated credentials and region only from a valid matching shared format.
+            // The endpoint and bucket stay local so `validate_protection` still fails closed
+            // while the local copy and the shared storage binding disagree.
+            let (url, volume_id) = (config.url.clone(), config.volume_id);
+            if let Ok(Some(shared)) = pg_engine::read_shared_volume_format_info(&url, volume_id)
+                && shared.uuid == format_info.uuid
+                && shared.name == format_info.name
+            {
+                format_info.access_key = shared.access_key;
+                format_info.secret_key = shared.secret_key;
+                format_info.region = shared.region;
+            }
+            Ok(Box::new(pg_engine::PgJanitorSession::new(url, volume_id)))
+        }
+        schema::MetadataBackend::RedbLocal => Err(JanitorMetadataError::UnsafeToDelete(
+            "shared remote metadata is required for destructive janitor work",
+        )),
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct FormatVersionOnly {
     format_version: u16,

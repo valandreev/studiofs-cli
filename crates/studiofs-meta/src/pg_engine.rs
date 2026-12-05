@@ -125,8 +125,7 @@ use crate::shared_metadata::replication::local_state::{
 pub(crate) use crate::shared_metadata::replication::local_state::{
     LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, LOCAL_PG_NAMESPACE_VERSION_COUNTER,
     LOCAL_PG_PUBLICATION_FENCE_COUNTER, LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER,
-    LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER, is_local_pg_snapshot_state_counter,
-    local_graph_survives_unclean_shutdown,
+    LOCAL_PG_REPAIR_SELF_REPLAY_END_COUNTER, local_graph_survives_unclean_shutdown,
 };
 pub use crate::shared_metadata::replication::local_state::{
     LOCAL_PG_RETAINED_RESTORE_OWNER_COUNTER, LOCAL_PG_VERSION_COUNTER,
@@ -408,6 +407,9 @@ impl Default for PgOpenOptions {
 
 #[path = "pg_engine/acl_projection.rs"]
 mod acl_projection;
+/// PostgreSQL implementation of the CLI administration port (SFS-1039).
+#[path = "pg_engine/admin.rs"]
+mod admin;
 #[path = "pg_engine/checkpoint_coordinator.rs"]
 mod checkpoint_coordinator;
 #[path = "pg_engine/checkpoint_freshness.rs"]
@@ -476,6 +478,7 @@ mod sql;
 mod startup_schema;
 mod volume_protocol;
 mod volume_settings;
+pub(crate) use admin::PgMetadataAdminBackend;
 pub use client_sessions::{PublicationSession, read_client_sessions};
 pub use format_upgrade::{upgrade_shared_format5, upgrade_shared_format6};
 use janitor::PgJanitorLock;

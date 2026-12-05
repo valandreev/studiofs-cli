@@ -407,14 +407,14 @@ impl RedbMetaEngine {
                 .map_err(|e| MetaError::Storage(e.to_string()))?;
             for (name, value) in [
                 (
-                    crate::pg_engine::LOCAL_PG_VERSION_COUNTER,
+                    crate::shared_metadata::replication::local_state::LOCAL_PG_VERSION_COUNTER,
                     checkpoint_version,
                 ),
                 (
-                    crate::pg_engine::LOCAL_PG_NAMESPACE_VERSION_COUNTER,
+                    crate::shared_metadata::replication::local_state::LOCAL_PG_NAMESPACE_VERSION_COUNTER,
                     checkpoint_version,
                 ),
-                (crate::pg_engine::LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, 1),
+                (crate::shared_metadata::replication::local_state::LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, 1),
             ] {
                 counters
                     .insert(name, value)
@@ -657,16 +657,16 @@ impl RedbMetaEngine {
                     preserve_local_state
                         || (preserve_event_log
                             && (name == crate::schema::counters::NEXT_EVENT_SEQ
-                                || crate::pg_engine::is_local_pg_snapshot_state_counter(name)))
+                                || crate::shared_metadata::replication::local_state::is_local_pg_snapshot_state_counter(name)))
                         || (enable_remote_namespace_filter
-                            && name == crate::pg_engine::LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER)
+                            && name == crate::shared_metadata::replication::local_state::LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER)
                 })
                 .map_err(|e| MetaError::Storage(e.to_string()))?;
             for (k, v) in &snapshot.counters {
                 if enable_remote_namespace_filter
                     && (k.as_str() == crate::schema::counters::NEXT_EVENT_SEQ
                         || preserve_local_state && k.as_str() == counters::NEXT_INODE
-                        || crate::pg_engine::is_local_pg_snapshot_state_counter(k))
+                        || crate::shared_metadata::replication::local_state::is_local_pg_snapshot_state_counter(k))
                 {
                     continue;
                 }
