@@ -32,8 +32,8 @@ PostgreSQL remains the default and only production backend. Persisted formats, t
 - [x] (2026-12-05) Compared clean release builds `3911558b` and `14cf4ae2` in six paired mounted trials and eight paired admin CLI trials. Every trial completed and cleanup passed.
 - [x] (2026-12-05) Verified the source scan regression and committed the parser-based fix (`97c7670a`). The adapter-facing restore view streams counters and events directly from the dump, including during retained authority replay (`ad50ab0e`).
 - [x] (2026-12-05) Added the default `postgres` feature and a CI compile check for adapter-free builds. The local engine, snapshot, DSN, and janitor factories returned typed refusals in the focused feature-off test.
-- [ ] Rebuild the candidate after the review commits and rerun all compatibility, mounted, encryption, and performance gates.
-- [ ] The strict +5% ceiling remains unverified for mounted write tails. The A/B results show slower medium-file write tails with overlapping ranges and mixed directions across pairs.
+- [x] (2026-12-05) Rebuilt the clean post-review candidate `f7b2e430955caeefcbc7cd597111cb97d934e48f`. Both compatibility matrices, the six mounted groups, all 50 focused encryption checks, and the focused local and live CLI checks passed.
+- [x] (2026-12-06) Completed 12 alternating mounted pairs and eight paired admin trials against main `3911558b`. The performance evidence leaves the strict +5% ceiling unresolved. Verified removal of all run-owned containers, networks, volumes, mounts, and the temporary main worktree.
 
 ## Surprises & Discoveries
 
@@ -93,6 +93,25 @@ All 16 admin cycles, including fresh-root discovery after restoration, passed. T
 Moving the dump format and `PgMetaEngine` wrapper behind neutral types is deferred until a second backend exists (see `docs/architecture/backend-adapter-guide.md` §5).
 
 Lesson: per-step explicit open, operation, and shutdown keeps connection lifetimes identical to the old `with_postgres_client` helper and avoids higher-ranked closure lifetimes.
+
+Final candidate `f7b2e430955caeefcbc7cd597111cb97d934e48f` passed SFS-1019
+(8/8 with 14 publication statements per batch), SFS-1142 (4/4), the mounted
+groups (8/8, 4/4 and four 1/1 runs), and 50 encryption checks. Formatting,
+diff validation, Clippy for both crates, the adapter-free check and runtime
+test, the default CLI and VFS check, and the requested focused tests passed.
+The PostgreSQL CLI groups passed 9 unit tests, 10 destroy tests, and 5 dump/load
+integration tests. The first isolated destroy run needed a pre-created RustFS
+bucket. The retry passed after provisioning that fixture.
+
+All 24 mounted benchmark trials completed. No percentile supported a >5%
+regression after the Holm-adjusted paired tests, and several intervals extend
+above +5%. The medium-file write p95 paired median was +9.2% with a 95%
+interval of +2.1% to +19.3%. Its median was +16.6% when main ran first and
+−13.5% when the candidate ran first. The corresponding p99 was −16.4%
+(−30.7% to +6.8%). Pseudo-random read p99 was +2.2% (−44.7% to +112.4%).
+The strict performance ceiling remains unverified. See
+[final candidate runs](../../docs/tests.md#sfs-1039-postgresql-no-regression-gate-macos)
+for command logs, run IDs, and the full table.
 
 ## Context and Orientation
 
