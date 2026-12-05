@@ -61,6 +61,61 @@ fn metadata_replay_state_query_uses_shared_replay_lock() {
 }
 
 #[test]
+#[ignore = "requires a disposable PostgreSQL instance"]
+fn pg_head_state_uses_newest_compatible_checkpoint() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::pg_engine::runtime::PgConnectionPool;
+    use crate::pg_engine::shared_adapter::PgSharedMetadataAdapter;
+    use crate::shared_metadata::{RemoteCallContext, SharedEventLogPort};
+    use crate::version::{SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA};
+
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    let schema = super::IsolatedPgSchema::new(&dsn);
+    let dsn = schema.dsn();
+    let volume = PgTestVolume::new(dsn, "head-compatible-checkpoint");
+    let vol = volume.volume_id;
+    let timeout = Duration::from_secs(10);
+    let adapter = PgSharedMetadataAdapter::new(
+        Arc::new(PgConnectionPool::new(dsn.to_owned(), timeout, timeout, 1).expect("pool")),
+        timeout,
+    );
+    run_async(async {
+        let (client, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        let _connection = tokio::spawn(connection);
+        client.execute("UPDATE metadata_state SET version = 8, checkpoint_version = 2 WHERE vol = $1", &[&vol])
+            .await.expect("set baseline checkpoint");
+        let format = SERVING_CHECKPOINT_FORMAT.current as i16;
+        let next_format = format + 1;
+        let schema_version = SERVING_CHECKPOINT_SCHEMA.current as i16;
+        client.execute(
+            "INSERT INTO serving_checkpoint_encodings
+             (vol, checkpoint_version, checkpoint_format, checkpoint_schema, publication_generation,
+              snapshot, checkpoint_sha256)
+             SELECT vol, candidate.version, candidate.format, $4::SMALLINT, 1, snapshot, checkpoint_sha256
+             FROM metadata_state CROSS JOIN (VALUES (6::BIGINT, $2::SMALLINT), (8, $3))
+             AS candidate(version, format) WHERE vol = $1",
+            &[&vol, &format, &next_format, &schema_version],
+        ).await.expect("insert compatible and incompatible encodings");
+        let ctx = RemoteCallContext::with_timeout(timeout, tokio_util::sync::CancellationToken::new());
+        let head = adapter.read_head_state(vol, &ctx).await.expect("read volume head");
+        assert_eq!(head.head_version, 8);
+        assert_eq!(head.checkpoint_version, 6);
+
+        client
+            .batch_execute("ALTER TABLE serving_checkpoint_encodings RENAME TO hidden_encodings")
+            .await
+            .expect("hide the optional checkpoint encodings table");
+        let head = adapter.read_head_state(vol, &ctx).await.expect("read baseline-only head");
+        assert_eq!(head.checkpoint_version, 2);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn metadata_replay_lock_key_is_isolated_from_janitor_lock() {
     assert_ne!(
         pg_event_log_prune_lock_key(1),

@@ -2167,6 +2167,29 @@ mod tests {
                 true,
             ),
             (
+                "serialization_abort_storage",
+                MetaError::Storage(
+                    "postgres publish failed: sfs1033 injected serialization abort (sqlstate=40001)"
+                        .to_owned(),
+                ),
+                true,
+            ),
+            (
+                "constraint_storage",
+                MetaError::Storage(
+                    "postgres insert failed: duplicate key (vol)=(42); retry (sqlstate=23505)"
+                        .to_owned(),
+                ),
+                true,
+            ),
+            (
+                "missing_session_schema_storage",
+                MetaError::Storage(
+                    "read volume protocol for session failed: client_sessions schema is missing (SQLSTATE 42P01); stop mounts and janitors, then run `studiofs upgrade NAME` (add `--repair-schema` to restore dropped tables)".to_owned(),
+                ),
+                true,
+            ),
+            (
                 "remote_unavailable",
                 MetaError::RemoteUnavailable("connection refused".to_owned()),
                 false,
