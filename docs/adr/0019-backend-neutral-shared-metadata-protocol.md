@@ -261,9 +261,11 @@ mutate shared state or release a successor's lease:
 - Push subscriptions (`SharedChangeNotificationPort` /
   `SharedChangeSubscription`) deliver at-least-once hints only; Pub/Sub is
   never treated as durable truth.
-- `coordination::notifications` runs an exponential reconnect loop and forces a
-  safety refresh immediately after initial subscribe and on every
-  `ChangeNotificationKind::Reconnected`.
+- `coordination::notifications` runs an exponential reconnect loop. The
+  metadata loop forces a safety refresh immediately after the initial subscribe
+  and after every reconnect; the file-lock loop refreshes cached inodes after a
+  reconnect or `ChangeNotificationKind::Reconnected` (its cache is empty before
+  the first subscribe).
 - Metadata notifications wake `sync_metadata_with_source`, which replays
   `MetaEvent` batches including `MetaEvent::SetVolumeSettings` (trash-days,
   quota, compression) and signals VFS invalidation. Periodic fallback polling
@@ -272,7 +274,12 @@ mutate shared state or release a successor's lease:
   `umeta` S3-only rotations that emit no metadata event.
 - File-lock notifications refresh the targeted inode (or all cached inodes on
   broad hints / reconnect), and periodic safety polling reconciles all cached
-  inodes when a release notification is lost.
+  inodes when a release notification is lost. On PostgreSQL the file-lock
+  listener reads leases through its own single-connection pool, because
+  connections it opens are driven by the listener thread's runtime.
+- A renew that returns `Lost` only forgets the locally held lease while it is
+  still tracked at the generation the renew used, so a stale renew racing a
+  newer same-client acquire or upgrade cannot drop the live lease.
 
 ## Consequences
 

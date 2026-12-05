@@ -28,6 +28,15 @@ A contributor can verify the result three ways. First, backend-neutral unit test
 - Observation: `PgConnectionPool` in `crates/studiofs-meta/src/pg_engine/runtime.rs` already owns `postgres_url: String` and `connect_timeout: Duration`. Exposing crate-internal getters lets `PgSharedMetadataAdapter` implement `SharedChangeNotificationPort::subscribe` without changing `PgSharedMetadataAdapter::new`'s signature.
 - Observation: On Windows in this sandbox, `cargo test` fails to locate `link.exe` because rustc's MSVC discovery cannot query VS Build Tools inside the sandbox; running `cargo` test/clippy commands with `BypassSandbox: true` succeeds cleanly (`68 passed` in 0.03s).
 
+- Review round 1 (2026-12-05): the PG file-lock listener read leases through
+  the shared command pool on its private runtime, so pooled connections could be
+  driven by the wrong runtime; it now owns a single-connection pool. A stale
+  `Lost` renew now forgets the held lease only at the generation it renewed.
+  Removed unused `refresh_all_cached`/`renew_due_leases`, dead PG assert code and
+  `pg` wording in shared worker errors. Skipped: synthetic VolumeSettings test
+  hook (PG convergence stays covered by pg_engine tests) and the pre-existing
+  missing `ctx.deadline` in PG `subscribe`.
+
 ## Decision Log
 
 - Decision: Organize the new backend-neutral modules under `crates/studiofs-meta/src/shared_metadata/coordination.rs` with submodules `leases.rs`, `file_locks.rs`, `notifications.rs`, and `workers.rs`.
