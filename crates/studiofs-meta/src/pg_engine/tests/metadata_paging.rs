@@ -68,7 +68,9 @@ fn pg_head_state_uses_newest_compatible_checkpoint() {
 
     use crate::pg_engine::runtime::PgConnectionPool;
     use crate::pg_engine::shared_adapter::PgSharedMetadataAdapter;
-    use crate::shared_metadata::{RemoteCallContext, SharedEventLogPort};
+    use crate::shared_metadata::{
+        RemoteCallContext, SharedEventLogPort, SharedVolumeBootstrapPort,
+    };
     use crate::version::{SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA};
 
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
@@ -111,6 +113,21 @@ fn pg_head_state_uses_newest_compatible_checkpoint() {
             .expect("hide the optional checkpoint encodings table");
         let head = adapter.read_head_state(vol, &ctx).await.expect("read baseline-only head");
         assert_eq!(head.checkpoint_version, 2);
+        assert!(head.policy.is_some(), "an adopted policy is reported");
+
+        client
+            .execute("DELETE FROM volume_protocol WHERE vol = $1", &[&vol])
+            .await
+            .expect("drop the volume protocol row");
+        let head = adapter
+            .read_head_state(vol, &ctx)
+            .await
+            .expect("a missing volume protocol row must not fail the head read");
+        assert_eq!(head.policy, None, "match read_volume_protocol's missing-row result");
+        assert_eq!(
+            adapter.read_volume_protocol(vol, &ctx).await.expect("read volume protocol"),
+            None
+        );
         Ok(())
     }).unwrap();
 }

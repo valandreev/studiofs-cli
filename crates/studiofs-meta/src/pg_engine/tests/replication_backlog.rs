@@ -4698,3 +4698,103 @@ fn redb_repair_preserves_sparse_published_graph_and_pending_overlay() {
     );
     pg.prepare_for_close().expect("close repaired writer");
 }
+
+/// Journals one retained child purge and returns its local range plus each
+/// event's response-size estimate, in journal order.
+fn journal_retained_child_purge(pg: &PgMetaEngine) -> (LocalEventRange, Vec<i64>) {
+    use crate::trash::{MetaVolumeSettings, RetainedChildPurgeOutcome};
+    pg.remote_format_validated.store(true, Ordering::Release);
+    pg.local.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+    let dir = pg
+        .local
+        .create_dir(ROOT_INO, b"folder", 0, 0, 0o755)
+        .unwrap();
+    let empty = pg.local.create_dir(dir.ino, b"empty", 0, 0, 0o755).unwrap();
+    let store = pg
+        .local
+        .create_dir(ROOT_INO, b"private", 0, 0, 0o700)
+        .unwrap();
+    let receipt = pg.local.next_inode().unwrap();
+    pg.local
+        .retain_namespace_entry(ROOT_INO, b"folder", store.ino, receipt)
+        .unwrap();
+    let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    assert!(matches!(
+        pg.local
+            .purge_retained_child(receipt, dir.ino, b"empty", empty.ino, true)
+            .unwrap(),
+        RetainedChildPurgeOutcome::Removed(_)
+    ));
+    let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let events = pg.local.read_events_range(start, end).unwrap();
+    let projected = RemoteApplyCoordinator::project_local_batch(&events).events;
+    assert_eq!(projected, events, "fixture purge must project unchanged");
+    let span_len =
+        crate::shared_metadata::replication::batching::projected_child_purge_group_len(&events, 0);
+    assert!(span_len > 1, "fixture must journal one child-purge group");
+    assert_eq!(
+        span_len as u64,
+        end - start,
+        "the group must be the whole purge"
+    );
+    let client_id = pg.current_client_id().unwrap();
+    let sizes = events
+        .iter()
+        .map(|event| {
+            crate::shared_metadata::replication::batching::encoded_event_response_bytes(
+                event.kind(),
+                encode_event(event).unwrap().len(),
+                &client_id,
+            )
+            .unwrap()
+        })
+        .collect();
+    {
+        let mut state = pg.pending_state.lock().expect("pending state");
+        state.ops = u32::try_from(end - start).unwrap();
+        state.force_flush = true;
+        state.event_start = Some(start);
+        state.event_end = end;
+    }
+    (LocalEventRange { start, end }, sizes)
+}
+
+fn assert_child_purge_group_rejected_whole(pg: &PgMetaEngine, purge: LocalEventRange) {
+    let claimed = pg
+        .local_journal()
+        .claim_pending_batch(true)
+        .expect("claim child purge");
+    let error = match pg.flush_pending_claimed_batch_with_restore(claimed) {
+        Ok(_) => panic!("an oversized child-purge group must be rejected"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, MetaError::EventTooLarge { .. }));
+    let progress = pg
+        .local_journal()
+        .unprocessed_local_event_progress()
+        .expect("read local event progress");
+    assert_eq!(
+        progress.rejected,
+        vec![purge],
+        "every member of the child-purge group must be rejected together"
+    );
+    assert!(progress.published.is_empty(), "nothing may be published");
+}
+
+#[test]
+fn oversized_child_purge_member_rejects_the_whole_group() {
+    let (_dir, mut pg) = temp_pg_engine_for_unit();
+    let (purge, sizes) = journal_retained_child_purge(&pg);
+    // Only the largest member exceeds the limit.
+    pg.sync_max_response_bytes_per_page = sizes.iter().copied().max().unwrap() - 1;
+    assert_child_purge_group_rejected_whole(&pg, purge);
+}
+
+#[test]
+fn oversized_child_purge_group_total_rejects_the_whole_group() {
+    let (_dir, mut pg) = temp_pg_engine_for_unit();
+    let (purge, sizes) = journal_retained_child_purge(&pg);
+    // Every member fits; only the atomic group does not.
+    pg.sync_max_response_bytes_per_page = sizes.iter().sum::<i64>() - 1;
+    assert_child_purge_group_rejected_whole(&pg, purge);
+}
