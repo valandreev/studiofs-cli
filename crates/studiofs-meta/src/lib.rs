@@ -178,6 +178,14 @@ pub async fn prepare_shared_metadata_dsn(server_dsn: &str) -> MetaResult<String>
     Ok(ensure_studiofs_database(server_dsn).await?.metadata_dsn)
 }
 
+/// Resolves an operator-supplied shared metadata server DSN to the StudioFS
+/// metadata DSN without contacting the server or creating anything.
+///
+/// The returned DSN may carry credentials and must not be printed.
+pub fn resolve_shared_metadata_dsn(server_dsn: &str) -> MetaResult<String> {
+    Ok(resolve_studiofs_pg_dsns(server_dsn)?.metadata_dsn)
+}
+
 /// A connected CLI admin session plus the resolved metadata DSN it uses.
 ///
 /// Not `Debug`: `metadata_dsn` may carry credentials.

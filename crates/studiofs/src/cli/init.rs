@@ -272,7 +272,7 @@ fn check_postgres_accessible(rt: &tokio::runtime::Runtime, dsn: &str) -> anyhow:
         let mut admin = open_admin(dsn).await?;
         let result = admin.check_reachable().await;
         admin.close().await;
-        result.map_err(|e| anyhow::anyhow!("postgres health query failed: {e}"))
+        result.map_err(super::utils::shared_admin_error)
     })
 }
 
@@ -281,7 +281,7 @@ fn volume_name_exists(rt: &tokio::runtime::Runtime, dsn: &str, name: &str) -> an
         let mut admin = open_admin(dsn).await?;
         let result = admin.volume_name_exists(name).await;
         admin.close().await;
-        Ok(result?)
+        result.map_err(super::utils::shared_admin_error)
     })
 }
 
@@ -290,7 +290,7 @@ fn provision_pg_schema(rt: &tokio::runtime::Runtime, dsn: &str) -> anyhow::Resul
         let mut admin = open_admin(dsn).await?;
         let result = admin.provision_schema().await;
         admin.close().await;
-        Ok(result?)
+        result.map_err(super::utils::shared_admin_error)
     })
 }
 
@@ -325,7 +325,7 @@ fn init_pg_schema_and_volume(
             .create_volume(name, uuid, encryption.enabled, &provisioning)
             .await;
         admin.close().await;
-        Ok(result?)
+        result.map_err(super::utils::shared_admin_error)
     })
 }
 
@@ -342,7 +342,7 @@ fn seed_pg_metadata_state(
             .seed_initial_metadata_state(volume_id, checkpoint_bytes, format_info_bytes)
             .await;
         admin.close().await;
-        Ok(result?)
+        result.map_err(super::utils::shared_admin_error)
     })
 }
 

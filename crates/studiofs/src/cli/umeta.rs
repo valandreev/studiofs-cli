@@ -151,11 +151,10 @@ impl UmetaArgs {
                         .meta
                         .as_deref()
                         .context("missing PostgreSQL connection source")?;
-                    let dsn = studiofs_meta::resolve_studiofs_pg_dsns(raw_dsn)
-                        .map_err(|_| {
+                    let dsn =
+                        studiofs_meta::resolve_shared_metadata_dsn(raw_dsn).map_err(|_| {
                             anyhow::anyhow!("could not resolve StudioFS PostgreSQL database")
-                        })?
-                        .metadata_dsn;
+                        })?;
                     studiofs_meta::open_shared_volume_admin_backend_by_dsn(&dsn).await
                 }
             }

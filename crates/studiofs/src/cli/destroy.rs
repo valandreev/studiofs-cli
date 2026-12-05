@@ -33,7 +33,7 @@ pub enum DestroyError {
     #[error("data store operation failed: {0}")]
     DataStore(#[from] DataError),
 
-    #[error("postgres operation failed: {0}")]
+    #[error("postgres operation failed: {}", super::utils::shared_admin_detail(.0))]
     Postgres(MetaError),
 
     #[error(transparent)]
@@ -41,9 +41,6 @@ pub enum DestroyError {
 
     #[error("object store operation failed: {0}")]
     ObjectStore(#[from] opendal::Error),
-
-    #[error("spawned async task failed: {0}")]
-    Join(#[from] tokio::task::JoinError),
 
     #[error("input/output error: {0}")]
     Io(#[from] io::Error),
