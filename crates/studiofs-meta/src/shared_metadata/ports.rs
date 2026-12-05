@@ -215,11 +215,17 @@ pub trait SharedCheckpointPort: Send + Sync {
     /// highest deleted batch, or keep the old floor if none were deleted. Once
     /// no eligible batches remain, advance to the safe target. The floor never
     /// regresses.
+    ///
+    /// Returns `Ok(None)` when nothing is eligible or another pruner currently
+    /// holds the per-volume prune exclusion. Deletion and the floor advance are
+    /// one atomic step that replay readers observe atomically with their page
+    /// read (see [`SharedEventLogPort::read_event_page`]), so a reader never
+    /// receives a page with a pruned hole.
     fn prune_event_log<'a>(
         &'a self,
         request: &'a EventLogPruneRequest,
         ctx: &'a RemoteCallContext,
-    ) -> SharedMetadataFuture<'a, EventLogPruneResponse>;
+    ) -> SharedMetadataFuture<'a, Option<EventLogPruneResponse>>;
 }
 
 /// Client session lease registration, heartbeat, fencing, and inspection port.

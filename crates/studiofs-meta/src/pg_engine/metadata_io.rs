@@ -5,10 +5,7 @@ use super::RemoteApplyCoordinator;
 use super::{
     PgMetaEngine, PgSnapshotBackend, SnapshotBackendAccess, StartupSnapshotImportMode, runtime, sql,
 };
-use crate::engine::{
-    BootstrapCheckpointDescriptor, CheckpointDescriptorFailure, CheckpointEncoding, MetaError,
-    MetaResult,
-};
+use crate::engine::{BootstrapCheckpointDescriptor, CheckpointEncoding, MetaError, MetaResult};
 use crate::events::MetaEvent;
 #[cfg(test)]
 use crate::events::encode_event;
@@ -83,42 +80,9 @@ fn try_descriptor_from_row(row: &tokio_postgres::Row) -> MetaResult<BootstrapChe
     })
 }
 
-const MAX_ALTERNATIVE_CHECKPOINT_RETRIES: usize = 8;
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct ExcludedCheckpoint {
-    encoding: CheckpointEncoding,
-    version: i64,
-}
-
-#[derive(Clone, Copy)]
-enum CheckpointSelection<'a> {
-    Compatible { excluded: &'a [ExcludedCheckpoint] },
-    BaselineOnly,
-}
-
-fn check_bootstrap_descriptor_compatibility(
-    descriptor: &BootstrapCheckpointDescriptor,
-    replay_floor: i64,
-    incompatible_alternative: bool,
-) -> MetaResult<()> {
-    crate::check_volume_format(descriptor.metadata_format_version)?;
-    if !descriptor.format_info_bytes.is_empty()
-        && let Err(
-            error @ (MetaError::UnsupportedFormatVersion { .. }
-            | MetaError::UpgradeRequired { .. }
-            | MetaError::NeedsMigration { .. }),
-        ) = crate::decode_format_info(&descriptor.format_info_bytes)
-    {
-        return Err(error);
-    }
-    if incompatible_alternative
-        || (descriptor.checkpoint_version >= 0 && descriptor.checkpoint_version < replay_floor)
-    {
-        return Err(MetaError::NeedCompatibleCheckpoint { replay_floor });
-    }
-    Ok(())
-}
+use crate::shared_metadata::checkpoints::selection::{
+    CheckpointSelection, check_bootstrap_descriptor_compatibility, select_and_decode_checkpoint,
+};
 
 pub(super) async fn read_bootstrap_checkpoint_and_decode_with_pool(
     command_pool: Arc<runtime::PgConnectionPool>,
@@ -216,55 +180,19 @@ async fn read_checkpoint<C: tokio_postgres::GenericClient + Sync>(
         .await
         .map_err(descriptor_row_error)?
         .get(0);
-    let mut excluded = Vec::new();
-    loop {
-        let selection = if has_encodings && excluded.len() < MAX_ALTERNATIVE_CHECKPOINT_RETRIES {
-            CheckpointSelection::Compatible {
-                excluded: &excluded,
-            }
-        } else {
-            CheckpointSelection::BaselineOnly
-        };
-        let descriptor = select_bootstrap_checkpoint(client, volume_id, selection).await?;
-        match descriptor.validate_and_decode() {
-            Err(
-                MetaError::InvalidCheckpointDescriptor {
-                    reason:
-                        CheckpointDescriptorFailure::Checksum
-                        | CheckpointDescriptorFailure::CheckpointBytes
-                        | CheckpointDescriptorFailure::EnvelopeIdentity,
-                }
-                | MetaError::UnsupportedCheckpointEncoding { .. },
-            ) if descriptor.checkpoint_encoding.is_some() => {
-                if let Some(encoding) = descriptor.checkpoint_encoding {
-                    let rejected = ExcludedCheckpoint {
-                        encoding,
-                        version: descriptor.checkpoint_version,
-                    };
-                    if !excluded.contains(&rejected) {
-                        excluded.push(rejected);
-                        continue;
-                    }
-                }
-                // The baseline and alternatives share the caller's read snapshot.
-                let baseline = select_bootstrap_checkpoint(
-                    client,
-                    volume_id,
-                    CheckpointSelection::BaselineOnly,
-                )
-                .await?;
-                let checkpoint = baseline.validate_and_decode()?;
-                return Ok((baseline, checkpoint));
-            }
-            result => return result.map(|checkpoint| (descriptor, checkpoint)),
-        }
-    }
+    // Every candidate query shares the caller's read snapshot.
+    select_and_decode_checkpoint(
+        has_encodings,
+        |selection| select_bootstrap_checkpoint(client, volume_id, selection),
+        BootstrapCheckpointDescriptor::validate_and_decode,
+    )
+    .await
 }
 
 async fn select_bootstrap_checkpoint<C: tokio_postgres::GenericClient + Sync>(
     client: &C,
     volume_id: i64,
-    selection: CheckpointSelection<'_>,
+    selection: CheckpointSelection,
 ) -> MetaResult<BootstrapCheckpointDescriptor> {
     let row = checked_bootstrap_row(
         if let CheckpointSelection::Compatible { excluded } = selection {
@@ -613,15 +541,7 @@ async fn read_remote_metadata_head_and_checkpoint_version_with_pool(
     .await
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct CheckpointFreshnessObservation {
-    pub(super) head_version: u64,
-    pub(super) checkpoint_version: u64,
-    pub(super) total_event_payload_bytes: u64,
-    pub(super) format_info_present: bool,
-    pub(super) event_payload_bytes: u64,
-    pub(super) checkpoint_age: std::time::Duration,
-}
+pub(super) use crate::shared_metadata::checkpoints::freshness::CheckpointFreshnessObservation;
 
 fn nonnegative_counter(value: i64, name: &str) -> MetaResult<u64> {
     u64::try_from(value)

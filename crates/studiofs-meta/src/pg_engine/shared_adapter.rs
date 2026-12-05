@@ -63,6 +63,9 @@ use super::{
     PgMetaEngine, decode_shared_format_info, sql,
 };
 
+#[path = "shared_adapter/checkpoint_port.rs"]
+mod checkpoint_port;
+
 const MISSING_REPLAY_STATE: &str = "postgres metadata replay state row missing";
 
 /// PostgreSQL adapter implementing the SFS-1034 shared metadata ports over a [`PgConnectionPool`].

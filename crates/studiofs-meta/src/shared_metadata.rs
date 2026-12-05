@@ -30,6 +30,8 @@
 
 /// Backend-primitive capability descriptor (`SharedBackendProfile`).
 pub mod capabilities;
+/// Backend-neutral checkpoints, bootstrap selection, pruning, and volume policy (SFS-1036).
+pub mod checkpoints;
 /// Backend-neutral aliases for synchronization lifecycle and diagnostics.
 pub mod diagnostics;
 /// Typed, redacted error surface (`SharedMetadataError`).
