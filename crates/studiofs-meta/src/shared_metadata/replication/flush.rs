@@ -1,5 +1,6 @@
 //! Local journal publication and recovery after rejected or ambiguous flushes.
 
+use std::ops::Range;
 use std::sync::atomic::Ordering;
 use tracing::warn;
 
@@ -43,7 +44,7 @@ impl LocalJournal<'_> {
     pub(crate) fn flush_pending_claimed_batch(
         &self,
         batch: ClaimedPendingBatch,
-        publish: impl FnOnce(Vec<MetaEvent>, &mut Option<usize>) -> MetaResult<i64>,
+        publish: impl FnOnce(Vec<MetaEvent>, &mut Option<Range<usize>>) -> MetaResult<i64>,
         classify_retained_losses: impl FnOnce(
             &[MetaEvent],
             &[LocalEventRange],
@@ -96,35 +97,41 @@ impl LocalJournal<'_> {
                 })
                 .collect::<Vec<_>>()
         });
-        let mut oversized_projected_event_index = None;
-        let batch_version = match publish(projected.events, &mut oversized_projected_event_index) {
+        let mut oversized_projected_event_span = None;
+        let batch_version = match publish(projected.events, &mut oversized_projected_event_span) {
             Ok(batch_version) => batch_version,
             Err(error @ MetaError::EventTooLarge { .. }) => {
-                let projected_index = oversized_projected_event_index.ok_or_else(|| {
+                let projected_span = oversized_projected_event_span.ok_or_else(|| {
                     MetaError::Storage(
                         "oversized event error did not identify its projected index".to_string(),
                     )
                 })?;
-                let selected_index = *projected_source_event_indices
-                    .get(projected_index)
-                    .ok_or_else(|| {
-                        MetaError::Storage(
-                            "oversized projected event has no local source index".to_string(),
-                        )
+                // A child-purge group is rejected as a whole, in one ledger update.
+                let mut rejected = Vec::with_capacity(projected_span.len());
+                for projected_index in projected_span {
+                    let selected_index = *projected_source_event_indices
+                        .get(projected_index)
+                        .ok_or_else(|| {
+                            MetaError::Storage(
+                                "oversized projected event has no local source index".to_string(),
+                            )
+                        })?;
+                    let event_start = selected_local_event_seq(&selected.ranges, selected_index)
+                        .ok_or_else(|| {
+                            MetaError::Storage(
+                                "oversized projected event has no local journal sequence"
+                                    .to_string(),
+                            )
+                        })?;
+                    let event_end = event_start.checked_add(1).ok_or_else(|| {
+                        MetaError::Storage("local event sequence exceeds u64".to_string())
                     })?;
-                let event_start = selected_local_event_seq(&selected.ranges, selected_index)
-                    .ok_or_else(|| {
-                        MetaError::Storage(
-                            "oversized projected event has no local journal sequence".to_string(),
-                        )
-                    })?;
-                let event_end = event_start.checked_add(1).ok_or_else(|| {
-                    MetaError::Storage("local event sequence exceeds u64".to_string())
-                })?;
-                self.reject_local_event_ranges(&[LocalEventRange {
-                    start: event_start,
-                    end: event_end,
-                }])?;
+                    rejected.push(LocalEventRange {
+                        start: event_start,
+                        end: event_end,
+                    });
+                }
+                self.reject_local_event_ranges(&rejected)?;
                 return Err(error);
             }
             Err(error) => {
@@ -187,7 +194,7 @@ impl LocalJournal<'_> {
     pub(crate) fn flush_pending_claimed_batch_with_restore(
         &self,
         batch: ClaimedPendingBatch,
-        publish: impl FnOnce(Vec<MetaEvent>, &mut Option<usize>) -> MetaResult<i64>,
+        publish: impl FnOnce(Vec<MetaEvent>, &mut Option<Range<usize>>) -> MetaResult<i64>,
         classify_retained_losses: impl FnOnce(
             &[MetaEvent],
             &[LocalEventRange],

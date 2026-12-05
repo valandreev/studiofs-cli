@@ -928,14 +928,14 @@ impl PgMetaEngine {
     #[cfg(test)]
     pub(super) fn push_event_log_batch_locked(&self, events: &[MetaEvent]) -> MetaResult<i64> {
         let projected = RemoteApplyCoordinator::project_local_batch(events);
-        let mut oversized_event_index = None;
-        self.push_projected_event_log_batch_locked(projected.events, &mut oversized_event_index)
+        let mut oversized_event_span = None;
+        self.push_projected_event_log_batch_locked(projected.events, &mut oversized_event_span)
     }
 
     pub(super) fn push_projected_event_log_batch_locked(
         &self,
         events: Vec<MetaEvent>,
-        oversized_event_index: &mut Option<usize>,
+        oversized_event_span: &mut Option<std::ops::Range<usize>>,
     ) -> MetaResult<i64> {
         if events.is_empty() {
             return Ok(self.local_version.load(Ordering::SeqCst));
@@ -956,7 +956,7 @@ impl PgMetaEngine {
                 self.port_deadline_budget(),
                 events,
                 None,
-                oversized_event_index,
+                oversized_event_span,
                 || self.acquire_publication_session(),
                 |stale| self.force_refresh_publication_session(stale),
                 |future| self.run_async(future),
@@ -986,9 +986,9 @@ impl PgMetaEngine {
         events: Vec<MetaEvent>,
         client_id: &str,
         max_response_bytes: i64,
-        oversized_event_index: &mut Option<usize>,
+        oversized_event_span: &mut Option<std::ops::Range<usize>>,
     ) -> MetaResult<Vec<crate::shared_metadata::EncodedEventBatch>> {
-        split_projected_event_batches(events, client_id, max_response_bytes, oversized_event_index)
+        split_projected_event_batches(events, client_id, max_response_bytes, oversized_event_span)
     }
 
     fn validate_foreign_event_page_continuity(
@@ -1124,12 +1124,12 @@ mod tests {
             .map(|event| encode_event(event).expect("test event should encode").len() as i64)
             .sum::<i64>();
 
-        let mut oversized_event_index = None;
+        let mut oversized_event_span = None;
         let batches = PgMetaEngine::split_projected_event_batches(
             events,
             "client-slot:1",
             i64::MAX,
-            &mut oversized_event_index,
+            &mut oversized_event_span,
         )
         .expect("test events should fit in one batch");
 
@@ -1160,12 +1160,12 @@ mod tests {
         assert!(response_bytes > 2 * 1024 * 1024);
         assert!(response_bytes <= 8 * 1024 * 1024);
 
-        let mut oversized_event_index = None;
+        let mut oversized_event_span = None;
         let batches = PgMetaEngine::split_projected_event_batches(
             vec![event],
             "client-slot:1",
             super::super::DEFAULT_PG_SYNC_MAX_RESPONSE_BYTES_PER_PAGE,
-            &mut oversized_event_index,
+            &mut oversized_event_span,
         )
         .expect("a valid publication event must fit the default replay cap");
         assert_eq!(batches.len(), 1);

@@ -615,7 +615,7 @@ pub(crate) fn publish_projected_event_batches_via_port<A, F, R, M>(
     command_timeout: Duration,
     events: Vec<MetaEvent>,
     payload_watermark: Option<PayloadUploadWatermark>,
-    oversized_event_index: &mut Option<usize>,
+    oversized_event_span: &mut Option<std::ops::Range<usize>>,
     acquire_session: A,
     force_refresh_session: F,
     run_async: R,
@@ -647,12 +647,8 @@ where
     }
 
     let retained_publication_digest = publication_digest(client_id, &events)?;
-    let batches: Vec<EncodedEventBatch> = split_projected_event_batches(
-        events,
-        client_id,
-        max_response_bytes,
-        oversized_event_index,
-    )?;
+    let batches: Vec<EncodedEventBatch> =
+        split_projected_event_batches(events, client_id, max_response_bytes, oversized_event_span)?;
 
     // Publication fence: an unclean shutdown keeps only durable commits, so
     // make the published journal durable first. A recovered image then

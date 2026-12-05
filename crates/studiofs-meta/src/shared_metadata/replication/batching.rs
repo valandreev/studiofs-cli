@@ -2,6 +2,7 @@
 //! publication retry digests, and retained terminal record classification.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use sha2::{Digest, Sha256};
 
@@ -155,11 +156,14 @@ pub(crate) fn projected_child_purge_group_len(events: &[MetaEvent], start: usize
 
 /// Splits projected events into replay-bounded [`EncodedEventBatch`]es while
 /// keeping every retained child-purge group atomic within a single batch.
+///
+/// On [`MetaError::EventTooLarge`], `oversized_event_span` names the projected
+/// indices to reject together: the single event, or its whole child-purge group.
 pub(crate) fn split_projected_event_batches(
     events: Vec<MetaEvent>,
     client_id: &str,
     max_response_bytes: i64,
-    oversized_event_index: &mut Option<usize>,
+    oversized_event_span: &mut Option<Range<usize>>,
 ) -> MetaResult<Vec<EncodedEventBatch>> {
     let mut batches = Vec::new();
     let batch_capacity = events.len().min(EVENT_INSERT_CHUNK_SIZE);
@@ -183,7 +187,8 @@ pub(crate) fn split_projected_event_batches(
             let event_response_bytes =
                 encoded_event_response_bytes(event.kind(), payload.len(), client_id)?;
             if event_response_bytes > max_response_bytes {
-                *oversized_event_index = Some(idx);
+                // Rejecting one member would leave the rest publishable without its fence.
+                *oversized_event_span = Some(event_index..event_index + group_len);
                 return Err(MetaError::EventTooLarge {
                     estimated: event_response_bytes,
                     limit: max_response_bytes,
@@ -203,7 +208,7 @@ pub(crate) fn split_projected_event_batches(
             group_encoded.push(payload);
         }
         if group_response_bytes > max_response_bytes {
-            *oversized_event_index = Some(event_index);
+            *oversized_event_span = Some(event_index..event_index + group_len);
             return Err(MetaError::EventTooLarge {
                 estimated: group_response_bytes,
                 limit: max_response_bytes,
