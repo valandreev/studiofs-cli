@@ -776,15 +776,12 @@ const REMOTE_METADATA_SIZE_TIMEOUT: Duration = Duration::from_secs(10);
 /// meanwhile must be able to take exclusive ownership of the cache.
 fn read_remote_metadata_size(pg: &studiofs_meta::schema::PostgresConfig) -> anyhow::Result<u64> {
     crate::runtime_bridge::block_on(async {
-        tokio::time::timeout(
-            REMOTE_METADATA_SIZE_TIMEOUT,
-            super::init::with_postgres_client(&pg.url, |client| async move {
-                Ok(
-                    studiofs_meta::pg_engine::query_remote_metadata_size(&client, pg.volume_id)
-                        .await?,
-                )
-            }),
-        )
+        tokio::time::timeout(REMOTE_METADATA_SIZE_TIMEOUT, async {
+            let mut admin = studiofs_meta::open_shared_metadata_admin(&pg.url).await?;
+            let size = admin.remote_metadata_size(pg.volume_id).await;
+            admin.close().await;
+            Ok::<_, anyhow::Error>(size?)
+        })
         .await
         .map_err(|_| {
             anyhow::anyhow!(

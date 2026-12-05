@@ -6,51 +6,32 @@
 //! before writing local metadata state.
 
 use clap::Args;
-use sha2::{Digest, Sha256};
-use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use studiofs_data::{
     DataStore, DataStoreConfig, DataStoreCryptoConfig, normalize_s3_endpoint_transport,
 };
-use studiofs_meta::pg_engine::schema::ensure_studiofs_pg_schema;
 use studiofs_meta::{
     CURRENT_FORMAT_VERSION, DEFAULT_BLOCK_SIZE, ENCRYPTION_KEY_LENGTH, EncryptionConfig,
     FormatInfo, MetaFormat, MetaOpenOptions, MetadataBackend, MetadataConfig, PostgresConfig,
-    RedbMetaEngine, connect_studiofs_postgres, ensure_studiofs_database,
-    open_meta_engine_with_options,
+    RedbMetaEngine, open_meta_engine_with_options,
 };
 use tracing::info;
 use uuid::Uuid;
 
-const INITIAL_METADATA_STATE_VERSION: i64 = 0;
+use studiofs_meta::shared_metadata::admin::SharedMetadataAdminBackend;
 #[cfg(test)]
 use studiofs_meta::shared_metadata::lifecycle::crypto::VolumeCryptoKeyRecord;
 use studiofs_meta::shared_metadata::lifecycle::crypto::{
     VolumeCryptoProvisioningError, validate_volume_crypto_provisioning,
 };
-/// Serializes schema setup and volume row creation between `init` and `load`.
-pub(super) const INIT_SCHEMA_ADVISORY_LOCK: i64 =
-    studiofs_meta::pg_engine::migrations::SCHEMA_ADVISORY_LOCK;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-pub(super) async fn with_postgres_client<T, F, Fut>(dsn: &str, f: F) -> anyhow::Result<T>
-where
-    F: FnOnce(tokio_postgres::Client) -> Fut,
-    Fut: Future<Output = anyhow::Result<T>>,
-{
-    let (client, connection) = connect_studiofs_postgres(dsn).await?;
-    let conn_task = tokio::spawn(async move {
-        if let Err(error) = connection.await {
-            tracing::warn!("postgres connection task ended: {error}");
-        }
-    });
-
-    let result = f(client).await;
-    conn_task.abort();
-    let _ = conn_task.await;
-    result
+/// Opens one shared metadata admin session for a single `init` step, like the
+/// one connection per step that `init` always used.
+async fn open_admin(dsn: &str) -> anyhow::Result<Box<dyn SharedMetadataAdminBackend>> {
+    Ok(studiofs_meta::open_shared_metadata_admin(dsn).await?)
 }
 
 #[cfg(unix)]
@@ -287,87 +268,30 @@ fn ensure_bucket_accessible(
 }
 
 fn check_postgres_accessible(rt: &tokio::runtime::Runtime, dsn: &str) -> anyhow::Result<()> {
-    rt.block_on(with_postgres_client(dsn, |client| async move {
-        client
-            .query_one("SELECT 1", &[])
-            .await
-            .map_err(|e| anyhow::anyhow!("postgres health query failed: {e}"))?;
-        Ok(())
-    }))
+    rt.block_on(async {
+        let mut admin = open_admin(dsn).await?;
+        let result = admin.check_reachable().await;
+        admin.close().await;
+        result.map_err(|e| anyhow::anyhow!("postgres health query failed: {e}"))
+    })
 }
 
 fn volume_name_exists(rt: &tokio::runtime::Runtime, dsn: &str, name: &str) -> anyhow::Result<bool> {
-    rt.block_on(with_postgres_client(dsn, |client| async move {
-        let has_volumes_table = client
-            .query_one("SELECT to_regclass('volumes') IS NOT NULL", &[])
-            .await
-            .map_err(|e| anyhow::anyhow!("postgres schema probe failed: {e}"))?;
-        let has_volumes_table: bool = has_volumes_table.get(0);
-        if !has_volumes_table {
-            return Ok(false);
-        }
-
-        let row = client
-            .query_opt("SELECT vol FROM volumes WHERE name = $1 LIMIT 1", &[&name])
-            .await
-            .map_err(|e| anyhow::anyhow!("postgres volume lookup failed: {e}"))?;
-
-        Ok(row.is_some())
-    }))
+    rt.block_on(async {
+        let mut admin = open_admin(dsn).await?;
+        let result = admin.volume_name_exists(name).await;
+        admin.close().await;
+        Ok(result?)
+    })
 }
 
 fn provision_pg_schema(rt: &tokio::runtime::Runtime, dsn: &str) -> anyhow::Result<()> {
-    rt.block_on(with_postgres_client(dsn, |mut client| async move {
-        let tx = client.transaction().await?;
-        tx.execute(
-            "SELECT pg_advisory_xact_lock($1)",
-            &[&INIT_SCHEMA_ADVISORY_LOCK],
-        )
-        .await?;
-        ensure_studiofs_pg_schema(&tx).await?;
-        tx.commit().await?;
-        Ok(())
-    }))
-}
-
-fn init_pg_volume_upsert_sql() -> &'static str {
-    r#"
-                INSERT INTO volumes (
-                    name,
-                    uuid,
-                    block_size,
-                    encryption_enabled,
-                    encryption_format_version,
-                    active_crypto_key_id
-                )
-                VALUES ($1, $2, $3, $4, $5, $6)
-                ON CONFLICT (uuid) DO UPDATE
-                SET name = EXCLUDED.name,
-                    block_size = EXCLUDED.block_size,
-                    encryption_enabled = EXCLUDED.encryption_enabled,
-                    encryption_format_version = EXCLUDED.encryption_format_version,
-                    active_crypto_key_id = EXCLUDED.active_crypto_key_id
-                RETURNING vol
-                "#
-}
-
-fn init_pg_crypto_key_insert_sql() -> &'static str {
-    r#"
-            INSERT INTO volume_crypto_keys (vol, key_id, algorithm, key_material, state)
-            VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (vol, key_id) DO NOTHING
-            "#
-}
-
-fn init_pg_counter_seed_sql() -> &'static str {
-    r#"
-            INSERT INTO counters (vol, name, value)
-            VALUES
-                ($1, 'nextObjectId', 1),
-                ($1, 'used_space', 0),
-                ($1, 'total_inodes', 1)
-            ON CONFLICT (vol, name) DO NOTHING
-            "#
+    rt.block_on(async {
+        let mut admin = open_admin(dsn).await?;
+        let result = admin.provision_schema().await;
+        admin.close().await;
+        Ok(result?)
+    })
 }
 
 fn init_pg_schema_and_volume(
@@ -396,63 +320,12 @@ fn init_pg_schema_and_volume(
                 }
             },
         )?;
-        let block_size_i32 = i32::try_from(provisioning.block_size)?;
-        let active_key_id_i32 = i32::try_from(provisioning.active_key.key_id)?;
-        let encryption_format_version_i16 = i16::try_from(provisioning.encryption_format_version)?;
-        let active_key = provisioning.active_key;
-        with_postgres_client(dsn, |mut client| async move {
-            let tx = client.transaction().await?;
-
-            // Serialize DDL across concurrent initializers to avoid sequence-name races.
-            tx.execute(
-                "SELECT pg_advisory_xact_lock($1)",
-                &[&INIT_SCHEMA_ADVISORY_LOCK],
-            )
-            .await?;
-
-            ensure_studiofs_pg_schema(&tx).await?;
-
-            let row = tx
-                .query_one(
-                    init_pg_volume_upsert_sql(),
-                    &[
-                        &name,
-                        &uuid,
-                        &block_size_i32,
-                        &encryption.enabled,
-                        &encryption_format_version_i16,
-                        &active_key_id_i32,
-                    ],
-                )
-                .await?;
-            let volume_id: i64 = row.get(0);
-
-            tx.execute(
-                init_pg_crypto_key_insert_sql(),
-                &[
-                    &volume_id,
-                    &active_key_id_i32,
-                    &active_key.algorithm,
-                    &active_key.key_material,
-                    &active_key.state,
-                ],
-            )
-            .await?;
-
-            tx.execute(init_pg_counter_seed_sql(), &[&volume_id])
-                .await?;
-            // Baseline policy only; provisioning never activates a feature.
-            studiofs_meta::pg_engine::insert_initial_volume_protocol(
-                &tx,
-                volume_id,
-                "studiofs init",
-            )
-            .await?;
-
-            tx.commit().await?;
-            Ok(volume_id)
-        })
-        .await
+        let mut admin = open_admin(dsn).await?;
+        let result = admin
+            .create_volume(name, uuid, encryption.enabled, &provisioning)
+            .await;
+        admin.close().await;
+        Ok(result?)
     })
 }
 
@@ -463,42 +336,14 @@ fn seed_pg_metadata_state(
     checkpoint_bytes: &[u8],
     format_info_bytes: &[u8],
 ) -> anyhow::Result<()> {
-    let metadata_format_version = i16::try_from(CURRENT_FORMAT_VERSION)?;
-    let checkpoint_sha256 = Sha256::digest(checkpoint_bytes);
-    rt.block_on(with_postgres_client(dsn, |mut client| async move {
-        let tx = client.transaction().await?;
-        let session = studiofs_meta::pg_engine::PublicationSession::begin(&tx, volume_id).await?;
-        tx.execute(
-            r#"
-                INSERT INTO metadata_state (
-                    vol,
-                    metadata_format_version,
-                    version,
-                    checkpoint_version,
-                    snapshot,
-                    checkpoint_sha256,
-                    format_info,
-                    checkpoint_publication_state,
-                    checkpoint_generation
-                )
-                VALUES ($1, $2, $3, $3, $4, $5, $6, 'published', 1)
-                ON CONFLICT (vol) DO NOTHING
-                "#,
-            &[
-                &volume_id,
-                &metadata_format_version,
-                &INITIAL_METADATA_STATE_VERSION,
-                &checkpoint_bytes,
-                &checkpoint_sha256.as_slice(),
-                &format_info_bytes,
-            ],
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to seed metadata_state: {e}"))?;
-        session.finish(&tx, volume_id).await?;
-        tx.commit().await?;
-        Ok(())
-    }))
+    rt.block_on(async {
+        let mut admin = open_admin(dsn).await?;
+        let result = admin
+            .seed_initial_metadata_state(volume_id, checkpoint_bytes, format_info_bytes)
+            .await;
+        admin.close().await;
+        Ok(result?)
+    })
 }
 
 // ── Main run function ─────────────────────────────────────────────────────────
@@ -514,9 +359,8 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
     } = request;
     let rt = tokio::runtime::Runtime::new()?;
     let postgres_dsn = rt
-        .block_on(async { ensure_studiofs_database(&postgres_dsn).await })
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?
-        .metadata_dsn;
+        .block_on(studiofs_meta::prepare_shared_metadata_dsn(&postgres_dsn))
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
     if deprecated_metadata.is_present() {
         return Err(anyhow::anyhow!(
@@ -623,25 +467,31 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
     // Same ordered shared path as `studiofs compression` / `studiofs trash-days`;
     // new volumes default to `zstd:3` compression, and peers replay this event.
     let default_compression = studiofs_meta::trash::CompressionPolicy::zstd_default();
-    rt.block_on(with_postgres_client(&postgres_dsn, |mut client| async move {
-        let now_ms = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis(),
-        )?;
-        let client_id = format!("cli-init-{}", Uuid::new_v4());
-        studiofs_meta::pg_engine::set_shared_initial_volume_settings(
-            &mut client,
-            postgres_volume_id,
-            default_compression,
-            trash_days,
-            &client_id,
-            now_ms,
-        )
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("new volume settings changed concurrently"))?;
-        Ok(())
-    }))
+    rt.block_on(async {
+        let mut admin = open_admin(&postgres_dsn).await?;
+        let result = async {
+            let now_ms = i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis(),
+            )?;
+            let client_id = format!("cli-init-{}", Uuid::new_v4());
+            admin
+                .set_initial_volume_settings(
+                    postgres_volume_id,
+                    default_compression,
+                    trash_days,
+                    &client_id,
+                    now_ms,
+                )
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("new volume settings changed concurrently"))?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        admin.close().await;
+        result
+    })
     .map_err(|error| {
         if trash_days > 0 {
             anyhow::anyhow!(
@@ -913,14 +763,6 @@ mod tests {
     }
 
     #[test]
-    fn init_seeds_empty_pg_head_at_zero() {
-        assert_eq!(
-            INITIAL_METADATA_STATE_VERSION, 0,
-            "init publishes a snapshot before any event_log batch exists, so the initial PG head must not advertise a missing batch"
-        );
-    }
-
-    #[test]
     fn init_pg_schema_provisions_volume_encryption_metadata() {
         let ddl = studiofs_meta::pg_engine::schema::studiofs_pg_schema_sql();
 
@@ -968,14 +810,14 @@ mod tests {
         let uuid = Uuid::new_v4().to_string();
 
         rt.block_on(async {
-            let (mut client, connection) = connect_studiofs_postgres(dsn)
+            let (mut client, connection) = studiofs_meta::connect_studiofs_postgres(dsn)
                 .await
                 .expect("connect to test PostgreSQL");
             let conn_task = tokio::spawn(async move {
                 let _ = connection.await;
             });
             let tx = client.transaction().await.expect("start setup transaction");
-            ensure_studiofs_pg_schema(&tx)
+            studiofs_meta::pg_engine::schema::ensure_studiofs_pg_schema(&tx)
                 .await
                 .expect("create test schema");
             tx.execute(
@@ -997,7 +839,7 @@ mod tests {
         let schema_result = provision_pg_schema(&rt, dsn);
         let volume_result = volume_name_exists(&rt, dsn, &name);
         let lock_table_result = rt.block_on(async {
-            let (client, connection) = connect_studiofs_postgres(dsn).await?;
+            let (client, connection) = studiofs_meta::connect_studiofs_postgres(dsn).await?;
             let conn_task = tokio::spawn(async move {
                 let _ = connection.await;
             });
@@ -1016,30 +858,6 @@ mod tests {
             lock_table_result.expect("check repaired schema"),
             "schema repair must recreate file_lock_leases"
         );
-    }
-
-    #[test]
-    fn volume_upsert_sql_parameterizes_encryption_enabled() {
-        let sql = init_pg_volume_upsert_sql();
-
-        assert!(sql.contains("VALUES ($1, $2, $3, $4, $5, $6)"));
-        assert!(!sql.contains("VALUES ($1, $2, $3, TRUE, $4, $5)"));
-    }
-
-    #[test]
-    fn crypto_key_insert_sql_never_overwrites_existing_key_material() {
-        let sql = init_pg_crypto_key_insert_sql();
-
-        assert!(sql.contains("ON CONFLICT (vol, key_id) DO NOTHING"));
-        assert!(!sql.contains("key_material = EXCLUDED.key_material"));
-    }
-
-    #[test]
-    fn init_fresh_pg_volume_does_not_seed_legacy_inode_counter() {
-        let sql = init_pg_counter_seed_sql();
-
-        assert!(!sql.contains("'next_inode'"));
-        assert!(sql.contains("'nextObjectId'"));
     }
 
     #[test]
