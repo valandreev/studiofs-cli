@@ -19,7 +19,7 @@ use crate::pg_transport::classify_postgres_admin_error;
 use crate::schema::{CURRENT_FORMAT_VERSION, FormatInfo};
 use crate::shared_metadata::admin::{
     AdminFuture, RestoreTargetStateKind, SchemaComponentRecord, SharedAdminError,
-    SharedAdminOperationFailure, SharedCounterRecord, SharedEventRecord,
+    SharedAdminOperationFailure, SharedCounterRecord, SharedEventRecord, SharedEventView,
     SharedMetadataAdminBackend, SharedMetadataStateRecord, SharedSchemaStatus, SharedVolumeExport,
     SharedVolumeHead, SharedVolumeRecord, SharedVolumeRestore,
 };
@@ -835,7 +835,7 @@ async fn restore_volume(
         return Err(SharedAdminError::RestorePolicyConflict);
     }
 
-    for counter in restore.counters {
+    for counter in restore.rows.counters() {
         tx.execute(
             "INSERT INTO counters (vol, name, value) VALUES ($1, $2, $3)",
             &[&target_vol, &counter.name, &counter.value],
@@ -847,7 +847,7 @@ async fn restore_volume(
     }
 
     let mut renewed_at = Instant::now();
-    for event in restore.events {
+    for event in restore.rows.events() {
         // The restore owns the uncommitted lease row until commit, so it
         // renews well inside the lease instead of once per event.
         if renewed_at.elapsed() >= restore.lease_renew_interval {
@@ -880,17 +880,15 @@ async fn restore_volume(
         })?;
     }
 
-    let events = restore
-        .events
-        .iter()
-        .map(|event| (event.batch_version, event.event_type, event.event_payload))
-        .collect::<Vec<_>>();
+    let mut events = restore.rows.events().map(|event: SharedEventView<'_>| {
+        (event.batch_version, event.event_type, event.event_payload)
+    });
     super::seed_retained_authority(
         &tx,
         target_vol,
         state.checkpoint,
         state.checkpoint_version,
-        &events,
+        &mut events,
     )
     .await?;
 

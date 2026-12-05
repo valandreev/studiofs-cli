@@ -307,6 +307,15 @@ impl std::fmt::Debug for SharedVolumeExport {
     }
 }
 
+/// A borrowed source of restore rows. Each call starts a fresh traversal.
+pub trait SharedVolumeRestoreRows: Sync {
+    /// Shared counters in dump order.
+    fn counters(&self) -> Box<dyn ExactSizeIterator<Item = SharedCounterView<'_>> + Send + '_>;
+
+    /// Event rows in publication order.
+    fn events(&self) -> Box<dyn ExactSizeIterator<Item = SharedEventView<'_>> + Send + '_>;
+}
+
 /// One validated dump to restore with `studiofs load`. Every field borrows,
 /// so a restore never copies checkpoint, format, or event payload bytes.
 #[derive(Clone, Copy)]
@@ -321,10 +330,8 @@ pub struct SharedVolumeRestore<'a> {
     pub state: SharedMetadataStateView<'a>,
     /// Volume policy recorded in the dump.
     pub volume_protocol: &'a VolumeProtocol,
-    /// Shared counters to install.
-    pub counters: &'a [SharedCounterView<'a>],
-    /// Event-log rows to install.
-    pub events: &'a [SharedEventView<'a>],
+    /// Shared counters and event-log rows to install.
+    pub rows: &'a dyn SharedVolumeRestoreRows,
     /// How often the restore renews its publication lease while writing events.
     pub lease_renew_interval: Duration,
 }
@@ -338,8 +345,8 @@ impl std::fmt::Debug for SharedVolumeRestore<'_> {
             .field("block_size", &self.block_size)
             .field("state", &self.state)
             .field("volume_protocol_epoch", &self.volume_protocol.epoch)
-            .field("counters", &self.counters.len())
-            .field("events", &self.events.len())
+            .field("counters", &self.rows.counters().len())
+            .field("events", &self.rows.events().len())
             .field("lease_renew_interval", &self.lease_renew_interval)
             .finish()
     }
@@ -573,14 +580,24 @@ mod tests {
             client_id: None,
             client_timestamp: None,
         }];
+        struct TestRows<'a>(&'a [SharedEventView<'a>]);
+        impl SharedVolumeRestoreRows for TestRows<'_> {
+            fn counters(
+                &self,
+            ) -> Box<dyn ExactSizeIterator<Item = SharedCounterView<'_>> + Send + '_> {
+                Box::new(std::iter::empty())
+            }
+            fn events(&self) -> Box<dyn ExactSizeIterator<Item = SharedEventView<'_>> + Send + '_> {
+                Box::new(self.0.iter().copied())
+            }
+        }
         let restore = SharedVolumeRestore {
             name: "v",
             uuid: "u",
             block_size: 4096,
             state: state.view(),
             volume_protocol: &export.volume_protocol,
-            counters: &[],
-            events: &views,
+            rows: &TestRows(&views),
             lease_renew_interval: Duration::ZERO,
         };
         for rendered in [

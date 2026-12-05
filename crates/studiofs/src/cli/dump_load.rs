@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use studiofs_meta::compat::{CheckpointDescriptor, Operation, VolumeRequirements};
 use studiofs_meta::shared_metadata::admin::{
     RestoreTargetStateKind, SharedAdminError, SharedCounterView, SharedEventView,
-    SharedMetadataStateView, SharedVolumeRestore, validate_event_batch_client,
+    SharedMetadataStateView, SharedVolumeRestore, SharedVolumeRestoreRows,
+    validate_event_batch_client,
 };
 use studiofs_meta::version::{
     EVENT_CODEC_WIRE, LOCAL_METADATA_LAYOUT, SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA,
@@ -380,47 +381,50 @@ fn write_dump_output(output: &Path, dump: &MetadataDump) -> DumpLoadResult<()> {
     })
 }
 
-fn apply_dump(postgres_address: &str, dump: &MetadataDump) -> DumpLoadResult<i64> {
-    // Borrowed views: the restore never copies checkpoint, format or payload bytes.
-    let state = SharedMetadataStateView {
-        format_version: dump.metadata_state_format_version,
-        head_version: dump.metadata_state_version,
-        checkpoint_version: dump.metadata_state_checkpoint_version,
-        checkpoint: &dump.metadata_state_snapshot,
-        checkpoint_sha256: &dump.metadata_state_checkpoint_sha256,
-        format_info: &dump.metadata_state_format_info,
-        publication_state: &dump.metadata_state_publication_state,
-        generation: dump.metadata_state_generation,
-    };
-    let counters = dump
-        .counters
-        .iter()
-        .map(|counter| SharedCounterView {
+impl SharedVolumeRestoreRows for MetadataDump {
+    fn counters(&self) -> Box<dyn ExactSizeIterator<Item = SharedCounterView<'_>> + Send + '_> {
+        Box::new(self.counters.iter().map(|counter| SharedCounterView {
             name: &counter.name,
             value: counter.value,
-        })
-        .collect::<Vec<_>>();
-    let events = dump
-        .event_log
-        .iter()
-        .map(|event| SharedEventView {
+        }))
+    }
+
+    fn events(&self) -> Box<dyn ExactSizeIterator<Item = SharedEventView<'_>> + Send + '_> {
+        Box::new(self.event_log.iter().map(|event| SharedEventView {
             batch_version: event.batch_version,
             event_type: &event.event_type,
             event_payload: &event.event_payload,
             client_id: event.client_id.as_deref(),
             client_timestamp: event.client_timestamp,
-        })
-        .collect::<Vec<_>>();
-    let restore = SharedVolumeRestore {
-        name: &dump.volume.name,
-        uuid: &dump.volume.uuid,
-        block_size: dump.volume.block_size,
-        state,
-        volume_protocol: &dump.manifest.volume_protocol,
-        counters: &counters,
-        events: &events,
-        lease_renew_interval: RESTORE_LEASE_RENEW_INTERVAL,
-    };
+        }))
+    }
+}
+
+impl MetadataDump {
+    fn restore_view(&self) -> SharedVolumeRestore<'_> {
+        SharedVolumeRestore {
+            name: &self.volume.name,
+            uuid: &self.volume.uuid,
+            block_size: self.volume.block_size,
+            state: SharedMetadataStateView {
+                format_version: self.metadata_state_format_version,
+                head_version: self.metadata_state_version,
+                checkpoint_version: self.metadata_state_checkpoint_version,
+                checkpoint: &self.metadata_state_snapshot,
+                checkpoint_sha256: &self.metadata_state_checkpoint_sha256,
+                format_info: &self.metadata_state_format_info,
+                publication_state: &self.metadata_state_publication_state,
+                generation: self.metadata_state_generation,
+            },
+            volume_protocol: &self.manifest.volume_protocol,
+            rows: self,
+            lease_renew_interval: RESTORE_LEASE_RENEW_INTERVAL,
+        }
+    }
+}
+
+fn apply_dump(postgres_address: &str, dump: &MetadataDump) -> DumpLoadResult<i64> {
+    let restore = dump.restore_view();
     crate::runtime_bridge::block_on(async move {
         let mut admin = studiofs_meta::connect_shared_metadata_admin(postgres_address)
             .await?
@@ -893,6 +897,40 @@ mod tests {
             .unwrap();
         assert_eq!(row.get::<_, i16>(0), 6);
         task.abort();
+    }
+
+    #[test]
+    fn restore_rows_borrow_dump_fields_in_log_order() {
+        let mut dump = test_dump();
+        dump.counters.push(DumpCounter {
+            name: "restore-counter".into(),
+            value: 42,
+        });
+        dump.event_log.extend([3, 4].map(|batch_version| DumpEvent {
+            batch_version,
+            event_type: "Create".into(),
+            event_payload: vec![11, 22],
+            client_id: Some("writer".into()),
+            client_timestamp: Some(150),
+        }));
+
+        let restore = dump.restore_view();
+        let counter = restore.rows.counters().last().unwrap();
+        assert!(std::ptr::eq(
+            counter.name,
+            dump.counters.last().unwrap().name.as_str()
+        ));
+        assert_eq!(counter.value, 42);
+        for (event, original) in restore.rows.events().zip(&dump.event_log) {
+            assert!(std::ptr::eq(
+                event.event_payload,
+                original.event_payload.as_slice()
+            ));
+            assert_eq!(event.batch_version, original.batch_version);
+            assert_eq!(event.client_id, original.client_id.as_deref());
+            assert_eq!(event.client_timestamp, original.client_timestamp);
+        }
+        assert_eq!(restore.rows.events().len(), dump.event_log.len());
     }
 
     #[test]

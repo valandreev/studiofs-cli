@@ -142,12 +142,12 @@ fn checkpoint_receipt_id(ino: Ino) -> MetaResult<i64> {
 /// sets `metadata_state.volume_settings` (the caller has inserted the row) to
 /// the checkpoint settings superseded by later tag-19 events.
 /// `events` are `(batch_version, event_type, event_payload)` in log order.
-pub async fn seed_retained_authority(
+pub async fn seed_retained_authority<'a>(
     tx: &tokio_postgres::Transaction<'_>,
     volume: i64,
     checkpoint: &[u8],
     checkpoint_version: i64,
-    events: &[(i64, &str, &[u8])],
+    events: &mut (dyn Iterator<Item = (i64, &'a str, &'a [u8])> + Send),
 ) -> MetaResult<()> {
     let checkpoint = crate::snapshot::ServingCheckpoint::decode(checkpoint).map_err(|error| {
         MetaError::Serialization(format!("serving checkpoint decode failed: {error}"))
@@ -165,14 +165,15 @@ pub async fn seed_retained_authority(
     let mut settings = checkpoint.volume_settings;
     let mut batch = Vec::new();
     let mut locked = HashMap::new();
-    for (index, (version, event_type, payload)) in events.iter().enumerate() {
-        if *version <= checkpoint_version {
+    let mut events = events.peekable();
+    while let Some((version, event_type, payload)) = events.next() {
+        if version <= checkpoint_version {
             continue;
         }
         let event = crate::events::decode_event_with_type(event_type, payload)?;
         advance_volume_settings_from_event(&mut settings, &event)?;
         batch.push(event);
-        if events.get(index + 1).is_none_or(|next| next.0 != *version) {
+        if events.peek().is_none_or(|next| next.0 != version) {
             apply_retained_authority(tx, volume, &batch, false, &mut locked).await?;
             batch.clear();
         }
