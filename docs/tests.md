@@ -1309,6 +1309,25 @@ cargo test -p studiofs-meta --lib shared_metadata
 cargo test -p studiofs-meta --lib compat::
 ```
 
+### SFS-1039 Shared Metadata Adapter Boundaries
+
+These source and manifest checks run without external services.
+
+- `shared_and_domain_modules_have_no_postgres_dependencies` checks shared,
+  domain, and local-engine production source for driver and adapter references.
+  `boundary_scan_helpers_match_words_and_skip_only_inline_test_modules` checks
+  identifier boundaries and visibility or whitespace variants of inline test
+  modules while keeping the scan active after out-of-line declarations.
+- `cli_production_code_has_no_postgres_driver_or_adapter_dependency` scans
+  CLI production sources. `studiofs_binary_keeps_postgres_driver_out_of_production_dependencies`
+  checks the CLI manifest. `test_only_cli_files_are_declared_only_under_cfg_test`
+  verifies the source walk's exclusions are test-only.
+
+```bash
+cargo test -p studiofs-meta --test pg_engine_test_layout
+cargo test -p studiofs --test architecture_vocabulary_test
+```
+
 ### SFS-36 Snapshot Source Replay Regressions
 
 These focused PostgreSQL tests require `STUDIOFS_TEST_PG_DSN` with a local

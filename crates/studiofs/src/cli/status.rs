@@ -779,7 +779,7 @@ fn read_remote_metadata_size(pg: &studiofs_meta::schema::PostgresConfig) -> anyh
         tokio::time::timeout(REMOTE_METADATA_SIZE_TIMEOUT, async {
             let mut admin = studiofs_meta::open_shared_metadata_admin(&pg.url).await?;
             let size = admin.remote_metadata_size(pg.volume_id).await;
-            admin.close().await;
+            admin.abort().await;
             Ok::<_, anyhow::Error>(size?)
         })
         .await

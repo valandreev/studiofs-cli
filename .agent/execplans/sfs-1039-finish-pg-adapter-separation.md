@@ -12,7 +12,7 @@ The CLI admin commands still talked to PostgreSQL directly. `studiofs init`, `di
 
 After this change, the CLI reaches shared metadata only through a backend-neutral administration port, `SharedMetadataAdminBackend` in `crates/studiofs-meta/src/shared_metadata/admin.rs`. The PostgreSQL implementation lives in `crates/studiofs-meta/src/pg_engine/admin.rs` with the same SQL text as before. The `studiofs` crate no longer lists `tokio-postgres` as a production dependency. A source-scan test fails if CLI production code names `tokio_postgres` or `pg_engine` again. A second scan test fails if the shared or domain modules of `studiofs-meta` reference the PostgreSQL driver or adapter. `docs/architecture/backend-adapter-guide.md` lists the files a third backend must implement and shows the layering in a Mermaid diagram.
 
-Nothing user-visible changes: PostgreSQL stays the default and only production backend, the persisted format and dump format are unchanged, and the CLI flags and output stay the same. Observable proof: the focused CLI and metadata tests pass, the live PostgreSQL tests for init, discover, dump/load, destroy, and upgrade pass when `.env` provides `STUDIOFS_TEST_PG_DSN`, and `tools/test_successor/check_publication_statements.py` still reports exactly 14 statements for one file-payload publication batch.
+PostgreSQL remains the default and only production backend. Persisted formats, the dump format, and CLI flags stay the same. Admin errors use redacted diagnostics. Observable proof: the focused CLI and metadata tests pass, the live PostgreSQL tests for init, discover, dump/load, destroy, and upgrade pass when `.env` provides `STUDIOFS_TEST_PG_DSN`, and `tools/test_successor/check_publication_statements.py` still reports exactly 14 statements for one file-payload publication batch.
 
 ## Progress
 
@@ -24,12 +24,13 @@ Nothing user-visible changes: PostgreSQL stays the default and only production b
 - [x] (2026-12-05) Milestone 4: wrote `docs/architecture/backend-adapter-guide.md` (Mermaid diagram, trait-to-file table, gates, parity measurements, remaining PostgreSQL surface); updated ADR 0019 §8/§10 and added §11, `pg-metadata-inventory.md` §3.1, `shared-metadata-protocol.md` §5, `docs/architecture.md`, `docs/architecture/README.md`.
 - [x] (2026-12-05) Milestone 5: local and live PostgreSQL gates (see Outcomes).
 - [x] (2026-12-05) Review round 1 (`81595c15`, `3a2fc911`, `3b0826dd`, plus this docs commit): redacting `Debug` and borrowed restore views; pre-SFS-1039 `init`/`destroy` error wording through `cli::utils::shared_admin_error`/`shared_admin_detail`; `umeta` uses `resolve_shared_metadata_dsn`; removed the unused `DestroyError::Join`; hardened both boundary scans (red-checked again); corrected the guide's default-body claim and listed the traits with defaults.
-- [x] (2026-12-05) SFS-1019 forward matrix with PostgreSQL statement logging: 8/8 cells passed; `check_publication_statements.py` measured 14 statements per batch for v0.2.4 and 0.2.5.
+- [x] (2026-12-05) SFS-1019 forward matrix with PostgreSQL statement logging: 8/8 cells passed; `check_publication_statements.py` measured 14 statements per batch in both the `0.2.4` and `0.2.5` SQL-marker categories.
+- [x] (2026-12-05) PR #1123 review round 2: preserved typed CLI errors and DSN resolution context, redacted direct admin failures, restored graceful destroy shutdown, made row decoding fallible, moved dump binding to the PostgreSQL adapter, hardened the metadata source scan, and updated the architecture evidence and regression register.
 - [ ] SFS-1142 `--mixed-025-026` cannot pass on this workspace: the runner's provenance check requires the successor `client_release` to be `0.2.6`, but the workspace version is `0.2.7` on `main` too. Not caused by this branch.
 
 ## Surprises & Discoveries
 
-- Observation: a closure helper with a higher-ranked `for<'a> FnOnce(&'a mut dyn SharedMetadataAdminBackend)` signature cannot capture caller borrows of a shorter lifetime, so each CLI step opens the session, runs the call, and awaits `close()` explicitly.
+- Observation: a closure helper with a higher-ranked `for<'a> FnOnce(&'a mut dyn SharedMetadataAdminBackend)` signature cannot capture caller borrows of a shorter lifetime, so each CLI step opens the session, runs the call, and explicitly stops the transport task.
   Evidence: design choice made before compiling; the explicit form compiled without lifetime gymnastics.
 - Observation: rustdoc resolves a file module's combined outer `///` and inner `//!` docs in the parent scope, so short intra-doc links to the module's own items fail.
   Evidence: `RUSTDOCFLAGS="-D warnings" cargo doc -p studiofs-meta --no-deps` reported `unresolved link to SharedMetadataAdminBackend` until the link used a full path or plain code span.
@@ -55,15 +56,24 @@ Nothing user-visible changes: PostgreSQL stays the default and only production b
   Rationale: they are public paths used by test-support, e2e, and vfs tests and by the legal provenance inventory; moving them adds churn without changing the boundary.
   Date/Author: 2026-12-05 / Claude
 
+- Decision: Reuse the redaction policy for legacy PostgreSQL diagnostics and keep direct admin statement errors to their operation and SQLSTATE. Keep the discovery wording.
+  Rationale: ADR 0019 §7 protects server data crossing the port. Replication regressions rely on sanitized legacy diagnostics that retain the server message and code.
+  Date/Author: 2026-12-05 / Codex
+- Decision: Restore the graceful wait after `destroy` deletes the row and retain abort-and-join for the other commands. Bound the wait at 30 seconds in the CLI, matching the budget used by other shared metadata commands.
+  Rationale: `main` awaited the connection and surfaced its errors, and the destroy path had no existing deadline. The adapter aborts the task if the close future is dropped.
+  Date/Author: 2026-12-05 / Codex
+
 ## Outcomes & Retrospective
 
-The CLI admin commands reach shared metadata only through `SharedMetadataAdminBackend`. CLI production code has 0 PostgreSQL references and 0 inline SQL statements, down from 46 references and 26 statements in 7 files. Shared and domain modules have 0 `pg_engine::` production references, down from 10 lines in 4 files. `lib.rs` is the only shared code that names the adapter. Persisted formats, the dump format, CLI flags, and operator messages are unchanged. No publication, replication, or schema SQL was edited, so the 14-statement publication batch is structurally unchanged. The SFS-1019 forward matrix passed 8/8 and the live statement count is 14 for both releases.
+The CLI guard reports 0 PostgreSQL references, down from 48 hits in 8 files at `3911558b` using its exact terms and exclusions. See the reproduction command in the [adapter guide](../../docs/architecture/backend-adapter-guide.md#4-parity-measurements-sfs-1039). The inline SQL count fell from 26 to 0. Shared and domain modules have 0 production references to `pg_engine::`, down from 10 lines in 4 files. The scans enforce a module boundary. `studiofs-meta` still requires `tokio-postgres` and compiles the PostgreSQL adapter unconditionally. Persisted formats, the dump format, and CLI flags are unchanged. No publication, replication, or schema SQL was edited. The prior SFS-1019 forward matrix passed 8/8 and the checker counted 14 statements per batch in both SQL-marker categories.
 
-Small observable differences: `init` and `destroy` render `<operation> failed: <backend detail>` with one label, as before SFS-1039. The detail now uses the adapter's redacted form (`<message> (sqlstate=<code>)` for statements PostgreSQL rejected) instead of the raw driver text. `destroy` aborts the connection task after a successful `DELETE` instead of awaiting a graceful close; the delete is already committed by then.
+Direct PostgreSQL admin failures report the operation and SQLSTATE or a fixed connection diagnostic. Typed errors such as `MetaError::UpgradeRequired` remain available to callers. `destroy` drops the client and waits for the connection task after `DELETE`, surfacing transport errors through its existing error category.
+
+Review round 2 verified the inline test-module regression fails on the old scanner and passes with the updated scanner. The focused suites passed for PostgreSQL admin (7), shared metadata (102), metadata layout (5), baseline fixtures (2), and CLI architecture (56). The CLI unit filter passed 487 tests outside the sandbox, with 21 ignored. The sandbox run could not open local sockets. Both crate Clippy checks passed with warnings denied. After rebuilding the CLI, the ignored init and dump/load unit cases passed (9), as did the destroy integration target (10) and dump/load integration target (5) with ignored cases included. The `umeta` CLI filter passed 5 unit tests. The DSN unit filter passed 7 tests. The isolated live publication rollback test passed and retained the legacy SQLSTATE diagnostic. The statement checker rerun against the existing forward-matrix log counted 14 statements in each of its three classified batches.
 
 Remaining work: the SFS-1142 mixed matrix needs its harness updated for the 0.2.7 workspace (pre-existing on `main`); move the dump format and `PgMetaEngine` wrapper behind neutral types when a second backend exists (see `docs/architecture/backend-adapter-guide.md` §5).
 
-Lesson: per-step explicit open/run/close keeps connection lifetimes identical to the old `with_postgres_client` helper and avoids higher-ranked closure lifetimes.
+Lesson: per-step explicit open, operation, and shutdown keeps connection lifetimes identical to the old `with_postgres_client` helper and avoids higher-ranked closure lifetimes.
 
 ## Context and Orientation
 
@@ -79,7 +89,7 @@ Gates that must stay green: `tools/test_successor/check_publication_statements.p
 
 ## Plan of Work
 
-Milestone 1 creates `crates/studiofs-meta/src/shared_metadata/admin.rs` with the trait, typed records for dump/restore, a typed `SharedAdminError` that keeps an operation label and the backend error code (SQLSTATE for PostgreSQL) but no backend text, and `rebind_shared_volume_id`. It creates `crates/studiofs-meta/src/pg_engine/admin.rs` with `PgMetadataAdminBackend`, moving the SQL from the CLI verbatim, and adds factories `prepare_shared_metadata_dsn`, `connect_shared_metadata_admin`, `open_shared_metadata_admin`, and `validate_restore_schema_revisions` to `lib.rs`.
+Milestone 1 creates `crates/studiofs-meta/src/shared_metadata/admin.rs` with the trait and typed records for dump/restore. `SharedAdminError::Operation` keeps an operation label and backend error code (SQLSTATE for PostgreSQL). The PostgreSQL adapter in `crates/studiofs-meta/src/pg_engine/admin.rs` owns `rebind_shared_volume_id` and the SQL moved verbatim from the CLI. The milestone adds factories `prepare_shared_metadata_dsn`, `connect_shared_metadata_admin`, `open_shared_metadata_admin`, and `validate_restore_schema_revisions` to `lib.rs`.
 
 Milestone 2 rewrites the PostgreSQL sections of the seven CLI modules to call the port, keeps the CLI's public error types and messages, moves `with_postgres_client` into the test-only `pg_test_schema.rs`, moves SQL-text unit tests next to the moved SQL, demotes `tokio-postgres` to a dev-dependency, and adds `cli_production_code_has_no_postgres_driver_or_adapter_dependency` to `architecture_vocabulary_test.rs`.
 
@@ -106,12 +116,15 @@ From `/Volumes/Storage/dev/studiofs`:
 
 Live PostgreSQL (needs `STUDIOFS_TEST_PG_DSN` from `.env`, loaded without printing it):
 
-    cargo test -p studiofs --bin studiofs cli:: -- --ignored --test-threads=1
+    cargo build -p studiofs
+    cargo test -p studiofs --bin studiofs -- --ignored --test-threads=1 cli::dump_load cli::init
+    cargo test -p studiofs --test destroy_test --test dump_load_test -- --include-ignored --test-threads=1
+    cargo test -p studiofs --bin studiofs cli::umeta -- --include-ignored
     python3 tools/test_successor/check_publication_statements.py ...
 
 ## Validation and Acceptance
 
-Acceptance: CLI production code has no `tokio_postgres` or `pg_engine` reference (guard test passes, and `cargo check -p studiofs` passes with `tokio-postgres` only in dev-dependencies); shared/domain modules have no PostgreSQL references (boundary test passes); all listed gates pass; live PostgreSQL CLI tests pass where the service is reachable.
+The CLI guard finds zero production references to `tokio_postgres` or `pg_engine`. The CLI builds with `tokio-postgres` only in dev-dependencies. The shared and domain source scan finds no driver or adapter references. The PostgreSQL adapter still builds unconditionally in `studiofs-meta`. All listed gates pass where their required services are reachable.
 
 ## Idempotence and Recovery
 

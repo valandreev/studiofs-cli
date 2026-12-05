@@ -14,14 +14,14 @@ use super::client_sessions::PublicationSession;
 use super::migrations::{self, SCHEMA_ADVISORY_LOCK};
 use crate::client_sessions::ClientSession;
 use crate::compat::ClientCapabilities;
-use crate::engine::{BootstrapCheckpointDescriptor, MetaResult};
-use crate::pg_transport::classify_postgres_error;
+use crate::engine::{BootstrapCheckpointDescriptor, MetaError, MetaResult};
+use crate::pg_transport::classify_postgres_admin_error;
 use crate::schema::{CURRENT_FORMAT_VERSION, FormatInfo};
 use crate::shared_metadata::admin::{
     AdminFuture, RestoreTargetStateKind, SchemaComponentRecord, SharedAdminError,
     SharedAdminOperationFailure, SharedCounterRecord, SharedEventRecord,
     SharedMetadataAdminBackend, SharedMetadataStateRecord, SharedSchemaStatus, SharedVolumeExport,
-    SharedVolumeHead, SharedVolumeRecord, SharedVolumeRestore, rebind_shared_volume_id,
+    SharedVolumeHead, SharedVolumeRecord, SharedVolumeRestore,
 };
 use crate::shared_metadata::lifecycle::crypto::VolumeIdentityProvisioning;
 use crate::trash::{CompressionPolicy, VolumeSettings};
@@ -125,18 +125,18 @@ fn integer_range(what: &str) -> crate::MetaError {
 /// One PostgreSQL connection for one CLI admin step.
 pub(crate) struct PgMetadataAdminBackend {
     client: tokio_postgres::Client,
-    connection_task: tokio::task::JoinHandle<()>,
+    connection_task: AdminConnectionTask,
 }
 
 impl PgMetadataAdminBackend {
     /// Connects to an already resolved StudioFS metadata DSN.
     pub(crate) async fn connect(metadata_dsn: &str) -> MetaResult<Self> {
         let (client, connection) = crate::connect_studiofs_postgres(metadata_dsn).await?;
-        let connection_task = tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                tracing::warn!("postgres connection task ended: {error}");
-            }
-        });
+        let connection_task = AdminConnectionTask(tokio::spawn(async move {
+            connection.await.map_err(|error| {
+                classify_postgres_admin_error("close postgres connection failed", error)
+            })
+        }));
         Ok(Self {
             client,
             connection_task,
@@ -144,9 +144,11 @@ impl PgMetadataAdminBackend {
     }
 }
 
-impl Drop for PgMetadataAdminBackend {
+struct AdminConnectionTask(tokio::task::JoinHandle<MetaResult<()>>);
+
+impl Drop for AdminConnectionTask {
     fn drop(&mut self) {
-        self.connection_task.abort();
+        self.0.abort();
     }
 }
 
@@ -156,14 +158,16 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
             self.client
                 .query_one("SELECT 1", &[])
                 .await
-                .map_err(|error| classify_postgres_error("postgres health query failed", error))?;
+                .map_err(|error| {
+                    classify_postgres_admin_error("postgres health query failed", error)
+                })?;
             Ok(())
         })
     }
 
     fn provision_schema(&mut self) -> AdminFuture<'_, MetaResult<()>> {
         Box::pin(async move {
-            let failed = |error| classify_postgres_error("provision postgres schema", error);
+            let failed = |error| classify_postgres_admin_error("provision postgres schema", error);
             let tx = self.client.transaction().await.map_err(failed)?;
             tx.execute("SELECT pg_advisory_xact_lock($1)", &[&SCHEMA_ADVISORY_LOCK])
                 .await
@@ -180,8 +184,12 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
                 .client
                 .query_one("SELECT to_regclass('volumes') IS NOT NULL", &[])
                 .await
-                .map_err(|error| classify_postgres_error("postgres schema probe failed", error))?;
-            let has_volumes_table: bool = has_volumes_table.get(0);
+                .map_err(|error| {
+                    classify_postgres_admin_error("postgres schema probe failed", error)
+                })?;
+            let has_volumes_table: bool = has_volumes_table.try_get(0).map_err(|_| {
+                MetaError::Storage("decode postgres schema probe failed".to_owned())
+            })?;
             if !has_volumes_table {
                 return Ok(false);
             }
@@ -190,7 +198,9 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
                 .client
                 .query_opt("SELECT vol FROM volumes WHERE name = $1 LIMIT 1", &[&name])
                 .await
-                .map_err(|error| classify_postgres_error("postgres volume lookup failed", error))?;
+                .map_err(|error| {
+                    classify_postgres_admin_error("postgres volume lookup failed", error)
+                })?;
 
             Ok(row.is_some())
         })
@@ -212,7 +222,7 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
             let encryption_format_version_i16 =
                 i16::try_from(identity.encryption_format_version)
                     .map_err(|_| integer_range("encryption format version"))?;
-            let failed = |error| classify_postgres_error("create postgres volume", error);
+            let failed = |error| classify_postgres_admin_error("create postgres volume", error);
             let tx = self.client.transaction().await.map_err(failed)?;
 
             // Serialize DDL across concurrent initializers to avoid sequence-name races.
@@ -236,7 +246,9 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
                 )
                 .await
                 .map_err(failed)?;
-            let volume_id: i64 = row.get(0);
+            let volume_id: i64 = row
+                .try_get(0)
+                .map_err(|_| MetaError::Storage("decode created volume ID failed".to_owned()))?;
 
             tx.execute(
                 init_pg_crypto_key_insert_sql(),
@@ -272,7 +284,8 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
             let metadata_format_version = i16::try_from(CURRENT_FORMAT_VERSION)
                 .map_err(|_| integer_range("metadata format version"))?;
             let checkpoint_sha256 = Sha256::digest(checkpoint);
-            let failed = |error| classify_postgres_error("seed postgres metadata_state", error);
+            let failed =
+                |error| classify_postgres_admin_error("seed postgres metadata_state", error);
             let tx = self.client.transaction().await.map_err(failed)?;
             let session = PublicationSession::begin(&tx, volume_id).await?;
             tx.execute(
@@ -301,7 +314,9 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
                 ],
             )
             .await
-            .map_err(|error| classify_postgres_error("failed to seed metadata_state", error))?;
+            .map_err(|error| {
+                classify_postgres_admin_error("failed to seed metadata_state", error)
+            })?;
             session.finish(&tx, volume_id).await?;
             tx.commit().await.map_err(failed)?;
             Ok(())
@@ -366,7 +381,7 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
             self.client
                 .execute("DELETE FROM volumes WHERE vol = $1", &[&volume_id])
                 .await
-                .map_err(|error| classify_postgres_error("delete volume rows", error))
+                .map_err(|error| classify_postgres_admin_error("delete volume rows", error))
         })
     }
 
@@ -428,12 +443,17 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
                 )
                 .await
                 .map_err(|error| migrations::pg_failure("read shared volume head", &error))?;
-            Ok(row.map(|row| SharedVolumeHead {
-                format: row
-                    .get::<_, Option<i16>>(0)
-                    .and_then(|format| u16::try_from(format).ok()),
-                head_version: row.get::<_, i64>(1),
-            }))
+            row.map(|row| {
+                let failed = |_| MetaError::Storage("decode shared volume head failed".to_owned());
+                Ok(SharedVolumeHead {
+                    format: row
+                        .try_get::<_, Option<i16>>(0)
+                        .map_err(failed)?
+                        .and_then(|format| u16::try_from(format).ok()),
+                    head_version: row.try_get(1).map_err(failed)?,
+                })
+            })
+            .transpose()
         })
     }
 
@@ -515,10 +535,27 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
         Box::pin(super::query_remote_metadata_size(&self.client, volume_id))
     }
 
-    fn close(mut self: Box<Self>) -> AdminFuture<'static, ()> {
-        self.connection_task.abort();
+    fn abort(mut self: Box<Self>) -> AdminFuture<'static, ()> {
+        self.connection_task.0.abort();
         Box::pin(async move {
-            let _ = (&mut self.connection_task).await;
+            let _ = (&mut self.connection_task.0).await;
+        })
+    }
+
+    fn close(self: Box<Self>) -> AdminFuture<'static, MetaResult<()>> {
+        let Self {
+            client,
+            mut connection_task,
+        } = *self;
+        drop(client);
+        Box::pin(async move {
+            match (&mut connection_task.0).await {
+                Ok(result) => result,
+                Err(error) if error.is_cancelled() => Ok(()),
+                Err(_) => Err(MetaError::Storage(
+                    "postgres connection task failed".to_owned(),
+                )),
+            }
         })
     }
 }
@@ -649,6 +686,21 @@ async fn export_volume(
     })
 }
 
+/// Rewrites the shared volume ID inside serialized [`FormatInfo`] for a restore target.
+fn rebind_shared_volume_id(
+    format_info: &[u8],
+    volume_id: i64,
+) -> Result<Vec<u8>, SharedAdminError> {
+    let mut format = crate::decode_format_info(format_info)?;
+    let binding = format
+        .metadata
+        .postgres
+        .as_mut()
+        .ok_or(SharedAdminError::UnboundFormat)?;
+    binding.volume_id = volume_id;
+    serde_json::to_vec(&format).map_err(|error| MetaError::Serialization(error.to_string()).into())
+}
+
 async fn restore_volume(
     client: &mut tokio_postgres::Client,
     restore: SharedVolumeRestore<'_>,
@@ -704,7 +756,10 @@ async fn restore_volume(
         .map_err(|source| operation_failure("lock load target format", &source))?;
     let protocol = restore.volume_protocol;
     if let Some(row) = &previous_state {
-        crate::check_pg_volume_format(row.get(0))?;
+        let format = row
+            .try_get(0)
+            .map_err(|source| operation_failure("decode load target format", &source))?;
+        crate::check_pg_volume_format(format)?;
         let target = super::read_volume_protocol(&tx, target_vol).await?;
         if target.requirements != protocol.requirements
             || target.write_requirement != protocol.write_requirement
@@ -883,6 +938,34 @@ async fn tables_with_volume_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_rebinds_persisted_postgres_volume_id() {
+        let mut format_info = crate::FormatInfo::new(
+            "test".to_string(),
+            "test-uuid".to_string(),
+            crate::FormatInfoDataStore {
+                endpoint: "http://localhost:9000".to_string(),
+                bucket: "test-bucket".to_string(),
+                access_key: "test".to_string(),
+                secret_key: "test".to_string(),
+                region: "us-east-1".to_string(),
+            },
+            4,
+        )
+        .unwrap();
+        format_info.metadata.backend = crate::MetadataBackend::Postgres;
+        format_info.metadata.postgres = Some(crate::PostgresConfig {
+            url: "postgres://localhost".to_string(),
+            volume_id: 7,
+        });
+        let bytes = serde_json::to_vec(&format_info).unwrap();
+
+        let rebound = rebind_shared_volume_id(&bytes, 42).unwrap();
+        let rebound = crate::decode_format_info(&rebound).unwrap();
+
+        assert_eq!(rebound.metadata.postgres.unwrap().volume_id, 42);
+    }
 
     #[test]
     fn discover_volume_query_requires_metadata_state() {

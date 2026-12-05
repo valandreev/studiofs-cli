@@ -1,3 +1,4 @@
+use crate::shared_metadata::error::RedactedBackendMessage;
 use crate::{MetaError, MetaResult};
 use rustls::pki_types::ServerName;
 use std::collections::HashSet;
@@ -167,23 +168,48 @@ pub async fn connect_studiofs_postgres(
     config
         .connect(StudioPgTls::new()?)
         .await
-        .map_err(|error| classify_postgres_error("postgres connect failed", error))
+        .map_err(|error| classify_postgres_admin_error("postgres connect failed", error))
 }
 
 pub(crate) fn classify_postgres_error(
     context: impl Display,
     error: tokio_postgres::Error,
 ) -> MetaError {
-    let source = postgres_io_source(&error);
+    // Existing runtime operations retain their diagnostic text subject to the
+    // shared metadata redaction policy.
+    let detail = match error.as_db_error() {
+        Some(db) => format!(
+            "{context}: {} (sqlstate={})",
+            db.message(),
+            db.code().code()
+        ),
+        None => format!("{context}: {error}"),
+    };
+    let detail = RedactedBackendMessage::from_postgres_storage(detail);
+    postgres_error_category(&error, detail.as_str().to_owned())
+}
+
+pub(crate) fn classify_postgres_admin_error(
+    operation: impl Display,
+    error: tokio_postgres::Error,
+) -> MetaError {
+    let detail = match error.code() {
+        Some(code) => format!("{operation} (SQLSTATE {})", code.code()),
+        None => format!("{operation} (connection error)"),
+    };
+    postgres_error_category(&error, detail)
+}
+
+fn postgres_error_category(error: &tokio_postgres::Error, detail: String) -> MetaError {
+    let source = postgres_io_source(error);
     let timed_out = source.is_some_and(is_transport_timeout);
     let unavailable = error.is_closed() || source.is_some_and(is_transport_unavailable);
-    let message = format_pg_error(error);
     if timed_out {
-        MetaError::Timeout(format!("{context}: {message}"))
+        MetaError::Timeout(detail)
     } else if unavailable {
-        MetaError::RemoteUnavailable(format!("{context}: {message}"))
+        MetaError::RemoteUnavailable(detail)
     } else {
-        MetaError::Storage(format!("{context}: {message}"))
+        MetaError::Storage(detail)
     }
 }
 
@@ -377,14 +403,6 @@ fn classify_ip(addr: IpAddr) -> PgTargetClass {
 
 fn normalize_host_display(host: &str) -> String {
     host.trim_matches(['[', ']']).to_string()
-}
-
-fn format_pg_error(error: tokio_postgres::Error) -> String {
-    if let Some(db) = error.as_db_error() {
-        format!("{} (sqlstate={})", db.message(), db.code().code())
-    } else {
-        error.to_string()
-    }
 }
 
 #[cfg(test)]

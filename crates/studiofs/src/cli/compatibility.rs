@@ -491,7 +491,7 @@ impl CompatibilityArgs {
                 tokio::time::timeout(Duration::from_secs(45), async {
                     let mut admin = studiofs_meta::open_shared_metadata_admin(&pg.url).await?;
                     let shared = read_shared_facts(admin.as_mut(), pg.volume_id, false).await;
-                    admin.close().await;
+                    admin.abort().await;
                     Ok::<_, anyhow::Error>(format_report(
                         &ClientCapabilities::for_backend(local.format.metadata.backend),
                         env!("STUDIOFS_BUILD_VERSION"),

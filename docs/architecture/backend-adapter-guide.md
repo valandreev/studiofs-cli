@@ -161,7 +161,17 @@ A new backend also needs:
   `cli/pg_test_schema.rs` and `cli/janitor/tests/`, and
   `test_only_cli_files_are_declared_only_under_cfg_test` proves those are
   declared only under `cfg(test)`. `tokio-postgres` is only a dev-dependency of
-  `crates/studiofs`, so the compiler also rejects new production use.
+  `crates/studiofs`, so the compiler also rejects direct production imports
+  from the driver there.
+- The shared/domain boundary is module-level. `studiofs-meta` still requires
+  `tokio-postgres` and compiles its PostgreSQL adapter unconditionally. The
+  source scan checks that the shared and domain modules avoid driver and
+  adapter references within that crate.
+
+Direct PostgreSQL admin failures carry an operation label and SQLSTATE when
+available. Connection failures carry a fixed diagnostic. The CLI retains typed
+metadata errors such as `UpgradeRequired`. Existing backend diagnostics that
+cross the port are subject to ADR 0019 §7 redaction.
 
 ## 4. Parity measurements (SFS-1039)
 
@@ -169,14 +179,30 @@ Measured on branch `feature/sfs-1039-finish-postgresql-adapter-separation-and`.
 
 | Measure | Before SFS-1039 (`3911558b`) | After SFS-1039 |
 | --- | --- | --- |
-| PostgreSQL references in CLI production code (the terms the CLI scan rejects) | 47 in 8 files | 0 |
+| PostgreSQL references in CLI production code (the terms the CLI scan rejects) | 48 in 8 files | 0 |
 | Inline SQL statements in CLI production code | 26 | 0 |
 | `tokio-postgres` in `crates/studiofs` `[dependencies]` | yes | no (dev-dependency only) |
 | Production lines naming `pg_engine::` in shared/domain modules | 10 in 4 files (`janitor.rs`, `redb_engine/{format,replication,snapshots}.rs`) | 0 |
-| Backend-neutral `shared_metadata` (including `shared_metadata.rs`) | 38 files | 39 files, 20,669 lines |
-| PostgreSQL adapter files in `pg_engine/` (excluding `tests/`) | 36 files | 37 files; 24,775 production lines with `pg_engine.rs`, plus 839 lines in `pg_dsn.rs` and `pg_transport.rs` |
+| Backend-neutral `shared_metadata` (including `shared_metadata.rs`) | 38 files | 39 files, 20,657 lines |
+| PostgreSQL adapter files in `pg_engine/` (excluding `tests/`) | 36 files | 37 files, 24,858 lines including `pg_engine.rs`, plus 860 lines in `pg_dsn.rs` and `pg_transport.rs` |
 | Unit tests in `shared_metadata` | 99 | 102 |
 | Tests in `pg_engine` (including `tests/`) | 734 | 740, 250 of them ignored without PostgreSQL |
+
+To remeasure the reference count, run the current CLI guard against the
+baseline's production sources. The expected guard failure lists one hit for
+each matching term on a production line after stripping `#[cfg(test)]` items.
+The same scanner and file exclusions produce the before and after counts.
+
+```bash
+baseline=$(mktemp -d "$PWD/target/sfs1039-baseline.XXXXXX")
+git archive 3911558b | tar -x -C "$baseline"
+cp crates/studiofs/tests/architecture_vocabulary_test.rs "$baseline/crates/studiofs/tests/"
+cargo test --manifest-path "$baseline/Cargo.toml" -p studiofs --test architecture_vocabulary_test \
+  cli_production_code_has_no_postgres_driver_or_adapter_dependency \
+  >"$baseline/cli-guard.log" 2>&1
+awk -F: '/^crates\/studiofs\/src\/.*: found / { hits++; files[$1]++ }
+  END { print hits, "hits in", length(files), "files" }' "$baseline/cli-guard.log"
+```
 
 Behavioral parity evidence for this change is recorded in
 `.agent/execplans/sfs-1039-finish-pg-adapter-separation.md` (Outcomes): the
@@ -184,7 +210,10 @@ live PostgreSQL CLI, destroy, dump/load, snapshot, and Janitor suites pass. No
 publication, replication, or schema SQL changed. The SFS-1019 forward matrix
 passed 8 of 8 cells on macOS (run `sfs1039-forward`, commit `3b0826dd`).
 `check_publication_statements.py` on its Compose log measured 14 statements
-per file-payload publication batch for v0.2.4 (2 batches) and 0.2.5 (1 batch).
+per file-payload publication batch. The checker classified two batches under
+the `0.2.4` SQL marker and one under the `0.2.5` SQL marker. These categories
+identify SQL marker patterns. Binary provenance is recorded by the forward
+matrix.
 
 ## 5. Remaining PostgreSQL-specific surface
 
@@ -199,5 +228,9 @@ needs them:
   checkpoint, and worker policies live in `shared_metadata`, but a new backend
   currently needs its own engine wrapper around `RedbMetaEngine` and the
   shared coordinator.
+- The shared replication coordinator uses backend-neutral data types
+  `PgSyncFailure`, `PgSyncLifecycle`, and `PgSyncPageDiagnostics` from
+  `engine.rs`. Their existing names remain for compatibility. Neutral aliases
+  live in `shared_metadata::diagnostics`.
 - Operator text still says "PostgreSQL" in CLI help and messages. Changing it
   is a CLI surface change and is out of scope.

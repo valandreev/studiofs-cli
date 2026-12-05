@@ -71,7 +71,7 @@ fn load_remote_discovery_state(name: &str, meta_dsn: &str) -> DiscoveryResult<Di
             admin.read_discovery_checkpoint(name),
         )
         .await;
-        admin.close().await;
+        admin.abort().await;
         let descriptor = result
             .map_err(|_| DiscoveryError::Message("discovery timed out".into()))?
             .map_err(discovery_error)?;

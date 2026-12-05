@@ -205,6 +205,9 @@ impl From<SharedAdminError> for DumpLoadError {
                 ),
             },
             SharedAdminError::Meta(error) => Self::Meta(error),
+            SharedAdminError::UnboundFormat => {
+                Self::Message("dump format is not postgres-backed".to_owned())
+            }
             SharedAdminError::VolumeNotFound { volume } => {
                 Self::Message(format!("volume {volume} not found in postgres"))
             }
@@ -271,7 +274,7 @@ fn load_remote_dump(
             .await?
             .backend;
         let export = admin.export_volume(volume_id).await;
-        admin.close().await;
+        admin.abort().await;
         Ok::<_, DumpLoadError>(export?)
     })?;
     let event_log = export
@@ -325,16 +328,6 @@ fn load_remote_dump(
     };
     dump.manifest.checkpoint = dump_checkpoint(&dump).validated_encoding()?;
     Ok(dump)
-}
-
-#[cfg(test)]
-fn rebind_postgres_volume_id(format_info_bytes: &[u8], volume_id: i64) -> DumpLoadResult<Vec<u8>> {
-    Ok(
-        studiofs_meta::shared_metadata::admin::rebind_shared_volume_id(
-            format_info_bytes,
-            volume_id,
-        )?,
-    )
 }
 
 pub fn dump(name: &str, meta_dir: &Path, output: &Path) -> DumpLoadResult<()> {
@@ -433,7 +426,7 @@ fn apply_dump(postgres_address: &str, dump: &MetadataDump) -> DumpLoadResult<i64
             .await?
             .backend;
         let result = admin.restore_volume(restore).await;
-        admin.close().await;
+        admin.abort().await;
         Ok::<_, DumpLoadError>(result?)
     })
 }
@@ -1035,34 +1028,6 @@ mod tests {
                 reason: studiofs_meta::CheckpointDescriptorFailure::PublicationState
             })
         ));
-    }
-
-    #[test]
-    fn load_rebinds_persisted_postgres_volume_id() {
-        let mut format_info = studiofs_meta::FormatInfo::new(
-            "test".to_string(),
-            "test-uuid".to_string(),
-            studiofs_meta::FormatInfoDataStore {
-                endpoint: "http://localhost:9000".to_string(),
-                bucket: "test-bucket".to_string(),
-                access_key: "test".to_string(),
-                secret_key: "test".to_string(),
-                region: "us-east-1".to_string(),
-            },
-            4,
-        )
-        .unwrap();
-        format_info.metadata.backend = studiofs_meta::MetadataBackend::Postgres;
-        format_info.metadata.postgres = Some(studiofs_meta::PostgresConfig {
-            url: "postgres://localhost".to_string(),
-            volume_id: 7,
-        });
-        let bytes = serde_json::to_vec(&format_info).unwrap();
-
-        let rebound = rebind_postgres_volume_id(&bytes, 42).unwrap();
-        let rebound = studiofs_meta::decode_format_info(&rebound).unwrap();
-
-        assert_eq!(rebound.metadata.postgres.unwrap().volume_id, 42);
     }
 
     #[test]

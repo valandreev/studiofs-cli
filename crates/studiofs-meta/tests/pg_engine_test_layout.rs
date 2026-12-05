@@ -139,10 +139,13 @@ fn production_text(source: &str) -> String {
     let mut kept = Vec::new();
     let mut lines = source.lines().peekable();
     while let Some(line) = lines.next() {
-        if line == "#[cfg(test)]"
-            && lines
-                .peek()
-                .is_some_and(|next| next.trim_end() == "mod tests {")
+        if line.trim() == "#[cfg(test)]"
+            && lines.peek().is_some_and(|next| {
+                next.trim().strip_suffix('{').is_some_and(|header| {
+                    let mut tokens = header.split_whitespace().rev();
+                    tokens.next() == Some("tests") && tokens.next() == Some("mod")
+                })
+            })
         {
             break;
         }
@@ -172,10 +175,18 @@ fn boundary_scan_helpers_match_words_and_skip_only_inline_test_modules() {
         "pg_engine"
     ));
     assert!(!contains_word("let my_pg_engine_x = 1;", "pg_engine"));
-    let source = "#[cfg(test)]\nmod tests;\npub use crate::pg_engine::X as Y;\n#[cfg(test)]\nmod tests {\n    use crate::pg_engine;\n}\n";
-    let text = production_text(source);
-    assert!(text.contains("pub use crate::pg_engine::X as Y;"));
-    assert!(!text.contains("    use crate::pg_engine;"));
+    for (attribute, declaration) in [
+        ("#[cfg(test)]", "mod tests {"),
+        ("#[cfg(test)]", "pub mod tests {"),
+        ("    #[cfg(test)]", "    pub(crate) mod tests{"),
+    ] {
+        let source = format!(
+            "#[cfg(test)]\nmod tests;\npub use crate::pg_engine::X as Y;\n{attribute}\n{declaration}\n    use crate::pg_engine;\n}}\n"
+        );
+        let text = production_text(&source);
+        assert!(text.contains("pub use crate::pg_engine::X as Y;"));
+        assert!(!text.contains("    use crate::pg_engine;"), "{declaration}");
+    }
 }
 
 fn collect_rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -203,7 +214,7 @@ fn shared_and_domain_modules_have_no_postgres_dependencies() {
     // SFS-1039: the PostgreSQL driver, SQL adapter types, and adapter module
     // stay inside `pg_engine` (plus `pg_dsn.rs`/`pg_transport.rs` and the
     // `lib.rs` composition root). Shared ports, policies, and the local engine
-    // must build without them.
+    // must not reference those driver or adapter symbols.
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut sources = Vec::new();
     collect_rust_sources(&src.join("shared_metadata"), &mut sources);

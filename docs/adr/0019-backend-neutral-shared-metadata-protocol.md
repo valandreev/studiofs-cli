@@ -349,9 +349,12 @@ because the restore must stay one atomic step. Typed `SharedAdminError` values
 carry an operation label and the backend error class code (the SQLSTATE on
 PostgreSQL) but no backend text. `MetaError` values, including
 `UpgradeRequired`, pass through unchanged so callers can still downcast them.
-`init` and `destroy` render plain storage, availability, and timeout failures as
-`<operation> failed: <backend detail>`, the wording used before SFS-1039,
-without the generic `MetaError` category prefix. The dump and restore records
+Direct PostgreSQL admin failures report an operation label and SQLSTATE
+when available, with a fixed connection diagnostic otherwise. Existing
+backend diagnostics that cross the port follow §7. `init` and `destroy`
+render storage, availability, and timeout diagnostics without the generic
+`MetaError` category prefix. After deleting a volume, `destroy` closes the
+session gracefully and reports transport failures. Dump and restore records
 borrow the dump's bytes during `load`, and their `Debug` output shows byte
 lengths, never serialized `FormatInfo` (which holds S3 credentials and the
 metadata DSN), checkpoints, or event payloads.
@@ -365,7 +368,9 @@ replaces the PostgreSQL branch in `JanitorMetadataSession::open`.
 
 `lib.rs` is the only shared code that names `pg_engine`. `pg_engine/`,
 `pg_dsn.rs`, and `pg_transport.rs` hold the PostgreSQL adapter.
-`tokio-postgres` is a dev-dependency of `crates/studiofs` only. The gates
+`tokio-postgres` is a dev-dependency of the `studiofs` CLI crate and remains
+a required dependency of `studiofs-meta`, which compiles the PostgreSQL
+adapter unconditionally. The isolation is a module boundary. The source scans
 `shared_and_domain_modules_have_no_postgres_dependencies` (in
 `pg_engine_test_layout.rs`) and
 `cli_production_code_has_no_postgres_driver_or_adapter_dependency` (in

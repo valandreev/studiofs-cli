@@ -172,7 +172,7 @@ impl UpgradeArgs {
                     Ok::<_, anyhow::Error>(admin.upgrade_shared_format6(pg.volume_id, uuid).await?)
                 }
                 .await;
-                admin.close().await;
+                admin.abort().await;
                 result
             }).await.context("Upgrade timed out; retry the same command to complete safely")?
         }).context("Shared upgrade did not complete locally. Committed schema migrations stay applied and a failed one is rolled back. Stop all volume mounts and janitors, verify database connectivity and schema privileges, then retry this command. Accepted local data is preserved.")?;
@@ -216,7 +216,7 @@ impl UpgradeArgs {
                         let result = admin
                             .inspect_feature_cutover(pg.volume_id, &request, &actor, &local_state)
                             .await;
-                        admin.close().await;
+                        admin.abort().await;
                         Ok::<_, anyhow::Error>(result?)
                     })
                     .await
@@ -242,7 +242,7 @@ impl UpgradeArgs {
                             &local_state,
                         )
                         .await;
-                    admin.close().await;
+                    admin.abort().await;
                     Ok::<_, anyhow::Error>(result?)
                 })
                 .await
@@ -356,7 +356,7 @@ async fn dry_run_report(
     let mut admin = studiofs_meta::open_shared_metadata_admin(&pg.url).await?;
     let shared =
         compatibility::read_shared_facts(admin.as_mut(), pg.volume_id, repair_schema).await;
-    admin.close().await;
+    admin.abort().await;
     let shared = shared?;
     let mut report = String::from("Dry run: nothing was changed.\nSchema components:\n");
     for row in &shared.recorded {

@@ -1270,14 +1270,17 @@ mod tests {
 
 /// Detail text of a shared metadata admin failure without the generic
 /// `MetaError` category prefix, so CLI messages keep their pre-SFS-1039
-/// wording (`<operation> failed: <backend detail>`). The adapter already
-/// strips connection data from these strings.
+/// wording for failures. The adapter supplies redacted diagnostics.
 pub(crate) fn shared_admin_detail(error: &studiofs_meta::MetaError) -> String {
+    shared_admin_plain_detail(error).map_or_else(|| error.to_string(), str::to_owned)
+}
+
+fn shared_admin_plain_detail(error: &studiofs_meta::MetaError) -> Option<&str> {
     match error {
         studiofs_meta::MetaError::Storage(detail)
         | studiofs_meta::MetaError::RemoteUnavailable(detail)
-        | studiofs_meta::MetaError::Timeout(detail) => detail.clone(),
-        other => other.to_string(),
+        | studiofs_meta::MetaError::Timeout(detail) => Some(detail),
+        _ => None,
     }
 }
 
@@ -1285,11 +1288,10 @@ pub(crate) fn shared_admin_detail(error: &studiofs_meta::MetaError) -> String {
 /// [`shared_admin_detail`] wording. Typed errors other than plain storage,
 /// availability, and timeout text stay downcastable to `MetaError`.
 pub(crate) fn shared_admin_error(error: studiofs_meta::MetaError) -> anyhow::Error {
-    match error {
-        studiofs_meta::MetaError::Storage(detail)
-        | studiofs_meta::MetaError::RemoteUnavailable(detail)
-        | studiofs_meta::MetaError::Timeout(detail) => anyhow::Error::msg(detail),
-        other => other.into(),
+    if let Some(detail) = shared_admin_plain_detail(&error) {
+        anyhow::Error::msg(detail.to_owned())
+    } else {
+        error.into()
     }
 }
 

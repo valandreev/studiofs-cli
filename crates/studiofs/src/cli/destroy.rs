@@ -312,9 +312,15 @@ async fn delete_postgres_metadata(pg_url: &str, volume_id: i64) -> DestroyResult
     let mut admin = studiofs_meta::open_shared_metadata_admin(pg_url)
         .await
         .map_err(DestroyError::PostgresConnection)?;
-    let delete_result = admin.delete_volume(volume_id).await;
-    admin.close().await;
-    let deleted = delete_result.map_err(DestroyError::Postgres)?;
+    let deleted = admin
+        .delete_volume(volume_id)
+        .await
+        .map_err(DestroyError::Postgres)?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), admin.close())
+        .await
+        .map_err(|_| MetaError::Timeout("close postgres connection timed out after 30s".to_owned()))
+        .and_then(|result| result)
+        .map_err(DestroyError::Postgres)?;
 
     tracing::debug!("Deleted postgres rows: {deleted}");
 

@@ -97,7 +97,7 @@ pub enum SharedAdminError {
     #[error("restore policy conflicts with the destination volume; use an empty metadata database")]
     RestorePolicyConflict,
     /// The dumped format carries no shared metadata binding to rebind.
-    #[error("dump format is not postgres-backed")]
+    #[error("dump format has no shared metadata binding")]
     UnboundFormat,
 }
 
@@ -505,23 +505,11 @@ pub trait SharedMetadataAdminBackend: Send {
     /// Reads the persisted shared metadata size of a volume in bytes.
     fn remote_metadata_size(&mut self, volume_id: i64) -> AdminFuture<'_, MetaResult<u64>>;
 
-    /// Closes the session and waits for its transport task to stop.
-    fn close(self: Box<Self>) -> AdminFuture<'static, ()>;
-}
+    /// Aborts the session and waits for its transport task to stop.
+    fn abort(self: Box<Self>) -> AdminFuture<'static, ()>;
 
-/// Rewrites the shared volume ID inside serialized [`FormatInfo`] for a restore target.
-pub fn rebind_shared_volume_id(
-    format_info: &[u8],
-    volume_id: i64,
-) -> Result<Vec<u8>, SharedAdminError> {
-    let mut format = crate::decode_format_info(format_info)?;
-    let binding = format
-        .metadata
-        .postgres
-        .as_mut()
-        .ok_or(SharedAdminError::UnboundFormat)?;
-    binding.volume_id = volume_id;
-    serde_json::to_vec(&format).map_err(|error| MetaError::Serialization(error.to_string()).into())
+    /// Closes the session gracefully and reports transport failures.
+    fn close(self: Box<Self>) -> AdminFuture<'static, MetaResult<()>>;
 }
 
 #[cfg(test)]

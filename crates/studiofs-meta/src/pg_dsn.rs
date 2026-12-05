@@ -1,3 +1,4 @@
+use crate::pg_transport::classify_postgres_admin_error;
 use crate::{MetaError, MetaResult, connect_studiofs_postgres};
 use std::fmt;
 use std::str::FromStr;
@@ -65,23 +66,25 @@ pub async fn ensure_studiofs_database(input: &str) -> MetaResult<StudioPgDsns> {
             &[&STUDIOFS_METADATA_DB],
         )
         .await
-        .map_err(|e| MetaError::Storage(format!("postgres database probe failed: {e}")))?
+        .map_err(|error| classify_postgres_admin_error("postgres database probe failed", error))?
         .is_some();
 
     if !exists {
         client
             .execute(&format!("CREATE DATABASE {STUDIOFS_METADATA_DB}"), &[])
             .await
-            .map_err(|e| MetaError::Storage(format!("postgres create database failed: {e}")))?;
+            .map_err(|error| {
+                classify_postgres_admin_error("postgres create database failed", error)
+            })?;
     }
 
     conn_task.abort();
     if let Err(err) = conn_task.await
         && !err.is_cancelled()
     {
-        return Err(MetaError::Storage(format!(
-            "postgres connection task failed: {err}"
-        )));
+        return Err(MetaError::Storage(
+            "postgres connection task failed".to_owned(),
+        ));
     }
     Ok(dsns)
 }
@@ -91,10 +94,10 @@ fn rewrite_url_dsn(input: &str, db_name: &str) -> MetaResult<String> {
         .map_err(|error| MetaError::Storage(format!("invalid postgres URL: {error}")))?;
     match url.scheme() {
         "postgres" | "postgresql" => {}
-        other => {
-            return Err(MetaError::Storage(format!(
-                "unsupported metadata URL scheme '{other}'"
-            )));
+        _ => {
+            return Err(MetaError::Storage(
+                "unsupported metadata URL scheme".to_owned(),
+            ));
         }
     }
     url.set_path(&format!("/{db_name}"));

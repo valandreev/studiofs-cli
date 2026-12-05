@@ -19,7 +19,6 @@ use studiofs_meta::{
 use tracing::info;
 use uuid::Uuid;
 
-use studiofs_meta::shared_metadata::admin::SharedMetadataAdminBackend;
 #[cfg(test)]
 use studiofs_meta::shared_metadata::lifecycle::crypto::VolumeCryptoKeyRecord;
 use studiofs_meta::shared_metadata::lifecycle::crypto::{
@@ -27,12 +26,6 @@ use studiofs_meta::shared_metadata::lifecycle::crypto::{
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-/// Opens one shared metadata admin session for a single `init` step, like the
-/// one connection per step that `init` always used.
-async fn open_admin(dsn: &str) -> anyhow::Result<Box<dyn SharedMetadataAdminBackend>> {
-    Ok(studiofs_meta::open_shared_metadata_admin(dsn).await?)
-}
 
 #[cfg(unix)]
 fn get_current_ids() -> (u32, u32) {
@@ -269,27 +262,27 @@ fn ensure_bucket_accessible(
 
 fn check_postgres_accessible(rt: &tokio::runtime::Runtime, dsn: &str) -> anyhow::Result<()> {
     rt.block_on(async {
-        let mut admin = open_admin(dsn).await?;
+        let mut admin = studiofs_meta::open_shared_metadata_admin(dsn).await?;
         let result = admin.check_reachable().await;
-        admin.close().await;
+        admin.abort().await;
         result.map_err(super::utils::shared_admin_error)
     })
 }
 
 fn volume_name_exists(rt: &tokio::runtime::Runtime, dsn: &str, name: &str) -> anyhow::Result<bool> {
     rt.block_on(async {
-        let mut admin = open_admin(dsn).await?;
+        let mut admin = studiofs_meta::open_shared_metadata_admin(dsn).await?;
         let result = admin.volume_name_exists(name).await;
-        admin.close().await;
+        admin.abort().await;
         result.map_err(super::utils::shared_admin_error)
     })
 }
 
 fn provision_pg_schema(rt: &tokio::runtime::Runtime, dsn: &str) -> anyhow::Result<()> {
     rt.block_on(async {
-        let mut admin = open_admin(dsn).await?;
+        let mut admin = studiofs_meta::open_shared_metadata_admin(dsn).await?;
         let result = admin.provision_schema().await;
-        admin.close().await;
+        admin.abort().await;
         result.map_err(super::utils::shared_admin_error)
     })
 }
@@ -320,11 +313,11 @@ fn init_pg_schema_and_volume(
                 }
             },
         )?;
-        let mut admin = open_admin(dsn).await?;
+        let mut admin = studiofs_meta::open_shared_metadata_admin(dsn).await?;
         let result = admin
             .create_volume(name, uuid, encryption.enabled, &provisioning)
             .await;
-        admin.close().await;
+        admin.abort().await;
         result.map_err(super::utils::shared_admin_error)
     })
 }
@@ -337,11 +330,11 @@ fn seed_pg_metadata_state(
     format_info_bytes: &[u8],
 ) -> anyhow::Result<()> {
     rt.block_on(async {
-        let mut admin = open_admin(dsn).await?;
+        let mut admin = studiofs_meta::open_shared_metadata_admin(dsn).await?;
         let result = admin
             .seed_initial_metadata_state(volume_id, checkpoint_bytes, format_info_bytes)
             .await;
-        admin.close().await;
+        admin.abort().await;
         result.map_err(super::utils::shared_admin_error)
     })
 }
@@ -360,7 +353,7 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let postgres_dsn = rt
         .block_on(studiofs_meta::prepare_shared_metadata_dsn(&postgres_dsn))
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        .map_err(super::utils::shared_admin_error)?;
 
     if deprecated_metadata.is_present() {
         return Err(anyhow::anyhow!(
@@ -468,7 +461,7 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
     // new volumes default to `zstd:3` compression, and peers replay this event.
     let default_compression = studiofs_meta::trash::CompressionPolicy::zstd_default();
     rt.block_on(async {
-        let mut admin = open_admin(&postgres_dsn).await?;
+        let mut admin = studiofs_meta::open_shared_metadata_admin(&postgres_dsn).await?;
         let result = async {
             let now_ms = i64::try_from(
                 std::time::SystemTime::now()
@@ -489,7 +482,7 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
             Ok::<_, anyhow::Error>(())
         }
         .await;
-        admin.close().await;
+        admin.abort().await;
         result
     })
     .map_err(|error| {
