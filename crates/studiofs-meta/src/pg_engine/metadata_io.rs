@@ -9,6 +9,10 @@ use crate::engine::{BootstrapCheckpointDescriptor, CheckpointEncoding, MetaError
 use crate::events::MetaEvent;
 #[cfg(test)]
 use crate::events::encode_event;
+use crate::shared_metadata::checkpoints::bootstrap::{
+    RemoteHeadCheckpointState, downloaded_checkpoint_replay_start,
+    should_download_startup_checkpoint,
+};
 use crate::snapshot::ServingCheckpoint;
 #[cfg(test)]
 use crate::version::SHARED_VOLUME_FORMAT;
@@ -423,31 +427,6 @@ async fn read_remote_metadata_head_version_with_pool(
     .await
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct RemoteHeadCheckpointState {
-    remote_head_version: i64,
-    checkpoint_version: i64,
-    replay_floor: i64,
-}
-
-fn should_download_startup_checkpoint(
-    local_version: i64,
-    head: RemoteHeadCheckpointState,
-) -> MetaResult<bool> {
-    if head.remote_head_version <= local_version {
-        return Ok(false);
-    }
-    if head.checkpoint_version < local_version {
-        if local_version < head.replay_floor {
-            return Err(MetaError::NeedCompatibleCheckpoint {
-                replay_floor: head.replay_floor,
-            });
-        }
-        return Ok(false);
-    }
-    Ok(true)
-}
-
 async fn read_remote_metadata_head_and_checkpoint_version_with_pool(
     command_pool: Arc<runtime::PgConnectionPool>,
     volume_id: i64,
@@ -733,17 +712,13 @@ impl PgMetaEngine {
                 self.volume_id,
                 self.command_timeout,
             ))?;
-        if descriptor.remote_head_version <= local_version {
-            return Ok(false);
-        }
-        if descriptor.checkpoint_version < local_version {
-            return Ok(false);
-        }
-
-        let replay_start_version = super::common_local_state::snapshot_replay_start_version(
-            descriptor.checkpoint_version,
+        let Some(replay_start_version) = downloaded_checkpoint_replay_start(
+            local_version,
             descriptor.remote_head_version,
-        );
+            descriptor.checkpoint_version,
+        ) else {
+            return Ok(false);
+        };
         self.import_serving_checkpoint_locked(import_mode, &checkpoint, replay_start_version)?;
         Ok(true)
     }
@@ -1238,42 +1213,5 @@ mod tests {
             check_bootstrap_descriptor_compatibility(&descriptor, 8, true),
             Err(MetaError::NeedCompatibleCheckpoint { replay_floor: 8 })
         ));
-    }
-
-    #[test]
-    fn startup_checkpoint_decision_skips_stale_only_when_above_replay_floor() {
-        assert!(
-            !should_download_startup_checkpoint(
-                1,
-                RemoteHeadCheckpointState {
-                    remote_head_version: 2,
-                    checkpoint_version: 0,
-                    replay_floor: 0,
-                }
-            )
-            .unwrap()
-        );
-        assert!(matches!(
-            should_download_startup_checkpoint(
-                2,
-                RemoteHeadCheckpointState {
-                    remote_head_version: 6,
-                    checkpoint_version: 0,
-                    replay_floor: 5,
-                }
-            ),
-            Err(MetaError::NeedCompatibleCheckpoint { replay_floor: 5 })
-        ));
-        assert!(
-            should_download_startup_checkpoint(
-                2,
-                RemoteHeadCheckpointState {
-                    remote_head_version: 6,
-                    checkpoint_version: 5,
-                    replay_floor: 5,
-                }
-            )
-            .unwrap()
-        );
     }
 }

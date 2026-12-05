@@ -14,6 +14,8 @@
 //!
 //! This module has no backend transport, driver, or SQL dependency.
 
+/// Startup checkpoint download and post-download import decisions.
+pub(crate) mod bootstrap;
 /// Checkpoint freshness policy, observation, and diagnostics state.
 pub(crate) mod freshness;
 /// Checkpoint generation: request coalescing, retry backoff, source-cut
