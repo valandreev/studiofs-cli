@@ -1332,6 +1332,115 @@ cargo check -p studiofs-meta --no-default-features --all-targets --locked
 cargo test -p studiofs --test architecture_vocabulary_test
 ```
 
+### SFS-1042 Redis-compatible transport live tests
+
+These tests need a real server and are `#[ignore]`. Each test skips with a
+note when its variable is unset. The workspace `.env` is loaded first. URLs
+and passwords are never printed.
+
+#### Local test server (Docker, plain + TLS)
+
+Requirements: Docker and `openssl`. There are two equivalent scripts.
+
+Windows (PowerShell 7). If `openssl` is not on `PATH`, the script uses the
+copy that ships with Git for Windows:
+
+```powershell
+pwsh tools/redis-test/start-redis-test-server.ps1   # start or recreate the server, write .env
+cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ignored
+pwsh tools/redis-test/start-redis-test-server.ps1 -Stop   # remove the container
+```
+
+Linux and macOS (bash 3.2 or later):
+
+```bash
+tools/redis-test/start-redis-test-server.sh   # start or recreate the server, write .env
+cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ignored
+tools/redis-test/start-redis-test-server.sh --stop   # remove the container
+```
+
+The PowerShell script takes `-PlainPort`, `-TlsPort`, `-ContainerName` and
+`-EnvFile`. The bash script takes `--plain-port`, `--tls-port`, `--name` and
+`--env-file`. It creates
+the secrets owner-only (`umask 077`: directories `0700`, files `0600`) and runs
+Redis as the invoking user (`docker run --user $(id -u):$(id -g)`), so no file
+is widened for the container. Redis keeps its AOF in `/tmp` inside the
+container for the same reason.
+
+Each script does the following:
+
+- It writes a private test CA, a server certificate for
+  `localhost`/`127.0.0.1`, a random ACL password and `redis.conf` under
+  `target/redis-test/stands/<container name>/`. Every run regenerates that
+  stand's files and leaves other stands alone. The CA key and CSR stay in
+  `ca/` and are never mounted; only `server/` (CA certificate, server key
+  and certificate, `redis.conf`) is mounted read-only into the container.
+- It removes or replaces only a container that carries its ownership label
+  `studiofs.test-server=redis-sfs1042`. A container with the same name but
+  without the label is left alone and the script stops with an error; remove
+  it yourself or pick another name.
+- It starts `studiofs-test-redis` from the same pinned `redis:8.0.3` image as
+  the SFS-1040 harness. The server listens on `127.0.0.1:6379` (plain) and
+  `localhost:6380` (TLS), and `-PlainPort` / `-TlsPort` change the ports.
+  The config satisfies admission: `appendonly yes`, `appendfsync always`,
+  `no-appendfsync-on-rewrite no`, `maxmemory-policy noeviction`, and an ACL
+  user with the `default` user disabled.
+- It waits until both endpoints answer `PING`. Then it sets
+  `STUDIOFS_TEST_REDIS_URL` and `STUDIOFS_TEST_REDIS_TLS_URL` in the env file
+  (the repository `.env` unless `-EnvFile`/`--env-file` names another). The
+  TLS URL carries `tls_ca_file`. Other lines are kept.
+
+To run a second stand next to the first, give it its own name, ports and env
+file, for example `-ContainerName sfs-redis-b -PlainPort 6381 -TlsPort 6382
+-EnvFile target/redis-b.env`. The first stand's files and `.env` entries stay
+valid. Container names are lowercase letters, digits, `_` and `-`, so each
+name maps to exactly one directory on case-insensitive filesystems. Both
+scripts refuse to work when any directory below the repository root on the
+way to the stand (`target`, `target/redis-test`, `stands` or the stand
+directory) is a symlink or junction. A relocated `target` therefore needs
+the scripts run from a checkout whose `target` is a real directory.
+
+To run the live tests against the second stand, name its env file with
+`STUDIOFS_TEST_REDIS_ENV_FILE`, relative to the workspace root. That file is
+loaded before `.env`, so its URLs win:
+
+```powershell
+$env:STUDIOFS_TEST_REDIS_ENV_FILE = "target/redis-b.env"
+cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ignored
+```
+
+```bash
+STUDIOFS_TEST_REDIS_ENV_FILE=target/redis-b.env \
+  cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ignored
+```
+
+TLS is fully validated, as in production, so the URL host must match the
+certificate SAN (`localhost` or `127.0.0.1`). There is no option to skip
+certificate checks.
+
+#### Variables and server requirements
+
+- `STUDIOFS_TEST_REDIS_URL`: Redis 8.0.3 or later (`redis://` or
+  `rediss://`).
+- `STUDIOFS_TEST_REDIS_TLS_URL` (optional): the same database over
+  `rediss://...?tls_ca_file=<pem>`.
+
+The tests never wipe a database and never change server-wide config. They
+write only random `sfs-test:sfs1042:` keys (including the durability anchor
+key) and channels, and delete the keys again. The eviction-policy revocation
+scenario runs as the unit test `eviction_policy_change_revokes_read_write`
+against an in-process server that the test starts itself, so it needs no live
+server.
+
+The server must run with `appendonly yes`, `appendfsync always`, and
+`maxmemory-policy noeviction`. Keep `no-appendfsync-on-rewrite no`, its
+default. Otherwise admission refuses the server, and the tests fail with the
+reason. On Redis Cloud, persistence must be set to AOF every write.
+
+Managed services restrict admin commands. The reconnect test skips when
+`CLIENT ID` or `CLIENT KILL` is refused. It kills only its own connection, by
+client ID.
+
 ### SFS-1039 PostgreSQL no-regression gate (macOS)
 
 The tested source was `f7b2e430955caeefcbc7cd597111cb97d934e48f`. The baseline

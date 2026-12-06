@@ -47,6 +47,8 @@ pub mod pg_transport;
 pub mod read_only;
 /// redb-backed metadata engine implementation.
 pub mod redb_engine;
+#[cfg(feature = "redis")]
+pub mod redis_transport;
 /// Internal on-disk metadata schema and replication model types.
 pub mod schema;
 /// Backend-neutral shared metadata protocol ports (SFS-1034).

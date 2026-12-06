@@ -37,7 +37,8 @@ def _inventory_helpers():
 
 def cargo_metadata(repo: Path) -> dict:
     result = subprocess.run(
-        ["cargo", "metadata", "--locked", "--format-version", "1"],
+        # --all-features matches deny.toml and covers opt-in feature crates that Cargo.lock records.
+        ["cargo", "metadata", "--locked", "--all-features", "--format-version", "1"],
         cwd=repo, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="strict",
     )
@@ -273,7 +274,7 @@ def generate(repo: Path, output_dir: Path) -> tuple[dict, str, list[str]]:
         "packages": rows,
     }
     notices = (
-        "THIRD-PARTY NOTICES\nGenerated from `cargo metadata --locked --format-version 1`.\n"
+        "THIRD-PARTY NOTICES\nGenerated from `cargo metadata --locked --all-features --format-version 1`.\n"
         "Package text is reproduced from checksum-verified Cargo sources. This automated inventory is not legal clearance.\n\n"
         + "\n\n".join(notice_sections)
         + "\n\nUNRESOLVED PRIMARY LICENSE/NOTICE EVIDENCE\n"

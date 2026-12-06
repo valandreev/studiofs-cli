@@ -1,0 +1,953 @@
+//! TCP/TLS connection, bounded command pool, dedicated Pub/Sub subscribers,
+//! and the same-connection `WAITAOF` durable-write primitive.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use futures::StreamExt;
+use redis::AsyncConnectionConfig;
+use redis::aio::{MultiplexedConnection, PubSub, PubSubSink, PubSubStream};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+use super::probe::{classify_redis_error, evaluate_admission, probe_server};
+use super::{
+    RedisAdmission, RedisEndpoint, RedisTlsMode, RedisTransportError, RedisTransportResult,
+};
+use crate::shared_metadata::error::RedactedBackendMessage;
+
+/// Pool and timeout configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedisPoolConfig {
+    /// Maximum concurrently checked-out command connections.
+    pub max_connections: usize,
+    /// Bound on TCP connect + TLS handshake + AUTH/SELECT for one attempt.
+    pub connect_timeout: Duration,
+    /// Bound on one command round trip.
+    pub response_timeout: Duration,
+    /// Total connect attempts (>= 1) for transient failures.
+    pub connect_attempts: u32,
+    /// First retry backoff; doubles per attempt.
+    pub retry_base_delay: Duration,
+    /// Backoff cap.
+    pub retry_max_delay: Duration,
+    /// Server-side timeout passed to `WAITAOF 1 0 <ms>`.
+    pub waitaof_timeout: Duration,
+    /// Key that every durable write also sets on its own connection before
+    /// `WAITAOF`, so the proof holds even when the command itself wrote nothing
+    /// (for example an idempotent `duplicate` reply). The pool user needs write
+    /// access to it.
+    pub durability_anchor_key: String,
+    /// Subscriber keepalive `PING` interval.
+    pub keepalive_interval: Duration,
+}
+
+impl Default for RedisPoolConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 4,
+            connect_timeout: Duration::from_secs(5),
+            response_timeout: Duration::from_secs(10),
+            connect_attempts: 3,
+            retry_base_delay: Duration::from_millis(100),
+            retry_max_delay: Duration::from_secs(2),
+            waitaof_timeout: Duration::from_secs(1),
+            durability_anchor_key: "studiofs:durability-anchor".to_owned(),
+            keepalive_interval: Duration::from_secs(15),
+        }
+    }
+}
+
+/// `WAITAOF` reply proving a durable write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurableWriteOutcome {
+    /// Local AOF fsync acknowledgements (>= 1 on success).
+    pub numlocal: i64,
+    /// Replica AOF fsync acknowledgements.
+    pub numreplicas: i64,
+}
+
+/// Bounded pool of command connections to one endpoint.
+pub struct RedisPool {
+    endpoint: RedisEndpoint,
+    config: RedisPoolConfig,
+    permits: Arc<Semaphore>,
+    idle: Mutex<Vec<MultiplexedConnection>>,
+    admission: Mutex<RedisAdmission>,
+    tls: Option<TlsSetup>,
+}
+
+/// Transport abstraction over a plain or TLS TCP stream.
+trait Transport: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}
+
+type BoxedTransport = Pin<Box<dyn Transport>>;
+
+/// Client TLS state built once per pool.
+struct TlsSetup {
+    connector: tokio_rustls::TlsConnector,
+    server_name: ServerName<'static>,
+}
+
+impl RedisPool {
+    /// Connects, probes and admits the server. Fails closed on refusal.
+    pub async fn connect(
+        endpoint: RedisEndpoint,
+        config: RedisPoolConfig,
+        cancel: &CancellationToken,
+    ) -> RedisTransportResult<Self> {
+        let tls = build_tls(&endpoint)?;
+        let pool = Self {
+            permits: Arc::new(Semaphore::new(config.max_connections.max(1))),
+            idle: Mutex::new(Vec::new()),
+            // Replaced by the first admission proof inside `open_admitted`.
+            admission: Mutex::new(RedisAdmission::ReadOnly {
+                reason: "server admission has not been proven".to_owned(),
+            }),
+            endpoint,
+            config,
+            tls,
+        };
+        let conn = pool.open_admitted(cancel).await?;
+        lock(&pool.idle).push(conn);
+        Ok(pool)
+    }
+
+    /// Latest admission decision (refreshed on every new connection and [`Self::reprove_admission`]).
+    #[must_use]
+    pub fn admission(&self) -> RedisAdmission {
+        lock(&self.admission).clone()
+    }
+
+    /// Runs one command on a pooled connection. Commands are never retried.
+    /// Not a durable write: it neither checks admission nor issues `WAITAOF`,
+    /// so metadata mutations must use [`Self::execute_durable_write`].
+    pub async fn query<T: redis::FromRedisValue>(
+        &self,
+        cmd: &redis::Cmd,
+        cancel: &CancellationToken,
+    ) -> RedisTransportResult<T> {
+        let mut checkout = self.checkout(cancel).await?;
+        let result = bounded(
+            &self.endpoint,
+            self.config.response_timeout,
+            "command",
+            cancel,
+            async {
+                cmd.query_async::<T>(&mut checkout.conn)
+                    .await
+                    .map_err(|e| classify_redis_error(&self.endpoint, &e))
+            },
+        )
+        .await;
+        checkout.observe(&result);
+        result
+    }
+
+    /// Sends `cmd`, a `SET` of the durability anchor key and `WAITAOF 1 0 <ms>`
+    /// as one pipeline on one connection, and accepts only `numlocal >= 1`.
+    /// Requires [`RedisAdmission::ReadWrite`].
+    pub async fn execute_durable_write(
+        &self,
+        cmd: &redis::Cmd,
+        cancel: &CancellationToken,
+    ) -> RedisTransportResult<(redis::Value, DurableWriteOutcome)> {
+        let waitaof_ms = u64::try_from(self.config.waitaof_timeout.as_millis()).unwrap_or(u64::MAX);
+        let mut waitaof = redis::cmd("WAITAOF");
+        waitaof.arg(1).arg(0).arg(waitaof_ms);
+        // A `duplicate` reply writes nothing here, and `WAITAOF` only covers writes
+        // made on this connection. The anchor write always lands after `cmd` (and
+        // after any earlier write of the same data by another connection), and AOF
+        // appends in execution order, so its fsync covers both.
+        let mut anchor = redis::cmd("SET");
+        anchor.arg(&self.config.durability_anchor_key).arg(1);
+        // One pipeline is written in order on one connection; nothing is interleaved.
+        let mut pipe = redis::pipe();
+        pipe.add_command(cmd.clone())
+            .add_command(anchor)
+            .add_command(waitaof)
+            .ignore_errors();
+
+        // Checked after checkout so a revocation during the pool wait blocks the write.
+        let mut checkout = self.checkout(cancel).await?;
+        if let RedisAdmission::ReadOnly { reason } = self.admission() {
+            return Err(RedisTransportError::Unsupported {
+                endpoint: self.endpoint.to_string(),
+                reason,
+            });
+        }
+        let result: RedisTransportResult<Vec<redis::Value>> = bounded(
+            &self.endpoint,
+            self.config.response_timeout,
+            "durable write",
+            cancel,
+            async {
+                pipe.query_async::<Vec<redis::Value>>(&mut checkout.conn)
+                    .await
+                    .map_err(|e| classify_redis_error(&self.endpoint, &e))
+            },
+        )
+        .await;
+        checkout.observe(&result);
+        parse_durable_replies(&self.endpoint, result?)
+    }
+
+    /// Re-runs the admission probe (poll-cycle `noeviction` re-proof).
+    pub async fn reprove_admission(
+        &self,
+        cancel: &CancellationToken,
+    ) -> RedisTransportResult<RedisAdmission> {
+        let result: RedisTransportResult<RedisAdmission> = async {
+            let mut checkout = self.checkout(cancel).await?;
+            let result = bounded(
+                &self.endpoint,
+                self.config.response_timeout,
+                "admission probe",
+                cancel,
+                self.prove_admission(&mut checkout.conn),
+            )
+            .await;
+            checkout.observe(&result);
+            result
+        }
+        .await;
+        // Checkout, timeout and cancellation errors skip `prove_admission`'s own store,
+        // so any failure revokes a prior ReadWrite proof here.
+        if let Err(error) = &result {
+            *lock(&self.admission) = RedisAdmission::ReadOnly {
+                reason: error.to_string(),
+            };
+        }
+        result
+    }
+
+    /// Opens a dedicated (unpooled) Pub/Sub connection subscribed to `channels`.
+    pub async fn subscribe(
+        &self,
+        channels: &[String],
+        cancel: &CancellationToken,
+    ) -> RedisTransportResult<RedisSubscriber> {
+        let mut pubsub = with_retry(&self.config, cancel, move || async move {
+            let info = self.endpoint.connection_info();
+            bounded(
+                &self.endpoint,
+                self.config.connect_timeout,
+                "subscribe connect",
+                cancel,
+                async {
+                    let stream = self.dial().await?;
+                    PubSub::new(&info, stream)
+                        .await
+                        .map_err(|e| classify_redis_error(&self.endpoint, &e))
+                },
+            )
+            .await
+        })
+        .await?;
+
+        for channel in channels {
+            bounded(
+                &self.endpoint,
+                self.config.response_timeout,
+                "subscribe",
+                cancel,
+                async {
+                    pubsub
+                        .subscribe(channel.as_str())
+                        .await
+                        .map_err(|e| classify_redis_error(&self.endpoint, &e))
+                },
+            )
+            .await?;
+        }
+
+        let (sink, stream) = pubsub.split();
+        // `interval` panics on a zero period; clamp so a zero config cannot abort.
+        let keepalive = self.config.keepalive_interval.max(Duration::from_millis(1));
+        Ok(RedisSubscriber {
+            endpoint: self.endpoint.clone(),
+            sink,
+            stream,
+            ticker: tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive),
+            response_timeout: self.config.response_timeout,
+        })
+    }
+
+    /// Opens an admitted connection, retrying transient failures.
+    async fn open_admitted(
+        &self,
+        cancel: &CancellationToken,
+    ) -> RedisTransportResult<MultiplexedConnection> {
+        with_retry(&self.config, cancel, move || async move {
+            let mut conn = self.open_multiplexed(cancel).await?;
+            bounded(
+                &self.endpoint,
+                self.config.response_timeout,
+                "admission probe",
+                cancel,
+                self.prove_admission(&mut conn),
+            )
+            .await?;
+            Ok(conn)
+        })
+        .await
+    }
+
+    /// Probes the server, stores the admission decision, and returns it.
+    async fn prove_admission(
+        &self,
+        conn: &mut MultiplexedConnection,
+    ) -> RedisTransportResult<RedisAdmission> {
+        let result = match probe_server(conn, &self.endpoint).await {
+            Ok(facts) => evaluate_admission(&facts, &self.endpoint),
+            Err(error) => Err(error),
+        };
+        // Any failed re-proof (refusal or transient) revokes an earlier ReadWrite
+        // proof; the next successful probe restores it.
+        *lock(&self.admission) = match &result {
+            Ok(admission) => admission.clone(),
+            Err(error) => RedisAdmission::ReadOnly {
+                reason: error.to_string(),
+            },
+        };
+        result
+    }
+
+    /// Opens one multiplexed command connection for one attempt.
+    async fn open_multiplexed(
+        &self,
+        cancel: &CancellationToken,
+    ) -> RedisTransportResult<MultiplexedConnection> {
+        let info = self.endpoint.connection_info();
+        let config = AsyncConnectionConfig::new()
+            .set_connection_timeout(Some(self.config.connect_timeout))
+            .set_response_timeout(Some(self.config.response_timeout));
+        bounded(
+            &self.endpoint,
+            self.config.connect_timeout,
+            "connect",
+            cancel,
+            async {
+                let stream = self.dial().await?;
+                let (conn, driver) = MultiplexedConnection::new_with_config(&info, stream, config)
+                    .await
+                    .map_err(|e| classify_redis_error(&self.endpoint, &e))?;
+                // The driver ends by itself when the last connection handle is dropped.
+                tokio::spawn(driver);
+                Ok(conn)
+            },
+        )
+        .await
+    }
+
+    /// Opens TCP, then TLS when the endpoint requests it. No timeout here; callers bound it.
+    async fn dial(&self) -> RedisTransportResult<BoxedTransport> {
+        let tcp = TcpStream::connect((self.endpoint.host(), self.endpoint.port()))
+            .await
+            .map_err(|e| unavailable(&self.endpoint, e.to_string()))?;
+        tcp.set_nodelay(true)
+            .map_err(|e| unavailable(&self.endpoint, e.to_string()))?;
+        match &self.tls {
+            None => {
+                let stream: BoxedTransport = Box::pin(tcp);
+                Ok(stream)
+            }
+            Some(tls) => {
+                // Handshake failures are reported as Unavailable: the taxonomy has no
+                // TLS variant, and the fixed detail never carries certificate contents.
+                let stream = tls
+                    .connector
+                    .connect(tls.server_name.clone(), tcp)
+                    .await
+                    .map_err(|_| unavailable(&self.endpoint, "TLS handshake failed"))?;
+                let stream: BoxedTransport = Box::pin(stream);
+                Ok(stream)
+            }
+        }
+    }
+
+    /// Checks out a connection, opening one when the idle list is empty.
+    async fn checkout(&self, cancel: &CancellationToken) -> RedisTransportResult<Checkout<'_>> {
+        let permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(RedisTransportError::Cancelled),
+            permit = Arc::clone(&self.permits).acquire_owned() => permit,
+        };
+        let permit =
+            permit.map_err(|_| unavailable(&self.endpoint, "connection pool is closed"))?;
+        let idle = lock(&self.idle).pop();
+        let conn = match idle {
+            Some(conn) => conn,
+            None => self.open_admitted(cancel).await?,
+        };
+        Ok(Checkout {
+            pool: self,
+            conn,
+            broken: false,
+            _permit: permit,
+        })
+    }
+}
+
+/// Converts the `[cmd, anchor SET, WAITAOF]` replies of
+/// [`RedisPool::execute_durable_write`] into the outcome. A failed anchor write
+/// fails the call: without it, `WAITAOF` proves nothing for a no-op reply.
+fn parse_durable_replies(
+    endpoint: &RedisEndpoint,
+    replies: Vec<redis::Value>,
+) -> RedisTransportResult<(redis::Value, DurableWriteOutcome)> {
+    let [write, anchor, waitaof]: [redis::Value; 3] = replies
+        .try_into()
+        .map_err(|_| server(endpoint, "unexpected durable write reply count"))?;
+    let write = write
+        .extract_error()
+        .map_err(|e| classify_redis_error(endpoint, &e))?;
+    let as_unsupported =
+        |e: &redis::RedisError, reason: &str| match classify_redis_error(endpoint, e) {
+            RedisTransportError::Server { .. } => RedisTransportError::Unsupported {
+                endpoint: endpoint.to_string(),
+                reason: reason.to_owned(),
+            },
+            transient => transient,
+        };
+    anchor.extract_error().map_err(|e| {
+        as_unsupported(
+            &e,
+            "durability anchor write failed: grant the pool user write access to the anchor key",
+        )
+    })?;
+    let waitaof = waitaof.extract_error().map_err(|e| {
+        as_unsupported(
+            &e,
+            "WAITAOF failed: enable appendonly yes and keep AOF on for shared metadata",
+        )
+    })?;
+    let (numlocal, numreplicas): (i64, i64) = redis::FromRedisValue::from_redis_value(waitaof)
+        .map_err(|_| server(endpoint, "unexpected WAITAOF reply"))?;
+    if numlocal < 1 {
+        return Err(RedisTransportError::NotDurable {
+            endpoint: endpoint.to_string(),
+            numlocal,
+        });
+    }
+    Ok((
+        write,
+        DurableWriteOutcome {
+            numlocal,
+            numreplicas,
+        },
+    ))
+}
+
+/// A checked-out command connection. Returns it to the idle list on drop unless broken.
+struct Checkout<'a> {
+    pool: &'a RedisPool,
+    conn: MultiplexedConnection,
+    broken: bool,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Checkout<'_> {
+    /// Marks the connection broken after a transient failure so it is discarded.
+    fn observe<T>(&mut self, result: &RedisTransportResult<T>) {
+        if matches!(result, Err(RedisTransportError::Unavailable { .. })) {
+            self.broken = true;
+        }
+    }
+}
+
+impl Drop for Checkout<'_> {
+    fn drop(&mut self) {
+        if !self.broken {
+            lock(&self.pool.idle).push(self.conn.clone());
+        }
+    }
+}
+
+/// Dedicated Pub/Sub connection with keepalive `PING`.
+pub struct RedisSubscriber {
+    endpoint: RedisEndpoint,
+    sink: PubSubSink,
+    stream: PubSubStream,
+    ticker: tokio::time::Interval,
+    response_timeout: Duration,
+}
+
+impl RedisSubscriber {
+    /// Waits for the next message, sending a keepalive `PING` every
+    /// `keepalive_interval`. A failed keepalive or closed stream returns
+    /// `Unavailable`; the caller resubscribes and polls (messages sent while
+    /// disconnected are lost).
+    pub async fn next_message(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> RedisTransportResult<redis::Msg> {
+        loop {
+            let keepalive_due = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(RedisTransportError::Cancelled),
+                message = self.stream.next() => {
+                    return message.ok_or_else(|| RedisTransportError::Unavailable {
+                        endpoint: self.endpoint.to_string(),
+                        detail: RedactedBackendMessage::new("subscription stream closed"),
+                    });
+                }
+                _ = self.ticker.tick() => true,
+            };
+            if keepalive_due {
+                let endpoint = &self.endpoint;
+                let sink = &mut self.sink;
+                bounded(
+                    endpoint,
+                    self.response_timeout,
+                    "keepalive",
+                    cancel,
+                    async {
+                        sink.ping::<String>().await.map(|_| ()).map_err(|e| {
+                            unavailable(endpoint, format!("keepalive PING failed: {e}"))
+                        })
+                    },
+                )
+                .await?;
+            }
+        }
+    }
+}
+
+/// Builds the pool's TLS state. Plain `redis://` endpoints need none.
+fn build_tls(endpoint: &RedisEndpoint) -> RedisTransportResult<Option<TlsSetup>> {
+    match endpoint.tls() {
+        RedisTlsMode::Disabled => return Ok(None),
+        RedisTlsMode::Enabled => {}
+    }
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    if let Some(path) = endpoint.ca_file() {
+        let mut added = 0usize;
+        let certs = CertificateDer::pem_file_iter(path).map_err(|_| invalid_ca_file())?;
+        for cert in certs {
+            let cert = cert.map_err(|_| invalid_ca_file())?;
+            roots.add(cert).map_err(|_| invalid_ca_file())?;
+            added += 1;
+        }
+        if added == 0 {
+            return Err(invalid_ca_file());
+        }
+    }
+    let provider = rustls::crypto::ring::default_provider();
+    let config = rustls::ClientConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .map_err(|_| {
+            RedisTransportError::InvalidEndpoint("TLS protocol versions are unsupported".to_owned())
+        })?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server_name = ServerName::try_from(endpoint.host().to_owned()).map_err(|_| {
+        RedisTransportError::InvalidEndpoint("TLS server name is not a valid host".to_owned())
+    })?;
+    Ok(Some(TlsSetup {
+        connector: tokio_rustls::TlsConnector::from(Arc::new(config)),
+        server_name,
+    }))
+}
+
+fn invalid_ca_file() -> RedisTransportError {
+    RedisTransportError::InvalidEndpoint(
+        "tls_ca_file is missing, unreadable, or holds no valid PEM certificate".to_owned(),
+    )
+}
+
+/// Runs `attempt` up to `connect_attempts` times, backing off between transient failures.
+async fn with_retry<T, F, Fut>(
+    config: &RedisPoolConfig,
+    cancel: &CancellationToken,
+    mut attempt: F,
+) -> RedisTransportResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = RedisTransportResult<T>>,
+{
+    let attempts = config.connect_attempts.max(1);
+    let mut failures = 0u32;
+    loop {
+        match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(error) if error.is_retryable() && failures + 1 < attempts => {
+                let delay =
+                    backoff_delay(config.retry_base_delay, config.retry_max_delay, failures);
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(RedisTransportError::Cancelled),
+                    () = tokio::time::sleep(delay) => {}
+                }
+                failures += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// `base * 2^retry`, capped at `max`.
+fn backoff_delay(base: Duration, max: Duration, retry: u32) -> Duration {
+    let factor = 1u32.checked_shl(retry).unwrap_or(u32::MAX);
+    base.checked_mul(factor).map_or(max, |delay| delay.min(max))
+}
+
+/// Runs `fut` under cancellation and a deadline; expiry is a transient `Unavailable`.
+async fn bounded<T>(
+    endpoint: &RedisEndpoint,
+    limit: Duration,
+    what: &str,
+    cancel: &CancellationToken,
+    fut: impl Future<Output = RedisTransportResult<T>>,
+) -> RedisTransportResult<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(RedisTransportError::Cancelled),
+        timed = tokio::time::timeout(limit, fut) => {
+            timed.unwrap_or_else(|_| Err(unavailable(endpoint, format!("{what} timed out"))))
+        }
+    }
+}
+
+fn unavailable(endpoint: &RedisEndpoint, detail: impl AsRef<str>) -> RedisTransportError {
+    RedisTransportError::Unavailable {
+        endpoint: endpoint.to_string(),
+        detail: RedactedBackendMessage::new(detail),
+    }
+}
+
+fn server(endpoint: &RedisEndpoint, detail: impl AsRef<str>) -> RedisTransportError {
+    RedisTransportError::Server {
+        endpoint: endpoint.to_string(),
+        detail: RedactedBackendMessage::new(detail),
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Instant;
+
+    use super::*;
+
+    fn closed_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        port
+    }
+
+    fn fast_config(attempts: u32) -> RedisPoolConfig {
+        RedisPoolConfig {
+            connect_attempts: attempts,
+            retry_base_delay: Duration::from_millis(10),
+            retry_max_delay: Duration::from_millis(50),
+            ..RedisPoolConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_connect_retries_within_bounds_then_reports_unavailable() {
+        let port = closed_port();
+        let endpoint = RedisEndpoint::parse(&format!("redis://127.0.0.1:{port}")).expect("parse");
+        let started = Instant::now();
+        let result = RedisPool::connect(endpoint, fast_config(3), &CancellationToken::new())
+            .await
+            .map(|_| ());
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(&result, Err(e) if e.is_retryable()),
+            "expected Unavailable, got {result:?}"
+        );
+        // Backoff sleeps 10 ms + 20 ms between the three attempts.
+        assert!(elapsed >= Duration::from_millis(30), "elapsed {elapsed:?}");
+        // A refused connect can take ~2 s to report on Windows hosts, so bound loosely.
+        assert!(elapsed < Duration::from_secs(20), "elapsed {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn precancelled_token_returns_cancelled_quickly() {
+        let port = closed_port();
+        let endpoint = RedisEndpoint::parse(&format!("redis://127.0.0.1:{port}")).expect("parse");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let started = Instant::now();
+        let result = RedisPool::connect(endpoint, fast_config(3), &cancel).await;
+        assert_eq!(result.err(), Some(RedisTransportError::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn silent_server_times_out_as_unavailable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        // Accept and hold sockets without ever replying.
+        let accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let endpoint = RedisEndpoint::parse(&format!("redis://127.0.0.1:{port}")).expect("parse");
+        let config = RedisPoolConfig {
+            connect_attempts: 1,
+            connect_timeout: Duration::from_millis(200),
+            response_timeout: Duration::from_millis(200),
+            ..RedisPoolConfig::default()
+        };
+        let started = Instant::now();
+        let result = RedisPool::connect(endpoint, config, &CancellationToken::new())
+            .await
+            .map(|_| ());
+        accept.abort();
+        assert!(
+            matches!(&result, Err(RedisTransportError::Unavailable { .. })),
+            "expected Unavailable, got {result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn with_retry_counts_attempts_and_stops_on_non_retryable() {
+        let config = fast_config(3);
+        let cancel = CancellationToken::new();
+
+        let calls = AtomicU32::new(0);
+        let result: RedisTransportResult<()> = with_retry(&config, &cancel, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err(RedisTransportError::Unavailable {
+                    endpoint: "e".to_owned(),
+                    detail: RedactedBackendMessage::new("down"),
+                })
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let calls = AtomicU32::new(0);
+        let result: RedisTransportResult<()> = with_retry(&config, &cancel, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err(RedisTransportError::Unsupported {
+                    endpoint: "e".to_owned(),
+                    reason: "no".to_owned(),
+                })
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn endpoint() -> RedisEndpoint {
+        RedisEndpoint::parse("redis://127.0.0.1:6379/0").expect("parse")
+    }
+
+    fn reply(raw: &[u8]) -> redis::Value {
+        redis::parse_redis_value(raw).expect("valid RESP")
+    }
+
+    #[test]
+    fn noop_reply_counts_only_with_successful_anchor_write() {
+        // A `duplicate` script reply writes nothing; the anchor SET carries the proof.
+        let duplicate = reply(b"$9\r\nduplicate\r\n");
+        let waitaof = reply(b"*2\r\n:1\r\n:0\r\n");
+        let ok = parse_durable_replies(
+            &endpoint(),
+            vec![duplicate.clone(), reply(b"+OK\r\n"), waitaof.clone()],
+        )
+        .expect("anchor written and fsynced");
+        assert_eq!(ok.1.numlocal, 1);
+
+        let refused = parse_durable_replies(
+            &endpoint(),
+            vec![
+                duplicate,
+                reply(b"-NOPERM no permissions to access a key\r\n"),
+                waitaof,
+            ],
+        );
+        assert!(
+            matches!(&refused, Err(RedisTransportError::Unsupported { reason, .. }) if reason.contains("anchor")),
+            "a positive WAITAOF without the anchor write must not count, got {refused:?}"
+        );
+    }
+
+    #[test]
+    fn durable_replies_without_anchor_slot_are_rejected() {
+        let result = parse_durable_replies(
+            &endpoint(),
+            vec![reply(b"+OK\r\n"), reply(b"*2\r\n:1\r\n:0\r\n")],
+        );
+        assert!(matches!(result, Err(RedisTransportError::Server { .. })));
+    }
+
+    /// Minimal RESP2 server owned by one test: it reports Redis 8.0.3 with the
+    /// admission-safe config, except for a `maxmemory-policy` the test controls.
+    /// Unknown commands (handshake `CLIENT SETINFO`, `SET`) get `+OK`.
+    async fn fake_redis(policy: Arc<Mutex<String>>) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        async fn read_command<R: tokio::io::AsyncBufRead + Unpin>(
+            reader: &mut R,
+        ) -> Option<Vec<String>> {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.ok()?;
+            let count: usize = line.trim().strip_prefix('*')?.parse().ok()?;
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                line.clear();
+                reader.read_line(&mut line).await.ok()?;
+                let len: usize = line.trim().strip_prefix('$')?.parse().ok()?;
+                let mut buf = vec![0; len + 2];
+                reader.read_exact(&mut buf).await.ok()?;
+                buf.truncate(len);
+                args.push(String::from_utf8(buf).ok()?);
+            }
+            Some(args)
+        }
+
+        fn bulk(text: &str) -> String {
+            format!("${}\r\n{text}\r\n", text.len())
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let policy = Arc::clone(&policy);
+                tokio::spawn(async move {
+                    let (read, mut write) = socket.into_split();
+                    let mut reader = BufReader::new(read);
+                    while let Some(args) = read_command(&mut reader).await {
+                        let upper: Vec<String> =
+                            args.iter().map(|a| a.to_ascii_uppercase()).collect();
+                        let reply = match upper.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                            ["INFO", "SERVER"] => {
+                                bulk("# Server\r\nredis_version:8.0.3\r\nredis_mode:standalone\r\n")
+                            }
+                            ["INFO", "PERSISTENCE"] => bulk("# Persistence\r\naof_enabled:1\r\n"),
+                            ["INFO", "MEMORY"] => {
+                                bulk(&format!("maxmemory_policy:{}\r\n", lock(&policy)))
+                            }
+                            ["CONFIG", "GET", _] => {
+                                let value = match args[2].as_str() {
+                                    "appendfsync" => "always".to_owned(),
+                                    "no-appendfsync-on-rewrite" => "no".to_owned(),
+                                    _ => lock(&policy).clone(),
+                                };
+                                format!("*2\r\n{}{}", bulk(&args[2]), bulk(&value))
+                            }
+                            ["WAITAOF", ..] => "*2\r\n:1\r\n:0\r\n".to_owned(),
+                            ["PING", ..] => "+PONG\r\n".to_owned(),
+                            _ => "+OK\r\n".to_owned(),
+                        };
+                        if write.write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (port, server)
+    }
+
+    #[tokio::test]
+    async fn eviction_policy_change_revokes_read_write() {
+        let policy = Arc::new(Mutex::new("noeviction".to_owned()));
+        let (port, server) = fake_redis(Arc::clone(&policy)).await;
+        let endpoint = RedisEndpoint::parse(&format!("redis://127.0.0.1:{port}/0")).expect("parse");
+        let cancel = CancellationToken::new();
+        let pool = RedisPool::connect(endpoint.clone(), fast_config(1), &cancel)
+            .await
+            .expect("admits the safe fake server");
+        assert_eq!(pool.admission(), RedisAdmission::ReadWrite);
+        pool.execute_durable_write(redis::cmd("SET").arg("k").arg("v"), &cancel)
+            .await
+            .expect("durable write while ReadWrite");
+
+        *lock(&policy) = "allkeys-lru".to_owned();
+        let reprove = pool.reprove_admission(&cancel).await;
+        assert!(
+            matches!(&reprove, Err(RedisTransportError::Unsupported { reason, .. }) if reason.contains("noeviction")),
+            "got {reprove:?}"
+        );
+        assert!(matches!(pool.admission(), RedisAdmission::ReadOnly { .. }));
+        let refused = pool
+            .execute_durable_write(redis::cmd("SET").arg("k").arg("v"), &cancel)
+            .await;
+        assert!(
+            matches!(refused, Err(RedisTransportError::Unsupported { .. })),
+            "got {refused:?}"
+        );
+        let fresh = RedisPool::connect(endpoint, fast_config(1), &cancel).await;
+        assert!(
+            matches!(&fresh, Err(RedisTransportError::Unsupported { reason, .. }) if reason.contains("noeviction")),
+            "fresh connect must refuse allkeys-lru"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn backoff_doubles_and_respects_cap() {
+        let base = Duration::from_millis(10);
+        let max = Duration::from_millis(50);
+        assert_eq!(backoff_delay(base, max, 0), Duration::from_millis(10));
+        assert_eq!(backoff_delay(base, max, 1), Duration::from_millis(20));
+        assert_eq!(backoff_delay(base, max, 2), Duration::from_millis(40));
+        assert_eq!(backoff_delay(base, max, 3), max);
+        assert_eq!(backoff_delay(base, max, 200), max);
+    }
+
+    #[tokio::test]
+    async fn rediss_with_missing_ca_file_is_invalid_endpoint() {
+        let endpoint = RedisEndpoint::parse(
+            "rediss://127.0.0.1:6380/0?tls_ca_file=E:/definitely/missing/ca.pem",
+        )
+        .expect("parse");
+        let result = RedisPool::connect(endpoint, fast_config(1), &CancellationToken::new())
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(&result, Err(RedisTransportError::InvalidEndpoint(_))),
+            "expected InvalidEndpoint, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rediss_with_empty_ca_file_is_invalid_endpoint() {
+        let file = tempfile::NamedTempFile::new().expect("temp file");
+        let url = format!(
+            "rediss://127.0.0.1:6380/0?tls_ca_file={}",
+            file.path().display()
+        );
+        let endpoint = RedisEndpoint::parse(&url).expect("parse");
+        let result = RedisPool::connect(endpoint, fast_config(1), &CancellationToken::new())
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(&result, Err(RedisTransportError::InvalidEndpoint(_))),
+            "expected InvalidEndpoint, got {result:?}"
+        );
+    }
+}
