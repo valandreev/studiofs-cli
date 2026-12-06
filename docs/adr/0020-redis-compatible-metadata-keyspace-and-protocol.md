@@ -1,0 +1,204 @@
+# Redis-Compatible Durable Metadata Keyspace and Transaction Protocol
+
+Status: Proposed for Review (SFS-1041). Builds on
+[ADR 0018](0018-version-identities-and-capability-model.md),
+[ADR 0019](0019-backend-neutral-shared-metadata-protocol.md),
+[shared-metadata-protocol.md](../architecture/shared-metadata-protocol.md)
+(SFS-1034), and the feasibility evidence in
+[redis-compatible-backend-feasibility.md](../architecture/redis-compatible-backend-feasibility.md)
+(SFS-1040). Detailed key schemas, binary/JSON encodings, server-side Lua
+function contracts, crash-recovery state machines, garbage-collection bounds,
+and sample workload sizing live in
+[redis-metadata-keyspace-protocol.md](../architecture/redis-metadata-keyspace-protocol.md).
+
+## Context
+
+StudioFS serves mounted foreground metadata operations from local `redb` and
+uses a shared metadata backend for volume bootstrap, dense ordered event-batch
+replication, monotonic allocators, server-clock leases, cross-client file
+locks, and fenced maintenance (ADR 0019). The 0.2.7 release introduces a
+Redis-compatible shared metadata backend alongside PostgreSQL.
+
+A common RESP wire protocol does not guarantee the atomicity, isolation,
+durability, or clock semantics StudioFS requires. The SFS-1040 feasibility
+spike (`run 20261206T013205Z-06857d`, 310 probe records) proved:
+
+- **Redis OSS >= 8.0.3 and Valkey >= 8.1.3** satisfy atomic, isolated,
+  crash-safe multi-key Lua publication when configured with
+  `appendonly yes`, `appendfsync always`, `no-appendfsync-on-rewrite no`, and
+  `maxmemory-policy noeviction`, verified at runtime by fail-closed
+  `noeviction` checks and a same-connection `WAITAOF 1 0` durability gate.
+- **Apache Kvrocks 2.12.1 is unsupported (NO-GO)** for the Lua-based
+  publication protocol: Lua mutations are neither crash-atomic (`R1.5e-crash`,
+  `R3.2`, `R2.3`) nor isolated from concurrent readers (`R3.3`), even with
+  `rocksdb.write_options.sync yes`, and Kvrocks lacks `WAITAOF` (`R4.7`) and
+  `SELECT` isolation (`R4.5`).
+- **Redis Cloud and Redis Cloud Flex are uncertified** until the compatibility
+  harness passes against a live account and both runtime fail-closed gates
+  hold.
+- Single-key 256 MiB checkpoints trigger `OOM` refusals (`R8.4`) or up to
+  141.7 ms stalls (`R8.2`) on Redis/Valkey, whereas 1 MiB chunked checkpoints
+  with pipeline depth 8 stay within 4.3–6.4 ms max PING stall and 356–357.4
+  MiB container RSS in a 700 MiB cgroup (`R8.4`).
+
+Before SFS-1043 (event publication/replay) or SFS-1042 (production transport)
+writes production metadata, the logical keyspace, atomic transaction protocol,
+versioning rules, and memory bounds must be specified and reviewed.
+
+## Decision
+
+### 1. Target server scope and standard common primitives only
+
+The Redis-compatible metadata protocol targets standalone **Redis OSS >= 8.0.3**
+and **Valkey >= 8.1.3** for v1, using only standard Redis OSS / Valkey
+primitives (`STRING`, `HASH`, `SET`, `ZSET`, `STREAM`, `FUNCTION LOAD`/
+`FCALL`, `PUBLISH`, `TIME`, `UNLINK`, `INFO`, `CONFIG GET`, and `WAITAOF`;
+core atomicity/durability/stream/lease primitives were validated in SFS-1040,
+and remaining standard commands such as `UNLINK`, `XREVRANGE`, and `ZSCORE`
+will be exercised in SFS-1042/SFS-1043 integration tests).
+
+- No Kvrocks-only commands or extensions are permitted.
+- `SharedBackendProfile::require(ServerSidePublicationFencing)` will fail
+  closed on Kvrocks (detected in SFS-1042 via `INFO server` reporting
+  `kvrocks_version`). Reopening Kvrocks requires a separate
+  `WATCH`/`MULTI`/`EXEC` crash-atomicity spike (feasibility §5.3).
+- Redis Cloud / Flex deployments fail closed unless both `noeviction`
+  (`CONFIG GET maxmemory-policy` or `INFO memory` `maxmemory_policy`) and
+  per-publication `WAITAOF 1 0` (`numlocal >= 1`) succeed.
+
+### 2. Tenant/volume namespace isolation with `{v:<vol_id>}` hash-tags and zero `KEYS *`
+
+Every key carries a deployment-configurable prefix `P` (default `sfs:v1`) and
+an explicit cluster hash-tag:
+
+- **Global directory and layout registry** share `{global}` (`P:{global}:*`):
+  layout component registry, monotonic volume ID counter, name/UUID indexes,
+  and volume set.
+- **All per-volume keys** share `{v:<vol_id>}` (`P:{v:<vol_id>}:*`): volume
+  metadata, `format_info`, `settings`, `crypto:keys`, `proto`/`proto:hist`,
+  `sess:*`, `counters`, `watermarks`, `events`, `receipts`, `trash:auth`
+  (`trash_entry_authority`), `acl` (`acl_rules`), serving checkpoints
+  (`chk:*`), Snapshot v2 catalog/reachability/leases (`snap:*`), payload GC
+  state (`gc:*`), and file locks (`locks`, `locks:exp`).
+- Co-locating every per-volume key under `{v:<vol_id>}` keeps every
+  single-volume `FCALL` script single-slot for future Redis Cluster
+  portability (volume create/destroy remain two-phase across `{global}` and
+  `{v:<vol_id>}`).
+- Every dynamic key family (`chk:blob:<gen>:<idx>` and
+  `snap:proofs:<snap_id>`) is tracked in explicit volume-local indexes
+  (`chk:index`, `chk:staging`, `chk:reap`, and `snap:cat`) so fenced,
+  resumable `destroy` reclaims all keys in bounded `UNLINK` batches without
+  ever calling `KEYS *` or full-DB `SCAN`.
+
+### 3. Explicit fail-closed layout versioning with no silent upgrades
+
+`P:{global}:layout` (`HASH`) stores the Redis-backend layout component
+registry (`redis_core`, `redis_client_sessions`, `redis_checkpoint_encodings`,
+`redis_event_publication_fence`, `redis_maintenance_fence`,
+`redis_payload_gc`, `redis_snapshot_v2`, and `redis_lua_library`), mirroring
+PostgreSQL's `studiofs_schema_components` under ADR 0018.
+
+- Clients validate every component and the loaded `studiofs_meta_v1` Lua
+  library version on connect and fail closed with typed reasons
+  (`SchemaComponentMissing`, `SchemaComponentOutdated`,
+  `SchemaComponentNewer`, `SchemaComponentUnknown`).
+- Layout components and the `studiofs_meta_v1` Lua library are never
+  upgraded or replaced silently on mount or write; they are installed and
+  advanced only via explicit `studiofs init`, `studiofs load`, or
+  `studiofs upgrade`.
+- Shared volume format (`SHARED_VOLUME_FORMAT = 7`), per-volume
+  `write_requirement` (`SHARED_WRITE_REQUIREMENT = 1`), `volume_protocol`,
+  and the 0.2.5+ minor-line client support window apply identically across
+  PostgreSQL and Redis-compatible backends.
+
+### 4. Atomic validate-before-write Lua functions (`FUNCTION LOAD` + `FCALL`)
+
+Coarse-grained atomic domain operations from ADR 0019 execute as server-side
+Lua functions in library `studiofs_meta_v1` via `FCALL` (persisted in AOF/RDB,
+avoiding `EVALSHA` `NOSCRIPT` churn after restarts; SFS-1040 `R1.7d`):
+
+- **Declare every accessed key in `KEYS`.** High-fan-out entities (sessions,
+  trash authority, receipts, ACL projection, inode references, reachability
+  intervals, file locks, GC uploads) live in fixed volume-scoped `HASH`/
+  `ZSET`/`STREAM` keys so every hot-path script declares a fixed `KEYS` list
+  (`<= 20` keys; 17 fixed keys for `sfs_publish_event_batch`).
+- **Validate all fences and read all required state before the first write.**
+  Because Redis/Valkey Lua does not roll back partial writes on runtime error
+  (`R1.4`), every function checks volume `state == "active"`, all SFS-1014
+  publication fences (format version, `write_requirement`, `publication_epoch`,
+  live server-`TIME` session lease + fencing token, idempotency receipt,
+  `PAYLOAD_PUBLICATION_FENCED` upload state, settings expiry revision, trash
+  CAS, receipt-removal guard, stream top ID, and reachability preconditions)
+  or SFS-1016 maintenance fences before issuing any mutating command. No error
+  path is permitted after the first write.
+- **Same-connection `WAITAOF 1 0` durability gate.** Every durable mutating
+  call is pipelined with `WAITAOF 1 0 <timeout_ms>` on the same connection
+  and accepted only when `numlocal >= 1` (`R4.10`). On a `duplicate` reply
+  that performed zero writes, the client issues a small idempotent `FCALL`
+  write on the same connection (touching its live session heartbeat or, if
+  closed, `sfs_touch_aof_barrier` writing a 1-byte `meta:aof_barrier` marker
+  under `state == "active"`) before `WAITAOF` so AOF ordering confirms the
+  original publication is on disk.
+- **Server `TIME` for all leases; never key TTL for correctness.** All lease
+  expirations compare against `redis.call('TIME')`. Redis key `EXPIRE`/
+  `PEXPIRE` is never used as a fencing or durability mechanism.
+
+### 5. Event stream with explicit `<version>-<seq>` IDs and ephemeral Pub/Sub
+
+- Durable event history lives in `P:{v:<vol_id>}:events` (`STREAM`) with
+  explicit IDs `<batch_version>-<seq_in_batch>` (`1`-based within each
+  batch) and per-batch identity `bid` (`<client_slot>:<slot_seq>`), driven by
+  the dense monotonic `version` counter in `P:{v:<vol_id>}:meta`.
+- Bounded ordered replay loops `XRANGE` calls without splitting a batch,
+  capped at 64 batches or 8 MiB per page, returning `RebootstrapRequired`
+  when `after < event_log_prune_floor` and `ReplayGap` on any missing version
+  above the floor.
+- Bounded maintenance-fenced pruning uses `XTRIM MINID <new_floor+1>-0` in
+  steps of at most 64 batches, bounded by
+  `min(checkpoint_version, min(snap:src_floor), min(snap:cuts))`.
+- Change notifications (`P:{v:<vol_id>}:ch:meta`, `P:{v:<vol_id>}:ch:lock`)
+  are strictly ephemeral hints published inside scripts via
+  `pcall(redis.call, 'PUBLISH', ...)` after durable writes succeed.
+  Notification failure is reported in the reply (`notify_failed`) without
+  failing publication (`R1.5e-notify-acl`), and every subscriber reconnect
+  triggers a mandatory replay poll (`R7.3`).
+
+### 6. Chunked multi-format serving checkpoints and O(batch) reachability
+
+- Serving checkpoints (`serving_checkpoint_encodings`, baseline format 4 /
+  schema 1 plus alternate encodings) are stored as immutable chunks of at
+  most **1 MiB** (`P:{v:<vol_id>}:chk:blob:<gen>:<idx>`) written via fenced
+  `FCALL sfs_put_checkpoint_chunk` (pipelined at depth 8), tracked per-index
+  in `chk:parts` and `chk:staging`, and switched atomically via `chk:index`
+  and `chk:active` under SFS-1014 publication fencing and `chk:lease`. Readers
+  pin active generations via server-`TIME` leases in `chk:readers` (with retry
+  on missing chunk); retired generations move atomically to `chk:reap` and are
+  reclaimed in bounded `UNLINK` batches (`<= 64` chunks per step).
+- Snapshot object reachability (`snapshot_object_reachability`) uses
+  incremental delta entries in `snap:iref` (`<ino>:<oid> -> 1`),
+  `snap:refcnt`, `snap:reach:open`, and `snap:reach:hist` so
+  `publish_event_batch` executes in **O(delta_objects_in_batch)** even for
+  multi-gigabyte files, and Janitor pin checks execute in **O(batch)** without
+  volume scans.
+
+## Consequences
+
+- **Implementation gate unlocked after review:** SFS-1042 (transport/probing)
+  and SFS-1043 (publication/replay) have an exact, unambiguous keyspace,
+  encoding, and script contract grounded in SFS-1040 evidence.
+- **No silent data loss or eviction:** `noeviction` verification on every
+  connection and poll cycle combined with per-publication `WAITAOF 1 0`
+  closes the runtime-reconfiguration gap found in `R4.10`
+  (`no-appendfsync-on-rewrite yes`), at ~0.02 ms median overhead.
+- **RAM-bounded operation with explicit ceilings:** Chunked 1 MiB checkpoints,
+  4 MiB publication caps, and 8 MiB / 64-batch replay pages keep peak server
+  memory bounded on 1 GiB VPS deployments (`700 MiB` cgroup, `maxmemory`
+  sized with process, overshoot, and AOF rewrite headroom), while explicitly
+  marking 512 MiB cgroups and `BGREWRITEAOF` COW spikes as requiring
+  measurement in SFS-1042/SFS-1050.
+- **Kvrocks deferred cleanly:** Because Kvrocks is rejected fail-closed at
+  connect time rather than partially supported, the protocol avoids
+  compromising atomic fencing or inventing unverified workarounds.
+- **Cross-backend migration path defined:** Every 0.2.3–0.2.6 durable entity
+  has an explicit Redis keyspace mapping aligned with the Dump v6 bump and
+  legacy Dump v5 read path planned in SFS-1165.

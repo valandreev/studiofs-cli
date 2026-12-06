@@ -1,0 +1,760 @@
+# Redis-Compatible Durable Metadata Keyspace and Transaction Protocol
+
+> **Status:** Proposed for Review (SFS-1041). See
+> [ADR 0020](../adr/0020-redis-compatible-metadata-keyspace-and-protocol.md) for
+> the architecture decision summary,
+> [shared-metadata-protocol.md](./shared-metadata-protocol.md) (ADR 0019) for
+> the backend-neutral port contracts, and
+> [redis-compatible-backend-feasibility.md](./redis-compatible-backend-feasibility.md)
+> (SFS-1040) for the underlying server-semantics evidence.
+>
+> **Execution gate:** SFS-1040 completed with a conditional **GO** for
+> **Redis OSS >= 8.0.3** and **Valkey >= 8.1.3** and a **NO-GO** for
+> **Apache Kvrocks 2.12.1**. SFS-1043 (production event publication/replay)
+> must not write production Redis metadata until review of this specification
+> is complete.
+
+---
+
+## 1. Scope, Supported Servers, and Validated Primitives
+
+### 1.1 Target servers and fail-closed admission
+
+Every requirement below is constrained to primitives proven in SFS-1040
+reference run `20261206T013205Z-06857d`
+([2026-12-06-full-run-summary.md](./redis-compat-evidence/2026-12-06-full-run-summary.md)):
+
+| Deployment | Status | Required configuration / admission gate |
+| --- | --- | --- |
+| Self-hosted **Redis OSS >= 8.0.3** (standalone v1) | **Supported** | `appendonly yes`, `appendfsync always`, `no-appendfsync-on-rewrite no`, `maxmemory-policy noeviction`, sized `maxmemory` + headroom, DB 0 or dedicated DB. Runtime fail-closed `noeviction` (every connection & poll cycle) + per-publication `WAITAOF 1 0`. |
+| Self-hosted **Valkey >= 8.1.3** (standalone v1) | **Supported** | Identical to Redis OSS >= 8.0.3. |
+| **Apache Kvrocks 2.12.1** | **Unsupported (NO-GO)** | Lua publication is neither crash-atomic (`R1.5e-crash`, `R3.2`, `R2.3`) nor isolated (`R3.3`) even with `rocksdb.write_options.sync yes`; `WAITAOF` is unsupported (`R4.7`); `SELECT` does not isolate (`R4.5`). Will be rejected fail-closed in SFS-1042 via `INFO server` (`kvrocks_version`) and `SharedBackendProfile::require(ServerSidePublicationFencing)`. |
+| **Redis Cloud / Redis Cloud Flex** | **Not certified** | Fails closed unless both `noeviction` (`CONFIG GET` or `INFO memory`) and same-connection `WAITAOF 1 0` (`numlocal >= 1`) succeed, and the SFS-1040 harness passes against a live account. Flex flash-tier memory behavior is unmeasured. |
+
+**ACL admission note (`R4.6`):** SFS-1040 `R4.6` proved that a restricted
+`app` ACL user denied `CONFIG GET` and `INFO` cannot verify `noeviction` even
+though `WAITAOF 1 0` succeeds. Therefore, the Redis/Valkey ACL user used by
+StudioFS read-write clients MUST be granted either `INFO memory` (minimum
+least-privilege permission; exact minimal ACL grant to be verified in
+SFS-1042) or `CONFIG GET maxmemory-policy`. If neither is readable,
+read-write mounts MUST fail closed.
+
+### 1.2 Permitted primitives
+
+Only standard Redis OSS / Valkey commands may be used (core atomicity,
+durability, stream, and lease primitives were directly validated in SFS-1040;
+standard collection/reclamation commands not individually probed in
+`tools/redis-compat` — `UNLINK`, `XREVRANGE`, `SREM`, `ZSCORE`, and
+`ZRANGEBYSCORE` — will be covered in SFS-1042/SFS-1043 integration tests):
+
+- **Data structures & scalar/collection ops:** `STRING` (`GET`, `SET`, `INCR`,
+  `EXISTS`), `HASH` (`HGET`, `HMGET`, `HGETALL`, `HSET`, `HDEL`, `HEXISTS`,
+  `HINCRBY`), `SET` (`SADD`, `SREM`, `SISMEMBER`, `SMEMBERS`), `ZSET`
+  (`ZADD`, `ZREM`, `ZSCORE`, `ZRANGE`, `ZRANGEBYSCORE`, `ZREMRANGEBYSCORE`),
+  `STREAM` (`XADD`, `XRANGE`, `XREVRANGE`, `XTRIM MINID`), and `TYPE`.
+- **Server-side scripting:** `FUNCTION LIST`, `FUNCTION LOAD` (with `REPLACE`
+  restricted exclusively to explicit `init`/`load`/`upgrade`), and `FCALL`
+  (library `studiofs_meta_v1`, persisted across restarts; `R1.7d`).
+- **Clocks, diagnostics & durability:** `TIME` (inside scripts for all
+  leases), `CONFIG GET`, `INFO`, and `WAITAOF 1 0 <timeout_ms>` (pipelined on
+  the same connection after every durable write; `R4.10`).
+- **Ephemeral notifications:** `PUBLISH` (inside scripts via
+  `pcall(redis.call, 'PUBLISH', ...)` only; `R1.5e-notify-acl`), `SUBSCRIBE` /
+  `UNSUBSCRIBE`.
+- **Reclamation:** `UNLINK` (async non-blocking key deletion).
+
+**Forbidden:**
+
+- Kvrocks-only commands or namespace extensions.
+- `KEYS *` or full-database `SCAN` in any normal, replay, prune, GC, or
+  `destroy` path.
+- Key expiry (`EXPIRE` / `PEXPIRE`) as a correctness, durability, or fencing
+  mechanism (`R4.3` proves keyspace counters include expired keys and TTL is
+  not a fencing primitive).
+- `MULTI`/`EXEC` without `WATCH` for atomic multi-key mutations (`R1.1`
+  proves runtime command errors inside `MULTI`/`EXEC` do not roll back).
+
+---
+
+## 2. Namespace Isolation, Hash-Tags, and Layout Versioning
+
+### 2.1 Prefix grammar and cluster hash-tag isolation
+
+Every key is prefixed by a deployment-configured namespace prefix `P`:
+
+- Default: `P = "sfs:v1"`.
+- Validation rule: non-empty ASCII (`[A-Za-z0-9:._-]`, length 1..=64), no
+  whitespace, no `{` or `}` characters (so the protocol controls the sole
+  cluster hash-tag).
+- Multi-tenant deployments on a shared Redis/Valkey instance isolate tenants
+  by assigning distinct prefixes `P` (or distinct DB indexes on servers where
+  `SELECT` isolation is verified; DB 0 is default).
+
+Every key contains exactly one hash-tag:
+
+1. **Global deployment keys:** `P:{global}:<suffix>` — all global directory
+   and layout-registry keys share `{global}`.
+2. **Volume-scoped keys:** `P:{v:<vol_id>}:<suffix>` — every key belonging to
+   volume `<vol_id>` (`i64 > 0`, decimal ASCII) shares `{v:<vol_id>}`.
+
+**Cluster scope note:** v1 targets standalone Redis OSS / Valkey (SFS-1040
+did not test Redis Cluster). Co-locating all per-volume keys under
+`{v:<vol_id>}` and declaring every key in `KEYS` keeps all single-volume
+`FCALL` scripts single-slot for future Redis Cluster portability (`R3.1`
+passes undeclared on standalone Redis/Valkey, so declared `KEYS` is enforced
+specifically for portability and auditability). Global volume `init` and
+`destroy` execute as explicit two-phase `{global}` + `{v:<vol_id>}` steps.
+
+### 2.2 Explicit layout component registry (no silent upgrades)
+
+`P:{global}:layout` (`HASH`) is the Redis-backend counterpart to PostgreSQL's
+`studiofs_schema_components` (ADR 0018, `crates/studiofs-meta/src/version.rs`).
+Each field maps a component name to `<version>:<sha256_hex_16>:<applied_at_unix_ms>`:
+
+| Component name | Initial version | Scope |
+| --- | --- | --- |
+| `redis_core` | `1` | Global directory, volume `meta`, `meta:aof_barrier`, `format_info`, `settings`, `crypto:keys`, `counters`, `events`, `receipts`, `receipts:ver`, `trash:auth`, `acl`, `locks`, `locks:exp` |
+| `redis_lua_library` | `1` | `studiofs_meta_v1` Redis Function library revision & checksum |
+| `redis_client_sessions` | `1` | `sess:data`, `sess:exp`, server-`TIME` session leases |
+| `redis_checkpoint_encodings` | `1` | Chunked multi-format `chk:*` manifests, active index, staging/parts/readers/reap indexes, and blobs |
+| `redis_event_publication_fence` | `1` | SFS-1014 `volume_protocol`, `publication_epoch`, and atomic Lua publication fence |
+| `redis_maintenance_fence` | `1` | SFS-1016 maintenance capability/epoch fence for GC, prune, and snapshot cleanup |
+| `redis_payload_gc` | `1` | Upload ledger (`gc:uploads`), GC candidates (`gc:cand`), deletion fences (`gc:fences`), `watermarks`, `gc:lock`, `gc:sweep`, `gc:reconcile_cur`, `gc:frags` |
+| `redis_snapshot_v2` | `1` | Snapshot catalog, cuts, source floors, O(batch) reachability, jobs, cleanup, mount leases, artifacts/attempts/proofs, policies |
+
+**Fail-closed rules (no silent layout or script upgrades):**
+
+- On every connect / bootstrap, the client reads `HGETALL P:{global}:layout`
+  and `FUNCTION LIST LIBRARYNAME studiofs_meta_v1`:
+  - Missing required component or missing `studiofs_meta_v1` library ->
+    `SchemaComponentMissing` (refuse mount; provisioning required).
+  - `found < min_supported` -> `SchemaComponentOutdated` (refuse mount;
+    explicit `studiofs upgrade` required).
+  - `found > current` -> `SchemaComponentNewer` (refuse mount; binary
+    upgrade required).
+  - Unrecognized component in `P:{global}:layout` -> `SchemaComponentUnknown`
+    (fail closed).
+- **No silent upgrades on mount:** Mounting, reading, or writing NEVER mutates
+  `P:{global}:layout`, NEVER runs `FUNCTION LOAD REPLACE`, and NEVER upgrades
+  `metadata_format_version`. Only explicit `studiofs init`, `studiofs load`,
+  or `studiofs upgrade` may install or advance layout components and the
+  `studiofs_meta_v1` function library.
+- **0.2.5+ client support window:** Per
+  [persisted-format-compatibility.md](../persisted-format-compatibility.md),
+  `SHARED_VOLUME_FORMAT = 7`, `SHARED_WRITE_REQUIREMENT = 1`,
+  `EVENT_CODEC_WIRE`, and `BASELINE_SERVING_CHECKPOINT_FORMAT = 4` /
+  `BASELINE_SERVING_CHECKPOINT_SCHEMA = 1` are shared identically with
+  PostgreSQL.
+
+### 2.3 Fenced, resumable `destroy` without `KEYS *`
+
+A volume has **52 fixed static keys** (enumerated explicitly below) plus
+exactly **two dynamic key families**:
+
+1. **Checkpoint chunk blobs:** `P:{v:<id>}:chk:blob:<gen>:<idx>` — every
+   live, in-flight, or pending-reap `(gen, chunk_count)` is tracked in
+   `chk:index`, `chk:staging`, and `chk:reap`.
+2. **Snapshot payload proof hashes:** `P:{v:<id>}:snap:proofs:<snap_id>` —
+   every snapshot ID is tracked in `snap:cat`.
+
+To destroy volume `<id>` safely without `KEYS *` or `SCAN`, with full crash
+resumability:
+
+1. **Fence volume (`FCALL sfs_begin_destroy` + `WAITAOF 1 0`):** Atomically
+   verifies no live `client_sessions` (`lease_expires_at_ms > now_ms`, unless
+   `--force`) and sets `meta.state = "destroying"`. Because **every**
+   mutating function in `studiofs_meta_v1` checks `meta.state == "active"`,
+   no concurrent writer, session, lock, allocator, checkpoint, or Janitor can
+   recreate keys after this point. Global indexes (`vol:names`, `vol:uuids`,
+   `vols`) remain intact until step 5 so a crashed destroy can be resumed by
+   name or ID.
+2. **Reclaim checkpoint chunks:** Enumerate all `(gen, chunk_count)` from
+   `chk:index`, `chk:staging`, and `chk:reap`; `UNLINK` chunk keys
+   `P:{v:<id>}:chk:blob:<gen>:<idx>` in bounded batches of **<= 64 keys** per
+   command.
+3. **Reclaim snapshot proofs:** Enumerate all `snap_id` from `snap:cat`;
+   `UNLINK` `P:{v:<id>}:snap:proofs:<snap_id>` in bounded batches of
+   **<= 64 keys**.
+4. **Reclaim all 51 non-`meta` static keys explicitly (no wildcards):**
+   `UNLINK` the explicit list:
+   `format_info`, `settings`, `crypto:keys`, `proto`, `proto:hist`,
+   `meta:aof_barrier`, `sess:data`, `sess:exp`, `counters`, `watermarks`,
+   `events`, `receipts`, `receipts:ver`, `trash:auth`, `acl`,
+   `chk:lease`, `chk:index`, `chk:active`, `chk:staging`, `chk:parts`,
+   `chk:readers`, `chk:reap`,
+   `snap:cat`, `snap:cuts`, `snap:src`, `snap:src_floor`, `snap:iref`,
+   `snap:refcnt`, `snap:reach:open`, `snap:reach:hist`, `snap:reach:batches`,
+   `snap:reach:init`, `snap:jobs`, `snap:jobs:q`, `snap:cleanup`,
+   `snap:cleanup:q`, `snap:mounts`, `snap:mounts:exp`, `snap:art`,
+   `snap:art:att`, `snap:policy`, `snap:policy:slots`,
+   `gc:lock`, `gc:uploads`, `gc:cand`, `gc:fences`, `gc:sweep`,
+   `gc:reconcile_cur`, `gc:frags`, `locks`, `locks:exp`
+   *(51 static non-`meta` keys; issued in one `UNLINK` call <= 64 keys).*
+5. **Finalize volume removal:** `UNLINK P:{v:<id>}:meta`, then remove `<id>`
+   from `P:{global}:vol:names`, `P:{global}:vol:uuids`, and `P:{global}:vols`,
+   followed by `WAITAOF 1 0 <timeout_ms>`.
+
+---
+
+## 3. Complete Keyspace Registry and Encodings (0.2.3–0.2.6 Baseline)
+
+**Numeric precision invariant:** Redis Lua represents numbers as IEEE-754
+`double` (exact integer range `0 .. 2^53 - 1 = 9,007,199,254,740,991`).
+Monotonic counters (`version`, `policy_epoch`, `fencing_token`, `generation`,
+`revision`, Unix ms timestamps) are well within `2^53 - 1` and are validated
+`< 2^53` before arithmetic. 64-bit `object_id` (`(namespace << 39) | counter`)
+and `ino` values are always handled as opaque decimal strings inside Lua
+(never converted to Lua `double`).
+
+### 3.1 Global keys (`P:{global}:*`)
+
+| Key | Type | Encoding / Fields | Invariants |
+| --- | --- | --- | --- |
+| `P:{global}:layout` | `HASH` | `<component> -> "<ver>:<sha16>:<applied_ms>"` | Fail-closed check on connect; no silent upgrades. |
+| `P:{global}:vol:next_id` | `STRING` | Decimal `i64` (`>= 1`) | Monotonic `INCR`; volume IDs never reused. |
+| `P:{global}:vol:names` | `HASH` | `<vol_name> -> "<vol_id>"` | Unique volume name constraint. |
+| `P:{global}:vol:uuids` | `HASH` | `<vol_uuid_str> -> "<vol_id>"` | Unique volume UUID constraint. |
+| `P:{global}:vols` | `SET` | Members: `"<vol_id>"` | Authoritative volume membership set. |
+
+### 3.2 Volume-scoped keys (`P:{v:<id>}:*`)
+
+#### A. Volume identity, settings, and cryptographic metadata
+
+| Key | Type | PG Equivalent | Fields / Value Encoding | Invariants & Notes |
+| --- | --- | --- | --- | --- |
+| `P:{v:<id>}:meta` | `HASH` | `volumes` + `metadata_state` | `volume_id`, `name`, `uuid`, `state` (`"active"` \| `"destroying"`), `metadata_format_version` (`7`), `write_requirement` (`1`), `publication_epoch` (u64, mirrors `proto.policy_epoch`, default `0`), `version` (u64 dense head, starts `0`), `checkpoint_version`, `checkpoint_generation`, `checkpoint_publication_state` (`"pending"` \| `"published"`), `checkpoint_sha256` (32B raw), `checkpoint_total_event_bytes`, `event_log_prune_floor`, `event_log_pruned_rows`, `total_event_payload_bytes`, `active_crypto_key_id`, `encryption_format_version`, `created_at_ms` | `checkpoint_version <= version`; `event_log_prune_floor <= checkpoint_version`; `version` advances densely by `+1` per batch; `event_log_prune_floor` never regresses. |
+| `P:{v:<id>}:format_info` | `STRING` | `metadata_state.format_info` | Raw UTF-8 JSON bytes of `FormatInfo` | Contains S3 credentials; **never logged or formatted in `Debug`**. |
+| `P:{v:<id>}:settings` | `HASH` | `metadata_state.volume_settings` | `revision` (u64, starts `0`), `payload` (raw UTF-8 JSON of `VolumeSettings`, zstd level 1..=19), `updated_at_ms` | Updated via CAS on `revision`; matches `SetVolumeSettings` tags 19–21 and `umeta` `trash_days`. |
+| `P:{v:<id>}:crypto:keys` | `HASH` | `volume_crypto_keys` | `<key_id_dec> -> JSON {"algorithm", "key_material_b64", "state": "active"}` | Written on `init`/`load`; `key_material` always redacted in `Debug`/CLI output. |
+| `P:{v:<id>}:meta:aof_barrier` | `STRING` | — (Redis-only) | 1-byte marker (`"1"`) | Fallback idempotent write target before `WAITAOF 1 0` on a `duplicate` reply when the caller has no live session. |
+
+**At-rest credential & key-material handling:** Consistent with PostgreSQL
+(`pg_engine/schema.rs`), `format_info` (S3 credentials) and `crypto:keys`
+(active volume key material) are stored inside the shared metadata store and
+persisted in Redis/Valkey AOF/RDB files. Operators MUST protect the link with
+TLS (`rediss://`, per [transport-encryption-contract.md](../transport-encryption-contract.md)),
+restrict AOF/RDB directories to mode `0600` on encrypted host volumes, and
+treat Redis/Valkey ACL access as equivalent to PostgreSQL metadata DB access.
+Payload-data encryption-at-rest remains at the S3 boundary per
+[encryption-at-rest-contract.md](../encryption-at-rest-contract.md).
+
+#### B. Volume protocol and policy history (SFS-1014 / SFS-1016)
+
+| Key | Type | PG Equivalent | Fields / Value Encoding | Invariants & Notes |
+| --- | --- | --- | --- | --- |
+| `P:{v:<id>}:proto` | `HASH` | `volume_protocol` | `policy_epoch` (`>= 1`), `write_requirement` (u16), `requirements_json`, `updated_by`, `updated_at_ms` | Absent pre-policy (`read_volume_protocol` returns `None`). Mirrors `meta.publication_epoch` & `meta.write_requirement` atomically. |
+| `P:{v:<id>}:proto:hist` | `HASH` | `volume_protocol_history` | `<policy_epoch_dec> -> JSON {"write_requirement", "requirements", "changed_by", "changed_at_ms"}` | Append-only audit log of cutovers. |
+
+#### C. Client sessions and leases
+
+| Key | Type | PG Equivalent | Fields / Value Encoding | Invariants & Notes |
+| --- | --- | --- | --- | --- |
+| `P:{v:<id>}:sess:data` | `HASH` | `client_sessions` | `<session_uuid> -> JSON {"owner", "build", "capabilities", "policy_epoch", "fencing_token", "heartbeat_at_ms", "lease_expires_at_ms", "active"}` | Server `TIME` lease-expiry field (no key `EXPIRE`). Default lease duration 60 s, heartbeat 15 s, inactive retention 86,400 s. `fencing_token` (`>= 1`) increments on reacquire/close. |
+| `P:{v:<id>}:sess:exp` | `ZSET` | `client_sessions` expiry index | Score: `lease_expires_at_ms`; Member: `<session_uuid>` | Bounded O(log N + K) `prune_expired_sessions` (`<= 128`) and bounded active-session lookup in cutover. |
+
+#### D. Monotonic counters and payload upload watermarks
+
+| Key | Type | PG Equivalent | Fields / Value Encoding | Invariants & Notes |
+| --- | --- | --- | --- | --- |
+| `P:{v:<id>}:counters` | `HASH` | `counters` | `next_client_slot` (i64 >= 1), `next_allocator_namespace` (i64 >= 1) | Atomic `HINCRBY`; never decremented or reused. |
+| `P:{v:<id>}:watermarks` | `HASH` | `snapshot_payload_upload_watermarks` | `<payload_namespace_dec> -> "<acked_through_u64>"` (`<= 2^39`) | Monotonic `max(old, new)` only; **never regresses, never deleted**. |
+
+#### E. Event log, idempotency receipts, trash authority, and ACL projection
+
+| Key | Type | PG Equivalent | Fields / Value Encoding | Invariants & Notes |
+| --- | --- | --- | --- | --- |
+| `P:{v:<id>}:events` | `STREAM` | `event_log` | Explicit ID: `<batch_version>-<seq_in_batch>` (`1`-based). Fields: `bv` (batch_version), `bid` (`<client_slot>:<slot_seq>`), `et` (u16 `event_type`), `ep` (raw binary `event_payload`, opaque to older clients), `cid` (`client_id`), `cts` (`client_timestamp_ms`), `len` (byte len) | Dense `batch_version`; strict monotonicity enforced by `XADD` (`R7.7b`). `bid` enables exact self-batch matching on ordinary-batch crash recovery. |
+| `P:{v:<id>}:receipts` | `HASH` | `trash_publication_receipts` | `<32B raw retained_publication_digest> -> "<first_bv>:<last_bv>:<count>"` | Checked before any write. Duplicate returns full `(first_bv, last_bv, count)` with `deduplicated = true` and zero writes. |
+| `P:{v:<id>}:receipts:ver` | `ZSET` | — | Score: `last_bv`; Member: `<32B raw digest>` | Enables bounded pruning of expired receipts once below `event_log_prune_floor` and outside active trash authority. |
+| `P:{v:<id>}:trash:auth` | `HASH` | `trash_entry_authority` | `<receipt_id_dec> -> <opaque binary RetainedEntry record>` (`receipt_id > 1`) | Single-winner CAS: `Retained (rev 0) -> Restored \| PurgeRequested (rev 1)`. Receipt removal refused (`RETAINED_RECEIPT_REMOVAL`). Finalized orphans pruned in bounded batches (`ORPHAN_FINALIZE_BATCH = 1024`). |
+| `P:{v:<id>}:acl` | `HASH` | `acl_rules` | `<ino_dec>:<principal_utf8> -> "<access_level_u8>:<updated_at_ms>"` | Co-committed atomically on `SetAclRule`/`RemoveAclRule` for SFS-1043 & Dump v6 parity. Foreground reads use local `redb`. |
+
+#### F. Multi-format chunked serving checkpoints (`serving_checkpoint_encodings`)
+
+| Key | Type | PG Equivalent | Fields / Value Encoding | Invariants & Notes |
+| --- | --- | --- | --- | --- |
+| `P:{v:<id>}:chk:lease` | `HASH` | `bootstrap_checkpoint_leases` | `owner`, `fencing_token` (monotonic u64), `expires_at_ms` (server `TIME` lease-expiry field, no key `EXPIRE`) | Single-flight checkpoint publisher exclusion (default lease 300 s). Renewing `chk:lease` also extends the owner's `chk:staging` score. |
+| `P:{v:<id>}:chk:index` | `HASH` | `serving_checkpoint_encodings` | `<fmt>:<schema>:<version> -> JSON {"format", "schema", "version", "generation", "total_bytes", "chunk_size", "chunk_count", "sha256_hex", "published_at_ms"}` | Baseline `4:1:<ver>` is the prune anchor; alternate encodings (e.g., `5:1:<ver>` `SFS-CHK`) coexist. |
+| `P:{v:<id>}:chk:active` | `HASH` | — | `<fmt>:<schema> -> "<newest_version_dec>"` | O(1) compatible checkpoint selection (`min_fmt..=max_fmt`, preferring newer encoding on tie). |
+| `P:{v:<id>}:chk:staging` | `ZSET` | — | Score: `expires_at_ms`; Member: `"<gen>:<chunk_count>"` | Tracks in-flight chunk uploads. Must still be present at `sfs_publish_checkpoint`. |
+| `P:{v:<id>}:chk:parts` | `HASH` | — | `"<gen>:<idx>" -> "<byte_len_dec>"` | Written atomically inside `sfs_put_checkpoint_chunk` alongside each `chk:blob:<gen>:<idx>` `SET` (idempotent per-index record, never an increment counter); `sfs_publish_checkpoint` verifies every index `0..chunk_count-1` is present without accessing undeclared `chk:blob:*` keys. |
+| `P:{v:<id>}:chk:readers` | `ZSET` | — | Score: `expires_at_ms` (server `TIME`); Member: `"<gen>:<reader_uuid>"` | Short server-`TIME` reader pin (default 60 s) preventing `chk:reap` from unlinking chunks mid-download. |
+| `P:{v:<id>}:chk:reap` | `ZSET` | — | Score: `retired_at_ms`; Member: `"<gen>:<chunk_count>"` | Durable reclamation queue populated atomically inside `sfs_prune_superseded_checkpoints` and staging reaper so a crash before `UNLINK` never leaks chunks. |
+| `P:{v:<id>}:chk:blob:<gen>:<idx>` | `STRING` | `metadata_state.snapshot` / `serving_checkpoint_encodings.snapshot` | Raw binary chunk (`0 <= idx < chunk_count`, `<= 1 MiB`) | Immutable once written; pipeline depth `<= 8` (`R8.4`). |
+
+#### G. Snapshot v2 catalog, O(batch) reachability, leases, and policies
+
+| Key | Type | PG Equivalent | Fields / Value Encoding | Invariants & Notes |
+| --- | --- | --- | --- | --- |
+| `P:{v:<id>}:snap:cat` | `HASH` | `snapshot_catalog` | `<snapshot_id> -> JSON SnapshotCatalogEntry` | Lifecycle ∈ `{creating, ready, failed, deleting, deleted}`. |
+| `P:{v:<id>}:snap:cuts` | `ZSET` | — | Score: `cut_version`; Member: `<snapshot_id>` | All non-`deleted` snapshots; O(1) `min(cut_version)` and pin checks. |
+| `P:{v:<id>}:snap:src` | `HASH` | `snapshot_source_checkpoints` | `<snapshot_id> -> JSON SnapshotSourceDescriptor` | Checkpoint + event range for reconstruction. |
+| `P:{v:<id>}:snap:src_floor` | `ZSET` | — | Score: `min_retained_version`; Member: `<snapshot_id>` | Atomically written with `snap:cuts` in `sfs_snap_capture_cut`; protects snapshot-retained events from pruning. |
+| `P:{v:<id>}:snap:iref` | `HASH` | `snapshot_current_references` | `<ino_dec>:<object_id_dec> -> "1"` | Incremental per-reference presence map: `publish_event_batch` applies only `(added, removed)` deltas in **O(delta_objects_in_batch)** even for multi-GiB files. |
+| `P:{v:<id>}:snap:refcnt` | `HASH` | — | `<object_id_dec> -> "<u32 refcount>"` | `0 -> 1` opens reachability interval; `1 -> 0` closes interval and enqueues GC candidate. |
+| `P:{v:<id>}:snap:reach:open` | `HASH` | `snapshot_object_reachability` (`end_version IS NULL`) | `<object_id_dec> -> "<start_version_dec>"` | Enforces unique open interval per `(vol, object_id)` in O(1). |
+| `P:{v:<id>}:snap:reach:hist` | `HASH` | `snapshot_object_reachability` (closed) | `<object_id_dec> -> <packed little-endian (start_u64, end_u64)[] pairs>` | Janitor inspects `K` candidates via two `HMGET` calls (`snap:reach:open` + `snap:reach:hist`) in **O(K)** without volume scans. Compacted when objects are deleted and unpinned by any active snapshot cut. |
+| `P:{v:<id>}:snap:reach:batches` | `ZSET` | `snapshot_reachability_batches` | Score: `batch_version` (u64); Member: `"<batch_version_dec>"` | Per-batch idempotency guard; pruned in bounded O(log N + 64) steps alongside `event_log_prune_floor`. |
+| `P:{v:<id>}:snap:reach:init` | `HASH` | `snapshot_reachability_bootstrap` | `initialized_version`, `initialized_at_ms`, `state` | Reachability initialization marker. |
+| `P:{v:<id>}:snap:jobs` / `snap:jobs:q` | `HASH` / `ZSET` | `snapshot_creation_jobs` | Job state + server-`TIME` lease / score `next_run_ms` | O(log N) next-claimable job selection. |
+| `P:{v:<id>}:snap:cleanup` / `snap:cleanup:q` | `HASH` / `ZSET` | `snapshot_cleanup_leases` | Maintenance-fenced cleanup lease / score `requested_at_ms` | Excluded while any active `snap:mounts` lease exists. |
+| `P:{v:<id>}:snap:mounts` / `snap:mounts:exp` | `HASH` / `ZSET` | `snapshot_mount_leases` | Mount lease record / score `expires_at_ms` | Server-`TIME` lease; admits only `ready` unexpired snapshots. |
+| `P:{v:<id>}:snap:art` / `snap:art:att` | `HASH` / `HASH` | `snapshot_artifacts` / `snapshot_artifact_attempts` | Published artifact descriptor / in-flight attempt records | Tracked per `snapshot_id`. |
+| `P:{v:<id>}:snap:proofs:<snap_id>` | `HASH` | `snapshot_artifact_payload_proofs` | `<object_id_dec>:<byte_offset_dec> -> JSON SnapshotPayloadProof` | Written via fenced `FCALL sfs_put_snapshot_proofs` (checking `meta.state == "active"`, `snap:cat`, and live `snap:jobs` lease); reclaimed via `UNLINK` on snapshot delete or volume destroy. |
+| `P:{v:<id>}:snap:policy` / `snap:policy:slots` | `HASH` / `HASH` | `snapshot_policies` / `snapshot_policy_slots` | Generation-CAS policy + evaluator lease / daily slot map | Server-`TIME` evaluator lease. |
+
+#### H. Payload GC, upload ledger, Janitor lock, and file locks
+
+| Key | Type | PG Equivalent | Fields / Value Encoding | Invariants & Notes |
+| --- | --- | --- | --- | --- |
+| `P:{v:<id>}:gc:lock` | `HASH` | `pg_janitor_lock_key` | `owner`, `fencing_token` (monotonic u64), `expires_at_ms` (server `TIME` lease-expiry field, no key `EXPIRE`) | `SharedJanitorLockPort` renewable exclusion (default lease 60 s, renew 15 s). |
+| `P:{v:<id>}:gc:uploads` | `HASH` | `snapshot_payload_upload_objects` | `<object_id_dec> -> JSON {"state", "reconcile_owner", "lease_expires_at_ms", "reconcile_fence", "updated_at_ms"}` | `delete_pending`/`deleted` are terminal; `sfs_publish_event_batch` rejects references with `PAYLOAD_PUBLICATION_FENCED`. |
+| `P:{v:<id>}:gc:cand` | `ZSET` | `snapshot_payload_gc_candidates` | Score: `eligible_at_ms`; Member: `<object_id_dec>` | O(log N + K) paged GC candidates (`MAX_JANITOR_ELIGIBILITY_BATCH = 1000`). |
+| `P:{v:<id>}:gc:fences` | `ZSET` | — | Score: `deleted_at_ms`; Member: `<object_id_dec>` | Terminal deletion fences eligible for bounded pruning (`JANITOR_DELETION_FENCE_PRUNE_BATCH_ROWS = 1024`). |
+| `P:{v:<id>}:gc:sweep` | `HASH` | `snapshot_payload_sweep_checkpoints` | `<scope_name> -> JSON JanitorSweepCheckpoint` | Resumable Janitor sweep cursor. |
+| `P:{v:<id>}:gc:reconcile_cur` | `HASH` | `snapshot_payload_reconcile_cursors` | `<cursor_name> -> JSON cursor` | Resumable upload-reconciliation cursor. |
+| `P:{v:<id>}:gc:frags` | `HASH` | `snapshot_payload_upload_fragments` | `<object_id_dec>:<frag_id> -> JSON UploadedFragmentEntry` | Uploaded fragment reconciliation ledger. |
+| `P:{v:<id>}:locks` | `HASH` | `file_lock_leases` | `<ino_dec> -> JSON {"kind", "exclusive_owner", "shared_owners", "generation", "expires_at_ms"}` | `SharedFileLockPort`; monotonic `generation`; server-`TIME` expiry. |
+| `P:{v:<id>}:locks:exp` | `ZSET` | — | Score: `expires_at_ms`; Member: `<ino_dec>` | Bounded cleanup of expired file locks (`<= 128`). |
+
+#### I. Ephemeral Pub/Sub channels (never durable source of truth)
+
+| Channel | Payload | Producer / Consumer contract |
+| --- | --- | --- |
+| `P:{v:<id>}:ch:meta` | Compact hint `{"v": <head_version>, "e": <epoch>}` | Published via `pcall(redis.call, 'PUBLISH', ...)` at end of `sfs_publish_event_batch`, `sfs_cas_volume_settings`, `sfs_execute_feature_cutover`. |
+| `P:{v:<id>}:ch:lock` | Compact hint `{"ino": <ino>, "gen": <generation>}` | Published via `pcall(redis.call, 'PUBLISH', ...)` at end of `sfs_acquire_file_lock` / `sfs_release_file_lock`. |
+
+---
+
+## 4. Atomic Transaction Protocol (`studiofs_meta_v1` Lua Library)
+
+### 4.1 Core execution invariants
+
+1. **Library persistence & no silent replacement:** All server-side mutations
+   live in Redis Function library `studiofs_meta_v1` (persisted in AOF/RDB;
+   `R1.7d`). Mount/connect validates `redis_lua_library` in `P:{global}:layout`
+   against `FUNCTION LIST LIBRARYNAME studiofs_meta_v1` and fails closed on
+   mismatch. Only `init`/`load`/`upgrade` executes `FUNCTION LOAD REPLACE`.
+2. **Declared keys only (`<= 20` fixed keys per script):** Every key read or
+   written by a function MUST be passed in `KEYS`.
+3. **Strict validate-before-write (Phase 1 / Phase 2):** Because Redis/Valkey
+   Lua does not roll back partial writes on runtime error (`R1.4`):
+   - **Phase 1 (Read & Validate):** Read server `TIME`, check
+     `meta.state == "active"`, read and decode EVERY required field, check
+     every fence, CAS precondition, nil-absence guard, and stream-top bound.
+     Return a structured refusal immediately with **zero writes**.
+   - **Phase 2 (Commit):** Execute ONLY infallible deterministic writes using
+     values already validated in Phase 1, followed by non-fatal
+     `pcall(redis.call, 'PUBLISH', ...)`. No error path or unchecked read is
+     permitted after the first write.
+4. **Same-connection `WAITAOF 1 0` durability gate:** Every durable mutating
+   `FCALL` is pipelined on the **same TCP connection** with
+   `WAITAOF 1 0 <timeout_ms>` and accepted ONLY when `numlocal >= 1`
+   (`R4.10`).
+   - **Duplicate-reply `WAITAOF` rule:** Because a `duplicate` reply performs
+     zero writes on this connection, the client MUST issue one small
+     idempotent `FCALL` write on the same connection — updating
+     `heartbeat_at_ms` on its live session via `sfs_renew_session`, or if its
+     session is closed, `FCALL sfs_touch_aof_barrier` (which verifies
+     `meta.state == "active"` before writing `meta:aof_barrier = "1"`) —
+     followed by `WAITAOF 1 0 <timeout_ms>`. AOF execution order guarantees
+     the earlier publication is on disk once the later write is fsynced.
+5. **Server clock only:** `now_ms = sec * 1000 + math.floor(usec / 1000)`
+   from `redis.call('TIME')`.
+
+### 4.2 `sfs_publish_event_batch` (SFS-1014 + SFS-1043)
+
+**Declared `KEYS` (17 fixed keys, all `{v:<id>}`):**
+1. `meta` · 2. `proto` · 3. `sess:data` · 4. `receipts` · 5. `receipts:ver` ·
+6. `settings` · 7. `trash:auth` · 8. `acl` · 9. `events` · 10. `snap:iref` ·
+11. `snap:refcnt` · 12. `snap:reach:open` · 13. `snap:reach:hist` ·
+14. `snap:reach:batches` · 15. `gc:uploads` · 16. `gc:cand` · 17. `watermarks`.
+
+*(Note: SFS-1040 `R1.5e` validated a 14-key publication script; SFS-1043 must
+benchmark and verify this exact 17-key script.)*
+
+**Phase 1 — Pre-write validation & reads (zero writes on any failure):**
+
+1. **Volume existence, state & key-type sanity:** `meta` exists and
+   `meta.state == "active"`. Verify key types for all Phase 2 target keys
+   (`acl`, `receipts:ver`, `snap:reach:batches`, `gc:cand`) are absent or
+   match their schema type so Phase 2 cannot hit `WRONGTYPE`.
+2. **Format version (SFS-1014 #1):** `tonumber(meta.metadata_format_version) == 7` (else `PublicationFenceReason::FormatMismatch { expected: 7, found }`).
+3. **Write requirement (SFS-1014 #2):** `tonumber(meta.write_requirement) <= caller_write_requirement` (else `PublicationFenceReason::WriteRequirementNewer { found, supported }`).
+4. **Policy epoch (SFS-1014 #3):** `tonumber(meta.publication_epoch) == caller_policy_epoch` (else `PublicationFenceReason::PolicyEpochStale { expected, found }`).
+5. **Live session lease & fencing token (SFS-1014 #4):** `sess:data[caller_session_id]` exists, `active == true`, `owner == caller_owner`, `policy_epoch == caller_policy_epoch`, `fencing_token == caller_fencing_token`, `lease_expires_at_ms > now_ms` (else `PublicationFenceReason::SessionFenceLost`).
+6. **Idempotency receipt check:** If `retained_publication_digest` is non-empty and `HGET receipts <digest>` returns `"<first_bv>:<last_bv>:<count>"`, return immediately: `{status = "duplicate", deduplicated = true, first_version = first_bv, last_version = last_bv, count = count, notify_failed = false}` (**0 writes**). *(Note: runs after fencing; a retry after session close or epoch change receives `PublicationFenceReason::SessionFenceLost` or `PolicyEpochStale` and must reacquire a session before retrying.)*
+7. **Batch byte-size & stream-top guards:** Reject requests exceeding
+   `MAX_PUBLISH_BATCH_BYTES` (4 MiB, bounding Lua `ARGV` and `maxmemory`
+   overshoot; no artificial event-count cap is enforced on the server so
+   unsplit child-purge groups and large PG-compatible batches always succeed).
+   Read stream top via `XREVRANGE events + - COUNT 1` and verify its version
+   prefix is `<= tonumber(meta.version)` so `XADD` with `<base_ver + 1>-1`
+   cannot fail.
+8. **Payload upload deletion fence (SFS-1014 #6):** For every `object_id`
+   referenced by `object_lifetime_changes` across the request's batches, read
+   `gc:uploads[oid]`; reject `delete_pending` or `deleted` with
+   `PublicationFenceReason::PayloadObjectFenced` (`PAYLOAD_PUBLICATION_FENCED`).
+9. **Per-batch reachability & watermark pre-reads (preventing Phase 2 errors
+   and preserving unique open intervals):**
+   - Simulate `object_lifetime_changes` sequentially per batch `i = 0..batch_count-1`
+     (in-memory Lua table overlay over `snap:iref`, `snap:refcnt`,
+     `snap:reach:open`, `snap:reach:hist`):
+     - For each `(ino, oid)` in batch `i`'s `added`: read `HEXISTS snap:iref <ino>:<oid>`
+       (if already present in overlay, treat as idempotent no-op; if `refcnt`
+       transitions `0 -> 1`, verify `HEXISTS snap:reach:open <oid> == 0` —
+       reject with zero writes if an open interval already exists).
+     - For each `(ino, oid)` in batch `i`'s `removed`: read `HEXISTS snap:iref <ino>:<oid>`
+       (if absent in overlay, reject/no-op per contract; if `refcnt`
+       transitions `1 -> 0`, verify `refcnt >= 1` and `snap:reach:open[oid]`
+       is non-nil, caching `start_ver` and `snap:reach:hist[oid]`).
+   - If `payload_upload_watermark` is present, read `watermarks[ns]` (default
+     `0` if absent).
+10. **Settings expiry revision & trash authority CAS (SFS-1014 #7):**
+    - For `PurgeRequested(Expired)`, verify `tonumber(settings.revision) == expected_settings_revision` (`PublicationFenceReason::RetainedAuthorityRejected` / `RETAINED_STALE_EXPIRY`).
+    - Verify every `trash:auth` transition (`absent -> Retained(rev 0)` or
+      `Retained(rev 0) -> Restored | PurgeRequested(rev 1)`) and refuse
+      removal of any published receipt (`RETAINED_RECEIPT_REMOVAL`).
+    - Unsplit child-purge groups (`SetXattr(RETAINED_RECEIPT_XATTR)` +
+      child-purge events) arrive in one `publish_event_batch` request.
+
+**Phase 2 — Atomic commit (infallible, uses only pre-validated locals):**
+
+1. `last_bv = HINCRBY meta version batch_count`; `first_bv = last_bv - batch_count + 1`.
+2. Append every event: `XADD events <bv>-<seq> bv <bv> bid <bid> et <et> ep <ep> cid <cid> cts <cts> len <len>`.
+   `HINCRBY meta total_event_payload_bytes <batch_payload_bytes>`.
+3. If `retained_publication_digest` is present:
+   `HSET receipts <digest> "<first_bv>:<last_bv>:<batch_count>"` and
+   `ZADD receipts:ver <last_bv> <digest>`.
+4. Apply validated `trash:auth` upserts and `acl` (`HSET`/`HDEL`) ops.
+5. For each batch `bv = first_bv .. last_bv`, apply its pre-validated
+   `object_lifetime_changes` (guarded by `ZADD snap:reach:batches NX <bv> <bv> == 1`;
+   if `0`, skip idempotently):
+   - Apply `HSET`/`HDEL` on `snap:iref` for that batch's net added/removed `(ino, oid)`.
+   - Update `snap:refcnt`: `0 -> 1` writes `snap:reach:open[oid] = bv` and
+     marks `gc:uploads[oid]` as `published`; `1 -> 0` deletes `snap:refcnt[oid]`
+     and `snap:reach:open[oid]`, appends `(start_ver, bv)` to
+     `snap:reach:hist[oid]`, and `ZADD gc:cand <eligible_at_ms> <oid>`.
+   *(Applying per batch preserves `[3, 5)` intervals even when an object is
+   added in batch 3 and deleted in batch 5 of the same multi-batch call.)*
+6. If `payload_upload_watermark` is present and `new > old_wm`:
+   `HSET watermarks <ns> <new>`.
+7. `local ok = pcall(redis.call, 'PUBLISH', ch_meta, hint_payload)`.
+8. Return `{status = "ok", deduplicated = false, first_version = first_bv, last_version = last_bv, notify_failed = not ok}`.
+
+### 4.3 `sfs_execute_feature_cutover` (SFS-1014 / SFS-1016)
+
+**Declared `KEYS` (7):** `meta`, `proto`, `proto:hist`, `sess:data`, `sess:exp`,
+`gc:lock`, `snap:cleanup`.
+
+**Phase 1:** Check `meta.state == "active"`, `meta.publication_epoch == expected_epoch`,
+`new_write_requirement >= old_write_requirement`. If maintenance capabilities
+change, verify no live `gc:lock` or `snap:cleanup` lease (`expires_at_ms > now_ms`;
+deletion-claim leases are serialized under `gc:lock`). Inspect live sessions
+via bounded `ZRANGEBYSCORE sess:exp (now_ms +inf LIMIT 0 257` (fail closed
+with retryable error if `> 256` active sessions are returned or any live
+session violates readiness).
+
+**Phase 2:** If unchanged, return current epoch. Otherwise bump
+`new_epoch = expected_epoch + 1`, update `proto`, `proto:hist[new_epoch]`,
+`meta.publication_epoch`, `meta.write_requirement`, and non-fatally
+`pcall(redis.call, 'PUBLISH', ch_meta, ...)`.
+
+### 4.4 `sfs_prune_event_log` (SFS-1016)
+
+**Inputs:** `caller_maintenance_epoch`, `caller_maintenance_capabilities`,
+`owner`, `fencing_token`, `max_batches` (default `64`, capped at `64`).
+
+**Declared `KEYS` (7):** `meta`, `proto`, `gc:lock`, `events`, `snap:src_floor`,
+`snap:cuts`, `snap:reach:batches`.
+
+**Phase 1 (SFS-1016 Maintenance Fence):** Check `meta.state == "active"`,
+`meta.publication_epoch == caller_maintenance_epoch`, caller capabilities
+cover `proto.requirements.maintain`, and `gc:lock` matches `(owner, fencing_token)`
+with `expires_at_ms > now_ms`. Compute:
+`safe_ceiling = min(meta.checkpoint_version, min(snap:src_floor), min(snap:cuts))`.
+If `safe_ceiling <= meta.event_log_prune_floor`, return `None`. Compute
+`new_floor = min(safe_ceiling, cur_floor + min(max_batches, 64))`.
+
+**Phase 2:** `pruned = XTRIM events MINID <new_floor + 1>-0`, update
+`meta.event_log_prune_floor = new_floor`, `HINCRBY meta event_log_pruned_rows pruned`,
+remove `<= 64` `snap:reach:batches` entries via
+`ZRANGEBYSCORE snap:reach:batches -inf <new_floor> LIMIT 0 64` + `ZREM`.
+
+### 4.5 Two-phase chunked checkpoint protocol (`sfs_publish_checkpoint`)
+
+1. **Lease & staging (`sfs_claim_checkpoint_lease`, `sfs_begin_checkpoint_staging`):**
+   - `KEYS` (5): `meta`, `chk:lease`, `chk:staging`, `chk:parts`, `chk:active`.
+   - Verifies `meta.state == "active"`, acquires/renews `chk:lease` (incrementing
+     `fencing_token` on takeover), allocates `gen = HINCRBY meta checkpoint_generation 1`,
+     sets `meta.checkpoint_publication_state = "pending"` if no baseline checkpoint
+     is published yet, and adds `<gen>:<chunk_count>` to `chk:staging` with
+     score `now_ms + lease_ms`.
+   - Renewing `chk:lease` also refreshes the owner's `chk:staging` score so
+     the staging reaper cannot reclaim an active upload.
+2. **Fenced chunk upload (`sfs_put_checkpoint_chunk`):**
+   - `KEYS` (5): `meta`, `chk:lease`, `chk:staging`, `chk:parts`,
+     `chk:blob:<gen>:<idx>`.
+   - Pipelined at depth `<= 8` (`<= 1 MiB` per chunk). Atomically verifies
+     `meta.state == "active"`, live `chk:lease` `(owner, fencing_token, expires_at_ms > now_ms)`,
+     `ZSCORE chk:staging <gen>:<chunk_count>` is present, and
+     `0 <= idx < chunk_count`; then executes `SET chk:blob:<gen>:<idx> <bytes>`
+     and idempotently records `HSET chk:parts <gen>:<idx> <byte_len>`. No
+     chunk can be written after `destroy` or staging reap, and retries are
+     idempotent.
+3. **Atomic manifest switch (`sfs_publish_checkpoint` + `WAITAOF 1 0`):**
+   - `KEYS` (8): `meta`, `proto`, `sess:data`, `chk:lease`, `chk:index`,
+     `chk:active`, `chk:staging`, `chk:parts`. *(Zero undeclared `chk:blob:*`
+     keys accessed inside Lua.)*
+   - **Phase 1:** Check `meta.state == "active"`, SFS-1014 publication fence,
+     live `chk:lease` (`owner`, `fencing_token`, `expires_at_ms > now_ms`),
+     `ZSCORE chk:staging <gen>:<chunk_count>` is non-nil (proving staging was
+     not reaped), every chunk index `0..chunk_count-1` exists in `chk:parts`
+     with summed lengths `== total_bytes`, `checkpoint_version <= meta.version`,
+     and `checkpoint_version > current_active` for `<fmt>:<schema>`.
+   - **Phase 2:** Write manifest to `chk:index`, update `chk:active`, remove
+     `<gen>:<chunk_count>` from `chk:staging`, and delete `<gen>:0..chunk_count-1`
+     from `chk:parts`. If `(fmt, schema) == (4, 1)`, update
+     `meta.checkpoint_version`, `meta.checkpoint_sha256`,
+     `meta.checkpoint_total_event_bytes`, and
+     `meta.checkpoint_publication_state = "published"`.
+4. **Reader pin & safe chunk reclamation (`sfs_prune_superseded_checkpoints`, `sfs_reap_staging`):**
+   - Readers register a server-`TIME` pin in `chk:readers` (`<gen>:<reader_uuid>`)
+     before downloading chunks and remove it when done; on any missing chunk
+     after lease expiry, the reader re-reads `chk:active`/`chk:index` and
+     retries (up to `MAX_ALTERNATIVE_CHECKPOINT_RETRIES = 8`).
+   - `sfs_prune_superseded_checkpoints` (SFS-1016 maintenance-fenced) preserves
+     the active baseline `4:1` anchor AND the newest `chk:active` for every
+     alternate `(fmt, schema)`, removes older `chk:index` entries, and
+     **atomically moves** their `<gen>:<chunk_count>` into `chk:reap`.
+   - The background reaper checks `chk:readers` for live pins on `<gen>`,
+     `UNLINK`s `<= 64` chunk keys per step, and removes `<gen>:<chunk_count>`
+     from `chk:reap` only after all chunks are unlinked.
+
+### 4.6 Complete port-to-function mapping and fencing contracts
+
+Every port method in `crates/studiofs-meta/src/shared_metadata/ports.rs`,
+`snapshot_ports.rs`, and `janitor.rs` maps as follows:
+
+| Trait & Method(s) | Execution / Lua function | Declared `KEYS` & Fencing Contract |
+| --- | --- | --- |
+| `SharedVolumeBootstrapPort::resolve_volume`, `read_volume_protocol`, `read_compatible_checkpoint`, `inspect_cutover_dry_run` | Read-only commands (`HGETALL`/`HMGET` on `meta`, `format_info`, `proto`, `chk:active`, `chk:index`, `sess:exp`) | Read-only; verifies `meta.state == "active"` and `P:{global}:layout`. |
+| `SharedVolumeBootstrapPort::execute_feature_cutover` | `sfs_execute_feature_cutover` (§4.3) | 8 fixed keys; `state == "active"`, `expected_epoch` CAS, drained maintenance leases. |
+| `SharedEventLogPort::validate_publication_session` | `sfs_validate_publication_session` (read-only Lua) | 3 keys (`meta`, `proto`, `sess:data`); runs SFS-1014 checks #1–#5. |
+| `SharedEventLogPort::publish_event_batch` | `sfs_publish_event_batch` (§4.2) | 17 fixed keys; full SFS-1014 fence + `WAITAOF 1 0`. |
+| `SharedEventLogPort::read_head_state`, `read_event_page` | `HGETALL meta` + bounded `XRANGE` loop (§5.1) | Read-only; returns `RebootstrapRequired` if `after < event_log_prune_floor`, or `ReplayGap` on missing version above floor. |
+| `SharedCheckpointPort::claim_checkpoint_lease`, `release_checkpoint_lease`, `publish_checkpoint` | `sfs_claim_checkpoint_lease`, `sfs_release_checkpoint_lease`, `sfs_begin_checkpoint_staging`, `sfs_put_checkpoint_chunk`, `sfs_publish_checkpoint` (§4.5) | `state == "active"`, server `TIME` lease; takeover increments `fencing_token`; release checks `(owner, fencing_token)`. |
+| `SharedCheckpointPort::prune_event_log` | `sfs_prune_event_log` (§4.4) | 7 keys; SFS-1016 maintenance fence + `gc:lock` + `min(chk, src_floor, cuts)`. |
+| `SharedSessionPort::register_session`, `renew_session`, `close_session`, `list_sessions`, `prune_expired_sessions` | `sfs_register_session`, `sfs_renew_session`, `sfs_close_session`, `HGETALL sess:data`, `sfs_prune_expired_sessions` | 3 keys (`meta`, `sess:data`, `sess:exp`); `state == "active"`; `renew` fails closed if expired or `(owner, fencing_token)` mismatches; `close` increments token & marks inactive; `prune` deletes `<= 128` inactive sessions past 86,400 s. |
+| `SharedFileLockPort::read_file_lock`, `acquire_file_lock`, `renew_file_lock`, `release_file_lock` (+ expired lock pruner) | `sfs_read_file_lock`, `sfs_acquire_file_lock`, `sfs_renew_file_lock`, `sfs_release_file_lock`, `sfs_prune_expired_locks` | 3 keys (`meta`, `locks`, `locks:exp`); `state == "active"`; server `TIME` expiry; `renew` requires `(owner, expected_generation)`; `release` requires `owner` (`NotHeld` if absent); non-fatal `PUBLISH ch:lock`. |
+| `SharedChangeNotificationPort::subscribe`, `SharedChangeSubscription::next_notification` | Dedicated connection `SUBSCRIBE ch:meta` / `ch:lock` (§5.2) | Ephemeral only; emits `Reconnected` on every connect/reconnect. |
+| `SharedAllocatorPort::reserve_client_slot`, `reserve_allocator_namespaces`, `advance_payload_upload_watermark` | `sfs_reserve_counter`, `sfs_advance_upload_watermark` | 2 keys (`meta`, `counters` or `watermarks`); `state == "active"`; atomic `HINCRBY` / monotonic `max(old, new)`. |
+| `SharedVolumeSettingsPort::read_volume_settings`, `compare_and_set_volume_settings`, `update_shared_s3_settings` | `HGETALL settings`, `sfs_cas_volume_settings`, `sfs_update_s3_settings` | `cas`: 5 keys (`meta`, `proto`, `sess:data`, `settings`, `events`), SFS-1014 fence + `expected_revision` CAS + `SetVolumeSettings` event. `s3`: checks `expected_uuid`, updates `format_info` (plus settings CAS if `trash_days` set). |
+| `SharedRetainedAuthorityPort::list_retained_authority`, `read_retained_authority_receipts` (+ pruners) | `HGETALL trash:auth`, `HMGET trash:auth <receipts...>`, `sfs_prune_receipts`, `sfs_prune_trash_orphans` | Read-only for queries; pruners check `meta.state == "active"` + SFS-1016 maintenance fence and delete `<= 256` receipts (`receipts`, `receipts:ver`) / `<= 1,024` finalized orphans (`trash:auth`). |
+| `SharedJanitorLockPort::try_acquire_janitor_lock`, `renew_janitor_lock`, `release_janitor_lock` | `sfs_janitor_lock_acquire`, `sfs_janitor_lock_renew`, `sfs_janitor_lock_release` | 2 keys (`meta`, `gc:lock`); `state == "active"`; server `TIME`; takeover increments `fencing_token`; renew/release require `(owner, fencing_token)`. |
+| `JanitorRemoteBackend` (`try_acquire`/`release_global_janitor_lock`, `lock_is_held`, `verify_payload_gc_schema`, `validate_protection`, `retire_abandoned_uploads`, `check_eligibility`, `claim_object_deletions`, `settle_object_deletions`, `gc_candidate_page`, `prune_object_deletion_fences`, `load`/`save_sweep_checkpoint`) | Delegates lock to `sfs_janitor_lock_*`; `verify_payload_gc_schema` validates `P:{global}:layout`; `sfs_claim_object_deletions`, `sfs_settle_object_deletions`, `sfs_prune_deletion_fences`, `ZRANGEBYSCORE gc:cand`, `HMGET snap:reach:open`/`hist`, `HGET`/`HSET gc:sweep` | 10 keys (`meta`, `proto`, `gc:lock`, `gc:uploads`, `gc:cand`, `gc:fences`, `snap:cuts`, `snap:reach:open`, `snap:reach:hist`, `watermarks`); SFS-1016 maintenance fence; atomic O(batch) pin check before `delete_pending` + incremented `reconcile_fence`. |
+| `UploadedFragmentLedger` (`begin`/`confirm_fragment_upload*`, `claim`/`finish_uploaded_fragment_reconciliation`, `claim`/`finish_uploaded_object_deletion`, `report_quiescent_payload_upload_watermark`) | `sfs_frag_upload_*`, `sfs_frag_reconcile_*`, `sfs_claim_uploaded_object_deletion`, `sfs_finish_uploaded_object_deletion`, `sfs_advance_upload_watermark` | Keys: `meta`, `proto`, `gc:lock`, `gc:uploads`, `gc:frags`, `gc:reconcile_cur`, `watermarks`; SFS-1016 fence on deletion claims; `delete_pending` never revived. |
+| `SnapshotJobStore`, `SnapshotCleanupStore`, `SnapshotMountStore`, `SnapshotPolicyStore` | `sfs_snap_capture_cut`, `sfs_put_snapshot_proofs`, `sfs_snap_job_*`, `sfs_snap_cleanup_*`, `sfs_snap_mount_*`, `sfs_snap_policy_*` | `sfs_snap_capture_cut` atomically reads `meta.version` and writes `snap:cat`, `snap:cuts`, `snap:src`, `snap:src_floor` in one script. `sfs_put_snapshot_proofs` checks `meta.state == "active"` + `snap:cat` + live `snap:jobs` lease. Cleanup requires SFS-1016 fence + zero active `snap:mounts` leases. |
+| `SnapshotArtifactStore`, `SnapshotSourceReader`, `SnapshotPayloadReader`, `SnapshotClock` | Object-store / local-clock traits (non-Redis); artifact attempt/final metadata recorded in `snap:art:att` / `snap:art` via `sfs_snap_job_*` | S3 object storage + local `redb`/clock; Redis stores only catalog/artifact descriptors and proof hashes. |
+
+---
+
+## 5. Bounded Paged Replay and Ephemeral Notifications
+
+### 5.1 Paged ordered replay (`read_event_page`)
+
+Inputs: `after_version` (u64), `target_version` (optional u64, defaults to
+current `meta.version`), `max_batches` (default `64`), `max_bytes` (default
+`8 MiB`).
+
+1. Read `meta` (`version`, `event_log_prune_floor`, `checkpoint_version`).
+   If `after_version < event_log_prune_floor`, return `RebootstrapRequired`.
+   If `after_version >= effective_target`, return empty page
+   (`has_more = false`).
+2. **Bounded `XRANGE` loop (never splitting a batch, `R7.7a`):** Because
+   `XRANGE ... COUNT <entry_limit>` counts **stream entries (events)** rather
+   than batches, the reader loops until `batches.len() == max_batches`,
+   `page_bytes >= max_bytes` (always admitting at least 1 complete batch),
+   or `cursor_id` passes `<effective_target>-18446744073709551615`:
+   ```text
+   XRANGE P:{v:<id>}:events <next_start_id> <effective_target>-18446744073709551615 COUNT 512
+   ```
+   - Group entries by `bv`; verify dense sequencing (`first_bv == after_version + 1`,
+     each subsequent `bv == prev_bv + 1`).
+   - If the final `XRANGE` chunk returned `512` entries and ended mid-batch,
+     either fetch the remaining entries of `last_bv` (`<last_bv>-<last_seq+1>`
+     to `<last_bv>-18446744073709551615`) or trim the incomplete trailing batch
+     if at least one complete batch is already buffered.
+3. **Prune-race handling:** Because `meta` and `XRANGE` run in separate round
+   trips, a concurrent `sfs_prune_event_log` can advance `event_log_prune_floor`
+   between step 1 and step 2. If `first_bv > after_version + 1`, re-read
+   `meta.event_log_prune_floor`: if `after_version < new_floor`, return
+   `RebootstrapRequired` (not a corruption error); otherwise fail closed with
+   `ReplayGap`.
+
+### 5.2 Ephemeral Pub/Sub separation
+
+- Subscribers use a dedicated connection for `P:{v:<id>}:ch:meta` and
+  `P:{v:<id>}:ch:lock`.
+- Messages sent while disconnected are lost (`R7.3`), and slow subscribers
+  may be dropped at `client-output-buffer-limit pubsub` (`R7.5`).
+- Every subscribe/reconnect emits `ChangeNotification::Reconnected` and
+  triggers an immediate bounded replay poll; a periodic safety poll (30 s for
+  locks, configured interval for metadata) guarantees progress even if
+  Pub/Sub is ACL-restricted (`notify_failed = true`).
+
+---
+
+## 6. Crash Recovery, Unknown Outcomes, and Garbage Collection
+
+### 6.1 Failure matrix across every write stage
+
+| Failure point | Server durable state | Client recovery action | Safety guarantee |
+| --- | --- | --- | --- |
+| Disconnect before `FCALL` reaches server | Unchanged | Retry `publish_event_batch` (or replay first). | No duplicate, no version gap. |
+| Server `SIGKILL` / kernel OOM mid-`FCALL` | Whole script absent from AOF (`R3.2` PASS on Redis/Valkey) | Reconnect, re-verify `noeviction`, replay `(local_cursor, head]`, retry unpublished batches. | Zero torn batches or partial fences. |
+| `OOM` refusal before `FCALL` starts | Unchanged (`noeviction` refuses write; `R8.4`) | Surface retryable/storage-full error; do not advance local cursor. | Zero data loss or silent eviction. |
+| `FCALL` succeeded, `WAITAOF 1 0` returns `[0, 0]` or times out | Write is in server RAM, **not** proven on disk (`R4.10`) | Publisher treats outcome as **unknown** (never locally acknowledges as durable) and re-probes `WAITAOF 1 0` on the **same connection** (or after a fresh idempotent write such as `sfs_touch_aof_barrier` if reconnected, because a fresh connection with no writes returns `[1, 0]` without proving durability; `R4.6`). Note: peers may transiently read the in-RAM batch; if the server crashes before fsync, peers detect head-version regression on reconnect and rebootstrap. | Prevents false local durability acks during `no-appendfsync-on-rewrite yes`. |
+| Disconnect after `WAITAOF` committed, before client reads reply | Committed and fsynced on disk | **Retained batch:** retry with same `retained_publication_digest` (reacquiring session first if expired/fenced) -> returns `duplicate` + `(first_bv, last_bv, count)`, then `sfs_renew_session` / `sfs_touch_aof_barrier` + `WAITAOF 1 0` on the same connection. **Ordinary batch:** replay `(local_cursor, head]`, match own `bid` (`<client_slot>:<slot_seq>`), advance cursor without republishing. | Zero duplicate batches, zero skipped versions. |
+| Publisher crashes mid-checkpoint chunk upload | Partial `chk:blob:<gen>:*` keys exist; `chk:index` and `chk:active` unchanged | After `chk:staging` score expires, staging reaper atomically moves `<gen>:<chunk_count>` to `chk:reap`, then unlinks `<= 64` chunks/step. | Readers never see an incomplete checkpoint; zero chunk leaks. |
+
+### 6.2 Bounded garbage collection summary
+
+Every growing key family has a bounded pruner (no `KEYS *`, no full scans):
+
+| Resource | Index | Bound per step | Guard |
+| --- | --- | --- | --- |
+| Event log batches | `events` (`STREAM`) | `<= 64` batches (`XTRIM MINID`) | SFS-1016 maintenance fence + `min(chk, src_floor, cuts)` |
+| Superseded & staging checkpoint chunks | `chk:reap` (`ZSET`) | `<= 64` chunk keys per `UNLINK` | SFS-1016 fence (superseded) / expired staging score + zero live `chk:readers` pin |
+| Expired inactive sessions | `sess:exp` (`ZSET`) | `<= 128` sessions (`PRUNE_INACTIVE_BATCH_LIMIT`) | `score + 86_400_000 < server_now_ms` |
+| Expired file locks | `locks:exp` (`ZSET`) | `<= 128` locks | `score < server_now_ms` |
+| Payload GC candidates | `gc:cand` (`ZSET`) | `<= 1,000` objects (`MAX_JANITOR_ELIGIBILITY_BATCH`) | SFS-1016 fence + O(batch) reachability + watermark |
+| Pruned deletion fences & closed reachability history | `gc:fences` (`ZSET`), `snap:reach:hist` | `<= 1,024` objects (`JANITOR_DELETION_FENCE_PRUNE_BATCH_ROWS`) | SFS-1016 fence + watermark floor + object unpinned by all active `snap:cuts` |
+| Publication idempotency receipts | `receipts:ver` (`ZSET`) | `<= 256` digests | `score < event_log_prune_floor` and receipt no longer active in `trash:auth` |
+| Finalized trash authority orphans | `trash:auth` | `<= 1,024` entries (`ORPHAN_FINALIZE_BATCH`) | Finalized state + past retention |
+| Deleted snapshot catalog & proofs | `snap:cat` | `<= 64` proof keys per `UNLINK` | SFS-1016 fence + `lifecycle == "deleted"` + zero `snap:mounts` |
+
+---
+
+## 7. Sample Workloads, Memory Budgets, and Page Sizing
+
+All sizing below uses real codebase defaults (`crates/studiofs-meta/src/`) and
+exact Redis OSS 8.0.3 / Valkey 8.1.3 measurements from SFS-1040 run
+`20261206T013205Z-06857d`.
+
+### 7.1 Protocol operational limits
+
+| Parameter | Default / Cap | Source / Rationale |
+| --- | --- | --- |
+| `MAX_PUBLISH_BATCH_BYTES` | `4 MiB` | Bounds Lua `ARGV` + `maxmemory` overshoot (`R1.9-edge-fcall`: 3×1 MiB overshot by 5.41 MiB Redis / 3.50 MiB Valkey); client-side splittable batching still targets `EVENT_INSERT_CHUNK_SIZE = 512` (`crates/studiofs-meta/src/shared_metadata/replication/batching.rs:16`) without server-rejecting unsplit child-purge groups |
+| `REPLAY_MAX_BATCHES_PER_PAGE` | `64` batches | Matches `DEFAULT_PG_SYNC_MAX_BATCHES_PER_PAGE` |
+| `REPLAY_MAX_BYTES_PER_PAGE` | `8 MiB` | Matches `DEFAULT_PG_SYNC_MAX_RESPONSE_BYTES_PER_PAGE` |
+| `CHECKPOINT_CHUNK_BYTES` | `1 MiB` (`1,048,576` B) | Proven in `R8.4` (Redis 6.4 ms / Valkey 4.3 ms max PING vs `R8.2` 141.7 ms single-key) |
+| `CHECKPOINT_PIPELINE_DEPTH` | `8` chunks | Proven in `R8.3` / `R8.4` (8 MiB max in-flight per client) |
+| `DEFAULT_MAX_VERSION_LAG` / `DEFAULT_MAX_EVENT_PAYLOAD_BYTES` / `DEFAULT_MAX_CHECKPOINT_AGE_SECS` | `10,000` versions / `64 MiB` / `3,600 s` | `crates/studiofs-meta/src/shared_metadata/checkpoints/freshness.rs:11-13` |
+| `PRUNE_MAX_BATCHES_PER_STEP` | `64` batches | Matches `DEFAULT_PG_EVENT_LOG_PRUNE_BATCHES` |
+
+### 7.2 Sample Workload A — Steady-state publication and 10,000-version replay
+
+- **Publish:** 3 concurrent clients publishing 100-event batches (~32 KiB
+  serialized payload per batch).
+  - Pipelined `WAITAOF 1 0` adds `~0.017 ms` median on Redis (`0.571 -> 0.588 ms`)
+    and `~0.005 ms` on Valkey (`0.546 -> 0.551 ms`) (`R4.10-cost`).
+- **Replay:** A lagging client catches up across `10,000` versions at
+  `32 KiB/batch` (`~312.5 MiB` total event payload):
+  - Replayed in `ceil(10,000 / 64) = 157` bounded pages (`64` batches =
+    `~2.0 MiB` per page, well below the `8 MiB` byte cap).
+  - Because each `XRANGE` call uses `COUNT 512` (~5 batches of 100 events),
+    each 64-batch page completes in ~13 bounded `XRANGE` calls, keeping peak
+    per-page server output and client memory `<= 8 MiB`.
+
+### 7.3 Sample Workload B — 1 GiB and 2 GiB VPS profiles
+
+Target minimum server: **1 GiB total RAM VPS** (`512–700 MiB` container
+cgroup, `300–512 MiB` OS + kernel + AOF page-cache reserve).
+
+Because Redis OSS and Valkey hold the active dataset in RAM, `maxmemory` MUST
+leave headroom below the cgroup limit for:
+1. Process & allocator overhead (`~100–120 MiB`, observed in `R8.4`: 256 MiB
+   dataset -> 356–357.4 MiB container `MemUsage`),
+2. Largest publication (`4 MiB`) + worst-case `maxmemory` overshoot
+   (`5.41 MiB` Redis / `3.50 MiB` Valkey in `R1.9-edge-fcall`),
+3. One checkpoint chunk (`1 MiB`) + client I/O buffers,
+4. **AOF rewrite (`BGREWRITEAOF`) fork/COW overhead:** AOF is mandatory and
+   `BGREWRITEAOF` forks a child process (`R4.10-rewrite`). COW peak memory
+   during `BGREWRITEAOF` under write load was **not measured in SFS-1040**
+   and MUST be measured in SFS-1042/SFS-1050; operators should reserve
+   additional COW headroom proportional to write rate during rewrites.
+
+**Baseline steady-state formula (before COW reserve):**
+```text
+maxmemory <= cgroup_limit - process_overhead (~120 MiB) - headroom (~30 MiB)
+```
+
+| Server profile | Cgroup limit | Recommended `maxmemory` (`noeviction`) | Safe steady-state metadata + event tail | Overlap-safe single checkpoint (2× during switch) | SFS-1040 `20261206T013205Z-06857d` evidence |
+| --- | --- | --- | --- | --- | --- |
+| **1 GiB VPS (tight)** | `512 MiB` | `<= 350 MiB` | `<= 64 MiB` events + `~30 MiB` indexes (`94 MiB`) | `<= 120 MiB` (`2× = 240 MiB`; total `334 <= 350 MiB`) | **Extrapolated / unmeasured for Redis/Valkey** (SFS-1040 512 MiB runs were Kvrocks-only; must be measured in SFS-1042/SFS-1050). |
+| **1 GiB VPS (standard)** | `700 MiB` | `450–520 MiB` | `<= 64 MiB` events + `~40 MiB` indexes (`104 MiB`) | `<= 165 MiB` at `450 MiB` (`2× = 330 MiB`; total `434 <= 450 MiB`); single `256 MiB` fits without overlap | **Measured (`R8.4`, `mem=700m maxmemory=450mb`):** 256 MiB single-key -> `OOM` refused cleanly (container alive ~69 MiB); 256 MiB chunked (1 MiB, pipe 8) -> **0.57 s / 6.4 ms max PING / 357.4 MiB** (Redis), **0.55 s / 4.3 ms / 356 MiB** (Valkey). *(2× overlap unmeasured.)* |
+| **2 GiB VPS** | `1.5 GiB` (`1,536 MiB`) / `2.0 GiB` | `<= 1,350 MiB` (at 1.5 GiB) / `1,500 MiB` (at 2.0 GiB) | `<= 64 MiB` events + `~100 MiB` indexes (`164 MiB`) | `<= 580 MiB` at 1.5 GiB / `<= 650 MiB` at 2.0 GiB | **Measured (`R8.5`, `mem=2g maxmemory=1500mb`):** 1 GiB chunked write -> **2.10 s / 13.8 ms max PING / 1.114 GiB** end-of-write `MemUsage` (Redis), **2.00 s / 6.3 ms / 1.114 GiB** (Valkey). *(1.5 GiB cgroup and 2× overlap unmeasured.)* |
+
+### 7.4 Sample Workload C — Maintenance, pruning, and Janitor GC
+
+- **Event-log prune:** `<= 64` batches per `sfs_prune_event_log` call via
+  exact `XTRIM MINID`.
+- **Janitor reachability & deletion claim:** `<= 1,000` candidate objects per
+  batch -> two `HMGET` calls (`snap:reach:open` + `snap:reach:hist`) +
+  atomic `sfs_claim_object_deletions` script (O(batch), zero full scans).
+- **Superseded checkpoint reclaim:** 256 MiB checkpoint = 256 chunks ->
+  4 `UNLINK` calls of 64 keys each, non-blocking async free.
+
+---
+
+## 8. Cross-Backend Dump v6 / Load Alignment (SFS-1165)
+
+Current `studiofs` CLI implements Dump v5 (`DUMP_VERSION = 5` in
+`crates/studiofs/src/cli/dump_load.rs:56`, where `DumpManifest` uses
+`#[serde(deny_unknown_fields)]` and refuses `dump_version < DUMP_VERSION`).
+SFS-1165 bumps `DUMP_VERSION` to `6` with:
+
+1. **Explicit Dump v5 legacy read path:** `studiofs load` accepts
+   `dump_version == 5` (produced by 0.2.5/0.2.6 PostgreSQL binaries) by
+   deserializing into a v5 manifest adapter that defaults
+   `source_backend = "postgres"`, while 0.2.5/0.2.6 binaries fail closed on
+   Dump v6.
+2. **Dump v6 manifest & streaming binary layout:** Adds
+   `source_backend` (`"postgres"` \| `"redis_compatible"`) to `DumpManifest`
+   so `schema_revisions` validates against `P:{global}:layout` when
+   `source_backend == "redis_compatible"`. Streams checkpoint chunks directly
+   from `chk:blob:<gen>:<idx>` and event tails from `events` without
+   `serde_json` `Vec<u8>` integer-array expansion.
+3. **Field-level entity mapping:** Maps `meta` + `format_info` (rebound to
+   target backend URI), `proto` + `proto:hist`, `crypto:keys` (redacted in
+   inspection), `settings`, `counters` (`next_client_slot`,
+   `next_allocator_namespace`), `watermarks`, `trash:auth` + `receipts`,
+   `acl`, active baseline `4:1` checkpoint, and `events` tail
+   (`checkpoint_version + 1..=version`).
+4. **Pre-migration safety gates:**
+   - Refuse/warn on live `sess:data` sessions, live `locks`, active
+     `chk:staging` uploads, active `gc:lock`, or `gc:uploads` in
+     `uploading`/`retry_wait`/`delete_pending`.
+   - Refuse migration dump while active `snap:cat` / `snap:cuts` Snapshot v2
+     entries exist unless retired or explicitly overridden.
+   - Enforce empty-target destination guards on `load` (`vol:names`,
+     `vol:uuids`, and absence of pre-existing `meta`, `snap:cat`,
+     `trash:auth` keys).
+
+---
+
+## 9. Clean-Room Architectural Comparison with JuiceFS (`pkg/meta/redis.go`)
+
+*(Read-only architectural notes from SFS-1040 §6 inspecting
+`juicedata/juicefs` v1.4.2 commit `46af7afa9f81`; zero upstream code copied.)*
+
+| Dimension | JuiceFS `pkg/meta/redis.go` | StudioFS Redis Protocol (ADR 0020) | Why StudioFS differs |
+| --- | --- | --- | --- |
+| **Transaction primitive** | `WATCH`/`MULTI`/`EXEC` retry loop (up to 50 retries, in-process striped lock); Lua used only for two read-only lookups | Atomic `FUNCTION LOAD`/`FCALL` Lua scripts with declared `{v:<id>}` keys and strict validate-before-write | StudioFS serves foreground IO from local `redb`; remote writes are coarse-grained fenced batch publications that must atomically co-commit head, events, receipts, trash CAS, ACLs, reachability, and watermarks in one round trip. |
+| **Durability verification** | Warns when `aof_enabled == 0`; does not check `appendfsync` or `WAITAOF` | Fail-closed per-publication same-connection `WAITAOF 1 0` (`numlocal >= 1`) + startup `CONFIG` diagnostics | SFS-1040 `R2.1`/`R4.10` proved `everysec` and runtime `no-appendfsync-on-rewrite yes` can acknowledge non-fsynced writes. |
+| **Eviction guard** | Reads `maxmemory_policy` at startup, attempts `CONFIG SET noeviction`, logs on failure | Fail-closed `noeviction` verification on every connection and poll cycle | Silent eviction of metadata keys would corrupt dense event history and reachability intervals. |
+| **Clocks & leases** | Client wall clock (`time.Now()`) | Server `TIME` inside Lua scripts; never key TTL for correctness | SFS-1014/SFS-1016 fencing tokens and lease takeovers require a single monotonic authority immune to client clock skew. |
+| **Notifications** | No Pub/Sub for metadata; optional RESP3 invalidation + TTL | Ephemeral `PUBLISH` via `pcall(redis.call, 'PUBLISH', ...)` + mandatory replay poll on `Reconnected` | Event stream is the sole source of truth; ACL-denied `PUBLISH` must never fail a durable publication (`R1.5e-notify-acl`). |
+| **Kvrocks** | Not targeted at v1.4.2 | Explicitly rejected fail-closed until a `WATCH`/`MULTI`/`EXEC` crash-atomicity spike succeeds | Lua crash-atomicity failed on Kvrocks 2.12.1 (`R1.5e-crash`, `R3.2`); StudioFS refuses unsafe backends rather than weakening fencing. |
