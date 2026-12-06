@@ -414,10 +414,18 @@ benchmark and verify this exact 19-key script.)*
      reply (**0 writes**). *(Note: both checks run after fencing; a retry
      after session close or epoch change receives `SessionFenceLost` or
      `PolicyEpochStale` and must reacquire a session before retrying.)*
-7. **Batch byte-size & stream-top guards:** Reject requests exceeding
-   `MAX_PUBLISH_BATCH_BYTES` (4 MiB, bounding Lua `ARGV` and `maxmemory`
-   overshoot; no artificial event-count cap is enforced on the server so
-   unsplit child-purge groups and large PG-compatible batches always succeed).
+7. **Aligned batch size & stream-top guards:** Enforce the exact replay
+   ceiling at publish admission so no single batch can ever bypass
+   `read_event_page` bounds:
+   - Total request payload `<= MAX_PUBLISH_BATCH_BYTES` (`4 MiB`, bounding Lua
+     `ARGV` and `maxmemory` overshoot),
+   - Each batch `batch_event_count <= MAX_EVENTS_PER_PUBLISHED_BATCH`
+     (`4,096`, equal to `REPLAY_MAX_EVENTS_PER_PAGE`; 8× `EVENT_INSERT_CHUNK_SIZE`
+     and 1,000× an unsplit child-purge group of 3–4 events), and
+   - Each batch `batch_wire_bytes = batch_payload_bytes + batch_event_count * 256 <= REPLAY_MAX_BYTES_PER_PAGE` (`8 MiB`).
+   Clients split oversized queues at safe batch boundaries (never splitting a
+   3–4 event child-purge group); any request violating these bounds is
+   rejected with zero writes as `SharedMetadataError::EventTooLarge { estimated, limit }`.
    Read stream top via `XREVRANGE events + - COUNT 1`:
    - If `tonumber(meta.version) > tonumber(meta.event_log_prune_floor)`, the
      stream MUST be non-empty and its top version prefix MUST equal
@@ -629,12 +637,16 @@ version range before reading any stream payload**:
    - Walk `v = after_version + 1 ..= plan_end` accumulating `wire_bytes` and
      `events`: stop **before** adding a batch that would push
      `wire_bytes > max_bytes` (`8 MiB`) **or** `events > max_events`
-     (`4,096`), while always admitting at least the first complete batch
-     (`after_version + 1`, bounded by `MAX_PUBLISH_BATCH_BYTES = 4 MiB` plus
-     framing).
+     (`4,096`). Because §4.2 #7 enforces the identical per-batch ceiling
+     (`<= 4,096` events and `<= 8 MiB` wire bytes) at publish admission, the
+     first batch (`after_version + 1`) is guaranteed to fit within both caps.
+     If a corrupted or externally migrated batch ever exceeds `max_bytes` or
+     `max_events` on its own, fail closed **before** issuing `XRANGE` with
+     `SharedMetadataError::EventTooLarge { estimated, limit }`.
    - This yields an exact inclusive version range `[after_version + 1, page_end]`
-     whose total wire response size (including framing) and event count are
-     strictly bounded, without ever splitting a batch (`R7.7a`).
+     whose total wire response size (including framing) is strictly
+     `<= max_bytes` (`8 MiB`) and total event count is strictly
+     `<= max_events` (`4,096`), without ever splitting a batch (`R7.7a`).
 3. **Fetch planned range (`XRANGE`):** Read only the planned range:
    ```text
    XRANGE P:{v:<id>}:events <after_version + 1>-0 <page_end>-18446744073709551615 COUNT 512
@@ -708,10 +720,11 @@ exact Redis OSS 8.0.3 / Valkey 8.1.3 measurements from SFS-1040 run
 
 | Parameter | Default / Cap | Source / Rationale |
 | --- | --- | --- |
-| `MAX_PUBLISH_BATCH_BYTES` | `4 MiB` | Bounds Lua `ARGV` + `maxmemory` overshoot (`R1.9-edge-fcall`: 3×1 MiB overshot by 5.41 MiB Redis / 3.50 MiB Valkey); client-side splittable batching still targets `EVENT_INSERT_CHUNK_SIZE = 512` (`crates/studiofs-meta/src/shared_metadata/replication/batching.rs:16`) without server-rejecting unsplit child-purge groups |
+| `MAX_PUBLISH_BATCH_BYTES` | `4 MiB` (payload) / `8 MiB` (wire) | Bounds Lua `ARGV` + `maxmemory` overshoot (`R1.9-edge-fcall`: 3×1 MiB overshot by 5.41 MiB Redis / 3.50 MiB Valkey) and matches `REPLAY_MAX_BYTES_PER_PAGE`; client-side splittable batching targets `EVENT_INSERT_CHUNK_SIZE = 512` (`crates/studiofs-meta/src/shared_metadata/replication/batching.rs:16`) |
+| `MAX_EVENTS_PER_PUBLISHED_BATCH` | `4,096` events | Aligned with `REPLAY_MAX_EVENTS_PER_PAGE` so a single published batch can never exceed replay page caps (1,000× larger than a 3–4 event unsplit child-purge group); violations fail closed with `SharedMetadataError::EventTooLarge` |
 | `REPLAY_MAX_BATCHES_PER_PAGE` | `64` batches | Matches `DEFAULT_PG_SYNC_MAX_BATCHES_PER_PAGE` |
-| `REPLAY_MAX_EVENTS_PER_PAGE` | `4,096` events | Caps per-event framing & memory even on tiny-event batches (always admits `>= 1` complete batch) |
-| `REPLAY_MAX_BYTES_PER_PAGE` | `8 MiB` (wire) | Matches `DEFAULT_PG_SYNC_MAX_RESPONSE_BYTES_PER_PAGE`; enforced against `payload_bytes + event_count * 256` before `XRANGE` |
+| `REPLAY_MAX_EVENTS_PER_PAGE` | `4,096` events | Caps per-event framing & memory even on tiny-event batches; matched at publish admission (`MAX_EVENTS_PER_PUBLISHED_BATCH`) |
+| `REPLAY_MAX_BYTES_PER_PAGE` | `8 MiB` (wire) | Matches `DEFAULT_PG_SYNC_MAX_RESPONSE_BYTES_PER_PAGE`; enforced against `payload_bytes + event_count * 256` at both publish admission and pre-`XRANGE` planning |
 | `CHECKPOINT_CHUNK_BYTES` | `1 MiB` (`1,048,576` B) | Proven in `R8.4` (Redis 6.4 ms / Valkey 4.3 ms max PING vs `R8.2` 141.7 ms single-key) |
 | `CHECKPOINT_PIPELINE_DEPTH` | `8` chunks | Proven in `R8.3` / `R8.4` (8 MiB max in-flight per client) |
 | `DEFAULT_MAX_VERSION_LAG` / `DEFAULT_MAX_EVENT_PAYLOAD_BYTES` / `DEFAULT_MAX_CHECKPOINT_AGE_SECS` | `10,000` versions / `64 MiB` / `3,600 s` | `crates/studiofs-meta/src/shared_metadata/checkpoints/freshness.rs:11-13` |

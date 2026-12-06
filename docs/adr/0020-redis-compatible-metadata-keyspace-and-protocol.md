@@ -159,11 +159,14 @@ avoiding `EVALSHA` `NOSCRIPT` churn after restarts; SFS-1040 `R1.7d`):
   over `<= 64` versions recording event count and total estimated RESP wire
   bytes including per-event field/ID/framing overhead) **before** reading
   stream payloads, enforcing simultaneous caps of `<= 64` batches,
-  `<= 4,096` events, and `<= 8 MiB` total wire response bytes per page (always
-  admitting at least 1 complete batch), then fetches only that planned range
-  via `XRANGE` without splitting a batch — returning `RebootstrapRequired`
-  when `after < event_log_prune_floor` and `ReplayGap` on any missing version
-  above the floor.
+  `<= 4,096` events, and `<= 8 MiB` total wire response bytes per page —
+  aligned with the identical per-batch publish ceiling (`<= 4,096` events,
+  `<= 4 MiB` payload, `<= 8 MiB` wire bytes) so even a single-batch page
+  cannot exceed either limit — then fetches only that planned range via
+  `XRANGE` without splitting a batch, returning `RebootstrapRequired` when
+  `after < event_log_prune_floor`, `ReplayGap` on any missing version above
+  the floor, and `EventTooLarge` if a single stored batch exceeds the page
+  limit.
 - Bounded maintenance-fenced pruning uses `XTRIM MINID <new_floor+1>-0` in
   steps of at most 64 batches, bounded by
   `min(checkpoint_version, min(snap:src_floor), min(snap:cuts))`.
