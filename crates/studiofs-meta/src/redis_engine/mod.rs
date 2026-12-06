@@ -1,0 +1,42 @@
+//! Redis-compatible shared metadata engine (SFS-1043).
+//!
+//! Implements the ADR 0020 keyspace, `studiofs_meta_v1` Lua library, atomic
+//! event-batch publication with SFS-1014 fencing and co-committed side effects,
+//! bounded ordered replay with prune-floor coordination, and retry-safe
+//! unknown-outcome reconciliation over standalone Redis OSS (>= 8.0.3) and
+//! Valkey (>= 8.1.3).
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+/// Deployment layout validation, explicit installation, sessions, and counters.
+pub mod bootstrap;
+/// Thread-safe performance and size diagnostics recorder.
+pub mod diagnostics;
+/// Versioned `{global}` and `{v:<vol_id>}` keyspace and layout validator.
+pub mod keyspace;
+/// Embedded `studiofs_meta_v1` Lua 5.1 library, command builders, and decoders.
+pub mod lua_library;
+/// Atomic event-batch publication with SFS-1014 fencing and co-committed state.
+pub mod publish;
+/// Retry-safe unknown-outcome reconciliation state machine.
+pub mod reconcile;
+/// Bounded ordered replay planner and head-state reader.
+pub mod replay;
+/// VolumeSettings (tags 19–21), `umeta` S3 settings, and retained authority.
+pub mod settings;
+/// Backend-neutral shared metadata port adapter (`RedisEventLogAdapter`).
+pub mod shared_adapter;
+/// Object-safe Redis command transport seam and error/deadline mapping.
+pub mod transport;
+/// Exact RESP2/RESP3 wire-size arithmetic and protocol size ceilings.
+pub mod wire_bytes;
+
+pub use diagnostics::{
+    RedisDiagnosticsRecorder, RedisDiagnosticsSnapshot, RedisPublishMetrics, RedisReplayPageMetrics,
+};
+pub use keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
+pub use publish::{RedisBatchIdentity, RedisPublishOutcome};
+pub use reconcile::UnknownOutcomeResolution;
+pub use shared_adapter::RedisEventLogAdapter;
+pub use transport::RedisCommandTransport;
