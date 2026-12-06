@@ -3,8 +3,8 @@
 //!
 //! Mount, read, and write paths call only [`validate_layout_and_library`]. It
 //! never installs or replaces anything. [`install_layout_and_library`],
-//! [`initialize_volume`], and [`unlink_volume_keys`] are explicit init, admin,
-//! or test operations.
+//! [`initialize_volume`], [`recover_volume_init`], and [`unlink_volume_keys`]
+//! are explicit init, admin, or test operations.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -434,8 +434,10 @@ async fn release_global_identity(
 ///    `sfs_reserve_volume_identity`.
 /// 3. Atomically stages `format_info` + `settings` with a unique per-attempt
 ///    `init_token` via `sfs_stage_volume_init`. On a definite Phase-1 refusal
-///    (zero writes), `{global}` is released; on an unknown outcome (`Unavailable`
-///    / `Cancelled`), `{global}` is preserved fail-closed.
+///    (zero writes), `{global}` is released. On an unknown outcome (`Unavailable`
+///    / `Cancelled`) the attempt's token is fenced with `sfs_abort_volume_init`:
+///    a committed stage is rolled back and `{global}` released; otherwise
+///    `{global}` stays reserved until [`recover_volume_init`].
 /// 4. Atomically activates `meta=active` and clears `init_token` via
 ///    `sfs_activate_volume`, which requires `settings.init_token == init_token`
 ///    and `meta` absent.
@@ -449,11 +451,13 @@ async fn release_global_identity(
 ///      `sfs_activate_volume(init_token)` from activating the volume; `{global}`
 ///      is then safely released and the original error is returned.
 ///    - `Err(_)`: the server-side abort did not confirm; fails closed while
-///      preserving `{global}`.
+///      preserving `{global}` until [`recover_volume_init`].
 ///
 /// # Errors
 ///
 /// - [`SharedMetadataError::Storage`] when the volume, its name, or its UUID already exists.
+/// - [`SharedMetadataError::RepairRequired`] when the outcome stays unknown and
+///   the identity stays reserved; resolve it with [`recover_volume_init`].
 /// - [`SharedMetadataError::Integrity`] for an unexpected reply shape.
 /// - Transport errors mapped through [`super::transport::map_transport_error`].
 pub async fn initialize_volume(
@@ -519,13 +523,38 @@ pub async fn initialize_volume(
         .and_then(decode_stage_volume_init_reply)
     {
         Ok(now_ms) => now_ms,
-        Err(error) => {
-            if reserved_fresh
-                && !matches!(
-                    error,
-                    SharedMetadataError::Unavailable { .. } | SharedMetadataError::Cancelled { .. }
+        Err(error)
+            if matches!(
+                error,
+                SharedMetadataError::Unavailable { .. } | SharedMetadataError::Cancelled { .. }
+            ) =>
+        {
+            // Unknown staging outcome: a committed stage is fenced and rolled back
+            // in place; otherwise the caller gets the token for `recover_volume_init`.
+            if reserved_fresh {
+                match resolve_volume_init(
+                    transport,
+                    &keys,
+                    volume_id,
+                    format_info,
+                    &init_token,
+                    ctx,
                 )
-            {
+                .await
+                {
+                    Ok(InitResolution::Active) => return Ok(keys),
+                    Ok(InitResolution::Aborted) => {
+                        release_global_identity(transport, &globals, volume_id, format_info, ctx)
+                            .await;
+                        return Err(error);
+                    }
+                    Ok(InitResolution::Unstaged) | Err(_) => {}
+                }
+            }
+            return Err(init_recovery_required(volume_id));
+        }
+        Err(error) => {
+            if reserved_fresh {
                 release_global_identity(transport, &globals, volume_id, format_info, ctx).await;
             }
             return Err(error);
@@ -551,7 +580,7 @@ pub async fn initialize_volume(
         let abort_cmd = abort_volume_init_cmd(
             keys.volume_init_keys(),
             &LuaAbortVolumeInit {
-                init_token,
+                init_token: init_token.clone(),
                 volume_id,
                 name: format_info.name.clone(),
                 uuid: format_info.uuid.clone(),
@@ -570,12 +599,136 @@ pub async fn initialize_volume(
                 return Err(error);
             }
             Err(_) => {
-                return Err(error);
+                return Err(init_recovery_required(volume_id));
             }
         }
     }
 
     Ok(keys)
+}
+
+/// Server-confirmed state of one volume initialization attempt.
+enum InitResolution {
+    /// `meta=active` matches the identity (AOF barrier confirmed).
+    Active,
+    /// Staging carrying the token was atomically deleted; activation is fenced.
+    Aborted,
+    /// Neither `meta`, `format_info`, nor `settings` exists.
+    Unstaged,
+}
+
+/// Fences one attempt's `init_token` with `sfs_abort_volume_init`, probing
+/// `{v:<id>}` when the token is not staged. Never touches `{global}`.
+async fn resolve_volume_init(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    volume_id: i64,
+    format_info: &FormatInfo,
+    init_token: &str,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<InitResolution> {
+    let abort_cmd = abort_volume_init_cmd(
+        keys.volume_init_keys(),
+        &LuaAbortVolumeInit {
+            init_token: init_token.to_owned(),
+            volume_id,
+            name: format_info.name.clone(),
+            uuid: format_info.uuid.clone(),
+        },
+    );
+    match execute_fcall(transport, &abort_cmd, OP_INIT_VOLUME, ctx)
+        .await
+        .and_then(decode_abort_volume_init_reply)
+    {
+        Ok(LuaAbortVolumeInitReply::AlreadyActive) => {
+            ensure_aof_barrier(transport, keys, None, AOF_CONFIRM_TTL, ctx).await?;
+            Ok(InitResolution::Active)
+        }
+        Ok(LuaAbortVolumeInitReply::Aborted) => Ok(InitResolution::Aborted),
+        Err(error @ SharedMetadataError::Storage { .. }) => {
+            // Token not staged (or another attempt's state): only an empty slot
+            // is a conclusive answer; anything else stays fail-closed.
+            let mut exists = redis::cmd("EXISTS");
+            exists.arg(&keys.volume_init_keys()[..]);
+            if query_typed::<i64>(transport, &exists, OP_INIT_VOLUME, ctx).await? == 0 {
+                Ok(InitResolution::Unstaged)
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Error for an initialization whose outcome is unknown and whose `{global}`
+/// identity stays reserved until [`recover_volume_init`] resolves it.
+fn init_recovery_required(volume_id: i64) -> SharedMetadataError {
+    SharedMetadataError::RepairRequired {
+        detail: RedactedBackendMessage::new(format!(
+            "volume {volume_id} initialization outcome is unknown and its identity stays reserved; run recover_volume_init"
+        )),
+    }
+}
+
+/// Result of [`recover_volume_init`].
+#[derive(Debug)]
+pub enum VolumeInitRecovery {
+    /// The attempt had committed: the volume is active and registered.
+    Active(Box<VolumeKeys>),
+    /// The attempt is fenced and rolled back; `{global}` is released, so a plain
+    /// [`initialize_volume`] retry can proceed.
+    RolledBack,
+}
+
+/// Resolves an initialization that [`initialize_volume`] left unknown (its
+/// [`SharedMetadataError::RepairRequired`]), so the identity is not wedged.
+///
+/// **Explicit admin path.** Precondition: the original `initialize_volume` call
+/// has returned (or its process exited). While the identity stays reserved no
+/// other initializer can start, so the staged `settings.init_token` belongs to
+/// that attempt. A committed activation is reported as `Active`; a staged token
+/// is atomically aborted (fencing any delayed activation); an empty `{v:<id>}`
+/// slot proves no activation can occur. In the last two cases the `{global}`
+/// reservation is released. Idempotent: if a delayed stage lands afterwards and
+/// blocks a retry, rerun this function.
+///
+/// # Errors
+///
+/// - [`SharedMetadataError::Storage`] when the slot holds another attempt's state
+///   or a different volume.
+/// - Transport errors mapped through [`super::transport::map_transport_error`].
+pub async fn recover_volume_init(
+    transport: &dyn RedisCommandTransport,
+    prefix: &RedisKeyPrefix,
+    volume_id: i64,
+    format_info: &FormatInfo,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<VolumeInitRecovery> {
+    let keys = VolumeKeys::new(prefix, volume_id)?;
+    let mut staged = redis::cmd("HGET");
+    staged.arg(&keys.settings).arg("init_token");
+    // No staged token: a fresh one never matches, so abort only reports active
+    // or falls through to the empty-slot probe.
+    let init_token = bytes_of(&query(transport, &staged, OP_INIT_VOLUME, ctx).await?).map_or_else(
+        || Uuid::new_v4().to_string(),
+        |raw| String::from_utf8_lossy(&raw).into_owned(),
+    );
+    match resolve_volume_init(transport, &keys, volume_id, format_info, &init_token, ctx).await? {
+        InitResolution::Active => Ok(VolumeInitRecovery::Active(Box::new(keys))),
+        InitResolution::Aborted | InitResolution::Unstaged => {
+            let globals = GlobalKeys::new(prefix);
+            let release_cmd = release_volume_identity_cmd(
+                globals.volume_identity_keys(),
+                volume_id,
+                &format_info.name,
+                &format_info.uuid,
+            );
+            decode_release_volume_identity_reply(
+                execute_fcall(transport, &release_cmd, OP_INIT_VOLUME, ctx).await?,
+            )?;
+            Ok(VolumeInitRecovery::RolledBack)
+        }
+    }
 }
 
 /// Converts a `Duration` lease TTL into the milliseconds the Lua functions take.
@@ -1443,7 +1596,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
+        assert!(matches!(error, SharedMetadataError::RepairRequired { .. }));
         assert!(
             transport
                 .commands()
@@ -1482,6 +1635,112 @@ mod tests {
         assert_eq!(commands[5][1], "sfs_release_volume_identity");
     }
 
+    fn init_aborted() -> Value {
+        Value::Array(vec![bulk("err"), bulk("VOLUME_INIT_ABORTED")])
+    }
+
+    async fn init_volume_7(transport: &RecordingTransport) -> SharedMetadataResult<VolumeKeys> {
+        initialize_volume(
+            transport,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_rolls_back_committed_stage_after_unknown_staging_outcome() {
+        let transport = RecordingTransport::new_results(vec![
+            Ok(Value::Int(0)),                       // EXISTS meta
+            Ok(Value::Array(vec![bulk("ok")])),      // sfs_reserve_volume_identity
+            Err(unavailable()), // sfs_stage_volume_init (committed, reply lost)
+            Ok(Value::Array(vec![bulk("aborted")])), // sfs_abort_volume_init with own token
+            Ok(Value::Array(vec![bulk("ok")])), // sfs_release_volume_identity
+        ]);
+        let err = init_volume_7(&transport).await.unwrap_err();
+        assert!(matches!(err, SharedMetadataError::Unavailable { .. }));
+        let commands = transport.commands();
+        assert_eq!(commands[3][1], "sfs_abort_volume_init");
+        assert_eq!(
+            commands[3][6], commands[2][6],
+            "abort must fence this attempt's token"
+        );
+        assert_eq!(commands[4][1], "sfs_release_volume_identity");
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_keeps_reservation_when_stage_may_still_be_in_flight() {
+        let transport = RecordingTransport::new_results(vec![
+            Ok(Value::Int(0)),                  // EXISTS meta
+            Ok(Value::Array(vec![bulk("ok")])), // sfs_reserve_volume_identity
+            Err(unavailable()),                 // sfs_stage_volume_init unknown
+            Ok(init_aborted()),                 // token not staged (yet)
+            Ok(Value::Int(0)),                  // EXISTS meta format_info settings
+        ]);
+        let err = init_volume_7(&transport).await.unwrap_err();
+        assert!(matches!(err, SharedMetadataError::RepairRequired { .. }));
+        assert_eq!(
+            transport.commands().len(),
+            5,
+            "no release while stage may land"
+        );
+    }
+
+    async fn recover_volume_7(
+        transport: &RecordingTransport,
+    ) -> SharedMetadataResult<VolumeInitRecovery> {
+        recover_volume_init(
+            transport,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &ctx(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn recover_volume_init_aborts_staged_token_and_releases_identity() {
+        let transport = RecordingTransport::new(vec![
+            bulk("staged-attempt"),              // HGET settings init_token
+            Value::Array(vec![bulk("aborted")]), // sfs_abort_volume_init
+            Value::Array(vec![bulk("ok")]),      // sfs_release_volume_identity
+        ]);
+        let outcome = recover_volume_7(&transport).await.unwrap();
+        assert!(matches!(outcome, VolumeInitRecovery::RolledBack));
+        let commands = transport.commands();
+        assert_eq!(commands[1][6], "staged-attempt");
+        assert_eq!(commands[2][1], "sfs_release_volume_identity");
+    }
+
+    #[tokio::test]
+    async fn recover_volume_init_releases_identity_for_empty_slot() {
+        let transport = RecordingTransport::new(vec![
+            Value::Nil,                     // HGET settings init_token
+            init_aborted(),                 // sfs_abort_volume_init (fresh token)
+            Value::Int(0),                  // EXISTS meta format_info settings
+            Value::Array(vec![bulk("ok")]), // sfs_release_volume_identity
+        ]);
+        let outcome = recover_volume_7(&transport).await.unwrap();
+        assert!(matches!(outcome, VolumeInitRecovery::RolledBack));
+        assert_eq!(transport.commands()[3][1], "sfs_release_volume_identity");
+    }
+
+    #[tokio::test]
+    async fn recover_volume_init_fails_closed_on_unexplained_slot_state() {
+        let transport = RecordingTransport::new(vec![
+            Value::Nil,     // HGET settings init_token
+            init_aborted(), // sfs_abort_volume_init
+            Value::Int(1),  // EXISTS: format_info without a staged token
+        ]);
+        let err = recover_volume_7(&transport).await.unwrap_err();
+        assert!(matches!(err, SharedMetadataError::Storage { .. }));
+        assert_eq!(transport.commands().len(), 3, "must not release identity");
+    }
+
     #[tokio::test]
     async fn initialize_volume_preserves_global_on_unknown_staging_outcome_and_releases_on_definite_refusal()
      {
@@ -1489,6 +1748,7 @@ mod tests {
             Ok(Value::Int(0)),                  // EXISTS meta
             Ok(Value::Array(vec![bulk("ok")])), // sfs_reserve_volume_identity
             Err(unavailable()),                 // sfs_stage_volume_init unknown outcome
+            Err(unavailable()),                 // sfs_abort_volume_init also unknown
         ]);
         let err = initialize_volume(
             &unknown,
@@ -1500,10 +1760,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, SharedMetadataError::Unavailable { .. }));
+        assert!(matches!(err, SharedMetadataError::RepairRequired { .. }));
         assert_eq!(
             unknown.commands().len(),
-            3,
+            4,
             "unknown staging outcome must not speculatively release global identity"
         );
 

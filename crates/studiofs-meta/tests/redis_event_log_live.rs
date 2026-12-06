@@ -39,13 +39,13 @@ use uuid::Uuid;
 use studiofs_meta::client_sessions::SessionCapabilities;
 use studiofs_meta::events::{MetaEvent, encode_event, persisted_event_revision};
 use studiofs_meta::redis_engine::bootstrap::{
-    close_session, initialize_volume, install_layout_and_library, register_session, renew_session,
-    unlink_volume_keys,
+    VolumeInitRecovery, close_session, initialize_volume, install_layout_and_library,
+    recover_volume_init, register_session, renew_session, unlink_volume_keys,
 };
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::{
-    FN_ACTIVATE_VOLUME, FN_PUBLISH_EVENT_BATCH, LuaS3UpdateReply, LuaS3UpdateRequest,
-    decode_activate_volume_reply, decode_publish_reply, decode_update_s3_reply,
+    FN_ACTIVATE_VOLUME, FN_PUBLISH_EVENT_BATCH, FN_STAGE_VOLUME_INIT, LuaS3UpdateReply,
+    LuaS3UpdateRequest, decode_activate_volume_reply, decode_publish_reply, decode_update_s3_reply,
     update_s3_settings_cmd,
 };
 use studiofs_meta::redis_engine::publish::publication_request_fingerprint;
@@ -2900,6 +2900,7 @@ async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
 /// delayed in flight so the test can replay it AFTER abort + registry release.
 struct ActivateFaultTransport {
     inner: Arc<RedisPool>,
+    function: &'static str,
     commit_before_drop: bool,
     injected: AtomicUsize,
     delayed_activate_cmd: Mutex<Option<redis::Cmd>>,
@@ -2934,7 +2935,7 @@ impl RedisCommandTransport for ActivateFaultTransport {
     ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
         let mut iter = cmd.args_iter();
         let is_activate = matches!(iter.next(), Some(redis::Arg::Simple(b"FCALL")))
-            && matches!(iter.next(), Some(redis::Arg::Simple(name)) if name == FN_ACTIVATE_VOLUME.as_bytes());
+            && matches!(iter.next(), Some(redis::Arg::Simple(name)) if name == self.function.as_bytes());
         if is_activate && self.injected.fetch_add(1, Ordering::SeqCst) == 0 {
             if !self.commit_before_drop {
                 *self.delayed_activate_cmd.lock().expect("delayed lock") = Some(cmd.clone());
@@ -3015,6 +3016,7 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
         .expect("format info");
         let after_commit_fault = ActivateFaultTransport {
             inner: Arc::clone(&vol.pool),
+            function: FN_ACTIVATE_VOLUME,
             commit_before_drop: true,
             injected: AtomicUsize::new(0),
             delayed_activate_cmd: Mutex::new(None),
@@ -3075,6 +3077,7 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
         .expect("format info");
         let delayed_fault = ActivateFaultTransport {
             inner: Arc::clone(&vol.pool),
+            function: FN_ACTIVATE_VOLUME,
             commit_before_drop: false,
             injected: AtomicUsize::new(0),
             delayed_activate_cmd: Mutex::new(None),
@@ -3142,6 +3145,109 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
         unlink_volume_keys(pool, &vol2_keys, &ctx())
             .await
             .expect("vol2 cleanup");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
+    let Some(server) = DisposableRedisServer::start(
+        "recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let pool = vol.pool.as_ref();
+        install_layout_and_library(pool, &vol.global, &ctx())
+            .await
+            .expect("layout installs");
+        let info = FormatInfo::new(
+            "t1043-stage-unknown".to_owned(),
+            vol.uuid.clone(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1043-bucket".to_owned(),
+                access_key: "t1043-access".to_owned(),
+                secret_key: "t1043-secret".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info");
+
+        // Stage request times out while still in flight: the identity stays reserved.
+        let stage_fault = ActivateFaultTransport {
+            inner: Arc::clone(&vol.pool),
+            function: FN_STAGE_VOLUME_INIT,
+            commit_before_drop: false,
+            injected: AtomicUsize::new(0),
+            delayed_activate_cmd: Mutex::new(None),
+        };
+        let err = initialize_volume(
+            &stage_fault,
+            &vol.prefix,
+            VOLUME_ID,
+            &info,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, SharedMetadataError::RepairRequired { .. }),
+            "{err:?}"
+        );
+        assert!(hexists(pool, &vol.global.vol_names, "t1043-stage-unknown").await);
+
+        // The delayed stage lands afterwards; a plain retry is now wedged.
+        let delayed_stage = stage_fault.take_delayed_cmd().expect("captured stage");
+        pool.execute_fcall_waitaof(&delayed_stage, &CancellationToken::new())
+            .await
+            .expect("delayed stage executes");
+        assert!(
+            initialize_volume(
+                pool,
+                &vol.prefix,
+                VOLUME_ID,
+                &info,
+                &VolumeSettings::default(),
+                &ctx()
+            )
+            .await
+            .is_err(),
+            "plain retry cannot continue a reserved identity"
+        );
+
+        // Explicit recovery fences the staged token and releases the identity.
+        let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
+            .await
+            .expect("recovery resolves the wedged attempt");
+        assert!(matches!(recovery, VolumeInitRecovery::RolledBack));
+        assert!(!hexists(pool, &vol.global.vol_names, "t1043-stage-unknown").await);
+        let mut exists = redis::cmd("EXISTS");
+        exists
+            .arg(&vol.keys.meta)
+            .arg(&vol.keys.format_info)
+            .arg(&vol.keys.settings);
+        assert_eq!(query::<i64>(pool, &exists).await, 0);
+
+        // Retry now succeeds; recovery on the active volume reports it unchanged.
+        initialize_volume(
+            pool,
+            &vol.prefix,
+            VOLUME_ID,
+            &info,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .expect("retry after recovery succeeds");
+        let again = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
+            .await
+            .expect("recovery on active volume");
+        assert!(matches!(again, VolumeInitRecovery::Active(_)));
+        assert!(hexists(pool, &vol.global.vol_names, "t1043-stage-unknown").await);
     })
     .await;
 }
