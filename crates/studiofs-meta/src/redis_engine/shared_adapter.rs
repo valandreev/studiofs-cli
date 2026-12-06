@@ -41,7 +41,7 @@ use super::bootstrap::{
 };
 use super::diagnostics::{RedisDiagnosticsRecorder, RedisDiagnosticsSnapshot};
 use super::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
-use super::lua_library::publish_event_batch_cmd;
+use super::lua_library::{LuaPruneReply, publish_event_batch_cmd};
 use super::publish::{
     RedisBatchIdentity, RedisPublishOutcome, build_lua_publish_request,
     publication_request_fingerprint, publish_event_batch_once, release_client_ack,
@@ -450,32 +450,33 @@ impl RedisEventLogAdapter {
     }
 
     /// Executes one bounded step of `sfs_prune_event_log` (at most 64 batches).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "pruning requires volume, epoch, lock owner/token, batch cap, maintain capabilities, and call context"
-    )]
+    ///
+    /// # Errors
+    ///
+    /// See [`super::bootstrap::prune_event_log_step`].
     pub async fn prune_event_log_step(
         &self,
         volume_id: i64,
         maintenance_epoch: u64,
-        owner: &str,
-        fencing_token: i64,
         max_batches: usize,
         maintain_capabilities: &[String],
         ctx: &RemoteCallContext,
-    ) -> SharedMetadataResult<(usize, i64)> {
+    ) -> SharedMetadataResult<LuaPruneReply> {
         let keys = self.volume_keys(volume_id)?;
         prune_event_log_step(
             self.transport.as_ref(),
             &keys,
             maintenance_epoch,
-            owner,
-            fencing_token,
             max_batches,
             maintain_capabilities,
             ctx,
         )
         .await
+    }
+
+    /// Returns the command transport shared by every adapter operation.
+    pub(super) fn transport(&self) -> &dyn RedisCommandTransport {
+        self.transport.as_ref()
     }
 
     fn volume_slot(&self, volume_id: i64) -> Arc<PerVolumeSlotSlot> {

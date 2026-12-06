@@ -20,7 +20,7 @@
 #![cfg(feature = "redis")]
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, resume_unwind};
@@ -32,15 +32,24 @@ use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use redis::Value;
+use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use studiofs_meta::client_sessions::SessionCapabilities;
+use studiofs_meta::engine::CheckpointEncoding;
 use studiofs_meta::events::{MetaEvent, encode_event, persisted_event_revision};
 use studiofs_meta::redis_engine::bootstrap::{
     VolumeInitRecovery, close_session, initialize_volume, install_layout_and_library,
     recover_volume_init, register_session, renew_session, unlink_volume_keys,
+};
+use studiofs_meta::redis_engine::checkpoint::{
+    CHECKPOINT_CHUNK_BYTES, CheckpointCommitStatus, LuaBeginCheckpoint, LuaReapReply,
+    MAX_CHECKPOINT_LEASE_TTL, begin_checkpoint_cmd, checkpoint_commit_status_cmd, chunk_count,
+    decode_begin_checkpoint_reply, decode_checkpoint_commit_status_reply,
+    decode_pin_checkpoint_reply, decode_put_checkpoint_chunk_reply, decode_reap_checkpoint_reply,
+    pin_checkpoint_cmd, put_checkpoint_chunk_cmd, reap_checkpoint_cmd, unpin_checkpoint_cmd,
 };
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::{
@@ -69,13 +78,16 @@ use studiofs_meta::shared_metadata::error::{
     RetainedAuthorityRejection, SharedMetadataError,
 };
 use studiofs_meta::shared_metadata::ports::{
-    SharedAllocatorPort, SharedEventLogPort, SharedRetainedAuthorityPort, SharedVolumeSettingsPort,
+    SharedAllocatorPort, SharedCheckpointPort, SharedEventLogPort, SharedRetainedAuthorityPort,
+    SharedVolumeSettingsPort,
 };
 use studiofs_meta::shared_metadata::types::{
-    EncodedEvent, EncodedEventBatch, PayloadUploadWatermark, PublicationFence,
-    PublishEventBatchRequest, PublishEventBatchResponse, RemoteCallContext, ReplayPage,
-    ReplayPageRequest, ReplayedEventRow, SessionRegistrationRequest, SharedS3SettingsPatch,
-    SharedS3SettingsUpdateRequest, VolumeSettingsCasOutcome, VolumeSettingsCasRequest,
+    CheckpointPublishRequest, CheckpointPublishResponse, CompatibleCheckpointQuery, EncodedEvent,
+    EncodedEventBatch, EventLogPruneRequest, LeaseToken, MaintenanceFence, PayloadUploadWatermark,
+    PublicationFence, PublishEventBatchRequest, PublishEventBatchResponse, RemoteCallContext,
+    ReplayPage, ReplayPageRequest, ReplayedEventRow, SessionRegistrationRequest,
+    SharedS3SettingsPatch, SharedS3SettingsUpdateRequest, VolumeSettingsCasOutcome,
+    VolumeSettingsCasRequest,
 };
 use studiofs_meta::trash::{
     CompressionPolicy, RetainedEntry, RetainedEntryState, RetainedPurgeReason, VolumeSettings,
@@ -509,13 +521,6 @@ async fn stream_len(pool: &RedisPool, keys: &VolumeKeys) -> i64 {
     let mut cmd = redis::cmd("XLEN");
     cmd.arg(&keys.events);
     query(pool, &cmd).await
-}
-
-async fn server_time_ms(pool: &RedisPool) -> i64 {
-    let (seconds, micros): (String, String) = query(pool, &redis::cmd("TIME")).await;
-    let seconds: i64 = seconds.parse().expect("TIME seconds");
-    let micros: i64 = micros.parse().expect("TIME micros");
-    seconds * 1000 + micros / 1000
 }
 
 fn enc(event: MetaEvent) -> EncodedEvent {
@@ -1896,24 +1901,29 @@ async fn prune_scenario(vol: Arc<LiveVolume>) {
         .await;
     }
     let pool = vol.pool.as_ref();
-    hset(pool, &vol.keys.meta, &[("checkpoint_version", "6")]).await;
-    let expires = (server_time_ms(pool).await + 60_000).to_string();
     hset(
         pool,
-        &vol.keys.gc_lock,
+        &vol.keys.meta,
         &[
-            ("owner", "janitor-t1043"),
-            ("fencing_token", "1"),
-            ("expires_at_ms", expires.as_str()),
+            ("checkpoint_version", "6"),
+            ("checkpoint_publication_state", "published"),
         ],
     )
     .await;
 
-    let (pruned, floor) = adapter
-        .prune_event_log_step(VOLUME_ID, 0, "janitor-t1043", 1, 4, &[], &ctx())
+    let step = adapter
+        .prune_event_log_step(VOLUME_ID, 0, 4, &[], &ctx())
         .await
         .expect("prune step succeeds");
-    assert_eq!((pruned, floor), (4, 4), "one bounded prune step");
+    assert_eq!(
+        (
+            step.pruned_rows,
+            step.event_log_prune_floor,
+            step.safe_target_floor
+        ),
+        (4, 4, 6),
+        "one bounded prune step"
+    );
 
     let below_floor = adapter
         .read_event_page(&page_request(2, 10, 64, FULL_PAGE_BYTES), &ctx())
@@ -2669,7 +2679,15 @@ async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
         );
 
         // 2) Maintenance capability fence in sfs_prune_event_log:
-        hset(pool, &vol.keys.meta, &[("checkpoint_version", "1")]).await;
+        hset(
+            pool,
+            &vol.keys.meta,
+            &[
+                ("checkpoint_version", "1"),
+                ("checkpoint_publication_state", "published"),
+            ],
+        )
+        .await;
         let proto_req_json = serde_json::json!({
             "read": ["event_codec_v1"],
             "write": ["event_codec_v1"],
@@ -2691,20 +2709,8 @@ async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
             ],
         )
         .await;
-        let expires = (server_time_ms(pool).await + 60_000).to_string();
-        hset(
-            pool,
-            &vol.keys.gc_lock,
-            &[
-                ("owner", "janitor-sec"),
-                ("fencing_token", "1"),
-                ("expires_at_ms", expires.as_str()),
-            ],
-        )
-        .await;
-
         let missing_cap = adapter
-            .prune_event_log_step(VOLUME_ID, 0, "janitor-sec", 1, 4, &[], &ctx())
+            .prune_event_log_step(VOLUME_ID, 0, 4, &[], &ctx())
             .await
             .unwrap_err();
         assert_eq!(
@@ -2719,19 +2725,11 @@ async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
             "fenced prune wrote nothing"
         );
 
-        let (pruned, floor) = adapter
-            .prune_event_log_step(
-                VOLUME_ID,
-                0,
-                "janitor-sec",
-                1,
-                4,
-                &["payload_gc_v2".to_owned()],
-                &ctx(),
-            )
+        let step = adapter
+            .prune_event_log_step(VOLUME_ID, 0, 4, &["payload_gc_v2".to_owned()], &ctx())
             .await
             .expect("prune succeeds with required maintain capability");
-        assert_eq!((pruned, floor), (1, 1));
+        assert_eq!((step.pruned_rows, step.event_log_prune_floor), (1, 1));
 
         // 3) FormatInfo CAS conflict in sfs_update_s3_settings:
         let mut get_fi = redis::cmd("GET");
@@ -3450,4 +3448,1403 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
         assert_reserved(pool, &vol, name, None).await;
     })
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1044 chunked serving checkpoints, leases, pins, reaping, and pruning
+// ---------------------------------------------------------------------------
+
+/// Baseline encoding published by `sfs_commit_checkpoint` (format 4, schema 1).
+const BASELINE: (i16, i16) = (4, 1);
+/// 2.5 MiB: three chunks, the last one partial.
+const MULTI_CHUNK_BYTES: usize = 2_621_440;
+
+fn maintenance_fence() -> MaintenanceFence {
+    MaintenanceFence {
+        policy_epoch: 0,
+        capabilities: BTreeSet::new(),
+        deletion_format: 6,
+        deletion_volume_format: 7,
+    }
+}
+
+fn checkpoint_query(
+    min_format: i16,
+    max_format: i16,
+    excluded: Vec<(i16, i16, i64)>,
+) -> CompatibleCheckpointQuery {
+    CompatibleCheckpointQuery {
+        min_format,
+        max_format,
+        min_schema: 1,
+        max_schema: 1,
+        excluded,
+    }
+}
+
+fn baseline_query() -> CompatibleCheckpointQuery {
+    checkpoint_query(BASELINE.0, BASELINE.0, Vec::new())
+}
+
+/// Deterministic bytes whose value also varies per MiB, so a misordered chunk is visible.
+fn pattern_bytes(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|k| {
+            (k as u8)
+                .wrapping_mul(31)
+                .wrapping_add((k >> 20) as u8)
+                .wrapping_add(seed)
+        })
+        .collect()
+}
+
+fn sha256_of(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    sha256_of(bytes)
+        .iter()
+        .fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+/// Publishes events `1..=count`, one single-event batch each.
+async fn publish_batches(adapter: &RedisEventLogAdapter, session: &Session, count: usize) {
+    for index in 0..count {
+        publish(
+            adapter,
+            &request(
+                &client_name(0),
+                session.fence(),
+                vec![batch(vec![remove_attr(ino_for(0, index, 0))])],
+            ),
+        )
+        .await;
+    }
+}
+
+async fn claim_lease(adapter: &RedisEventLogAdapter, owner: &str) -> LeaseToken {
+    SharedCheckpointPort::claim_checkpoint_lease(
+        adapter,
+        VOLUME_ID,
+        owner,
+        Duration::from_secs(60),
+        &ctx(),
+    )
+    .await
+    .expect("checkpoint lease claim succeeds")
+    .expect("checkpoint lease is free")
+}
+
+/// Publishes a checkpoint through the shared port, reading the head state for
+/// the publication envelope. Errors are returned for the caller to assert on.
+async fn publish_ckpt(
+    adapter: &RedisEventLogAdapter,
+    session: &Session,
+    lease: &LeaseToken,
+    version: i64,
+    bytes: &[u8],
+    format: i16,
+    schema: i16,
+) -> Result<CheckpointPublishResponse, SharedMetadataError> {
+    let head = adapter
+        .read_head_state(VOLUME_ID, &ctx())
+        .await
+        .expect("head state reads");
+    let request = CheckpointPublishRequest {
+        volume_id: VOLUME_ID,
+        metadata_format_version: head.metadata_format_version,
+        head_version: head.head_version,
+        checkpoint_version: version,
+        total_event_payload_bytes: head.total_event_payload_bytes,
+        checkpoint_bytes: Arc::new(bytes.to_vec()),
+        checkpoint_sha256: sha256_of(bytes),
+        format_info_bytes: Vec::new(),
+        encoding: CheckpointEncoding { format, schema },
+        fence: session.fence(),
+        lease: lease.clone(),
+    };
+    SharedCheckpointPort::publish_checkpoint(adapter, &request, &ctx()).await
+}
+
+/// Runs a durable `FCALL` directly on the volume's pool and returns the raw reply.
+async fn fcall_raw(vol: &LiveVolume, cmd: &redis::Cmd) -> Value {
+    let (value, _durability) =
+        RedisCommandTransport::execute_fcall_waitaof(vol.pool.as_ref(), cmd, &ctx())
+            .await
+            .expect("durable FCALL succeeds");
+    value
+}
+
+async fn key_exists(pool: &RedisPool, key: &str) -> bool {
+    let mut cmd = redis::cmd("EXISTS");
+    cmd.arg(key);
+    query::<i64>(pool, &cmd).await == 1
+}
+
+async fn hash_len(pool: &RedisPool, key: &str) -> i64 {
+    let mut cmd = redis::cmd("HLEN");
+    cmd.arg(key);
+    query(pool, &cmd).await
+}
+
+async fn zset_add(pool: &RedisPool, key: &str, score: i64, member: &str) {
+    let mut cmd = redis::cmd("ZADD");
+    cmd.arg(key).arg(score).arg(member);
+    let _: i64 = query(pool, &cmd).await;
+}
+
+async fn zset_remove(pool: &RedisPool, key: &str, member: &str) {
+    let mut cmd = redis::cmd("ZREM");
+    cmd.arg(key).arg(member);
+    let _: i64 = query(pool, &cmd).await;
+}
+
+/// Generation recorded in the published manifest of `encoding` (for example "4:1").
+async fn indexed_generation(vol: &LiveVolume, encoding: &str) -> u64 {
+    let raw = hget_bytes(vol.pool.as_ref(), &vol.keys.chk_index, encoding)
+        .await
+        .expect("manifest is published");
+    let manifest: serde_json::Value = serde_json::from_slice(&raw).expect("manifest is JSON");
+    match &manifest["gen"] {
+        serde_json::Value::String(text) => text.parse().expect("generation is numeric"),
+        other => other.as_u64().expect("generation is numeric"),
+    }
+}
+
+async fn event_floor(adapter: &RedisEventLogAdapter) -> i64 {
+    adapter
+        .read_head_state(VOLUME_ID, &ctx())
+        .await
+        .expect("head state reads")
+        .event_log_prune_floor
+}
+
+/// Runs single-volume prune steps until none is eligible. Bounded; no sleeps.
+async fn prune_until_idle(adapter: &RedisEventLogAdapter, max_batches: usize, bound: usize) {
+    for _ in 0..bound {
+        let request = EventLogPruneRequest {
+            volume_id: VOLUME_ID,
+            max_batches,
+            fence: maintenance_fence(),
+        };
+        let step = SharedCheckpointPort::prune_event_log(adapter, &request, &ctx())
+            .await
+            .expect("prune step succeeds");
+        if step.is_none() {
+            return;
+        }
+    }
+    panic!("prune did not reach idle within {bound} steps");
+}
+
+// ---------------------------------------------------------------------------
+// Test A: multi-chunk round trip and head state
+// ---------------------------------------------------------------------------
+
+async fn checkpoint_round_trip_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("ckpt-a").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 10).await;
+    let lease = claim_lease(&adapter, "ckpt-a").await;
+
+    let bytes = pattern_bytes(MULTI_CHUNK_BYTES, 1);
+    let response = publish_ckpt(&adapter, &session, &lease, 6, &bytes, 4, 1)
+        .await
+        .expect("baseline checkpoint publishes");
+    assert_eq!(response.publication_generation, 1);
+    assert_eq!(response.checkpoint_version, 6);
+
+    let result = adapter
+        .read_compatible_checkpoint(VOLUME_ID, &baseline_query(), &ctx())
+        .await
+        .expect("compatible checkpoint reads");
+    let descriptor = &result.descriptor;
+    assert_eq!(
+        descriptor.checkpoint_bytes, bytes,
+        "all chunks reassemble in order"
+    );
+    assert_eq!(descriptor.checkpoint_sha256, sha256_of(&bytes));
+    assert_eq!(descriptor.checkpoint_version, 6);
+    assert_eq!(descriptor.remote_head_version, 10);
+    assert_eq!(descriptor.checkpoint_encoding, None);
+    assert_eq!(descriptor.publication_state, "published");
+    assert_eq!(result.event_log_prune_floor, 0);
+
+    let head = adapter
+        .read_head_state(VOLUME_ID, &ctx())
+        .await
+        .expect("head state reads");
+    assert_eq!(head.checkpoint_version, 6);
+    assert!(head.checkpoint_published);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn checkpoint_round_trips_multi_chunk_payload_and_updates_head_state() {
+    let Some(server) = DisposableRedisServer::start(
+        "checkpoint_round_trips_multi_chunk_payload_and_updates_head_state",
+    ) else {
+        return;
+    };
+    run_live(server.url(), checkpoint_round_trip_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test B: lease renewal, takeover, and publisher fencing
+// ---------------------------------------------------------------------------
+
+async fn checkpoint_lease_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("ckpt-b").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 10).await;
+
+    let a = claim_lease(&adapter, "a").await;
+    assert_eq!(a.fencing_token, 1, "first claim starts at token 1");
+    let renewed = claim_lease(&adapter, "a").await;
+    assert_eq!(
+        renewed.fencing_token, 1,
+        "the same owner renewing a live lease keeps its token"
+    );
+    let busy = SharedCheckpointPort::claim_checkpoint_lease(
+        &adapter,
+        VOLUME_ID,
+        "b",
+        Duration::from_secs(60),
+        &ctx(),
+    )
+    .await
+    .expect("claim by b succeeds");
+    assert!(busy.is_none(), "a live lease held by a refuses b");
+
+    SharedCheckpointPort::release_checkpoint_lease(&adapter, VOLUME_ID, &a, &ctx())
+        .await
+        .expect("release of a's lease succeeds");
+    let b = claim_lease(&adapter, "b").await;
+    assert_eq!(
+        b.fencing_token, 2,
+        "takeover after release increments the token"
+    );
+
+    let stale = publish_ckpt(&adapter, &session, &a, 6, &pattern_bytes(1024, 2), 4, 1).await;
+    assert!(
+        matches!(
+            stale,
+            Err(SharedMetadataError::LeaseLost {
+                lease_kind: "checkpoint",
+                ..
+            })
+        ),
+        "a stale publisher must be fenced, got {stale:?}"
+    );
+    publish_ckpt(&adapter, &session, &b, 6, &pattern_bytes(1024, 3), 4, 1)
+        .await
+        .expect("the current lease holder publishes");
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn checkpoint_lease_renews_takes_over_and_fences_stale_publisher() {
+    let Some(server) = DisposableRedisServer::start(
+        "checkpoint_lease_renews_takes_over_and_fences_stale_publisher",
+    ) else {
+        return;
+    };
+    run_live(server.url(), checkpoint_lease_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test C: advancing version requirement and superseded-generation reaping
+// ---------------------------------------------------------------------------
+
+async fn superseded_generation_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("ckpt-c").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 10).await;
+    let lease = claim_lease(&adapter, "ckpt-c").await;
+
+    let v4 = pattern_bytes(MULTI_CHUNK_BYTES, 4);
+    publish_ckpt(&adapter, &session, &lease, 4, &v4, 4, 1)
+        .await
+        .expect("version 4 publishes");
+    let repeated = publish_ckpt(&adapter, &session, &lease, 4, &v4, 4, 1).await;
+    assert!(
+        matches!(
+            repeated,
+            Err(SharedMetadataError::LeaseLost {
+                lease_kind: "checkpoint",
+                ..
+            })
+        ),
+        "an equal version must not advance the publication, got {repeated:?}"
+    );
+
+    let old_generation = indexed_generation(&vol, "4:1").await;
+    let old_chunks = chunk_count(v4.len()) as u64;
+    for index in 0..old_chunks {
+        assert!(
+            key_exists(
+                vol.pool.as_ref(),
+                &vol.keys.checkpoint_blob_key(old_generation, index)
+            )
+            .await,
+            "generation {old_generation} chunk {index} exists before supersession"
+        );
+    }
+
+    let response = publish_ckpt(
+        &adapter,
+        &session,
+        &lease,
+        8,
+        &pattern_bytes(MULTI_CHUNK_BYTES, 8),
+        4,
+        1,
+    )
+    .await
+    .expect("version 8 publishes");
+    assert_eq!(response.publication_generation, 2);
+
+    for index in 0..old_chunks {
+        assert!(
+            !key_exists(
+                vol.pool.as_ref(),
+                &vol.keys.checkpoint_blob_key(old_generation, index)
+            )
+            .await,
+            "superseded generation {old_generation} chunk {index} is reclaimed"
+        );
+    }
+    assert_eq!(
+        hash_len(vol.pool.as_ref(), &vol.keys.chk_reap).await,
+        0,
+        "no retired generation remains queued"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn checkpoint_requires_advancing_version_and_reaps_superseded_generation() {
+    let Some(server) = DisposableRedisServer::start(
+        "checkpoint_requires_advancing_version_and_reaps_superseded_generation",
+    ) else {
+        return;
+    };
+    run_live(server.url(), superseded_generation_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test D: reader pins block reaping until released
+// ---------------------------------------------------------------------------
+
+async fn pinned_reader_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("ckpt-d").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 10).await;
+    let lease = claim_lease(&adapter, "ckpt-d").await;
+    publish_ckpt(
+        &adapter,
+        &session,
+        &lease,
+        4,
+        &pattern_bytes(MULTI_CHUNK_BYTES, 5),
+        4,
+        1,
+    )
+    .await
+    .expect("version 4 publishes");
+
+    let pin = pin_checkpoint_cmd(
+        vol.keys.pin_checkpoint_keys(),
+        "r1",
+        60_000,
+        &baseline_query(),
+    );
+    let pinned = decode_pin_checkpoint_reply(fcall_raw(&vol, &pin).await).expect("pin succeeds");
+    assert_eq!(pinned.checkpoint_version, 4);
+
+    publish_ckpt(
+        &adapter,
+        &session,
+        &lease,
+        8,
+        &pattern_bytes(MULTI_CHUNK_BYTES, 6),
+        4,
+        1,
+    )
+    .await
+    .expect("version 8 publishes while v4 is pinned");
+
+    let blocked = adapter
+        .reap_retired_checkpoints(VOLUME_ID, 8, &ctx())
+        .await
+        .expect("reap pass succeeds");
+    assert_eq!(
+        blocked.pinned_generations, 1,
+        "the pinned generation is skipped"
+    );
+    assert!(
+        blocked.more_remaining,
+        "the pinned generation remains queued"
+    );
+    for index in 0..chunk_count(MULTI_CHUNK_BYTES) as u64 {
+        assert!(
+            key_exists(
+                vol.pool.as_ref(),
+                &vol.keys.checkpoint_blob_key(pinned.generation, index)
+            )
+            .await,
+            "pinned chunk {index} survives reaping"
+        );
+    }
+
+    let unpin = unpin_checkpoint_cmd(vol.keys.unpin_checkpoint_keys(), pinned.generation, "r1");
+    fcall_raw(&vol, &unpin).await;
+    let reaped = adapter
+        .reap_retired_checkpoints(VOLUME_ID, 8, &ctx())
+        .await
+        .expect("reap pass succeeds after unpin");
+    assert_eq!(reaped.pinned_generations, 0);
+    assert_eq!(
+        reaped.chunks_unlinked,
+        chunk_count(MULTI_CHUNK_BYTES) as u64
+    );
+    for index in 0..chunk_count(MULTI_CHUNK_BYTES) as u64 {
+        assert!(
+            !key_exists(
+                vol.pool.as_ref(),
+                &vol.keys.checkpoint_blob_key(pinned.generation, index)
+            )
+            .await,
+            "unpinned chunk {index} is reclaimed"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn pinned_reader_blocks_reaping_until_unpinned() {
+    let Some(server) = DisposableRedisServer::start("pinned_reader_blocks_reaping_until_unpinned")
+    else {
+        return;
+    };
+    run_live(server.url(), pinned_reader_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test E: crashed upload never exposes a partial generation
+// ---------------------------------------------------------------------------
+
+async fn crashed_upload_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("ckpt-e").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 10).await;
+    let lease = claim_lease(&adapter, "ckpt-e").await;
+    let v4 = pattern_bytes(MULTI_CHUNK_BYTES, 7);
+    publish_ckpt(&adapter, &session, &lease, 4, &v4, 4, 1)
+        .await
+        .expect("baseline version 4 publishes");
+
+    // Simulate a publisher that stages version 8 (three chunks), uploads one, and dies.
+    let v8 = pattern_bytes(MULTI_CHUNK_BYTES, 8);
+    let head = adapter
+        .read_head_state(VOLUME_ID, &ctx())
+        .await
+        .expect("head state reads");
+    let begin = LuaBeginCheckpoint {
+        fence: session.fence(),
+        lease_owner: lease.owner.clone(),
+        lease_token: lease.fencing_token,
+        format: 4,
+        schema: 1,
+        checkpoint_version: 8,
+        total_event_payload_bytes: head.total_event_payload_bytes as u64,
+        byte_len: v8.len() as u64,
+        chunks: chunk_count(v8.len()) as u64,
+        sha256_hex: sha256_hex(&v8),
+    };
+    let begin_cmd = begin_checkpoint_cmd(vol.keys.begin_checkpoint_keys(), &begin);
+    let (orphan, _) = decode_begin_checkpoint_reply(fcall_raw(&vol, &begin_cmd).await)
+        .expect("begin stages a generation");
+    let first_blob = vol.keys.checkpoint_blob_key(orphan, 0);
+    let put = put_checkpoint_chunk_cmd(
+        vol.keys.put_checkpoint_chunk_keys(),
+        &first_blob,
+        &lease,
+        orphan,
+        0,
+        &v8[..CHECKPOINT_CHUNK_BYTES],
+    );
+    fcall_raw(&vol, &put).await;
+    // No commit: the publisher crashed here.
+
+    let visible = adapter
+        .read_compatible_checkpoint(VOLUME_ID, &baseline_query(), &ctx())
+        .await
+        .expect("compatible checkpoint reads");
+    assert_eq!(visible.descriptor.checkpoint_version, 4);
+    assert_eq!(
+        visible.descriptor.checkpoint_bytes, v4,
+        "partial version 8 is invisible"
+    );
+    assert!(
+        key_exists(vol.pool.as_ref(), &first_blob).await,
+        "the orphan chunk is uploaded"
+    );
+    assert!(
+        hexists(
+            vol.pool.as_ref(),
+            &vol.keys.chk_staging,
+            &orphan.to_string()
+        )
+        .await,
+        "the orphan generation is staged"
+    );
+
+    // The next normal publication retires and reclaims the orphan generation.
+    publish_ckpt(
+        &adapter,
+        &session,
+        &lease,
+        9,
+        &pattern_bytes(MULTI_CHUNK_BYTES, 9),
+        4,
+        1,
+    )
+    .await
+    .expect("version 9 publishes after the crash");
+    assert!(
+        !key_exists(vol.pool.as_ref(), &first_blob).await,
+        "the orphan chunk is reclaimed"
+    );
+    assert!(
+        !hexists(
+            vol.pool.as_ref(),
+            &vol.keys.chk_staging,
+            &orphan.to_string()
+        )
+        .await,
+        "no orphan staging entry remains"
+    );
+    assert_eq!(hash_len(vol.pool.as_ref(), &vol.keys.chk_staging).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn crash_during_checkpoint_upload_never_exposes_partial_generation() {
+    let Some(server) = DisposableRedisServer::start(
+        "crash_during_checkpoint_upload_never_exposes_partial_generation",
+    ) else {
+        return;
+    };
+    run_live(server.url(), crashed_upload_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test F: prune floor bounded by checkpoint and snapshot sources
+// ---------------------------------------------------------------------------
+
+async fn prune_bounds_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("ckpt-f").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 20).await;
+    let lease = claim_lease(&adapter, "ckpt-f").await;
+    publish_ckpt(
+        &adapter,
+        &session,
+        &lease,
+        12,
+        &pattern_bytes(4096, 10),
+        4,
+        1,
+    )
+    .await
+    .expect("checkpoint v12 publishes");
+
+    // A retained snapshot source at version 9 bounds pruning below the checkpoint.
+    zset_add(vol.pool.as_ref(), &vol.keys.snap_src_floor, 9, "s1").await;
+    prune_until_idle(&adapter, 4, 16).await;
+    assert_eq!(
+        event_floor(&adapter).await,
+        9,
+        "the snapshot source floor bounds pruning"
+    );
+
+    zset_remove(vol.pool.as_ref(), &vol.keys.snap_src_floor, "s1").await;
+    prune_until_idle(&adapter, 4, 16).await;
+    assert_eq!(
+        event_floor(&adapter).await,
+        12,
+        "the published checkpoint bounds pruning"
+    );
+
+    let below = adapter
+        .read_event_page(&page_request(5, 20, 64, FULL_PAGE_BYTES), &ctx())
+        .await;
+    assert!(
+        matches!(
+            below,
+            Err(SharedMetadataError::RebootstrapRequired {
+                local_version: 5,
+                retained_floor: 12,
+                ..
+            })
+        ),
+        "a cursor below the floor requires rebootstrap, got {below:?}"
+    );
+
+    let checkpoint = adapter
+        .read_compatible_checkpoint(VOLUME_ID, &baseline_query(), &ctx())
+        .await
+        .expect("checkpoint covers the floor");
+    assert_eq!(checkpoint.descriptor.checkpoint_version, 12);
+    assert_eq!(checkpoint.event_log_prune_floor, 12);
+
+    let replay = adapter
+        .read_event_page(&page_request(12, 20, 64, FULL_PAGE_BYTES), &ctx())
+        .await
+        .expect("replay from the floor succeeds");
+    let versions: Vec<i64> = replay.rows.iter().map(|row| row.batch_version).collect();
+    assert_eq!(versions, (13..=20).collect::<Vec<i64>>());
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn prune_respects_checkpoint_and_snapshot_floor_and_replay_rebootstraps() {
+    let Some(server) = DisposableRedisServer::start(
+        "prune_respects_checkpoint_and_snapshot_floor_and_replay_rebootstraps",
+    ) else {
+        return;
+    };
+    run_live(server.url(), prune_bounds_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test G: concurrent prune and replay never observe a hole
+// ---------------------------------------------------------------------------
+
+async fn concurrent_prune_and_replay_scenario(vol: Arc<LiveVolume>) {
+    const TARGET: i64 = 40;
+    const MAX_PRUNE_CALLS: usize = 64;
+    const MAX_READS: usize = 256;
+
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("ckpt-g").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 40).await;
+    let lease = claim_lease(&adapter, "ckpt-g").await;
+    publish_ckpt(
+        &adapter,
+        &session,
+        &lease,
+        TARGET,
+        &pattern_bytes(4096, 11),
+        4,
+        1,
+    )
+    .await
+    .expect("checkpoint v40 publishes");
+
+    let pruner_adapter = vol.adapter();
+    let pruner = tokio::spawn(async move {
+        for call in 0..MAX_PRUNE_CALLS {
+            let request = EventLogPruneRequest {
+                volume_id: VOLUME_ID,
+                max_batches: 1,
+                fence: maintenance_fence(),
+            };
+            let call_ctx = ctx();
+            let step = SharedCheckpointPort::prune_event_log(&pruner_adapter, &request, &call_ctx)
+                .await
+                .expect("prune step succeeds");
+            if step.is_none() {
+                return call;
+            }
+        }
+        panic!("prune did not reach idle within {MAX_PRUNE_CALLS} calls");
+    });
+
+    let mut after = 0_i64;
+    let mut pages = 0_usize;
+    let mut rebootstraps = 0_usize;
+    while after < TARGET {
+        assert!(
+            pages + rebootstraps < MAX_READS,
+            "replay did not converge to the target"
+        );
+        match adapter
+            .read_event_page(&page_request(after, TARGET, 4, FULL_PAGE_BYTES), &ctx())
+            .await
+        {
+            Ok(page) => {
+                pages += 1;
+                let last = page
+                    .last_batch_version
+                    .expect("a page below the target carries batches");
+                let versions: Vec<i64> = page.rows.iter().map(|row| row.batch_version).collect();
+                assert_eq!(
+                    versions,
+                    (after + 1..=last).collect::<Vec<i64>>(),
+                    "a page after {after} is contiguous and complete"
+                );
+                after = last;
+            }
+            Err(SharedMetadataError::RebootstrapRequired { retained_floor, .. }) => {
+                rebootstraps += 1;
+                let checkpoint = adapter
+                    .read_compatible_checkpoint(VOLUME_ID, &baseline_query(), &ctx())
+                    .await
+                    .expect("checkpoint covers the prune floor");
+                assert!(
+                    checkpoint.event_log_prune_floor >= retained_floor,
+                    "the floor never moves backwards"
+                );
+                after = checkpoint.event_log_prune_floor;
+            }
+            Err(other) => panic!("replay after {after} failed with {other:?}"),
+        }
+    }
+
+    pruner.await.expect("pruner task completes");
+    assert_eq!(
+        event_floor(&adapter).await,
+        TARGET,
+        "the pruner reaches the checkpoint bound"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn concurrent_prune_and_replay_never_return_holes() {
+    let Some(server) =
+        DisposableRedisServer::start("concurrent_prune_and_replay_never_return_holes")
+    else {
+        return;
+    };
+    run_live(server.url(), concurrent_prune_and_replay_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test H: encoding selection, exclusions, and the no-checkpoint refusal
+// ---------------------------------------------------------------------------
+
+async fn alternate_encoding_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("ckpt-h").await;
+    let (adapter, _) = vol.bound_adapter().await;
+
+    let missing = adapter
+        .read_compatible_checkpoint(VOLUME_ID, &baseline_query(), &ctx())
+        .await;
+    assert!(
+        matches!(
+            missing,
+            Err(SharedMetadataError::NeedCompatibleCheckpoint { replay_floor: 0 })
+        ),
+        "a fresh volume without checkpoints needs one, got {missing:?}"
+    );
+
+    publish_batches(&adapter, &session, 10).await;
+    let lease = claim_lease(&adapter, "ckpt-h").await;
+    let baseline_bytes = pattern_bytes(4096, 12);
+    let alternate_bytes = pattern_bytes(4096, 13);
+    publish_ckpt(&adapter, &session, &lease, 6, &baseline_bytes, 4, 1)
+        .await
+        .expect("baseline 4:1 at v6 publishes");
+    publish_ckpt(&adapter, &session, &lease, 6, &alternate_bytes, 5, 1)
+        .await
+        .expect("alternate 5:1 at v6 publishes with the same lease");
+
+    let newer = adapter
+        .read_compatible_checkpoint(VOLUME_ID, &checkpoint_query(4, 5, Vec::new()), &ctx())
+        .await
+        .expect("range 4..=5 reads");
+    assert_eq!(
+        newer.descriptor.checkpoint_encoding,
+        Some(CheckpointEncoding {
+            format: 5,
+            schema: 1
+        }),
+        "the newer encoding wins a tie at the same version"
+    );
+    assert_eq!(newer.descriptor.checkpoint_bytes, alternate_bytes);
+    assert_eq!(
+        newer.descriptor.checkpoint_sha256,
+        sha256_of(&alternate_bytes)
+    );
+
+    let excluded = adapter
+        .read_compatible_checkpoint(VOLUME_ID, &checkpoint_query(4, 5, vec![(5, 1, 6)]), &ctx())
+        .await
+        .expect("range 4..=5 with an exclusion reads");
+    assert_eq!(
+        excluded.descriptor.checkpoint_encoding, None,
+        "an excluded alternate falls back to the baseline"
+    );
+    assert_eq!(excluded.descriptor.checkpoint_bytes, baseline_bytes);
+
+    let baseline = adapter
+        .read_compatible_checkpoint(VOLUME_ID, &baseline_query(), &ctx())
+        .await
+        .expect("range 4..=4 reads");
+    assert_eq!(baseline.descriptor.checkpoint_encoding, None);
+    assert_eq!(baseline.descriptor.checkpoint_bytes, baseline_bytes);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn alternate_encoding_selection_prefers_newer_encoding_and_honors_exclusions() {
+    let Some(server) = DisposableRedisServer::start(
+        "alternate_encoding_selection_prefers_newer_encoding_and_honors_exclusions",
+    ) else {
+        return;
+    };
+    run_live(server.url(), alternate_encoding_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test I: staging guards (immutable chunks, byte totals, generation sequence, TTL)
+// ---------------------------------------------------------------------------
+
+async fn staging_guards_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("ckpt-i").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 10).await;
+    let pool = vol.pool.as_ref();
+
+    // An oversized lease TTL is refused before any write, so the lease stays free.
+    let oversized = SharedCheckpointPort::claim_checkpoint_lease(
+        &adapter,
+        VOLUME_ID,
+        "ckpt-greedy",
+        MAX_CHECKPOINT_LEASE_TTL + Duration::from_secs(1),
+        &ctx(),
+    )
+    .await;
+    assert!(
+        matches!(oversized, Err(SharedMetadataError::Storage { .. })),
+        "oversized ttl is refused, got {oversized:?}"
+    );
+    assert_eq!(
+        hash_len(pool, &vol.keys.chk_lease).await,
+        0,
+        "no lease was written"
+    );
+    let lease = claim_lease(&adapter, "ckpt-i").await;
+
+    let head = adapter
+        .read_head_state(VOLUME_ID, &ctx())
+        .await
+        .expect("head state reads");
+    let bytes = pattern_bytes(MULTI_CHUNK_BYTES, 3);
+    let begin = |total: u64| LuaBeginCheckpoint {
+        fence: session.fence(),
+        lease_owner: lease.owner.clone(),
+        lease_token: lease.fencing_token,
+        format: 4,
+        schema: 1,
+        checkpoint_version: 6,
+        total_event_payload_bytes: total,
+        byte_len: bytes.len() as u64,
+        chunks: chunk_count(bytes.len()) as u64,
+        sha256_hex: sha256_hex(&bytes),
+    };
+    let volume_total = head.total_event_payload_bytes as u64;
+
+    // Checkpoint progress can never exceed the volume's event byte total.
+    let ahead = decode_begin_checkpoint_reply(
+        fcall_raw(
+            &vol,
+            &begin_checkpoint_cmd(vol.keys.begin_checkpoint_keys(), &begin(volume_total + 1)),
+        )
+        .await,
+    );
+    assert!(
+        matches!(ahead, Err(SharedMetadataError::Storage { .. })),
+        "checkpoint bytes ahead of the volume are refused, got {ahead:?}"
+    );
+
+    // A present but malformed generation sequence fails closed. Nothing is
+    // staged yet, so a silent fallback to zero would succeed with generation 1:
+    // only the malformed-value check can refuse this begin.
+    assert_eq!(hash_len(pool, &vol.keys.chk_staging).await, 0);
+    assert_eq!(hash_len(pool, &vol.keys.chk_active).await, 0);
+    hset(pool, &vol.keys.meta, &[("checkpoint_gen_seq", "corrupt")]).await;
+    let corrupt = decode_begin_checkpoint_reply(
+        fcall_raw(
+            &vol,
+            &begin_checkpoint_cmd(vol.keys.begin_checkpoint_keys(), &begin(volume_total)),
+        )
+        .await,
+    );
+    assert!(
+        matches!(corrupt, Err(SharedMetadataError::Integrity { .. })),
+        "a corrupt generation sequence is refused, got {corrupt:?}"
+    );
+    assert_eq!(
+        hash_len(pool, &vol.keys.chk_staging).await,
+        0,
+        "nothing was staged"
+    );
+    let mut clear_seq = redis::cmd("HDEL");
+    clear_seq.arg(&vol.keys.meta).arg("checkpoint_gen_seq");
+    let _: i64 = query(pool, &clear_seq).await;
+
+    let (generation, _) = decode_begin_checkpoint_reply(
+        fcall_raw(
+            &vol,
+            &begin_checkpoint_cmd(vol.keys.begin_checkpoint_keys(), &begin(volume_total)),
+        )
+        .await,
+    )
+    .expect("begin stages a generation");
+    let blob = vol.keys.checkpoint_blob_key(generation, 0);
+    let put = |chunk: &[u8]| {
+        put_checkpoint_chunk_cmd(
+            vol.keys.put_checkpoint_chunk_keys(),
+            &blob,
+            &lease,
+            generation,
+            0,
+            chunk,
+        )
+    };
+    let original = &bytes[..CHECKPOINT_CHUNK_BYTES];
+    assert_eq!(
+        decode_put_checkpoint_chunk_reply(fcall_raw(&vol, &put(original)).await).expect("put"),
+        1
+    );
+    assert_eq!(
+        decode_put_checkpoint_chunk_reply(fcall_raw(&vol, &put(original)).await)
+            .expect("identical retry"),
+        1,
+        "an identical retry is a no-op"
+    );
+    let mut conflicting = original.to_vec();
+    conflicting[0] ^= 0xff;
+    let conflict = decode_put_checkpoint_chunk_reply(fcall_raw(&vol, &put(&conflicting)).await);
+    assert!(
+        matches!(conflict, Err(SharedMetadataError::Storage { .. })),
+        "different bytes for a stored chunk are refused, got {conflict:?}"
+    );
+    let mut get = redis::cmd("GET");
+    get.arg(&blob);
+    let stored: Vec<u8> = query(pool, &get).await;
+    assert_eq!(stored, original, "the stored chunk is unchanged");
+
+    // An exhausted sequence (2^53 - 1) is refused before any write.
+    hset(
+        pool,
+        &vol.keys.meta,
+        &[("checkpoint_gen_seq", "9007199254740991")],
+    )
+    .await;
+    let exhausted = decode_begin_checkpoint_reply(
+        fcall_raw(
+            &vol,
+            &begin_checkpoint_cmd(vol.keys.begin_checkpoint_keys(), &begin(volume_total)),
+        )
+        .await,
+    );
+    assert!(
+        matches!(exhausted, Err(SharedMetadataError::Integrity { .. })),
+        "an exhausted generation sequence is refused, got {exhausted:?}"
+    );
+    assert_eq!(
+        hget_bytes(pool, &vol.keys.meta, "checkpoint_gen_seq").await,
+        Some(b"9007199254740991".to_vec()),
+        "the refused begin wrote nothing"
+    );
+    // Rewinding the sequence onto a staged generation is refused too.
+    hset(
+        pool,
+        &vol.keys.meta,
+        &[("checkpoint_gen_seq", &(generation - 1).to_string())],
+    )
+    .await;
+    let reuse = decode_begin_checkpoint_reply(
+        fcall_raw(
+            &vol,
+            &begin_checkpoint_cmd(vol.keys.begin_checkpoint_keys(), &begin(volume_total)),
+        )
+        .await,
+    );
+    assert!(
+        matches!(reuse, Err(SharedMetadataError::Integrity { .. })),
+        "reusing a staged generation is refused, got {reuse:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn checkpoint_staging_guards_refuse_conflicts_and_corruption() {
+    let Some(server) =
+        DisposableRedisServer::start("checkpoint_staging_guards_refuse_conflicts_and_corruption")
+    else {
+        return;
+    };
+    run_live(server.url(), staging_guards_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test J: an interrupted commit is never acknowledged and is repaired safely
+// ---------------------------------------------------------------------------
+
+async fn partial_commit_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("ckpt-j").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 12).await;
+    let pool = vol.pool.as_ref();
+    let lease = claim_lease(&adapter, "ckpt-j").await;
+    let v4 = pattern_bytes(MULTI_CHUNK_BYTES, 4);
+    publish_ckpt(&adapter, &session, &lease, 4, &v4, 4, 1)
+        .await
+        .expect("baseline version 4 publishes");
+    let gen4 = indexed_generation(&vol, "4:1").await;
+
+    // Stage and fully upload version 8.
+    let v8 = pattern_bytes(MULTI_CHUNK_BYTES, 8);
+    let head = adapter
+        .read_head_state(VOLUME_ID, &ctx())
+        .await
+        .expect("head state reads");
+    let chunks = chunk_count(v8.len()) as u64;
+    let begin = LuaBeginCheckpoint {
+        fence: session.fence(),
+        lease_owner: lease.owner.clone(),
+        lease_token: lease.fencing_token,
+        format: 4,
+        schema: 1,
+        checkpoint_version: 8,
+        total_event_payload_bytes: head.total_event_payload_bytes as u64,
+        byte_len: v8.len() as u64,
+        chunks,
+        sha256_hex: sha256_hex(&v8),
+    };
+    let (gen8, _) = decode_begin_checkpoint_reply(
+        fcall_raw(
+            &vol,
+            &begin_checkpoint_cmd(vol.keys.begin_checkpoint_keys(), &begin),
+        )
+        .await,
+    )
+    .expect("begin stages version 8");
+    for (index, chunk) in v8.chunks(CHECKPOINT_CHUNK_BYTES).enumerate() {
+        let blob = vol.keys.checkpoint_blob_key(gen8, index as u64);
+        let put = put_checkpoint_chunk_cmd(
+            vol.keys.put_checkpoint_chunk_keys(),
+            &blob,
+            &lease,
+            gen8,
+            index as u64,
+            chunk,
+        );
+        decode_put_checkpoint_chunk_reply(fcall_raw(&vol, &put).await).expect("chunk uploads");
+    }
+
+    // Simulate a commit that stopped right after its first two writes
+    // (chk:active, then chk:index): meta, retirement, and staging cleanup never ran.
+    let manifest = serde_json::json!({
+        "gen": gen8.to_string(), "format": "4", "schema": "1", "version": "8",
+        "chunks": chunks.to_string(), "len": v8.len().to_string(),
+        "sha256": sha256_hex(&v8),
+        "total_event_bytes": head.total_event_payload_bytes.to_string(),
+        "published_at_ms": "1", "publication_generation": "2",
+    })
+    .to_string();
+    let gen8_field = gen8.to_string();
+    let active_value = format!("4:1:{chunks}");
+    hset(
+        pool,
+        &vol.keys.chk_active,
+        &[(gen8_field.as_str(), active_value.as_str())],
+    )
+    .await;
+    hset(pool, &vol.keys.chk_index, &[("4:1", manifest.as_str())]).await;
+
+    // Reconciliation sees a partial commit, never a committed one.
+    let status_cmd =
+        checkpoint_commit_status_cmd(vol.keys.checkpoint_commit_status_keys(), 4, 1, gen8);
+    let status_reply: Value = query(pool, &status_cmd).await;
+    let status = decode_checkpoint_commit_status_reply(status_reply, gen8).expect("status decodes");
+    assert_eq!(status, CheckpointCommitStatus::Partial);
+
+    // Reaping refuses a generation chk:index references, even if it is queued.
+    let queued = format!("{chunks}:0");
+    hset(
+        pool,
+        &vol.keys.chk_reap,
+        &[(gen8_field.as_str(), queued.as_str())],
+    )
+    .await;
+    let blobs: Vec<String> = (0..chunks)
+        .map(|index| vol.keys.checkpoint_blob_key(gen8, index))
+        .collect();
+    let reap = reap_checkpoint_cmd(vol.keys.reap_checkpoint_keys(), &blobs, gen8, 0);
+    assert_eq!(
+        decode_reap_checkpoint_reply(fcall_raw(&vol, &reap).await).expect("reap decodes"),
+        LuaReapReply::Referenced
+    );
+    for blob in &blobs {
+        assert!(key_exists(pool, blob).await, "referenced chunks survive");
+    }
+    let mut hdel = redis::cmd("HDEL");
+    hdel.arg(&vol.keys.chk_reap).arg(&gen8_field);
+    let _: i64 = query(pool, &hdel).await;
+
+    // A retirement stopped between its two writes leaves the old generation
+    // queued and still active: reaping refuses it, and it is not lost.
+    let gen4_field = gen4.to_string();
+    hset(
+        pool,
+        &vol.keys.chk_reap,
+        &[(gen4_field.as_str(), queued.as_str())],
+    )
+    .await;
+    let gen4_blobs: Vec<String> = (0..chunks)
+        .map(|index| vol.keys.checkpoint_blob_key(gen4, index))
+        .collect();
+    let reap4 = reap_checkpoint_cmd(vol.keys.reap_checkpoint_keys(), &gen4_blobs, gen4, 0);
+    assert_eq!(
+        decode_reap_checkpoint_reply(fcall_raw(&vol, &reap4).await).expect("reap decodes"),
+        LuaReapReply::Referenced
+    );
+    assert!(
+        hexists(pool, &vol.keys.chk_active, &gen4_field).await,
+        "the queued generation is still protected"
+    );
+
+    // The next publication repairs the interrupted state: the referenced
+    // generation keeps its chunks until superseded, and the stranded
+    // version-4 generation is retired and reclaimed.
+    let v9 = pattern_bytes(MULTI_CHUNK_BYTES, 9);
+    publish_ckpt(&adapter, &session, &lease, 9, &v9, 4, 1)
+        .await
+        .expect("version 9 publishes after the interrupted commit");
+    let read = adapter
+        .read_compatible_checkpoint(VOLUME_ID, &baseline_query(), &ctx())
+        .await
+        .expect("compatible checkpoint reads");
+    assert_eq!(read.descriptor.checkpoint_version, 9);
+    assert_eq!(read.descriptor.checkpoint_bytes, v9);
+    adapter
+        .reap_retired_checkpoints(VOLUME_ID, 64, &ctx())
+        .await
+        .expect("reclamation pass");
+    for index in 0..chunks {
+        assert!(
+            !key_exists(pool, &vol.keys.checkpoint_blob_key(gen4, index)).await,
+            "the stranded version-4 generation is reclaimed"
+        );
+        assert!(
+            !key_exists(pool, &vol.keys.checkpoint_blob_key(gen8, index)).await,
+            "the superseded version-8 generation is reclaimed"
+        );
+    }
+    assert_eq!(hash_len(pool, &vol.keys.chk_staging).await, 0);
+    assert_eq!(hash_len(pool, &vol.keys.chk_reap).await, 0);
+    assert_eq!(
+        hash_len(pool, &vol.keys.chk_active).await,
+        1,
+        "only version 9 stays active"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn interrupted_checkpoint_commit_is_never_acknowledged_and_is_repaired() {
+    let Some(server) = DisposableRedisServer::start(
+        "interrupted_checkpoint_commit_is_never_acknowledged_and_is_repaired",
+    ) else {
+        return;
+    };
+    run_live(server.url(), partial_commit_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test K: a commit stopped after its first write (chk:active only)
+// ---------------------------------------------------------------------------
+
+fn small_alt() -> Vec<u8> {
+    pattern_bytes(16, 1)
+}
+
+async fn active_only_commit_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("ckpt-k").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 12).await;
+    let pool = vol.pool.as_ref();
+    let lease = claim_lease(&adapter, "ckpt-k").await;
+    let v4 = pattern_bytes(MULTI_CHUNK_BYTES, 4);
+    publish_ckpt(&adapter, &session, &lease, 4, &v4, 4, 1)
+        .await
+        .expect("baseline version 4 publishes");
+
+    // Stage and fully upload version 8, then stop after chk:active only.
+    let v8 = pattern_bytes(MULTI_CHUNK_BYTES, 8);
+    let head = adapter
+        .read_head_state(VOLUME_ID, &ctx())
+        .await
+        .expect("head state reads");
+    let chunks = chunk_count(v8.len()) as u64;
+    let begin = LuaBeginCheckpoint {
+        fence: session.fence(),
+        lease_owner: lease.owner.clone(),
+        lease_token: lease.fencing_token,
+        format: 4,
+        schema: 1,
+        checkpoint_version: 8,
+        total_event_payload_bytes: head.total_event_payload_bytes as u64,
+        byte_len: v8.len() as u64,
+        chunks,
+        sha256_hex: sha256_hex(&v8),
+    };
+    let (gen8, _) = decode_begin_checkpoint_reply(
+        fcall_raw(
+            &vol,
+            &begin_checkpoint_cmd(vol.keys.begin_checkpoint_keys(), &begin),
+        )
+        .await,
+    )
+    .expect("begin stages version 8");
+    for (index, chunk) in v8.chunks(CHECKPOINT_CHUNK_BYTES).enumerate() {
+        let blob = vol.keys.checkpoint_blob_key(gen8, index as u64);
+        let put = put_checkpoint_chunk_cmd(
+            vol.keys.put_checkpoint_chunk_keys(),
+            &blob,
+            &lease,
+            gen8,
+            index as u64,
+            chunk,
+        );
+        decode_put_checkpoint_chunk_reply(fcall_raw(&vol, &put).await).expect("chunk uploads");
+    }
+    let gen8_field = gen8.to_string();
+    let active_value = format!("4:1:{chunks}");
+    hset(
+        pool,
+        &vol.keys.chk_active,
+        &[(gen8_field.as_str(), active_value.as_str())],
+    )
+    .await;
+
+    // Nothing became visible: status is absent and version 4 still reads.
+    let status_cmd =
+        checkpoint_commit_status_cmd(vol.keys.checkpoint_commit_status_keys(), 4, 1, gen8);
+    let status_reply: Value = query(pool, &status_cmd).await;
+    assert_eq!(
+        decode_checkpoint_commit_status_reply(status_reply, gen8).expect("status decodes"),
+        CheckpointCommitStatus::Absent
+    );
+    let read = adapter
+        .read_compatible_checkpoint(VOLUME_ID, &baseline_query(), &ctx())
+        .await
+        .expect("previous checkpoint still reads");
+    assert_eq!(read.descriptor.checkpoint_bytes, v4);
+
+    // The next begin retires the staged, active, unindexed generation, and the
+    // previous indexed checkpoint stays readable throughout.
+    let v9 = pattern_bytes(MULTI_CHUNK_BYTES, 9);
+    publish_ckpt(&adapter, &session, &lease, 9, &v9, 4, 1)
+        .await
+        .expect("version 9 publishes after the interrupted commit");
+    adapter
+        .reap_retired_checkpoints(VOLUME_ID, 64, &ctx())
+        .await
+        .expect("reclamation pass");
+    for index in 0..chunks {
+        assert!(
+            !key_exists(pool, &vol.keys.checkpoint_blob_key(gen8, index)).await,
+            "the active-only generation is reclaimed"
+        );
+    }
+    assert!(!hexists(pool, &vol.keys.chk_active, &gen8_field).await);
+    assert_eq!(hash_len(pool, &vol.keys.chk_staging).await, 0);
+    assert_eq!(hash_len(pool, &vol.keys.chk_parts).await, 0);
+    let read = adapter
+        .read_compatible_checkpoint(VOLUME_ID, &baseline_query(), &ctx())
+        .await
+        .expect("version 9 reads");
+    assert_eq!(read.descriptor.checkpoint_bytes, v9);
+
+    // A cleanup stopped between its two deletions (staging cleared, parts
+    // left) reads as partial; the next begin clears the stray parts field, so
+    // the commit then classifies as committed instead of staying stuck.
+    let gen9 = indexed_generation(&vol, "4:1").await;
+    let gen9_field = gen9.to_string();
+    let parts_value = chunks.to_string();
+    hset(
+        pool,
+        &vol.keys.chk_parts,
+        &[(gen9_field.as_str(), parts_value.as_str())],
+    )
+    .await;
+    let status9 = |cmd: redis::Cmd| async move {
+        let reply: Value = query(pool, &cmd).await;
+        decode_checkpoint_commit_status_reply(reply, gen9).expect("status decodes")
+    };
+    let status9_cmd =
+        || checkpoint_commit_status_cmd(vol.keys.checkpoint_commit_status_keys(), 4, 1, gen9);
+    assert_eq!(
+        status9(status9_cmd()).await,
+        CheckpointCommitStatus::Partial
+    );
+    publish_ckpt(&adapter, &session, &lease, 9, &small_alt(), 6, 1)
+        .await
+        .expect("a later publication runs begin");
+    assert!(!hexists(pool, &vol.keys.chk_parts, &gen9_field).await);
+    assert!(matches!(
+        status9(status9_cmd()).await,
+        CheckpointCommitStatus::Committed(_)
+    ));
+
+    // The index is capped at 16 encodings, keeping every manifest scan bounded.
+    let small = small_alt();
+    for schema in 2..=15_i16 {
+        publish_ckpt(&adapter, &session, &lease, 9, &small, 5, schema)
+            .await
+            .expect("encodings up to the cap publish");
+    }
+    assert_eq!(hash_len(pool, &vol.keys.chk_index).await, 16);
+    let over = publish_ckpt(&adapter, &session, &lease, 9, &small, 5, 17).await;
+    assert!(
+        matches!(over, Err(SharedMetadataError::Storage { .. })),
+        "a 17th encoding is refused, got {over:?}"
+    );
+    assert_eq!(hash_len(pool, &vol.keys.chk_index).await, 16);
+    // Refused at begin: nothing was staged or uploaded for it.
+    assert_eq!(hash_len(pool, &vol.keys.chk_staging).await, 0);
+    assert_eq!(hash_len(pool, &vol.keys.chk_parts).await, 0);
+    let mut seq = redis::cmd("HGET");
+    seq.arg(&vol.keys.meta).arg("checkpoint_gen_seq");
+    let last_gen: String = query(pool, &seq).await;
+    let unused_gen: u64 = last_gen.parse::<u64>().expect("numeric sequence") + 1;
+    assert!(
+        !key_exists(pool, &vol.keys.checkpoint_blob_key(unused_gen, 0)).await,
+        "no chunk was uploaded for the refused encoding"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn active_only_interrupted_commit_is_retired_and_index_is_capped() {
+    let Some(server) = DisposableRedisServer::start(
+        "active_only_interrupted_commit_is_retired_and_index_is_capped",
+    ) else {
+        return;
+    };
+    run_live(server.url(), active_only_commit_scenario).await;
 }
