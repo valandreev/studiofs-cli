@@ -15,6 +15,7 @@ R3.4 MULTI/EXEC visibility: a 1.5M-command EXEC polled every millisecond for
 
 from __future__ import annotations
 
+import select
 import threading
 
 from harness import wait_until
@@ -99,48 +100,85 @@ def r31(ctx, spec) -> None:
             )
 
 
+def _still_running(runner) -> bool:
+    """True while the EVAL reply is unread. Non-consuming, so the reply can still be read later."""
+    return not bool(select.select([runner.sock], [], [], 0)[0])
+
+
 def r32(ctx, spec) -> None:
     outcomes = []
     for trial in range(2):
         with ctx.server(spec) as srv:
             runner = srv.conn(timeout=120)
             runner.send("EVAL", LONG, 2, "r32:marker", "r32:done")
-            seen: list[object] = []
-            with srv.conn(timeout=10) as probe:
-                def in_flight() -> bool:
-                    r = probe.call_raw("GET", "r32:marker")
-                    seen.append(r)
-                    return r == b"marker" or (isinstance(r, RespError) and r.kind == "BUSY")
+            # (reply, EVAL still unfinished right after that reply arrived)
+            seen: list[tuple[object, bool]] = []
+            blocked_while_running = False
 
-                wait_until(in_flight, 30, "long script in flight")
-            runner.settimeout(0.01)
+            def in_flight() -> str | None:
+                nonlocal blocked_while_running
+                # A fresh connection per probe: a timed-out request is never read later.
+                try:
+                    with srv.conn(timeout=0.5) as probe:
+                        r = probe.call_raw("GET", "r32:marker")
+                except TimeoutError:
+                    if _still_running(runner):
+                        blocked_while_running = True
+                        return None
+                    return "finished"
+                running = _still_running(runner)
+                seen.append((r, running))
+                if not running:
+                    return "finished"
+                if r == b"marker" or (isinstance(r, RespError) and r.kind == "BUSY"):
+                    return "inflight"
+                return None
+
             try:
-                runner.read_reply()
-                finished = True
-            except Exception:  # timeout: the script is still running
-                finished = False
+                in_flight_ok = wait_until(in_flight, 30, "long script in flight") == "inflight"
+            except TimeoutError:
+                in_flight_ok = False
+            # The kill counts as mid-script only if the EVAL reply is still unread at this point.
+            finished = not _still_running(runner)
+            eval_reply_error = None
+            if finished:
+                try:
+                    runner.read_reply()
+                except Exception as exc:  # EOF, parse error, etc.: not a mid-script kill, and not a PASS input
+                    eval_reply_error = repr(exc)[:200]
             runner.close()
             srv.kill9()
             srv.restart()
             with srv.conn() as c:
                 marker, done = c.call("GET", "r32:marker"), c.call("GET", "r32:done")
+            dirty = any(r == b"marker" and running for r, running in seen)
             outcomes.append({
                 "trial": trial,
-                "observed_while_running": seen[-1],
+                "in_flight_observed": in_flight_ok,
+                "observed_while_running": [repr(r) for r, _ in seen[-3:]],
                 "eval_finished_before_kill": finished,
+                "eval_reply_error": eval_reply_error,
+                "dirty_read": dirty,
+                "blocked_while_running": blocked_while_running,
                 "marker_after_restart": marker,
                 "done_after_restart": done,
             })
-            dirty = seen[-1] == b"marker"
-            ctx.record(
-                "R3.3", srv, "FAIL" if dirty else "PASS",
-                "another client read the script's uncommitted marker while it ran (dirty read)" if dirty
-                else f"other clients blocked while the script ran: {seen[-1]!r}"[:200],
-                trial=trial,
-            )
-    valid = [o for o in outcomes if not o["eval_finished_before_kill"]]
+            if dirty:
+                r33_status, r33_text = "FAIL", "another client read the script's uncommitted marker while it ran (dirty read)"
+            elif in_flight_ok or blocked_while_running:
+                r33_status, r33_text = "PASS", (
+                    "no dirty read; other clients were blocked while the script ran "
+                    f"(BUSY reply={in_flight_ok}, probe timeouts with the reply unread={blocked_while_running})"
+                )
+            else:
+                r33_status, r33_text = "LIMIT", "inconclusive: no probe reached the server while the script was running"
+            ctx.record("R3.3", srv, r33_status, r33_text, trial=trial)
+    valid = [
+        o for o in outcomes
+        if o["in_flight_observed"] and not o["eval_finished_before_kill"] and o["eval_reply_error"] is None
+    ]
     partial = [o for o in valid if o["marker_after_restart"] is not None and o["done_after_restart"] is None]
-    status = "FAIL" if partial else ("PASS" if valid else "ERROR")
+    status = "FAIL" if partial else ("PASS" if valid else "LIMIT")
     ctx.record(
         "R3.2", spec, status,
         f"{len(valid)}/{len(outcomes)} kills landed mid-script; partial state persisted in {len(partial)} "

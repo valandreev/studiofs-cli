@@ -111,6 +111,20 @@ end
 return {'error', gen}
 """
 
+# KEYS: key. Reads TIME before PEXPIRE, so the returned time is never later than the server's
+# expiry base; a key absent before (time + 1000 ms) is therefore expired early. Returns {accepted, sec, usec}.
+PEXPIRE_LUA = """
+local t = redis.call('TIME')
+local r = redis.call('PEXPIRE', KEYS[1], 1000)
+return {r, t[1], t[2]}
+"""
+
+# KEYS: key. Returns {exists, sec, usec} with the server TIME of this observation.
+EXISTS_TIME_LUA = """
+local t = redis.call('TIME')
+return {redis.call('EXISTS', KEYS[1]), t[1], t[2]}
+"""
+
 # --------------------------------------------------------------------------
 # Probe-local helpers
 # --------------------------------------------------------------------------
@@ -427,7 +441,7 @@ def _r43(ctx, srv) -> None:
     ctx.record(
         "R4.3",
         srv,
-        "PASS" if ttl_k == -2 else "FAIL",
+        "PASS" if ttl_k == -2 and pttl_k == -2 else "FAIL",
         f"TTL r43:k = {ttl_k}; PTTL r43:k = {pttl_k} (expected -2 for both)",
         ttl=ttl_k,
         pttl=pttl_k,
@@ -451,33 +465,64 @@ def _r43(ctx, srv) -> None:
 # --------------------------------------------------------------------------
 
 
+def _server_us(reply: list) -> int:
+    """Server TIME pair (sec, usec) from a Lua reply, as microseconds."""
+    return int(reply[1]) * 1_000_000 + int(reply[2])
+
+
 def _r44(ctx, srv) -> None:
-    delays: list[float] = []
+    # All timing is on the server clock: acceptance is the TIME read inside the PEXPIRE script, and expiry
+    # is the server TIME of the first poll that finds the key absent. Client-side timing is not used, since
+    # request delivery delay would otherwise hide an early expiry.
+    lags_ms: list[float] = []  # first-absent time minus (acceptance + 1000 ms): an upper bound on lateness
+    lower_ms: list[float] = []  # last-present time minus (acceptance + 1000 ms): a lower bound on lateness
+    gaps_ms: list[float] = []
     early = 0
     expired = 0
     with _conn(srv) as c:
         for i in range(10):
             key = f"r44:{i}"
             c.call("SET", key, "v")
-            t0 = time.monotonic()  # taken before PEXPIRE is sent, so any early expiry shows up as elapsed < 1000 ms
-            reply = c.call_raw("PEXPIRE", key, 1000)
-            if reply != 1:
-                ctx.record("R4.4", srv, "FAIL", f"PEXPIRE {key} 1000 returned {_show(reply)}")
+            accept = c.call("EVAL", PEXPIRE_LUA, 1, key)
+            if accept[0] != 1:
+                ctx.record("R4.4", srv, "FAIL", f"PEXPIRE {key} 1000 returned {_show(accept[0])}")
                 return
-            wait_until(lambda k=key: c.call("GET", k) is None, 10, f"{key} expiry", interval=0.01)
-            elapsed_ms = (time.monotonic() - t0) * 1000
+            accept_us = _server_us(accept)
+            last_present_us: int | None = None
+            prev_us: int | None = None
+
+            def poll() -> list | None:
+                nonlocal last_present_us, prev_us
+                p = c.call("EVAL", EXISTS_TIME_LUA, 1, key)
+                now_us = _server_us(p)
+                if prev_us is not None:
+                    gaps_ms.append((now_us - prev_us) / 1000)
+                prev_us = now_us
+                if p[0] == 1:
+                    last_present_us = now_us
+                    return None
+                return p
+
+            absent = wait_until(poll, 10, f"{key} expiry", interval=0.01)
             expired += 1
-            delays.append(elapsed_ms - 1000)
-            if elapsed_ms < 1000:
+            absent_us = _server_us(absent)
+            lags_ms.append((absent_us - accept_us - 1_000_000) / 1000)
+            if last_present_us is not None:
+                lower_ms.append((last_present_us - accept_us - 1_000_000) / 1000)
+            if absent_us - accept_us < 1_000_000:
                 early += 1
-    lo, med, hi = min(delays), statistics.median(delays), max(delays)
+    lo, med, hi = min(lags_ms), statistics.median(lags_ms), max(lags_ms)
+    cadence = statistics.median(gaps_ms) if gaps_ms else float("nan")
     ctx.record(
         "R4.4",
         srv,
         "PASS" if expired == 10 and early == 0 else "FAIL",
-        f"{expired}/10 keys expired after PEXPIRE 1000; observed-minus-1000 ms: min {lo:.1f}, median {med:.1f}, "
-        f"max {hi:.1f}; expired before 1000 ms: {early}",
-        delays_ms=[round(d, 2) for d in delays],
+        f"{expired}/10 keys absent on server TIME; first-absent minus (accept + 1000 ms): min {lo:.1f}, "
+        f"median {med:.1f}, max {hi:.1f} ms; absent before accept + 1000 ms: {early}; "
+        f"early-expiry resolution is the poll cadence (median {cadence:.2f} ms)",
+        lags_ms=[round(d, 2) for d in lags_ms],
+        lower_bound_lags_ms=[round(d, 2) for d in lower_ms],
+        poll_cadence_ms=round(cadence, 3),
     )
 
 
@@ -595,19 +640,41 @@ def _r46_acl(ctx, srv) -> None:
         else:
             ctx.record("R4.6", srv, "INFO", f"DEBUG OBJECT visible to app: {_show(dbg)}")
 
-        # Last: a timeout here would poison the connection, and nothing follows it on this connection.
-        waitaof = a.call_raw("WAITAOF", 1, 0, 0)
+        # WAITAOF waits for this client's own last write offset, so the write must be issued on this same
+        # connection right before WAITAOF; the app user has ~* and +@all, so the write itself is permitted.
+        # The bounded timeout returns numlocal instead of blocking the connection if the fsync never lands.
+        a.call("SET", "r46:app-write", "v")
+        waitaof = a.call_raw("WAITAOF", 1, 0, 5000)
         if isinstance(waitaof, list) and waitaof and waitaof[0] >= 1:
             ctx.record(
                 "R4.6",
                 srv,
                 "PASS",
-                f"app WAITAOF 1 0 0 after SET returned {_show(waitaof)} (numlocal>=1: local AOF fsync confirmed "
-                f"without CONFIG access)",
+                f"app SET r46:app-write then WAITAOF 1 0 5000 on the same connection returned {_show(waitaof)} "
+                f"(numlocal>=1: local AOF fsync confirmed without CONFIG access)",
                 reply=waitaof,
             )
         else:
-            ctx.record("R4.6", srv, "FAIL", f"app WAITAOF 1 0 0 returned {_show(waitaof)}", reply=waitaof)
+            ctx.record(
+                "R4.6",
+                srv,
+                "FAIL",
+                f"app SET then WAITAOF 1 0 5000 on the same connection returned {_show(waitaof)}",
+                reply=waitaof,
+            )
+
+        # Control: a fresh restricted connection that wrote nothing. Recorded for evidence only (INFO), to show
+        # what WAITAOF reports without a write on the connection.
+        with _conn(srv, password="apppw", username="app") as fresh:
+            control = fresh.call_raw("WAITAOF", 1, 0, 1000)
+        ctx.record(
+            "R4.6",
+            srv,
+            "INFO",
+            f"control: fresh app connection with no write, WAITAOF 1 0 1000 -> {_show(control)} "
+            f"(not evidence of durability: no write offset to wait for)",
+            reply=control,
+        )
 
 
 def _r46_kvrocks(ctx, srv) -> None:

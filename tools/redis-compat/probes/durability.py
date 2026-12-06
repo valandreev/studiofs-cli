@@ -51,10 +51,15 @@ redis.call('HSET', KEYS[3], ARGV[2], v)
 return {'ok', v}
 """
 
-# KEYS: head. ARGV: key count, key prefix, value bytes. One large atomic script.
+# KEYS: head. ARGV: key count, key prefix, value bytes, spin-at key, spin iterations.
+# One large atomic script; a counting loop after the spin-at key keeps it in flight for seconds.
 BIG_LUA = """
+local spin = 0
 for i = 1, tonumber(ARGV[1]) do
   redis.call('SET', ARGV[2] .. i, string.rep('x', tonumber(ARGV[3])))
+  if i == tonumber(ARGV[4]) then
+    for j = 1, tonumber(ARGV[5]) do spin = spin + 1 end
+  end
 end
 return redis.call('INCR', KEYS[1])
 """
@@ -79,6 +84,8 @@ WRITES_R22 = 300
 BIG_KEYS = 20000
 BIG_VALUE_BYTES = 1024
 BIG_TRIALS = 3
+BIG_SPIN_AT = BIG_KEYS // 2  # the kill window opens after half the keys are written
+BIG_SPIN_ITERS = 300_000_000  # calibrated so the script runs for several seconds
 RETRY_ITERATIONS = 10
 
 
@@ -151,6 +158,7 @@ def _r21_verify(srv: Any, prefix: str, acks: list[int]) -> dict[str, Any]:
         head = _head(c, prefix)
         total_events = _scan_count(c, f"{prefix}:ev:*")
         rc = c.call("HMGET", f"{prefix}:rcpt", *[f"b{v}" for v in range(1, n + 1)])
+        rcpt_count = c.call("HLEN", f"{prefix}:rcpt")
         keys = [f"{prefix}:ev:{v}:{i}" for v in range(1, n + 1) for i in range(1, EVENTS_PER_BATCH + 1)]
         vals = c.call("MGET", *keys)
 
@@ -170,13 +178,16 @@ def _r21_verify(srv: Any, prefix: str, acks: list[int]) -> dict[str, Any]:
     lost = [v for v in acks if not present.get(v, False)]
     missing_within_head = [v for v in range(1, min(head, n) + 1) if not present[v]]
     present_beyond_head = [v for v in range(head + 1, n + 1) if present[v]]
+    # The run sends nothing after the last ACK, so the durable state must end exactly there:
+    # no version, receipt or event may exist beyond it.
     ok = (
-        head >= acks[-1]
+        head == acks[-1]
         and not lost
         and not torn
         and not missing_within_head
         and not present_beyond_head
-        and total_events == EVENTS_PER_BATCH * head
+        and rcpt_count == n
+        and total_events == EVENTS_PER_BATCH * n
     )
     return {
         "head": head,
@@ -185,6 +196,7 @@ def _r21_verify(srv: Any, prefix: str, acks: list[int]) -> dict[str, Any]:
         "torn_versions": torn,
         "missing_within_head": missing_within_head[:20],
         "present_beyond_head": present_beyond_head[:20],
+        "receipts": rcpt_count,
         "event_keys": total_events,
         "ok": ok,
     }
@@ -305,44 +317,63 @@ def _r23(ctx: Any, spec: Any) -> None:
         with ctx.server(spec, profile) as srv:
             last_srv = srv
             main = srv.conn()
-            main.send("EVAL", BIG_LUA, 1, "r23:head", BIG_KEYS, "r23:big:", BIG_VALUE_BYTES)
-            wait_outcome = "reply"
+            main.send("EVAL", BIG_LUA, 1, "r23:head", BIG_KEYS, "r23:big:", BIG_VALUE_BYTES,
+                      BIG_SPIN_AT, BIG_SPIN_ITERS)
+            seen = {"wait": "timeout (30s, neither reply nor busy observed)", "busy": False}
+
+            def script_state() -> bool:
+                # Busy means a fresh connection got no PING reply while the reply is still unread.
+                if _reply_ready(main.sock):
+                    seen["wait"] = "reply"
+                    return True
+                if _busy_probe(srv):
+                    seen["busy"] = True
+                    seen["wait"] = "busy"
+                    return True
+                return False
+
             try:
-                wait_until(
-                    lambda: _reply_ready(main.sock) or _busy_probe(srv), 30, "large script busy or done",
-                    interval=0.01,
-                )
+                wait_until(script_state, 60, "large script busy or done", interval=0.01)
             except TimeoutError:
-                wait_outcome = "timeout (30s, neither reply nor busy observed)"
-            reply_ready = _reply_ready(main.sock)
-            if reply_ready:
-                phase = "after reply"
-            elif wait_outcome == "reply":
-                phase = "in flight (busy observed)"
-            else:
-                phase = "in flight (" + wait_outcome + ")"
+                pass
+            # Confirmed in flight only if BUSY was seen and the reply still has not arrived right before the kill.
+            in_flight = seen["busy"] and not _reply_ready(main.sock)
+            phase = "in flight (busy observed)" if in_flight else (
+                "after reply" if seen["wait"] == "reply" else "unconfirmed (" + seen["wait"] + ")"
+            )
             main.close()
             srv.kill9()
             try:
                 srv.restart()
             except Exception as exc:
-                trials.append({"trial": trial, "atomic": False, "restart_error": str(exc)[:300], "phase": phase})
+                trials.append({"trial": trial, "atomic": False, "restart_error": str(exc)[:300],
+                               "phase": phase, "in_flight": in_flight})
                 continue
             with srv.conn() as c:
                 head = _head(c, "r23")
                 count = _scan_count(c, "r23:big:*")
             atomic = (head == 1 and count == BIG_KEYS) or (head == 0 and count == 0)
             trials.append({
-                "trial": trial, "phase": phase, "wait": wait_outcome, "head": head, "big_keys": count,
+                "trial": trial, "phase": phase, "in_flight": in_flight, "head": head, "big_keys": count,
                 "atomic": atomic, "log": _log_excerpt(srv),
             })
-    passed = all(t.get("atomic") for t in trials)
+
+    in_flight_n = sum(1 for t in trials if t.get("in_flight"))
+    all_atomic = len(trials) == BIG_TRIALS and all(t.get("atomic") for t in trials)
     observed = "; ".join(
         f"trial {t['trial']} {t.get('phase')}: head={t.get('head')} keys={t.get('big_keys')} "
         f"{'atomic' if t.get('atomic') else 'PARTIAL/RESTART-FAIL'}"
         for t in trials
     )
-    ctx.record("R2.3", last_srv, "PASS" if passed and len(trials) == BIG_TRIALS else "FAIL", observed, trials=trials)
+    if not all_atomic:
+        status = "FAIL"
+    elif in_flight_n == 0:
+        status = "LIMIT"
+        observed = "inconclusive: kill landed after the script finished (no trial confirmed in flight); " + observed
+    else:
+        status = "PASS"
+    observed = f"in-flight trials={in_flight_n}/{len(trials)}; " + observed
+    ctx.record("R2.3", last_srv, status, observed, trials=trials)
 
 
 # -- R2.4 ------------------------------------------------------------------

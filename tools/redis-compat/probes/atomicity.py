@@ -81,7 +81,11 @@ redis.call('SET', p .. 'watermark', wm)
 return {'ok', version}
 """
 
+# KEYS[1] is a start marker written before the spin, so a probe can prove the
+# script began before it judges a PING (see r17e). The write makes the script
+# unkillable by SCRIPT KILL on Redis/Valkey; it still runs to its 8 s end.
 BUSY_LUA = r"""
+redis.call('SET', KEYS[1], 'started')
 local dur = tonumber(ARGV[1])
 local t0 = redis.call('TIME')
 local start = tonumber(t0[1]) * 1000 + math.floor(tonumber(t0[2]) / 1000)
@@ -522,7 +526,7 @@ def r16(ctx, srv) -> None:
     ids = [e[0] for e in entries]
     id_versions = sorted({int(i.split(b"-")[0]) for i in ids})
     checks = {
-        "no errors": not errors,
+        "no worker exceptions": not errors,
         "all publications ok": not not_ok and len(flat) == 2 * per_thread,
         "head==600": head == b"600",
         "versions dense 1..600": versions == list(range(1, 2 * per_thread + 1)),
@@ -541,7 +545,8 @@ def r16(ctx, srv) -> None:
     ctx.record(
         "R1.6", srv, "PASS" if ok else "FAIL",
         f"2 threads x {per_thread} publications in {elapsed}s; ok replies={len(flat) - len(not_ok)}/{len(flat)}; "
-        f"head={show(head)}; receipts={receipts}; XLEN={xlen}; errors={sum(err_kinds.values())}; checks={checks}",
+        f"head={show(head)}; receipts={receipts}; XLEN={xlen}; worker exceptions={len(errors)}; "
+        f"non-ok replies={sum(err_kinds.values())}; checks={checks}",
         elapsed_s=elapsed, errors=errors, error_kinds=err_kinds, non_ok_replies_first5=not_ok[:5],
         checks=checks, xlen=xlen, receipts=receipts, reachable=reach, head=show(head),
     )
@@ -629,6 +634,29 @@ def r17cd(ctx, srv) -> None:
         )
 
 
+def _reply_readable(conn) -> bool:
+    """True once the EVAL reply has arrived (the script has finished)."""
+    return bool(select.select([conn.sock], [], [], 0)[0])
+
+
+def _await_eval_started(srv, marker: str) -> str:
+    """Bounded wait until the EVAL is provably running: its start marker is readable or a BUSY reply came back.
+
+    Each probe uses a fresh connection so a timed-out request is never read later.
+    """
+    def poll() -> str | None:
+        try:
+            with srv.conn(timeout=0.5) as probe:
+                r = probe.call_raw("GET", marker)
+        except TimeoutError:
+            return None
+        if isinstance(r, RespError):
+            return "BUSY" if "BUSY" in r.message else None
+        return "marker" if r == b"started" else None
+
+    return wait_until(poll, 30, "EVAL start marker or BUSY")
+
+
 def r17e(ctx, srv) -> None:
     attempts: list[dict[str, Any]] = []
     outcome = None
@@ -637,24 +665,35 @@ def r17e(ctx, srv) -> None:
         b = srv.conn(timeout=60)
         entry: dict[str, Any] = {"attempt": attempt}
         try:
-            a.send("EVAL", BUSY_LUA, "0", "8000")
-            t0 = time.monotonic()
-            pong = b.call_raw("PING")
-            entry["ping_reply"] = show(pong)
-            entry["ping_latency_s"] = round(time.monotonic() - t0, 3)
-            # Readable now means the EVAL already finished (PING was served after it).
-            finished = bool(select.select([a.sock], [], [], 0)[0])
-            entry["eval_finished_before_ping_returned_check"] = finished
-            if isinstance(pong, RespError) and "BUSY" in pong.message:
-                outcome = "BUSY"
-            elif finished and entry["ping_latency_s"] >= 1.0:
-                outcome = "BLOCKED"
-            elif not finished:
-                outcome = "CONCURRENT"
+            marker = f"r17e:{_hex()}:started"
+            a.send("EVAL", BUSY_LUA, "1", marker, "8000")
+            try:
+                evidence: str | None = _await_eval_started(srv, marker)
+            except TimeoutError as exc:
+                evidence = None
+                entry["start_evidence_error"] = str(exc)[:200]
+            entry["start_evidence"] = evidence
+            # Judge PING only if the script started, and it is still unfinished, before PING is sent.
+            if evidence is not None and not _reply_readable(a):
+                t0 = time.monotonic()
+                pong = b.call_raw("PING")
+                entry["ping_reply"] = show(pong)
+                entry["ping_latency_s"] = round(time.monotonic() - t0, 3)
+                # Readable now means the EVAL finished during the PING round trip.
+                finished = _reply_readable(a)
+                entry["eval_finished_before_ping_returned_check"] = finished
+                if isinstance(pong, RespError) and "BUSY" in pong.message:
+                    outcome = "BUSY"
+                elif finished and entry["ping_latency_s"] >= 1.0:
+                    outcome = "BLOCKED"
+                elif not finished:
+                    outcome = "CONCURRENT"
+                else:
+                    outcome = None  # fast PING after the script finished: inconclusive, retry
+                if outcome in ("BUSY", "CONCURRENT"):
+                    entry["kill_reply"] = show(_script_kill(srv))
             else:
-                outcome = None  # PING ordered before EVAL started: retry
-            if outcome in ("BUSY", "CONCURRENT"):
-                entry["kill_reply"] = show(_script_kill(srv))
+                outcome = None  # script not proven running: retry
             entry["eval_reply"] = show(a.read_reply())
         finally:
             a.close()
@@ -665,7 +704,7 @@ def r17e(ctx, srv) -> None:
 
     if outcome == "BUSY":
         status, obs = "INFO", (
-            f"second client PING during 8s read-only EVAL got {attempts[-1]['ping_reply']} after "
+            f"second client PING during the 8s EVAL (writes a start marker first) got {attempts[-1]['ping_reply']} after "
             f"{attempts[-1]['ping_latency_s']}s; SCRIPT KILL -> {attempts[-1].get('kill_reply')}; "
             f"EVAL -> {attempts[-1]['eval_reply']}"
         )
@@ -680,7 +719,10 @@ def r17e(ctx, srv) -> None:
             f"EVAL -> {attempts[-1].get('eval_reply')}"
         )
     else:
-        status, obs = "LIMIT", "inconclusive: PING was ordered before EVAL started in all 3 attempts"
+        status, obs = "LIMIT", (
+            "inconclusive: no attempt proved the EVAL was running before PING was judged "
+            "(start marker/BUSY not observed, or the script finished around PING) in 3 attempts"
+        )
     ctx.record("R1.7e", srv, status, obs, attempts=attempts, outcome=outcome)
 
 

@@ -133,7 +133,7 @@ def _r72(ctx, srv) -> None:
         delivered = msg == [b"message", chan, b"v-ok"]
         visible = obs.call("GET", key) == b"v-ok"
         ctx.record(
-            "R7.2", srv, "PASS" if delivered else "FAIL",
+            "R7.2", srv, "PASS" if delivered and visible else "FAIL",
             f"SET+PUBLISH in one EVAL: script PUBLISH returned {reply!r}; subscriber got "
             f"{'the message' if delivered else _show(msg)}; SET visible from another conn after receipt={visible}",
             script_publish_reply=reply, received=_show(msg),
@@ -166,11 +166,17 @@ def _r73(ctx, srv) -> None:
             first = _try_read(sub2, 10)
         info = pub.call("INFO").decode(errors="replace")
     pubsub_info = [line.strip() for line in info.splitlines() if "pubsub" in line.lower()]
-    replayed = first != [b"message", chan, b"sentinel"]
+    missed_payloads = {f"missed-{i}".encode() for i in range(10)}
+    if first == [b"message", chan, b"sentinel"]:
+        status, verdict = "INFO", "the first message was the sentinel, so missed messages were not replayed"
+    elif isinstance(first, list) and len(first) == 3 and first[0] == b"message" and first[1] == chan \
+            and first[2] in missed_payloads:
+        status, verdict = "INFO", f"the first message was a replayed missed message ({first[2].decode()})"
+    else:
+        status, verdict = "LIMIT", f"inconclusive: first reply {_show(first)} is neither the sentinel nor a missed message"
     ctx.record(
-        "R7.3", srv, "INFO",
-        f"10 messages published while unsubscribed (receivers={sorted(set(missed_counts))}); "
-        f"after resubscribe the first message was {'a replayed missed message' if replayed else 'the sentinel, so missed messages were lost'}",
+        "R7.3", srv, status,
+        f"10 messages published while unsubscribed (receivers={sorted(set(missed_counts))}); after resubscribe {verdict}",
         resubscribe_ack=ack, first_received=_show(first), pubsub_info=pubsub_info,
     )
 
@@ -216,6 +222,9 @@ def _r75(ctx, srv) -> None:
         cfg_now = pub.call_raw("CONFIG", "GET", "client-output-buffer-limit")
 
         sub, ack = _subscribe(srv, chan, timeout=10)  # never read during the publish phase
+        clients_subscribed = sum(
+            1 for line in pub.call("CLIENT", "LIST").decode(errors="replace").splitlines() if " sub=1" in line
+        )
         published, receivers, pub_error = 0, [], None
         t0 = time.monotonic()
         for _ in range(320):  # 320 x 64 KiB = 20 MiB
@@ -258,8 +267,14 @@ def _r75(ctx, srv) -> None:
         f"subscriber then read {drained} of the 64 KiB messages (+{probes} wait-probe messages) and saw {end}"
     )
     evidence = dict(config_set=cfg_note, config_get=cfg_now, subscribe_ack=ack, publish_error=pub_error,
-                    receiver_counts=receivers, drained=drained, end=end)
-    if gone:
+                    receiver_counts=receivers, drained=drained, end=end, clients_with_sub=clients_subscribed)
+    # Receiver count 0 only means "dropped" if the subscriber was registered in the first place.
+    subscribed = ack == [b"subscribe", chan, 1] and bool(receivers) and receivers[0] >= 1
+    if not subscribed:
+        ctx.record("R7.5", srv, "LIMIT",
+                   f"inconclusive: subscription not confirmed (subscribe ack={ack!r}, first PUBLISH receivers="
+                   f"{receivers[:1]}); " + observed_common, **evidence)
+    elif gone:
         ctx.record("R7.5", srv, "PASS", observed_common, **evidence)
     elif isinstance(cfg, RespError):
         ctx.record("R7.5", srv, "UNSUPPORTED", observed_common, **evidence)
