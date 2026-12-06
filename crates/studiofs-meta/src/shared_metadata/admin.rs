@@ -615,7 +615,7 @@ mod tests {
 
     #[test]
     fn admin_trait_methods_have_no_default_bodies() {
-        let source = include_str!("admin.rs");
+        let source = include_str!("admin.rs").replace("\r\n", "\n");
         let trait_start = source
             .find("pub trait SharedMetadataAdminBackend")
             .expect("trait declared");
