@@ -489,7 +489,7 @@ impl VolumeKeys {
 
     /// `KEYS` for staging a new checkpoint generation.
     #[must_use]
-    pub fn begin_checkpoint_keys(&self) -> [&str; 7] {
+    pub fn begin_checkpoint_keys(&self) -> [&str; 8] {
         [
             self.meta.as_str(),
             self.sess_data.as_str(),
@@ -498,6 +498,7 @@ impl VolumeKeys {
             self.chk_staging.as_str(),
             self.chk_parts.as_str(),
             self.chk_reap.as_str(),
+            self.chk_active.as_str(),
         ]
     }
 

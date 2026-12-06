@@ -1253,6 +1253,22 @@ fn mapped_refusal(
                 uint(1)?
             )),
         },
+        "CHECKPOINT_TOTAL_AHEAD" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!(
+                "checkpoint event bytes {} exceed volume event bytes {}",
+                uint(0)?,
+                uint(1)?
+            )),
+        },
+        "CHECKPOINT_CHUNK_CONFLICT" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!(
+                "checkpoint generation {} chunk {} already holds different bytes",
+                uint(0)?,
+                uint(1)?
+            )),
+        },
         "CHECKPOINT_INCOMPLETE" => SharedMetadataError::Storage {
             operation,
             detail: RedactedBackendMessage::new(format!(

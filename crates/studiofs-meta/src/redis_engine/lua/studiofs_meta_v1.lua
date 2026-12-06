@@ -1913,10 +1913,10 @@ local function release_checkpoint_lease_validate(keys, args)
   end
 end
 
--- sfs_begin_checkpoint (7 KEYS: meta, sess:data, chk:lease, chk:index,
--- chk:staging, chk:parts, chk:reap)
+-- sfs_begin_checkpoint (8 KEYS: meta, sess:data, chk:lease, chk:index,
+-- chk:staging, chk:parts, chk:reap, chk:active)
 local function begin_checkpoint_validate(keys, args)
-  need_keys(keys, 7)
+  need_keys(keys, 8)
   local c = cursor(args)
   local f = take_fence(c)
   local owner = take(c)
@@ -1947,16 +1947,33 @@ local function begin_checkpoint_validate(keys, args)
   expect_type('chk:staging', keys[5], 'hash')
   expect_type('chk:parts', keys[6], 'hash')
   expect_type('chk:reap', keys[7], 'hash')
+  expect_type('chk:active', keys[8], 'hash')
   local head = meta_count(mv, 'version', true)
   if version > head then
     throw('CHECKPOINT_AHEAD_OF_HEAD', version, head)
+  end
+  local meta_total = meta_count(mv, 'total_event_payload_bytes', false)
+  if total_bytes > meta_total then
+    throw('CHECKPOINT_TOTAL_AHEAD', total_bytes, meta_total)
   end
   local enc = num(format) .. ':' .. num(schema)
   local current = manifest(keys[4], enc)
   if current ~= nil and doc_uint(current, 'version') >= version then
     throw('CHECKPOINT_SUPERSEDED', doc_uint(current, 'version'), version)
   end
-  local gen = meta_count(mv, 'checkpoint_gen_seq', false) + 1
+  -- An absent sequence starts at zero; a present but malformed one is corrupt.
+  local seq_raw = vget(mv, 'checkpoint_gen_seq')
+  local seq = 0
+  if seq_raw ~= nil and seq_raw ~= false then
+    seq = need_uint(seq_raw, 'corrupt meta checkpoint_gen_seq')
+  end
+  local gen = seq + 1
+  -- Never reuse a generation that is published, staged, or queued for reaping.
+  if redis.call('HEXISTS', keys[8], num(gen)) == 1
+      or redis.call('HEXISTS', keys[5], num(gen)) == 1
+      or redis.call('HEXISTS', keys[7], num(gen)) == 1 then
+    bad('checkpoint generation reuse')
+  end
   -- Only the single lease holder stages, so any earlier staging entry is an
   -- orphan of a crashed or abandoned upload: retire it for bounded reaping.
   local orphans = {}
@@ -2022,14 +2039,19 @@ local function put_checkpoint_chunk_validate(keys, args)
   if #bytes ~= want then
     bad('chunk length')
   end
-  local fresh = redis.call('EXISTS', keys[4]) == 0
   local received = uint(redis.call('HGET', keys[3], num(gen)) or nil) or 0
+  local existing = redis.call('GET', keys[4])
+  if existing ~= false and existing ~= nil then
+    -- Chunks are immutable: an identical retry is a no-op, different bytes are refused.
+    if existing ~= bytes then
+      throw('CHECKPOINT_CHUNK_CONFLICT', gen, idx)
+    end
+    return { 'ok', received }, nil
+  end
   return nil, function()
     redis.call('SET', keys[4], bytes)
-    if fresh then
-      received = received + 1
-      redis.call('HSET', keys[3], num(gen), num(received))
-    end
+    received = received + 1
+    redis.call('HSET', keys[3], num(gen), num(received))
     return { 'ok', received }
   end
 end
@@ -2080,13 +2102,16 @@ local function commit_checkpoint_validate(keys, args)
     retired = { doc_uint(current, 'gen'), doc_uint(current, 'chunks') }
   end
   local total_bytes = doc_uint(doc, 'total_event_bytes')
+  local meta_total = meta_count(mv, 'total_event_payload_bytes', false)
+  if total_bytes > meta_total then
+    throw('CHECKPOINT_TOTAL_AHEAD', total_bytes, meta_total)
+  end
   local entry = cjson.encode({
     gen = num(gen), format = doc.format, schema = doc.schema, version = num(version),
     chunks = num(chunks), len = doc.len, sha256 = doc.sha256,
     total_event_bytes = num(total_bytes), published_at_ms = num(now),
     publication_generation = num(publication),
   })
-  local meta_total = meta_count(mv, 'total_event_payload_bytes', false)
   local format_present = redis.call('EXISTS', keys[9])
   return nil, function()
     redis.call('HSET', keys[4], enc, entry)
@@ -2188,23 +2213,34 @@ local function pin_checkpoint_validate(keys, args)
   if format_info == false or format_info == nil then
     throw('FORMAT_INFO_NOT_FOUND')
   end
+  -- Validate and assemble the whole reply before the first write, so a
+  -- malformed descriptor never leaves an unreleasable reader pin.
   local gen = doc_uint(best, 'gen')
+  local ef, es = -1, -1
+  if alternate then
+    ef = doc_uint(best, 'format')
+    es = doc_uint(best, 'schema')
+  end
+  local sha = best.sha256
+  if type(sha) ~= 'string' or #sha ~= 64 or not string.match(sha, '^[0-9a-f]+$') then
+    bad('corrupt checkpoint manifest sha256')
+  end
+  local uuid = vget(mv, 'uuid')
+  if type(uuid) ~= 'string' or uuid == '' then
+    bad('corrupt meta uuid')
+  end
+  local reply = {
+    'ok', ef, es, gen, doc_uint(best, 'version'), doc_uint(best, 'chunks'),
+    doc_uint(best, 'len'), sha, doc_uint(best, 'publication_generation'),
+    head, floor, uuid, meta_count(mv, 'volume_id', true),
+    meta_count(mv, 'metadata_format_version', true), format_info,
+  }
   local now = now_ms()
   local member = num(gen) .. ':' .. reader
   return nil, function()
     redis.call('ZREMRANGEBYSCORE', keys[3], '-inf', num(now))
     redis.call('ZADD', keys[3], num(now + ttl), member)
-    local ef, es = -1, -1
-    if alternate then
-      ef = doc_uint(best, 'format')
-      es = doc_uint(best, 'schema')
-    end
-    return {
-      'ok', ef, es, gen, doc_uint(best, 'version'), doc_uint(best, 'chunks'),
-      doc_uint(best, 'len'), best.sha256, doc_uint(best, 'publication_generation'),
-      head, floor, vget(mv, 'uuid') or '', meta_count(mv, 'volume_id', true),
-      meta_count(mv, 'metadata_format_version', true), format_info,
-    }
+    return reply
   end
 end
 

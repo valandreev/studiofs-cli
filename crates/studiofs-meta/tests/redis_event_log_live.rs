@@ -45,9 +45,10 @@ use studiofs_meta::redis_engine::bootstrap::{
     recover_volume_init, register_session, renew_session, unlink_volume_keys,
 };
 use studiofs_meta::redis_engine::checkpoint::{
-    CHECKPOINT_CHUNK_BYTES, LuaBeginCheckpoint, begin_checkpoint_cmd, chunk_count,
-    decode_begin_checkpoint_reply, decode_pin_checkpoint_reply, pin_checkpoint_cmd,
-    put_checkpoint_chunk_cmd, unpin_checkpoint_cmd,
+    CHECKPOINT_CHUNK_BYTES, LuaBeginCheckpoint, MAX_CHECKPOINT_LEASE_TTL, begin_checkpoint_cmd,
+    chunk_count, decode_begin_checkpoint_reply, decode_pin_checkpoint_reply,
+    decode_put_checkpoint_chunk_reply, pin_checkpoint_cmd, put_checkpoint_chunk_cmd,
+    unpin_checkpoint_cmd,
 };
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::{
@@ -4308,4 +4309,154 @@ async fn alternate_encoding_selection_prefers_newer_encoding_and_honors_exclusio
         return;
     };
     run_live(server.url(), alternate_encoding_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test I: staging guards (immutable chunks, byte totals, generation sequence, TTL)
+// ---------------------------------------------------------------------------
+
+async fn staging_guards_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("ckpt-i").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 10).await;
+    let pool = vol.pool.as_ref();
+
+    // An oversized lease TTL is refused before any write, so the lease stays free.
+    let oversized = SharedCheckpointPort::claim_checkpoint_lease(
+        &adapter,
+        VOLUME_ID,
+        "ckpt-greedy",
+        MAX_CHECKPOINT_LEASE_TTL + Duration::from_secs(1),
+        &ctx(),
+    )
+    .await;
+    assert!(
+        matches!(oversized, Err(SharedMetadataError::Storage { .. })),
+        "oversized ttl is refused, got {oversized:?}"
+    );
+    assert_eq!(
+        hash_len(pool, &vol.keys.chk_lease).await,
+        0,
+        "no lease was written"
+    );
+    let lease = claim_lease(&adapter, "ckpt-i").await;
+
+    let head = adapter
+        .read_head_state(VOLUME_ID, &ctx())
+        .await
+        .expect("head state reads");
+    let bytes = pattern_bytes(MULTI_CHUNK_BYTES, 3);
+    let begin = |total: u64| LuaBeginCheckpoint {
+        fence: session.fence(),
+        lease_owner: lease.owner.clone(),
+        lease_token: lease.fencing_token,
+        format: 4,
+        schema: 1,
+        checkpoint_version: 6,
+        total_event_payload_bytes: total,
+        byte_len: bytes.len() as u64,
+        chunks: chunk_count(bytes.len()) as u64,
+        sha256_hex: sha256_hex(&bytes),
+    };
+    let volume_total = head.total_event_payload_bytes as u64;
+
+    // Checkpoint progress can never exceed the volume's event byte total.
+    let ahead = decode_begin_checkpoint_reply(
+        fcall_raw(
+            &vol,
+            &begin_checkpoint_cmd(vol.keys.begin_checkpoint_keys(), &begin(volume_total + 1)),
+        )
+        .await,
+    );
+    assert!(
+        matches!(ahead, Err(SharedMetadataError::Storage { .. })),
+        "checkpoint bytes ahead of the volume are refused, got {ahead:?}"
+    );
+
+    let (generation, _) = decode_begin_checkpoint_reply(
+        fcall_raw(
+            &vol,
+            &begin_checkpoint_cmd(vol.keys.begin_checkpoint_keys(), &begin(volume_total)),
+        )
+        .await,
+    )
+    .expect("begin stages a generation");
+    let blob = vol.keys.checkpoint_blob_key(generation, 0);
+    let put = |chunk: &[u8]| {
+        put_checkpoint_chunk_cmd(
+            vol.keys.put_checkpoint_chunk_keys(),
+            &blob,
+            &lease,
+            generation,
+            0,
+            chunk,
+        )
+    };
+    let original = &bytes[..CHECKPOINT_CHUNK_BYTES];
+    assert_eq!(
+        decode_put_checkpoint_chunk_reply(fcall_raw(&vol, &put(original)).await).expect("put"),
+        1
+    );
+    assert_eq!(
+        decode_put_checkpoint_chunk_reply(fcall_raw(&vol, &put(original)).await)
+            .expect("identical retry"),
+        1,
+        "an identical retry is a no-op"
+    );
+    let mut conflicting = original.to_vec();
+    conflicting[0] ^= 0xff;
+    let conflict = decode_put_checkpoint_chunk_reply(fcall_raw(&vol, &put(&conflicting)).await);
+    assert!(
+        matches!(conflict, Err(SharedMetadataError::Storage { .. })),
+        "different bytes for a stored chunk are refused, got {conflict:?}"
+    );
+    let mut get = redis::cmd("GET");
+    get.arg(&blob);
+    let stored: Vec<u8> = query(pool, &get).await;
+    assert_eq!(stored, original, "the stored chunk is unchanged");
+
+    // A present but malformed generation sequence fails closed instead of
+    // restarting at a generation that may still be referenced.
+    hset(pool, &vol.keys.meta, &[("checkpoint_gen_seq", "corrupt")]).await;
+    let corrupt = decode_begin_checkpoint_reply(
+        fcall_raw(
+            &vol,
+            &begin_checkpoint_cmd(vol.keys.begin_checkpoint_keys(), &begin(volume_total)),
+        )
+        .await,
+    );
+    assert!(
+        matches!(corrupt, Err(SharedMetadataError::Integrity { .. })),
+        "a corrupt generation sequence is refused, got {corrupt:?}"
+    );
+    // Rewinding the sequence onto a staged generation is refused too.
+    hset(
+        pool,
+        &vol.keys.meta,
+        &[("checkpoint_gen_seq", &(generation - 1).to_string())],
+    )
+    .await;
+    let reuse = decode_begin_checkpoint_reply(
+        fcall_raw(
+            &vol,
+            &begin_checkpoint_cmd(vol.keys.begin_checkpoint_keys(), &begin(volume_total)),
+        )
+        .await,
+    );
+    assert!(
+        matches!(reuse, Err(SharedMetadataError::Integrity { .. })),
+        "reusing a staged generation is refused, got {reuse:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn checkpoint_staging_guards_refuse_conflicts_and_corruption() {
+    let Some(server) =
+        DisposableRedisServer::start("checkpoint_staging_guards_refuse_conflicts_and_corruption")
+    else {
+        return;
+    };
+    run_live(server.url(), staging_guards_scenario).await;
 }

@@ -51,6 +51,10 @@ A reader sees this working by running the live Redis tests listed under Validati
   Rationale: Keeps this change to the checkpoint storage and pruning layer; `BootstrapCheckpointDescriptor::validate_and_decode` still requires PostgreSQL-specific `FormatInfo` fields that SFS-1048 generalizes.
   Date/Author: 2026-12-06 / agent.
 
+- Decision: Address the PR #1129 review. Every commit failure is reconciled through `chk:index`, and a confirmed switch is acknowledged only after a newer `WAITAOF`-confirmed write (`ensure_aof_barrier`). A bounded reap pass runs right after staging. The reap queue is sampled with `HRANDFIELD` (at most 64 entries). Chunks are immutable. Checkpoint event bytes are bounded by the volume total. A malformed `checkpoint_gen_seq`, or a generation still referenced, fails closed. The pin reply is validated before the pin is written. Lease TTLs are capped at 24 h before any write.
+  Rationale: Redis memory is not durability. Lua does not roll back after a runtime error. RAM-bounded deployments need reclamation before new uploads. A malformed descriptor or an oversized TTL must not leave a pin or lease that nobody can release.
+  Date/Author: 2026-12-06 / agent.
+
 ## Outcomes & Retrospective
 
 The Redis backend now publishes chunked, lease- and publication-fenced serving checkpoints, serves atomic compatible-checkpoint reads with reader pins, reclaims retired and orphaned generations in bounded steps, and prunes only below the published baseline and retained Snapshot v2 floors. Evidence (2026-12-06, Docker `redis:8.0.3`):

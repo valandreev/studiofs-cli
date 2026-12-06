@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::engine::{BootstrapCheckpointDescriptor, CheckpointEncoding};
-use crate::shared_metadata::error::{SharedMetadataError, SharedMetadataResult};
+use crate::shared_metadata::error::SharedMetadataResult;
 use crate::shared_metadata::ports::{SharedCheckpointPort, SharedMetadataFuture};
 use crate::shared_metadata::types::{
     CheckpointPublishRequest, CheckpointPublishResponse, CompatibleCheckpointQuery,
@@ -46,7 +46,8 @@ use super::lua_library::{
     FN_UNPIN_CHECKPOINT, exact, fcall, field_flag, field_i64, field_u64, malformed, push_fence,
     refusal, split, text_of,
 };
-use super::settings::{bytes_of, execute_fcall, hash_fields, query, storage};
+use super::publish::{AOF_CONFIRM_TTL, ensure_aof_barrier};
+use super::settings::{bytes_of, execute_fcall, query, storage};
 use super::shared_adapter::RedisEventLogAdapter;
 use super::transport::RedisCommandTransport;
 
@@ -63,8 +64,12 @@ pub const READER_PIN_TTL: Duration = Duration::from_secs(15 * 60);
 /// Maximum excluded candidates the selection script accepts; beyond it the
 /// reader falls back to the baseline encoding, as PostgreSQL does.
 pub const MAX_EXCLUDED_CHECKPOINTS: usize = 8;
-/// Reap steps attempted after a successful publication.
+/// Longest checkpoint publisher lease accepted by [`claim_checkpoint_lease`].
+pub const MAX_CHECKPOINT_LEASE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Reap steps attempted before uploading and after a successful publication.
 const POST_PUBLISH_REAP_STEPS: usize = 8;
+/// Maximum `chk:reap` entries one reclamation pass reads.
+const MAX_REAP_QUEUE_PAGE: usize = 64;
 /// Pin attempts when a pinned chunk is unexpectedly missing.
 const MAX_PIN_ATTEMPTS: usize = 3;
 
@@ -100,16 +105,13 @@ fn decode_sha256_hex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn ttl_millis(ttl: Duration, operation: &'static str) -> SharedMetadataResult<u64> {
-    u64::try_from(ttl.as_millis())
-        .ok()
-        .filter(|millis| *millis > 0)
-        .ok_or_else(|| {
-            storage(
-                operation,
-                "lease ttl must be positive and fit in milliseconds",
-            )
-        })
+/// Converts a lease TTL to milliseconds, rejecting zero and anything above
+/// `max` before any write, so a returned expiry always converts to a timestamp.
+fn ttl_millis(ttl: Duration, max: Duration, operation: &'static str) -> SharedMetadataResult<u64> {
+    if ttl.is_zero() || ttl > max {
+        return Err(storage(operation, "lease ttl is out of range"));
+    }
+    u64::try_from(ttl.as_millis()).map_err(|_| storage(operation, "lease ttl is out of range"))
 }
 
 fn timestamp(millis: i64, operation: &'static str) -> SharedMetadataResult<DateTime<Utc>> {
@@ -249,9 +251,9 @@ pub fn release_checkpoint_lease_cmd(keys: [&str; 1], owner: &str, fencing_token:
     fcall(FN_RELEASE_CHECKPOINT_LEASE, &keys, args)
 }
 
-/// Builds `FCALL sfs_begin_checkpoint` (7 keys).
+/// Builds `FCALL sfs_begin_checkpoint` (8 keys).
 #[must_use]
-pub fn begin_checkpoint_cmd(keys: [&str; 7], request: &LuaBeginCheckpoint) -> Cmd {
+pub fn begin_checkpoint_cmd(keys: [&str; 8], request: &LuaBeginCheckpoint) -> Cmd {
     let mut args = ArgList::default();
     push_fence(&mut args, &request.fence);
     args.text(&request.lease_owner)
@@ -569,7 +571,7 @@ pub async fn claim_checkpoint_lease(
     if owner.is_empty() {
         return Err(storage(OP_CLAIM, "lease owner must not be empty"));
     }
-    let ttl_ms = ttl_millis(ttl, OP_CLAIM)?;
+    let ttl_ms = ttl_millis(ttl, MAX_CHECKPOINT_LEASE_TTL, OP_CLAIM)?;
     let cmd = claim_checkpoint_lease_cmd(keys.claim_checkpoint_lease_keys(), owner, ttl_ms);
     let reply = execute_fcall(transport, &cmd, OP_CLAIM, ctx).await?;
     decode_claim_checkpoint_lease_reply(reply)?
@@ -602,17 +604,6 @@ pub async fn release_checkpoint_lease(
     );
     let reply = execute_fcall(transport, &cmd, OP_RELEASE, ctx).await?;
     decode_release_checkpoint_lease_reply(reply).map(|_| ())
-}
-
-/// Returns `true` when `error` proves the server executed zero writes.
-const fn is_definite_refusal(error: &SharedMetadataError) -> bool {
-    matches!(
-        error,
-        SharedMetadataError::PublicationFenced(_)
-            | SharedMetadataError::LeaseLost { .. }
-            | SharedMetadataError::NotFound { .. }
-            | SharedMetadataError::Storage { .. }
-    )
 }
 
 /// Publishes a serving checkpoint as fenced 1 MiB chunks and one atomic index switch.
@@ -680,6 +671,10 @@ pub async fn publish_checkpoint(
     )
     .await?;
     let (generation, _orphans) = decode_begin_checkpoint_reply(reply)?;
+    // Reclaim retired and orphaned generations before adding new chunks, so an
+    // abandoned upload cannot hold the memory this publication needs. Bounded
+    // and best-effort: a failure here never blocks the publication.
+    let _ = reap_retired_checkpoints(transport, keys, POST_PUBLISH_REAP_STEPS, ctx).await;
 
     // Any failed chunk aborts the publication; the staged generation stays
     // invisible and the next begin retires it for reaping.
@@ -714,10 +709,21 @@ pub async fn publish_checkpoint(
         .and_then(decode_commit_checkpoint_reply)
     {
         Ok(committed) => committed,
-        Err(error) if is_definite_refusal(&error) => return Err(error),
-        Err(error) => resolve_ambiguous_commit(transport, keys, request, generation, ctx)
-            .await?
-            .ok_or(error)?,
+        // Any failure may hide an applied switch (a lost reply, or a server
+        // error after writes that Lua does not roll back), so always check
+        // `chk:index`. A structured refusal simply finds the generation absent.
+        Err(error) => {
+            match resolve_ambiguous_commit(transport, keys, request, generation, ctx).await {
+                Ok(Some(committed)) => {
+                    // The switch was observed in server memory only; a newer
+                    // write confirmed by `WAITAOF` proves it is on disk too.
+                    ensure_aof_barrier(transport, keys, Some(&request.fence), AOF_CONFIRM_TTL, ctx)
+                        .await?;
+                    committed
+                }
+                Ok(None) | Err(_) => return Err(error),
+            }
+        }
     };
     if committed.generation != generation {
         return Err(malformed(OP_COMMIT, "committed generation does not match"));
@@ -830,7 +836,7 @@ pub async fn read_compatible_checkpoint(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<CompatibleCheckpointResult> {
     let reader = Uuid::new_v4().simple().to_string();
-    let ttl_ms = ttl_millis(READER_PIN_TTL, OP_PIN)?;
+    let ttl_ms = ttl_millis(READER_PIN_TTL, READER_PIN_TTL, OP_PIN)?;
     let pin = pin_checkpoint_cmd(keys.pin_checkpoint_keys(), &reader, ttl_ms, query_spec);
     for _ in 0..MAX_PIN_ATTEMPTS {
         let pinned =
@@ -937,10 +943,45 @@ pub async fn reap_retired_checkpoints(
     max_steps: usize,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<CheckpointReapSummary> {
-    let mut hgetall = redis::cmd("HGETALL");
-    hgetall.arg(&keys.chk_reap);
-    let queued = hash_fields(query(transport, &hgetall, OP_REAP, ctx).await?, OP_REAP)?;
     let mut summary = CheckpointReapSummary::default();
+    if max_steps == 0 {
+        return Ok(summary);
+    }
+    // Read a bounded page of the queue: the pass never materializes it whole.
+    let page = max_steps.min(MAX_REAP_QUEUE_PAGE);
+    let mut sample = redis::cmd("HRANDFIELD");
+    sample.arg(&keys.chk_reap).arg(page);
+    let fields: Vec<Vec<u8>> = match query(transport, &sample, OP_REAP, ctx).await? {
+        Value::Nil => Vec::new(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                bytes_of(item).ok_or_else(|| malformed(OP_REAP, "chk:reap field is not bulk"))
+            })
+            .collect::<SharedMetadataResult<_>>()?,
+        _ => return Err(malformed(OP_REAP, "chk:reap sample is not an array")),
+    };
+    if fields.is_empty() {
+        return Ok(summary);
+    }
+    if fields.len() >= page {
+        summary.more_remaining = true;
+    }
+    let mut hmget = redis::cmd("HMGET");
+    hmget.arg(&keys.chk_reap);
+    for field in &fields {
+        hmget.arg(field.as_slice());
+    }
+    let Value::Array(values) = query(transport, &hmget, OP_REAP, ctx).await? else {
+        return Err(malformed(OP_REAP, "chk:reap values are not an array"));
+    };
+    if values.len() != fields.len() {
+        return Err(malformed(OP_REAP, "chk:reap values do not match fields"));
+    }
+    let queued = fields
+        .into_iter()
+        .zip(values)
+        .filter_map(|(field, value)| bytes_of(&value).map(|entry| (field, entry)));
     for (raw_gen, raw_entry) in queued {
         let parse = |bytes: &[u8]| -> Option<u64> { std::str::from_utf8(bytes).ok()?.parse().ok() };
         let generation = parse(&raw_gen)
@@ -1129,9 +1170,11 @@ mod tests {
     use super::*;
     use crate::redis_engine::keyspace::RedisKeyPrefix;
     use crate::redis_engine::lua_library::FN_PRUNE_EVENT_LOG;
+    use crate::redis_engine::lua_library::{FN_RENEW_SESSION, FN_TOUCH_AOF_BARRIER};
     use crate::redis_engine::publish::test_support::{
-        ScriptedTransport, Step, array, bulk, command_args, durable, refusal, unavailable,
+        ScriptedTransport, Step, array, bulk, command_args, durable, refusal, unavailable, unit_ok,
     };
+    use crate::shared_metadata::error::SharedMetadataError;
     use crate::shared_metadata::types::MaintenanceFence;
 
     const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
@@ -1279,7 +1322,11 @@ mod tests {
 
     /// Begin plus three successful chunk uploads for a three-chunk payload.
     fn staged_three_chunks() -> Vec<Step> {
-        let mut steps = vec![step_fcall(FN_BEGIN_CHECKPOINT, begin_ok())];
+        // Begin, the bounded pre-upload reclamation pass (empty queue), then chunks.
+        let mut steps = vec![
+            step_fcall(FN_BEGIN_CHECKPOINT, begin_ok()),
+            step_query("HRANDFIELD", array(Vec::new())),
+        ];
         steps.extend((0..3).map(|_| step_fcall(FN_PUT_CHECKPOINT_CHUNK, put_ok())));
         steps
     }
@@ -1339,13 +1386,13 @@ mod tests {
             chunks: 3,
             sha256_hex: "ab".repeat(32),
         };
-        let cmd = begin_checkpoint_cmd(["k0", "k1", "k2", "k3", "k4", "k5", "k6"], &begin);
+        let cmd = begin_checkpoint_cmd(["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"], &begin);
         assert_eq!(
             command_args(&cmd),
             strings(&[
                 "FCALL",
                 FN_BEGIN_CHECKPOINT,
-                "7",
+                "8",
                 "k0",
                 "k1",
                 "k2",
@@ -1353,6 +1400,7 @@ mod tests {
                 "k4",
                 "k5",
                 "k6",
+                "k7",
                 "7",
                 "1",
                 "3",
@@ -1656,7 +1704,7 @@ mod tests {
         let sha = digest(&bytes);
         let mut steps = staged_three_chunks();
         steps.push(step_fcall(FN_COMMIT_CHECKPOINT, commit_ok()));
-        steps.push(step_query("HGETALL", array(Vec::new())));
+        steps.push(step_query("HRANDFIELD", array(Vec::new())));
         let transport = ScriptedTransport::new(steps);
 
         let response =
@@ -1701,7 +1749,16 @@ mod tests {
         steps.push(step_query("HGET", bulk(&manifest_json("4"))));
         steps.push(step_query("HMGET", array(vec![bulk("12"), bulk("999")])));
         steps.push(step_query("EXISTS", int(1)));
-        steps.push(step_query("HGETALL", array(Vec::new())));
+        // The reconciled switch is re-proven durable by a newer WAITAOF write.
+        steps.push(Step::Fcall {
+            function: FN_RENEW_SESSION,
+            reply: Ok((refusal("SESSION_FENCE_LOST", &[]), durable(1))),
+        });
+        steps.push(Step::Fcall {
+            function: FN_TOUCH_AOF_BARRIER,
+            reply: Ok((unit_ok(), durable(1))),
+        });
+        steps.push(step_query("HRANDFIELD", array(Vec::new())));
         let transport = ScriptedTransport::new(steps);
 
         let response =
@@ -1715,6 +1772,64 @@ mod tests {
         assert_eq!(response.total_event_payload_bytes, 999);
         assert_eq!(response.checkpoint_total_event_bytes, 999);
         assert!(response.format_info_present);
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn publish_checkpoint_fails_when_reconciled_commit_cannot_be_proven_durable() {
+        let bytes = three_chunk_payload();
+        let sha = digest(&bytes);
+        let mut steps = staged_three_chunks();
+        steps.push(Step::Fcall {
+            function: FN_COMMIT_CHECKPOINT,
+            reply: Err(unavailable()),
+        });
+        steps.push(step_query("HGET", bulk(&manifest_json("4"))));
+        steps.push(step_query("HMGET", array(vec![bulk("12"), bulk("999")])));
+        steps.push(step_query("EXISTS", int(1)));
+        steps.push(Step::Fcall {
+            function: FN_RENEW_SESSION,
+            reply: Err(unavailable()),
+        });
+        let transport = ScriptedTransport::new(steps);
+
+        let error = publish_checkpoint(&transport, &keys(), &publish_request(bytes, sha), &ctx())
+            .await
+            .expect_err("an unproven reconciled commit is not acknowledged");
+        assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn publish_checkpoint_reconciles_server_error_after_switch() {
+        // A Redis server error maps to Storage, but Lua does not roll back, so
+        // the switch may already be visible: reconciliation must still run.
+        let bytes = three_chunk_payload();
+        let sha = digest(&bytes);
+        let mut steps = staged_three_chunks();
+        steps.push(step_fcall(
+            FN_COMMIT_CHECKPOINT,
+            refusal("UNKNOWN_SERVER_STATE", &[]),
+        ));
+        steps.push(step_query("HGET", bulk(&manifest_json("4"))));
+        steps.push(step_query("HMGET", array(vec![bulk("12"), bulk("999")])));
+        steps.push(step_query("EXISTS", int(1)));
+        steps.push(Step::Fcall {
+            function: FN_RENEW_SESSION,
+            reply: Ok((refusal("SESSION_FENCE_LOST", &[]), durable(1))),
+        });
+        steps.push(Step::Fcall {
+            function: FN_TOUCH_AOF_BARRIER,
+            reply: Ok((unit_ok(), durable(1))),
+        });
+        steps.push(step_query("HRANDFIELD", array(Vec::new())));
+        let transport = ScriptedTransport::new(steps);
+
+        let response =
+            publish_checkpoint(&transport, &keys(), &publish_request(bytes, sha), &ctx())
+                .await
+                .expect("switch observed and proven durable");
+        assert_eq!(response.publication_generation, 2);
         assert_eq!(transport.remaining(), 0);
     }
 
