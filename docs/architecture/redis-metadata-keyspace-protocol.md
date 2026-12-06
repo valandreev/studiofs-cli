@@ -802,8 +802,8 @@ changed by this section.
 
    | Operation | Reconciled as applied when | Otherwise |
    | --- | --- | --- |
-   | File-lock acquire | Never reconciled: a same-owner acquire or renewal also leaves the owner holding a newer lease with its own expiry, so a read cannot prove this grant or the expiry it set | Original error; the caller retries (a same-owner acquire is idempotent) |
-   | File-lock renew | Never reconciled: this renewal, a same-owner acquire, and on a shared row any holder's acquire all advance `generation` and reset the expiry | Original error; the caller retries (renewal accepts the owner's own newer generation) |
+   | File-lock acquire | Never reconciled: a same-owner acquire or renewal also leaves the owner holding a newer lease with its own expiry, so a read cannot prove this grant or the expiry it set | Original error; the caller retries. A retry is a new same-owner grant with a new generation and expiry, not a replay, and is safe because the caller adopts the lease it returns |
+   | File-lock renew | Never reconciled: this renewal, a same-owner acquire, and on a shared row any holder's acquire all advance `generation` and reset the expiry | Original error; the caller retries. Renewal accepts the owner's own newer generation, and the retry's reply carries the generation and expiry the caller adopts |
    | File-lock release | No record, or `owner` is no longer listed | Original error |
    | Janitor acquire | Same owner holds a live lease | `None` if another owner holds a live lease; otherwise the original error |
    | Janitor renew | Stored token matches, is live, and expires after the caller's lease | Original error if still ours but not extended; `None` if expired or superseded |

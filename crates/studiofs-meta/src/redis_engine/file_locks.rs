@@ -480,7 +480,8 @@ pub async fn acquire_file_lock(
         // Not reconciled: a same-owner acquire or renewal also leaves the
         // owner holding a newer lease, possibly with a shorter TTL, so a read
         // cannot prove that this grant applied or what expiry it set. The
-        // caller retries; a same-owner acquire is idempotent.
+        // caller retries. A retry is a new same-owner grant (a new generation
+        // and expiry), safe only because the caller adopts the lease it returns.
         Err(LockWriteFailure::Ambiguous(error)) => Err(error),
     }
 }
