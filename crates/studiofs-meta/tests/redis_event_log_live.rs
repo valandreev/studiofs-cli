@@ -2772,3 +2772,197 @@ async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
     })
     .await;
 }
+
+/// Fault-injecting wrapper for `initialize_volume` testing drops before or after
+/// the `HSET <keys.meta>` activation write against real Redis.
+struct MetaWriteFaultTransport {
+    inner: Arc<RedisPool>,
+    target_meta_key: String,
+    commit_before_drop: bool,
+    injected: AtomicUsize,
+}
+
+impl RedisCommandTransport for MetaWriteFaultTransport {
+    fn admission(&self) -> studiofs_meta::redis_transport::RedisAdmission {
+        <RedisPool as RedisCommandTransport>::admission(self.inner.as_ref())
+    }
+
+    fn query_value<'a>(
+        &'a self,
+        cmd: &'a redis::Cmd,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, Value> {
+        <RedisPool as RedisCommandTransport>::query_value(self.inner.as_ref(), cmd, ctx)
+    }
+
+    fn execute_fcall_waitaof<'a>(
+        &'a self,
+        cmd: &'a redis::Cmd,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
+        <RedisPool as RedisCommandTransport>::execute_fcall_waitaof(self.inner.as_ref(), cmd, ctx)
+    }
+
+    fn execute_durable_write<'a>(
+        &'a self,
+        cmd: &'a redis::Cmd,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
+        let mut iter = cmd.args_iter();
+        let is_meta_hset = matches!(iter.next(), Some(redis::Arg::Simple(b"HSET")))
+            && matches!(iter.next(), Some(redis::Arg::Simple(k)) if k == self.target_meta_key.as_bytes());
+        if is_meta_hset && self.injected.fetch_add(1, Ordering::SeqCst) == 0 {
+            let inner = Arc::clone(&self.inner);
+            let commit_before_drop = self.commit_before_drop;
+            return Box::pin(async move {
+                if commit_before_drop {
+                    let _ = <RedisPool as RedisCommandTransport>::execute_durable_write(
+                        inner.as_ref(),
+                        cmd,
+                        ctx,
+                    )
+                    .await?;
+                }
+                Err(RedisTransportError::Unavailable {
+                    endpoint: "redis://fault-injected".to_owned(),
+                    detail: RedactedBackendMessage::new("simulated drop on meta activation"),
+                })
+            });
+        }
+        <RedisPool as RedisCommandTransport>::execute_durable_write(self.inner.as_ref(), cmd, ctx)
+    }
+
+    fn execute_waitaof<'a>(
+        &'a self,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, DurableWriteOutcome> {
+        <RedisPool as RedisCommandTransport>::execute_waitaof(self.inner.as_ref(), ctx)
+    }
+
+    fn reprove_admission<'a>(
+        &'a self,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, studiofs_meta::redis_transport::RedisAdmission> {
+        <RedisPool as RedisCommandTransport>::reprove_admission(self.inner.as_ref(), ctx)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn initialize_volume_meta_fault_reconciles_active_and_rolls_back_absent_on_live_redis() {
+    let Some(server) = DisposableRedisServer::start(
+        "initialize_volume_meta_fault_reconciles_active_and_rolls_back_absent_on_live_redis",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let pool = vol.pool.as_ref();
+        install_layout_and_library(pool, &vol.global, &ctx())
+            .await
+            .expect("layout installs");
+
+        // 1) Drop AFTER Redis commits `meta=active`: initialize_volume must reconcile
+        //    via HGETALL + AOF barrier and keep `{global}` registration intact!
+        let info_active = FormatInfo::new(
+            "t1043-reconcile-active".to_owned(),
+            vol.uuid.clone(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1043-bucket".to_owned(),
+                access_key: "t1043-access".to_owned(),
+                secret_key: "t1043-secret".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info");
+        let after_commit_fault = MetaWriteFaultTransport {
+            inner: Arc::clone(&vol.pool),
+            target_meta_key: vol.keys.meta.clone(),
+            commit_before_drop: true,
+            injected: AtomicUsize::new(0),
+        };
+        let keys = initialize_volume(
+            &after_commit_fault,
+            &vol.prefix,
+            VOLUME_ID,
+            &info_active,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .expect("committed meta activation with lost reply must reconcile cleanly");
+        assert_eq!(keys.meta, vol.keys.meta);
+        assert_eq!(
+            hget(pool, &vol.keys.meta, "state").await.as_deref(),
+            Some("active")
+        );
+        assert_eq!(
+            hget(pool, &vol.global.vol_names, "t1043-reconcile-active")
+                .await
+                .as_deref(),
+            Some("1"),
+            "vol:names registration must NOT be released for an active volume"
+        );
+        assert_eq!(
+            hget(pool, &vol.global.vol_uuids, &vol.uuid)
+                .await
+                .as_deref(),
+            Some("1"),
+            "vol:uuids registration must NOT be released for an active volume"
+        );
+
+        // 2) Drop BEFORE Redis receives `HSET meta`: initialize_volume proves `meta` is
+        //    absent, rolls back `{global}` + partial keys, returns Err, and retry succeeds!
+        let vol2_keys = VolumeKeys::new(&vol.prefix, 2).expect("vol 2 keys");
+        let vol2_uuid = Uuid::new_v4().to_string();
+        let info_absent = FormatInfo::new(
+            "t1043-rollback-absent".to_owned(),
+            vol2_uuid.clone(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1043-bucket".to_owned(),
+                access_key: "t1043-access".to_owned(),
+                secret_key: "t1043-secret".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info");
+        let before_commit_fault = MetaWriteFaultTransport {
+            inner: Arc::clone(&vol.pool),
+            target_meta_key: vol2_keys.meta.clone(),
+            commit_before_drop: false,
+            injected: AtomicUsize::new(0),
+        };
+        let err = initialize_volume(
+            &before_commit_fault,
+            &vol.prefix,
+            2,
+            &info_absent,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::Unavailable { .. }));
+        assert!(!hexists(pool, &vol.global.vol_names, "t1043-rollback-absent").await);
+        assert!(!hexists(pool, &vol.global.vol_uuids, &vol2_uuid).await);
+
+        // Retry after clean rollback succeeds!
+        initialize_volume(
+            pool,
+            &vol.prefix,
+            2,
+            &info_absent,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .expect("retry after clean rollback succeeds");
+        unlink_volume_keys(pool, &vol2_keys, &ctx())
+            .await
+            .expect("vol2 cleanup");
+    })
+    .await;
+}
