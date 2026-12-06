@@ -358,21 +358,40 @@ pub async fn compare_and_set_volume_settings(
     }
 }
 
+/// Reads the raw `format_info` JSON bytes from Redis, returning `NotFound` if absent.
+async fn read_raw_format_info(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<Vec<u8>> {
+    let mut get = redis::cmd("GET");
+    get.arg(&keys.format_info);
+    match query(transport, &get, OP_S3, ctx).await? {
+        Value::Nil => Err(SharedMetadataError::NotFound {
+            resource: "redis format info",
+        }),
+        value => {
+            bytes_of(&value).ok_or_else(|| integrity(OP_S3, "stored format info is not bytes"))
+        }
+    }
+}
+
 /// Atomically updates mutable S3 fields in `format_info`, optionally with a trash-days change.
 ///
 /// A patch without `trash_days` emits no settings event and no notification.
 /// A patch with `trash_days` commits the new `format_info` and a
 /// `SetVolumeSettings` event in the same script.
 ///
-/// When `patch.trash_days` is present, the script guards the update with an
-/// expected settings revision CAS so a concurrent settings update can never
-/// leave `settings.revision` and `settings.payload` out of sync; on conflict
-/// this function rebases onto the authoritative settings returned by Lua up to
-/// a bounded retry cap.
+/// Both `format_info` (raw-bytes compare-and-set) and `settings` (when
+/// `patch.trash_days` is present) are guarded atomically in `sfs_update_s3_settings`
+/// so concurrent disjoint S3 patches or settings updates never overwrite each
+/// other. On either conflict, this function rebases onto the authoritative
+/// state up to a bounded retry cap.
 ///
 /// # Errors
 ///
 /// - [`SharedMetadataError::NotFound`] when `format_info` is absent.
+/// - [`SharedMetadataError::CasConflict`] when concurrent updates exhaust the rebase cap.
 /// - [`SharedMetadataError::Integrity`] when the stored format info cannot be
 ///   decoded, or the UUID does not match. The error never includes raw JSON
 ///   or credentials.
@@ -383,83 +402,49 @@ pub async fn update_shared_s3_settings(
     request: &SharedS3SettingsUpdateRequest,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<FormatInfo> {
-    const MAX_SETTINGS_REBASE_ATTEMPTS: usize = 4;
+    const MAX_REBASE_ATTEMPTS: usize = 4;
 
-    let mut get = redis::cmd("GET");
-    get.arg(&keys.format_info);
-    let stored = match query(transport, &get, OP_S3, ctx).await? {
-        Value::Nil => {
-            return Err(SharedMetadataError::NotFound {
-                resource: "redis format info",
-            });
+    let mut stored_format_info = read_raw_format_info(transport, keys, ctx).await?;
+    let mut settings_state = match request.patch.trash_days {
+        Some(days) => {
+            let current_settings = read_volume_settings(transport, keys, ctx).await?;
+            let protocol = read_volume_protocol(transport, keys, OP_S3, ctx).await?;
+            Some((days, current_settings, protocol))
         }
-        value => {
-            bytes_of(&value).ok_or_else(|| integrity(OP_S3, "stored format info is not bytes"))?
-        }
-    };
-    let current: FormatInfo = serde_json::from_slice(&stored)
-        .map_err(|_| integrity(OP_S3, "stored format info is not decodable"))?;
-    let updated = apply_shared_s3_settings_patch(current, &request.expected_uuid, &request.patch)
-        .map_err(|error| map_meta_error(OP_S3, error))?;
-    let next_format_info = serde_json::to_vec(&updated)
-        .map_err(|_| storage(OP_S3, "format info serialization failed"))?;
-
-    let Some(days) = request.patch.trash_days else {
-        let cmd = update_s3_settings_cmd(
-            keys.update_s3_settings_keys(),
-            &LuaS3UpdateRequest {
-                fence: request.fence.clone(),
-                expected_uuid: request.expected_uuid.clone(),
-                next_format_info,
-                settings: None,
-                ch_meta_channel: keys.ch_meta.clone(),
-            },
-        );
-        let reply = execute_fcall(transport, &cmd, OP_S3, ctx).await?;
-        let LuaS3UpdateReply::Applied { batch_version, .. } = decode_update_s3_reply(reply)? else {
-            return Err(integrity(
-                OP_S3,
-                "unexpected settings revision conflict for S3-only update",
-            ));
-        };
-        if batch_version.is_some() {
-            return Err(integrity(
-                OP_S3,
-                "settings event state disagrees with request",
-            ));
-        }
-        return Ok(updated);
+        None => None,
     };
 
-    let mut current_settings = read_volume_settings(transport, keys, ctx).await?;
-    let protocol = read_volume_protocol(transport, keys, OP_S3, ctx).await?;
-    for attempt in 0..MAX_SETTINGS_REBASE_ATTEMPTS {
-        let expected_revision = current_settings.revision;
-        let VolumeSettingsCasEvaluation::Ready {
-            event,
-            encoded_payload,
-            settings_json,
-            ..
-        } = evaluate_volume_settings_cas(
-            current_settings,
-            None,
-            VolumeSettingsChange::TrashDays(days),
-            &protocol,
-        )
-        .map_err(|error| map_meta_error(OP_S3, error))?
-        else {
-            return Err(integrity(
-                OP_S3,
-                "settings evaluation refused without revision",
-            ));
-        };
-        let cmd = update_s3_settings_cmd(
-            keys.update_s3_settings_keys(),
-            &LuaS3UpdateRequest {
-                fence: request.fence.clone(),
-                expected_uuid: request.expected_uuid.clone(),
-                next_format_info: next_format_info.clone(),
-                settings: Some((
+    for attempt in 0..MAX_REBASE_ATTEMPTS {
+        let current_format: FormatInfo = serde_json::from_slice(&stored_format_info)
+            .map_err(|_| integrity(OP_S3, "stored format info is not decodable"))?;
+        let updated =
+            apply_shared_s3_settings_patch(current_format, &request.expected_uuid, &request.patch)
+                .map_err(|error| map_meta_error(OP_S3, error))?;
+        let next_format_info = serde_json::to_vec(&updated)
+            .map_err(|_| storage(OP_S3, "format info serialization failed"))?;
+
+        let lua_settings = match &settings_state {
+            Some((days, current_settings, protocol)) => {
+                let expected_revision = current_settings.revision;
+                let VolumeSettingsCasEvaluation::Ready {
+                    event,
+                    encoded_payload,
+                    settings_json,
+                    ..
+                } = evaluate_volume_settings_cas(
+                    *current_settings,
+                    None,
+                    VolumeSettingsChange::TrashDays(*days),
+                    protocol,
+                )
+                .map_err(|error| map_meta_error(OP_S3, error))?
+                else {
+                    return Err(integrity(
+                        OP_S3,
+                        "settings evaluation refused without revision",
+                    ));
+                };
+                Some((
                     expected_revision,
                     LuaSettingsEvent {
                         next_payload: settings_json,
@@ -468,14 +453,27 @@ pub async fn update_shared_s3_settings(
                         event_type: u16::from(event.wire_tag()),
                         event_payload: encoded_payload,
                     },
-                )),
+                ))
+            }
+            None => None,
+        };
+
+        let expected_settings_revision = lua_settings.as_ref().map(|(rev, _)| *rev);
+        let cmd = update_s3_settings_cmd(
+            keys.update_s3_settings_keys(),
+            &LuaS3UpdateRequest {
+                fence: request.fence.clone(),
+                expected_uuid: request.expected_uuid.clone(),
+                expected_format_info: stored_format_info.clone(),
+                next_format_info,
+                settings: lua_settings,
                 ch_meta_channel: keys.ch_meta.clone(),
             },
         );
         let reply = execute_fcall(transport, &cmd, OP_S3, ctx).await?;
         match decode_update_s3_reply(reply)? {
             LuaS3UpdateReply::Applied { batch_version, .. } => {
-                if batch_version.is_none() {
+                if batch_version.is_some() != settings_state.is_some() {
                     return Err(integrity(
                         OP_S3,
                         "settings event state disagrees with request",
@@ -483,15 +481,31 @@ pub async fn update_shared_s3_settings(
                 }
                 return Ok(updated);
             }
+            LuaS3UpdateReply::FormatInfoConflict => {
+                if attempt + 1 == MAX_REBASE_ATTEMPTS {
+                    return Err(SharedMetadataError::CasConflict {
+                        resource: "format_info",
+                        expected: 0,
+                        found: 1,
+                    });
+                }
+                stored_format_info = read_raw_format_info(transport, keys, ctx).await?;
+            }
             LuaS3UpdateReply::SettingsRevisionConflict { current } => {
-                if attempt + 1 == MAX_SETTINGS_REBASE_ATTEMPTS {
+                let Some((_, current_settings, _)) = &mut settings_state else {
+                    return Err(integrity(
+                        OP_S3,
+                        "unexpected settings revision conflict for S3-only update",
+                    ));
+                };
+                if attempt + 1 == MAX_REBASE_ATTEMPTS {
                     return Err(SharedMetadataError::CasConflict {
                         resource: "volume_settings",
-                        expected: expected_revision,
+                        expected: expected_settings_revision.unwrap_or(0),
                         found: current.revision,
                     });
                 }
-                current_settings = current;
+                *current_settings = current;
             }
         }
     }
@@ -991,8 +1005,41 @@ mod tests {
         assert_eq!(updated.bucket, "new-bucket");
         let commands = transport.commands();
         assert_eq!(commands.len(), 2, "GET and FCALL only: no settings read");
-        // FCALL, name, numkeys, 7 keys, 6 fence, uuid, format info, then the flag.
-        assert_eq!(commands[1][3 + 7 + 6 + 2], "0", "has_settings_update");
+        // FCALL, name, numkeys, 7 keys, 6 fence, uuid, expected_info, next_info, then the flag.
+        assert_eq!(commands[1][3 + 7 + 6 + 3], "0", "has_settings_update");
+    }
+
+    #[tokio::test]
+    async fn s3_update_rebases_on_concurrent_format_info_cas_conflict() {
+        let initial = format_info();
+        let mut concurrent = initial.clone();
+        concurrent.region = "eu-central-1".to_owned();
+        let conflict = Value::Array(vec![bulk("err"), bulk("FORMAT_INFO_CONFLICT")]);
+        let transport = RecordingTransport::new(vec![
+            bulk(&serde_json::to_string(&initial).expect("initial json")),
+            conflict,
+            bulk(&serde_json::to_string(&concurrent).expect("concurrent json")),
+            s3_ok(0, 0),
+        ]);
+        let request = SharedS3SettingsUpdateRequest {
+            volume_id: 7,
+            expected_uuid: "uuid-1".to_owned(),
+            patch: crate::shared_metadata::types::SharedS3SettingsPatch {
+                bucket: Some("new-bucket".to_owned()),
+                ..Default::default()
+            },
+            client_id: "client".to_owned(),
+            client_timestamp_ms: 10,
+            fence: fence(),
+        };
+        let updated = update_shared_s3_settings(&transport, &keys(), &request, &ctx())
+            .await
+            .unwrap();
+        assert_eq!(updated.bucket, "new-bucket");
+        assert_eq!(
+            updated.region, "eu-central-1",
+            "concurrent disjoint region update must be preserved after rebase"
+        );
     }
 
     #[tokio::test]
@@ -1024,8 +1071,8 @@ mod tests {
             .into_iter()
             .find(|args| args[0] == "FCALL")
             .expect("s3 FCALL");
-        assert_eq!(fcall[3 + 7 + 6 + 2], "1", "has_settings_update");
-        assert_eq!(fcall[3 + 7 + 6 + 3], "0", "expected_settings_revision");
+        assert_eq!(fcall[3 + 7 + 6 + 3], "1", "has_settings_update");
+        assert_eq!(fcall[3 + 7 + 6 + 4], "0", "expected_settings_revision");
     }
 
     #[tokio::test]
@@ -1069,8 +1116,8 @@ mod tests {
             .filter(|args| args[0] == "FCALL")
             .collect();
         assert_eq!(fcalls.len(), 2, "initial attempt + rebased retry");
-        assert_eq!(fcalls[0][3 + 7 + 6 + 3], "0");
-        assert_eq!(fcalls[1][3 + 7 + 6 + 3], "1");
+        assert_eq!(fcalls[0][3 + 7 + 6 + 4], "0");
+        assert_eq!(fcalls[1][3 + 7 + 6 + 4], "1");
     }
 
     #[tokio::test]

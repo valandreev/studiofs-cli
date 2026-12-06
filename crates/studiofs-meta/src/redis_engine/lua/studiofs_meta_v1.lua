@@ -172,6 +172,10 @@ local function parse_fields(raw, n, what)
   return out
 end
 
+local function valid_batch_range(first, last, count)
+  return first >= 1 and last >= first and count >= 1 and (last - first + 1) == count
+end
+
 -- Parses client:ack "<seq>:<first>:<last>:<count>" or "<seq>:<first>:<last>:<count>:<fp16>".
 local function parse_client_ack(raw)
   local parts = {}
@@ -196,7 +200,43 @@ local function parse_client_ack(raw)
     end
     fp = parts[5]
   end
+  if nums[1] == 0 then
+    if nums[2] ~= 0 or nums[3] ~= 0 or nums[4] ~= 0 or fp ~= nil then
+      bad('malformed client ack')
+    end
+  elseif not valid_batch_range(nums[2], nums[3], nums[4]) then
+    bad('malformed client ack')
+  end
   return nums, fp
+end
+
+-- Exact decimal encoding of `ns * 2^39 + counter` in Lua 5.1 (IEEE-754 double)
+-- without precision loss across the full 64-bit u64 range.
+-- Base 10^6 keeps every intermediate product <= 2.74e13, well below 2^53 (9.007e15).
+local function format_object_id(ns, counter)
+  local c_hi = math.floor(counter / 1000000)
+  local c_lo = counter - c_hi * 1000000
+  local lo = ns * 813888 + c_lo
+  local carry = math.floor(lo / 1000000)
+  lo = lo - carry * 1000000
+  local hi = ns * 549755 + c_hi + carry
+  if hi == 0 then
+    return string.format('%.0f', lo)
+  end
+  return string.format('%.0f%06.0f', hi, lo)
+end
+
+-- Reads an unsigned counter from a hash key; absent defaults to 0, malformed fails closed.
+local function read_counter(key, field)
+  local raw = redis.call('HGET', key, field)
+  if raw == false or raw == nil then
+    return 0
+  end
+  local n = uint(raw)
+  if n == nil then
+    bad('malformed counter ' .. field)
+  end
+  return n
 end
 
 -- ---------------------------------------------------------------------------
@@ -446,6 +486,9 @@ local function parse_inode(c)
     if ns > MAX_OBJECT_NAMESPACE or counter > MAX_OBJECT_COUNTER then
       bad('payload namespace or counter range')
     end
+    if format_object_id(ns, counter) ~= oid then
+      bad('object id disagrees with payload namespace and counter')
+    end
     objects[i] = { oid = oid, ns = num(ns), counter = counter }
   end
   return { ino = ino, objects = objects }
@@ -477,10 +520,16 @@ local function check_payload_fence(V, o)
     return
   end
   -- Untracked object below the pruned watermark, with no live reachability: fenced.
-  local watermark = uint(vget(V.wm, o.ns))
-  if watermark ~= nil and o.counter < watermark and vget(V.refcnt, o.oid) == nil
-      and vget(V.open, o.oid) == nil and vget(V.hist, o.oid) == nil then
-    throw('PAYLOAD_PUBLICATION_FENCED', o.oid)
+  local wm_raw = vget(V.wm, o.ns)
+  if wm_raw ~= nil then
+    local watermark = uint(wm_raw)
+    if watermark == nil then
+      bad('malformed watermark')
+    end
+    if o.counter < watermark and vget(V.refcnt, o.oid) == nil
+        and vget(V.open, o.oid) == nil and vget(V.hist, o.oid) == nil then
+      throw('PAYLOAD_PUBLICATION_FENCED', o.oid)
+    end
   end
 end
 
@@ -828,7 +877,7 @@ local function publish_validate(keys, args)
   end
   local prev, prev_fp = parse_client_ack(ack_raw)
   if seq == prev[1] then
-    if prev_fp ~= nil and prev_fp ~= req_fp then
+    if prev_fp ~= req_fp then
       throw('CAS_CONFLICT', 'client_ack', prev[1] + 1, seq)
     end
     return dup_reply(prev[2], prev[3], prev[4], mv, true), nil
@@ -840,6 +889,9 @@ local function publish_validate(keys, args)
     local receipt_raw = vget(V.receipts, digest)
     if receipt_raw ~= nil then
       local r = parse_fields(receipt_raw, 3, 'receipt')
+      if not valid_batch_range(r[1], r[2], r[3]) then
+        bad('malformed receipt')
+      end
       return dup_reply(r[1], r[2], r[3], mv, false), nil
     end
   end
@@ -914,7 +966,14 @@ local function publish_validate(keys, args)
   local last = base + batch_count
   local meta_total = total_before + total_ep
   if wm ~= nil then
-    local wm_old = uint(vget(V.wm, wm.ns)) or 0
+    local wm_raw = vget(V.wm, wm.ns)
+    local wm_old = 0
+    if wm_raw ~= nil then
+      wm_old = uint(wm_raw)
+      if wm_old == nil then
+        bad('malformed watermark')
+      end
+    end
     if wm.acked > wm_old then
       vset(V.wm, wm.ns, num(wm.acked))
     end
@@ -1002,6 +1061,7 @@ local function register_session_validate(keys, args)
   local build = take(c)
   local caps = take(c)
   local ttl = need_uint(take(c), 'ttl_ms')
+  local expected_epoch = need_uint(take(c), 'expected_policy_epoch')
   finish(c)
   if sid == '' or ttl < 1 then
     bad('session arguments')
@@ -1012,6 +1072,10 @@ local function register_session_validate(keys, args)
   local mv = meta_view(keys[1])
   expect_type('sess:data', keys[2], 'hash')
   expect_type('sess:exp', keys[3], 'zset')
+  local epoch = meta_count(mv, 'publication_epoch', true)
+  if epoch ~= expected_epoch then
+    throw('POLICY_EPOCH_STALE', expected_epoch, epoch)
+  end
   if redis.call('HEXISTS', keys[2], sid) == 1 then
     bad('session already registered')
   end
@@ -1019,13 +1083,12 @@ local function register_session_validate(keys, args)
   if now + ttl >= COUNTER_LIMIT then
     throw('COUNTER_OVERFLOW', 'lease_expires_at_ms')
   end
-  local epoch = meta_count(mv, 'publication_epoch', true)
   local lease = now + ttl
   local json = session_json(owner, build, caps, epoch, 1, now, lease, true)
   return nil, function()
     redis.call('HSET', keys[2], sid, json)
     redis.call('ZADD', keys[3], num(lease), sid)
-    return { 'ok', 1, now, lease }
+    return { 'ok', 1, epoch, now, lease }
   end
 end
 
@@ -1049,12 +1112,16 @@ local function renew_session_validate(keys, args)
   local token = need_uint(take(c), 'caller_fencing_token')
   local ttl = need_uint(take(c), 'ttl_ms')
   local live = take(c)
+  local expected_epoch = need_uint(take(c), 'expected_policy_epoch')
   finish(c)
   if sid == '' or ttl < 1 or (live ~= '1' and live ~= '0') then
     bad('renew arguments')
   end
   local mv = meta_view(keys[1])
   local epoch = meta_count(mv, 'publication_epoch', true)
+  if epoch ~= expected_epoch then
+    throw('POLICY_EPOCH_STALE', expected_epoch, epoch)
+  end
   expect_type('sess:data', keys[2], 'hash')
   expect_type('sess:exp', keys[3], 'zset')
   expect_type('client:ack', keys[4], 'hash')
@@ -1066,6 +1133,10 @@ local function renew_session_validate(keys, args)
   local stored_token = tonumber(s.fencing_token)
   if stored_token == nil then
     bad('corrupt session fencing token')
+  end
+  local build, caps, old_epoch = stored_session(raw, s)
+  if old_epoch ~= expected_epoch then
+    throw('POLICY_EPOCH_STALE', expected_epoch, old_epoch)
   end
   local now = now_ms()
   local expired = (tonumber(s.lease_expires_at_ms) or 0) <= now
@@ -1081,14 +1152,12 @@ local function renew_session_validate(keys, args)
   if new_token >= COUNTER_LIMIT or now + ttl >= COUNTER_LIMIT then
     throw('COUNTER_OVERFLOW', 'fencing_token')
   end
-  local build, caps, old_epoch = stored_session(raw, s)
-  local new_epoch = math.max(old_epoch, epoch)
   local lease = now + ttl
-  local json = session_json(owner, build, caps, new_epoch, new_token, now, lease, true)
+  local json = session_json(owner, build, caps, epoch, new_token, now, lease, true)
   return nil, function()
     redis.call('HSET', keys[2], sid, json)
     redis.call('ZADD', keys[3], num(lease), sid)
-    return { 'ok', new_token, now, lease }
+    return { 'ok', new_token, epoch, now, lease }
   end
 end
 
@@ -1114,18 +1183,18 @@ local function close_session_validate(keys, args)
     bad('corrupt session fencing token')
   end
   local now = now_ms()
+  local build, caps, epoch = stored_session(raw, s)
   if s.active ~= true then
-    return { 'ok', token, now, tonumber(s.lease_expires_at_ms) or now }, nil
+    return { 'ok', token, epoch, now, tonumber(s.lease_expires_at_ms) or now }, nil
   end
   if token + 1 >= COUNTER_LIMIT then
     throw('COUNTER_OVERFLOW', 'fencing_token')
   end
-  local build, caps, epoch = stored_session(raw, s)
   local json = session_json(owner, build, caps, epoch, token + 1, now, now, false)
   return nil, function()
     redis.call('HSET', keys[2], sid, json)
     redis.call('ZADD', keys[3], num(now), sid)
-    return { 'ok', token + 1, now, now }
+    return { 'ok', token + 1, epoch, now, now }
   end
 end
 
@@ -1173,7 +1242,7 @@ local function reserve_validate(keys, args)
   expect_type('counters', keys[2], 'hash')
   expect_type('client:ack', keys[3], 'hash')
   if kind == 'client_slot' then
-    local next_slot = (uint(redis.call('HGET', keys[2], 'next_client_slot') or nil) or 0) + 1
+    local next_slot = read_counter(keys[2], 'next_client_slot') + 1
     if next_slot >= COUNTER_LIMIT then
       throw('COUNTER_OVERFLOW', 'next_client_slot')
     end
@@ -1190,7 +1259,7 @@ local function reserve_validate(keys, args)
   if kind ~= 'allocator_namespaces' then
     bad('reserve kind')
   end
-  local cur = uint(redis.call('HGET', keys[2], 'next_allocator_namespace') or nil) or 0
+  local cur = read_counter(keys[2], 'next_allocator_namespace')
   local second = cur + 2
   if second > MAX_NAMESPACE then
     throw('COUNTER_OVERFLOW', 'next_allocator_namespace')
@@ -1217,7 +1286,7 @@ local function advance_watermark_validate(keys, args)
   meta_view(keys[1])
   expect_type('watermarks', keys[2], 'hash')
   local field = num(ns)
-  local old = uint(redis.call('HGET', keys[2], field) or nil) or 0
+  local old = read_counter(keys[2], field)
   return nil, function()
     if acked > old then
       redis.call('HSET', keys[2], field, num(acked))
@@ -1270,7 +1339,7 @@ local function cas_settings_validate(keys, args)
 end
 
 -- ---------------------------------------------------------------------------
--- sfs_update_s3_settings (7 KEYS, always 16 ARGV)
+-- sfs_update_s3_settings (7 KEYS, always 17 ARGV)
 -- ---------------------------------------------------------------------------
 
 local function update_s3_validate(keys, args)
@@ -1278,6 +1347,7 @@ local function update_s3_validate(keys, args)
   local c = cursor(args)
   local f = take_fence(c)
   local expected_uuid = take(c)
+  local expected_info = take(c)
   local next_info = take(c)
   local has_update = take(c)
   local expected_rev_raw = take(c)
@@ -1308,6 +1378,13 @@ local function update_s3_validate(keys, args)
   local uuid = vget(mv, 'uuid') or ''
   if uuid ~= expected_uuid then
     throw('VOLUME_UUID_MISMATCH', expected_uuid, uuid)
+  end
+  local current_info = redis.call('GET', K.format_info)
+  if current_info == false then
+    throw('FORMAT_INFO_NOT_FOUND')
+  end
+  if current_info ~= expected_info then
+    throw('FORMAT_INFO_CONFLICT')
   end
   if has_update == '0' then
     return nil, function()
@@ -1356,6 +1433,15 @@ local function prune_validate(keys, args)
   local owner = take(c)
   local token = need_uint(take(c), 'fencing_token')
   local max_batches = need_uint(take(c), 'max_batches')
+  local cap_count = need_uint(take(c), 'maintain_capability_count')
+  local caller_caps = {}
+  for _ = 1, cap_count do
+    local cap = take(c)
+    if cap == '' then
+      bad('empty maintain capability')
+    end
+    caller_caps[cap] = true
+  end
   finish(c)
   if max_batches < 1 then
     bad('max_batches')
@@ -1372,6 +1458,25 @@ local function prune_validate(keys, args)
   local found_epoch = meta_count(mv, 'publication_epoch', true)
   if found_epoch ~= epoch then
     throw('MAINTENANCE_FENCED', 'policy_epoch_stale', epoch, found_epoch)
+  end
+  local req_raw = redis.call('HGET', keys[2], 'requirements_json')
+  if req_raw == false or req_raw == nil then
+    if redis.call('EXISTS', keys[2]) == 1 or found_epoch > 0 then
+      bad('proto requirements_json missing')
+    end
+  else
+    local req_doc = decode_doc(req_raw)
+    if req_doc == nil or type(req_doc.maintain) ~= 'table' then
+      bad('corrupt proto requirements_json')
+    end
+    for _, cap in ipairs(req_doc.maintain) do
+      if type(cap) ~= 'string' or cap == '' then
+        bad('corrupt proto maintain capability')
+      end
+      if not caller_caps[cap] then
+        throw('MAINTENANCE_FENCED', 'maintenance_capability_missing', cap)
+      end
+    end
   end
   local lock_owner = redis.call('HGET', keys[3], 'owner') or nil
   local lock_token = uint(redis.call('HGET', keys[3], 'fencing_token') or nil)
@@ -1408,6 +1513,69 @@ local function prune_validate(keys, args)
     redis.call('HSET', keys[1], 'event_log_prune_floor', num(new_floor))
     redis.call('HSET', keys[1], 'event_log_pruned_rows', num(rows + pruned))
     return { 'ok', pruned, new_floor }
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Global volume identity reservation & rollback (3 {global} KEYS)
+-- ---------------------------------------------------------------------------
+
+local function reserve_volume_identity_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local vol_id = need_uint(take(c), 'volume_id')
+  local name = take(c)
+  local uuid = take(c)
+  finish(c)
+  if vol_id < 1 or name == '' or uuid == '' then
+    bad('volume identity arguments')
+  end
+  expect_type('vol:names', keys[1], 'hash')
+  expect_type('vol:uuids', keys[2], 'hash')
+  expect_type('vols', keys[3], 'set')
+  local id_str = num(vol_id)
+  if redis.call('SISMEMBER', keys[3], id_str) == 1 then
+    throw('VOLUME_ALREADY_EXISTS', 'id')
+  end
+  if redis.call('HEXISTS', keys[1], name) == 1 then
+    throw('VOLUME_ALREADY_EXISTS', 'name')
+  end
+  if redis.call('HEXISTS', keys[2], uuid) == 1 then
+    throw('VOLUME_ALREADY_EXISTS', 'uuid')
+  end
+  return nil, function()
+    redis.call('HSET', keys[1], name, id_str)
+    redis.call('HSET', keys[2], uuid, id_str)
+    redis.call('SADD', keys[3], id_str)
+    return { 'ok' }
+  end
+end
+
+local function release_volume_identity_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local vol_id = need_uint(take(c), 'volume_id')
+  local name = take(c)
+  local uuid = take(c)
+  finish(c)
+  if vol_id < 1 or name == '' or uuid == '' then
+    bad('volume identity arguments')
+  end
+  expect_type('vol:names', keys[1], 'hash')
+  expect_type('vol:uuids', keys[2], 'hash')
+  expect_type('vols', keys[3], 'set')
+  local id_str = num(vol_id)
+  local del_name = (redis.call('HGET', keys[1], name) == id_str)
+  local del_uuid = (redis.call('HGET', keys[2], uuid) == id_str)
+  return nil, function()
+    if del_name then
+      redis.call('HDEL', keys[1], name)
+    end
+    if del_uuid then
+      redis.call('HDEL', keys[2], uuid)
+    end
+    redis.call('SREM', keys[3], id_str)
+    return { 'ok' }
   end
 end
 
@@ -1463,4 +1631,12 @@ redis.register_function{
 redis.register_function{
   function_name = 'sfs_prune_event_log',
   callback = guarded(prune_validate),
+}
+redis.register_function{
+  function_name = 'sfs_reserve_volume_identity',
+  callback = guarded(reserve_volume_identity_validate),
+}
+redis.register_function{
+  function_name = 'sfs_release_volume_identity',
+  callback = guarded(release_volume_identity_validate),
 }

@@ -121,6 +121,16 @@ impl GlobalKeys {
             vols: key("vols"),
         }
     }
+
+    /// `KEYS` for `sfs_reserve_volume_identity` and `sfs_release_volume_identity`.
+    #[must_use]
+    pub fn volume_identity_keys(&self) -> [&str; 3] {
+        [
+            self.vol_names.as_str(),
+            self.vol_uuids.as_str(),
+            self.vols.as_str(),
+        ]
+    }
 }
 
 /// Volume-scoped keys (`P:{v:<volume_id>}:*`) and their per-operation key lists.
@@ -167,6 +177,28 @@ pub struct VolumeKeys {
     pub trash_auth: String,
     /// `acl`, the ACL projection hash.
     pub acl: String,
+    /// `chk:lease`, the single-flight checkpoint publisher lease.
+    pub chk_lease: String,
+    /// `chk:index`, the multi-format serving checkpoint manifest hash.
+    pub chk_index: String,
+    /// `chk:active`, the newest compatible checkpoint version per encoding.
+    pub chk_active: String,
+    /// `chk:staging`, the in-flight checkpoint chunk upload tracker.
+    pub chk_staging: String,
+    /// `chk:parts`, the per-chunk upload presence map.
+    pub chk_parts: String,
+    /// `chk:readers`, the server-`TIME` checkpoint download reader pins.
+    pub chk_readers: String,
+    /// `chk:reap`, the durable retired-checkpoint reclamation queue.
+    pub chk_reap: String,
+    /// `snap:cat`, the snapshot v2 catalog hash.
+    pub snap_cat: String,
+    /// `snap:cuts`, the snapshot cut positions.
+    pub snap_cuts: String,
+    /// `snap:src`, the snapshot source checkpoint descriptors.
+    pub snap_src: String,
+    /// `snap:src_floor`, the snapshot-retained event floors.
+    pub snap_src_floor: String,
     /// `snap:iref`, the per-reference presence map.
     pub snap_iref: String,
     /// `snap:refcnt`, the per-object reference counts.
@@ -177,16 +209,46 @@ pub struct VolumeKeys {
     pub snap_reach_hist: String,
     /// `snap:reach:batches`, the per-batch reachability idempotency guard.
     pub snap_reach_batches: String,
-    /// `snap:src_floor`, the snapshot-retained event floors.
-    pub snap_src_floor: String,
-    /// `snap:cuts`, the snapshot cut positions.
-    pub snap_cuts: String,
+    /// `snap:reach:init`, the reachability initialization marker.
+    pub snap_reach_init: String,
+    /// `snap:jobs`, the snapshot creation job records.
+    pub snap_jobs: String,
+    /// `snap:jobs:q`, the snapshot creation job scheduling queue.
+    pub snap_jobs_q: String,
+    /// `snap:cleanup`, the snapshot cleanup leases.
+    pub snap_cleanup: String,
+    /// `snap:cleanup:q`, the snapshot cleanup queue.
+    pub snap_cleanup_q: String,
+    /// `snap:mounts`, the snapshot mount leases.
+    pub snap_mounts: String,
+    /// `snap:mounts:exp`, the snapshot mount lease expiry index.
+    pub snap_mounts_exp: String,
+    /// `snap:art`, the published snapshot artifact descriptors.
+    pub snap_art: String,
+    /// `snap:art:att`, the in-flight snapshot artifact attempts.
+    pub snap_art_att: String,
+    /// `snap:policy`, the snapshot retention policy hash.
+    pub snap_policy: String,
+    /// `snap:policy:slots`, the snapshot policy daily slot map.
+    pub snap_policy_slots: String,
     /// `gc:lock`, the Janitor lease.
     pub gc_lock: String,
     /// `gc:uploads`, the payload upload ledger.
     pub gc_uploads: String,
     /// `gc:cand`, the GC candidate queue.
     pub gc_cand: String,
+    /// `gc:fences`, the terminal deletion fences eligible for pruning.
+    pub gc_fences: String,
+    /// `gc:sweep`, the resumable Janitor sweep cursors.
+    pub gc_sweep: String,
+    /// `gc:reconcile_cur`, the resumable upload-reconciliation cursors.
+    pub gc_reconcile_cur: String,
+    /// `gc:frags`, the uploaded fragment reconciliation ledger.
+    pub gc_frags: String,
+    /// `locks`, the shared file-lock leases.
+    pub locks: String,
+    /// `locks:exp`, the shared file-lock lease expiry index.
+    pub locks_exp: String,
     /// `ch:meta`, the metadata change hint channel (pub/sub, not a key).
     pub ch_meta: String,
     /// `ch:lock`, the file lock change hint channel (pub/sub, not a key).
@@ -227,16 +289,42 @@ impl VolumeKeys {
             receipts_ver: key("receipts:ver"),
             trash_auth: key("trash:auth"),
             acl: key("acl"),
+            chk_lease: key("chk:lease"),
+            chk_index: key("chk:index"),
+            chk_active: key("chk:active"),
+            chk_staging: key("chk:staging"),
+            chk_parts: key("chk:parts"),
+            chk_readers: key("chk:readers"),
+            chk_reap: key("chk:reap"),
+            snap_cat: key("snap:cat"),
+            snap_cuts: key("snap:cuts"),
+            snap_src: key("snap:src"),
+            snap_src_floor: key("snap:src_floor"),
             snap_iref: key("snap:iref"),
             snap_refcnt: key("snap:refcnt"),
             snap_reach_open: key("snap:reach:open"),
             snap_reach_hist: key("snap:reach:hist"),
             snap_reach_batches: key("snap:reach:batches"),
-            snap_src_floor: key("snap:src_floor"),
-            snap_cuts: key("snap:cuts"),
+            snap_reach_init: key("snap:reach:init"),
+            snap_jobs: key("snap:jobs"),
+            snap_jobs_q: key("snap:jobs:q"),
+            snap_cleanup: key("snap:cleanup"),
+            snap_cleanup_q: key("snap:cleanup:q"),
+            snap_mounts: key("snap:mounts"),
+            snap_mounts_exp: key("snap:mounts:exp"),
+            snap_art: key("snap:art"),
+            snap_art_att: key("snap:art:att"),
+            snap_policy: key("snap:policy"),
+            snap_policy_slots: key("snap:policy:slots"),
             gc_lock: key("gc:lock"),
             gc_uploads: key("gc:uploads"),
             gc_cand: key("gc:cand"),
+            gc_fences: key("gc:fences"),
+            gc_sweep: key("gc:sweep"),
+            gc_reconcile_cur: key("gc:reconcile_cur"),
+            gc_frags: key("gc:frags"),
+            locks: key("locks"),
+            locks_exp: key("locks:exp"),
             ch_meta: key("ch:meta"),
             ch_lock: key("ch:lock"),
         })
@@ -374,8 +462,9 @@ impl VolumeKeys {
         ]
     }
 
-    /// Every static volume key that is a Redis key (channels excluded), for
-    /// explicit teardown without `KEYS *` or `SCAN`.
+    /// Every static volume key from `docs/architecture/redis-metadata-keyspace-protocol.md` §3.2
+    /// that is a Redis key (ephemeral pub/sub channels and dynamic `chk:blob:*` /
+    /// `snap:proofs:*` keys excluded), for explicit teardown without `KEYS *` or `SCAN`.
     #[must_use]
     pub fn all_volume_keys(&self) -> Vec<&str> {
         vec![
@@ -397,16 +486,42 @@ impl VolumeKeys {
             self.receipts_ver.as_str(),
             self.trash_auth.as_str(),
             self.acl.as_str(),
+            self.chk_lease.as_str(),
+            self.chk_index.as_str(),
+            self.chk_active.as_str(),
+            self.chk_staging.as_str(),
+            self.chk_parts.as_str(),
+            self.chk_readers.as_str(),
+            self.chk_reap.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_cuts.as_str(),
+            self.snap_src.as_str(),
+            self.snap_src_floor.as_str(),
             self.snap_iref.as_str(),
             self.snap_refcnt.as_str(),
             self.snap_reach_open.as_str(),
             self.snap_reach_hist.as_str(),
             self.snap_reach_batches.as_str(),
-            self.snap_src_floor.as_str(),
-            self.snap_cuts.as_str(),
+            self.snap_reach_init.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_jobs_q.as_str(),
+            self.snap_cleanup.as_str(),
+            self.snap_cleanup_q.as_str(),
+            self.snap_mounts.as_str(),
+            self.snap_mounts_exp.as_str(),
+            self.snap_art.as_str(),
+            self.snap_art_att.as_str(),
+            self.snap_policy.as_str(),
+            self.snap_policy_slots.as_str(),
             self.gc_lock.as_str(),
             self.gc_uploads.as_str(),
             self.gc_cand.as_str(),
+            self.gc_fences.as_str(),
+            self.gc_sweep.as_str(),
+            self.gc_reconcile_cur.as_str(),
+            self.gc_frags.as_str(),
+            self.locks.as_str(),
+            self.locks_exp.as_str(),
         ]
     }
 }
@@ -763,7 +878,7 @@ mod tests {
     fn operation_keys_are_subset_of_teardown_list_and_hash_tagged() {
         let keys = VolumeKeys::new(&prefix(), 42).unwrap();
         let all = keys.all_volume_keys();
-        assert_eq!(all.len(), 28);
+        assert_eq!(all.len(), 54);
         let mut unique = all.clone();
         unique.sort_unstable();
         unique.dedup();

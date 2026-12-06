@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use redis::Value;
 use uuid::Uuid;
 
+use crate::engine::UpgradeRequiredReason;
 use crate::schema::FormatInfo;
 use crate::shared_metadata::error::{
     PublicationFenceReason, RedactedBackendMessage, SharedMetadataError, SharedMetadataResult,
@@ -35,9 +36,10 @@ use super::lua_library::{
     LuaCounterReservation, LuaPruneRequest, LuaRegisterSession, LuaRenewSession, LuaReserveReply,
     LuaSessionReply, STUDIOFS_META_V1_SOURCE, advance_watermark_cmd, close_session_cmd,
     decode_advance_watermark_reply, decode_close_session_reply, decode_prune_reply,
-    decode_register_session_reply, decode_renew_session_reply, decode_reserve_reply,
-    prune_event_log_cmd, register_session_cmd, renew_session_cmd, reserve_counter_cmd,
-    studiofs_meta_v1_checksum,
+    decode_register_session_reply, decode_release_volume_identity_reply,
+    decode_renew_session_reply, decode_reserve_reply, decode_reserve_volume_identity_reply,
+    prune_event_log_cmd, register_session_cmd, release_volume_identity_cmd, renew_session_cmd,
+    reserve_counter_cmd, reserve_volume_identity_cmd, studiofs_meta_v1_checksum,
 };
 use super::settings::{
     bytes_of, execute_durable, execute_fcall, int_of, integrity, query, read_hash, storage,
@@ -159,20 +161,61 @@ fn library_field(library: &Value, field_name: &[u8]) -> Option<Vec<u8>> {
 
 /// Loads the Redis Function library and records every layout component.
 ///
-/// **Explicit init, upgrade, and test path only.** It runs
-/// `FUNCTION LOAD REPLACE`, then writes all eight `P:{global}:layout` records
-/// stamped with the server clock. The layout is written after the library, so a
-/// failure in between leaves the registry unchanged and validation still fails closed.
+/// **Explicit init, upgrade, and test path only.** Before modifying the server,
+/// it reads `P:{global}:layout` and fails closed with
+/// [`SharedMetadataError::UpgradeRequired`] if any installed component is newer
+/// than this binary knows (or [`SharedMetadataError::RepairRequired`] on an
+/// unknown or malformed layout record), preventing an older binary from
+/// downgrading a newer deployment. It then runs `FUNCTION LOAD REPLACE` and
+/// writes all eight `P:{global}:layout` records stamped with the server clock.
+/// The layout is written after the library, so a failure in between leaves the
+/// registry unchanged and validation still fails closed.
 ///
 /// # Errors
 ///
-/// Transport errors mapped through [`super::transport::map_transport_error`],
-/// [`SharedMetadataError::Integrity`] for an unexpected `TIME` reply.
+/// - [`SharedMetadataError::UpgradeRequired`] when an existing layout component
+///   is newer than this binary supports.
+/// - [`SharedMetadataError::RepairRequired`] when an existing layout component
+///   is unknown or malformed.
+/// - Transport errors mapped through [`super::transport::map_transport_error`].
+/// - [`SharedMetadataError::Integrity`] for an unexpected `HGETALL` or `TIME` reply.
 pub async fn install_layout_and_library(
     transport: &dyn RedisCommandTransport,
     global: &GlobalKeys,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<()> {
+    let existing = read_hash(transport, &global.layout, OP_INSTALL, ctx).await?;
+    for (name, value) in existing {
+        let name = String::from_utf8(name)
+            .map_err(|_| integrity(OP_INSTALL, "layout component name is not UTF-8"))?;
+        let value = String::from_utf8(value)
+            .map_err(|_| integrity(OP_INSTALL, "layout component record is not UTF-8"))?;
+        let Some(component) = RedisLayoutComponent::from_name(&name) else {
+            return Err(SharedMetadataError::RepairRequired {
+                detail: RedactedBackendMessage::new(
+                    "unknown redis layout component; refusing to overwrite",
+                ),
+            });
+        };
+        let Some(record) = LayoutComponentRecord::parse(&value) else {
+            return Err(SharedMetadataError::RepairRequired {
+                detail: RedactedBackendMessage::new(
+                    "malformed redis layout component record; refusing to overwrite",
+                ),
+            });
+        };
+        let expected = component.expected_version();
+        if record.version > expected {
+            return Err(SharedMetadataError::UpgradeRequired {
+                reason: UpgradeRequiredReason::SchemaComponentNewer {
+                    component: name,
+                    found: i32::try_from(record.version).unwrap_or(i32::MAX),
+                    known: i32::try_from(expected).unwrap_or(i32::MAX),
+                },
+            });
+        }
+    }
+
     let mut load = redis::cmd("FUNCTION");
     load.arg("LOAD").arg("REPLACE").arg(STUDIOFS_META_V1_SOURCE);
     execute_durable(transport, &load, OP_INSTALL, ctx).await?;
@@ -220,12 +263,12 @@ async fn server_time_ms(
 /// Creates a fresh active volume under `prefix` and `volume_id`.
 ///
 /// **Explicit init, admin, and test path only.** It refuses an existing `meta`
-/// hash and any name or UUID already registered. Writes are ordered so that
-/// `meta`, the activation marker, is written after `format_info` and
-/// `settings`, and the global indexes follow it. The writes are not one
-/// transaction. A failure partway through leaves partial state that
-/// [`unlink_volume_keys`] clears for the volume keys. The global indexes must
-/// be cleaned by the caller.
+/// hash, then atomically reserves `(volume_id, name, uuid)` in the `{global}`
+/// slot via `sfs_reserve_volume_identity` so concurrent creations cannot
+/// register duplicate names, UUIDs, or IDs. Volume payloads (`format_info`,
+/// `settings`) are written before `meta` (the activation marker). If any volume
+/// write fails after global reservation, the global reservation is released
+/// best-effort via `sfs_release_volume_identity`.
 ///
 /// # Errors
 ///
@@ -248,88 +291,88 @@ pub async fn initialize_volume(
     if query_typed::<i64>(transport, &exists, OP_INIT_VOLUME, ctx).await? != 0 {
         return Err(storage(OP_INIT_VOLUME, "volume metadata already exists"));
     }
-    for (index, value) in [
-        (&globals.vol_names, &format_info.name),
-        (&globals.vol_uuids, &format_info.uuid),
-    ] {
-        let mut probe = redis::cmd("HEXISTS");
-        probe.arg(index).arg(value);
-        if query_typed::<i64>(transport, &probe, OP_INIT_VOLUME, ctx).await? != 0 {
-            return Err(storage(
-                OP_INIT_VOLUME,
-                "volume name or uuid already registered",
-            ));
+
+    // Atomically check and reserve (volume_id, name, uuid) in the {global} slot.
+    let reserve_cmd = reserve_volume_identity_cmd(
+        globals.volume_identity_keys(),
+        volume_id,
+        &format_info.name,
+        &format_info.uuid,
+    );
+    let reserve_reply = execute_fcall(transport, &reserve_cmd, OP_INIT_VOLUME, ctx).await?;
+    decode_reserve_volume_identity_reply(reserve_reply)?;
+
+    let init_result: SharedMetadataResult<()> = async {
+        let now_ms = server_time_ms(transport, OP_INIT_VOLUME, ctx).await?;
+
+        // Payloads first. `meta` is the activation marker and comes after them.
+        let format_json = serde_json::to_vec(format_info)
+            .map_err(|_| storage(OP_INIT_VOLUME, "format info serialization failed"))?;
+        let mut set_format = redis::cmd("SET");
+        set_format.arg(&keys.format_info).arg(format_json);
+        execute_durable(transport, &set_format, OP_INIT_VOLUME, ctx).await?;
+
+        let settings_json = serde_json::to_vec(initial_settings)
+            .map_err(|_| storage(OP_INIT_VOLUME, "settings serialization failed"))?;
+        let mut settings = redis::cmd("HSET");
+        settings
+            .arg(&keys.settings)
+            .arg("revision")
+            .arg(initial_settings.revision)
+            .arg("payload")
+            .arg(settings_json)
+            .arg("updated_at_ms")
+            .arg(now_ms);
+        execute_durable(transport, &settings, OP_INIT_VOLUME, ctx).await?;
+
+        let meta_fields: [(&str, String); 17] = [
+            ("volume_id", volume_id.to_string()),
+            ("name", format_info.name.clone()),
+            ("uuid", format_info.uuid.clone()),
+            ("state", "active".to_owned()),
+            (
+                "metadata_format_version",
+                SHARED_VOLUME_FORMAT.current.to_string(),
+            ),
+            (
+                "write_requirement",
+                SHARED_WRITE_REQUIREMENT.current.to_string(),
+            ),
+            ("publication_epoch", "0".to_owned()),
+            ("version", "0".to_owned()),
+            ("checkpoint_version", "0".to_owned()),
+            ("checkpoint_generation", "0".to_owned()),
+            ("checkpoint_publication_state", "pending".to_owned()),
+            ("checkpoint_sha256", String::new()),
+            ("checkpoint_total_event_bytes", "0".to_owned()),
+            ("event_log_prune_floor", "0".to_owned()),
+            ("event_log_pruned_rows", "0".to_owned()),
+            ("total_event_payload_bytes", "0".to_owned()),
+            ("created_at_ms", now_ms.to_string()),
+        ];
+        let mut meta = redis::cmd("HSET");
+        meta.arg(&keys.meta);
+        for (field, value) in &meta_fields {
+            meta.arg(*field).arg(value);
         }
+        execute_durable(transport, &meta, OP_INIT_VOLUME, ctx).await?;
+        Ok(())
     }
-    let now_ms = server_time_ms(transport, OP_INIT_VOLUME, ctx).await?;
+    .await;
 
-    // Payloads first. `meta` is the activation marker and comes after them.
-    let format_json = serde_json::to_vec(format_info)
-        .map_err(|_| storage(OP_INIT_VOLUME, "format info serialization failed"))?;
-    let mut set_format = redis::cmd("SET");
-    set_format.arg(&keys.format_info).arg(format_json);
-    execute_durable(transport, &set_format, OP_INIT_VOLUME, ctx).await?;
-
-    let settings_json = serde_json::to_vec(initial_settings)
-        .map_err(|_| storage(OP_INIT_VOLUME, "settings serialization failed"))?;
-    let mut settings = redis::cmd("HSET");
-    settings
-        .arg(&keys.settings)
-        .arg("revision")
-        .arg(initial_settings.revision)
-        .arg("payload")
-        .arg(settings_json)
-        .arg("updated_at_ms")
-        .arg(now_ms);
-    execute_durable(transport, &settings, OP_INIT_VOLUME, ctx).await?;
-
-    let meta_fields: [(&str, String); 17] = [
-        ("volume_id", volume_id.to_string()),
-        ("name", format_info.name.clone()),
-        ("uuid", format_info.uuid.clone()),
-        ("state", "active".to_owned()),
-        (
-            "metadata_format_version",
-            SHARED_VOLUME_FORMAT.current.to_string(),
-        ),
-        (
-            "write_requirement",
-            SHARED_WRITE_REQUIREMENT.current.to_string(),
-        ),
-        ("publication_epoch", "0".to_owned()),
-        ("version", "0".to_owned()),
-        ("checkpoint_version", "0".to_owned()),
-        ("checkpoint_generation", "0".to_owned()),
-        ("checkpoint_publication_state", "pending".to_owned()),
-        ("checkpoint_sha256", String::new()),
-        ("checkpoint_total_event_bytes", "0".to_owned()),
-        ("event_log_prune_floor", "0".to_owned()),
-        ("event_log_pruned_rows", "0".to_owned()),
-        ("total_event_payload_bytes", "0".to_owned()),
-        ("created_at_ms", now_ms.to_string()),
-    ];
-    let mut meta = redis::cmd("HSET");
-    meta.arg(&keys.meta);
-    for (field, value) in &meta_fields {
-        meta.arg(*field).arg(value);
+    if let Err(error) = init_result {
+        let release_cmd = release_volume_identity_cmd(
+            globals.volume_identity_keys(),
+            volume_id,
+            &format_info.name,
+            &format_info.uuid,
+        );
+        if let Ok(reply) = execute_fcall(transport, &release_cmd, OP_INIT_VOLUME, ctx).await {
+            let _ = decode_release_volume_identity_reply(reply);
+        }
+        return Err(error);
     }
-    execute_durable(transport, &meta, OP_INIT_VOLUME, ctx).await?;
 
-    let mut names = redis::cmd("HSET");
-    names
-        .arg(&globals.vol_names)
-        .arg(&format_info.name)
-        .arg(volume_id);
-    execute_durable(transport, &names, OP_INIT_VOLUME, ctx).await?;
-    let mut uuids = redis::cmd("HSET");
-    uuids
-        .arg(&globals.vol_uuids)
-        .arg(&format_info.uuid)
-        .arg(volume_id);
-    execute_durable(transport, &uuids, OP_INIT_VOLUME, ctx).await?;
-    let mut members = redis::cmd("SADD");
-    members.arg(&globals.vols).arg(volume_id);
-    execute_durable(transport, &members, OP_INIT_VOLUME, ctx).await?;
     Ok(keys)
 }
 
@@ -347,26 +390,8 @@ fn lease_expiry(
         .ok_or_else(|| integrity(operation, "lease expiry out of range"))
 }
 
-/// Reads the publication epoch the server currently enforces.
-async fn server_policy_epoch(
-    transport: &dyn RedisCommandTransport,
-    keys: &VolumeKeys,
-    operation: &'static str,
-    ctx: &RemoteCallContext,
-) -> SharedMetadataResult<u64> {
-    let mut cmd = redis::cmd("HGET");
-    cmd.arg(&keys.meta).arg("publication_epoch");
-    let value = query(transport, &cmd, operation, ctx).await?;
-    bytes_of(&value)
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| text.parse().ok())
-        .ok_or_else(|| integrity(operation, "publication epoch is not an unsigned integer"))
-}
-
-/// Registers a client session lease, stamped with the server's current policy epoch.
-///
-/// The caller's `policy_epoch` must match the server's `publication_epoch`,
-/// because the script stamps the server value and the lease must report it.
+/// Registers a client session lease, atomically checking `request.policy_epoch`
+/// against the server's `publication_epoch` inside `sfs_register_session`.
 ///
 /// # Errors
 ///
@@ -379,15 +404,6 @@ pub async fn register_session(
     request: &SessionRegistrationRequest,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<SessionLease> {
-    let found = server_policy_epoch(transport, keys, OP_REGISTER, ctx).await?;
-    if found != request.policy_epoch {
-        return Err(SharedMetadataError::PublicationFenced(
-            PublicationFenceReason::PolicyEpochStale {
-                expected: request.policy_epoch,
-                found,
-            },
-        ));
-    }
     let capabilities_json = serde_json::to_string(&request.capabilities)
         .map_err(|_| storage(OP_REGISTER, "capabilities serialization failed"))?;
     let cmd = register_session_cmd(
@@ -398,6 +414,7 @@ pub async fn register_session(
             build: request.build.clone(),
             capabilities_json,
             ttl_ms: ttl_millis(request.ttl, OP_REGISTER)?,
+            expected_policy_epoch: request.policy_epoch,
         },
     );
     let reply = execute_fcall(transport, &cmd, OP_REGISTER, ctx).await?;
@@ -406,20 +423,21 @@ pub async fn register_session(
         session_id: request.session_id,
         owner: request.owner.clone(),
         fencing_token: session.fencing_token,
-        policy_epoch: request.policy_epoch,
+        policy_epoch: session.policy_epoch,
         expires_at: lease_expiry(&session, OP_REGISTER)?,
     })
 }
 
 /// Renews a session lease and returns the refreshed lease.
 ///
-/// The lease's stored policy epoch must equal `policy_epoch`. A stale lease is
-/// refused before any write. `require_live` makes the script fail closed on
+/// The lease's stored policy epoch and the server's live `publication_epoch`
+/// must both equal `policy_epoch` (enforced atomically inside
+/// `sfs_renew_session`). `require_live` makes the script fail closed on
 /// expiry or a fencing-token mismatch, instead of reacquiring.
 ///
 /// # Errors
 ///
-/// - [`SharedMetadataError::PublicationFenced`] with `PolicyEpochStale` when the lease epoch differs.
+/// - [`SharedMetadataError::PublicationFenced`] with `PolicyEpochStale` when the lease or server epoch differs.
 /// - Typed refusals (`SESSION_FENCE_LOST`, etc.) and transport errors.
 pub async fn renew_session(
     transport: &dyn RedisCommandTransport,
@@ -446,6 +464,7 @@ pub async fn renew_session(
             fencing_token: lease.fencing_token,
             ttl_ms: ttl_millis(ttl, OP_RENEW)?,
             require_live,
+            expected_policy_epoch: policy_epoch,
         },
     );
     let reply = execute_fcall(transport, &cmd, OP_RENEW, ctx).await?;
@@ -454,7 +473,7 @@ pub async fn renew_session(
         session_id: lease.session_id,
         owner: lease.owner.clone(),
         fencing_token: session.fencing_token,
-        policy_epoch,
+        policy_epoch: session.policy_epoch,
         expires_at: lease_expiry(&session, OP_RENEW)?,
     })
 }
@@ -557,15 +576,19 @@ pub async fn advance_payload_upload_watermark(
 
 /// Runs one bounded event-log prune step and returns `(pruned_rows, prune_floor)`.
 ///
-/// `sfs_prune_event_log` fences on the Janitor lock, so the caller passes the
-/// lock owner, fencing token, and policy epoch it holds. The script caps
-/// `max_batches` at 64.
+/// `sfs_prune_event_log` fences on the Janitor lock, policy epoch, and the
+/// `maintain` capability set required by `proto.requirements_json`. The script
+/// caps `max_batches` at 64.
 ///
 /// # Errors
 ///
 /// - [`SharedMetadataError::Storage`] when `max_batches` does not fit in `u32`.
 /// - [`SharedMetadataError::Integrity`] for a negative row count from the script.
 /// - Typed refusals (`MAINTENANCE_FENCED`, etc.) and transport errors.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pruning requires transport, keys, epoch, lock owner/token, batch cap, maintain capabilities, and call context"
+)]
 pub async fn prune_event_log_step(
     transport: &dyn RedisCommandTransport,
     keys: &VolumeKeys,
@@ -573,6 +596,7 @@ pub async fn prune_event_log_step(
     owner: &str,
     fencing_token: i64,
     max_batches: usize,
+    maintain_capabilities: &[String],
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<(usize, i64)> {
     let max_batches =
@@ -584,6 +608,7 @@ pub async fn prune_event_log_step(
             owner: owner.to_owned(),
             fencing_token,
             max_batches,
+            maintain_capabilities: maintain_capabilities.to_vec(),
         },
     );
     let reply = execute_fcall(transport, &cmd, OP_PRUNE, ctx).await?;
@@ -890,6 +915,7 @@ mod tests {
     #[tokio::test]
     async fn install_loads_library_then_writes_all_eight_components() {
         let transport = RecordingTransport::new(vec![
+            Value::Array(Vec::new()),
             bulk(REDIS_LUA_LIBRARY_NAME),
             time_reply(1_700_000_000, 123_456),
             Value::Int(8),
@@ -898,12 +924,13 @@ mod tests {
             .await
             .unwrap();
         let commands = transport.commands();
-        assert_eq!(&commands[0][..3], ["FUNCTION", "LOAD", "REPLACE"]);
-        assert_eq!(commands[1][0], "TIME");
-        assert_eq!(commands[2][0], "HSET");
+        assert_eq!(commands[0][0], "HGETALL");
+        assert_eq!(&commands[1][..3], ["FUNCTION", "LOAD", "REPLACE"]);
+        assert_eq!(commands[2][0], "TIME");
+        assert_eq!(commands[3][0], "HSET");
         // HSET, key, then 8 field/value pairs.
-        assert_eq!(commands[2].len(), 2 + 16);
-        let lua_record = commands[2]
+        assert_eq!(commands[3].len(), 2 + 16);
+        let lua_record = commands[3]
             .windows(2)
             .find(|pair| pair[0] == "redis_lua_library")
             .expect("lua library record");
@@ -914,15 +941,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initialize_volume_activates_meta_after_payloads_and_before_indexes() {
+    async fn install_refuses_to_downgrade_newer_layout_before_loading_library() {
+        let transport = RecordingTransport::new(vec![Value::Array(vec![
+            bulk("redis_core"),
+            bulk("2:0123456789abcdef:1700000000000"),
+        ])]);
+        let error = install_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            SharedMetadataError::UpgradeRequired {
+                reason: UpgradeRequiredReason::SchemaComponentNewer {
+                    component: "redis_core".to_owned(),
+                    found: 2,
+                    known: 1,
+                },
+            }
+        );
+        assert_eq!(
+            transport.commands().len(),
+            1,
+            "FUNCTION LOAD REPLACE must not run when layout is newer"
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_reserves_identity_atomically_then_activates_meta_after_payloads() {
         let transport = RecordingTransport::new(vec![
             Value::Int(0),
-            Value::Int(0),
-            Value::Int(0),
+            Value::Array(vec![bulk("ok")]),
             time_reply(1_700_000_000, 0),
-            Value::Int(1),
-            Value::Int(1),
-            Value::Int(1),
             Value::Int(1),
             Value::Int(1),
             Value::Int(1),
@@ -942,18 +991,16 @@ mod tests {
         let writes: Vec<String> = transport
             .commands()
             .iter()
-            .filter(|args| args[0] != "EXISTS" && args[0] != "HEXISTS" && args[0] != "TIME")
+            .filter(|args| args[0] != "EXISTS" && args[0] != "TIME")
             .map(|args| format!("{} {}", args[0], args[1]))
             .collect();
         assert_eq!(
             writes,
             vec![
+                "FCALL sfs_reserve_volume_identity".to_owned(),
                 "SET sfs:v1:{v:7}:format_info".to_owned(),
                 "HSET sfs:v1:{v:7}:settings".to_owned(),
                 "HSET sfs:v1:{v:7}:meta".to_owned(),
-                "HSET sfs:v1:{global}:vol:names".to_owned(),
-                "HSET sfs:v1:{global}:vol:uuids".to_owned(),
-                "SADD sfs:v1:{global}:vols".to_owned(),
             ]
         );
     }
@@ -977,8 +1024,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initialize_volume_refuses_duplicate_identity_from_atomic_reservation() {
+        let transport = RecordingTransport::new(vec![
+            Value::Int(0),
+            Value::Array(vec![
+                bulk("err"),
+                bulk("VOLUME_ALREADY_EXISTS"),
+                bulk("name"),
+            ]),
+        ]);
+        let error = initialize_volume(
+            &transport,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, SharedMetadataError::Storage { .. }));
+        assert_eq!(transport.commands().len(), 2);
+    }
+
+    #[tokio::test]
     async fn unlink_uses_one_bounded_command_over_known_keys() {
-        let transport = RecordingTransport::new(vec![Value::Int(28)]);
+        let transport = RecordingTransport::new(vec![Value::Int(54)]);
         unlink_volume_keys(&transport, &keys(), &ctx())
             .await
             .unwrap();
@@ -992,7 +1063,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_lifecycle_decodes_fencing_token_and_expiry() {
+    async fn session_lifecycle_decodes_fencing_token_policy_epoch_and_expiry() {
         let request = SessionRegistrationRequest {
             volume_id: 7,
             session_id: Uuid::nil(),
@@ -1009,20 +1080,21 @@ mod tests {
             policy_epoch: 0,
             ttl: Duration::from_secs(30),
         };
-        let ok = |token: i64| {
+        let ok = |token: i64, epoch: i64| {
             Value::Array(vec![
                 bulk("ok"),
                 Value::Int(token),
+                Value::Int(epoch),
                 Value::Int(1_700_000_000_000),
                 Value::Int(1_700_000_030_000),
             ])
         };
-        let transport =
-            RecordingTransport::new(vec![Value::BulkString(b"0".to_vec()), ok(7), ok(8), ok(9)]);
+        let transport = RecordingTransport::new(vec![ok(7, 0), ok(8, 0), ok(9, 0)]);
         let lease = register_session(&transport, &keys(), &request, &ctx())
             .await
             .unwrap();
         assert_eq!(lease.fencing_token, 7);
+        assert_eq!(lease.policy_epoch, 0);
         assert_eq!(lease.expires_at.timestamp_millis(), 1_700_000_030_000);
 
         let renewed = renew_session(
@@ -1037,6 +1109,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(renewed.fencing_token, 8);
+        assert_eq!(renewed.policy_epoch, 0);
 
         close_session(&transport, &keys(), lease.session_id, &lease.owner, &ctx())
             .await
@@ -1044,7 +1117,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_refuses_epoch_mismatch_before_any_script_runs() {
+    async fn register_refuses_epoch_mismatch_atomically_in_script() {
         let request = SessionRegistrationRequest {
             volume_id: 7,
             session_id: Uuid::nil(),
@@ -1061,7 +1134,12 @@ mod tests {
             policy_epoch: 5,
             ttl: Duration::from_secs(30),
         };
-        let transport = RecordingTransport::new(vec![bulk("0")]);
+        let transport = RecordingTransport::new(vec![Value::Array(vec![
+            bulk("err"),
+            bulk("POLICY_EPOCH_STALE"),
+            Value::Int(5),
+            Value::Int(0),
+        ])]);
         let error = register_session(&transport, &keys(), &request, &ctx())
             .await
             .unwrap_err();
@@ -1069,7 +1147,8 @@ mod tests {
             error,
             SharedMetadataError::PublicationFenced(fence_epoch(5))
         );
-        assert_eq!(transport.commands().len(), 1, "only the epoch read ran");
+        assert_eq!(transport.commands().len(), 1, "only one atomic FCALL ran");
+        assert_eq!(transport.commands()[0][0], "FCALL");
     }
 
     #[tokio::test]
@@ -1134,7 +1213,7 @@ mod tests {
         .unwrap();
         assert_eq!(watermark, 10);
         let (rows, floor) =
-            prune_event_log_step(&transport, &keys(), 0, "janitor:1", 9, 64, &ctx())
+            prune_event_log_step(&transport, &keys(), 0, "janitor:1", 9, 64, &[], &ctx())
                 .await
                 .unwrap();
         assert_eq!((rows, floor), (2, 9));

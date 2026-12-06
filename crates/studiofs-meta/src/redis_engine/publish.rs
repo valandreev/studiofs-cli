@@ -245,6 +245,7 @@ pub fn publication_request_fingerprint(request: &PublishEventBatchRequest) -> St
     hasher.update(request.volume_id.to_le_bytes());
     hasher.update((request.client_id.len() as u64).to_le_bytes());
     hasher.update(request.client_id.as_bytes());
+    hasher.update(request.client_timestamp_ms.to_le_bytes());
     hasher.update((request.batches.len() as u64).to_le_bytes());
     for batch in &request.batches {
         hasher.update((batch.events.len() as u64).to_le_bytes());
@@ -379,13 +380,15 @@ pub async fn ensure_aof_barrier(
                 fencing_token: fence.session_fencing_token,
                 ttl_ms: u64::try_from(renew_ttl.as_millis()).unwrap_or(u64::MAX),
                 require_live: true,
+                expected_policy_epoch: fence.policy_epoch,
             },
         );
         let (value, outcome) = fcall_waitaof(transport, &renew, OP_BARRIER, ctx).await?;
         match decode_renew_session_reply(value) {
             Ok(_) => return Ok(outcome),
             Err(SharedMetadataError::PublicationFenced(
-                PublicationFenceReason::SessionFenceLost,
+                PublicationFenceReason::SessionFenceLost
+                | PublicationFenceReason::PolicyEpochStale { .. },
             )) => {}
             Err(error) => return Err(error),
         }
@@ -1137,6 +1140,7 @@ mod tests {
         let renew_ok = array(vec![
             bulk("ok"),
             redis::Value::Int(5),
+            redis::Value::Int(3),
             redis::Value::Int(1_000),
             redis::Value::Int(61_000),
         ]);
@@ -1244,6 +1248,7 @@ mod tests {
                     array(vec![
                         bulk("ok"),
                         redis::Value::Int(5),
+                        redis::Value::Int(3),
                         redis::Value::Int(1),
                         redis::Value::Int(2),
                     ]),
@@ -1387,6 +1392,19 @@ mod tests {
                 expected: 9,
                 found: 8,
             }
+        );
+    }
+
+    #[test]
+    fn publication_request_fingerprint_binds_client_timestamp() {
+        let mut req_a = one_event_request();
+        let mut req_b = one_event_request();
+        req_a.client_timestamp_ms = 1_000;
+        req_b.client_timestamp_ms = 2_000;
+        assert_ne!(
+            publication_request_fingerprint(&req_a),
+            publication_request_fingerprint(&req_b),
+            "distinct client timestamps must produce distinct request fingerprints"
         );
     }
 }

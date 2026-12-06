@@ -21,11 +21,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::io::Read;
 use std::panic::{AssertUnwindSafe, resume_unwind};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use redis::Value;
@@ -36,10 +38,15 @@ use uuid::Uuid;
 use studiofs_meta::client_sessions::SessionCapabilities;
 use studiofs_meta::events::{MetaEvent, encode_event, persisted_event_revision};
 use studiofs_meta::redis_engine::bootstrap::{
-    close_session, initialize_volume, install_layout_and_library, register_session,
+    close_session, initialize_volume, install_layout_and_library, register_session, renew_session,
     unlink_volume_keys,
 };
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
+use studiofs_meta::redis_engine::lua_library::{
+    FN_PUBLISH_EVENT_BATCH, LuaS3UpdateReply, LuaS3UpdateRequest, decode_publish_reply,
+    decode_update_s3_reply, update_s3_settings_cmd,
+};
+use studiofs_meta::redis_engine::publish::publication_request_fingerprint;
 use studiofs_meta::redis_engine::reconcile::UnknownOutcomeResolution;
 use studiofs_meta::redis_engine::transport::{RedisCommandTransport, RedisTransportFuture};
 use studiofs_meta::redis_engine::wire_bytes::{
@@ -55,7 +62,8 @@ use studiofs_meta::schema::{
     SliceRange, SliceRecord,
 };
 use studiofs_meta::shared_metadata::error::{
-    PublicationFenceReason, RedactedBackendMessage, RetainedAuthorityRejection, SharedMetadataError,
+    MaintenanceFenceReason, PublicationFenceReason, RedactedBackendMessage,
+    RetainedAuthorityRejection, SharedMetadataError,
 };
 use studiofs_meta::shared_metadata::ports::{
     SharedAllocatorPort, SharedEventLogPort, SharedRetainedAuthorityPort, SharedVolumeSettingsPort,
@@ -92,6 +100,72 @@ const RETAINED_DIGEST: [u8; 32] = [7; 32];
 // Disposable per-test Docker Redis harness (never mutates a shared instance)
 // ---------------------------------------------------------------------------
 
+const DOCKER_INFO_TIMEOUT: Duration = Duration::from_secs(10);
+const DOCKER_RUN_TIMEOUT: Duration = Duration::from_secs(30);
+const DOCKER_PORT_TIMEOUT: Duration = Duration::from_secs(10);
+const DOCKER_RM_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Runs `docker <args>` with a hard wall-clock deadline so a wedged Docker CLI
+/// or daemon can never hang an ignored test indefinitely.
+fn run_docker_bounded(args: &[&str], timeout: Duration) -> Result<Output, String> {
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("spawn docker {:?} failed: {err}", args.first().copied()))?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!(
+                        "docker {:?} timed out after {}ms",
+                        args.first().copied(),
+                        timeout.as_millis()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!(
+                    "wait docker {:?} failed: {err}",
+                    args.first().copied()
+                ));
+            }
+        }
+    };
+    let stdout_bytes = stdout_thread.join().unwrap_or_default();
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    status.map(|status| Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
+}
+
 struct DisposableRedisServer {
     container_id: String,
     url: String,
@@ -101,9 +175,10 @@ impl DisposableRedisServer {
     /// Spawns a fresh, isolated Redis 8.0.3 container on an ephemeral loopback
     /// port. Returns `None` (printing a skip note) if Docker is unavailable.
     fn start(test: &str) -> Option<Self> {
-        let probe = Command::new("docker")
-            .args(["info", "--format", "{{.ServerVersion}}"])
-            .output();
+        let probe = run_docker_bounded(
+            &["info", "--format", "{{.ServerVersion}}"],
+            DOCKER_INFO_TIMEOUT,
+        );
         match probe {
             Ok(out) if out.status.success() => {}
             _ => {
@@ -115,8 +190,8 @@ impl DisposableRedisServer {
         }
 
         let name = format!("sfs-t1043-{}", Uuid::new_v4().simple());
-        let output = Command::new("docker")
-            .args([
+        let output = run_docker_bounded(
+            &[
                 "run",
                 "-d",
                 "--rm",
@@ -138,9 +213,10 @@ impl DisposableRedisServer {
                 "noeviction",
                 "--save",
                 "",
-            ])
-            .output()
-            .expect("docker run must execute");
+            ],
+            DOCKER_RUN_TIMEOUT,
+        )
+        .expect("docker run must execute within timeout");
         assert!(
             output.status.success(),
             "docker run disposable redis failed: {}",
@@ -149,14 +225,14 @@ impl DisposableRedisServer {
         let container_id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         assert!(!container_id.is_empty(), "docker run returned empty id");
 
-        let port_out = Command::new("docker")
-            .args(["port", &container_id, "6379/tcp"])
-            .output()
-            .expect("docker port must execute");
+        let port_out =
+            run_docker_bounded(&["port", &container_id, "6379/tcp"], DOCKER_PORT_TIMEOUT)
+                .unwrap_or_else(|err| {
+                    let _ = run_docker_bounded(&["rm", "-f", &container_id], DOCKER_RM_TIMEOUT);
+                    panic!("docker port failed: {err}");
+                });
         if !port_out.status.success() {
-            let _ = Command::new("docker")
-                .args(["rm", "-f", &container_id])
-                .output();
+            let _ = run_docker_bounded(&["rm", "-f", &container_id], DOCKER_RM_TIMEOUT);
             panic!(
                 "docker port failed: {}",
                 String::from_utf8_lossy(&port_out.stderr)
@@ -173,9 +249,7 @@ impl DisposableRedisServer {
             .next()
             .and_then(|p| p.parse::<u16>().ok())
             .unwrap_or_else(|| {
-                let _ = Command::new("docker")
-                    .args(["rm", "-f", &container_id])
-                    .output();
+                let _ = run_docker_bounded(&["rm", "-f", &container_id], DOCKER_RM_TIMEOUT);
                 panic!("unexpected docker port output: {port_line:?}");
             });
 
@@ -192,9 +266,7 @@ impl DisposableRedisServer {
 
 impl Drop for DisposableRedisServer {
     fn drop(&mut self) {
-        let _ = Command::new("docker")
-            .args(["rm", "-f", &self.container_id])
-            .output();
+        let _ = run_docker_bounded(&["rm", "-f", &self.container_id], DOCKER_RM_TIMEOUT);
     }
 }
 
@@ -1785,7 +1857,7 @@ async fn prune_scenario(vol: Arc<LiveVolume>) {
     .await;
 
     let (pruned, floor) = adapter
-        .prune_event_log_step(VOLUME_ID, 0, "janitor-t1043", 1, 4, &ctx())
+        .prune_event_log_step(VOLUME_ID, 0, "janitor-t1043", 1, 4, &[], &ctx())
         .await
         .expect("prune step succeeds");
     assert_eq!((pruned, floor), (4, 4), "one bounded prune step");
@@ -2228,13 +2300,58 @@ async fn unresolved_unknown_outcome_blocks_different_batch_and_server_rejects_pa
         ));
         assert_eq!(head(&adapter).await, 1, "head still 1 after refusals");
 
-        // 3) Reconciling resolves req_a and advances next_slot_seq to 2.
-        let identity = adapter.next_batch_identity(VOLUME_ID).expect("bound slot");
-        assert_eq!(identity.slot_seq, 1);
-        let resolution = adapter
-            .reconcile_unknown_outcome(VOLUME_ID, identity, None, Some(&req_a.fence), &ctx())
+        let fp_a = publication_request_fingerprint(&req_a);
+        let fp_b = publication_request_fingerprint(&req_b);
+
+        // 3) Cross-process crash recovery: a brand-new adapter with NO in-memory
+        // pending_unknown binds (slot, 0) and reconciles. Providing req_b's
+        // fingerprint MUST fail closed as AmbiguousFailClosed, never confirming
+        // req_b by sequence number alone.
+        let restarted = vol.adapter();
+        restarted
+            .bind_client_slot(VOLUME_ID, slot, 0)
+            .expect("restarted slot binds");
+        let restart_id = restarted
+            .next_batch_identity(VOLUME_ID)
+            .expect("restarted slot bound");
+        assert_eq!(restart_id.slot_seq, 1);
+        let wrong_fp_res = restarted
+            .reconcile_unknown_outcome(
+                VOLUME_ID,
+                restart_id,
+                &fp_b,
+                None,
+                Some(&req_b.fence),
+                &ctx(),
+            )
             .await
-            .expect("reconcile succeeds");
+            .expect("reconcile with wrong fingerprint returns resolution");
+        assert!(matches!(
+            wrong_fp_res,
+            UnknownOutcomeResolution::AmbiguousFailClosed { .. }
+        ));
+        assert_eq!(
+            restarted
+                .next_batch_identity(VOLUME_ID)
+                .expect("still bound")
+                .slot_seq,
+            1,
+            "ambiguous reconcile must not advance slot_seq"
+        );
+
+        // 4) Reconciling on the restarted adapter with req_a's fingerprint proves
+        // req_a committed and advances next_slot_seq to 2.
+        let resolution = restarted
+            .reconcile_unknown_outcome(
+                VOLUME_ID,
+                restart_id,
+                &fp_a,
+                None,
+                Some(&req_a.fence),
+                &ctx(),
+            )
+            .await
+            .expect("reconcile with matching fingerprint succeeds");
         assert!(matches!(
             resolution,
             UnknownOutcomeResolution::CommittedAndDurable {
@@ -2244,8 +2361,8 @@ async fn unresolved_unknown_outcome_blocks_different_batch_and_server_rejects_pa
             }
         ));
 
-        // 4) Now req_b publishes cleanly at version 2 and BOTH events appear in replay!
-        let resp_b = adapter
+        // 5) Now req_b publishes cleanly at version 2 and BOTH events appear in replay!
+        let resp_b = restarted
             .publish_event_batch(&req_b, &ctx())
             .await
             .expect("req_b commits after reconciliation");
@@ -2353,4 +2470,305 @@ async fn performance_and_size_diagnostics_recorded_for_19_key_publish_and_replay
         return;
     };
     run_live(server.url(), diagnostics_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Atomic Lua security & CAS invariants (PR #1128 review regressions)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
+    let Some(server) = DisposableRedisServer::start(
+        "atomic_security_fences_and_cas_invariants_enforced_on_live_redis",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        vol.create_volume(&VolumeSettings::default()).await;
+        let pool = vol.pool.as_ref();
+        let (adapter, slot) = vol.bound_adapter().await;
+        let session = vol.register("sec-owner").await;
+
+        // 1) Object ID vs (ns, counter) agreement:
+        //    a) High-bit u64::MAX object id ((33_554_431 << 39) | 549_755_813_887) succeeds
+        //       without 53-bit double precision loss.
+        let high_oid: u64 = u64::MAX;
+        let high_slice = SliceRecord {
+            slice_id: SliceId(high_oid),
+            order: SliceOrder(1),
+            range: SliceRange { start: 0, end: 4 },
+            payload: Some(PayloadRef::new_full(high_oid, 4)),
+            payload_state: PayloadRefState::Published,
+        };
+        let high_req = request(
+            &client_name(0),
+            session.fence(),
+            vec![batch(vec![enc(MetaEvent::PublishRegularFileBaseSlices {
+                ino: 700,
+                chunk_slices: vec![(ChunkId(1), vec![high_slice])],
+            })])],
+        );
+        let high_resp = publish(&adapter, &high_req).await;
+        assert_eq!(high_resp.last_batch_version, 1);
+
+        //    b) Forged (oid, wrong_ns, wrong_counter) trying to bypass a watermark fence
+        //       is rejected with INVALID_ARGUMENT and zero writes!
+        let fenced_oid: u64 = (5_u64 << 39) | 2;
+        adapter
+            .advance_payload_upload_watermark(
+                VOLUME_ID,
+                PayloadUploadWatermark {
+                    namespace: 5,
+                    acked_through: 10,
+                },
+                &ctx(),
+            )
+            .await
+            .expect("watermark advances");
+        let mut forged = redis::cmd("FCALL");
+        forged.arg(FN_PUBLISH_EVENT_BATCH).arg(19);
+        for key in vol.keys.publish_event_batch_keys() {
+            forged.arg(key);
+        }
+        let f = session.fence();
+        let dummy_payload = remove_attr_payload(701);
+        forged
+            .arg(f.expected_format_version)
+            .arg(f.write_requirement)
+            .arg(f.policy_epoch)
+            .arg(f.session_id.to_string())
+            .arg(&f.session_owner)
+            .arg(f.session_fencing_token)
+            .arg(slot)
+            .arg(2_u64)
+            .arg("0123456789abcdef")
+            .arg("forged-client")
+            .arg(TIMESTAMP_MS)
+            .arg("")
+            .arg("")
+            .arg("")
+            .arg(&vol.keys.ch_meta)
+            .arg(1_u64) // batch_count
+            .arg(1_u64) // event_count
+            .arg(1_u16) // et
+            .arg(dummy_payload) // ep
+            .arg(0_u64) // trash_op_count
+            .arg(0_u64) // acl_op_count
+            .arg(1_u64) // inode_replace_count
+            .arg(701_u64) // ino
+            .arg(1_u64) // object_count
+            .arg(fenced_oid.to_string()) // oid in ns=5, counter=2
+            .arg("6") // forged ns=6
+            .arg("999"); // forged counter=999
+        let (raw_forged, _) = pool
+            .execute_fcall_waitaof(&forged, &CancellationToken::new())
+            .await
+            .expect("FCALL executes");
+        let forged_err = decode_publish_reply(raw_forged).unwrap_err();
+        assert!(
+            matches!(forged_err, SharedMetadataError::Integrity { .. }),
+            "forged (oid, ns, counter) tuple must fail closed with Integrity, got {forged_err:?}"
+        );
+        assert_eq!(
+            stream_len(pool, &vol.keys).await,
+            1,
+            "forged batch wrote 0 events"
+        );
+
+        // 2) Maintenance capability fence in sfs_prune_event_log:
+        hset(pool, &vol.keys.meta, &[("checkpoint_version", "1")]).await;
+        let proto_req_json = serde_json::json!({
+            "read": ["event_codec_v1"],
+            "write": ["event_codec_v1"],
+            "maintain": ["payload_gc_v2"],
+            "checkpoint": { "format": 4, "schema": 1 },
+            "features": {
+                "event_codec_v1": "required",
+                "payload_gc_v2": "required"
+            }
+        })
+        .to_string();
+        hset(
+            pool,
+            &vol.keys.proto,
+            &[
+                ("policy_epoch", "0"),
+                ("write_requirement", "1"),
+                ("requirements_json", proto_req_json.as_str()),
+            ],
+        )
+        .await;
+        let expires = (server_time_ms(pool).await + 60_000).to_string();
+        hset(
+            pool,
+            &vol.keys.gc_lock,
+            &[
+                ("owner", "janitor-sec"),
+                ("fencing_token", "1"),
+                ("expires_at_ms", expires.as_str()),
+            ],
+        )
+        .await;
+
+        let missing_cap = adapter
+            .prune_event_log_step(VOLUME_ID, 0, "janitor-sec", 1, 4, &[], &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            missing_cap,
+            SharedMetadataError::MaintenanceFenced(MaintenanceFenceReason::CapabilityMissing {
+                capability: "payload_gc_v2".to_owned(),
+            })
+        );
+        assert_eq!(
+            stream_len(pool, &vol.keys).await,
+            1,
+            "fenced prune wrote nothing"
+        );
+
+        let (pruned, floor) = adapter
+            .prune_event_log_step(
+                VOLUME_ID,
+                0,
+                "janitor-sec",
+                1,
+                4,
+                &["payload_gc_v2".to_owned()],
+                &ctx(),
+            )
+            .await
+            .expect("prune succeeds with required maintain capability");
+        assert_eq!((pruned, floor), (1, 1));
+
+        // 3) FormatInfo CAS conflict in sfs_update_s3_settings:
+        let mut get_fi = redis::cmd("GET");
+        get_fi.arg(&vol.keys.format_info);
+        let live_fi: Vec<u8> = query(pool, &get_fi).await;
+        let stale_cmd = update_s3_settings_cmd(
+            vol.keys.update_s3_settings_keys(),
+            &LuaS3UpdateRequest {
+                fence: session.fence(),
+                expected_uuid: vol.uuid.clone(),
+                expected_format_info: b"{\"stale\":true}".to_vec(),
+                next_format_info: live_fi.clone(),
+                settings: None,
+                ch_meta_channel: vol.keys.ch_meta.clone(),
+            },
+        );
+        let (raw_s3, _) = pool
+            .execute_fcall_waitaof(&stale_cmd, &CancellationToken::new())
+            .await
+            .expect("s3 FCALL executes");
+        assert_eq!(
+            decode_update_s3_reply(raw_s3).expect("decodes conflict"),
+            LuaS3UpdateReply::FormatInfoConflict
+        );
+
+        // 4) Atomic expected_policy_epoch in register_session and renew_session:
+        let wrong_epoch_req = SessionRegistrationRequest {
+            volume_id: VOLUME_ID,
+            session_id: Uuid::new_v4(),
+            owner: "stale-owner".to_owned(),
+            build: "test".to_owned(),
+            capabilities: SessionCapabilities {
+                volume_format_min: SHARED_VOLUME_FORMAT.current,
+                volume_format_max: SHARED_VOLUME_FORMAT.current,
+                write_requirement_max: SHARED_WRITE_REQUIREMENT.current,
+                read: Vec::new(),
+                write: Vec::new(),
+                maintain: Vec::new(),
+            },
+            policy_epoch: 99,
+            ttl: Duration::from_secs(60),
+        };
+        let stale_reg = register_session(pool, &vol.keys, &wrong_epoch_req, &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            stale_reg,
+            SharedMetadataError::PublicationFenced(PublicationFenceReason::PolicyEpochStale {
+                expected: 99,
+                found: 0,
+            })
+        );
+        let live_reg_req = SessionRegistrationRequest {
+            policy_epoch: 0,
+            ..wrong_epoch_req
+        };
+        let lease = register_session(pool, &vol.keys, &live_reg_req, &ctx())
+            .await
+            .expect("register at live epoch succeeds");
+        assert_eq!(lease.policy_epoch, 0);
+        let renewed = renew_session(
+            pool,
+            &vol.keys,
+            &lease,
+            0,
+            Duration::from_secs(60),
+            true,
+            &ctx(),
+        )
+        .await
+        .expect("renew at live epoch succeeds");
+        assert_eq!(renewed.policy_epoch, 0);
+
+        // 5) Atomic volume identity reservation rejects duplicate name/UUID/ID:
+        let dup_name_info = FormatInfo::new(
+            "t1043-volume".to_owned(),
+            Uuid::new_v4().to_string(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1043-bucket".to_owned(),
+                access_key: "t1043-access".to_owned(),
+                secret_key: "t1043-secret".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info");
+        let dup_name_err = initialize_volume(
+            pool,
+            &vol.prefix,
+            2,
+            &dup_name_info,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(dup_name_err, SharedMetadataError::Storage { .. }));
+
+        // 6) Malformed allocator counter fails closed instead of resetting to 1:
+        hset(
+            pool,
+            &vol.keys.counters,
+            &[("next_allocator_namespace", "not-a-number")],
+        )
+        .await;
+        let corrupt_counter = adapter
+            .reserve_allocator_namespaces(VOLUME_ID, &ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(corrupt_counter, SharedMetadataError::Integrity { .. }),
+            "corrupt counter must fail closed, got {corrupt_counter:?}"
+        );
+
+        // 7) install_layout_and_library refuses to downgrade a newer layout component:
+        hset(
+            pool,
+            &vol.global.layout,
+            &[("redis_core", "2:0123456789abcdef:1700000000000")],
+        )
+        .await;
+        let downgrade = install_layout_and_library(pool, &vol.global, &ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(downgrade, SharedMetadataError::UpgradeRequired { .. }),
+            "newer layout must refuse downgrade, got {downgrade:?}"
+        );
+    })
+    .await;
 }

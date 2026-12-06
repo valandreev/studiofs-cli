@@ -44,6 +44,10 @@ pub const FN_CAS_VOLUME_SETTINGS: &str = "sfs_cas_volume_settings";
 pub const FN_UPDATE_S3_SETTINGS: &str = "sfs_update_s3_settings";
 /// `FCALL` name of the bounded event-log prune.
 pub const FN_PRUNE_EVENT_LOG: &str = "sfs_prune_event_log";
+/// `FCALL` name of the atomic `{global}` volume identity reservation.
+pub const FN_RESERVE_VOLUME_IDENTITY: &str = "sfs_reserve_volume_identity";
+/// `FCALL` name of the atomic `{global}` volume identity release (init rollback).
+pub const FN_RELEASE_VOLUME_IDENTITY: &str = "sfs_release_volume_identity";
 
 /// Payload object ids pack `namespace << 39 | counter`.
 const PAYLOAD_COUNTER_BITS: u32 = 39;
@@ -62,6 +66,8 @@ const OP_WATERMARK: &str = "advance_watermark";
 const OP_CAS: &str = "cas_volume_settings";
 const OP_S3: &str = "update_s3_settings";
 const OP_PRUNE: &str = "prune_event_log";
+const OP_RESERVE_VOL_ID: &str = "reserve_volume_identity";
+const OP_RELEASE_VOL_ID: &str = "release_volume_identity";
 
 /// Returns the SHA-256 checksum (16 hex characters) of the embedded source.
 ///
@@ -314,6 +320,8 @@ pub struct LuaS3UpdateRequest {
     pub fence: PublicationFence,
     /// Immutable volume UUID the caller expects.
     pub expected_uuid: String,
+    /// Exact serialized `FormatInfo` JSON previously read; compared atomically in Phase 1.
+    pub expected_format_info: Vec<u8>,
     /// Replacement serialized `FormatInfo` JSON.
     pub next_format_info: Vec<u8>,
     /// Optional settings revision CAS + change (trash-days update) committed with it.
@@ -331,10 +339,12 @@ pub struct LuaRegisterSession {
     pub owner: String,
     /// Client build identifier.
     pub build: String,
-    /// Capabilities as a JSON array.
+    /// Capabilities as a JSON array or object.
     pub capabilities_json: String,
     /// Lease duration in milliseconds.
     pub ttl_ms: u64,
+    /// Policy epoch expected by the caller; validated atomically against `meta.publication_epoch`.
+    pub expected_policy_epoch: u64,
 }
 
 /// Request for `sfs_renew_session` (4 KEYS).
@@ -350,6 +360,8 @@ pub struct LuaRenewSession {
     pub ttl_ms: u64,
     /// `true` fails closed on expiry or token mismatch instead of reacquiring.
     pub require_live: bool,
+    /// Policy epoch expected by the caller; validated atomically against `meta.publication_epoch` and stored session.
+    pub expected_policy_epoch: u64,
 }
 
 /// Request for `sfs_release_client_ack` (4 KEYS).
@@ -374,6 +386,9 @@ pub struct LuaPruneRequest {
     pub fencing_token: i64,
     /// Maximum batches to prune in this step (the script caps it at 64).
     pub max_batches: u32,
+    /// Maintenance capabilities declared by the acting binary, checked atomically
+    /// against `proto.requirements_json.maintain` in Phase 1.
+    pub maintain_capabilities: Vec<String>,
 }
 
 /// Which counter `sfs_reserve_counter` allocates.
@@ -445,6 +460,8 @@ pub enum LuaS3UpdateReply {
         /// `true` when the post-commit `PUBLISH` hint failed.
         notify_failed: bool,
     },
+    /// The stored `format_info` changed concurrently; nothing was written.
+    FormatInfoConflict,
     /// The stored settings revision changed concurrently; nothing was written.
     SettingsRevisionConflict {
         /// Authoritative settings to rebase the `trash_days` patch on.
@@ -457,6 +474,8 @@ pub enum LuaS3UpdateReply {
 pub struct LuaSessionReply {
     /// Fencing token now held by the session.
     pub fencing_token: i64,
+    /// Policy epoch recorded on the session by the server.
+    pub policy_epoch: u64,
     /// Server clock at the operation, in milliseconds.
     pub now_ms: i64,
     /// Lease expiry on the server clock, in milliseconds.
@@ -658,7 +677,8 @@ pub fn register_session_cmd(keys: [&str; 3], request: &LuaRegisterSession) -> Cm
         .text(&request.owner)
         .text(&request.build)
         .text(&request.capabilities_json)
-        .number(request.ttl_ms);
+        .number(request.ttl_ms)
+        .number(request.expected_policy_epoch);
     fcall(FN_REGISTER_SESSION, &keys, args)
 }
 
@@ -670,7 +690,8 @@ pub fn renew_session_cmd(keys: [&str; 4], request: &LuaRenewSession) -> Cmd {
         .text(&request.owner)
         .number(request.fencing_token)
         .number(request.ttl_ms)
-        .text(if request.require_live { "1" } else { "0" });
+        .text(if request.require_live { "1" } else { "0" })
+        .number(request.expected_policy_epoch);
     fcall(FN_RENEW_SESSION, &keys, args)
 }
 
@@ -726,12 +747,13 @@ pub fn cas_volume_settings_cmd(keys: [&str; 6], request: &LuaSettingsCasRequest)
     fcall(FN_CAS_VOLUME_SETTINGS, &keys, args)
 }
 
-/// Builds `FCALL sfs_update_s3_settings` (7 keys, always 16 ARGV).
+/// Builds `FCALL sfs_update_s3_settings` (7 keys, always 17 ARGV).
 #[must_use]
 pub fn update_s3_settings_cmd(keys: [&str; 7], request: &LuaS3UpdateRequest) -> Cmd {
     let mut args = ArgList::default();
     push_fence(&mut args, &request.fence);
     args.text(&request.expected_uuid)
+        .bytes(&request.expected_format_info)
         .bytes(&request.next_format_info);
     match &request.settings {
         Some((expected_revision, change)) => {
@@ -764,8 +786,28 @@ pub fn prune_event_log_cmd(keys: [&str; 8], request: &LuaPruneRequest) -> Cmd {
     args.number(request.maintenance_epoch)
         .text(&request.owner)
         .number(request.fencing_token)
-        .number(request.max_batches);
+        .number(request.max_batches)
+        .number(request.maintain_capabilities.len());
+    for capability in &request.maintain_capabilities {
+        args.text(capability);
+    }
     fcall(FN_PRUNE_EVENT_LOG, &keys, args)
+}
+
+/// Builds `FCALL sfs_reserve_volume_identity` (3 `{global}` keys).
+#[must_use]
+pub fn reserve_volume_identity_cmd(keys: [&str; 3], volume_id: i64, name: &str, uuid: &str) -> Cmd {
+    let mut args = ArgList::default();
+    args.number(volume_id).text(name).text(uuid);
+    fcall(FN_RESERVE_VOLUME_IDENTITY, &keys, args)
+}
+
+/// Builds `FCALL sfs_release_volume_identity` (3 `{global}` keys).
+#[must_use]
+pub fn release_volume_identity_cmd(keys: [&str; 3], volume_id: i64, name: &str, uuid: &str) -> Cmd {
+    let mut args = ArgList::default();
+    args.number(volume_id).text(name).text(uuid);
+    fcall(FN_RELEASE_VOLUME_IDENTITY, &keys, args)
 }
 
 // ---------------------------------------------------------------------------
@@ -957,11 +999,21 @@ fn mapped_refusal(
             },
         ),
         "VOLUME_UUID_MISMATCH" => malformed(operation, "volume uuid does not match"),
+        "FORMAT_INFO_NOT_FOUND" => SharedMetadataError::NotFound {
+            resource: "redis format info",
+        },
+        "VOLUME_ALREADY_EXISTS" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!("volume {} already registered", text(0)?)),
+        },
         "INVALID_ARGUMENT" => malformed(operation, &text(0)?),
         "MAINTENANCE_FENCED" => SharedMetadataError::MaintenanceFenced(match text(0)?.as_str() {
             "policy_epoch_stale" => MaintenanceFenceReason::PolicyEpochStale {
                 expected: uint(1)?,
                 found: uint(2)?,
+            },
+            "maintenance_capability_missing" => MaintenanceFenceReason::CapabilityMissing {
+                capability: text(1)?,
             },
             "gc_lock_not_held" => MaintenanceFenceReason::SchemaGuardUnavailable {
                 component: "gc_lock".to_owned(),
@@ -1086,11 +1138,12 @@ fn decode_session_reply(
     let (tag, fields) = split(value, operation)?;
     match tag.as_str() {
         "ok" => {
-            exact(&fields, 3, operation)?;
+            exact(&fields, 4, operation)?;
             Ok(LuaSessionReply {
                 fencing_token: field_i64(&fields, 0, operation)?,
-                now_ms: field_i64(&fields, 1, operation)?,
-                lease_expires_at_ms: field_i64(&fields, 2, operation)?,
+                policy_epoch: field_u64(&fields, 1, operation)?,
+                now_ms: field_i64(&fields, 2, operation)?,
+                lease_expires_at_ms: field_i64(&fields, 3, operation)?,
             })
         }
         "err" => Err(refusal(operation, &fields)),
@@ -1226,12 +1279,25 @@ pub fn decode_update_s3_reply(value: Value) -> Result<LuaS3UpdateReply, SharedMe
         "ok" => {
             exact(&fields, 3, OP_S3)?;
             let batch_version = field_i64(&fields, 0, OP_S3)?;
+            if batch_version < 0 {
+                return Err(malformed(OP_S3, "batch version cannot be negative"));
+            }
             let revision = field_u64(&fields, 1, OP_S3)?;
+            if (batch_version > 0) != (revision > 0) {
+                return Err(malformed(
+                    OP_S3,
+                    "batch version and settings revision presence disagree",
+                ));
+            }
             Ok(LuaS3UpdateReply::Applied {
                 batch_version: (batch_version > 0).then_some(batch_version),
                 settings_revision: (revision > 0).then_some(revision),
                 notify_failed: field_flag(&fields, 2, OP_S3)?,
             })
+        }
+        "err" if fields.first().and_then(text_of).as_deref() == Some("FORMAT_INFO_CONFLICT") => {
+            exact(&fields, 1, OP_S3)?;
+            Ok(LuaS3UpdateReply::FormatInfoConflict)
         }
         "err"
             if fields.first().and_then(text_of).as_deref()
@@ -1256,6 +1322,24 @@ pub fn decode_update_s3_reply(value: Value) -> Result<LuaS3UpdateReply, SharedMe
         "err" => Err(refusal(OP_S3, &fields)),
         _ => Err(malformed(OP_S3, "unknown reply tag")),
     }
+}
+
+/// Decodes `sfs_reserve_volume_identity`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_reserve_volume_identity_reply(value: Value) -> Result<(), SharedMetadataError> {
+    decode_ok_reply(value, OP_RESERVE_VOL_ID)
+}
+
+/// Decodes `sfs_release_volume_identity`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_release_volume_identity_reply(value: Value) -> Result<(), SharedMetadataError> {
+    decode_ok_reply(value, OP_RELEASE_VOL_ID)
 }
 
 /// Decodes `sfs_prune_event_log`.
@@ -1369,6 +1453,8 @@ mod tests {
             FN_CAS_VOLUME_SETTINGS,
             FN_UPDATE_S3_SETTINGS,
             FN_PRUNE_EVENT_LOG,
+            FN_RESERVE_VOLUME_IDENTITY,
+            FN_RELEASE_VOLUME_IDENTITY,
         ] {
             assert!(
                 STUDIOFS_META_V1_SOURCE.contains(&format!("function_name = '{name}'")),
@@ -1722,6 +1808,15 @@ mod tests {
                     },
                 ),
             ),
+            (
+                refusal_value(
+                    "MAINTENANCE_FENCED",
+                    &["maintenance_capability_missing", "payload_gc_v2"],
+                ),
+                SharedMetadataError::MaintenanceFenced(MaintenanceFenceReason::CapabilityMissing {
+                    capability: "payload_gc_v2".to_owned(),
+                }),
+            ),
         ];
         for (value, expected) in cases {
             assert_eq!(decode_publish_reply(value).unwrap_err(), expected);
@@ -1776,11 +1871,13 @@ mod tests {
         let session = decode_renew_session_reply(array(vec![
             bulk("ok"),
             Value::Int(2),
+            Value::Int(5),
             Value::Int(100),
             Value::Int(160),
         ]))
         .unwrap();
         assert_eq!(session.fencing_token, 2);
+        assert_eq!(session.policy_epoch, 5);
         assert_eq!(session.lease_expires_at_ms, 160);
         let slot = decode_reserve_reply(
             array(vec![bulk("ok"), Value::Int(7)]),
@@ -1822,7 +1919,32 @@ mod tests {
                 notify_failed: false,
             }
         );
+        assert_eq!(
+            decode_update_s3_reply(refusal_value("FORMAT_INFO_CONFLICT", &[])).unwrap(),
+            LuaS3UpdateReply::FormatInfoConflict
+        );
+        let negative_bv = decode_update_s3_reply(array(vec![
+            bulk("ok"),
+            Value::Int(-1),
+            Value::Int(0),
+            Value::Int(0),
+        ]))
+        .unwrap_err();
+        assert!(matches!(negative_bv, SharedMetadataError::Integrity { .. }));
+        let mismatched_presence = decode_update_s3_reply(array(vec![
+            bulk("ok"),
+            Value::Int(1),
+            Value::Int(0),
+            Value::Int(0),
+        ]))
+        .unwrap_err();
+        assert!(matches!(
+            mismatched_presence,
+            SharedMetadataError::Integrity { .. }
+        ));
         decode_validate_reply(array(vec![bulk("ok")])).unwrap();
+        decode_reserve_volume_identity_reply(array(vec![bulk("ok")])).unwrap();
+        decode_release_volume_identity_reply(array(vec![bulk("ok")])).unwrap();
     }
 
     #[test]
@@ -1852,16 +1974,22 @@ mod tests {
             &LuaS3UpdateRequest {
                 fence: fence(),
                 expected_uuid: "u".to_owned(),
+                expected_format_info: b"{\"old\":1}".to_vec(),
                 next_format_info: b"{}".to_vec(),
                 settings: None,
                 ch_meta_channel: "ch".to_owned(),
             },
         ));
-        // FCALL, name, numkeys, 7 keys, then 16 ARGV.
-        assert_eq!(s3_none.len(), 3 + 7 + 16);
-        // ARGV: 6 fence, uuid, format info, then the has-settings flag.
-        assert_eq!(s3_none[3 + 7 + 6 + 2], "0", "has_settings_update flag");
-        assert_eq!(s3_none[3 + 7 + 6 + 1], "{}", "format info JSON");
+        // FCALL, name, numkeys, 7 keys, then 17 ARGV.
+        assert_eq!(s3_none.len(), 3 + 7 + 17);
+        // ARGV: 6 fence, uuid, expected format info, next format info, then the has-settings flag.
+        assert_eq!(
+            s3_none[3 + 7 + 6 + 1],
+            "{\"old\":1}",
+            "expected format info JSON"
+        );
+        assert_eq!(s3_none[3 + 7 + 6 + 2], "{}", "next format info JSON");
+        assert_eq!(s3_none[3 + 7 + 6 + 3], "0", "has_settings_update flag");
     }
 
     #[test]
@@ -1884,11 +2012,27 @@ mod tests {
                 owner: "o".to_owned(),
                 fencing_token: 9,
                 max_batches: 64,
+                maintain_capabilities: vec!["payload_gc_v2".to_owned()],
             },
         ));
         assert_eq!(
             &prune[3..],
-            ["k", "k", "k", "k", "k", "k", "k", "k", "3", "o", "9", "64"]
+            [
+                "k",
+                "k",
+                "k",
+                "k",
+                "k",
+                "k",
+                "k",
+                "k",
+                "3",
+                "o",
+                "9",
+                "64",
+                "1",
+                "payload_gc_v2"
+            ]
         );
     }
 
