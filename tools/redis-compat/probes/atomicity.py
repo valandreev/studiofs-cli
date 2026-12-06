@@ -1034,6 +1034,10 @@ def _observe_inflight(srv, p: str) -> str:
     return wait_until(poll, 30, f"{srv.name} EVAL in flight")
 
 
+CRASH_EVENTS = (b"ev-1", b"ev-2", b"ev-3")
+CRASH_WATERMARK = 5  # no watermark exists before the call, so a complete publication leaves exactly 5
+
+
 def _crash_complete(after: dict, p: str) -> bool:
     """True when every side effect of the crashed publication is present (not partial)."""
     def val(suffix: str) -> Any:
@@ -1045,9 +1049,12 @@ def _crash_complete(after: dict, p: str) -> bool:
     trash_rcpt = dict(val("trash_receipts") or [])
     acl = dict(val("acl") or [])
     reachable = val("reachable") or []
+    events = [(e[0], e[1]) for e in (val("events") or [])]
+    expected_events = [(b"1-%d" % i, [b"p", payload]) for i, payload in enumerate(CRASH_EVENTS, start=1)]
     return (
         val("head") == b"1"
-        and len(val("events") or []) == 3
+        and events == expected_events
+        and val("watermark") == str(CRASH_WATERMARK).encode()
         and receipts.get(b"rcpt-crash") == b"1"
         and b"obj-1" in reachable and b"obj-2" in reachable
         and trash_auth.get(b"te-1") == b"1"
@@ -1069,7 +1076,7 @@ def r15e_crash(ctx, srv) -> None:
             p, "rcpt-crash", spin_ms=CRASH_SPIN_MS, objs=["obj-1", "obj-2"],
             trash=("te-1", "0", "1", "trr-1"),
             acl=[("set", "rule-a", "va"), ("del", "rule-old", "")],
-            events=[b"ev-1", b"ev-2", b"ev-3"],
+            events=list(CRASH_EVENTS), new_wm=CRASH_WATERMARK,
         )
         inflight_conn = srv.conn(timeout=120)
         inflight_conn.send(*args)

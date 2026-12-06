@@ -704,9 +704,14 @@ def _r46_kvrocks(ctx, srv) -> None:
 
 
 def _r47(ctx, srv, profile: str) -> None:
+    # everysec fsyncs about once a second (and may postpone a slow fsync), so the
+    # timeout must comfortably exceed that; 1000 ms produced a spurious [0, 0].
+    timeout_ms = 2500
     with _conn(srv) as c:
         c.call("SET", "r47:k", "v")
-        reply = c.call_raw("WAITAOF", 1, 0, 1000)
+        started = time.monotonic()
+        reply = c.call_raw("WAITAOF", 1, 0, timeout_ms)
+        waited_ms = (time.monotonic() - started) * 1000
     is_kvrocks = srv.spec.family == "kvrocks"
     if isinstance(reply, RespError):
         if is_kvrocks:
@@ -715,11 +720,13 @@ def _r47(ctx, srv, profile: str) -> None:
             status = "PASS"  # expected: WAITAOF requires AOF on
         else:
             status = "FAIL"
-        ctx.record("R4.7", srv, status, f"WAITAOF 1 0 1000 -> {_show(reply)}", reply=reply.message)
+        ctx.record("R4.7", srv, status, f"WAITAOF 1 0 {timeout_ms} -> {_show(reply)}", reply=reply.message)
         return
     numlocal = reply[0]
     status = "PASS" if (profile != "volatile" and numlocal == 1 and reply[1] == 0) else "FAIL"
-    ctx.record("R4.7", srv, status, f"WAITAOF 1 0 1000 -> {_show(reply)} (numlocal, numreplicas)", reply=reply)
+    ctx.record("R4.7", srv, status,
+               f"WAITAOF 1 0 {timeout_ms} -> {_show(reply)} (numlocal, numreplicas) after {waited_ms:.0f} ms",
+               reply=reply, waited_ms=round(waited_ms, 1))
 
 
 # --------------------------------------------------------------------------
@@ -839,6 +846,59 @@ def _rewrite_fsync_block(ctx, spec) -> None:
         )
 
 
+_R410_PUB = "local v=redis.call('INCR',KEYS[1]); redis.call('XADD',KEYS[2],v..'-1','p',ARGV[1]); return v"
+
+
+def _waitaof_gate_block(ctx, spec) -> None:
+    """R4.10 per-publication WAITAOF as the durability gate.
+
+    (a) cost: a publication alone vs the same publication pipelined with
+        WAITAOF 1 0 on the same connection, under appendfsync always;
+    (b) a runtime switch to no-appendfsync-on-rewrite yes during a background
+        rewrite: the publication is still acknowledged, and WAITAOF must report
+        numlocal = 0 instead of confirming it.
+    """
+    from statistics import median
+    from time import perf_counter
+
+    keys = ("{r410}:head", "{r410}:events")
+    with ctx.server(spec, "aof-always", extra_args=("--enable-debug-command", "yes")) as srv, srv.conn(120) as c:
+        alone, gated = [], []
+        for _ in range(300):
+            t = perf_counter()
+            c.call("EVAL", _R410_PUB, 2, *keys, "x")
+            alone.append(perf_counter() - t)
+            t = perf_counter()
+            c.pipeline([("EVAL", _R410_PUB, 2, *keys, "x"), ("WAITAOF", 1, 0, 1000)])
+            gated.append(perf_counter() - t)
+        ctx.record(
+            "R4.10-cost", srv, "INFO",
+            f"median publication {median(alone) * 1e3:.3f} ms; publication + same-connection WAITAOF 1 0 "
+            f"pipelined {median(gated) * 1e3:.3f} ms (appendfsync always, 300 each)",
+        )
+
+        c.call("DEBUG", "POPULATE", 3_000_000, "r410fill", 100)  # makes the rewrite last long enough
+        c.call("CONFIG", "SET", "no-appendfsync-on-rewrite", "yes")
+        c.call("BGREWRITEAOF")
+        wait_until(lambda: b"aof_rewrite_in_progress:1" in c.call("INFO", "persistence"), 30, "AOF rewrite running")
+        pub, during = c.pipeline([("EVAL", _R410_PUB, 2, *keys, "during-rewrite"), ("WAITAOF", 1, 0, 200)])
+        still_running = b"aof_rewrite_in_progress:1" in c.call("INFO", "persistence")
+        wait_until(lambda: b"aof_rewrite_in_progress:0" in c.call("INFO", "persistence"), 300, "AOF rewrite done")
+        after = c.pipeline([("EVAL", _R410_PUB, 2, *keys, "after-rewrite"), ("WAITAOF", 1, 0, 1000)])[1]
+        acked = isinstance(pub, int)
+        refused = isinstance(during, list) and during[0] == 0
+        if not still_running:
+            status = "LIMIT"  # the rewrite ended inside the WAITAOF window; nothing was shown
+        else:
+            status = "PASS" if acked and refused and isinstance(after, list) and after[0] >= 1 else "FAIL"
+        ctx.record(
+            "R4.10-rewrite", srv, status,
+            f"no-appendfsync-on-rewrite yes during BGREWRITEAOF: publication acknowledged={acked} (version {pub!r}), "
+            f"WAITAOF 1 0 200 -> {during!r} (rewrite still running={still_running}); after the rewrite WAITAOF -> "
+            f"{after!r}. A CONFIG check made at connect time would have accepted this acknowledgement",
+        )
+
+
 def run(ctx) -> None:
     for spec in ctx.servers:
         _block(ctx, ("R4.1", "R4.2", "R4.8"), spec, lambda: _core_block(ctx, spec))
@@ -850,5 +910,6 @@ def run(ctx) -> None:
         else:
             _block(ctx, ("R4.6",), spec, lambda: _acl_block(ctx, spec))
             _block(ctx, ("R4.9",), spec, lambda: _rewrite_fsync_block(ctx, spec))
+            _block(ctx, ("R4.10",), spec, lambda: _waitaof_gate_block(ctx, spec))
             for profile in ("aof-always", "aof-everysec", "volatile"):
                 _block(ctx, ("R4.7",), spec, lambda p=profile: _waitaof_block(ctx, spec, p))
