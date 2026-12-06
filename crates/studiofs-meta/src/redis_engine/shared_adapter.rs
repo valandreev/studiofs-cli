@@ -11,6 +11,7 @@
 #![warn(missing_docs)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::Mutex as AsyncMutex;
@@ -568,6 +569,7 @@ impl SharedEventLogPort for RedisEventLogAdapter {
                 }
             }
 
+            let maybe_dispatched = AtomicBool::new(false);
             let outcome = match publish_prepared_event_batch_reconciled(
                 self.transport.as_ref(),
                 &keys,
@@ -577,13 +579,15 @@ impl SharedEventLogPort for RedisEventLogAdapter {
                 &fingerprint,
                 self.max_reconcile_attempts,
                 &self.diagnostics,
+                &maybe_dispatched,
                 ctx,
             )
             .await
             {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    if !was_already_pending && is_definite_no_write_error(&error) {
+                    let never_sent = !maybe_dispatched.load(Ordering::Relaxed);
+                    if !was_already_pending && (never_sent || is_definite_no_write_error(&error)) {
                         let mut guard = slot_entry
                             .state
                             .lock()
@@ -1353,6 +1357,35 @@ mod tests {
             .unwrap();
         assert_eq!(resp.last_batch_version, 1);
         assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn pending_unknown_is_cleared_only_when_transport_proves_no_dispatch() {
+        let cases = [
+            (
+                RedisTransportError::NotDispatched(Box::new(RedisTransportError::Cancelled)),
+                false,
+            ),
+            (RedisTransportError::Cancelled, true),
+        ];
+        for (error, expect_pending) in cases {
+            let transport = Scripted::new(vec![Step::Fcall(FN_PUBLISH_EVENT_BATCH, Err(error))]);
+            let adapter = RedisEventLogAdapter::new(
+                Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
+                RedisKeyPrefix::default_v1(),
+            )
+            .with_max_reconcile_attempts(0);
+            adapter.bind_client_slot(1, 5, 0).unwrap();
+            adapter
+                .publish_event_batch(&sample_request(101), &ctx())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                adapter.pending_unknown_publication(1).is_some(),
+                expect_pending,
+                "only a proven pre-dispatch failure may clear pending_unknown"
+            );
+        }
     }
 
     #[tokio::test]

@@ -3110,12 +3110,15 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
             matches!(delayed_err, SharedMetadataError::Storage { .. }),
             "delayed sfs_activate_volume must be rejected with VOLUME_INIT_ABORTED, got {delayed_err:?}"
         );
-        let mut exists_meta = redis::cmd("EXISTS");
-        exists_meta.arg(&vol2_keys.meta);
+        let mut exists_init = redis::cmd("EXISTS");
+        exists_init
+            .arg(&vol2_keys.meta)
+            .arg(&vol2_keys.format_info)
+            .arg(&vol2_keys.settings);
         assert_eq!(
-            query::<i64>(pool, &exists_meta).await,
+            query::<i64>(pool, &exists_init).await,
             0,
-            "delayed activation MUST NOT create an orphaned active volume"
+            "delayed activation MUST write nothing: no meta, format_info, or settings"
         );
 
         // 3) Retry with fresh `init_token` succeeds cleanly, and even replaying the

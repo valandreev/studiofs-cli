@@ -10,10 +10,11 @@
 #![warn(missing_docs)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::events::MetaEvent;
-use crate::redis_transport::DurableWriteOutcome;
+use crate::redis_transport::{DurableWriteOutcome, RedisTransportError};
 use crate::schema::{ChunkId, PayloadRefState, SliceRecord};
 use crate::shared_metadata::error::{
     PublicationFenceReason, RedactedBackendMessage, SharedMetadataError, SharedMetadataResult,
@@ -400,7 +401,8 @@ pub async fn ensure_aof_barrier(
 }
 
 /// Publishes an already-projected `cmd` without repeating local validation or
-/// `ctx.check` before the `FCALL`. Callers must run local preflight checks
+/// `ctx.check` before the `FCALL`. Sets `maybe_dispatched` unless the transport
+/// proves the `FCALL` never left the client. Callers must run local preflight checks
 /// before calling this helper (used by `RedisEventLogAdapter` so a deadline
 /// expiring during projection cannot leave `pending_unknown` wedged before any
 /// RPC is issued).
@@ -410,10 +412,16 @@ pub(super) async fn publish_prepared_event_batch_once(
     request: &PublishEventBatchRequest,
     cmd: &redis::Cmd,
     diagnostics: &RedisDiagnosticsRecorder,
+    maybe_dispatched: &AtomicBool,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<RedisPublishOutcome> {
     let started = Instant::now();
-    let (value, write) = fcall_waitaof(transport, cmd, OP_PUBLISH, ctx).await?;
+    let result = transport.execute_fcall_waitaof(cmd, ctx).await;
+    // Only a transport-proven pre-dispatch failure leaves the flag untouched.
+    if !matches!(result, Err(RedisTransportError::NotDispatched(_))) {
+        maybe_dispatched.store(true, Ordering::Relaxed);
+    }
+    let (value, write) = result.map_err(|error| map_transport_error(OP_PUBLISH, error, ctx))?;
     let reply = decode_publish_reply(value)?;
     let durable = if reply.deduplicated {
         ensure_aof_barrier(transport, keys, Some(&request.fence), AOF_CONFIRM_TTL, ctx).await?
@@ -485,7 +493,16 @@ pub async fn publish_event_batch_once(
     ctx.check(OP_PUBLISH)?;
     let lua = build_lua_publish_request(keys, request, identity)?;
     let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
-    publish_prepared_event_batch_once(transport, keys, request, &cmd, diagnostics, ctx).await
+    publish_prepared_event_batch_once(
+        transport,
+        keys,
+        request,
+        &cmd,
+        diagnostics,
+        &AtomicBool::new(false),
+        ctx,
+    )
+    .await
 }
 
 /// Read-only check that the publication session still holds its fence.

@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use crate::redis_transport::RedisAdmission;
@@ -402,7 +403,7 @@ pub async fn reconcile_unknown_outcome(
 /// deadline checks.
 #[expect(
     clippy::too_many_arguments,
-    reason = "reconciled prepared publish requires transport, keys, request, prepared cmd, identity, fingerprint, budget, diagnostics, and call context"
+    reason = "reconciled prepared publish requires transport, keys, request, prepared cmd, identity, fingerprint, budget, diagnostics, dispatch flag, and call context"
 )]
 pub(super) async fn publish_prepared_event_batch_reconciled(
     transport: &dyn RedisCommandTransport,
@@ -413,6 +414,7 @@ pub(super) async fn publish_prepared_event_batch_reconciled(
     expected_fingerprint: &str,
     max_reconcile_attempts: usize,
     diagnostics: &RedisDiagnosticsRecorder,
+    maybe_dispatched: &AtomicBool,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<RedisPublishOutcome> {
     let started = Instant::now();
@@ -424,6 +426,7 @@ pub(super) async fn publish_prepared_event_batch_reconciled(
             request,
             cmd,
             diagnostics,
+            maybe_dispatched,
             ctx,
         )
         .await
@@ -546,6 +549,7 @@ pub async fn publish_event_batch_reconciled(
         &lua.request_fingerprint,
         max_reconcile_attempts,
         diagnostics,
+        &AtomicBool::new(false),
         ctx,
     )
     .await

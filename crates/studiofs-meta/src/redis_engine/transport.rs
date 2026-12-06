@@ -11,6 +11,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::redis_transport::{
     DurableWriteOutcome, RedisAdmission, RedisPool, RedisTransportError, RedisTransportResult,
@@ -79,25 +80,31 @@ async fn bound_transport_call<T, F>(
 where
     F: Future<Output = RedisTransportResult<T>>,
 {
+    let deadline = || RedisTransportError::Unavailable {
+        endpoint: endpoint.to_owned(),
+        detail: RedactedBackendMessage::new("operation deadline elapsed"),
+    };
+    let not_dispatched = |error| RedisTransportError::NotDispatched(Box::new(error));
     if ctx.is_cancelled() {
-        return Err(RedisTransportError::Cancelled);
+        return Err(not_dispatched(RedisTransportError::Cancelled));
     }
     let Some(remaining) = ctx.remaining() else {
-        return Err(RedisTransportError::Unavailable {
-            endpoint: endpoint.to_owned(),
-            detail: RedactedBackendMessage::new("operation deadline elapsed"),
-        });
+        return Err(not_dispatched(deadline()));
     };
-    tokio::select! {
+    // Set on the first poll of `fut`; until then nothing can reach the server.
+    let polled = AtomicBool::new(false);
+    let tracked = async {
+        polled.store(true, Ordering::Relaxed);
+        fut.await
+    };
+    let result = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => Err(RedisTransportError::Cancelled),
-        res = tokio::time::timeout(remaining, fut) => match res {
-            Ok(inner) => inner,
-            Err(_) => Err(RedisTransportError::Unavailable {
-                endpoint: endpoint.to_owned(),
-                detail: RedactedBackendMessage::new("operation deadline elapsed"),
-            }),
-        }
+        res = tokio::time::timeout(remaining, tracked) => res.unwrap_or_else(|_| Err(deadline())),
+    };
+    match result {
+        Err(error) if !polled.load(Ordering::Relaxed) => Err(not_dispatched(error)),
+        other => other,
     }
 }
 
@@ -252,6 +259,7 @@ pub fn map_transport_error(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataError {
     match error {
+        RedisTransportError::NotDispatched(inner) => map_transport_error(operation, *inner, ctx),
         RedisTransportError::Cancelled => SharedMetadataError::Cancelled {
             operation,
             cause: ctx.cancel_cause,
@@ -286,5 +294,45 @@ pub fn map_transport_error(
         RedisTransportError::Server { detail, .. } => {
             SharedMetadataError::Storage { operation, detail }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn bound_call_marks_pre_dispatch_failures_and_only_those() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let ctx = RemoteCallContext::with_timeout(Duration::from_secs(5), cancel);
+        let err = bound_transport_call("e", &ctx, async { Ok::<(), _>(()) })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RedisTransportError::NotDispatched(Box::new(RedisTransportError::Cancelled))
+        );
+
+        let expired = RemoteCallContext::with_timeout(Duration::ZERO, CancellationToken::new());
+        let err = bound_transport_call("e", &expired, async { Ok::<(), _>(()) })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RedisTransportError::NotDispatched(_)));
+        assert!(err.is_retryable());
+
+        // A failure after the future started is not marked.
+        let live =
+            RemoteCallContext::with_timeout(Duration::from_secs(5), CancellationToken::new());
+        let err = bound_transport_call("e", &live, async {
+            Err::<(), _>(RedisTransportError::Cancelled)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err, RedisTransportError::Cancelled);
     }
 }

@@ -368,38 +368,6 @@ pub async fn install_layout_and_library(
     Ok(())
 }
 
-/// Probes `{global}` indexes to confirm whether `(volume_id, name, uuid)` is
-/// already registered identically after an unknown `sfs_reserve_volume_identity` outcome.
-async fn probe_global_identity_reserved(
-    transport: &dyn RedisCommandTransport,
-    globals: &GlobalKeys,
-    volume_id: i64,
-    format_info: &FormatInfo,
-    ctx: &RemoteCallContext,
-) -> SharedMetadataResult<bool> {
-    let expected_id = volume_id.to_string();
-    let mut name_cmd = redis::cmd("HGET");
-    name_cmd.arg(&globals.vol_names).arg(&format_info.name);
-    let name_match = bytes_of(&query(transport, &name_cmd, OP_INIT_VOLUME, ctx).await?).as_deref()
-        == Some(expected_id.as_bytes());
-    if !name_match {
-        return Ok(false);
-    }
-
-    let mut uuid_cmd = redis::cmd("HGET");
-    uuid_cmd.arg(&globals.vol_uuids).arg(&format_info.uuid);
-    let uuid_match = bytes_of(&query(transport, &uuid_cmd, OP_INIT_VOLUME, ctx).await?).as_deref()
-        == Some(expected_id.as_bytes());
-    if !uuid_match {
-        return Ok(false);
-    }
-
-    let mut member_cmd = redis::cmd("SISMEMBER");
-    member_cmd.arg(&globals.vols).arg(volume_id);
-    let is_member: i64 = query_typed(transport, &member_cmd, OP_INIT_VOLUME, ctx).await?;
-    Ok(is_member == 1)
-}
-
 /// Releases the `{global}` volume identity reservation best-effort.
 ///
 /// Must ONLY be called when activation cannot occur: either after a definite
@@ -431,11 +399,13 @@ async fn release_global_identity(
 ///
 /// 1. Refuses an existing `meta` hash and validates serialization locally.
 /// 2. Atomically reserves `(volume_id, name, uuid)` in `{global}` via
-///    `sfs_reserve_volume_identity`.
+///    `sfs_reserve_volume_identity`. An unknown outcome is not resumed: it
+///    returns `RepairRequired`, so only the attempt that won the reservation
+///    ever stages under it.
 /// 3. Atomically stages `format_info` + `settings` with a unique per-attempt
 ///    `init_token` via `sfs_stage_volume_init`. On a definite Phase-1 refusal
-///    (zero writes), `{global}` is released. On an unknown outcome (`Unavailable`
-///    / `Cancelled`) the attempt's token is fenced with `sfs_abort_volume_init`:
+///    (zero writes), `{global}` is released. On an unknown outcome (`Unavailable`,
+///    `Cancelled`, `DeadlineExceeded`) the attempt's token is fenced with `sfs_abort_volume_init`:
 ///    a committed stage is rolled back and `{global}` released; otherwise
 ///    `{global}` stays reserved until [`recover_volume_init`].
 /// 4. Atomically activates `meta=active` and clears `init_token` via
@@ -483,30 +453,25 @@ pub async fn initialize_volume(
         .map_err(|_| storage(OP_INIT_VOLUME, "settings serialization failed"))?;
 
     // Atomically check and reserve (volume_id, name, uuid) in the {global} slot.
-    // On an unknown transport outcome (`Unavailable`), probe `{global}` so a
-    // committed reservation whose reply dropped is reconciled instead of wedging
-    // subsequent retries.
+    // An unknown outcome is never resumed here: only the call that saw the
+    // reservation succeed may stage under it, so no competing attempt can
+    // activate after this call releases it. `recover_volume_init` resolves it.
     let reserve_cmd = reserve_volume_identity_cmd(
         globals.volume_identity_keys(),
         volume_id,
         &format_info.name,
         &format_info.uuid,
     );
-    let reserved_fresh = match execute_fcall(transport, &reserve_cmd, OP_INIT_VOLUME, ctx)
+    match execute_fcall(transport, &reserve_cmd, OP_INIT_VOLUME, ctx)
         .await
         .and_then(decode_reserve_volume_identity_reply)
     {
-        Ok(()) => true,
-        Err(error) if matches!(error, SharedMetadataError::Unavailable { .. }) => {
-            match probe_global_identity_reserved(transport, &globals, volume_id, format_info, ctx)
-                .await
-            {
-                Ok(true) => false,
-                Ok(false) | Err(_) => return Err(error),
-            }
+        Ok(()) => {}
+        Err(error) if is_unknown_init_outcome(&error) => {
+            return Err(init_recovery_required(volume_id));
         }
         Err(error) => return Err(error),
-    };
+    }
 
     let init_token = Uuid::new_v4().to_string();
     let stage_cmd = stage_volume_init_cmd(
@@ -523,40 +488,24 @@ pub async fn initialize_volume(
         .and_then(decode_stage_volume_init_reply)
     {
         Ok(now_ms) => now_ms,
-        Err(error)
-            if matches!(
-                error,
-                SharedMetadataError::Unavailable { .. } | SharedMetadataError::Cancelled { .. }
-            ) =>
-        {
-            // Unknown staging outcome: a committed stage is fenced and rolled back
-            // in place; otherwise the caller gets the token for `recover_volume_init`.
-            if reserved_fresh {
-                match resolve_volume_init(
-                    transport,
-                    &keys,
-                    volume_id,
-                    format_info,
-                    &init_token,
-                    ctx,
-                )
+        Err(error) if is_unknown_init_outcome(&error) => {
+            // A committed stage is fenced and rolled back in place; a stage that
+            // may still land keeps the reservation for `recover_volume_init`.
+            match resolve_volume_init(transport, &keys, volume_id, format_info, &init_token, ctx)
                 .await
-                {
-                    Ok(InitResolution::Active) => return Ok(keys),
-                    Ok(InitResolution::Aborted) => {
-                        release_global_identity(transport, &globals, volume_id, format_info, ctx)
-                            .await;
-                        return Err(error);
-                    }
-                    Ok(InitResolution::Unstaged) | Err(_) => {}
+            {
+                Ok(InitResolution::Active) => return Ok(keys),
+                Ok(InitResolution::Aborted) => {
+                    release_global_identity(transport, &globals, volume_id, format_info, ctx).await;
+                    return Err(error);
+                }
+                Ok(InitResolution::Unstaged) | Err(_) => {
+                    return Err(init_recovery_required(volume_id));
                 }
             }
-            return Err(init_recovery_required(volume_id));
         }
         Err(error) => {
-            if reserved_fresh {
-                release_global_identity(transport, &globals, volume_id, format_info, ctx).await;
-            }
+            release_global_identity(transport, &globals, volume_id, format_info, ctx).await;
             return Err(error);
         }
     };
@@ -658,6 +607,16 @@ async fn resolve_volume_init(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Transport outcomes after which an init `FCALL` may or may not have run.
+const fn is_unknown_init_outcome(error: &SharedMetadataError) -> bool {
+    matches!(
+        error,
+        SharedMetadataError::Unavailable { .. }
+            | SharedMetadataError::Cancelled { .. }
+            | SharedMetadataError::DeadlineExceeded { .. }
+    )
 }
 
 /// Error for an initialization whose outcome is unknown and whose `{global}`
@@ -1430,30 +1389,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initialize_volume_reconciles_unknown_identity_reservation_when_committed() {
+    async fn initialize_volume_never_stages_under_unknown_identity_reservation() {
         let transport = RecordingTransport::new_results(vec![
             Ok(Value::Int(0)),  // EXISTS meta
-            Err(unavailable()), // sfs_reserve_volume_identity (lost reply after commit)
-            Ok(bulk("7")),      // HGET vol:names
-            Ok(bulk("7")),      // HGET vol:uuids
-            Ok(Value::Int(1)),  // SISMEMBER vols
-            Ok(Value::Array(vec![
-                bulk("ok"),
-                Value::Int(1_700_000_000_000),
-            ])), // sfs_stage_volume_init
-            Ok(Value::Array(vec![bulk("ok")])), // sfs_activate_volume
+            Err(unavailable()), // sfs_reserve_volume_identity (reply lost)
         ]);
-        let keys = initialize_volume(
-            &transport,
-            &RedisKeyPrefix::default_v1(),
-            7,
-            &format_info(),
-            &VolumeSettings::default(),
-            &ctx(),
-        )
-        .await
-        .expect("reconciled identity reservation must complete initialization");
-        assert_eq!(keys.meta, "sfs:v1:{v:7}:meta");
+        let err = init_volume_7(&transport).await.unwrap_err();
+        assert!(matches!(err, SharedMetadataError::RepairRequired { .. }));
+        assert_eq!(
+            transport.commands().len(),
+            2,
+            "an unconfirmed reservation must not be resumed, staged, or released"
+        );
     }
 
     #[tokio::test]
