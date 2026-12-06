@@ -143,7 +143,12 @@ avoiding `EVALSHA` `NOSCRIPT` churn after restarts; SFS-1040 `R1.7d`):
   AOF ordering confirms the earlier publication is on disk. After any
   reconnect, a client MUST verify durable proof in `client:ack` / `receipts`
   (republishing only when `client:ack` proves `last_acked_slot_seq == target - 1`,
-  and never auto-republishing if proof is absent or ambiguous).
+  and never auto-republishing if proof is absent or ambiguous). Because
+  `client_slot` is persisted locally across sessions, `client:ack` is never
+  reclaimed by time or session expiry: only the owner's explicit
+  `sfs_release_client_ack` (after confirming its final `slot_seq`) removes a
+  field, and operator retirement leaves a `"retired"` tombstone that sends
+  the client into quarantine-and-rebootstrap recovery instead of a replay.
 - **Server `TIME` for all leases; never key TTL for correctness.** All lease
   expirations compare against `redis.call('TIME')`. Redis key `EXPIRE`/
   `PEXPIRE` is never used as a fencing or durability mechanism.
