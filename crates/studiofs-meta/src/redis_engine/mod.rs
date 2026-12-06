@@ -31,6 +31,8 @@ pub mod publish;
 pub mod reconcile;
 /// Bounded ordered replay planner and head-state reader.
 pub mod replay;
+/// `SharedSessionPort` for the Redis backend: leases, listing, bounded pruning (SFS-1045 WU3).
+pub mod sessions;
 /// VolumeSettings (tags 19–21), `umeta` S3 settings, and retained authority.
 pub mod settings;
 /// Backend-neutral shared metadata port adapter (`RedisEventLogAdapter`).

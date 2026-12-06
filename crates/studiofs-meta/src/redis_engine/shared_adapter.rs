@@ -84,7 +84,7 @@ struct VolumeSlotState {
 /// on the server (pre-flight validation or Lua Phase-1 refusal). Any transport,
 /// timeout, cancellation, or malformed-reply error may have left an unknown
 /// outcome and therefore returns `false`.
-const fn is_definite_no_write_error(error: &SharedMetadataError) -> bool {
+pub(super) const fn is_definite_no_write_error(error: &SharedMetadataError) -> bool {
     matches!(
         error,
         SharedMetadataError::PublicationFenced(_)

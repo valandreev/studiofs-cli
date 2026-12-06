@@ -84,7 +84,8 @@ use studiofs_meta::shared_metadata::error::{
 };
 use studiofs_meta::shared_metadata::ports::{
     SharedAllocatorPort, SharedCheckpointPort, SharedEventLogPort, SharedFileLockPort,
-    SharedJanitorLockPort, SharedRetainedAuthorityPort, SharedVolumeSettingsPort,
+    SharedJanitorLockPort, SharedRetainedAuthorityPort, SharedSessionPort,
+    SharedVolumeSettingsPort,
 };
 use studiofs_meta::shared_metadata::types::{
     CheckpointPublishRequest, CheckpointPublishResponse, CompatibleCheckpointQuery, EncodedEvent,
@@ -5614,4 +5615,331 @@ async fn maintenance_probe_reports_janitor_and_index_reasons_on_live_redis() {
         return;
     };
     run_live(server.url(), maintenance_probe_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// SharedSessionPort (SFS-1045 WU3): leases, listing, bounded pruning
+// ---------------------------------------------------------------------------
+
+fn session_request(owner: &str, ttl: Duration) -> SessionRegistrationRequest {
+    SessionRegistrationRequest {
+        volume_id: VOLUME_ID,
+        session_id: Uuid::new_v4(),
+        owner: owner.to_owned(),
+        build: "sfs-t1045-live".to_owned(),
+        capabilities: SessionCapabilities {
+            volume_format_min: SHARED_VOLUME_FORMAT.current,
+            volume_format_max: SHARED_VOLUME_FORMAT.current,
+            write_requirement_max: SHARED_WRITE_REQUIREMENT.current,
+            read: Vec::new(),
+            write: Vec::new(),
+            maintain: Vec::new(),
+        },
+        policy_epoch: 0,
+        ttl,
+    }
+}
+
+/// `(active, fencing_token)` of a listed session, or `None` when absent.
+async fn listed_state(adapter: &RedisEventLogAdapter, id: Uuid) -> Option<(bool, i64)> {
+    adapter
+        .list_sessions(VOLUME_ID, &ctx())
+        .await
+        .expect("session listing succeeds")
+        .into_iter()
+        .find(|session| session.session_id == id)
+        .map(|session| (session.active, session.fencing_token))
+}
+
+fn assert_lease_lost<T: std::fmt::Debug>(result: Result<T, SharedMetadataError>, what: &str) {
+    let error = result.expect_err(what);
+    assert!(
+        matches!(
+            error,
+            SharedMetadataError::LeaseLost {
+                lease_kind: "client_session",
+                ..
+            }
+        ),
+        "{what}: {error:?}"
+    );
+}
+
+/// Polls observable state until `check` yields a value, bounded by a deadline.
+/// The loop waits on the server state; it is not a fixed sleep treated as proof.
+async fn poll_until<T, F, Fut>(what: &str, mut check: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(value) = check().await {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn session_port_round_trip(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let adapter = vol.adapter();
+    let request = session_request("port-owner", Duration::from_secs(600));
+    let id = request.session_id;
+    let lease = adapter
+        .register_session(&request, &ctx())
+        .await
+        .expect("session registers through the port");
+    assert_eq!(lease.fencing_token, 1);
+    assert_eq!(listed_state(&adapter, id).await, Some((true, 1)));
+
+    let renewed = adapter
+        .renew_session(VOLUME_ID, &lease, 0, Duration::from_secs(600), &ctx())
+        .await
+        .expect("live lease renews");
+    assert_eq!(renewed.fencing_token, 1, "a live renewal keeps its token");
+    assert!(renewed.expires_at >= lease.expires_at);
+
+    let mut forged_token = renewed.clone();
+    forged_token.fencing_token = 99;
+    assert_lease_lost(
+        adapter
+            .renew_session(
+                VOLUME_ID,
+                &forged_token,
+                0,
+                Duration::from_secs(600),
+                &ctx(),
+            )
+            .await,
+        "renew with a foreign fencing token",
+    );
+    let mut foreign_owner = renewed.clone();
+    foreign_owner.owner = "intruder".to_owned();
+    assert_lease_lost(
+        adapter
+            .renew_session(
+                VOLUME_ID,
+                &foreign_owner,
+                0,
+                Duration::from_secs(600),
+                &ctx(),
+            )
+            .await,
+        "renew by a foreign owner",
+    );
+
+    adapter
+        .close_session(VOLUME_ID, id, "port-owner", &ctx())
+        .await
+        .expect("session closes");
+    assert_eq!(
+        listed_state(&adapter, id).await,
+        Some((false, 2)),
+        "close marks inactive and advances the fencing token"
+    );
+    assert_lease_lost(
+        adapter
+            .renew_session(VOLUME_ID, &renewed, 0, Duration::from_secs(600), &ctx())
+            .await,
+        "renew after close",
+    );
+    adapter
+        .close_session(VOLUME_ID, id, "port-owner", &ctx())
+        .await
+        .expect("a second close is idempotent");
+    assert_eq!(listed_state(&adapter, id).await, Some((false, 2)));
+}
+
+async fn session_port_expired_lease_reacquires_and_fences_stale_token_scenario(
+    vol: Arc<LiveVolume>,
+) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let adapter = vol.adapter();
+    let request = session_request("expiry-owner", Duration::from_millis(300));
+    let id = request.session_id;
+    let lease = adapter
+        .register_session(&request, &ctx())
+        .await
+        .expect("session registers with a short lease");
+    // The record keeps its active flag, but the server clock now marks it inactive.
+    poll_until("the short lease to lapse on the server clock", || async {
+        (listed_state(&adapter, id).await == Some((false, 1))).then_some(())
+    })
+    .await;
+
+    let reacquired = adapter
+        .renew_session(VOLUME_ID, &lease, 0, Duration::from_secs(600), &ctx())
+        .await
+        .expect("an expired lease reacquires per the port contract");
+    assert_eq!(reacquired.fencing_token, 2, "reacquire advances the token");
+    assert_eq!(listed_state(&adapter, id).await, Some((true, 2)));
+    assert_lease_lost(
+        adapter
+            .renew_session(VOLUME_ID, &lease, 0, Duration::from_secs(600), &ctx())
+            .await,
+        "the pre-expiry token after reacquire",
+    );
+}
+
+async fn session_port_prune_is_bounded_and_leaves_client_ack_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let adapter = vol.adapter();
+    // A slot acknowledgement that session retention must never touch.
+    hset(vol.pool.as_ref(), &vol.keys.client_ack, &[("7", "5:1:1:1")]).await;
+
+    let mut closed = Vec::new();
+    for owner in ["prune-a", "prune-b"] {
+        let request = session_request(owner, Duration::from_secs(600));
+        let id = request.session_id;
+        adapter
+            .register_session(&request, &ctx())
+            .await
+            .expect("session registers");
+        adapter
+            .close_session(VOLUME_ID, id, owner, &ctx())
+            .await
+            .expect("session closes");
+        closed.push(id);
+    }
+    let live_request = session_request("prune-live", Duration::from_secs(600));
+    let live_id = live_request.session_id;
+    adapter
+        .register_session(&live_request, &ctx())
+        .await
+        .expect("live session registers");
+
+    let retained = adapter
+        .prune_expired_sessions(VOLUME_ID, Duration::from_secs(600), 128, &ctx())
+        .await
+        .expect("prune runs");
+    assert_eq!(retained, 0, "freshly closed sessions are inside retention");
+
+    let adapter_ref = &adapter;
+    for expected in 1..=2_u64 {
+        let pruned = poll_until(
+            "a closed session to pass zero retention",
+            move || async move {
+                let deleted = adapter_ref
+                    .prune_expired_sessions(VOLUME_ID, Duration::ZERO, 1, &ctx())
+                    .await
+                    .expect("prune runs");
+                (deleted > 0).then_some(deleted)
+            },
+        )
+        .await;
+        assert_eq!(
+            pruned, 1,
+            "round {expected}: a bound of one deletes one record"
+        );
+    }
+    assert_eq!(
+        adapter
+            .prune_expired_sessions(VOLUME_ID, Duration::ZERO, 1, &ctx())
+            .await
+            .expect("prune runs"),
+        0,
+        "the live lease is never pruned"
+    );
+
+    let listed: Vec<Uuid> = adapter
+        .list_sessions(VOLUME_ID, &ctx())
+        .await
+        .expect("listing succeeds")
+        .into_iter()
+        .map(|session| session.session_id)
+        .collect();
+    assert_eq!(listed, vec![live_id], "only the live session remains");
+    assert!(closed.iter().all(|id| !listed.contains(id)));
+    assert_eq!(
+        hget(vol.pool.as_ref(), &vol.keys.client_ack, "7")
+            .await
+            .as_deref(),
+        Some("5:1:1:1"),
+        "session pruning never touches client:ack"
+    );
+}
+
+async fn session_port_listing_refuses_tables_above_the_bound_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let adapter = vol.adapter();
+    let fields: Vec<(String, String)> = (0..257)
+        .map(|_| (Uuid::new_v4().to_string(), "{}".to_owned()))
+        .collect();
+    let refs: Vec<(&str, &str)> = fields
+        .iter()
+        .map(|(field, value)| (field.as_str(), value.as_str()))
+        .collect();
+    hset(vol.pool.as_ref(), &vol.keys.sess_data, &refs).await;
+    let error = adapter
+        .list_sessions(VOLUME_ID, &ctx())
+        .await
+        .expect_err("a table above the listing bound is refused");
+    assert!(
+        matches!(
+            error,
+            SharedMetadataError::Storage {
+                operation: "list_sessions",
+                ..
+            }
+        ) && error.to_string().contains("holds 257 records"),
+        "expected the SESSION_LIMIT refusal, got {error:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn session_port_round_trip_fences_renew_and_close() {
+    let Some(server) =
+        DisposableRedisServer::start("session_port_round_trip_fences_renew_and_close")
+    else {
+        return;
+    };
+    run_live(server.url(), session_port_round_trip).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn session_port_expired_lease_reacquires_and_fences_stale_token() {
+    let Some(server) = DisposableRedisServer::start(
+        "session_port_expired_lease_reacquires_and_fences_stale_token",
+    ) else {
+        return;
+    };
+    run_live(
+        server.url(),
+        session_port_expired_lease_reacquires_and_fences_stale_token_scenario,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn session_port_prune_is_bounded_and_leaves_client_ack() {
+    let Some(server) =
+        DisposableRedisServer::start("session_port_prune_is_bounded_and_leaves_client_ack")
+    else {
+        return;
+    };
+    run_live(
+        server.url(),
+        session_port_prune_is_bounded_and_leaves_client_ack_scenario,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn session_port_listing_refuses_tables_above_the_bound() {
+    let Some(server) =
+        DisposableRedisServer::start("session_port_listing_refuses_tables_above_the_bound")
+    else {
+        return;
+    };
+    run_live(
+        server.url(),
+        session_port_listing_refuses_tables_above_the_bound_scenario,
+    )
+    .await;
 }

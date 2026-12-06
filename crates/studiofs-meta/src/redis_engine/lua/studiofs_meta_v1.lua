@@ -1139,9 +1139,14 @@ local function renew_session_validate(keys, args)
   end
   local now = now_ms()
   local expired = (tonumber(s.lease_expires_at_ms) or 0) <= now
+  -- The caller's fencing token must match in both modes: a stale holder never
+  -- renews, even when the stored lease is still live.
+  if stored_token ~= token then
+    throw('SESSION_FENCE_LOST')
+  end
   local new_token = stored_token
   if live == '1' then
-    if expired or stored_token ~= token then
+    if expired then
       throw('SESSION_FENCE_LOST')
     end
   elseif expired then
@@ -3226,4 +3231,91 @@ redis.register_function{
   function_name = 'sfs_maintenance_activity',
   callback = guarded(maintenance_activity_validate),
   flags = { 'no-writes' },
+}
+
+-- ===== SFS-1045 WU3: session port =====
+-- Read-only listing and bounded pruning for SharedSessionPort. Every expiry
+-- decision uses server TIME (now_ms). The listing returns raw session records
+-- plus the server clock, so the Rust side never compares against a local clock.
+-- Pruning touches only meta, sess:data and sess:exp: client:ack is never a key
+-- of this function, so slot acknowledgements survive session retention.
+
+local MAX_LISTED_SESSIONS = 256
+local MAX_PRUNE_SESSIONS = 128
+
+local function list_sessions_validate(keys, args)
+  need_keys(keys, 2)
+  finish(cursor(args))
+  meta_view(keys[1])
+  expect_type('sess:data', keys[2], 'hash')
+  local now = now_ms()
+  local count = redis.call('HLEN', keys[2])
+  if count > MAX_LISTED_SESSIONS then
+    throw('SESSION_LIMIT', num(count), num(MAX_LISTED_SESSIONS))
+  end
+  local fields = redis.call('HGETALL', keys[2])
+  local reply = { 'ok', num(now), num(count) }
+  for i = 1, #fields, 2 do
+    reply[#reply + 1] = fields[i]
+    reply[#reply + 1] = fields[i + 1]
+  end
+  return reply, nil
+end
+
+local function prune_sessions_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local retention = need_uint(take(c), 'retention_ms')
+  local max_sessions = need_uint(take(c), 'max_sessions')
+  finish(c)
+  if max_sessions < 1 or max_sessions > MAX_PRUNE_SESSIONS then
+    bad('max_sessions')
+  end
+  meta_view(keys[1])
+  expect_type('sess:data', keys[2], 'hash')
+  expect_type('sess:exp', keys[3], 'zset')
+  local now = now_ms()
+  local cutoff = now - retention
+  local doomed = {}
+  local orphans = {}
+  if cutoff > 0 then
+    -- Score is lease_expires_at_ms. Eligible means expired strictly before
+    -- now - retention, whether closed (inactive) or lapsed (still flagged).
+    local r = redis.call('ZRANGEBYSCORE', keys[3], '-inf', '(' .. num(cutoff),
+      'WITHSCORES', 'LIMIT', 0, max_sessions)
+    for i = 1, #r, 2 do
+      local sid = r[i]
+      local score = tonumber(r[i + 1])
+      local raw = redis.call('HGET', keys[2], sid)
+      if raw == false then
+        orphans[#orphans + 1] = sid
+      else
+        local s = decode_doc(raw)
+        if s == nil or tonumber(s.lease_expires_at_ms) ~= score then
+          bad('session index mismatch')
+        end
+        doomed[#doomed + 1] = sid
+      end
+    end
+  end
+  return nil, function()
+    for _, sid in ipairs(orphans) do
+      redis.call('ZREM', keys[3], sid)
+    end
+    for _, sid in ipairs(doomed) do
+      redis.call('HDEL', keys[2], sid)
+      redis.call('ZREM', keys[3], sid)
+    end
+    return { 'ok', #doomed }
+  end
+end
+
+redis.register_function{
+  function_name = 'sfs_list_sessions',
+  callback = guarded(list_sessions_validate),
+  flags = { 'no-writes' },
+}
+redis.register_function{
+  function_name = 'sfs_prune_expired_sessions',
+  callback = guarded(prune_sessions_validate),
 }

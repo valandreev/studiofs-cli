@@ -19,7 +19,7 @@ You can see it working by running the live Redis tests listed under Validation. 
 - [x] (2026-12-06) Read SFS-1045, its comment, the Redis protocol document §3.2 C/G/H and §4.6, the pure lease policy in `shared_metadata/coordination/{leases,file_locks}.rs`, the in-memory reference adapter, and the PostgreSQL cutover maintenance checks.
 - [x] (2026-12-06) WU1 file-lock leases: Lua `sfs_read/acquire/renew/release_file_lock` and `sfs_prune_expired_locks` in `redis_engine/lua/studiofs_meta_v1.lua`, `redis_engine/file_locks.rs` (builders, strict decoders, ambiguity reconciliation, `SharedFileLockPort` impl), keyspace `locks:floor`, 6 live scenarios, unit tests, protocol doc §3.2 H, §4.6, §6.2.
 - [x] (2026-12-06T19:37Z) WU2 generic fenced lease + Janitor lock: Lua section `SFS-1045 WU2` (`fenced_lease_*` helpers, `sfs_janitor_lock_{acquire,renew,release,validate,read}`) and `redis_engine/janitor_lock.rs` (builders, strict decoders, `SharedJanitorLockPort`, ambiguous-outcome reconciliation, barrier-confirmed grants). Evidence: `cargo test -p studiofs-meta --features redis --lib redis_engine`: 232 passed, 0 failed (15 janitor unit tests); `--test redis_event_log_live -- --ignored janitor`: 3 passed, 0 failed (Docker `redis:8.0.3`).
-- [ ] WU3 `SharedSessionPort` for `RedisEventLogAdapter` + `sfs_prune_expired_sessions`.
+- [x] (2026-12-06T19:40Z) WU3 `SharedSessionPort` for `RedisEventLogAdapter` + `sfs_prune_expired_sessions` (`sfs_list_sessions`, bounded prune, ambiguous-outcome reconciliation, unit + live tests).
 - [x] (2026-12-06T19:37Z) WU4 maintenance-activity probe: `snap:cleanup:lease_exp` and `gc:uploads:lease_exp` in `keyspace.rs` (teardown lists updated), Lua `maintenance_activity` helper and read-only `sfs_maintenance_activity`, `redis_engine/maintenance_probe.rs` (`RedisMaintenanceActivity`, `require_no_maintenance` → `ProtocolRejection::MaintenanceInProgress`, `RedisEventLogAdapter::maintenance_activity`). Evidence: lib `redis_engine` 232 passed; `--ignored maintenance`: 1 passed, 0 failed (idle, janitor, snapshot cleanup, object deletion, expired members, reason precedence).
 - [ ] WU5 documentation: lease inventory with durable/ephemeral choices, time model, ambiguous outcomes.
 - [ ] Integration, adversarial review, final validation.
@@ -38,6 +38,9 @@ You can see it working by running the live Redis tests listed under Validation. 
   Evidence: Added `sfs_janitor_lock_read` (read-only, returns `none now` or `ok owner token expires now`) so liveness is judged by server `TIME`, not a client clock.
 - Observation: The Lua number limit (`uint()` below 2^53) caps the fencing token below the reference `i64::MAX`.
   Evidence: `FENCED_LEASE_MAX_TOKEN = COUNTER_LIMIT - 1` in the Lua library; see the Decision Log.
+- WU3 contract mismatch: `sfs_renew_session` checked the caller's fencing token only when `require_live` was set. The port calls it with `require_live = false`, so a live lease with a stale token renewed, which the port contract forbids. The token is now checked in both modes; the expiry-reacquire path (`token + 1`) is unchanged, and the bootstrap callers that pass `require_live = true` see no difference. PostgreSQL's renew already matches (`WHERE fencing_token = $4`).
+- WU3 port close semantics: `sfs_close_session` refuses (`SESSION_FENCE_LOST`) for an absent or foreign session. The in-memory and PostgreSQL adapters treat that as a no-op, so the port maps the refusal to `Ok(())`.
+- WU3 live-test false positive: the first draft of the listing refusal test matched `Storage { operation: "list_sessions" }`, and the Redis error "Function not found" (library not installed) also maps to that variant, so the test passed for the wrong reason. The test now also checks the `SESSION_LIMIT` detail text, and every live scenario creates its volume before use.
 
 ## Decision Log
 
@@ -95,6 +98,22 @@ You can see it working by running the live Redis tests listed under Validation. 
 - Decision: `sfs_execute_feature_cutover` (SFS-1048) must call `maintenance_activity` inside its own script whenever maintain requirements change.
   Rationale: The check and the policy write must be atomic, as in `apply_locked_volume_protocol_update`.
   Date/Author: 2026-12-06T19:37Z / agent.
+- Decision (WU3): `SharedSessionPort::renew_session` calls `sfs_renew_session` with `require_live = false`. An expired lease reacquires with `fencing_token + 1`. A closed record, or a token or owner mismatch, fails closed as `LeaseLost { lease_kind: "client_session" }`.
+  Rationale: Matches the port doc comment, the in-memory adapter, and PostgreSQL. `require_live = true` stays for callers that must not reacquire.
+  Date/Author: 2026-12-06 / agent.
+- Decision (WU3): Ambiguous outcomes reconcile by re-reading the record, and the script is never re-sent. Renew is "applied" when the record still belongs to the caller, is live on the server clock, carries the held token or `token + 1`, has the requested policy epoch, and expires no earlier than the lease the caller already holds. The client cannot know the server's requested expiry, and clocks are never compared across hosts. The returned lease is the stored truth.
+  Rationale: A lost renewal leaves the old, still-live expiry, which is safe to report as is. A renewal that applied always moves the expiry forward when the TTL is constant.
+  Date/Author: 2026-12-06 / agent.
+- Decision (WU3): Listing refuses above 256 records (`MAX_LISTED_SESSIONS`), typed as `Storage`. Pruning deletes at most 128 per call (`MAX_PRUNE_SESSIONS`); the port clamps a larger request and returns `Ok(0)` with no I/O for zero.
+  Rationale: Sessions per volume are bounded by client slots, and every script call has a fixed upper bound on work and reply size.
+  Date/Author: 2026-12-06 / agent.
+- Decision (WU3): Pruning eligibility is `lease_expires_at_ms < now - retention`, for closed and lapsed records alike. It touches only `meta`, `sess:data` and `sess:exp`, never `client:ack`. An index member with no record is removed without being counted. A record whose lease disagrees with its score refuses the whole call.
+  Rationale: The score is the lease expiry, so the ZSET range is the eligibility scan. Refusing on corruption is safer than deleting a record the index describes wrongly.
+  Date/Author: 2026-12-06 / agent.
+- Decision (WU3): `ClientSession.active` = stored `active` flag && `lease_expires_at_ms > server now`, computed from the listing's `TIME` reading.
+  Rationale: Matches the PostgreSQL listing (`lease_expires_at > observed.as_of`) and never consults a client clock.
+  Date/Author: 2026-12-06 / agent.
+  Date/Author: 2026-12-06 / agent.
 
 ## Outcomes & Retrospective
 
