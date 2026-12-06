@@ -13,8 +13,15 @@ network access for `apk add`.
     python3 tools/redis-compat/harness.py list
     python3 tools/redis-compat/harness.py run                          # everything, ~10-15 min
     python3 tools/redis-compat/harness.py run --probes script_isolation --servers kvrocks
-    python3 tools/redis-compat/harness.py cleanup                      # remove stopped sfs1040-* leftovers (--force: also running ones)
-    python3 -m unittest tools/redis-compat/test_resp.py                # RESP parser unit tests, no Docker
+    python3 tools/redis-compat/harness.py cleanup                      # remove leftovers of finished runs (see below)
+    python3 -m unittest tools/redis-compat/test_resp.py tools/redis-compat/test_harness_cleanup.py   # no Docker
+
+`cleanup` only touches containers and volumes that carry this harness's
+`sfs1040.run` label; a name match is never enough, so other projects on a shared
+Docker host are safe. A labelled resource is kept while the harness process
+that created it may still be running (checked with a POSIX signal-0 probe). On
+Windows the owner cannot be checked without terminating it, so nothing is
+removed automatically there; `--force` removes all labelled resources.
 
 Each run writes `target/redis-compat/<run-id>/results.json` (all evidence) and
 `summary.md` (one row per record). Statuses: `PASS`, `FAIL`, `LIMIT` (works with
