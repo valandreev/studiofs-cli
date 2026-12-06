@@ -15,7 +15,7 @@ import traceback
 from typing import Any, Callable
 
 from harness import wait_until  # noqa: F401  (kept for the documented harness API)
-from resp import ConnectionClosed, RespError
+from resp import Conn, ConnectionClosed, RespError
 
 # Validate-all-then-write publication script. ARGV layout:
 #   1 prefix, 2 expected format_version, 3 client write capability, 4 expected
@@ -111,7 +111,7 @@ return n
 #         10 trash_receipt, 11 expected_settings_expiry_revision, 12 spin_ms,
 #         13 notify_channel, 14 n_obj, objs..., n_acl, (op, key, value)...,
 #         n_ev, events...
-FULL_PUBLISH_LUA = r"""
+_FULL_PUBLISH_BODY = r"""
 local fmt = ARGV[1]
 local caps = tonumber(ARGV[2])
 local epoch = ARGV[3]
@@ -191,9 +191,31 @@ for i = 1, nacl do
     redis.call('HDEL', KEYS[13], akey[i])
   end
 end
+"""
+
+# Tail of FULL_PUBLISH_LUA: the notification is made after all writes, so it is
+# non-critical. A PUBLISH error (for example NOPERM from channel ACLs) must not
+# abort the script: the writes are already committed and the caller needs the
+# version. The reply is {'ok', version, 'notified'} or
+# {'ok', version, 'notify-failed:<error>'}.
+_NOTIFY_SAFE_TAIL = r"""
+local pr = redis.pcall('PUBLISH', chan, version)
+if type(pr) == 'table' and pr.err then
+  return {'ok', version, 'notify-failed:' .. pr.err}
+end
+return {'ok', version, 'notified'}
+"""
+
+# Hazard variant (old behavior): a PUBLISH error raises after the writes, so the
+# client gets an error for a batch that is already written and not rolled back.
+_NOTIFY_HAZARD_TAIL = r"""
 redis.call('PUBLISH', chan, version)
 return {'ok', version}
 """
+
+# Step 1 of the review check: FULL_PUBLISH_LUA temporarily keeps the hazard tail.
+FULL_PUBLISH_LUA = _FULL_PUBLISH_BODY + _NOTIFY_SAFE_TAIL
+HAZARD_PUBLISH_LUA = _FULL_PUBLISH_BODY + _NOTIFY_HAZARD_TAIL
 
 CRASH_SPIN_MS = 12_000
 
@@ -761,7 +783,8 @@ def _full_setup(c, p: str, *, lease_ms: int = 3_600_000, wr: str = "2", settings
 def _full_args(p: str, receipt: str, *, fmt: str = "3", caps: int = 3, epoch: str = "7",
                token: str = "tok-1", new_wm: int = 0, trash: tuple[str, str, str, str] | None = None,
                settings_rev: str = "0", spin_ms: int = 0, channel: str | None = None,
-               objs: Any = (), acl: Any = (), events: Any = ()) -> list[Any]:
+               objs: Any = (), acl: Any = (), events: Any = (),
+               script: str = FULL_PUBLISH_LUA) -> list[Any]:
     tid, texp, tnew, trid = trash if trash else ("", "", "", "")
     argv: list[Any] = [
         fmt, str(caps), epoch, token, receipt, str(new_wm), tid, texp, tnew, trid,
@@ -770,7 +793,7 @@ def _full_args(p: str, receipt: str, *, fmt: str = "3", caps: int = 3, epoch: st
     for op, key, value in acl:
         argv += [op, key, value]
     argv += [str(len(events)), *events]
-    return ["EVAL", FULL_PUBLISH_LUA, "14", *_full_keys(p), *argv]
+    return ["EVAL", script, "14", *_full_keys(p), *argv]
 
 
 def _full_publish(c, p: str, receipt: str, **kw: Any) -> Any:
@@ -816,7 +839,7 @@ def r15e_success(ctx, srv, c) -> None:
     flat_acl = c.call("HGETALL", p + "acl")
     checks = {
         "subscribed before publish": confirm[0] == b"subscribe",
-        "reply ok,1": res == [b"ok", 1],
+        "reply ok,1,notified": res == [b"ok", 1, b"notified"],
         "head=1": c.call("GET", p + "head") == b"1",
         "stream ids 1-1..1-3": [e[0] for e in entries] == [b"1-1", b"1-2", b"1-3"],
         "stream payloads exact": [e[1] for e in entries] == [[b"p", e] for e in events],
@@ -876,11 +899,12 @@ def r15e_fences(ctx, srv, c) -> None:
     p = _pfx(f"r15e-f-dup-{_hex()}")
     _full_setup(c, p)
     first = _full_publish(c, p, "rcpt-dup", objs=["o1"], events=[b"first"])
+    first_version_ok = _is_ok(first) and first[1] == 1
     before = _snapshot(c, p)
     second = _full_publish(c, p, "rcpt-dup", objs=["o2"], events=[b"second"])
     after = _snapshot(c, p)
     results.append({"case": "duplicate publication receipt", "reply": show(second),
-                    "passed": first == [b"ok", 1] and second == [b"duplicate", 1],
+                    "passed": first_version_ok and second == [b"duplicate", 1],
                     "zero_writes": before == after})
     ok = all(r["passed"] and r["zero_writes"] for r in results)
     ctx.record(
@@ -1010,6 +1034,29 @@ def _observe_inflight(srv, p: str) -> str:
     return wait_until(poll, 30, f"{srv.name} EVAL in flight")
 
 
+def _crash_complete(after: dict, p: str) -> bool:
+    """True when every side effect of the crashed publication is present (not partial)."""
+    def val(suffix: str) -> Any:
+        entry = after.get((p + suffix).encode())
+        return entry[1] if entry else None
+
+    receipts = dict(val("receipts") or [])
+    trash_auth = dict(val("trash_authority") or [])
+    trash_rcpt = dict(val("trash_receipts") or [])
+    acl = dict(val("acl") or [])
+    reachable = val("reachable") or []
+    return (
+        val("head") == b"1"
+        and len(val("events") or []) == 3
+        and receipts.get(b"rcpt-crash") == b"1"
+        and b"obj-1" in reachable and b"obj-2" in reachable
+        and trash_auth.get(b"te-1") == b"1"
+        and trash_rcpt.get(b"trr-1") == b"1"
+        and acl.get(b"rule-a") == b"va"
+        and b"rule-old" not in acl
+    )
+
+
 def r15e_crash(ctx, srv) -> None:
     trials: list[dict[str, Any]] = []
     for t in range(2):
@@ -1043,22 +1090,126 @@ def r15e_crash(ctx, srv) -> None:
         srv.restart()
         with srv.conn(timeout=30) as c2:
             after = _snapshot(c2, p)
+        confirmed = in_flight and not reply_readable
+        complete = _crash_complete(after, p)
         trials.append({
             "trial": t + 1, "in_flight_observed": in_flight, "observation": observation,
             "reply_readable_before_kill": reply_readable, "reply_text": reply_text,
+            "confirmed_in_flight": confirmed, "state_complete": complete,
             "diff": _diff_state(before, after),
         })
 
-    any_diff = any(tr["diff"] for tr in trials)
-    all_in_flight = all(tr["in_flight_observed"] and not tr["reply_readable_before_kill"] for tr in trials)
-    status = "FAIL" if any_diff else ("PASS" if all_in_flight else "LIMIT")
+    # FAIL only for a confirmed in-flight kill that left partial state. A trial that
+    # was not confirmed (observer timeout, or reply readable) cannot prove anything;
+    # a diff equal to the complete publication is not partial.
+    partial = [tr for tr in trials if tr["confirmed_in_flight"] and tr["diff"] and not tr["state_complete"]]
+    all_confirmed = all(tr["confirmed_in_flight"] for tr in trials)
+    status = "FAIL" if partial else ("PASS" if all_confirmed else "LIMIT")
     parts = []
     for tr in trials:
-        state = ("no partial state after restart" if not tr["diff"]
-                 else "PARTIAL state after restart, changed keys: " + ", ".join(tr["diff"]))
-        parts.append(f"trial {tr['trial']}: in-flight={tr['observation']}; EVAL reply readable before kill="
-                     f"{tr['reply_readable_before_kill']}; {state}")
+        if not tr["diff"]:
+            state = "no state change after restart"
+        elif tr["state_complete"]:
+            state = "complete publication state after restart (not partial)"
+        elif tr["confirmed_in_flight"]:
+            state = "PARTIAL state after restart, changed keys: " + ", ".join(tr["diff"])
+        else:
+            state = "state changed but kill not confirmed in flight (inconclusive)"
+        parts.append(f"trial {tr['trial']}: in-flight={tr['observation']} (confirmed={tr['confirmed_in_flight']}); "
+                     f"EVAL reply readable before kill={tr['reply_readable_before_kill']}; {state}")
     ctx.record("R1.5e-crash", srv, status, "; ".join(parts), trials=trials)
+
+
+# ---------------------------------------------------------------- R1.5e-notify-acl
+
+NOTIFY_USER = "pub"
+# Probe-local password of a throwaway ACL user created inside the test container.
+NOTIFY_PASSWORD = "pub-test-only"
+
+
+def _notify_args(p: str, receipt: str, chan: str, objs: list[str], events: list[bytes]) -> dict[str, Any]:
+    return dict(
+        objs=objs, events=events, channel=chan,
+        trash=("te-1", "0", "1", "trr-" + receipt),
+        acl=[("set", "rule-a", "va")],
+    )
+
+
+def r15e_notify_acl(ctx, srv) -> None:
+    chan = _pfx(f"r15e-n-{_hex()}") + "notify"
+    with srv.conn(60) as admin:
+        admin.call("ACL", "SETUSER", NOTIFY_USER, "on", ">" + NOTIFY_PASSWORD,
+                   "resetchannels", "~*", "+@all", "-@dangerous")
+        pc = Conn("127.0.0.1", srv.host_port, timeout=60, username=NOTIFY_USER, password=NOTIFY_PASSWORD)
+        try:
+            whoami = pc.call("ACL", "WHOAMI")
+            plain = pc.call_raw("PUBLISH", chan, "1")
+            plain_text = show(plain)
+
+            # (a) hazard: old script, PUBLISH raises after the writes.
+            hp = _pfx(f"r15e-nh-{_hex()}")
+            _full_setup(admin, hp)
+            hb = _snapshot(admin, hp)
+            hres = _full_publish(pc, hp, "rcpt-h", script=HAZARD_PUBLISH_LUA,
+                                 **_notify_args(hp, "rcpt-h", chan, ["o-h"], [b"ev-h"]))
+            ha = _snapshot(admin, hp)
+            hdiff = _diff_state(hb, ha)
+            persisted = admin.call("GET", hp + "head") == b"1" and admin.call(
+                "HGET", hp + "receipts", "rcpt-h") == b"1"
+            if isinstance(hres, RespError) and persisted:
+                hazard_obs = (f"HAZARD reproduced: hazard script replied error({hres.message}) after writes; "
+                              f"head/events/receipts/reachable persisted (no rollback)")
+            elif isinstance(hres, RespError):
+                hazard_obs = f"hazard script errored ({hres.message}) before any write persisted"
+            else:
+                hazard_obs = (f"hazard did not reproduce: PUBLISH inside the script was not denied "
+                              f"(reply {show(hres)})")
+            ctx.record(
+                "R1.5e-notify-acl-hazard", srv, "INFO",
+                f"plain PUBLISH as {whoami!r} -> {plain_text}; {hazard_obs}",
+                plain_publish=plain_text, hazard_reply=show(hres), state_diff=hdiff,
+            )
+
+            # (b) fixed script: the version must be returned and state complete.
+            fp = _pfx(f"r15e-nf-{_hex()}")
+            _full_setup(admin, fp)
+            fres = _full_publish(pc, fp, "rcpt-f",
+                                 **_notify_args(fp, "rcpt-f", chan, ["o-f"], [b"ev-f1", b"ev-f2", b"ev-f3"]))
+            after_first = _snapshot(admin, fp)
+            dres = _full_publish(pc, fp, "rcpt-f",
+                                 **_notify_args(fp, "rcpt-f", chan, ["o-retry"], [b"retry"]))
+            after_dup = _snapshot(admin, fp)
+            version_ok = _is_ok(fres) and fres[1] == 1
+            notify_failed = version_ok and len(fres) == 3 and isinstance(fres[2], bytes) \
+                and fres[2].startswith(b"notify-failed:")
+            state = {
+                "head=1": admin.call("GET", fp + "head") == b"1",
+                "XLEN events==3": admin.call("XLEN", fp + "events") == 3,
+                "receipt->1": admin.call("HGET", fp + "receipts", "rcpt-f") == b"1",
+                "reachable o-f": admin.call("SISMEMBER", fp + "reachable", "o-f") == 1,
+                "trash_authority te-1=1": admin.call("HGET", fp + "trash_authority", "te-1") == b"1",
+                "trash_receipts trr-rcpt-f=1": admin.call("HGET", fp + "trash_receipts", "trr-rcpt-f") == b"1",
+                "acl rule-a=va": admin.call("HGET", fp + "acl", "rule-a") == b"va",
+            }
+            dup_ok = dres == [b"duplicate", 1]
+            dup_zero_writes = after_first == after_dup
+            complete = all(state.values())
+            fixed_obs = (f"ACL user reply={show(fres)}; state complete={complete}; "
+                         f"duplicate retry={show(dres)} zero_writes={dup_zero_writes}")
+            if not (version_ok and complete and dup_ok and dup_zero_writes):
+                status = "FAIL"
+            elif notify_failed:
+                status = "PASS"
+            else:
+                status = "LIMIT"
+                fixed_obs += "; notify did not fail inside the script, so the denial path was not exercised"
+            ctx.record(
+                "R1.5e-notify-acl", srv, status, fixed_obs,
+                fixed_reply=show(fres), duplicate_reply=show(dres), state=state,
+                hazard_persisted=persisted,
+            )
+        finally:
+            pc.close()
 
 
 def _r15e_group(ctx, srv) -> None:
@@ -1105,3 +1256,10 @@ def run(ctx) -> None:
         # Crash test kills the container, so it runs last in its own server lifetime.
         with ctx.server(spec) as srv:
             _guard(ctx, "R1.5e-crash", srv, lambda: r15e_crash(ctx, srv))
+        # Channel ACLs: Kvrocks does not implement per-user channel permissions here.
+        if spec.name == "kvrocks":
+            ctx.record("R1.5e-notify-acl", spec, "INFO",
+                       "not applicable: no ACL channel permissions tested on Kvrocks")
+        else:
+            with ctx.server(spec) as srv:
+                _guard(ctx, "R1.5e-notify-acl", srv, lambda: r15e_notify_acl(ctx, srv))

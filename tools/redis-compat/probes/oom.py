@@ -104,7 +104,10 @@ def _classify(reply, after: dict) -> tuple[str, str]:
     complete = after["head"] == 1 and after["events"] == EVENTS and after["receipt"] == b"1"
     untouched = after["head"] == 0 and after["events"] == 0 and after["receipt"] is None
     if isinstance(reply, RespError):
-        return ("refused" if untouched else "PARTIAL"), reply.message[:120]
+        if not untouched:
+            return "PARTIAL", reply.message[:120]
+        # Only an OOM refusal tests maxmemory; any other error is a probe or server problem.
+        return ("refused" if reply.kind == "OOM" else "other-error"), reply.message[:120]
     return ("applied" if complete else "PARTIAL"), repr(reply)
 
 
@@ -137,7 +140,7 @@ def run(ctx) -> None:
                         c.call("CONFIG", "SET", "maxmemory", limit)
                         outcome, detail = _classify(reply, after)
                         precondition = used_before > current_limit if state == "over" else used_before < current_limit
-                        if outcome == "PARTIAL":
+                        if outcome in ("PARTIAL", "other-error"):
                             status = "FAIL"
                         elif not precondition:
                             status = "INFO"  # the memory state was not the one under test

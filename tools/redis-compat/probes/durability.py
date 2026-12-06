@@ -418,9 +418,12 @@ def _r24(ctx: Any, spec: Any) -> None:
                 # State left by the first attempt, before the retry.
                 pre_rcpt = c2.call("HGET", f"{prefix}:rcpt", rid)
                 pre_events = _batch_events_ok(c2, prefix, rid, h1) if first_applied == 1 else 0
-                first_torn = first_applied == 1 and (
-                    pre_rcpt is None or int(pre_rcpt) != h1 or pre_events != EVENTS_PER_BATCH)
-                first_none = first_applied == 0 and pre_rcpt is None
+                # Events above the recovered head are orphans of a torn attempt. Check
+                # before the retry, which would otherwise overwrite them and hide the tear.
+                pre_orphans = _scan_count(c2, f"{prefix}:ev:{h1 + 1}:*")
+                first_torn = pre_orphans > 0 or (first_applied == 1 and (
+                    pre_rcpt is None or int(pre_rcpt) != h1 or pre_events != EVENTS_PER_BATCH))
+                first_none = first_applied == 0 and pre_rcpt is None and pre_orphans == 0
                 status, ver = _pub_reply(c2.call(*_pub_args(prefix, rid)))  # retry, same receipt
                 h2 = _head(c2, prefix)
                 receipt = c2.call("HGET", f"{prefix}:rcpt", rid)
@@ -444,7 +447,7 @@ def _r24(ctx: Any, spec: Any) -> None:
                 "first_attempt_applied": first_applied == 1, "first_attempt_torn": first_torn,
                 "retry_status": status, "retry_version": ver, "head_before": h0, "head_after": h2,
                 "after_crash_receipt_present": pre_rcpt is not None,
-                "after_crash_events_present": pre_events,
+                "after_crash_events_present": pre_events, "after_crash_orphan_events": pre_orphans,
                 "final_events_present": final_events, "events_beyond_head": stray,
             })
     ok_n = sum(1 for it in iterations if it.get("ok"))
@@ -463,7 +466,8 @@ def _r24(ctx: Any, spec: Any) -> None:
         f"not applied={not_applied} (both branches exercised={both_branches})"
     )
     if torn:
-        observed += f"; TORN first attempt (head bumped, receipt or events missing) in iterations {torn}"
+        observed += (f"; TORN first attempt (head bumped with receipt or events missing, or orphan events "
+                     f"above head) in iterations {torn}")
     ctx.record("R2.4", srv, status, observed, iterations=iterations)
 
 

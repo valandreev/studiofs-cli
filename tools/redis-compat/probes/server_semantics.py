@@ -509,7 +509,9 @@ def _r44(ctx, srv) -> None:
             lags_ms.append((absent_us - accept_us - 1_000_000) / 1000)
             if last_present_us is not None:
                 lower_ms.append((last_present_us - accept_us - 1_000_000) / 1000)
-            if absent_us - accept_us < 1_000_000:
+            # PEXPIRE stores the deadline in whole milliseconds, so compare at that
+            # resolution: microsecond comparison would flag sub-ms rounding as early.
+            if absent_us // 1000 < accept_us // 1000 + 1000:
                 early += 1
     lo, med, hi = min(lags_ms), statistics.median(lags_ms), max(lags_ms)
     cadence = statistics.median(gaps_ms) if gaps_ms else float("nan")
@@ -819,6 +821,24 @@ def _waitaof_block(ctx, spec, profile: str) -> None:
         _try(ctx, "R4.7", srv, lambda: _r47(ctx, srv, profile))
 
 
+def _rewrite_fsync_block(ctx, spec) -> None:
+    """R4.9 no-appendfsync-on-rewrite: the durability gate must see it set to "no".
+
+    With "yes", Redis/Valkey skip AOF fsync while a background rewrite runs, so
+    appendfsync always alone would not make an acknowledgement power-loss safe.
+    """
+    with ctx.server(spec, ctx.durable_profile(spec)) as srv, srv.conn() as c:
+        default = c.call("CONFIG", "GET", "no-appendfsync-on-rewrite")
+        c.call("CONFIG", "SET", "no-appendfsync-on-rewrite", "yes")
+        changed = c.call("CONFIG", "GET", "no-appendfsync-on-rewrite")
+        ctx.record(
+            "R4.9", srv, "INFO",
+            f"no-appendfsync-on-rewrite default={default[1].decode() if default else None!r}; an admin can set it "
+            f"to {changed[1].decode() if changed else None!r} at runtime, so the gate must read it, not assume it",
+            default=default, after_set=changed,
+        )
+
+
 def run(ctx) -> None:
     for spec in ctx.servers:
         _block(ctx, ("R4.1", "R4.2", "R4.8"), spec, lambda: _core_block(ctx, spec))
@@ -829,5 +849,6 @@ def run(ctx) -> None:
             _block(ctx, ("R4.7",), spec, lambda: _waitaof_block(ctx, spec, ctx.durable_profile(spec)))
         else:
             _block(ctx, ("R4.6",), spec, lambda: _acl_block(ctx, spec))
+            _block(ctx, ("R4.9",), spec, lambda: _rewrite_fsync_block(ctx, spec))
             for profile in ("aof-always", "aof-everysec", "volatile"):
                 _block(ctx, ("R4.7",), spec, lambda p=profile: _waitaof_block(ctx, spec, p))
