@@ -15,6 +15,8 @@ pub mod bootstrap;
 pub mod checkpoint;
 /// Thread-safe performance and size diagnostics recorder.
 pub mod diagnostics;
+/// Fenced file-lock leases: `FCALL` builders, decoders, and `SharedFileLockPort` (SFS-1045).
+pub mod file_locks;
 /// Versioned `{global}` and `{v:<vol_id>}` keyspace and layout validator.
 pub mod keyspace;
 /// Embedded `studiofs_meta_v1` Lua 5.1 library, command builders, and decoders.

@@ -17,7 +17,7 @@ You can see it working by running the live Redis tests listed under Validation. 
 ## Progress
 
 - [x] (2026-12-06) Read SFS-1045, its comment, the Redis protocol document §3.2 C/G/H and §4.6, the pure lease policy in `shared_metadata/coordination/{leases,file_locks}.rs`, the in-memory reference adapter, and the PostgreSQL cutover maintenance checks.
-- [ ] WU1 file-lock leases (Lua + `redis_engine/file_locks.rs` + unit/live tests).
+- [x] (2026-12-06) WU1 file-lock leases: Lua `sfs_read/acquire/renew/release_file_lock` and `sfs_prune_expired_locks` in `redis_engine/lua/studiofs_meta_v1.lua`, `redis_engine/file_locks.rs` (builders, strict decoders, ambiguity reconciliation, `SharedFileLockPort` impl), keyspace `locks:floor`, 6 live scenarios, unit tests, protocol doc §3.2 H, §4.6, §6.2.
 - [ ] WU2 generic fenced lease + Janitor lock (Lua + `redis_engine/janitor_lock.rs` + tests).
 - [ ] WU3 `SharedSessionPort` for `RedisEventLogAdapter` + `sfs_prune_expired_sessions`.
 - [ ] WU4 maintenance-activity probe + lease indexes in the keyspace.
@@ -26,7 +26,12 @@ You can see it working by running the live Redis tests listed under Validation. 
 
 ## Surprises & Discoveries
 
-(none yet)
+- Observation: The SFS-1045 plan was committed on `feature/sfs-1045-implement-redis-distributed-locks-fencing` (commit `2fbc0357`), one commit ahead of the `main` line this WU1 worktree was created from. WU1 fast-forwarded the worktree branch to that commit before editing.
+  Evidence: `git merge --ff-only feature/sfs-1045-implement-redis-distributed-locks-fencing` in the worktree (clean tree, no other change).
+- Observation: The in-memory reference releases the last holder by deleting the lease row, so its generation restarts at 1 on the next acquire. That conflicts with the requirement that generation stays strictly monotonic.
+  Evidence: `release_file_lock` in `shared_metadata/tests.rs` calls `file_locks.remove(&ino)` on `DeleteAndNotify`.
+- Observation: `cjson` decodes an empty JSON array as `{}`, so the Lua encoder writes `shared_owners` by hand.
+  Evidence: `lock_encode` in the SFS-1045 section of `studiofs_meta_v1.lua`.
 
 ## Decision Log
 
@@ -44,6 +49,27 @@ You can see it working by running the live Redis tests listed under Validation. 
   Date/Author: 2026-12-06 / agent.
 - Decision: Pub/Sub notifications for lock changes belong to SFS-1046. This change does not publish them.
   Rationale: Issue split. Notifications are hints, not correctness.
+  Date/Author: 2026-12-06 / agent.
+- Decision (WU1): A released last holder leaves a tombstone (no owners, `expires_at_ms` = release time, generation advanced) instead of deleting the row. Pruning removes it.
+  Rationale: Deleting the row would reset the generation to 1 on the next acquire, which breaks strict monotonicity. This intentionally differs from the in-memory reference's `DeleteAndNotify` removal.
+  Date/Author: 2026-12-06 / agent.
+- Decision (WU1): The per-volume `locks:floor` STRING key records the largest generation of any pruned record. It is raised, never lowered. Acquire on a missing or pruned row starts from `max(row.generation, floor) + 1`.
+  Rationale: Pruning must not lose the generation floor. A per-inode floor would need unbounded storage. A volume-wide floor costs a larger generation value but keeps storage bounded to one key.
+  Date/Author: 2026-12-06 / agent.
+- Decision (WU1): `sfs_read_file_lock` returns the server's `TIME` with the lease. Renew reconciliation checks fencing against that observed time, not the client clock.
+  Rationale: Keeps every expiry decision on the server clock. Reconciliation then never mixes clocks.
+  Date/Author: 2026-12-06 / agent.
+- Decision (WU1): Acquire and renew both use `FCALL` plus `WAITAOF` through `execute_fcall_waitaof`. Their reconciled outcomes also call `ensure_aof_barrier`. Release does not.
+  Rationale: Acquire grants exclusion, and renew advances the generation the client keeps, so a lost renew after a crash would leave the client fenced out. Release only removes a holder, and a lost release merely delays other clients until expiry.
+  Date/Author: 2026-12-06 / agent.
+- Decision (WU1): Only `Unavailable`, `NotDurable`, and `Cancelled` transport failures are unknown outcomes. `NotDispatched`, server errors, and configuration errors are definite and never trigger reconciliation.
+  Rationale: `NotDispatched` proves nothing was sent. The other unknown-outcome classes are the cases where a write may have applied, which is what reconciliation exists for.
+  Date/Author: 2026-12-06 / agent.
+- Decision (WU1): Reconciliation never resends the write. The result is `Acquired` or `Renewed` only when the observed lease shows the owner holding it, and `Released` only when the owner is no longer listed. Otherwise the original error is returned.
+  Rationale: Matches the task contract. A blind retry could repeat a takeover or a release after another holder won.
+  Date/Author: 2026-12-06 / agent.
+- Decision (WU1): `prune_expired_file_locks` is an inherent `RedisEventLogAdapter` method, not part of `SharedFileLockPort`.
+  Rationale: The port has no pruning method, and pruning is maintenance. WU4 or the Janitor will schedule it.
   Date/Author: 2026-12-06 / agent.
 
 ## Outcomes & Retrospective

@@ -75,6 +75,16 @@ pub const FN_ACTIVATE_VOLUME: &str = "sfs_activate_volume";
 pub const FN_ABORT_VOLUME_INIT: &str = "sfs_abort_volume_init";
 /// `FCALL` name of atomic `{global}` layout registry commit with lock & downgrade check.
 pub const FN_COMMIT_LAYOUT: &str = "sfs_commit_layout";
+/// `FCALL_RO` name of the read-only file-lock lease lookup (SFS-1045).
+pub const FN_READ_FILE_LOCK: &str = "sfs_read_file_lock";
+/// `FCALL` name of the fenced file-lock acquire (SFS-1045).
+pub const FN_ACQUIRE_FILE_LOCK: &str = "sfs_acquire_file_lock";
+/// `FCALL` name of the fenced file-lock renew (SFS-1045).
+pub const FN_RENEW_FILE_LOCK: &str = "sfs_renew_file_lock";
+/// `FCALL` name of the file-lock release (SFS-1045).
+pub const FN_RELEASE_FILE_LOCK: &str = "sfs_release_file_lock";
+/// `FCALL` name of the bounded expired file-lock pruner (SFS-1045).
+pub const FN_PRUNE_EXPIRED_LOCKS: &str = "sfs_prune_expired_locks";
 
 /// Payload object ids pack `namespace << 39 | counter`.
 const PAYLOAD_COUNTER_BITS: u32 = 39;

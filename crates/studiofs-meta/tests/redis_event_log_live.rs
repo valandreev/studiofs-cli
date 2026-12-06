@@ -51,6 +51,7 @@ use studiofs_meta::redis_engine::checkpoint::{
     decode_pin_checkpoint_reply, decode_put_checkpoint_chunk_reply, decode_reap_checkpoint_reply,
     pin_checkpoint_cmd, put_checkpoint_chunk_cmd, reap_checkpoint_cmd, unpin_checkpoint_cmd,
 };
+use studiofs_meta::redis_engine::file_locks::FILE_LOCK_PRUNE_BATCH;
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::{
     FN_ACTIVATE_VOLUME, FN_PUBLISH_EVENT_BATCH, FN_STAGE_VOLUME_INIT, LuaS3UpdateReply,
@@ -70,16 +71,17 @@ use studiofs_meta::redis_transport::{
     DurableWriteOutcome, RedisEndpoint, RedisPool, RedisPoolConfig, RedisTransportError,
 };
 use studiofs_meta::schema::{
-    ChunkId, FormatInfo, FormatInfoDataStore, PayloadRef, PayloadRefState, SliceId, SliceOrder,
-    SliceRange, SliceRecord,
+    ChunkId, FileLockLease, FileLockLeaseAcquireOutcome, FileLockLeaseReleaseOutcome,
+    FileLockLeaseRenewOutcome, FormatInfo, FormatInfoDataStore, HardLockKind, PayloadRef,
+    PayloadRefState, SliceId, SliceOrder, SliceRange, SliceRecord,
 };
 use studiofs_meta::shared_metadata::error::{
     MaintenanceFenceReason, PublicationFenceReason, RedactedBackendMessage,
     RetainedAuthorityRejection, SharedMetadataError,
 };
 use studiofs_meta::shared_metadata::ports::{
-    SharedAllocatorPort, SharedCheckpointPort, SharedEventLogPort, SharedRetainedAuthorityPort,
-    SharedVolumeSettingsPort,
+    SharedAllocatorPort, SharedCheckpointPort, SharedEventLogPort, SharedFileLockPort,
+    SharedRetainedAuthorityPort, SharedVolumeSettingsPort,
 };
 use studiofs_meta::shared_metadata::types::{
     CheckpointPublishRequest, CheckpointPublishResponse, CompatibleCheckpointQuery, EncodedEvent,
@@ -4847,4 +4849,482 @@ async fn active_only_interrupted_commit_is_retired_and_index_is_capped() {
         return;
     };
     run_live(server.url(), active_only_commit_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1045 WU1: fenced file-lock leases
+// ---------------------------------------------------------------------------
+
+const LOCK_LONG_TTL: Duration = Duration::from_secs(60);
+const LOCK_SHORT_TTL: Duration = Duration::from_millis(300);
+const LOCK_EXPIRY_BOUND: Duration = Duration::from_secs(10);
+
+async fn lock_acquire(
+    adapter: &RedisEventLogAdapter,
+    ino: u64,
+    owner: &str,
+    kind: HardLockKind,
+    ttl: Duration,
+) -> FileLockLeaseAcquireOutcome {
+    SharedFileLockPort::acquire_file_lock(adapter, VOLUME_ID, ino, owner, kind, ttl, &ctx())
+        .await
+        .expect("acquire returns a typed outcome")
+}
+
+fn acquired(outcome: FileLockLeaseAcquireOutcome) -> FileLockLease {
+    match outcome {
+        FileLockLeaseAcquireOutcome::Acquired(lease) => lease,
+        other => panic!("expected Acquired, got {other:?}"),
+    }
+}
+
+fn blocked(outcome: FileLockLeaseAcquireOutcome) -> FileLockLease {
+    match outcome {
+        FileLockLeaseAcquireOutcome::Blocked(lease) => lease,
+        other => panic!("expected Blocked, got {other:?}"),
+    }
+}
+
+async fn lock_renew(
+    adapter: &RedisEventLogAdapter,
+    ino: u64,
+    owner: &str,
+    expected_generation: u64,
+    ttl: Duration,
+) -> FileLockLeaseRenewOutcome {
+    SharedFileLockPort::renew_file_lock(
+        adapter,
+        VOLUME_ID,
+        ino,
+        owner,
+        expected_generation,
+        ttl,
+        &ctx(),
+    )
+    .await
+    .expect("renew returns a typed outcome")
+}
+
+async fn lock_release(
+    adapter: &RedisEventLogAdapter,
+    ino: u64,
+    owner: &str,
+) -> FileLockLeaseReleaseOutcome {
+    SharedFileLockPort::release_file_lock(adapter, VOLUME_ID, ino, owner, &ctx())
+        .await
+        .expect("release returns a typed outcome")
+}
+
+async fn lock_read(adapter: &RedisEventLogAdapter, ino: u64) -> Option<FileLockLease> {
+    SharedFileLockPort::read_file_lock(adapter, VOLUME_ID, ino, &ctx())
+        .await
+        .expect("read succeeds")
+}
+
+/// Polls the observable lease state until `ino` has no live lease, within a bound.
+async fn wait_until_unlocked(adapter: &RedisEventLogAdapter, ino: u64) {
+    let deadline = Instant::now() + LOCK_EXPIRY_BOUND;
+    while lock_read(adapter, ino).await.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "lease on inode {ino} did not expire within {LOCK_EXPIRY_BOUND:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn file_lock_adapter(vol: &LiveVolume) -> RedisEventLogAdapter {
+    vol.create_volume(&VolumeSettings::default()).await;
+    vol.adapter()
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn file_lock_exclusive_contention_blocks_second_client_until_release() {
+    let Some(server) =
+        DisposableRedisServer::start("file_lock_exclusive_contention_blocks_second_client")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let a = acquired(
+            lock_acquire(
+                &adapter,
+                5,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert_eq!(a.exclusive_owner.as_deref(), Some("client-a"));
+        assert!(a.generation >= 1);
+
+        let conflict = blocked(
+            lock_acquire(
+                &adapter,
+                5,
+                "client-b",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert_eq!(conflict.exclusive_owner.as_deref(), Some("client-a"));
+        assert_eq!(
+            conflict.generation, a.generation,
+            "a refused acquire writes nothing"
+        );
+        blocked(lock_acquire(&adapter, 5, "client-b", HardLockKind::Shared, LOCK_LONG_TTL).await);
+
+        assert_eq!(
+            lock_release(&adapter, 5, "client-a").await,
+            FileLockLeaseReleaseOutcome::Released(None)
+        );
+        let b = acquired(
+            lock_acquire(
+                &adapter,
+                5,
+                "client-b",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert!(
+            b.generation > a.generation,
+            "a new holder advances the generation"
+        );
+        assert_eq!(b.exclusive_owner.as_deref(), Some("client-b"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn file_lock_shared_readers_coexist_and_upgrade_is_blocked_by_other_reader() {
+    let Some(server) =
+        DisposableRedisServer::start("file_lock_shared_readers_coexist_and_upgrade_blocked")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let a1 = acquired(
+            lock_acquire(&adapter, 6, "client-a", HardLockKind::Shared, LOCK_LONG_TTL).await,
+        );
+        assert_eq!(a1.generation, 1);
+        let a2 = acquired(
+            lock_acquire(&adapter, 6, "client-b", HardLockKind::Shared, LOCK_LONG_TTL).await,
+        );
+        assert_eq!(a2.generation, 2);
+        assert_eq!(a2.shared_owners.len(), 2, "both readers hold the lock");
+
+        blocked(
+            lock_acquire(
+                &adapter,
+                6,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+
+        let after_b_leaves = match lock_release(&adapter, 6, "client-b").await {
+            FileLockLeaseReleaseOutcome::Released(Some(lease)) => lease,
+            other => panic!("expected partial release, got {other:?}"),
+        };
+        assert_eq!(after_b_leaves.generation, 3);
+        assert_eq!(
+            after_b_leaves.shared_owners,
+            BTreeSet::from(["client-a".to_owned()])
+        );
+
+        let upgraded = acquired(
+            lock_acquire(
+                &adapter,
+                6,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert_eq!(upgraded.generation, 4);
+        assert_eq!(upgraded.exclusive_owner.as_deref(), Some("client-a"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn file_lock_renew_extends_and_stale_generation_is_lost_after_takeover() {
+    let Some(server) =
+        DisposableRedisServer::start("file_lock_renew_extends_and_stale_generation_is_lost")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let first = acquired(
+            lock_acquire(
+                &adapter,
+                7,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_SHORT_TTL,
+            )
+            .await,
+        );
+        let renewed =
+            match lock_renew(&adapter, 7, "client-a", first.generation, LOCK_LONG_TTL).await {
+                FileLockLeaseRenewOutcome::Renewed(lease) => lease,
+                other => panic!("expected Renewed, got {other:?}"),
+            };
+        assert_eq!(renewed.generation, first.generation + 1);
+        assert!(
+            renewed.lease_expires_at_unix_ms > first.lease_expires_at_unix_ms,
+            "renew extends the server-side expiry"
+        );
+
+        // The owner's own retry with an older expected generation stays idempotent.
+        let retried =
+            match lock_renew(&adapter, 7, "client-a", first.generation, LOCK_LONG_TTL).await {
+                FileLockLeaseRenewOutcome::Renewed(lease) => lease,
+                other => panic!("expected idempotent Renewed, got {other:?}"),
+            };
+        assert_eq!(retried.generation, renewed.generation + 1);
+
+        // Expire a short lease, let another client take it over, then renew with the stale generation.
+        let short = acquired(
+            lock_acquire(
+                &adapter,
+                9,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_SHORT_TTL,
+            )
+            .await,
+        );
+        wait_until_unlocked(&adapter, 9).await;
+        let takeover = acquired(
+            lock_acquire(
+                &adapter,
+                9,
+                "client-b",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert!(takeover.generation > short.generation);
+        match lock_renew(&adapter, 9, "client-a", short.generation, LOCK_LONG_TTL).await {
+            FileLockLeaseRenewOutcome::Lost(Some(current)) => {
+                assert_eq!(current, takeover, "a lost renew reports the current holder");
+            }
+            other => panic!("stale renew must be Lost, got {other:?}"),
+        }
+        assert_eq!(
+            lock_read(&adapter, 9).await,
+            Some(takeover),
+            "a lost renew writes nothing"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn file_lock_expired_lease_takeover_advances_generation_strictly() {
+    let Some(server) =
+        DisposableRedisServer::start("file_lock_expired_lease_takeover_advances_generation")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let stalled = acquired(
+            lock_acquire(
+                &adapter,
+                10,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_SHORT_TTL,
+            )
+            .await,
+        );
+        wait_until_unlocked(&adapter, 10).await;
+        assert_eq!(
+            lock_read(&adapter, 10).await,
+            None,
+            "expired lease is not live"
+        );
+
+        let successor = acquired(
+            lock_acquire(
+                &adapter,
+                10,
+                "client-b",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert!(
+            successor.generation > stalled.generation,
+            "takeover generation {} must exceed {}",
+            successor.generation,
+            stalled.generation
+        );
+        assert!(matches!(
+            lock_renew(&adapter, 10, "client-a", stalled.generation, LOCK_LONG_TTL).await,
+            FileLockLeaseRenewOutcome::Lost(Some(ref current)) if *current == successor
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn file_lock_release_by_non_owner_is_not_held_and_leaves_state_unchanged() {
+    let Some(server) =
+        DisposableRedisServer::start("file_lock_release_by_non_owner_leaves_state_unchanged")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let held = acquired(
+            lock_acquire(
+                &adapter,
+                11,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        let before = lock_read(&adapter, 11).await;
+        assert_eq!(before, Some(held.clone()));
+
+        assert_eq!(
+            lock_release(&adapter, 11, "client-b").await,
+            FileLockLeaseReleaseOutcome::NotHeld(Some(held.clone()))
+        );
+        assert_eq!(
+            lock_read(&adapter, 11).await,
+            before,
+            "non-owner release changes nothing"
+        );
+
+        assert_eq!(
+            lock_release(&adapter, 12, "client-b").await,
+            FileLockLeaseReleaseOutcome::NotHeld(None),
+            "an inode nobody locked reports NotHeld"
+        );
+
+        assert_eq!(
+            lock_release(&adapter, 11, "client-a").await,
+            FileLockLeaseReleaseOutcome::Released(None)
+        );
+        assert_eq!(
+            lock_release(&adapter, 11, "client-a").await,
+            FileLockLeaseReleaseOutcome::NotHeld(None),
+            "a repeated release is NotHeld"
+        );
+
+        // The released record keeps its generation, so the next holder never reuses it.
+        let next = acquired(
+            lock_acquire(
+                &adapter,
+                11,
+                "client-b",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert!(
+            next.generation > held.generation,
+            "generation survives release"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn file_lock_prune_is_bounded_and_generation_stays_monotonic() {
+    let Some(server) =
+        DisposableRedisServer::start("file_lock_prune_is_bounded_and_generation_monotonic")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let total = FILE_LOCK_PRUNE_BATCH as u64 + 2;
+        let mut generations = Vec::new();
+        for offset in 0..total {
+            let lease = acquired(
+                lock_acquire(
+                    &adapter,
+                    1000 + offset,
+                    "client-p",
+                    HardLockKind::Exclusive,
+                    LOCK_SHORT_TTL,
+                )
+                .await,
+            );
+            generations.push(lease.generation);
+        }
+        // Acquires expire in issue order, so the last one expiring means all have.
+        wait_until_unlocked(&adapter, 1000 + total - 1).await;
+
+        let first_batch = adapter
+            .prune_expired_file_locks(VOLUME_ID, &ctx())
+            .await
+            .expect("prune succeeds");
+        assert_eq!(
+            first_batch, FILE_LOCK_PRUNE_BATCH as u64,
+            "one call removes at most the batch"
+        );
+        let second_batch = adapter
+            .prune_expired_file_locks(VOLUME_ID, &ctx())
+            .await
+            .expect("second prune succeeds");
+        assert_eq!(second_batch, 2);
+        assert_eq!(
+            adapter
+                .prune_expired_file_locks(VOLUME_ID, &ctx())
+                .await
+                .expect("third prune succeeds"),
+            0
+        );
+
+        // Pruned records are gone, yet the pruned inode's generation still advances.
+        assert_eq!(lock_read(&adapter, 1000).await, None);
+        let reacquired = acquired(
+            lock_acquire(
+                &adapter,
+                1000,
+                "client-q",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert!(
+            reacquired.generation > generations[0],
+            "generation {} must exceed pruned generation {}",
+            reacquired.generation,
+            generations[0]
+        );
+        let mut cmd = redis::cmd("HLEN");
+        cmd.arg(vol.keys.locks.as_str());
+        let remaining: i64 = query(vol.pool.as_ref(), &cmd).await;
+        assert_eq!(remaining, 1, "only the live re-acquired record remains");
+    })
+    .await;
 }

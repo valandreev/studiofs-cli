@@ -263,6 +263,8 @@ pub struct VolumeKeys {
     pub locks: String,
     /// `locks:exp`, the shared file-lock lease expiry index.
     pub locks_exp: String,
+    /// `locks:floor`, the largest generation of any pruned file-lock record.
+    pub locks_floor: String,
     /// `ch:meta`, the metadata change hint channel (pub/sub, not a key).
     pub ch_meta: String,
     /// `ch:lock`, the file lock change hint channel (pub/sub, not a key).
@@ -339,6 +341,7 @@ impl VolumeKeys {
             gc_frags: key("gc:frags"),
             locks: key("locks"),
             locks_exp: key("locks:exp"),
+            locks_floor: key("locks:floor"),
             ch_meta: key("ch:meta"),
             ch_lock: key("ch:lock"),
         })
@@ -485,6 +488,39 @@ impl VolumeKeys {
     #[must_use]
     pub fn release_checkpoint_lease_keys(&self) -> [&str; 1] {
         [self.chk_lease.as_str()]
+    }
+
+    /// `KEYS` for reading one file-lock lease.
+    #[must_use]
+    pub fn read_file_lock_keys(&self) -> [&str; 2] {
+        [self.meta.as_str(), self.locks.as_str()]
+    }
+
+    /// `KEYS` for acquiring a shared or exclusive file-lock lease.
+    #[must_use]
+    pub fn acquire_file_lock_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.locks.as_str(),
+            self.locks_exp.as_str(),
+            self.locks_floor.as_str(),
+        ]
+    }
+
+    /// `KEYS` for renewing or releasing a file-lock lease.
+    #[must_use]
+    pub fn renew_file_lock_keys(&self) -> [&str; 3] {
+        [
+            self.meta.as_str(),
+            self.locks.as_str(),
+            self.locks_exp.as_str(),
+        ]
+    }
+
+    /// `KEYS` for pruning expired file-lock records.
+    #[must_use]
+    pub fn prune_expired_file_locks_keys(&self) -> [&str; 4] {
+        self.acquire_file_lock_keys()
     }
 
     /// `KEYS` for staging a new checkpoint generation.
@@ -650,6 +686,7 @@ impl VolumeKeys {
             self.gc_frags.as_str(),
             self.locks.as_str(),
             self.locks_exp.as_str(),
+            self.locks_floor.as_str(),
         ]
     }
 }
@@ -1001,13 +1038,22 @@ mod tests {
                 p("snap:reach:batches"),
             ]
         );
+        assert_eq!(keys.read_file_lock_keys(), [p("meta"), p("locks")]);
+        assert_eq!(
+            keys.acquire_file_lock_keys(),
+            [p("meta"), p("locks"), p("locks:exp"), p("locks:floor")]
+        );
+        assert_eq!(
+            keys.renew_file_lock_keys(),
+            [p("meta"), p("locks"), p("locks:exp")]
+        );
     }
 
     #[test]
     fn operation_keys_are_subset_of_teardown_list_and_hash_tagged() {
         let keys = VolumeKeys::new(&prefix(), 42).unwrap();
         let all = keys.all_volume_keys();
-        assert_eq!(all.len(), 54);
+        assert_eq!(all.len(), 55);
         let mut unique = all.clone();
         unique.sort_unstable();
         unique.dedup();
@@ -1027,6 +1073,7 @@ mod tests {
             .chain(keys.pin_checkpoint_keys())
             .chain(keys.claim_checkpoint_lease_keys())
             .chain(keys.reap_checkpoint_keys())
+            .chain(keys.acquire_file_lock_keys())
         {
             assert!(all.contains(&key), "{key} must be torn down");
         }
