@@ -6,8 +6,9 @@
 //! prune-floor replay errors, fault injection at each write stage, unresolved
 //! slot-sequence payload binding, and diagnostics.
 //!
-//! **Isolation rule:** `install_layout_and_library` executes
-//! `FUNCTION LOAD REPLACE`, which is instance-global across Redis. These tests
+//! **Isolation rule:** Redis Function libraries are instance-global across
+//! Redis (`install_layout_and_library` uses non-replacing `FUNCTION LOAD`, and
+//! tamper tests deliberately load alternate library code). These tests
 //! therefore NEVER connect to `STUDIOFS_TEST_REDIS_URL` or any shared Redis
 //! server. Instead, every test spawns its own disposable `redis:8.0.3` Docker
 //! container on an ephemeral loopback port (`127.0.0.1:0:6379`) with AOF
@@ -773,6 +774,20 @@ async fn validate_rejects_tampered_loaded_library_code() {
             .await
             .expect("validation passes for matching library code");
 
+        // A second prefix on the SAME Redis instance running the SAME library
+        // revision reuses the loaded library cleanly without REPLACE.
+        let same_rev_prefix =
+            RedisKeyPrefix::new(format!("sfs-same-{}", Uuid::new_v4().simple())).unwrap();
+        let same_rev_global = GlobalKeys::new(&same_rev_prefix);
+        install_layout_and_library(vol.pool.as_ref(), &same_rev_global, &ctx())
+            .await
+            .expect("same-revision install on another prefix reuses loaded library");
+        let mut clean_same = redis::cmd("UNLINK");
+        clean_same
+            .arg(&same_rev_global.layout)
+            .arg(&same_rev_global.layout_lock);
+        let _: i64 = query(vol.pool.as_ref(), &clean_same).await;
+
         // Replace the loaded library under the SAME name without updating
         // `P:{global}:layout` (simulating an interrupted upgrade or mismatch).
         let tampered = "#!lua name=studiofs_meta_v1\nredis.register_function('sfs_noop', function() return 'ok' end)\n";
@@ -787,6 +802,31 @@ async fn validate_rejects_tampered_loaded_library_code() {
             matches!(&after, Err(SharedMetadataError::RepairRequired { .. })),
             "validation must verify loaded library code checksum, not only library name; got {after:?}"
         );
+
+        // Another prefix on the SAME Redis instance must NOT silently replace
+        // the differing server-wide library; it must fail closed with RepairRequired
+        // and leave the server-wide library untouched!
+        let other_prefix =
+            RedisKeyPrefix::new(format!("sfs-other-{}", Uuid::new_v4().simple())).unwrap();
+        let other_global = GlobalKeys::new(&other_prefix);
+        let cross_prefix = install_layout_and_library(vol.pool.as_ref(), &other_global, &ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cross_prefix, SharedMetadataError::RepairRequired { .. }),
+            "install on another prefix must refuse to overwrite differing server-wide library; got {cross_prefix:?}"
+        );
+        // Tampered library must remain untouched (not replaced) and lock released.
+        assert!(
+            matches!(
+                adapter.validate_layout_and_library(&ctx()).await,
+                Err(SharedMetadataError::RepairRequired { .. })
+            ),
+            "other prefix install must not have replaced the loaded library"
+        );
+        let mut exists_lock = redis::cmd("EXISTS");
+        exists_lock.arg(&other_global.layout_lock);
+        assert_eq!(query::<i64>(vol.pool.as_ref(), &exists_lock).await, 0);
     })
     .await;
 }

@@ -99,54 +99,72 @@ pub async fn validate_layout_and_library(
     ensure_library_loaded(transport, ctx).await
 }
 
-/// Confirms `studiofs_meta_v1` is loaded AND its actual loaded source code
-/// checksum matches this binary's [`studiofs_meta_v1_checksum`].
+enum LoadedLibraryState {
+    Absent,
+    MatchesExpected,
+    Mismatch { loaded_checksum: String },
+}
+
+/// Inspects `FUNCTION LIST LIBRARYNAME studiofs_meta_v1 WITHCODE` and compares
+/// the live source checksum against this binary's [`studiofs_meta_v1_checksum`].
 ///
 /// `FUNCTION LIST LIBRARYNAME` matches a glob, so the returned name is compared
-/// exactly, and `WITHCODE` fetches the live source currently registered on the
-/// server so an interrupted upgrade or same-name library replacement cannot
-/// silently pass validation.
-async fn ensure_library_loaded(
+/// exactly.
+async fn inspect_loaded_library(
     transport: &dyn RedisCommandTransport,
+    operation: &'static str,
     ctx: &RemoteCallContext,
-) -> SharedMetadataResult<()> {
+) -> SharedMetadataResult<LoadedLibraryState> {
     let mut cmd = redis::cmd("FUNCTION");
     cmd.arg("LIST")
         .arg("LIBRARYNAME")
         .arg(REDIS_LUA_LIBRARY_NAME)
         .arg("WITHCODE");
-    let Value::Array(libraries) = query(transport, &cmd, OP_VALIDATE, ctx).await? else {
-        return Err(integrity(
-            OP_VALIDATE,
-            "FUNCTION LIST reply is not an array",
-        ));
+    let Value::Array(libraries) = query(transport, &cmd, operation, ctx).await? else {
+        return Err(integrity(operation, "FUNCTION LIST reply is not an array"));
     };
     let Some(entry) = libraries.iter().find(|library| {
         library_field(library, b"library_name").as_deref()
             == Some(REDIS_LUA_LIBRARY_NAME.as_bytes())
     }) else {
-        return Err(SharedMetadataError::RepairRequired {
-            detail: RedactedBackendMessage::new(
-                "studiofs_meta_v1 Redis Function library is not loaded; explicit install required",
-            ),
-        });
+        return Ok(LoadedLibraryState::Absent);
     };
     let Some(loaded_code) = library_field(entry, b"library_code") else {
         return Err(integrity(
-            OP_VALIDATE,
+            operation,
             "FUNCTION LIST WITHCODE reply omitted library_code",
         ));
     };
     let loaded_checksum = sha256_hex_16(&loaded_code);
-    let expected_checksum = studiofs_meta_v1_checksum();
-    if loaded_checksum != expected_checksum {
-        return Err(SharedMetadataError::RepairRequired {
-            detail: RedactedBackendMessage::new(format!(
-                "loaded studiofs_meta_v1 library checksum {loaded_checksum} disagrees with expected {expected_checksum}; explicit install or upgrade required"
-            )),
-        });
+    if loaded_checksum == studiofs_meta_v1_checksum() {
+        Ok(LoadedLibraryState::MatchesExpected)
+    } else {
+        Ok(LoadedLibraryState::Mismatch { loaded_checksum })
     }
-    Ok(())
+}
+
+/// Confirms `studiofs_meta_v1` is loaded AND its actual loaded source code
+/// checksum matches this binary's [`studiofs_meta_v1_checksum`].
+async fn ensure_library_loaded(
+    transport: &dyn RedisCommandTransport,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<()> {
+    match inspect_loaded_library(transport, OP_VALIDATE, ctx).await? {
+        LoadedLibraryState::MatchesExpected => Ok(()),
+        LoadedLibraryState::Absent => Err(SharedMetadataError::RepairRequired {
+            detail: RedactedBackendMessage::new(
+                "studiofs_meta_v1 Redis Function library is not loaded; explicit install required",
+            ),
+        }),
+        LoadedLibraryState::Mismatch { loaded_checksum } => {
+            Err(SharedMetadataError::RepairRequired {
+                detail: RedactedBackendMessage::new(format!(
+                    "loaded studiofs_meta_v1 library checksum {loaded_checksum} disagrees with expected {}; explicit install or upgrade required",
+                    studiofs_meta_v1_checksum()
+                )),
+            })
+        }
+    }
 }
 
 /// Extracts a named field from one `FUNCTION LIST` entry (RESP2 array or RESP3 map).
@@ -223,24 +241,39 @@ async fn check_layout_not_newer(
     Ok(())
 }
 
-/// Loads the Redis Function library and records every layout component.
+/// Loads the Redis Function library (without replacing any differing server-wide
+/// revision) and records every layout component for this prefix.
 ///
-/// **Explicit init, upgrade, and test path only.** Serializes concurrent
-/// installers with an exclusive `P:{global}:layout:lock` (`SET NX PX`),
-/// validates before `FUNCTION LOAD REPLACE` that no existing component in
-/// `P:{global}:layout` is newer/unknown/malformed, loads the library, and then
-/// commits all eight `P:{global}:layout` records atomically via
-/// `sfs_commit_layout` (which re-checks both lock ownership and component
-/// versions before writing with server `TIME` and releasing the lock).
+/// **Explicit init and test path only.** Because Redis Functions are
+/// instance-global while `P:{global}:layout` and `P:{global}:layout:lock` are
+/// prefix-scoped, this function **never** executes `FUNCTION LOAD REPLACE`:
+///
+/// 1. Acquires the prefix lock `P:{global}:layout:lock` (`SET NX PX`) and
+///    validates that no existing component in `P:{global}:layout` is newer,
+///    unknown, or malformed.
+/// 2. Inspects `FUNCTION LIST LIBRARYNAME studiofs_meta_v1 WITHCODE`:
+///    - if already loaded with this binary's exact checksum, reuses it with
+///      zero `FUNCTION LOAD` calls (safe across prefixes on one instance);
+///    - if absent, loads it with non-replacing `FUNCTION LOAD` (Redis
+///      atomically rejects concurrent cross-prefix loads; a concurrent load of
+///      the identical revision is accepted, while a differing revision fails
+///      closed);
+///    - if already loaded with a different checksum, fails closed with
+///      [`SharedMetadataError::RepairRequired`] instead of overwriting
+///      server-wide functions used by another prefix or newer binary.
+/// 3. Commits all eight `P:{global}:layout` records atomically via
+///    `sfs_commit_layout` (re-checking lock ownership and versions) and
+///    releases `P:{global}:layout:lock`.
 ///
 /// # Errors
 ///
 /// - [`SharedMetadataError::LeaseLost`] when another installation holds the
-///   install lock or the lock expires before commit.
+///   prefix install lock or the lock expires before commit.
 /// - [`SharedMetadataError::UpgradeRequired`] when an existing layout component
 ///   is newer than this binary supports.
 /// - [`SharedMetadataError::RepairRequired`] when an existing layout component
-///   is unknown or malformed.
+///   is unknown or malformed, or a different `studiofs_meta_v1` library revision
+///   is already loaded on the Redis instance.
 /// - Transport errors mapped through [`super::transport::map_transport_error`].
 /// - [`SharedMetadataError::Integrity`] for an unexpected reply shape.
 pub async fn install_layout_and_library(
@@ -269,9 +302,37 @@ pub async fn install_layout_and_library(
     let install_result: SharedMetadataResult<()> = async {
         check_layout_not_newer(transport, global, ctx).await?;
 
-        let mut load = redis::cmd("FUNCTION");
-        load.arg("LOAD").arg("REPLACE").arg(STUDIOFS_META_V1_SOURCE);
-        execute_durable(transport, &load, OP_INSTALL, ctx).await?;
+        match inspect_loaded_library(transport, OP_INSTALL, ctx).await? {
+            LoadedLibraryState::MatchesExpected => {}
+            LoadedLibraryState::Mismatch { loaded_checksum } => {
+                return Err(SharedMetadataError::RepairRequired {
+                    detail: RedactedBackendMessage::new(format!(
+                        "loaded studiofs_meta_v1 library checksum {loaded_checksum} differs from expected {}; refusing to replace server-wide functions",
+                        studiofs_meta_v1_checksum()
+                    )),
+                });
+            }
+            LoadedLibraryState::Absent => {
+                // Non-replacing `FUNCTION LOAD`: Redis atomically refuses any
+                // concurrent load of the same library name with zero overwrites.
+                let mut load = redis::cmd("FUNCTION");
+                load.arg("LOAD").arg(STUDIOFS_META_V1_SOURCE);
+                if let Err(load_err) = execute_durable(transport, &load, OP_INSTALL, ctx).await {
+                    match inspect_loaded_library(transport, OP_INSTALL, ctx).await {
+                        Ok(LoadedLibraryState::MatchesExpected) => {}
+                        Ok(LoadedLibraryState::Mismatch { loaded_checksum }) => {
+                            return Err(SharedMetadataError::RepairRequired {
+                                detail: RedactedBackendMessage::new(format!(
+                                    "concurrent installer loaded studiofs_meta_v1 checksum {loaded_checksum} differing from expected {}; refusing to replace server-wide functions",
+                                    studiofs_meta_v1_checksum()
+                                )),
+                            });
+                        }
+                        Ok(LoadedLibraryState::Absent) | Err(_) => return Err(load_err),
+                    }
+                }
+            }
+        }
 
         let lua_checksum = studiofs_meta_v1_checksum();
         let components = RedisLayoutComponent::ALL
@@ -1063,11 +1124,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn install_acquires_lock_loads_library_then_commits_all_eight_components() {
+    async fn install_acquires_lock_loads_library_without_replace_then_commits_all_eight_components()
+    {
         let transport = RecordingTransport::new(vec![
             Value::SimpleString("OK".to_owned()), // SET layout:lock NX PX
             Value::Array(Vec::new()),             // HGETALL layout
-            bulk(REDIS_LUA_LIBRARY_NAME),         // FUNCTION LOAD REPLACE
+            Value::Array(Vec::new()),             // FUNCTION LIST WITHCODE (absent)
+            bulk(REDIS_LUA_LIBRARY_NAME),         // FUNCTION LOAD (no REPLACE!)
             Value::Array(vec![bulk("ok")]),       // FCALL sfs_commit_layout
         ]);
         install_layout_and_library(&transport, &global(), &ctx())
@@ -1077,17 +1140,92 @@ mod tests {
         assert_eq!(commands[0][0], "SET");
         assert_eq!(commands[0][1], global().layout_lock);
         assert_eq!(commands[1][0], "HGETALL");
-        assert_eq!(&commands[2][..3], ["FUNCTION", "LOAD", "REPLACE"]);
-        assert_eq!(commands[3][0], "FCALL");
-        assert_eq!(commands[3][1], "sfs_commit_layout");
+        assert_eq!(commands[2][0], "FUNCTION");
+        assert_eq!(commands[2][1], "LIST");
+        assert_eq!(&commands[3][..2], ["FUNCTION", "LOAD"]);
+        assert_ne!(
+            commands[3][2], "REPLACE",
+            "install_layout_and_library must NEVER pass REPLACE"
+        );
+        assert_eq!(commands[4][0], "FCALL");
+        assert_eq!(commands[4][1], "sfs_commit_layout");
         // FCALL, name, numkeys(2), 2 keys, lock_token, count(8), then 8 * 3 triples.
-        assert_eq!(commands[3].len(), 3 + 2 + 2 + 24);
-        let lua_entry = commands[3]
+        assert_eq!(commands[4].len(), 3 + 2 + 2 + 24);
+        let lua_entry = commands[4]
             .windows(3)
             .find(|triple| triple[0] == "redis_lua_library")
             .expect("lua library component");
         assert_eq!(lua_entry[1], "1");
         assert_eq!(lua_entry[2], studiofs_meta_v1_checksum());
+    }
+
+    #[tokio::test]
+    async fn install_reuses_identical_loaded_library_without_calling_function_load() {
+        let transport = RecordingTransport::new(vec![
+            Value::SimpleString("OK".to_owned()), // SET layout:lock NX PX
+            Value::Array(Vec::new()),             // HGETALL layout
+            library_list(REDIS_LUA_LIBRARY_NAME), // FUNCTION LIST WITHCODE (exact match)
+            Value::Array(vec![bulk("ok")]),       // FCALL sfs_commit_layout
+        ]);
+        install_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap();
+        let commands = transport.commands();
+        assert_eq!(commands.len(), 4);
+        assert!(
+            commands
+                .iter()
+                .all(|args| !(args[0] == "FUNCTION"
+                    && args.get(1).map(String::as_str) == Some("LOAD"))),
+            "matching loaded library must be reused without FUNCTION LOAD"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_refuses_to_overwrite_differing_server_wide_library_and_releases_lock() {
+        let transport = RecordingTransport::new(vec![
+            Value::SimpleString("OK".to_owned()), // SET layout:lock NX PX
+            Value::Array(Vec::new()),             // HGETALL layout
+            library_list_with_code(
+                REDIS_LUA_LIBRARY_NAME,
+                "#!lua name=studiofs_meta_v1\n-- different prefix revision",
+            ), // FUNCTION LIST WITHCODE (different checksum!)
+            Value::Int(1),                        // EVAL release layout:lock
+        ]);
+        let error = install_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SharedMetadataError::RepairRequired { .. }));
+        let commands = transport.commands();
+        assert_eq!(commands.len(), 4);
+        assert!(
+            commands
+                .iter()
+                .all(|args| !(args[0] == "FUNCTION"
+                    && args.get(1).map(String::as_str) == Some("LOAD"))),
+            "must never call FUNCTION LOAD when a different library revision is already loaded"
+        );
+        assert_eq!(commands[3][0], "EVAL");
+    }
+
+    #[tokio::test]
+    async fn install_refuses_when_concurrent_cross_prefix_load_installs_different_revision() {
+        let transport = RecordingTransport::new_results(vec![
+            Ok(Value::SimpleString("OK".to_owned())), // SET layout:lock NX PX
+            Ok(Value::Array(Vec::new())),             // HGETALL layout
+            Ok(Value::Array(Vec::new())),             // FUNCTION LIST WITHCODE (absent)
+            Err(unavailable()), // FUNCTION LOAD rejected because another prefix won
+            Ok(library_list_with_code(
+                REDIS_LUA_LIBRARY_NAME,
+                "#!lua name=studiofs_meta_v1\n-- newer concurrent revision",
+            )), // re-read FUNCTION LIST WITHCODE -> different checksum!
+            Ok(Value::Int(1)),  // EVAL release layout:lock
+        ]);
+        let error = install_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SharedMetadataError::RepairRequired { .. }));
+        assert_eq!(transport.commands().last().unwrap()[0], "EVAL");
     }
 
     #[tokio::test]
@@ -1133,7 +1271,7 @@ mod tests {
         assert_eq!(commands.len(), 3);
         assert!(
             commands.iter().all(|args| args[0] != "FUNCTION"),
-            "FUNCTION LOAD REPLACE must not run when layout is newer"
+            "FUNCTION must not run when layout is newer"
         );
         assert_eq!(commands[2][0], "EVAL");
     }

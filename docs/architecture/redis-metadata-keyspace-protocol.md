@@ -52,8 +52,8 @@ standard collection/reclamation commands not individually probed in
   `HINCRBY`), `SET` (`SADD`, `SREM`, `SISMEMBER`, `SMEMBERS`), `ZSET`
   (`ZADD`, `ZREM`, `ZSCORE`, `ZRANGE`, `ZRANGEBYSCORE`, `ZREMRANGEBYSCORE`),
   `STREAM` (`XADD`, `XRANGE`, `XREVRANGE`, `XTRIM MINID`), and `TYPE`.
-- **Server-side scripting:** `FUNCTION LIST`, `FUNCTION LOAD` (with `REPLACE`
-  restricted exclusively to explicit `init`/`load`/`upgrade`), and `FCALL`
+- **Server-side scripting:** `FUNCTION LIST`, `FUNCTION LOAD` (never with
+  `REPLACE`; only explicit `init`/`load`/`upgrade` load it), and `FCALL`
   (library `studiofs_meta_v1`, persisted across restarts; `R1.7d`).
 - **Clocks, diagnostics & durability:** `TIME` (inside scripts for all
   leases), `CONFIG GET`, `INFO`, and `WAITAOF 1 0 <timeout_ms>` (pipelined on
@@ -342,7 +342,12 @@ Payload-data encryption-at-rest remains at the S3 boundary per
    live in Redis Function library `studiofs_meta_v1` (persisted in AOF/RDB;
    `R1.7d`). Mount/connect validates `redis_lua_library` in `P:{global}:layout`
    against `FUNCTION LIST LIBRARYNAME studiofs_meta_v1` and fails closed on
-   mismatch. Only `init`/`load`/`upgrade` executes `FUNCTION LOAD REPLACE`.
+   mismatch. Only `init`/`load`/`upgrade` load the library, and only with a
+   non-replacing `FUNCTION LOAD`: Functions are instance-global while the
+   install lock is per prefix, so an identical loaded revision (checked via
+   `WITHCODE` checksum) is reused and a different revision fails closed with
+   `RepairRequired`. A library revision change needs an isolated Redis
+   instance (or an operator-coordinated `FUNCTION DELETE` across all prefixes).
 2. **Declared keys only (`<= 20` fixed keys per script):** Every key read or
    written by a function MUST be passed in `KEYS`.
 3. **Strict validate-before-write (Phase 1 / Phase 2):** Because Redis/Valkey
