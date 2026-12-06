@@ -1580,6 +1580,140 @@ local function release_volume_identity_validate(keys, args)
 end
 
 -- ---------------------------------------------------------------------------
+-- Fenced 2-phase volume initialization (3 {v:<id>} KEYS: meta, format_info, settings)
+--
+-- Staging writes `format_info` and `settings` with a unique `init_token`.
+-- Activation (`sfs_activate_volume`) requires `settings.init_token == init_token`
+-- and `meta` absent, then atomically clears `init_token` and writes `meta=active`.
+-- Abort (`sfs_abort_volume_init`) atomically either observes `meta=active`
+-- (returning `{"active"}` with 0 writes) or deletes `format_info` & `settings`
+-- (destroying `init_token` so any delayed in-flight `sfs_activate_volume`
+-- carrying that token is permanently rejected by the server with 0 writes).
+-- ---------------------------------------------------------------------------
+
+local function stage_volume_init_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local init_token = take(c)
+  local format_json = take(c)
+  local settings_rev = need_uint(take(c), 'settings_revision')
+  local settings_json = take(c)
+  finish(c)
+  if init_token == '' or decode_doc(format_json) == nil or settings_json == '' then
+    bad('stage volume init arguments')
+  end
+  expect_type('meta', keys[1], 'hash')
+  expect_type('format_info', keys[2], 'string')
+  expect_type('settings', keys[3], 'hash')
+  if redis.call('EXISTS', keys[1]) == 1 then
+    throw('VOLUME_ALREADY_EXISTS', 'meta')
+  end
+  if redis.call('EXISTS', keys[2]) == 1 or redis.call('EXISTS', keys[3]) == 1 then
+    throw('VOLUME_ALREADY_EXISTS', 'staging')
+  end
+  local now = now_ms()
+  return nil, function()
+    redis.call('SET', keys[2], format_json)
+    redis.call(
+      'HSET', keys[3],
+      'revision', num(settings_rev),
+      'payload', settings_json,
+      'updated_at_ms', num(now),
+      'init_token', init_token
+    )
+    return { 'ok', now }
+  end
+end
+
+local function activate_volume_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local init_token = take(c)
+  local vol_id = need_uint(take(c), 'volume_id')
+  local name = take(c)
+  local uuid = take(c)
+  local format_version = need_uint(take(c), 'metadata_format_version')
+  local write_req = need_uint(take(c), 'write_requirement')
+  local created_at_ms = need_uint(take(c), 'created_at_ms')
+  finish(c)
+  if init_token == '' or vol_id < 1 or name == '' or uuid == '' then
+    bad('activate volume arguments')
+  end
+  expect_type('meta', keys[1], 'hash')
+  expect_type('format_info', keys[2], 'string')
+  expect_type('settings', keys[3], 'hash')
+  if redis.call('EXISTS', keys[1]) == 1 then
+    throw('VOLUME_ALREADY_EXISTS', 'meta')
+  end
+  if redis.call('EXISTS', keys[2]) == 0 then
+    throw('VOLUME_INIT_ABORTED')
+  end
+  local staged_token = redis.call('HGET', keys[3], 'init_token')
+  if staged_token ~= init_token then
+    throw('VOLUME_INIT_ABORTED')
+  end
+  local id_str = num(vol_id)
+  return nil, function()
+    redis.call('HDEL', keys[3], 'init_token')
+    redis.call(
+      'HSET', keys[1],
+      'volume_id', id_str,
+      'name', name,
+      'uuid', uuid,
+      'state', 'active',
+      'metadata_format_version', num(format_version),
+      'write_requirement', num(write_req),
+      'publication_epoch', '0',
+      'version', '0',
+      'checkpoint_version', '0',
+      'checkpoint_generation', '0',
+      'checkpoint_publication_state', 'pending',
+      'checkpoint_sha256', '',
+      'checkpoint_total_event_bytes', '0',
+      'event_log_prune_floor', '0',
+      'event_log_pruned_rows', '0',
+      'total_event_payload_bytes', '0',
+      'created_at_ms', num(created_at_ms)
+    )
+    return { 'ok' }
+  end
+end
+
+local function abort_volume_init_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local init_token = take(c)
+  local vol_id = need_uint(take(c), 'volume_id')
+  local name = take(c)
+  local uuid = take(c)
+  finish(c)
+  if init_token == '' or vol_id < 1 or name == '' or uuid == '' then
+    bad('abort volume init arguments')
+  end
+  expect_type('meta', keys[1], 'hash')
+  expect_type('format_info', keys[2], 'string')
+  expect_type('settings', keys[3], 'hash')
+  if redis.call('EXISTS', keys[1]) == 1 then
+    local mv = view(keys[1])
+    if vget(mv, 'state') == 'active'
+        and vget(mv, 'volume_id') == num(vol_id)
+        and vget(mv, 'name') == name
+        and vget(mv, 'uuid') == uuid then
+      return { 'active' }, nil
+    end
+    throw('VOLUME_ALREADY_EXISTS', 'meta')
+  end
+  local staged_token = redis.call('HGET', keys[3], 'init_token')
+  if staged_token ~= init_token then
+    throw('VOLUME_INIT_ABORTED')
+  end
+  return nil, function()
+    redis.call('DEL', keys[2], keys[3])
+    return { 'aborted' }
+  end
+end
+
+-- ---------------------------------------------------------------------------
 -- Registration
 -- ---------------------------------------------------------------------------
 
@@ -1639,4 +1773,16 @@ redis.register_function{
 redis.register_function{
   function_name = 'sfs_release_volume_identity',
   callback = guarded(release_volume_identity_validate),
+}
+redis.register_function{
+  function_name = 'sfs_stage_volume_init',
+  callback = guarded(stage_volume_init_validate),
+}
+redis.register_function{
+  function_name = 'sfs_activate_volume',
+  callback = guarded(activate_volume_validate),
+}
+redis.register_function{
+  function_name = 'sfs_abort_volume_init',
+  callback = guarded(abort_volume_init_validate),
 }

@@ -462,6 +462,16 @@ impl VolumeKeys {
         ]
     }
 
+    /// `KEYS` for fenced 2-phase volume initialization (`stage`, `activate`, `abort`).
+    #[must_use]
+    pub fn volume_init_keys(&self) -> [&str; 3] {
+        [
+            self.meta.as_str(),
+            self.format_info.as_str(),
+            self.settings.as_str(),
+        ]
+    }
+
     /// Every static volume key from `docs/architecture/redis-metadata-keyspace-protocol.md` §3.2
     /// that is a Redis key (ephemeral pub/sub channels and dynamic `chk:blob:*` /
     /// `snap:proofs:*` keys excluded), for explicit teardown without `KEYS *` or `SCAN`.

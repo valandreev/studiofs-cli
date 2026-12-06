@@ -48,6 +48,12 @@ pub const FN_PRUNE_EVENT_LOG: &str = "sfs_prune_event_log";
 pub const FN_RESERVE_VOLUME_IDENTITY: &str = "sfs_reserve_volume_identity";
 /// `FCALL` name of the atomic `{global}` volume identity release (init rollback).
 pub const FN_RELEASE_VOLUME_IDENTITY: &str = "sfs_release_volume_identity";
+/// `FCALL` name of atomic `{v:<id>}` volume init staging (`format_info` + `settings` + `init_token`).
+pub const FN_STAGE_VOLUME_INIT: &str = "sfs_stage_volume_init";
+/// `FCALL` name of fenced `{v:<id>}` volume activation (`init_token` CAS -> `meta=active`).
+pub const FN_ACTIVATE_VOLUME: &str = "sfs_activate_volume";
+/// `FCALL` name of atomic `{v:<id>}` volume init abort / activation-status fence.
+pub const FN_ABORT_VOLUME_INIT: &str = "sfs_abort_volume_init";
 
 /// Payload object ids pack `namespace << 39 | counter`.
 const PAYLOAD_COUNTER_BITS: u32 = 39;
@@ -68,6 +74,9 @@ const OP_S3: &str = "update_s3_settings";
 const OP_PRUNE: &str = "prune_event_log";
 const OP_RESERVE_VOL_ID: &str = "reserve_volume_identity";
 const OP_RELEASE_VOL_ID: &str = "release_volume_identity";
+const OP_STAGE_VOL_INIT: &str = "stage_volume_init";
+const OP_ACTIVATE_VOL: &str = "activate_volume";
+const OP_ABORT_VOL_INIT: &str = "abort_volume_init";
 
 /// Returns the SHA-256 checksum (16 hex characters) of the embedded source.
 ///
@@ -496,6 +505,62 @@ pub enum LuaReserveReply {
     },
 }
 
+/// Request for `sfs_stage_volume_init` (3 `{v:<id>}` KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaStageVolumeInit {
+    /// Unique per-attempt nonce fenced into `settings.init_token`.
+    pub init_token: String,
+    /// Serialized `FormatInfo` JSON bytes.
+    pub format_json: Vec<u8>,
+    /// Initial `VolumeSettings` revision.
+    pub settings_revision: u64,
+    /// Serialized `VolumeSettings` JSON bytes.
+    pub settings_json: Vec<u8>,
+}
+
+/// Request for `sfs_activate_volume` (3 `{v:<id>}` KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaActivateVolume {
+    /// Unique per-attempt nonce that must match `settings.init_token`.
+    pub init_token: String,
+    /// Numeric volume ID.
+    pub volume_id: i64,
+    /// Volume name.
+    pub name: String,
+    /// Volume UUID string.
+    pub uuid: String,
+    /// Initial shared metadata format version.
+    pub metadata_format_version: u16,
+    /// Initial write requirement level.
+    pub write_requirement: u16,
+    /// Server-clock creation timestamp returned by `sfs_stage_volume_init`.
+    pub created_at_ms: i64,
+}
+
+/// Request for `sfs_abort_volume_init` (3 `{v:<id>}` KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaAbortVolumeInit {
+    /// Unique per-attempt nonce that was staged into `settings.init_token`.
+    pub init_token: String,
+    /// Numeric volume ID.
+    pub volume_id: i64,
+    /// Volume name.
+    pub name: String,
+    /// Volume UUID string.
+    pub uuid: String,
+}
+
+/// Outcome of `sfs_abort_volume_init`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LuaAbortVolumeInitReply {
+    /// Server atomically deleted `format_info` and `settings` (destroying `init_token`),
+    /// guaranteeing any delayed `sfs_activate_volume(init_token)` will be rejected.
+    Aborted,
+    /// Volume was already activated on the server (`meta.state == "active"` matching
+    /// `(volume_id, name, uuid)`); zero keys were deleted.
+    AlreadyActive,
+}
+
 /// Reply of `sfs_prune_event_log`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaPruneReply {
@@ -810,6 +875,42 @@ pub fn release_volume_identity_cmd(keys: [&str; 3], volume_id: i64, name: &str, 
     fcall(FN_RELEASE_VOLUME_IDENTITY, &keys, args)
 }
 
+/// Builds `FCALL sfs_stage_volume_init` (3 `{v:<id>}` keys).
+#[must_use]
+pub fn stage_volume_init_cmd(keys: [&str; 3], request: &LuaStageVolumeInit) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(&request.init_token)
+        .bytes(&request.format_json)
+        .number(request.settings_revision)
+        .bytes(&request.settings_json);
+    fcall(FN_STAGE_VOLUME_INIT, &keys, args)
+}
+
+/// Builds `FCALL sfs_activate_volume` (3 `{v:<id>}` keys).
+#[must_use]
+pub fn activate_volume_cmd(keys: [&str; 3], request: &LuaActivateVolume) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(&request.init_token)
+        .number(request.volume_id)
+        .text(&request.name)
+        .text(&request.uuid)
+        .number(request.metadata_format_version)
+        .number(request.write_requirement)
+        .number(request.created_at_ms);
+    fcall(FN_ACTIVATE_VOLUME, &keys, args)
+}
+
+/// Builds `FCALL sfs_abort_volume_init` (3 `{v:<id>}` keys).
+#[must_use]
+pub fn abort_volume_init_cmd(keys: [&str; 3], request: &LuaAbortVolumeInit) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(&request.init_token)
+        .number(request.volume_id)
+        .text(&request.name)
+        .text(&request.uuid);
+    fcall(FN_ABORT_VOLUME_INIT, &keys, args)
+}
+
 // ---------------------------------------------------------------------------
 // Reply decoding
 // ---------------------------------------------------------------------------
@@ -1005,6 +1106,12 @@ fn mapped_refusal(
         "VOLUME_ALREADY_EXISTS" => SharedMetadataError::Storage {
             operation,
             detail: RedactedBackendMessage::new(format!("volume {} already registered", text(0)?)),
+        },
+        "VOLUME_INIT_ABORTED" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(
+                "volume initialization token was aborted or superseded",
+            ),
         },
         "INVALID_ARGUMENT" => malformed(operation, &text(0)?),
         "MAINTENANCE_FENCED" => SharedMetadataError::MaintenanceFenced(match text(0)?.as_str() {
@@ -1342,6 +1449,55 @@ pub fn decode_release_volume_identity_reply(value: Value) -> Result<(), SharedMe
     decode_ok_reply(value, OP_RELEASE_VOL_ID)
 }
 
+/// Decodes `sfs_stage_volume_init`, returning the server-clock `now_ms`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_stage_volume_init_reply(value: Value) -> Result<i64, SharedMetadataError> {
+    let (tag, fields) = split(value, OP_STAGE_VOL_INIT)?;
+    match tag.as_str() {
+        "ok" => {
+            exact(&fields, 1, OP_STAGE_VOL_INIT)?;
+            field_i64(&fields, 0, OP_STAGE_VOL_INIT)
+        }
+        "err" => Err(refusal(OP_STAGE_VOL_INIT, &fields)),
+        _ => Err(malformed(OP_STAGE_VOL_INIT, "unknown reply tag")),
+    }
+}
+
+/// Decodes `sfs_activate_volume`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_activate_volume_reply(value: Value) -> Result<(), SharedMetadataError> {
+    decode_ok_reply(value, OP_ACTIVATE_VOL)
+}
+
+/// Decodes `sfs_abort_volume_init`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_abort_volume_init_reply(
+    value: Value,
+) -> Result<LuaAbortVolumeInitReply, SharedMetadataError> {
+    let (tag, fields) = split(value, OP_ABORT_VOL_INIT)?;
+    match tag.as_str() {
+        "aborted" => {
+            exact(&fields, 0, OP_ABORT_VOL_INIT)?;
+            Ok(LuaAbortVolumeInitReply::Aborted)
+        }
+        "active" => {
+            exact(&fields, 0, OP_ABORT_VOL_INIT)?;
+            Ok(LuaAbortVolumeInitReply::AlreadyActive)
+        }
+        "err" => Err(refusal(OP_ABORT_VOL_INIT, &fields)),
+        _ => Err(malformed(OP_ABORT_VOL_INIT, "unknown reply tag")),
+    }
+}
+
 /// Decodes `sfs_prune_event_log`.
 ///
 /// # Errors
@@ -1455,6 +1611,9 @@ mod tests {
             FN_PRUNE_EVENT_LOG,
             FN_RESERVE_VOLUME_IDENTITY,
             FN_RELEASE_VOLUME_IDENTITY,
+            FN_STAGE_VOLUME_INIT,
+            FN_ACTIVATE_VOLUME,
+            FN_ABORT_VOLUME_INIT,
         ] {
             assert!(
                 STUDIOFS_META_V1_SOURCE.contains(&format!("function_name = '{name}'")),

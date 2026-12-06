@@ -33,18 +33,20 @@ use super::keyspace::{
     RedisLayoutComponent, VolumeKeys, sha256_hex_16, validate_layout_registry,
 };
 use super::lua_library::{
-    LuaCounterReservation, LuaPruneRequest, LuaRegisterSession, LuaRenewSession, LuaReserveReply,
-    LuaSessionReply, STUDIOFS_META_V1_SOURCE, advance_watermark_cmd, close_session_cmd,
-    decode_advance_watermark_reply, decode_close_session_reply, decode_prune_reply,
-    decode_register_session_reply, decode_release_volume_identity_reply,
+    LuaAbortVolumeInit, LuaAbortVolumeInitReply, LuaActivateVolume, LuaCounterReservation,
+    LuaPruneRequest, LuaRegisterSession, LuaRenewSession, LuaReserveReply, LuaSessionReply,
+    LuaStageVolumeInit, STUDIOFS_META_V1_SOURCE, abort_volume_init_cmd, activate_volume_cmd,
+    advance_watermark_cmd, close_session_cmd, decode_abort_volume_init_reply,
+    decode_activate_volume_reply, decode_advance_watermark_reply, decode_close_session_reply,
+    decode_prune_reply, decode_register_session_reply, decode_release_volume_identity_reply,
     decode_renew_session_reply, decode_reserve_reply, decode_reserve_volume_identity_reply,
-    prune_event_log_cmd, register_session_cmd, release_volume_identity_cmd, renew_session_cmd,
-    reserve_counter_cmd, reserve_volume_identity_cmd, studiofs_meta_v1_checksum,
+    decode_stage_volume_init_reply, prune_event_log_cmd, register_session_cmd,
+    release_volume_identity_cmd, renew_session_cmd, reserve_counter_cmd,
+    reserve_volume_identity_cmd, stage_volume_init_cmd, studiofs_meta_v1_checksum,
 };
 use super::publish::{AOF_CONFIRM_TTL, ensure_aof_barrier};
 use super::settings::{
-    HashFields, bytes_of, execute_durable, execute_fcall, int_of, integrity, query, read_hash,
-    storage,
+    bytes_of, execute_durable, execute_fcall, int_of, integrity, query, read_hash, storage,
 };
 use super::transport::{RedisCommandTransport, query_typed};
 
@@ -262,107 +264,18 @@ async fn server_time_ms(
         .ok_or_else(|| integrity(operation, "TIME is out of range"))
 }
 
-/// Returns `true` when `fields` matches an active `meta` hash for `(volume_id, format_info)`.
-fn meta_matches_active_volume(
-    fields: &HashFields,
-    volume_id: i64,
-    format_info: &FormatInfo,
-) -> bool {
-    let expected_id = volume_id.to_string();
-    fields.get(b"volume_id".as_slice()).map(Vec::as_slice) == Some(expected_id.as_bytes())
-        && fields.get(b"name".as_slice()).map(Vec::as_slice) == Some(format_info.name.as_bytes())
-        && fields.get(b"uuid".as_slice()).map(Vec::as_slice) == Some(format_info.uuid.as_bytes())
-        && fields.get(b"state".as_slice()).map(Vec::as_slice) == Some(b"active".as_slice())
-}
-
-/// Writes `format_info` and `settings` before the activation marker `meta`.
-async fn write_pre_activation_payloads(
-    transport: &dyn RedisCommandTransport,
-    keys: &VolumeKeys,
-    format_info: &FormatInfo,
-    initial_settings: &VolumeSettings,
-    ctx: &RemoteCallContext,
-) -> SharedMetadataResult<i64> {
-    let now_ms = server_time_ms(transport, OP_INIT_VOLUME, ctx).await?;
-
-    // Payloads first. `meta` is the activation marker and comes after them.
-    let format_json = serde_json::to_vec(format_info)
-        .map_err(|_| storage(OP_INIT_VOLUME, "format info serialization failed"))?;
-    let mut set_format = redis::cmd("SET");
-    set_format.arg(&keys.format_info).arg(format_json);
-    execute_durable(transport, &set_format, OP_INIT_VOLUME, ctx).await?;
-
-    let settings_json = serde_json::to_vec(initial_settings)
-        .map_err(|_| storage(OP_INIT_VOLUME, "settings serialization failed"))?;
-    let mut settings = redis::cmd("HSET");
-    settings
-        .arg(&keys.settings)
-        .arg("revision")
-        .arg(initial_settings.revision)
-        .arg("payload")
-        .arg(settings_json)
-        .arg("updated_at_ms")
-        .arg(now_ms);
-    execute_durable(transport, &settings, OP_INIT_VOLUME, ctx).await?;
-
-    Ok(now_ms)
-}
-
-/// Builds the atomic `HSET` command that activates `keys.meta`.
-fn build_meta_hset_cmd(
-    keys: &VolumeKeys,
-    volume_id: i64,
-    format_info: &FormatInfo,
-    now_ms: i64,
-) -> redis::Cmd {
-    let meta_fields: [(&str, String); 17] = [
-        ("volume_id", volume_id.to_string()),
-        ("name", format_info.name.clone()),
-        ("uuid", format_info.uuid.clone()),
-        ("state", "active".to_owned()),
-        (
-            "metadata_format_version",
-            SHARED_VOLUME_FORMAT.current.to_string(),
-        ),
-        (
-            "write_requirement",
-            SHARED_WRITE_REQUIREMENT.current.to_string(),
-        ),
-        ("publication_epoch", "0".to_owned()),
-        ("version", "0".to_owned()),
-        ("checkpoint_version", "0".to_owned()),
-        ("checkpoint_generation", "0".to_owned()),
-        ("checkpoint_publication_state", "pending".to_owned()),
-        ("checkpoint_sha256", String::new()),
-        ("checkpoint_total_event_bytes", "0".to_owned()),
-        ("event_log_prune_floor", "0".to_owned()),
-        ("event_log_pruned_rows", "0".to_owned()),
-        ("total_event_payload_bytes", "0".to_owned()),
-        ("created_at_ms", now_ms.to_string()),
-    ];
-    let mut meta = redis::cmd("HSET");
-    meta.arg(&keys.meta);
-    for (field, value) in &meta_fields {
-        meta.arg(*field).arg(value);
-    }
-    meta
-}
-
-/// Cleans up partial unactivated payload keys and releases the `{global}`
-/// reservation. Must ONLY be called when `keys.meta` is proven absent (either
-/// before `HSET meta` was sent or after `HGETALL meta` returned empty).
-async fn rollback_unactivated_volume(
+/// Releases the `{global}` volume identity reservation best-effort.
+///
+/// Must ONLY be called when activation cannot occur: either after a definite
+/// no-write refusal before activation, or after `sfs_abort_volume_init`
+/// atomically destroyed `init_token` on the server.
+async fn release_global_identity(
     transport: &dyn RedisCommandTransport,
     globals: &GlobalKeys,
-    keys: &VolumeKeys,
     volume_id: i64,
     format_info: &FormatInfo,
     ctx: &RemoteCallContext,
 ) {
-    let mut unlink = redis::cmd("UNLINK");
-    unlink.arg(&keys.format_info).arg(&keys.settings);
-    let _ = execute_durable(transport, &unlink, OP_INIT_VOLUME, ctx).await;
-
     let release_cmd = release_volume_identity_cmd(
         globals.volume_identity_keys(),
         volume_id,
@@ -376,21 +289,31 @@ async fn rollback_unactivated_volume(
 
 /// Creates a fresh active volume under `prefix` and `volume_id`.
 ///
-/// **Explicit init, admin, and test path only.** It refuses an existing `meta`
-/// hash, then atomically reserves `(volume_id, name, uuid)` in the `{global}`
-/// slot via `sfs_reserve_volume_identity` so concurrent creations cannot
-/// register duplicate names, UUIDs, or IDs. Volume payloads (`format_info`,
-/// `settings`) are written before `meta` (the activation marker).
+/// **Explicit init, admin, and test path only.** Uses a server-fenced 2-phase
+/// protocol so a delayed in-flight activation packet can never orphan an active
+/// volume outside the `{global}` registry:
 ///
-/// If writing `format_info` or `settings` fails before `meta` is sent, partial
-/// payload keys are unlinked and the `{global}` reservation is released. If
-/// writing `meta` returns an error (for example a lost reply after Redis
-/// committed `meta=active`), this function probes `keys.meta` BEFORE deciding:
-/// - if `keys.meta` is proven absent, it cleans up and releases `{global}`;
-/// - if `keys.meta` is active for this volume, it confirms AOF durability via
-///   [`ensure_aof_barrier`] and succeeds without releasing `{global}`;
-/// - if the activation state cannot be verified, it fails closed while keeping
-///   the `{global}` registration intact so an active volume is never orphaned.
+/// 1. Refuses an existing `meta` hash and validates serialization locally.
+/// 2. Atomically reserves `(volume_id, name, uuid)` in `{global}` via
+///    `sfs_reserve_volume_identity`.
+/// 3. Atomically stages `format_info` + `settings` with a unique per-attempt
+///    `init_token` via `sfs_stage_volume_init`. On a definite Phase-1 refusal
+///    (zero writes), `{global}` is released; on an unknown outcome (`Unavailable`
+///    / `Cancelled`), `{global}` is preserved fail-closed.
+/// 4. Atomically activates `meta=active` and clears `init_token` via
+///    `sfs_activate_volume`, which requires `settings.init_token == init_token`
+///    and `meta` absent.
+/// 5. If `sfs_activate_volume` returns an error (including a timeout while the
+///    command is still in flight on another connection), calls the atomic
+///    server-side fence `sfs_abort_volume_init`:
+///    - `AlreadyActive`: `meta=active` already committed; proves AOF durability
+///      via [`ensure_aof_barrier`] and returns `Ok(keys)` with `{global}` intact.
+///    - `Aborted`: the server atomically deleted `format_info` and `settings`
+///      (destroying `init_token`), permanently preventing any delayed in-flight
+///      `sfs_activate_volume(init_token)` from activating the volume; `{global}`
+///      is then safely released and the original error is returned.
+///    - `Err(_)`: the server-side abort did not confirm; fails closed while
+///      preserving `{global}`.
 ///
 /// # Errors
 ///
@@ -414,6 +337,11 @@ pub async fn initialize_volume(
         return Err(storage(OP_INIT_VOLUME, "volume metadata already exists"));
     }
 
+    let format_json = serde_json::to_vec(format_info)
+        .map_err(|_| storage(OP_INIT_VOLUME, "format info serialization failed"))?;
+    let settings_json = serde_json::to_vec(initial_settings)
+        .map_err(|_| storage(OP_INIT_VOLUME, "settings serialization failed"))?;
+
     // Atomically check and reserve (volume_id, name, uuid) in the {global} slot.
     let reserve_cmd = reserve_volume_identity_cmd(
         globals.volume_identity_keys(),
@@ -424,47 +352,70 @@ pub async fn initialize_volume(
     let reserve_reply = execute_fcall(transport, &reserve_cmd, OP_INIT_VOLUME, ctx).await?;
     decode_reserve_volume_identity_reply(reserve_reply)?;
 
-    let now_ms =
-        match write_pre_activation_payloads(transport, &keys, format_info, initial_settings, ctx)
-            .await
-        {
-            Ok(now_ms) => now_ms,
-            Err(error) => {
-                rollback_unactivated_volume(
-                    transport,
-                    &globals,
-                    &keys,
-                    volume_id,
-                    format_info,
-                    ctx,
-                )
-                .await;
-                return Err(error);
+    let init_token = Uuid::new_v4().to_string();
+    let stage_cmd = stage_volume_init_cmd(
+        keys.volume_init_keys(),
+        &LuaStageVolumeInit {
+            init_token: init_token.clone(),
+            format_json,
+            settings_revision: initial_settings.revision,
+            settings_json,
+        },
+    );
+    let now_ms = match execute_fcall(transport, &stage_cmd, OP_INIT_VOLUME, ctx)
+        .await
+        .and_then(decode_stage_volume_init_reply)
+    {
+        Ok(now_ms) => now_ms,
+        Err(error) => {
+            if !matches!(
+                error,
+                SharedMetadataError::Unavailable { .. } | SharedMetadataError::Cancelled { .. }
+            ) {
+                release_global_identity(transport, &globals, volume_id, format_info, ctx).await;
             }
-        };
+            return Err(error);
+        }
+    };
 
-    let meta_cmd = build_meta_hset_cmd(&keys, volume_id, format_info, now_ms);
-    if let Err(error) = execute_durable(transport, &meta_cmd, OP_INIT_VOLUME, ctx).await {
-        // Never release `{global}` on an uncertain activation write until
-        // `keys.meta` is positively proven absent.
-        match read_hash(transport, &keys.meta, OP_INIT_VOLUME, ctx).await {
-            Ok(fields) if fields.is_empty() => {
-                rollback_unactivated_volume(
-                    transport,
-                    &globals,
-                    &keys,
-                    volume_id,
-                    format_info,
-                    ctx,
-                )
-                .await;
-                return Err(error);
-            }
-            Ok(fields) if meta_matches_active_volume(&fields, volume_id, format_info) => {
+    let activate_cmd = activate_volume_cmd(
+        keys.volume_init_keys(),
+        &LuaActivateVolume {
+            init_token: init_token.clone(),
+            volume_id,
+            name: format_info.name.clone(),
+            uuid: format_info.uuid.clone(),
+            metadata_format_version: SHARED_VOLUME_FORMAT.current,
+            write_requirement: SHARED_WRITE_REQUIREMENT.current,
+            created_at_ms: now_ms,
+        },
+    );
+    if let Err(error) = execute_fcall(transport, &activate_cmd, OP_INIT_VOLUME, ctx)
+        .await
+        .and_then(decode_activate_volume_reply)
+    {
+        let abort_cmd = abort_volume_init_cmd(
+            keys.volume_init_keys(),
+            &LuaAbortVolumeInit {
+                init_token,
+                volume_id,
+                name: format_info.name.clone(),
+                uuid: format_info.uuid.clone(),
+            },
+        );
+        match execute_fcall(transport, &abort_cmd, OP_INIT_VOLUME, ctx)
+            .await
+            .and_then(decode_abort_volume_init_reply)
+        {
+            Ok(LuaAbortVolumeInitReply::AlreadyActive) => {
                 ensure_aof_barrier(transport, &keys, None, AOF_CONFIRM_TTL, ctx).await?;
                 return Ok(keys);
             }
-            Ok(_) | Err(_) => {
+            Ok(LuaAbortVolumeInitReply::Aborted) => {
+                release_global_identity(transport, &globals, volume_id, format_info, ctx).await;
+                return Err(error);
+            }
+            Err(_) => {
                 return Err(error);
             }
         }
@@ -1077,14 +1028,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initialize_volume_reserves_identity_atomically_then_activates_meta_after_payloads() {
+    async fn initialize_volume_reserves_identity_stages_then_activates_fenced() {
         let transport = RecordingTransport::new(vec![
             Value::Int(0),
             Value::Array(vec![bulk("ok")]),
-            time_reply(1_700_000_000, 0),
-            Value::Int(1),
-            Value::Int(1),
-            Value::Int(1),
+            Value::Array(vec![bulk("ok"), Value::Int(1_700_000_000_000)]),
+            Value::Array(vec![bulk("ok")]),
         ]);
         let keys = initialize_volume(
             &transport,
@@ -1101,16 +1050,15 @@ mod tests {
         let writes: Vec<String> = transport
             .commands()
             .iter()
-            .filter(|args| args[0] != "EXISTS" && args[0] != "TIME")
+            .filter(|args| args[0] != "EXISTS")
             .map(|args| format!("{} {}", args[0], args[1]))
             .collect();
         assert_eq!(
             writes,
             vec![
                 "FCALL sfs_reserve_volume_identity".to_owned(),
-                "SET sfs:v1:{v:7}:format_info".to_owned(),
-                "HSET sfs:v1:{v:7}:settings".to_owned(),
-                "HSET sfs:v1:{v:7}:meta".to_owned(),
+                "FCALL sfs_stage_volume_init".to_owned(),
+                "FCALL sfs_activate_volume".to_owned(),
             ]
         );
     }
@@ -1158,26 +1106,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initialize_volume_reconciles_unknown_meta_write_when_active_without_releasing_global()
-    {
-        let active_meta = Value::Array(vec![
-            bulk("volume_id"),
-            bulk("7"),
-            bulk("name"),
-            bulk("vol"),
-            bulk("uuid"),
-            bulk("uuid-1"),
-            bulk("state"),
-            bulk("active"),
-        ]);
+    async fn initialize_volume_reconciles_when_abort_fence_observes_active_volume() {
         let transport = RecordingTransport::new_results(vec![
             Ok(Value::Int(0)),                  // EXISTS meta
             Ok(Value::Array(vec![bulk("ok")])), // sfs_reserve_volume_identity
-            Ok(time_reply(1_700_000_000, 0)),   // TIME
-            Ok(Value::Int(1)),                  // SET format_info
-            Ok(Value::Int(1)),                  // HSET settings
-            Err(unavailable()),                 // HSET meta (lost reply after commit)
-            Ok(active_meta),                    // HGETALL meta -> active!
+            Ok(Value::Array(vec![
+                bulk("ok"),
+                Value::Int(1_700_000_000_000),
+            ])), // sfs_stage_volume_init
+            Err(unavailable()),                 // sfs_activate_volume (lost reply after commit)
+            Ok(Value::Array(vec![bulk("active")])), // sfs_abort_volume_init -> already active!
             Ok(Value::Array(vec![bulk("ok")])), // sfs_touch_aof_barrier
         ]);
         let keys = initialize_volume(
@@ -1189,14 +1127,14 @@ mod tests {
             &ctx(),
         )
         .await
-        .expect("reconciled active meta must succeed");
+        .expect("reconciled active volume must succeed");
         assert_eq!(keys.meta, "sfs:v1:{v:7}:meta");
         let commands = transport.commands();
         assert!(
             commands
                 .iter()
                 .all(|args| args.get(1).map(String::as_str) != Some("sfs_release_volume_identity")),
-            "must NOT release global reservation when meta is active"
+            "must NOT release global reservation when abort fence sees active volume"
         );
         assert_eq!(
             commands
@@ -1208,15 +1146,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initialize_volume_preserves_global_registration_when_meta_probe_fails() {
+    async fn initialize_volume_preserves_global_registration_when_abort_fence_fails() {
         let transport = RecordingTransport::new_results(vec![
             Ok(Value::Int(0)),                  // EXISTS meta
             Ok(Value::Array(vec![bulk("ok")])), // sfs_reserve_volume_identity
-            Ok(time_reply(1_700_000_000, 0)),   // TIME
-            Ok(Value::Int(1)),                  // SET format_info
-            Ok(Value::Int(1)),                  // HSET settings
-            Err(unavailable()),                 // HSET meta (unknown outcome)
-            Err(unavailable()),                 // HGETALL meta (cannot verify absence)
+            Ok(Value::Array(vec![
+                bulk("ok"),
+                Value::Int(1_700_000_000_000),
+            ])), // sfs_stage_volume_init
+            Err(unavailable()),                 // sfs_activate_volume (unknown outcome)
+            Err(unavailable()),                 // sfs_abort_volume_init (cannot fence server)
         ]);
         let error = initialize_volume(
             &transport,
@@ -1234,21 +1173,21 @@ mod tests {
                 .commands()
                 .iter()
                 .all(|args| args.get(1).map(String::as_str) != Some("sfs_release_volume_identity")),
-            "must NOT release global registration while meta outcome is still unknown"
+            "must NOT release global registration without server-side abort fence confirmation"
         );
     }
 
     #[tokio::test]
-    async fn initialize_volume_releases_global_registration_only_after_proving_meta_absent() {
+    async fn initialize_volume_releases_global_only_after_server_abort_fence_confirms() {
         let transport = RecordingTransport::new_results(vec![
             Ok(Value::Int(0)),                  // EXISTS meta
             Ok(Value::Array(vec![bulk("ok")])), // sfs_reserve_volume_identity
-            Ok(time_reply(1_700_000_000, 0)),   // TIME
-            Ok(Value::Int(1)),                  // SET format_info
-            Ok(Value::Int(1)),                  // HSET settings
-            Err(unavailable()),                 // HSET meta (failed before commit)
-            Ok(Value::Array(Vec::new())),       // HGETALL meta -> empty (proven absent)
-            Ok(Value::Int(2)),                  // UNLINK format_info settings
+            Ok(Value::Array(vec![
+                bulk("ok"),
+                Value::Int(1_700_000_000_000),
+            ])), // sfs_stage_volume_init
+            Err(unavailable()),                 // sfs_activate_volume (timed out / delayed)
+            Ok(Value::Array(vec![bulk("aborted")])), // sfs_abort_volume_init destroyed init_token
             Ok(Value::Array(vec![bulk("ok")])), // sfs_release_volume_identity
         ]);
         let error = initialize_volume(
@@ -1263,22 +1202,20 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
         let commands = transport.commands();
-        assert_eq!(commands[7][0], "UNLINK");
-        assert_eq!(commands[8][1], "sfs_release_volume_identity");
+        assert_eq!(commands[4][1], "sfs_abort_volume_init");
+        assert_eq!(commands[5][1], "sfs_release_volume_identity");
     }
 
     #[tokio::test]
-    async fn initialize_volume_rolls_back_on_pre_activation_failure() {
-        let transport = RecordingTransport::new_results(vec![
+    async fn initialize_volume_preserves_global_on_unknown_staging_outcome_and_releases_on_definite_refusal()
+     {
+        let unknown = RecordingTransport::new_results(vec![
             Ok(Value::Int(0)),                  // EXISTS meta
             Ok(Value::Array(vec![bulk("ok")])), // sfs_reserve_volume_identity
-            Ok(time_reply(1_700_000_000, 0)),   // TIME
-            Err(unavailable()),                 // SET format_info fails before meta is sent
-            Ok(Value::Int(0)),                  // UNLINK format_info settings
-            Ok(Value::Array(vec![bulk("ok")])), // sfs_release_volume_identity
+            Err(unavailable()),                 // sfs_stage_volume_init unknown outcome
         ]);
-        let error = initialize_volume(
-            &transport,
+        let err = initialize_volume(
+            &unknown,
             &RedisKeyPrefix::default_v1(),
             7,
             &format_info(),
@@ -1287,10 +1224,35 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
-        let commands = transport.commands();
-        assert_eq!(commands[4][0], "UNLINK");
-        assert_eq!(commands[5][1], "sfs_release_volume_identity");
+        assert!(matches!(err, SharedMetadataError::Unavailable { .. }));
+        assert_eq!(
+            unknown.commands().len(),
+            3,
+            "unknown staging outcome must not speculatively release global identity"
+        );
+
+        let refused = RecordingTransport::new_results(vec![
+            Ok(Value::Int(0)),                  // EXISTS meta
+            Ok(Value::Array(vec![bulk("ok")])), // sfs_reserve_volume_identity
+            Ok(Value::Array(vec![
+                bulk("err"),
+                bulk("VOLUME_ALREADY_EXISTS"),
+                bulk("staging"),
+            ])), // definite Phase-1 refusal (0 writes)
+            Ok(Value::Array(vec![bulk("ok")])), // sfs_release_volume_identity
+        ]);
+        let err = initialize_volume(
+            &refused,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::Storage { .. }));
+        assert_eq!(refused.commands()[3][1], "sfs_release_volume_identity");
     }
 
     #[tokio::test]

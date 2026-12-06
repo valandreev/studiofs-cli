@@ -43,8 +43,9 @@ use studiofs_meta::redis_engine::bootstrap::{
 };
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::{
-    FN_PUBLISH_EVENT_BATCH, LuaS3UpdateReply, LuaS3UpdateRequest, decode_publish_reply,
-    decode_update_s3_reply, update_s3_settings_cmd,
+    FN_ACTIVATE_VOLUME, FN_PUBLISH_EVENT_BATCH, LuaS3UpdateReply, LuaS3UpdateRequest,
+    decode_activate_volume_reply, decode_publish_reply, decode_update_s3_reply,
+    update_s3_settings_cmd,
 };
 use studiofs_meta::redis_engine::publish::publication_request_fingerprint;
 use studiofs_meta::redis_engine::reconcile::UnknownOutcomeResolution;
@@ -2773,16 +2774,26 @@ async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
     .await;
 }
 
-/// Fault-injecting wrapper for `initialize_volume` testing drops before or after
-/// the `HSET <keys.meta>` activation write against real Redis.
-struct MetaWriteFaultTransport {
+/// Fault-injecting wrapper for `initialize_volume` intercepting `FCALL sfs_activate_volume`
+/// to simulate (a) drop after server commit, or (b) timeout with the activation command
+/// delayed in flight so the test can replay it AFTER abort + registry release.
+struct ActivateFaultTransport {
     inner: Arc<RedisPool>,
-    target_meta_key: String,
     commit_before_drop: bool,
     injected: AtomicUsize,
+    delayed_activate_cmd: Mutex<Option<redis::Cmd>>,
 }
 
-impl RedisCommandTransport for MetaWriteFaultTransport {
+impl ActivateFaultTransport {
+    fn take_delayed_cmd(&self) -> Option<redis::Cmd> {
+        self.delayed_activate_cmd
+            .lock()
+            .expect("delayed lock")
+            .take()
+    }
+}
+
+impl RedisCommandTransport for ActivateFaultTransport {
     fn admission(&self) -> studiofs_meta::redis_transport::RedisAdmission {
         <RedisPool as RedisCommandTransport>::admission(self.inner.as_ref())
     }
@@ -2800,23 +2811,18 @@ impl RedisCommandTransport for MetaWriteFaultTransport {
         cmd: &'a redis::Cmd,
         ctx: &'a RemoteCallContext,
     ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
-        <RedisPool as RedisCommandTransport>::execute_fcall_waitaof(self.inner.as_ref(), cmd, ctx)
-    }
-
-    fn execute_durable_write<'a>(
-        &'a self,
-        cmd: &'a redis::Cmd,
-        ctx: &'a RemoteCallContext,
-    ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
         let mut iter = cmd.args_iter();
-        let is_meta_hset = matches!(iter.next(), Some(redis::Arg::Simple(b"HSET")))
-            && matches!(iter.next(), Some(redis::Arg::Simple(k)) if k == self.target_meta_key.as_bytes());
-        if is_meta_hset && self.injected.fetch_add(1, Ordering::SeqCst) == 0 {
+        let is_activate = matches!(iter.next(), Some(redis::Arg::Simple(b"FCALL")))
+            && matches!(iter.next(), Some(redis::Arg::Simple(name)) if name == FN_ACTIVATE_VOLUME.as_bytes());
+        if is_activate && self.injected.fetch_add(1, Ordering::SeqCst) == 0 {
+            if !self.commit_before_drop {
+                *self.delayed_activate_cmd.lock().expect("delayed lock") = Some(cmd.clone());
+            }
             let inner = Arc::clone(&self.inner);
             let commit_before_drop = self.commit_before_drop;
             return Box::pin(async move {
                 if commit_before_drop {
-                    let _ = <RedisPool as RedisCommandTransport>::execute_durable_write(
+                    let _ = <RedisPool as RedisCommandTransport>::execute_fcall_waitaof(
                         inner.as_ref(),
                         cmd,
                         ctx,
@@ -2825,10 +2831,18 @@ impl RedisCommandTransport for MetaWriteFaultTransport {
                 }
                 Err(RedisTransportError::Unavailable {
                     endpoint: "redis://fault-injected".to_owned(),
-                    detail: RedactedBackendMessage::new("simulated drop on meta activation"),
+                    detail: RedactedBackendMessage::new("simulated drop on volume activation"),
                 })
             });
         }
+        <RedisPool as RedisCommandTransport>::execute_fcall_waitaof(self.inner.as_ref(), cmd, ctx)
+    }
+
+    fn execute_durable_write<'a>(
+        &'a self,
+        cmd: &'a redis::Cmd,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
         <RedisPool as RedisCommandTransport>::execute_durable_write(self.inner.as_ref(), cmd, ctx)
     }
 
@@ -2849,9 +2863,10 @@ impl RedisCommandTransport for MetaWriteFaultTransport {
 
 #[tokio::test]
 #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
-async fn initialize_volume_meta_fault_reconciles_active_and_rolls_back_absent_on_live_redis() {
+async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activation_on_live_redis()
+ {
     let Some(server) = DisposableRedisServer::start(
-        "initialize_volume_meta_fault_reconciles_active_and_rolls_back_absent_on_live_redis",
+        "initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activation_on_live_redis",
     ) else {
         return;
     };
@@ -2861,8 +2876,9 @@ async fn initialize_volume_meta_fault_reconciles_active_and_rolls_back_absent_on
             .await
             .expect("layout installs");
 
-        // 1) Drop AFTER Redis commits `meta=active`: initialize_volume must reconcile
-        //    via HGETALL + AOF barrier and keep `{global}` registration intact!
+        // 1) Drop AFTER Redis commits `sfs_activate_volume`: `sfs_abort_volume_init`
+        //    observes `active` with 0 writes, confirms AOF barrier, keeps `{global}`,
+        //    and leaves no temporary `init_token` in `settings`.
         let info_active = FormatInfo::new(
             "t1043-reconcile-active".to_owned(),
             vol.uuid.clone(),
@@ -2876,11 +2892,11 @@ async fn initialize_volume_meta_fault_reconciles_active_and_rolls_back_absent_on
             4,
         )
         .expect("format info");
-        let after_commit_fault = MetaWriteFaultTransport {
+        let after_commit_fault = ActivateFaultTransport {
             inner: Arc::clone(&vol.pool),
-            target_meta_key: vol.keys.meta.clone(),
             commit_before_drop: true,
             injected: AtomicUsize::new(0),
+            delayed_activate_cmd: Mutex::new(None),
         };
         let keys = initialize_volume(
             &after_commit_fault,
@@ -2891,11 +2907,15 @@ async fn initialize_volume_meta_fault_reconciles_active_and_rolls_back_absent_on
             &ctx(),
         )
         .await
-        .expect("committed meta activation with lost reply must reconcile cleanly");
+        .expect("committed activation with lost reply must reconcile cleanly");
         assert_eq!(keys.meta, vol.keys.meta);
         assert_eq!(
             hget(pool, &vol.keys.meta, "state").await.as_deref(),
             Some("active")
+        );
+        assert!(
+            !hexists(pool, &vol.keys.settings, "init_token").await,
+            "temporary init_token must be cleared on activation"
         );
         assert_eq!(
             hget(pool, &vol.global.vol_names, "t1043-reconcile-active")
@@ -2912,12 +2932,15 @@ async fn initialize_volume_meta_fault_reconciles_active_and_rolls_back_absent_on
             "vol:uuids registration must NOT be released for an active volume"
         );
 
-        // 2) Drop BEFORE Redis receives `HSET meta`: initialize_volume proves `meta` is
-        //    absent, rolls back `{global}` + partial keys, returns Err, and retry succeeds!
+        // 2) Timeout while `sfs_activate_volume(T1)` is STILL IN FLIGHT on another
+        //    connection: `sfs_abort_volume_init(T1)` atomically deletes `format_info`
+        //    and `settings` (destroying `T1`), `{global}` is released, AND when the
+        //    delayed `sfs_activate_volume(T1)` finally arrives at Redis, the server
+        //    rejects it with `VOLUME_INIT_ABORTED` and writes ZERO keys!
         let vol2_keys = VolumeKeys::new(&vol.prefix, 2).expect("vol 2 keys");
         let vol2_uuid = Uuid::new_v4().to_string();
-        let info_absent = FormatInfo::new(
-            "t1043-rollback-absent".to_owned(),
+        let info_delayed = FormatInfo::new(
+            "t1043-delayed-activate".to_owned(),
             vol2_uuid.clone(),
             FormatInfoDataStore {
                 endpoint: "https://s3.example.invalid".to_owned(),
@@ -2929,37 +2952,72 @@ async fn initialize_volume_meta_fault_reconciles_active_and_rolls_back_absent_on
             4,
         )
         .expect("format info");
-        let before_commit_fault = MetaWriteFaultTransport {
+        let delayed_fault = ActivateFaultTransport {
             inner: Arc::clone(&vol.pool),
-            target_meta_key: vol2_keys.meta.clone(),
             commit_before_drop: false,
             injected: AtomicUsize::new(0),
+            delayed_activate_cmd: Mutex::new(None),
         };
         let err = initialize_volume(
-            &before_commit_fault,
+            &delayed_fault,
             &vol.prefix,
             2,
-            &info_absent,
+            &info_delayed,
             &VolumeSettings::default(),
             &ctx(),
         )
         .await
         .unwrap_err();
         assert!(matches!(err, SharedMetadataError::Unavailable { .. }));
-        assert!(!hexists(pool, &vol.global.vol_names, "t1043-rollback-absent").await);
+        assert!(!hexists(pool, &vol.global.vol_names, "t1043-delayed-activate").await);
         assert!(!hexists(pool, &vol.global.vol_uuids, &vol2_uuid).await);
 
-        // Retry after clean rollback succeeds!
+        // Now deliver the delayed `sfs_activate_volume(T1)` to live Redis AFTER
+        // rollback + registry release: Redis MUST reject it with zero writes!
+        let delayed_cmd = delayed_fault
+            .take_delayed_cmd()
+            .expect("fault wrapper must have captured delayed activate command");
+        let (delayed_reply, _) = pool
+            .execute_fcall_waitaof(&delayed_cmd, &CancellationToken::new())
+            .await
+            .expect("delayed FCALL executes");
+        let delayed_err = decode_activate_volume_reply(delayed_reply).unwrap_err();
+        assert!(
+            matches!(delayed_err, SharedMetadataError::Storage { .. }),
+            "delayed sfs_activate_volume must be rejected with VOLUME_INIT_ABORTED, got {delayed_err:?}"
+        );
+        let mut exists_meta = redis::cmd("EXISTS");
+        exists_meta.arg(&vol2_keys.meta);
+        assert_eq!(
+            query::<i64>(pool, &exists_meta).await,
+            0,
+            "delayed activation MUST NOT create an orphaned active volume"
+        );
+
+        // 3) Retry with fresh `init_token` succeeds cleanly, and even replaying the
+        //    stale `T1` activation command afterwards is still rejected without effect!
         initialize_volume(
             pool,
             &vol.prefix,
             2,
-            &info_absent,
+            &info_delayed,
             &VolumeSettings::default(),
             &ctx(),
         )
         .await
-        .expect("retry after clean rollback succeeds");
+        .expect("retry after fenced abort succeeds");
+        let (late_reply, _) = pool
+            .execute_fcall_waitaof(&delayed_cmd, &CancellationToken::new())
+            .await
+            .expect("late FCALL executes");
+        assert!(
+            decode_activate_volume_reply(late_reply).is_err(),
+            "stale delayed activation must still be rejected after retry succeeds"
+        );
+        assert_eq!(
+            hget(pool, &vol2_keys.meta, "state").await.as_deref(),
+            Some("active")
+        );
         unlink_volume_keys(pool, &vol2_keys, &ctx())
             .await
             .expect("vol2 cleanup");
