@@ -121,7 +121,7 @@ avoiding `EVALSHA` `NOSCRIPT` churn after restarts; SFS-1040 `R1.7d`):
   trash authority, receipts, ACL projection, inode references, reachability
   intervals, file locks, GC uploads) live in fixed volume-scoped `HASH`/
   `ZSET`/`STREAM` keys so every hot-path script declares a fixed `KEYS` list
-  (`<= 20` keys; 18 fixed keys for `sfs_publish_event_batch`).
+  (`<= 20` keys; 19 fixed keys for `sfs_publish_event_batch`).
 - **Validate all fences and read all required state before the first write.**
   Because Redis/Valkey Lua does not roll back partial writes on runtime error
   (`R1.4`), every function checks volume `state == "active"`, all SFS-1014
@@ -134,15 +134,16 @@ avoiding `EVALSHA` `NOSCRIPT` churn after restarts; SFS-1040 `R1.7d`):
 - **Same-connection `WAITAOF 1 0` durability gate.** Every durable mutating
   call is pipelined with `WAITAOF 1 0 <timeout_ms>` on the same connection
   and accepted only when `numlocal >= 1` (`R4.10`). On a `duplicate` reply
-  that performed zero writes (or after reconnecting and verifying that an
-  exact batch `bid` / receipt survived on the server), the client issues a
-  small idempotent `FCALL` write on that same connection (touching its live
-  session heartbeat or, if closed, `sfs_touch_aof_barrier` writing a 1-byte
+  that performed zero writes (or after reconnecting and verifying via the
+  prune-proof per-client acknowledgement index `P:{v:<vol_id>}:client:ack` or
+  `receipts` that a batch survived on the server), the client issues a small
+  idempotent `FCALL` write on that same connection (touching its live session
+  heartbeat or, if closed, `sfs_touch_aof_barrier` writing a 1-byte
   `meta:aof_barrier` marker under `state == "active"`) before `WAITAOF` so
   AOF ordering confirms the earlier publication is on disk. After any
-  reconnect, a client MUST verify batch presence (or idempotently republish
-  if absent) before running the barrier + `WAITAOF`, never confirming a batch
-  that may have been lost on restart.
+  reconnect, a client MUST verify durable proof in `client:ack` / `receipts`
+  (republishing only when `client:ack` proves `last_acked_slot_seq == target - 1`,
+  and never auto-republishing if proof is absent or ambiguous).
 - **Server `TIME` for all leases; never key TTL for correctness.** All lease
   expirations compare against `redis.call('TIME')`. Redis key `EXPIRE`/
   `PEXPIRE` is never used as a fencing or durability mechanism.
@@ -153,12 +154,14 @@ avoiding `EVALSHA` `NOSCRIPT` churn after restarts; SFS-1040 `R1.7d`):
   explicit IDs `<batch_version>-<seq_in_batch>` (`1`-based within each
   batch) and per-batch identity `bid` (`<client_slot>:<slot_seq>`), driven by
   the dense monotonic `version` counter in `P:{v:<vol_id>}:meta`.
-- Bounded ordered replay first plans a byte-bounded version range from a
+- Bounded ordered replay first plans a response-bounded version range from a
   compact per-volume batch-size index (`P:{v:<vol_id>}:events:idx`, `HMGET`
-  over `<= 64` versions) **before** reading stream payloads, then fetches
-  only that planned range via `XRANGE` without splitting a batch — strictly
-  bounding both server output buffer and client memory to `<= 8 MiB` per page
-  (or `<= 4 MiB` for a single max-size batch), returning `RebootstrapRequired`
+  over `<= 64` versions recording event count and total estimated RESP wire
+  bytes including per-event field/ID/framing overhead) **before** reading
+  stream payloads, enforcing simultaneous caps of `<= 64` batches,
+  `<= 4,096` events, and `<= 8 MiB` total wire response bytes per page (always
+  admitting at least 1 complete batch), then fetches only that planned range
+  via `XRANGE` without splitting a batch — returning `RebootstrapRequired`
   when `after < event_log_prune_floor` and `ReplayGap` on any missing version
   above the floor.
 - Bounded maintenance-fenced pruning uses `XTRIM MINID <new_floor+1>-0` in
