@@ -1,0 +1,106 @@
+# SFS-1166 EloqKV 1.3.8 evidence summary
+
+Base full run: `20261206T123121Z-cb3667-atomicity+durability+limits+oom+pubsub_streams+script_isolation+server_semantics+smoke` (durability, limits, oom, pubsub_streams, server_semantics, smoke).
+Updated `atomicity` + `script_isolation` rerun (deterministic Pub/Sub spin beacon and R1.3-acid write-error assertion): `20261206T124959Z-1b1090-atomicity+script_isolation`.
+
+Docker: 29.9.3 linux/amd64
+
+| Requirement | Server | Profile | Status | Observed |
+| --- | --- | --- | --- | --- |
+| R1.1 | eloqkv | wal | INFO | EXEC with runtime WRONGTYPE: GET a=b'1', GET b=b'2'; SET a/SET b applied despite error=True (no rollback) |
+| R1.2 | eloqkv | wal | INFO | queue-time arity error on SET; EXEC -> error(EXECABORT Transaction discarded because of previous errors.); GET a=None; nothing applied=True |
+| R1.3 | eloqkv | wal | PASS | WATCH conflict: EXEC -> None; final value=b'from-b'; A's write absent=True |
+| R1.4 | eloqkv | wal | LIMIT | Lua runtime error after SET: reply=error(ERR WRONGTYPE Operation against a key holding the wrong kind of value, on @user_script:1), x persisted=False, y persisted=False; error_reply after SET: reply=error(fenced), x persisted=True (no rollback; scripts must validate before writing) |
+| R1.5a | eloqkv | wal | PASS | success publication reply=[b'ok', 1]; checks={'reply ok,1': True, 'head=1': True, 'event ids 1-1,1-2': True, 'event payloads': True, 'receipt->1': True, 'reachable': True, 'watermark=1': True} (ZSET event log; streams unsupported; Lua TIME unsupported: now_ms from client clock in ARGV) |
+| R1.5b | eloqkv | wal | PASS | bad format_version: refused=True zero_writes=True (error(FENCED format_version)); write requirement > client caps: refused=True zero_writes=True (error(FENCED write_requirement)); bad publication_epoch: refused=True zero_writes=True (error(FENCED publication_epoch)); wrong fencing token: refused=True zero_writes=True (error(FENCED fencing_token)); expired lease: refused=True zero_writes=True (error(FENCED lease_expired)); referenced object pending delete: refused=True zero_writes=True (error(FENCED delete_pending)) (ZSET event log; streams unsupported; Lua TIME unsupported: now_ms from client clock in ARGV) |
+| R1.5c | eloqkv | wal | PASS | first=[b'ok', 1]; duplicate receipt=[b'duplicate', 1]; zero new writes=True (ZSET event log; streams unsupported; Lua TIME unsupported: now_ms from client clock in ARGV) |
+| R1.5d | eloqkv | wal | PASS | 259 binary events (all 0x00..0xff single bytes, full 256-byte sequences, zero-padded); round-trip exact=True; ids 1-1..1-259=True; mismatches=[] (ZSET event log; streams unsupported; Lua TIME unsupported: now_ms from client clock in ARGV) |
+| R1.6 | eloqkv | wal | PASS | 2 threads x 300 publications in 0.98s; ok replies=600/600; head=b'600'; receipts=600; event count=1200; worker exceptions=0; non-ok replies=0; checks={'no worker exceptions': True, 'all publications ok': True, 'head==600': True, 'versions dense 1..600': True, 'event count==1200': True, 'event ids unique': True, 'event versions 1..600': True, 'receipts==600': True, 'reachable==600': True} (ZSET event log; streams unsupported; Lua TIME unsupported: now_ms from client clock in ARGV) |
+| R1.5a-time | eloqkv | wal | INFO | Lua redis.call('TIME') failed: ERR Unknown Redis command called from script, on @user_script:1; scripts use the client clock from ARGV |
+| R1.5e-success | eloqkv | wal | PASS | full publication (2 objects, trash CAS 0->1, 2 ACL sets + 1 ACL del, 3 binary events, subscriber listening) reply=[b'ok', 1, b'notified']; notice=[b'message', b'{r15e-s-9c6f6a18}:notify', b'1']; checks={'subscribed before publish': True, 'reply ok,1,notified': True, 'head=1': True, 'event ids 1-1..1-3': True, 'event payloads exact': True, 'receipt->1': True, 'reachable obj-1,obj-2': True, 'watermark=max(3,2)=3': True, 'trash_authority te-1=1': True, 'trash_receipts trr-1=1': True, 'acl set rules present': True, 'acl rule-old deleted': True, 'notify payload == version': True} (ZSET event log; streams unsupported; Lua TIME unsupported: now_ms from client clock in ARGV) |
+| R1.5e-fences | eloqkv | wal | PASS | bad format_version: passed=True zero_writes=True (error(FENCED format_version)); write requirement > client caps: passed=True zero_writes=True (error(FENCED write_requirement)); bad publication_epoch: passed=True zero_writes=True (error(FENCED publication_epoch)); wrong fencing token: passed=True zero_writes=True (error(FENCED fencing_token)); expired lease: passed=True zero_writes=True (error(FENCED lease_expired)); pending-delete object: passed=True zero_writes=True (error(FENCED delete_pending)); settings expiry revision mismatch (stored 5, expected 4): passed=True zero_writes=True (error(FENCED settings-expiry-revision)); trash CAS mismatch (stored 5, expected 4): passed=True zero_writes=True (error(FENCED trash-cas)); trash receipt already consumed: passed=True zero_writes=True (error(FENCED trash-receipt)); duplicate publication receipt: passed=True zero_writes=True ([b'duplicate', 1]) (ZSET event log; streams unsupported; Lua TIME unsupported: now_ms from client clock in ARGV) |
+| R1.5e-concurrency | eloqkv | wal | PASS | 4 threads x 200 full publications in 1.51s; ok=800/800; errors=[]; contention 50 rounds x 2 threads, losers=50; checks={'no worker errors': True, 'all 800 publications ok': True, 'head==800': True, 'versions dense 1..800': True, 'event count==2400 (3 events each)': True, 'event ids unique': True, 'receipts==800': True, 'reachable==800': True, 'trash_authority==800': True, 'trash_receipts==800': True, 'acl rules==800': True, 'contention: no racer errors': True, 'contention: 50 rounds per thread': True, 'contention: exactly one winner per round': True, 'contention: every loser FENCED trash-cas': True, 'contention: final revision==50': True, 'contention: trash_receipts==50': True} (ZSET event log; streams unsupported; Lua TIME unsupported: now_ms from client clock in ARGV) |
+| R1.7a | eloqkv | wal | PASS | EVAL over 2000 declared KEYS: reply=2000 in 0.013s; last key=b'v' |
+| R1.7b | eloqkv | wal | PASS | 8 MiB ARGV -> SET+STRLEN reply=8388608 in 0.12s; 64 MiB ARGV -> SET+STRLEN reply=67108864 in 0.883s; proto-max-bulk-len=[] |
+| R1.7c | eloqkv | wal | INFO | pre-kill EVALSHA=b'loaded-ok'; after kill9+restart EVALSHA -> error(NOSCRIPT No matching script. Please use EVAL.) (script cache not durable) |
+| R1.7d | eloqkv | wal | UNSUPPORTED | FUNCTION LOAD: error(ERR unknown command `function`) |
+| R1.7e | eloqkv | wal | LIMIT | inconclusive: no attempt proved the EVAL was running before PING was judged (start marker/BUSY not observed, or the script finished around PING) in 3 attempts (ZSET event log; streams unsupported; Lua TIME unsupported: now_ms from client clock in ARGV) |
+| R1.8-mset | eloqkv | wal | INFO | 64 keys x 500 toggles, bare MSET writer; bare MSET: 0/537 torn reads in this run (not proof of atomicity); writer errors=[] (ZSET event log; streams unsupported; Lua TIME unsupported: now_ms from client clock in ARGV) |
+| R1.8-mset-control | eloqkv | wal | PASS | 64 keys x 500 toggles, MULTI/MSET/EXEC writer; MULTI/MSET/EXEC control: no torn reads; writer errors=[] (ZSET event log; streams unsupported; Lua TIME unsupported: now_ms from client clock in ARGV) |
+| R1.5e-crash | eloqkv | wal | PASS | trial 1: in-flight=spin beacon received; concurrent GET head=b'0' (no dirty read) (confirmed=True); EVAL reply readable before kill=False; no state change after restart; trial 2: in-flight=spin beacon received; concurrent GET head blocked (confirmed=True); EVAL reply readable before kill=False; no state change after restart (ZSET event log; streams unsupported; Lua TIME unsupported: now_ms from client clock in ARGV) |
+| R1.5e-notify-acl | eloqkv | - | INFO | not applicable: server does not support Redis ACL channel permissions |
+| R1.1-acid | eloqkv | wal | INFO | BEGIN -> SET a=1, LPUSH a x, SET b=2 -> COMMIT: begin='OK'; writes=['OK', error(WRONGTYPE Operation against a key holding the wrong kind of value), 'OK']; commit='OK'; GET a=b'1'; GET b=b'2'; both SETs committed although LPUSH hit WRONGTYPE (no rollback of the failed command) |
+| R1.2-acid | eloqkv | wal | PASS | BEGIN -> SET a=1, SET b=2 -> ROLLBACK: writes=['OK', 'OK']; rollback='OK'; snapshot before==after=True (keys before=0, after=0) |
+| R1.3-acid | eloqkv | wal | FAIL | 50 rounds x 2 native-tx racers (BEGIN, GET rev, SET+HSET if rev matched, COMMIT): committed winners per round {1: 50}; final rev=b'50' (expected 50); receipts=32 (expected 50); write errors=['HSET:error(Transaction failed due to write-write conflicts.)', 'SET:error(Transaction failed due to write-write conflicts.)']; commit errors=['error(ERR OCC break repeatable read isolation level.)']; GET inside tx sample=["b'0'", "b'1'", "b'2'", "b'0'", "b'1'", "b'2'"]; worker errors=[] |
+| R1.5e-acid-crash | eloqkv | wal | PASS | trial 1: BEGIN + 5001 writes, SIGKILL before COMMIT -> 0 keys survived (expected 0); trial 2: same batch + COMMIT sent, SIGKILL -> 5001 keys survived (all-or-nothing: 0 or 5001); COMMIT reply readable before kill=False |
+| R2.1 | eloqkv | wal | PASS | lost ACKed batches 0/1000 over 5 SIGKILL-after-last-ACK rounds; per-round lost=[0, 0, 0, 0, 0]; torn rounds=0; rounds with events beyond head=0 |
+| R2.2 | eloqkv | wal | INFO | fsync-family syscalls=300 over 300 ACKed single-batch writes (1.00 per write); io_uring_enter=0; counts={'fsync': 300, 'fdatasync': 0, 'sync_file_range': 0, 'io_uring_enter': 0}; attach=cap-add SYS_PTRACE; data_fds=[/data/log_service/0/log/log_inprogress_00000000000000000001(02100002:buffered), /data/rocksdb_data/db/LOG(02100001:buffered), /data/rocksdb_data/db(02100000:buffered), /data/rocksdb_data/db/LOCK(02100002:buffered), /data/rocksdb_data/db/000004.log(02100001:buffered), /data/rocksdb_data/db/MANIFEST-000005(02100001:buffered)] |
+| R2.1 | eloqkv | nowal | FAIL | negative control (WAL disabled); lost ACKed batches 1000/1000 over 5 SIGKILL-after-last-ACK rounds; per-round lost=[200, 200, 200, 200, 200]; torn rounds=0; rounds with events beyond head=0 |
+| R2.2 | eloqkv | nowal | INFO | negative control (WAL disabled); fsync-family syscalls=0 over 300 ACKed single-batch writes (0.00 per write); io_uring_enter=0; counts={'fsync': 0, 'fdatasync': 0, 'sync_file_range': 0, 'io_uring_enter': 0}; attach=cap-add SYS_PTRACE; data_fds=[/data/log_service/0/log/log_inprogress_00000000000000000001(02100002:buffered), /data/rocksdb_data/db/LOG(02100001:buffered), /data/rocksdb_data/db(02100000:buffered), /data/rocksdb_data/db/LOCK(02100002:buffered), /data/rocksdb_data/db/000004.log(02100001:buffered), /data/rocksdb_data/db/MANIFEST-000005(02100001:buffered)] |
+| R2.3 | eloqkv | wal | PASS | in-flight trials=2/3; trial 1 after reply: head=1 keys=20000 atomic; trial 2 in flight (blocked observed): head=0 keys=0 atomic; trial 3 in flight (blocked observed): head=0 keys=0 atomic |
+| R2.4 | eloqkv | wal | PASS | exactly-once with a complete batch in 10/10; first attempt applied=5, not applied=5 (both branches exercised=True) |
+| R8.1 | eloqkv | wal | UNSUPPORTED | CONFIG GET proto-max-bulk-len -> empty reply (parameter not exposed); bulk/proto-named params: none |
+| R8.6 | eloqkv | wal | UNSUPPORTED | CONFIG GET maxmemory-policy -> empty reply (parameter not exposed); CONFIG GET maxmemory -> empty reply (parameter not exposed); INFO memory has no maxmemory_policy field; adapter cannot verify noeviction through CONFIG GET |
+| R8.2 | eloqkv | wal | PASS | 1 MiB single key: SET 0.01s (max PING 0.6 ms, 1 pings), GET 0.00s (max PING 0.7 ms), sha256 match |
+| R8.2 | eloqkv | wal | PASS | 16 MiB single key: SET 0.21s (max PING 2.8 ms, 14 pings), GET 0.17s (max PING 10.6 ms), sha256 match |
+| R8.2 | eloqkv | wal | PASS | 64 MiB single key: SET 0.82s (max PING 4.3 ms, 54 pings), GET 0.68s (max PING 9.7 ms), sha256 match |
+| R8.2 | eloqkv | wal | FAIL | 256 MiB single key: SET failed after 1.69s: RespError: ERR max object size limit of 256 MB exceeded |
+| R8.3 | eloqkv | wal | PASS | 64 MiB as 64 x 1 MiB keys, pipeline 8: SET 0.54s (max PING 4.0 ms, 36 pings), GET 0.52s (max PING 7.2 ms), reassembly sha256 match |
+| R8.3 | eloqkv | wal | PASS | 256 MiB as 256 x 1 MiB keys, pipeline 8: SET 2.17s (max PING 7.7 ms, 141 pings), GET 2.02s (max PING 10.9 ms), reassembly sha256 match |
+| R8.4 | eloqkv | wal-lowram | FAIL | [eloqkv wal-lowram mem=700m] 64 MiB single key: SET 64 MiB failed after 0.74s: ConnectionClosed: server closed connection \| container EXITED (OOMKilled=True, ExitCode=137) \| MemUsage n/a \| verify: skipped: container not running |
+| R8.4 | eloqkv | wal-lowram | LIMIT | [eloqkv wal-lowram mem=700m] 256 MiB single key: SET 256 MiB failed after 1.35s: RespError: ERR max object size limit of 256 MB exceeded \| container running \| MemUsage 594.1MiB / 700MiB \| verify: no entries written in this container \| FRESH container: previous one exited, earlier data absent |
+| R8.4 | eloqkv | wal-lowram | PASS | [eloqkv wal-lowram mem=700m] 256 MiB chunked (1 MiB keys): 256 x 1 MiB chunks SET in 18.75s (max PING 7.8 ms) \| container running \| MemUsage 567.9MiB / 700MiB \| verify: 3 values hash-checked (sampled) |
+| R8.4 | eloqkv | wal-lowram | FAIL | [eloqkv wal-lowram mem=700m] ~1.5 GiB dataset (1 MiB keys): 184/1536 x 1 MiB chunks SET in 10.62s before error: ConnectionClosed: server closed connection \| container EXITED (OOMKilled=True, ExitCode=137) \| MemUsage n/a \| verify: skipped: container not running |
+| R8.4 | eloqkv | wal-lowram | FAIL | [eloqkv wal-lowram mem=512m] 64 MiB single key: SET 64 MiB failed after 0.52s: ConnectionClosed: server closed connection \| container EXITED (OOMKilled=True, ExitCode=137) \| MemUsage n/a \| verify: skipped: container not running |
+| R8.4 | eloqkv | wal-lowram | FAIL | [eloqkv wal-lowram mem=512m] 256 MiB single key: SET 256 MiB failed after 1.37s: ConnectionClosed: server closed connection \| container EXITED (OOMKilled=True, ExitCode=137) \| MemUsage n/a \| verify: skipped: container not running \| FRESH container: previous one exited, earlier data absent |
+| R8.4 | eloqkv | wal-lowram | FAIL | [eloqkv wal-lowram mem=512m] 256 MiB chunked (1 MiB keys): 248/256 x 1 MiB chunks SET in 21.80s before error: ConnectionClosed: server closed connection \| container EXITED (OOMKilled=True, ExitCode=137) \| MemUsage n/a \| verify: skipped: container not running \| FRESH container: previous one exited, earlier data absent |
+| R8.4 | eloqkv | wal-lowram | FAIL | [eloqkv wal-lowram mem=512m] ~1.5 GiB dataset (1 MiB keys): 256/1536 x 1 MiB chunks SET in 21.99s before error: ConnectionClosed: server closed connection \| container EXITED (OOMKilled=True, ExitCode=137) \| MemUsage n/a \| verify: skipped: container not running \| FRESH container: previous one exited, earlier data absent |
+| R8.5 | eloqkv | wal-2g | PASS | [eloqkv wal-2g mem=2g] write 1 GiB (1 MiB keys): 1024 x 1 MiB chunks SET in 15.85s (max PING 10.1 ms) \| container running \| MemUsage 1.461GiB / 2GiB \| verify: 3 values hash-checked (sampled) |
+| R8.5 | eloqkv | wal-2g | PASS | [eloqkv wal-2g mem=2g] read back 1 GiB: read back in 24.08s (max PING 24.5 ms): 1024 values hash-checked (full) \| container running \| MemUsage 1.303GiB / 2GiB \| verify: 3 values hash-checked (sampled) |
+| R1.9-fcall | eloqkv | wal-64mb | UNSUPPORTED | EloqKV 1.3.8 has no FUNCTION LOAD / FCALL; publication covered by eval and shebang only |
+| R1.9-eloq-fill | eloqkv | wal-64mb | PASS | 400 x 256 KiB = 100 MiB against node_memory_limit_mb=64; all keys read back identical (disk-tiered, not evicted), fill:0 readable=True |
+| R1.9-eloq-loaded-eval | eloqkv | wal-64mb | PASS | loaded, eval (ZADD publication): applied (1); head=1 events=3/3 receipt=b'1'; expected either |
+| R7.1 | eloqkv | wal | PASS | 100/100 messages delivered, order and bytes exact=True; PUBLISH receiver counts=[1] |
+| R7.2 | eloqkv | wal | PASS | SET+PUBLISH in one EVAL: script PUBLISH returned 1; subscriber got the message; SET visible from another conn after receipt=True |
+| R7.2 | eloqkv | wal | INFO | script that raises after SET+PUBLISH: EVAL reply='ERR user_script:1: boom, on @user_script:1'; message delivered=True; key after error=b'v-ok' (writes are not rolled back when value is b'v-err') |
+| R7.3 | eloqkv | wal | INFO | 10 messages published while unsubscribed (receivers=[0]); after resubscribe the first message was the sentinel, so missed messages were not replayed |
+| R7.6 | eloqkv | wal | UNSUPPORTED | CONFIG SET notify-keyspace-events rejected: Unknown option or number of arguments for CONFIG SET - 'notify-keyspace-events' |
+| R7.5 | eloqkv | wal | UNSUPPORTED | CONFIG SET client-output-buffer-limit rejected: Unknown option or number of arguments for CONFIG SET - 'client-output-buffer-limit'; published 320 x 64 KiB in 0.32s (last receiver count=1); subscriber dropped by server=False; subscriber then read 320 of the 64 KiB messages (+516 wait-probe messages) and saw read timeout 5s (socket still open from the client view) |
+| R7.4 | eloqkv | wal | INFO | SIGKILL: subscriber detection ConnectionClosed after 0.000s (server closed connection) |
+| R7.4 | eloqkv | wal | PASS | after SIGKILL+restart: resubscribe on a new connection, receivers=1, message delivered=True |
+| R7.4 | eloqkv | wal | INFO | SIGTERM: exited after 0.52s, ExitCode=0; subscriber detection ConnectionClosed after 0.000s (server closed connection) |
+| R7.4 | eloqkv | wal | PASS | after SIGTERM+restart: resubscribe on a new connection, receivers=1, message delivered=True |
+| R7.7a | eloqkv | wal | UNSUPPORTED | RespError: ERR unknown command `xadd` |
+| R7.7b | eloqkv | wal | UNSUPPORTED | RespError: ERR unknown command `xlen` |
+| R7.7c | eloqkv | wal | UNSUPPORTED | RespError: ERR unknown command `xlen` |
+| R7.7d | eloqkv | wal | UNSUPPORTED | RespError: ERR unknown command `xtrim` |
+| R7.7e | eloqkv | wal | UNSUPPORTED | RespError: ERR unknown command `xadd` |
+| R7.8 | eloqkv | wal | PASS | ZRANGEBYSCORE (after,target] matched for 4 ranges; ZREMRANGEBYSCORE -inf (20 removed 59 (expected 59); remaining ZCARD=91 members match=True |
+| R7.9 | eloqkv | wal | UNSUPPORTED | stream SIGKILL durability not tested: ERR unknown command `xlen` |
+| R7.9 | eloqkv | wal | PASS | sorted set after SIGKILL+restart: ZCARD 91 -> 91; ZRANGE digest equal=True |
+| R3.1-declared | eloqkv | wal | PASS | 4x500 scripts with declared keys: ok=2000 errors=0 duplicate versions=0 head=2000 ZCARD=4000 receipts=2000 |
+| R3.1-undeclared | eloqkv | wal | PASS | 4x500 scripts with undeclared keys: ok=2000 errors=0 duplicate versions=0 head=2000 ZCARD=4000 receipts=2000 |
+| R3.3 | eloqkv | wal | PASS | no dirty read; other clients were blocked while the script ran (in-flight probe seen=True, probe timeouts with the reply unread=True) |
+| R3.3 | eloqkv | wal | PASS | no dirty read while the script ran (in-flight probe seen=True, concurrent GET returned ['None']) |
+| R3.2 | eloqkv | wal | PASS | 2/2 kills landed mid-script; no partial state survived restart |
+| R3.4 | eloqkv | wal | LIMIT | 1500000-command EXEC timed out waiting for visibility (timed out after 120s waiting for EXEC writes visible (last error: None)); polled 65644 times, torn=0 |
+| R3.5 | eloqkv | wal | PASS | uncommitted write invisible to another client (read returned nil) and absent after SIGKILL restart |
+| R4.1 | eloqkv | wal | INFO | bare TIME outside Lua -> ['1796560799', '936606'] |
+| R4.1 | eloqkv | wal | FAIL | EVAL with redis.call('TIME') -> error 'ERR Unknown Redis command called from script, on @user_script:1' |
+| R4.2 | eloqkv | wal | FAIL | aborted: RespError: ERR Unknown Redis command called from script, on @user_script:2 |
+| R4.8 | eloqkv | wal | FAIL | aborted: RespError: ERR Unknown Redis command called from script, on @user_script:2 |
+| R4.3 | eloqkv | wal | PASS | DBSIZE immediately after 50 persistent SETs = 50; converged to 50 after 0.7 ms |
+| R4.3 | eloqkv | wal | FAIL | aborted: TimeoutError: timed out |
+| R4.4 | eloqkv | wal | FAIL | aborted: RespError: ERR Unknown Redis command called from script, on @user_script:2 |
+| R4.5 | eloqkv | wal | INFO | SELECT 0 -> 'OK' |
+| R4.5 | eloqkv | wal | INFO | SELECT 1 -> 'OK' |
+| R4.5 | eloqkv | wal | INFO | SELECT 15 -> 'OK' |
+| R4.5 | eloqkv | wal | PASS | SELECT 1 accepted; after SET in db1 and SET in db0, db0 GET=b'db0' and db1 GET=b'db1'; isolated=True |
+| R4.6 | eloqkv | wal | UNSUPPORTED | ACL LIST -> error 'ERR unknown command `acl`' |
+| R4.7 | eloqkv | wal | UNSUPPORTED | WAITAOF 1 0 2500 -> error 'ERR unknown command `waitaof`' |
+| R4.9-eloqkv-verify | eloqkv | - | PASS | WAL setting visible at connect time: wal={'persistence.enable_wal': 'on'}; nowal={'persistence.enable_wal': 'off'}; distinguishable=True |
+| R4.9-eloqkv-verify | eloqkv | - | LIMIT | eviction policy visible: none reported by CONFIG GET or INFO |
+| R0 pinned-server-boot | eloqkv | wal | PASS | version 1.3.8; binary SET/GET round-trip=True |
+| R0 pinned-server-boot | eloqkv | nowal | PASS | version 1.3.8; binary SET/GET round-trip=True |
+| R0 pinned-server-boot | eloqkv | wal-lowram | PASS | version 1.3.8; binary SET/GET round-trip=True |
+| R0 pinned-server-boot | eloqkv | wal-2g | PASS | version 1.3.8; binary SET/GET round-trip=True |

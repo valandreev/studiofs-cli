@@ -2,7 +2,7 @@
 """SFS-1040 external-server compatibility harness.
 
 Runs probe modules from ``tools/redis-compat/probes`` against pinned Kvrocks,
-Redis OSS and Valkey containers and records requirement-by-requirement
+Redis OSS, Valkey, Garnet, EloqKV and Lavik containers and records requirement-by-requirement
 evidence as JSON and Markdown under ``target/redis-compat/<run-id>/``.
 
 Usage (from the repository root)::
@@ -55,6 +55,35 @@ def _docker(*args: str, check: bool = True, timeout: float = 120) -> subprocess.
         text=True,
         timeout=timeout,
     )
+
+
+def ensure_image(spec: ServerSpec) -> None:
+    """Build a locally built image (``spec.dockerfile``) when missing or wrong platform."""
+    if spec.dockerfile is None:
+        return
+    inspect = _docker("image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", spec.image, check=False)
+    if inspect.returncode == 0 and (spec.platform is None or inspect.stdout.strip() == spec.platform):
+        return
+    build_cmd = ["build"]
+    if spec.platform:
+        build_cmd += ["--platform", spec.platform]
+    build_cmd += [
+        "-f", str(REPO_ROOT / spec.dockerfile), "-t", spec.image,
+        str(REPO_ROOT / (spec.build_context or ".")),
+    ]
+    res = _docker(*build_cmd, check=False, timeout=600)
+    if res.returncode != 0:
+        raise RuntimeError(f"docker build of {spec.image} failed: {(res.stdout + res.stderr)[-2000:]}")
+
+
+def _image_details(image: str) -> dict[str, str] | None:
+    """Resolved image ID and platform for the report; best-effort, never fatal."""
+    try:
+        res = _docker("image", "inspect", "--format", "{{.Id}}\t{{.Os}}/{{.Architecture}}", image, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    image_id, _, platform = res.stdout.strip().partition("\t")
+    return {"id": image_id, "platform": platform} if res.returncode == 0 and image_id else None
 
 
 def wait_until(predicate: Callable[[], Any], timeout: float, what: str, interval: float = 0.05) -> Any:
@@ -122,6 +151,7 @@ class Server:
         return labels
 
     def start(self) -> "Server":
+        ensure_image(self.spec)
         # Create the volume explicitly so it carries the same ownership labels as
         # the container; cleanup only ever touches labelled resources.
         _docker("volume", "create", *self._owner_labels(), self.volume)
@@ -142,6 +172,10 @@ class Server:
             cmd += ["--memory", self.memory, "--memory-swap", self.memory]
         for cap in self.cap_add:
             cmd += ["--cap-add", cap]
+        if self.spec.platform:
+            cmd += ["--platform", self.spec.platform]
+        for opt in self.spec.security_opt:
+            cmd += ["--security-opt", opt]
         cmd += [self.spec.image, *self.args]
         _docker(*cmd)
         self._resolve_port()
@@ -317,6 +351,7 @@ def write_reports(ctx: Context, started: float) -> None:
         "duration_s": round(time.time() - started, 1),
         "docker": _docker("version", "--format", "{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}", check=False).stdout.strip(),
         "servers": {s.name: s.image for s in ctx.servers},
+        "image_details": {s.name: _image_details(s.image) for s in ctx.servers},
         "records": [asdict(r) for r in ctx.records],
     }
     (ctx.out_dir / "results.json").write_text(json.dumps(payload, indent=2) + "\n")

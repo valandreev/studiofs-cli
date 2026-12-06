@@ -191,24 +191,40 @@ def _info_fields(raw: bytes) -> dict[str, str]:
     return out
 
 
+def _is_unsupported(msg: str) -> bool:
+    """True when a server error reply says the command or feature is absent on this server."""
+    m = msg.lower()
+    return any(
+        s in m
+        for s in ("unknown command", "unknown subcommand", "not supported", "unsupported", "command is not supported")
+    )
+
+
+def _resp_status(exc: BaseException) -> str:
+    """UNSUPPORTED for an unknown-command style error reply; otherwise FAIL (a server finding)."""
+    if isinstance(exc, RespError) and _is_unsupported(exc.message):
+        return "UNSUPPORTED"
+    return "FAIL"
+
+
 def _block(ctx, reqs: tuple[str, ...], target, body: Callable[[], None]) -> None:
     """Run a container block; a server-level failure is recorded against every requirement in it."""
     try:
         body()
     except (RespError, ConnectionClosed, TimeoutError) as exc:
         for req in reqs:
-            ctx.record(req, target, "FAIL", f"block aborted: {type(exc).__name__}: {exc}", error=str(exc))
+            ctx.record(req, target, _resp_status(exc), f"block aborted: {type(exc).__name__}: {exc}", error=str(exc))
     except Exception as exc:  # probe bug, not a server finding
         for req in reqs:
             ctx.record(req, target, "ERROR", f"probe bug: {type(exc).__name__}: {exc}", trace=traceback.format_exc())
 
 
 def _try(ctx, req: str, target, fn: Callable[[], None]) -> None:
-    """Run one requirement; a server error reply / lost connection is itself a FAIL finding."""
+    """Run one requirement; a server error reply / lost connection is itself a finding (never an abort)."""
     try:
         fn()
     except (RespError, ConnectionClosed, TimeoutError) as exc:
-        ctx.record(req, target, "FAIL", f"aborted: {type(exc).__name__}: {exc}", error=str(exc))
+        ctx.record(req, target, _resp_status(exc), f"aborted: {type(exc).__name__}: {exc}", error=str(exc))
     except Exception as exc:  # probe bug
         ctx.record(req, target, "ERROR", f"probe bug: {type(exc).__name__}: {exc}", trace=traceback.format_exc())
 
@@ -220,30 +236,42 @@ def _try(ctx, req: str, target, fn: Callable[[], None]) -> None:
 
 def _r41(ctx, srv) -> None:
     with _conn(srv) as c:
+        # Bare TIME first: whether the server has TIME at all decides how to read a Lua failure below.
+        outside = c.call_raw("TIME")
+        outside_status = "UNSUPPORTED" if isinstance(outside, RespError) and _is_unsupported(outside.message) else "INFO"
+        ctx.record("R4.1", srv, outside_status, f"bare TIME outside Lua -> {_show(outside)}", reply=outside)
         t_before = time.time()
-        reply = c.call("EVAL", TIME_SCRIPT, 1, "r41:k")
+        reply = c.call_raw("EVAL", TIME_SCRIPT, 1, "r41:k")
         t_after = time.time()
+        if isinstance(reply, RespError):
+            # EloqKV rejects redis.call('TIME'); a clean record here keeps the block running.
+            ctx.record("R4.1", srv, _resp_status(reply), f"EVAL with redis.call('TIME') -> {_show(reply)}",
+                       reply=reply.message)
+            return
         stored = c.call("GET", "r41:k")
-        outside = c.call("TIME")
         client_mid = (t_before + t_after) / 2
         script_t = int(reply[0]) + int(reply[1]) / 1e6
-        outside_t = int(outside[0]) + int(outside[1]) / 1e6
         expected = reply[0] + b"." + reply[1]
         ok = stored == expected
         skew_ms = (script_t - client_mid) * 1000
-        script_vs_server_ms = (outside_t - script_t) * 1000
+        if isinstance(outside, list):
+            outside_t = int(outside[0]) + int(outside[1]) / 1e6
+            script_vs_server_ms = round((outside_t - script_t) * 1000, 3)
+            vs_text = f"{script_vs_server_ms:+.1f} ms"
+        else:
+            script_vs_server_ms = None
+            vs_text = "n/a (bare TIME returned an error)"
         ctx.record(
             "R4.1",
             srv,
             "PASS" if ok else "FAIL",
             f"EVAL with TIME then SET then return succeeded; SET value matches script TIME={ok}; "
             f"script TIME minus client clock midpoint {skew_ms:+.1f} ms (EVAL round trip "
-            f"{(t_after - t_before) * 1000:.1f} ms); TIME outside script minus script TIME "
-            f"{script_vs_server_ms:+.1f} ms",
+            f"{(t_after - t_before) * 1000:.1f} ms); TIME outside script minus script TIME {vs_text}",
             script_reply=reply,
             stored=stored,
             skew_ms=round(skew_ms, 3),
-            script_vs_server_ms=round(script_vs_server_ms, 3),
+            script_vs_server_ms=script_vs_server_ms,
         )
 
 
@@ -589,26 +617,47 @@ def _r45_namespace(ctx, srv) -> None:
 # --------------------------------------------------------------------------
 
 
-def _r46_acl(ctx, srv) -> None:
-    with _conn(srv) as admin:
-        admin.call("ACL", "SETUSER", "app", "on", ">apppw", "~*", "&*", "+@all", "-@dangerous", "-config")
-        admin.call("SET", "r46:k", "v")
-    with _conn(srv, password="apppw", username="app") as a:
+def _create_acl_users(ctx, srv, admin: Conn, req: str) -> list[tuple[str, str]]:
+    """Create the restricted users the ACL probes measure; returns (name, password) pairs.
+
+    The standard rule set comes first (``&*`` grants all pub/sub channels). Garnet rejects ``&*``, so there
+    the exact rejection is recorded and the rules it accepts are used instead; a second user with the
+    ``+@read +@write`` syntax Garnet also accepts is added so both kinds of restricted user are measured.
+    Garnet's ``--auth ACL`` default user is ``nopass +@all``, so the admin connection needs no AUTH.
+    """
+    app_standard = ("ACL", "SETUSER", "app", "on", ">apppw", "~*", "&*", "+@all", "-@dangerous", "-config")
+    if srv.spec.family != "garnet":
+        admin.call(*app_standard)
+        return [("app", "apppw")]
+    standard = admin.call_raw(*app_standard)
+    if isinstance(standard, RespError):
+        ctx.record(req, srv, "INFO", f"standard ACL SETUSER with &* rejected: {standard.message}; "
+                   f"retrying without &*")
+        admin.call("ACL", "SETUSER", "app", "on", ">apppw", "~*", "+@all", "-@dangerous", "-config")
+    else:
+        ctx.record(req, srv, "INFO", f"standard ACL SETUSER with &* accepted -> {_show(standard)}")
+    admin.call("ACL", "SETUSER", "ro", "on", ">ropw", "~*", "+@read", "+@write")
+    return [("app", "apppw"), ("ro", "ropw")]
+
+
+def _restricted_checks(ctx, srv, name: str, password: str) -> None:
+    """What one restricted user can read and run, recorded as evidence (CONFIG, INFO, OBJECT, DEBUG, WAITAOF)."""
+    with _conn(srv, password=password, username=name) as a:
         who = a.call_raw("ACL", "WHOAMI")
-        ctx.record("R4.6", srv, "INFO", f"app ACL WHOAMI -> {_show(who)}")
+        ctx.record("R4.6", srv, "INFO", f"{name} ACL WHOAMI -> {_show(who)}")
         for label, args in (
             ("CONFIG GET appendfsync", ("CONFIG", "GET", "appendfsync")),
             ("CONFIG GET maxmemory-policy", ("CONFIG", "GET", "maxmemory-policy")),
         ):
             reply = a.call_raw(*args)
             if isinstance(reply, RespError):
-                ctx.record("R4.6", srv, "LIMIT", f"{label} denied to app: {reply.message}", reply=reply.message)
+                ctx.record("R4.6", srv, "LIMIT", f"{label} denied to {name}: {reply.message}", reply=reply.message)
             else:
-                ctx.record("R4.6", srv, "INFO", f"{label} visible to app: {_show(reply)}", reply=reply)
+                ctx.record("R4.6", srv, "INFO", f"{label} visible to {name}: {_show(reply)}", reply=reply)
 
         persistence = a.call_raw("INFO", "persistence")
         if isinstance(persistence, RespError):
-            ctx.record("R4.6", srv, "LIMIT", f"INFO persistence denied to app: {persistence.message}")
+            ctx.record("R4.6", srv, "LIMIT", f"INFO persistence denied to {name}: {persistence.message}")
         else:
             fields = _info_fields(persistence)
             fsync = sorted(k for k in fields if "fsync" in k)
@@ -616,34 +665,34 @@ def _r46_acl(ctx, srv) -> None:
                 "R4.6",
                 srv,
                 "INFO",
-                f"INFO persistence visible to app: aof_enabled={fields.get('aof_enabled', 'absent')}; "
+                f"INFO persistence visible to {name}: aof_enabled={fields.get('aof_enabled', 'absent')}; "
                 f"fsync-related fields={fsync or 'none'}",
                 fields=fields,
             )
 
         memory = a.call_raw("INFO", "memory")
         if isinstance(memory, RespError):
-            ctx.record("R4.6", srv, "LIMIT", f"INFO memory denied to app: {memory.message}")
+            ctx.record("R4.6", srv, "LIMIT", f"INFO memory denied to {name}: {memory.message}")
         else:
             fields = _info_fields(memory)
             ctx.record(
                 "R4.6",
                 srv,
                 "INFO",
-                f"INFO memory visible to app: maxmemory_policy={fields.get('maxmemory_policy', 'absent')}",
+                f"INFO memory visible to {name}: maxmemory_policy={fields.get('maxmemory_policy', 'absent')}",
             )
 
         obj = a.call_raw("OBJECT", "ENCODING", "r46:k")
-        ctx.record("R4.6", srv, "INFO", f"OBJECT ENCODING r46:k for app -> {_show(obj)}")
+        ctx.record("R4.6", srv, "INFO", f"OBJECT ENCODING r46:k for {name} -> {_show(obj)}")
 
         dbg = a.call_raw("DEBUG", "OBJECT", "r46:k")
         if isinstance(dbg, RespError):
-            ctx.record("R4.6", srv, "LIMIT", f"DEBUG denied to app: {dbg.message}")
+            ctx.record("R4.6", srv, "LIMIT", f"DEBUG denied to {name}: {dbg.message}")
         else:
-            ctx.record("R4.6", srv, "INFO", f"DEBUG OBJECT visible to app: {_show(dbg)}")
+            ctx.record("R4.6", srv, "INFO", f"DEBUG OBJECT visible to {name}: {_show(dbg)}")
 
         # WAITAOF waits for this client's own last write offset, so the write must be issued on this same
-        # connection right before WAITAOF; the app user has ~* and +@all, so the write itself is permitted.
+        # connection right before WAITAOF; the write itself is permitted for both restricted users (+@write).
         # The bounded timeout returns numlocal instead of blocking the connection if the fsync never lands.
         a.call("SET", "r46:app-write", "v")
         waitaof = a.call_raw("WAITAOF", 1, 0, 5000)
@@ -652,31 +701,47 @@ def _r46_acl(ctx, srv) -> None:
                 "R4.6",
                 srv,
                 "PASS",
-                f"app SET r46:app-write then WAITAOF 1 0 5000 on the same connection returned {_show(waitaof)} "
+                f"{name} SET r46:app-write then WAITAOF 1 0 5000 on the same connection returned {_show(waitaof)} "
                 f"(numlocal>=1: local AOF fsync confirmed without CONFIG access)",
                 reply=waitaof,
+            )
+        elif isinstance(waitaof, RespError) and (not srv.spec.supports_waitaof or _is_unsupported(waitaof.message)):
+            ctx.record(
+                "R4.6",
+                srv,
+                "UNSUPPORTED",
+                f"{name} SET then WAITAOF 1 0 5000 -> {_show(waitaof)}",
+                reply=waitaof.message,
             )
         else:
             ctx.record(
                 "R4.6",
                 srv,
                 "FAIL",
-                f"app SET then WAITAOF 1 0 5000 on the same connection returned {_show(waitaof)}",
+                f"{name} SET then WAITAOF 1 0 5000 on the same connection returned {_show(waitaof)}",
                 reply=waitaof,
             )
 
         # Control: a fresh restricted connection that wrote nothing. Recorded for evidence only (INFO), to show
         # what WAITAOF reports without a write on the connection.
-        with _conn(srv, password="apppw", username="app") as fresh:
+        with _conn(srv, password=password, username=name) as fresh:
             control = fresh.call_raw("WAITAOF", 1, 0, 1000)
         ctx.record(
             "R4.6",
             srv,
             "INFO",
-            f"control: fresh app connection with no write, WAITAOF 1 0 1000 -> {_show(control)} "
+            f"control: fresh {name} connection with no write, WAITAOF 1 0 1000 -> {_show(control)} "
             f"(not evidence of durability: no write offset to wait for)",
             reply=control,
         )
+
+
+def _r46_acl(ctx, srv) -> None:
+    with _conn(srv) as admin:
+        users = _create_acl_users(ctx, srv, admin, "R4.6")
+        admin.call("SET", "r46:k", "v")
+    for name, password in users:
+        _restricted_checks(ctx, srv, name, password)
 
 
 def _r46_kvrocks(ctx, srv) -> None:
@@ -712,9 +777,8 @@ def _r47(ctx, srv, profile: str) -> None:
         started = time.monotonic()
         reply = c.call_raw("WAITAOF", 1, 0, timeout_ms)
         waited_ms = (time.monotonic() - started) * 1000
-    is_kvrocks = srv.spec.family == "kvrocks"
     if isinstance(reply, RespError):
-        if is_kvrocks:
+        if not srv.spec.supports_waitaof or _is_unsupported(reply.message):
             status = "UNSUPPORTED"
         elif profile == "volatile":
             status = "PASS"  # expected: WAITAOF requires AOF on
@@ -794,6 +858,220 @@ def _r48(ctx, srv) -> None:
 # --------------------------------------------------------------------------
 
 
+def _acl_list_probe(ctx, srv) -> None:
+    """A server without ACL support (EloqKV): record what ACL LIST answers instead of creating users."""
+    with _conn(srv) as c:
+        reply = c.call_raw("ACL", "LIST")
+    if isinstance(reply, RespError):
+        ctx.record("R4.6", srv, _resp_status(reply), f"ACL LIST -> {_show(reply)}", reply=reply.message)
+    else:
+        ctx.record("R4.6", srv, "INFO", f"ACL LIST answered {len(reply)} entries; restricted-user checks not run",
+                   reply=reply)
+
+
+# --------------------------------------------------------------------------
+# Garnet and EloqKV: can a client verify durability and eviction settings?
+# --------------------------------------------------------------------------
+
+GARNET_VERIFY_PROFILES = ("aof-wait-tx", "aof-async-tx", "aof-wait-notx")
+
+
+def _flat(reply) -> dict[str, str]:
+    """A CONFIG GET reply (flat name/value list) as a dict of strings."""
+    return {reply[i].decode(): reply[i + 1].decode() for i in range(0, len(reply), 2)}
+
+
+def _garnet_dims(cfg: dict[str, str], memory: dict[str, str]) -> dict[str, str]:
+    """The four settings the fail-closed check must see; 'absent' when the server does not report them."""
+    return {
+        "aof-commit-wait": cfg.get("aof-commit-wait", "absent"),
+        "aof-commit-freq": cfg.get("aof-commit-freq", "absent"),
+        "lua-transaction-mode": cfg.get("lua-transaction-mode", "absent"),
+        "maxmemory-policy": cfg.get("maxmemory-policy", memory.get("maxmemory_policy", "absent")),
+    }
+
+
+def _r49_garnet_verify(ctx, spec) -> None:
+    """Whether CONFIG GET / INFO let a client tell the three Garnet durability profiles apart."""
+    req = "R4.9-garnet-verify"
+    dims: dict[str, dict[str, str]] = {}
+    evidence: dict[str, dict] = {}
+    for profile in GARNET_VERIFY_PROFILES:
+        with ctx.server(spec, profile) as srv, srv.conn() as c:
+            cfg = _flat(c.call("CONFIG", "GET", "*"))
+            sections = {sec: _info_fields(c.call("INFO", sec)) for sec in ("server", "persistence", "memory")}
+        dims[profile] = _garnet_dims(cfg, sections["memory"])
+        evidence[profile] = {"config_count": len(cfg), "dims": dims[profile], "info": sections}
+
+    tx, asy, notx = dims["aof-wait-tx"], dims["aof-async-tx"], dims["aof-wait-notx"]
+    verdicts: list[tuple[str, str, str]] = []
+    # 1-2: the durable value must match the intended one, and the async profile must read differently.
+    for name, expected in (("aof-commit-wait", "yes"), ("aof-commit-freq", "0")):
+        if tx[name] != expected:
+            status = "FAIL"
+        elif asy[name] == tx[name]:
+            status = "LIMIT"
+        else:
+            status = "PASS"
+        verdicts.append((name, status,
+                         f"durable profile shows {name}={tx[name]} (expected {expected}); "
+                         f"async profile shows {asy[name]}"))
+    # 3: Lua transaction mode is not reported, so wait-tx and wait-notx read the same.
+    same = tx["lua-transaction-mode"] == notx["lua-transaction-mode"]
+    verdicts.append(("lua-transaction-mode", "LIMIT" if same else "PASS",
+                     f"wait-tx shows {tx['lua-transaction-mode']}, wait-notx shows {notx['lua-transaction-mode']}: "
+                     f"{'indistinguishable' if same else 'distinguishable'} via CONFIG GET / INFO"))
+    # 4: eviction policy is not reported by CONFIG GET or INFO memory.
+    evicting = tx["maxmemory-policy"] != "absent"
+    verdicts.append(("maxmemory-policy", "PASS" if evicting else "LIMIT",
+                     f"maxmemory-policy reported as {tx['maxmemory-policy']} (CONFIG GET or INFO memory)"))
+
+    # 5: restricted users. The check needs CONFIG GET, so a user without it cannot verify items 1-2 at runtime.
+    with ctx.server(spec, "aof-wait-tx", extra_args=spec.acl_extra_args) as srv:
+        with srv.conn() as admin:
+            users = _create_acl_users(ctx, srv, admin, req)
+        for name, password in users:
+            with _conn(srv, password=password, username=name) as u:
+                cfg_reply = u.call_raw("CONFIG", "GET", "*")
+            if isinstance(cfg_reply, RespError):
+                status = "LIMIT"
+                text = f"{name} cannot run CONFIG GET *: {cfg_reply.message}; items 1-2 are not verifiable as {name}"
+            else:
+                status = "PASS"
+                text = f"{name} can run CONFIG GET * ({len(cfg_reply) // 2} settings)"
+            verdicts.append((f"restricted-{name}-config-read", status, text))
+
+    for name, status, text in verdicts:
+        ctx.record(req, spec, status, f"{name}: {text}", dims=dims)
+    statuses = [s for _, s, _ in verdicts]
+    overall = "FAIL" if "FAIL" in statuses else "LIMIT" if "LIMIT" in statuses else "PASS"
+    summary = ", ".join(f"{name}={status}" for name, status, _ in verdicts)
+    ctx.record(req, spec, overall, f"fail-closed verdict over {len(verdicts)} checks: {summary}", evidence=evidence)
+
+
+def _eloqkv_visible(snap: dict, needles: tuple[str, ...]) -> dict[str, str]:
+    """Settings whose names contain a needle, from CONFIG GET and the INFO sections that answered."""
+    out: dict[str, str] = {}
+    if isinstance(snap["config"], list):
+        out.update({k: v for k, v in _flat(snap["config"]).items() if any(n in k for n in needles)})
+    for sec, raw in snap["info"].items():
+        if isinstance(raw, bytes):
+            out.update({f"{sec}.{k}": v for k, v in _info_fields(raw).items() if any(n in k for n in needles)})
+    return out
+
+
+def _r49_eloqkv_verify(ctx, spec) -> None:
+    """Whether a client can see the WAL setting and an eviction policy on EloqKV (wal vs nowal)."""
+    req = "R4.9-eloqkv-verify"
+    snaps: dict[str, dict] = {}
+    for profile in ("wal", "nowal"):
+        with ctx.server(spec, profile) as srv, srv.conn() as c:
+            snaps[profile] = {
+                "config": c.call_raw("CONFIG", "GET", "*"),
+                "info": {sec: c.call_raw("INFO", sec) for sec in ("persistence", "memory", "server")},
+            }
+        for what, raw in [("CONFIG GET *", snaps[profile]["config"])] + list(snaps[profile]["info"].items()):
+            if isinstance(raw, RespError):
+                ctx.record(req, spec, _resp_status(raw), f"{profile}: {what} -> {_show(raw)}", reply=raw.message)
+
+    wal = {p: _eloqkv_visible(snaps[p], ("wal",)) for p in snaps}
+    evict = {p: _eloqkv_visible(snaps[p], ("evict", "maxmemory")) for p in snaps}
+    wal_ok = bool(wal["wal"]) and wal["wal"] != wal["nowal"]
+    ctx.record(req, spec, "PASS" if wal_ok else "LIMIT",
+               f"WAL setting visible at connect time: wal={wal['wal'] or 'none'}; nowal={wal['nowal'] or 'none'}; "
+               f"distinguishable={wal['wal'] != wal['nowal']}", wal=wal)
+    ctx.record(req, spec, "PASS" if evict["wal"] else "LIMIT",
+               f"eviction policy visible: {evict['wal'] or 'none reported by CONFIG GET or INFO'}", evict=evict)
+
+
+def _r49_lavik_verify(ctx, spec) -> None:
+    """Whether a client can see the CRC/flush settings and eviction policy on Lavik at connect time."""
+    req = "R4.9-lavik-verify"
+    snaps: dict[str, dict] = {}
+    for profile in ("direct", "direct-default"):
+        with ctx.server(spec, profile) as srv, srv.conn() as c:
+            snaps[profile] = {
+                "config": c.call_raw("CONFIG", "GET", "*"),
+                "info": {sec: c.call_raw("INFO", sec) for sec in ("persistence", "memory", "server")},
+            }
+        for what, raw in [("CONFIG GET *", snaps[profile]["config"])] + list(snaps[profile]["info"].items()):
+            if isinstance(raw, RespError):
+                ctx.record(req, spec, _resp_status(raw), f"{profile}: {what} -> {_show(raw)}", reply=raw.message)
+
+    knobs = {p: _eloqkv_visible(snaps[p], ("crc", "flush")) for p in snaps}
+    evict = {p: _eloqkv_visible(snaps[p], ("evict", "maxmemory")) for p in snaps}
+    distinct = bool(knobs["direct"]) and knobs["direct"] != knobs["direct-default"]
+    ctx.record(req, spec, "PASS" if distinct else "LIMIT",
+               f"CRC/flush settings visible at connect time: direct={knobs['direct'] or 'none'}; "
+               f"direct-default={knobs['direct-default'] or 'none'}; distinguishable={distinct}", knobs=knobs)
+    ctx.record(req, spec, "PASS" if evict["direct"] else "LIMIT",
+               f"eviction policy visible: {evict['direct'] or 'none reported by CONFIG GET or INFO'}", evict=evict)
+
+
+def _commit_survival(ctx, spec, profile: str) -> None:
+    """SIGKILL right after a write, with and without COMMITAOF: which acknowledged writes survive a restart."""
+    req = "R4.10-garnet-verify"
+    # The container is removed when the context exits, so the SIGKILL and restart must happen inside it.
+    with ctx.server(spec, profile) as srv:
+        with srv.conn() as c:
+            c.call("SET", "r410:kill:committed", "v1")
+            commit = c.call_raw("COMMITAOF")
+            c.call("SET", "r410:kill:uncommitted", "v2")
+        srv.kill9()
+        srv.restart()
+        with srv.conn() as c2:
+            committed = c2.call_raw("GET", "r410:kill:committed")
+            uncommitted = c2.call_raw("GET", "r410:kill:uncommitted")
+    commit_ok = not isinstance(commit, RespError)
+    survived = commit_ok and committed == b"v1"
+    ctx.record(req, srv, "PASS" if survived else "FAIL",
+               f"SET, COMMITAOF -> {_show(commit)}, then SIGKILL+restart: committed key {_show(committed)}; "
+               f"uncommitted key (no COMMITAOF) {_show(uncommitted)}",
+               commit=_show(commit), committed=_show(committed), uncommitted=_show(uncommitted))
+
+
+def _r410_garnet_verify(ctx, spec) -> None:
+    """COMMITAOF: what it returns for each user, what it costs, and whether it survives a SIGKILL."""
+    from statistics import median
+    from time import perf_counter
+
+    req = "R4.10-garnet-verify"
+    with ctx.server(spec, "aof-wait-tx", extra_args=spec.acl_extra_args) as srv:
+        with srv.conn() as admin:
+            users = _create_acl_users(ctx, srv, admin, req)
+        for name, password in users:
+            with _conn(srv, password=password, username=name) as u:
+                reply = u.call_raw("COMMITAOF")
+            status = "LIMIT" if isinstance(reply, RespError) else "INFO"
+            ctx.record(req, srv, status, f"COMMITAOF as {name} -> {_show(reply)}", reply=reply)
+
+        with srv.conn(timeout=60) as c:
+            plain, committed = [], []
+            for i in range(200):
+                t = perf_counter()
+                c.call("SET", f"r410:cost:{i}", "v")
+                plain.append(perf_counter() - t)
+                t = perf_counter()
+                c.call("SET", f"r410:cost:{i}", "v")
+                c.call("COMMITAOF")
+                committed.append(perf_counter() - t)
+            fields = ("CommittedUntilAddress", "SafeAofAddress", "TailAddress")
+            before = _info_fields(c.call("INFO", "persistence"))
+            c.call("SET", "r410:probe", "v")
+            commit_reply = c.call_raw("COMMITAOF")
+            after = _info_fields(c.call("INFO", "persistence"))
+        ctx.record(
+            req, srv, "INFO",
+            f"median SET {median(plain) * 1e3:.3f} ms; SET + COMMITAOF {median(committed) * 1e3:.3f} ms (200 each); "
+            f"one SET then COMMITAOF -> {_show(commit_reply)}; "
+            + ", ".join(f"{f} {before.get(f, 'absent')}->{after.get(f, 'absent')}" for f in fields),
+            before={f: before.get(f) for f in fields}, after={f: after.get(f) for f in fields},
+        )
+
+    for profile in ("aof-wait-tx", "aof-async-tx"):
+        _commit_survival(ctx, spec, profile)
+
+
 def _core_block(ctx, spec) -> None:
     with _server(ctx, spec) as srv:
         _try(ctx, "R4.1", srv, lambda: _r41(ctx, srv))
@@ -819,8 +1097,14 @@ def _kvrocks_auth_block(ctx, spec) -> None:
 
 
 def _acl_block(ctx, spec) -> None:
-    with _server(ctx, spec) as srv:
+    # Garnet's ACL mode needs --auth ACL before users can be created; other servers have no extra args.
+    with _server(ctx, spec, extra_args=spec.acl_extra_args) as srv:
         _try(ctx, "R4.6", srv, lambda: _r46_acl(ctx, srv))
+
+
+def _eloqkv_acl_block(ctx, spec) -> None:
+    with _server(ctx, spec) as srv:
+        _try(ctx, "R4.6", srv, lambda: _acl_list_probe(ctx, srv))
 
 
 def _waitaof_block(ctx, spec, profile: str) -> None:
@@ -907,6 +1191,20 @@ def run(ctx) -> None:
         if spec.family == "kvrocks":
             _block(ctx, ("R4.5", "R4.6"), spec, lambda: _kvrocks_auth_block(ctx, spec))
             _block(ctx, ("R4.7",), spec, lambda: _waitaof_block(ctx, spec, ctx.durable_profile(spec)))
+        elif spec.family == "garnet":
+            # Garnet has no WAITAOF, and its redis-only rewrite/profile probes do not apply to it.
+            _block(ctx, ("R4.6",), spec, lambda: _acl_block(ctx, spec))
+            _block(ctx, ("R4.7",), spec, lambda: _waitaof_block(ctx, spec, ctx.durable_profile(spec)))
+            _block(ctx, ("R4.9-garnet-verify",), spec, lambda: _r49_garnet_verify(ctx, spec))
+            _block(ctx, ("R4.10-garnet-verify",), spec, lambda: _r410_garnet_verify(ctx, spec))
+        elif spec.family == "eloqkv":
+            _block(ctx, ("R4.6",), spec, lambda: _eloqkv_acl_block(ctx, spec))
+            _block(ctx, ("R4.7",), spec, lambda: _waitaof_block(ctx, spec, ctx.durable_profile(spec)))
+            _block(ctx, ("R4.9-eloqkv-verify",), spec, lambda: _r49_eloqkv_verify(ctx, spec))
+        elif spec.family == "lavik":
+            _block(ctx, ("R4.6",), spec, lambda: _eloqkv_acl_block(ctx, spec))
+            _block(ctx, ("R4.7",), spec, lambda: _waitaof_block(ctx, spec, ctx.durable_profile(spec)))
+            _block(ctx, ("R4.9-lavik-verify",), spec, lambda: _r49_lavik_verify(ctx, spec))
         else:
             _block(ctx, ("R4.6",), spec, lambda: _acl_block(ctx, spec))
             _block(ctx, ("R4.9",), spec, lambda: _rewrite_fsync_block(ctx, spec))
