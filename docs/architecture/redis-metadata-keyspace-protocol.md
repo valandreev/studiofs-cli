@@ -269,9 +269,9 @@ Payload-data encryption-at-rest remains at the S3 boundary per
 
 | Key | Type | PG Equivalent | Fields / Value Encoding | Invariants & Notes |
 | --- | --- | --- | --- | --- |
-| `P:{v:<id>}:events` | `STREAM` | `event_log` | Explicit ID: `<batch_version>-<seq_in_batch>` (`1`-based). Fields: `bv` (batch_version), `bid` (`<client_slot>:<slot_seq>`), `et` (u16 `event_type`), `ep` (raw binary `event_payload`, opaque to older clients), `cid` (`client_id`), `cts` (`client_timestamp_ms`), `len` (byte len) | Dense `batch_version`; strict monotonicity enforced by `XADD` (`R7.7b`). |
-| `P:{v:<id>}:events:idx` | `HASH` | — | `<batch_version_dec> -> "<event_count_u32>:<wire_bytes_u32>"` | Written atomically in `sfs_publish_event_batch` / `sfs_cas_volume_settings` and pruned atomically in `sfs_prune_event_log` (`HDEL <= 64` fields). `wire_bytes` includes payload bytes **plus** conservative per-event RESP/ID/field framing (`256 B/event`). Lets `read_event_page` enforce total wire-byte and event-count caps **before** calling `XRANGE`. |
-| `P:{v:<id>}:client:ack` | `HASH` | — (Redis durability index) | `<client_slot_dec> -> "<last_acked_slot_seq_u64>:<first_bv_u64>:<last_bv_u64>:<batch_count_u32>"` | Durable per-client-slot acknowledgement proof (~40 B per client slot; **never pruned** by `sfs_prune_event_log`). Survives checkpoint advancement and event-log pruning so post-reconnect deduplication/recovery never republishes an already-committed ordinary batch. |
+| `P:{v:<id>}:events` | `STREAM` | `event_log` | Explicit ID: `<batch_version>-<seq_in_batch>` (`1`-based). Fields: `bv` (batch_version), `bid` (`<client_slot>:<slot_seq>`), `et` (u16 `event_type`), `ep` (raw binary `event_payload`, opaque to older clients), `cid` (`client_id`, bounded `<= 128` UTF-8 bytes), `cts` (`client_timestamp_ms`), `len` (byte len) | Dense `batch_version`; strict monotonicity enforced by `XADD` (`R7.7b`). |
+| `P:{v:<id>}:events:idx` | `HASH` | — | `<batch_version_dec> -> "<event_count_u32>:<wire_bytes_u32>"` | Written atomically in `sfs_publish_event_batch` / `sfs_cas_volume_settings` and pruned atomically in `sfs_prune_event_log` (`HDEL <= 64` fields). `wire_bytes` is the **exact RESP2/RESP3 encoded byte length** of the batch's stream entries (including exact `len(ep)`, `len(cid)`, `len(bid)`, stream ID, all 7 field names/values, and RESP framing). Lets `read_event_page` enforce exact wire-byte and event-count caps **before** calling `XRANGE`. |
+| `P:{v:<id>}:client:ack` | `HASH` | — (Redis durability index) | `<client_slot_dec> -> "<last_acked_slot_seq_u64>:<first_bv_u64>:<last_bv_u64>:<batch_count_u32>"` | Durable per-client-slot acknowledgement proof (~40 B per client slot). Not pruned by `sfs_prune_event_log` so it survives checkpoint advancement and event-log pruning; reclaimed in bounded batches (`<= 128` slots/step via `sfs_prune_client_acks`) only after the slot has no active or within-retention (`86,400 s`) session in `sess:data`. |
 | `P:{v:<id>}:receipts` | `HASH` | `trash_publication_receipts` | `<32B raw retained_publication_digest> -> "<first_bv>:<last_bv>:<count>"` | Checked before any write. Duplicate returns full `(first_bv, last_bv, count)` with `deduplicated = true` and zero writes. |
 | `P:{v:<id>}:receipts:ver` | `ZSET` | — | Score: `last_bv`; Member: `<32B raw digest>` | Enables bounded pruning of expired receipts once below `event_log_prune_floor` and outside active trash authority. |
 | `P:{v:<id>}:trash:auth` | `HASH` | `trash_entry_authority` | `<receipt_id_dec> -> <opaque binary RetainedEntry record>` (`receipt_id > 1`) | Single-winner CAS: `Retained (rev 0) -> Restored \| PurgeRequested (rev 1)`. Receipt removal refused (`RETAINED_RECEIPT_REMOVAL`). Finalized orphans pruned in bounded batches (`ORPHAN_FINALIZE_BATCH = 1024`). |
@@ -414,15 +414,23 @@ benchmark and verify this exact 19-key script.)*
      reply (**0 writes**). *(Note: both checks run after fencing; a retry
      after session close or epoch change receives `SessionFenceLost` or
      `PolicyEpochStale` and must reacquire a session before retrying.)*
-7. **Aligned batch size & stream-top guards:** Enforce the exact replay
-   ceiling at publish admission so no single batch can ever bypass
-   `read_event_page` bounds:
-   - Total request payload `<= MAX_PUBLISH_BATCH_BYTES` (`4 MiB`, bounding Lua
-     `ARGV` and `maxmemory` overshoot),
-   - Each batch `batch_event_count <= MAX_EVENTS_PER_PUBLISHED_BATCH`
-     (`4,096`, equal to `REPLAY_MAX_EVENTS_PER_PAGE`; 8× `EVENT_INSERT_CHUNK_SIZE`
-     and 1,000× an unsplit child-purge group of 3–4 events), and
-   - Each batch `batch_wire_bytes = batch_payload_bytes + batch_event_count * 256 <= REPLAY_MAX_BYTES_PER_PAGE` (`8 MiB`).
+7. **Aligned per-call & per-batch size and stream-top guards:** Enforce the
+   exact replay and Lua-execution ceiling at publish admission so neither a
+   single batch nor a multi-batch call can bypass `read_event_page` or
+   short-script bounds:
+   - Total request payload across all batches `<= MAX_PUBLISH_BATCH_BYTES`
+     (`4 MiB`, bounding Lua `ARGV` and `maxmemory` overshoot),
+   - Total event count across the entire `sfs_publish_event_batch` call
+     `<= MAX_EVENTS_PER_PUBLISHED_BATCH` (`4,096`, equal to
+     `REPLAY_MAX_EVENTS_PER_PAGE`; bounds Lua execution work per call and is
+     8× `EVENT_INSERT_CHUNK_SIZE` and 1,000× an unsplit child-purge group of
+     3–4 events),
+   - Every event `cid` length `<= 128` UTF-8 bytes, and
+   - Total exact RESP wire bytes across the call (and therefore each batch)
+     `<= REPLAY_MAX_BYTES_PER_PAGE` (`8 MiB`), where each batch's
+     `batch_wire_bytes` sums the exact RESP-encoded size of its stream IDs,
+     all 7 field names/values (`bv`, `bid`, `et`, `ep`, `cid`, `cts`, `len`),
+     and array/bulk-string framing.
    Clients split oversized queues at safe batch boundaries (never splitting a
    3–4 event child-purge group); any request violating these bounds is
    rejected with zero writes as `SharedMetadataError::EventTooLarge { estimated, limit }`.
@@ -467,8 +475,7 @@ benchmark and verify this exact 19-key script.)*
 
 1. `last_bv = HINCRBY meta version batch_count`; `first_bv = last_bv - batch_count + 1`.
 2. Append every event: `XADD events <bv>-<seq> bv <bv> bid <bid> et <et> ep <ep> cid <cid> cts <cts> len <len>`,
-   record per-batch estimated wire size `HSET events:idx <bv> "<batch_event_count>:<batch_wire_bytes>"`
-   (where `batch_wire_bytes = batch_payload_bytes + batch_event_count * 256`),
+   record per-batch exact RESP wire size `HSET events:idx <bv> "<batch_event_count>:<batch_wire_bytes>"`,
    update prune-proof client ack `HSET client:ack <caller_client_slot> "<caller_slot_seq>:<first_bv>:<last_bv>:<batch_count>"`,
    and `HINCRBY meta total_event_payload_bytes <batch_payload_bytes>`.
 3. If `retained_publication_digest` is present:
@@ -595,7 +602,7 @@ Every port method in `crates/studiofs-meta/src/shared_metadata/ports.rs`,
 | `SharedEventLogPort::read_head_state`, `read_event_page` | `HGETALL meta` + `HMGET events:idx` page planner + bounded `XRANGE` (§5.1) | Read-only; bounds total RESP wire size (`<= 8 MiB`) and event count (`<= 4,096`) before payload read; returns `RebootstrapRequired` if `after < event_log_prune_floor`, or `ReplayGap` on missing version above floor. |
 | `SharedCheckpointPort::claim_checkpoint_lease`, `release_checkpoint_lease`, `publish_checkpoint` | `sfs_claim_checkpoint_lease`, `sfs_release_checkpoint_lease`, `sfs_begin_checkpoint_staging`, `sfs_put_checkpoint_chunk`, `sfs_publish_checkpoint` (§4.5) | `state == "active"`, server `TIME` lease; takeover increments `fencing_token`; release checks `(owner, fencing_token)`. |
 | `SharedCheckpointPort::prune_event_log` | `sfs_prune_event_log` (§4.4) | 8 keys; SFS-1016 maintenance fence + `gc:lock` + `min(chk, src_floor, cuts)` + `HDEL events:idx`. |
-| `SharedSessionPort::register_session`, `renew_session`, `close_session`, `list_sessions`, `prune_expired_sessions` | `sfs_register_session`, `sfs_renew_session`, `sfs_close_session`, `HGETALL sess:data`, `sfs_prune_expired_sessions` | 3 keys (`meta`, `sess:data`, `sess:exp`); `state == "active"`; `renew` fails closed if expired or `(owner, fencing_token)` mismatches; `close` increments token & marks inactive; `prune` deletes `<= 128` inactive sessions past 86,400 s. |
+| `SharedSessionPort::register_session`, `renew_session`, `close_session`, `list_sessions`, `prune_expired_sessions` (+ `client:ack` pruner) | `sfs_register_session`, `sfs_renew_session`, `sfs_close_session`, `HGETALL sess:data`, `sfs_prune_expired_sessions`, `sfs_prune_client_acks` | 4 keys (`meta`, `sess:data`, `sess:exp`, `client:ack`); `state == "active"`; `renew` fails closed if expired or `(owner, fencing_token)` mismatches; `close` increments token & marks inactive; `prune_expired_sessions` deletes `<= 128` inactive sessions past 86,400 s; `sfs_prune_client_acks` (SFS-1016 fenced) reclaims `<= 128` `client:ack` slots with no remaining session in `sess:data`. |
 | `SharedFileLockPort::read_file_lock`, `acquire_file_lock`, `renew_file_lock`, `release_file_lock` (+ expired lock pruner) | `sfs_read_file_lock`, `sfs_acquire_file_lock`, `sfs_renew_file_lock`, `sfs_release_file_lock`, `sfs_prune_expired_locks` | 3 keys (`meta`, `locks`, `locks:exp`); `state == "active"`; server `TIME` expiry; `renew` requires `(owner, expected_generation)`; `release` requires `owner` (`NotHeld` if absent); non-fatal `PUBLISH ch:lock`. |
 | `SharedChangeNotificationPort::subscribe`, `SharedChangeSubscription::next_notification` | Dedicated connection `SUBSCRIBE ch:meta` / `ch:lock` (§5.2) | Ephemeral only; emits `Reconnected` on every connect/reconnect. |
 | `SharedAllocatorPort::reserve_client_slot`, `reserve_allocator_namespaces`, `advance_payload_upload_watermark` | `sfs_reserve_counter`, `sfs_advance_upload_watermark` | 2 keys (`meta`, `counters` or `watermarks`); `state == "active"`; atomic `HINCRBY` / monotonic `max(old, new)`. |
@@ -627,13 +634,13 @@ version range before reading any stream payload**:
    If `after_version < event_log_prune_floor`, return `RebootstrapRequired`.
    If `after_version >= effective_target`, return empty page
    (`has_more = false`).
-2. **Pre-fetch batch wire sizes & event counts (`HMGET events:idx`):** Let
-   `plan_end = min(effective_target, after_version + max_batches)` (at most
-   64 versions). Fetch their compact `<event_count>:<wire_bytes>` entries in
-   one tiny `HMGET P:{v:<id>}:events:idx <after+1> ... <plan_end>` call
-   (~1.5 KiB total), where `wire_bytes = payload_bytes + event_count * 256`
-   conservatively accounts for stream IDs, all 7 entry fields, and RESP
-   framing.
+2. **Pre-fetch exact batch wire sizes & event counts (`HMGET events:idx`):**
+   Let `plan_end = min(effective_target, after_version + max_batches)` (at
+   most 64 versions). Fetch their compact `<event_count>:<wire_bytes>`
+   entries in one tiny `HMGET P:{v:<id>}:events:idx <after+1> ... <plan_end>`
+   call (~1.5 KiB total), where `wire_bytes` is the exact RESP-encoded byte
+   length of the batch's stream entries (including exact `len(ep)`,
+   `len(cid)`, `len(bid)`, stream IDs, field names, and RESP framing).
    - Walk `v = after_version + 1 ..= plan_end` accumulating `wire_bytes` and
      `events`: stop **before** adding a batch that would push
      `wire_bytes > max_bytes` (`8 MiB`) **or** `events > max_events`
@@ -659,12 +666,15 @@ version range before reading any stream payload**:
    each `bv == prev_bv + 1`). SFS-1043 must include peak-RSS tests for **both**
    `4 MiB` single-event batches and dense tiny-event pages (`4,096` events)
    confirming bounded server and client memory.
-4. **Prune-race handling:** Because `meta`, `events:idx`, and `XRANGE` run in
-   separate round trips, a concurrent `sfs_prune_event_log` can advance
-   `event_log_prune_floor` between steps. If `events:idx[after_version + 1]`
-   is missing or `first_bv > after_version + 1`, re-read
-   `meta.event_log_prune_floor`: if `after_version < new_floor`, return
-   `RebootstrapRequired`; otherwise fail closed with `ReplayGap`.
+4. **Prune-race handling (including empty `XRANGE`):** Because `meta`,
+   `events:idx`, and `XRANGE` run in separate round trips, a concurrent
+   `sfs_prune_event_log` can advance `event_log_prune_floor` between steps
+   (including pruning the entire planned `[after_version + 1, page_end]`
+   range so `XRANGE` returns `[]`). If `events:idx[after_version + 1]` is
+   missing, OR `XRANGE` returns empty (`[]`), OR `first_bv > after_version + 1`,
+   OR `last_bv < page_end`, re-read `meta.event_log_prune_floor`: if
+   `after_version < new_floor`, return `RebootstrapRequired`; otherwise fail
+   closed with `ReplayGap`.
 
 ### 5.2 Ephemeral Pub/Sub separation
 
@@ -701,6 +711,7 @@ Every growing key family has a bounded pruner (no `KEYS *`, no full scans):
 | Event log batches & size index | `events` (`STREAM`), `events:idx` (`HASH`) | `<= 64` batches (`XTRIM MINID` + `HDEL`) | SFS-1016 maintenance fence + `min(chk, src_floor, cuts)` |
 | Superseded & staging checkpoint chunks | `chk:reap` (`ZSET`) | `<= 64` chunk keys per `UNLINK` | SFS-1016 fence (superseded) / expired staging score + zero live `chk:readers` pin |
 | Expired inactive sessions | `sess:exp` (`ZSET`) | `<= 128` sessions (`PRUNE_INACTIVE_BATCH_LIMIT`) | `score + 86_400_000 < server_now_ms` |
+| Retired client-slot acks | `client:ack` (`HASH`) | `<= 128` slots (`sfs_prune_client_acks`) | SFS-1016 fence + slot has no active or within-retention (`86,400 s`) session in `sess:data` |
 | Expired file locks | `locks:exp` (`ZSET`) | `<= 128` locks | `score < server_now_ms` |
 | Payload GC candidates | `gc:cand` (`ZSET`) | `<= 1,000` objects (`MAX_JANITOR_ELIGIBILITY_BATCH`) | SFS-1016 fence + O(batch) reachability + watermark |
 | Pruned deletion fences & closed reachability history | `gc:fences` (`ZSET`), `snap:reach:hist` | `<= 1,024` objects (`JANITOR_DELETION_FENCE_PRUNE_BATCH_ROWS`) | SFS-1016 fence + watermark floor + object unpinned by all active `snap:cuts` |
@@ -724,7 +735,7 @@ exact Redis OSS 8.0.3 / Valkey 8.1.3 measurements from SFS-1040 run
 | `MAX_EVENTS_PER_PUBLISHED_BATCH` | `4,096` events | Aligned with `REPLAY_MAX_EVENTS_PER_PAGE` so a single published batch can never exceed replay page caps (1,000× larger than a 3–4 event unsplit child-purge group); violations fail closed with `SharedMetadataError::EventTooLarge` |
 | `REPLAY_MAX_BATCHES_PER_PAGE` | `64` batches | Matches `DEFAULT_PG_SYNC_MAX_BATCHES_PER_PAGE` |
 | `REPLAY_MAX_EVENTS_PER_PAGE` | `4,096` events | Caps per-event framing & memory even on tiny-event batches; matched at publish admission (`MAX_EVENTS_PER_PUBLISHED_BATCH`) |
-| `REPLAY_MAX_BYTES_PER_PAGE` | `8 MiB` (wire) | Matches `DEFAULT_PG_SYNC_MAX_RESPONSE_BYTES_PER_PAGE`; enforced against `payload_bytes + event_count * 256` at both publish admission and pre-`XRANGE` planning |
+| `REPLAY_MAX_BYTES_PER_PAGE` | `8 MiB` (exact wire) | Matches `DEFAULT_PG_SYNC_MAX_RESPONSE_BYTES_PER_PAGE`; enforced against exact RESP-encoded batch wire bytes (with `cid <= 128 B`) at both publish admission and pre-`XRANGE` planning |
 | `CHECKPOINT_CHUNK_BYTES` | `1 MiB` (`1,048,576` B) | Proven in `R8.4` (Redis 6.4 ms / Valkey 4.3 ms max PING vs `R8.2` 141.7 ms single-key) |
 | `CHECKPOINT_PIPELINE_DEPTH` | `8` chunks | Proven in `R8.3` / `R8.4` (8 MiB max in-flight per client) |
 | `DEFAULT_MAX_VERSION_LAG` / `DEFAULT_MAX_EVENT_PAYLOAD_BYTES` / `DEFAULT_MAX_CHECKPOINT_AGE_SECS` | `10,000` versions / `64 MiB` / `3,600 s` | `crates/studiofs-meta/src/shared_metadata/checkpoints/freshness.rs:11-13` |
