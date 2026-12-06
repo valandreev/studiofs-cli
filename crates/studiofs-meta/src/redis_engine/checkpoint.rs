@@ -30,7 +30,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::engine::{BootstrapCheckpointDescriptor, CheckpointEncoding};
-use crate::shared_metadata::error::SharedMetadataResult;
+use crate::shared_metadata::error::{
+    RedactedBackendMessage, SharedMetadataError, SharedMetadataResult,
+};
 use crate::shared_metadata::ports::{SharedCheckpointPort, SharedMetadataFuture};
 use crate::shared_metadata::types::{
     CheckpointPublishRequest, CheckpointPublishResponse, CompatibleCheckpointQuery,
@@ -41,10 +43,10 @@ use crate::shared_metadata::types::{
 use super::bootstrap::prune_event_log_step;
 use super::keyspace::VolumeKeys;
 use super::lua_library::{
-    ArgList, FN_BEGIN_CHECKPOINT, FN_CLAIM_CHECKPOINT_LEASE, FN_COMMIT_CHECKPOINT,
-    FN_PIN_CHECKPOINT, FN_PUT_CHECKPOINT_CHUNK, FN_REAP_CHECKPOINT, FN_RELEASE_CHECKPOINT_LEASE,
-    FN_UNPIN_CHECKPOINT, exact, fcall, field_flag, field_i64, field_u64, malformed, push_fence,
-    refusal, split, text_of,
+    ArgList, FN_BEGIN_CHECKPOINT, FN_CHECKPOINT_COMMIT_STATUS, FN_CLAIM_CHECKPOINT_LEASE,
+    FN_COMMIT_CHECKPOINT, FN_PIN_CHECKPOINT, FN_PUT_CHECKPOINT_CHUNK, FN_REAP_CHECKPOINT,
+    FN_RELEASE_CHECKPOINT_LEASE, FN_UNPIN_CHECKPOINT, exact, fcall, field_flag, field_i64,
+    field_u64, malformed, push_fence, refusal, split, text_of,
 };
 use super::publish::{AOF_CONFIRM_TTL, ensure_aof_barrier};
 use super::settings::{bytes_of, execute_fcall, query, storage};
@@ -231,6 +233,8 @@ pub enum LuaReapReply {
     },
     /// A live reader pin protects the generation; nothing was written.
     Pinned,
+    /// `chk:index` or `chk:active` still references the generation; nothing was written.
+    Referenced,
     /// The generation is no longer queued for reclamation.
     Gone,
 }
@@ -350,10 +354,10 @@ pub fn unpin_checkpoint_cmd(keys: [&str; 1], generation: u64, reader: &str) -> C
     fcall(FN_UNPIN_CHECKPOINT, &keys, args)
 }
 
-/// Builds `FCALL sfs_reap_checkpoint` (3 keys plus 1..=64 chunk keys).
+/// Builds `FCALL sfs_reap_checkpoint` (4 keys plus 1..=64 chunk keys).
 #[must_use]
 pub fn reap_checkpoint_cmd(
-    keys: [&str; 3],
+    keys: [&str; 4],
     blob_keys: &[String],
     generation: u64,
     start: u64,
@@ -541,6 +545,7 @@ pub fn decode_reap_checkpoint_reply(value: Value) -> SharedMetadataResult<LuaRea
             })
         }
         "pinned" => Ok(LuaReapReply::Pinned),
+        "referenced" => Ok(LuaReapReply::Referenced),
         "gone" => Ok(LuaReapReply::Gone),
         "err" => Err(refusal(OP_REAP, &fields)),
         _ => Err(malformed(OP_REAP, "unknown reply tag")),
@@ -713,15 +718,25 @@ pub async fn publish_checkpoint(
         // error after writes that Lua does not roll back), so always check
         // `chk:index`. A structured refusal simply finds the generation absent.
         Err(error) => {
-            match resolve_ambiguous_commit(transport, keys, request, generation, ctx).await {
-                Ok(Some(committed)) => {
+            match resolve_ambiguous_commit(transport, keys, format, schema, generation, ctx).await {
+                Ok(CheckpointCommitStatus::Committed(committed)) => {
                     // The switch was observed in server memory only; a newer
                     // write confirmed by `WAITAOF` proves it is on disk too.
                     ensure_aof_barrier(transport, keys, Some(&request.fence), AOF_CONFIRM_TTL, ctx)
                         .await?;
                     committed
                 }
-                Ok(None) | Err(_) => return Err(error),
+                // The switch began but did not finish: never acknowledge it.
+                // The next sfs_begin_checkpoint repairs the remaining state,
+                // and reaping refuses every generation chk:index references.
+                Ok(CheckpointCommitStatus::Partial) => {
+                    return Err(SharedMetadataError::RepairRequired {
+                        detail: RedactedBackendMessage::new(
+                            "checkpoint commit was partially applied",
+                        ),
+                    });
+                }
+                Ok(CheckpointCommitStatus::Absent) | Err(_) => return Err(error),
             }
         }
     };
@@ -764,56 +779,89 @@ async fn put_chunk(
     decode_put_checkpoint_chunk_reply(reply).map(|_| ())
 }
 
-/// Resolves an unknown commit outcome by checking whether `chk:index` now
-/// references `generation` for the request's encoding.
+/// Builds `FCALL_RO sfs_checkpoint_commit_status` (6 keys).
+#[must_use]
+pub fn checkpoint_commit_status_cmd(
+    keys: [&str; 6],
+    format: u16,
+    schema: u16,
+    generation: u64,
+) -> Cmd {
+    let mut cmd = redis::cmd("FCALL_RO");
+    cmd.arg(FN_CHECKPOINT_COMMIT_STATUS).arg(keys.len());
+    for key in keys {
+        cmd.arg(key);
+    }
+    cmd.arg(format).arg(schema).arg(generation);
+    cmd
+}
+
+/// Atomic classification of an interrupted checkpoint commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointCommitStatus {
+    /// Every write of the commit is present.
+    Committed(LuaCommitCheckpointReply),
+    /// `chk:index` does not reference the generation: nothing became visible.
+    Absent,
+    /// The switch started but did not finish; never acknowledged as success.
+    Partial,
+}
+
+/// Decodes `sfs_checkpoint_commit_status` for `generation`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_checkpoint_commit_status_reply(
+    value: Value,
+    generation: u64,
+) -> SharedMetadataResult<CheckpointCommitStatus> {
+    let (tag, fields) = split(value, OP_COMMIT)?;
+    match tag.as_str() {
+        "committed" => {
+            exact(&fields, 6, OP_COMMIT)?;
+            Ok(CheckpointCommitStatus::Committed(
+                LuaCommitCheckpointReply {
+                    checkpoint_version: field_i64(&fields, 0, OP_COMMIT)?,
+                    publication_generation: field_i64(&fields, 1, OP_COMMIT)?,
+                    head_version: field_i64(&fields, 2, OP_COMMIT)?,
+                    total_event_payload_bytes: field_i64(&fields, 3, OP_COMMIT)?,
+                    checkpoint_total_event_bytes: field_i64(&fields, 4, OP_COMMIT)?,
+                    format_info_present: field_flag(&fields, 5, OP_COMMIT)?,
+                    generation,
+                },
+            ))
+        }
+        "absent" => {
+            exact(&fields, 0, OP_COMMIT)?;
+            Ok(CheckpointCommitStatus::Absent)
+        }
+        "partial" => {
+            exact(&fields, 0, OP_COMMIT)?;
+            Ok(CheckpointCommitStatus::Partial)
+        }
+        "err" => Err(refusal(OP_COMMIT, &fields)),
+        _ => Err(malformed(OP_COMMIT, "unknown reply tag")),
+    }
+}
+
+/// Classifies an unknown commit outcome atomically on the server: success only
+/// when every write of the commit for `generation` is present.
 async fn resolve_ambiguous_commit(
     transport: &dyn RedisCommandTransport,
     keys: &VolumeKeys,
-    request: &CheckpointPublishRequest,
+    format: u16,
+    schema: u16,
     generation: u64,
     ctx: &RemoteCallContext,
-) -> SharedMetadataResult<Option<LuaCommitCheckpointReply>> {
-    let field = format!("{}:{}", request.encoding.format, request.encoding.schema);
-    let mut hget = redis::cmd("HGET");
-    hget.arg(&keys.chk_index).arg(&field);
-    let Some(raw) = bytes_of(&query(transport, &hget, OP_COMMIT, ctx).await?) else {
-        return Ok(None);
-    };
-    let manifest: serde_json::Value = serde_json::from_slice(&raw)
-        .map_err(|_| malformed(OP_COMMIT, "checkpoint manifest is not JSON"))?;
-    let number = |name: &str| -> SharedMetadataResult<i64> {
-        manifest
-            .get(name)
-            .and_then(serde_json::Value::as_str)
-            .and_then(|text| text.parse::<i64>().ok())
-            .ok_or_else(|| malformed(OP_COMMIT, "checkpoint manifest field is malformed"))
-    };
-    if u64::try_from(number("gen")?).ok() != Some(generation) {
-        return Ok(None);
-    }
-    let mut meta = redis::cmd("HMGET");
-    meta.arg(&keys.meta)
-        .arg("version")
-        .arg("total_event_payload_bytes");
-    let head = query(transport, &meta, OP_COMMIT, ctx).await?;
-    let Value::Array(head) = head else {
-        return Err(malformed(OP_COMMIT, "head reply is not an array"));
-    };
-    let mut exists = redis::cmd("EXISTS");
-    exists.arg(&keys.format_info);
-    let format_info_present = matches!(
-        query(transport, &exists, OP_COMMIT, ctx).await?,
-        Value::Int(1)
-    );
-    Ok(Some(LuaCommitCheckpointReply {
-        checkpoint_version: number("version")?,
-        publication_generation: number("publication_generation")?,
-        head_version: field_i64(&head, 0, OP_COMMIT)?,
-        total_event_payload_bytes: field_i64(&head, 1, OP_COMMIT)?,
-        checkpoint_total_event_bytes: number("total_event_bytes")?,
-        format_info_present,
+) -> SharedMetadataResult<CheckpointCommitStatus> {
+    let cmd = checkpoint_commit_status_cmd(
+        keys.checkpoint_commit_status_keys(),
+        format,
+        schema,
         generation,
-    }))
+    );
+    decode_checkpoint_commit_status_reply(query(transport, &cmd, OP_COMMIT, ctx).await?, generation)
 }
 
 /// Selects, pins, and downloads the newest compatible published checkpoint.
@@ -927,6 +975,8 @@ pub struct CheckpointReapSummary {
     pub chunks_unlinked: u64,
     /// Generations skipped because a live reader pin protects them.
     pub pinned_generations: usize,
+    /// Queued generations skipped because `chk:index` or `chk:active` references them.
+    pub referenced_generations: usize,
     /// Whether retired generations remain after the pass.
     pub more_remaining: bool,
 }
@@ -1014,6 +1064,10 @@ pub async fn reap_retired_checkpoints(
                     if remaining == 0 {
                         break;
                     }
+                }
+                LuaReapReply::Referenced => {
+                    summary.referenced_generations += 1;
+                    break;
                 }
                 LuaReapReply::Pinned => {
                     summary.pinned_generations += 1;
@@ -1269,12 +1323,6 @@ mod tests {
         array(vec![bulk("ok"), int(1)])
     }
 
-    fn manifest_json(generation: &str) -> String {
-        format!(
-            r#"{{"gen":"{generation}","version":"12","publication_generation":"2","total_event_bytes":"999"}}"#
-        )
-    }
-
     /// Fourteen-field `sfs_pin_checkpoint` success reply for generation 4, version 12.
     fn pin_ok(format: i64, schema: i64, chunks: i64, byte_len: i64, sha_hex: &str) -> Value {
         array(vec![
@@ -1321,6 +1369,18 @@ mod tests {
     }
 
     /// Begin plus three successful chunk uploads for a three-chunk payload.
+    fn status_committed() -> Value {
+        array(vec![
+            bulk("committed"),
+            int(12),
+            int(2),
+            int(12),
+            int(999),
+            int(999),
+            int(1),
+        ])
+    }
+
     fn staged_three_chunks() -> Vec<Step> {
         // Begin, the bounded pre-upload reclamation pass (empty queue), then chunks.
         let mut steps = vec![
@@ -1556,13 +1616,18 @@ mod tests {
         );
 
         let blobs = strings(&["b0", "b1", "b2"]);
-        let reap = reap_checkpoint_cmd(["chk:active", "chk:reap", "chk:readers"], &blobs, 5, 2);
+        let reap = reap_checkpoint_cmd(
+            ["chk:active", "chk:reap", "chk:readers", "chk:index"],
+            &blobs,
+            5,
+            2,
+        );
         let args = command_args(&reap);
-        // FCALL, name, numkeys, 3 state keys, 3 blob keys, generation, start.
-        assert_eq!(args.len(), 3 + 3 + blobs.len() + 2);
-        assert_eq!(args[2], (3 + blobs.len()).to_string());
-        assert_eq!(args[6..9], blobs[..]);
-        assert_eq!(args[9..], strings(&["5", "2"])[..]);
+        // FCALL, name, numkeys, 4 state keys, 3 blob keys, generation, start.
+        assert_eq!(args.len(), 3 + 4 + blobs.len() + 2);
+        assert_eq!(args[2], (4 + blobs.len()).to_string());
+        assert_eq!(args[7..10], blobs[..]);
+        assert_eq!(args[10..], strings(&["5", "2"])[..]);
     }
 
     #[test]
@@ -1746,9 +1811,7 @@ mod tests {
             function: FN_COMMIT_CHECKPOINT,
             reply: Err(unavailable()),
         });
-        steps.push(step_query("HGET", bulk(&manifest_json("4"))));
-        steps.push(step_query("HMGET", array(vec![bulk("12"), bulk("999")])));
-        steps.push(step_query("EXISTS", int(1)));
+        steps.push(step_query("FCALL_RO", status_committed()));
         // The reconciled switch is re-proven durable by a newer WAITAOF write.
         steps.push(Step::Fcall {
             function: FN_RENEW_SESSION,
@@ -1784,9 +1847,7 @@ mod tests {
             function: FN_COMMIT_CHECKPOINT,
             reply: Err(unavailable()),
         });
-        steps.push(step_query("HGET", bulk(&manifest_json("4"))));
-        steps.push(step_query("HMGET", array(vec![bulk("12"), bulk("999")])));
-        steps.push(step_query("EXISTS", int(1)));
+        steps.push(step_query("FCALL_RO", status_committed()));
         steps.push(Step::Fcall {
             function: FN_RENEW_SESSION,
             reply: Err(unavailable()),
@@ -1811,9 +1872,7 @@ mod tests {
             FN_COMMIT_CHECKPOINT,
             refusal("UNKNOWN_SERVER_STATE", &[]),
         ));
-        steps.push(step_query("HGET", bulk(&manifest_json("4"))));
-        steps.push(step_query("HMGET", array(vec![bulk("12"), bulk("999")])));
-        steps.push(step_query("EXISTS", int(1)));
+        steps.push(step_query("FCALL_RO", status_committed()));
         steps.push(Step::Fcall {
             function: FN_RENEW_SESSION,
             reply: Ok((refusal("SESSION_FENCE_LOST", &[]), durable(1))),
@@ -1834,30 +1893,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publish_checkpoint_returns_original_error_when_index_does_not_confirm() {
-        // A missing manifest and a manifest for another generation both leave the
-        // unknown outcome unresolved, so the original transport error surfaces.
-        for manifest in [None, Some(manifest_json("5"))] {
-            let bytes = three_chunk_payload();
-            let sha = digest(&bytes);
-            let mut steps = staged_three_chunks();
-            steps.push(Step::Fcall {
-                function: FN_COMMIT_CHECKPOINT,
-                reply: Err(unavailable()),
-            });
-            steps.push(step_query(
-                "HGET",
-                manifest.map_or(Value::Nil, |json| bulk(&json)),
-            ));
-            let transport = ScriptedTransport::new(steps);
+    async fn publish_checkpoint_returns_original_error_when_commit_is_absent() {
+        let bytes = three_chunk_payload();
+        let sha = digest(&bytes);
+        let mut steps = staged_three_chunks();
+        steps.push(Step::Fcall {
+            function: FN_COMMIT_CHECKPOINT,
+            reply: Err(unavailable()),
+        });
+        steps.push(step_query("FCALL_RO", array(vec![bulk("absent")])));
+        let transport = ScriptedTransport::new(steps);
 
-            let error =
-                publish_checkpoint(&transport, &keys(), &publish_request(bytes, sha), &ctx())
-                    .await
-                    .expect_err("unconfirmed commit");
-            assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
-            assert_eq!(transport.remaining(), 0);
-        }
+        let error = publish_checkpoint(&transport, &keys(), &publish_request(bytes, sha), &ctx())
+            .await
+            .expect_err("unconfirmed commit");
+        assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn publish_checkpoint_never_acknowledges_a_partial_commit() {
+        // chk:index already references the generation, but the switch did not
+        // finish: no barrier, no success, a typed repair error instead.
+        let bytes = three_chunk_payload();
+        let sha = digest(&bytes);
+        let mut steps = staged_three_chunks();
+        steps.push(step_fcall(
+            FN_COMMIT_CHECKPOINT,
+            refusal("UNKNOWN_SERVER_STATE", &[]),
+        ));
+        steps.push(step_query("FCALL_RO", array(vec![bulk("partial")])));
+        let transport = ScriptedTransport::new(steps);
+
+        let error = publish_checkpoint(&transport, &keys(), &publish_request(bytes, sha), &ctx())
+            .await
+            .expect_err("partial commit is not success");
+        assert!(matches!(error, SharedMetadataError::RepairRequired { .. }));
+        assert_eq!(transport.remaining(), 0);
     }
 
     #[tokio::test]

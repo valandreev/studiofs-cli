@@ -45,10 +45,11 @@ use studiofs_meta::redis_engine::bootstrap::{
     recover_volume_init, register_session, renew_session, unlink_volume_keys,
 };
 use studiofs_meta::redis_engine::checkpoint::{
-    CHECKPOINT_CHUNK_BYTES, LuaBeginCheckpoint, MAX_CHECKPOINT_LEASE_TTL, begin_checkpoint_cmd,
-    chunk_count, decode_begin_checkpoint_reply, decode_pin_checkpoint_reply,
-    decode_put_checkpoint_chunk_reply, pin_checkpoint_cmd, put_checkpoint_chunk_cmd,
-    unpin_checkpoint_cmd,
+    CHECKPOINT_CHUNK_BYTES, CheckpointCommitStatus, LuaBeginCheckpoint, LuaReapReply,
+    MAX_CHECKPOINT_LEASE_TTL, begin_checkpoint_cmd, checkpoint_commit_status_cmd, chunk_count,
+    decode_begin_checkpoint_reply, decode_checkpoint_commit_status_reply,
+    decode_pin_checkpoint_reply, decode_put_checkpoint_chunk_reply, decode_reap_checkpoint_reply,
+    pin_checkpoint_cmd, put_checkpoint_chunk_cmd, reap_checkpoint_cmd, unpin_checkpoint_cmd,
 };
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::{
@@ -4459,4 +4460,158 @@ async fn checkpoint_staging_guards_refuse_conflicts_and_corruption() {
         return;
     };
     run_live(server.url(), staging_guards_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test J: an interrupted commit is never acknowledged and is repaired safely
+// ---------------------------------------------------------------------------
+
+async fn partial_commit_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("ckpt-j").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 12).await;
+    let pool = vol.pool.as_ref();
+    let lease = claim_lease(&adapter, "ckpt-j").await;
+    let v4 = pattern_bytes(MULTI_CHUNK_BYTES, 4);
+    publish_ckpt(&adapter, &session, &lease, 4, &v4, 4, 1)
+        .await
+        .expect("baseline version 4 publishes");
+    let gen4 = indexed_generation(&vol, "4:1").await;
+
+    // Stage and fully upload version 8.
+    let v8 = pattern_bytes(MULTI_CHUNK_BYTES, 8);
+    let head = adapter
+        .read_head_state(VOLUME_ID, &ctx())
+        .await
+        .expect("head state reads");
+    let chunks = chunk_count(v8.len()) as u64;
+    let begin = LuaBeginCheckpoint {
+        fence: session.fence(),
+        lease_owner: lease.owner.clone(),
+        lease_token: lease.fencing_token,
+        format: 4,
+        schema: 1,
+        checkpoint_version: 8,
+        total_event_payload_bytes: head.total_event_payload_bytes as u64,
+        byte_len: v8.len() as u64,
+        chunks,
+        sha256_hex: sha256_hex(&v8),
+    };
+    let (gen8, _) = decode_begin_checkpoint_reply(
+        fcall_raw(
+            &vol,
+            &begin_checkpoint_cmd(vol.keys.begin_checkpoint_keys(), &begin),
+        )
+        .await,
+    )
+    .expect("begin stages version 8");
+    for (index, chunk) in v8.chunks(CHECKPOINT_CHUNK_BYTES).enumerate() {
+        let blob = vol.keys.checkpoint_blob_key(gen8, index as u64);
+        let put = put_checkpoint_chunk_cmd(
+            vol.keys.put_checkpoint_chunk_keys(),
+            &blob,
+            &lease,
+            gen8,
+            index as u64,
+            chunk,
+        );
+        decode_put_checkpoint_chunk_reply(fcall_raw(&vol, &put).await).expect("chunk uploads");
+    }
+
+    // Simulate a commit that stopped right after its first two writes
+    // (chk:active, then chk:index): meta, retirement, and staging cleanup never ran.
+    let manifest = serde_json::json!({
+        "gen": gen8.to_string(), "format": "4", "schema": "1", "version": "8",
+        "chunks": chunks.to_string(), "len": v8.len().to_string(),
+        "sha256": sha256_hex(&v8),
+        "total_event_bytes": head.total_event_payload_bytes.to_string(),
+        "published_at_ms": "1", "publication_generation": "2",
+    })
+    .to_string();
+    let gen8_field = gen8.to_string();
+    let active_value = format!("4:1:{chunks}");
+    hset(
+        pool,
+        &vol.keys.chk_active,
+        &[(gen8_field.as_str(), active_value.as_str())],
+    )
+    .await;
+    hset(pool, &vol.keys.chk_index, &[("4:1", manifest.as_str())]).await;
+
+    // Reconciliation sees a partial commit, never a committed one.
+    let status_cmd =
+        checkpoint_commit_status_cmd(vol.keys.checkpoint_commit_status_keys(), 4, 1, gen8);
+    let status_reply: Value = query(pool, &status_cmd).await;
+    let status = decode_checkpoint_commit_status_reply(status_reply, gen8).expect("status decodes");
+    assert_eq!(status, CheckpointCommitStatus::Partial);
+
+    // Reaping refuses a generation chk:index references, even if it is queued.
+    let queued = format!("{chunks}:0");
+    hset(
+        pool,
+        &vol.keys.chk_reap,
+        &[(gen8_field.as_str(), queued.as_str())],
+    )
+    .await;
+    let blobs: Vec<String> = (0..chunks)
+        .map(|index| vol.keys.checkpoint_blob_key(gen8, index))
+        .collect();
+    let reap = reap_checkpoint_cmd(vol.keys.reap_checkpoint_keys(), &blobs, gen8, 0);
+    assert_eq!(
+        decode_reap_checkpoint_reply(fcall_raw(&vol, &reap).await).expect("reap decodes"),
+        LuaReapReply::Referenced
+    );
+    for blob in &blobs {
+        assert!(key_exists(pool, blob).await, "referenced chunks survive");
+    }
+    let mut hdel = redis::cmd("HDEL");
+    hdel.arg(&vol.keys.chk_reap).arg(&gen8_field);
+    let _: i64 = query(pool, &hdel).await;
+
+    // The next publication repairs the interrupted state: the referenced
+    // generation keeps its chunks until superseded, and the stranded
+    // version-4 generation is retired and reclaimed.
+    let v9 = pattern_bytes(MULTI_CHUNK_BYTES, 9);
+    publish_ckpt(&adapter, &session, &lease, 9, &v9, 4, 1)
+        .await
+        .expect("version 9 publishes after the interrupted commit");
+    let read = adapter
+        .read_compatible_checkpoint(VOLUME_ID, &baseline_query(), &ctx())
+        .await
+        .expect("compatible checkpoint reads");
+    assert_eq!(read.descriptor.checkpoint_version, 9);
+    assert_eq!(read.descriptor.checkpoint_bytes, v9);
+    adapter
+        .reap_retired_checkpoints(VOLUME_ID, 64, &ctx())
+        .await
+        .expect("reclamation pass");
+    for index in 0..chunks {
+        assert!(
+            !key_exists(pool, &vol.keys.checkpoint_blob_key(gen4, index)).await,
+            "the stranded version-4 generation is reclaimed"
+        );
+        assert!(
+            !key_exists(pool, &vol.keys.checkpoint_blob_key(gen8, index)).await,
+            "the superseded version-8 generation is reclaimed"
+        );
+    }
+    assert_eq!(hash_len(pool, &vol.keys.chk_staging).await, 0);
+    assert_eq!(hash_len(pool, &vol.keys.chk_reap).await, 0);
+    assert_eq!(
+        hash_len(pool, &vol.keys.chk_active).await,
+        1,
+        "only version 9 stays active"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn interrupted_checkpoint_commit_is_never_acknowledged_and_is_repaired() {
+    let Some(server) = DisposableRedisServer::start(
+        "interrupted_checkpoint_commit_is_never_acknowledged_and_is_repaired",
+    ) else {
+        return;
+    };
+    run_live(server.url(), partial_commit_scenario).await;
 }

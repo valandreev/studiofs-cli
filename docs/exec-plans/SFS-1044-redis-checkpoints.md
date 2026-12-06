@@ -55,6 +55,10 @@ A reader sees this working by running the live Redis tests listed under Validati
   Rationale: Redis memory is not durability. Lua does not roll back after a runtime error. RAM-bounded deployments need reclamation before new uploads. A malformed descriptor or an oversized TTL must not leave a pin or lease that nobody can release.
   Date/Author: 2026-12-06 / agent.
 
+- Decision: Second review round. An interrupted commit is never acknowledged. Commit writes in a fixed order (`chk:active`, `chk:index`, `meta` anchor, retirement, staging records), so every prefix is safe. The read-only `sfs_checkpoint_commit_status` classifies the outcome atomically as `committed`, `absent`, or `partial`, and `partial` maps to `RepairRequired`. Reaping refuses any generation in `chk:active` or referenced by `chk:index`. `sfs_begin_checkpoint` repairs leftover prefixes.
+  Rationale: The earlier reconciliation trusted `chk:index` alone. A commit stopped after the index write could then be confirmed as success, and the durability barrier would have made that half-written state permanent.
+  Date/Author: 2026-12-06 / agent.
+
 ## Outcomes & Retrospective
 
 The Redis backend now publishes chunked, lease- and publication-fenced serving checkpoints, serves atomic compatible-checkpoint reads with reader pins, reclaims retired and orphaned generations in bounded steps, and prunes only below the published baseline and retained Snapshot v2 floors. Evidence (2026-12-06, Docker `redis:8.0.3`):

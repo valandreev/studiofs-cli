@@ -61,6 +61,8 @@ pub const FN_PIN_CHECKPOINT: &str = "sfs_pin_checkpoint";
 pub const FN_UNPIN_CHECKPOINT: &str = "sfs_unpin_checkpoint";
 /// `FCALL` name of one bounded retired-checkpoint reclamation step.
 pub const FN_REAP_CHECKPOINT: &str = "sfs_reap_checkpoint";
+/// `FCALL_RO` name of the read-only atomic checkpoint commit classification.
+pub const FN_CHECKPOINT_COMMIT_STATUS: &str = "sfs_checkpoint_commit_status";
 /// `FCALL` name of the atomic `{global}` volume identity reservation.
 pub const FN_RESERVE_VOLUME_IDENTITY: &str = "sfs_reserve_volume_identity";
 /// `FCALL` name of the atomic `{global}` volume identity release (init rollback).
@@ -1784,6 +1786,7 @@ mod tests {
             FN_PIN_CHECKPOINT,
             FN_UNPIN_CHECKPOINT,
             FN_REAP_CHECKPOINT,
+            FN_CHECKPOINT_COMMIT_STATUS,
         ] {
             assert!(
                 STUDIOFS_META_V1_SOURCE.contains(&format!("function_name = '{name}'")),

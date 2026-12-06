@@ -547,11 +547,25 @@ impl VolumeKeys {
 
     /// Leading `KEYS` (before the chunk keys) for reaping a retired generation.
     #[must_use]
-    pub fn reap_checkpoint_keys(&self) -> [&str; 3] {
+    pub fn reap_checkpoint_keys(&self) -> [&str; 4] {
         [
             self.chk_active.as_str(),
             self.chk_reap.as_str(),
             self.chk_readers.as_str(),
+            self.chk_index.as_str(),
+        ]
+    }
+
+    /// `KEYS` for the read-only atomic classification of a checkpoint commit.
+    #[must_use]
+    pub fn checkpoint_commit_status_keys(&self) -> [&str; 6] {
+        [
+            self.meta.as_str(),
+            self.chk_index.as_str(),
+            self.chk_active.as_str(),
+            self.chk_staging.as_str(),
+            self.chk_parts.as_str(),
+            self.format_info.as_str(),
         ]
     }
 

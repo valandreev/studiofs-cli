@@ -1849,6 +1849,29 @@ local function manifest(index_key, enc)
   return doc
 end
 
+-- Generations referenced by any chk:index manifest, as a set of decimal strings.
+local function index_refs(index_key)
+  local refs = {}
+  local entries = redis.call('HGETALL', index_key)
+  for i = 1, #entries, 2 do
+    local doc = decode_doc(entries[i + 1])
+    if doc == nil or uint(doc.gen) == nil then
+      bad('corrupt checkpoint manifest ' .. entries[i])
+    end
+    refs[doc.gen] = true
+  end
+  return refs
+end
+
+-- chk:active value "<format>:<schema>:<chunks>"; returns the chunk count.
+local function active_chunks(raw)
+  local chunks = type(raw) == 'string' and uint(string.match(raw, ':(%d+)$')) or nil
+  if chunks == nil then
+    bad('corrupt chk:active entry')
+  end
+  return chunks
+end
+
 local function staging_doc(staging_key, gen)
   local doc = decode_doc(redis.call('HGET', staging_key, num(gen)) or nil)
   if doc == nil then
@@ -1975,16 +1998,36 @@ local function begin_checkpoint_validate(keys, args)
     bad('checkpoint generation reuse')
   end
   -- Only the single lease holder stages, so any earlier staging entry is an
-  -- orphan of a crashed or abandoned upload: retire it for bounded reaping.
+  -- orphan of a crashed or abandoned upload. Self-heal before staging:
+  --  * a staged generation already referenced by chk:index is a commit whose
+  --    cleanup did not finish: keep it, only clear its staging records;
+  --  * any other staged generation is retired for bounded reaping;
+  --  * a chk:active generation no longer referenced by chk:index (a superseded
+  --    generation whose retirement did not finish) is retired as well.
+  local refs = index_refs(keys[4])
+  local finish_cleanup = {}
   local orphans = {}
+  local retiring = {}
   local staged = redis.call('HGETALL', keys[5])
   for i = 1, #staged, 2 do
-    local doc = decode_doc(staged[i + 1])
-    local orphan_chunks = MAX_CHECKPOINT_CHUNKS
-    if doc ~= nil and uint(doc.chunks) ~= nil then
-      orphan_chunks = uint(doc.chunks)
+    if refs[staged[i]] then
+      finish_cleanup[#finish_cleanup + 1] = staged[i]
+    else
+      local doc = decode_doc(staged[i + 1])
+      local orphan_chunks = MAX_CHECKPOINT_CHUNKS
+      if doc ~= nil and uint(doc.chunks) ~= nil then
+        orphan_chunks = uint(doc.chunks)
+      end
+      orphans[#orphans + 1] = { staged[i], orphan_chunks }
+      retiring[staged[i]] = true
     end
-    orphans[#orphans + 1] = { staged[i], orphan_chunks }
+  end
+  local active = redis.call('HGETALL', keys[8])
+  for i = 1, #active, 2 do
+    if not refs[active[i]] and not retiring[active[i]] then
+      orphans[#orphans + 1] = { active[i], active_chunks(active[i + 1]) }
+      retiring[active[i]] = true
+    end
   end
   local doc = cjson.encode({
     owner = owner, token = num(token), format = num(format), schema = num(schema),
@@ -1992,7 +2035,12 @@ local function begin_checkpoint_validate(keys, args)
     chunks = num(chunks), sha256 = sha, started_at_ms = num(now),
   })
   return nil, function()
+    for _, g in ipairs(finish_cleanup) do
+      redis.call('HDEL', keys[5], g)
+      redis.call('HDEL', keys[6], g)
+    end
     for _, o in ipairs(orphans) do
+      redis.call('HDEL', keys[8], o[1])
       redis.call('HSET', keys[7], o[1], num(o[2]) .. ':0')
       redis.call('HDEL', keys[5], o[1])
       redis.call('HDEL', keys[6], o[1])
@@ -2100,6 +2148,9 @@ local function commit_checkpoint_validate(keys, args)
     end
     publication = doc_uint(current, 'publication_generation') + 1
     retired = { doc_uint(current, 'gen'), doc_uint(current, 'chunks') }
+    if retired[1] == gen then
+      bad('checkpoint generation already published')
+    end
   end
   local total_bytes = doc_uint(doc, 'total_event_bytes')
   local meta_total = meta_count(mv, 'total_event_payload_bytes', false)
@@ -2113,15 +2164,17 @@ local function commit_checkpoint_validate(keys, args)
     publication_generation = num(publication),
   })
   local format_present = redis.call('EXISTS', keys[9])
+  -- Write order keeps every prefix safe if the script stops early:
+  --  1. chk:active protects the new generation from reaping;
+  --  2. chk:index makes it visible;
+  --  3. meta moves the baseline prune anchor only after it is visible;
+  --  4. the superseded generation is retired;
+  --  5. staging records are cleared last, so their absence (checked by
+  --     sfs_checkpoint_commit_status) proves every earlier write happened.
+  -- sfs_begin_checkpoint repairs any prefix left by an interrupted commit.
   return nil, function()
+    redis.call('HSET', keys[5], num(gen), enc .. ':' .. num(chunks))
     redis.call('HSET', keys[4], enc, entry)
-    redis.call('HSET', keys[5], num(gen), enc)
-    if retired ~= nil then
-      redis.call('HDEL', keys[5], num(retired[1]))
-      redis.call('HSET', keys[8], num(retired[1]), num(retired[2]) .. ':0')
-    end
-    redis.call('HDEL', keys[6], num(gen))
-    redis.call('HDEL', keys[7], num(gen))
     if enc == BASELINE_ENCODING then
       redis.call(
         'HSET', keys[1],
@@ -2133,8 +2186,59 @@ local function commit_checkpoint_validate(keys, args)
         'checkpoint_published_at_ms', num(now)
       )
     end
+    if retired ~= nil then
+      redis.call('HDEL', keys[5], num(retired[1]))
+      redis.call('HSET', keys[8], num(retired[1]), num(retired[2]) .. ':0')
+    end
+    redis.call('HDEL', keys[6], num(gen))
+    redis.call('HDEL', keys[7], num(gen))
     return { 'ok', version, publication, head, meta_total, total_bytes, format_present, gen }
   end
+end
+
+-- sfs_checkpoint_commit_status (6 KEYS: meta, chk:index, chk:active,
+-- chk:staging, chk:parts, format_info), read-only.
+--
+-- Atomically classifies a commit of <gen> for <format>:<schema>:
+--   {"committed", version, publication_generation, head, meta_total,
+--    total_event_bytes, format_present} only when every write of the commit
+--    is present; {"absent"} when chk:index does not reference <gen>;
+--   {"partial"} when the switch started but did not finish.
+local function checkpoint_commit_status_validate(keys, args)
+  need_keys(keys, 6)
+  local c = cursor(args)
+  local format = need_uint(take(c), 'checkpoint_format')
+  local schema = need_uint(take(c), 'checkpoint_schema')
+  local gen = need_uint(take(c), 'checkpoint_generation')
+  finish(c)
+  local mv = meta_view(keys[1])
+  expect_type('chk:index', keys[2], 'hash')
+  expect_type('chk:active', keys[3], 'hash')
+  expect_type('chk:staging', keys[4], 'hash')
+  expect_type('chk:parts', keys[5], 'hash')
+  expect_type('format_info', keys[6], 'string')
+  local enc = num(format) .. ':' .. num(schema)
+  local current = manifest(keys[2], enc)
+  if current == nil or doc_uint(current, 'gen') ~= gen then
+    return { 'absent' }, nil
+  end
+  local version = doc_uint(current, 'version')
+  local complete = redis.call('HEXISTS', keys[3], num(gen)) == 1
+    and redis.call('HEXISTS', keys[4], num(gen)) == 0
+    and redis.call('HEXISTS', keys[5], num(gen)) == 0
+  if complete and enc == BASELINE_ENCODING then
+    complete = vget(mv, 'checkpoint_publication_state') == 'published'
+      and uint(vget(mv, 'checkpoint_version')) == version
+      and vget(mv, 'checkpoint_sha256') == current.sha256
+  end
+  if not complete then
+    return { 'partial' }, nil
+  end
+  return {
+    'committed', version, doc_uint(current, 'publication_generation'),
+    meta_count(mv, 'version', true), meta_count(mv, 'total_event_payload_bytes', false),
+    doc_uint(current, 'total_event_bytes'), redis.call('EXISTS', keys[6]),
+  }, nil
 end
 
 -- sfs_pin_checkpoint (4 KEYS: meta, chk:index, chk:readers, format_info)
@@ -2257,10 +2361,10 @@ local function unpin_checkpoint_validate(keys, args)
   end
 end
 
--- sfs_reap_checkpoint (3 + n KEYS: chk:active, chk:reap, chk:readers,
--- chk:blob:<gen>:<start> .. chk:blob:<gen>:<start+n-1>, 1 <= n <= 64)
+-- sfs_reap_checkpoint (4 + n KEYS: chk:active, chk:reap, chk:readers,
+-- chk:index, chk:blob:<gen>:<start> .. chk:blob:<gen>:<start+n-1>, 1 <= n <= 64)
 local function reap_checkpoint_validate(keys, args)
-  local count = #keys - 3
+  local count = #keys - 4
   if count < 1 or count > MAX_REAP_CHUNKS then
     bad('wrong KEYS count')
   end
@@ -2271,14 +2375,17 @@ local function reap_checkpoint_validate(keys, args)
   expect_type('chk:active', keys[1], 'hash')
   expect_type('chk:reap', keys[2], 'hash')
   expect_type('chk:readers', keys[3], 'zset')
+  expect_type('chk:index', keys[4], 'hash')
   local raw = redis.call('HGET', keys[2], num(gen))
   if raw == false or raw == nil then
     return { 'gone' }, nil
   end
   local parsed = parse_fields(raw, 2, 'chk:reap entry')
   local chunks, next_idx = parsed[1], parsed[2]
-  if redis.call('HEXISTS', keys[1], num(gen)) == 1 then
-    bad('reaping an active checkpoint generation')
+  -- Never reclaim a generation that chk:index or chk:active still references,
+  -- whatever the queue says (for example after an interrupted commit).
+  if redis.call('HEXISTS', keys[1], num(gen)) == 1 or index_refs(keys[4])[num(gen)] then
+    return { 'referenced' }, nil
   end
   local now = now_ms()
   local prefix = num(gen) .. ':'
@@ -2293,13 +2400,13 @@ local function reap_checkpoint_validate(keys, args)
   end
   local base = key_base(keys[2], 'chk:reap')
   for i = 1, count do
-    if keys[3 + i] ~= blob_key_name(base, gen, start + i - 1) then
+    if keys[4 + i] ~= blob_key_name(base, gen, start + i - 1) then
       bad('chunk key')
     end
   end
   return nil, function()
     for i = 1, count do
-      redis.call('UNLINK', keys[3 + i])
+      redis.call('UNLINK', keys[4 + i])
     end
     local remaining = chunks - start - count
     if remaining == 0 then
@@ -2419,4 +2526,9 @@ redis.register_function{
 redis.register_function{
   function_name = 'sfs_reap_checkpoint',
   callback = guarded(reap_checkpoint_validate),
+}
+redis.register_function{
+  function_name = 'sfs_checkpoint_commit_status',
+  callback = guarded(checkpoint_commit_status_validate),
+  flags = { 'no-writes' },
 }
