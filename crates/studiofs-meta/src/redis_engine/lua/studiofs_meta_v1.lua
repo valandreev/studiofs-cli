@@ -1999,6 +1999,11 @@ local function begin_checkpoint_validate(keys, args)
   if current ~= nil and doc_uint(current, 'version') >= version then
     throw('CHECKPOINT_SUPERSEDED', doc_uint(current, 'version'), version)
   end
+  -- Refuse a new encoding over the cap before any chunk is uploaded; commit
+  -- re-checks it in case another encoding was published meanwhile.
+  if current == nil and redis.call('HLEN', keys[4]) >= MAX_CHECKPOINT_ENCODINGS then
+    throw('CHECKPOINT_ENCODING_LIMIT', MAX_CHECKPOINT_ENCODINGS)
+  end
   -- An absent sequence starts at zero; a present but malformed one is corrupt.
   local seq_raw = vget(mv, 'checkpoint_gen_seq')
   local seq = 0

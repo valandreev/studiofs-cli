@@ -4825,6 +4825,17 @@ async fn active_only_commit_scenario(vol: Arc<LiveVolume>) {
         "a 17th encoding is refused, got {over:?}"
     );
     assert_eq!(hash_len(pool, &vol.keys.chk_index).await, 16);
+    // Refused at begin: nothing was staged or uploaded for it.
+    assert_eq!(hash_len(pool, &vol.keys.chk_staging).await, 0);
+    assert_eq!(hash_len(pool, &vol.keys.chk_parts).await, 0);
+    let mut seq = redis::cmd("HGET");
+    seq.arg(&vol.keys.meta).arg("checkpoint_gen_seq");
+    let last_gen: String = query(pool, &seq).await;
+    let unused_gen: u64 = last_gen.parse::<u64>().expect("numeric sequence") + 1;
+    assert!(
+        !key_exists(pool, &vol.keys.checkpoint_blob_key(unused_gen, 0)).await,
+        "no chunk was uploaded for the refused encoding"
+    );
 }
 
 #[tokio::test]
