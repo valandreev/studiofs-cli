@@ -595,8 +595,10 @@ Every function below is an `FCALL` pipelined with `WAITAOF 1 0`.
    that every chunk was received, and the version rules. It then writes in a
    fixed order, so the state is safe wherever the script stops: `chk:active`
    first (protection), `chk:index` (visibility), the `4:1` prune anchor in
-   `meta`, retirement of the superseded generation to `chk:reap`, and the
-   staging records last. For `4:1` the `meta` update sets
+   `meta`, retirement of the superseded generation (queued in `chk:reap` before
+   it is removed from `chk:active`, so it is never untracked), and the staging
+   records last. `sfs_begin_checkpoint` retires orphans in the same
+   queue-then-unprotect order. For `4:1` the `meta` update sets
    `meta.checkpoint_version`, `checkpoint_generation`
    (`publication_generation`), `checkpoint_publication_state = "published"`,
    `checkpoint_sha256`, `checkpoint_total_event_bytes`, and

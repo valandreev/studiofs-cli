@@ -4592,6 +4592,28 @@ async fn partial_commit_scenario(vol: Arc<LiveVolume>) {
     hdel.arg(&vol.keys.chk_reap).arg(&gen8_field);
     let _: i64 = query(pool, &hdel).await;
 
+    // A retirement stopped between its two writes leaves the old generation
+    // queued and still active: reaping refuses it, and it is not lost.
+    let gen4_field = gen4.to_string();
+    hset(
+        pool,
+        &vol.keys.chk_reap,
+        &[(gen4_field.as_str(), queued.as_str())],
+    )
+    .await;
+    let gen4_blobs: Vec<String> = (0..chunks)
+        .map(|index| vol.keys.checkpoint_blob_key(gen4, index))
+        .collect();
+    let reap4 = reap_checkpoint_cmd(vol.keys.reap_checkpoint_keys(), &gen4_blobs, gen4, 0);
+    assert_eq!(
+        decode_reap_checkpoint_reply(fcall_raw(&vol, &reap4).await).expect("reap decodes"),
+        LuaReapReply::Referenced
+    );
+    assert!(
+        hexists(pool, &vol.keys.chk_active, &gen4_field).await,
+        "the queued generation is still protected"
+    );
+
     // The next publication repairs the interrupted state: the referenced
     // generation keeps its chunks until superseded, and the stranded
     // version-4 generation is retired and reclaimed.

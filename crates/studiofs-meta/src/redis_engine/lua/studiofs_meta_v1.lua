@@ -2043,8 +2043,11 @@ local function begin_checkpoint_validate(keys, args)
       redis.call('HDEL', keys[6], g)
     end
     for _, o in ipairs(orphans) do
-      redis.call('HDEL', keys[8], o[1])
+      -- Queue before unprotecting: a stop between the two leaves the
+      -- generation both queued and active, which reaping refuses but the next
+      -- begin retires again; never in neither, where its chunks would leak.
       redis.call('HSET', keys[7], o[1], num(o[2]) .. ':0')
+      redis.call('HDEL', keys[8], o[1])
       redis.call('HDEL', keys[5], o[1])
       redis.call('HDEL', keys[6], o[1])
     end
@@ -2171,7 +2174,8 @@ local function commit_checkpoint_validate(keys, args)
   --  1. chk:active protects the new generation from reaping;
   --  2. chk:index makes it visible;
   --  3. meta moves the baseline prune anchor only after it is visible;
-  --  4. the superseded generation is retired;
+  --  4. the superseded generation is queued in chk:reap, then removed from
+  --     chk:active, so it is never in neither and its chunks cannot leak;
   --  5. staging records are cleared last, so their absence (checked by
   --     sfs_checkpoint_commit_status) proves every earlier write happened.
   -- sfs_begin_checkpoint repairs any prefix left by an interrupted commit.
@@ -2190,8 +2194,9 @@ local function commit_checkpoint_validate(keys, args)
       )
     end
     if retired ~= nil then
-      redis.call('HDEL', keys[5], num(retired[1]))
+      -- Queue for reaping first, then drop the protection (see begin).
       redis.call('HSET', keys[8], num(retired[1]), num(retired[2]) .. ':0')
+      redis.call('HDEL', keys[5], num(retired[1]))
     end
     redis.call('HDEL', keys[6], num(gen))
     redis.call('HDEL', keys[7], num(gen))
