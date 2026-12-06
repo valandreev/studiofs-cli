@@ -6,7 +6,10 @@
 > open questions from [pg-metadata-inventory.md §5.3](./pg-metadata-inventory.md#53-open-questions-for-sfs-1034),
 > and defines the primitive requirements for non-SQL backends. See
 > [ADR 0019](../adr/0019-backend-neutral-shared-metadata-protocol.md) for the
-> design rationale.
+> design rationale, and
+> [redis-metadata-keyspace-protocol.md](./redis-metadata-keyspace-protocol.md)
+> ([ADR 0020](../adr/0020-redis-compatible-metadata-keyspace-and-protocol.md))
+> for the Redis-compatible keyspace and atomic transaction specification.
 
 ## 1. Local-First Boundary
 

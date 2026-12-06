@@ -17,6 +17,9 @@ The backend-neutral shared metadata protocol and capability contracts live in
 [ADR 0019](./adr/0019-backend-neutral-shared-metadata-protocol.md). The files a
 future non-PostgreSQL backend must implement, with a layering diagram, are
 listed in [backend-adapter-guide.md](./architecture/backend-adapter-guide.md).
+The Redis-compatible metadata keyspace and atomic transaction protocol live in
+[redis-metadata-keyspace-protocol.md](./architecture/redis-metadata-keyspace-protocol.md)
+and [ADR 0020](./adr/0020-redis-compatible-metadata-keyspace-and-protocol.md).
 
 ## System Design
 
