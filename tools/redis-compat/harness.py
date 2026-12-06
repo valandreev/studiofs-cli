@@ -343,8 +343,11 @@ def _owner_alive(labels: dict[str, str]) -> bool:
     the side of keeping resources. On Windows ``os.kill(pid, 0)`` terminates the
     process instead of probing it, so no probe is made there at all.
     """
-    if labels.get("sfs1040.host") != socket.gethostname():
+    host = labels.get("sfs1040.host")
+    if host is not None and host != socket.gethostname():
         return True  # another host's run: never judge it from here
+    if host is None and "sfs1040.pid" not in labels:
+        return False  # created by an older harness that recorded no owner at all
     if os.name != "posix":
         return True
     try:

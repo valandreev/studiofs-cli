@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -58,6 +59,12 @@ class OwnerAliveTest(unittest.TestCase):
         self.assertEqual(harness.select_stale(entries, force=False), (["dead-vol"], 1))
         self.assertEqual(harness.select_stale(entries, force=True), (["live-vol", "dead-vol"], 0))
 
+    def test_legacy_resource_without_owner_labels_is_stale(self) -> None:
+        # Earlier harness revisions labelled only sfs1040.run.
+        with mock.patch.object(harness.os, "kill") as kill:
+            self.assertFalse(harness._owner_alive({"sfs1040.run": "old-run"}))
+        kill.assert_not_called()
+
     def test_parse_labels(self) -> None:
         self.assertEqual(
             harness._parse_labels("sfs1040.run=x-1,sfs1040.pid=42,sfs1040.host=h"),
@@ -71,11 +78,15 @@ class OwnerAliveTest(unittest.TestCase):
 class CleanupDuringStartupTest(unittest.TestCase):
     """A run that has created its labelled volume but not yet its container."""
 
-    def _volume(self, name: str, pid: int) -> None:
+    def _volume(self, role: str, pid: int) -> str:
+        """Create a uniquely named labelled volume; only ever remove what this test created."""
+        name = f"sfs1040-cleanup-test-{role}-{uuid.uuid4().hex[:12]}"
+        self.assertFalse(self._exists(name), "unique test volume name already in use")
         labels = ["--label", "sfs1040.run=cleanup-test", "--label", f"sfs1040.pid={pid}",
                   "--label", f"sfs1040.host={socket.gethostname()}"]
         subprocess.run(["docker", "volume", "create", *labels, name], check=True, capture_output=True)
-        self.addCleanup(subprocess.run, ["docker", "volume", "rm", "-f", name], capture_output=True)
+        self.addCleanup(subprocess.run, ["docker", "volume", "rm", name], capture_output=True)
+        return name
 
     def _exists(self, name: str) -> bool:
         return subprocess.run(["docker", "volume", "inspect", name], capture_output=True).returncode == 0
@@ -83,11 +94,11 @@ class CleanupDuringStartupTest(unittest.TestCase):
     def test_cleanup_keeps_starting_runs_volume_and_removes_dead_owners(self) -> None:
         dead = subprocess.Popen([sys.executable, "-c", "pass"])
         dead.wait()
-        self._volume("sfs1040-cleanup-test-live", os.getpid())
-        self._volume("sfs1040-cleanup-test-dead", dead.pid)
+        live = self._volume("live", os.getpid())
+        dead_vol = self._volume("dead", dead.pid)
         self.assertEqual(harness.cleanup_stale(), 0)
-        self.assertTrue(self._exists("sfs1040-cleanup-test-live"))
-        self.assertFalse(self._exists("sfs1040-cleanup-test-dead"))
+        self.assertTrue(self._exists(live))
+        self.assertFalse(self._exists(dead_vol))
 
 
 if __name__ == "__main__":
