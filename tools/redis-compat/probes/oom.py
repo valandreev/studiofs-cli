@@ -100,6 +100,17 @@ def _to_edge(c, filled: int) -> None:
     raise RuntimeError("could not get below maxmemory")
 
 
+def _is_oom(reply: RespError) -> bool:
+    """An OOM refusal, bare or wrapped by the scripting layer.
+
+    The pinned servers return a bare ``OOM command not allowed ...`` even from
+    inside a script, but a script error may also wrap it as ``ERR ... OOM
+    command not allowed ...``. The full phrase is required so that unrelated
+    errors that merely mention "OOM" are not accepted.
+    """
+    return reply.kind == "OOM" or "OOM command not allowed" in reply.message
+
+
 def _classify(reply, after: dict) -> tuple[str, str]:
     complete = after["head"] == 1 and after["events"] == EVENTS and after["receipt"] == b"1"
     untouched = after["head"] == 0 and after["events"] == 0 and after["receipt"] is None
@@ -107,7 +118,7 @@ def _classify(reply, after: dict) -> tuple[str, str]:
         if not untouched:
             return "PARTIAL", reply.message[:120]
         # Only an OOM refusal tests maxmemory; any other error is a probe or server problem.
-        return ("refused" if reply.kind == "OOM" else "other-error"), reply.message[:120]
+        return ("refused" if _is_oom(reply) else "other-error"), reply.message[:120]
     return ("applied" if complete else "PARTIAL"), repr(reply)
 
 

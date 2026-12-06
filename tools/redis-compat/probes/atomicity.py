@@ -1191,7 +1191,9 @@ def r15e_notify_acl(ctx, srv) -> None:
                 and fres[2].startswith(b"notify-failed:")
             state = {
                 "head=1": admin.call("GET", fp + "head") == b"1",
-                "XLEN events==3": admin.call("XLEN", fp + "events") == 3,
+                "events exact (ids 1-1..1-3, payloads ev-f1..ev-f3)": admin.call(
+                    "XRANGE", fp + "events", "-", "+") == [
+                    [b"1-%d" % i, [b"p", b"ev-f%d" % i]] for i in (1, 2, 3)],
                 "receipt->1": admin.call("HGET", fp + "receipts", "rcpt-f") == b"1",
                 "reachable o-f": admin.call("SISMEMBER", fp + "reachable", "o-f") == 1,
                 "trash_authority te-1=1": admin.call("HGET", fp + "trash_authority", "te-1") == b"1",
