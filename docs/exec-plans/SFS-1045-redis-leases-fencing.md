@@ -149,6 +149,10 @@ You can see it working by running the live Redis tests listed under Validation. 
 - Decision (kilocode review, rejected): Keep `VolumeKeys` field-based. It has no users outside `studiofs-meta`. The `redis` feature has not shipped. The compatibility rule covers persisted formats and the client support window, not the Rust API. SFS-1043 and SFS-1044 added fields the same way.
   Date/Author: 2026-12-06 / agent.
 
+- Decision (kilocode second review of PR #1130): A reconciled file-lock renewal is accepted only on an exclusive row. On a shared row, another holder's acquire also advances `generation` and resets the shared expiry, possibly with a shorter TTL, so a shared renewal is never reconciled and the original error is returned. `lock_read` also refuses duplicate shared owners. Protocol §4.7.4 now describes the shared transport classifier and the strict renewal evidence.
+  Rationale: Reconciliation must prove that this holder's renewal extended the lease. A corrupt duplicate holder would otherwise block the sole holder's exclusive upgrade until expiry. Regressions: `renew_unknown_outcome_on_shared_row_is_never_reconciled`, and a duplicate-owner case in `file_lock_malformed_live_record_fails_closed`.
+  Date/Author: 2026-12-06 / agent.
+
 ## Outcomes & Retrospective
 
 The Redis backend now provides fenced, server-clock file-lock leases, a renewable fenced Janitor lease built on a reusable single-flight primitive, the `SharedSessionPort`, and an O(log N) maintenance-activity probe for the SFS-1048 cutover. Two Haiku 5.5 adversarial reviews found a session epoch defect, missing durability barriers on reconciled outcomes, and an overconfident Janitor release reconcile. All three are fixed. Evidence (2026-12-06, Docker `redis:8.0.3`): `cargo test -p studiofs-meta --features redis --lib redis_engine` (263 passed) and the full `redis_event_log_live` file with `--ignored` (41 passed after the PR review fixes; 268 unit tests).

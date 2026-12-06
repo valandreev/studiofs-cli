@@ -784,26 +784,28 @@ changed by this section.
 
 #### 4.7.4 Ambiguous outcomes and reconciliation
 
-1. **Unknown outcome.** The file-lock port treats only `Unavailable`,
-   `NotDurable` (`WAITAOF` not confirmed), and `Cancelled` as unknown.
-   `NotDispatched`, refusals, server errors, and configuration errors are
-   definite and never trigger a read. The session port reconciles any error
-   that is not a definite refusal (`is_definite_no_write_error`). The janitor
-   port reconciles after any error from its FCALL or reply decoding (see the
-   deviation in §4.6).
+1. **Unknown outcome.** The file-lock and Janitor ports share one transport
+   classifier (`execute_lock_write`): only `Unavailable`, `NotDurable`
+   (`WAITAOF` not confirmed), and `Cancelled` are unknown. `NotDispatched`,
+   refusals, server errors, malformed replies, and configuration errors are
+   definite: they are returned unchanged and never trigger a read, so a
+   refused write cannot be masked by an older live lease. The session port
+   checks its arguments (TTL of at least 1 ms) before any command and then
+   reconciles any error that is not a definite refusal
+   (`is_definite_no_write_error`).
 2. **Read-only reconciliation, never a resend.** Each port reads the authoritative
    record once and decides from it:
 
    | Operation | Reconciled as applied when | Otherwise |
    | --- | --- | --- |
    | File-lock acquire | The record lists `owner` in the requested kind | Original error |
-   | File-lock renew | The record is live and `owner` is not fenced at `expected_generation` | Original error |
+   | File-lock renew | The record is exclusive, live, `owner` is not fenced at `expected_generation`, and `generation > expected_generation` (every applied renewal advances it). A shared record is never accepted: another holder's acquire also advances its generation | Original error |
    | File-lock release | No record, or `owner` is no longer listed | Original error |
    | Janitor acquire | Same owner holds a live lease | `None` if another owner holds a live lease; otherwise the original error |
    | Janitor renew | Stored token matches, is live, and expires after the caller's lease | Original error if still ours but not extended; `None` if expired or superseded |
    | Janitor release | Never: a record still carrying the caller's token cannot tell this release's tombstone from a natural expiry, so it returns the original error | `false` when the record no longer carries the caller's owner and token |
    | Session register | The caller's record is live, with token 1 and the requested epoch | Original error |
-   | Session renew | Record belongs to the caller, is live, has token or token + 1 and the requested epoch, and expires no earlier than the held lease | Original error (the old, still-live expiry stands) |
+   | Session renew | Record belongs to the caller, is live, has token or token + 1 and the requested epoch, and expires strictly after the held lease (an equal expiry is the held lease, not proof) | Original error (the old, still-live expiry stands) |
    | Session close | Record absent or inactive | Original error |
 
    If the read also fails, the original error is returned, and the holder

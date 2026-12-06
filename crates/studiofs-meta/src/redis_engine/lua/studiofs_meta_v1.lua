@@ -2805,6 +2805,13 @@ local function lock_read(key, ino, now)
     shared[#shared + 1] = owner
   end
   table.sort(shared)
+  for i = 2, #shared do
+    -- Writers keep holders unique (the Rust model is a set); a duplicate would
+    -- make a sole holder look like several and block its exclusive upgrade.
+    if shared[i] == shared[i - 1] then
+      bad('corrupt file lock: duplicate shared owner')
+    end
+  end
   if doc.kind == 'exclusive' and #shared > 0 then
     bad('corrupt file lock: exclusive record lists shared owners')
   end

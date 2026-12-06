@@ -6030,6 +6030,7 @@ async fn file_lock_malformed_live_record_fails_closed() {
             r#"{"kind":"shared","exclusive_owner":null,"generation":"4","expires_at_ms":"4000000000000"}"#,
             r#"{"kind":"shared","exclusive_owner":"client-x","shared_owners":["client-y"],"generation":"4","expires_at_ms":"4000000000000"}"#,
             r#"{"kind":"exclusive","exclusive_owner":null,"shared_owners":[],"generation":"4","expires_at_ms":"4000000000000"}"#,
+            r#"{"kind":"shared","exclusive_owner":null,"shared_owners":["client-z","client-z"],"generation":"4","expires_at_ms":"4000000000000"}"#,
         ];
         for (index, record) in malformed.iter().enumerate() {
             let ino = 40 + u64::try_from(index).expect("small index");

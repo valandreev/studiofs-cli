@@ -522,8 +522,12 @@ pub async fn renew_file_lock(
                 // Every applied renewal advances `generation`, so a lease still
                 // at `expected_generation` is the old lease, not proof of this
                 // renewal: reporting it would let the holder outlive its expiry.
+                // Only an exclusive row is proof: on a shared row another
+                // holder's acquire also advances `generation` (possibly with a
+                // shorter TTL), so a shared renewal is never reconciled.
                 Ok((now_ms, Some(lease)))
-                    if lease.generation > expected_generation
+                    if lease.kind == HardLockKind::Exclusive
+                        && lease.generation > expected_generation
                         && !is_file_lock_owner_fenced(
                             Some(&lease),
                             owner,
@@ -1250,6 +1254,32 @@ mod tests {
         )
         .await
         .expect_err("an unchanged lease is no proof of renewal");
+        assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn renew_unknown_outcome_on_shared_row_is_never_reconciled() {
+        let transport = ScriptedTransport::new(vec![
+            Step::Fcall {
+                function: RENEW,
+                reply: Err(unavailable()),
+            },
+            read_ok("1700000000000", SHARED_JSON),
+        ]);
+        // Stored generation 7 > expected 5, but on a shared row another
+        // holder's acquire also advances it, so it proves nothing.
+        let error = renew_file_lock(
+            &transport,
+            &keys(),
+            INO,
+            "client-a",
+            5,
+            Duration::from_secs(1),
+            &ctx(),
+        )
+        .await
+        .expect_err("a shared generation advance is no proof of renewal");
         assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
         assert_eq!(transport.remaining(), 0);
     }
