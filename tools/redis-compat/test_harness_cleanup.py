@@ -83,6 +83,16 @@ class OwnerAliveTest(unittest.TestCase):
         ]
         self.assertEqual(harness.legacy_volumes(names), names[:2])
 
+    def test_named_legacy_removal_refuses_non_candidates(self) -> None:
+        candidate = "sfs1040-redis-aof-always-1a2b3c4d-data"
+        with mock.patch.object(harness, "_legacy_candidates", return_value=[candidate]), \
+                mock.patch.object(harness, "_docker") as docker:
+            docker.return_value = subprocess.CompletedProcess([], 0, "", "")
+            self.assertEqual(harness.remove_legacy_volumes(["someone-elses-volume"]), 1)
+            docker.assert_not_called()
+            self.assertEqual(harness.remove_legacy_volumes([candidate]), 0)
+            docker.assert_called_once_with("volume", "rm", candidate, check=False)
+
     def test_parse_labels(self) -> None:
         self.assertEqual(
             harness._parse_labels("sfs1040.run=x-1,sfs1040.pid=42,sfs1040.host=h"),

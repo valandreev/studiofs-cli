@@ -26,8 +26,11 @@ Windows the owner cannot be checked without terminating it, so nothing is
 removed automatically there; `--force` removes all labelled resources.
 Resources from older harness revisions whose owner labels are missing are kept
 too, until `--force`. Those revisions also left unlabelled named volumes
-behind; `cleanup --legacy` removes them, but only when they are unattached and
-their name exactly matches `sfs1040-<server>-<profile>-<8 hex>-data`.
+behind. A name match does not prove ownership on a shared Docker host, so
+`cleanup --legacy` only lists unattached, unlabelled volumes named
+`sfs1040-<server>-<profile>-<8 hex>-data`. Remove one you know to be a
+leftover with `cleanup --remove-legacy-volume NAME`; any name that is not a
+listed candidate is refused.
 
 Each run writes `target/redis-compat/<run-id>/results.json` (all evidence) and
 `summary.md` (one row per record). Statuses: `PASS`, `FAIL`, `LIMIT` (works with

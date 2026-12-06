@@ -378,6 +378,39 @@ def legacy_volumes(names: list[str]) -> list[str]:
     return [n for n in names if LEGACY_VOLUME_RE.match(n)]
 
 
+def _legacy_candidates() -> list[str] | None:
+    """Unattached, unlabelled volumes whose name matches the old harness pattern."""
+    unlabelled = _docker("volume", "ls", "--filter", "dangling=true", "--format", "{{.Name}}\t{{.Labels}}",
+                         check=False)
+    if unlabelled.returncode != 0:
+        print(f"docker volume ls failed: {unlabelled.stderr.strip()[:300]}", file=sys.stderr)
+        return None
+    names = [name for name, raw in (line.split("\t", 1) for line in unlabelled.stdout.splitlines())
+             if OWNER_LABEL not in _parse_labels(raw)]
+    return legacy_volumes(names)
+
+
+def remove_legacy_volumes(names: list[str]) -> int:
+    """Remove explicitly named legacy volumes, each re-checked as a current candidate.
+
+    The operator names every volume; a name is refused unless it is still
+    unattached, unlabelled and matches the old harness naming pattern.
+    """
+    candidates = _legacy_candidates()
+    if candidates is None:
+        return 1
+    refused = [n for n in names if n not in candidates]
+    for name in refused:
+        print(f"refusing {name}: not an unattached, unlabelled legacy harness volume", file=sys.stderr)
+    allowed = [n for n in names if n in candidates]
+    failures = 0
+    if allowed:
+        res = _docker("volume", "rm", *allowed, check=False)
+        failures += res.returncode != 0
+        print(f"removed {len(allowed)} named legacy volume(s)")
+    return 1 if (failures or refused) else 0
+
+
 def select_stale(entries: list[tuple[str, dict[str, str]]], force: bool) -> tuple[list[str], int]:
     """Split labelled resources into removal targets and a count of kept ones.
 
@@ -439,20 +472,17 @@ def cleanup_stale(force: bool = False, legacy: bool = False) -> int:
         failures += res.returncode != 0
     if legacy:
         # Older revisions created volumes implicitly with `docker run -v`, without
-        # labels, and `docker rm -v` keeps named volumes. Remove them only on
-        # request, only when unattached, and only on an exact name match.
-        unlabelled = _docker("volume", "ls", "--filter", "dangling=true", "--format", "{{.Name}}\t{{.Labels}}",
-                             check=False)
-        if unlabelled.returncode != 0:
-            print(f"docker volume ls failed: {unlabelled.stderr.strip()[:300]}", file=sys.stderr)
+        # labels, and `docker rm -v` keeps named volumes. A name match does not
+        # prove ownership, so these are only listed; removal needs an explicit
+        # name (remove_legacy_volumes).
+        candidates = _legacy_candidates()
+        if candidates is None:
             return 1
-        candidates = [name for name, raw in (line.split("\t", 1) for line in unlabelled.stdout.splitlines())
-                      if OWNER_LABEL not in _parse_labels(raw)]
-        old = legacy_volumes(candidates)
-        if old:
-            res = _docker("volume", "rm", *old, check=False)
-            failures += res.returncode != 0
-            print(f"removed {len(old)} unlabelled legacy harness volume(s)")
+        for name in candidates:
+            print(f"legacy candidate (not removed): {name}")
+        if candidates:
+            print("remove a volume you know to be a harness leftover with: "
+                  "harness.py cleanup --remove-legacy-volume NAME")
     if kept or vols_kept:
         print(f"keeping {kept} container(s) and {vols_kept} volume(s) whose owner may still be running; "
               "use --force to remove them")
@@ -469,8 +499,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("list")
     clean = sub.add_parser("cleanup")
     clean.add_argument("--legacy", action="store_true",
-                       help="also remove unattached, unlabelled volumes left by older harness revisions "
-                            "(exact sfs1040-<server>-<profile>-<hex>-data names only)")
+                       help="list unattached, unlabelled volumes that match the naming pattern of older "
+                            "harness revisions; nothing is removed")
+    clean.add_argument("--remove-legacy-volume", action="append", metavar="NAME", default=[],
+                       help="remove this named legacy volume (repeatable); refused unless it is a listed candidate")
     clean.add_argument("--force", action="store_true", help="remove all labelled harness containers and volumes, whatever their owner")
     args = parser.parse_args(argv)
 
@@ -479,6 +511,8 @@ def main(argv: list[str] | None = None) -> int:
             print(m)
         return 0
     if args.cmd == "cleanup":
+        if args.remove_legacy_volume:
+            return remove_legacy_volumes(args.remove_legacy_volume)
         return cleanup_stale(force=args.force, legacy=args.legacy)
 
     servers = [ALL_SERVERS[s] for s in args.servers.split(",") if s]
