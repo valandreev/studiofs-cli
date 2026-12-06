@@ -4,31 +4,42 @@ Starts a local Redis test server (plain + TLS) for the SFS-1042 live tests.
 
 .DESCRIPTION
 Generates a private test CA, a server certificate for localhost/127.0.0.1, a
-random ACL password and a redis.conf under target/redis-test/, then (re)starts
-the Docker container and writes STUDIOFS_TEST_REDIS_URL and
-STUDIOFS_TEST_REDIS_TLS_URL into the repository .env. The password is never
-printed. The server is dedicated to tests: the live tests run FLUSHDB and
-change maxmemory-policy temporarily.
+random ACL password and a redis.conf under target/redis-test/stands/<name>/,
+then (re)starts the Docker container and writes STUDIOFS_TEST_REDIS_URL and
+STUDIOFS_TEST_REDIS_TLS_URL into the env file (the repository .env by default).
+Each container name gets its own files, so a second stand (other name, ports
+and -EnvFile) does not touch the first. The password is never printed. The
+server is dedicated to tests: the live tests run FLUSHDB and change
+maxmemory-policy temporarily.
 
 .EXAMPLE
 pwsh tools/redis-test/start-redis-test-server.ps1
+pwsh tools/redis-test/start-redis-test-server.ps1 -ContainerName sfs-redis-b -PlainPort 6381 -TlsPort 6382 -EnvFile target/redis-b.env
 pwsh tools/redis-test/start-redis-test-server.ps1 -Stop
 #>
 param(
     [int]$PlainPort = 6379,
     [int]$TlsPort = 6380,
     [string]$ContainerName = "studiofs-test-redis",
+    [string]$EnvFile = "",
     [switch]$Stop
 )
 
 $ErrorActionPreference = "Stop"
 
+# Docker's own name rule; it also keeps the name safe as a directory name.
+if ($ContainerName -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_.-]*$') {
+    throw "invalid container name: use letters, digits, '_', '.' and '-'"
+}
+
 # Same pinned image as the SFS-1040 harness (tools/redis-compat/servers.py).
 $Image = "redis:8.0.3@sha256:be0a135f1955140436b9114da96dd22fbedb874469400b6ef458cc0d42155de0"
 $User = "studiofs"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
-$OutDir = Join-Path $RepoRoot "target/redis-test"
-$EnvFile = Join-Path $RepoRoot ".env"
+$BaseDir = Join-Path $RepoRoot "target/redis-test"
+$OutDir = Join-Path $BaseDir "stands/$ContainerName"
+if (-not $EnvFile) { $EnvFile = Join-Path $RepoRoot ".env" }
+$EnvFile = [IO.Path]::GetFullPath($EnvFile, (Get-Location).Path)
 $ConfDir = "/usr/local/etc/redis"
 
 function Invoke-Checked {
@@ -100,11 +111,10 @@ $OpenSsl = Find-OpenSsl
 # The CA key stays in ca/ and is never mounted; only server/ goes into the container.
 $CaDir = Join-Path $OutDir "ca"
 $ServerDir = Join-Path $OutDir "server"
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-# Drop earlier layouts, including files from older script versions.
-foreach ($stale in @($CaDir, $ServerDir, "ca.key", "ca.crt", "ca.srl", "redis.key", "redis.crt",
-        "redis.csr", "san.ext", "redis.conf")) {
-    $path = if ([IO.Path]::IsPathRooted($stale)) { $stale } else { Join-Path $OutDir $stale }
+# Drop this stand's previous files and the shared layout of older script versions.
+foreach ($stale in @($CaDir, $ServerDir, "ca", "server", "ca.key", "ca.crt", "ca.srl", "redis.key",
+        "redis.crt", "redis.csr", "san.ext", "redis.conf")) {
+    $path = if ([IO.Path]::IsPathRooted($stale)) { $stale } else { Join-Path $BaseDir $stale }
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
 }
 New-Item -ItemType Directory -Force -Path $CaDir, $ServerDir | Out-Null
@@ -165,5 +175,5 @@ Set-EnvValue $EnvFile "STUDIOFS_TEST_REDIS_URL" "redis://${User}:${Password}@127
 Set-EnvValue $EnvFile "STUDIOFS_TEST_REDIS_TLS_URL" "rediss://${User}:${Password}@localhost:${TlsPort}/0?tls_ca_file=$CaPath"
 
 Write-Host "Redis test server $ContainerName is up (plain 127.0.0.1:$PlainPort, TLS localhost:$TlsPort)."
-Write-Host "Wrote STUDIOFS_TEST_REDIS_URL and STUDIOFS_TEST_REDIS_TLS_URL to .env."
+Write-Host "Wrote STUDIOFS_TEST_REDIS_URL and STUDIOFS_TEST_REDIS_TLS_URL to $EnvFile."
 Write-Host "Run: cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ignored"

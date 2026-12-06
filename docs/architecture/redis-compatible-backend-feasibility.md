@@ -443,8 +443,13 @@ The `redis` feature of `studiofs-meta` (off by default) adds the
   durable writes then fail. The next successful probe restores it. The
   `CONFIG` persistence checks therefore run on every new connection and poll
   cycle, not only at startup; `WAITAOF` remains the per-publication proof.
-- **Durable write.** The publication and `WAITAOF 1 0 <ms>` go out as one
-  pipeline on one connection. Only `numlocal >= 1` counts as durable.
+- **Durable write.** The publication, a `SET` of a durability anchor key
+  (`RedisPoolConfig::durability_anchor_key`) and `WAITAOF 1 0 <ms>` go out as
+  one pipeline on one connection. Only `numlocal >= 1` counts as durable. The
+  anchor write applies the `duplicate` rule from §5.1 to every call: a reply
+  that wrote nothing on this connection is still covered, because the anchor
+  lands after the original write in AOF order. A failed anchor write fails the
+  call, so the pool user needs write access to that key.
 - **Pub/Sub.** Subscribers use dedicated connections, outside the pool. A
   keepalive `PING` runs every 15 seconds by default. A failed `PING` returns
   a retryable unavailable error.

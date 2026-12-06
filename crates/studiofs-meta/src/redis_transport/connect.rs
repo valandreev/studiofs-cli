@@ -39,6 +39,11 @@ pub struct RedisPoolConfig {
     pub retry_max_delay: Duration,
     /// Server-side timeout passed to `WAITAOF 1 0 <ms>`.
     pub waitaof_timeout: Duration,
+    /// Key that every durable write also sets on its own connection before
+    /// `WAITAOF`, so the proof holds even when the command itself wrote nothing
+    /// (for example an idempotent `duplicate` reply). The pool user needs write
+    /// access to it.
+    pub durability_anchor_key: String,
     /// Subscriber keepalive `PING` interval.
     pub keepalive_interval: Duration,
 }
@@ -53,6 +58,7 @@ impl Default for RedisPoolConfig {
             retry_base_delay: Duration::from_millis(100),
             retry_max_delay: Duration::from_secs(2),
             waitaof_timeout: Duration::from_secs(1),
+            durability_anchor_key: "studiofs:durability-anchor".to_owned(),
             keepalive_interval: Duration::from_secs(15),
         }
     }
@@ -145,8 +151,9 @@ impl RedisPool {
         result
     }
 
-    /// Sends `cmd` and `WAITAOF 1 0 <ms>` as one pipeline on one connection
-    /// and accepts only `numlocal >= 1`. Requires [`RedisAdmission::ReadWrite`].
+    /// Sends `cmd`, a `SET` of the durability anchor key and `WAITAOF 1 0 <ms>`
+    /// as one pipeline on one connection, and accepts only `numlocal >= 1`.
+    /// Requires [`RedisAdmission::ReadWrite`].
     pub async fn execute_durable_write(
         &self,
         cmd: &redis::Cmd,
@@ -155,10 +162,16 @@ impl RedisPool {
         let waitaof_ms = u64::try_from(self.config.waitaof_timeout.as_millis()).unwrap_or(u64::MAX);
         let mut waitaof = redis::cmd("WAITAOF");
         waitaof.arg(1).arg(0).arg(waitaof_ms);
-        // One pipeline is written in order on one connection, so `WAITAOF`
-        // covers exactly the write sent before it. Nothing else is interleaved.
+        // A `duplicate` reply writes nothing here, and `WAITAOF` only covers writes
+        // made on this connection. The anchor write always lands after `cmd` (and
+        // after any earlier write of the same data by another connection), and AOF
+        // appends in execution order, so its fsync covers both.
+        let mut anchor = redis::cmd("SET");
+        anchor.arg(&self.config.durability_anchor_key).arg(1);
+        // One pipeline is written in order on one connection; nothing is interleaved.
         let mut pipe = redis::pipe();
         pipe.add_command(cmd.clone())
+            .add_command(anchor)
             .add_command(waitaof)
             .ignore_errors();
 
@@ -183,7 +196,7 @@ impl RedisPool {
         )
         .await;
         checkout.observe(&result);
-        self.parse_durable_replies(result?)
+        parse_durable_replies(&self.endpoint, result?)
     }
 
     /// Re-runs the admission probe (poll-cycle `noeviction` re-proof).
@@ -381,45 +394,56 @@ impl RedisPool {
             _permit: permit,
         })
     }
+}
 
-    /// Converts the pipeline replies of [`Self::execute_durable_write`] into the outcome.
-    fn parse_durable_replies(
-        &self,
-        replies: Vec<redis::Value>,
-    ) -> RedisTransportResult<(redis::Value, DurableWriteOutcome)> {
-        let [write, waitaof]: [redis::Value; 2] = replies
-            .try_into()
-            .map_err(|_| server(&self.endpoint, "unexpected durable write reply count"))?;
-        let write = write
-            .extract_error()
-            .map_err(|e| classify_redis_error(&self.endpoint, &e))?;
-        let waitaof = waitaof.extract_error().map_err(|e| {
-            match classify_redis_error(&self.endpoint, &e) {
-                RedisTransportError::Server { .. } => RedisTransportError::Unsupported {
-                    endpoint: self.endpoint.to_string(),
-                    reason:
-                        "WAITAOF failed: enable appendonly yes and keep AOF on for shared metadata"
-                            .to_owned(),
-                },
-                transient => transient,
-            }
-        })?;
-        let (numlocal, numreplicas): (i64, i64) = redis::FromRedisValue::from_redis_value(waitaof)
-            .map_err(|_| server(&self.endpoint, "unexpected WAITAOF reply"))?;
-        if numlocal < 1 {
-            return Err(RedisTransportError::NotDurable {
-                endpoint: self.endpoint.to_string(),
-                numlocal,
-            });
-        }
-        Ok((
-            write,
-            DurableWriteOutcome {
-                numlocal,
-                numreplicas,
+/// Converts the `[cmd, anchor SET, WAITAOF]` replies of
+/// [`RedisPool::execute_durable_write`] into the outcome. A failed anchor write
+/// fails the call: without it, `WAITAOF` proves nothing for a no-op reply.
+fn parse_durable_replies(
+    endpoint: &RedisEndpoint,
+    replies: Vec<redis::Value>,
+) -> RedisTransportResult<(redis::Value, DurableWriteOutcome)> {
+    let [write, anchor, waitaof]: [redis::Value; 3] = replies
+        .try_into()
+        .map_err(|_| server(endpoint, "unexpected durable write reply count"))?;
+    let write = write
+        .extract_error()
+        .map_err(|e| classify_redis_error(endpoint, &e))?;
+    let as_unsupported =
+        |e: &redis::RedisError, reason: &str| match classify_redis_error(endpoint, e) {
+            RedisTransportError::Server { .. } => RedisTransportError::Unsupported {
+                endpoint: endpoint.to_string(),
+                reason: reason.to_owned(),
             },
-        ))
+            transient => transient,
+        };
+    anchor.extract_error().map_err(|e| {
+        as_unsupported(
+            &e,
+            "durability anchor write failed: grant the pool user write access to the anchor key",
+        )
+    })?;
+    let waitaof = waitaof.extract_error().map_err(|e| {
+        as_unsupported(
+            &e,
+            "WAITAOF failed: enable appendonly yes and keep AOF on for shared metadata",
+        )
+    })?;
+    let (numlocal, numreplicas): (i64, i64) = redis::FromRedisValue::from_redis_value(waitaof)
+        .map_err(|_| server(endpoint, "unexpected WAITAOF reply"))?;
+    if numlocal < 1 {
+        return Err(RedisTransportError::NotDurable {
+            endpoint: endpoint.to_string(),
+            numlocal,
+        });
     }
+    Ok((
+        write,
+        DurableWriteOutcome {
+            numlocal,
+            numreplicas,
+        },
+    ))
 }
 
 /// A checked-out command connection. Returns it to the idle list on drop unless broken.
@@ -731,6 +755,49 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn endpoint() -> RedisEndpoint {
+        RedisEndpoint::parse("redis://127.0.0.1:6379/0").expect("parse")
+    }
+
+    fn reply(raw: &[u8]) -> redis::Value {
+        redis::parse_redis_value(raw).expect("valid RESP")
+    }
+
+    #[test]
+    fn noop_reply_counts_only_with_successful_anchor_write() {
+        // A `duplicate` script reply writes nothing; the anchor SET carries the proof.
+        let duplicate = reply(b"$9\r\nduplicate\r\n");
+        let waitaof = reply(b"*2\r\n:1\r\n:0\r\n");
+        let ok = parse_durable_replies(
+            &endpoint(),
+            vec![duplicate.clone(), reply(b"+OK\r\n"), waitaof.clone()],
+        )
+        .expect("anchor written and fsynced");
+        assert_eq!(ok.1.numlocal, 1);
+
+        let refused = parse_durable_replies(
+            &endpoint(),
+            vec![
+                duplicate,
+                reply(b"-NOPERM no permissions to access a key\r\n"),
+                waitaof,
+            ],
+        );
+        assert!(
+            matches!(&refused, Err(RedisTransportError::Unsupported { reason, .. }) if reason.contains("anchor")),
+            "a positive WAITAOF without the anchor write must not count, got {refused:?}"
+        );
+    }
+
+    #[test]
+    fn durable_replies_without_anchor_slot_are_rejected() {
+        let result = parse_durable_replies(
+            &endpoint(),
+            vec![reply(b"+OK\r\n"), reply(b"*2\r\n:1\r\n:0\r\n")],
+        );
+        assert!(matches!(result, Err(RedisTransportError::Server { .. })));
     }
 
     #[test]

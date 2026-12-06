@@ -3,8 +3,9 @@
 //! Every test is `#[ignore]` and skips with an `eprintln!` note when its
 //! `STUDIOFS_TEST_REDIS_URL` / `STUDIOFS_TEST_REDIS_TLS_URL` variables are unset.
 //! The workspace `.env` is loaded first. URLs and passwords are never printed.
-//! Before the first test body runs, every configured database is wiped with
-//! `FLUSHDB`. Run with:
+//! Before a test first uses a database, that database is wiped with `FLUSHDB`,
+//! but only when it is empty or holds nothing but `sfs-test:` keys; any other
+//! key aborts the run untouched. Run with:
 //! `cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ignored`
 #![cfg(feature = "redis")]
 
@@ -27,13 +28,14 @@ const WRONG_PASSWORD: &str = "wrong-s3cr3t-pa55";
 const KEY_PREFIX: &str = "sfs-test:sfs1042:";
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Wipes every configured database once per test process, before any test body
-/// touches it. The configured database is wiped; point the variables only at a
-/// dedicated test database.
-static RESET: tokio::sync::OnceCell<Result<(), String>> = tokio::sync::OnceCell::const_new();
+/// Only keys under this prefix may exist in a database the suite wipes.
+const TEST_NAMESPACE: &[u8] = b"sfs-test:";
 
-/// The eviction test changes server-wide config: it holds this exclusively,
-/// every other test shares it.
+/// URLs already wiped by this process. Only the URLs a running test uses are wiped.
+static RESET: tokio::sync::Mutex<Vec<String>> = tokio::sync::Mutex::const_new(Vec::new());
+
+/// Server-wide exclusion: the eviction test and each first-use `FLUSHDB` hold it
+/// exclusively (two URLs may name the same database), every other test shares it.
 static SERVER_CONFIG: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 fn load_env() {
@@ -86,6 +88,14 @@ where
     }
 }
 
+/// Default pool config with the durability anchor inside the test namespace.
+fn test_config() -> RedisPoolConfig {
+    RedisPoolConfig {
+        durability_anchor_key: format!("{KEY_PREFIX}durability-anchor"),
+        ..RedisPoolConfig::default()
+    }
+}
+
 async fn connect(url: &str, config: RedisPoolConfig) -> RedisTransportResult<RedisPool> {
     let endpoint = RedisEndpoint::parse(url).expect("configured Redis URL must parse");
     RedisPool::connect(endpoint, config, &CancellationToken::new()).await
@@ -97,32 +107,54 @@ async fn connect_or_panic(label: &str, url: &str, config: RedisPoolConfig) -> Re
         .unwrap_or_else(|e| panic!("{label}: connect failed: {e}"))
 }
 
-/// Runs `FLUSHDB` on one configured URL. Errors name only the redacted endpoint.
+/// Runs `FLUSHDB` on one URL after proving the database holds only test keys.
+/// Errors name only the redacted endpoint, never a key.
 async fn flush_db(url: &str) -> Result<(), String> {
     let endpoint =
         RedisEndpoint::parse(url).map_err(|_| "configured URL does not parse".to_owned())?;
     let endpoint_text = endpoint.to_string();
     let cancel = CancellationToken::new();
-    let pool = RedisPool::connect(endpoint, RedisPoolConfig::default(), &cancel)
+    let pool = RedisPool::connect(endpoint, test_config(), &cancel)
         .await
         .map_err(|error| format!("FLUSHDB reset could not connect to {endpoint_text}: {error}"))?;
+    let mut cursor = 0_u64;
+    loop {
+        let mut scan = redis::cmd("SCAN");
+        scan.arg(cursor).arg("COUNT").arg(1000);
+        let (next, keys): (u64, Vec<Vec<u8>>) = pool
+            .query(&scan, &cancel)
+            .await
+            .map_err(|error| format!("SCAN before FLUSHDB failed on {endpoint_text}: {error}"))?;
+        if keys.iter().any(|key| !key.starts_with(TEST_NAMESPACE)) {
+            return Err(format!(
+                "{endpoint_text} holds keys outside sfs-test:; refusing FLUSHDB. \
+                 Point the variable at a dedicated, empty test database"
+            ));
+        }
+        if next == 0 {
+            break;
+        }
+        cursor = next;
+    }
     pool.query::<()>(&redis::cmd("FLUSHDB"), &cancel)
         .await
         .map_err(|error| format!("FLUSHDB reset failed on {endpoint_text}: {error}"))
 }
 
-/// Resets every configured database once per process; panics in every test if it failed.
-async fn reset_once() {
-    let outcome = RESET
-        .get_or_init(|| async {
-            for (_, url) in configured(&ALL_VARS) {
-                flush_db(&url).await?;
-            }
-            Ok::<(), String>(())
-        })
-        .await;
-    if let Err(message) = outcome {
-        panic!("test database reset refused: {message}");
+/// Wipes each URL of `servers` once per process, before the calling test uses
+/// it; panics if a database holds foreign keys or the reset fails.
+async fn reset_once(servers: &[(&'static str, String)]) {
+    let mut done = RESET.lock().await;
+    for (label, url) in servers {
+        if done.contains(url) {
+            continue;
+        }
+        // Exclusive: an aliasing URL must not be wiped under a running test.
+        let _exclusive = SERVER_CONFIG.write().await;
+        if let Err(message) = flush_db(url).await {
+            panic!("{label}: test database reset refused: {message}");
+        }
+        done.push(url.clone());
     }
 }
 
@@ -151,7 +183,7 @@ async fn connect_admits_redis() {
     let Some(servers) = servers_or_skip("connect_admits_redis", &REDIS_VARS) else {
         return;
     };
-    reset_once().await;
+    reset_once(&servers).await;
     let _config = SERVER_CONFIG.read().await;
     each(servers, check_connects).await;
 }
@@ -162,13 +194,13 @@ async fn tls_variant_connects() {
     let Some(servers) = servers_or_skip("tls_variant_connects", &TLS_VARS) else {
         return;
     };
-    reset_once().await;
+    reset_once(&servers).await;
     let _config = SERVER_CONFIG.read().await;
     each(servers, check_connects).await;
 }
 
 async fn check_connects(label: &'static str, url: String) {
-    let pool = connect_or_panic(label, &url, RedisPoolConfig::default()).await;
+    let pool = connect_or_panic(label, &url, test_config()).await;
     assert_eq!(pool.admission(), RedisAdmission::ReadWrite, "{label}");
     let pong: String = pool
         .query(&redis::cmd("PING"), &CancellationToken::new())
@@ -186,7 +218,7 @@ async fn wrong_password_is_authentication_error_without_secret() {
     ) else {
         return;
     };
-    reset_once().await;
+    reset_once(&servers).await;
     let _config = SERVER_CONFIG.read().await;
     let mut selected = None;
     for (label, url) in &servers {
@@ -207,7 +239,7 @@ async fn wrong_password_is_authentication_error_without_secret() {
         .set_password(Some(WRONG_PASSWORD))
         .expect("configured Redis URL must accept a password");
 
-    let err = match connect(parsed.as_str(), RedisPoolConfig::default()).await {
+    let err = match connect(parsed.as_str(), test_config()).await {
         Err(err) => err,
         Ok(_) => panic!("{label}: wrong password was accepted"),
     };
@@ -235,13 +267,13 @@ async fn durable_write_waitaof() {
     let Some(servers) = servers_or_skip("durable_write_waitaof", &ALL_VARS) else {
         return;
     };
-    reset_once().await;
+    reset_once(&servers).await;
     let _config = SERVER_CONFIG.read().await;
     each(servers, durable_write_once).await;
 }
 
 async fn durable_write_once(label: &'static str, url: String) {
-    let pool = connect_or_panic(label, &url, RedisPoolConfig::default()).await;
+    let pool = connect_or_panic(label, &url, test_config()).await;
     let cancel = CancellationToken::new();
     let key = format!("{KEY_PREFIX}{}", Uuid::new_v4());
     let mut set = redis::cmd("SET");
@@ -260,6 +292,28 @@ async fn durable_write_once(label: &'static str, url: String) {
         1,
         "{label}: durable write did not store the key"
     );
+
+    // A no-op reply (like an idempotent `duplicate`) writes nothing itself; the
+    // proof must come from the anchor write on the same connection.
+    let anchor = test_config().durability_anchor_key;
+    let _: RedisTransportResult<i64> = pool.query(redis::cmd("DEL").arg(&anchor), &cancel).await;
+    let (_, outcome) = pool
+        .execute_durable_write(redis::cmd("GET").arg(&key), &cancel)
+        .await
+        .unwrap_or_else(|e| panic!("{label}: no-op durable write failed: {e}"));
+    assert!(
+        outcome.numlocal >= 1,
+        "{label}: numlocal was {}",
+        outcome.numlocal
+    );
+    let anchored: i64 = pool
+        .query(redis::cmd("DEL").arg(&anchor), &cancel)
+        .await
+        .unwrap_or_else(|e| panic!("{label}: anchor DEL failed: {e}"));
+    assert_eq!(
+        anchored, 1,
+        "{label}: no-op durable write did not set the anchor"
+    );
 }
 
 #[tokio::test]
@@ -268,7 +322,7 @@ async fn reconnect_after_connection_killed() {
     let Some(servers) = servers_or_skip("reconnect_after_connection_killed", &ALL_VARS) else {
         return;
     };
-    reset_once().await;
+    reset_once(&servers).await;
     let _config = SERVER_CONFIG.read().await;
     each(servers, reconnect_once).await;
 }
@@ -276,10 +330,10 @@ async fn reconnect_after_connection_killed() {
 async fn reconnect_once(label: &'static str, url: String) {
     let config = RedisPoolConfig {
         max_connections: 1,
-        ..RedisPoolConfig::default()
+        ..test_config()
     };
     let pool = connect_or_panic(label, &url, config).await;
-    let killer = connect_or_panic(label, &url, RedisPoolConfig::default()).await;
+    let killer = connect_or_panic(label, &url, test_config()).await;
     let cancel = CancellationToken::new();
 
     // With one slot the same pooled connection serves every command below.
@@ -325,13 +379,13 @@ async fn unsafe_eviction_policy_revokes_read_write() {
     else {
         return;
     };
-    reset_once().await;
+    reset_once(&servers).await;
     let _config = SERVER_CONFIG.write().await;
     each(servers, eviction_once).await;
 }
 
 async fn eviction_once(label: &'static str, url: String) {
-    let pool = connect_or_panic(label, &url, RedisPoolConfig::default()).await;
+    let pool = connect_or_panic(label, &url, test_config()).await;
     let cancel = CancellationToken::new();
 
     let mut get = redis::cmd("CONFIG");
@@ -362,7 +416,7 @@ async fn eviction_once(label: &'static str, url: String) {
     let mut set = redis::cmd("SET");
     set.arg(format!("{KEY_PREFIX}{}", Uuid::new_v4())).arg("v");
     let durable = pool.execute_durable_write(&set, &cancel).await;
-    let fresh = connect(&url, RedisPoolConfig::default()).await;
+    let fresh = connect(&url, test_config()).await;
 
     let restored: RedisTransportResult<String> = pool.query(&set_policy(&policy), &cancel).await;
     assert!(
@@ -410,7 +464,7 @@ async fn subscriber_receives_and_detects_disconnect() {
     else {
         return;
     };
-    reset_once().await;
+    reset_once(&servers).await;
     let _config = SERVER_CONFIG.read().await;
     each(servers, subscriber_once).await;
 }
@@ -420,7 +474,7 @@ async fn subscriber_receives_and_detects_disconnect() {
 // clients on a shared server, and diffing `CLIENT LIST` before and after
 // subscribing races with concurrent clients. Only delivery is checked here.
 async fn subscriber_once(label: &'static str, url: String) {
-    let pool = connect_or_panic(label, &url, RedisPoolConfig::default()).await;
+    let pool = connect_or_panic(label, &url, test_config()).await;
     let cancel = CancellationToken::new();
     let channel = format!("{KEY_PREFIX}{}", Uuid::new_v4());
     let mut subscriber = pool
