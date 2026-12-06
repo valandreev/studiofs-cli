@@ -33,6 +33,14 @@ pub const FN_REGISTER_SESSION: &str = "sfs_register_session";
 pub const FN_RENEW_SESSION: &str = "sfs_renew_session";
 /// `FCALL` name of session close.
 pub const FN_CLOSE_SESSION: &str = "sfs_close_session";
+/// `FCALL` name of the read-only session listing (SFS-1045 WU3).
+pub const FN_LIST_SESSIONS: &str = "sfs_list_sessions";
+/// `FCALL` name of bounded expired-session pruning (SFS-1045 WU3).
+pub const FN_PRUNE_EXPIRED_SESSIONS: &str = "sfs_prune_expired_sessions";
+/// Most session records one `sfs_list_sessions` reply may carry (mirrors Lua `MAX_LISTED_SESSIONS`).
+pub const MAX_LISTED_SESSIONS: usize = 256;
+/// Most sessions one `sfs_prune_expired_sessions` call may delete (mirrors Lua `MAX_PRUNE_SESSIONS`).
+pub const MAX_PRUNE_SESSIONS: usize = 128;
 /// `FCALL` name of the client-slot acknowledgement release.
 pub const FN_RELEASE_CLIENT_ACK: &str = "sfs_release_client_ack";
 /// `FCALL` name of client-slot and allocator-namespace reservation.
@@ -63,6 +71,19 @@ pub const FN_UNPIN_CHECKPOINT: &str = "sfs_unpin_checkpoint";
 pub const FN_REAP_CHECKPOINT: &str = "sfs_reap_checkpoint";
 /// `FCALL_RO` name of the read-only atomic checkpoint commit classification.
 pub const FN_CHECKPOINT_COMMIT_STATUS: &str = "sfs_checkpoint_commit_status";
+
+/// Acquires or takes over the Janitor lock (`gc:lock`) with a fencing token (SFS-1045).
+pub const FN_JANITOR_LOCK_ACQUIRE: &str = "sfs_janitor_lock_acquire";
+/// Renews a live Janitor lock held by `(owner, fencing_token)` (SFS-1045).
+pub const FN_JANITOR_LOCK_RENEW: &str = "sfs_janitor_lock_renew";
+/// Releases a live Janitor lock held by `(owner, fencing_token)` as a tombstone (SFS-1045).
+pub const FN_JANITOR_LOCK_RELEASE: &str = "sfs_janitor_lock_release";
+/// Read-only check that `(owner, fencing_token)` holds the Janitor lock (SFS-1045).
+pub const FN_JANITOR_LOCK_VALIDATE: &str = "sfs_janitor_lock_validate";
+/// Read-only `gc:lock` snapshot with server time, for ambiguous-outcome reconciliation (SFS-1045).
+pub const FN_JANITOR_LOCK_READ: &str = "sfs_janitor_lock_read";
+/// Read-only maintenance-activity probe over the Janitor and expiry indexes (SFS-1045).
+pub const FN_MAINTENANCE_ACTIVITY: &str = "sfs_maintenance_activity";
 /// `FCALL` name of the atomic `{global}` volume identity reservation.
 pub const FN_RESERVE_VOLUME_IDENTITY: &str = "sfs_reserve_volume_identity";
 /// `FCALL` name of the atomic `{global}` volume identity release (init rollback).
@@ -75,6 +96,16 @@ pub const FN_ACTIVATE_VOLUME: &str = "sfs_activate_volume";
 pub const FN_ABORT_VOLUME_INIT: &str = "sfs_abort_volume_init";
 /// `FCALL` name of atomic `{global}` layout registry commit with lock & downgrade check.
 pub const FN_COMMIT_LAYOUT: &str = "sfs_commit_layout";
+/// `FCALL_RO` name of the read-only file-lock lease lookup (SFS-1045).
+pub const FN_READ_FILE_LOCK: &str = "sfs_read_file_lock";
+/// `FCALL` name of the fenced file-lock acquire (SFS-1045).
+pub const FN_ACQUIRE_FILE_LOCK: &str = "sfs_acquire_file_lock";
+/// `FCALL` name of the fenced file-lock renew (SFS-1045).
+pub const FN_RENEW_FILE_LOCK: &str = "sfs_renew_file_lock";
+/// `FCALL` name of the file-lock release (SFS-1045).
+pub const FN_RELEASE_FILE_LOCK: &str = "sfs_release_file_lock";
+/// `FCALL` name of the bounded expired file-lock pruner (SFS-1045).
+pub const FN_PRUNE_EXPIRED_LOCKS: &str = "sfs_prune_expired_locks";
 
 /// Payload object ids pack `namespace << 39 | counter`.
 const PAYLOAD_COUNTER_BITS: u32 = 39;
@@ -814,6 +845,20 @@ pub fn close_session_cmd(keys: [&str; 3], session_id: &str, owner: &str) -> Cmd 
     fcall(FN_CLOSE_SESSION, &keys, args)
 }
 
+/// Builds `FCALL sfs_list_sessions` (2 keys: `meta`, `sess:data`; read-only).
+#[must_use]
+pub fn list_sessions_cmd(keys: [&str; 2]) -> Cmd {
+    fcall(FN_LIST_SESSIONS, &keys, ArgList::default())
+}
+
+/// Builds `FCALL sfs_prune_expired_sessions` (3 keys: `meta`, `sess:data`, `sess:exp`).
+#[must_use]
+pub fn prune_expired_sessions_cmd(keys: [&str; 3], retention_ms: u64, max_sessions: u64) -> Cmd {
+    let mut args = ArgList::default();
+    args.number(retention_ms).number(max_sessions);
+    fcall(FN_PRUNE_EXPIRED_SESSIONS, &keys, args)
+}
+
 /// Builds `FCALL sfs_release_client_ack` (4 keys).
 #[must_use]
 pub fn release_client_ack_cmd(keys: [&str; 4], request: &LuaReleaseClientAck) -> Cmd {
@@ -1125,6 +1170,14 @@ fn mapped_refusal(
         "SESSION_FENCE_LOST" => {
             SharedMetadataError::PublicationFenced(PublicationFenceReason::SessionFenceLost)
         }
+        "SESSION_LIMIT" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!(
+                "client session table holds {} records, above the {} listing bound",
+                uint(0)?,
+                uint(1)?
+            )),
+        },
         "SLOT_RETIRED" => SharedMetadataError::LeaseLost {
             lease_kind: "client_slot",
             detail: RedactedBackendMessage::new(format!("client slot {} retired", uint(0)?)),
@@ -1230,6 +1283,14 @@ fn mapped_refusal(
             lease_kind: "checkpoint",
             detail: RedactedBackendMessage::new("checkpoint lease expired or was superseded"),
         },
+        // Renew maps this code to "not held" itself; any other operation that
+        // reaches it fails the same way, as a lost single-flight lease.
+        "FENCED_LEASE_NOT_HELD" => SharedMetadataError::LeaseLost {
+            lease_kind: "janitor_lock",
+            detail: RedactedBackendMessage::new("lease is not live for this owner and token"),
+        },
+        // A damaged record fails closed and is never repaired by resetting the token.
+        "FENCED_LEASE_CORRUPT" => malformed(operation, "stored fenced lease record is malformed"),
         "CHECKPOINT_STAGING_LOST" => SharedMetadataError::LeaseLost {
             lease_kind: "checkpoint",
             detail: RedactedBackendMessage::new(format!(
@@ -1441,6 +1502,75 @@ pub fn decode_renew_session_reply(value: Value) -> Result<LuaSessionReply, Share
 /// Returns the mapped refusal or an integrity error.
 pub fn decode_close_session_reply(value: Value) -> Result<LuaSessionReply, SharedMetadataError> {
     decode_session_reply(value, OP_CLOSE)
+}
+
+/// Reply of `sfs_list_sessions`: the server clock and every stored record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaSessionListing {
+    /// Server `TIME` at the listing, in milliseconds.
+    pub now_ms: i64,
+    /// `(session_id, record JSON)` pairs, in hash storage order.
+    pub records: Vec<(String, String)>,
+}
+
+/// Decodes `sfs_list_sessions`, rejecting any count above the bound or any
+/// field layout that does not match the declared count.
+///
+/// # Errors
+///
+/// Returns the mapped refusal for `err`, or [`SharedMetadataError::Integrity`]
+/// for a malformed reply.
+pub fn decode_list_sessions_reply(value: Value) -> Result<LuaSessionListing, SharedMetadataError> {
+    const OP: &str = "list_sessions";
+    let (tag, fields) = split(value, OP)?;
+    match tag.as_str() {
+        "ok" => {
+            let count = usize::try_from(field_u64(&fields, 1, OP)?)
+                .map_err(|_| malformed(OP, "session count out of range"))?;
+            if count > MAX_LISTED_SESSIONS {
+                return Err(malformed(OP, "session count above the listing bound"));
+            }
+            if fields.len() != 2 + 2 * count {
+                return Err(malformed(
+                    OP,
+                    "session listing has a mismatched field count",
+                ));
+            }
+            let mut records = Vec::with_capacity(count);
+            for pair in fields[2..].as_chunks::<2>().0 {
+                let session_id =
+                    text_of(&pair[0]).ok_or_else(|| malformed(OP, "session id is not text"))?;
+                let record =
+                    text_of(&pair[1]).ok_or_else(|| malformed(OP, "session record is not text"))?;
+                records.push((session_id, record));
+            }
+            Ok(LuaSessionListing {
+                now_ms: field_i64(&fields, 0, OP)?,
+                records,
+            })
+        }
+        "err" => Err(refusal(OP, &fields)),
+        _ => Err(malformed(OP, "unknown reply tag")),
+    }
+}
+
+/// Decodes `sfs_prune_expired_sessions`: the number of session records deleted.
+///
+/// # Errors
+///
+/// Returns the mapped refusal for `err`, or [`SharedMetadataError::Integrity`]
+/// for a malformed reply.
+pub fn decode_prune_sessions_reply(value: Value) -> Result<u64, SharedMetadataError> {
+    const OP: &str = "prune_expired_sessions";
+    let (tag, fields) = split(value, OP)?;
+    match tag.as_str() {
+        "ok" => {
+            exact(&fields, 1, OP)?;
+            field_u64(&fields, 0, OP)
+        }
+        "err" => Err(refusal(OP, &fields)),
+        _ => Err(malformed(OP, "unknown reply tag")),
+    }
 }
 
 /// Decodes `sfs_reserve_counter` for the reservation kind that was requested.
@@ -1794,6 +1924,14 @@ mod tests {
             FN_UNPIN_CHECKPOINT,
             FN_REAP_CHECKPOINT,
             FN_CHECKPOINT_COMMIT_STATUS,
+            FN_LIST_SESSIONS,
+            FN_PRUNE_EXPIRED_SESSIONS,
+            FN_JANITOR_LOCK_ACQUIRE,
+            FN_JANITOR_LOCK_RENEW,
+            FN_JANITOR_LOCK_RELEASE,
+            FN_JANITOR_LOCK_VALIDATE,
+            FN_JANITOR_LOCK_READ,
+            FN_MAINTENANCE_ACTIVITY,
         ] {
             assert!(
                 STUDIOFS_META_V1_SOURCE.contains(&format!("function_name = '{name}'")),
@@ -1831,6 +1969,13 @@ mod tests {
         assert!(
             STUDIOFS_META_V1_SOURCE
                 .contains(&format!("MAX_WIRE_BYTES = {REPLAY_MAX_BYTES_PER_PAGE}"))
+        );
+        assert!(
+            STUDIOFS_META_V1_SOURCE
+                .contains(&format!("MAX_LISTED_SESSIONS = {MAX_LISTED_SESSIONS}"))
+        );
+        assert!(
+            STUDIOFS_META_V1_SOURCE.contains(&format!("MAX_PRUNE_SESSIONS = {MAX_PRUNE_SESSIONS}"))
         );
     }
 

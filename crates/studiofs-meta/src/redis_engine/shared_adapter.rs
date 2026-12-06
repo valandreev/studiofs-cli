@@ -84,7 +84,7 @@ struct VolumeSlotState {
 /// on the server (pre-flight validation or Lua Phase-1 refusal). Any transport,
 /// timeout, cancellation, or malformed-reply error may have left an unknown
 /// outcome and therefore returns `false`.
-const fn is_definite_no_write_error(error: &SharedMetadataError) -> bool {
+pub(super) const fn is_definite_no_write_error(error: &SharedMetadataError) -> bool {
     matches!(
         error,
         SharedMetadataError::PublicationFenced(_)
@@ -111,7 +111,7 @@ struct PerVolumeSlotSlot {
 pub struct RedisEventLogAdapter {
     transport: Arc<dyn RedisCommandTransport>,
     prefix: RedisKeyPrefix,
-    profile: SharedBackendProfile,
+    pub(super) profile: SharedBackendProfile,
     diagnostics: Arc<RedisDiagnosticsRecorder>,
     max_reconcile_attempts: usize,
     volume_slots: Mutex<BTreeMap<i64, Arc<PerVolumeSlotSlot>>>,

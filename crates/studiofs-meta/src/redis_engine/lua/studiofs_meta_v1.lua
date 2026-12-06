@@ -1134,14 +1134,22 @@ local function renew_session_validate(keys, args)
     bad('corrupt session fencing token')
   end
   local build, caps, old_epoch = stored_session(raw, s)
-  if old_epoch ~= expected_epoch then
+  -- Port renewals (live = 0) advance the stored epoch monotonically to the
+  -- server epoch, like PostgreSQL `GREATEST(policy_epoch, $5)`. Publication
+  -- refreshes (live = 1) keep the exact SFS-1014 epoch match.
+  if old_epoch > expected_epoch or (live == '1' and old_epoch ~= expected_epoch) then
     throw('POLICY_EPOCH_STALE', expected_epoch, old_epoch)
   end
   local now = now_ms()
   local expired = (tonumber(s.lease_expires_at_ms) or 0) <= now
+  -- The caller's fencing token must match in both modes: a stale holder never
+  -- renews, even when the stored lease is still live.
+  if stored_token ~= token then
+    throw('SESSION_FENCE_LOST')
+  end
   local new_token = stored_token
   if live == '1' then
-    if expired or stored_token ~= token then
+    if expired then
       throw('SESSION_FENCE_LOST')
     end
   elseif expired then
@@ -2463,6 +2471,634 @@ local function reap_checkpoint_validate(keys, args)
   end
 end
 
+-- ===== SFS-1045 WU2: fenced single-flight leases =====
+-- Generic single-flight lease with a monotonic fencing token. The record is one
+-- HASH with fields owner, fencing_token and expires_at_ms (decimal strings). No
+-- key EXPIRE is used: a released or expired record stays as a tombstone that
+-- keeps its token, so the next grant always advances past it.
+--
+-- Every expiry decision uses server TIME (now_ms), never a client clock. TTLs
+-- are capped at 24 h. Policy mirrors shared_metadata::coordination::leases:
+--   absent record     -> grant token 1
+--   expired record    -> grant token + 1 (busy when the token is at the maximum)
+--   same live owner   -> extend the expiry, keep the token
+--   other live owner  -> busy
+--   renew / release   -> only while live with a matching (owner, token)
+--   release           -> tombstone (expires_at_ms = now), token kept
+--
+-- Reuse contract (SFS-1047): snapshot creation, snapshot cleanup, the policy
+-- evaluator, and per-object deletion claims reuse these helpers with their own
+-- record key. They must not copy the policy. Each family's writers also maintain
+-- its maintenance index (see the WU4 section) in the same script as the record.
+
+local FENCED_LEASE_MAX_TTL_MS = 86400000
+-- Largest token the record can hold; decimal values stay below 2^53.
+local FENCED_LEASE_MAX_TOKEN = COUNTER_LIMIT - 1
+local FENCED_LEASE_MAX_OWNER_BYTES = 128
+
+local function fenced_lease_check_owner(owner)
+  if owner == '' or #owner > FENCED_LEASE_MAX_OWNER_BYTES then
+    bad('lease owner')
+  end
+end
+
+local function fenced_lease_check_ttl(ttl)
+  if ttl < 1 or ttl > FENCED_LEASE_MAX_TTL_MS then
+    bad('lease ttl_ms')
+  end
+end
+
+-- Reads the record at key: nil when absent, else {owner, token, expires}.
+-- A present but malformed record refuses. The token is never reset from it.
+local function fenced_lease_read(key)
+  expect_type('fenced lease', key, 'hash')
+  if redis.call('EXISTS', key) == 0 then
+    return nil
+  end
+  local owner = redis.call('HGET', key, 'owner')
+  local token = uint(redis.call('HGET', key, 'fencing_token') or nil)
+  local expires = uint(redis.call('HGET', key, 'expires_at_ms') or nil)
+  if type(owner) ~= 'string' or owner == '' or #owner > FENCED_LEASE_MAX_OWNER_BYTES
+      or token == nil or token < 1 or expires == nil then
+    throw('FENCED_LEASE_CORRUPT')
+  end
+  return { owner = owner, token = token, expires = expires }
+end
+
+local function fenced_lease_is_live(lease, now)
+  return lease ~= nil and lease.expires > now
+end
+
+-- True only while the lease is live and matches (owner, token).
+local function fenced_lease_is_held(lease, owner, token, now)
+  return fenced_lease_is_live(lease, now) and lease.owner == owner and lease.token == token
+end
+
+-- Phase 1 for renew and other operations that need the holder: refuses unless
+-- (owner, token) holds a live lease. Returns the stored record otherwise.
+local function fenced_lease_require_live(key, owner, token, now)
+  local lease = fenced_lease_read(key)
+  if not fenced_lease_is_held(lease, owner, token, now) then
+    throw('FENCED_LEASE_NOT_HELD')
+  end
+  return lease
+end
+
+-- Phase 1 for acquire. Returns token and expires_at_ms, or nil when busy.
+local function fenced_lease_acquire_validate(key, owner, ttl, now)
+  local lease = fenced_lease_read(key)
+  local token
+  if lease == nil then
+    token = 1
+  elseif lease.expires <= now then
+    if lease.token >= FENCED_LEASE_MAX_TOKEN then
+      -- An exhausted token space must never reissue the retired token.
+      return nil
+    end
+    token = lease.token + 1
+  elseif lease.owner == owner then
+    token = lease.token
+  else
+    return nil
+  end
+  return token, now + ttl
+end
+
+-- Phase 2 for acquire and renew: the only record writes.
+local function fenced_lease_write(key, owner, token, expires)
+  redis.call('HSET', key, 'owner', owner, 'fencing_token', num(token),
+    'expires_at_ms', num(expires))
+end
+
+-- Phase 1 for release: true when the live lease matches (owner, token).
+local function fenced_lease_release_validate(key, owner, token, now)
+  return fenced_lease_is_held(fenced_lease_read(key), owner, token, now)
+end
+
+-- Phase 2 for release: keeps owner and token, expires the lease now.
+local function fenced_lease_release_apply(key, now)
+  redis.call('HSET', key, 'expires_at_ms', num(now))
+end
+
+-- sfs_janitor_lock_acquire (2 KEYS: meta, gc:lock; ARGV: owner, ttl_ms)
+local function janitor_lock_acquire_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local owner = take(c)
+  local ttl = need_uint(take(c), 'ttl_ms')
+  finish(c)
+  fenced_lease_check_owner(owner)
+  fenced_lease_check_ttl(ttl)
+  meta_view(keys[1])
+  local now = now_ms()
+  local token, expires = fenced_lease_acquire_validate(keys[2], owner, ttl, now)
+  if token == nil then
+    return { 'busy' }, nil
+  end
+  return nil, function()
+    fenced_lease_write(keys[2], owner, token, expires)
+    return { 'ok', num(token), num(expires) }
+  end
+end
+
+-- sfs_janitor_lock_renew (2 KEYS: meta, gc:lock; ARGV: owner, fencing_token, ttl_ms)
+-- Refuses FENCED_LEASE_NOT_HELD unless (owner, token) is live.
+local function janitor_lock_renew_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local owner = take(c)
+  local token = need_uint(take(c), 'fencing_token')
+  local ttl = need_uint(take(c), 'ttl_ms')
+  finish(c)
+  fenced_lease_check_owner(owner)
+  fenced_lease_check_ttl(ttl)
+  meta_view(keys[1])
+  local now = now_ms()
+  fenced_lease_require_live(keys[2], owner, token, now)
+  local expires = now + ttl
+  return nil, function()
+    redis.call('HSET', keys[2], 'expires_at_ms', num(expires))
+    return { 'ok', num(token), num(expires) }
+  end
+end
+
+-- sfs_janitor_lock_release (2 KEYS: meta, gc:lock; ARGV: owner, fencing_token)
+-- Returns {'ok', 1} when released, {'ok', 0} when (owner, token) was not live.
+local function janitor_lock_release_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local owner = take(c)
+  local token = need_uint(take(c), 'fencing_token')
+  finish(c)
+  fenced_lease_check_owner(owner)
+  meta_view(keys[1])
+  local now = now_ms()
+  if not fenced_lease_release_validate(keys[2], owner, token, now) then
+    return { 'ok', 0 }, nil
+  end
+  return nil, function()
+    fenced_lease_release_apply(keys[2], now)
+    return { 'ok', 1 }
+  end
+end
+
+-- sfs_janitor_lock_validate (read-only; 2 KEYS; ARGV: owner, fencing_token)
+-- Returns {'ok', 1} while (owner, token) is live, else {'ok', 0}.
+local function janitor_lock_validate_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local owner = take(c)
+  local token = need_uint(take(c), 'fencing_token')
+  finish(c)
+  meta_view(keys[1])
+  local now = now_ms()
+  local held = fenced_lease_is_held(fenced_lease_read(keys[2]), owner, token, now)
+  return { 'ok', held and 1 or 0 }, nil
+end
+
+-- sfs_janitor_lock_read (read-only; 2 KEYS; no ARGV)
+-- Reconciles an unknown acquire, renew, or release outcome. Returns
+-- {'none', now} when no record exists, else {'ok', owner, token, expires, now}.
+-- Liveness is judged by the server clock returned in the same script.
+local function janitor_lock_read_validate(keys, args)
+  need_keys(keys, 2)
+  finish(cursor(args))
+  meta_view(keys[1])
+  local now = now_ms()
+  local lease = fenced_lease_read(keys[2])
+  if lease == nil then
+    return { 'none', num(now) }, nil
+  end
+  return { 'ok', lease.owner, num(lease.token), num(lease.expires), num(now) }, nil
+end
+
+-- ===== SFS-1045 WU4: maintenance-activity probe =====
+-- Mirrors pg_engine/volume_protocol.rs apply_locked_volume_protocol_update.
+-- maintenance_activity returns nil or the first active reason:
+--   janitor_lease            gc:lock is live (fenced_lease_is_live)
+--   snapshot_cleanup_lease   any member of snap:cleanup:lease_exp has score > now
+--   object_deletion_lease    any member of gc:uploads:lease_exp has score > now
+-- Each index probe is one ZRANGEBYSCORE (now, +inf LIMIT 0 1): O(log N), never a
+-- scan of snap:cleanup or gc:uploads.
+--
+-- Index contract for SFS-1047 writers (documented in the protocol doc §3.2 G/H):
+-- every write that sets or clears a snapshot cleanup lease, or a reconcile lease
+-- on a delete_pending object, MUST update snap:cleanup:lease_exp (score
+-- lease_expires_at_ms, member snapshot id) or gc:uploads:lease_exp (score
+-- reconcile lease_expires_at_ms, member object id, only for delete_pending objects
+-- with a reconcile owner) in the same script as the record. A released lease
+-- is removed from its index in that script too.
+--
+-- SFS-1048 contract: sfs_execute_feature_cutover must call maintenance_activity
+-- inside its own script whenever the maintain requirements change, and refuse
+-- with MAINTENANCE_IN_PROGRESS when it returns a reason.
+local function maintenance_index_live(index_key, now)
+  expect_type('maintenance index', index_key, 'zset')
+  local members = redis.call('ZRANGEBYSCORE', index_key, '(' .. num(now), '+inf', 'LIMIT', 0, 1)
+  return members[1] ~= nil
+end
+
+local function maintenance_activity(gc_lock_key, cleanup_exp_key, uploads_exp_key, now)
+  if fenced_lease_is_live(fenced_lease_read(gc_lock_key), now) then
+    return 'janitor_lease'
+  end
+  if maintenance_index_live(cleanup_exp_key, now) then
+    return 'snapshot_cleanup_lease'
+  end
+  if maintenance_index_live(uploads_exp_key, now) then
+    return 'object_deletion_lease'
+  end
+  return nil
+end
+
+-- sfs_maintenance_activity (read-only; 4 KEYS: meta, gc:lock,
+-- snap:cleanup:lease_exp, gc:uploads:lease_exp; no ARGV)
+-- Returns {'idle'} or {'active', reason}.
+local function maintenance_activity_validate(keys, args)
+  need_keys(keys, 4)
+  finish(cursor(args))
+  meta_view(keys[1])
+  local reason = maintenance_activity(keys[2], keys[3], keys[4], now_ms())
+  if reason == nil then
+    return { 'idle' }, nil
+  end
+  return { 'active', reason }, nil
+end
+
+-- ===== SFS-1045 WU1: file-lock leases =====
+--
+-- Record `locks[<ino>]` (decimal-string numbers, `shared_owners` always an array):
+--   {"kind","exclusive_owner","shared_owners","generation","expires_at_ms"}
+-- A released last holder keeps a tombstone (no owners, expires_at_ms = release
+-- time) so its generation survives. `locks:floor` holds the largest generation
+-- of any pruned record in the volume. Acquire on a missing or pruned row starts
+-- at max(row generation, floor) + 1, so generations never repeat after expiry,
+-- takeover, release, or pruning. Every expiry decision uses server TIME.
+-- Replies: {"ok", "<tag>", "<json or empty>"}. Read returns {"ok", now, json}.
+
+local LOCK_TTL_MAX = 86400000
+local LOCK_PRUNE_BATCH = 128
+
+local function need_owner(s)
+  if type(s) ~= 'string' or #s == 0 or #s > MAX_CLIENT_ID_BYTES then
+    bad('file lock owner')
+  end
+  return s
+end
+
+local function need_kind(s)
+  if s == 'shared' or s == 'exclusive' then
+    return s
+  end
+  bad('file lock kind')
+end
+
+local function need_lock_ttl(s)
+  local n = need_uint(s, 'file lock ttl_ms')
+  if n < 1 or n > LOCK_TTL_MAX then
+    bad('file lock ttl_ms')
+  end
+  return n
+end
+
+local function list_has(list, value)
+  for _, item in ipairs(list) do
+    if item == value then
+      return true
+    end
+  end
+  return false
+end
+
+-- Decodes one stored record; nil when the field is absent. Holder fields are
+-- validated against `kind` and never normalized: a malformed live record must
+-- fail closed instead of reading as free and being overwritten by a grant.
+-- With `now`, a live record without holders is also refused (a release always
+-- leaves an expired tombstone, so only corruption produces one). Prune passes
+-- no `now` and only drops expired rows.
+local function lock_read(key, ino, now)
+  local raw = redis.call('HGET', key, ino)
+  if raw == false then
+    return nil
+  end
+  local doc = decode_doc(raw)
+  if doc == nil then
+    bad('corrupt file lock record')
+  end
+  if doc.kind ~= 'shared' and doc.kind ~= 'exclusive' then
+    bad('corrupt file lock kind')
+  end
+  local excl = doc.exclusive_owner
+  if excl == nil or excl == cjson.null then
+    excl = nil
+  elseif type(excl) ~= 'string' or #excl == 0 then
+    bad('corrupt file lock exclusive owner')
+  end
+  if type(doc.shared_owners) ~= 'table' then
+    bad('corrupt file lock owners')
+  end
+  local shared = {}
+  for _, owner in ipairs(doc.shared_owners) do
+    if type(owner) ~= 'string' or #owner == 0 then
+      bad('corrupt file lock owners')
+    end
+    shared[#shared + 1] = owner
+  end
+  table.sort(shared)
+  for i = 2, #shared do
+    -- Writers keep holders unique (the Rust model is a set); a duplicate would
+    -- make a sole holder look like several and block its exclusive upgrade.
+    if shared[i] == shared[i - 1] then
+      bad('corrupt file lock: duplicate shared owner')
+    end
+  end
+  if doc.kind == 'exclusive' and #shared > 0 then
+    bad('corrupt file lock: exclusive record lists shared owners')
+  end
+  if doc.kind == 'shared' and excl ~= nil then
+    bad('corrupt file lock: shared record names an exclusive owner')
+  end
+  local gen = uint(doc.generation)
+  local expires = uint(doc.expires_at_ms)
+  if gen == nil or expires == nil then
+    bad('corrupt file lock record')
+  end
+  if now ~= nil and expires > now and excl == nil and #shared == 0 then
+    bad('corrupt file lock: live record without holders')
+  end
+  return { kind = doc.kind, excl = excl, shared = shared, gen = gen, expires = expires }
+end
+
+local function lock_encode(rec)
+  local owners = {}
+  for i, owner in ipairs(rec.shared) do
+    owners[i] = cjson.encode(owner)
+  end
+  return '{"kind":"' .. rec.kind .. '","exclusive_owner":'
+    .. (rec.excl and cjson.encode(rec.excl) or 'null')
+    .. ',"shared_owners":[' .. table.concat(owners, ',') .. ']'
+    .. ',"generation":"' .. num(rec.gen) .. '","expires_at_ms":"' .. num(rec.expires) .. '"}'
+end
+
+local function lock_copy(rec)
+  local shared = {}
+  for i, owner in ipairs(rec.shared) do
+    shared[i] = owner
+  end
+  return { kind = rec.kind, excl = rec.excl, shared = shared, gen = rec.gen, expires = rec.expires }
+end
+
+local function lock_live(rec, now)
+  return rec ~= nil and rec.expires > now
+end
+
+local function lock_holds(rec, owner)
+  return rec.excl == owner or list_has(rec.shared, owner)
+end
+
+-- Mirrors is_file_lock_owner_fenced for a live row.
+local function lock_fenced(rec, owner, expected)
+  if expected == 0 then
+    return true
+  end
+  if rec.kind == 'exclusive' then
+    return rec.excl ~= owner or rec.gen < expected
+  end
+  return not list_has(rec.shared, owner) or rec.gen < expected
+end
+
+local function lock_floor(key)
+  local raw = redis.call('GET', key)
+  if raw == false then
+    return 0
+  end
+  local n = uint(raw)
+  if n == nil then
+    bad('corrupt file lock floor')
+  end
+  return n
+end
+
+local function next_lock_gen(base, ino)
+  if base + 1 >= COUNTER_LIMIT then
+    throw('COUNTER_OVERFLOW', ino)
+  end
+  return base + 1
+end
+
+local function lock_store(lock_key, exp_key, ino, rec)
+  redis.call('HSET', lock_key, ino, lock_encode(rec))
+  redis.call('ZADD', exp_key, num(rec.expires), ino)
+end
+
+-- sfs_read_file_lock (2 KEYS: meta, locks; ARGS: ino)
+local function read_file_lock_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local ino = need_id(take(c), 'ino')
+  finish(c)
+  meta_view(keys[1])
+  expect_type('locks', keys[2], 'hash')
+  local now = now_ms()
+  local rec = lock_read(keys[2], ino, now)
+  if not lock_live(rec, now) then
+    rec = nil
+  end
+  return { 'ok', num(now), rec and lock_encode(rec) or '' }, nil
+end
+
+-- sfs_acquire_file_lock (4 KEYS: meta, locks, locks:exp, locks:floor; ARGS: ino, owner, kind, ttl_ms)
+local function acquire_file_lock_validate(keys, args)
+  need_keys(keys, 4)
+  local c = cursor(args)
+  local ino = need_id(take(c), 'ino')
+  local owner = need_owner(take(c))
+  local kind = need_kind(take(c))
+  local ttl = need_lock_ttl(take(c))
+  finish(c)
+  meta_view(keys[1])
+  expect_type('locks', keys[2], 'hash')
+  expect_type('locks:exp', keys[3], 'zset')
+  expect_type('locks:floor', keys[4], 'string')
+  local now = now_ms()
+  local row = lock_read(keys[2], ino, now)
+  local expires = now + ttl
+
+  if lock_live(row, now) then
+    if kind == 'shared' then
+      if row.excl ~= nil and row.excl ~= owner then
+        return { 'ok', 'blocked', lock_encode(row) }, nil
+      end
+      local next = lock_copy(row)
+      next.kind = 'shared'
+      next.excl = nil
+      if not list_has(next.shared, owner) then
+        next.shared[#next.shared + 1] = owner
+        table.sort(next.shared)
+      end
+      next.gen = next_lock_gen(row.gen, ino)
+      next.expires = expires
+      return nil, function()
+        lock_store(keys[2], keys[3], ino, next)
+        return { 'ok', 'acquired', lock_encode(next) }
+      end
+    end
+    local shared_conflict = not (#row.shared == 0
+      or (#row.shared == 1 and row.shared[1] == owner))
+    if (row.excl == nil or row.excl == owner) and not shared_conflict then
+      local next = { kind = 'exclusive', excl = owner, shared = {},
+        gen = next_lock_gen(row.gen, ino), expires = expires }
+      return nil, function()
+        lock_store(keys[2], keys[3], ino, next)
+        return { 'ok', 'acquired', lock_encode(next) }
+      end
+    end
+    return { 'ok', 'blocked', lock_encode(row) }, nil
+  end
+
+  -- Missing or expired row: advance from the stored generation or the floor.
+  local base = lock_floor(keys[4])
+  if row ~= nil and row.gen > base then
+    base = row.gen
+  end
+  local next = { kind = kind, excl = nil, shared = {}, gen = next_lock_gen(base, ino),
+    expires = expires }
+  if kind == 'exclusive' then
+    next.excl = owner
+  else
+    next.shared = { owner }
+  end
+  return nil, function()
+    lock_store(keys[2], keys[3], ino, next)
+    return { 'ok', 'acquired', lock_encode(next) }
+  end
+end
+
+-- sfs_renew_file_lock (3 KEYS: meta, locks, locks:exp; ARGS: ino, owner, expected_generation, ttl_ms)
+local function renew_file_lock_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local ino = need_id(take(c), 'ino')
+  local owner = need_owner(take(c))
+  local expected = need_uint(take(c), 'expected_generation')
+  local ttl = need_lock_ttl(take(c))
+  finish(c)
+  meta_view(keys[1])
+  expect_type('locks', keys[2], 'hash')
+  expect_type('locks:exp', keys[3], 'zset')
+  local now = now_ms()
+  local row = lock_read(keys[2], ino, now)
+  if not lock_live(row, now) then
+    return { 'ok', 'lost', '' }, nil
+  end
+  if lock_fenced(row, owner, expected) then
+    return { 'ok', 'lost', lock_encode(row) }, nil
+  end
+  local next = lock_copy(row)
+  next.gen = next_lock_gen(row.gen, ino)
+  next.expires = now + ttl
+  return nil, function()
+    lock_store(keys[2], keys[3], ino, next)
+    return { 'ok', 'renewed', lock_encode(next) }
+  end
+end
+
+-- sfs_release_file_lock (3 KEYS: meta, locks, locks:exp; ARGS: ino, owner)
+local function release_file_lock_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local ino = need_id(take(c), 'ino')
+  local owner = need_owner(take(c))
+  finish(c)
+  meta_view(keys[1])
+  expect_type('locks', keys[2], 'hash')
+  expect_type('locks:exp', keys[3], 'zset')
+  local now = now_ms()
+  local row = lock_read(keys[2], ino, now)
+  if not lock_live(row, now) then
+    return { 'ok', 'not_held', '' }, nil
+  end
+  if not lock_holds(row, owner) then
+    return { 'ok', 'not_held', lock_encode(row) }, nil
+  end
+  local remaining = {}
+  if row.excl ~= owner then
+    for _, other in ipairs(row.shared) do
+      if other ~= owner then
+        remaining[#remaining + 1] = other
+      end
+    end
+  end
+  local next
+  if #remaining == 0 then
+    -- Tombstone: expired now, generation advanced, so the next holder cannot reuse it.
+    next = { kind = row.kind, excl = nil, shared = {}, gen = next_lock_gen(row.gen, ino),
+      expires = now }
+    return nil, function()
+      lock_store(keys[2], keys[3], ino, next)
+      return { 'ok', 'released', '' }
+    end
+  end
+  next = lock_copy(row)
+  next.shared = remaining
+  next.gen = next_lock_gen(row.gen, ino)
+  return nil, function()
+    lock_store(keys[2], keys[3], ino, next)
+    return { 'ok', 'released', lock_encode(next) }
+  end
+end
+
+-- sfs_prune_expired_locks (4 KEYS: meta, locks, locks:exp, locks:floor; no ARGS)
+-- Deletes at most LOCK_PRUNE_BATCH expired records and raises the floor to their
+-- largest generation. Index entries whose record is missing are dropped. The
+-- floor is written before the first HDEL: Redis does not roll back a script
+-- that stops part-way, and an overstated floor is safe while a deleted record
+-- whose generation the floor does not yet cover would let acquire reuse it.
+local function prune_expired_locks_validate(keys, args)
+  need_keys(keys, 4)
+  finish(cursor(args))
+  meta_view(keys[1])
+  expect_type('locks', keys[2], 'hash')
+  expect_type('locks:exp', keys[3], 'zset')
+  expect_type('locks:floor', keys[4], 'string')
+  local now = now_ms()
+  local floor = lock_floor(keys[4])
+  local new_floor = floor
+  local members = redis.call('ZRANGEBYSCORE', keys[3], '-inf', num(now), 'LIMIT', 0,
+    LOCK_PRUNE_BATCH)
+  local drop, index_only, reindex = {}, {}, {}
+  for _, ino in ipairs(members) do
+    need_id(ino, 'file lock index member')
+    local row = lock_read(keys[2], ino)
+    if row == nil then
+      index_only[#index_only + 1] = ino
+    elseif lock_live(row, now) then
+      reindex[#reindex + 1] = { ino = ino, expires = row.expires }
+    else
+      if row.gen > new_floor then
+        new_floor = row.gen
+      end
+      drop[#drop + 1] = ino
+    end
+  end
+  return nil, function()
+    if new_floor > floor then
+      redis.call('SET', keys[4], num(new_floor))
+    end
+    for _, ino in ipairs(drop) do
+      redis.call('HDEL', keys[2], ino)
+      redis.call('ZREM', keys[3], ino)
+    end
+    for _, ino in ipairs(index_only) do
+      redis.call('ZREM', keys[3], ino)
+    end
+    for _, entry in ipairs(reindex) do
+      redis.call('ZADD', keys[3], num(entry.expires), entry.ino)
+    end
+    return { 'ok', #drop }
+  end
+end
+
 -- ---------------------------------------------------------------------------
 -- Registration
 -- ---------------------------------------------------------------------------
@@ -2576,4 +3212,140 @@ redis.register_function{
   function_name = 'sfs_checkpoint_commit_status',
   callback = guarded(checkpoint_commit_status_validate),
   flags = { 'no-writes' },
+}
+
+redis.register_function{
+  function_name = 'sfs_read_file_lock',
+  callback = guarded(read_file_lock_validate),
+  flags = { 'no-writes' },
+}
+redis.register_function{
+  function_name = 'sfs_acquire_file_lock',
+  callback = guarded(acquire_file_lock_validate),
+}
+redis.register_function{
+  function_name = 'sfs_renew_file_lock',
+  callback = guarded(renew_file_lock_validate),
+}
+redis.register_function{
+  function_name = 'sfs_release_file_lock',
+  callback = guarded(release_file_lock_validate),
+}
+redis.register_function{
+  function_name = 'sfs_prune_expired_locks',
+  callback = guarded(prune_expired_locks_validate),
+}
+redis.register_function{
+  function_name = 'sfs_janitor_lock_acquire',
+  callback = guarded(janitor_lock_acquire_validate),
+}
+redis.register_function{
+  function_name = 'sfs_janitor_lock_renew',
+  callback = guarded(janitor_lock_renew_validate),
+}
+redis.register_function{
+  function_name = 'sfs_janitor_lock_release',
+  callback = guarded(janitor_lock_release_validate),
+}
+redis.register_function{
+  function_name = 'sfs_janitor_lock_validate',
+  callback = guarded(janitor_lock_validate_validate),
+  flags = { 'no-writes' },
+}
+redis.register_function{
+  function_name = 'sfs_janitor_lock_read',
+  callback = guarded(janitor_lock_read_validate),
+  flags = { 'no-writes' },
+}
+redis.register_function{
+  function_name = 'sfs_maintenance_activity',
+  callback = guarded(maintenance_activity_validate),
+  flags = { 'no-writes' },
+}
+
+-- ===== SFS-1045 WU3: session port =====
+-- Read-only listing and bounded pruning for SharedSessionPort. Every expiry
+-- decision uses server TIME (now_ms). The listing returns raw session records
+-- plus the server clock, so the Rust side never compares against a local clock.
+-- Pruning touches only meta, sess:data and sess:exp: client:ack is never a key
+-- of this function, so slot acknowledgements survive session retention.
+
+local MAX_LISTED_SESSIONS = 256
+local MAX_PRUNE_SESSIONS = 128
+
+local function list_sessions_validate(keys, args)
+  need_keys(keys, 2)
+  finish(cursor(args))
+  meta_view(keys[1])
+  expect_type('sess:data', keys[2], 'hash')
+  local now = now_ms()
+  local count = redis.call('HLEN', keys[2])
+  if count > MAX_LISTED_SESSIONS then
+    throw('SESSION_LIMIT', num(count), num(MAX_LISTED_SESSIONS))
+  end
+  local fields = redis.call('HGETALL', keys[2])
+  local reply = { 'ok', num(now), num(count) }
+  for i = 1, #fields, 2 do
+    reply[#reply + 1] = fields[i]
+    reply[#reply + 1] = fields[i + 1]
+  end
+  return reply, nil
+end
+
+local function prune_sessions_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local retention = need_uint(take(c), 'retention_ms')
+  local max_sessions = need_uint(take(c), 'max_sessions')
+  finish(c)
+  if max_sessions < 1 or max_sessions > MAX_PRUNE_SESSIONS then
+    bad('max_sessions')
+  end
+  meta_view(keys[1])
+  expect_type('sess:data', keys[2], 'hash')
+  expect_type('sess:exp', keys[3], 'zset')
+  local now = now_ms()
+  local cutoff = now - retention
+  local doomed = {}
+  local orphans = {}
+  if cutoff > 0 then
+    -- Score is lease_expires_at_ms. Eligible means expired strictly before
+    -- now - retention, whether closed (inactive) or lapsed (still flagged).
+    local r = redis.call('ZRANGEBYSCORE', keys[3], '-inf', '(' .. num(cutoff),
+      'WITHSCORES', 'LIMIT', 0, max_sessions)
+    for i = 1, #r, 2 do
+      local sid = r[i]
+      local score = tonumber(r[i + 1])
+      local raw = redis.call('HGET', keys[2], sid)
+      if raw == false then
+        orphans[#orphans + 1] = sid
+      else
+        local s = decode_doc(raw)
+        if s == nil or tonumber(s.lease_expires_at_ms) ~= score then
+          bad('session index mismatch')
+        end
+        doomed[#doomed + 1] = sid
+      end
+    end
+  end
+  return nil, function()
+    for _, sid in ipairs(orphans) do
+      redis.call('ZREM', keys[3], sid)
+    end
+    for _, sid in ipairs(doomed) do
+      redis.call('HDEL', keys[2], sid)
+      redis.call('ZREM', keys[3], sid)
+    end
+    return { 'ok', #doomed }
+  end
+end
+
+redis.register_function{
+  function_name = 'sfs_list_sessions',
+  callback = guarded(list_sessions_validate),
+  flags = { 'no-writes' },
+}
+redis.register_function{
+  function_name = 'sfs_prune_expired_sessions',
+  callback = guarded(prune_sessions_validate),
 }

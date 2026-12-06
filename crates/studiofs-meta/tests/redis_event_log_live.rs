@@ -51,12 +51,16 @@ use studiofs_meta::redis_engine::checkpoint::{
     decode_pin_checkpoint_reply, decode_put_checkpoint_chunk_reply, decode_reap_checkpoint_reply,
     pin_checkpoint_cmd, put_checkpoint_chunk_cmd, reap_checkpoint_cmd, unpin_checkpoint_cmd,
 };
+use studiofs_meta::redis_engine::file_locks::FILE_LOCK_PRUNE_BATCH;
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::{
     FN_ACTIVATE_VOLUME, FN_PUBLISH_EVENT_BATCH, FN_STAGE_VOLUME_INIT, LuaS3UpdateReply,
     LuaS3UpdateRequest, decode_activate_volume_reply, decode_publish_reply,
     decode_release_volume_identity_reply, decode_update_s3_reply, release_volume_identity_cmd,
     update_s3_settings_cmd,
+};
+use studiofs_meta::redis_engine::maintenance_probe::{
+    RedisMaintenanceActivity, require_no_maintenance,
 };
 use studiofs_meta::redis_engine::publish::publication_request_fingerprint;
 use studiofs_meta::redis_engine::reconcile::UnknownOutcomeResolution;
@@ -70,15 +74,17 @@ use studiofs_meta::redis_transport::{
     DurableWriteOutcome, RedisEndpoint, RedisPool, RedisPoolConfig, RedisTransportError,
 };
 use studiofs_meta::schema::{
-    ChunkId, FormatInfo, FormatInfoDataStore, PayloadRef, PayloadRefState, SliceId, SliceOrder,
-    SliceRange, SliceRecord,
+    ChunkId, FileLockLease, FileLockLeaseAcquireOutcome, FileLockLeaseReleaseOutcome,
+    FileLockLeaseRenewOutcome, FormatInfo, FormatInfoDataStore, HardLockKind, PayloadRef,
+    PayloadRefState, SliceId, SliceOrder, SliceRange, SliceRecord,
 };
 use studiofs_meta::shared_metadata::error::{
     MaintenanceFenceReason, PublicationFenceReason, RedactedBackendMessage,
     RetainedAuthorityRejection, SharedMetadataError,
 };
 use studiofs_meta::shared_metadata::ports::{
-    SharedAllocatorPort, SharedCheckpointPort, SharedEventLogPort, SharedRetainedAuthorityPort,
+    SharedAllocatorPort, SharedCheckpointPort, SharedEventLogPort, SharedFileLockPort,
+    SharedJanitorLockPort, SharedRetainedAuthorityPort, SharedSessionPort,
     SharedVolumeSettingsPort,
 };
 use studiofs_meta::shared_metadata::types::{
@@ -94,6 +100,7 @@ use studiofs_meta::trash::{
 };
 use studiofs_meta::types::{AccessLevel, Ino};
 use studiofs_meta::version::{SHARED_VOLUME_FORMAT, SHARED_WRITE_REQUIREMENT};
+use studiofs_meta::volume_protocol::ProtocolRejection;
 
 /// Same pinned Redis OSS 8.0.3 image used by `tools/redis-test/start-redis-test-server.ps1`.
 const DISPOSABLE_REDIS_IMAGE: &str =
@@ -4847,4 +4854,1208 @@ async fn active_only_interrupted_commit_is_retired_and_index_is_capped() {
         return;
     };
     run_live(server.url(), active_only_commit_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1045 WU1: fenced file-lock leases
+// ---------------------------------------------------------------------------
+
+const LOCK_LONG_TTL: Duration = Duration::from_secs(60);
+const LOCK_SHORT_TTL: Duration = Duration::from_millis(300);
+const LOCK_EXPIRY_BOUND: Duration = Duration::from_secs(10);
+
+async fn lock_acquire(
+    adapter: &RedisEventLogAdapter,
+    ino: u64,
+    owner: &str,
+    kind: HardLockKind,
+    ttl: Duration,
+) -> FileLockLeaseAcquireOutcome {
+    SharedFileLockPort::acquire_file_lock(adapter, VOLUME_ID, ino, owner, kind, ttl, &ctx())
+        .await
+        .expect("acquire returns a typed outcome")
+}
+
+fn acquired(outcome: FileLockLeaseAcquireOutcome) -> FileLockLease {
+    match outcome {
+        FileLockLeaseAcquireOutcome::Acquired(lease) => lease,
+        other => panic!("expected Acquired, got {other:?}"),
+    }
+}
+
+fn blocked(outcome: FileLockLeaseAcquireOutcome) -> FileLockLease {
+    match outcome {
+        FileLockLeaseAcquireOutcome::Blocked(lease) => lease,
+        other => panic!("expected Blocked, got {other:?}"),
+    }
+}
+
+async fn lock_renew(
+    adapter: &RedisEventLogAdapter,
+    ino: u64,
+    owner: &str,
+    expected_generation: u64,
+    ttl: Duration,
+) -> FileLockLeaseRenewOutcome {
+    SharedFileLockPort::renew_file_lock(
+        adapter,
+        VOLUME_ID,
+        ino,
+        owner,
+        expected_generation,
+        ttl,
+        &ctx(),
+    )
+    .await
+    .expect("renew returns a typed outcome")
+}
+
+async fn lock_release(
+    adapter: &RedisEventLogAdapter,
+    ino: u64,
+    owner: &str,
+) -> FileLockLeaseReleaseOutcome {
+    SharedFileLockPort::release_file_lock(adapter, VOLUME_ID, ino, owner, &ctx())
+        .await
+        .expect("release returns a typed outcome")
+}
+
+async fn lock_read(adapter: &RedisEventLogAdapter, ino: u64) -> Option<FileLockLease> {
+    SharedFileLockPort::read_file_lock(adapter, VOLUME_ID, ino, &ctx())
+        .await
+        .expect("read succeeds")
+}
+
+/// Polls the observable lease state until `ino` has no live lease, within a bound.
+async fn wait_until_unlocked(adapter: &RedisEventLogAdapter, ino: u64) {
+    let deadline = Instant::now() + LOCK_EXPIRY_BOUND;
+    while lock_read(adapter, ino).await.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "lease on inode {ino} did not expire within {LOCK_EXPIRY_BOUND:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn file_lock_adapter(vol: &LiveVolume) -> RedisEventLogAdapter {
+    vol.create_volume(&VolumeSettings::default()).await;
+    vol.adapter()
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn file_lock_exclusive_contention_blocks_second_client_until_release() {
+    let Some(server) =
+        DisposableRedisServer::start("file_lock_exclusive_contention_blocks_second_client")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let a = acquired(
+            lock_acquire(
+                &adapter,
+                5,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert_eq!(a.exclusive_owner.as_deref(), Some("client-a"));
+        assert!(a.generation >= 1);
+
+        let conflict = blocked(
+            lock_acquire(
+                &adapter,
+                5,
+                "client-b",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert_eq!(conflict.exclusive_owner.as_deref(), Some("client-a"));
+        assert_eq!(
+            conflict.generation, a.generation,
+            "a refused acquire writes nothing"
+        );
+        blocked(lock_acquire(&adapter, 5, "client-b", HardLockKind::Shared, LOCK_LONG_TTL).await);
+
+        assert_eq!(
+            lock_release(&adapter, 5, "client-a").await,
+            FileLockLeaseReleaseOutcome::Released(None)
+        );
+        let b = acquired(
+            lock_acquire(
+                &adapter,
+                5,
+                "client-b",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert!(
+            b.generation > a.generation,
+            "a new holder advances the generation"
+        );
+        assert_eq!(b.exclusive_owner.as_deref(), Some("client-b"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn file_lock_shared_readers_coexist_and_upgrade_is_blocked_by_other_reader() {
+    let Some(server) =
+        DisposableRedisServer::start("file_lock_shared_readers_coexist_and_upgrade_blocked")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let a1 = acquired(
+            lock_acquire(&adapter, 6, "client-a", HardLockKind::Shared, LOCK_LONG_TTL).await,
+        );
+        assert_eq!(a1.generation, 1);
+        let a2 = acquired(
+            lock_acquire(&adapter, 6, "client-b", HardLockKind::Shared, LOCK_LONG_TTL).await,
+        );
+        assert_eq!(a2.generation, 2);
+        assert_eq!(a2.shared_owners.len(), 2, "both readers hold the lock");
+
+        blocked(
+            lock_acquire(
+                &adapter,
+                6,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+
+        let after_b_leaves = match lock_release(&adapter, 6, "client-b").await {
+            FileLockLeaseReleaseOutcome::Released(Some(lease)) => lease,
+            other => panic!("expected partial release, got {other:?}"),
+        };
+        assert_eq!(after_b_leaves.generation, 3);
+        assert_eq!(
+            after_b_leaves.shared_owners,
+            BTreeSet::from(["client-a".to_owned()])
+        );
+
+        let upgraded = acquired(
+            lock_acquire(
+                &adapter,
+                6,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert_eq!(upgraded.generation, 4);
+        assert_eq!(upgraded.exclusive_owner.as_deref(), Some("client-a"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn file_lock_renew_extends_and_stale_generation_is_lost_after_takeover() {
+    let Some(server) =
+        DisposableRedisServer::start("file_lock_renew_extends_and_stale_generation_is_lost")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let first = acquired(
+            lock_acquire(
+                &adapter,
+                7,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_SHORT_TTL,
+            )
+            .await,
+        );
+        let renewed =
+            match lock_renew(&adapter, 7, "client-a", first.generation, LOCK_LONG_TTL).await {
+                FileLockLeaseRenewOutcome::Renewed(lease) => lease,
+                other => panic!("expected Renewed, got {other:?}"),
+            };
+        assert_eq!(renewed.generation, first.generation + 1);
+        assert!(
+            renewed.lease_expires_at_unix_ms > first.lease_expires_at_unix_ms,
+            "renew extends the server-side expiry"
+        );
+
+        // The owner's own retry with an older expected generation stays idempotent.
+        let retried =
+            match lock_renew(&adapter, 7, "client-a", first.generation, LOCK_LONG_TTL).await {
+                FileLockLeaseRenewOutcome::Renewed(lease) => lease,
+                other => panic!("expected idempotent Renewed, got {other:?}"),
+            };
+        assert_eq!(retried.generation, renewed.generation + 1);
+
+        // Expire a short lease, let another client take it over, then renew with the stale generation.
+        let short = acquired(
+            lock_acquire(
+                &adapter,
+                9,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_SHORT_TTL,
+            )
+            .await,
+        );
+        wait_until_unlocked(&adapter, 9).await;
+        let takeover = acquired(
+            lock_acquire(
+                &adapter,
+                9,
+                "client-b",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert!(takeover.generation > short.generation);
+        match lock_renew(&adapter, 9, "client-a", short.generation, LOCK_LONG_TTL).await {
+            FileLockLeaseRenewOutcome::Lost(Some(current)) => {
+                assert_eq!(current, takeover, "a lost renew reports the current holder");
+            }
+            other => panic!("stale renew must be Lost, got {other:?}"),
+        }
+        assert_eq!(
+            lock_read(&adapter, 9).await,
+            Some(takeover),
+            "a lost renew writes nothing"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn file_lock_expired_lease_takeover_advances_generation_strictly() {
+    let Some(server) =
+        DisposableRedisServer::start("file_lock_expired_lease_takeover_advances_generation")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let stalled = acquired(
+            lock_acquire(
+                &adapter,
+                10,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_SHORT_TTL,
+            )
+            .await,
+        );
+        wait_until_unlocked(&adapter, 10).await;
+        assert_eq!(
+            lock_read(&adapter, 10).await,
+            None,
+            "expired lease is not live"
+        );
+
+        let successor = acquired(
+            lock_acquire(
+                &adapter,
+                10,
+                "client-b",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert!(
+            successor.generation > stalled.generation,
+            "takeover generation {} must exceed {}",
+            successor.generation,
+            stalled.generation
+        );
+        assert!(matches!(
+            lock_renew(&adapter, 10, "client-a", stalled.generation, LOCK_LONG_TTL).await,
+            FileLockLeaseRenewOutcome::Lost(Some(ref current)) if *current == successor
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn file_lock_release_by_non_owner_is_not_held_and_leaves_state_unchanged() {
+    let Some(server) =
+        DisposableRedisServer::start("file_lock_release_by_non_owner_leaves_state_unchanged")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let held = acquired(
+            lock_acquire(
+                &adapter,
+                11,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        let before = lock_read(&adapter, 11).await;
+        assert_eq!(before, Some(held.clone()));
+
+        assert_eq!(
+            lock_release(&adapter, 11, "client-b").await,
+            FileLockLeaseReleaseOutcome::NotHeld(Some(held.clone()))
+        );
+        assert_eq!(
+            lock_read(&adapter, 11).await,
+            before,
+            "non-owner release changes nothing"
+        );
+
+        assert_eq!(
+            lock_release(&adapter, 12, "client-b").await,
+            FileLockLeaseReleaseOutcome::NotHeld(None),
+            "an inode nobody locked reports NotHeld"
+        );
+
+        assert_eq!(
+            lock_release(&adapter, 11, "client-a").await,
+            FileLockLeaseReleaseOutcome::Released(None)
+        );
+        assert_eq!(
+            lock_release(&adapter, 11, "client-a").await,
+            FileLockLeaseReleaseOutcome::NotHeld(None),
+            "a repeated release is NotHeld"
+        );
+
+        // The released record keeps its generation, so the next holder never reuses it.
+        let next = acquired(
+            lock_acquire(
+                &adapter,
+                11,
+                "client-b",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert!(
+            next.generation > held.generation,
+            "generation survives release"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn file_lock_prune_is_bounded_and_generation_stays_monotonic() {
+    let Some(server) =
+        DisposableRedisServer::start("file_lock_prune_is_bounded_and_generation_monotonic")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let total = FILE_LOCK_PRUNE_BATCH as u64 + 2;
+        let mut generations = Vec::new();
+        for offset in 0..total {
+            let lease = acquired(
+                lock_acquire(
+                    &adapter,
+                    1000 + offset,
+                    "client-p",
+                    HardLockKind::Exclusive,
+                    LOCK_SHORT_TTL,
+                )
+                .await,
+            );
+            generations.push(lease.generation);
+        }
+        // Acquires expire in issue order, so the last one expiring means all have.
+        wait_until_unlocked(&adapter, 1000 + total - 1).await;
+
+        let first_batch = adapter
+            .prune_expired_file_locks(VOLUME_ID, &ctx())
+            .await
+            .expect("prune succeeds");
+        assert_eq!(
+            first_batch, FILE_LOCK_PRUNE_BATCH as u64,
+            "one call removes at most the batch"
+        );
+        let second_batch = adapter
+            .prune_expired_file_locks(VOLUME_ID, &ctx())
+            .await
+            .expect("second prune succeeds");
+        assert_eq!(second_batch, 2);
+        assert_eq!(
+            adapter
+                .prune_expired_file_locks(VOLUME_ID, &ctx())
+                .await
+                .expect("third prune succeeds"),
+            0
+        );
+
+        // Pruned records are gone, yet the pruned inode's generation still advances.
+        assert_eq!(lock_read(&adapter, 1000).await, None);
+        let reacquired = acquired(
+            lock_acquire(
+                &adapter,
+                1000,
+                "client-q",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert!(
+            reacquired.generation > generations[0],
+            "generation {} must exceed pruned generation {}",
+            reacquired.generation,
+            generations[0]
+        );
+        let mut cmd = redis::cmd("HLEN");
+        cmd.arg(vol.keys.locks.as_str());
+        let remaining: i64 = query(vol.pool.as_ref(), &cmd).await;
+        assert_eq!(remaining, 1, "only the live re-acquired record remains");
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1045 WU2: fenced Janitor lock over gc:lock
+// ---------------------------------------------------------------------------
+
+const JANITOR_TTL: Duration = Duration::from_secs(60);
+/// A server-clock score far in the future (year 2096), so the index member is live.
+const FUTURE_SCORE_MS: i64 = 4_000_000_000_000;
+
+async fn acquire_janitor(
+    adapter: &RedisEventLogAdapter,
+    owner: &str,
+    ttl: Duration,
+) -> Option<LeaseToken> {
+    SharedJanitorLockPort::try_acquire_janitor_lock(adapter, VOLUME_ID, owner, ttl, &ctx())
+        .await
+        .expect("Janitor acquire reaches Redis")
+}
+
+async fn renew_janitor(
+    adapter: &RedisEventLogAdapter,
+    lease: &LeaseToken,
+    ttl: Duration,
+) -> Option<LeaseToken> {
+    SharedJanitorLockPort::renew_janitor_lock(adapter, VOLUME_ID, lease, ttl, &ctx())
+        .await
+        .expect("Janitor renew reaches Redis")
+}
+
+async fn release_janitor(adapter: &RedisEventLogAdapter, lease: &LeaseToken) -> bool {
+    SharedJanitorLockPort::release_janitor_lock(adapter, VOLUME_ID, lease, &ctx())
+        .await
+        .expect("Janitor release reaches Redis")
+}
+
+async fn validate_janitor(adapter: &RedisEventLogAdapter, lease: &LeaseToken) -> bool {
+    adapter
+        .validate_janitor_lock(VOLUME_ID, lease, &ctx())
+        .await
+        .expect("Janitor validate reaches Redis")
+}
+
+/// Polls the server-clock view until `lease` is no longer live. The deadline only
+/// bounds the wait; the expiry itself is observed through `sfs_janitor_lock_validate`.
+async fn wait_until_not_live(adapter: &RedisEventLogAdapter, lease: &LeaseToken) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while validate_janitor(adapter, lease).await {
+        assert!(
+            Instant::now() < deadline,
+            "lease {lease:?} stayed live past its TTL"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn janitor_lock_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let (adapter, _) = vol.bound_adapter().await;
+
+    let a = acquire_janitor(&adapter, "janitor-a", JANITOR_TTL)
+        .await
+        .expect("the first owner is granted the lock");
+    assert_eq!(a.fencing_token, 1, "the first grant starts at token 1");
+    assert!(
+        acquire_janitor(&adapter, "janitor-b", JANITOR_TTL)
+            .await
+            .is_none(),
+        "a live lock refuses a second owner"
+    );
+
+    let renewed = renew_janitor(&adapter, &a, JANITOR_TTL)
+        .await
+        .expect("the holder renews its live lease");
+    assert_eq!(renewed.fencing_token, 1, "renewal keeps the token");
+    assert!(
+        renewed.expires_at >= a.expires_at,
+        "renewal extends the expiry"
+    );
+    assert!(validate_janitor(&adapter, &renewed).await);
+
+    assert!(
+        release_janitor(&adapter, &renewed).await,
+        "the holder releases its lease"
+    );
+    assert!(
+        !validate_janitor(&adapter, &renewed).await,
+        "a released lease is not live"
+    );
+
+    // A slow owner whose lease lapses without any release.
+    let slow = acquire_janitor(&adapter, "janitor-slow", Duration::from_millis(300))
+        .await
+        .expect("the slow owner is granted the lock");
+    assert_eq!(
+        slow.fencing_token, 2,
+        "a grant after a released lease advances the token"
+    );
+    wait_until_not_live(&adapter, &slow).await;
+
+    let fresh = acquire_janitor(&adapter, "janitor-fresh", JANITOR_TTL)
+        .await
+        .expect("an expired lease is taken over");
+    assert_eq!(
+        fresh.fencing_token,
+        slow.fencing_token + 1,
+        "takeover advances the fencing token"
+    );
+    assert!(
+        renew_janitor(&adapter, &slow, JANITOR_TTL).await.is_none(),
+        "the expired owner cannot renew"
+    );
+    assert!(
+        !release_janitor(&adapter, &slow).await,
+        "the expired owner cannot release"
+    );
+    assert!(
+        !validate_janitor(&adapter, &slow).await,
+        "a stale token is not live"
+    );
+    assert!(
+        validate_janitor(&adapter, &fresh).await,
+        "the successor is unaffected by the stale owner's release"
+    );
+    assert!(
+        acquire_janitor(&adapter, "janitor-b", JANITOR_TTL)
+            .await
+            .is_none(),
+        "the successor still holds the lock"
+    );
+
+    assert!(release_janitor(&adapter, &fresh).await);
+    // The released record keeps its token, so the next grant advances past it.
+    let next = acquire_janitor(&adapter, "janitor-next", JANITOR_TTL)
+        .await
+        .expect("the lock is free after release");
+    assert_eq!(
+        next.fencing_token,
+        fresh.fencing_token + 1,
+        "the release tombstone keeps the token"
+    );
+    assert!(
+        !validate_janitor(&adapter, &fresh).await,
+        "a released token never matches a later lease"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn janitor_lock_contention_renewal_takeover_and_fencing_on_live_redis() {
+    let Some(server) = DisposableRedisServer::start(
+        "janitor_lock_contention_renewal_takeover_and_fencing_on_live_redis",
+    ) else {
+        return;
+    };
+    run_live(server.url(), janitor_lock_scenario).await;
+}
+
+async fn janitor_lease_replay_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("janitor-replay").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 5).await;
+    let lease = acquire_janitor(&adapter, "janitor-replay", JANITOR_TTL)
+        .await
+        .expect("the lock is granted");
+
+    // Head and replay reads share no lock with the Janitor lease, so they complete while it is held.
+    let target = head(&adapter).await;
+    assert_eq!(target, 5);
+    let pages = replay_pages(&adapter, target, MAX_PAGE_BATCHES, FULL_PAGE_BYTES).await;
+    assert_eq!(replayed_rows(&pages).len(), 5, "every event replays");
+    assert!(
+        validate_janitor(&adapter, &lease).await,
+        "reads leave the lease held"
+    );
+    assert!(release_janitor(&adapter, &lease).await);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn janitor_lease_does_not_block_event_replay_on_live_redis() {
+    let Some(server) =
+        DisposableRedisServer::start("janitor_lease_does_not_block_event_replay_on_live_redis")
+    else {
+        return;
+    };
+    run_live(server.url(), janitor_lease_replay_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1045 WU4: maintenance-activity probe
+// ---------------------------------------------------------------------------
+
+async fn maintenance(adapter: &RedisEventLogAdapter) -> Option<RedisMaintenanceActivity> {
+    adapter
+        .maintenance_activity(VOLUME_ID, &ctx())
+        .await
+        .expect("maintenance probe reads")
+}
+
+async fn maintenance_probe_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let pool = vol.pool.as_ref();
+    let snap_index = vol.keys.snap_cleanup_lease_exp.clone();
+    let upload_index = vol.keys.gc_uploads_lease_exp.clone();
+
+    assert_eq!(maintenance(&adapter).await, None, "an idle volume is idle");
+
+    let lease = acquire_janitor(&adapter, "janitor-maint", JANITOR_TTL)
+        .await
+        .expect("the lock is granted");
+    assert_eq!(
+        maintenance(&adapter).await,
+        Some(RedisMaintenanceActivity::JanitorLease)
+    );
+    assert_eq!(
+        require_no_maintenance(maintenance(&adapter).await),
+        Err(ProtocolRejection::MaintenanceInProgress)
+    );
+    assert!(release_janitor(&adapter, &lease).await);
+    assert_eq!(
+        maintenance(&adapter).await,
+        None,
+        "a released Janitor lease is idle"
+    );
+
+    zset_add(pool, &snap_index, FUTURE_SCORE_MS, "snap-1").await;
+    assert_eq!(
+        maintenance(&adapter).await,
+        Some(RedisMaintenanceActivity::SnapshotCleanupLease)
+    );
+    zset_remove(pool, &snap_index, "snap-1").await;
+    assert_eq!(maintenance(&adapter).await, None);
+
+    zset_add(pool, &upload_index, FUTURE_SCORE_MS, "42").await;
+    assert_eq!(
+        maintenance(&adapter).await,
+        Some(RedisMaintenanceActivity::ObjectDeletionLease)
+    );
+    zset_remove(pool, &upload_index, "42").await;
+    assert_eq!(maintenance(&adapter).await, None);
+
+    // Expired members (score at or before server now) are not maintenance.
+    zset_add(pool, &snap_index, 1, "snap-old").await;
+    zset_add(pool, &upload_index, 1, "43").await;
+    assert_eq!(
+        maintenance(&adapter).await,
+        None,
+        "past-scored leases are expired"
+    );
+
+    // The Janitor reason takes precedence over the index reasons.
+    zset_add(pool, &snap_index, FUTURE_SCORE_MS, "snap-2").await;
+    let lease = acquire_janitor(&adapter, "janitor-maint", JANITOR_TTL)
+        .await
+        .expect("the lock is granted");
+    assert_eq!(
+        maintenance(&adapter).await,
+        Some(RedisMaintenanceActivity::JanitorLease)
+    );
+    assert!(release_janitor(&adapter, &lease).await);
+    assert_eq!(
+        maintenance(&adapter).await,
+        Some(RedisMaintenanceActivity::SnapshotCleanupLease),
+        "the cleanup index remains live after the Janitor releases"
+    );
+    zset_remove(pool, &snap_index, "snap-2").await;
+    zset_remove(pool, &snap_index, "snap-old").await;
+    zset_remove(pool, &upload_index, "43").await;
+    assert_eq!(maintenance(&adapter).await, None);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn maintenance_probe_reports_janitor_and_index_reasons_on_live_redis() {
+    let Some(server) = DisposableRedisServer::start(
+        "maintenance_probe_reports_janitor_and_index_reasons_on_live_redis",
+    ) else {
+        return;
+    };
+    run_live(server.url(), maintenance_probe_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// SharedSessionPort (SFS-1045 WU3): leases, listing, bounded pruning
+// ---------------------------------------------------------------------------
+
+fn session_request(owner: &str, ttl: Duration) -> SessionRegistrationRequest {
+    SessionRegistrationRequest {
+        volume_id: VOLUME_ID,
+        session_id: Uuid::new_v4(),
+        owner: owner.to_owned(),
+        build: "sfs-t1045-live".to_owned(),
+        capabilities: SessionCapabilities {
+            volume_format_min: SHARED_VOLUME_FORMAT.current,
+            volume_format_max: SHARED_VOLUME_FORMAT.current,
+            write_requirement_max: SHARED_WRITE_REQUIREMENT.current,
+            read: Vec::new(),
+            write: Vec::new(),
+            maintain: Vec::new(),
+        },
+        policy_epoch: 0,
+        ttl,
+    }
+}
+
+/// `(active, fencing_token)` of a listed session, or `None` when absent.
+async fn listed_state(adapter: &RedisEventLogAdapter, id: Uuid) -> Option<(bool, i64)> {
+    adapter
+        .list_sessions(VOLUME_ID, &ctx())
+        .await
+        .expect("session listing succeeds")
+        .into_iter()
+        .find(|session| session.session_id == id)
+        .map(|session| (session.active, session.fencing_token))
+}
+
+fn assert_lease_lost<T: std::fmt::Debug>(result: Result<T, SharedMetadataError>, what: &str) {
+    let error = result.expect_err(what);
+    assert!(
+        matches!(
+            error,
+            SharedMetadataError::LeaseLost {
+                lease_kind: "client_session",
+                ..
+            }
+        ),
+        "{what}: {error:?}"
+    );
+}
+
+/// Polls observable state until `check` yields a value, bounded by a deadline.
+/// The loop waits on the server state; it is not a fixed sleep treated as proof.
+async fn poll_until<T, F, Fut>(what: &str, mut check: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(value) = check().await {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn session_port_round_trip(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let adapter = vol.adapter();
+    let request = session_request("port-owner", Duration::from_secs(600));
+    let id = request.session_id;
+    let lease = adapter
+        .register_session(&request, &ctx())
+        .await
+        .expect("session registers through the port");
+    assert_eq!(lease.fencing_token, 1);
+    assert_eq!(listed_state(&adapter, id).await, Some((true, 1)));
+
+    let renewed = adapter
+        .renew_session(VOLUME_ID, &lease, 0, Duration::from_secs(600), &ctx())
+        .await
+        .expect("live lease renews");
+    assert_eq!(renewed.fencing_token, 1, "a live renewal keeps its token");
+    assert!(renewed.expires_at >= lease.expires_at);
+
+    let mut forged_token = renewed.clone();
+    forged_token.fencing_token = 99;
+    assert_lease_lost(
+        adapter
+            .renew_session(
+                VOLUME_ID,
+                &forged_token,
+                0,
+                Duration::from_secs(600),
+                &ctx(),
+            )
+            .await,
+        "renew with a foreign fencing token",
+    );
+    let mut foreign_owner = renewed.clone();
+    foreign_owner.owner = "intruder".to_owned();
+    assert_lease_lost(
+        adapter
+            .renew_session(
+                VOLUME_ID,
+                &foreign_owner,
+                0,
+                Duration::from_secs(600),
+                &ctx(),
+            )
+            .await,
+        "renew by a foreign owner",
+    );
+
+    adapter
+        .close_session(VOLUME_ID, id, "port-owner", &ctx())
+        .await
+        .expect("session closes");
+    assert_eq!(
+        listed_state(&adapter, id).await,
+        Some((false, 2)),
+        "close marks inactive and advances the fencing token"
+    );
+    assert_lease_lost(
+        adapter
+            .renew_session(VOLUME_ID, &renewed, 0, Duration::from_secs(600), &ctx())
+            .await,
+        "renew after close",
+    );
+    adapter
+        .close_session(VOLUME_ID, id, "port-owner", &ctx())
+        .await
+        .expect("a second close is idempotent");
+    assert_eq!(listed_state(&adapter, id).await, Some((false, 2)));
+}
+
+async fn session_port_expired_lease_reacquires_and_fences_stale_token_scenario(
+    vol: Arc<LiveVolume>,
+) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let adapter = vol.adapter();
+    let request = session_request("expiry-owner", Duration::from_millis(300));
+    let id = request.session_id;
+    let lease = adapter
+        .register_session(&request, &ctx())
+        .await
+        .expect("session registers with a short lease");
+    // The record keeps its active flag, but the server clock now marks it inactive.
+    poll_until("the short lease to lapse on the server clock", || async {
+        (listed_state(&adapter, id).await == Some((false, 1))).then_some(())
+    })
+    .await;
+
+    let reacquired = adapter
+        .renew_session(VOLUME_ID, &lease, 0, Duration::from_secs(600), &ctx())
+        .await
+        .expect("an expired lease reacquires per the port contract");
+    assert_eq!(reacquired.fencing_token, 2, "reacquire advances the token");
+    assert_eq!(listed_state(&adapter, id).await, Some((true, 2)));
+    assert_lease_lost(
+        adapter
+            .renew_session(VOLUME_ID, &lease, 0, Duration::from_secs(600), &ctx())
+            .await,
+        "the pre-expiry token after reacquire",
+    );
+}
+
+async fn session_port_prune_is_bounded_and_leaves_client_ack_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let adapter = vol.adapter();
+    // A slot acknowledgement that session retention must never touch.
+    hset(vol.pool.as_ref(), &vol.keys.client_ack, &[("7", "5:1:1:1")]).await;
+
+    let mut closed = Vec::new();
+    for owner in ["prune-a", "prune-b"] {
+        let request = session_request(owner, Duration::from_secs(600));
+        let id = request.session_id;
+        adapter
+            .register_session(&request, &ctx())
+            .await
+            .expect("session registers");
+        adapter
+            .close_session(VOLUME_ID, id, owner, &ctx())
+            .await
+            .expect("session closes");
+        closed.push(id);
+    }
+    let live_request = session_request("prune-live", Duration::from_secs(600));
+    let live_id = live_request.session_id;
+    adapter
+        .register_session(&live_request, &ctx())
+        .await
+        .expect("live session registers");
+
+    let retained = adapter
+        .prune_expired_sessions(VOLUME_ID, Duration::from_secs(600), 128, &ctx())
+        .await
+        .expect("prune runs");
+    assert_eq!(retained, 0, "freshly closed sessions are inside retention");
+
+    let adapter_ref = &adapter;
+    for expected in 1..=2_u64 {
+        let pruned = poll_until(
+            "a closed session to pass zero retention",
+            move || async move {
+                let deleted = adapter_ref
+                    .prune_expired_sessions(VOLUME_ID, Duration::ZERO, 1, &ctx())
+                    .await
+                    .expect("prune runs");
+                (deleted > 0).then_some(deleted)
+            },
+        )
+        .await;
+        assert_eq!(
+            pruned, 1,
+            "round {expected}: a bound of one deletes one record"
+        );
+    }
+    assert_eq!(
+        adapter
+            .prune_expired_sessions(VOLUME_ID, Duration::ZERO, 1, &ctx())
+            .await
+            .expect("prune runs"),
+        0,
+        "the live lease is never pruned"
+    );
+
+    let listed: Vec<Uuid> = adapter
+        .list_sessions(VOLUME_ID, &ctx())
+        .await
+        .expect("listing succeeds")
+        .into_iter()
+        .map(|session| session.session_id)
+        .collect();
+    assert_eq!(listed, vec![live_id], "only the live session remains");
+    assert!(closed.iter().all(|id| !listed.contains(id)));
+    assert_eq!(
+        hget(vol.pool.as_ref(), &vol.keys.client_ack, "7")
+            .await
+            .as_deref(),
+        Some("5:1:1:1"),
+        "session pruning never touches client:ack"
+    );
+}
+
+async fn session_port_listing_refuses_tables_above_the_bound_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let adapter = vol.adapter();
+    let fields: Vec<(String, String)> = (0..257)
+        .map(|_| (Uuid::new_v4().to_string(), "{}".to_owned()))
+        .collect();
+    let refs: Vec<(&str, &str)> = fields
+        .iter()
+        .map(|(field, value)| (field.as_str(), value.as_str()))
+        .collect();
+    hset(vol.pool.as_ref(), &vol.keys.sess_data, &refs).await;
+    let error = adapter
+        .list_sessions(VOLUME_ID, &ctx())
+        .await
+        .expect_err("a table above the listing bound is refused");
+    assert!(
+        matches!(
+            error,
+            SharedMetadataError::Storage {
+                operation: "list_sessions",
+                ..
+            }
+        ) && error.to_string().contains("holds 257 records"),
+        "expected the SESSION_LIMIT refusal, got {error:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn session_port_round_trip_fences_renew_and_close() {
+    let Some(server) =
+        DisposableRedisServer::start("session_port_round_trip_fences_renew_and_close")
+    else {
+        return;
+    };
+    run_live(server.url(), session_port_round_trip).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn session_port_expired_lease_reacquires_and_fences_stale_token() {
+    let Some(server) = DisposableRedisServer::start(
+        "session_port_expired_lease_reacquires_and_fences_stale_token",
+    ) else {
+        return;
+    };
+    run_live(
+        server.url(),
+        session_port_expired_lease_reacquires_and_fences_stale_token_scenario,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn session_port_prune_is_bounded_and_leaves_client_ack() {
+    let Some(server) =
+        DisposableRedisServer::start("session_port_prune_is_bounded_and_leaves_client_ack")
+    else {
+        return;
+    };
+    run_live(
+        server.url(),
+        session_port_prune_is_bounded_and_leaves_client_ack_scenario,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn session_port_listing_refuses_tables_above_the_bound() {
+    let Some(server) =
+        DisposableRedisServer::start("session_port_listing_refuses_tables_above_the_bound")
+    else {
+        return;
+    };
+    run_live(
+        server.url(),
+        session_port_listing_refuses_tables_above_the_bound_scenario,
+    )
+    .await;
+}
+
+/// A cutover advances `publication_epoch`. A held session must renew into the
+/// new epoch (PostgreSQL `GREATEST(policy_epoch, $5)`), and a renewal that still
+/// names the old epoch is refused instead of silently succeeding.
+async fn session_port_renew_advances_policy_epoch_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let adapter = vol.adapter();
+    let request = session_request("epoch-owner", Duration::from_secs(600));
+    let lease = adapter
+        .register_session(&request, &ctx())
+        .await
+        .expect("session registers at epoch 0");
+    assert_eq!(lease.policy_epoch, 0);
+
+    hset(&vol.pool, &vol.keys.meta, &[("publication_epoch", "1")]).await;
+
+    let stale = adapter
+        .renew_session(VOLUME_ID, &lease, 0, Duration::from_secs(600), &ctx())
+        .await;
+    assert!(
+        matches!(
+            stale,
+            Err(SharedMetadataError::PublicationFenced(
+                PublicationFenceReason::PolicyEpochStale { .. }
+            ))
+        ),
+        "a renewal naming the superseded epoch is refused: {stale:?}"
+    );
+
+    let renewed = adapter
+        .renew_session(VOLUME_ID, &lease, 1, Duration::from_secs(600), &ctx())
+        .await
+        .expect("a held session renews into the new epoch");
+    assert_eq!(renewed.policy_epoch, 1, "the stored epoch advances");
+    assert_eq!(renewed.fencing_token, lease.fencing_token);
+    let stored_epoch = adapter
+        .list_sessions(VOLUME_ID, &ctx())
+        .await
+        .expect("session listing succeeds")
+        .into_iter()
+        .find(|session| session.session_id == lease.session_id)
+        .map(|session| session.policy_epoch);
+    assert_eq!(
+        stored_epoch,
+        Some(1),
+        "the advanced epoch is persisted in Redis"
+    );
+
+    let again = adapter
+        .renew_session(VOLUME_ID, &renewed, 1, Duration::from_secs(600), &ctx())
+        .await
+        .expect("renewal at the current epoch keeps working");
+    assert_eq!(again.policy_epoch, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn session_port_renew_advances_policy_epoch_after_cutover() {
+    let Some(server) =
+        DisposableRedisServer::start("session_port_renew_advances_policy_epoch_after_cutover")
+    else {
+        return;
+    };
+    run_live(
+        server.url(),
+        session_port_renew_advances_policy_epoch_scenario,
+    )
+    .await;
+}
+
+/// A malformed live record must fail closed. Normalizing it (a missing owner
+/// read as "no holder") would let a conflicting acquire overwrite it.
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn file_lock_malformed_live_record_fails_closed() {
+    let Some(server) = DisposableRedisServer::start("file_lock_malformed_live_record_fails_closed")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let malformed = [
+            r#"{"kind":"exclusive","shared_owners":[],"generation":"4","expires_at_ms":"4000000000000"}"#,
+            r#"{"kind":"exclusive","exclusive_owner":7,"shared_owners":[],"generation":"4","expires_at_ms":"4000000000000"}"#,
+            r#"{"kind":"shared","exclusive_owner":null,"generation":"4","expires_at_ms":"4000000000000"}"#,
+            r#"{"kind":"shared","exclusive_owner":"client-x","shared_owners":["client-y"],"generation":"4","expires_at_ms":"4000000000000"}"#,
+            r#"{"kind":"exclusive","exclusive_owner":null,"shared_owners":[],"generation":"4","expires_at_ms":"4000000000000"}"#,
+            r#"{"kind":"shared","exclusive_owner":null,"shared_owners":["client-z","client-z"],"generation":"4","expires_at_ms":"4000000000000"}"#,
+        ];
+        for (index, record) in malformed.iter().enumerate() {
+            let ino = 40 + u64::try_from(index).expect("small index");
+            let field = ino.to_string();
+            hset(&vol.pool, &vol.keys.locks, &[(field.as_str(), record)]).await;
+            let outcome = SharedFileLockPort::acquire_file_lock(
+                &adapter,
+                VOLUME_ID,
+                ino,
+                "client-z",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+                &ctx(),
+            )
+            .await;
+            assert!(
+                outcome.is_err(),
+                "malformed record {index} must refuse, got {outcome:?}"
+            );
+            assert_eq!(
+                hget(&vol.pool, &vol.keys.locks, &field).await.as_deref(),
+                Some(*record),
+                "malformed record {index} is left untouched"
+            );
+        }
+    })
+    .await;
 }

@@ -35,14 +35,16 @@ use super::keyspace::{
 use super::lua_library::{
     LuaAbortVolumeInit, LuaAbortVolumeInitReply, LuaActivateVolume, LuaCommitLayoutRequest,
     LuaCounterReservation, LuaLayoutComponentEntry, LuaPruneReply, LuaPruneRequest,
-    LuaRegisterSession, LuaRenewSession, LuaReserveReply, LuaSessionReply, LuaStageVolumeInit,
-    STUDIOFS_META_V1_SOURCE, abort_volume_init_cmd, activate_volume_cmd, advance_watermark_cmd,
-    close_session_cmd, commit_layout_cmd, decode_abort_volume_init_reply,
+    LuaRegisterSession, LuaRenewSession, LuaReserveReply, LuaSessionListing, LuaSessionReply,
+    LuaStageVolumeInit, STUDIOFS_META_V1_SOURCE, abort_volume_init_cmd, activate_volume_cmd,
+    advance_watermark_cmd, close_session_cmd, commit_layout_cmd, decode_abort_volume_init_reply,
     decode_activate_volume_reply, decode_advance_watermark_reply, decode_close_session_reply,
-    decode_commit_layout_reply, decode_prune_reply, decode_register_session_reply,
+    decode_commit_layout_reply, decode_list_sessions_reply, decode_prune_reply,
+    decode_prune_sessions_reply, decode_register_session_reply,
     decode_release_volume_identity_reply, decode_renew_session_reply, decode_reserve_reply,
-    decode_reserve_volume_identity_reply, decode_stage_volume_init_reply, prune_event_log_cmd,
-    register_session_cmd, release_volume_identity_cmd, renew_session_cmd, reserve_counter_cmd,
+    decode_reserve_volume_identity_reply, decode_stage_volume_init_reply, list_sessions_cmd,
+    prune_event_log_cmd, prune_expired_sessions_cmd, register_session_cmd,
+    release_volume_identity_cmd, renew_session_cmd, reserve_counter_cmd,
     reserve_volume_identity_cmd, stage_volume_init_cmd, studiofs_meta_v1_checksum,
 };
 use super::publish::{AOF_CONFIRM_TTL, ensure_aof_barrier};
@@ -745,6 +747,25 @@ fn ttl_millis(ttl: Duration, operation: &'static str) -> SharedMetadataResult<u6
     u64::try_from(ttl.as_millis()).map_err(|_| storage(operation, "lease ttl out of range"))
 }
 
+/// Converts a session lease TTL to milliseconds, refusing zero.
+///
+/// A zero or sub-millisecond TTL truncates to 0 ms, which the script refuses.
+/// Callers check it before any I/O, so a deterministic refusal can never be
+/// mistaken for an unknown outcome and reconciled.
+///
+/// # Errors
+///
+/// [`SharedMetadataError::Storage`] for a TTL below 1 ms or out of range.
+pub(super) fn lease_ttl_millis(
+    ttl: Duration,
+    operation: &'static str,
+) -> SharedMetadataResult<u64> {
+    match ttl_millis(ttl, operation)? {
+        0 => Err(storage(operation, "lease ttl out of range")),
+        millis => Ok(millis),
+    }
+}
+
 /// Converts the server's lease expiry into a UTC timestamp.
 fn lease_expiry(
     session: &LuaSessionReply,
@@ -777,7 +798,7 @@ pub async fn register_session(
             owner: request.owner.clone(),
             build: request.build.clone(),
             capabilities_json,
-            ttl_ms: ttl_millis(request.ttl, OP_REGISTER)?,
+            ttl_ms: lease_ttl_millis(request.ttl, OP_REGISTER)?,
             expected_policy_epoch: request.policy_epoch,
         },
     );
@@ -796,8 +817,10 @@ pub async fn register_session(
 ///
 /// The lease's stored policy epoch and the server's live `publication_epoch`
 /// must both equal `policy_epoch` (enforced atomically inside
-/// `sfs_renew_session`). `require_live` makes the script fail closed on
-/// expiry or a fencing-token mismatch, instead of reacquiring.
+/// `sfs_renew_session`). The caller's fencing token must match the stored one
+/// in both modes. `require_live = true` fails closed on expiry. `false`
+/// reacquires an expired lease with `fencing_token + 1`, as the port contract
+/// requires.
 ///
 /// # Errors
 ///
@@ -812,7 +835,14 @@ pub async fn renew_session(
     require_live: bool,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<SessionLease> {
-    if lease.policy_epoch != policy_epoch {
+    // `require_live` (publication refresh) needs the exact epoch; a port
+    // renewal may carry an older lease epoch, which the script advances.
+    let stale = if require_live {
+        lease.policy_epoch != policy_epoch
+    } else {
+        lease.policy_epoch > policy_epoch
+    };
+    if stale {
         return Err(SharedMetadataError::PublicationFenced(
             PublicationFenceReason::PolicyEpochStale {
                 expected: policy_epoch,
@@ -826,7 +856,7 @@ pub async fn renew_session(
             session_id: lease.session_id.to_string(),
             owner: lease.owner.clone(),
             fencing_token: lease.fencing_token,
-            ttl_ms: ttl_millis(ttl, OP_RENEW)?,
+            ttl_ms: lease_ttl_millis(ttl, OP_RENEW)?,
             require_live,
             expected_policy_epoch: policy_epoch,
         },
@@ -857,6 +887,52 @@ pub async fn close_session(
     let cmd = close_session_cmd(keys.session_keys(), &session_id.to_string(), owner);
     let reply = execute_fcall(transport, &cmd, OP_CLOSE, ctx).await?;
     decode_close_session_reply(reply).map(|_| ())
+}
+
+const OP_LIST_SESSIONS: &str = "list_sessions";
+const OP_PRUNE_SESSIONS: &str = "prune_expired_sessions";
+
+/// Reads every stored session record and the server clock with `sfs_list_sessions`.
+///
+/// Read-only: a query, never a durable write, so it is safe to repeat.
+///
+/// # Errors
+///
+/// - [`SharedMetadataError::Storage`] when the table exceeds the listing bound.
+/// - [`SharedMetadataError::Integrity`] for a malformed reply.
+/// - Transport errors mapped through [`super::transport::map_transport_error`].
+pub async fn list_session_records(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<LuaSessionListing> {
+    let [meta, sess_data, _] = keys.session_keys();
+    let cmd = list_sessions_cmd([meta, sess_data]);
+    let reply = query(transport, &cmd, OP_LIST_SESSIONS, ctx).await?;
+    decode_list_sessions_reply(reply)
+}
+
+/// Deletes up to `max_sessions` session records expired strictly before
+/// `now - retention`, in one atomic `sfs_prune_expired_sessions` call.
+///
+/// Touches only `meta`, `sess:data` and `sess:exp`; `client:ack` is never named.
+/// Returns the number of session records deleted.
+///
+/// # Errors
+///
+/// - [`SharedMetadataError::Storage`] when `retention` does not fit in milliseconds.
+/// - Typed refusals (`VOLUME_NOT_ACTIVE`, `INVALID_ARGUMENT`) and transport errors.
+pub async fn prune_expired_sessions(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    retention: Duration,
+    max_sessions: u64,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<u64> {
+    let retention_ms = ttl_millis(retention, OP_PRUNE_SESSIONS)?;
+    let cmd = prune_expired_sessions_cmd(keys.session_keys(), retention_ms, max_sessions);
+    let reply = execute_fcall(transport, &cmd, OP_PRUNE_SESSIONS, ctx).await?;
+    decode_prune_sessions_reply(reply)
 }
 
 /// Reserves one client slot from the monotonic `counters` hash.
