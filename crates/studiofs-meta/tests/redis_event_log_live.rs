@@ -191,7 +191,7 @@ impl DisposableRedisServer {
         }
 
         let name = format!("sfs-t1043-{}", Uuid::new_v4().simple());
-        let output = run_docker_bounded(
+        let output = match run_docker_bounded(
             &[
                 "run",
                 "-d",
@@ -216,15 +216,25 @@ impl DisposableRedisServer {
                 "",
             ],
             DOCKER_RUN_TIMEOUT,
-        )
-        .expect("docker run must execute within timeout");
-        assert!(
-            output.status.success(),
-            "docker run disposable redis failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        ) {
+            Ok(output) => output,
+            Err(err) => {
+                let _ = run_docker_bounded(&["rm", "-f", &name], DOCKER_RM_TIMEOUT);
+                panic!("docker run must execute within timeout: {err}");
+            }
+        };
+        if !output.status.success() {
+            let _ = run_docker_bounded(&["rm", "-f", &name], DOCKER_RM_TIMEOUT);
+            panic!(
+                "docker run disposable redis failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         let container_id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        assert!(!container_id.is_empty(), "docker run returned empty id");
+        if container_id.is_empty() {
+            let _ = run_docker_bounded(&["rm", "-f", &name], DOCKER_RM_TIMEOUT);
+            panic!("docker run returned empty id");
+        }
 
         let port_out =
             run_docker_bounded(&["port", &container_id, "6379/tcp"], DOCKER_PORT_TIMEOUT)
@@ -395,6 +405,7 @@ impl LiveVolume {
         let mut global = redis::cmd("UNLINK");
         for key in [
             &self.global.layout,
+            &self.global.layout_lock,
             &self.global.vol_next_id,
             &self.global.vol_names,
             &self.global.vol_uuids,
@@ -2491,10 +2502,10 @@ async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
         let (adapter, slot) = vol.bound_adapter().await;
         let session = vol.register("sec-owner").await;
 
-        // 1) Object ID vs (ns, counter) agreement:
-        //    a) High-bit u64::MAX object id ((33_554_431 << 39) | 549_755_813_887) succeeds
-        //       without 53-bit double precision loss.
-        let high_oid: u64 = u64::MAX;
+        // 1) Object ID vs (ns, counter) agreement and allocatable namespace range (1..=MAX_NAMESPACE):
+        //    a) Highest valid allocatable object id ((16_777_215 << 39) | 549_755_813_887 == i64::MAX)
+        //       is well above 2^53 and succeeds without double precision loss.
+        let high_oid: u64 = (16_777_215_u64 << 39) | 549_755_813_887;
         let high_slice = SliceRecord {
             slice_id: SliceId(high_oid),
             order: SliceOrder(1),
@@ -2512,6 +2523,45 @@ async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
         );
         let high_resp = publish(&adapter, &high_req).await;
         assert_eq!(high_resp.last_batch_version, 1);
+
+        //    b) Namespaces outside allocator range (ns == 0 and ns > MAX_NAMESPACE) are rejected!
+        for out_of_range_oid in [42_u64, (16_777_216_u64 << 39) | 1] {
+            let bad_slice = SliceRecord {
+                slice_id: SliceId(out_of_range_oid),
+                order: SliceOrder(1),
+                range: SliceRange { start: 0, end: 4 },
+                payload: Some(PayloadRef::new_full(out_of_range_oid, 4)),
+                payload_state: PayloadRefState::Published,
+            };
+            let bad_req = request(
+                &client_name(0),
+                session.fence(),
+                vec![batch(vec![enc(MetaEvent::PublishRegularFileBaseSlices {
+                    ino: 700,
+                    chunk_slices: vec![(ChunkId(1), vec![bad_slice])],
+                })])],
+            );
+            let err = adapter
+                .publish_event_batch_with_slot(
+                    &bad_req,
+                    RedisBatchIdentity {
+                        client_slot: slot,
+                        slot_seq: 2,
+                    },
+                    &ctx(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SharedMetadataError::Integrity { .. }),
+                "out-of-range namespace oid {out_of_range_oid} must fail closed with Integrity, got {err:?}"
+            );
+        }
+        assert_eq!(
+            stream_len(pool, &vol.keys).await,
+            1,
+            "out-of-range namespace batches wrote 0 events"
+        );
 
         //    b) Forged (oid, wrong_ns, wrong_counter) trying to bypass a watermark fence
         //       is rejected with INVALID_ARGUMENT and zero writes!
@@ -2756,7 +2806,31 @@ async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
             "corrupt counter must fail closed, got {corrupt_counter:?}"
         );
 
-        // 7) install_layout_and_library refuses to downgrade a newer layout component:
+        // 7) install_layout_and_library serializes via layout:lock and refuses downgrade:
+        let mut set_lock = redis::cmd("SET");
+        set_lock
+            .arg(&vol.global.layout_lock)
+            .arg("other-installer")
+            .arg("PX")
+            .arg(30_000_u64);
+        let _: Value = query(pool, &set_lock).await;
+        let contended = install_layout_and_library(pool, &vol.global, &ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                contended,
+                SharedMetadataError::LeaseLost {
+                    lease_kind: "redis_layout_install",
+                    ..
+                }
+            ),
+            "concurrent install while layout:lock is held must fail closed, got {contended:?}"
+        );
+        let mut del_lock = redis::cmd("DEL");
+        del_lock.arg(&vol.global.layout_lock);
+        let _: i64 = query(pool, &del_lock).await;
+
         hset(
             pool,
             &vol.global.layout,
@@ -2769,6 +2843,13 @@ async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
         assert!(
             matches!(downgrade, SharedMetadataError::UpgradeRequired { .. }),
             "newer layout must refuse downgrade, got {downgrade:?}"
+        );
+        let mut exists_lock = redis::cmd("EXISTS");
+        exists_lock.arg(&vol.global.layout_lock);
+        assert_eq!(
+            query::<i64>(pool, &exists_lock).await,
+            0,
+            "layout:lock must be released after downgrade refusal"
         );
     })
     .await;

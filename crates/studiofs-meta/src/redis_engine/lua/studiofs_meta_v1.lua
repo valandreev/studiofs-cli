@@ -31,7 +31,6 @@ local MAX_EVENTS = 4096
 local MAX_EVENT_PAYLOAD_BYTES = 4194304
 local MAX_WIRE_BYTES = 8388608
 local MAX_NAMESPACE = 16777215
-local MAX_OBJECT_NAMESPACE = 33554431
 local MAX_OBJECT_COUNTER = 549755813887
 local MAX_ACKED_THROUGH = 549755813888
 local MAX_PRUNE_BATCHES = 64
@@ -483,7 +482,7 @@ local function parse_inode(c)
     local oid = need_id(take(c), 'object id')
     local ns = need_uint(take(c), 'payload namespace')
     local counter = need_uint(take(c), 'payload counter')
-    if ns > MAX_OBJECT_NAMESPACE or counter > MAX_OBJECT_COUNTER then
+    if ns < 1 or ns > MAX_NAMESPACE or counter > MAX_OBJECT_COUNTER then
       bad('payload namespace or counter range')
     end
     if format_object_id(ns, counter) ~= oid then
@@ -1714,6 +1713,68 @@ local function abort_volume_init_validate(keys, args)
 end
 
 -- ---------------------------------------------------------------------------
+-- Atomic `{global}` layout registry commit (2 KEYS: layout, layout:lock)
+--
+-- Verifies lock ownership AND re-validates that no existing component in
+-- `layout` is newer, unknown, or malformed before writing all component records
+-- stamped with server `TIME` and releasing `layout:lock`.
+-- ---------------------------------------------------------------------------
+
+local function commit_layout_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local lock_token = take(c)
+  local count = need_uint(take(c), 'layout component count')
+  if lock_token == '' or count < 1 then
+    bad('commit layout arguments')
+  end
+  local entries = {}
+  local expected_versions = {}
+  for i = 1, count do
+    local name = take(c)
+    local ver = need_uint(take(c), 'layout component version')
+    local checksum = take(c)
+    if name == '' or ver < 1 or #checksum ~= 16 or not string.match(checksum, '^[0-9a-f]+$') then
+      bad('layout component entry')
+    end
+    entries[i] = { name = name, ver = ver, checksum = checksum }
+    expected_versions[name] = ver
+  end
+  finish(c)
+  expect_type('layout', keys[1], 'hash')
+  expect_type('layout:lock', keys[2], 'string')
+  if redis.call('GET', keys[2]) ~= lock_token then
+    throw('LAYOUT_LOCK_LOST')
+  end
+  local existing = redis.call('HGETALL', keys[1])
+  for i = 1, #existing, 2 do
+    local name = existing[i]
+    local raw = existing[i + 1]
+    local known = expected_versions[name]
+    if known == nil then
+      throw('LAYOUT_COMPONENT_UNKNOWN', name)
+    end
+    local ver_s, hex_s, ts_s = string.match(raw, '^(%d+):([0-9a-f]+):(%d+)$')
+    local found = uint(ver_s)
+    if found == nil or #hex_s ~= 16 or uint(ts_s) == nil then
+      throw('LAYOUT_COMPONENT_MALFORMED', name)
+    end
+    if found > known then
+      throw('LAYOUT_COMPONENT_NEWER', name, found, known)
+    end
+  end
+  local now = now_ms()
+  local now_s = num(now)
+  return nil, function()
+    for _, e in ipairs(entries) do
+      redis.call('HSET', keys[1], e.name, num(e.ver) .. ':' .. e.checksum .. ':' .. now_s)
+    end
+    redis.call('DEL', keys[2])
+    return { 'ok' }
+  end
+end
+
+-- ---------------------------------------------------------------------------
 -- Registration
 -- ---------------------------------------------------------------------------
 
@@ -1785,4 +1846,8 @@ redis.register_function{
 redis.register_function{
   function_name = 'sfs_abort_volume_init',
   callback = guarded(abort_volume_init_validate),
+}
+redis.register_function{
+  function_name = 'sfs_commit_layout',
+  callback = guarded(commit_layout_validate),
 }

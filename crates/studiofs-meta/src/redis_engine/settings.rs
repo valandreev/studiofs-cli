@@ -84,17 +84,6 @@ pub(crate) fn bytes_of(value: &Value) -> Option<Vec<u8>> {
     }
 }
 
-/// Extracts a signed integer from an integer or decimal-text reply.
-pub(crate) fn int_of(value: &Value) -> Option<i64> {
-    match value {
-        Value::Int(number) => Some(*number),
-        Value::BulkString(_) | Value::SimpleString(_) => {
-            std::str::from_utf8(&bytes_of(value)?).ok()?.parse().ok()
-        }
-        _ => None,
-    }
-}
-
 /// Runs one read-only command and returns its raw reply.
 pub(crate) async fn query(
     transport: &dyn RedisCommandTransport,

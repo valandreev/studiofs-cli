@@ -98,6 +98,8 @@ pub fn sha256_hex_16(bytes: &[u8]) -> String {
 pub struct GlobalKeys {
     /// `P:{global}:layout`, the layout component registry hash.
     pub layout: String,
+    /// `P:{global}:layout:lock`, exclusive lease serializing layout/library installation.
+    pub layout_lock: String,
     /// `P:{global}:vol:next_id`, the monotonic volume id counter.
     pub vol_next_id: String,
     /// `P:{global}:vol:names`, the unique volume name index.
@@ -115,11 +117,18 @@ impl GlobalKeys {
         let key = |suffix: &str| format!("{}:{{global}}:{suffix}", prefix.as_str());
         Self {
             layout: key("layout"),
+            layout_lock: key("layout:lock"),
             vol_next_id: key("vol:next_id"),
             vol_names: key("vol:names"),
             vol_uuids: key("vol:uuids"),
             vols: key("vols"),
         }
+    }
+
+    /// `KEYS` for `sfs_commit_layout`.
+    #[must_use]
+    pub fn layout_commit_keys(&self) -> [&str; 2] {
+        [self.layout.as_str(), self.layout_lock.as_str()]
     }
 
     /// `KEYS` for `sfs_reserve_volume_identity` and `sfs_release_volume_identity`.
@@ -772,6 +781,7 @@ mod tests {
     fn global_keys_use_global_hash_tag() {
         let keys = GlobalKeys::new(&prefix());
         assert_eq!(keys.layout, "sfs:v1:{global}:layout");
+        assert_eq!(keys.layout_lock, "sfs:v1:{global}:layout:lock");
         assert_eq!(keys.vol_next_id, "sfs:v1:{global}:vol:next_id");
         assert_eq!(keys.vol_names, "sfs:v1:{global}:vol:names");
         assert_eq!(keys.vol_uuids, "sfs:v1:{global}:vol:uuids");

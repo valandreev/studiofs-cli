@@ -23,9 +23,11 @@ use crate::shared_metadata::types::{
 
 use super::diagnostics::{RedisDiagnosticsRecorder, RedisPublishMetrics};
 use super::keyspace::VolumeKeys;
+use super::lua_library::publish_event_batch_cmd;
 use super::publish::{
-    AOF_CONFIRM_TTL, RedisBatchIdentity, RedisPublishOutcome, elapsed_us, ensure_aof_barrier,
-    integrity_error, publication_request_fingerprint, publish_event_batch_once, storage_error,
+    AOF_CONFIRM_TTL, RedisBatchIdentity, RedisPublishOutcome, build_lua_publish_request,
+    elapsed_us, ensure_aof_barrier, integrity_error, publish_prepared_event_batch_once,
+    storage_error,
 };
 use super::replay::read_head_state;
 use super::transport::{RedisCommandTransport, map_transport_error};
@@ -395,24 +397,20 @@ pub async fn reconcile_unknown_outcome(
     )))
 }
 
-/// Publishes `request` and, on an unknown outcome, reconciles and retries safely.
-///
-/// Each reconciliation spends one of `max_reconcile_attempts`. A committed
-/// publication returns a deduplicated outcome without writing again. A safely
-/// uncommitted one is republished with the exact same identity and request.
-///
-/// # Errors
-///
-/// - Any non-unknown error from the publish, returned unchanged.
-/// - The original unknown-outcome error once the budget, the deadline, or the
-///   cancellation stops reconciliation.
-/// - [`SharedMetadataError::LeaseLost`] when the client slot was retired.
-/// - [`SharedMetadataError::RepairRequired`] when the durable state is ambiguous.
-pub async fn publish_event_batch_reconciled(
+/// Publishes an already-projected `cmd` (with its canonical `expected_fingerprint`)
+/// and reconciles unknown outcomes without repeating local projection or pre-FCALL
+/// deadline checks.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reconciled prepared publish requires transport, keys, request, prepared cmd, identity, fingerprint, budget, diagnostics, and call context"
+)]
+pub(super) async fn publish_prepared_event_batch_reconciled(
     transport: &dyn RedisCommandTransport,
     keys: &VolumeKeys,
     request: &PublishEventBatchRequest,
+    cmd: &redis::Cmd,
     identity: RedisBatchIdentity,
+    expected_fingerprint: &str,
     max_reconcile_attempts: usize,
     diagnostics: &RedisDiagnosticsRecorder,
     ctx: &RemoteCallContext,
@@ -420,13 +418,19 @@ pub async fn publish_event_batch_reconciled(
     let started = Instant::now();
     let mut reconciles = 0_usize;
     loop {
-        let error =
-            match publish_event_batch_once(transport, keys, request, identity, diagnostics, ctx)
-                .await
-            {
-                Ok(outcome) => return Ok(outcome),
-                Err(error) => error,
-            };
+        let error = match publish_prepared_event_batch_once(
+            transport,
+            keys,
+            request,
+            cmd,
+            diagnostics,
+            ctx,
+        )
+        .await
+        {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => error,
+        };
         if !(is_unknown_outcome_error(&error)
             && reconciles < max_reconcile_attempts
             && !ctx.is_cancelled()
@@ -435,12 +439,11 @@ pub async fn publish_event_batch_reconciled(
             return Err(error);
         }
         reconciles += 1;
-        let expected_fp = publication_request_fingerprint(request);
         let resolution = reconcile_unknown_outcome(
             transport,
             keys,
             identity,
-            &expected_fp,
+            expected_fingerprint,
             request.retained_publication_digest,
             Some(&request.fence),
             diagnostics,
@@ -509,6 +512,45 @@ pub async fn publish_event_batch_reconciled(
     }
 }
 
+/// Publishes `request` and, on an unknown outcome, reconciles and retries safely.
+///
+/// Each reconciliation spends one of `max_reconcile_attempts`. A committed
+/// publication returns a deduplicated outcome without writing again. A safely
+/// uncommitted one is republished with the exact same identity and request.
+///
+/// # Errors
+///
+/// - Any non-unknown error from the publish, returned unchanged.
+/// - The original unknown-outcome error once the budget, the deadline, or the
+///   cancellation stops reconciliation.
+/// - [`SharedMetadataError::LeaseLost`] when the client slot was retired.
+/// - [`SharedMetadataError::RepairRequired`] when the durable state is ambiguous.
+pub async fn publish_event_batch_reconciled(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    request: &PublishEventBatchRequest,
+    identity: RedisBatchIdentity,
+    max_reconcile_attempts: usize,
+    diagnostics: &RedisDiagnosticsRecorder,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<RedisPublishOutcome> {
+    ctx.check("publish_event_batch")?;
+    let lua = build_lua_publish_request(keys, request, identity)?;
+    let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
+    publish_prepared_event_batch_reconciled(
+        transport,
+        keys,
+        request,
+        &cmd,
+        identity,
+        &lua.request_fingerprint,
+        max_reconcile_attempts,
+        diagnostics,
+        ctx,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -519,6 +561,7 @@ mod tests {
     use super::super::lua_library::{
         FN_PUBLISH_EVENT_BATCH, FN_RENEW_SESSION, FN_TOUCH_AOF_BARRIER,
     };
+    use super::super::publish::publication_request_fingerprint;
     use super::super::publish::test_support::{
         ScriptedTransport, Step, array, bulk, durable, empty_hash, meta_hash, publish_ok, refusal,
         unavailable, unit_ok,

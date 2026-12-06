@@ -40,13 +40,15 @@ use super::bootstrap::{
 };
 use super::diagnostics::{RedisDiagnosticsRecorder, RedisDiagnosticsSnapshot};
 use super::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
+use super::lua_library::publish_event_batch_cmd;
 use super::publish::{
     RedisBatchIdentity, RedisPublishOutcome, build_lua_publish_request,
     publication_request_fingerprint, publish_event_batch_once, release_client_ack,
     validate_publication_session,
 };
 use super::reconcile::{
-    UnknownOutcomeResolution, publish_event_batch_reconciled, reconcile_unknown_outcome,
+    UnknownOutcomeResolution, publish_event_batch_reconciled,
+    publish_prepared_event_batch_reconciled, reconcile_unknown_outcome,
 };
 use super::replay::{read_event_page, read_head_state};
 use super::settings::{
@@ -546,11 +548,13 @@ impl SharedEventLogPort for RedisEventLogAdapter {
                 client_slot: state.client_slot,
                 slot_seq: state.next_slot_seq,
             };
-            // Run all local preflight checks (deadline/cancellation and request
-            // projection) BEFORE recording `pending_unknown`, so invalid local
-            // requests never wedge the slot.
+            // Project and encode the FCALL once BEFORE the final deadline/cancel
+            // check and BEFORE recording `pending_unknown`, so neither local
+            // validation nor deadline expiry during projection can ever wedge the
+            // slot before any RPC is issued.
+            let lua = build_lua_publish_request(&keys, request, identity)?;
+            let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
             ctx.check("publish_event_batch")?;
-            let _preflight = build_lua_publish_request(&keys, request, identity)?;
             {
                 let mut guard = slot_entry
                     .state
@@ -559,16 +563,18 @@ impl SharedEventLogPort for RedisEventLogAdapter {
                 if let Some(slot_state) = guard.as_mut() {
                     slot_state.pending_unknown = Some(PendingSlotPublication {
                         slot_seq: identity.slot_seq,
-                        fingerprint,
+                        fingerprint: fingerprint.clone(),
                     });
                 }
             }
 
-            let outcome = match publish_event_batch_reconciled(
+            let outcome = match publish_prepared_event_batch_reconciled(
                 self.transport.as_ref(),
                 &keys,
                 request,
+                &cmd,
                 identity,
+                &fingerprint,
                 self.max_reconcile_attempts,
                 &self.diagnostics,
                 ctx,
@@ -1345,6 +1351,37 @@ mod tests {
             .publish_event_batch(&valid_req, &ctx())
             .await
             .unwrap();
+        assert_eq!(resp.last_batch_version, 1);
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_before_send_does_not_wedge_pending_unknown() {
+        let req_a = sample_request(101);
+        let req_b = sample_request(202);
+        let transport = Scripted::new(vec![Step::Fcall(
+            FN_PUBLISH_EVENT_BATCH,
+            Ok((publish_ok(1), durable())),
+        )]);
+        let adapter = RedisEventLogAdapter::new(
+            Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
+            RedisKeyPrefix::default_v1(),
+        );
+        adapter.bind_client_slot(1, 5, 0).unwrap();
+
+        let expired_ctx = RemoteCallContext::with_timeout(Duration::ZERO, CancellationToken::new());
+        let err = adapter
+            .publish_event_batch(&req_a, &expired_ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::DeadlineExceeded { .. }));
+        assert_eq!(
+            adapter.pending_unknown_publication(1),
+            None,
+            "deadline expiry before FCALL must not leave pending_unknown set"
+        );
+
+        let resp = adapter.publish_event_batch(&req_b, &ctx()).await.unwrap();
         assert_eq!(resp.last_batch_version, 1);
         assert_eq!(transport.remaining(), 0);
     }

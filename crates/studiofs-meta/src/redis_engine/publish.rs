@@ -399,29 +399,21 @@ pub async fn ensure_aof_barrier(
     Ok(outcome)
 }
 
-/// Publishes `request` once, with no reconciliation of an unknown outcome.
-///
-/// A duplicate reply is confirmed with an AOF barrier before returning, so the
-/// earlier write is known to be on disk. Metrics count only the work this call
-/// did: a duplicate records zero batches, events, payload bytes, and wire bytes.
-///
-/// # Errors
-///
-/// Returns validation errors from [`build_lua_publish_request`], the mapped
-/// transport error, or the typed refusal from the publication script.
-pub async fn publish_event_batch_once(
+/// Publishes an already-projected `cmd` without repeating local validation or
+/// `ctx.check` before the `FCALL`. Callers must run local preflight checks
+/// before calling this helper (used by `RedisEventLogAdapter` so a deadline
+/// expiring during projection cannot leave `pending_unknown` wedged before any
+/// RPC is issued).
+pub(super) async fn publish_prepared_event_batch_once(
     transport: &dyn RedisCommandTransport,
     keys: &VolumeKeys,
     request: &PublishEventBatchRequest,
-    identity: RedisBatchIdentity,
+    cmd: &redis::Cmd,
     diagnostics: &RedisDiagnosticsRecorder,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<RedisPublishOutcome> {
-    ctx.check(OP_PUBLISH)?;
     let started = Instant::now();
-    let lua = build_lua_publish_request(keys, request, identity)?;
-    let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
-    let (value, write) = fcall_waitaof(transport, &cmd, OP_PUBLISH, ctx).await?;
+    let (value, write) = fcall_waitaof(transport, cmd, OP_PUBLISH, ctx).await?;
     let reply = decode_publish_reply(value)?;
     let durable = if reply.deduplicated {
         ensure_aof_barrier(transport, keys, Some(&request.fence), AOF_CONFIRM_TTL, ctx).await?
@@ -470,6 +462,30 @@ pub async fn publish_event_batch_once(
         reconciled: false,
         slot_seq_acked: reply.slot_seq_acked,
     })
+}
+
+/// Publishes `request` once, with no reconciliation of an unknown outcome.
+///
+/// A duplicate reply is confirmed with an AOF barrier before returning, so the
+/// earlier write is known to be on disk. Metrics count only the work this call
+/// did: a duplicate records zero batches, events, payload bytes, and wire bytes.
+///
+/// # Errors
+///
+/// Returns validation errors from [`build_lua_publish_request`], the mapped
+/// transport error, or the typed refusal from the publication script.
+pub async fn publish_event_batch_once(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    request: &PublishEventBatchRequest,
+    identity: RedisBatchIdentity,
+    diagnostics: &RedisDiagnosticsRecorder,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<RedisPublishOutcome> {
+    ctx.check(OP_PUBLISH)?;
+    let lua = build_lua_publish_request(keys, request, identity)?;
+    let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
+    publish_prepared_event_batch_once(transport, keys, request, &cmd, diagnostics, ctx).await
 }
 
 /// Read-only check that the publication session still holds its fence.

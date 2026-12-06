@@ -9,6 +9,7 @@
 use redis::{Cmd, Value};
 
 use super::keyspace::sha256_hex_16;
+use crate::engine::UpgradeRequiredReason;
 use crate::schema::Ino;
 use crate::shared_metadata::error::{
     MaintenanceFenceReason, PublicationFenceReason, RedactedBackendMessage,
@@ -54,6 +55,8 @@ pub const FN_STAGE_VOLUME_INIT: &str = "sfs_stage_volume_init";
 pub const FN_ACTIVATE_VOLUME: &str = "sfs_activate_volume";
 /// `FCALL` name of atomic `{v:<id>}` volume init abort / activation-status fence.
 pub const FN_ABORT_VOLUME_INIT: &str = "sfs_abort_volume_init";
+/// `FCALL` name of atomic `{global}` layout registry commit with lock & downgrade check.
+pub const FN_COMMIT_LAYOUT: &str = "sfs_commit_layout";
 
 /// Payload object ids pack `namespace << 39 | counter`.
 const PAYLOAD_COUNTER_BITS: u32 = 39;
@@ -77,6 +80,7 @@ const OP_RELEASE_VOL_ID: &str = "release_volume_identity";
 const OP_STAGE_VOL_INIT: &str = "stage_volume_init";
 const OP_ACTIVATE_VOL: &str = "activate_volume";
 const OP_ABORT_VOL_INIT: &str = "abort_volume_init";
+const OP_COMMIT_LAYOUT: &str = "commit_layout";
 
 /// Returns the SHA-256 checksum (16 hex characters) of the embedded source.
 ///
@@ -561,6 +565,26 @@ pub enum LuaAbortVolumeInitReply {
     AlreadyActive,
 }
 
+/// One component entry committed into `P:{global}:layout` via `sfs_commit_layout`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaLayoutComponentEntry {
+    /// Registry field name (e.g. `"redis_core"`).
+    pub name: String,
+    /// Expected layout version (`>= 1`).
+    pub version: u32,
+    /// Lowercase 16-hex SHA-256 checksum.
+    pub checksum: String,
+}
+
+/// Request for `sfs_commit_layout` (2 `{global}` KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaCommitLayoutRequest {
+    /// Exclusive install-lock token held in `P:{global}:layout:lock`.
+    pub lock_token: String,
+    /// Complete set of layout components to validate and stamp atomically.
+    pub components: Vec<LuaLayoutComponentEntry>,
+}
+
 /// Reply of `sfs_prune_event_log`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaPruneReply {
@@ -911,6 +935,20 @@ pub fn abort_volume_init_cmd(keys: [&str; 3], request: &LuaAbortVolumeInit) -> C
     fcall(FN_ABORT_VOLUME_INIT, &keys, args)
 }
 
+/// Builds `FCALL sfs_commit_layout` (2 `{global}` keys).
+#[must_use]
+pub fn commit_layout_cmd(keys: [&str; 2], request: &LuaCommitLayoutRequest) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(&request.lock_token)
+        .number(request.components.len());
+    for component in &request.components {
+        args.text(&component.name)
+            .number(component.version)
+            .text(&component.checksum);
+    }
+    fcall(FN_COMMIT_LAYOUT, &keys, args)
+}
+
 // ---------------------------------------------------------------------------
 // Reply decoding
 // ---------------------------------------------------------------------------
@@ -1112,6 +1150,29 @@ fn mapped_refusal(
             detail: RedactedBackendMessage::new(
                 "volume initialization token was aborted or superseded",
             ),
+        },
+        "LAYOUT_LOCK_LOST" => SharedMetadataError::LeaseLost {
+            lease_kind: "redis_layout_install",
+            detail: RedactedBackendMessage::new(
+                "redis layout install lock expired or was superseded",
+            ),
+        },
+        "LAYOUT_COMPONENT_UNKNOWN" => SharedMetadataError::RepairRequired {
+            detail: RedactedBackendMessage::new(
+                "unknown redis layout component; refusing to overwrite",
+            ),
+        },
+        "LAYOUT_COMPONENT_MALFORMED" => SharedMetadataError::RepairRequired {
+            detail: RedactedBackendMessage::new(
+                "malformed redis layout component record; refusing to overwrite",
+            ),
+        },
+        "LAYOUT_COMPONENT_NEWER" => SharedMetadataError::UpgradeRequired {
+            reason: UpgradeRequiredReason::SchemaComponentNewer {
+                component: text(0)?,
+                found: i32::try_from(uint(1)?).unwrap_or(i32::MAX),
+                known: i32::try_from(uint(2)?).unwrap_or(i32::MAX),
+            },
         },
         "INVALID_ARGUMENT" => malformed(operation, &text(0)?),
         "MAINTENANCE_FENCED" => SharedMetadataError::MaintenanceFenced(match text(0)?.as_str() {
@@ -1498,6 +1559,15 @@ pub fn decode_abort_volume_init_reply(
     }
 }
 
+/// Decodes `sfs_commit_layout`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_commit_layout_reply(value: Value) -> Result<(), SharedMetadataError> {
+    decode_ok_reply(value, OP_COMMIT_LAYOUT)
+}
+
 /// Decodes `sfs_prune_event_log`.
 ///
 /// # Errors
@@ -1614,6 +1684,7 @@ mod tests {
             FN_STAGE_VOLUME_INIT,
             FN_ACTIVATE_VOLUME,
             FN_ABORT_VOLUME_INIT,
+            FN_COMMIT_LAYOUT,
         ] {
             assert!(
                 STUDIOFS_META_V1_SOURCE.contains(&format!("function_name = '{name}'")),
