@@ -284,8 +284,8 @@ Payload-data encryption-at-rest remains at the S3 boundary per
 | Key | Type | PG Equivalent | Fields / Value Encoding | Invariants & Notes |
 | --- | --- | --- | --- | --- |
 | `P:{v:<id>}:chk:lease` | `HASH` | `bootstrap_checkpoint_leases` | `owner`, `fencing_token` (monotonic u64), `expires_at_ms` (server `TIME` lease-expiry field, no key `EXPIRE`) | Single-flight checkpoint publisher exclusion. A live renewal by the same owner keeps the token; a takeover after expiry, or the same owner after expiry, increments it. Release expires the lease only when `(owner, fencing_token)` match and is otherwise a no-op. |
-| `P:{v:<id>}:chk:index` | `HASH` | `metadata_state` baseline slot + `serving_checkpoint_encodings` | `<fmt>:<schema> -> JSON {"gen", "format", "schema", "version", "chunks", "len", "sha256", "total_event_bytes", "published_at_ms", "publication_generation"}` (numbers as decimal strings) | One published generation per encoding, replaced only by a strictly newer version. Baseline `4:1` is the prune anchor and is mirrored into `meta.checkpoint_*`. |
-| `P:{v:<id>}:chk:active` | `HASH` | — | `<gen> -> "<fmt>:<schema>:<chunk_count>"` | Written first by a commit, so a generation is protected before it becomes visible. `sfs_reap_checkpoint` refuses any generation present here or referenced by `chk:index`. `sfs_begin_checkpoint` retires entries that `chk:index` no longer references. |
+| `P:{v:<id>}:chk:index` | `HASH` | `metadata_state` baseline slot + `serving_checkpoint_encodings` | `<fmt>:<schema> -> JSON {"gen", "format", "schema", "version", "chunks", "len", "sha256", "total_event_bytes", "published_at_ms", "publication_generation"}` (numbers as decimal strings) | One published generation per encoding, replaced only by a strictly newer version. At most 16 encodings (`CHECKPOINT_ENCODING_LIMIT`), so every manifest scan in selection, reaping, and begin is bounded. Baseline `4:1` is the prune anchor and is mirrored into `meta.checkpoint_*`. |
+| `P:{v:<id>}:chk:active` | `HASH` | — | `<gen> -> "<fmt>:<schema>:<chunk_count>"` (a two-field pre-release marker is retired as if it held 65,536 chunks) | Written first by a commit, so a generation is protected before it becomes visible. `sfs_reap_checkpoint` refuses any generation present here or referenced by `chk:index`. `sfs_begin_checkpoint` retires entries that `chk:index` no longer references. |
 | `P:{v:<id>}:chk:staging` | `HASH` | — | `<gen> -> JSON {"owner", "token", "format", "schema", "version", "total_event_bytes", "len", "chunks", "sha256", "started_at_ms"}` | At most one in-flight upload: `sfs_begin_checkpoint` retires every earlier staging entry (an orphan of a crashed or abandoned publisher) to `chk:reap` in the same script. |
 | `P:{v:<id>}:chk:parts` | `HASH` | — | `<gen> -> "<distinct_chunks_received>"` | Incremented by `sfs_put_checkpoint_chunk` only when the chunk key did not exist, so retries are idempotent; `sfs_commit_checkpoint` requires it to equal `chunks` without reading undeclared `chk:blob:*` keys. |
 | `P:{v:<id>}:chk:readers` | `ZSET` | — | Score: `expires_at_ms` (server `TIME`); Member: `"<gen>:<reader_uuid>"` | Reader pin (15 min) taken atomically with checkpoint selection; prevents `sfs_reap_checkpoint` from unlinking a generation mid-download. Expired pins are purged on the next pin. |
@@ -580,8 +580,11 @@ Every function below is an `FCALL` pipelined with `WAITAOF 1 0`.
    generation that `chk:index` already references only has its staging records
    cleared. Any other staged generation is retired to `chk:reap`. A
    `chk:active` generation that `chk:index` no longer references is retired
-   too. The publisher then runs a bounded reclamation pass before
-   uploading, so an abandoned upload cannot hold the memory the new one needs.
+   too, and so is every `chk:parts` field without a staging entry. The
+   publisher then attempts a bounded, best-effort reclamation pass (`<= 8`
+   steps × 64 chunks, about 512 MiB) before uploading. That frees memory held
+   by smaller abandoned uploads, but a larger abandoned generation can stay
+   queued after the pass, so it is not a capacity guarantee.
 3. **Chunk upload (`sfs_put_checkpoint_chunk`, 4 KEYS `chk:lease`,
    `chk:staging`, `chk:parts`, `chk:blob:<gen>:<idx>`):** verifies the live
    lease, that the staging entry still exists for the same lease, the exact
@@ -596,8 +599,8 @@ Every function below is an `FCALL` pipelined with `WAITAOF 1 0`.
    fixed order, so the state is safe wherever the script stops: `chk:active`
    first (protection), `chk:index` (visibility), the `4:1` prune anchor in
    `meta`, retirement of the superseded generation (queued in `chk:reap` before
-   it is removed from `chk:active`, so it is never untracked), and the staging
-   records last. `sfs_begin_checkpoint` retires orphans in the same
+   it is removed from `chk:active`, so it is never untracked), then
+   `chk:parts`, and `chk:staging` last. `sfs_begin_checkpoint` retires orphans in the same
    queue-then-unprotect order. For `4:1` the `meta` update sets
    `meta.checkpoint_version`, `checkpoint_generation`
    (`publication_generation`), `checkpoint_publication_state = "published"`,

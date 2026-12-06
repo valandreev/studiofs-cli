@@ -1805,6 +1805,8 @@ local CHECKPOINT_CHUNK_BYTES = 1048576
 local MAX_CHECKPOINT_CHUNKS = 65536
 local MAX_REAP_CHUNKS = 64
 local MAX_EXCLUDED_CHECKPOINTS = 8
+-- Bounds every chk:index scan (index_refs, selection) to O(16) manifests.
+local MAX_CHECKPOINT_ENCODINGS = 16
 local MAX_FORMAT_ID = 32767
 local BASELINE_ENCODING = '4:1'
 
@@ -1864,12 +1866,25 @@ local function index_refs(index_key)
 end
 
 -- chk:active value "<format>:<schema>:<chunks>"; returns the chunk count.
+-- A two-field "<format>:<schema>" marker (written by pre-release builds of
+-- this library) carries no count, so reclamation conservatively covers the
+-- maximum: unlinking absent chunk keys is harmless, leaking present ones is not.
 local function active_chunks(raw)
-  local chunks = type(raw) == 'string' and uint(string.match(raw, ':(%d+)$')) or nil
-  if chunks == nil then
+  if type(raw) ~= 'string' then
     bad('corrupt chk:active entry')
   end
-  return chunks
+  local _, _, chunks = string.match(raw, '^(%d+):(%d+):(%d+)$')
+  if chunks ~= nil then
+    local n = uint(chunks)
+    if n == nil then
+      bad('corrupt chk:active entry')
+    end
+    return n
+  end
+  if string.match(raw, '^%d+:%d+$') then
+    return MAX_CHECKPOINT_CHUNKS
+  end
+  bad('corrupt chk:active entry')
 end
 
 local function staging_doc(staging_key, gen)
@@ -2025,6 +2040,15 @@ local function begin_checkpoint_validate(keys, args)
       retiring[staged[i]] = true
     end
   end
+  -- chk:parts fields without a staging entry (a cleanup stopped between its
+  -- two deletions) are always safe to clear.
+  local stray_parts = {}
+  local parts = redis.call('HGETALL', keys[6])
+  for i = 1, #parts, 2 do
+    if redis.call('HEXISTS', keys[5], parts[i]) == 0 then
+      stray_parts[#stray_parts + 1] = parts[i]
+    end
+  end
   local active = redis.call('HGETALL', keys[8])
   for i = 1, #active, 2 do
     if not refs[active[i]] and not retiring[active[i]] then
@@ -2038,9 +2062,13 @@ local function begin_checkpoint_validate(keys, args)
     chunks = num(chunks), sha256 = sha, started_at_ms = num(now),
   })
   return nil, function()
-    for _, g in ipairs(finish_cleanup) do
-      redis.call('HDEL', keys[5], g)
+    for _, g in ipairs(stray_parts) do
       redis.call('HDEL', keys[6], g)
+    end
+    -- Parts before staging everywhere: staging absence implies parts absence.
+    for _, g in ipairs(finish_cleanup) do
+      redis.call('HDEL', keys[6], g)
+      redis.call('HDEL', keys[5], g)
     end
     for _, o in ipairs(orphans) do
       -- Queue before unprotecting: a stop between the two leaves the
@@ -2048,8 +2076,8 @@ local function begin_checkpoint_validate(keys, args)
       -- begin retires again; never in neither, where its chunks would leak.
       redis.call('HSET', keys[7], o[1], num(o[2]) .. ':0')
       redis.call('HDEL', keys[8], o[1])
-      redis.call('HDEL', keys[5], o[1])
       redis.call('HDEL', keys[6], o[1])
+      redis.call('HDEL', keys[5], o[1])
     end
     redis.call('HSET', keys[1], 'checkpoint_gen_seq', num(gen))
     redis.call('HSET', keys[5], num(gen), doc)
@@ -2146,6 +2174,9 @@ local function commit_checkpoint_validate(keys, args)
   end
   local enc = doc.format .. ':' .. doc.schema
   local current = manifest(keys[4], enc)
+  if current == nil and redis.call('HLEN', keys[4]) >= MAX_CHECKPOINT_ENCODINGS then
+    throw('CHECKPOINT_ENCODING_LIMIT', MAX_CHECKPOINT_ENCODINGS)
+  end
   local publication = 1
   local retired = nil
   if current ~= nil then
@@ -2176,8 +2207,8 @@ local function commit_checkpoint_validate(keys, args)
   --  3. meta moves the baseline prune anchor only after it is visible;
   --  4. the superseded generation is queued in chk:reap, then removed from
   --     chk:active, so it is never in neither and its chunks cannot leak;
-  --  5. staging records are cleared last, so their absence (checked by
-  --     sfs_checkpoint_commit_status) proves every earlier write happened.
+  --  5. chk:parts, then chk:staging are cleared last, so staging absence
+  --     (checked by sfs_checkpoint_commit_status) proves every earlier write.
   -- sfs_begin_checkpoint repairs any prefix left by an interrupted commit.
   return nil, function()
     redis.call('HSET', keys[5], num(gen), enc .. ':' .. num(chunks))
@@ -2198,8 +2229,9 @@ local function commit_checkpoint_validate(keys, args)
       redis.call('HSET', keys[8], num(retired[1]), num(retired[2]) .. ':0')
       redis.call('HDEL', keys[5], num(retired[1]))
     end
-    redis.call('HDEL', keys[6], num(gen))
+    -- Parts before staging: staging absence then proves the whole commit.
     redis.call('HDEL', keys[7], num(gen))
+    redis.call('HDEL', keys[6], num(gen))
     return { 'ok', version, publication, head, meta_total, total_bytes, format_present, gen }
   end
 end

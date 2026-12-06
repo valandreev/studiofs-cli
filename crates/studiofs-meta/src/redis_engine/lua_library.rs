@@ -1271,6 +1271,13 @@ fn mapped_refusal(
                 uint(1)?
             )),
         },
+        "CHECKPOINT_ENCODING_LIMIT" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!(
+                "checkpoint index already holds the maximum of {} encodings",
+                uint(0)?
+            )),
+        },
         "CHECKPOINT_INCOMPLETE" => SharedMetadataError::Storage {
             operation,
             detail: RedactedBackendMessage::new(format!(
