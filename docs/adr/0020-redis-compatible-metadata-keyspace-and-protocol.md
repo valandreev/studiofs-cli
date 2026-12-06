@@ -147,8 +147,11 @@ avoiding `EVALSHA` `NOSCRIPT` churn after restarts; SFS-1040 `R1.7d`):
   `client_slot` is persisted locally across sessions, `client:ack` is never
   reclaimed by time or session expiry: only the owner's explicit
   `sfs_release_client_ack` (after confirming its final `slot_seq`) removes a
-  field, and operator retirement leaves a `"retired"` tombstone that sends
-  the client into quarantine-and-rebootstrap recovery instead of a replay.
+  field, and operator retirement deletes it too. Slot reservation seeds
+  `client:ack[<slot>] = "0:0:0:0"`, so an absent field means a released or
+  retired slot: publication rejects it and the client enters
+  quarantine-and-rebootstrap recovery instead of a replay. Retired slots
+  therefore cost no memory.
 - **Server `TIME` for all leases; never key TTL for correctness.** All lease
   expirations compare against `redis.call('TIME')`. Redis key `EXPIRE`/
   `PEXPIRE` is never used as a fencing or durability mechanism.
