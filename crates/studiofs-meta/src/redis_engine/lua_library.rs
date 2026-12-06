@@ -63,6 +63,19 @@ pub const FN_UNPIN_CHECKPOINT: &str = "sfs_unpin_checkpoint";
 pub const FN_REAP_CHECKPOINT: &str = "sfs_reap_checkpoint";
 /// `FCALL_RO` name of the read-only atomic checkpoint commit classification.
 pub const FN_CHECKPOINT_COMMIT_STATUS: &str = "sfs_checkpoint_commit_status";
+
+/// Acquires or takes over the Janitor lock (`gc:lock`) with a fencing token (SFS-1045).
+pub const FN_JANITOR_LOCK_ACQUIRE: &str = "sfs_janitor_lock_acquire";
+/// Renews a live Janitor lock held by `(owner, fencing_token)` (SFS-1045).
+pub const FN_JANITOR_LOCK_RENEW: &str = "sfs_janitor_lock_renew";
+/// Releases a live Janitor lock held by `(owner, fencing_token)` as a tombstone (SFS-1045).
+pub const FN_JANITOR_LOCK_RELEASE: &str = "sfs_janitor_lock_release";
+/// Read-only check that `(owner, fencing_token)` holds the Janitor lock (SFS-1045).
+pub const FN_JANITOR_LOCK_VALIDATE: &str = "sfs_janitor_lock_validate";
+/// Read-only `gc:lock` snapshot with server time, for ambiguous-outcome reconciliation (SFS-1045).
+pub const FN_JANITOR_LOCK_READ: &str = "sfs_janitor_lock_read";
+/// Read-only maintenance-activity probe over the Janitor and expiry indexes (SFS-1045).
+pub const FN_MAINTENANCE_ACTIVITY: &str = "sfs_maintenance_activity";
 /// `FCALL` name of the atomic `{global}` volume identity reservation.
 pub const FN_RESERVE_VOLUME_IDENTITY: &str = "sfs_reserve_volume_identity";
 /// `FCALL` name of the atomic `{global}` volume identity release (init rollback).
@@ -1240,6 +1253,14 @@ fn mapped_refusal(
             lease_kind: "checkpoint",
             detail: RedactedBackendMessage::new("checkpoint lease expired or was superseded"),
         },
+        // Renew maps this code to "not held" itself; any other operation that
+        // reaches it fails the same way, as a lost single-flight lease.
+        "FENCED_LEASE_NOT_HELD" => SharedMetadataError::LeaseLost {
+            lease_kind: "janitor_lock",
+            detail: RedactedBackendMessage::new("lease is not live for this owner and token"),
+        },
+        // A damaged record fails closed and is never repaired by resetting the token.
+        "FENCED_LEASE_CORRUPT" => malformed(operation, "stored fenced lease record is malformed"),
         "CHECKPOINT_STAGING_LOST" => SharedMetadataError::LeaseLost {
             lease_kind: "checkpoint",
             detail: RedactedBackendMessage::new(format!(
@@ -1804,6 +1825,12 @@ mod tests {
             FN_UNPIN_CHECKPOINT,
             FN_REAP_CHECKPOINT,
             FN_CHECKPOINT_COMMIT_STATUS,
+            FN_JANITOR_LOCK_ACQUIRE,
+            FN_JANITOR_LOCK_RENEW,
+            FN_JANITOR_LOCK_RELEASE,
+            FN_JANITOR_LOCK_VALIDATE,
+            FN_JANITOR_LOCK_READ,
+            FN_MAINTENANCE_ACTIVITY,
         ] {
             assert!(
                 STUDIOFS_META_V1_SOURCE.contains(&format!("function_name = '{name}'")),

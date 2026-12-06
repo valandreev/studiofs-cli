@@ -17,10 +17,14 @@ pub mod checkpoint;
 pub mod diagnostics;
 /// Fenced file-lock leases: `FCALL` builders, decoders, and `SharedFileLockPort` (SFS-1045).
 pub mod file_locks;
+/// Fenced Janitor lock over `gc:lock` and its ambiguous-outcome reconciliation (SFS-1045 WU2).
+pub mod janitor_lock;
 /// Versioned `{global}` and `{v:<vol_id>}` keyspace and layout validator.
 pub mod keyspace;
 /// Embedded `studiofs_meta_v1` Lua 5.1 library, command builders, and decoders.
 pub mod lua_library;
+/// Maintenance-activity probe gating feature cutover (SFS-1045 WU4).
+pub mod maintenance_probe;
 /// Atomic event-batch publication with SFS-1014 fencing and co-committed state.
 pub mod publish;
 /// Retry-safe unknown-outcome reconciliation state machine.

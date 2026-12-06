@@ -109,7 +109,11 @@ fn decode_sha256_hex(text: &str) -> Option<Vec<u8>> {
 
 /// Converts a lease TTL to milliseconds, rejecting zero and anything above
 /// `max` before any write, so a returned expiry always converts to a timestamp.
-fn ttl_millis(ttl: Duration, max: Duration, operation: &'static str) -> SharedMetadataResult<u64> {
+pub(super) fn ttl_millis(
+    ttl: Duration,
+    max: Duration,
+    operation: &'static str,
+) -> SharedMetadataResult<u64> {
     if ttl > max {
         return Err(storage(operation, "lease ttl is out of range"));
     }
@@ -120,7 +124,10 @@ fn ttl_millis(ttl: Duration, max: Duration, operation: &'static str) -> SharedMe
         .ok_or_else(|| storage(operation, "lease ttl is out of range"))
 }
 
-fn timestamp(millis: i64, operation: &'static str) -> SharedMetadataResult<DateTime<Utc>> {
+pub(super) fn timestamp(
+    millis: i64,
+    operation: &'static str,
+) -> SharedMetadataResult<DateTime<Utc>> {
     DateTime::from_timestamp_millis(millis)
         .ok_or_else(|| malformed(operation, "lease expiry is out of range"))
 }

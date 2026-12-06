@@ -2463,6 +2463,260 @@ local function reap_checkpoint_validate(keys, args)
   end
 end
 
+-- ===== SFS-1045 WU2: fenced single-flight leases =====
+-- Generic single-flight lease with a monotonic fencing token. The record is one
+-- HASH with fields owner, fencing_token and expires_at_ms (decimal strings). No
+-- key EXPIRE is used: a released or expired record stays as a tombstone that
+-- keeps its token, so the next grant always advances past it.
+--
+-- Every expiry decision uses server TIME (now_ms), never a client clock. TTLs
+-- are capped at 24 h. Policy mirrors shared_metadata::coordination::leases:
+--   absent record     -> grant token 1
+--   expired record    -> grant token + 1 (busy when the token is at the maximum)
+--   same live owner   -> extend the expiry, keep the token
+--   other live owner  -> busy
+--   renew / release   -> only while live with a matching (owner, token)
+--   release           -> tombstone (expires_at_ms = now), token kept
+--
+-- Reuse contract (SFS-1047): snapshot creation, snapshot cleanup, the policy
+-- evaluator, and per-object deletion claims reuse these helpers with their own
+-- record key. They must not copy the policy. Each family's writers also maintain
+-- its maintenance index (see the WU4 section) in the same script as the record.
+
+local FENCED_LEASE_MAX_TTL_MS = 86400000
+-- Largest token the record can hold; decimal values stay below 2^53.
+local FENCED_LEASE_MAX_TOKEN = COUNTER_LIMIT - 1
+local FENCED_LEASE_MAX_OWNER_BYTES = 128
+
+local function fenced_lease_check_owner(owner)
+  if owner == '' or #owner > FENCED_LEASE_MAX_OWNER_BYTES then
+    bad('lease owner')
+  end
+end
+
+local function fenced_lease_check_ttl(ttl)
+  if ttl < 1 or ttl > FENCED_LEASE_MAX_TTL_MS then
+    bad('lease ttl_ms')
+  end
+end
+
+-- Reads the record at key: nil when absent, else {owner, token, expires}.
+-- A present but malformed record refuses. The token is never reset from it.
+local function fenced_lease_read(key)
+  expect_type('fenced lease', key, 'hash')
+  if redis.call('EXISTS', key) == 0 then
+    return nil
+  end
+  local owner = redis.call('HGET', key, 'owner')
+  local token = uint(redis.call('HGET', key, 'fencing_token') or nil)
+  local expires = uint(redis.call('HGET', key, 'expires_at_ms') or nil)
+  if type(owner) ~= 'string' or owner == '' or #owner > FENCED_LEASE_MAX_OWNER_BYTES
+      or token == nil or token < 1 or expires == nil then
+    throw('FENCED_LEASE_CORRUPT')
+  end
+  return { owner = owner, token = token, expires = expires }
+end
+
+local function fenced_lease_is_live(lease, now)
+  return lease ~= nil and lease.expires > now
+end
+
+-- True only while the lease is live and matches (owner, token).
+local function fenced_lease_is_held(lease, owner, token, now)
+  return fenced_lease_is_live(lease, now) and lease.owner == owner and lease.token == token
+end
+
+-- Phase 1 for renew and other operations that need the holder: refuses unless
+-- (owner, token) holds a live lease. Returns the stored record otherwise.
+local function fenced_lease_require_live(key, owner, token, now)
+  local lease = fenced_lease_read(key)
+  if not fenced_lease_is_held(lease, owner, token, now) then
+    throw('FENCED_LEASE_NOT_HELD')
+  end
+  return lease
+end
+
+-- Phase 1 for acquire. Returns token and expires_at_ms, or nil when busy.
+local function fenced_lease_acquire_validate(key, owner, ttl, now)
+  local lease = fenced_lease_read(key)
+  local token
+  if lease == nil then
+    token = 1
+  elseif lease.expires <= now then
+    if lease.token >= FENCED_LEASE_MAX_TOKEN then
+      -- An exhausted token space must never reissue the retired token.
+      return nil
+    end
+    token = lease.token + 1
+  elseif lease.owner == owner then
+    token = lease.token
+  else
+    return nil
+  end
+  return token, now + ttl
+end
+
+-- Phase 2 for acquire and renew: the only record writes.
+local function fenced_lease_write(key, owner, token, expires)
+  redis.call('HSET', key, 'owner', owner, 'fencing_token', num(token),
+    'expires_at_ms', num(expires))
+end
+
+-- Phase 1 for release: true when the live lease matches (owner, token).
+local function fenced_lease_release_validate(key, owner, token, now)
+  return fenced_lease_is_held(fenced_lease_read(key), owner, token, now)
+end
+
+-- Phase 2 for release: keeps owner and token, expires the lease now.
+local function fenced_lease_release_apply(key, now)
+  redis.call('HSET', key, 'expires_at_ms', num(now))
+end
+
+-- sfs_janitor_lock_acquire (2 KEYS: meta, gc:lock; ARGV: owner, ttl_ms)
+local function janitor_lock_acquire_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local owner = take(c)
+  local ttl = need_uint(take(c), 'ttl_ms')
+  finish(c)
+  fenced_lease_check_owner(owner)
+  fenced_lease_check_ttl(ttl)
+  meta_view(keys[1])
+  local now = now_ms()
+  local token, expires = fenced_lease_acquire_validate(keys[2], owner, ttl, now)
+  if token == nil then
+    return { 'busy' }, nil
+  end
+  return nil, function()
+    fenced_lease_write(keys[2], owner, token, expires)
+    return { 'ok', num(token), num(expires) }
+  end
+end
+
+-- sfs_janitor_lock_renew (2 KEYS: meta, gc:lock; ARGV: owner, fencing_token, ttl_ms)
+-- Refuses FENCED_LEASE_NOT_HELD unless (owner, token) is live.
+local function janitor_lock_renew_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local owner = take(c)
+  local token = need_uint(take(c), 'fencing_token')
+  local ttl = need_uint(take(c), 'ttl_ms')
+  finish(c)
+  fenced_lease_check_owner(owner)
+  fenced_lease_check_ttl(ttl)
+  meta_view(keys[1])
+  local now = now_ms()
+  fenced_lease_require_live(keys[2], owner, token, now)
+  local expires = now + ttl
+  return nil, function()
+    redis.call('HSET', keys[2], 'expires_at_ms', num(expires))
+    return { 'ok', num(token), num(expires) }
+  end
+end
+
+-- sfs_janitor_lock_release (2 KEYS: meta, gc:lock; ARGV: owner, fencing_token)
+-- Returns {'ok', 1} when released, {'ok', 0} when (owner, token) was not live.
+local function janitor_lock_release_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local owner = take(c)
+  local token = need_uint(take(c), 'fencing_token')
+  finish(c)
+  fenced_lease_check_owner(owner)
+  meta_view(keys[1])
+  local now = now_ms()
+  if not fenced_lease_release_validate(keys[2], owner, token, now) then
+    return { 'ok', 0 }, nil
+  end
+  return nil, function()
+    fenced_lease_release_apply(keys[2], now)
+    return { 'ok', 1 }
+  end
+end
+
+-- sfs_janitor_lock_validate (read-only; 2 KEYS; ARGV: owner, fencing_token)
+-- Returns {'ok', 1} while (owner, token) is live, else {'ok', 0}.
+local function janitor_lock_validate_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local owner = take(c)
+  local token = need_uint(take(c), 'fencing_token')
+  finish(c)
+  meta_view(keys[1])
+  local now = now_ms()
+  local held = fenced_lease_is_held(fenced_lease_read(keys[2]), owner, token, now)
+  return { 'ok', held and 1 or 0 }, nil
+end
+
+-- sfs_janitor_lock_read (read-only; 2 KEYS; no ARGV)
+-- Reconciles an unknown acquire, renew, or release outcome. Returns
+-- {'none', now} when no record exists, else {'ok', owner, token, expires, now}.
+-- Liveness is judged by the server clock returned in the same script.
+local function janitor_lock_read_validate(keys, args)
+  need_keys(keys, 2)
+  finish(cursor(args))
+  meta_view(keys[1])
+  local now = now_ms()
+  local lease = fenced_lease_read(keys[2])
+  if lease == nil then
+    return { 'none', num(now) }, nil
+  end
+  return { 'ok', lease.owner, num(lease.token), num(lease.expires), num(now) }, nil
+end
+
+-- ===== SFS-1045 WU4: maintenance-activity probe =====
+-- Mirrors pg_engine/volume_protocol.rs apply_locked_volume_protocol_update.
+-- maintenance_activity returns nil or the first active reason:
+--   janitor_lease            gc:lock is live (fenced_lease_is_live)
+--   snapshot_cleanup_lease   any member of snap:cleanup:lease_exp has score > now
+--   object_deletion_lease    any member of gc:uploads:lease_exp has score > now
+-- Each index probe is one ZRANGEBYSCORE (now, +inf LIMIT 0 1): O(log N), never a
+-- scan of snap:cleanup or gc:uploads.
+--
+-- Index contract for SFS-1047 writers (documented in the protocol doc §3.2 G/H):
+-- every write that sets or clears a snapshot cleanup lease, or a reconcile lease
+-- on a delete_pending object, MUST update snap:cleanup:lease_exp (score
+-- lease_expires_at_ms, member snapshot id) or gc:uploads:lease_exp (score
+-- reconcile lease_expires_at_ms, member object id, only for delete_pending objects
+-- with a reconcile owner) in the same script as the record. A released lease
+-- is removed from its index in that script too.
+--
+-- SFS-1048 contract: sfs_execute_feature_cutover must call maintenance_activity
+-- inside its own script whenever the maintain requirements change, and refuse
+-- with MAINTENANCE_IN_PROGRESS when it returns a reason.
+local function maintenance_index_live(index_key, now)
+  expect_type('maintenance index', index_key, 'zset')
+  local members = redis.call('ZRANGEBYSCORE', index_key, '(' .. num(now), '+inf', 'LIMIT', 0, 1)
+  return members[1] ~= nil
+end
+
+local function maintenance_activity(gc_lock_key, cleanup_exp_key, uploads_exp_key, now)
+  if fenced_lease_is_live(fenced_lease_read(gc_lock_key), now) then
+    return 'janitor_lease'
+  end
+  if maintenance_index_live(cleanup_exp_key, now) then
+    return 'snapshot_cleanup_lease'
+  end
+  if maintenance_index_live(uploads_exp_key, now) then
+    return 'object_deletion_lease'
+  end
+  return nil
+end
+
+-- sfs_maintenance_activity (read-only; 4 KEYS: meta, gc:lock,
+-- snap:cleanup:lease_exp, gc:uploads:lease_exp; no ARGV)
+-- Returns {'idle'} or {'active', reason}.
+local function maintenance_activity_validate(keys, args)
+  need_keys(keys, 4)
+  finish(cursor(args))
+  meta_view(keys[1])
+  local reason = maintenance_activity(keys[2], keys[3], keys[4], now_ms())
+  if reason == nil then
+    return { 'idle' }, nil
+  end
+  return { 'active', reason }, nil
+end
+
 -- ===== SFS-1045 WU1: file-lock leases =====
 --
 -- Record `locks[<ino>]` (decimal-string numbers, `shared_owners` always an array):
@@ -2945,4 +3199,31 @@ redis.register_function{
 redis.register_function{
   function_name = 'sfs_prune_expired_locks',
   callback = guarded(prune_expired_locks_validate),
+}
+redis.register_function{
+  function_name = 'sfs_janitor_lock_acquire',
+  callback = guarded(janitor_lock_acquire_validate),
+}
+redis.register_function{
+  function_name = 'sfs_janitor_lock_renew',
+  callback = guarded(janitor_lock_renew_validate),
+}
+redis.register_function{
+  function_name = 'sfs_janitor_lock_release',
+  callback = guarded(janitor_lock_release_validate),
+}
+redis.register_function{
+  function_name = 'sfs_janitor_lock_validate',
+  callback = guarded(janitor_lock_validate_validate),
+  flags = { 'no-writes' },
+}
+redis.register_function{
+  function_name = 'sfs_janitor_lock_read',
+  callback = guarded(janitor_lock_read_validate),
+  flags = { 'no-writes' },
+}
+redis.register_function{
+  function_name = 'sfs_maintenance_activity',
+  callback = guarded(maintenance_activity_validate),
+  flags = { 'no-writes' },
 }

@@ -18,9 +18,9 @@ You can see it working by running the live Redis tests listed under Validation. 
 
 - [x] (2026-12-06) Read SFS-1045, its comment, the Redis protocol document §3.2 C/G/H and §4.6, the pure lease policy in `shared_metadata/coordination/{leases,file_locks}.rs`, the in-memory reference adapter, and the PostgreSQL cutover maintenance checks.
 - [x] (2026-12-06) WU1 file-lock leases: Lua `sfs_read/acquire/renew/release_file_lock` and `sfs_prune_expired_locks` in `redis_engine/lua/studiofs_meta_v1.lua`, `redis_engine/file_locks.rs` (builders, strict decoders, ambiguity reconciliation, `SharedFileLockPort` impl), keyspace `locks:floor`, 6 live scenarios, unit tests, protocol doc §3.2 H, §4.6, §6.2.
-- [ ] WU2 generic fenced lease + Janitor lock (Lua + `redis_engine/janitor_lock.rs` + tests).
+- [x] (2026-12-06T19:37Z) WU2 generic fenced lease + Janitor lock: Lua section `SFS-1045 WU2` (`fenced_lease_*` helpers, `sfs_janitor_lock_{acquire,renew,release,validate,read}`) and `redis_engine/janitor_lock.rs` (builders, strict decoders, `SharedJanitorLockPort`, ambiguous-outcome reconciliation, barrier-confirmed grants). Evidence: `cargo test -p studiofs-meta --features redis --lib redis_engine`: 232 passed, 0 failed (15 janitor unit tests); `--test redis_event_log_live -- --ignored janitor`: 3 passed, 0 failed (Docker `redis:8.0.3`).
 - [ ] WU3 `SharedSessionPort` for `RedisEventLogAdapter` + `sfs_prune_expired_sessions`.
-- [ ] WU4 maintenance-activity probe + lease indexes in the keyspace.
+- [x] (2026-12-06T19:37Z) WU4 maintenance-activity probe: `snap:cleanup:lease_exp` and `gc:uploads:lease_exp` in `keyspace.rs` (teardown lists updated), Lua `maintenance_activity` helper and read-only `sfs_maintenance_activity`, `redis_engine/maintenance_probe.rs` (`RedisMaintenanceActivity`, `require_no_maintenance` → `ProtocolRejection::MaintenanceInProgress`, `RedisEventLogAdapter::maintenance_activity`). Evidence: lib `redis_engine` 232 passed; `--ignored maintenance`: 1 passed, 0 failed (idle, janitor, snapshot cleanup, object deletion, expired members, reason precedence).
 - [ ] WU5 documentation: lease inventory with durable/ephemeral choices, time model, ambiguous outcomes.
 - [ ] Integration, adversarial review, final validation.
 
@@ -32,6 +32,12 @@ You can see it working by running the live Redis tests listed under Validation. 
   Evidence: `release_file_lock` in `shared_metadata/tests.rs` calls `file_locks.remove(&ino)` on `DeleteAndNotify`.
 - Observation: `cjson` decodes an empty JSON array as `{}`, so the Lua encoder writes `shared_owners` by hand.
   Evidence: `lock_encode` in the SFS-1045 section of `studiofs_meta_v1.lua`.
+- Observation: The ExecPlan was absent from the worktree branch `worktree-agent-a79e7a89c6c7cfd71` (at `5d539f88`) although the brief named the feature branch as the base.
+  Evidence: `docs/exec-plans/SFS-1045-redis-leases-fencing.md` exists only at `2fbc0357` on `feature/sfs-1045-implement-redis-distributed-locks-fencing`. The worktree branch was fast-forwarded to that commit before any edit; no content was changed by the fast-forward.
+- Observation: Reconciling an unknown acquire or renew needs the stored record and the server time in one read, and no read-only Lua function existed for `gc:lock`.
+  Evidence: Added `sfs_janitor_lock_read` (read-only, returns `none now` or `ok owner token expires now`) so liveness is judged by server `TIME`, not a client clock.
+- Observation: The Lua number limit (`uint()` below 2^53) caps the fencing token below the reference `i64::MAX`.
+  Evidence: `FENCED_LEASE_MAX_TOKEN = COUNTER_LIMIT - 1` in the Lua library; see the Decision Log.
 
 ## Decision Log
 
@@ -71,6 +77,24 @@ You can see it working by running the live Redis tests listed under Validation. 
 - Decision (WU1): `prune_expired_file_locks` is an inherent `RedisEventLogAdapter` method, not part of `SharedFileLockPort`.
   Rationale: The port has no pruning method, and pruning is maintenance. WU4 or the Janitor will schedule it.
   Date/Author: 2026-12-06 / agent.
+- Decision: The fenced single-flight primitive (`fenced_lease_*` in the Lua library) is generic. Janitor wrappers are thin. SFS-1047 reuses the helpers with its own record keys and maintenance indexes, and must not copy the policy.
+  Rationale: One policy implementation keeps the reference semantics of `coordination/leases.rs` in a single place.
+  Date/Author: 2026-12-06T19:37Z / agent.
+- Decision: The fencing-token ceiling is 2^53 − 1 (fail closed as `busy`), not `i64::MAX`.
+  Rationale: Lua stores decimal values below 2^53. Refusing at the ceiling never reissues a retired token, which is the reference intent.
+  Date/Author: 2026-12-06T19:37Z / agent.
+- Decision: Acquire and renew return a token only after `ensure_aof_barrier` confirms the write. A failed barrier returns an error, and the holder never receives a token.
+  Rationale: A grant that is lost after a crash could let two holders coexist. The lease then lapses at its TTL, which is safe.
+  Date/Author: 2026-12-06T19:37Z / agent.
+- Decision: Ambiguous outcomes are resolved by the read-only `sfs_janitor_lock_read`, never by re-sending the write. If that read also fails, the original error is returned. Release reports `true` for an expired record with the caller's owner and token, which also covers a naturally lapsed lease. That case is harmless: the record holds no live lease.
+  Rationale: Matches the brief's contract. Re-sending a write could act on a successor's lease.
+  Date/Author: 2026-12-06T19:37Z / agent.
+- Decision: Maintenance-activity index maintenance is a writer contract for SFS-1047, not enforced by the probe. The probe reads only `gc:lock` and two ZSET indexes, each with one `ZRANGEBYSCORE LIMIT 0 1`.
+  Rationale: O(log N) probe cost. `snap:cleanup` and `gc:uploads` are never scanned. The contract is documented in the protocol document (§3.2 G/H) and in the Lua comment.
+  Date/Author: 2026-12-06T19:37Z / agent.
+- Decision: `sfs_execute_feature_cutover` (SFS-1048) must call `maintenance_activity` inside its own script whenever maintain requirements change.
+  Rationale: The check and the policy write must be atomic, as in `apply_locked_volume_protocol_update`.
+  Date/Author: 2026-12-06T19:37Z / agent.
 
 ## Outcomes & Retrospective
 

@@ -59,6 +59,9 @@ use studiofs_meta::redis_engine::lua_library::{
     decode_release_volume_identity_reply, decode_update_s3_reply, release_volume_identity_cmd,
     update_s3_settings_cmd,
 };
+use studiofs_meta::redis_engine::maintenance_probe::{
+    RedisMaintenanceActivity, require_no_maintenance,
+};
 use studiofs_meta::redis_engine::publish::publication_request_fingerprint;
 use studiofs_meta::redis_engine::reconcile::UnknownOutcomeResolution;
 use studiofs_meta::redis_engine::transport::{RedisCommandTransport, RedisTransportFuture};
@@ -81,7 +84,7 @@ use studiofs_meta::shared_metadata::error::{
 };
 use studiofs_meta::shared_metadata::ports::{
     SharedAllocatorPort, SharedCheckpointPort, SharedEventLogPort, SharedFileLockPort,
-    SharedRetainedAuthorityPort, SharedVolumeSettingsPort,
+    SharedJanitorLockPort, SharedRetainedAuthorityPort, SharedVolumeSettingsPort,
 };
 use studiofs_meta::shared_metadata::types::{
     CheckpointPublishRequest, CheckpointPublishResponse, CompatibleCheckpointQuery, EncodedEvent,
@@ -96,6 +99,7 @@ use studiofs_meta::trash::{
 };
 use studiofs_meta::types::{AccessLevel, Ino};
 use studiofs_meta::version::{SHARED_VOLUME_FORMAT, SHARED_WRITE_REQUIREMENT};
+use studiofs_meta::volume_protocol::ProtocolRejection;
 
 /// Same pinned Redis OSS 8.0.3 image used by `tools/redis-test/start-redis-test-server.ps1`.
 const DISPOSABLE_REDIS_IMAGE: &str =
@@ -5327,4 +5331,287 @@ async fn file_lock_prune_is_bounded_and_generation_stays_monotonic() {
         assert_eq!(remaining, 1, "only the live re-acquired record remains");
     })
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1045 WU2: fenced Janitor lock over gc:lock
+// ---------------------------------------------------------------------------
+
+const JANITOR_TTL: Duration = Duration::from_secs(60);
+/// A server-clock score far in the future (year 2096), so the index member is live.
+const FUTURE_SCORE_MS: i64 = 4_000_000_000_000;
+
+async fn acquire_janitor(
+    adapter: &RedisEventLogAdapter,
+    owner: &str,
+    ttl: Duration,
+) -> Option<LeaseToken> {
+    SharedJanitorLockPort::try_acquire_janitor_lock(adapter, VOLUME_ID, owner, ttl, &ctx())
+        .await
+        .expect("Janitor acquire reaches Redis")
+}
+
+async fn renew_janitor(
+    adapter: &RedisEventLogAdapter,
+    lease: &LeaseToken,
+    ttl: Duration,
+) -> Option<LeaseToken> {
+    SharedJanitorLockPort::renew_janitor_lock(adapter, VOLUME_ID, lease, ttl, &ctx())
+        .await
+        .expect("Janitor renew reaches Redis")
+}
+
+async fn release_janitor(adapter: &RedisEventLogAdapter, lease: &LeaseToken) -> bool {
+    SharedJanitorLockPort::release_janitor_lock(adapter, VOLUME_ID, lease, &ctx())
+        .await
+        .expect("Janitor release reaches Redis")
+}
+
+async fn validate_janitor(adapter: &RedisEventLogAdapter, lease: &LeaseToken) -> bool {
+    adapter
+        .validate_janitor_lock(VOLUME_ID, lease, &ctx())
+        .await
+        .expect("Janitor validate reaches Redis")
+}
+
+/// Polls the server-clock view until `lease` is no longer live. The deadline only
+/// bounds the wait; the expiry itself is observed through `sfs_janitor_lock_validate`.
+async fn wait_until_not_live(adapter: &RedisEventLogAdapter, lease: &LeaseToken) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while validate_janitor(adapter, lease).await {
+        assert!(
+            Instant::now() < deadline,
+            "lease {lease:?} stayed live past its TTL"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn janitor_lock_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let (adapter, _) = vol.bound_adapter().await;
+
+    let a = acquire_janitor(&adapter, "janitor-a", JANITOR_TTL)
+        .await
+        .expect("the first owner is granted the lock");
+    assert_eq!(a.fencing_token, 1, "the first grant starts at token 1");
+    assert!(
+        acquire_janitor(&adapter, "janitor-b", JANITOR_TTL)
+            .await
+            .is_none(),
+        "a live lock refuses a second owner"
+    );
+
+    let renewed = renew_janitor(&adapter, &a, JANITOR_TTL)
+        .await
+        .expect("the holder renews its live lease");
+    assert_eq!(renewed.fencing_token, 1, "renewal keeps the token");
+    assert!(
+        renewed.expires_at >= a.expires_at,
+        "renewal extends the expiry"
+    );
+    assert!(validate_janitor(&adapter, &renewed).await);
+
+    assert!(
+        release_janitor(&adapter, &renewed).await,
+        "the holder releases its lease"
+    );
+    assert!(
+        !validate_janitor(&adapter, &renewed).await,
+        "a released lease is not live"
+    );
+
+    // A slow owner whose lease lapses without any release.
+    let slow = acquire_janitor(&adapter, "janitor-slow", Duration::from_millis(300))
+        .await
+        .expect("the slow owner is granted the lock");
+    assert_eq!(
+        slow.fencing_token, 2,
+        "a grant after a released lease advances the token"
+    );
+    wait_until_not_live(&adapter, &slow).await;
+
+    let fresh = acquire_janitor(&adapter, "janitor-fresh", JANITOR_TTL)
+        .await
+        .expect("an expired lease is taken over");
+    assert_eq!(
+        fresh.fencing_token,
+        slow.fencing_token + 1,
+        "takeover advances the fencing token"
+    );
+    assert!(
+        renew_janitor(&adapter, &slow, JANITOR_TTL).await.is_none(),
+        "the expired owner cannot renew"
+    );
+    assert!(
+        !release_janitor(&adapter, &slow).await,
+        "the expired owner cannot release"
+    );
+    assert!(
+        !validate_janitor(&adapter, &slow).await,
+        "a stale token is not live"
+    );
+    assert!(
+        validate_janitor(&adapter, &fresh).await,
+        "the successor is unaffected by the stale owner's release"
+    );
+    assert!(
+        acquire_janitor(&adapter, "janitor-b", JANITOR_TTL)
+            .await
+            .is_none(),
+        "the successor still holds the lock"
+    );
+
+    assert!(release_janitor(&adapter, &fresh).await);
+    // The released record keeps its token, so the next grant advances past it.
+    let next = acquire_janitor(&adapter, "janitor-next", JANITOR_TTL)
+        .await
+        .expect("the lock is free after release");
+    assert_eq!(
+        next.fencing_token,
+        fresh.fencing_token + 1,
+        "the release tombstone keeps the token"
+    );
+    assert!(
+        !validate_janitor(&adapter, &fresh).await,
+        "a released token never matches a later lease"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn janitor_lock_contention_renewal_takeover_and_fencing_on_live_redis() {
+    let Some(server) = DisposableRedisServer::start(
+        "janitor_lock_contention_renewal_takeover_and_fencing_on_live_redis",
+    ) else {
+        return;
+    };
+    run_live(server.url(), janitor_lock_scenario).await;
+}
+
+async fn janitor_lease_replay_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("janitor-replay").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 5).await;
+    let lease = acquire_janitor(&adapter, "janitor-replay", JANITOR_TTL)
+        .await
+        .expect("the lock is granted");
+
+    // Head and replay reads share no lock with the Janitor lease, so they complete while it is held.
+    let target = head(&adapter).await;
+    assert_eq!(target, 5);
+    let pages = replay_pages(&adapter, target, MAX_PAGE_BATCHES, FULL_PAGE_BYTES).await;
+    assert_eq!(replayed_rows(&pages).len(), 5, "every event replays");
+    assert!(
+        validate_janitor(&adapter, &lease).await,
+        "reads leave the lease held"
+    );
+    assert!(release_janitor(&adapter, &lease).await);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn janitor_lease_does_not_block_event_replay_on_live_redis() {
+    let Some(server) =
+        DisposableRedisServer::start("janitor_lease_does_not_block_event_replay_on_live_redis")
+    else {
+        return;
+    };
+    run_live(server.url(), janitor_lease_replay_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1045 WU4: maintenance-activity probe
+// ---------------------------------------------------------------------------
+
+async fn maintenance(adapter: &RedisEventLogAdapter) -> Option<RedisMaintenanceActivity> {
+    adapter
+        .maintenance_activity(VOLUME_ID, &ctx())
+        .await
+        .expect("maintenance probe reads")
+}
+
+async fn maintenance_probe_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let pool = vol.pool.as_ref();
+    let snap_index = vol.keys.snap_cleanup_lease_exp.clone();
+    let upload_index = vol.keys.gc_uploads_lease_exp.clone();
+
+    assert_eq!(maintenance(&adapter).await, None, "an idle volume is idle");
+
+    let lease = acquire_janitor(&adapter, "janitor-maint", JANITOR_TTL)
+        .await
+        .expect("the lock is granted");
+    assert_eq!(
+        maintenance(&adapter).await,
+        Some(RedisMaintenanceActivity::JanitorLease)
+    );
+    assert_eq!(
+        require_no_maintenance(maintenance(&adapter).await),
+        Err(ProtocolRejection::MaintenanceInProgress)
+    );
+    assert!(release_janitor(&adapter, &lease).await);
+    assert_eq!(
+        maintenance(&adapter).await,
+        None,
+        "a released Janitor lease is idle"
+    );
+
+    zset_add(pool, &snap_index, FUTURE_SCORE_MS, "snap-1").await;
+    assert_eq!(
+        maintenance(&adapter).await,
+        Some(RedisMaintenanceActivity::SnapshotCleanupLease)
+    );
+    zset_remove(pool, &snap_index, "snap-1").await;
+    assert_eq!(maintenance(&adapter).await, None);
+
+    zset_add(pool, &upload_index, FUTURE_SCORE_MS, "42").await;
+    assert_eq!(
+        maintenance(&adapter).await,
+        Some(RedisMaintenanceActivity::ObjectDeletionLease)
+    );
+    zset_remove(pool, &upload_index, "42").await;
+    assert_eq!(maintenance(&adapter).await, None);
+
+    // Expired members (score at or before server now) are not maintenance.
+    zset_add(pool, &snap_index, 1, "snap-old").await;
+    zset_add(pool, &upload_index, 1, "43").await;
+    assert_eq!(
+        maintenance(&adapter).await,
+        None,
+        "past-scored leases are expired"
+    );
+
+    // The Janitor reason takes precedence over the index reasons.
+    zset_add(pool, &snap_index, FUTURE_SCORE_MS, "snap-2").await;
+    let lease = acquire_janitor(&adapter, "janitor-maint", JANITOR_TTL)
+        .await
+        .expect("the lock is granted");
+    assert_eq!(
+        maintenance(&adapter).await,
+        Some(RedisMaintenanceActivity::JanitorLease)
+    );
+    assert!(release_janitor(&adapter, &lease).await);
+    assert_eq!(
+        maintenance(&adapter).await,
+        Some(RedisMaintenanceActivity::SnapshotCleanupLease),
+        "the cleanup index remains live after the Janitor releases"
+    );
+    zset_remove(pool, &snap_index, "snap-2").await;
+    zset_remove(pool, &snap_index, "snap-old").await;
+    zset_remove(pool, &upload_index, "43").await;
+    assert_eq!(maintenance(&adapter).await, None);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn maintenance_probe_reports_janitor_and_index_reasons_on_live_redis() {
+    let Some(server) = DisposableRedisServer::start(
+        "maintenance_probe_reports_janitor_and_index_reasons_on_live_redis",
+    ) else {
+        return;
+    };
+    run_live(server.url(), maintenance_probe_scenario).await;
 }

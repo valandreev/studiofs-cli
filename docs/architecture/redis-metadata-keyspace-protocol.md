@@ -123,8 +123,8 @@ Each field maps a component name to `<version>:<sha256_hex_16>:<applied_at_unix_
 | `redis_checkpoint_encodings` | `1` | Chunked multi-format `chk:*` manifests, active index, staging/parts/readers/reap indexes, and blobs |
 | `redis_event_publication_fence` | `1` | SFS-1014 `volume_protocol`, `publication_epoch`, and atomic Lua publication fence |
 | `redis_maintenance_fence` | `1` | SFS-1016 maintenance capability/epoch fence for GC, prune, and snapshot cleanup |
-| `redis_payload_gc` | `1` | Upload ledger (`gc:uploads`), GC candidates (`gc:cand`), deletion fences (`gc:fences`), `watermarks`, `gc:lock`, `gc:sweep`, `gc:reconcile_cur`, `gc:frags` |
-| `redis_snapshot_v2` | `1` | Snapshot catalog, cuts, source floors, O(batch) reachability, jobs, cleanup, mount leases, artifacts/attempts/proofs, policies |
+| `redis_payload_gc` | `1` | Upload ledger (`gc:uploads` and its `gc:uploads:lease_exp` expiry index), GC candidates (`gc:cand`), deletion fences (`gc:fences`), `watermarks`, `gc:lock`, `gc:sweep`, `gc:reconcile_cur`, `gc:frags` |
+| `redis_snapshot_v2` | `1` | Snapshot catalog, cuts, source floors, O(batch) reachability, jobs, cleanup (`snap:cleanup` and its `snap:cleanup:lease_exp` expiry index), mount leases, artifacts/attempts/proofs, policies |
 
 **Fail-closed rules (no silent layout or script upgrades):**
 
@@ -179,7 +179,7 @@ resumability:
 3. **Reclaim snapshot proofs:** Enumerate all `snap_id` from `snap:cat`;
    `UNLINK` `P:{v:<id>}:snap:proofs:<snap_id>` in bounded batches of
    **<= 64 keys**.
-4. **Reclaim all 53 non-`meta` static keys explicitly (no wildcards):**
+4. **Reclaim all 55 non-`meta` static keys explicitly (no wildcards):**
    `UNLINK` the explicit list:
    `format_info`, `settings`, `crypto:keys`, `proto`, `proto:hist`,
    `meta:aof_barrier`, `sess:data`, `sess:exp`, `counters`, `watermarks`,
@@ -190,11 +190,13 @@ resumability:
    `snap:cat`, `snap:cuts`, `snap:src`, `snap:src_floor`, `snap:iref`,
    `snap:refcnt`, `snap:reach:open`, `snap:reach:hist`, `snap:reach:batches`,
    `snap:reach:init`, `snap:jobs`, `snap:jobs:q`, `snap:cleanup`,
-   `snap:cleanup:q`, `snap:mounts`, `snap:mounts:exp`, `snap:art`,
-   `snap:art:att`, `snap:policy`, `snap:policy:slots`,
-   `gc:lock`, `gc:uploads`, `gc:cand`, `gc:fences`, `gc:sweep`,
+   `snap:cleanup:q`, `snap:cleanup:lease_exp`, `snap:mounts`,
+   `snap:mounts:exp`, `snap:art`, `snap:art:att`, `snap:policy`,
+   `snap:policy:slots`,
+   `gc:lock`, `gc:uploads`, `gc:uploads:lease_exp`, `gc:cand`,
+   `gc:fences`, `gc:sweep`,
    `gc:reconcile_cur`, `gc:frags`, `locks`, `locks:exp`
-   *(53 static non-`meta` keys; issued in one `UNLINK` call <= 64 keys).*
+   *(55 static non-`meta` keys; issued in one `UNLINK` call <= 64 keys).*
 5. **Finalize volume removal:** `UNLINK P:{v:<id>}:meta`, then remove `<id>`
    from `P:{global}:vol:names`, `P:{global}:vol:uuids`, `P:{global}:vols`, and
    `P:{global}:vol:init_owner`,
@@ -308,6 +310,7 @@ Payload-data encryption-at-rest remains at the S3 boundary per
 | `P:{v:<id>}:snap:reach:init` | `HASH` | `snapshot_reachability_bootstrap` | `initialized_version`, `initialized_at_ms`, `state` | Reachability initialization marker. |
 | `P:{v:<id>}:snap:jobs` / `snap:jobs:q` | `HASH` / `ZSET` | `snapshot_creation_jobs` | Job state + server-`TIME` lease / score `next_run_ms` | O(log N) next-claimable job selection. |
 | `P:{v:<id>}:snap:cleanup` / `snap:cleanup:q` | `HASH` / `ZSET` | `snapshot_cleanup_leases` | Maintenance-fenced cleanup lease / score `requested_at_ms` | Excluded while any active `snap:mounts` lease exists. |
+| `P:{v:<id>}:snap:cleanup:lease_exp` | `ZSET` | `snapshot_cleanup_leases` (`lease_expires_at`, live rows) | Score: cleanup `lease_expires_at_ms`; Member: `<snapshot_id>` | Maintenance-probe index (SFS-1045 WU4). Read only as `ZRANGEBYSCORE (now +inf LIMIT 0 1` (O(log N)); never scanned. **SFS-1047 writers MUST maintain it atomically in the same script as `snap:cleanup`**: set or refresh the member on every cleanup lease claim or renewal, and `ZREM` it on release, completion, or expiry cleanup. A snapshot is never in `snap:cleanup:lease_exp` unless its `snap:cleanup` lease is live. |
 | `P:{v:<id>}:snap:mounts` / `snap:mounts:exp` | `HASH` / `ZSET` | `snapshot_mount_leases` | Mount lease record / score `expires_at_ms` | Server-`TIME` lease; admits only `ready` unexpired snapshots. |
 | `P:{v:<id>}:snap:art` / `snap:art:att` | `HASH` / `HASH` | `snapshot_artifacts` / `snapshot_artifact_attempts` | Published artifact descriptor / in-flight attempt records | Tracked per `snapshot_id`. |
 | `P:{v:<id>}:snap:proofs:<snap_id>` | `HASH` | `snapshot_artifact_payload_proofs` | `<object_id_dec>:<byte_offset_dec> -> JSON SnapshotPayloadProof` | Written via fenced `FCALL sfs_put_snapshot_proofs` (checking `meta.state == "active"`, `snap:cat`, and live `snap:jobs` lease); reclaimed via `UNLINK` on snapshot delete or volume destroy. |
@@ -317,8 +320,9 @@ Payload-data encryption-at-rest remains at the S3 boundary per
 
 | Key | Type | PG Equivalent | Fields / Value Encoding | Invariants & Notes |
 | --- | --- | --- | --- | --- |
-| `P:{v:<id>}:gc:lock` | `HASH` | `pg_janitor_lock_key` | `owner`, `fencing_token` (monotonic u64), `expires_at_ms` (server `TIME` lease-expiry field, no key `EXPIRE`) | `SharedJanitorLockPort` renewable exclusion (default lease 60 s, renew 15 s). |
+| `P:{v:<id>}:gc:lock` | `HASH` | `pg_janitor_lock_key` | `owner` (1–128 bytes), `fencing_token` (decimal, monotonic, below 2^53), `expires_at_ms` (server `TIME` lease-expiry field, no key `EXPIRE`) | `SharedJanitorLockPort` (SFS-1045 WU2) on the generic fenced single-flight lease: absent → token 1; expired → token + 1 (busy at the maximum); same live owner → extend, keep token. Renew and release need a live `(owner, fencing_token)` match; release writes an expired tombstone that keeps the token; TTL ≤ 24 h. A malformed record refuses and never resets the token. Default lease 60 s, renew 15 s. Read-only `sfs_janitor_lock_validate` and `sfs_janitor_lock_read` (for ambiguous-outcome reconciliation) never write. |
 | `P:{v:<id>}:gc:uploads` | `HASH` | `snapshot_payload_upload_objects` | `<object_id_dec> -> JSON {"state", "reconcile_owner", "lease_expires_at_ms", "reconcile_fence", "updated_at_ms"}` | `delete_pending`/`deleted` are terminal; `sfs_publish_event_batch` rejects references with `PAYLOAD_PUBLICATION_FENCED`. |
+| `P:{v:<id>}:gc:uploads:lease_exp` | `ZSET` | `snapshot_payload_upload_objects` (`reconcile_lease_expires_at`, live `delete_pending` rows) | Score: reconcile `lease_expires_at_ms`; Member: `<object_id_dec>` | Maintenance-probe index (SFS-1045 WU4). Holds only `delete_pending` objects that have a reconcile owner. **SFS-1047 writers MUST maintain it atomically in the same script as `gc:uploads`**: add or refresh the member when a reconcile lease is claimed or renewed, and `ZREM` it when the owner is cleared, the object settles to `deleted`, or the lease is released. Probed with `ZRANGEBYSCORE (now +inf LIMIT 0 1`, never scanned. |
 | `P:{v:<id>}:gc:cand` | `ZSET` | `snapshot_payload_gc_candidates` | Score: `eligible_at_ms`; Member: `<object_id_dec>` | O(log N + K) paged GC candidates (`MAX_JANITOR_ELIGIBILITY_BATCH = 1000`). |
 | `P:{v:<id>}:gc:fences` | `ZSET` | — | Score: `deleted_at_ms`; Member: `<object_id_dec>` | Terminal deletion fences eligible for bounded pruning (`JANITOR_DELETION_FENCE_PRUNE_BATCH_ROWS = 1024`). |
 | `P:{v:<id>}:gc:sweep` | `HASH` | `snapshot_payload_sweep_checkpoints` | `<scope_name> -> JSON JanitorSweepCheckpoint` | Resumable Janitor sweep cursor. |
@@ -664,7 +668,8 @@ Every port method in `crates/studiofs-meta/src/shared_metadata/ports.rs`,
 | `SharedAllocatorPort::reserve_client_slot`, `reserve_allocator_namespaces`, `advance_payload_upload_watermark` | `sfs_reserve_counter`, `sfs_advance_upload_watermark` | 2 keys (`meta`, `counters` or `watermarks`), 3 for `reserve_client_slot` (+ `client:ack`, seeded with `"0:0:0:0"` in the same script); `state == "active"`; atomic `HINCRBY` / monotonic `max(old, new)`. |
 | `SharedVolumeSettingsPort::read_volume_settings`, `compare_and_set_volume_settings`, `update_shared_s3_settings` | `HGETALL settings`, `sfs_cas_volume_settings`, `sfs_update_s3_settings` | `cas`: 6 keys (`meta`, `proto`, `sess:data`, `settings`, `events`, `events:idx`), SFS-1014 fence + `expected_revision` CAS + `SetVolumeSettings` event. `s3`: checks `expected_uuid`, updates `format_info` (plus settings CAS if `trash_days` set). |
 | `SharedRetainedAuthorityPort::list_retained_authority`, `read_retained_authority_receipts` (+ pruners) | `HGETALL trash:auth`, `HMGET trash:auth <receipts...>`, `sfs_prune_receipts`, `sfs_prune_trash_orphans` | Read-only for queries; pruners check `meta.state == "active"` + SFS-1016 maintenance fence and delete `<= 256` receipts (`receipts`, `receipts:ver`) / `<= 1,024` finalized orphans (`trash:auth`). |
-| `SharedJanitorLockPort::try_acquire_janitor_lock`, `renew_janitor_lock`, `release_janitor_lock` | `sfs_janitor_lock_acquire`, `sfs_janitor_lock_renew`, `sfs_janitor_lock_release` | 2 keys (`meta`, `gc:lock`); `state == "active"`; server `TIME`; takeover increments `fencing_token`; renew/release require `(owner, fencing_token)`. |
+| `SharedJanitorLockPort::try_acquire_janitor_lock`, `renew_janitor_lock`, `release_janitor_lock`; inherent `RedisEventLogAdapter::validate_janitor_lock` | `sfs_janitor_lock_acquire`, `sfs_janitor_lock_renew`, `sfs_janitor_lock_release`, `sfs_janitor_lock_validate` (read-only), `sfs_janitor_lock_read` (read-only, reconciliation) | 2 keys (`meta`, `gc:lock`); `state == "active"`; server `TIME`; takeover increments `fencing_token`; renew/release require `(owner, fencing_token)`. Acquire and renew return a token only after `ensure_aof_barrier` (`WAITAOF`) confirms the write. An unknown outcome (transport error or malformed reply) is resolved by `sfs_janitor_lock_read` and never re-sent: acquire → `Some` iff the same owner holds a live lease; renew → `Some` iff live with the same token; release → `true` iff the record is an expired tombstone with the caller's owner and token. |
+| `maintenance_activity` probe (SFS-1045 WU4; read by SFS-1048 cutover): `RedisEventLogAdapter::maintenance_activity`, `require_no_maintenance` | `sfs_maintenance_activity` (read-only; `sfs_execute_feature_cutover` must call the same Lua helper inside its own script when maintain requirements change) | 4 keys (`meta`, `gc:lock`, `snap:cleanup:lease_exp`, `gc:uploads:lease_exp`); `state == "active"`. Returns the first live reason in order: `janitor_lease`, `snapshot_cleanup_lease`, `object_deletion_lease` (mirrors PostgreSQL `apply_locked_volume_protocol_update`). Each index is probed with one `ZRANGEBYSCORE (now +inf LIMIT 0 1`, O(log N); `snap:cleanup` and `gc:uploads` are never scanned. Any reason maps to `ProtocolRejection::MaintenanceInProgress`. |
 | `JanitorRemoteBackend` (`try_acquire`/`release_global_janitor_lock`, `lock_is_held`, `verify_payload_gc_schema`, `validate_protection`, `retire_abandoned_uploads`, `check_eligibility`, `claim_object_deletions`, `settle_object_deletions`, `gc_candidate_page`, `prune_object_deletion_fences`, `load`/`save_sweep_checkpoint`) | Delegates lock to `sfs_janitor_lock_*`; `verify_payload_gc_schema` validates `P:{global}:layout`; `sfs_claim_object_deletions`, `sfs_settle_object_deletions`, `sfs_prune_deletion_fences`, `ZRANGEBYSCORE gc:cand`, `HMGET snap:reach:open`/`hist`, `HGET`/`HSET gc:sweep` | 10 keys (`meta`, `proto`, `gc:lock`, `gc:uploads`, `gc:cand`, `gc:fences`, `snap:cuts`, `snap:reach:open`, `snap:reach:hist`, `watermarks`); SFS-1016 maintenance fence; atomic O(batch) pin check before `delete_pending` + incremented `reconcile_fence`. |
 | `UploadedFragmentLedger` (`begin`/`confirm_fragment_upload*`, `claim`/`finish_uploaded_fragment_reconciliation`, `claim`/`finish_uploaded_object_deletion`, `report_quiescent_payload_upload_watermark`) | `sfs_frag_upload_*`, `sfs_frag_reconcile_*`, `sfs_claim_uploaded_object_deletion`, `sfs_finish_uploaded_object_deletion`, `sfs_advance_upload_watermark` | Keys: `meta`, `proto`, `gc:lock`, `gc:uploads`, `gc:frags`, `gc:reconcile_cur`, `watermarks`; SFS-1016 fence on deletion claims; `delete_pending` never revived. |
 | `SnapshotJobStore`, `SnapshotCleanupStore`, `SnapshotMountStore`, `SnapshotPolicyStore` | `sfs_snap_capture_cut`, `sfs_put_snapshot_proofs`, `sfs_snap_job_*`, `sfs_snap_cleanup_*`, `sfs_snap_mount_*`, `sfs_snap_policy_*` | `sfs_snap_capture_cut` atomically reads `meta.version` and writes `snap:cat`, `snap:cuts`, `snap:src`, `snap:src_floor` in one script. `sfs_put_snapshot_proofs` checks `meta.state == "active"` + `snap:cat` + live `snap:jobs` lease. Cleanup requires SFS-1016 fence + zero active `snap:mounts` leases. |

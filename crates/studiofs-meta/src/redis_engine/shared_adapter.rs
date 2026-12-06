@@ -111,7 +111,7 @@ struct PerVolumeSlotSlot {
 pub struct RedisEventLogAdapter {
     transport: Arc<dyn RedisCommandTransport>,
     prefix: RedisKeyPrefix,
-    profile: SharedBackendProfile,
+    pub(super) profile: SharedBackendProfile,
     diagnostics: Arc<RedisDiagnosticsRecorder>,
     max_reconcile_attempts: usize,
     volume_slots: Mutex<BTreeMap<i64, Arc<PerVolumeSlotSlot>>>,

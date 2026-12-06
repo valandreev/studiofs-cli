@@ -233,6 +233,9 @@ pub struct VolumeKeys {
     pub snap_cleanup: String,
     /// `snap:cleanup:q`, the snapshot cleanup queue.
     pub snap_cleanup_q: String,
+    /// `snap:cleanup:lease_exp`, the live snapshot cleanup lease expiry index
+    /// (maintained by SFS-1047 writers; read by the maintenance probe).
+    pub snap_cleanup_lease_exp: String,
     /// `snap:mounts`, the snapshot mount leases.
     pub snap_mounts: String,
     /// `snap:mounts:exp`, the snapshot mount lease expiry index.
@@ -249,6 +252,9 @@ pub struct VolumeKeys {
     pub gc_lock: String,
     /// `gc:uploads`, the payload upload ledger.
     pub gc_uploads: String,
+    /// `gc:uploads:lease_exp`, the live object reconcile lease expiry index for
+    /// `delete_pending` objects (maintained by SFS-1047 writers).
+    pub gc_uploads_lease_exp: String,
     /// `gc:cand`, the GC candidate queue.
     pub gc_cand: String,
     /// `gc:fences`, the terminal deletion fences eligible for pruning.
@@ -326,6 +332,7 @@ impl VolumeKeys {
             snap_jobs_q: key("snap:jobs:q"),
             snap_cleanup: key("snap:cleanup"),
             snap_cleanup_q: key("snap:cleanup:q"),
+            snap_cleanup_lease_exp: key("snap:cleanup:lease_exp"),
             snap_mounts: key("snap:mounts"),
             snap_mounts_exp: key("snap:mounts:exp"),
             snap_art: key("snap:art"),
@@ -334,6 +341,7 @@ impl VolumeKeys {
             snap_policy_slots: key("snap:policy:slots"),
             gc_lock: key("gc:lock"),
             gc_uploads: key("gc:uploads"),
+            gc_uploads_lease_exp: key("gc:uploads:lease_exp"),
             gc_cand: key("gc:cand"),
             gc_fences: key("gc:fences"),
             gc_sweep: key("gc:sweep"),
@@ -482,6 +490,23 @@ impl VolumeKeys {
     #[must_use]
     pub fn claim_checkpoint_lease_keys(&self) -> [&str; 2] {
         [self.meta.as_str(), self.chk_lease.as_str()]
+    }
+
+    /// `KEYS` for `sfs_janitor_lock_*` (acquire, renew, release, validate, read).
+    #[must_use]
+    pub fn janitor_lock_keys(&self) -> [&str; 2] {
+        [self.meta.as_str(), self.gc_lock.as_str()]
+    }
+
+    /// `KEYS` for `sfs_maintenance_activity`: the Janitor lease and both expiry indexes.
+    #[must_use]
+    pub fn maintenance_activity_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.gc_lock.as_str(),
+            self.snap_cleanup_lease_exp.as_str(),
+            self.gc_uploads_lease_exp.as_str(),
+        ]
     }
 
     /// `KEYS` for releasing the checkpoint publisher lease.
@@ -671,6 +696,7 @@ impl VolumeKeys {
             self.snap_jobs_q.as_str(),
             self.snap_cleanup.as_str(),
             self.snap_cleanup_q.as_str(),
+            self.snap_cleanup_lease_exp.as_str(),
             self.snap_mounts.as_str(),
             self.snap_mounts_exp.as_str(),
             self.snap_art.as_str(),
@@ -679,6 +705,7 @@ impl VolumeKeys {
             self.snap_policy_slots.as_str(),
             self.gc_lock.as_str(),
             self.gc_uploads.as_str(),
+            self.gc_uploads_lease_exp.as_str(),
             self.gc_cand.as_str(),
             self.gc_fences.as_str(),
             self.gc_sweep.as_str(),
@@ -1053,7 +1080,7 @@ mod tests {
     fn operation_keys_are_subset_of_teardown_list_and_hash_tagged() {
         let keys = VolumeKeys::new(&prefix(), 42).unwrap();
         let all = keys.all_volume_keys();
-        assert_eq!(all.len(), 55);
+        assert_eq!(all.len(), 57);
         let mut unique = all.clone();
         unique.sort_unstable();
         unique.dedup();
@@ -1074,6 +1101,8 @@ mod tests {
             .chain(keys.claim_checkpoint_lease_keys())
             .chain(keys.reap_checkpoint_keys())
             .chain(keys.acquire_file_lock_keys())
+            .chain(keys.janitor_lock_keys())
+            .chain(keys.maintenance_activity_keys())
         {
             assert!(all.contains(&key), "{key} must be torn down");
         }
