@@ -172,6 +172,33 @@ local function parse_fields(raw, n, what)
   return out
 end
 
+-- Parses client:ack "<seq>:<first>:<last>:<count>" or "<seq>:<first>:<last>:<count>:<fp16>".
+local function parse_client_ack(raw)
+  local parts = {}
+  for part in string.gmatch(raw .. ':', '([^:]*):') do
+    parts[#parts + 1] = part
+  end
+  if #parts ~= 4 and #parts ~= 5 then
+    bad('malformed client ack')
+  end
+  local nums = {}
+  for i = 1, 4 do
+    local v = uint(parts[i])
+    if v == nil then
+      bad('malformed client ack')
+    end
+    nums[i] = v
+  end
+  local fp = nil
+  if #parts == 5 then
+    if #parts[5] ~= 16 or not string.match(parts[5], '^[0-9a-f]+$') then
+      bad('malformed client ack fingerprint')
+    end
+    fp = parts[5]
+  end
+  return nums, fp
+end
+
 -- ---------------------------------------------------------------------------
 -- Staged hash views: reads are cached, writes are staged until flushed
 -- ---------------------------------------------------------------------------
@@ -699,6 +726,10 @@ local function publish_validate(keys, args)
   local f = take_fence(c)
   local slot = need_uint(take(c), 'caller_client_slot')
   local seq = need_uint(take(c), 'caller_slot_seq')
+  local req_fp = take(c)
+  if #req_fp ~= 16 or not string.match(req_fp, '^[0-9a-f]+$') then
+    bad('request_fingerprint')
+  end
   local client_id = take(c)
   if #client_id == 0 then
     bad('client_id')
@@ -795,8 +826,11 @@ local function publish_validate(keys, args)
   if ack_raw == nil then
     throw('SLOT_RETIRED', slot_field)
   end
-  local prev = parse_fields(ack_raw, 4, 'client ack')
+  local prev, prev_fp = parse_client_ack(ack_raw)
   if seq == prev[1] then
+    if prev_fp ~= nil and prev_fp ~= req_fp then
+      throw('CAS_CONFLICT', 'client_ack', prev[1] + 1, seq)
+    end
     return dup_reply(prev[2], prev[3], prev[4], mv, true), nil
   end
   if seq ~= prev[1] + 1 then
@@ -889,7 +923,7 @@ local function publish_validate(keys, args)
     vset(V.receipts, digest, num(base + 1) .. ':' .. num(last) .. ':' .. num(batch_count))
     table.insert(zops, { 'ZADD', K.receipts_ver, num(last), digest })
   end
-  vset(V.ack, slot_field, num(seq) .. ':' .. num(base + 1) .. ':' .. num(last) .. ':' .. num(batch_count))
+  vset(V.ack, slot_field, num(seq) .. ':' .. num(base + 1) .. ':' .. num(last) .. ':' .. num(batch_count) .. ':' .. req_fp)
   vset(V.meta, 'version', num(last))
   vset(V.meta, 'total_event_payload_bytes', num(meta_total))
 
@@ -1116,7 +1150,7 @@ local function release_ack_validate(keys, args)
   if raw == nil then
     throw('SLOT_RETIRED', slot_field)
   end
-  local ack = parse_fields(raw, 4, 'client ack')
+  local ack = parse_client_ack(raw)
   if ack[1] ~= final_seq then
     throw('CAS_CONFLICT', 'client_ack', final_seq, ack[1])
   end

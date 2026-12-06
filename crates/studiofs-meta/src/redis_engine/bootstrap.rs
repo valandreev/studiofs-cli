@@ -89,8 +89,13 @@ pub async fn validate_layout_and_library(
     ensure_library_loaded(transport, ctx).await
 }
 
-/// Confirms `studiofs_meta_v1` is loaded. `FUNCTION LIST LIBRARYNAME` matches a
-/// glob, so the returned name is compared exactly.
+/// Confirms `studiofs_meta_v1` is loaded AND its actual loaded source code
+/// checksum matches this binary's [`studiofs_meta_v1_checksum`].
+///
+/// `FUNCTION LIST LIBRARYNAME` matches a glob, so the returned name is compared
+/// exactly, and `WITHCODE` fetches the live source currently registered on the
+/// server so an interrupted upgrade or same-name library replacement cannot
+/// silently pass validation.
 async fn ensure_library_loaded(
     transport: &dyn RedisCommandTransport,
     ctx: &RemoteCallContext,
@@ -98,28 +103,44 @@ async fn ensure_library_loaded(
     let mut cmd = redis::cmd("FUNCTION");
     cmd.arg("LIST")
         .arg("LIBRARYNAME")
-        .arg(REDIS_LUA_LIBRARY_NAME);
+        .arg(REDIS_LUA_LIBRARY_NAME)
+        .arg("WITHCODE");
     let Value::Array(libraries) = query(transport, &cmd, OP_VALIDATE, ctx).await? else {
         return Err(integrity(
             OP_VALIDATE,
             "FUNCTION LIST reply is not an array",
         ));
     };
-    if libraries
-        .iter()
-        .any(|library| library_name(library).as_deref() == Some(REDIS_LUA_LIBRARY_NAME))
-    {
-        return Ok(());
+    let Some(entry) = libraries.iter().find(|library| {
+        library_field(library, b"library_name").as_deref()
+            == Some(REDIS_LUA_LIBRARY_NAME.as_bytes())
+    }) else {
+        return Err(SharedMetadataError::RepairRequired {
+            detail: RedactedBackendMessage::new(
+                "studiofs_meta_v1 Redis Function library is not loaded; explicit install required",
+            ),
+        });
+    };
+    let Some(loaded_code) = library_field(entry, b"library_code") else {
+        return Err(integrity(
+            OP_VALIDATE,
+            "FUNCTION LIST WITHCODE reply omitted library_code",
+        ));
+    };
+    let loaded_checksum = sha256_hex_16(&loaded_code);
+    let expected_checksum = studiofs_meta_v1_checksum();
+    if loaded_checksum != expected_checksum {
+        return Err(SharedMetadataError::RepairRequired {
+            detail: RedactedBackendMessage::new(format!(
+                "loaded studiofs_meta_v1 library checksum {loaded_checksum} disagrees with expected {expected_checksum}; explicit install or upgrade required"
+            )),
+        });
     }
-    Err(SharedMetadataError::RepairRequired {
-        detail: RedactedBackendMessage::new(
-            "studiofs_meta_v1 Redis Function library is not loaded; explicit install required",
-        ),
-    })
+    Ok(())
 }
 
-/// Extracts `library_name` from one `FUNCTION LIST` entry (RESP2 array or RESP3 map).
-fn library_name(library: &Value) -> Option<String> {
+/// Extracts a named field from one `FUNCTION LIST` entry (RESP2 array or RESP3 map).
+fn library_field(library: &Value, field_name: &[u8]) -> Option<Vec<u8>> {
     let pairs: Vec<(&Value, &Value)> = match library {
         Value::Map(pairs) => pairs.iter().map(|(name, value)| (name, value)).collect(),
         Value::Array(items) => items
@@ -132,9 +153,8 @@ fn library_name(library: &Value) -> Option<String> {
     };
     pairs
         .into_iter()
-        .find(|(name, _)| bytes_of(name).as_deref() == Some(&b"library_name"[..]))
+        .find(|(name, _)| bytes_of(name).as_deref() == Some(field_name))
         .and_then(|(_, value)| bytes_of(value))
-        .and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
 /// Loads the Redis Function library and records every layout component.
@@ -740,8 +760,15 @@ mod tests {
         Value::Array(items)
     }
 
+    fn library_list_with_code(name: &str, code: &str) -> Value {
+        Value::Array(vec![Value::Map(vec![
+            (bulk("library_name"), bulk(name)),
+            (bulk("library_code"), bulk(code)),
+        ])])
+    }
+
     fn library_list(name: &str) -> Value {
-        Value::Array(vec![Value::Map(vec![(bulk("library_name"), bulk(name))])])
+        library_list_with_code(name, STUDIOFS_META_V1_SOURCE)
     }
 
     fn time_reply(seconds: i64, micros: i64) -> Value {
@@ -780,6 +807,48 @@ mod tests {
         validate_layout_and_library(&transport, &global(), &ctx())
             .await
             .unwrap();
+        let commands = transport.commands();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(
+            commands[1],
+            vec![
+                "FUNCTION",
+                "LIST",
+                "LIBRARYNAME",
+                REDIS_LUA_LIBRARY_NAME,
+                "WITHCODE",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_layout_fails_closed_when_loaded_library_code_differs_from_registry() {
+        let transport = RecordingTransport::new(vec![
+            full_layout_reply(),
+            library_list_with_code(
+                REDIS_LUA_LIBRARY_NAME,
+                "#!lua name=studiofs_meta_v1\n-- tampered",
+            ),
+        ]);
+        let err = validate_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::RepairRequired { .. }));
+    }
+
+    #[tokio::test]
+    async fn validate_layout_fails_closed_when_library_code_field_is_missing() {
+        let transport = RecordingTransport::new(vec![
+            full_layout_reply(),
+            Value::Array(vec![Value::Map(vec![(
+                bulk("library_name"),
+                bulk(REDIS_LUA_LIBRARY_NAME),
+            )])]),
+        ]);
+        let err = validate_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::Integrity { .. }));
     }
 
     #[tokio::test]

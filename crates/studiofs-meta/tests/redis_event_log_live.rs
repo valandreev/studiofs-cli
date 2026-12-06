@@ -1,20 +1,20 @@
 //! Live Redis OSS (>= 8.0.3) tests for the SFS-1043 event-log engine.
 //!
-//! Covers fail-closed layout validation, concurrent multi-client publication,
-//! bounded paged replay with oversize rejection, SFS-1014 fencing and the
-//! co-committed trash, ACL, reachability, and settings effects, prune-floor replay
-//! errors, fault injection at each write stage, and diagnostics.
+//! Covers fail-closed layout and loaded-library checksum validation, concurrent
+//! multi-client publication, bounded paged replay with oversize rejection,
+//! SFS-1014 fencing and co-committed trash/ACL/reachability/settings effects,
+//! prune-floor replay errors, fault injection at each write stage, unresolved
+//! slot-sequence payload binding, and diagnostics.
 //!
-//! Every test is `#[ignore]` and needs `STUDIOFS_TEST_REDIS_URL`; without it the
-//! test prints a skip note and returns. The file named by
-//! `STUDIOFS_TEST_REDIS_ENV_FILE` (relative to the workspace root) is loaded first,
-//! then the workspace `.env`; process variables win over both. URLs, passwords,
-//! and secret values are never printed.
+//! **Isolation rule:** `install_layout_and_library` executes
+//! `FUNCTION LOAD REPLACE`, which is instance-global across Redis. These tests
+//! therefore NEVER connect to `STUDIOFS_TEST_REDIS_URL` or any shared Redis
+//! server. Instead, every test spawns its own disposable `redis:8.0.3` Docker
+//! container on an ephemeral loopback port (`127.0.0.1:0:6379`) with AOF
+//! (`appendonly yes`, `appendfsync always`, `no-appendfsync-on-rewrite no`) and
+//! `maxmemory-policy noeviction`, and removes that container in `Drop`.
 //!
-//! Each test works in its own random `sfs-t1043-<uuid>` prefix. It creates its own
-//! layout, library, and volume, then removes its volume keys (`UNLINK`), global
-//! keys, and durability anchor before any assertion runs. Nothing uses `FLUSHDB`,
-//! `FLUSHALL`, or `KEYS`. Run with:
+//! Run with:
 //! `cargo test -p studiofs-meta --features redis --test redis_event_log_live -- --ignored --nocapture`
 #![cfg(feature = "redis")]
 #![forbid(unsafe_code)]
@@ -22,8 +22,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, resume_unwind};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -39,6 +40,7 @@ use studiofs_meta::redis_engine::bootstrap::{
     unlink_volume_keys,
 };
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
+use studiofs_meta::redis_engine::reconcile::UnknownOutcomeResolution;
 use studiofs_meta::redis_engine::transport::{RedisCommandTransport, RedisTransportFuture};
 use studiofs_meta::redis_engine::wire_bytes::{
     BatchIndexEntry, MAX_CLIENT_ID_BYTES, MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES,
@@ -70,8 +72,9 @@ use studiofs_meta::trash::{
 use studiofs_meta::types::{AccessLevel, Ino};
 use studiofs_meta::version::{SHARED_VOLUME_FORMAT, SHARED_WRITE_REQUIREMENT};
 
-const URL_VAR: &str = "STUDIOFS_TEST_REDIS_URL";
-const ENV_FILE_VAR: &str = "STUDIOFS_TEST_REDIS_ENV_FILE";
+/// Same pinned Redis OSS 8.0.3 image used by `tools/redis-test/start-redis-test-server.ps1`.
+const DISPOSABLE_REDIS_IMAGE: &str =
+    "redis:8.0.3@sha256:be0a135f1955140436b9114da96dd22fbedb874469400b6ef458cc0d42155de0";
 const VOLUME_ID: i64 = 1;
 const TIMESTAMP_MS: i64 = 1_700_000_000_000;
 const FULL_PAGE_BYTES: usize = 64 * 1024;
@@ -86,40 +89,113 @@ const RETAINED_XATTR: &[u8] = b"system.studiofs.retained.v1";
 const RETAINED_DIGEST: [u8; 32] = [7; 32];
 
 // ---------------------------------------------------------------------------
-// Environment and harness
+// Disposable per-test Docker Redis harness (never mutates a shared instance)
 // ---------------------------------------------------------------------------
 
-fn load_env() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let root = studiofs_test_support::workspace_root();
-        if let Some(file) = std::env::var_os(ENV_FILE_VAR) {
-            let path = root.join(file);
-            assert!(
-                path.is_file(),
-                "STUDIOFS_TEST_REDIS_ENV_FILE does not name a file"
-            );
-            dotenvy::from_path(&path).expect("STUDIOFS_TEST_REDIS_ENV_FILE must parse");
-        }
-        let path = root.join(".env");
-        if path.is_file() {
-            let _ = dotenvy::from_path(&path);
-        } else {
-            let _ = dotenvy::dotenv();
-        }
-    });
+struct DisposableRedisServer {
+    container_id: String,
+    url: String,
 }
 
-/// The configured server URL, or a skip note and `None`. The value is never printed.
-fn live_url(test: &str) -> Option<String> {
-    load_env();
-    let url = std::env::var(URL_VAR)
-        .ok()
-        .filter(|value| !value.trim().is_empty());
-    if url.is_none() {
-        eprintln!("{test}: skipped, set {URL_VAR} to run it");
+impl DisposableRedisServer {
+    /// Spawns a fresh, isolated Redis 8.0.3 container on an ephemeral loopback
+    /// port. Returns `None` (printing a skip note) if Docker is unavailable.
+    fn start(test: &str) -> Option<Self> {
+        let probe = Command::new("docker")
+            .args(["info", "--format", "{{.ServerVersion}}"])
+            .output();
+        match probe {
+            Ok(out) if out.status.success() => {}
+            _ => {
+                eprintln!(
+                    "{test}: skipped, Docker daemon is required for disposable Redis 8.0.3 tests"
+                );
+                return None;
+            }
+        }
+
+        let name = format!("sfs-t1043-{}", Uuid::new_v4().simple());
+        let output = Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                &name,
+                "--label",
+                "studiofs.test-server=redis-sfs1043-disposable",
+                "-p",
+                "127.0.0.1:0:6379",
+                DISPOSABLE_REDIS_IMAGE,
+                "redis-server",
+                "--appendonly",
+                "yes",
+                "--appendfsync",
+                "always",
+                "--no-appendfsync-on-rewrite",
+                "no",
+                "--maxmemory-policy",
+                "noeviction",
+                "--save",
+                "",
+            ])
+            .output()
+            .expect("docker run must execute");
+        assert!(
+            output.status.success(),
+            "docker run disposable redis failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let container_id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        assert!(!container_id.is_empty(), "docker run returned empty id");
+
+        let port_out = Command::new("docker")
+            .args(["port", &container_id, "6379/tcp"])
+            .output()
+            .expect("docker port must execute");
+        if !port_out.status.success() {
+            let _ = Command::new("docker")
+                .args(["rm", "-f", &container_id])
+                .output();
+            panic!(
+                "docker port failed: {}",
+                String::from_utf8_lossy(&port_out.stderr)
+            );
+        }
+        let port_line = String::from_utf8_lossy(&port_out.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let host_port = port_line
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or_else(|| {
+                let _ = Command::new("docker")
+                    .args(["rm", "-f", &container_id])
+                    .output();
+                panic!("unexpected docker port output: {port_line:?}");
+            });
+
+        Some(Self {
+            container_id,
+            url: format!("redis://127.0.0.1:{host_port}/0"),
+        })
     }
-    url
+
+    fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+impl Drop for DisposableRedisServer {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", &self.container_id])
+            .output();
+    }
 }
 
 fn ctx() -> RemoteCallContext {
@@ -143,6 +219,9 @@ impl LiveVolume {
         let anchor = format!("{}:durability-anchor", prefix.as_str());
         let config = RedisPoolConfig {
             durability_anchor_key: anchor.clone(),
+            connect_attempts: 15,
+            retry_base_delay: Duration::from_millis(100),
+            retry_max_delay: Duration::from_millis(400),
             ..RedisPoolConfig::default()
         };
         let endpoint = RedisEndpoint::parse(url).expect("configured Redis URL must parse");
@@ -567,13 +646,14 @@ fn parse_stream(value: Value) -> Vec<StreamEntry> {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires live Redis OSS >= 8.0.3 (STUDIOFS_TEST_REDIS_URL)"]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
 async fn layout_validation_fails_closed_before_install_and_passes_after() {
-    let Some(url) = live_url("layout_validation_fails_closed_before_install_and_passes_after")
-    else {
+    let Some(server) = DisposableRedisServer::start(
+        "layout_validation_fails_closed_before_install_and_passes_after",
+    ) else {
         return;
     };
-    run_live(&url, |vol| async move {
+    run_live(server.url(), |vol| async move {
         let adapter = vol.adapter();
         let before = adapter.validate_layout_and_library(&ctx()).await;
         assert!(
@@ -587,6 +667,42 @@ async fn layout_validation_fails_closed_before_install_and_passes_after() {
             .validate_layout_and_library(&ctx())
             .await
             .expect("validation passes after install");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn validate_rejects_tampered_loaded_library_code() {
+    let Some(server) =
+        DisposableRedisServer::start("validate_rejects_tampered_loaded_library_code")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = vol.adapter();
+        install_layout_and_library(vol.pool.as_ref(), &vol.global, &ctx())
+            .await
+            .expect("layout and library install");
+        adapter
+            .validate_layout_and_library(&ctx())
+            .await
+            .expect("validation passes for matching library code");
+
+        // Replace the loaded library under the SAME name without updating
+        // `P:{global}:layout` (simulating an interrupted upgrade or mismatch).
+        let tampered = "#!lua name=studiofs_meta_v1\nredis.register_function('sfs_noop', function() return 'ok' end)\n";
+        let mut load = redis::cmd("FUNCTION");
+        load.arg("LOAD").arg("REPLACE").arg(tampered);
+        RedisPool::execute_durable_write(&vol.pool, &load, &CancellationToken::new())
+            .await
+            .expect("tampered library loads into disposable server");
+
+        let after = adapter.validate_layout_and_library(&ctx()).await;
+        assert!(
+            matches!(&after, Err(SharedMetadataError::RepairRequired { .. })),
+            "validation must verify loaded library code checksum, not only library name; got {after:?}"
+        );
     })
     .await;
 }
@@ -683,14 +799,15 @@ async fn concurrent_clients(vol: Arc<LiveVolume>, clients: usize, batches_per_cl
 }
 
 #[tokio::test]
-#[ignore = "requires live Redis OSS >= 8.0.3 (STUDIOFS_TEST_REDIS_URL)"]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
 async fn concurrent_two_and_three_clients_publish_without_collisions_or_gaps() {
-    let Some(url) = live_url("concurrent_two_and_three_clients_publish_without_collisions_or_gaps")
-    else {
+    let Some(server) = DisposableRedisServer::start(
+        "concurrent_two_and_three_clients_publish_without_collisions_or_gaps",
+    ) else {
         return;
     };
-    run_live(&url, |vol| concurrent_clients(vol, 2, 20)).await;
-    run_live(&url, |vol| concurrent_clients(vol, 3, 20)).await;
+    run_live(server.url(), |vol| concurrent_clients(vol, 2, 20)).await;
+    run_live(server.url(), |vol| concurrent_clients(vol, 3, 20)).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -870,14 +987,14 @@ async fn backlog(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires live Redis OSS >= 8.0.3 (STUDIOFS_TEST_REDIS_URL)"]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
 async fn large_backlog_replays_in_bounded_pages_and_rejects_oversized_batches() {
-    let Some(url) =
-        live_url("large_backlog_replays_in_bounded_pages_and_rejects_oversized_batches")
-    else {
+    let Some(server) = DisposableRedisServer::start(
+        "large_backlog_replays_in_bounded_pages_and_rejects_oversized_batches",
+    ) else {
         return;
     };
-    run_live(&url, backlog).await;
+    run_live(server.url(), backlog).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1552,12 +1669,14 @@ async fn settings_replay_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires live Redis OSS >= 8.0.3 (STUDIOFS_TEST_REDIS_URL)"]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
 async fn settings_event_replay_matches_index_wire_size() {
-    let Some(url) = live_url("settings_event_replay_matches_index_wire_size") else {
+    let Some(server) =
+        DisposableRedisServer::start("settings_event_replay_matches_index_wire_size")
+    else {
         return;
     };
-    run_live(&url, settings_replay_scenario).await;
+    run_live(server.url(), settings_replay_scenario).await;
 }
 
 /// Red regression. A digest-deduplicated publish returns `dup_reply` from
@@ -1600,12 +1719,13 @@ async fn digest_dedup_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires live Redis OSS >= 8.0.3 (STUDIOFS_TEST_REDIS_URL)"]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
 async fn digest_dedup_keeps_slot_sequence_in_sync() {
-    let Some(url) = live_url("digest_dedup_keeps_slot_sequence_in_sync") else {
+    let Some(server) = DisposableRedisServer::start("digest_dedup_keeps_slot_sequence_in_sync")
+    else {
         return;
     };
-    run_live(&url, digest_dedup_scenario).await;
+    run_live(server.url(), digest_dedup_scenario).await;
 }
 
 async fn cocommit(vol: Arc<LiveVolume>) {
@@ -1621,13 +1741,14 @@ async fn cocommit(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires live Redis OSS >= 8.0.3 (STUDIOFS_TEST_REDIS_URL)"]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
 async fn cocommit_sfs1014_fencing_trash_acl_reachability_gc_and_settings() {
-    let Some(url) = live_url("cocommit_sfs1014_fencing_trash_acl_reachability_gc_and_settings")
-    else {
+    let Some(server) = DisposableRedisServer::start(
+        "cocommit_sfs1014_fencing_trash_acl_reachability_gc_and_settings",
+    ) else {
         return;
     };
-    run_live(&url, cocommit).await;
+    run_live(server.url(), cocommit).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1721,14 +1842,14 @@ async fn prune_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires live Redis OSS >= 8.0.3 (STUDIOFS_TEST_REDIS_URL)"]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
 async fn prune_floor_returns_rebootstrap_required_and_missing_entry_returns_replay_gap() {
-    let Some(url) =
-        live_url("prune_floor_returns_rebootstrap_required_and_missing_entry_returns_replay_gap")
-    else {
+    let Some(server) = DisposableRedisServer::start(
+        "prune_floor_returns_rebootstrap_required_and_missing_entry_returns_replay_gap",
+    ) else {
         return;
     };
-    run_live(&url, prune_scenario).await;
+    run_live(server.url(), prune_scenario).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -2005,11 +2126,11 @@ async fn fault_scenario(vol: Arc<LiveVolume>, fault: Fault) {
 }
 
 #[tokio::test]
-#[ignore = "requires live Redis OSS >= 8.0.3 (STUDIOFS_TEST_REDIS_URL)"]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
 async fn fault_injection_at_each_write_stage_produces_no_false_ack_duplicate_or_skip() {
-    let Some(url) =
-        live_url("fault_injection_at_each_write_stage_produces_no_false_ack_duplicate_or_skip")
-    else {
+    let Some(server) = DisposableRedisServer::start(
+        "fault_injection_at_each_write_stage_produces_no_false_ack_duplicate_or_skip",
+    ) else {
         return;
     };
     for fault in [
@@ -2018,8 +2139,126 @@ async fn fault_injection_at_each_write_stage_produces_no_false_ack_duplicate_or_
         Fault::NotDurableAfterCommit,
         Fault::RetireSlotThenFail(0),
     ] {
-        run_live(&url, move |vol| fault_scenario(vol, fault)).await;
+        run_live(server.url(), move |vol| fault_scenario(vol, fault)).await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn unresolved_unknown_outcome_blocks_different_batch_and_server_rejects_payload_mismatch() {
+    let Some(server) = DisposableRedisServer::start(
+        "unresolved_unknown_outcome_blocks_different_batch_and_server_rejects_payload_mismatch",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        vol.create_volume(&VolumeSettings::default()).await;
+        let session = vol.register("fp-owner").await;
+        let client = "fp-client";
+
+        let faulty = Arc::new(FaultInjectingTransport::new(
+            Arc::clone(&vol.pool),
+            vol.keys.clone(),
+        ));
+        faulty.arm(Fault::DropReplyAfterCommit);
+        let adapter = RedisEventLogAdapter::new(
+            Arc::clone(&faulty) as Arc<dyn RedisCommandTransport>,
+            vol.prefix.clone(),
+        )
+        .with_max_reconcile_attempts(0);
+        let slot = adapter
+            .reserve_client_slot(VOLUME_ID, &ctx())
+            .await
+            .expect("slot reserves");
+        adapter
+            .bind_client_slot(VOLUME_ID, slot, 0)
+            .expect("slot binds");
+
+        let req_a = request(
+            client,
+            session.fence(),
+            vec![batch(vec![remove_attr(ino_for(40, 1, 0))])],
+        );
+        let req_b = request(
+            client,
+            session.fence(),
+            vec![batch(vec![remove_attr(ino_for(40, 2, 0))])],
+        );
+
+        // req_a commits on Redis, then reply is dropped (max_reconcile_attempts=0 leaves it unresolved).
+        let err = adapter
+            .publish_event_batch(&req_a, &ctx())
+            .await
+            .expect_err("dropped reply must return Unavailable");
+        assert!(matches!(err, SharedMetadataError::Unavailable { .. }));
+        assert_eq!(head(&adapter).await, 1, "req_a committed on server");
+
+        // 1) Client-side guard: sending a DIFFERENT batch req_b MUST fail closed with CasConflict.
+        let blocked = adapter
+            .publish_event_batch(&req_b, &ctx())
+            .await
+            .expect_err("different batch must be blocked until req_a is reconciled");
+        assert!(matches!(
+            blocked,
+            SharedMetadataError::CasConflict {
+                resource: "client_ack",
+                ..
+            }
+        ));
+
+        // 2) Server-side guard: even a direct slot call reusing (slot, 1) with req_b
+        // MUST be rejected by Lua with CasConflict instead of falsely returning dup.
+        let server_rejected = adapter
+            .publish_event_batch_with_slot(
+                &req_b,
+                RedisBatchIdentity {
+                    client_slot: slot,
+                    slot_seq: 1,
+                },
+                &ctx(),
+            )
+            .await
+            .expect_err("Lua must reject payload mismatch on reused slot_seq");
+        assert!(matches!(
+            server_rejected,
+            SharedMetadataError::CasConflict {
+                resource: "client_ack",
+                ..
+            }
+        ));
+        assert_eq!(head(&adapter).await, 1, "head still 1 after refusals");
+
+        // 3) Reconciling resolves req_a and advances next_slot_seq to 2.
+        let identity = adapter.next_batch_identity(VOLUME_ID).expect("bound slot");
+        assert_eq!(identity.slot_seq, 1);
+        let resolution = adapter
+            .reconcile_unknown_outcome(VOLUME_ID, identity, None, Some(&req_a.fence), &ctx())
+            .await
+            .expect("reconcile succeeds");
+        assert!(matches!(
+            resolution,
+            UnknownOutcomeResolution::CommittedAndDurable {
+                last_batch_version: 1,
+                slot_seq_acked: true,
+                ..
+            }
+        ));
+
+        // 4) Now req_b publishes cleanly at version 2 and BOTH events appear in replay!
+        let resp_b = adapter
+            .publish_event_batch(&req_b, &ctx())
+            .await
+            .expect("req_b commits after reconciliation");
+        assert!(!resp_b.deduplicated);
+        assert_eq!(resp_b.last_batch_version, 2);
+
+        let pages = replay_pages(&adapter, 2, MAX_PAGE_BATCHES, FULL_PAGE_BYTES).await;
+        let rows: Vec<_> = pages.iter().flat_map(|page| page.rows.iter()).collect();
+        assert_eq!(rows.len(), 2, "both req_a and req_b must be present in log");
+        assert_eq!(rows[0].event_payload, req_a.batches[0].events[0].payload);
+        assert_eq!(rows[1].event_payload, req_b.batches[0].events[0].payload);
+    })
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -2106,12 +2345,12 @@ fn two_event_batch(index: usize) -> EncodedEventBatch {
 }
 
 #[tokio::test]
-#[ignore = "requires live Redis OSS >= 8.0.3 (STUDIOFS_TEST_REDIS_URL)"]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
 async fn performance_and_size_diagnostics_recorded_for_19_key_publish_and_replay() {
-    let Some(url) =
-        live_url("performance_and_size_diagnostics_recorded_for_19_key_publish_and_replay")
-    else {
+    let Some(server) = DisposableRedisServer::start(
+        "performance_and_size_diagnostics_recorded_for_19_key_publish_and_replay",
+    ) else {
         return;
     };
-    run_live(&url, diagnostics_scenario).await;
+    run_live(server.url(), diagnostics_scenario).await;
 }

@@ -261,6 +261,10 @@ pub struct LuaPublishRequest {
     pub client_slot: u64,
     /// Sequence number of this publication within `client_slot`.
     pub slot_seq: u64,
+    /// Canonical 16-hex-char SHA-256 fingerprint of the publication payload,
+    /// stored in `client:ack[slot]` so reusing `slot_seq` with different events
+    /// is rejected instead of returning a false duplicate acknowledgement.
+    pub request_fingerprint: String,
     /// Client identity recorded on every event (at most 128 bytes).
     pub client_id: String,
     /// Client-observed timestamp in milliseconds.
@@ -582,6 +586,7 @@ fn encode_publish(request: &LuaPublishRequest) -> ArgList {
     push_fence(&mut args, &request.fence);
     args.number(request.client_slot)
         .number(request.slot_seq)
+        .text(&request.request_fingerprint)
         .text(&request.client_id)
         .number(request.client_timestamp_ms);
     match &request.retained_publication_digest {
@@ -1324,6 +1329,7 @@ mod tests {
             fence: fence(),
             client_slot: 2,
             slot_seq: 9,
+            request_fingerprint: "0123456789abcdef".to_owned(),
             client_id: "c1".to_owned(),
             client_timestamp_ms: 1_000,
             retained_publication_digest: None,
@@ -1425,8 +1431,8 @@ mod tests {
         assert_eq!(&args[..3], ["FCALL", FN_PUBLISH_EVENT_BATCH, "19"]);
         assert_eq!(
             args.len(),
-            3 + 19 + 15 + 6,
-            "keys, 15 header ARGV, 6 batch ARGV"
+            3 + 19 + 16 + 6,
+            "keys, 16 header ARGV, 6 batch ARGV"
         );
         let session_id = fence().session_id.to_string();
         assert_eq!(
@@ -1440,6 +1446,7 @@ mod tests {
                 "5",
                 "2",
                 "9",
+                "0123456789abcdef",
                 "c1",
                 "1000",
                 "",
@@ -1489,7 +1496,7 @@ mod tests {
             &sample_publish(vec![batch]),
         ));
         assert_eq!(
-            &args[3 + 19 + 15..],
+            &args[3 + 19 + 16..],
             [
                 "0",
                 "2",

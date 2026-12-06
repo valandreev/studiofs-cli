@@ -25,15 +25,16 @@ use super::diagnostics::{RedisDiagnosticsRecorder, RedisPublishMetrics};
 use super::keyspace::VolumeKeys;
 use super::publish::{
     AOF_CONFIRM_TTL, RedisBatchIdentity, RedisPublishOutcome, elapsed_us, ensure_aof_barrier,
-    integrity_error, publish_event_batch_once, storage_error,
+    integrity_error, publication_request_fingerprint, publish_event_batch_once, storage_error,
 };
 use super::replay::read_head_state;
 use super::transport::{RedisCommandTransport, map_transport_error};
 
 const OP_RECONCILE: &str = "reconcile_unknown_outcome";
 
-/// Parsed `client:ack` value of one client slot: `<seq>:<first>:<last>:<count>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Parsed `client:ack` value of one client slot: `<seq>:<first>:<last>:<count>`
+/// or `<seq>:<first>:<last>:<count>:<fp16>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientAckRecord {
     /// Highest publication sequence acknowledged for the slot.
     pub last_acked_slot_seq: u64,
@@ -43,20 +44,40 @@ pub struct ClientAckRecord {
     pub last_batch_version: i64,
     /// Number of batches in that acknowledged publication.
     pub batch_count: usize,
+    /// Optional 16-hex-char canonical fingerprint of the acknowledged request.
+    pub request_fingerprint: Option<String>,
 }
 
 impl ClientAckRecord {
-    /// Parses the stored `<seq>:<first>:<last>:<count>` form exactly.
+    /// Parses `<seq>:<first>:<last>:<count>` or `<seq>:<first>:<last>:<count>:<fp16>`.
     ///
-    /// Returns `None` for a missing field, an extra field, a sign, or empty text.
+    /// Returns `None` for a missing field, an extra field, a sign, empty text,
+    /// or a malformed fingerprint.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        let [seq, first, last, count] = split_fields::<4>(value)?;
+        let parts: Vec<&str> = value.split(':').collect();
+        if parts.len() != 4 && parts.len() != 5 {
+            return None;
+        }
+        let request_fingerprint = if parts.len() == 5 {
+            let fp = parts[4];
+            if fp.len() != 16
+                || !fp
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return None;
+            }
+            Some(fp.to_owned())
+        } else {
+            None
+        };
         Some(Self {
-            last_acked_slot_seq: decimal(seq)?,
-            first_batch_version: decimal(first)?,
-            last_batch_version: decimal(last)?,
-            batch_count: decimal(count)?,
+            last_acked_slot_seq: decimal(parts[0])?,
+            first_batch_version: decimal(parts[1])?,
+            last_batch_version: decimal(parts[2])?,
+            batch_count: decimal(parts[3])?,
+            request_fingerprint,
         })
     }
 }
@@ -199,6 +220,33 @@ pub async fn reconcile_unknown_outcome(
     diagnostics: &RedisDiagnosticsRecorder,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<UnknownOutcomeResolution> {
+    reconcile_unknown_outcome_inner(
+        transport,
+        keys,
+        identity,
+        None,
+        retained_digest,
+        session_hint,
+        diagnostics,
+        ctx,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper carries optional request fingerprint alongside reconciliation inputs"
+)]
+pub(crate) async fn reconcile_unknown_outcome_inner(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    identity: RedisBatchIdentity,
+    expected_fingerprint: Option<&str>,
+    retained_digest: Option<[u8; 32]>,
+    session_hint: Option<&PublicationFence>,
+    diagnostics: &RedisDiagnosticsRecorder,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<UnknownOutcomeResolution> {
     ctx.check(OP_RECONCILE)?;
     diagnostics.record_reconcile_attempt();
     let admission = transport
@@ -236,26 +284,36 @@ pub async fn reconcile_unknown_outcome(
         // If `client:ack` has moved past `identity.slot_seq`, its batch range
         // belongs to a later publication; only a matching receipt can identify
         // this publication's range safely.
-        let (first_batch_version, last_batch_version, batch_count) =
-            if ack.last_acked_slot_seq > identity.slot_seq {
-                let Some(record) = receipt else {
-                    return Ok(ambiguous(format!(
-                        "client ack sequence {} advanced past {} without a matching receipt",
-                        ack.last_acked_slot_seq, identity.slot_seq
-                    )));
-                };
-                (
-                    record.first_batch_version,
-                    record.last_batch_version,
-                    record.batch_count,
-                )
-            } else {
-                (
-                    ack.first_batch_version,
-                    ack.last_batch_version,
-                    ack.batch_count,
-                )
+        let (first_batch_version, last_batch_version, batch_count) = if ack.last_acked_slot_seq
+            > identity.slot_seq
+        {
+            let Some(record) = receipt else {
+                return Ok(ambiguous(format!(
+                    "client ack sequence {} advanced past {} without a matching receipt",
+                    ack.last_acked_slot_seq, identity.slot_seq
+                )));
             };
+            (
+                record.first_batch_version,
+                record.last_batch_version,
+                record.batch_count,
+            )
+        } else {
+            if let (Some(expected), Some(stored)) =
+                (expected_fingerprint, ack.request_fingerprint.as_deref())
+                && stored != expected
+            {
+                return Ok(ambiguous(format!(
+                    "client ack fingerprint mismatch at slot {} seq {}: expected {expected}, found {stored}",
+                    identity.client_slot, identity.slot_seq
+                )));
+            }
+            (
+                ack.first_batch_version,
+                ack.last_batch_version,
+                ack.batch_count,
+            )
+        };
         let durable =
             ensure_aof_barrier(transport, keys, session_hint, AOF_CONFIRM_TTL, ctx).await?;
         let head_state = read_head_state(transport, keys, ctx).await?;
@@ -336,10 +394,12 @@ pub async fn publish_event_batch_reconciled(
             return Err(error);
         }
         reconciles += 1;
-        let resolution = reconcile_unknown_outcome(
+        let expected_fp = publication_request_fingerprint(request);
+        let resolution = reconcile_unknown_outcome_inner(
             transport,
             keys,
             identity,
+            Some(&expected_fp),
             request.retained_publication_digest,
             Some(&request.fence),
             diagnostics,
@@ -514,8 +574,21 @@ mod tests {
                 first_batch_version: 4,
                 last_batch_version: 6,
                 batch_count: 2,
+                request_fingerprint: None,
             })
         );
+        assert_eq!(
+            ClientAckRecord::parse("9:4:6:2:0123456789abcdef"),
+            Some(ClientAckRecord {
+                last_acked_slot_seq: 9,
+                first_batch_version: 4,
+                last_batch_version: 6,
+                batch_count: 2,
+                request_fingerprint: Some("0123456789abcdef".to_owned()),
+            })
+        );
+        assert_eq!(ClientAckRecord::parse("9:4:6:2:BADHEX1234567890"), None);
+        assert_eq!(ClientAckRecord::parse("9:4:6:2:short"), None);
         assert_eq!(
             ClientAckRecord::parse("0:0:0:0")
                 .unwrap()
@@ -743,6 +816,31 @@ mod tests {
                 batch_count: 2,
                 ..
             }
+        ));
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn ack_fingerprint_mismatch_at_same_sequence_fails_closed_as_ambiguous() {
+        let transport = ScriptedTransport::new(vec![
+            Step::Reprove(RedisAdmission::ReadWrite),
+            query("HGET", bulk("9:4:6:2:0123456789abcdef")),
+        ]);
+        let resolution = reconcile_unknown_outcome_inner(
+            &transport,
+            &keys(),
+            identity(),
+            Some("fedcba9876543210"),
+            None,
+            Some(&fence()),
+            &RedisDiagnosticsRecorder::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            resolution,
+            UnknownOutcomeResolution::AmbiguousFailClosed { .. }
         ));
         assert_eq!(transport.remaining(), 0);
     }

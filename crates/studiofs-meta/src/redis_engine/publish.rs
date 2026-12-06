@@ -24,6 +24,8 @@ use crate::shared_metadata::types::{
 };
 use crate::trash::{RETAINED_RECEIPT_XATTR, decode_retained_entry};
 
+use sha2::{Digest, Sha256};
+
 use super::diagnostics::{RedisDiagnosticsRecorder, RedisPublishMetrics};
 use super::keyspace::VolumeKeys;
 use super::lua_library::{
@@ -230,6 +232,51 @@ fn lua_batch(batch: &EncodedEventBatch) -> SharedMetadataResult<LuaPublishBatch>
     })
 }
 
+/// Computes the canonical 16-lowercase-hex SHA-256 fingerprint of a publication
+/// request's durable content.
+///
+/// Bound to `(client_slot, slot_seq)` both locally in [`super::RedisEventLogAdapter`]
+/// and server-side in `client:ack` so an unresolved slot sequence can never be
+/// falsely acknowledged for a different batch payload.
+#[must_use]
+pub fn publication_request_fingerprint(request: &PublishEventBatchRequest) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"studiofs-publish-request-v1\0");
+    hasher.update(request.volume_id.to_le_bytes());
+    hasher.update((request.client_id.len() as u64).to_le_bytes());
+    hasher.update(request.client_id.as_bytes());
+    hasher.update((request.batches.len() as u64).to_le_bytes());
+    for batch in &request.batches {
+        hasher.update((batch.events.len() as u64).to_le_bytes());
+        for encoded in &batch.events {
+            hasher.update(u16::from(encoded.event.wire_tag()).to_le_bytes());
+            hasher.update((encoded.payload.len() as u64).to_le_bytes());
+            hasher.update(&encoded.payload);
+        }
+    }
+    match &request.retained_publication_digest {
+        Some(digest) => {
+            hasher.update([1_u8]);
+            hasher.update(digest);
+        }
+        None => hasher.update([0_u8]),
+    }
+    match &request.payload_watermark {
+        Some(wm) => {
+            hasher.update([1_u8]);
+            hasher.update(wm.namespace.to_le_bytes());
+            hasher.update(wm.acked_through.to_le_bytes());
+        }
+        None => hasher.update([0_u8]),
+    }
+    hasher
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// Projects `request` onto the `sfs_publish_event_batch` request.
 ///
 /// # Errors
@@ -275,10 +322,12 @@ pub fn build_lua_publish_request(
         .iter()
         .map(lua_batch)
         .collect::<SharedMetadataResult<Vec<_>>>()?;
+    let request_fingerprint = publication_request_fingerprint(request);
     Ok(LuaPublishRequest {
         fence: request.fence.clone(),
         client_slot: identity.client_slot,
         slot_seq: identity.slot_seq,
+        request_fingerprint,
         client_id: request.client_id.clone(),
         client_timestamp_ms: request.client_timestamp_ms,
         retained_publication_digest: request.retained_publication_digest,

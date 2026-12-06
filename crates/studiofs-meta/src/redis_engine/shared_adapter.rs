@@ -41,11 +41,11 @@ use super::bootstrap::{
 use super::diagnostics::{RedisDiagnosticsRecorder, RedisDiagnosticsSnapshot};
 use super::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use super::publish::{
-    RedisBatchIdentity, RedisPublishOutcome, publish_event_batch_once, release_client_ack,
-    validate_publication_session,
+    RedisBatchIdentity, RedisPublishOutcome, publication_request_fingerprint,
+    publish_event_batch_once, release_client_ack, validate_publication_session,
 };
 use super::reconcile::{
-    UnknownOutcomeResolution, publish_event_batch_reconciled, reconcile_unknown_outcome,
+    UnknownOutcomeResolution, publish_event_batch_reconciled, reconcile_unknown_outcome_inner,
 };
 use super::replay::{read_event_page, read_head_state};
 use super::settings::{
@@ -63,10 +63,37 @@ const REQUIRED_PUBLISH_PRIMITIVES: [SharedBackendPrimitive; 3] = [
     SharedBackendPrimitive::MonotonicPerVolumeVersion,
 ];
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingSlotPublication {
+    slot_seq: u64,
+    fingerprint: String,
+}
+
+#[derive(Debug, Clone)]
 struct VolumeSlotState {
     client_slot: u64,
     next_slot_seq: u64,
+    pending_unknown: Option<PendingSlotPublication>,
+}
+
+/// Returns `true` only when `error` is guaranteed to have executed zero writes
+/// on the server (pre-flight validation or Lua Phase-1 refusal). Any transport,
+/// timeout, cancellation, or malformed-reply error may have left an unknown
+/// outcome and therefore returns `false`.
+const fn is_definite_no_write_error(error: &SharedMetadataError) -> bool {
+    matches!(
+        error,
+        SharedMetadataError::PublicationFenced(_)
+            | SharedMetadataError::EventTooLarge { .. }
+            | SharedMetadataError::CasConflict { .. }
+            | SharedMetadataError::NotFound { .. }
+            | SharedMetadataError::UnsupportedCapability { .. }
+            | SharedMetadataError::InvalidFormatConfig(_)
+            | SharedMetadataError::UpgradeRequired { .. }
+            | SharedMetadataError::ProtocolRejected(_)
+            | SharedMetadataError::PolicyEpochConflict { .. }
+            | SharedMetadataError::CutoverRefused { .. }
+    )
 }
 
 #[derive(Debug, Default)]
@@ -193,6 +220,7 @@ impl RedisEventLogAdapter {
         *guard = Some(VolumeSlotState {
             client_slot,
             next_slot_seq,
+            pending_unknown: None,
         });
         Ok(())
     }
@@ -207,9 +235,28 @@ impl RedisEventLogAdapter {
             .unwrap_or_else(PoisonError::into_inner);
         let slot = slots.get(&volume_id)?;
         let guard = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.map(|state| RedisBatchIdentity {
+        guard.as_ref().map(|state| RedisBatchIdentity {
             client_slot: state.client_slot,
             slot_seq: state.next_slot_seq,
+        })
+    }
+
+    /// Returns the `(slot_seq, request_fingerprint)` of an unresolved
+    /// unknown-outcome publication blocking new distinct batches on `volume_id`,
+    /// if any.
+    #[must_use]
+    pub fn pending_unknown_publication(&self, volume_id: i64) -> Option<(u64, String)> {
+        let slots = self
+            .volume_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let slot = slots.get(&volume_id)?;
+        let guard = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().and_then(|state| {
+            state
+                .pending_unknown
+                .as_ref()
+                .map(|pending| (pending.slot_seq, pending.fingerprint.clone()))
         })
     }
 
@@ -271,6 +318,11 @@ impl RedisEventLogAdapter {
     }
 
     /// Explicitly reconciles an unknown-outcome publication for `identity`.
+    ///
+    /// When `identity` matches an unresolved publication tracked on this
+    /// adapter's bound slot for `volume_id`, this verifies the stored
+    /// fingerprint against the pending request and updates local slot state
+    /// once the server proves commit or non-commit.
     pub async fn reconcile_unknown_outcome(
         &self,
         volume_id: i64,
@@ -280,16 +332,68 @@ impl RedisEventLogAdapter {
         ctx: &RemoteCallContext,
     ) -> SharedMetadataResult<UnknownOutcomeResolution> {
         let keys = self.volume_keys(volume_id)?;
-        reconcile_unknown_outcome(
+        let slot_entry = self.volume_slot(volume_id);
+        let _gate = slot_entry.gate.lock().await;
+        let expected_fp = {
+            let guard = slot_entry
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.as_ref().and_then(|state| {
+                if state.client_slot == identity.client_slot {
+                    state
+                        .pending_unknown
+                        .as_ref()
+                        .filter(|pending| pending.slot_seq == identity.slot_seq)
+                        .map(|pending| pending.fingerprint.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        let resolution = reconcile_unknown_outcome_inner(
             self.transport.as_ref(),
             &keys,
             identity,
+            expected_fp.as_deref(),
             retained_digest,
             session_hint,
             &self.diagnostics,
             ctx,
         )
-        .await
+        .await?;
+        let mut guard = slot_entry
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(state) = guard.as_mut()
+            && state.client_slot == identity.client_slot
+            && state.next_slot_seq == identity.slot_seq
+        {
+            match &resolution {
+                UnknownOutcomeResolution::CommittedAndDurable { slot_seq_acked, .. } => {
+                    state.pending_unknown = None;
+                    if *slot_seq_acked {
+                        state.next_slot_seq =
+                            state.next_slot_seq.checked_add(1).ok_or_else(|| {
+                                SharedMetadataError::Integrity {
+                                    operation: "reconcile_unknown_outcome",
+                                    detail: RedactedBackendMessage::new(
+                                        "slot sequence counter overflow",
+                                    ),
+                                }
+                            })?;
+                    }
+                }
+                UnknownOutcomeResolution::NotCommittedSafeToRepublish {
+                    last_acked_slot_seq,
+                } if last_acked_slot_seq.checked_add(1) == Some(identity.slot_seq) => {
+                    state.pending_unknown = None;
+                }
+                _ => {}
+            }
+        }
+        Ok(resolution)
     }
 
     /// Releases `client:ack[client_slot]` once the caller has confirmed
@@ -315,7 +419,10 @@ impl RedisEventLogAdapter {
         )
         .await?;
         let mut guard = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.is_some_and(|state| state.client_slot == client_slot) {
+        if guard
+            .as_ref()
+            .is_some_and(|state| state.client_slot == client_slot)
+        {
             *guard = None;
         }
         Ok(())
@@ -387,7 +494,7 @@ impl SharedEventLogPort for RedisEventLogAdapter {
                     .state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                *guard
+                guard.clone()
             };
             let state = match current_state {
                 Some(existing) => existing,
@@ -397,21 +504,49 @@ impl SharedEventLogPort for RedisEventLogAdapter {
                     let fresh = VolumeSlotState {
                         client_slot,
                         next_slot_seq: 1,
+                        pending_unknown: None,
                     };
                     let mut guard = slot_entry
                         .state
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    *guard = Some(fresh);
+                    *guard = Some(fresh.clone());
                     fresh
                 }
+            };
+
+            let fingerprint = publication_request_fingerprint(request);
+            let was_already_pending = if let Some(pending) = &state.pending_unknown {
+                if pending.fingerprint != fingerprint {
+                    return Err(SharedMetadataError::CasConflict {
+                        resource: "client_ack",
+                        expected: pending.slot_seq,
+                        found: state.next_slot_seq,
+                    });
+                }
+                true
+            } else {
+                false
             };
 
             let identity = RedisBatchIdentity {
                 client_slot: state.client_slot,
                 slot_seq: state.next_slot_seq,
             };
-            let outcome = publish_event_batch_reconciled(
+            {
+                let mut guard = slot_entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(slot_state) = guard.as_mut() {
+                    slot_state.pending_unknown = Some(PendingSlotPublication {
+                        slot_seq: identity.slot_seq,
+                        fingerprint,
+                    });
+                }
+            }
+
+            let outcome = match publish_event_batch_reconciled(
                 self.transport.as_ref(),
                 &keys,
                 request,
@@ -420,19 +555,38 @@ impl SharedEventLogPort for RedisEventLogAdapter {
                 &self.diagnostics,
                 ctx,
             )
-            .await?;
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if !was_already_pending && is_definite_no_write_error(&error) {
+                        let mut guard = slot_entry
+                            .state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if let Some(slot_state) = guard.as_mut() {
+                            slot_state.pending_unknown = None;
+                        }
+                    }
+                    return Err(error);
+                }
+            };
 
             // Advance `next_slot_seq` only when `client:ack[slot]` moved to
             // `identity.slot_seq`. Receipt-deduplicated replies perform zero
             // writes to `client:ack`, so leaving `next_slot_seq` unchanged keeps
             // the local sequence aligned with the server.
-            if outcome.slot_seq_acked {
-                let next_seq = state.next_slot_seq.checked_add(1).ok_or_else(|| {
+            let next_seq = if outcome.slot_seq_acked {
+                state.next_slot_seq.checked_add(1).ok_or_else(|| {
                     SharedMetadataError::Integrity {
                         operation: "publish_event_batch",
                         detail: RedactedBackendMessage::new("slot sequence counter overflow"),
                     }
-                })?;
+                })?
+            } else {
+                state.next_slot_seq
+            };
+            {
                 let mut guard = slot_entry
                     .state
                     .lock()
@@ -440,6 +594,7 @@ impl SharedEventLogPort for RedisEventLogAdapter {
                 *guard = Some(VolumeSlotState {
                     client_slot: state.client_slot,
                     next_slot_seq: next_seq,
+                    pending_unknown: None,
                 });
             }
             Ok(outcome.response)
@@ -587,5 +742,452 @@ impl SharedRetainedAuthorityPort for RedisEventLogAdapter {
             let keys = self.volume_keys(volume_id)?;
             read_retained_authority_receipts(self.transport.as_ref(), &keys, receipts, ctx).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use redis::Value;
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    use crate::events::{MetaEvent, encode_event};
+    use crate::redis_engine::keyspace::RedisKeyPrefix;
+    use crate::redis_engine::lua_library::{
+        FN_PUBLISH_EVENT_BATCH, FN_RENEW_SESSION, FN_TOUCH_AOF_BARRIER,
+    };
+    use crate::redis_engine::publish::publication_request_fingerprint;
+    use crate::redis_engine::reconcile::UnknownOutcomeResolution;
+    use crate::redis_engine::shared_adapter::RedisEventLogAdapter;
+    use crate::redis_engine::transport::{RedisCommandTransport, RedisTransportFuture};
+    use crate::redis_transport::{DurableWriteOutcome, RedisAdmission, RedisTransportError};
+    use crate::shared_metadata::error::{RedactedBackendMessage, SharedMetadataError};
+    use crate::shared_metadata::ports::SharedEventLogPort;
+    use crate::shared_metadata::types::{
+        EncodedEvent, EncodedEventBatch, PublicationFence, PublishEventBatchRequest,
+        RemoteCallContext,
+    };
+
+    enum Step {
+        Query(&'static str, Result<Value, RedisTransportError>),
+        Fcall(
+            &'static str,
+            Result<(Value, DurableWriteOutcome), RedisTransportError>,
+        ),
+        Reprove(RedisAdmission),
+    }
+
+    struct Scripted {
+        steps: Mutex<VecDeque<Step>>,
+    }
+
+    impl Scripted {
+        fn new(steps: Vec<Step>) -> Arc<Self> {
+            Arc::new(Self {
+                steps: Mutex::new(steps.into()),
+            })
+        }
+
+        fn remaining(&self) -> usize {
+            self.steps.lock().unwrap().len()
+        }
+    }
+
+    fn cmd_text(cmd: &redis::Cmd) -> Vec<String> {
+        cmd.args_iter()
+            .map(|arg| match arg {
+                redis::Arg::Simple(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                redis::Arg::Cursor => "0".to_owned(),
+                _ => "<arg>".to_owned(),
+            })
+            .collect()
+    }
+
+    impl RedisCommandTransport for Scripted {
+        fn admission(&self) -> RedisAdmission {
+            RedisAdmission::ReadWrite
+        }
+
+        fn query_value<'a>(
+            &'a self,
+            cmd: &'a redis::Cmd,
+            _ctx: &'a RemoteCallContext,
+        ) -> RedisTransportFuture<'a, Value> {
+            let args = cmd_text(cmd);
+            let step = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| panic!("unexpected query: {args:?}"));
+            Box::pin(async move {
+                match step {
+                    Step::Query(expected, reply) => {
+                        assert_eq!(args[0], expected);
+                        reply
+                    }
+                    _ => panic!("expected non-query step, got {args:?}"),
+                }
+            })
+        }
+
+        fn execute_fcall_waitaof<'a>(
+            &'a self,
+            cmd: &'a redis::Cmd,
+            _ctx: &'a RemoteCallContext,
+        ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
+            let args = cmd_text(cmd);
+            let step = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| panic!("unexpected fcall: {args:?}"));
+            Box::pin(async move {
+                match step {
+                    Step::Fcall(expected, reply) => {
+                        assert_eq!(args[0], "FCALL");
+                        assert_eq!(args[1], expected);
+                        reply
+                    }
+                    _ => panic!("expected non-fcall step, got {args:?}"),
+                }
+            })
+        }
+
+        fn execute_durable_write<'a>(
+            &'a self,
+            _cmd: &'a redis::Cmd,
+            _ctx: &'a RemoteCallContext,
+        ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
+            Box::pin(async { panic!("unexpected execute_durable_write") })
+        }
+
+        fn execute_waitaof<'a>(
+            &'a self,
+            _ctx: &'a RemoteCallContext,
+        ) -> RedisTransportFuture<'a, DurableWriteOutcome> {
+            Box::pin(async { panic!("unexpected execute_waitaof") })
+        }
+
+        fn reprove_admission<'a>(
+            &'a self,
+            _ctx: &'a RemoteCallContext,
+        ) -> RedisTransportFuture<'a, RedisAdmission> {
+            let step = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected reprove");
+            Box::pin(async move {
+                match step {
+                    Step::Reprove(admission) => Ok(admission),
+                    _ => panic!("expected reprove step"),
+                }
+            })
+        }
+    }
+
+    fn bulk(s: &str) -> Value {
+        Value::BulkString(s.as_bytes().to_vec())
+    }
+
+    fn durable() -> DurableWriteOutcome {
+        DurableWriteOutcome {
+            numlocal: 1,
+            numreplicas: 0,
+        }
+    }
+
+    fn unavailable() -> RedisTransportError {
+        RedisTransportError::Unavailable {
+            endpoint: "redis://test".to_owned(),
+            detail: RedactedBackendMessage::new("connection dropped"),
+        }
+    }
+
+    fn ctx() -> RemoteCallContext {
+        RemoteCallContext::with_timeout(Duration::from_secs(30), CancellationToken::new())
+    }
+
+    fn sample_request(ino: u64) -> PublishEventBatchRequest {
+        let event = MetaEvent::RemoveAttr { ino };
+        let payload = encode_event(&event).expect("encode");
+        let payload_bytes = i64::try_from(payload.len()).expect("len fits i64");
+        PublishEventBatchRequest {
+            volume_id: 1,
+            client_id: "client-a".to_owned(),
+            client_timestamp_ms: 1_700_000_000_000,
+            fence: PublicationFence {
+                expected_format_version: 7,
+                write_requirement: 1,
+                policy_epoch: 0,
+                session_id: Uuid::nil(),
+                session_owner: "owner".to_owned(),
+                session_fencing_token: 1,
+            },
+            batches: vec![EncodedEventBatch {
+                events: vec![EncodedEvent { event, payload }],
+                payload_bytes,
+            }],
+            retained_publication_digest: None,
+            payload_watermark: None,
+        }
+    }
+
+    fn publish_ok(bv: i64) -> Value {
+        Value::Array(vec![
+            bulk("ok"),
+            Value::Int(bv),
+            Value::Int(bv),
+            Value::Int(1),
+            Value::Int(bv),
+            Value::Int(0),
+            Value::Int(20),
+            Value::Int(0),
+            Value::Int(-1),
+            Value::Int(0),
+            Value::Int(120),
+        ])
+    }
+
+    fn head_meta(version: i64) -> Value {
+        Value::Array(vec![
+            bulk("metadata_format_version"),
+            bulk("7"),
+            bulk("version"),
+            bulk(&version.to_string()),
+            bulk("checkpoint_version"),
+            bulk("0"),
+            bulk("checkpoint_publication_state"),
+            bulk("pending"),
+            bulk("event_log_prune_floor"),
+            bulk("0"),
+            bulk("total_event_payload_bytes"),
+            bulk("20"),
+            bulk("checkpoint_total_event_bytes"),
+            bulk("0"),
+            bulk("publication_epoch"),
+            bulk("0"),
+            bulk("write_requirement"),
+            bulk("1"),
+        ])
+    }
+
+    #[tokio::test]
+    async fn unknown_outcome_blocks_different_batch_until_reconciled_then_allows_next() {
+        let req_a = sample_request(101);
+        let req_b = sample_request(202);
+        let fp_a = publication_request_fingerprint(&req_a);
+
+        // 1) req_a fails with Unavailable (max_reconcile_attempts = 0 -> unresolved!).
+        // 2) req_b is blocked immediately with zero RPCs.
+        // 3) reconcile_unknown_outcome confirms req_a committed -> clears pending, advances seq to 2.
+        // 4) req_b then publishes at seq 2 -> bv 2.
+        let transport = Scripted::new(vec![
+            Step::Fcall(FN_PUBLISH_EVENT_BATCH, Err(unavailable())),
+            Step::Reprove(RedisAdmission::ReadWrite),
+            Step::Query("HGET", Ok(bulk(&format!("1:1:1:1:{fp_a}")))),
+            Step::Fcall(
+                FN_RENEW_SESSION,
+                Ok((
+                    Value::Array(vec![
+                        bulk("ok"),
+                        Value::Int(1),
+                        Value::Int(100),
+                        Value::Int(60_100),
+                    ]),
+                    durable(),
+                )),
+            ),
+            Step::Query("HGETALL", Ok(head_meta(1))),
+            Step::Query("HGETALL", Ok(Value::Array(Vec::new()))),
+            Step::Fcall(FN_PUBLISH_EVENT_BATCH, Ok((publish_ok(2), durable()))),
+        ]);
+        let adapter = RedisEventLogAdapter::new(
+            Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
+            RedisKeyPrefix::default_v1(),
+        )
+        .with_max_reconcile_attempts(0);
+        adapter.bind_client_slot(1, 5, 0).unwrap();
+
+        let err = adapter
+            .publish_event_batch(&req_a, &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::Unavailable { .. }));
+        assert_eq!(adapter.pending_unknown_publication(1), Some((1, fp_a)));
+
+        // A different batch MUST be blocked before touching Redis.
+        let blocked = adapter
+            .publish_event_batch(&req_b, &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            blocked,
+            SharedMetadataError::CasConflict {
+                resource: "client_ack",
+                expected: 1,
+                found: 1,
+            }
+        ));
+
+        // Reconciling resolves req_a and advances next_slot_seq to 2.
+        let identity = adapter.next_batch_identity(1).unwrap();
+        assert_eq!(identity.slot_seq, 1);
+        let res = adapter
+            .reconcile_unknown_outcome(1, identity, None, Some(&req_a.fence), &ctx())
+            .await
+            .unwrap();
+        assert!(matches!(
+            res,
+            UnknownOutcomeResolution::CommittedAndDurable {
+                last_batch_version: 1,
+                slot_seq_acked: true,
+                ..
+            }
+        ));
+        assert_eq!(adapter.pending_unknown_publication(1), None);
+        assert_eq!(adapter.next_batch_identity(1).unwrap().slot_seq, 2);
+
+        // Now req_b publishes cleanly as version 2.
+        let resp = adapter.publish_event_batch(&req_b, &ctx()).await.unwrap();
+        assert_eq!(resp.last_batch_version, 2);
+        assert!(!resp.deduplicated);
+        assert_eq!(adapter.next_batch_identity(1).unwrap().slot_seq, 3);
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn unknown_outcome_allows_retrying_identical_batch_and_clears_pending() {
+        let req_a = sample_request(101);
+        let transport = Scripted::new(vec![
+            Step::Fcall(FN_PUBLISH_EVENT_BATCH, Err(unavailable())),
+            // Retry of identical req_a succeeds via server-side dup + AOF barrier.
+            Step::Fcall(
+                FN_PUBLISH_EVENT_BATCH,
+                Ok((
+                    Value::Array(vec![
+                        bulk("dup"),
+                        Value::Int(1),
+                        Value::Int(1),
+                        Value::Int(1),
+                        Value::Int(1),
+                        Value::Int(0),
+                        Value::Int(20),
+                        Value::Int(0),
+                        Value::Int(-1),
+                        Value::Int(1),
+                    ]),
+                    durable(),
+                )),
+            ),
+            Step::Fcall(
+                FN_RENEW_SESSION,
+                Ok((
+                    Value::Array(vec![
+                        bulk("ok"),
+                        Value::Int(1),
+                        Value::Int(100),
+                        Value::Int(60_100),
+                    ]),
+                    durable(),
+                )),
+            ),
+        ]);
+        let adapter = RedisEventLogAdapter::new(
+            Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
+            RedisKeyPrefix::default_v1(),
+        )
+        .with_max_reconcile_attempts(0);
+        adapter.bind_client_slot(1, 5, 0).unwrap();
+
+        assert!(matches!(
+            adapter.publish_event_batch(&req_a, &ctx()).await,
+            Err(SharedMetadataError::Unavailable { .. })
+        ));
+        let resp = adapter.publish_event_batch(&req_a, &ctx()).await.unwrap();
+        assert!(resp.deduplicated);
+        assert_eq!(adapter.pending_unknown_publication(1), None);
+        assert_eq!(adapter.next_batch_identity(1).unwrap().slot_seq, 2);
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn definite_phase1_refusal_does_not_wedge_subsequent_different_batch() {
+        let req_a = sample_request(101);
+        let req_b = sample_request(202);
+        let transport = Scripted::new(vec![
+            Step::Fcall(
+                FN_PUBLISH_EVENT_BATCH,
+                Ok((
+                    Value::Array(vec![bulk("err"), bulk("SESSION_FENCE_LOST")]),
+                    durable(),
+                )),
+            ),
+            Step::Fcall(FN_PUBLISH_EVENT_BATCH, Ok((publish_ok(1), durable()))),
+        ]);
+        let adapter = RedisEventLogAdapter::new(
+            Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
+            RedisKeyPrefix::default_v1(),
+        );
+        adapter.bind_client_slot(1, 5, 0).unwrap();
+
+        assert!(matches!(
+            adapter.publish_event_batch(&req_a, &ctx()).await,
+            Err(SharedMetadataError::PublicationFenced(_))
+        ));
+        assert_eq!(adapter.pending_unknown_publication(1), None);
+
+        let resp = adapter.publish_event_batch(&req_b, &ctx()).await.unwrap();
+        assert_eq!(resp.last_batch_version, 1);
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn reconcile_not_committed_clears_pending_without_advancing_sequence() {
+        let req_a = sample_request(101);
+        let req_b = sample_request(202);
+        let transport = Scripted::new(vec![
+            Step::Fcall(FN_PUBLISH_EVENT_BATCH, Err(unavailable())),
+            Step::Reprove(RedisAdmission::ReadWrite),
+            Step::Query("HGET", Ok(bulk("0:0:0:0"))),
+            Step::Fcall(FN_PUBLISH_EVENT_BATCH, Ok((publish_ok(1), durable()))),
+        ]);
+        let adapter = RedisEventLogAdapter::new(
+            Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
+            RedisKeyPrefix::default_v1(),
+        )
+        .with_max_reconcile_attempts(0);
+        adapter.bind_client_slot(1, 5, 0).unwrap();
+
+        assert!(matches!(
+            adapter.publish_event_batch(&req_a, &ctx()).await,
+            Err(SharedMetadataError::Unavailable { .. })
+        ));
+        let identity = adapter.next_batch_identity(1).unwrap();
+        let res = adapter
+            .reconcile_unknown_outcome(1, identity, None, Some(&req_a.fence), &ctx())
+            .await
+            .unwrap();
+        assert!(matches!(
+            res,
+            UnknownOutcomeResolution::NotCommittedSafeToRepublish {
+                last_acked_slot_seq: 0
+            }
+        ));
+        assert_eq!(adapter.pending_unknown_publication(1), None);
+        assert_eq!(adapter.next_batch_identity(1).unwrap().slot_seq, 1);
+
+        // Server proved seq 1 did not commit, so req_b can safely use seq 1.
+        let resp = adapter.publish_event_batch(&req_b, &ctx()).await.unwrap();
+        assert_eq!(resp.last_batch_version, 1);
+        assert_eq!(transport.remaining(), 0);
+        let _ = FN_TOUCH_AOF_BARRIER;
     }
 }
