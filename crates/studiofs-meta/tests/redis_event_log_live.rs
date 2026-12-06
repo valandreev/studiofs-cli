@@ -45,7 +45,8 @@ use studiofs_meta::redis_engine::bootstrap::{
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::{
     FN_ACTIVATE_VOLUME, FN_PUBLISH_EVENT_BATCH, FN_STAGE_VOLUME_INIT, LuaS3UpdateReply,
-    LuaS3UpdateRequest, decode_activate_volume_reply, decode_publish_reply, decode_update_s3_reply,
+    LuaS3UpdateRequest, decode_activate_volume_reply, decode_publish_reply,
+    decode_release_volume_identity_reply, decode_update_s3_reply, release_volume_identity_cmd,
     update_s3_settings_cmd,
 };
 use studiofs_meta::redis_engine::publish::publication_request_fingerprint;
@@ -3223,6 +3224,9 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
         );
 
         // Explicit recovery fences the staged token and releases the identity.
+        let stale_owner = hget(pool, &vol.global.vol_init_owner, &VOLUME_ID.to_string())
+            .await
+            .expect("reservation records its owner token");
         let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
             .await
             .expect("recovery resolves the wedged attempt");
@@ -3251,6 +3255,29 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
             .expect("recovery on active volume");
         assert!(matches!(again, VolumeInitRecovery::Active(_)));
         assert!(hexists(pool, &vol.global.vol_names, "t1043-stage-unknown").await);
+
+        // A delayed or repeated release from the recovered attempt must not
+        // remove the newer reservation.
+        let stale_release = release_volume_identity_cmd(
+            vol.global.volume_identity_keys(),
+            VOLUME_ID,
+            "t1043-stage-unknown",
+            &vol.uuid,
+            &stale_owner,
+        );
+        let (reply, _) = pool
+            .execute_fcall_waitaof(&stale_release, &CancellationToken::new())
+            .await
+            .expect("stale release executes");
+        assert!(
+            decode_release_volume_identity_reply(reply).is_err(),
+            "stale owner release must be refused"
+        );
+        assert!(hexists(pool, &vol.global.vol_names, "t1043-stage-unknown").await);
+        assert!(hexists(pool, &vol.global.vol_uuids, &vol.uuid).await);
+        let mut member = redis::cmd("SISMEMBER");
+        member.arg(&vol.global.vols).arg(VOLUME_ID);
+        assert_eq!(query::<i64>(pool, &member).await, 1);
     })
     .await;
 }

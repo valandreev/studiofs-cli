@@ -196,7 +196,8 @@ resumability:
    `gc:reconcile_cur`, `gc:frags`, `locks`, `locks:exp`
    *(53 static non-`meta` keys; issued in one `UNLINK` call <= 64 keys).*
 5. **Finalize volume removal:** `UNLINK P:{v:<id>}:meta`, then remove `<id>`
-   from `P:{global}:vol:names`, `P:{global}:vol:uuids`, and `P:{global}:vols`,
+   from `P:{global}:vol:names`, `P:{global}:vol:uuids`, `P:{global}:vols`, and
+   `P:{global}:vol:init_owner`,
    followed by `WAITAOF 1 0 <timeout_ms>`.
 
 ---
@@ -220,6 +221,7 @@ and `ino` values are always handled as opaque decimal strings inside Lua
 | `P:{global}:vol:names` | `HASH` | `<vol_name> -> "<vol_id>"` | Unique volume name constraint. |
 | `P:{global}:vol:uuids` | `HASH` | `<vol_uuid_str> -> "<vol_id>"` | Unique volume UUID constraint. |
 | `P:{global}:vols` | `SET` | Members: `"<vol_id>"` | Authoritative volume membership set. |
+| `P:{global}:vol:init_owner` | `HASH` | `<vol_id> -> "<init_token>"` | Owner of the identity reservation; `sfs_release_volume_identity` removes the reservation only for the matching token. |
 
 ### 3.2 Volume-scoped keys (`P:{v:<id>}:*`)
 

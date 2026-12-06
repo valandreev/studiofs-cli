@@ -108,6 +108,9 @@ pub struct GlobalKeys {
     pub vol_uuids: String,
     /// `P:{global}:vols`, the authoritative volume membership set.
     pub vols: String,
+    /// `P:{global}:vol:init_owner`, `<vol_id> -> <init token>` of the attempt
+    /// owning the identity reservation.
+    pub vol_init_owner: String,
 }
 
 impl GlobalKeys {
@@ -122,6 +125,7 @@ impl GlobalKeys {
             vol_names: key("vol:names"),
             vol_uuids: key("vol:uuids"),
             vols: key("vols"),
+            vol_init_owner: key("vol:init_owner"),
         }
     }
 
@@ -133,11 +137,12 @@ impl GlobalKeys {
 
     /// `KEYS` for `sfs_reserve_volume_identity` and `sfs_release_volume_identity`.
     #[must_use]
-    pub fn volume_identity_keys(&self) -> [&str; 3] {
+    pub fn volume_identity_keys(&self) -> [&str; 4] {
         [
             self.vol_names.as_str(),
             self.vol_uuids.as_str(),
             self.vols.as_str(),
+            self.vol_init_owner.as_str(),
         ]
     }
 }
@@ -786,6 +791,7 @@ mod tests {
         assert_eq!(keys.vol_names, "sfs:v1:{global}:vol:names");
         assert_eq!(keys.vol_uuids, "sfs:v1:{global}:vol:uuids");
         assert_eq!(keys.vols, "sfs:v1:{global}:vols");
+        assert_eq!(keys.vol_init_owner, "sfs:v1:{global}:vol:init_owner");
     }
 
     #[test]

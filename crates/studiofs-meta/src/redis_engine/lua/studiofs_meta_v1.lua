@@ -1516,22 +1516,27 @@ local function prune_validate(keys, args)
 end
 
 -- ---------------------------------------------------------------------------
--- Global volume identity reservation & rollback (3 {global} KEYS)
+-- Global volume identity reservation & rollback (4 {global} KEYS:
+-- vol:names, vol:uuids, vols, vol:init_owner). The reserving attempt's
+-- init token is recorded in vol:init_owner; release requires it, so a delayed
+-- or repeated release can never remove a newer attempt's reservation.
 -- ---------------------------------------------------------------------------
 
 local function reserve_volume_identity_validate(keys, args)
-  need_keys(keys, 3)
+  need_keys(keys, 4)
   local c = cursor(args)
   local vol_id = need_uint(take(c), 'volume_id')
   local name = take(c)
   local uuid = take(c)
+  local owner = take(c)
   finish(c)
-  if vol_id < 1 or name == '' or uuid == '' then
+  if vol_id < 1 or name == '' or uuid == '' or owner == '' then
     bad('volume identity arguments')
   end
   expect_type('vol:names', keys[1], 'hash')
   expect_type('vol:uuids', keys[2], 'hash')
   expect_type('vols', keys[3], 'set')
+  expect_type('vol:init_owner', keys[4], 'hash')
   local id_str = num(vol_id)
   if redis.call('SISMEMBER', keys[3], id_str) == 1 then
     throw('VOLUME_ALREADY_EXISTS', 'id')
@@ -1546,24 +1551,30 @@ local function reserve_volume_identity_validate(keys, args)
     redis.call('HSET', keys[1], name, id_str)
     redis.call('HSET', keys[2], uuid, id_str)
     redis.call('SADD', keys[3], id_str)
+    redis.call('HSET', keys[4], id_str, owner)
     return { 'ok' }
   end
 end
 
 local function release_volume_identity_validate(keys, args)
-  need_keys(keys, 3)
+  need_keys(keys, 4)
   local c = cursor(args)
   local vol_id = need_uint(take(c), 'volume_id')
   local name = take(c)
   local uuid = take(c)
+  local owner = take(c)
   finish(c)
-  if vol_id < 1 or name == '' or uuid == '' then
+  if vol_id < 1 or name == '' or uuid == '' or owner == '' then
     bad('volume identity arguments')
   end
   expect_type('vol:names', keys[1], 'hash')
   expect_type('vol:uuids', keys[2], 'hash')
   expect_type('vols', keys[3], 'set')
+  expect_type('vol:init_owner', keys[4], 'hash')
   local id_str = num(vol_id)
+  if redis.call('HGET', keys[4], id_str) ~= owner then
+    throw('VOLUME_INIT_ABORTED')
+  end
   local del_name = (redis.call('HGET', keys[1], name) == id_str)
   local del_uuid = (redis.call('HGET', keys[2], uuid) == id_str)
   return nil, function()
@@ -1574,6 +1585,7 @@ local function release_volume_identity_validate(keys, args)
       redis.call('HDEL', keys[2], uuid)
     end
     redis.call('SREM', keys[3], id_str)
+    redis.call('HDEL', keys[4], id_str)
     return { 'ok' }
   end
 end

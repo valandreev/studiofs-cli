@@ -378,6 +378,7 @@ async fn release_global_identity(
     globals: &GlobalKeys,
     volume_id: i64,
     format_info: &FormatInfo,
+    owner: &str,
     ctx: &RemoteCallContext,
 ) {
     let release_cmd = release_volume_identity_cmd(
@@ -385,6 +386,7 @@ async fn release_global_identity(
         volume_id,
         &format_info.name,
         &format_info.uuid,
+        owner,
     );
     if let Ok(reply) = execute_fcall(transport, &release_cmd, OP_INIT_VOLUME, ctx).await {
         let _ = decode_release_volume_identity_reply(reply);
@@ -456,11 +458,14 @@ pub async fn initialize_volume(
     // An unknown outcome is never resumed here: only the call that saw the
     // reservation succeed may stage under it, so no competing attempt can
     // activate after this call releases it. `recover_volume_init` resolves it.
+    // One token per attempt: it owns the `{global}` reservation and the staging.
+    let init_token = Uuid::new_v4().to_string();
     let reserve_cmd = reserve_volume_identity_cmd(
         globals.volume_identity_keys(),
         volume_id,
         &format_info.name,
         &format_info.uuid,
+        &init_token,
     );
     match execute_fcall(transport, &reserve_cmd, OP_INIT_VOLUME, ctx)
         .await
@@ -473,7 +478,6 @@ pub async fn initialize_volume(
         Err(error) => return Err(error),
     }
 
-    let init_token = Uuid::new_v4().to_string();
     let stage_cmd = stage_volume_init_cmd(
         keys.volume_init_keys(),
         &LuaStageVolumeInit {
@@ -496,7 +500,15 @@ pub async fn initialize_volume(
             {
                 Ok(InitResolution::Active) => return Ok(keys),
                 Ok(InitResolution::Aborted) => {
-                    release_global_identity(transport, &globals, volume_id, format_info, ctx).await;
+                    release_global_identity(
+                        transport,
+                        &globals,
+                        volume_id,
+                        format_info,
+                        &init_token,
+                        ctx,
+                    )
+                    .await;
                     return Err(error);
                 }
                 Ok(InitResolution::Unstaged) | Err(_) => {
@@ -505,7 +517,15 @@ pub async fn initialize_volume(
             }
         }
         Err(error) => {
-            release_global_identity(transport, &globals, volume_id, format_info, ctx).await;
+            release_global_identity(
+                transport,
+                &globals,
+                volume_id,
+                format_info,
+                &init_token,
+                ctx,
+            )
+            .await;
             return Err(error);
         }
     };
@@ -544,7 +564,15 @@ pub async fn initialize_volume(
                 return Ok(keys);
             }
             Ok(LuaAbortVolumeInitReply::Aborted) => {
-                release_global_identity(transport, &globals, volume_id, format_info, ctx).await;
+                release_global_identity(
+                    transport,
+                    &globals,
+                    volume_id,
+                    format_info,
+                    &init_token,
+                    ctx,
+                )
+                .await;
                 return Err(error);
             }
             Err(_) => {
@@ -642,10 +670,11 @@ pub enum VolumeInitRecovery {
 /// Resolves an initialization that [`initialize_volume`] left unknown (its
 /// [`SharedMetadataError::RepairRequired`]), so the identity is not wedged.
 ///
-/// **Explicit admin path.** Precondition: the original `initialize_volume` call
-/// has returned (or its process exited). While the identity stays reserved no
-/// other initializer can start, so the staged `settings.init_token` belongs to
-/// that attempt. A committed activation is reported as `Active`; a staged token
+/// **Explicit admin path.** Precondition: no `initialize_volume` for this
+/// volume is in progress, and no new one starts until this call returns
+/// successfully (rerun it after an unknown outcome). The reservation owner is
+/// read from `P:{global}:vol:init_owner`, and release is conditional on that
+/// owner, so a delayed or repeated release never removes a newer reservation. A committed activation is reported as `Active`; a staged token
 /// is atomically aborted (fencing any delayed activation); an empty `{v:<id>}`
 /// slot proves no activation can occur. In the last two cases the `{global}`
 /// reservation is released. Idempotent: if a delayed stage lands afterwards and
@@ -664,27 +693,42 @@ pub async fn recover_volume_init(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<VolumeInitRecovery> {
     let keys = VolumeKeys::new(prefix, volume_id)?;
-    let mut staged = redis::cmd("HGET");
-    staged.arg(&keys.settings).arg("init_token");
-    // No staged token: a fresh one never matches, so abort only reports active
+    let globals = GlobalKeys::new(prefix);
+    let hget_text = |key: &str, field: String| {
+        let mut cmd = redis::cmd("HGET");
+        cmd.arg(key).arg(field);
+        async move {
+            Ok::<_, SharedMetadataError>(
+                bytes_of(&query(transport, &cmd, OP_INIT_VOLUME, ctx).await?)
+                    .map(|raw| String::from_utf8_lossy(&raw).into_owned()),
+            )
+        }
+    };
+    let owner = hget_text(&globals.vol_init_owner, volume_id.to_string()).await?;
+    let staged = hget_text(&keys.settings, "init_token".to_owned()).await?;
+    // A staged token from an older attempt (its stage landed late) is fenced too;
+    // with neither token a fresh one never matches, so abort only reports active
     // or falls through to the empty-slot probe.
-    let init_token = bytes_of(&query(transport, &staged, OP_INIT_VOLUME, ctx).await?).map_or_else(
-        || Uuid::new_v4().to_string(),
-        |raw| String::from_utf8_lossy(&raw).into_owned(),
-    );
-    match resolve_volume_init(transport, &keys, volume_id, format_info, &init_token, ctx).await? {
+    let abort_token = staged
+        .or_else(|| owner.clone())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    match resolve_volume_init(transport, &keys, volume_id, format_info, &abort_token, ctx).await? {
         InitResolution::Active => Ok(VolumeInitRecovery::Active(Box::new(keys))),
         InitResolution::Aborted | InitResolution::Unstaged => {
-            let globals = GlobalKeys::new(prefix);
-            let release_cmd = release_volume_identity_cmd(
-                globals.volume_identity_keys(),
-                volume_id,
-                &format_info.name,
-                &format_info.uuid,
-            );
-            decode_release_volume_identity_reply(
-                execute_fcall(transport, &release_cmd, OP_INIT_VOLUME, ctx).await?,
-            )?;
+            // Release only the reservation read above: a delayed or repeated
+            // release cannot remove a newer attempt's reservation.
+            if let Some(owner) = owner {
+                let release_cmd = release_volume_identity_cmd(
+                    globals.volume_identity_keys(),
+                    volume_id,
+                    &format_info.name,
+                    &format_info.uuid,
+                    &owner,
+                );
+                decode_release_volume_identity_reply(
+                    execute_fcall(transport, &release_cmd, OP_INIT_VOLUME, ctx).await?,
+                )?;
+            }
             Ok(VolumeInitRecovery::RolledBack)
         }
     }
@@ -1616,6 +1660,12 @@ mod tests {
             "abort must fence this attempt's token"
         );
         assert_eq!(commands[4][1], "sfs_release_volume_identity");
+        assert_eq!(
+            commands[1].last(),
+            Some(&commands[2][6]),
+            "reservation owner is the attempt's init token"
+        );
+        assert_eq!(commands[4].last(), Some(&commands[2][6]));
     }
 
     #[tokio::test]
@@ -1650,8 +1700,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recover_volume_init_aborts_staged_token_and_releases_identity() {
+    async fn recover_volume_init_aborts_staged_token_and_releases_only_owned_reservation() {
         let transport = RecordingTransport::new(vec![
+            bulk("owner-attempt"),               // HGET vol:init_owner 7
             bulk("staged-attempt"),              // HGET settings init_token
             Value::Array(vec![bulk("aborted")]), // sfs_abort_volume_init
             Value::Array(vec![bulk("ok")]),      // sfs_release_volume_identity
@@ -1659,33 +1710,65 @@ mod tests {
         let outcome = recover_volume_7(&transport).await.unwrap();
         assert!(matches!(outcome, VolumeInitRecovery::RolledBack));
         let commands = transport.commands();
-        assert_eq!(commands[1][6], "staged-attempt");
-        assert_eq!(commands[2][1], "sfs_release_volume_identity");
+        assert_eq!(
+            commands[2][6], "staged-attempt",
+            "abort fences the staged token"
+        );
+        assert_eq!(commands[3][1], "sfs_release_volume_identity");
+        assert_eq!(
+            commands[3].last().map(String::as_str),
+            Some("owner-attempt"),
+            "release is conditional on the owner read from {{global}}"
+        );
     }
 
     #[tokio::test]
-    async fn recover_volume_init_releases_identity_for_empty_slot() {
+    async fn recover_volume_init_releases_owned_identity_for_empty_slot() {
         let transport = RecordingTransport::new(vec![
+            bulk("owner-attempt"),          // HGET vol:init_owner 7
             Value::Nil,                     // HGET settings init_token
-            init_aborted(),                 // sfs_abort_volume_init (fresh token)
+            init_aborted(),                 // sfs_abort_volume_init (owner token not staged)
             Value::Int(0),                  // EXISTS meta format_info settings
             Value::Array(vec![bulk("ok")]), // sfs_release_volume_identity
         ]);
         let outcome = recover_volume_7(&transport).await.unwrap();
         assert!(matches!(outcome, VolumeInitRecovery::RolledBack));
-        assert_eq!(transport.commands()[3][1], "sfs_release_volume_identity");
+        let commands = transport.commands();
+        assert_eq!(commands[2][6], "owner-attempt");
+        assert_eq!(
+            commands[4].last().map(String::as_str),
+            Some("owner-attempt")
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_volume_init_without_owner_never_releases() {
+        let transport = RecordingTransport::new(vec![
+            Value::Nil,     // HGET vol:init_owner 7
+            Value::Nil,     // HGET settings init_token
+            init_aborted(), // sfs_abort_volume_init (fresh token)
+            Value::Int(0),  // EXISTS
+        ]);
+        let outcome = recover_volume_7(&transport).await.unwrap();
+        assert!(matches!(outcome, VolumeInitRecovery::RolledBack));
+        assert_eq!(
+            transport.commands().len(),
+            4,
+            "nothing owned, nothing released"
+        );
     }
 
     #[tokio::test]
     async fn recover_volume_init_fails_closed_on_unexplained_slot_state() {
         let transport = RecordingTransport::new(vec![
-            Value::Nil,     // HGET settings init_token
-            init_aborted(), // sfs_abort_volume_init
-            Value::Int(1),  // EXISTS: format_info without a staged token
+            bulk("owner-attempt"), // HGET vol:init_owner 7
+            Value::Nil,            // HGET settings init_token
+            init_aborted(),        // sfs_abort_volume_init
+            Value::Int(1),         // EXISTS: format_info without a staged token
         ]);
         let err = recover_volume_7(&transport).await.unwrap_err();
         assert!(matches!(err, SharedMetadataError::Storage { .. }));
-        assert_eq!(transport.commands().len(), 3, "must not release identity");
+        assert_eq!(transport.commands().len(), 4, "must not release identity");
     }
 
     #[tokio::test]

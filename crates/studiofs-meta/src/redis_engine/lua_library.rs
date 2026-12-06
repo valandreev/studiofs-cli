@@ -883,19 +883,33 @@ pub fn prune_event_log_cmd(keys: [&str; 8], request: &LuaPruneRequest) -> Cmd {
     fcall(FN_PRUNE_EVENT_LOG, &keys, args)
 }
 
-/// Builds `FCALL sfs_reserve_volume_identity` (3 `{global}` keys).
+/// Builds `FCALL sfs_reserve_volume_identity` (4 `{global}` keys), recording
+/// `owner` (the attempt's init token) as the reservation owner.
 #[must_use]
-pub fn reserve_volume_identity_cmd(keys: [&str; 3], volume_id: i64, name: &str, uuid: &str) -> Cmd {
+pub fn reserve_volume_identity_cmd(
+    keys: [&str; 4],
+    volume_id: i64,
+    name: &str,
+    uuid: &str,
+    owner: &str,
+) -> Cmd {
     let mut args = ArgList::default();
-    args.number(volume_id).text(name).text(uuid);
+    args.number(volume_id).text(name).text(uuid).text(owner);
     fcall(FN_RESERVE_VOLUME_IDENTITY, &keys, args)
 }
 
-/// Builds `FCALL sfs_release_volume_identity` (3 `{global}` keys).
+/// Builds `FCALL sfs_release_volume_identity` (4 `{global}` keys); the script
+/// refuses with zero writes unless `owner` still owns the reservation.
 #[must_use]
-pub fn release_volume_identity_cmd(keys: [&str; 3], volume_id: i64, name: &str, uuid: &str) -> Cmd {
+pub fn release_volume_identity_cmd(
+    keys: [&str; 4],
+    volume_id: i64,
+    name: &str,
+    uuid: &str,
+    owner: &str,
+) -> Cmd {
     let mut args = ArgList::default();
-    args.number(volume_id).text(name).text(uuid);
+    args.number(volume_id).text(name).text(uuid).text(owner);
     fcall(FN_RELEASE_VOLUME_IDENTITY, &keys, args)
 }
 
