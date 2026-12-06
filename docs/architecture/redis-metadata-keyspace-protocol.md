@@ -676,7 +676,7 @@ Every port method in `crates/studiofs-meta/src/shared_metadata/ports.rs`,
 | `SharedCheckpointPort::claim_checkpoint_lease`, `release_checkpoint_lease`, `publish_checkpoint` | `sfs_claim_checkpoint_lease`, `sfs_release_checkpoint_lease`, `sfs_begin_checkpoint`, `sfs_put_checkpoint_chunk`, `sfs_commit_checkpoint`, `sfs_reap_checkpoint` (§4.5) | `state == "active"`, server `TIME` lease; takeover increments `fencing_token`; release checks `(owner, fencing_token)`; begin and commit re-verify the SFS-1014 publication fence. |
 | `SharedCheckpointPort::prune_event_log` | `sfs_prune_event_log` (§4.4) | 7 keys; SFS-1016 maintenance fence + `min(published baseline, src_floor, cuts)` + `HDEL events:idx`. |
 | `SharedSessionPort::register_session`, `renew_session`, `close_session`, `list_sessions`, `prune_expired_sessions` (+ `client:ack` release/retire) | `sfs_register_session`, `sfs_renew_session` (`require_live = false`), `sfs_close_session`, `sfs_list_sessions` (read-only), `sfs_prune_expired_sessions`, `sfs_release_client_ack`, `sfs_retire_client_slot` | `renew`: 4 keys (`meta`, `sess:data`, `sess:exp`, `client:ack`); `register`/`close`/`prune`: 3 keys (`meta`, `sess:data`, `sess:exp`); `list`: 2 keys (`meta`, `sess:data`). `state == "active"` on every call. `renew` fails closed when the record is closed, or when `(owner, fencing_token)` mismatches (checked whether or not the lease is live). An expired lease reacquires with `fencing_token + 1`, as the port contract requires. `close` increments the token and marks the record inactive; a foreign or absent session is a no-op. `list` returns every record (at most 256, else `SESSION_LIMIT`) with `active = record.active && lease_expires_at_ms > server now`; the Rust side never reads a local clock. `prune_expired_sessions` deletes, in one script, up to `min(max_sessions, 128)` records whose lease expired before `now - retention`, where `retention` is caller-supplied; it never names `client:ack`; `sfs_release_client_ack` (SFS-1014 #4 live-session fence for the caller's own slot, plus caller-supplied `final_slot_seq == last_acked_slot_seq`) `HDEL`s one field, after which the client discards its persisted slot and reserves a fresh one; `sfs_retire_client_slot` (SFS-1016 maintenance fence, explicit operator action) `HDEL`s the field; absence is itself the fail-closed marker. |
-| `SharedFileLockPort::read_file_lock`, `acquire_file_lock`, `renew_file_lock`, `release_file_lock` (+ expired lock pruner) | `FCALL_RO sfs_read_file_lock`, `sfs_acquire_file_lock` (`WAITAOF`), `sfs_renew_file_lock` (`WAITAOF`), `sfs_release_file_lock`, `sfs_prune_expired_locks` | Read: 2 keys (`meta`, `locks`). Acquire and prune: 4 keys (`meta`, `locks`, `locks:exp`, `locks:floor`). Renew and release: 3 keys (`meta`, `locks`, `locks:exp`). `state == "active"`; server `TIME` expiry and `ttl <= 24 h`; `renew` requires `(owner, expected_generation)` and is fenced by `is_file_lock_owner_fenced`; `release` by a non-holder returns `not_held` with zero writes; ambiguous acquire/renew/release outcomes are reconciled by `sfs_read_file_lock` and never resent; no `PUBLISH ch:lock` (SFS-1046). |
+| `SharedFileLockPort::read_file_lock`, `acquire_file_lock`, `renew_file_lock`, `release_file_lock` (+ expired lock pruner) | `FCALL_RO sfs_read_file_lock`, `sfs_acquire_file_lock` (`WAITAOF`), `sfs_renew_file_lock` (`WAITAOF`), `sfs_release_file_lock`, `sfs_prune_expired_locks` | Read: 2 keys (`meta`, `locks`). Acquire and prune: 4 keys (`meta`, `locks`, `locks:exp`, `locks:floor`). Renew and release: 3 keys (`meta`, `locks`, `locks:exp`). `state == "active"`; server `TIME` expiry and `ttl <= 24 h`; `renew` requires `(owner, expected_generation)` and is fenced by `is_file_lock_owner_fenced`; `release` by a non-holder returns `not_held` with zero writes; ambiguous acquire/renew/release outcomes are never resent. Acquire and renew are never reconciled; a release is reconciled by `sfs_read_file_lock`. No `PUBLISH ch:lock` (SFS-1046). |
 | `SharedChangeNotificationPort::subscribe`, `SharedChangeSubscription::next_notification` | Dedicated connection `SUBSCRIBE ch:meta` / `ch:lock` (§5.2) | Ephemeral only; emits `Reconnected` on every connect/reconnect. |
 | `SharedAllocatorPort::reserve_client_slot`, `reserve_allocator_namespaces`, `advance_payload_upload_watermark` | `sfs_reserve_counter`, `sfs_advance_upload_watermark` | 2 keys (`meta`, `counters` or `watermarks`), 3 for `reserve_client_slot` (+ `client:ack`, seeded with `"0:0:0:0"` in the same script); `state == "active"`; atomic `HINCRBY` / monotonic `max(old, new)`. |
 | `SharedVolumeSettingsPort::read_volume_settings`, `compare_and_set_volume_settings`, `update_shared_s3_settings` | `HGETALL settings`, `sfs_cas_volume_settings`, `sfs_update_s3_settings` | `cas`: 6 keys (`meta`, `proto`, `sess:data`, `settings`, `events`, `events:idx`), SFS-1014 fence + `expected_revision` CAS + `SetVolumeSettings` event. `s3`: checks `expected_uuid`, updates `format_info` (plus settings CAS if `trash_days` set). |
@@ -786,10 +786,14 @@ changed by this section.
 
 1. **Unknown outcome.** The file-lock and Janitor ports share one transport
    classifier (`execute_lock_write`): only `Unavailable`, `NotDurable`
-   (`WAITAOF` not confirmed), and `Cancelled` are unknown. `NotDispatched`,
-   refusals, server errors, malformed replies, and configuration errors are
-   definite: they are returned unchanged and never trigger a read, so a
-   refused write cannot be masked by an older live lease. The session port
+   (`WAITAOF` not confirmed), and `Cancelled` are unknown and may be
+   reconciled. Every other failure is returned unchanged and never triggers a
+   read, so a refused write cannot be masked by an older live lease. Not
+   reconciled does not mean not applied: only `NotDispatched` and a script
+   refusal prove that nothing was written. After a server error (a Lua
+   runtime error does not roll back earlier writes) or a malformed reply
+   (the script may have committed before decoding failed), the outcome is
+   unknown and the caller must not assume the write did not apply. The session port
    checks its arguments (TTL of at least 1 ms) before any command and then
    reconciles any error that is not a definite refusal
    (`is_definite_no_write_error`).
@@ -798,8 +802,8 @@ changed by this section.
 
    | Operation | Reconciled as applied when | Otherwise |
    | --- | --- | --- |
-   | File-lock acquire | The record lists `owner` in the requested kind | Original error |
-   | File-lock renew | The record is exclusive, live, `owner` is not fenced at `expected_generation`, and `generation > expected_generation` (every applied renewal advances it). A shared record is never accepted: another holder's acquire also advances its generation | Original error |
+   | File-lock acquire | Never reconciled: a same-owner acquire or renewal also leaves the owner holding a newer lease with its own expiry, so a read cannot prove this grant or the expiry it set | Original error; the caller retries (a same-owner acquire is idempotent) |
+   | File-lock renew | Never reconciled: this renewal, a same-owner acquire, and on a shared row any holder's acquire all advance `generation` and reset the expiry | Original error; the caller retries (renewal accepts the owner's own newer generation) |
    | File-lock release | No record, or `owner` is no longer listed | Original error |
    | Janitor acquire | Same owner holds a live lease | `None` if another owner holds a live lease; otherwise the original error |
    | Janitor renew | Stored token matches, is live, and expires after the caller's lease | Original error if still ours but not extended; `None` if expired or superseded |
@@ -812,8 +816,7 @@ changed by this section.
    treats the lease as unknown. It lapses at the deadline in §4.7.2.
 3. **AOF barrier before a grant is reported.** Acquire and renew return a grant
    only after `WAITAOF 1 0` confirms it. File-lock grants rely on the pipelined
-   `WAITAOF` (`execute_fcall_waitaof`, `numlocal >= 1`) and add `ensure_aof_barrier`
-   when reconciled. Janitor grants run `ensure_aof_barrier` after the FCALL. Reconciled
+   `WAITAOF` (`execute_fcall_waitaof`, `numlocal >= 1`) and are never reconciled. Janitor grants run `ensure_aof_barrier` after the FCALL. Reconciled
    session grants and file-lock releases also run `ensure_aof_barrier`. A grant
    lost after a crash could let two holders coexist. A lost renewal only lapses at
    its TTL. A directly acknowledged release relies on the pipelined `WAITAOF`.

@@ -22,9 +22,7 @@ use crate::schema::{
     FileLockLeaseRenewOutcome, HardLockKind, Ino,
 };
 use crate::shared_metadata::SharedBackendPrimitive;
-use crate::shared_metadata::coordination::file_locks::{
-    is_file_lock_owner, is_file_lock_owner_fenced,
-};
+use crate::shared_metadata::coordination::file_locks::is_file_lock_owner;
 use crate::shared_metadata::error::{SharedMetadataError, SharedMetadataResult};
 use crate::shared_metadata::ports::{SharedFileLockPort, SharedMetadataFuture};
 use crate::shared_metadata::types::RemoteCallContext;
@@ -390,11 +388,15 @@ pub fn decode_prune_expired_file_locks_reply(value: Value) -> SharedMetadataResu
     }
 }
 
-/// Outcome of a lock-changing `FCALL`, split by whether the server may have applied it.
+/// Failure of a lock-changing `FCALL`, split by whether it may be reconciled.
 pub(super) enum LockWriteFailure {
-    /// The command was rejected or never dispatched; nothing was applied.
+    /// Not reconciled: not dispatched, refused, a server error, or a malformed
+    /// reply. Only `NotDispatched` and a script refusal prove nothing was
+    /// written; after a server error or a malformed reply the write may have
+    /// applied, so callers must not assume it did not.
     Definite(SharedMetadataError),
-    /// The reply was lost or durability was unconfirmed; the write may have applied.
+    /// The reply was lost or durability was unconfirmed (`Unavailable`,
+    /// `NotDurable`, `Cancelled`); the outcome is unknown and may be reconciled.
     Ambiguous(SharedMetadataError),
 }
 
@@ -454,13 +456,12 @@ pub async fn read_file_lock(
 }
 
 /// Acquires a shared or exclusive lease. `Acquired` is returned only after
-/// `WAITAOF` confirms the grant. After an unknown outcome the server is re-read,
-/// and the write is never resent.
+/// `WAITAOF` confirms the grant. An unknown outcome is returned as an error and
+/// never resent or reconciled.
 ///
 /// # Errors
 ///
-/// Refusals, transport errors, and the original error when reconciliation does
-/// not show `owner` holding `kind`.
+/// Refusals and transport errors, including unknown outcomes.
 pub async fn acquire_file_lock(
     transport: &dyn RedisCommandTransport,
     keys: &VolumeKeys,
@@ -476,26 +477,21 @@ pub async fn acquire_file_lock(
     match execute_lock_write(transport, &cmd, OP_ACQUIRE, ctx).await {
         Ok(reply) => decode_acquire_file_lock_reply(reply, ino, owner, kind),
         Err(LockWriteFailure::Definite(error)) => Err(error),
-        Err(LockWriteFailure::Ambiguous(error)) => {
-            match observe_file_lock(transport, keys, ino, ctx).await {
-                Ok((_, Some(lease))) if holds_as(&lease, owner, kind) => {
-                    // The grant was applied in server memory; confirm it on disk too.
-                    ensure_aof_barrier(transport, keys, None, AOF_CONFIRM_TTL, ctx).await?;
-                    Ok(FileLockLeaseAcquireOutcome::Acquired(lease))
-                }
-                _ => Err(error),
-            }
-        }
+        // Not reconciled: a same-owner acquire or renewal also leaves the
+        // owner holding a newer lease, possibly with a shorter TTL, so a read
+        // cannot prove that this grant applied or what expiry it set. The
+        // caller retries; a same-owner acquire is idempotent.
+        Err(LockWriteFailure::Ambiguous(error)) => Err(error),
     }
 }
 
 /// Renews `owner`'s lease while `expected_generation` still fences it. `Renewed`
-/// is returned only after `WAITAOF` confirms the renewal.
+/// is returned only after `WAITAOF` confirms the renewal. An unknown outcome is
+/// returned as an error and never resent or reconciled.
 ///
 /// # Errors
 ///
-/// Refusals, transport errors, and the original error when reconciliation does
-/// not show the owner still fenced-in.
+/// Refusals and transport errors, including unknown outcomes.
 pub async fn renew_file_lock(
     transport: &dyn RedisCommandTransport,
     keys: &VolumeKeys,
@@ -517,30 +513,12 @@ pub async fn renew_file_lock(
     match execute_lock_write(transport, &cmd, OP_RENEW, ctx).await {
         Ok(reply) => decode_renew_file_lock_reply(reply, ino, owner),
         Err(LockWriteFailure::Definite(error)) => Err(error),
-        Err(LockWriteFailure::Ambiguous(error)) => {
-            match observe_file_lock(transport, keys, ino, ctx).await {
-                // Every applied renewal advances `generation`, so a lease still
-                // at `expected_generation` is the old lease, not proof of this
-                // renewal: reporting it would let the holder outlive its expiry.
-                // Only an exclusive row is proof: on a shared row another
-                // holder's acquire also advances `generation` (possibly with a
-                // shorter TTL), so a shared renewal is never reconciled.
-                Ok((now_ms, Some(lease)))
-                    if lease.kind == HardLockKind::Exclusive
-                        && lease.generation > expected_generation
-                        && !is_file_lock_owner_fenced(
-                            Some(&lease),
-                            owner,
-                            expected_generation,
-                            now_ms,
-                        ) =>
-                {
-                    ensure_aof_barrier(transport, keys, None, AOF_CONFIRM_TTL, ctx).await?;
-                    Ok(FileLockLeaseRenewOutcome::Renewed(lease))
-                }
-                _ => Err(error),
-            }
-        }
+        // Not reconciled: every grant on the row (this renewal, a same-owner
+        // acquire, or on a shared row any holder's acquire) advances the
+        // generation and resets the expiry, so a read cannot prove that this
+        // renewal applied or what expiry it set. The caller retries; renewal
+        // accepts the owner's own newer generation.
+        Err(LockWriteFailure::Ambiguous(error)) => Err(error),
     }
 }
 
@@ -1130,42 +1108,14 @@ mod tests {
         assert_eq!(transport.remaining(), 0);
     }
 
+    /// An empty script after the FCALL panics on any read, proving no
+    /// reconciliation is attempted.
     #[tokio::test]
-    async fn acquire_unknown_outcome_reconciles_as_acquired_when_owner_holds_kind() {
-        let transport = ScriptedTransport::new(vec![
-            Step::Fcall {
-                function: ACQUIRE,
-                reply: Err(unavailable()),
-            },
-            read_ok("1700000000000", EXCL_JSON),
-            barrier_ok(),
-        ]);
-        let outcome = acquire_file_lock(
-            &transport,
-            &keys(),
-            INO,
-            "client-a",
-            Exclusive,
-            Duration::from_secs(1),
-            &ctx(),
-        )
-        .await
-        .expect("reconciled");
-        assert!(
-            matches!(outcome, FileLockLeaseAcquireOutcome::Acquired(ref lease) if lease.generation == 3)
-        );
-        assert_eq!(transport.remaining(), 0);
-    }
-
-    #[tokio::test]
-    async fn acquire_unknown_outcome_keeps_original_error_when_owner_absent() {
-        let transport = ScriptedTransport::new(vec![
-            Step::Fcall {
-                function: ACQUIRE,
-                reply: Err(unavailable()),
-            },
-            read_ok("1700000000000", SHARED_JSON),
-        ]);
+    async fn acquire_unknown_outcome_is_returned_without_reconciliation() {
+        let transport = ScriptedTransport::new(vec![Step::Fcall {
+            function: ACQUIRE,
+            reply: Err(unavailable()),
+        }]);
         let error = acquire_file_lock(
             &transport,
             &keys(),
@@ -1176,11 +1126,8 @@ mod tests {
             &ctx(),
         )
         .await
-        .expect_err("original error");
-        assert!(
-            matches!(error, SharedMetadataError::Unavailable { .. }),
-            "{error:?}"
-        );
+        .expect_err("an unknown acquire is reported, not guessed");
+        assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
         assert_eq!(transport.remaining(), 0);
     }
 
@@ -1206,17 +1153,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn renew_unknown_outcome_reconciles_as_renewed_when_still_fenced_in() {
-        let transport = ScriptedTransport::new(vec![
-            Step::Fcall {
-                function: RENEW,
-                reply: Err(unavailable()),
-            },
-            read_ok("1700000000000", EXCL_JSON),
-            barrier_ok(),
-        ]);
-        // The caller held generation 2; the stored 3 shows the renewal applied.
-        let outcome = renew_file_lock(
+    async fn renew_unknown_outcome_is_returned_without_reconciliation() {
+        let transport = ScriptedTransport::new(vec![Step::Fcall {
+            function: RENEW,
+            reply: Err(unavailable()),
+        }]);
+        let error = renew_file_lock(
             &transport,
             &keys(),
             INO,
@@ -1226,85 +1168,7 @@ mod tests {
             &ctx(),
         )
         .await
-        .expect("reconciled renew");
-        assert!(
-            matches!(outcome, FileLockLeaseRenewOutcome::Renewed(ref lease) if lease.generation == 3)
-        );
-        assert_eq!(transport.remaining(), 0);
-    }
-
-    #[tokio::test]
-    async fn renew_unknown_outcome_is_not_renewed_when_generation_is_unchanged() {
-        let transport = ScriptedTransport::new(vec![
-            Step::Fcall {
-                function: RENEW,
-                reply: Err(unavailable()),
-            },
-            read_ok("1700000000000", EXCL_JSON),
-        ]);
-        // Still at the expected generation 3: the old lease, not this renewal.
-        let error = renew_file_lock(
-            &transport,
-            &keys(),
-            INO,
-            "client-a",
-            3,
-            Duration::from_secs(1),
-            &ctx(),
-        )
-        .await
-        .expect_err("an unchanged lease is no proof of renewal");
-        assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
-        assert_eq!(transport.remaining(), 0);
-    }
-
-    #[tokio::test]
-    async fn renew_unknown_outcome_on_shared_row_is_never_reconciled() {
-        let transport = ScriptedTransport::new(vec![
-            Step::Fcall {
-                function: RENEW,
-                reply: Err(unavailable()),
-            },
-            read_ok("1700000000000", SHARED_JSON),
-        ]);
-        // Stored generation 7 > expected 5, but on a shared row another
-        // holder's acquire also advances it, so it proves nothing.
-        let error = renew_file_lock(
-            &transport,
-            &keys(),
-            INO,
-            "client-a",
-            5,
-            Duration::from_secs(1),
-            &ctx(),
-        )
-        .await
-        .expect_err("a shared generation advance is no proof of renewal");
-        assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
-        assert_eq!(transport.remaining(), 0);
-    }
-
-    #[tokio::test]
-    async fn renew_unknown_outcome_keeps_original_error_when_fenced_out() {
-        let transport = ScriptedTransport::new(vec![
-            Step::Fcall {
-                function: RENEW,
-                reply: Err(unavailable()),
-            },
-            read_ok("1700000000000", EXCL_JSON),
-        ]);
-        // Expected generation 4 is ahead of the stored 3, so the owner is fenced out.
-        let error = renew_file_lock(
-            &transport,
-            &keys(),
-            INO,
-            "client-a",
-            4,
-            Duration::from_secs(1),
-            &ctx(),
-        )
-        .await
-        .expect_err("fenced out");
+        .expect_err("an unknown renewal is reported, not guessed");
         assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
         assert_eq!(transport.remaining(), 0);
     }
