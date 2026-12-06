@@ -1022,11 +1022,12 @@ def _commit_survival(ctx, spec, profile: str) -> None:
         with srv.conn() as c2:
             committed = c2.call_raw("GET", "r410:kill:committed")
             uncommitted = c2.call_raw("GET", "r410:kill:uncommitted")
-    survived = committed == b"v1"
+    commit_ok = not isinstance(commit, RespError)
+    survived = commit_ok and committed == b"v1"
     ctx.record(req, srv, "PASS" if survived else "FAIL",
                f"SET, COMMITAOF -> {_show(commit)}, then SIGKILL+restart: committed key {_show(committed)}; "
                f"uncommitted key (no COMMITAOF) {_show(uncommitted)}",
-               committed=_show(committed), uncommitted=_show(uncommitted))
+               commit=_show(commit), committed=_show(committed), uncommitted=_show(uncommitted))
 
 
 def _r410_garnet_verify(ctx, spec) -> None:

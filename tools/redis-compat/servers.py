@@ -36,6 +36,7 @@ class ServerSpec:
     acl_extra_args: tuple[str, ...] = ()
     dockerfile: str | None = None  # repo-relative; built locally when the image is missing
     build_context: str | None = None  # repo-relative docker build context
+    platform: str | None = None  # optional Docker --platform pin (e.g. "linux/amd64" for x86_64-only tarballs)
     supports_time: bool = True  # bare TIME command; Lavik 0.3.2 lacks it
     security_opt: tuple[str, ...] = ()  # extra `docker run --security-opt` values; Lavik needs seccomp=unconfined for io_uring
 
@@ -180,6 +181,7 @@ ELOQKV = ServerSpec(
     supports_acid_tx=True,
     dockerfile="tools/redis-compat/docker/eloqkv.Dockerfile",
     build_context="tools/redis-compat/docker",
+    platform="linux/amd64",
 )
 
 LAVIK = ServerSpec(
@@ -206,6 +208,7 @@ LAVIK = ServerSpec(
     security_opt=("seccomp=unconfined",),
     dockerfile="tools/redis-compat/docker/lavik.Dockerfile",
     build_context="tools/redis-compat/docker",
+    platform="linux/amd64",
 )
 
 ALL_SERVERS: dict[str, ServerSpec] = {s.name: s for s in (KVROCKS, REDIS, VALKEY, GARNET, ELOQKV, LAVIK)}

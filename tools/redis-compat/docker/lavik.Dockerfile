@@ -2,7 +2,8 @@
 # or source is stored in this repository (see the upstream license in the image).
 #
 # Base image pinned to the multi-arch index digest of ubuntu:24.04.
-FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS fetch
+# Fetch stage runs on the builder platform; the runtime stage is pinned to linux/amd64.
+FROM --platform=$BUILDPLATFORM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS fetch
 
 ARG LAVIK_VERSION=0.3.2
 # SHA-256 of lavik-v0.3.2-linux-x86_64-minimal.tar.gz, matching the release's
@@ -22,7 +23,8 @@ RUN set -eux; \
     tar -xzf /tmp/lavik.tar.gz -C /opt/lavik --strip-components=1; \
     rm -f /tmp/lavik.tar.gz
 
-FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+# Runtime stage pinned to linux/amd64 to match the x86_64-only Lavik release tarball.
+FROM --platform=linux/amd64 ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 ARG LAVIK_VERSION=0.3.2
 LABEL org.opencontainers.image.version="${LAVIK_VERSION}"

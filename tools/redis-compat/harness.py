@@ -58,15 +58,20 @@ def _docker(*args: str, check: bool = True, timeout: float = 120) -> subprocess.
 
 
 def ensure_image(spec: ServerSpec) -> None:
-    """Build a locally built image (``spec.dockerfile``) when it is not present yet."""
+    """Build a locally built image (``spec.dockerfile``) when missing or wrong platform."""
     if spec.dockerfile is None:
         return
-    if _docker("image", "inspect", spec.image, check=False).returncode == 0:
+    inspect = _docker("image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", spec.image, check=False)
+    if inspect.returncode == 0 and (spec.platform is None or inspect.stdout.strip() == spec.platform):
         return
-    res = _docker(
-        "build", "-f", str(REPO_ROOT / spec.dockerfile), "-t", spec.image,
-        str(REPO_ROOT / (spec.build_context or ".")), check=False, timeout=600,
-    )
+    build_cmd = ["build"]
+    if spec.platform:
+        build_cmd += ["--platform", spec.platform]
+    build_cmd += [
+        "-f", str(REPO_ROOT / spec.dockerfile), "-t", spec.image,
+        str(REPO_ROOT / (spec.build_context or ".")),
+    ]
+    res = _docker(*build_cmd, check=False, timeout=600)
     if res.returncode != 0:
         raise RuntimeError(f"docker build of {spec.image} failed: {(res.stdout + res.stderr)[-2000:]}")
 
@@ -167,6 +172,8 @@ class Server:
             cmd += ["--memory", self.memory, "--memory-swap", self.memory]
         for cap in self.cap_add:
             cmd += ["--cap-add", cap]
+        if self.spec.platform:
+            cmd += ["--platform", self.spec.platform]
         for opt in self.spec.security_opt:
             cmd += ["--security-opt", opt]
         cmd += [self.spec.image, *self.args]

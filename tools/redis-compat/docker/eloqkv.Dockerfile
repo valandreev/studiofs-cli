@@ -2,7 +2,8 @@
 # or source is stored in this repository (upstream is GPLv2/AGPLv3).
 #
 # Base image pinned to the multi-arch index digest of ubuntu:24.04.
-FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS fetch
+# Fetch stage runs on the builder platform; the runtime stage is pinned to linux/amd64.
+FROM --platform=$BUILDPLATFORM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS fetch
 
 ARG ELOQKV_VERSION=1.3.8
 ARG ELOQKV_SHA256=5efa93fe78b3701a990eff7b55b85225467edff5146cd9c7414e4271fe74e857
@@ -20,7 +21,8 @@ RUN set -eux; \
     tar -xzf /tmp/eloqkv.tar.gz -C /opt/eloqkv --strip-components=1; \
     rm -f /tmp/eloqkv.tar.gz
 
-FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+# Runtime stage pinned to linux/amd64 to match the amd64-only EloqKV release tarball.
+FROM --platform=linux/amd64 ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 ARG ELOQKV_VERSION=1.3.8
 LABEL org.opencontainers.image.version="${ELOQKV_VERSION}"

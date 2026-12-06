@@ -179,11 +179,14 @@ class ImageAndSpecTest(unittest.TestCase):
     """Image build/report helpers and the pinned matrix's capabilities (Docker mocked)."""
 
     def test_ensure_image_skips_present_images_and_specs_without_dockerfile(self) -> None:
-        present = subprocess.CompletedProcess([], 0, "", "")
+        present = subprocess.CompletedProcess([], 0, "linux/amd64\n", "")
         with mock.patch.object(harness, "_docker", return_value=present) as docker:
             harness.ensure_image(harness.ALL_SERVERS["eloqkv"])
             harness.ensure_image(harness.ALL_SERVERS["redis"])
-        docker.assert_called_once_with("image", "inspect", harness.ALL_SERVERS["eloqkv"].image, check=False)
+        docker.assert_called_once_with(
+            "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}",
+            harness.ALL_SERVERS["eloqkv"].image, check=False,
+        )
 
     def test_ensure_image_builds_missing_local_image(self) -> None:
         spec = harness.ALL_SERVERS["eloqkv"]
@@ -193,10 +196,21 @@ class ImageAndSpecTest(unittest.TestCase):
             harness.ensure_image(spec)
         build = docker.call_args_list[1]
         self.assertEqual(build.args, (
-            "build", "-f", str(harness.REPO_ROOT / spec.dockerfile), "-t", spec.image,
+            "build", "--platform", "linux/amd64",
+            "-f", str(harness.REPO_ROOT / spec.dockerfile), "-t", spec.image,
             str(harness.REPO_ROOT / spec.build_context),
         ))
         self.assertEqual(build.kwargs, {"check": False, "timeout": 600})
+
+    def test_ensure_image_rebuilds_wrong_platform_image(self) -> None:
+        spec = harness.ALL_SERVERS["lavik"]
+        wrong_arch = subprocess.CompletedProcess([], 0, "linux/arm64\n", "")
+        built = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(harness, "_docker", side_effect=[wrong_arch, built]) as docker:
+            harness.ensure_image(spec)
+        self.assertEqual(len(docker.call_args_list), 2)
+        build = docker.call_args_list[1]
+        self.assertEqual(build.args[:3], ("build", "--platform", "linux/amd64"))
 
     def test_ensure_image_raises_with_build_output_on_failure(self) -> None:
         missing = subprocess.CompletedProcess([], 1, "", "")
@@ -255,6 +269,73 @@ class ImageAndSpecTest(unittest.TestCase):
         run_args = next(c.args for c in docker.call_args_list if c.args and c.args[0] == "run")
         i = run_args.index("--security-opt")
         self.assertEqual(run_args[i + 1], "seccomp=unconfined")
+        p = run_args.index("--platform")
+        self.assertEqual(run_args[p + 1], "linux/amd64")
+
+    def test_commit_survival_fails_when_commitaof_errors(self) -> None:
+        from probes import server_semantics
+        from resp import RespError
+
+        class FakeConn:
+            def __init__(self, commit_reply):
+                self._commit_reply = commit_reply
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def call(self, *args):
+                return "OK"
+
+            def call_raw(self, *args):
+                if args == ("COMMITAOF",):
+                    return self._commit_reply
+                if args == ("GET", "r410:kill:committed"):
+                    return b"v1"
+                return b"v2"
+
+        class FakeSrv:
+            def __init__(self, commit_reply):
+                self._commit_reply = commit_reply
+
+            def conn(self):
+                return FakeConn(self._commit_reply)
+
+            def kill9(self):
+                pass
+
+            def restart(self):
+                pass
+
+        class FakeCtx:
+            def __init__(self, commit_reply):
+                self._srv = FakeSrv(commit_reply)
+                self.recorded = []
+
+            def server(self, spec, profile):
+                srv = self._srv
+
+                class _CM:
+                    def __enter__(self):
+                        return srv
+
+                    def __exit__(self, *exc):
+                        return False
+
+                return _CM()
+
+            def record(self, req, srv, status, observed, **ev):
+                self.recorded.append((req, status, observed, ev))
+
+        fail_ctx = FakeCtx(RespError("ERR AOF disabled"))
+        server_semantics._commit_survival(fail_ctx, harness.ALL_SERVERS["garnet"], "aof-wait-tx")
+        self.assertEqual(fail_ctx.recorded[0][1], "FAIL")
+
+        ok_ctx = FakeCtx("AOF file committed")
+        server_semantics._commit_survival(ok_ctx, harness.ALL_SERVERS["garnet"], "aof-wait-tx")
+        self.assertEqual(ok_ctx.recorded[0][1], "PASS")
 
 
 @unittest.skipUnless(os.name == "posix" and os.environ.get("SFS1040_DOCKER_TESTS") == "1",
