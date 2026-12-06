@@ -113,7 +113,7 @@ Each field maps a component name to `<version>:<sha256_hex_16>:<applied_at_unix_
 
 | Component name | Initial version | Scope |
 | --- | --- | --- |
-| `redis_core` | `1` | Global directory, volume `meta`, `meta:aof_barrier`, `format_info`, `settings`, `crypto:keys`, `counters`, `events`, `receipts`, `receipts:ver`, `trash:auth`, `acl`, `locks`, `locks:exp` |
+| `redis_core` | `1` | Global directory, volume `meta`, `meta:aof_barrier`, `format_info`, `settings`, `crypto:keys`, `counters`, `events`, `events:idx`, `receipts`, `receipts:ver`, `trash:auth`, `acl`, `locks`, `locks:exp` |
 | `redis_lua_library` | `1` | `studiofs_meta_v1` Redis Function library revision & checksum |
 | `redis_client_sessions` | `1` | `sess:data`, `sess:exp`, server-`TIME` session leases |
 | `redis_checkpoint_encodings` | `1` | Chunked multi-format `chk:*` manifests, active index, staging/parts/readers/reap indexes, and blobs |
@@ -148,7 +148,7 @@ Each field maps a component name to `<version>:<sha256_hex_16>:<applied_at_unix_
 
 ### 2.3 Fenced, resumable `destroy` without `KEYS *`
 
-A volume has **52 fixed static keys** (enumerated explicitly below) plus
+A volume has **53 fixed static keys** (enumerated explicitly below) plus
 exactly **two dynamic key families**:
 
 1. **Checkpoint chunk blobs:** `P:{v:<id>}:chk:blob:<gen>:<idx>` — every
@@ -175,11 +175,11 @@ resumability:
 3. **Reclaim snapshot proofs:** Enumerate all `snap_id` from `snap:cat`;
    `UNLINK` `P:{v:<id>}:snap:proofs:<snap_id>` in bounded batches of
    **<= 64 keys**.
-4. **Reclaim all 51 non-`meta` static keys explicitly (no wildcards):**
+4. **Reclaim all 52 non-`meta` static keys explicitly (no wildcards):**
    `UNLINK` the explicit list:
    `format_info`, `settings`, `crypto:keys`, `proto`, `proto:hist`,
    `meta:aof_barrier`, `sess:data`, `sess:exp`, `counters`, `watermarks`,
-   `events`, `receipts`, `receipts:ver`, `trash:auth`, `acl`,
+   `events`, `events:idx`, `receipts`, `receipts:ver`, `trash:auth`, `acl`,
    `chk:lease`, `chk:index`, `chk:active`, `chk:staging`, `chk:parts`,
    `chk:readers`, `chk:reap`,
    `snap:cat`, `snap:cuts`, `snap:src`, `snap:src_floor`, `snap:iref`,
@@ -189,7 +189,7 @@ resumability:
    `snap:art:att`, `snap:policy`, `snap:policy:slots`,
    `gc:lock`, `gc:uploads`, `gc:cand`, `gc:fences`, `gc:sweep`,
    `gc:reconcile_cur`, `gc:frags`, `locks`, `locks:exp`
-   *(51 static non-`meta` keys; issued in one `UNLINK` call <= 64 keys).*
+   *(52 static non-`meta` keys; issued in one `UNLINK` call <= 64 keys).*
 5. **Finalize volume removal:** `UNLINK P:{v:<id>}:meta`, then remove `<id>`
    from `P:{global}:vol:names`, `P:{global}:vol:uuids`, and `P:{global}:vols`,
    followed by `WAITAOF 1 0 <timeout_ms>`.
@@ -264,6 +264,7 @@ Payload-data encryption-at-rest remains at the S3 boundary per
 | Key | Type | PG Equivalent | Fields / Value Encoding | Invariants & Notes |
 | --- | --- | --- | --- | --- |
 | `P:{v:<id>}:events` | `STREAM` | `event_log` | Explicit ID: `<batch_version>-<seq_in_batch>` (`1`-based). Fields: `bv` (batch_version), `bid` (`<client_slot>:<slot_seq>`), `et` (u16 `event_type`), `ep` (raw binary `event_payload`, opaque to older clients), `cid` (`client_id`), `cts` (`client_timestamp_ms`), `len` (byte len) | Dense `batch_version`; strict monotonicity enforced by `XADD` (`R7.7b`). `bid` enables exact self-batch matching on ordinary-batch crash recovery. |
+| `P:{v:<id>}:events:idx` | `HASH` | — | `<batch_version_dec> -> "<event_count_u32>:<payload_bytes_u32>"` | Written atomically in `sfs_publish_event_batch` / `sfs_cas_volume_settings` and pruned atomically in `sfs_prune_event_log` (`HDEL <= 64` fields). Lets `read_event_page` plan an exact `<= 8 MiB` version range via `HMGET` **before** calling `XRANGE` on payload bytes. |
 | `P:{v:<id>}:receipts` | `HASH` | `trash_publication_receipts` | `<32B raw retained_publication_digest> -> "<first_bv>:<last_bv>:<count>"` | Checked before any write. Duplicate returns full `(first_bv, last_bv, count)` with `deduplicated = true` and zero writes. |
 | `P:{v:<id>}:receipts:ver` | `ZSET` | — | Score: `last_bv`; Member: `<32B raw digest>` | Enables bounded pruning of expired receipts once below `event_log_prune_floor` and outside active trash authority. |
 | `P:{v:<id>}:trash:auth` | `HASH` | `trash_entry_authority` | `<receipt_id_dec> -> <opaque binary RetainedEntry record>` (`receipt_id > 1`) | Single-winner CAS: `Retained (rev 0) -> Restored \| PurgeRequested (rev 1)`. Receipt removal refused (`RETAINED_RECEIPT_REMOVAL`). Finalized orphans pruned in bounded batches (`ORPHAN_FINALIZE_BATCH = 1024`). |
@@ -351,34 +352,40 @@ Payload-data encryption-at-rest remains at the S3 boundary per
    `FCALL` is pipelined on the **same TCP connection** with
    `WAITAOF 1 0 <timeout_ms>` and accepted ONLY when `numlocal >= 1`
    (`R4.10`).
-   - **Duplicate-reply `WAITAOF` rule:** Because a `duplicate` reply performs
-     zero writes on this connection, the client MUST issue one small
-     idempotent `FCALL` write on the same connection — updating
+   - **Duplicate-reply / post-reconnect `WAITAOF` rule:** Because a `duplicate`
+     reply performs zero writes on this connection, the client MUST issue one
+     small idempotent `FCALL` write on the same connection — updating
      `heartbeat_at_ms` on its live session via `sfs_renew_session`, or if its
      session is closed, `FCALL sfs_touch_aof_barrier` (which verifies
      `meta.state == "active"` before writing `meta:aof_barrier = "1"`) —
      followed by `WAITAOF 1 0 <timeout_ms>`. AOF execution order guarantees
-     the earlier publication is on disk once the later write is fsynced.
+     the earlier publication is on disk once the later write is fsynced —
+     **provided the earlier batch was first confirmed present on the server**
+     (via `duplicate` reply or exact `bid` replay match). On a new connection
+     after disconnect, NEVER run `sfs_touch_aof_barrier` + `WAITAOF` without
+     first confirming the target batch exists (if absent after a server
+     restart, republish it instead).
 5. **Server clock only:** `now_ms = sec * 1000 + math.floor(usec / 1000)`
    from `redis.call('TIME')`.
 
 ### 4.2 `sfs_publish_event_batch` (SFS-1014 + SFS-1043)
 
-**Declared `KEYS` (17 fixed keys, all `{v:<id>}`):**
+**Declared `KEYS` (18 fixed keys, all `{v:<id>}`):**
 1. `meta` · 2. `proto` · 3. `sess:data` · 4. `receipts` · 5. `receipts:ver` ·
-6. `settings` · 7. `trash:auth` · 8. `acl` · 9. `events` · 10. `snap:iref` ·
-11. `snap:refcnt` · 12. `snap:reach:open` · 13. `snap:reach:hist` ·
-14. `snap:reach:batches` · 15. `gc:uploads` · 16. `gc:cand` · 17. `watermarks`.
+6. `settings` · 7. `trash:auth` · 8. `acl` · 9. `events` · 10. `events:idx` ·
+11. `snap:iref` · 12. `snap:refcnt` · 13. `snap:reach:open` ·
+14. `snap:reach:hist` · 15. `snap:reach:batches` · 16. `gc:uploads` ·
+17. `gc:cand` · 18. `watermarks`.
 
 *(Note: SFS-1040 `R1.5e` validated a 14-key publication script; SFS-1043 must
-benchmark and verify this exact 17-key script.)*
+benchmark and verify this exact 18-key script.)*
 
 **Phase 1 — Pre-write validation & reads (zero writes on any failure):**
 
 1. **Volume existence, state & key-type sanity:** `meta` exists and
    `meta.state == "active"`. Verify key types for all Phase 2 target keys
-   (`acl`, `receipts:ver`, `snap:reach:batches`, `gc:cand`) are absent or
-   match their schema type so Phase 2 cannot hit `WRONGTYPE`.
+   (`acl`, `events:idx`, `receipts:ver`, `snap:reach:batches`, `gc:cand`) are
+   absent or match their schema type so Phase 2 cannot hit `WRONGTYPE`.
 2. **Format version (SFS-1014 #1):** `tonumber(meta.metadata_format_version) == 7` (else `PublicationFenceReason::FormatMismatch { expected: 7, found }`).
 3. **Write requirement (SFS-1014 #2):** `tonumber(meta.write_requirement) <= caller_write_requirement` (else `PublicationFenceReason::WriteRequirementNewer { found, supported }`).
 4. **Policy epoch (SFS-1014 #3):** `tonumber(meta.publication_epoch) == caller_policy_epoch` (else `PublicationFenceReason::PolicyEpochStale { expected, found }`).
@@ -421,7 +428,8 @@ benchmark and verify this exact 17-key script.)*
 **Phase 2 — Atomic commit (infallible, uses only pre-validated locals):**
 
 1. `last_bv = HINCRBY meta version batch_count`; `first_bv = last_bv - batch_count + 1`.
-2. Append every event: `XADD events <bv>-<seq> bv <bv> bid <bid> et <et> ep <ep> cid <cid> cts <cts> len <len>`.
+2. Append every event: `XADD events <bv>-<seq> bv <bv> bid <bid> et <et> ep <ep> cid <cid> cts <cts> len <len>`,
+   and record per-batch size `HSET events:idx <bv> "<batch_event_count>:<batch_payload_bytes>"`.
    `HINCRBY meta total_event_payload_bytes <batch_payload_bytes>`.
 3. If `retained_publication_digest` is present:
    `HSET receipts <digest> "<first_bv>:<last_bv>:<batch_count>"` and
@@ -465,8 +473,8 @@ session violates readiness).
 **Inputs:** `caller_maintenance_epoch`, `caller_maintenance_capabilities`,
 `owner`, `fencing_token`, `max_batches` (default `64`, capped at `64`).
 
-**Declared `KEYS` (7):** `meta`, `proto`, `gc:lock`, `events`, `snap:src_floor`,
-`snap:cuts`, `snap:reach:batches`.
+**Declared `KEYS` (8):** `meta`, `proto`, `gc:lock`, `events`, `events:idx`,
+`snap:src_floor`, `snap:cuts`, `snap:reach:batches`.
 
 **Phase 1 (SFS-1016 Maintenance Fence):** Check `meta.state == "active"`,
 `meta.publication_epoch == caller_maintenance_epoch`, caller capabilities
@@ -476,9 +484,11 @@ with `expires_at_ms > now_ms`. Compute:
 If `safe_ceiling <= meta.event_log_prune_floor`, return `None`. Compute
 `new_floor = min(safe_ceiling, cur_floor + min(max_batches, 64))`.
 
-**Phase 2:** `pruned = XTRIM events MINID <new_floor + 1>-0`, update
-`meta.event_log_prune_floor = new_floor`, `HINCRBY meta event_log_pruned_rows pruned`,
-remove `<= 64` `snap:reach:batches` entries via
+**Phase 2:** `pruned = XTRIM events MINID <new_floor + 1>-0`, delete pruned
+version fields `HDEL events:idx <cur_floor + 1> ... <new_floor>` (`<= 64`
+fields), update `meta.event_log_prune_floor = new_floor`,
+`HINCRBY meta event_log_pruned_rows pruned`, and remove `<= 64`
+`snap:reach:batches` entries via
 `ZRANGEBYSCORE snap:reach:batches -inf <new_floor> LIMIT 0 64` + `ZREM`.
 
 ### 4.5 Two-phase chunked checkpoint protocol (`sfs_publish_checkpoint`)
@@ -541,15 +551,15 @@ Every port method in `crates/studiofs-meta/src/shared_metadata/ports.rs`,
 | `SharedVolumeBootstrapPort::resolve_volume`, `read_volume_protocol`, `read_compatible_checkpoint`, `inspect_cutover_dry_run` | Read-only commands (`HGETALL`/`HMGET` on `meta`, `format_info`, `proto`, `chk:active`, `chk:index`, `sess:exp`) | Read-only; verifies `meta.state == "active"` and `P:{global}:layout`. |
 | `SharedVolumeBootstrapPort::execute_feature_cutover` | `sfs_execute_feature_cutover` (§4.3) | 8 fixed keys; `state == "active"`, `expected_epoch` CAS, drained maintenance leases. |
 | `SharedEventLogPort::validate_publication_session` | `sfs_validate_publication_session` (read-only Lua) | 3 keys (`meta`, `proto`, `sess:data`); runs SFS-1014 checks #1–#5. |
-| `SharedEventLogPort::publish_event_batch` | `sfs_publish_event_batch` (§4.2) | 17 fixed keys; full SFS-1014 fence + `WAITAOF 1 0`. |
-| `SharedEventLogPort::read_head_state`, `read_event_page` | `HGETALL meta` + bounded `XRANGE` loop (§5.1) | Read-only; returns `RebootstrapRequired` if `after < event_log_prune_floor`, or `ReplayGap` on missing version above floor. |
+| `SharedEventLogPort::publish_event_batch` | `sfs_publish_event_batch` (§4.2) | 18 fixed keys; full SFS-1014 fence + `WAITAOF 1 0`. |
+| `SharedEventLogPort::read_head_state`, `read_event_page` | `HGETALL meta` + `HMGET events:idx` page planner + bounded `XRANGE` (§5.1) | Read-only; bounds server response to `<= 8 MiB` before payload read; returns `RebootstrapRequired` if `after < event_log_prune_floor`, or `ReplayGap` on missing version above floor. |
 | `SharedCheckpointPort::claim_checkpoint_lease`, `release_checkpoint_lease`, `publish_checkpoint` | `sfs_claim_checkpoint_lease`, `sfs_release_checkpoint_lease`, `sfs_begin_checkpoint_staging`, `sfs_put_checkpoint_chunk`, `sfs_publish_checkpoint` (§4.5) | `state == "active"`, server `TIME` lease; takeover increments `fencing_token`; release checks `(owner, fencing_token)`. |
-| `SharedCheckpointPort::prune_event_log` | `sfs_prune_event_log` (§4.4) | 7 keys; SFS-1016 maintenance fence + `gc:lock` + `min(chk, src_floor, cuts)`. |
+| `SharedCheckpointPort::prune_event_log` | `sfs_prune_event_log` (§4.4) | 8 keys; SFS-1016 maintenance fence + `gc:lock` + `min(chk, src_floor, cuts)` + `HDEL events:idx`. |
 | `SharedSessionPort::register_session`, `renew_session`, `close_session`, `list_sessions`, `prune_expired_sessions` | `sfs_register_session`, `sfs_renew_session`, `sfs_close_session`, `HGETALL sess:data`, `sfs_prune_expired_sessions` | 3 keys (`meta`, `sess:data`, `sess:exp`); `state == "active"`; `renew` fails closed if expired or `(owner, fencing_token)` mismatches; `close` increments token & marks inactive; `prune` deletes `<= 128` inactive sessions past 86,400 s. |
 | `SharedFileLockPort::read_file_lock`, `acquire_file_lock`, `renew_file_lock`, `release_file_lock` (+ expired lock pruner) | `sfs_read_file_lock`, `sfs_acquire_file_lock`, `sfs_renew_file_lock`, `sfs_release_file_lock`, `sfs_prune_expired_locks` | 3 keys (`meta`, `locks`, `locks:exp`); `state == "active"`; server `TIME` expiry; `renew` requires `(owner, expected_generation)`; `release` requires `owner` (`NotHeld` if absent); non-fatal `PUBLISH ch:lock`. |
 | `SharedChangeNotificationPort::subscribe`, `SharedChangeSubscription::next_notification` | Dedicated connection `SUBSCRIBE ch:meta` / `ch:lock` (§5.2) | Ephemeral only; emits `Reconnected` on every connect/reconnect. |
 | `SharedAllocatorPort::reserve_client_slot`, `reserve_allocator_namespaces`, `advance_payload_upload_watermark` | `sfs_reserve_counter`, `sfs_advance_upload_watermark` | 2 keys (`meta`, `counters` or `watermarks`); `state == "active"`; atomic `HINCRBY` / monotonic `max(old, new)`. |
-| `SharedVolumeSettingsPort::read_volume_settings`, `compare_and_set_volume_settings`, `update_shared_s3_settings` | `HGETALL settings`, `sfs_cas_volume_settings`, `sfs_update_s3_settings` | `cas`: 5 keys (`meta`, `proto`, `sess:data`, `settings`, `events`), SFS-1014 fence + `expected_revision` CAS + `SetVolumeSettings` event. `s3`: checks `expected_uuid`, updates `format_info` (plus settings CAS if `trash_days` set). |
+| `SharedVolumeSettingsPort::read_volume_settings`, `compare_and_set_volume_settings`, `update_shared_s3_settings` | `HGETALL settings`, `sfs_cas_volume_settings`, `sfs_update_s3_settings` | `cas`: 6 keys (`meta`, `proto`, `sess:data`, `settings`, `events`, `events:idx`), SFS-1014 fence + `expected_revision` CAS + `SetVolumeSettings` event. `s3`: checks `expected_uuid`, updates `format_info` (plus settings CAS if `trash_days` set). |
 | `SharedRetainedAuthorityPort::list_retained_authority`, `read_retained_authority_receipts` (+ pruners) | `HGETALL trash:auth`, `HMGET trash:auth <receipts...>`, `sfs_prune_receipts`, `sfs_prune_trash_orphans` | Read-only for queries; pruners check `meta.state == "active"` + SFS-1016 maintenance fence and delete `<= 256` receipts (`receipts`, `receipts:ver`) / `<= 1,024` finalized orphans (`trash:auth`). |
 | `SharedJanitorLockPort::try_acquire_janitor_lock`, `renew_janitor_lock`, `release_janitor_lock` | `sfs_janitor_lock_acquire`, `sfs_janitor_lock_renew`, `sfs_janitor_lock_release` | 2 keys (`meta`, `gc:lock`); `state == "active"`; server `TIME`; takeover increments `fencing_token`; renew/release require `(owner, fencing_token)`. |
 | `JanitorRemoteBackend` (`try_acquire`/`release_global_janitor_lock`, `lock_is_held`, `verify_payload_gc_schema`, `validate_protection`, `retire_abandoned_uploads`, `check_eligibility`, `claim_object_deletions`, `settle_object_deletions`, `gc_candidate_page`, `prune_object_deletion_fences`, `load`/`save_sweep_checkpoint`) | Delegates lock to `sfs_janitor_lock_*`; `verify_payload_gc_schema` validates `P:{global}:layout`; `sfs_claim_object_deletions`, `sfs_settle_object_deletions`, `sfs_prune_deletion_fences`, `ZRANGEBYSCORE gc:cand`, `HMGET snap:reach:open`/`hist`, `HGET`/`HSET gc:sweep` | 10 keys (`meta`, `proto`, `gc:lock`, `gc:uploads`, `gc:cand`, `gc:fences`, `snap:cuts`, `snap:reach:open`, `snap:reach:hist`, `watermarks`); SFS-1016 maintenance fence; atomic O(batch) pin check before `delete_pending` + incremented `reconcile_fence`. |
@@ -567,30 +577,44 @@ Inputs: `after_version` (u64), `target_version` (optional u64, defaults to
 current `meta.version`), `max_batches` (default `64`), `max_bytes` (default
 `8 MiB`).
 
+To prevent an unbounded server reply when consecutive batches contain large
+single events (for example, `512 × 4 MiB = 2 GiB` if `XRANGE ... COUNT 512`
+were issued before checking byte sizes), `read_event_page` **plans the exact
+byte-bounded version range before reading any stream payload**:
+
 1. Read `meta` (`version`, `event_log_prune_floor`, `checkpoint_version`).
    If `after_version < event_log_prune_floor`, return `RebootstrapRequired`.
    If `after_version >= effective_target`, return empty page
    (`has_more = false`).
-2. **Bounded `XRANGE` loop (never splitting a batch, `R7.7a`):** Because
-   `XRANGE ... COUNT <entry_limit>` counts **stream entries (events)** rather
-   than batches, the reader loops until `batches.len() == max_batches`,
-   `page_bytes >= max_bytes` (always admitting at least 1 complete batch),
-   or `cursor_id` passes `<effective_target>-18446744073709551615`:
+2. **Pre-fetch batch sizes (`HMGET events:idx`):** Let
+   `plan_end = min(effective_target, after_version + max_batches)` (at most
+   64 versions). Fetch their compact `<event_count>:<payload_bytes>` entries
+   in one tiny `HMGET P:{v:<id>}:events:idx <after+1> ... <plan_end>` call
+   (~1.5 KiB total).
+   - Walk `v = after_version + 1 ..= plan_end` accumulating `bytes` and
+     `events`: stop **before** adding a batch that would push
+     `bytes > max_bytes` (`8 MiB`), while always admitting at least the first
+     batch (`after_version + 1`, bounded `<= MAX_PUBLISH_BATCH_BYTES = 4 MiB`).
+   - This yields an exact inclusive version range `[after_version + 1, page_end]`
+     whose total payload is strictly `<= max_bytes` (or `<= 4 MiB` for a
+     single max-size batch), and never splits a batch (`R7.7a`).
+3. **Fetch planned payload range (`XRANGE`):** Read only the planned range:
    ```text
-   XRANGE P:{v:<id>}:events <next_start_id> <effective_target>-18446744073709551615 COUNT 512
+   XRANGE P:{v:<id>}:events <after_version + 1>-0 <page_end>-18446744073709551615 COUNT 512
    ```
-   - Group entries by `bv`; verify dense sequencing (`first_bv == after_version + 1`,
-     each subsequent `bv == prev_bv + 1`).
-   - If the final `XRANGE` chunk returned `512` entries and ended mid-batch,
-     either fetch the remaining entries of `last_bv` (`<last_bv>-<last_seq+1>`
-     to `<last_bv>-18446744073709551615`) or trim the incomplete trailing batch
-     if at least one complete batch is already buffered.
-3. **Prune-race handling:** Because `meta` and `XRANGE` run in separate round
-   trips, a concurrent `sfs_prune_event_log` can advance `event_log_prune_floor`
-   between step 1 and step 2. If `first_bv > after_version + 1`, re-read
+   Loop with `COUNT 512` only if the planned range contains `> 512` small
+   events; because `page_end` is already byte-bounded in step 2, every single
+   server reply AND the combined page are guaranteed `<= 8 MiB` even on
+   4 MiB single-event batches. Group entries by `bv` and verify dense
+   sequencing (`first_bv == after_version + 1`, each `bv == prev_bv + 1`).
+   SFS-1043 must include a large-event replay peak-RSS test (`4 MiB`
+   single-event batches) confirming bounded memory.
+4. **Prune-race handling:** Because `meta`, `events:idx`, and `XRANGE` run in
+   separate round trips, a concurrent `sfs_prune_event_log` can advance
+   `event_log_prune_floor` between steps. If `events:idx[after_version + 1]`
+   is missing or `first_bv > after_version + 1`, re-read
    `meta.event_log_prune_floor`: if `after_version < new_floor`, return
-   `RebootstrapRequired` (not a corruption error); otherwise fail closed with
-   `ReplayGap`.
+   `RebootstrapRequired`; otherwise fail closed with `ReplayGap`.
 
 ### 5.2 Ephemeral Pub/Sub separation
 
@@ -614,8 +638,8 @@ current `meta.version`), `max_batches` (default `64`), `max_bytes` (default
 | Disconnect before `FCALL` reaches server | Unchanged | Retry `publish_event_batch` (or replay first). | No duplicate, no version gap. |
 | Server `SIGKILL` / kernel OOM mid-`FCALL` | Whole script absent from AOF (`R3.2` PASS on Redis/Valkey) | Reconnect, re-verify `noeviction`, replay `(local_cursor, head]`, retry unpublished batches. | Zero torn batches or partial fences. |
 | `OOM` refusal before `FCALL` starts | Unchanged (`noeviction` refuses write; `R8.4`) | Surface retryable/storage-full error; do not advance local cursor. | Zero data loss or silent eviction. |
-| `FCALL` succeeded, `WAITAOF 1 0` returns `[0, 0]` or times out | Write is in server RAM, **not** proven on disk (`R4.10`) | Publisher treats outcome as **unknown** (never locally acknowledges as durable) and re-probes `WAITAOF 1 0` on the **same connection** (or after a fresh idempotent write such as `sfs_touch_aof_barrier` if reconnected, because a fresh connection with no writes returns `[1, 0]` without proving durability; `R4.6`). Note: peers may transiently read the in-RAM batch; if the server crashes before fsync, peers detect head-version regression on reconnect and rebootstrap. | Prevents false local durability acks during `no-appendfsync-on-rewrite yes`. |
-| Disconnect after `WAITAOF` committed, before client reads reply | Committed and fsynced on disk | **Retained batch:** retry with same `retained_publication_digest` (reacquiring session first if expired/fenced) -> returns `duplicate` + `(first_bv, last_bv, count)`, then `sfs_renew_session` / `sfs_touch_aof_barrier` + `WAITAOF 1 0` on the same connection. **Ordinary batch:** replay `(local_cursor, head]`, match own `bid` (`<client_slot>:<slot_seq>`), advance cursor without republishing. | Zero duplicate batches, zero skipped versions. |
+| `FCALL` succeeded, `WAITAOF 1 0` returns `[0, 0]` or times out | Write is in server RAM, **not** proven on disk (`R4.10`); may be lost if server restarts before fsync | Publisher treats outcome as **unknown** (never locally acknowledges as durable). **If the same connection stays open:** re-probe `WAITAOF 1 0` on that same connection until `[1, 0]`. **If the connection dropped / reconnected:** NEVER run `sfs_touch_aof_barrier` + `WAITAOF` alone (if the server restarted and lost the batch, that would only prove the barrier was fsynced). Instead, first verify exact batch presence on the server: **(a) retained batch:** retry `sfs_publish_event_batch` with the same `retained_publication_digest` (if lost, the retry commits it + `WAITAOF 1 0`; if `duplicate`, then run `sfs_renew_session`/`sfs_touch_aof_barrier` + `WAITAOF 1 0` on that same connection); **(b) ordinary batch:** replay `(local_cursor, head]` and check for exact `bid` (`<client_slot>:<slot_seq>`) — if absent, republish + `WAITAOF 1 0`; if present, run `sfs_renew_session`/`sfs_touch_aof_barrier` + `WAITAOF 1 0` on that same connection before advancing the local cursor. *(Peers may transiently read an un-fsynced in-RAM batch; on crash before fsync, peers detect head regression and rebootstrap.)* | Never confirms a batch lost on restart; prevents false local durability acks during `no-appendfsync-on-rewrite yes`. |
+| Disconnect after `WAITAOF` committed, before client reads reply | Committed and fsynced on disk | Same post-reconnect reconciliation as above: verify exact batch presence first (**retained:** retry digest -> `duplicate`; **ordinary:** replay `(local_cursor, head]` and match exact `bid`), then confirm durability with `sfs_renew_session`/`sfs_touch_aof_barrier` + `WAITAOF 1 0` on that same connection (or republish if absent) before advancing the local cursor. | Zero duplicate batches, zero skipped versions, zero false confirmations. |
 | Publisher crashes mid-checkpoint chunk upload | Partial `chk:blob:<gen>:*` keys exist; `chk:index` and `chk:active` unchanged | After `chk:staging` score expires, staging reaper atomically moves `<gen>:<chunk_count>` to `chk:reap`, then unlinks `<= 64` chunks/step. | Readers never see an incomplete checkpoint; zero chunk leaks. |
 
 ### 6.2 Bounded garbage collection summary
@@ -624,7 +648,7 @@ Every growing key family has a bounded pruner (no `KEYS *`, no full scans):
 
 | Resource | Index | Bound per step | Guard |
 | --- | --- | --- | --- |
-| Event log batches | `events` (`STREAM`) | `<= 64` batches (`XTRIM MINID`) | SFS-1016 maintenance fence + `min(chk, src_floor, cuts)` |
+| Event log batches & size index | `events` (`STREAM`), `events:idx` (`HASH`) | `<= 64` batches (`XTRIM MINID` + `HDEL`) | SFS-1016 maintenance fence + `min(chk, src_floor, cuts)` |
 | Superseded & staging checkpoint chunks | `chk:reap` (`ZSET`) | `<= 64` chunk keys per `UNLINK` | SFS-1016 fence (superseded) / expired staging score + zero live `chk:readers` pin |
 | Expired inactive sessions | `sess:exp` (`ZSET`) | `<= 128` sessions (`PRUNE_INACTIVE_BATCH_LIMIT`) | `score + 86_400_000 < server_now_ms` |
 | Expired file locks | `locks:exp` (`ZSET`) | `<= 128` locks | `score < server_now_ms` |
