@@ -21,8 +21,8 @@ You can see it working by running the live Redis tests listed under Validation. 
 - [x] (2026-12-06T19:37Z) WU2 generic fenced lease + Janitor lock: Lua section `SFS-1045 WU2` (`fenced_lease_*` helpers, `sfs_janitor_lock_{acquire,renew,release,validate,read}`) and `redis_engine/janitor_lock.rs` (builders, strict decoders, `SharedJanitorLockPort`, ambiguous-outcome reconciliation, barrier-confirmed grants). Evidence: `cargo test -p studiofs-meta --features redis --lib redis_engine`: 232 passed, 0 failed (15 janitor unit tests); `--test redis_event_log_live -- --ignored janitor`: 3 passed, 0 failed (Docker `redis:8.0.3`).
 - [x] (2026-12-06T19:40Z) WU3 `SharedSessionPort` for `RedisEventLogAdapter` + `sfs_prune_expired_sessions` (`sfs_list_sessions`, bounded prune, ambiguous-outcome reconciliation, unit + live tests).
 - [x] (2026-12-06T19:37Z) WU4 maintenance-activity probe: `snap:cleanup:lease_exp` and `gc:uploads:lease_exp` in `keyspace.rs` (teardown lists updated), Lua `maintenance_activity` helper and read-only `sfs_maintenance_activity`, `redis_engine/maintenance_probe.rs` (`RedisMaintenanceActivity`, `require_no_maintenance` → `ProtocolRejection::MaintenanceInProgress`, `RedisEventLogAdapter::maintenance_activity`). Evidence: lib `redis_engine` 232 passed; `--ignored maintenance`: 1 passed, 0 failed (idle, janitor, snapshot cleanup, object deletion, expired members, reason precedence).
-- [ ] WU5 documentation: lease inventory with durable/ephemeral choices, time model, ambiguous outcomes.
-- [ ] Integration, adversarial review, final validation.
+- [x] (2026-12-06) WU5 documentation: protocol doc §4.7 (lease inventory with durable/ephemeral choice per family, time model, fencing, ambiguous outcomes, maintenance coordination) and corrections in §2.2, §2.3, §3.1, §3.2 H, §4.3, §4.6, §6.2. No code changed.
+- [x] (2026-12-06) Integration of WU1–WU3 commits, two adversarial reviews, review fixes, final validation.
 
 ## Surprises & Discoveries
 
@@ -41,6 +41,10 @@ You can see it working by running the live Redis tests listed under Validation. 
 - WU3 contract mismatch: `sfs_renew_session` checked the caller's fencing token only when `require_live` was set. The port calls it with `require_live = false`, so a live lease with a stale token renewed, which the port contract forbids. The token is now checked in both modes; the expiry-reacquire path (`token + 1`) is unchanged, and the bootstrap callers that pass `require_live = true` see no difference. PostgreSQL's renew already matches (`WHERE fencing_token = $4`).
 - WU3 port close semantics: `sfs_close_session` refuses (`SESSION_FENCE_LOST`) for an absent or foreign session. The in-memory and PostgreSQL adapters treat that as a no-op, so the port maps the refusal to `Ok(())`.
 - WU3 live-test false positive: the first draft of the listing refusal test matched `Storage { operation: "list_sessions" }`, and the Redis error "Function not found" (library not installed) also maps to that variant, so the test passed for the wrong reason. The test now also checks the `SESSION_LIMIT` detail text, and every live scenario creates its volume before use.
+
+- WU5 contract review (documentation only): five code paths differ from the lease contract in §4.6 and §4.7. (a) `coordination/file_locks.rs` takes its renew instant after the port call returns. (b) The janitor port reconciles after any FCALL error, not only unknown transport classes. (c) The prefix install lock `layout:lock` is `SET NX PX`, which is key expiry (§1.2 forbids it). (d) `sfs_begin_destroy` and `sfs_execute_feature_cutover` are not in the library; `unlink_volume_keys` issues one `UNLINK` including `meta`. (e) File-lock same-owner re-acquire advances `generation`, unlike the janitor, so the "Same owner re-acquire extends without changing the token" line in Idempotence and Recovery describes the janitor only.
+  Evidence: `coordination/file_locks.rs` `record_acquire`/`record_renew` call sites; `redis_engine/janitor_lock.rs` `reconcile_acquire` (`Err(error) => return reconcile_acquire(...)`); `redis_engine/bootstrap.rs` `install_layout_and_library` (`SET ... NX PX`); `grep sfs_begin_destroy` returns nothing in `lua/studiofs_meta_v1.lua`; `redis_engine/lua/studiofs_meta_v1.lua` `acquire_file_lock_validate` (`next.gen = next_lock_gen(...)` on same-owner shared acquire).
+  Also found: the destroy list in §2.3 said 54 and 55 keys, and `locks:floor` was missing. Code has 57 fixed keys including `meta`. Fixed in the doc.
 
 ## Decision Log
 
@@ -115,9 +119,28 @@ You can see it working by running the live Redis tests listed under Validation. 
   Date/Author: 2026-12-06 / agent.
   Date/Author: 2026-12-06 / agent.
 
+- Decision (WU5): Where code and the lease contract differ, the protocol doc states the contract and names the gap in place (§4.6 janitor reconciliation scope, §4.7.2 coordinator renew timer, §4.7.1 row 11 install lock). No code was changed.
+  Rationale: WU5 is documentation only. Each gap is recorded so a follow-up can fix code or contract explicitly.
+  Date/Author: 2026-12-06 / agent.
+
+- Decision (review): Port session renewals advance the stored `policy_epoch` monotonically to the server epoch and refuse only an older server epoch or a lease newer than the request. Publication refreshes (`require_live`) keep the exact SFS-1014 epoch match.
+  Rationale: The exact match made every heartbeat fail forever after a cutover bumped `publication_epoch`. PostgreSQL uses `GREATEST(policy_epoch, $5)`. Regression: `session_port_renew_advances_policy_epoch_after_cutover`.
+  Date/Author: 2026-12-06 / agent.
+- Decision (review): Every reconciled grant or release is reported only after `ensure_aof_barrier`: session register and renew, and file-lock release, joining file-lock acquire and renew and the Janitor lease.
+  Rationale: The ambiguous path is exactly where `WAITAOF` failed, so an in-memory write may not be durable.
+  Date/Author: 2026-12-06 / agent.
+- Decision (review): An ambiguous Janitor release whose record still carries the caller's `(owner, token)` returns the original error. A record without them returns `false`.
+  Rationale: A release tombstone and a natural expiry are indistinguishable from the record. Reporting `true` could claim a release that never happened, and a still-live record means the release did not apply.
+  Date/Author: 2026-12-06 / agent.
+- Decision (review, deferred): File-lock same-owner re-acquire, the single expiry for all shared holders, and the unbounded `shared_owners` list keep reference parity (`coordination/file_locks.rs` and PostgreSQL). One corrupt record at the head of an expiry index stops that prune (fail closed). File-lock and session pruning have no production scheduler yet, and `HeldFileLockTracker` starts its local deadline after the port call returns. These are follow-ups for the runtime wiring (SFS-1048) or the shared coordinator, not Redis-specific defects.
+  Rationale: Changing shared semantics would diverge from the PostgreSQL backend and is outside this issue.
+  Date/Author: 2026-12-06 / agent.
+
 ## Outcomes & Retrospective
 
-(pending)
+The Redis backend now provides fenced, server-clock file-lock leases, a renewable fenced Janitor lease built on a reusable single-flight primitive, the `SharedSessionPort`, and an O(log N) maintenance-activity probe for the SFS-1048 cutover. Two Haiku 5.5 adversarial reviews found a session epoch defect, missing durability barriers on reconciled outcomes, and an overconfident Janitor release reconcile. All three are fixed. Evidence (2026-12-06, Docker `redis:8.0.3`): `cargo test -p studiofs-meta --features redis --lib redis_engine` (263 passed) and the full `redis_event_log_live` file with `--ignored` (40 passed).
+
+Remaining: the SFS-1047 record writers (snapshot leases, deletion claims, maintenance indexes), the SFS-1048 cutover script and runtime wiring (prune scheduling, `lock_is_held`), and SFS-1046 notifications.
 
 ## Context and Orientation
 
@@ -146,4 +169,4 @@ WU1–WU4 are independent and touch disjoint regions of the shared files. WU5 fo
 
 ## Idempotence and Recovery
 
-Same owner re-acquire extends without changing the token. A renew retried after its reply was lost succeeds because the owner still holds the lease at an equal or newer generation. A release retried after success returns `NotHeld`, and the caller treats that as released when the returned state no longer lists it.
+A same-owner Janitor re-acquire extends the lease and keeps its token. A same-owner file-lock re-acquire advances `generation`, as the reference does. A renew retried after its reply was lost succeeds because the owner still holds the lease at an equal or newer generation. A release retried after success returns `NotHeld`, and the caller treats that as released when the returned state no longer lists it.
