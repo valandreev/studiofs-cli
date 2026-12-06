@@ -1,0 +1,2291 @@
+//! Redis Function library `studiofs_meta_v1`: the embedded Lua source, typed
+//! `FCALL` builders for its twelve functions, and strict reply decoders that
+//! map every refusal code onto its [`SharedMetadataError`] variant.
+//!
+//! Protocol: `docs/architecture/redis-metadata-keyspace-protocol.md` sections
+//! 3 and 4. Every ARGV layout here mirrors the positional cursor of
+//! `lua/studiofs_meta_v1.lua`; change both together.
+
+use redis::{Cmd, Value};
+
+use super::keyspace::sha256_hex_16;
+use crate::engine::UpgradeRequiredReason;
+use crate::schema::Ino;
+use crate::shared_metadata::error::{
+    MaintenanceFenceReason, PublicationFenceReason, RedactedBackendMessage,
+    RetainedAuthorityRejection, SharedMetadataError,
+};
+use crate::shared_metadata::types::PublicationFence;
+use crate::trash::{RetainedEntry, RetainedEntryState, RetainedPurgeReason, VolumeSettings};
+
+/// Embedded `studiofs_meta_v1` Redis Function library source.
+pub const STUDIOFS_META_V1_SOURCE: &str = include_str!("lua/studiofs_meta_v1.lua");
+
+/// `FCALL` name of the 19-key publication function.
+pub const FN_PUBLISH_EVENT_BATCH: &str = "sfs_publish_event_batch";
+/// `FCALL` name of the read-only publication-session validation.
+pub const FN_VALIDATE_PUBLICATION_SESSION: &str = "sfs_validate_publication_session";
+/// `FCALL` name of the AOF barrier touch.
+pub const FN_TOUCH_AOF_BARRIER: &str = "sfs_touch_aof_barrier";
+/// `FCALL` name of session registration.
+pub const FN_REGISTER_SESSION: &str = "sfs_register_session";
+/// `FCALL` name of session renewal.
+pub const FN_RENEW_SESSION: &str = "sfs_renew_session";
+/// `FCALL` name of session close.
+pub const FN_CLOSE_SESSION: &str = "sfs_close_session";
+/// `FCALL` name of the client-slot acknowledgement release.
+pub const FN_RELEASE_CLIENT_ACK: &str = "sfs_release_client_ack";
+/// `FCALL` name of client-slot and allocator-namespace reservation.
+pub const FN_RESERVE_COUNTER: &str = "sfs_reserve_counter";
+/// `FCALL` name of the payload upload watermark advance.
+pub const FN_ADVANCE_WATERMARK: &str = "sfs_advance_watermark";
+/// `FCALL` name of the volume-settings compare-and-set.
+pub const FN_CAS_VOLUME_SETTINGS: &str = "sfs_cas_volume_settings";
+/// `FCALL` name of the S3 settings update.
+pub const FN_UPDATE_S3_SETTINGS: &str = "sfs_update_s3_settings";
+/// `FCALL` name of the bounded event-log prune.
+pub const FN_PRUNE_EVENT_LOG: &str = "sfs_prune_event_log";
+/// `FCALL` name of the atomic `{global}` volume identity reservation.
+pub const FN_RESERVE_VOLUME_IDENTITY: &str = "sfs_reserve_volume_identity";
+/// `FCALL` name of the atomic `{global}` volume identity release (init rollback).
+pub const FN_RELEASE_VOLUME_IDENTITY: &str = "sfs_release_volume_identity";
+/// `FCALL` name of atomic `{v:<id>}` volume init staging (`format_info` + `settings` + `init_token`).
+pub const FN_STAGE_VOLUME_INIT: &str = "sfs_stage_volume_init";
+/// `FCALL` name of fenced `{v:<id>}` volume activation (`init_token` CAS -> `meta=active`).
+pub const FN_ACTIVATE_VOLUME: &str = "sfs_activate_volume";
+/// `FCALL` name of atomic `{v:<id>}` volume init abort / activation-status fence.
+pub const FN_ABORT_VOLUME_INIT: &str = "sfs_abort_volume_init";
+/// `FCALL` name of atomic `{global}` layout registry commit with lock & downgrade check.
+pub const FN_COMMIT_LAYOUT: &str = "sfs_commit_layout";
+
+/// Payload object ids pack `namespace << 39 | counter`.
+const PAYLOAD_COUNTER_BITS: u32 = 39;
+/// Mask extracting the payload counter from an object id.
+const PAYLOAD_COUNTER_MASK: u64 = (1 << PAYLOAD_COUNTER_BITS) - 1;
+
+const OP_PUBLISH: &str = "publish_event_batch";
+const OP_VALIDATE: &str = "validate_publication_session";
+const OP_TOUCH: &str = "touch_aof_barrier";
+const OP_REGISTER: &str = "register_session";
+const OP_RENEW: &str = "renew_session";
+const OP_CLOSE: &str = "close_session";
+const OP_RELEASE: &str = "release_client_ack";
+const OP_RESERVE: &str = "reserve_counter";
+const OP_WATERMARK: &str = "advance_watermark";
+const OP_CAS: &str = "cas_volume_settings";
+const OP_S3: &str = "update_s3_settings";
+const OP_PRUNE: &str = "prune_event_log";
+const OP_RESERVE_VOL_ID: &str = "reserve_volume_identity";
+const OP_RELEASE_VOL_ID: &str = "release_volume_identity";
+const OP_STAGE_VOL_INIT: &str = "stage_volume_init";
+const OP_ACTIVATE_VOL: &str = "activate_volume";
+const OP_ABORT_VOL_INIT: &str = "abort_volume_init";
+const OP_COMMIT_LAYOUT: &str = "commit_layout";
+
+/// Returns the SHA-256 checksum (16 hex characters) of the embedded source.
+///
+/// Recorded in `P:{global}:layout` and compared on connect, so a changed
+/// library is detected before any `FCALL` runs against it.
+#[must_use]
+pub fn studiofs_meta_v1_checksum() -> String {
+    sha256_hex_16(STUDIOFS_META_V1_SOURCE.as_bytes())
+}
+
+/// One domain event in a publication batch, already encoded for the event log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaPublishEvent {
+    /// Wire event-type tag (`et`).
+    pub event_type: u16,
+    /// Encoded event payload (`ep`), opaque to Lua.
+    pub payload: Vec<u8>,
+}
+
+/// State of a retained-receipt authority record for one upsert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LuaRetainedState {
+    /// Initial shared admission (`Retained`, revision 0).
+    Retained,
+    /// Terminal transition to `Restored` (revision 1).
+    Restored,
+    /// Terminal transition to `PurgeRequested(User)` (revision 1).
+    PurgeUser,
+    /// Terminal transition to `PurgeRequested(Expired)` (revision 1).
+    PurgeExpired {
+        /// Shared settings revision the expiry was judged under.
+        settings_revision: u64,
+    },
+}
+
+impl LuaRetainedState {
+    fn from_domain(state: &RetainedEntryState) -> Self {
+        match state {
+            RetainedEntryState::Retained => Self::Retained,
+            RetainedEntryState::Restored { .. } => Self::Restored,
+            RetainedEntryState::PurgeRequested {
+                reason: RetainedPurgeReason::User,
+            } => Self::PurgeUser,
+            RetainedEntryState::PurgeRequested {
+                reason: RetainedPurgeReason::Expired { settings_revision },
+            } => Self::PurgeExpired {
+                settings_revision: *settings_revision,
+            },
+        }
+    }
+
+    const fn wire_name(&self) -> &'static str {
+        match self {
+            Self::Retained => "retained",
+            Self::Restored => "restored",
+            Self::PurgeUser => "purge_user",
+            Self::PurgeExpired { .. } => "purge_expired",
+        }
+    }
+
+    const fn revision_text(&self) -> &'static str {
+        match self {
+            Self::Retained => "0",
+            _ => "1",
+        }
+    }
+}
+
+/// One retained-receipt authority upsert (`trash:auth` single-winner CAS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaRetainedUpsert {
+    /// Receipt directory inode (the `trash:auth` field).
+    pub receipt: Ino,
+    /// Retained payload inode, indexed as `i:<inode>`.
+    pub inode: Ino,
+    /// Target authority state.
+    pub state: LuaRetainedState,
+    /// 16-hex digest of the immutable entry fields; see [`retained_base_hash`].
+    pub base_hash: String,
+    /// Raw serialized `RetainedEntry` stored at `trash:auth[receipt]`.
+    pub record: Vec<u8>,
+}
+
+impl LuaRetainedUpsert {
+    /// Builds the upsert for one `RetainedEntry` in its serialized form.
+    ///
+    /// # Errors
+    ///
+    /// Returns the serialization error if the entry cannot be encoded.
+    pub fn from_entry(entry: &RetainedEntry) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            receipt: entry.receipt,
+            inode: entry.inode,
+            state: LuaRetainedState::from_domain(&entry.state),
+            base_hash: retained_base_hash(entry),
+            record: serde_json::to_vec(entry)?,
+        })
+    }
+}
+
+/// Digest of the immutable `RetainedEntry` fields, used by Lua to accept only a
+/// `Retained(rev 0) -> Restored | PurgeRequested(rev 1)` change of state.
+///
+/// Lua cannot run SHA-256, so the digest is computed here from every field the
+/// transition must not change: version, receipt, inode, original parent and
+/// name, and deletion time.
+#[must_use]
+pub fn retained_base_hash(entry: &RetainedEntry) -> String {
+    let name: String = entry
+        .original_name
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let canonical = format!(
+        "{}|{}|{}|{}|{}|{}",
+        entry.version,
+        entry.receipt,
+        entry.inode,
+        entry.original_parent,
+        name,
+        entry.deleted_at_unix_secs,
+    );
+    sha256_hex_16(canonical.as_bytes())
+}
+
+/// One trash-authority operation of a publication batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LuaTrashOp {
+    /// Admit or settle one retained receipt.
+    Upsert(LuaRetainedUpsert),
+    /// Refuse removal of the retained receipt xattr on `ino`.
+    RejectXattrRemoval {
+        /// Inode losing the xattr.
+        ino: Ino,
+    },
+    /// Refuse removal of `ino` when it is a receipt or a retained payload.
+    CheckInodeRemoval {
+        /// Inode being removed or displaced.
+        ino: Ino,
+    },
+}
+
+/// One ACL projection write of a publication batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LuaAclOp {
+    /// Set `field` (`<ino>:<principal>`) to `access_level`.
+    Set {
+        /// ACL hash field.
+        field: String,
+        /// Access level byte.
+        access_level: u8,
+    },
+    /// Remove `field`.
+    Delete {
+        /// ACL hash field.
+        field: String,
+    },
+}
+
+/// Full replacement of the payload object set referenced by one inode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaInodeObjectReplace {
+    /// Inode whose object references are replaced.
+    pub inode: Ino,
+    /// Object ids referenced by the inode after this batch.
+    pub object_ids: Vec<u64>,
+}
+
+/// One publication batch: its events and the projections they carry.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LuaPublishBatch {
+    /// Events in application order.
+    pub events: Vec<LuaPublishEvent>,
+    /// Trash-authority operations.
+    pub trash_ops: Vec<LuaTrashOp>,
+    /// ACL projection writes.
+    pub acl_ops: Vec<LuaAclOp>,
+    /// Object-reference replacements, one per changed inode.
+    pub inode_replacements: Vec<LuaInodeObjectReplace>,
+}
+
+/// Quiescent payload upload watermark to advance monotonically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LuaPayloadWatermark {
+    /// 24-bit payload allocator namespace.
+    pub namespace: u32,
+    /// Exclusive upper bound of counters whose upload begins are recorded.
+    pub acked_through: u64,
+}
+
+/// Request for `sfs_publish_event_batch` (19 KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaPublishRequest {
+    /// SFS-1014 publication fence (format, write requirement, epoch, session).
+    pub fence: PublicationFence,
+    /// Client slot whose acknowledgement proves idempotency.
+    pub client_slot: u64,
+    /// Sequence number of this publication within `client_slot`.
+    pub slot_seq: u64,
+    /// Canonical 16-hex-char SHA-256 fingerprint of the publication payload,
+    /// stored in `client:ack[slot]` so reusing `slot_seq` with different events
+    /// is rejected instead of returning a false duplicate acknowledgement.
+    pub request_fingerprint: String,
+    /// Client identity recorded on every event (at most 128 bytes).
+    pub client_id: String,
+    /// Client-observed timestamp in milliseconds.
+    pub client_timestamp_ms: i64,
+    /// Idempotency digest for retained trash publications, if any.
+    pub retained_publication_digest: Option<[u8; 32]>,
+    /// Optional quiescent payload upload watermark.
+    pub payload_watermark: Option<LuaPayloadWatermark>,
+    /// Channel for the post-commit `PUBLISH` hint (`ch:meta`).
+    pub ch_meta_channel: String,
+    /// One or more batches published atomically.
+    pub batches: Vec<LuaPublishBatch>,
+}
+
+/// Settings change carried by a volume-settings publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaSettingsEvent {
+    /// Replacement serialized `VolumeSettings` payload.
+    pub next_payload: Vec<u8>,
+    /// Client identity recorded on the `SetVolumeSettings` event.
+    pub client_id: String,
+    /// Client-observed timestamp in milliseconds.
+    pub client_timestamp_ms: i64,
+    /// Wire event-type tag of the `SetVolumeSettings` event.
+    pub event_type: u16,
+    /// Encoded `SetVolumeSettings` event payload.
+    pub event_payload: Vec<u8>,
+}
+
+/// Request for `sfs_cas_volume_settings` (6 KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaSettingsCasRequest {
+    /// SFS-1014 publication fence.
+    pub fence: PublicationFence,
+    /// Revision the caller read; the CAS commits only on an exact match.
+    pub expected_revision: u64,
+    /// Settings replacement and its event.
+    pub change: LuaSettingsEvent,
+    /// Channel for the post-commit `PUBLISH` hint.
+    pub ch_meta_channel: String,
+}
+
+/// Request for `sfs_update_s3_settings` (7 KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaS3UpdateRequest {
+    /// SFS-1014 publication fence.
+    pub fence: PublicationFence,
+    /// Immutable volume UUID the caller expects.
+    pub expected_uuid: String,
+    /// Exact serialized `FormatInfo` JSON previously read; compared atomically in Phase 1.
+    pub expected_format_info: Vec<u8>,
+    /// Replacement serialized `FormatInfo` JSON.
+    pub next_format_info: Vec<u8>,
+    /// Optional settings revision CAS + change (trash-days update) committed with it.
+    pub settings: Option<(u64, LuaSettingsEvent)>,
+    /// Channel for the post-commit `PUBLISH` hint.
+    pub ch_meta_channel: String,
+}
+
+/// Request for `sfs_register_session` (3 KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaRegisterSession {
+    /// New session identity.
+    pub session_id: String,
+    /// Owner label.
+    pub owner: String,
+    /// Client build identifier.
+    pub build: String,
+    /// Capabilities as a JSON array or object.
+    pub capabilities_json: String,
+    /// Lease duration in milliseconds.
+    pub ttl_ms: u64,
+    /// Policy epoch expected by the caller; validated atomically against `meta.publication_epoch`.
+    pub expected_policy_epoch: u64,
+}
+
+/// Request for `sfs_renew_session` (4 KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaRenewSession {
+    /// Session to renew.
+    pub session_id: String,
+    /// Owner that must match the stored session.
+    pub owner: String,
+    /// Fencing token the caller holds (enforced in barrier mode).
+    pub fencing_token: i64,
+    /// New lease duration in milliseconds.
+    pub ttl_ms: u64,
+    /// `true` fails closed on expiry or token mismatch instead of reacquiring.
+    pub require_live: bool,
+    /// Policy epoch expected by the caller; validated atomically against `meta.publication_epoch` and stored session.
+    pub expected_policy_epoch: u64,
+}
+
+/// Request for `sfs_release_client_ack` (4 KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaReleaseClientAck {
+    /// SFS-1014 publication fence of the releasing session.
+    pub fence: PublicationFence,
+    /// Client slot to release.
+    pub client_slot: u64,
+    /// Final sequence the owner confirmed; must equal the stored value.
+    pub final_slot_seq: u64,
+}
+
+/// Request for `sfs_prune_event_log` (8 KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaPruneRequest {
+    /// Policy epoch the maintenance actor validated.
+    pub maintenance_epoch: u64,
+    /// Janitor lock owner.
+    pub owner: String,
+    /// Janitor lock fencing token.
+    pub fencing_token: i64,
+    /// Maximum batches to prune in this step (the script caps it at 64).
+    pub max_batches: u32,
+    /// Maintenance capabilities declared by the acting binary, checked atomically
+    /// against `proto.requirements_json.maintain` in Phase 1.
+    pub maintain_capabilities: Vec<String>,
+}
+
+/// Which counter `sfs_reserve_counter` allocates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LuaCounterReservation {
+    /// One client slot, seeded with `0:0:0:0` acknowledgement.
+    ClientSlot,
+    /// Two consecutive allocator namespaces.
+    AllocatorNamespaces,
+}
+
+/// Successful `sfs_publish_event_batch` reply, or its idempotent duplicate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaPublishReply {
+    /// `true` when the reply is an idempotent duplicate with zero writes.
+    pub deduplicated: bool,
+    /// `true` when `client:ack[slot]` is now at the requested `slot_seq`
+    /// (`true` for fresh commits and slot-sequence duplicates; `false` for
+    /// receipt-digest duplicates that performed zero writes to `client:ack`).
+    pub slot_seq_acked: bool,
+    /// First batch version of the publication.
+    pub first_batch_version: i64,
+    /// Last batch version of the publication.
+    pub last_batch_version: i64,
+    /// Number of batches in the publication.
+    pub batch_count: u32,
+    /// Volume head version after the publication.
+    pub head_version: i64,
+    /// Published checkpoint version.
+    pub checkpoint_version: i64,
+    /// Cumulative encoded event payload bytes.
+    pub total_event_payload_bytes: i64,
+    /// Event payload bytes covered by the checkpoint.
+    pub checkpoint_total_event_bytes: i64,
+    /// Checkpoint age in milliseconds, `None` when the script cannot know it.
+    pub checkpoint_age_ms: Option<i64>,
+    /// `true` when the post-commit `PUBLISH` hint failed (commit still stands).
+    pub notify_failed: bool,
+    /// Exact RESP bytes of the stream entries published (zero for duplicates).
+    pub total_wire_bytes: i64,
+}
+
+/// Reply of a volume-settings compare-and-set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LuaSettingsCasReply {
+    /// The update committed at `batch_version`.
+    Applied {
+        /// Batch version of the `SetVolumeSettings` event.
+        batch_version: i64,
+        /// `true` when the post-commit `PUBLISH` hint failed.
+        notify_failed: bool,
+    },
+    /// The stored revision differed; nothing was written.
+    RevisionConflict {
+        /// Authoritative settings the caller must rebase on.
+        current: VolumeSettings,
+    },
+}
+
+/// Reply of `sfs_update_s3_settings`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LuaS3UpdateReply {
+    /// The update committed.
+    Applied {
+        /// Batch version of the settings event, when one was appended.
+        batch_version: Option<i64>,
+        /// New settings revision, when settings changed.
+        settings_revision: Option<u64>,
+        /// `true` when the post-commit `PUBLISH` hint failed.
+        notify_failed: bool,
+    },
+    /// The stored `format_info` changed concurrently; nothing was written.
+    FormatInfoConflict,
+    /// The stored settings revision changed concurrently; nothing was written.
+    SettingsRevisionConflict {
+        /// Authoritative settings to rebase the `trash_days` patch on.
+        current: VolumeSettings,
+    },
+}
+
+/// Reply of register, renew and close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaSessionReply {
+    /// Fencing token now held by the session.
+    pub fencing_token: i64,
+    /// Policy epoch recorded on the session by the server.
+    pub policy_epoch: u64,
+    /// Server clock at the operation, in milliseconds.
+    pub now_ms: i64,
+    /// Lease expiry on the server clock, in milliseconds.
+    pub lease_expires_at_ms: i64,
+}
+
+/// Reply of `sfs_reserve_counter`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LuaReserveReply {
+    /// Newly reserved client slot.
+    ClientSlot(u64),
+    /// Two consecutive allocator namespaces.
+    AllocatorNamespaces {
+        /// First namespace.
+        first: u64,
+        /// Second namespace.
+        second: u64,
+    },
+}
+
+/// Request for `sfs_stage_volume_init` (3 `{v:<id>}` KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaStageVolumeInit {
+    /// Unique per-attempt nonce fenced into `settings.init_token`.
+    pub init_token: String,
+    /// Serialized `FormatInfo` JSON bytes.
+    pub format_json: Vec<u8>,
+    /// Initial `VolumeSettings` revision.
+    pub settings_revision: u64,
+    /// Serialized `VolumeSettings` JSON bytes.
+    pub settings_json: Vec<u8>,
+}
+
+/// Request for `sfs_activate_volume` (3 `{v:<id>}` KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaActivateVolume {
+    /// Unique per-attempt nonce that must match `settings.init_token`.
+    pub init_token: String,
+    /// Numeric volume ID.
+    pub volume_id: i64,
+    /// Volume name.
+    pub name: String,
+    /// Volume UUID string.
+    pub uuid: String,
+    /// Initial shared metadata format version.
+    pub metadata_format_version: u16,
+    /// Initial write requirement level.
+    pub write_requirement: u16,
+    /// Server-clock creation timestamp returned by `sfs_stage_volume_init`.
+    pub created_at_ms: i64,
+}
+
+/// Request for `sfs_abort_volume_init` (3 `{v:<id>}` KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaAbortVolumeInit {
+    /// Unique per-attempt nonce that was staged into `settings.init_token`.
+    pub init_token: String,
+    /// Numeric volume ID.
+    pub volume_id: i64,
+    /// Volume name.
+    pub name: String,
+    /// Volume UUID string.
+    pub uuid: String,
+}
+
+/// Outcome of `sfs_abort_volume_init`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LuaAbortVolumeInitReply {
+    /// Server atomically deleted `format_info` and `settings` (destroying `init_token`),
+    /// guaranteeing any delayed `sfs_activate_volume(init_token)` will be rejected.
+    Aborted,
+    /// Volume was already activated on the server (`meta.state == "active"` matching
+    /// `(volume_id, name, uuid)`); zero keys were deleted.
+    AlreadyActive,
+}
+
+/// One component entry committed into `P:{global}:layout` via `sfs_commit_layout`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaLayoutComponentEntry {
+    /// Registry field name (e.g. `"redis_core"`).
+    pub name: String,
+    /// Expected layout version (`>= 1`).
+    pub version: u32,
+    /// Lowercase 16-hex SHA-256 checksum.
+    pub checksum: String,
+}
+
+/// Request for `sfs_commit_layout` (2 `{global}` KEYS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaCommitLayoutRequest {
+    /// Exclusive install-lock token held in `P:{global}:layout:lock`.
+    pub lock_token: String,
+    /// Complete set of layout components to validate and stamp atomically.
+    pub components: Vec<LuaLayoutComponentEntry>,
+}
+
+/// Reply of `sfs_prune_event_log`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaPruneReply {
+    /// Event-stream rows removed by this step.
+    pub pruned_rows: i64,
+    /// Event-log prune floor after this step.
+    pub event_log_prune_floor: i64,
+}
+
+#[derive(Default)]
+struct ArgList(Vec<Vec<u8>>);
+
+impl ArgList {
+    fn bytes(&mut self, value: &[u8]) -> &mut Self {
+        self.0.push(value.to_vec());
+        self
+    }
+
+    fn text(&mut self, value: &str) -> &mut Self {
+        self.bytes(value.as_bytes())
+    }
+
+    fn number(&mut self, value: impl std::fmt::Display) -> &mut Self {
+        self.text(&value.to_string())
+    }
+}
+
+fn fcall(function: &str, keys: &[&str], args: ArgList) -> Cmd {
+    let mut cmd = redis::cmd("FCALL");
+    cmd.arg(function).arg(keys.len());
+    for key in keys {
+        cmd.arg(*key);
+    }
+    for arg in args.0 {
+        cmd.arg(arg);
+    }
+    cmd
+}
+
+fn push_fence(args: &mut ArgList, fence: &PublicationFence) {
+    args.number(fence.expected_format_version)
+        .number(fence.write_requirement)
+        .number(fence.policy_epoch)
+        .text(&fence.session_id.to_string())
+        .text(&fence.session_owner)
+        .number(fence.session_fencing_token);
+}
+
+fn encode_trash(args: &mut ArgList, op: &LuaTrashOp) {
+    match op {
+        LuaTrashOp::Upsert(upsert) => {
+            args.text("upsert")
+                .number(upsert.receipt)
+                .number(upsert.inode)
+                .text(upsert.state.wire_name());
+            match &upsert.state {
+                LuaRetainedState::PurgeExpired { settings_revision } => {
+                    args.number(settings_revision);
+                }
+                _ => {
+                    args.text("");
+                }
+            }
+            args.text(upsert.state.revision_text())
+                .text(&upsert.base_hash)
+                .bytes(&upsert.record);
+        }
+        LuaTrashOp::RejectXattrRemoval { ino } => {
+            args.text("reject_xattr_removal")
+                .text("")
+                .number(ino)
+                .text("")
+                .text("")
+                .text("")
+                .text("")
+                .text("");
+        }
+        LuaTrashOp::CheckInodeRemoval { ino } => {
+            args.text("check_inode_removal")
+                .text("")
+                .number(ino)
+                .text("")
+                .text("")
+                .text("")
+                .text("")
+                .text("");
+        }
+    }
+}
+
+fn encode_acl(args: &mut ArgList, op: &LuaAclOp) {
+    match op {
+        LuaAclOp::Set {
+            field,
+            access_level,
+        } => {
+            args.text("set").text(field).number(access_level);
+        }
+        LuaAclOp::Delete { field } => {
+            args.text("del").text(field).text("");
+        }
+    }
+}
+
+fn encode_publish(request: &LuaPublishRequest) -> ArgList {
+    let mut args = ArgList::default();
+    push_fence(&mut args, &request.fence);
+    args.number(request.client_slot)
+        .number(request.slot_seq)
+        .text(&request.request_fingerprint)
+        .text(&request.client_id)
+        .number(request.client_timestamp_ms);
+    match &request.retained_publication_digest {
+        Some(digest) => args.bytes(digest),
+        None => args.text(""),
+    };
+    match &request.payload_watermark {
+        Some(watermark) => args
+            .number(watermark.namespace)
+            .number(watermark.acked_through),
+        None => args.text("").text(""),
+    };
+    args.text(&request.ch_meta_channel)
+        .number(request.batches.len());
+    for batch in &request.batches {
+        args.number(batch.events.len());
+        for event in &batch.events {
+            args.number(event.event_type).bytes(&event.payload);
+        }
+        args.number(batch.trash_ops.len());
+        for op in &batch.trash_ops {
+            encode_trash(&mut args, op);
+        }
+        args.number(batch.acl_ops.len());
+        for op in &batch.acl_ops {
+            encode_acl(&mut args, op);
+        }
+        args.number(batch.inode_replacements.len());
+        for replacement in &batch.inode_replacements {
+            args.number(replacement.inode)
+                .number(replacement.object_ids.len());
+            for object_id in &replacement.object_ids {
+                args.number(object_id)
+                    .number(object_id >> PAYLOAD_COUNTER_BITS)
+                    .number(object_id & PAYLOAD_COUNTER_MASK);
+            }
+        }
+    }
+    args
+}
+
+/// Builds `FCALL sfs_publish_event_batch` with the 19 keys in protocol order.
+///
+/// `keys` comes from `VolumeKeys::publish_event_batch_keys`.
+#[must_use]
+pub fn publish_event_batch_cmd(keys: [&str; 19], request: &LuaPublishRequest) -> Cmd {
+    fcall(FN_PUBLISH_EVENT_BATCH, &keys, encode_publish(request))
+}
+
+/// Builds `FCALL sfs_validate_publication_session` (3 keys, read-only).
+#[must_use]
+pub fn validate_publication_session_cmd(keys: [&str; 3], fence: &PublicationFence) -> Cmd {
+    let mut args = ArgList::default();
+    push_fence(&mut args, fence);
+    fcall(FN_VALIDATE_PUBLICATION_SESSION, &keys, args)
+}
+
+/// Builds `FCALL sfs_touch_aof_barrier` (2 keys).
+#[must_use]
+pub fn touch_aof_barrier_cmd(keys: [&str; 2]) -> Cmd {
+    fcall(FN_TOUCH_AOF_BARRIER, &keys, ArgList::default())
+}
+
+/// Builds `FCALL sfs_register_session` (3 keys).
+#[must_use]
+pub fn register_session_cmd(keys: [&str; 3], request: &LuaRegisterSession) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(&request.session_id)
+        .text(&request.owner)
+        .text(&request.build)
+        .text(&request.capabilities_json)
+        .number(request.ttl_ms)
+        .number(request.expected_policy_epoch);
+    fcall(FN_REGISTER_SESSION, &keys, args)
+}
+
+/// Builds `FCALL sfs_renew_session` (4 keys).
+#[must_use]
+pub fn renew_session_cmd(keys: [&str; 4], request: &LuaRenewSession) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(&request.session_id)
+        .text(&request.owner)
+        .number(request.fencing_token)
+        .number(request.ttl_ms)
+        .text(if request.require_live { "1" } else { "0" })
+        .number(request.expected_policy_epoch);
+    fcall(FN_RENEW_SESSION, &keys, args)
+}
+
+/// Builds `FCALL sfs_close_session` (3 keys).
+#[must_use]
+pub fn close_session_cmd(keys: [&str; 3], session_id: &str, owner: &str) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(session_id).text(owner);
+    fcall(FN_CLOSE_SESSION, &keys, args)
+}
+
+/// Builds `FCALL sfs_release_client_ack` (4 keys).
+#[must_use]
+pub fn release_client_ack_cmd(keys: [&str; 4], request: &LuaReleaseClientAck) -> Cmd {
+    let mut args = ArgList::default();
+    push_fence(&mut args, &request.fence);
+    args.number(request.client_slot)
+        .number(request.final_slot_seq);
+    fcall(FN_RELEASE_CLIENT_ACK, &keys, args)
+}
+
+/// Builds `FCALL sfs_reserve_counter` (3 keys).
+#[must_use]
+pub fn reserve_counter_cmd(keys: [&str; 3], reservation: LuaCounterReservation) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(match reservation {
+        LuaCounterReservation::ClientSlot => "client_slot",
+        LuaCounterReservation::AllocatorNamespaces => "allocator_namespaces",
+    });
+    fcall(FN_RESERVE_COUNTER, &keys, args)
+}
+
+/// Builds `FCALL sfs_advance_watermark` (2 keys).
+#[must_use]
+pub fn advance_watermark_cmd(keys: [&str; 2], namespace: u32, acked_through: u64) -> Cmd {
+    let mut args = ArgList::default();
+    args.number(namespace).number(acked_through);
+    fcall(FN_ADVANCE_WATERMARK, &keys, args)
+}
+
+/// Builds `FCALL sfs_cas_volume_settings` (6 keys).
+#[must_use]
+pub fn cas_volume_settings_cmd(keys: [&str; 6], request: &LuaSettingsCasRequest) -> Cmd {
+    let mut args = ArgList::default();
+    push_fence(&mut args, &request.fence);
+    args.number(request.expected_revision)
+        .text(&request.change.client_id)
+        .number(request.change.client_timestamp_ms)
+        .number(request.change.event_type)
+        .bytes(&request.change.event_payload)
+        .bytes(&request.change.next_payload)
+        .text(&request.ch_meta_channel);
+    fcall(FN_CAS_VOLUME_SETTINGS, &keys, args)
+}
+
+/// Builds `FCALL sfs_update_s3_settings` (7 keys, always 17 ARGV).
+#[must_use]
+pub fn update_s3_settings_cmd(keys: [&str; 7], request: &LuaS3UpdateRequest) -> Cmd {
+    let mut args = ArgList::default();
+    push_fence(&mut args, &request.fence);
+    args.text(&request.expected_uuid)
+        .bytes(&request.expected_format_info)
+        .bytes(&request.next_format_info);
+    match &request.settings {
+        Some((expected_revision, change)) => {
+            args.text("1")
+                .number(*expected_revision)
+                .bytes(&change.next_payload)
+                .text(&change.client_id)
+                .number(change.client_timestamp_ms)
+                .number(change.event_type)
+                .bytes(&change.event_payload);
+        }
+        None => {
+            args.text("0")
+                .text("")
+                .text("")
+                .text("")
+                .text("")
+                .text("")
+                .text("");
+        }
+    }
+    args.text(&request.ch_meta_channel);
+    fcall(FN_UPDATE_S3_SETTINGS, &keys, args)
+}
+
+/// Builds `FCALL sfs_prune_event_log` (8 keys).
+#[must_use]
+pub fn prune_event_log_cmd(keys: [&str; 8], request: &LuaPruneRequest) -> Cmd {
+    let mut args = ArgList::default();
+    args.number(request.maintenance_epoch)
+        .text(&request.owner)
+        .number(request.fencing_token)
+        .number(request.max_batches)
+        .number(request.maintain_capabilities.len());
+    for capability in &request.maintain_capabilities {
+        args.text(capability);
+    }
+    fcall(FN_PRUNE_EVENT_LOG, &keys, args)
+}
+
+/// Builds `FCALL sfs_reserve_volume_identity` (4 `{global}` keys), recording
+/// `owner` (the attempt's init token) as the reservation owner.
+#[must_use]
+pub fn reserve_volume_identity_cmd(
+    keys: [&str; 4],
+    volume_id: i64,
+    name: &str,
+    uuid: &str,
+    owner: &str,
+) -> Cmd {
+    let mut args = ArgList::default();
+    args.number(volume_id).text(name).text(uuid).text(owner);
+    fcall(FN_RESERVE_VOLUME_IDENTITY, &keys, args)
+}
+
+/// Builds `FCALL sfs_release_volume_identity` (4 `{global}` keys); the script
+/// refuses with zero writes unless `owner` still owns the reservation.
+#[must_use]
+pub fn release_volume_identity_cmd(
+    keys: [&str; 4],
+    volume_id: i64,
+    name: &str,
+    uuid: &str,
+    owner: &str,
+) -> Cmd {
+    let mut args = ArgList::default();
+    args.number(volume_id).text(name).text(uuid).text(owner);
+    fcall(FN_RELEASE_VOLUME_IDENTITY, &keys, args)
+}
+
+/// Builds `FCALL sfs_stage_volume_init` (3 `{v:<id>}` keys).
+#[must_use]
+pub fn stage_volume_init_cmd(keys: [&str; 3], request: &LuaStageVolumeInit) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(&request.init_token)
+        .bytes(&request.format_json)
+        .number(request.settings_revision)
+        .bytes(&request.settings_json);
+    fcall(FN_STAGE_VOLUME_INIT, &keys, args)
+}
+
+/// Builds `FCALL sfs_activate_volume` (3 `{v:<id>}` keys).
+#[must_use]
+pub fn activate_volume_cmd(keys: [&str; 3], request: &LuaActivateVolume) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(&request.init_token)
+        .number(request.volume_id)
+        .text(&request.name)
+        .text(&request.uuid)
+        .number(request.metadata_format_version)
+        .number(request.write_requirement)
+        .number(request.created_at_ms);
+    fcall(FN_ACTIVATE_VOLUME, &keys, args)
+}
+
+/// Builds `FCALL sfs_abort_volume_init` (3 `{v:<id>}` keys).
+#[must_use]
+pub fn abort_volume_init_cmd(keys: [&str; 3], request: &LuaAbortVolumeInit) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(&request.init_token)
+        .number(request.volume_id)
+        .text(&request.name)
+        .text(&request.uuid);
+    fcall(FN_ABORT_VOLUME_INIT, &keys, args)
+}
+
+/// Builds `FCALL sfs_commit_layout` (2 `{global}` keys).
+#[must_use]
+pub fn commit_layout_cmd(keys: [&str; 2], request: &LuaCommitLayoutRequest) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(&request.lock_token)
+        .number(request.components.len());
+    for component in &request.components {
+        args.text(&component.name)
+            .number(component.version)
+            .text(&component.checksum);
+    }
+    fcall(FN_COMMIT_LAYOUT, &keys, args)
+}
+
+// ---------------------------------------------------------------------------
+// Reply decoding
+// ---------------------------------------------------------------------------
+
+fn text_of(value: &Value) -> Option<String> {
+    match value {
+        Value::BulkString(bytes) => String::from_utf8(bytes.clone()).ok(),
+        Value::SimpleString(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn int_of(value: &Value) -> Option<i64> {
+    match value {
+        Value::Int(number) => Some(*number),
+        Value::BulkString(_) | Value::SimpleString(_) => text_of(value)?.parse().ok(),
+        _ => None,
+    }
+}
+
+fn uint_of(value: &Value) -> Option<u64> {
+    u64::try_from(int_of(value)?).ok()
+}
+
+fn malformed(operation: &'static str, detail: &str) -> SharedMetadataError {
+    SharedMetadataError::Integrity {
+        operation,
+        detail: RedactedBackendMessage::new(detail),
+    }
+}
+
+/// Splits `[tag, fields...]` and returns the tag and the remaining fields.
+fn split(
+    value: Value,
+    operation: &'static str,
+) -> Result<(String, Vec<Value>), SharedMetadataError> {
+    let Value::Array(items) = value else {
+        return Err(malformed(operation, "reply is not an array"));
+    };
+    let mut items = items.into_iter();
+    let tag = items
+        .next()
+        .as_ref()
+        .and_then(text_of)
+        .ok_or_else(|| malformed(operation, "reply has no tag"))?;
+    Ok((tag, items.collect()))
+}
+
+fn exact(
+    fields: &[Value],
+    count: usize,
+    operation: &'static str,
+) -> Result<(), SharedMetadataError> {
+    if fields.len() == count {
+        Ok(())
+    } else {
+        Err(malformed(operation, "reply has an unexpected field count"))
+    }
+}
+
+fn field_i64(
+    fields: &[Value],
+    index: usize,
+    operation: &'static str,
+) -> Result<i64, SharedMetadataError> {
+    fields
+        .get(index)
+        .and_then(int_of)
+        .ok_or_else(|| malformed(operation, "reply field is not an integer"))
+}
+
+fn field_u64(
+    fields: &[Value],
+    index: usize,
+    operation: &'static str,
+) -> Result<u64, SharedMetadataError> {
+    fields
+        .get(index)
+        .and_then(uint_of)
+        .ok_or_else(|| malformed(operation, "reply field is not an unsigned integer"))
+}
+
+fn field_flag(
+    fields: &[Value],
+    index: usize,
+    operation: &'static str,
+) -> Result<bool, SharedMetadataError> {
+    match field_i64(fields, index, operation)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(malformed(operation, "reply flag is not 0 or 1")),
+    }
+}
+
+fn static_resource(name: &str) -> Option<&'static str> {
+    match name {
+        "client_ack" => Some("client_ack"),
+        "client_slot" => Some("client_slot"),
+        "volume_settings" => Some("volume_settings"),
+        _ => None,
+    }
+}
+
+fn mapped_refusal(
+    operation: &'static str,
+    code: &str,
+    args: &[Value],
+) -> Option<SharedMetadataError> {
+    let int = |index: usize| args.get(index).and_then(int_of);
+    let uint = |index: usize| args.get(index).and_then(uint_of);
+    let text = |index: usize| args.get(index).and_then(text_of);
+    let ino = |index: usize| text(index)?.parse::<Ino>().ok();
+    Some(match code {
+        "VOLUME_NOT_FOUND" => SharedMetadataError::NotFound { resource: "volume" },
+        "VOLUME_NOT_ACTIVE" => SharedMetadataError::NotFound {
+            resource: "active volume",
+        },
+        "WRONGTYPE" => malformed(
+            operation,
+            &format!("key {} holds {}, expected {}", text(0)?, text(2)?, text(1)?),
+        ),
+        "FORMAT_MISMATCH" => {
+            SharedMetadataError::PublicationFenced(PublicationFenceReason::FormatMismatch {
+                expected: u16::try_from(uint(0)?).ok()?,
+                found: u16::try_from(uint(1)?).ok()?,
+            })
+        }
+        "WRITE_REQUIREMENT_NEWER" => {
+            SharedMetadataError::PublicationFenced(PublicationFenceReason::WriteRequirementNewer {
+                found: u16::try_from(uint(0)?).ok()?,
+                supported: u16::try_from(uint(1)?).ok()?,
+            })
+        }
+        "POLICY_EPOCH_STALE" => {
+            SharedMetadataError::PublicationFenced(PublicationFenceReason::PolicyEpochStale {
+                expected: uint(0)?,
+                found: uint(1)?,
+            })
+        }
+        "SESSION_FENCE_LOST" => {
+            SharedMetadataError::PublicationFenced(PublicationFenceReason::SessionFenceLost)
+        }
+        "SLOT_RETIRED" => SharedMetadataError::LeaseLost {
+            lease_kind: "client_slot",
+            detail: RedactedBackendMessage::new(format!("client slot {} retired", uint(0)?)),
+        },
+        "CAS_CONFLICT" => SharedMetadataError::CasConflict {
+            resource: static_resource(&text(0)?)?,
+            expected: uint(1)?,
+            found: uint(2)?,
+        },
+        "EVENT_TOO_LARGE" => SharedMetadataError::EventTooLarge {
+            estimated: int(0)?,
+            limit: int(1)?,
+        },
+        "STREAM_TOP_MISMATCH" => SharedMetadataError::RepairRequired {
+            detail: RedactedBackendMessage::new(format!(
+                "event stream top {} does not match head {}",
+                int(1)?,
+                int(0)?
+            )),
+        },
+        "PAYLOAD_PUBLICATION_FENCED" => {
+            SharedMetadataError::PublicationFenced(PublicationFenceReason::PayloadObjectFenced)
+        }
+        "REACHABILITY_INVARIANT" => SharedMetadataError::RepairRequired {
+            detail: RedactedBackendMessage::new(text(0)?),
+        },
+        "RETAINED_STALE_EXPIRY" => SharedMetadataError::PublicationFenced(
+            PublicationFenceReason::RetainedAuthorityRejected {
+                reason: RetainedAuthorityRejection::StaleExpiry { receipt: ino(0)? },
+            },
+        ),
+        "RETAINED_NO_SHARED_ADMISSION" => SharedMetadataError::PublicationFenced(
+            PublicationFenceReason::RetainedAuthorityRejected {
+                reason: RetainedAuthorityRejection::NoSharedAdmission,
+            },
+        ),
+        "RETAINED_CONFLICTING_TRANSITION" => SharedMetadataError::PublicationFenced(
+            PublicationFenceReason::RetainedAuthorityRejected {
+                reason: RetainedAuthorityRejection::ConflictingTransition { ino: ino(0)? },
+            },
+        ),
+        "RETAINED_RECEIPT_REMOVAL" => SharedMetadataError::PublicationFenced(
+            PublicationFenceReason::RetainedAuthorityRejected {
+                reason: RetainedAuthorityRejection::ReceiptRemoval { ino: ino(0)? },
+            },
+        ),
+        "VOLUME_UUID_MISMATCH" => malformed(operation, "volume uuid does not match"),
+        "FORMAT_INFO_NOT_FOUND" => SharedMetadataError::NotFound {
+            resource: "redis format info",
+        },
+        "VOLUME_ALREADY_EXISTS" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!("volume {} already registered", text(0)?)),
+        },
+        "VOLUME_INIT_ABORTED" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(
+                "volume initialization token was aborted or superseded",
+            ),
+        },
+        "LAYOUT_LOCK_LOST" => SharedMetadataError::LeaseLost {
+            lease_kind: "redis_layout_install",
+            detail: RedactedBackendMessage::new(
+                "redis layout install lock expired or was superseded",
+            ),
+        },
+        "LAYOUT_COMPONENT_UNKNOWN" => SharedMetadataError::RepairRequired {
+            detail: RedactedBackendMessage::new(
+                "unknown redis layout component; refusing to overwrite",
+            ),
+        },
+        "LAYOUT_COMPONENT_MALFORMED" => SharedMetadataError::RepairRequired {
+            detail: RedactedBackendMessage::new(
+                "malformed redis layout component record; refusing to overwrite",
+            ),
+        },
+        "LAYOUT_COMPONENT_NEWER" => SharedMetadataError::UpgradeRequired {
+            reason: UpgradeRequiredReason::SchemaComponentNewer {
+                component: text(0)?,
+                found: i32::try_from(uint(1)?).unwrap_or(i32::MAX),
+                known: i32::try_from(uint(2)?).unwrap_or(i32::MAX),
+            },
+        },
+        "INVALID_ARGUMENT" => malformed(operation, &text(0)?),
+        "MAINTENANCE_FENCED" => SharedMetadataError::MaintenanceFenced(match text(0)?.as_str() {
+            "policy_epoch_stale" => MaintenanceFenceReason::PolicyEpochStale {
+                expected: uint(1)?,
+                found: uint(2)?,
+            },
+            "maintenance_capability_missing" => MaintenanceFenceReason::CapabilityMissing {
+                capability: text(1)?,
+            },
+            "gc_lock_not_held" => MaintenanceFenceReason::SchemaGuardUnavailable {
+                component: "gc_lock".to_owned(),
+                detail: RedactedBackendMessage::new("janitor lock not held"),
+            },
+            _ => MaintenanceFenceReason::RetentionGuardActive {
+                detail: RedactedBackendMessage::new("maintenance fenced"),
+            },
+        }),
+        "COUNTER_OVERFLOW" => malformed(operation, &format!("counter overflow {}", text(0)?)),
+        _ => return None,
+    })
+}
+
+/// Maps a `{"err", CODE, fields...}` refusal onto its typed error.
+///
+/// Unknown or malformed refusals fail closed as [`SharedMetadataError::Integrity`].
+fn refusal(operation: &'static str, fields: &[Value]) -> SharedMetadataError {
+    let code = fields.first().and_then(text_of).unwrap_or_default();
+    let args = fields.get(1..).unwrap_or(&[]);
+    mapped_refusal(operation, &code, args)
+        .unwrap_or_else(|| malformed(operation, "unrecognized refusal from studiofs_meta_v1"))
+}
+
+/// Decodes `sfs_publish_event_batch`: `ok` (11 items), `dup` (10 items), or `err`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal for `err`, or [`SharedMetadataError::Integrity`]
+/// for a malformed reply.
+pub fn decode_publish_reply(value: Value) -> Result<LuaPublishReply, SharedMetadataError> {
+    let (tag, fields) = split(value, OP_PUBLISH)?;
+    match tag.as_str() {
+        "ok" => {
+            exact(&fields, 10, OP_PUBLISH)?;
+            let age = field_i64(&fields, 7, OP_PUBLISH)?;
+            Ok(LuaPublishReply {
+                deduplicated: false,
+                slot_seq_acked: true,
+                first_batch_version: field_i64(&fields, 0, OP_PUBLISH)?,
+                last_batch_version: field_i64(&fields, 1, OP_PUBLISH)?,
+                batch_count: u32::try_from(field_u64(&fields, 2, OP_PUBLISH)?)
+                    .map_err(|_| malformed(OP_PUBLISH, "batch count out of range"))?,
+                head_version: field_i64(&fields, 3, OP_PUBLISH)?,
+                checkpoint_version: field_i64(&fields, 4, OP_PUBLISH)?,
+                total_event_payload_bytes: field_i64(&fields, 5, OP_PUBLISH)?,
+                checkpoint_total_event_bytes: field_i64(&fields, 6, OP_PUBLISH)?,
+                checkpoint_age_ms: (age >= 0).then_some(age),
+                notify_failed: field_flag(&fields, 8, OP_PUBLISH)?,
+                total_wire_bytes: field_i64(&fields, 9, OP_PUBLISH)?,
+            })
+        }
+        "dup" => {
+            exact(&fields, 9, OP_PUBLISH)?;
+            let age = field_i64(&fields, 7, OP_PUBLISH)?;
+            Ok(LuaPublishReply {
+                deduplicated: true,
+                slot_seq_acked: field_flag(&fields, 8, OP_PUBLISH)?,
+                first_batch_version: field_i64(&fields, 0, OP_PUBLISH)?,
+                last_batch_version: field_i64(&fields, 1, OP_PUBLISH)?,
+                batch_count: u32::try_from(field_u64(&fields, 2, OP_PUBLISH)?)
+                    .map_err(|_| malformed(OP_PUBLISH, "batch count out of range"))?,
+                head_version: field_i64(&fields, 3, OP_PUBLISH)?,
+                checkpoint_version: field_i64(&fields, 4, OP_PUBLISH)?,
+                total_event_payload_bytes: field_i64(&fields, 5, OP_PUBLISH)?,
+                checkpoint_total_event_bytes: field_i64(&fields, 6, OP_PUBLISH)?,
+                checkpoint_age_ms: (age >= 0).then_some(age),
+                notify_failed: false,
+                total_wire_bytes: 0,
+            })
+        }
+        "err" => Err(refusal(OP_PUBLISH, &fields)),
+        _ => Err(malformed(OP_PUBLISH, "unknown reply tag")),
+    }
+}
+
+/// Decodes a unit-result function (`validate`, `touch`, `release`).
+///
+/// # Errors
+///
+/// Returns the mapped refusal for `err`, or an integrity error for a malformed reply.
+pub fn decode_ok_reply(value: Value, operation: &'static str) -> Result<(), SharedMetadataError> {
+    let (tag, fields) = split(value, operation)?;
+    match tag.as_str() {
+        "ok" => exact(&fields, 0, operation),
+        "err" => Err(refusal(operation, &fields)),
+        _ => Err(malformed(operation, "unknown reply tag")),
+    }
+}
+
+/// Decodes `sfs_validate_publication_session`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_validate_reply(value: Value) -> Result<(), SharedMetadataError> {
+    decode_ok_reply(value, OP_VALIDATE)
+}
+
+/// Decodes `sfs_touch_aof_barrier`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_touch_reply(value: Value) -> Result<(), SharedMetadataError> {
+    decode_ok_reply(value, OP_TOUCH)
+}
+
+/// Decodes `sfs_release_client_ack`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_release_reply(value: Value) -> Result<(), SharedMetadataError> {
+    decode_ok_reply(value, OP_RELEASE)
+}
+
+fn decode_session_reply(
+    value: Value,
+    operation: &'static str,
+) -> Result<LuaSessionReply, SharedMetadataError> {
+    let (tag, fields) = split(value, operation)?;
+    match tag.as_str() {
+        "ok" => {
+            exact(&fields, 4, operation)?;
+            Ok(LuaSessionReply {
+                fencing_token: field_i64(&fields, 0, operation)?,
+                policy_epoch: field_u64(&fields, 1, operation)?,
+                now_ms: field_i64(&fields, 2, operation)?,
+                lease_expires_at_ms: field_i64(&fields, 3, operation)?,
+            })
+        }
+        "err" => Err(refusal(operation, &fields)),
+        _ => Err(malformed(operation, "unknown reply tag")),
+    }
+}
+
+/// Decodes `sfs_register_session`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_register_session_reply(value: Value) -> Result<LuaSessionReply, SharedMetadataError> {
+    decode_session_reply(value, OP_REGISTER)
+}
+
+/// Decodes `sfs_renew_session`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_renew_session_reply(value: Value) -> Result<LuaSessionReply, SharedMetadataError> {
+    decode_session_reply(value, OP_RENEW)
+}
+
+/// Decodes `sfs_close_session`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_close_session_reply(value: Value) -> Result<LuaSessionReply, SharedMetadataError> {
+    decode_session_reply(value, OP_CLOSE)
+}
+
+/// Decodes `sfs_reserve_counter` for the reservation kind that was requested.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_reserve_reply(
+    value: Value,
+    reservation: LuaCounterReservation,
+) -> Result<LuaReserveReply, SharedMetadataError> {
+    let (tag, fields) = split(value, OP_RESERVE)?;
+    match (tag.as_str(), reservation) {
+        ("ok", LuaCounterReservation::ClientSlot) => {
+            exact(&fields, 1, OP_RESERVE)?;
+            Ok(LuaReserveReply::ClientSlot(field_u64(
+                &fields, 0, OP_RESERVE,
+            )?))
+        }
+        ("ok", LuaCounterReservation::AllocatorNamespaces) => {
+            exact(&fields, 2, OP_RESERVE)?;
+            Ok(LuaReserveReply::AllocatorNamespaces {
+                first: field_u64(&fields, 0, OP_RESERVE)?,
+                second: field_u64(&fields, 1, OP_RESERVE)?,
+            })
+        }
+        ("err", _) => Err(refusal(OP_RESERVE, &fields)),
+        _ => Err(malformed(OP_RESERVE, "unknown reply tag")),
+    }
+}
+
+/// Decodes `sfs_advance_watermark`, returning the watermark after the call.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_advance_watermark_reply(value: Value) -> Result<u64, SharedMetadataError> {
+    let (tag, fields) = split(value, OP_WATERMARK)?;
+    match tag.as_str() {
+        "ok" => {
+            exact(&fields, 1, OP_WATERMARK)?;
+            field_u64(&fields, 0, OP_WATERMARK)
+        }
+        "err" => Err(refusal(OP_WATERMARK, &fields)),
+        _ => Err(malformed(OP_WATERMARK, "unknown reply tag")),
+    }
+}
+
+/// Decodes `sfs_cas_volume_settings`.
+///
+/// A revision mismatch returns the authoritative settings, decoded from the
+/// payload the script echoes back.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error, including an undecodable
+/// current payload.
+pub fn decode_cas_settings_reply(value: Value) -> Result<LuaSettingsCasReply, SharedMetadataError> {
+    let (tag, fields) = split(value, OP_CAS)?;
+    match tag.as_str() {
+        "ok" => {
+            exact(&fields, 2, OP_CAS)?;
+            Ok(LuaSettingsCasReply::Applied {
+                batch_version: field_i64(&fields, 0, OP_CAS)?,
+                notify_failed: field_flag(&fields, 1, OP_CAS)?,
+            })
+        }
+        "err"
+            if fields.first().and_then(text_of).as_deref()
+                == Some("SETTINGS_REVISION_CONFLICT") =>
+        {
+            exact(&fields, 3, OP_CAS)?;
+            let revision = field_u64(&fields, 1, OP_CAS)?;
+            let payload = match fields.get(2) {
+                Some(Value::BulkString(bytes)) => bytes.as_slice(),
+                _ => return Err(malformed(OP_CAS, "conflict payload is not bytes")),
+            };
+            let current = VolumeSettings::decode_json(payload)
+                .map_err(|_| malformed(OP_CAS, "current settings payload is not decodable"))?;
+            if current.revision != revision {
+                return Err(malformed(
+                    OP_CAS,
+                    "current settings revision disagrees with payload",
+                ));
+            }
+            Ok(LuaSettingsCasReply::RevisionConflict { current })
+        }
+        "err" => Err(refusal(OP_CAS, &fields)),
+        _ => Err(malformed(OP_CAS, "unknown reply tag")),
+    }
+}
+
+/// Decodes `sfs_update_s3_settings`; zero means "not applied" in the reply.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_update_s3_reply(value: Value) -> Result<LuaS3UpdateReply, SharedMetadataError> {
+    let (tag, fields) = split(value, OP_S3)?;
+    match tag.as_str() {
+        "ok" => {
+            exact(&fields, 3, OP_S3)?;
+            let batch_version = field_i64(&fields, 0, OP_S3)?;
+            if batch_version < 0 {
+                return Err(malformed(OP_S3, "batch version cannot be negative"));
+            }
+            let revision = field_u64(&fields, 1, OP_S3)?;
+            if (batch_version > 0) != (revision > 0) {
+                return Err(malformed(
+                    OP_S3,
+                    "batch version and settings revision presence disagree",
+                ));
+            }
+            Ok(LuaS3UpdateReply::Applied {
+                batch_version: (batch_version > 0).then_some(batch_version),
+                settings_revision: (revision > 0).then_some(revision),
+                notify_failed: field_flag(&fields, 2, OP_S3)?,
+            })
+        }
+        "err" if fields.first().and_then(text_of).as_deref() == Some("FORMAT_INFO_CONFLICT") => {
+            exact(&fields, 1, OP_S3)?;
+            Ok(LuaS3UpdateReply::FormatInfoConflict)
+        }
+        "err"
+            if fields.first().and_then(text_of).as_deref()
+                == Some("SETTINGS_REVISION_CONFLICT") =>
+        {
+            exact(&fields, 3, OP_S3)?;
+            let revision = field_u64(&fields, 1, OP_S3)?;
+            let payload = match fields.get(2) {
+                Some(Value::BulkString(bytes)) => bytes.as_slice(),
+                _ => return Err(malformed(OP_S3, "conflict payload is not bytes")),
+            };
+            let current = VolumeSettings::decode_json(payload)
+                .map_err(|_| malformed(OP_S3, "current settings payload is not decodable"))?;
+            if current.revision != revision {
+                return Err(malformed(
+                    OP_S3,
+                    "current settings revision disagrees with payload",
+                ));
+            }
+            Ok(LuaS3UpdateReply::SettingsRevisionConflict { current })
+        }
+        "err" => Err(refusal(OP_S3, &fields)),
+        _ => Err(malformed(OP_S3, "unknown reply tag")),
+    }
+}
+
+/// Decodes `sfs_reserve_volume_identity`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_reserve_volume_identity_reply(value: Value) -> Result<(), SharedMetadataError> {
+    decode_ok_reply(value, OP_RESERVE_VOL_ID)
+}
+
+/// Decodes `sfs_release_volume_identity`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_release_volume_identity_reply(value: Value) -> Result<(), SharedMetadataError> {
+    decode_ok_reply(value, OP_RELEASE_VOL_ID)
+}
+
+/// Decodes `sfs_stage_volume_init`, returning the server-clock `now_ms`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_stage_volume_init_reply(value: Value) -> Result<i64, SharedMetadataError> {
+    let (tag, fields) = split(value, OP_STAGE_VOL_INIT)?;
+    match tag.as_str() {
+        "ok" => {
+            exact(&fields, 1, OP_STAGE_VOL_INIT)?;
+            field_i64(&fields, 0, OP_STAGE_VOL_INIT)
+        }
+        "err" => Err(refusal(OP_STAGE_VOL_INIT, &fields)),
+        _ => Err(malformed(OP_STAGE_VOL_INIT, "unknown reply tag")),
+    }
+}
+
+/// Decodes `sfs_activate_volume`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_activate_volume_reply(value: Value) -> Result<(), SharedMetadataError> {
+    decode_ok_reply(value, OP_ACTIVATE_VOL)
+}
+
+/// Decodes `sfs_abort_volume_init`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_abort_volume_init_reply(
+    value: Value,
+) -> Result<LuaAbortVolumeInitReply, SharedMetadataError> {
+    let (tag, fields) = split(value, OP_ABORT_VOL_INIT)?;
+    match tag.as_str() {
+        "aborted" => {
+            exact(&fields, 0, OP_ABORT_VOL_INIT)?;
+            Ok(LuaAbortVolumeInitReply::Aborted)
+        }
+        "active" => {
+            exact(&fields, 0, OP_ABORT_VOL_INIT)?;
+            Ok(LuaAbortVolumeInitReply::AlreadyActive)
+        }
+        "err" => Err(refusal(OP_ABORT_VOL_INIT, &fields)),
+        _ => Err(malformed(OP_ABORT_VOL_INIT, "unknown reply tag")),
+    }
+}
+
+/// Decodes `sfs_commit_layout`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_commit_layout_reply(value: Value) -> Result<(), SharedMetadataError> {
+    decode_ok_reply(value, OP_COMMIT_LAYOUT)
+}
+
+/// Decodes `sfs_prune_event_log`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_prune_reply(value: Value) -> Result<LuaPruneReply, SharedMetadataError> {
+    let (tag, fields) = split(value, OP_PRUNE)?;
+    match tag.as_str() {
+        "ok" => {
+            exact(&fields, 2, OP_PRUNE)?;
+            Ok(LuaPruneReply {
+                pruned_rows: field_i64(&fields, 0, OP_PRUNE)?,
+                event_log_prune_floor: field_i64(&fields, 1, OP_PRUNE)?,
+            })
+        }
+        "err" => Err(refusal(OP_PRUNE, &fields)),
+        _ => Err(malformed(OP_PRUNE, "unknown reply tag")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use redis::Arg;
+    use uuid::Uuid;
+
+    use super::super::keyspace::REDIS_LUA_LIBRARY_NAME;
+    use super::super::wire_bytes::{
+        MAX_CLIENT_ID_BYTES, MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES,
+        REPLAY_MAX_BYTES_PER_PAGE,
+    };
+    use super::*;
+
+    fn bulk(text: &str) -> Value {
+        Value::BulkString(text.as_bytes().to_vec())
+    }
+
+    fn array(items: Vec<Value>) -> Value {
+        Value::Array(items)
+    }
+
+    fn refusal_value(code: &str, fields: &[&str]) -> Value {
+        let mut items = vec![bulk("err"), bulk(code)];
+        items.extend(fields.iter().map(|field| bulk(field)));
+        array(items)
+    }
+
+    fn fence() -> PublicationFence {
+        PublicationFence {
+            expected_format_version: 7,
+            write_requirement: 1,
+            policy_epoch: 3,
+            session_id: Uuid::nil(),
+            session_owner: "owner-a".to_owned(),
+            session_fencing_token: 5,
+        }
+    }
+
+    fn args_of(cmd: &Cmd) -> Vec<String> {
+        cmd.args_iter()
+            .map(|arg| match arg {
+                Arg::Simple(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    fn sample_publish(batches: Vec<LuaPublishBatch>) -> LuaPublishRequest {
+        LuaPublishRequest {
+            fence: fence(),
+            client_slot: 2,
+            slot_seq: 9,
+            request_fingerprint: "0123456789abcdef".to_owned(),
+            client_id: "c1".to_owned(),
+            client_timestamp_ms: 1_000,
+            retained_publication_digest: None,
+            payload_watermark: None,
+            ch_meta_channel: "ch".to_owned(),
+            batches,
+        }
+    }
+
+    fn sample_entry(revision: u64, state: RetainedEntryState) -> RetainedEntry {
+        RetainedEntry {
+            version: 1,
+            revision,
+            receipt: 50,
+            inode: 100,
+            original_parent: 1,
+            original_name: b"a".to_vec(),
+            deleted_at_unix_secs: 9,
+            state,
+        }
+    }
+
+    #[test]
+    fn source_declares_library_header_and_all_functions() {
+        let first_line = STUDIOFS_META_V1_SOURCE.lines().next().unwrap_or_default();
+        assert_eq!(first_line, format!("#!lua name={REDIS_LUA_LIBRARY_NAME}"));
+        for name in [
+            FN_PUBLISH_EVENT_BATCH,
+            FN_VALIDATE_PUBLICATION_SESSION,
+            FN_TOUCH_AOF_BARRIER,
+            FN_REGISTER_SESSION,
+            FN_RENEW_SESSION,
+            FN_CLOSE_SESSION,
+            FN_RELEASE_CLIENT_ACK,
+            FN_RESERVE_COUNTER,
+            FN_ADVANCE_WATERMARK,
+            FN_CAS_VOLUME_SETTINGS,
+            FN_UPDATE_S3_SETTINGS,
+            FN_PRUNE_EVENT_LOG,
+            FN_RESERVE_VOLUME_IDENTITY,
+            FN_RELEASE_VOLUME_IDENTITY,
+            FN_STAGE_VOLUME_INIT,
+            FN_ACTIVATE_VOLUME,
+            FN_ABORT_VOLUME_INIT,
+            FN_COMMIT_LAYOUT,
+        ] {
+            assert!(
+                STUDIOFS_META_V1_SOURCE.contains(&format!("function_name = '{name}'")),
+                "missing registration for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_stays_lua_51_and_mirrors_wire_limits() {
+        for forbidden in [
+            "goto ",
+            "string.pack",
+            "table.unpack",
+            " // ",
+            " >> ",
+            " << ",
+        ] {
+            assert!(
+                !STUDIOFS_META_V1_SOURCE.contains(forbidden),
+                "Lua 5.3 token {forbidden:?}"
+            );
+        }
+        assert!(
+            STUDIOFS_META_V1_SOURCE
+                .contains(&format!("MAX_CLIENT_ID_BYTES = {MAX_CLIENT_ID_BYTES}"))
+        );
+        assert!(
+            STUDIOFS_META_V1_SOURCE
+                .contains(&format!("MAX_EVENTS = {MAX_EVENTS_PER_PUBLISHED_BATCH}"))
+        );
+        assert!(STUDIOFS_META_V1_SOURCE.contains(&format!(
+            "MAX_EVENT_PAYLOAD_BYTES = {MAX_PUBLISH_BATCH_BYTES}"
+        )));
+        assert!(
+            STUDIOFS_META_V1_SOURCE
+                .contains(&format!("MAX_WIRE_BYTES = {REPLAY_MAX_BYTES_PER_PAGE}"))
+        );
+    }
+
+    #[test]
+    fn checksum_is_deterministic_sixteen_hex_digits() {
+        let checksum = studiofs_meta_v1_checksum();
+        assert_eq!(checksum, studiofs_meta_v1_checksum());
+        assert_eq!(checksum.len(), 16);
+        assert!(checksum.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(checksum, sha256_hex_16(STUDIOFS_META_V1_SOURCE.as_bytes()));
+    }
+
+    #[test]
+    fn publish_fcall_declares_keys_then_header_then_batches() {
+        let request = sample_publish(vec![LuaPublishBatch {
+            events: vec![LuaPublishEvent {
+                event_type: 7,
+                payload: b"pay".to_vec(),
+            }],
+            ..LuaPublishBatch::default()
+        }]);
+        let args = args_of(&publish_event_batch_cmd(["k"; 19], &request));
+        assert_eq!(&args[..3], ["FCALL", FN_PUBLISH_EVENT_BATCH, "19"]);
+        assert_eq!(
+            args.len(),
+            3 + 19 + 16 + 6,
+            "keys, 16 header ARGV, 6 batch ARGV"
+        );
+        let session_id = fence().session_id.to_string();
+        assert_eq!(
+            &args[22..],
+            [
+                "7",
+                "1",
+                "3",
+                session_id.as_str(),
+                "owner-a",
+                "5",
+                "2",
+                "9",
+                "0123456789abcdef",
+                "c1",
+                "1000",
+                "",
+                "",
+                "",
+                "ch",
+                "1",
+                "1",
+                "7",
+                "pay",
+                "0",
+                "0",
+                "0",
+            ]
+        );
+    }
+
+    #[test]
+    fn publish_batch_encodes_trash_acl_and_object_split() {
+        let oid = (5_u64 << PAYLOAD_COUNTER_BITS) | 7;
+        let entry = sample_entry(0, RetainedEntryState::Retained);
+        let record = String::from_utf8(serde_json::to_vec(&entry).unwrap()).unwrap();
+        let base_hash = retained_base_hash(&entry);
+        let oid_text = oid.to_string();
+        let batch = LuaPublishBatch {
+            events: Vec::new(),
+            trash_ops: vec![
+                LuaTrashOp::Upsert(LuaRetainedUpsert::from_entry(&entry).unwrap()),
+                LuaTrashOp::RejectXattrRemoval { ino: 50 },
+            ],
+            acl_ops: vec![
+                LuaAclOp::Set {
+                    field: "100:bob".to_owned(),
+                    access_level: 3,
+                },
+                LuaAclOp::Delete {
+                    field: "100:eve".to_owned(),
+                },
+            ],
+            inode_replacements: vec![LuaInodeObjectReplace {
+                inode: 100,
+                object_ids: vec![oid],
+            }],
+        };
+        let args = args_of(&publish_event_batch_cmd(
+            ["k"; 19],
+            &sample_publish(vec![batch]),
+        ));
+        assert_eq!(
+            &args[3 + 19 + 16..],
+            [
+                "0",
+                "2",
+                "upsert",
+                "50",
+                "100",
+                "retained",
+                "",
+                "0",
+                base_hash.as_str(),
+                record.as_str(),
+                "reject_xattr_removal",
+                "",
+                "50",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "2",
+                "set",
+                "100:bob",
+                "3",
+                "del",
+                "100:eve",
+                "",
+                "1",
+                "100",
+                "1",
+                oid_text.as_str(),
+                "5",
+                "7",
+            ]
+        );
+    }
+
+    #[test]
+    fn retained_state_maps_settle_expiry_and_user_purge() {
+        let expired = sample_entry(
+            1,
+            RetainedEntryState::PurgeRequested {
+                reason: RetainedPurgeReason::Expired {
+                    settings_revision: 4,
+                },
+            },
+        );
+        let user = sample_entry(
+            1,
+            RetainedEntryState::PurgeRequested {
+                reason: RetainedPurgeReason::User,
+            },
+        );
+        let expired_op = LuaRetainedUpsert::from_entry(&expired).unwrap();
+        assert_eq!(
+            expired_op.state,
+            LuaRetainedState::PurgeExpired {
+                settings_revision: 4
+            }
+        );
+        assert_eq!(expired_op.state.revision_text(), "1");
+        assert_eq!(
+            LuaRetainedUpsert::from_entry(&user).unwrap().state,
+            LuaRetainedState::PurgeUser
+        );
+    }
+
+    #[test]
+    fn retained_base_hash_ignores_state_and_revision_only() {
+        let retained = sample_entry(0, RetainedEntryState::Retained);
+        let restored = sample_entry(
+            1,
+            RetainedEntryState::Restored {
+                parent: 1,
+                name: b"b".to_vec(),
+            },
+        );
+        let renamed = RetainedEntry {
+            original_name: b"z".to_vec(),
+            ..retained.clone()
+        };
+        assert_eq!(retained_base_hash(&retained), retained_base_hash(&restored));
+        assert_ne!(retained_base_hash(&retained), retained_base_hash(&renamed));
+        assert_eq!(retained_base_hash(&retained).len(), 16);
+    }
+
+    #[test]
+    fn publish_ok_and_dup_decode_into_typed_reply() {
+        let ok = array(vec![
+            bulk("ok"),
+            Value::Int(4),
+            Value::Int(5),
+            Value::Int(2),
+            Value::Int(5),
+            Value::Int(3),
+            Value::Int(100),
+            Value::Int(90),
+            Value::Int(-1),
+            Value::Int(1),
+            Value::Int(270),
+        ]);
+        let reply = decode_publish_reply(ok).unwrap();
+        assert!(!reply.deduplicated);
+        assert_eq!(
+            (reply.first_batch_version, reply.last_batch_version),
+            (4, 5)
+        );
+        assert_eq!(reply.batch_count, 2);
+        assert_eq!(reply.checkpoint_age_ms, None);
+        assert!(reply.notify_failed);
+        assert_eq!(reply.total_wire_bytes, 270);
+
+        let dup = array(vec![
+            bulk("dup"),
+            bulk("4"),
+            bulk("5"),
+            bulk("2"),
+            Value::Int(5),
+            Value::Int(3),
+            Value::Int(100),
+            Value::Int(90),
+            Value::Int(42),
+            Value::Int(0),
+        ]);
+        let reply = decode_publish_reply(dup).unwrap();
+        assert!(reply.deduplicated);
+        assert!(!reply.slot_seq_acked);
+        assert_eq!(reply.checkpoint_age_ms, Some(42));
+        assert!(!reply.notify_failed);
+        assert_eq!(reply.total_wire_bytes, 0);
+    }
+
+    #[test]
+    fn publish_refusals_map_to_exact_variants() {
+        let cases: Vec<(Value, SharedMetadataError)> = vec![
+            (
+                refusal_value("FORMAT_MISMATCH", &["6", "7"]),
+                SharedMetadataError::PublicationFenced(PublicationFenceReason::FormatMismatch {
+                    expected: 6,
+                    found: 7,
+                }),
+            ),
+            (
+                refusal_value("WRITE_REQUIREMENT_NEWER", &["3", "1"]),
+                SharedMetadataError::PublicationFenced(
+                    PublicationFenceReason::WriteRequirementNewer {
+                        found: 3,
+                        supported: 1,
+                    },
+                ),
+            ),
+            (
+                refusal_value("POLICY_EPOCH_STALE", &["2", "4"]),
+                SharedMetadataError::PublicationFenced(PublicationFenceReason::PolicyEpochStale {
+                    expected: 2,
+                    found: 4,
+                }),
+            ),
+            (
+                refusal_value("SESSION_FENCE_LOST", &[]),
+                SharedMetadataError::PublicationFenced(PublicationFenceReason::SessionFenceLost),
+            ),
+            (
+                refusal_value("PAYLOAD_PUBLICATION_FENCED", &["999"]),
+                SharedMetadataError::PublicationFenced(PublicationFenceReason::PayloadObjectFenced),
+            ),
+            (
+                refusal_value("RETAINED_STALE_EXPIRY", &["50", "1", "2"]),
+                SharedMetadataError::PublicationFenced(
+                    PublicationFenceReason::RetainedAuthorityRejected {
+                        reason: RetainedAuthorityRejection::StaleExpiry { receipt: 50 },
+                    },
+                ),
+            ),
+            (
+                refusal_value("RETAINED_NO_SHARED_ADMISSION", &["60"]),
+                SharedMetadataError::PublicationFenced(
+                    PublicationFenceReason::RetainedAuthorityRejected {
+                        reason: RetainedAuthorityRejection::NoSharedAdmission,
+                    },
+                ),
+            ),
+            (
+                refusal_value("RETAINED_CONFLICTING_TRANSITION", &["100"]),
+                SharedMetadataError::PublicationFenced(
+                    PublicationFenceReason::RetainedAuthorityRejected {
+                        reason: RetainedAuthorityRejection::ConflictingTransition { ino: 100 },
+                    },
+                ),
+            ),
+            (
+                refusal_value("RETAINED_RECEIPT_REMOVAL", &["100"]),
+                SharedMetadataError::PublicationFenced(
+                    PublicationFenceReason::RetainedAuthorityRejected {
+                        reason: RetainedAuthorityRejection::ReceiptRemoval { ino: 100 },
+                    },
+                ),
+            ),
+            (
+                refusal_value("CAS_CONFLICT", &["client_ack", "2", "3"]),
+                SharedMetadataError::CasConflict {
+                    resource: "client_ack",
+                    expected: 2,
+                    found: 3,
+                },
+            ),
+            (
+                refusal_value("EVENT_TOO_LARGE", &["129", "128"]),
+                SharedMetadataError::EventTooLarge {
+                    estimated: 129,
+                    limit: 128,
+                },
+            ),
+            (
+                refusal_value("VOLUME_NOT_FOUND", &[]),
+                SharedMetadataError::NotFound { resource: "volume" },
+            ),
+            (
+                refusal_value("MAINTENANCE_FENCED", &["gc_lock_not_held"]),
+                SharedMetadataError::MaintenanceFenced(
+                    MaintenanceFenceReason::SchemaGuardUnavailable {
+                        component: "gc_lock".to_owned(),
+                        detail: RedactedBackendMessage::new("janitor lock not held"),
+                    },
+                ),
+            ),
+            (
+                refusal_value(
+                    "MAINTENANCE_FENCED",
+                    &["maintenance_capability_missing", "payload_gc_v2"],
+                ),
+                SharedMetadataError::MaintenanceFenced(MaintenanceFenceReason::CapabilityMissing {
+                    capability: "payload_gc_v2".to_owned(),
+                }),
+            ),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(decode_publish_reply(value).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn unknown_or_malformed_refusals_fail_closed_as_integrity() {
+        let unknown = decode_publish_reply(refusal_value("NOT_A_CODE", &[])).unwrap_err();
+        assert!(matches!(unknown, SharedMetadataError::Integrity { .. }));
+        let short = decode_publish_reply(array(vec![bulk("ok"), Value::Int(1)])).unwrap_err();
+        assert!(matches!(short, SharedMetadataError::Integrity { .. }));
+        let not_array = decode_publish_reply(Value::Int(1)).unwrap_err();
+        assert!(matches!(not_array, SharedMetadataError::Integrity { .. }));
+    }
+
+    #[test]
+    fn repair_and_integrity_codes_keep_their_category() {
+        let stream =
+            decode_publish_reply(refusal_value("STREAM_TOP_MISMATCH", &["10", "9"])).unwrap_err();
+        assert!(matches!(stream, SharedMetadataError::RepairRequired { .. }));
+        let wrong = decode_publish_reply(refusal_value("WRONGTYPE", &["acl", "hash", "string"]))
+            .unwrap_err();
+        assert!(matches!(wrong, SharedMetadataError::Integrity { .. }));
+    }
+
+    #[test]
+    fn settings_conflict_decodes_authoritative_settings_payload() {
+        let current = VolumeSettings {
+            revision: 3,
+            ..VolumeSettings::default()
+        };
+        let payload = serde_json::to_vec(&current).unwrap();
+        let value = array(vec![
+            bulk("err"),
+            bulk("SETTINGS_REVISION_CONFLICT"),
+            bulk("3"),
+            Value::BulkString(payload),
+        ]);
+        match decode_cas_settings_reply(value).unwrap() {
+            LuaSettingsCasReply::RevisionConflict { current: decoded } => {
+                assert_eq!(decoded.revision, 3);
+            }
+            other @ LuaSettingsCasReply::Applied { .. } => {
+                panic!("expected conflict, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn session_and_counter_replies_decode_all_shapes() {
+        let session = decode_renew_session_reply(array(vec![
+            bulk("ok"),
+            Value::Int(2),
+            Value::Int(5),
+            Value::Int(100),
+            Value::Int(160),
+        ]))
+        .unwrap();
+        assert_eq!(session.fencing_token, 2);
+        assert_eq!(session.policy_epoch, 5);
+        assert_eq!(session.lease_expires_at_ms, 160);
+        let slot = decode_reserve_reply(
+            array(vec![bulk("ok"), Value::Int(7)]),
+            LuaCounterReservation::ClientSlot,
+        )
+        .unwrap();
+        assert_eq!(slot, LuaReserveReply::ClientSlot(7));
+        let namespaces = decode_reserve_reply(
+            array(vec![bulk("ok"), Value::Int(3), Value::Int(4)]),
+            LuaCounterReservation::AllocatorNamespaces,
+        )
+        .unwrap();
+        assert_eq!(
+            namespaces,
+            LuaReserveReply::AllocatorNamespaces {
+                first: 3,
+                second: 4
+            }
+        );
+        assert_eq!(
+            decode_advance_watermark_reply(array(vec![bulk("ok"), Value::Int(7)])).unwrap(),
+            7
+        );
+        let prune =
+            decode_prune_reply(array(vec![bulk("ok"), Value::Int(4), Value::Int(4)])).unwrap();
+        assert_eq!((prune.pruned_rows, prune.event_log_prune_floor), (4, 4));
+        let s3 = decode_update_s3_reply(array(vec![
+            bulk("ok"),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+        ]))
+        .unwrap();
+        assert_eq!(
+            s3,
+            LuaS3UpdateReply::Applied {
+                batch_version: None,
+                settings_revision: None,
+                notify_failed: false,
+            }
+        );
+        assert_eq!(
+            decode_update_s3_reply(refusal_value("FORMAT_INFO_CONFLICT", &[])).unwrap(),
+            LuaS3UpdateReply::FormatInfoConflict
+        );
+        let negative_bv = decode_update_s3_reply(array(vec![
+            bulk("ok"),
+            Value::Int(-1),
+            Value::Int(0),
+            Value::Int(0),
+        ]))
+        .unwrap_err();
+        assert!(matches!(negative_bv, SharedMetadataError::Integrity { .. }));
+        let mismatched_presence = decode_update_s3_reply(array(vec![
+            bulk("ok"),
+            Value::Int(1),
+            Value::Int(0),
+            Value::Int(0),
+        ]))
+        .unwrap_err();
+        assert!(matches!(
+            mismatched_presence,
+            SharedMetadataError::Integrity { .. }
+        ));
+        decode_validate_reply(array(vec![bulk("ok")])).unwrap();
+        decode_reserve_volume_identity_reply(array(vec![bulk("ok")])).unwrap();
+        decode_release_volume_identity_reply(array(vec![bulk("ok")])).unwrap();
+    }
+
+    #[test]
+    fn cas_and_s3_commands_order_arguments_for_their_scripts() {
+        let change = LuaSettingsEvent {
+            next_payload: b"{}".to_vec(),
+            client_id: "c".to_owned(),
+            client_timestamp_ms: 5,
+            event_type: 19,
+            event_payload: b"ev".to_vec(),
+        };
+        let cas = args_of(&cas_volume_settings_cmd(
+            ["k"; 6],
+            &LuaSettingsCasRequest {
+                fence: fence(),
+                expected_revision: 2,
+                change: change.clone(),
+                ch_meta_channel: "ch".to_owned(),
+            },
+        ));
+        // FCALL, name, numkeys, 6 keys, then 6 fence + 7 CAS ARGV.
+        assert_eq!(cas.len(), 3 + 6 + 13);
+        assert_eq!(&cas[3 + 6 + 6..], ["2", "c", "5", "19", "ev", "{}", "ch"]);
+
+        let s3_none = args_of(&update_s3_settings_cmd(
+            ["k"; 7],
+            &LuaS3UpdateRequest {
+                fence: fence(),
+                expected_uuid: "u".to_owned(),
+                expected_format_info: b"{\"old\":1}".to_vec(),
+                next_format_info: b"{}".to_vec(),
+                settings: None,
+                ch_meta_channel: "ch".to_owned(),
+            },
+        ));
+        // FCALL, name, numkeys, 7 keys, then 17 ARGV.
+        assert_eq!(s3_none.len(), 3 + 7 + 17);
+        // ARGV: 6 fence, uuid, expected format info, next format info, then the has-settings flag.
+        assert_eq!(
+            s3_none[3 + 7 + 6 + 1],
+            "{\"old\":1}",
+            "expected format info JSON"
+        );
+        assert_eq!(s3_none[3 + 7 + 6 + 2], "{}", "next format info JSON");
+        assert_eq!(s3_none[3 + 7 + 6 + 3], "0", "has_settings_update flag");
+    }
+
+    #[test]
+    fn fcall_numkeys_matches_declared_key_count() {
+        let touch = args_of(&touch_aof_barrier_cmd(["a", "b"]));
+        assert_eq!(touch[2], "2");
+        let release = args_of(&release_client_ack_cmd(
+            ["a", "b", "c", "d"],
+            &LuaReleaseClientAck {
+                fence: fence(),
+                client_slot: 1,
+                final_slot_seq: 2,
+            },
+        ));
+        assert_eq!(release[2], "4");
+        let prune = args_of(&prune_event_log_cmd(
+            ["k"; 8],
+            &LuaPruneRequest {
+                maintenance_epoch: 3,
+                owner: "o".to_owned(),
+                fencing_token: 9,
+                max_batches: 64,
+                maintain_capabilities: vec!["payload_gc_v2".to_owned()],
+            },
+        ));
+        assert_eq!(
+            &prune[3..],
+            [
+                "k",
+                "k",
+                "k",
+                "k",
+                "k",
+                "k",
+                "k",
+                "k",
+                "3",
+                "o",
+                "9",
+                "64",
+                "1",
+                "payload_gc_v2"
+            ]
+        );
+    }
+
+    #[test]
+    fn packed_command_is_resp_fcall_for_publish() {
+        let cmd = publish_event_batch_cmd(["k"; 19], &sample_publish(Vec::new()));
+        let packed = String::from_utf8_lossy(&cmd.get_packed_command()).into_owned();
+        assert!(packed.starts_with('*'));
+        assert!(packed.contains("FCALL"));
+        assert!(packed.contains(FN_PUBLISH_EVENT_BATCH));
+    }
+}

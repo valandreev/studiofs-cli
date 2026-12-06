@@ -1,0 +1,3453 @@
+//! Live Redis OSS (>= 8.0.3) tests for the SFS-1043 event-log engine.
+//!
+//! Covers fail-closed layout and loaded-library checksum validation, concurrent
+//! multi-client publication, bounded paged replay with oversize rejection,
+//! SFS-1014 fencing and co-committed trash/ACL/reachability/settings effects,
+//! prune-floor replay errors, fault injection at each write stage, unresolved
+//! slot-sequence payload binding, and diagnostics.
+//!
+//! **Isolation rule:** Redis Function libraries are instance-global across
+//! Redis (`install_layout_and_library` uses non-replacing `FUNCTION LOAD`, and
+//! tamper tests deliberately load alternate library code). These tests
+//! therefore NEVER connect to `STUDIOFS_TEST_REDIS_URL` or any shared Redis
+//! server. Instead, every test spawns its own disposable `redis:8.0.3` Docker
+//! container on an ephemeral loopback port (`127.0.0.1:0:6379`) with AOF
+//! (`appendonly yes`, `appendfsync always`, `no-appendfsync-on-rewrite no`) and
+//! `maxmemory-policy noeviction`, and removes that container in `Drop`.
+//!
+//! Run with:
+//! `cargo test -p studiofs-meta --features redis --test redis_event_log_live -- --ignored --nocapture`
+#![cfg(feature = "redis")]
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::io::Read;
+use std::panic::{AssertUnwindSafe, resume_unwind};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use futures::FutureExt;
+use redis::Value;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use studiofs_meta::client_sessions::SessionCapabilities;
+use studiofs_meta::events::{MetaEvent, encode_event, persisted_event_revision};
+use studiofs_meta::redis_engine::bootstrap::{
+    VolumeInitRecovery, close_session, initialize_volume, install_layout_and_library,
+    recover_volume_init, register_session, renew_session, unlink_volume_keys,
+};
+use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
+use studiofs_meta::redis_engine::lua_library::{
+    FN_ACTIVATE_VOLUME, FN_PUBLISH_EVENT_BATCH, FN_STAGE_VOLUME_INIT, LuaS3UpdateReply,
+    LuaS3UpdateRequest, decode_activate_volume_reply, decode_publish_reply,
+    decode_release_volume_identity_reply, decode_update_s3_reply, release_volume_identity_cmd,
+    update_s3_settings_cmd,
+};
+use studiofs_meta::redis_engine::publish::publication_request_fingerprint;
+use studiofs_meta::redis_engine::reconcile::UnknownOutcomeResolution;
+use studiofs_meta::redis_engine::transport::{RedisCommandTransport, RedisTransportFuture};
+use studiofs_meta::redis_engine::wire_bytes::{
+    BatchIndexEntry, MAX_CLIENT_ID_BYTES, MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES,
+    encode_resp_stream_entry, resp_array_header_len, stream_entry_wire_bytes,
+};
+use studiofs_meta::redis_engine::{RedisBatchIdentity, RedisEventLogAdapter};
+use studiofs_meta::redis_transport::{
+    DurableWriteOutcome, RedisEndpoint, RedisPool, RedisPoolConfig, RedisTransportError,
+};
+use studiofs_meta::schema::{
+    ChunkId, FormatInfo, FormatInfoDataStore, PayloadRef, PayloadRefState, SliceId, SliceOrder,
+    SliceRange, SliceRecord,
+};
+use studiofs_meta::shared_metadata::error::{
+    MaintenanceFenceReason, PublicationFenceReason, RedactedBackendMessage,
+    RetainedAuthorityRejection, SharedMetadataError,
+};
+use studiofs_meta::shared_metadata::ports::{
+    SharedAllocatorPort, SharedEventLogPort, SharedRetainedAuthorityPort, SharedVolumeSettingsPort,
+};
+use studiofs_meta::shared_metadata::types::{
+    EncodedEvent, EncodedEventBatch, PayloadUploadWatermark, PublicationFence,
+    PublishEventBatchRequest, PublishEventBatchResponse, RemoteCallContext, ReplayPage,
+    ReplayPageRequest, ReplayedEventRow, SessionRegistrationRequest, SharedS3SettingsPatch,
+    SharedS3SettingsUpdateRequest, VolumeSettingsCasOutcome, VolumeSettingsCasRequest,
+};
+use studiofs_meta::trash::{
+    CompressionPolicy, RetainedEntry, RetainedEntryState, RetainedPurgeReason, VolumeSettings,
+};
+use studiofs_meta::types::{AccessLevel, Ino};
+use studiofs_meta::version::{SHARED_VOLUME_FORMAT, SHARED_WRITE_REQUIREMENT};
+
+/// Same pinned Redis OSS 8.0.3 image used by `tools/redis-test/start-redis-test-server.ps1`.
+const DISPOSABLE_REDIS_IMAGE: &str =
+    "redis:8.0.3@sha256:be0a135f1955140436b9114da96dd22fbedb874469400b6ef458cc0d42155de0";
+const VOLUME_ID: i64 = 1;
+const TIMESTAMP_MS: i64 = 1_700_000_000_000;
+const FULL_PAGE_BYTES: usize = 64 * 1024;
+const MAX_PAGE_BATCHES: usize = 64;
+const MAX_PAGE_EVENTS: usize = 4_096;
+/// Receipt directory inode of the retained-authority fixtures.
+const RECEIPT: Ino = 50;
+/// Payload inode whose removal the retained authority must guard.
+const RETAINED_INODE: Ino = 100;
+/// Mirrors the crate-private `RETAINED_RECEIPT_XATTR` in `trash.rs`.
+const RETAINED_XATTR: &[u8] = b"system.studiofs.retained.v1";
+const RETAINED_DIGEST: [u8; 32] = [7; 32];
+
+// ---------------------------------------------------------------------------
+// Disposable per-test Docker Redis harness (never mutates a shared instance)
+// ---------------------------------------------------------------------------
+
+const DOCKER_INFO_TIMEOUT: Duration = Duration::from_secs(10);
+const DOCKER_RUN_TIMEOUT: Duration = Duration::from_secs(30);
+const DOCKER_PORT_TIMEOUT: Duration = Duration::from_secs(10);
+const DOCKER_RM_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Runs `docker <args>` with a hard wall-clock deadline so a wedged Docker CLI
+/// or daemon can never hang an ignored test indefinitely.
+fn run_docker_bounded(args: &[&str], timeout: Duration) -> Result<Output, String> {
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("spawn docker {:?} failed: {err}", args.first().copied()))?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!(
+                        "docker {:?} timed out after {}ms",
+                        args.first().copied(),
+                        timeout.as_millis()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!(
+                    "wait docker {:?} failed: {err}",
+                    args.first().copied()
+                ));
+            }
+        }
+    };
+    let stdout_bytes = stdout_thread.join().unwrap_or_default();
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    status.map(|status| Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
+}
+
+struct DisposableRedisServer {
+    container_id: String,
+    url: String,
+}
+
+impl DisposableRedisServer {
+    /// Spawns a fresh, isolated Redis 8.0.3 container on an ephemeral loopback
+    /// port. Returns `None` (printing a skip note) if Docker is unavailable.
+    fn start(test: &str) -> Option<Self> {
+        let probe = run_docker_bounded(
+            &["info", "--format", "{{.ServerVersion}}"],
+            DOCKER_INFO_TIMEOUT,
+        );
+        match probe {
+            Ok(out) if out.status.success() => {}
+            _ => {
+                eprintln!(
+                    "{test}: skipped, Docker daemon is required for disposable Redis 8.0.3 tests"
+                );
+                return None;
+            }
+        }
+
+        let name = format!("sfs-t1043-{}", Uuid::new_v4().simple());
+        let output = match run_docker_bounded(
+            &[
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                &name,
+                "--label",
+                "studiofs.test-server=redis-sfs1043-disposable",
+                "-p",
+                "127.0.0.1:0:6379",
+                DISPOSABLE_REDIS_IMAGE,
+                "redis-server",
+                "--appendonly",
+                "yes",
+                "--appendfsync",
+                "always",
+                "--no-appendfsync-on-rewrite",
+                "no",
+                "--maxmemory-policy",
+                "noeviction",
+                "--save",
+                "",
+            ],
+            DOCKER_RUN_TIMEOUT,
+        ) {
+            Ok(output) => output,
+            Err(err) => {
+                let _ = run_docker_bounded(&["rm", "-f", &name], DOCKER_RM_TIMEOUT);
+                panic!("docker run must execute within timeout: {err}");
+            }
+        };
+        if !output.status.success() {
+            let _ = run_docker_bounded(&["rm", "-f", &name], DOCKER_RM_TIMEOUT);
+            panic!(
+                "docker run disposable redis failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let container_id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if container_id.is_empty() {
+            let _ = run_docker_bounded(&["rm", "-f", &name], DOCKER_RM_TIMEOUT);
+            panic!("docker run returned empty id");
+        }
+
+        let port_out =
+            run_docker_bounded(&["port", &container_id, "6379/tcp"], DOCKER_PORT_TIMEOUT)
+                .unwrap_or_else(|err| {
+                    let _ = run_docker_bounded(&["rm", "-f", &container_id], DOCKER_RM_TIMEOUT);
+                    panic!("docker port failed: {err}");
+                });
+        if !port_out.status.success() {
+            let _ = run_docker_bounded(&["rm", "-f", &container_id], DOCKER_RM_TIMEOUT);
+            panic!(
+                "docker port failed: {}",
+                String::from_utf8_lossy(&port_out.stderr)
+            );
+        }
+        let port_line = String::from_utf8_lossy(&port_out.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let host_port = port_line
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or_else(|| {
+                let _ = run_docker_bounded(&["rm", "-f", &container_id], DOCKER_RM_TIMEOUT);
+                panic!("unexpected docker port output: {port_line:?}");
+            });
+
+        Some(Self {
+            container_id,
+            url: format!("redis://127.0.0.1:{host_port}/0"),
+        })
+    }
+
+    fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+impl Drop for DisposableRedisServer {
+    fn drop(&mut self) {
+        let _ = run_docker_bounded(&["rm", "-f", &self.container_id], DOCKER_RM_TIMEOUT);
+    }
+}
+
+fn ctx() -> RemoteCallContext {
+    RemoteCallContext::with_timeout(Duration::from_secs(60), CancellationToken::new())
+}
+
+/// One unique volume with its own prefix, pool, layout, and library.
+struct LiveVolume {
+    pool: Arc<RedisPool>,
+    prefix: RedisKeyPrefix,
+    global: GlobalKeys,
+    keys: VolumeKeys,
+    anchor: String,
+    uuid: String,
+}
+
+impl LiveVolume {
+    async fn open(url: &str) -> Self {
+        let prefix = RedisKeyPrefix::new(format!("sfs-t1043-{}", Uuid::new_v4().simple()))
+            .expect("test prefix is valid");
+        let anchor = format!("{}:durability-anchor", prefix.as_str());
+        let config = RedisPoolConfig {
+            durability_anchor_key: anchor.clone(),
+            connect_attempts: 15,
+            retry_base_delay: Duration::from_millis(100),
+            retry_max_delay: Duration::from_millis(400),
+            ..RedisPoolConfig::default()
+        };
+        let endpoint = RedisEndpoint::parse(url).expect("configured Redis URL must parse");
+        let pool = RedisPool::connect(endpoint, config, &CancellationToken::new())
+            .await
+            .unwrap_or_else(|error| panic!("connect failed: {error}"));
+        Self {
+            pool: Arc::new(pool),
+            global: GlobalKeys::new(&prefix),
+            keys: VolumeKeys::new(&prefix, VOLUME_ID).expect("volume id is positive"),
+            prefix,
+            anchor,
+            uuid: Uuid::new_v4().to_string(),
+        }
+    }
+
+    fn adapter(&self) -> RedisEventLogAdapter {
+        RedisEventLogAdapter::from_pool(Arc::clone(&self.pool), self.prefix.clone())
+    }
+
+    /// Adapter with a reserved and bound client slot, so sequences start at 1.
+    async fn bound_adapter(&self) -> (RedisEventLogAdapter, u64) {
+        let adapter = self.adapter();
+        let slot = adapter
+            .reserve_client_slot(VOLUME_ID, &ctx())
+            .await
+            .expect("client slot reserves");
+        adapter
+            .bind_client_slot(VOLUME_ID, slot, 0)
+            .expect("client slot binds");
+        (adapter, slot)
+    }
+
+    /// Installs the library and layout, then creates the active volume.
+    async fn create_volume(&self, settings: &VolumeSettings) {
+        install_layout_and_library(self.pool.as_ref(), &self.global, &ctx())
+            .await
+            .expect("layout and library install");
+        let format_info = FormatInfo::new(
+            "t1043-volume".to_owned(),
+            self.uuid.clone(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1043-bucket".to_owned(),
+                access_key: "t1043-access".to_owned(),
+                secret_key: format!("t1043-secret-{}", Uuid::new_v4().simple()),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info is valid");
+        initialize_volume(
+            self.pool.as_ref(),
+            &self.prefix,
+            VOLUME_ID,
+            &format_info,
+            settings,
+            &ctx(),
+        )
+        .await
+        .expect("volume initializes");
+    }
+
+    async fn register(&self, owner: &str) -> Session {
+        let id = Uuid::new_v4();
+        let request = SessionRegistrationRequest {
+            volume_id: VOLUME_ID,
+            session_id: id,
+            owner: owner.to_owned(),
+            build: "sfs-t1043-live".to_owned(),
+            capabilities: SessionCapabilities {
+                volume_format_min: SHARED_VOLUME_FORMAT.current,
+                volume_format_max: SHARED_VOLUME_FORMAT.current,
+                write_requirement_max: SHARED_WRITE_REQUIREMENT.current,
+                read: Vec::new(),
+                write: Vec::new(),
+                maintain: Vec::new(),
+            },
+            policy_epoch: 0,
+            ttl: Duration::from_secs(600),
+        };
+        let lease = register_session(self.pool.as_ref(), &self.keys, &request, &ctx())
+            .await
+            .expect("session registers");
+        Session {
+            id,
+            owner: owner.to_owned(),
+            token: lease.fencing_token,
+        }
+    }
+
+    /// Removes every key this test created. Runs before any assertion.
+    async fn cleanup(&self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if let Err(error) = unlink_volume_keys(self.pool.as_ref(), &self.keys, &ctx()).await {
+            errors.push(format!("volume keys: {error}"));
+        }
+        let mut global = redis::cmd("UNLINK");
+        for key in [
+            &self.global.layout,
+            &self.global.layout_lock,
+            &self.global.vol_next_id,
+            &self.global.vol_names,
+            &self.global.vol_uuids,
+            &self.global.vols,
+        ] {
+            global.arg(key.as_str());
+        }
+        global.arg(self.anchor.as_str());
+        if let Err(error) = self
+            .pool
+            .query::<i64>(&global, &CancellationToken::new())
+            .await
+        {
+            errors.push(format!("global keys: {error}"));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+}
+
+/// Runs `body` against a fresh volume. Cleanup runs before a captured panic is resumed.
+async fn run_live<F, Fut>(url: &str, body: F)
+where
+    F: FnOnce(Arc<LiveVolume>) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let volume = Arc::new(LiveVolume::open(url).await);
+    let outcome = AssertUnwindSafe(body(Arc::clone(&volume)))
+        .catch_unwind()
+        .await;
+    let cleaned = volume.cleanup().await;
+    if let Err(payload) = outcome {
+        resume_unwind(payload);
+    }
+    cleaned.unwrap_or_else(|error| panic!("test volume cleanup failed: {error}"));
+}
+
+#[derive(Debug, Clone)]
+struct Session {
+    id: Uuid,
+    owner: String,
+    token: i64,
+}
+
+impl Session {
+    fn fence(&self) -> PublicationFence {
+        PublicationFence {
+            expected_format_version: SHARED_VOLUME_FORMAT.current,
+            write_requirement: SHARED_WRITE_REQUIREMENT.current,
+            policy_epoch: 0,
+            session_id: self.id,
+            session_owner: self.owner.clone(),
+            session_fencing_token: self.token,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Redis and event helpers
+// ---------------------------------------------------------------------------
+
+async fn query<T: redis::FromRedisValue>(pool: &RedisPool, cmd: &redis::Cmd) -> T {
+    pool.query(cmd, &CancellationToken::new())
+        .await
+        .unwrap_or_else(|error| panic!("Redis read failed: {error}"))
+}
+
+async fn hget(pool: &RedisPool, key: &str, field: &str) -> Option<String> {
+    let mut cmd = redis::cmd("HGET");
+    cmd.arg(key).arg(field);
+    query(pool, &cmd).await
+}
+
+async fn hget_bytes(pool: &RedisPool, key: &str, field: &str) -> Option<Vec<u8>> {
+    let mut cmd = redis::cmd("HGET");
+    cmd.arg(key).arg(field);
+    query(pool, &cmd).await
+}
+
+async fn hexists(pool: &RedisPool, key: &str, field: &str) -> bool {
+    let mut cmd = redis::cmd("HEXISTS");
+    cmd.arg(key).arg(field);
+    query(pool, &cmd).await
+}
+
+async fn hset(pool: &RedisPool, key: &str, fields: &[(&str, &str)]) {
+    let mut cmd = redis::cmd("HSET");
+    cmd.arg(key);
+    for (field, value) in fields {
+        cmd.arg(*field).arg(*value);
+    }
+    let _: i64 = query(pool, &cmd).await;
+}
+
+async fn stream_len(pool: &RedisPool, keys: &VolumeKeys) -> i64 {
+    let mut cmd = redis::cmd("XLEN");
+    cmd.arg(&keys.events);
+    query(pool, &cmd).await
+}
+
+async fn server_time_ms(pool: &RedisPool) -> i64 {
+    let (seconds, micros): (String, String) = query(pool, &redis::cmd("TIME")).await;
+    let seconds: i64 = seconds.parse().expect("TIME seconds");
+    let micros: i64 = micros.parse().expect("TIME micros");
+    seconds * 1000 + micros / 1000
+}
+
+fn enc(event: MetaEvent) -> EncodedEvent {
+    let payload = encode_event(&event).expect("test event encodes");
+    EncodedEvent { event, payload }
+}
+
+fn remove_attr(ino: u64) -> EncodedEvent {
+    enc(MetaEvent::RemoveAttr { ino })
+}
+
+fn remove_attr_payload(ino: u64) -> Vec<u8> {
+    encode_event(&MetaEvent::RemoveAttr { ino }).expect("test event encodes")
+}
+
+/// Distinct inode per (client, batch index, event index) so every event is identifiable.
+fn ino_for(client: usize, index: usize, event: usize) -> u64 {
+    1_000 + (client * 1_000_000 + index * 4 + event) as u64
+}
+
+fn client_name(client: usize) -> String {
+    format!("client-{client}")
+}
+
+fn batch(events: Vec<EncodedEvent>) -> EncodedEventBatch {
+    let payload_bytes = events
+        .iter()
+        .map(|event| i64::try_from(event.payload.len()).expect("payload length fits i64"))
+        .sum();
+    EncodedEventBatch {
+        events,
+        payload_bytes,
+    }
+}
+
+fn request(
+    client: &str,
+    fence: PublicationFence,
+    batches: Vec<EncodedEventBatch>,
+) -> PublishEventBatchRequest {
+    PublishEventBatchRequest {
+        volume_id: VOLUME_ID,
+        client_id: client.to_owned(),
+        client_timestamp_ms: TIMESTAMP_MS,
+        fence,
+        batches,
+        retained_publication_digest: None,
+        payload_watermark: None,
+    }
+}
+
+async fn publish(
+    adapter: &RedisEventLogAdapter,
+    request: &PublishEventBatchRequest,
+) -> PublishEventBatchResponse {
+    adapter
+        .publish_event_batch(request, &ctx())
+        .await
+        .expect("publication succeeds")
+}
+
+async fn head(adapter: &RedisEventLogAdapter) -> i64 {
+    adapter
+        .read_head_state(VOLUME_ID, &ctx())
+        .await
+        .expect("head state reads")
+        .head_version
+}
+
+fn page_request(
+    after: i64,
+    target: i64,
+    max_batches: usize,
+    max_bytes: usize,
+) -> ReplayPageRequest {
+    ReplayPageRequest {
+        volume_id: VOLUME_ID,
+        after_version: after,
+        target_version: target,
+        max_batches,
+        max_response_bytes: max_bytes,
+    }
+}
+
+/// Replays `after = 0 ..= target` page by page until `has_more` is false.
+async fn replay_pages(
+    adapter: &RedisEventLogAdapter,
+    target: i64,
+    max_batches: usize,
+    max_bytes: usize,
+) -> Vec<ReplayPage> {
+    let mut pages = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = adapter
+            .read_event_page(&page_request(after, target, max_batches, max_bytes), &ctx())
+            .await
+            .expect("replay page reads");
+        let more = page.has_more;
+        match page.last_batch_version {
+            Some(last) => after = last,
+            None => assert!(!more, "a page without batches must not claim more"),
+        }
+        pages.push(page);
+        if !more {
+            return pages;
+        }
+    }
+}
+
+fn replayed_rows(pages: &[ReplayPage]) -> Vec<&ReplayedEventRow> {
+    pages.iter().flat_map(|page| page.rows.iter()).collect()
+}
+
+fn assert_page_bounds(page: &ReplayPage, max_bytes: usize) {
+    assert!(
+        page.batch_count <= MAX_PAGE_BATCHES,
+        "page carries {} batches",
+        page.batch_count
+    );
+    assert!(
+        page.rows.len() <= MAX_PAGE_EVENTS,
+        "page carries {} rows",
+        page.rows.len()
+    );
+    assert!(
+        page.response_bytes <= max_bytes,
+        "page is {} bytes, cap {max_bytes}",
+        page.response_bytes
+    );
+}
+
+/// Asserts a publication is refused with `expected` and writes nothing.
+async fn assert_refused_without_writes(
+    vol: &LiveVolume,
+    adapter: &RedisEventLogAdapter,
+    request: &PublishEventBatchRequest,
+    expected: SharedMetadataError,
+    label: &str,
+) {
+    let before = (head(adapter).await, stream_len(&vol.pool, &vol.keys).await);
+    match adapter.publish_event_batch(request, &ctx()).await {
+        Ok(response) => panic!(
+            "{label}: refused publication was accepted at version {}",
+            response.last_batch_version
+        ),
+        Err(error) => assert_eq!(error, expected, "{label}"),
+    }
+    let after = (head(adapter).await, stream_len(&vol.pool, &vol.keys).await);
+    assert_eq!(before, after, "{label}: refusal advanced head or stream");
+}
+
+/// One decoded `events` stream entry.
+#[derive(Debug, Clone)]
+struct StreamEntry {
+    bv: i64,
+    seq: usize,
+    bid: String,
+    et: u16,
+    ep: Vec<u8>,
+    cid: String,
+    cts: i64,
+}
+
+fn parse_stream(value: Value) -> Vec<StreamEntry> {
+    let Value::Array(entries) = value else {
+        panic!("XRANGE reply is not an array");
+    };
+    entries
+        .into_iter()
+        .map(|entry| {
+            let Value::Array(parts) = entry else {
+                panic!("XRANGE entry is not an array");
+            };
+            let [id, Value::Array(fields)] = <[Value; 2]>::try_from(parts)
+                .unwrap_or_else(|_| panic!("XRANGE entry has an unexpected shape"))
+            else {
+                panic!("XRANGE entry has an unexpected shape");
+            };
+            let Value::BulkString(id) = id else {
+                panic!("XRANGE id is not a bulk string");
+            };
+            let id = String::from_utf8(id).expect("XRANGE id is UTF-8");
+            let (bv, seq) = id.split_once('-').expect("XRANGE id has a dash");
+            let mut map: HashMap<String, Vec<u8>> = HashMap::new();
+            let mut pairs = fields.into_iter();
+            while let (Some(name), Some(value)) = (pairs.next(), pairs.next()) {
+                let (Value::BulkString(name), Value::BulkString(value)) = (name, value) else {
+                    panic!("stream field is not a bulk string");
+                };
+                map.insert(String::from_utf8(name).expect("field name is UTF-8"), value);
+            }
+            let text = |name: &str| -> String {
+                String::from_utf8(map.get(name).expect("stream field present").clone())
+                    .expect("stream field is UTF-8")
+            };
+            let bv: i64 = bv.parse().expect("batch version");
+            assert_eq!(text("bv"), bv.to_string(), "bv field matches the id");
+            StreamEntry {
+                bv,
+                seq: seq.parse().expect("sequence in batch"),
+                bid: text("bid"),
+                et: text("et").parse().expect("event tag"),
+                ep: map.get("ep").expect("payload present").clone(),
+                cid: text("cid"),
+                cts: text("cts").parse().expect("client timestamp"),
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: layout validation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn layout_validation_fails_closed_before_install_and_passes_after() {
+    let Some(server) = DisposableRedisServer::start(
+        "layout_validation_fails_closed_before_install_and_passes_after",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = vol.adapter();
+        let before = adapter.validate_layout_and_library(&ctx()).await;
+        assert!(
+            matches!(&before, Err(SharedMetadataError::RepairRequired { .. })),
+            "a fresh prefix must fail closed before install, got {before:?}"
+        );
+        install_layout_and_library(vol.pool.as_ref(), &vol.global, &ctx())
+            .await
+            .expect("layout and library install");
+        adapter
+            .validate_layout_and_library(&ctx())
+            .await
+            .expect("validation passes after install");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn validate_rejects_tampered_loaded_library_code() {
+    let Some(server) =
+        DisposableRedisServer::start("validate_rejects_tampered_loaded_library_code")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = vol.adapter();
+        install_layout_and_library(vol.pool.as_ref(), &vol.global, &ctx())
+            .await
+            .expect("layout and library install");
+        adapter
+            .validate_layout_and_library(&ctx())
+            .await
+            .expect("validation passes for matching library code");
+
+        // A second prefix on the SAME Redis instance running the SAME library
+        // revision reuses the loaded library cleanly without REPLACE.
+        let same_rev_prefix =
+            RedisKeyPrefix::new(format!("sfs-same-{}", Uuid::new_v4().simple())).unwrap();
+        let same_rev_global = GlobalKeys::new(&same_rev_prefix);
+        install_layout_and_library(vol.pool.as_ref(), &same_rev_global, &ctx())
+            .await
+            .expect("same-revision install on another prefix reuses loaded library");
+        let mut clean_same = redis::cmd("UNLINK");
+        clean_same
+            .arg(&same_rev_global.layout)
+            .arg(&same_rev_global.layout_lock);
+        let _: i64 = query(vol.pool.as_ref(), &clean_same).await;
+
+        // Replace the loaded library under the SAME name without updating
+        // `P:{global}:layout` (simulating an interrupted upgrade or mismatch).
+        let tampered = "#!lua name=studiofs_meta_v1\nredis.register_function('sfs_noop', function() return 'ok' end)\n";
+        let mut load = redis::cmd("FUNCTION");
+        load.arg("LOAD").arg("REPLACE").arg(tampered);
+        RedisPool::execute_durable_write(&vol.pool, &load, &CancellationToken::new())
+            .await
+            .expect("tampered library loads into disposable server");
+
+        let after = adapter.validate_layout_and_library(&ctx()).await;
+        assert!(
+            matches!(&after, Err(SharedMetadataError::RepairRequired { .. })),
+            "validation must verify loaded library code checksum, not only library name; got {after:?}"
+        );
+
+        // Another prefix on the SAME Redis instance must NOT silently replace
+        // the differing server-wide library; it must fail closed with RepairRequired
+        // and leave the server-wide library untouched!
+        let other_prefix =
+            RedisKeyPrefix::new(format!("sfs-other-{}", Uuid::new_v4().simple())).unwrap();
+        let other_global = GlobalKeys::new(&other_prefix);
+        let cross_prefix = install_layout_and_library(vol.pool.as_ref(), &other_global, &ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cross_prefix, SharedMetadataError::RepairRequired { .. }),
+            "install on another prefix must refuse to overwrite differing server-wide library; got {cross_prefix:?}"
+        );
+        // Tampered library must remain untouched (not replaced) and lock released.
+        assert!(
+            matches!(
+                adapter.validate_layout_and_library(&ctx()).await,
+                Err(SharedMetadataError::RepairRequired { .. })
+            ),
+            "other prefix install must not have replaced the loaded library"
+        );
+        let mut exists_lock = redis::cmd("EXISTS");
+        exists_lock.arg(&other_global.layout_lock);
+        assert_eq!(query::<i64>(vol.pool.as_ref(), &exists_lock).await, 0);
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: concurrent clients
+// ---------------------------------------------------------------------------
+
+/// Each client has its own adapter, session, and slot, and publishes two-event
+/// batches concurrently. Versions must be an exact permutation and replay must
+/// return every event once, in `(batch_version, seq_id)` order.
+async fn concurrent_clients(vol: Arc<LiveVolume>, clients: usize, batches_per_client: usize) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let mut set = JoinSet::new();
+    for client in 0..clients {
+        let (adapter, _slot) = vol.bound_adapter().await;
+        let adapter = Arc::new(adapter);
+        let session = vol.register(&format!("client-{client}")).await;
+        let fence = session.fence();
+        set.spawn(async move {
+            let mut published = Vec::with_capacity(batches_per_client);
+            for index in 0..batches_per_client {
+                let events = vec![
+                    remove_attr(ino_for(client, index, 0)),
+                    remove_attr(ino_for(client, index, 1)),
+                ];
+                let req = request(&client_name(client), fence.clone(), vec![batch(events)]);
+                let response = adapter
+                    .publish_event_batch(&req, &ctx())
+                    .await
+                    .expect("concurrent publication succeeds");
+                published.push((response.last_batch_version, index));
+            }
+            (client, published)
+        });
+    }
+
+    let mut versions: BTreeMap<i64, (usize, usize)> = BTreeMap::new();
+    while let Some(joined) = set.join_next().await {
+        let (client, published) = joined.expect("publisher task completes");
+        for (version, index) in published {
+            assert!(
+                versions.insert(version, (client, index)).is_none(),
+                "batch version {version} was returned twice"
+            );
+        }
+    }
+    let total = i64::try_from(clients * batches_per_client).expect("total fits i64");
+    let returned: Vec<i64> = versions.keys().copied().collect();
+    assert_eq!(
+        returned,
+        (1..=total).collect::<Vec<_>>(),
+        "batch versions must be an exact permutation of 1..=N"
+    );
+
+    let (adapter, _) = vol.bound_adapter().await;
+    assert_eq!(head(&adapter).await, total, "head must equal N");
+
+    let pages = replay_pages(&adapter, total, 8, FULL_PAGE_BYTES).await;
+    for page in &pages {
+        assert_page_bounds(page, FULL_PAGE_BYTES);
+    }
+    let rows = replayed_rows(&pages);
+    let expected_events = usize::try_from(total).expect("total fits usize") * 2;
+    assert_eq!(
+        rows.len(),
+        expected_events,
+        "every event replays exactly once"
+    );
+
+    let mut expected = Vec::new();
+    for (version, (client, index)) in &versions {
+        for event in 0..2 {
+            expected.push((
+                *version,
+                i64::try_from(event + 1).expect("sequence fits i64"),
+                client_name(*client),
+                remove_attr_payload(ino_for(*client, *index, event)),
+            ));
+        }
+    }
+    for (row, (version, seq, client, payload)) in rows.iter().zip(&expected) {
+        assert_eq!(
+            (row.batch_version, row.seq_id, row.client_id.as_str()),
+            (*version, *seq, client.as_str()),
+            "replay order or attribution differs"
+        );
+        assert_eq!(row.event_type, "remove_attr", "event kind differs");
+        assert!(
+            row.event_payload == *payload,
+            "payload differs at version {version} sequence {seq}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn concurrent_two_and_three_clients_publish_without_collisions_or_gaps() {
+    let Some(server) = DisposableRedisServer::start(
+        "concurrent_two_and_three_clients_publish_without_collisions_or_gaps",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| concurrent_clients(vol, 2, 20)).await;
+    run_live(server.url(), |vol| concurrent_clients(vol, 3, 20)).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: large backlog, bounded pages, oversize rejection
+// ---------------------------------------------------------------------------
+
+/// Deterministic binary payload, so the replayed bytes can be checked exactly.
+fn binary_payload(index: usize, event: usize, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|k| (index * 31 + event * 7 + k * 13) as u8)
+        .collect()
+}
+
+async fn backlog(vol: Arc<LiveVolume>) {
+    const BATCHES: usize = 150;
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("backlog-owner").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let fence = session.fence();
+
+    // (version, sequence, payload) for every event, in publication order.
+    let mut expected: Vec<(i64, i64, Vec<u8>)> = Vec::new();
+    for index in 0..BATCHES {
+        let version = i64::try_from(index + 1).expect("version fits i64");
+        let event_count = 1 + index % 3;
+        let len = if index % 10 == 9 { 20_000 } else { 300 };
+        let mut events = Vec::new();
+        for event in 0..event_count {
+            let payload = binary_payload(index, event, len);
+            expected.push((
+                version,
+                i64::try_from(event + 1).expect("sequence fits i64"),
+                payload.clone(),
+            ));
+            events.push(EncodedEvent {
+                event: MetaEvent::RemoveAttr {
+                    ino: ino_for(0, index, event),
+                },
+                payload,
+            });
+        }
+        let response = publish(
+            &adapter,
+            &request(&client_name(0), fence.clone(), vec![batch(events)]),
+        )
+        .await;
+        assert_eq!(response.last_batch_version, version, "publication order");
+    }
+    let total = i64::try_from(BATCHES).expect("count fits i64");
+    assert_eq!(head(&adapter).await, total, "head after the backlog");
+
+    let pages = replay_pages(&adapter, total, MAX_PAGE_BATCHES, FULL_PAGE_BYTES).await;
+    assert!(pages.len() > 1, "backlog must span multiple pages");
+    for page in &pages {
+        assert_page_bounds(page, FULL_PAGE_BYTES);
+    }
+    let reassembled: usize = pages.iter().map(|page| page.batch_count).sum();
+    assert_eq!(reassembled, BATCHES, "reassembled batch count");
+    let rows = replayed_rows(&pages);
+    assert_eq!(rows.len(), expected.len(), "reassembled event count");
+    for (row, (version, seq, payload)) in rows.iter().zip(&expected) {
+        assert_eq!(
+            (row.batch_version, row.seq_id),
+            (*version, *seq),
+            "replay order"
+        );
+        assert!(row.event_payload == *payload, "payload bytes differ");
+    }
+
+    // events:idx must equal the exact RESP stream-entry bytes written by XADD.
+    let mut xrange = redis::cmd("XRANGE");
+    xrange.arg(&vol.keys.events).arg("-").arg("+");
+    let entries = parse_stream(query(&vol.pool, &xrange).await);
+    let mut index_cmd = redis::cmd("HGETALL");
+    index_cmd.arg(&vol.keys.events_idx);
+    let index_map: HashMap<String, String> = query(&vol.pool, &index_cmd).await;
+    for version in 1..=total {
+        let mine: Vec<&StreamEntry> = entries.iter().filter(|entry| entry.bv == version).collect();
+        let idx = BatchIndexEntry::parse(&index_map[&version.to_string()])
+            .expect("events:idx entry parses");
+        assert_eq!(
+            idx.event_count as usize,
+            mine.len(),
+            "events:idx count at version {version}"
+        );
+        let mut wire_sum = 0_usize;
+        for entry in &mine {
+            let encoded = encode_resp_stream_entry(
+                entry.bv, entry.seq, &entry.bid, entry.et, &entry.ep, &entry.cid, entry.cts,
+            );
+            let predicted = stream_entry_wire_bytes(
+                entry.bv,
+                entry.seq,
+                &entry.bid,
+                entry.et,
+                entry.ep.len(),
+                entry.cid.len(),
+                entry.cts,
+            );
+            assert_eq!(
+                encoded.len(),
+                predicted,
+                "stream entry {}-{} wire size",
+                entry.bv,
+                entry.seq
+            );
+            wire_sum += predicted;
+        }
+        assert_eq!(
+            idx.wire_bytes as usize, wire_sum,
+            "events:idx wire bytes at version {version}"
+        );
+    }
+
+    // Oversized publications are rejected before any write.
+    let head_before = head(&adapter).await;
+    let len_before = stream_len(&vol.pool, &vol.keys).await;
+    let oversized_payload = EncodedEvent {
+        event: MetaEvent::RemoveAttr { ino: 9 },
+        payload: vec![0; MAX_PUBLISH_BATCH_BYTES + 1],
+    };
+    let too_many: Vec<EncodedEvent> = (0..=MAX_EVENTS_PER_PUBLISHED_BATCH)
+        .map(|i| remove_attr(10 + i as u64))
+        .collect();
+    let oversize_cases = [
+        (
+            "payload over 4 MiB",
+            request(
+                &client_name(0),
+                fence.clone(),
+                vec![batch(vec![oversized_payload])],
+            ),
+            SharedMetadataError::EventTooLarge {
+                estimated: i64::try_from(MAX_PUBLISH_BATCH_BYTES + 1).expect("fits i64"),
+                limit: i64::try_from(MAX_PUBLISH_BATCH_BYTES).expect("fits i64"),
+            },
+        ),
+        (
+            "more than 4096 events",
+            request(&client_name(0), fence.clone(), vec![batch(too_many)]),
+            SharedMetadataError::EventTooLarge {
+                estimated: 4_097,
+                limit: 4_096,
+            },
+        ),
+        (
+            "client_id over 128 bytes",
+            request(
+                &"c".repeat(MAX_CLIENT_ID_BYTES + 1),
+                fence.clone(),
+                vec![batch(vec![remove_attr(11)])],
+            ),
+            SharedMetadataError::EventTooLarge {
+                estimated: 129,
+                limit: 128,
+            },
+        ),
+    ];
+    for (label, req, expected_error) in oversize_cases {
+        assert_refused_without_writes(&vol, &adapter, &req, expected_error, label).await;
+    }
+    assert_eq!(
+        head(&adapter).await,
+        head_before,
+        "oversize must not advance head"
+    );
+    assert_eq!(stream_len(&vol.pool, &vol.keys).await, len_before);
+
+    // A page smaller than its first batch fails with EventTooLarge.
+    let tiny = adapter
+        .read_event_page(&page_request(0, total, 64, 16), &ctx())
+        .await;
+    assert!(
+        matches!(tiny, Err(SharedMetadataError::EventTooLarge { .. })),
+        "a page cap below the first batch must be EventTooLarge"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn large_backlog_replays_in_bounded_pages_and_rejects_oversized_batches() {
+    let Some(server) = DisposableRedisServer::start(
+        "large_backlog_replays_in_bounded_pages_and_rejects_oversized_batches",
+    ) else {
+        return;
+    };
+    run_live(server.url(), backlog).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: SFS-1014 fencing, trash authority, ACL, reachability, settings
+// ---------------------------------------------------------------------------
+
+fn retained_entry(state: RetainedEntryState, revision: u64) -> RetainedEntry {
+    RetainedEntry {
+        version: 1,
+        revision,
+        receipt: RECEIPT,
+        inode: RETAINED_INODE,
+        original_parent: 1,
+        original_name: b"doc.txt".to_vec(),
+        deleted_at_unix_secs: 1_700_000_000,
+        state,
+    }
+}
+
+/// Admission or transition of a retained receipt as one `SetXattr` event.
+fn retained_xattr(entry: &RetainedEntry) -> EncodedEvent {
+    enc(MetaEvent::SetXattr {
+        ino: entry.receipt,
+        name: RETAINED_XATTR.to_vec(),
+        value: serde_json::to_vec(entry).expect("retained entry serializes"),
+        flags: 1,
+    })
+}
+
+fn object_id(namespace: u64, counter: u64) -> u64 {
+    (namespace << 39) | counter
+}
+
+fn published_slice(object: u64) -> SliceRecord {
+    SliceRecord {
+        slice_id: SliceId(object),
+        order: SliceOrder(1),
+        range: SliceRange { start: 0, end: 4 },
+        payload: Some(PayloadRef::new_full(object, 4)),
+        payload_state: PayloadRefState::Published,
+    }
+}
+
+fn base_slices(ino: u64, objects: &[u64]) -> EncodedEvent {
+    enc(MetaEvent::PublishRegularFileBaseSlices {
+        ino,
+        chunk_slices: vec![(
+            ChunkId(1),
+            objects
+                .iter()
+                .map(|&object| published_slice(object))
+                .collect(),
+        )],
+    })
+}
+
+async fn fencing_refusals(vol: &LiveVolume, adapter: &RedisEventLogAdapter, session: &Session) {
+    let client = "cocommit-client";
+    let event = || vec![remove_attr(ino_for(7, 0, 0))];
+
+    let mut wrong_format = session.fence();
+    wrong_format.expected_format_version = 8;
+    assert_refused_without_writes(
+        vol,
+        adapter,
+        &request(client, wrong_format, vec![batch(event())]),
+        SharedMetadataError::PublicationFenced(PublicationFenceReason::FormatMismatch {
+            expected: 8,
+            found: SHARED_VOLUME_FORMAT.current,
+        }),
+        "wrong expected_format_version",
+    )
+    .await;
+
+    let mut stale_epoch = session.fence();
+    stale_epoch.policy_epoch = 5;
+    assert_refused_without_writes(
+        vol,
+        adapter,
+        &request(client, stale_epoch, vec![batch(event())]),
+        SharedMetadataError::PublicationFenced(PublicationFenceReason::PolicyEpochStale {
+            expected: 5,
+            found: 0,
+        }),
+        "stale policy_epoch",
+    )
+    .await;
+
+    let mut wrong_token = session.fence();
+    wrong_token.session_fencing_token = session.token + 1_000;
+    assert_refused_without_writes(
+        vol,
+        adapter,
+        &request(client, wrong_token, vec![batch(event())]),
+        SharedMetadataError::PublicationFenced(PublicationFenceReason::SessionFenceLost),
+        "wrong fencing token",
+    )
+    .await;
+}
+
+async fn closed_session_refusal(vol: &LiveVolume, adapter: &RedisEventLogAdapter) {
+    let closed = vol.register("closed-owner").await;
+    close_session(
+        vol.pool.as_ref(),
+        &vol.keys,
+        closed.id,
+        &closed.owner,
+        &ctx(),
+    )
+    .await
+    .expect("session closes");
+    assert_refused_without_writes(
+        vol,
+        adapter,
+        &request(
+            "cocommit-client",
+            closed.fence(),
+            vec![batch(vec![remove_attr(ino_for(8, 0, 0))])],
+        ),
+        SharedMetadataError::PublicationFenced(PublicationFenceReason::SessionFenceLost),
+        "closed session",
+    )
+    .await;
+}
+
+async fn trash_authority(vol: &LiveVolume, adapter: &RedisEventLogAdapter, session: &Session) {
+    let client = "cocommit-client";
+    let admitted = retained_entry(RetainedEntryState::Retained, 0);
+    let mut admission = request(
+        client,
+        session.fence(),
+        vec![batch(vec![retained_xattr(&admitted)])],
+    );
+    admission.retained_publication_digest = Some(RETAINED_DIGEST);
+    let first = publish(adapter, &admission).await;
+    assert!(!first.deduplicated, "first admission is a fresh write");
+
+    let listed = adapter
+        .list_retained_authority(VOLUME_ID, &ctx())
+        .await
+        .expect("retained list reads");
+    assert_eq!(listed, vec![admitted.clone()], "exact admitted receipt");
+    let receipts = adapter
+        .read_retained_authority_receipts(VOLUME_ID, &[RECEIPT], &ctx())
+        .await
+        .expect("receipt read succeeds");
+    assert_eq!(receipts, vec![admitted.clone()], "exact receipt by id");
+
+    // Digest-dedup slot-sequence behavior is checked by its own test below.
+    let mut remove_receipt = request(
+        client,
+        session.fence(),
+        vec![batch(vec![enc(MetaEvent::RemoveXattr {
+            ino: RECEIPT,
+            name: RETAINED_XATTR.to_vec(),
+        })])],
+    );
+    remove_receipt.retained_publication_digest = None;
+    assert_refused_without_writes(
+        vol,
+        adapter,
+        &remove_receipt,
+        SharedMetadataError::PublicationFenced(PublicationFenceReason::RetainedAuthorityRejected {
+            reason: RetainedAuthorityRejection::ReceiptRemoval { ino: RECEIPT },
+        }),
+        "RemoveXattr of the retained receipt",
+    )
+    .await;
+
+    assert_refused_without_writes(
+        vol,
+        adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![remove_attr(RECEIPT)])],
+        ),
+        SharedMetadataError::PublicationFenced(PublicationFenceReason::RetainedAuthorityRejected {
+            reason: RetainedAuthorityRejection::ReceiptRemoval { ino: RECEIPT },
+        }),
+        "RemoveAttr of the retained receipt inode",
+    )
+    .await;
+
+    // Unsplit child-purge group: admitting a receipt and removing its trashed
+    // child inode in the same batch must commit atomically (PG parity: only
+    // removing the receipt inode itself is rejected).
+    let child_receipt: Ino = RECEIPT + 100;
+    let child_inode: Ino = RETAINED_INODE + 100;
+    let child_entry = RetainedEntry {
+        version: 1,
+        revision: 0,
+        receipt: child_receipt,
+        inode: child_inode,
+        original_parent: 1,
+        original_name: b"purged-child.bin".to_vec(),
+        deleted_at_unix_secs: 1_700_000_000,
+        state: RetainedEntryState::Retained,
+    };
+    let child_purge_batch = batch(vec![
+        retained_xattr(&child_entry),
+        remove_attr(child_inode),
+        enc(MetaEvent::RemoveEntry {
+            parent: 1,
+            name: b"purged-child.bin".to_vec(),
+        }),
+    ]);
+    let child_resp = publish(
+        adapter,
+        &request(client, session.fence(), vec![child_purge_batch]),
+    )
+    .await;
+    assert!(!child_resp.deduplicated);
+    assert_eq!(
+        adapter
+            .read_retained_authority_receipts(VOLUME_ID, &[child_receipt], &ctx())
+            .await
+            .expect("child receipt read succeeds"),
+        vec![child_entry.clone()],
+    );
+
+    let stale = retained_entry(
+        RetainedEntryState::PurgeRequested {
+            reason: RetainedPurgeReason::Expired {
+                settings_revision: 999,
+            },
+        },
+        1,
+    );
+    assert_refused_without_writes(
+        vol,
+        adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![retained_xattr(&stale)])],
+        ),
+        SharedMetadataError::PublicationFenced(PublicationFenceReason::RetainedAuthorityRejected {
+            reason: RetainedAuthorityRejection::StaleExpiry { receipt: RECEIPT },
+        }),
+        "expiry judged under superseded settings",
+    )
+    .await;
+
+    // Settling Retained(rev 0) to Restored(rev 1) is the one legal transition.
+    let restored = retained_entry(
+        RetainedEntryState::Restored {
+            parent: 1,
+            name: b"restored.txt".to_vec(),
+        },
+        1,
+    );
+    let settle = publish(
+        adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![retained_xattr(&restored)])],
+        ),
+    )
+    .await;
+    assert!(!settle.deduplicated, "settlement is a fresh write");
+    let after_settle = adapter
+        .list_retained_authority(VOLUME_ID, &ctx())
+        .await
+        .expect("retained list reads");
+    assert_eq!(
+        after_settle,
+        vec![restored, child_entry],
+        "settled receipt state"
+    );
+
+    let conflicting = retained_entry(
+        RetainedEntryState::PurgeRequested {
+            reason: RetainedPurgeReason::User,
+        },
+        1,
+    );
+    assert_refused_without_writes(
+        vol,
+        adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![retained_xattr(&conflicting)])],
+        ),
+        SharedMetadataError::PublicationFenced(PublicationFenceReason::RetainedAuthorityRejected {
+            reason: RetainedAuthorityRejection::ConflictingTransition {
+                ino: RETAINED_INODE,
+            },
+        }),
+        "second conflicting transition",
+    )
+    .await;
+}
+
+async fn acl_projection(vol: &LiveVolume, adapter: &RedisEventLogAdapter, session: &Session) {
+    let client = "cocommit-client";
+    let field = "200:bob";
+    publish(
+        adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![enc(MetaEvent::SetAclRule {
+                ino: 200,
+                principal: "bob".to_owned(),
+                access_level: AccessLevel::ReadWrite,
+            })])],
+        ),
+    )
+    .await;
+    let upserted = hget(&vol.pool, &vol.keys.acl, field)
+        .await
+        .expect("ACL upsert is stored");
+    let (level, stamped) = upserted
+        .split_once(':')
+        .expect("ACL value is level:timestamp");
+    assert_eq!(level, "2", "ReadWrite access level");
+    assert!(
+        stamped.parse::<u64>().is_ok_and(|value| value > 0),
+        "ACL timestamp is a positive integer"
+    );
+
+    publish(
+        adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![enc(MetaEvent::RemoveAclRule {
+                ino: 200,
+                principal: "bob".to_owned(),
+            })])],
+        ),
+    )
+    .await;
+    assert!(
+        !hexists(&vol.pool, &vol.keys.acl, field).await,
+        "ACL rule is gone after removal"
+    );
+}
+
+async fn reachability_and_gc(vol: &LiveVolume, adapter: &RedisEventLogAdapter, session: &Session) {
+    let client = "cocommit-client";
+    let pool = vol.pool.as_ref();
+    let keys = &vol.keys;
+    let oid = object_id(5, 1);
+
+    hset(
+        pool,
+        &keys.gc_uploads,
+        &[(
+            &oid.to_string(),
+            r#"{"state":"uploaded","updated_at_ms":1}"#,
+        )],
+    )
+    .await;
+    let first = publish(
+        adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![base_slices(10, &[oid])])],
+        ),
+    )
+    .await;
+    let v1 = first.last_batch_version;
+    assert_eq!(
+        hget(pool, &keys.snap_iref, &format!("10:{oid}"))
+            .await
+            .as_deref(),
+        Some("1"),
+        "snap:iref holds the inode-object edge"
+    );
+    assert_eq!(
+        hget(pool, &keys.snap_refcnt, &oid.to_string())
+            .await
+            .as_deref(),
+        Some("1"),
+        "snap:refcnt is 1"
+    );
+    assert_eq!(
+        hget(pool, &keys.snap_reach_open, &oid.to_string()).await,
+        Some(v1.to_string()),
+        "snap:reach:open holds the opening batch"
+    );
+    let uploaded = hget(pool, &keys.gc_uploads, &oid.to_string())
+        .await
+        .expect("upload record exists");
+    let doc: serde_json::Value = serde_json::from_str(&uploaded).expect("upload record is JSON");
+    assert_eq!(doc["state"], "published", "upload record is published");
+
+    let removed = publish(
+        adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![enc(MetaEvent::RemoveRegularFileGraph {
+                ino: 10,
+            })])],
+        ),
+    )
+    .await;
+    let v2 = removed.last_batch_version;
+    assert!(
+        !hexists(pool, &keys.snap_refcnt, &oid.to_string()).await,
+        "snap:refcnt is deleted at zero"
+    );
+    assert!(
+        !hexists(pool, &keys.snap_reach_open, &oid.to_string()).await,
+        "snap:reach:open is deleted at zero"
+    );
+    let hist = hget_bytes(pool, &keys.snap_reach_hist, &oid.to_string())
+        .await
+        .expect("snap:reach:hist records the closed interval");
+    assert_eq!(hist.len(), 16, "history is two little-endian u64 values");
+    let start = u64::from_le_bytes(hist[0..8].try_into().expect("8 bytes"));
+    let end = u64::from_le_bytes(hist[8..16].try_into().expect("8 bytes"));
+    assert_eq!((start, end), (v1 as u64, v2 as u64), "exact (start, end)");
+    let mut zscore = redis::cmd("ZSCORE");
+    zscore.arg(&keys.gc_cand).arg(oid.to_string());
+    let candidate: Option<f64> = query(pool, &zscore).await;
+    assert!(
+        candidate.is_some(),
+        "unreferenced published object is a GC candidate"
+    );
+
+    let reopened = publish(
+        adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![base_slices(11, &[oid])])],
+        ),
+    )
+    .await;
+    let v3 = reopened.last_batch_version;
+    let mut zscore = redis::cmd("ZSCORE");
+    zscore.arg(&keys.gc_cand).arg(oid.to_string());
+    let candidate: Option<f64> = query(pool, &zscore).await;
+    assert!(candidate.is_none(), "re-reference removes the GC candidate");
+    assert_eq!(
+        hget(pool, &keys.snap_reach_open, &oid.to_string()).await,
+        Some(v3.to_string()),
+        "reopened interval starts at the new batch"
+    );
+    let hist_after = hget_bytes(pool, &keys.snap_reach_hist, &oid.to_string())
+        .await
+        .expect("history survives reopen");
+    assert_eq!(hist_after, hist, "history is unchanged by reopen");
+
+    // A delete-pending object is fenced for every new reference.
+    let fenced = object_id(5, 2);
+    hset(
+        pool,
+        &keys.gc_uploads,
+        &[(&fenced.to_string(), r#"{"state":"delete_pending"}"#)],
+    )
+    .await;
+    assert_refused_without_writes(
+        vol,
+        adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![base_slices(12, &[fenced])])],
+        ),
+        SharedMetadataError::PublicationFenced(PublicationFenceReason::PayloadObjectFenced),
+        "delete_pending object",
+    )
+    .await;
+
+    // Watermarks only move forward.
+    let watermark = |acked_through: u64| PayloadUploadWatermark {
+        namespace: 5,
+        acked_through,
+    };
+    let advanced = adapter
+        .advance_payload_upload_watermark(VOLUME_ID, watermark(100), &ctx())
+        .await
+        .expect("watermark advances");
+    assert_eq!(advanced, 100, "watermark after advance");
+    let regressed = adapter
+        .advance_payload_upload_watermark(VOLUME_ID, watermark(50), &ctx())
+        .await
+        .expect("watermark call succeeds");
+    assert_eq!(regressed, 100, "watermark must not regress");
+
+    // An untracked counter below the watermark, with no live reachability, is fenced.
+    assert_refused_without_writes(
+        vol,
+        adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![base_slices(13, &[object_id(5, 42)])])],
+        ),
+        SharedMetadataError::PublicationFenced(PublicationFenceReason::PayloadObjectFenced),
+        "untracked object below the watermark",
+    )
+    .await;
+}
+
+fn settings(revision: u64) -> VolumeSettings {
+    VolumeSettings {
+        revision,
+        ..VolumeSettings::default()
+    }
+}
+
+fn cas_request(
+    expected: u64,
+    next: VolumeSettings,
+    fence: PublicationFence,
+) -> VolumeSettingsCasRequest {
+    VolumeSettingsCasRequest {
+        volume_id: VOLUME_ID,
+        expected_revision: expected,
+        next_settings: next,
+        client_id: "cocommit-client".to_owned(),
+        client_timestamp_ms: TIMESTAMP_MS,
+        fence,
+    }
+}
+
+async fn settings_scenario(vol: &LiveVolume, adapter: &RedisEventLogAdapter, session: &Session) {
+    let fence = session.fence();
+    let mut quota = settings(2);
+    quota.logical_quota_bytes = Some(8_192);
+    let mut compressed = settings(3);
+    compressed.logical_quota_bytes = Some(8_192);
+    compressed.compression = CompressionPolicy::zstd_default();
+
+    for (expected, next) in [(0, settings(1)), (1, quota), (2, compressed)] {
+        let outcome = adapter
+            .compare_and_set_volume_settings(&cas_request(expected, next, fence.clone()), &ctx())
+            .await
+            .expect("settings CAS succeeds");
+        assert!(
+            matches!(outcome, VolumeSettingsCasOutcome::Applied { .. }),
+            "CAS at revision {expected} must apply"
+        );
+    }
+    let head_before_stale = head(adapter).await;
+    let stale = adapter
+        .compare_and_set_volume_settings(&cas_request(1, settings(2), fence.clone()), &ctx())
+        .await
+        .expect("stale CAS returns an outcome");
+    let VolumeSettingsCasOutcome::RevisionConflict { current } = stale else {
+        panic!("a stale expected revision must be a RevisionConflict");
+    };
+    assert_eq!(current.revision, 3, "conflict reports the current revision");
+    assert_eq!(
+        head(adapter).await,
+        head_before_stale,
+        "conflict wrote nothing"
+    );
+
+    let stored = adapter
+        .read_volume_settings(VOLUME_ID, &ctx())
+        .await
+        .expect("settings read");
+    assert_eq!(stored.revision, 3);
+    assert_eq!(stored.logical_quota_bytes, Some(8_192));
+    assert_eq!(stored.compression, CompressionPolicy::zstd_default());
+
+    // S3-only update: no head bump, format info changes, UUID mismatch refused.
+    let s3_only = |patch: SharedS3SettingsPatch, uuid: &str| SharedS3SettingsUpdateRequest {
+        volume_id: VOLUME_ID,
+        expected_uuid: uuid.to_owned(),
+        patch,
+        client_id: "cocommit-client".to_owned(),
+        client_timestamp_ms: TIMESTAMP_MS,
+        fence: fence.clone(),
+    };
+    let rotated = "https://s3-rotated.example.invalid".to_owned();
+    let patch = SharedS3SettingsPatch {
+        endpoint: Some(rotated.clone()),
+        bucket: None,
+        access_key: None,
+        secret_key: Some(format!("rotated-{}", Uuid::new_v4().simple())),
+        region: None,
+        trash_days: None,
+    };
+    let head_before_s3 = head(adapter).await;
+    let updated = adapter
+        .update_shared_s3_settings(&s3_only(patch, &vol.uuid), &ctx())
+        .await
+        .expect("S3-only update succeeds");
+    assert_eq!(updated.endpoint, rotated, "updated endpoint");
+    assert_eq!(
+        head(adapter).await,
+        head_before_s3,
+        "S3-only update has no head bump"
+    );
+    let mut get = redis::cmd("GET");
+    get.arg(&vol.keys.format_info);
+    let stored_format: Option<Vec<u8>> = query(&vol.pool, &get).await;
+    let stored_format: serde_json::Value =
+        serde_json::from_slice(&stored_format.expect("format info is stored"))
+            .expect("format info is JSON");
+    assert_eq!(
+        stored_format["endpoint"].as_str(),
+        Some(rotated.as_str()),
+        "format info stores the rotated endpoint"
+    );
+
+    let mismatched = SharedS3SettingsPatch {
+        endpoint: Some("https://s3-mismatch.example.invalid".to_owned()),
+        bucket: None,
+        access_key: None,
+        secret_key: None,
+        region: None,
+        trash_days: None,
+    };
+    let refused = adapter
+        .update_shared_s3_settings(&s3_only(mismatched, "not-the-volume-uuid"), &ctx())
+        .await;
+    assert!(refused.is_err(), "a UUID mismatch must be refused");
+    assert_eq!(
+        head(adapter).await,
+        head_before_s3,
+        "refused update wrote nothing"
+    );
+
+    // Trash days emits a SetVolumeSettings event in the same commit.
+    let trash = SharedS3SettingsPatch {
+        endpoint: None,
+        bucket: None,
+        access_key: None,
+        secret_key: None,
+        region: None,
+        trash_days: Some(14),
+    };
+    adapter
+        .update_shared_s3_settings(&s3_only(trash, &vol.uuid), &ctx())
+        .await
+        .expect("trash-days update succeeds");
+    assert_eq!(
+        head(adapter).await,
+        head_before_s3 + 1,
+        "trash-days bumps head once"
+    );
+    let settled = adapter
+        .read_volume_settings(VOLUME_ID, &ctx())
+        .await
+        .expect("settings read");
+    assert_eq!(settled.revision, 4, "trash-days advances the revision");
+    assert_eq!(settled.trash.days(), 14, "trash days applied");
+}
+
+/// Red regression. A settings index entry stores its entry bytes plus one array header
+/// (`settings_plan` adds `1 + digits(1) + 2`). Publish batches store entry bytes only,
+/// so replay recomputes a different size and fails with `Integrity`.
+async fn settings_replay_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("settings-replay-owner").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let outcome = adapter
+        .compare_and_set_volume_settings(&cas_request(0, settings(1), session.fence()), &ctx())
+        .await
+        .expect("settings CAS succeeds");
+    assert!(
+        matches!(outcome, VolumeSettingsCasOutcome::Applied { .. }),
+        "CAS applies"
+    );
+    let pages = replay_pages(&adapter, head(&adapter).await, 64, FULL_PAGE_BYTES).await;
+    let rows = replayed_rows(&pages);
+    assert_eq!(rows.len(), 1, "one settings event replays");
+    persisted_event_revision(&rows[0].event_type, &rows[0].event_payload)
+        .expect("settings event decodes");
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn settings_event_replay_matches_index_wire_size() {
+    let Some(server) =
+        DisposableRedisServer::start("settings_event_replay_matches_index_wire_size")
+    else {
+        return;
+    };
+    run_live(server.url(), settings_replay_scenario).await;
+}
+
+/// Red regression. A digest-deduplicated publish returns `dup_reply` from
+/// `publish_validate` before the `client:ack` update, so the server keeps the slot at
+/// its previous sequence. The adapter still advances `next_slot_seq` on that success,
+/// so the next fresh publish on the slot is refused with `CasConflict`.
+async fn digest_dedup_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("dedup-owner").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let client = "dedup-client";
+    let admitted = retained_entry(RetainedEntryState::Retained, 0);
+    let mut admission = request(
+        client,
+        session.fence(),
+        vec![batch(vec![retained_xattr(&admitted)])],
+    );
+    admission.retained_publication_digest = Some(RETAINED_DIGEST);
+    publish(&adapter, &admission).await;
+
+    let duplicate = publish(&adapter, &admission).await;
+    assert!(duplicate.deduplicated, "same digest must deduplicate");
+    assert_eq!(
+        head(&adapter).await,
+        1,
+        "deduplicated publish wrote nothing"
+    );
+
+    let fresh = publish(
+        &adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![remove_attr(ino_for(20, 0, 0))])],
+        ),
+    )
+    .await;
+    assert!(!fresh.deduplicated, "fresh publish is a real write");
+    assert_eq!(fresh.last_batch_version, 2, "fresh publish takes version 2");
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn digest_dedup_keeps_slot_sequence_in_sync() {
+    let Some(server) = DisposableRedisServer::start("digest_dedup_keeps_slot_sequence_in_sync")
+    else {
+        return;
+    };
+    run_live(server.url(), digest_dedup_scenario).await;
+}
+
+async fn cocommit(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("cocommit-owner").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    fencing_refusals(&vol, &adapter, &session).await;
+    trash_authority(&vol, &adapter, &session).await;
+    acl_projection(&vol, &adapter, &session).await;
+    reachability_and_gc(&vol, &adapter, &session).await;
+    settings_scenario(&vol, &adapter, &session).await;
+    closed_session_refusal(&vol, &adapter).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn cocommit_sfs1014_fencing_trash_acl_reachability_gc_and_settings() {
+    let Some(server) = DisposableRedisServer::start(
+        "cocommit_sfs1014_fencing_trash_acl_reachability_gc_and_settings",
+    ) else {
+        return;
+    };
+    run_live(server.url(), cocommit).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: prune floor and replay gaps
+// ---------------------------------------------------------------------------
+
+async fn prune_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("prune-owner").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    for index in 0..10 {
+        publish(
+            &adapter,
+            &request(
+                &client_name(0),
+                session.fence(),
+                vec![batch(vec![remove_attr(ino_for(0, index, 0))])],
+            ),
+        )
+        .await;
+    }
+    let pool = vol.pool.as_ref();
+    hset(pool, &vol.keys.meta, &[("checkpoint_version", "6")]).await;
+    let expires = (server_time_ms(pool).await + 60_000).to_string();
+    hset(
+        pool,
+        &vol.keys.gc_lock,
+        &[
+            ("owner", "janitor-t1043"),
+            ("fencing_token", "1"),
+            ("expires_at_ms", expires.as_str()),
+        ],
+    )
+    .await;
+
+    let (pruned, floor) = adapter
+        .prune_event_log_step(VOLUME_ID, 0, "janitor-t1043", 1, 4, &[], &ctx())
+        .await
+        .expect("prune step succeeds");
+    assert_eq!((pruned, floor), (4, 4), "one bounded prune step");
+
+    let below_floor = adapter
+        .read_event_page(&page_request(2, 10, 64, FULL_PAGE_BYTES), &ctx())
+        .await;
+    assert!(
+        matches!(
+            &below_floor,
+            Err(SharedMetadataError::RebootstrapRequired {
+                local_version: 2,
+                retained_floor: 4,
+                ..
+            })
+        ),
+        "a cursor below the prune floor must require rebootstrap, got {below_floor:?}"
+    );
+
+    let above_floor = adapter
+        .read_event_page(&page_request(4, 10, 64, FULL_PAGE_BYTES), &ctx())
+        .await
+        .expect("replay above the floor succeeds");
+    let versions: Vec<i64> = above_floor
+        .rows
+        .iter()
+        .map(|row| row.batch_version)
+        .collect();
+    assert_eq!(
+        versions,
+        vec![5, 6, 7, 8, 9, 10],
+        "versions 5..=10 replay cleanly"
+    );
+    assert!(!above_floor.has_more, "the range is fully returned");
+
+    // A gap above the floor is a ReplayGap, not a rebootstrap.
+    let mut hdel = redis::cmd("HDEL");
+    hdel.arg(&vol.keys.events_idx).arg(7);
+    let _: i64 = query(pool, &hdel).await;
+    let gap = adapter
+        .read_event_page(&page_request(4, 10, 64, FULL_PAGE_BYTES), &ctx())
+        .await;
+    assert!(
+        matches!(
+            &gap,
+            Err(SharedMetadataError::ReplayGap {
+                local_version: 4,
+                first_available_version: 7,
+                target_version: 10,
+            })
+        ),
+        "a missing index entry above the floor must be ReplayGap, got {gap:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn prune_floor_returns_rebootstrap_required_and_missing_entry_returns_replay_gap() {
+    let Some(server) = DisposableRedisServer::start(
+        "prune_floor_returns_rebootstrap_required_and_missing_entry_returns_replay_gap",
+    ) else {
+        return;
+    };
+    run_live(server.url(), prune_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: fault injection at each write stage
+// ---------------------------------------------------------------------------
+
+/// A one-shot fault on the next `sfs_publish_event_batch` FCALL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// Fail before the FCALL reaches Redis; nothing commits.
+    FailBeforeFcall,
+    /// Commit the FCALL, then lose the reply.
+    DropReplyAfterCommit,
+    /// Commit the FCALL, then report that WAITAOF did not confirm durability.
+    NotDurableAfterCommit,
+    /// Delete this client slot's `client:ack` (operator retirement), then fail.
+    RetireSlotThenFail(u64),
+}
+
+const PUBLISH_FUNCTION: &str = "sfs_publish_event_batch";
+
+fn injected_unavailable() -> RedisTransportError {
+    RedisTransportError::Unavailable {
+        endpoint: "injected-fault".to_owned(),
+        detail: RedactedBackendMessage::new("injected transport fault"),
+    }
+}
+
+fn is_publish_fcall(cmd: &redis::Cmd) -> bool {
+    cmd.args_iter().nth(1).is_some_and(
+        |arg| matches!(arg, redis::Arg::Simple(bytes) if bytes == PUBLISH_FUNCTION.as_bytes()),
+    )
+}
+
+/// Wraps the live pool and injects one fault at a chosen write stage. All other
+/// commands pass through unchanged.
+struct FaultInjectingTransport {
+    inner: Arc<RedisPool>,
+    keys: VolumeKeys,
+    armed: Mutex<Option<Fault>>,
+    publish_fcalls: AtomicUsize,
+}
+
+impl FaultInjectingTransport {
+    fn new(inner: Arc<RedisPool>, keys: VolumeKeys) -> Self {
+        Self {
+            inner,
+            keys,
+            armed: Mutex::new(None),
+            publish_fcalls: AtomicUsize::new(0),
+        }
+    }
+
+    fn arm(&self, fault: Fault) {
+        *self.armed.lock().expect("fault lock") = Some(fault);
+    }
+
+    fn publish_fcall_count(&self) -> usize {
+        self.publish_fcalls.load(Ordering::SeqCst)
+    }
+
+    fn live(&self) -> &dyn RedisCommandTransport {
+        self.inner.as_ref()
+    }
+}
+
+impl RedisCommandTransport for FaultInjectingTransport {
+    fn admission(&self) -> studiofs_meta::redis_transport::RedisAdmission {
+        self.live().admission()
+    }
+
+    fn query_value<'a>(
+        &'a self,
+        cmd: &'a redis::Cmd,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, Value> {
+        self.live().query_value(cmd, ctx)
+    }
+
+    fn execute_fcall_waitaof<'a>(
+        &'a self,
+        cmd: &'a redis::Cmd,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
+        Box::pin(async move {
+            if !is_publish_fcall(cmd) {
+                return self.live().execute_fcall_waitaof(cmd, ctx).await;
+            }
+            self.publish_fcalls.fetch_add(1, Ordering::SeqCst);
+            let fault = self.armed.lock().expect("fault lock").take();
+            match fault {
+                None => self.live().execute_fcall_waitaof(cmd, ctx).await,
+                Some(Fault::FailBeforeFcall) => Err(injected_unavailable()),
+                Some(Fault::DropReplyAfterCommit) => {
+                    self.live().execute_fcall_waitaof(cmd, ctx).await?;
+                    Err(injected_unavailable())
+                }
+                Some(Fault::NotDurableAfterCommit) => {
+                    self.live().execute_fcall_waitaof(cmd, ctx).await?;
+                    Err(RedisTransportError::NotDurable {
+                        endpoint: "injected-fault".to_owned(),
+                        numlocal: 0,
+                    })
+                }
+                Some(Fault::RetireSlotThenFail(client_slot)) => {
+                    let mut hdel = redis::cmd("HDEL");
+                    hdel.arg(&self.keys.client_ack).arg(client_slot);
+                    self.live().query_value(&hdel, ctx).await?;
+                    Err(injected_unavailable())
+                }
+            }
+        })
+    }
+
+    fn execute_durable_write<'a>(
+        &'a self,
+        cmd: &'a redis::Cmd,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
+        self.live().execute_durable_write(cmd, ctx)
+    }
+
+    fn execute_waitaof<'a>(
+        &'a self,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, DurableWriteOutcome> {
+        self.live().execute_waitaof(ctx)
+    }
+
+    fn reprove_admission<'a>(
+        &'a self,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, studiofs_meta::redis_transport::RedisAdmission> {
+        self.live().reprove_admission(ctx)
+    }
+}
+
+fn two_event_request(
+    client: &str,
+    fence: PublicationFence,
+    base: usize,
+) -> PublishEventBatchRequest {
+    request(
+        client,
+        fence,
+        vec![batch(vec![
+            remove_attr(ino_for(9, base, 0)),
+            remove_attr(ino_for(9, base, 1)),
+        ])],
+    )
+}
+
+async fn fault_scenario(vol: Arc<LiveVolume>, fault: Fault) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("fault-owner").await;
+    let transport = Arc::new(FaultInjectingTransport::new(
+        Arc::clone(&vol.pool),
+        vol.keys.clone(),
+    ));
+    let dyn_transport: Arc<dyn RedisCommandTransport> = transport.clone();
+    let adapter = RedisEventLogAdapter::new(dyn_transport, vol.prefix.clone());
+    let slot = adapter
+        .reserve_client_slot(VOLUME_ID, &ctx())
+        .await
+        .expect("client slot reserves");
+    let armed = match fault {
+        Fault::RetireSlotThenFail(_) => Fault::RetireSlotThenFail(slot),
+        other => other,
+    };
+    transport.arm(armed);
+
+    let first_req = two_event_request(&client_name(9), session.fence(), 0);
+    let first = adapter
+        .publish_event_batch_reconciled(
+            &first_req,
+            RedisBatchIdentity {
+                client_slot: slot,
+                slot_seq: 1,
+            },
+            &ctx(),
+        )
+        .await;
+
+    if let Fault::RetireSlotThenFail(_) = fault {
+        let error = first.expect_err("a retired slot must not succeed");
+        assert!(
+            matches!(
+                &error,
+                SharedMetadataError::LeaseLost {
+                    lease_kind: "client_slot",
+                    ..
+                }
+            ),
+            "retired slot must fail closed as LeaseLost, got {error:?}"
+        );
+        assert_eq!(
+            transport.publish_fcall_count(),
+            1,
+            "no automatic republish after slot retirement"
+        );
+        assert_eq!(head(&adapter).await, 0, "nothing committed");
+        assert_eq!(
+            stream_len(&vol.pool, &vol.keys).await,
+            0,
+            "no entries written"
+        );
+        assert_eq!(adapter.diagnostics_snapshot().slot_retired_errors, 1);
+        return;
+    }
+
+    let outcome = first.unwrap_or_else(|error| panic!("{fault:?} must succeed: {error}"));
+    assert_eq!(outcome.first_batch_version, 1, "first batch version");
+    assert_eq!(
+        outcome.response.last_batch_version, 1,
+        "single committed batch"
+    );
+    let snapshot = adapter.diagnostics_snapshot();
+    match fault {
+        Fault::FailBeforeFcall => {
+            assert!(
+                !outcome.reconciled,
+                "a clean republish is not a reconciliation"
+            );
+            assert_eq!(snapshot.reconciliations_republished, 1, "safe republish");
+        }
+        _ => {
+            assert!(outcome.reconciled, "unknown outcome must be reconciled");
+            assert!(
+                outcome.response.deduplicated,
+                "committed batch is not rewritten"
+            );
+            assert!(
+                outcome.waitaof_numlocal >= 1,
+                "durability is proven on disk"
+            );
+            assert_eq!(snapshot.reconciliations_recovered_committed, 1);
+        }
+    }
+    assert_eq!(
+        head(&adapter).await,
+        1,
+        "head advanced by exactly one batch"
+    );
+    assert_eq!(
+        stream_len(&vol.pool, &vol.keys).await,
+        2,
+        "no duplicate entries"
+    );
+
+    let second = adapter
+        .publish_event_batch_reconciled(
+            &two_event_request(&client_name(9), session.fence(), 10),
+            RedisBatchIdentity {
+                client_slot: slot,
+                slot_seq: 2,
+            },
+            &ctx(),
+        )
+        .await
+        .expect("the next batch on the same slot commits");
+    assert_eq!(second.first_batch_version, 2, "contiguous next version");
+
+    let head_now = head(&adapter).await;
+    let pages = replay_pages(&adapter, head_now, 64, FULL_PAGE_BYTES).await;
+    let order: Vec<(i64, i64)> = replayed_rows(&pages)
+        .iter()
+        .map(|row| (row.batch_version, row.seq_id))
+        .collect();
+    assert_eq!(
+        order,
+        vec![(1, 1), (1, 2), (2, 1), (2, 2)],
+        "replay is contiguous with no gaps or duplicates"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn fault_injection_at_each_write_stage_produces_no_false_ack_duplicate_or_skip() {
+    let Some(server) = DisposableRedisServer::start(
+        "fault_injection_at_each_write_stage_produces_no_false_ack_duplicate_or_skip",
+    ) else {
+        return;
+    };
+    for fault in [
+        Fault::FailBeforeFcall,
+        Fault::DropReplyAfterCommit,
+        Fault::NotDurableAfterCommit,
+        Fault::RetireSlotThenFail(0),
+    ] {
+        run_live(server.url(), move |vol| fault_scenario(vol, fault)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn unresolved_unknown_outcome_blocks_different_batch_and_server_rejects_payload_mismatch() {
+    let Some(server) = DisposableRedisServer::start(
+        "unresolved_unknown_outcome_blocks_different_batch_and_server_rejects_payload_mismatch",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        vol.create_volume(&VolumeSettings::default()).await;
+        let session = vol.register("fp-owner").await;
+        let client = "fp-client";
+
+        let faulty = Arc::new(FaultInjectingTransport::new(
+            Arc::clone(&vol.pool),
+            vol.keys.clone(),
+        ));
+        faulty.arm(Fault::DropReplyAfterCommit);
+        let adapter = RedisEventLogAdapter::new(
+            Arc::clone(&faulty) as Arc<dyn RedisCommandTransport>,
+            vol.prefix.clone(),
+        )
+        .with_max_reconcile_attempts(0);
+        let slot = adapter
+            .reserve_client_slot(VOLUME_ID, &ctx())
+            .await
+            .expect("slot reserves");
+        adapter
+            .bind_client_slot(VOLUME_ID, slot, 0)
+            .expect("slot binds");
+
+        let req_a = request(
+            client,
+            session.fence(),
+            vec![batch(vec![remove_attr(ino_for(40, 1, 0))])],
+        );
+        let req_b = request(
+            client,
+            session.fence(),
+            vec![batch(vec![remove_attr(ino_for(40, 2, 0))])],
+        );
+
+        // req_a commits on Redis, then reply is dropped (max_reconcile_attempts=0 leaves it unresolved).
+        let err = adapter
+            .publish_event_batch(&req_a, &ctx())
+            .await
+            .expect_err("dropped reply must return Unavailable");
+        assert!(matches!(err, SharedMetadataError::Unavailable { .. }));
+        assert_eq!(head(&adapter).await, 1, "req_a committed on server");
+
+        // 1) Client-side guard: sending a DIFFERENT batch req_b MUST fail closed with CasConflict.
+        let blocked = adapter
+            .publish_event_batch(&req_b, &ctx())
+            .await
+            .expect_err("different batch must be blocked until req_a is reconciled");
+        assert!(matches!(
+            blocked,
+            SharedMetadataError::CasConflict {
+                resource: "client_ack",
+                ..
+            }
+        ));
+
+        // 2) Server-side guard: even a direct slot call reusing (slot, 1) with req_b
+        // MUST be rejected by Lua with CasConflict instead of falsely returning dup.
+        let server_rejected = adapter
+            .publish_event_batch_with_slot(
+                &req_b,
+                RedisBatchIdentity {
+                    client_slot: slot,
+                    slot_seq: 1,
+                },
+                &ctx(),
+            )
+            .await
+            .expect_err("Lua must reject payload mismatch on reused slot_seq");
+        assert!(matches!(
+            server_rejected,
+            SharedMetadataError::CasConflict {
+                resource: "client_ack",
+                ..
+            }
+        ));
+        assert_eq!(head(&adapter).await, 1, "head still 1 after refusals");
+
+        let fp_a = publication_request_fingerprint(&req_a);
+        let fp_b = publication_request_fingerprint(&req_b);
+
+        // 3) Cross-process crash recovery: a brand-new adapter with NO in-memory
+        // pending_unknown binds (slot, 0) and reconciles. Providing req_b's
+        // fingerprint MUST fail closed as AmbiguousFailClosed, never confirming
+        // req_b by sequence number alone.
+        let restarted = vol.adapter();
+        restarted
+            .bind_client_slot(VOLUME_ID, slot, 0)
+            .expect("restarted slot binds");
+        let restart_id = restarted
+            .next_batch_identity(VOLUME_ID)
+            .expect("restarted slot bound");
+        assert_eq!(restart_id.slot_seq, 1);
+        let wrong_fp_res = restarted
+            .reconcile_unknown_outcome(
+                VOLUME_ID,
+                restart_id,
+                &fp_b,
+                None,
+                Some(&req_b.fence),
+                &ctx(),
+            )
+            .await
+            .expect("reconcile with wrong fingerprint returns resolution");
+        assert!(matches!(
+            wrong_fp_res,
+            UnknownOutcomeResolution::AmbiguousFailClosed { .. }
+        ));
+        assert_eq!(
+            restarted
+                .next_batch_identity(VOLUME_ID)
+                .expect("still bound")
+                .slot_seq,
+            1,
+            "ambiguous reconcile must not advance slot_seq"
+        );
+
+        // 4) Reconciling on the restarted adapter with req_a's fingerprint proves
+        // req_a committed and advances next_slot_seq to 2.
+        let resolution = restarted
+            .reconcile_unknown_outcome(
+                VOLUME_ID,
+                restart_id,
+                &fp_a,
+                None,
+                Some(&req_a.fence),
+                &ctx(),
+            )
+            .await
+            .expect("reconcile with matching fingerprint succeeds");
+        assert!(matches!(
+            resolution,
+            UnknownOutcomeResolution::CommittedAndDurable {
+                last_batch_version: 1,
+                slot_seq_acked: true,
+                ..
+            }
+        ));
+
+        // 5) Now req_b publishes cleanly at version 2 and BOTH events appear in replay!
+        let resp_b = restarted
+            .publish_event_batch(&req_b, &ctx())
+            .await
+            .expect("req_b commits after reconciliation");
+        assert!(!resp_b.deduplicated);
+        assert_eq!(resp_b.last_batch_version, 2);
+
+        let pages = replay_pages(&adapter, 2, MAX_PAGE_BATCHES, FULL_PAGE_BYTES).await;
+        let rows: Vec<_> = pages.iter().flat_map(|page| page.rows.iter()).collect();
+        assert_eq!(rows.len(), 2, "both req_a and req_b must be present in log");
+        assert_eq!(rows[0].event_payload, req_a.batches[0].events[0].payload);
+        assert_eq!(rows[1].event_payload, req_b.batches[0].events[0].payload);
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: performance and size diagnostics
+// ---------------------------------------------------------------------------
+
+async fn diagnostics_scenario(vol: Arc<LiveVolume>) {
+    const BATCHES: usize = 50;
+    vol.create_volume(&VolumeSettings::default()).await;
+    assert_eq!(
+        vol.keys.publish_event_batch_keys().len(),
+        19,
+        "publication uses the 19-key script"
+    );
+    let session = vol.register("diagnostics-owner").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    for index in 0..BATCHES {
+        publish(
+            &adapter,
+            &request(
+                &client_name(0),
+                session.fence(),
+                vec![two_event_batch(index)],
+            ),
+        )
+        .await;
+    }
+    let total = i64::try_from(BATCHES).expect("count fits i64");
+    let pages = replay_pages(&adapter, total, 8, FULL_PAGE_BYTES).await;
+    let snapshot = adapter.diagnostics_snapshot();
+
+    assert!(snapshot.publish_calls >= 50, "publish calls counted");
+    assert_eq!(snapshot.published_batches, 50, "published batches");
+    assert!(snapshot.published_events >= 50, "published events");
+    assert!(
+        snapshot.published_payload_bytes > 0,
+        "payload bytes recorded"
+    );
+    assert!(
+        snapshot.published_wire_bytes > snapshot.published_payload_bytes,
+        "wire bytes include framing"
+    );
+    assert!(snapshot.last_publish.is_some(), "last publish recorded");
+
+    assert_eq!(
+        snapshot.replay_pages,
+        pages.len() as u64,
+        "replay pages counted"
+    );
+    assert!(snapshot.replay_pages >= 1, "replay pages recorded");
+    assert_eq!(snapshot.replayed_batches, 50, "replayed batches");
+    assert!(snapshot.replayed_events >= 50, "replayed events");
+    assert!(
+        snapshot.replayed_wire_bytes > 0,
+        "replay wire bytes recorded"
+    );
+    assert!(
+        snapshot.last_replay_page.is_some(),
+        "last replay page recorded"
+    );
+
+    // Each publish records its stream-entry bytes plus one array header for its events
+    // (Lua `total_wire`). Each replay page records its entries plus one header for its
+    // rows (`replay.rs` planned bytes). Both wrap the same entry bytes.
+    let publish_headers = BATCHES * resp_array_header_len(2);
+    let page_headers: usize = pages
+        .iter()
+        .map(|page| resp_array_header_len(page.rows.len()))
+        .sum();
+    let published = usize::try_from(snapshot.published_wire_bytes).expect("fits usize");
+    let replayed = usize::try_from(snapshot.replayed_wire_bytes).expect("fits usize");
+    assert_eq!(
+        published + page_headers,
+        replayed + publish_headers,
+        "entry bytes match once each side's array headers are removed"
+    );
+}
+
+fn two_event_batch(index: usize) -> EncodedEventBatch {
+    batch(vec![
+        remove_attr(ino_for(0, index, 0)),
+        remove_attr(ino_for(0, index, 1)),
+    ])
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn performance_and_size_diagnostics_recorded_for_19_key_publish_and_replay() {
+    let Some(server) = DisposableRedisServer::start(
+        "performance_and_size_diagnostics_recorded_for_19_key_publish_and_replay",
+    ) else {
+        return;
+    };
+    run_live(server.url(), diagnostics_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Atomic Lua security & CAS invariants (PR #1128 review regressions)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
+    let Some(server) = DisposableRedisServer::start(
+        "atomic_security_fences_and_cas_invariants_enforced_on_live_redis",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        vol.create_volume(&VolumeSettings::default()).await;
+        let pool = vol.pool.as_ref();
+        let (adapter, slot) = vol.bound_adapter().await;
+        let session = vol.register("sec-owner").await;
+
+        // 1) Object ID vs (ns, counter) agreement and allocatable namespace range (1..=MAX_NAMESPACE):
+        //    a) Highest valid allocatable object id ((16_777_215 << 39) | 549_755_813_887 == i64::MAX)
+        //       is well above 2^53 and succeeds without double precision loss.
+        let high_oid: u64 = (16_777_215_u64 << 39) | 549_755_813_887;
+        let high_slice = SliceRecord {
+            slice_id: SliceId(high_oid),
+            order: SliceOrder(1),
+            range: SliceRange { start: 0, end: 4 },
+            payload: Some(PayloadRef::new_full(high_oid, 4)),
+            payload_state: PayloadRefState::Published,
+        };
+        let high_req = request(
+            &client_name(0),
+            session.fence(),
+            vec![batch(vec![enc(MetaEvent::PublishRegularFileBaseSlices {
+                ino: 700,
+                chunk_slices: vec![(ChunkId(1), vec![high_slice])],
+            })])],
+        );
+        let high_resp = publish(&adapter, &high_req).await;
+        assert_eq!(high_resp.last_batch_version, 1);
+
+        //    b) Namespaces outside allocator range (ns == 0 and ns > MAX_NAMESPACE) are rejected!
+        for out_of_range_oid in [42_u64, (16_777_216_u64 << 39) | 1] {
+            let bad_slice = SliceRecord {
+                slice_id: SliceId(out_of_range_oid),
+                order: SliceOrder(1),
+                range: SliceRange { start: 0, end: 4 },
+                payload: Some(PayloadRef::new_full(out_of_range_oid, 4)),
+                payload_state: PayloadRefState::Published,
+            };
+            let bad_req = request(
+                &client_name(0),
+                session.fence(),
+                vec![batch(vec![enc(MetaEvent::PublishRegularFileBaseSlices {
+                    ino: 700,
+                    chunk_slices: vec![(ChunkId(1), vec![bad_slice])],
+                })])],
+            );
+            let err = adapter
+                .publish_event_batch_with_slot(
+                    &bad_req,
+                    RedisBatchIdentity {
+                        client_slot: slot,
+                        slot_seq: 2,
+                    },
+                    &ctx(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SharedMetadataError::Integrity { .. }),
+                "out-of-range namespace oid {out_of_range_oid} must fail closed with Integrity, got {err:?}"
+            );
+        }
+        assert_eq!(
+            stream_len(pool, &vol.keys).await,
+            1,
+            "out-of-range namespace batches wrote 0 events"
+        );
+
+        //    b) Forged (oid, wrong_ns, wrong_counter) trying to bypass a watermark fence
+        //       is rejected with INVALID_ARGUMENT and zero writes!
+        let fenced_oid: u64 = (5_u64 << 39) | 2;
+        adapter
+            .advance_payload_upload_watermark(
+                VOLUME_ID,
+                PayloadUploadWatermark {
+                    namespace: 5,
+                    acked_through: 10,
+                },
+                &ctx(),
+            )
+            .await
+            .expect("watermark advances");
+        let mut forged = redis::cmd("FCALL");
+        forged.arg(FN_PUBLISH_EVENT_BATCH).arg(19);
+        for key in vol.keys.publish_event_batch_keys() {
+            forged.arg(key);
+        }
+        let f = session.fence();
+        let dummy_payload = remove_attr_payload(701);
+        forged
+            .arg(f.expected_format_version)
+            .arg(f.write_requirement)
+            .arg(f.policy_epoch)
+            .arg(f.session_id.to_string())
+            .arg(&f.session_owner)
+            .arg(f.session_fencing_token)
+            .arg(slot)
+            .arg(2_u64)
+            .arg("0123456789abcdef")
+            .arg("forged-client")
+            .arg(TIMESTAMP_MS)
+            .arg("")
+            .arg("")
+            .arg("")
+            .arg(&vol.keys.ch_meta)
+            .arg(1_u64) // batch_count
+            .arg(1_u64) // event_count
+            .arg(1_u16) // et
+            .arg(dummy_payload) // ep
+            .arg(0_u64) // trash_op_count
+            .arg(0_u64) // acl_op_count
+            .arg(1_u64) // inode_replace_count
+            .arg(701_u64) // ino
+            .arg(1_u64) // object_count
+            .arg(fenced_oid.to_string()) // oid in ns=5, counter=2
+            .arg("6") // forged ns=6
+            .arg("999"); // forged counter=999
+        let (raw_forged, _) = pool
+            .execute_fcall_waitaof(&forged, &CancellationToken::new())
+            .await
+            .expect("FCALL executes");
+        let forged_err = decode_publish_reply(raw_forged).unwrap_err();
+        assert!(
+            matches!(forged_err, SharedMetadataError::Integrity { .. }),
+            "forged (oid, ns, counter) tuple must fail closed with Integrity, got {forged_err:?}"
+        );
+        assert_eq!(
+            stream_len(pool, &vol.keys).await,
+            1,
+            "forged batch wrote 0 events"
+        );
+
+        // 2) Maintenance capability fence in sfs_prune_event_log:
+        hset(pool, &vol.keys.meta, &[("checkpoint_version", "1")]).await;
+        let proto_req_json = serde_json::json!({
+            "read": ["event_codec_v1"],
+            "write": ["event_codec_v1"],
+            "maintain": ["payload_gc_v2"],
+            "checkpoint": { "format": 4, "schema": 1 },
+            "features": {
+                "event_codec_v1": "required",
+                "payload_gc_v2": "required"
+            }
+        })
+        .to_string();
+        hset(
+            pool,
+            &vol.keys.proto,
+            &[
+                ("policy_epoch", "0"),
+                ("write_requirement", "1"),
+                ("requirements_json", proto_req_json.as_str()),
+            ],
+        )
+        .await;
+        let expires = (server_time_ms(pool).await + 60_000).to_string();
+        hset(
+            pool,
+            &vol.keys.gc_lock,
+            &[
+                ("owner", "janitor-sec"),
+                ("fencing_token", "1"),
+                ("expires_at_ms", expires.as_str()),
+            ],
+        )
+        .await;
+
+        let missing_cap = adapter
+            .prune_event_log_step(VOLUME_ID, 0, "janitor-sec", 1, 4, &[], &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            missing_cap,
+            SharedMetadataError::MaintenanceFenced(MaintenanceFenceReason::CapabilityMissing {
+                capability: "payload_gc_v2".to_owned(),
+            })
+        );
+        assert_eq!(
+            stream_len(pool, &vol.keys).await,
+            1,
+            "fenced prune wrote nothing"
+        );
+
+        let (pruned, floor) = adapter
+            .prune_event_log_step(
+                VOLUME_ID,
+                0,
+                "janitor-sec",
+                1,
+                4,
+                &["payload_gc_v2".to_owned()],
+                &ctx(),
+            )
+            .await
+            .expect("prune succeeds with required maintain capability");
+        assert_eq!((pruned, floor), (1, 1));
+
+        // 3) FormatInfo CAS conflict in sfs_update_s3_settings:
+        let mut get_fi = redis::cmd("GET");
+        get_fi.arg(&vol.keys.format_info);
+        let live_fi: Vec<u8> = query(pool, &get_fi).await;
+        let stale_cmd = update_s3_settings_cmd(
+            vol.keys.update_s3_settings_keys(),
+            &LuaS3UpdateRequest {
+                fence: session.fence(),
+                expected_uuid: vol.uuid.clone(),
+                expected_format_info: b"{\"stale\":true}".to_vec(),
+                next_format_info: live_fi.clone(),
+                settings: None,
+                ch_meta_channel: vol.keys.ch_meta.clone(),
+            },
+        );
+        let (raw_s3, _) = pool
+            .execute_fcall_waitaof(&stale_cmd, &CancellationToken::new())
+            .await
+            .expect("s3 FCALL executes");
+        assert_eq!(
+            decode_update_s3_reply(raw_s3).expect("decodes conflict"),
+            LuaS3UpdateReply::FormatInfoConflict
+        );
+
+        // 4) Atomic expected_policy_epoch in register_session and renew_session:
+        let wrong_epoch_req = SessionRegistrationRequest {
+            volume_id: VOLUME_ID,
+            session_id: Uuid::new_v4(),
+            owner: "stale-owner".to_owned(),
+            build: "test".to_owned(),
+            capabilities: SessionCapabilities {
+                volume_format_min: SHARED_VOLUME_FORMAT.current,
+                volume_format_max: SHARED_VOLUME_FORMAT.current,
+                write_requirement_max: SHARED_WRITE_REQUIREMENT.current,
+                read: Vec::new(),
+                write: Vec::new(),
+                maintain: Vec::new(),
+            },
+            policy_epoch: 99,
+            ttl: Duration::from_secs(60),
+        };
+        let stale_reg = register_session(pool, &vol.keys, &wrong_epoch_req, &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            stale_reg,
+            SharedMetadataError::PublicationFenced(PublicationFenceReason::PolicyEpochStale {
+                expected: 99,
+                found: 0,
+            })
+        );
+        let live_reg_req = SessionRegistrationRequest {
+            policy_epoch: 0,
+            ..wrong_epoch_req
+        };
+        let lease = register_session(pool, &vol.keys, &live_reg_req, &ctx())
+            .await
+            .expect("register at live epoch succeeds");
+        assert_eq!(lease.policy_epoch, 0);
+        let renewed = renew_session(
+            pool,
+            &vol.keys,
+            &lease,
+            0,
+            Duration::from_secs(60),
+            true,
+            &ctx(),
+        )
+        .await
+        .expect("renew at live epoch succeeds");
+        assert_eq!(renewed.policy_epoch, 0);
+
+        // 5) Atomic volume identity reservation rejects duplicate name/UUID/ID:
+        let dup_name_info = FormatInfo::new(
+            "t1043-volume".to_owned(),
+            Uuid::new_v4().to_string(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1043-bucket".to_owned(),
+                access_key: "t1043-access".to_owned(),
+                secret_key: "t1043-secret".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info");
+        let dup_name_err = initialize_volume(
+            pool,
+            &vol.prefix,
+            2,
+            &dup_name_info,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(dup_name_err, SharedMetadataError::Storage { .. }));
+
+        // 6) Malformed allocator counter fails closed instead of resetting to 1:
+        hset(
+            pool,
+            &vol.keys.counters,
+            &[("next_allocator_namespace", "not-a-number")],
+        )
+        .await;
+        let corrupt_counter = adapter
+            .reserve_allocator_namespaces(VOLUME_ID, &ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(corrupt_counter, SharedMetadataError::Integrity { .. }),
+            "corrupt counter must fail closed, got {corrupt_counter:?}"
+        );
+
+        // 7) install_layout_and_library serializes via layout:lock and refuses downgrade:
+        let mut set_lock = redis::cmd("SET");
+        set_lock
+            .arg(&vol.global.layout_lock)
+            .arg("other-installer")
+            .arg("PX")
+            .arg(30_000_u64);
+        let _: Value = query(pool, &set_lock).await;
+        let contended = install_layout_and_library(pool, &vol.global, &ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                contended,
+                SharedMetadataError::LeaseLost {
+                    lease_kind: "redis_layout_install",
+                    ..
+                }
+            ),
+            "concurrent install while layout:lock is held must fail closed, got {contended:?}"
+        );
+        let mut del_lock = redis::cmd("DEL");
+        del_lock.arg(&vol.global.layout_lock);
+        let _: i64 = query(pool, &del_lock).await;
+
+        hset(
+            pool,
+            &vol.global.layout,
+            &[("redis_core", "2:0123456789abcdef:1700000000000")],
+        )
+        .await;
+        let downgrade = install_layout_and_library(pool, &vol.global, &ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(downgrade, SharedMetadataError::UpgradeRequired { .. }),
+            "newer layout must refuse downgrade, got {downgrade:?}"
+        );
+        let mut exists_lock = redis::cmd("EXISTS");
+        exists_lock.arg(&vol.global.layout_lock);
+        assert_eq!(
+            query::<i64>(pool, &exists_lock).await,
+            0,
+            "layout:lock must be released after downgrade refusal"
+        );
+    })
+    .await;
+}
+
+/// Fault-injecting wrapper for `initialize_volume` intercepting `FCALL sfs_activate_volume`
+/// to simulate (a) drop after server commit, or (b) timeout with the activation command
+/// delayed in flight so the test can replay it AFTER abort + registry release.
+struct ActivateFaultTransport {
+    inner: Arc<RedisPool>,
+    function: &'static str,
+    commit_before_drop: bool,
+    injected: AtomicUsize,
+    delayed_activate_cmd: Mutex<Option<redis::Cmd>>,
+}
+
+impl ActivateFaultTransport {
+    fn take_delayed_cmd(&self) -> Option<redis::Cmd> {
+        self.delayed_activate_cmd
+            .lock()
+            .expect("delayed lock")
+            .take()
+    }
+}
+
+impl RedisCommandTransport for ActivateFaultTransport {
+    fn admission(&self) -> studiofs_meta::redis_transport::RedisAdmission {
+        <RedisPool as RedisCommandTransport>::admission(self.inner.as_ref())
+    }
+
+    fn query_value<'a>(
+        &'a self,
+        cmd: &'a redis::Cmd,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, Value> {
+        <RedisPool as RedisCommandTransport>::query_value(self.inner.as_ref(), cmd, ctx)
+    }
+
+    fn execute_fcall_waitaof<'a>(
+        &'a self,
+        cmd: &'a redis::Cmd,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
+        let mut iter = cmd.args_iter();
+        let is_activate = matches!(iter.next(), Some(redis::Arg::Simple(b"FCALL")))
+            && matches!(iter.next(), Some(redis::Arg::Simple(name)) if name == self.function.as_bytes());
+        if is_activate && self.injected.fetch_add(1, Ordering::SeqCst) == 0 {
+            if !self.commit_before_drop {
+                *self.delayed_activate_cmd.lock().expect("delayed lock") = Some(cmd.clone());
+            }
+            let inner = Arc::clone(&self.inner);
+            let commit_before_drop = self.commit_before_drop;
+            return Box::pin(async move {
+                if commit_before_drop {
+                    let _ = <RedisPool as RedisCommandTransport>::execute_fcall_waitaof(
+                        inner.as_ref(),
+                        cmd,
+                        ctx,
+                    )
+                    .await?;
+                }
+                Err(RedisTransportError::Unavailable {
+                    endpoint: "redis://fault-injected".to_owned(),
+                    detail: RedactedBackendMessage::new("simulated drop on volume activation"),
+                })
+            });
+        }
+        <RedisPool as RedisCommandTransport>::execute_fcall_waitaof(self.inner.as_ref(), cmd, ctx)
+    }
+
+    fn execute_durable_write<'a>(
+        &'a self,
+        cmd: &'a redis::Cmd,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
+        <RedisPool as RedisCommandTransport>::execute_durable_write(self.inner.as_ref(), cmd, ctx)
+    }
+
+    fn execute_waitaof<'a>(
+        &'a self,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, DurableWriteOutcome> {
+        <RedisPool as RedisCommandTransport>::execute_waitaof(self.inner.as_ref(), ctx)
+    }
+
+    fn reprove_admission<'a>(
+        &'a self,
+        ctx: &'a RemoteCallContext,
+    ) -> RedisTransportFuture<'a, studiofs_meta::redis_transport::RedisAdmission> {
+        <RedisPool as RedisCommandTransport>::reprove_admission(self.inner.as_ref(), ctx)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activation_on_live_redis()
+ {
+    let Some(server) = DisposableRedisServer::start(
+        "initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activation_on_live_redis",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let pool = vol.pool.as_ref();
+        install_layout_and_library(pool, &vol.global, &ctx())
+            .await
+            .expect("layout installs");
+
+        // 1) Drop AFTER Redis commits `sfs_activate_volume`: `sfs_abort_volume_init`
+        //    observes `active` with 0 writes, confirms AOF barrier, keeps `{global}`,
+        //    and leaves no temporary `init_token` in `settings`.
+        let info_active = FormatInfo::new(
+            "t1043-reconcile-active".to_owned(),
+            vol.uuid.clone(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1043-bucket".to_owned(),
+                access_key: "t1043-access".to_owned(),
+                secret_key: "t1043-secret".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info");
+        let after_commit_fault = ActivateFaultTransport {
+            inner: Arc::clone(&vol.pool),
+            function: FN_ACTIVATE_VOLUME,
+            commit_before_drop: true,
+            injected: AtomicUsize::new(0),
+            delayed_activate_cmd: Mutex::new(None),
+        };
+        let keys = initialize_volume(
+            &after_commit_fault,
+            &vol.prefix,
+            VOLUME_ID,
+            &info_active,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .expect("committed activation with lost reply must reconcile cleanly");
+        assert_eq!(keys.meta, vol.keys.meta);
+        assert_eq!(
+            hget(pool, &vol.keys.meta, "state").await.as_deref(),
+            Some("active")
+        );
+        assert!(
+            !hexists(pool, &vol.keys.settings, "init_token").await,
+            "temporary init_token must be cleared on activation"
+        );
+        assert_eq!(
+            hget(pool, &vol.global.vol_names, "t1043-reconcile-active")
+                .await
+                .as_deref(),
+            Some("1"),
+            "vol:names registration must NOT be released for an active volume"
+        );
+        assert_eq!(
+            hget(pool, &vol.global.vol_uuids, &vol.uuid)
+                .await
+                .as_deref(),
+            Some("1"),
+            "vol:uuids registration must NOT be released for an active volume"
+        );
+
+        // 2) Timeout while `sfs_activate_volume(T1)` is STILL IN FLIGHT on another
+        //    connection: `sfs_abort_volume_init(T1)` atomically deletes `format_info`
+        //    and `settings` (destroying `T1`), `{global}` is released, AND when the
+        //    delayed `sfs_activate_volume(T1)` finally arrives at Redis, the server
+        //    rejects it with `VOLUME_INIT_ABORTED` and writes ZERO keys!
+        let vol2_keys = VolumeKeys::new(&vol.prefix, 2).expect("vol 2 keys");
+        let vol2_uuid = Uuid::new_v4().to_string();
+        let info_delayed = FormatInfo::new(
+            "t1043-delayed-activate".to_owned(),
+            vol2_uuid.clone(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1043-bucket".to_owned(),
+                access_key: "t1043-access".to_owned(),
+                secret_key: "t1043-secret".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info");
+        let delayed_fault = ActivateFaultTransport {
+            inner: Arc::clone(&vol.pool),
+            function: FN_ACTIVATE_VOLUME,
+            commit_before_drop: false,
+            injected: AtomicUsize::new(0),
+            delayed_activate_cmd: Mutex::new(None),
+        };
+        let err = initialize_volume(
+            &delayed_fault,
+            &vol.prefix,
+            2,
+            &info_delayed,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::Unavailable { .. }));
+        assert!(!hexists(pool, &vol.global.vol_names, "t1043-delayed-activate").await);
+        assert!(!hexists(pool, &vol.global.vol_uuids, &vol2_uuid).await);
+
+        // Now deliver the delayed `sfs_activate_volume(T1)` to live Redis AFTER
+        // rollback + registry release: Redis MUST reject it with zero writes!
+        let delayed_cmd = delayed_fault
+            .take_delayed_cmd()
+            .expect("fault wrapper must have captured delayed activate command");
+        let (delayed_reply, _) = pool
+            .execute_fcall_waitaof(&delayed_cmd, &CancellationToken::new())
+            .await
+            .expect("delayed FCALL executes");
+        let delayed_err = decode_activate_volume_reply(delayed_reply).unwrap_err();
+        assert!(
+            matches!(delayed_err, SharedMetadataError::Storage { .. }),
+            "delayed sfs_activate_volume must be rejected with VOLUME_INIT_ABORTED, got {delayed_err:?}"
+        );
+        let mut exists_init = redis::cmd("EXISTS");
+        exists_init
+            .arg(&vol2_keys.meta)
+            .arg(&vol2_keys.format_info)
+            .arg(&vol2_keys.settings);
+        assert_eq!(
+            query::<i64>(pool, &exists_init).await,
+            0,
+            "delayed activation MUST write nothing: no meta, format_info, or settings"
+        );
+
+        // 3) Retry with fresh `init_token` succeeds cleanly, and even replaying the
+        //    stale `T1` activation command afterwards is still rejected without effect!
+        initialize_volume(
+            pool,
+            &vol.prefix,
+            2,
+            &info_delayed,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .expect("retry after fenced abort succeeds");
+        let (late_reply, _) = pool
+            .execute_fcall_waitaof(&delayed_cmd, &CancellationToken::new())
+            .await
+            .expect("late FCALL executes");
+        assert!(
+            decode_activate_volume_reply(late_reply).is_err(),
+            "stale delayed activation must still be rejected after retry succeeds"
+        );
+        assert_eq!(
+            hget(pool, &vol2_keys.meta, "state").await.as_deref(),
+            Some("active")
+        );
+        unlink_volume_keys(pool, &vol2_keys, &ctx())
+            .await
+            .expect("vol2 cleanup");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
+    let Some(server) = DisposableRedisServer::start(
+        "recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let pool = vol.pool.as_ref();
+        install_layout_and_library(pool, &vol.global, &ctx())
+            .await
+            .expect("layout installs");
+        let info = FormatInfo::new(
+            "t1043-stage-unknown".to_owned(),
+            vol.uuid.clone(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1043-bucket".to_owned(),
+                access_key: "t1043-access".to_owned(),
+                secret_key: "t1043-secret".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info");
+
+        // Stage request times out while still in flight: the identity stays reserved.
+        let stage_fault = ActivateFaultTransport {
+            inner: Arc::clone(&vol.pool),
+            function: FN_STAGE_VOLUME_INIT,
+            commit_before_drop: false,
+            injected: AtomicUsize::new(0),
+            delayed_activate_cmd: Mutex::new(None),
+        };
+        let err = initialize_volume(
+            &stage_fault,
+            &vol.prefix,
+            VOLUME_ID,
+            &info,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, SharedMetadataError::RepairRequired { .. }),
+            "{err:?}"
+        );
+        assert!(hexists(pool, &vol.global.vol_names, "t1043-stage-unknown").await);
+
+        // The delayed stage lands afterwards; a plain retry is now wedged.
+        let delayed_stage = stage_fault.take_delayed_cmd().expect("captured stage");
+        pool.execute_fcall_waitaof(&delayed_stage, &CancellationToken::new())
+            .await
+            .expect("delayed stage executes");
+        let stale_owner = hget(pool, &vol.global.vol_init_owner, &VOLUME_ID.to_string())
+            .await
+            .expect("reservation records its owner token");
+        let retry = initialize_volume(
+            pool,
+            &vol.prefix,
+            VOLUME_ID,
+            &info,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&retry, SharedMetadataError::Storage { detail, .. } if detail.as_str().contains("already registered")),
+            "plain retry must stop at the reservation conflict, got {retry:?}"
+        );
+        assert_reserved(pool, &vol, "t1043-stage-unknown", Some(&stale_owner)).await;
+
+        // Recovery with the wrong identity must not destroy this staging.
+        let mut wrong = info.clone();
+        wrong.uuid = Uuid::new_v4().to_string();
+        assert!(
+            recover_volume_init(pool, &vol.prefix, VOLUME_ID, &wrong, &ctx())
+                .await
+                .is_err(),
+            "mismatched identity must fail closed"
+        );
+        let mut staging = redis::cmd("EXISTS");
+        staging.arg(&vol.keys.format_info).arg(&vol.keys.settings);
+        assert_eq!(query::<i64>(pool, &staging).await, 2, "staging survives");
+        assert_reserved(pool, &vol, "t1043-stage-unknown", Some(&stale_owner)).await;
+
+        // Explicit recovery fences the staged token and releases the identity.
+        let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
+            .await
+            .expect("recovery resolves the wedged attempt");
+        assert!(matches!(recovery, VolumeInitRecovery::RolledBack));
+        assert!(!hexists(pool, &vol.global.vol_names, "t1043-stage-unknown").await);
+        let mut exists = redis::cmd("EXISTS");
+        exists
+            .arg(&vol.keys.meta)
+            .arg(&vol.keys.format_info)
+            .arg(&vol.keys.settings);
+        assert_eq!(query::<i64>(pool, &exists).await, 0);
+
+        // Retry now succeeds; recovery on the active volume reports it unchanged.
+        initialize_volume(
+            pool,
+            &vol.prefix,
+            VOLUME_ID,
+            &info,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .expect("retry after recovery succeeds");
+        let again = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
+            .await
+            .expect("recovery on active volume");
+        assert!(matches!(again, VolumeInitRecovery::Active(_)));
+        assert!(hexists(pool, &vol.global.vol_names, "t1043-stage-unknown").await);
+
+        // A delayed or repeated release from the recovered attempt must not
+        // remove the newer reservation.
+        let stale_release = release_volume_identity_cmd(
+            vol.global.volume_identity_keys(),
+            VOLUME_ID,
+            "t1043-stage-unknown",
+            &vol.uuid,
+            &stale_owner,
+        );
+        let (reply, _) = pool
+            .execute_fcall_waitaof(&stale_release, &CancellationToken::new())
+            .await
+            .expect("stale release executes");
+        assert!(
+            decode_release_volume_identity_reply(reply).is_err(),
+            "stale owner release must be refused"
+        );
+        assert!(hexists(pool, &vol.global.vol_names, "t1043-stage-unknown").await);
+        assert!(hexists(pool, &vol.global.vol_uuids, &vol.uuid).await);
+        let mut member = redis::cmd("SISMEMBER");
+        member.arg(&vol.global.vols).arg(VOLUME_ID);
+        assert_eq!(query::<i64>(pool, &member).await, 1);
+    })
+    .await;
+}
+
+/// Asserts the `{global}` reservation for `VOLUME_ID` is intact (and owned by
+/// `owner` when given).
+async fn assert_reserved(pool: &RedisPool, vol: &LiveVolume, name: &str, owner: Option<&str>) {
+    assert!(
+        hexists(pool, &vol.global.vol_names, name).await,
+        "name reserved"
+    );
+    assert!(
+        hexists(pool, &vol.global.vol_uuids, &vol.uuid).await,
+        "uuid reserved"
+    );
+    let mut member = redis::cmd("SISMEMBER");
+    member.arg(&vol.global.vols).arg(VOLUME_ID);
+    assert_eq!(query::<i64>(pool, &member).await, 1, "id reserved");
+    if let Some(owner) = owner {
+        assert_eq!(
+            hget(pool, &vol.global.vol_init_owner, &VOLUME_ID.to_string())
+                .await
+                .as_deref(),
+            Some(owner)
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
+    let Some(server) = DisposableRedisServer::start(
+        "delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let pool = vol.pool.as_ref();
+        install_layout_and_library(pool, &vol.global, &ctx())
+            .await
+            .expect("layout installs");
+        let name = "t1043-late-stage";
+        let info = FormatInfo::new(
+            name.to_owned(),
+            vol.uuid.clone(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1043-bucket".to_owned(),
+                access_key: "t1043-access".to_owned(),
+                secret_key: "t1043-secret".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info");
+        // Stage still in flight: the slot is empty, the reservation is kept.
+        let stage_fault = ActivateFaultTransport {
+            inner: Arc::clone(&vol.pool),
+            function: FN_STAGE_VOLUME_INIT,
+            commit_before_drop: false,
+            injected: AtomicUsize::new(0),
+            delayed_activate_cmd: Mutex::new(None),
+        };
+        let err = initialize_volume(
+            &stage_fault,
+            &vol.prefix,
+            VOLUME_ID,
+            &info,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, SharedMetadataError::RepairRequired { .. }),
+            "{err:?}"
+        );
+
+        // Empty-slot recovery releases the reservation...
+        let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
+            .await
+            .expect("empty-slot recovery");
+        assert!(matches!(recovery, VolumeInitRecovery::RolledBack));
+        assert!(!hexists(pool, &vol.global.vol_names, name).await);
+
+        // ...and only then does the delayed stage land, leaving orphan staging.
+        let delayed_stage = stage_fault.take_delayed_cmd().expect("captured stage");
+        pool.execute_fcall_waitaof(&delayed_stage, &CancellationToken::new())
+            .await
+            .expect("delayed stage executes");
+        let orphan_token = hget(pool, &vol.keys.settings, "init_token")
+            .await
+            .expect("delayed stage wrote its token");
+
+        // A plain retry reserves, is refused by the orphan staging, and releases
+        // its own reservation without activating anything.
+        let retry = initialize_volume(
+            pool,
+            &vol.prefix,
+            VOLUME_ID,
+            &info,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(retry, SharedMetadataError::Storage { .. }),
+            "{retry:?}"
+        );
+        let mut staging = redis::cmd("EXISTS");
+        staging.arg(&vol.keys.format_info).arg(&vol.keys.settings);
+        assert_eq!(
+            query::<i64>(pool, &staging).await,
+            2,
+            "the failed retry must leave the orphan staging in place"
+        );
+        assert_eq!(
+            hget(pool, &vol.keys.settings, "init_token").await,
+            Some(orphan_token.clone()),
+            "the orphan staging still carries the delayed attempt's token"
+        );
+        assert!(!hexists(pool, &vol.global.vol_names, name).await);
+        assert!(!hexists(pool, &vol.global.vol_init_owner, &VOLUME_ID.to_string()).await);
+        let mut exists_meta = redis::cmd("EXISTS");
+        exists_meta.arg(&vol.keys.meta);
+        assert_eq!(query::<i64>(pool, &exists_meta).await, 0);
+
+        // A second recovery fences the orphan staging (no reservation is owned);
+        // initialization then completes.
+        let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
+            .await
+            .expect("orphan staging recovery");
+        assert!(matches!(recovery, VolumeInitRecovery::NotReserved));
+        assert_eq!(
+            query::<i64>(pool, &staging).await,
+            0,
+            "orphan staging fenced"
+        );
+        initialize_volume(
+            pool,
+            &vol.prefix,
+            VOLUME_ID,
+            &info,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .expect("initialization completes after the orphan is fenced");
+        assert_eq!(
+            hget(pool, &vol.keys.meta, "state").await.as_deref(),
+            Some("active")
+        );
+        assert_reserved(pool, &vol, name, None).await;
+    })
+    .await;
+}

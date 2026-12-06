@@ -121,6 +121,16 @@ const _: () = {
     }
 };
 
+/// Resolves a numeric `MetaEvent` wire tag (`1..=22`) to its canonical event
+/// kind name (matching [`MetaEvent::kind`]), if registered in this binary.
+#[cfg_attr(not(feature = "redis"), allow(dead_code))]
+pub(crate) fn kind_for_wire_tag(tag: u16) -> Option<&'static str> {
+    let tag = u8::try_from(tag).ok()?;
+    EVENT_CODECS
+        .iter()
+        .find_map(|&(codec_tag, kind, _)| (codec_tag == tag).then_some(kind?))
+}
+
 /// A well-framed event uses an identity this binary cannot interpret.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UnsupportedEventReason {
@@ -395,7 +405,7 @@ impl MetaEvent {
         }
     }
 
-    fn wire_tag(&self) -> u8 {
+    pub(crate) fn wire_tag(&self) -> u8 {
         match self {
             Self::SetVolumeSettings { settings } if settings.compression.is_enabled() => {
                 TAG_SET_VOLUME_SETTINGS_V3

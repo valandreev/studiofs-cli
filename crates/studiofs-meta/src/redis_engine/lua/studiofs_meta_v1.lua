@@ -1,0 +1,1868 @@
+#!lua name=studiofs_meta_v1
+
+-- studiofs_meta_v1: atomic shared-metadata functions for the SFS Redis backend.
+-- Protocol: docs/architecture/redis-metadata-keyspace-protocol.md (sections 3-4).
+--
+-- Lua 5.1 only (Redis 7+ Functions). Versions, counters and timestamps stay
+-- below 2^53. 64-bit object ids and inode numbers are opaque decimal strings
+-- and are never converted to Lua numbers.
+--
+-- Two-phase rule. Every function first reads and validates (Phase 1), staging
+-- every write into in-memory overlays. Any refusal is returned as
+-- {"err", CODE, ...} or an idempotent {"dup", ...} with zero writes. Phase 2
+-- only flushes staged values, has no error path, and ends with a non-fatal
+-- PUBLISH.
+--
+-- Reply conventions: {"ok", ...} success, {"dup", ...} duplicate, and
+-- {"err", CODE, fields...} refusal. A checkpoint age of -1 means unknown: the
+-- chk:index key is outside the publication KEYS budget.
+--
+-- Auxiliary fields written into the trash:auth hash (never a receipt id):
+--   m:<receipt_id>  "<state>:<revision>:<inode>:<base_hash>"  (base_hash is
+--                   computed by the Rust builder; Lua cannot run SHA-256).
+--   i:<inode>       "<receipt_id>" for the retained payload inode.
+-- Readers that list trash:auth must skip fields starting with "m:" or "i:".
+-- The snap:iref index field "i:<ino>" holds the comma-separated object list.
+
+local COUNTER_LIMIT = 9007199254740992
+local FORMAT_VERSION = 7
+local MAX_CLIENT_ID_BYTES = 128
+local MAX_EVENTS = 4096
+local MAX_EVENT_PAYLOAD_BYTES = 4194304
+local MAX_WIRE_BYTES = 8388608
+local MAX_NAMESPACE = 16777215
+local MAX_OBJECT_COUNTER = 549755813887
+local MAX_ACKED_THROUGH = 549755813888
+local MAX_PRUNE_BATCHES = 64
+local MAX_ACCESS_LEVEL = 255
+local MAX_EVENT_TYPE = 65535
+local TWO_32 = 4294967296
+local FRAMING_BYTES = 69
+local EMPTY_ACK = '0:0:0:0'
+local RETRY_MESSAGE = 'remote deletion retry required'
+local TRASH_STATES = { retained = true, restored = true, purge_user = true, purge_expired = true }
+
+-- ---------------------------------------------------------------------------
+-- Errors, numbers and argument cursor
+-- ---------------------------------------------------------------------------
+
+local function throw(...)
+  error({ 'err', ... }, 0)
+end
+
+local function bad(detail)
+  throw('INVALID_ARGUMENT', detail)
+end
+
+local function refusal(err)
+  if type(err) == 'table' and err[1] == 'err' then
+    return err
+  end
+  error(err, 0)
+end
+
+local function num(n)
+  return string.format('%.0f', n)
+end
+
+local function digits(n)
+  return #num(n)
+end
+
+-- Canonical decimal in [0, 2^53), or nil.
+local function uint(s)
+  if type(s) ~= 'string' or #s == 0 or #s > 16 or not string.match(s, '^%d+$') then
+    return nil
+  end
+  local n = tonumber(s)
+  if n >= COUNTER_LIMIT then
+    return nil
+  end
+  return n
+end
+
+local function need_uint(s, what)
+  local n = uint(s)
+  if n == nil then
+    bad(what)
+  end
+  return n
+end
+
+-- Canonical 64-bit decimal id, kept as a string.
+local function decimal_id(s)
+  if type(s) ~= 'string' or #s == 0 or #s > 20 or not string.match(s, '^%d+$') then
+    return nil
+  end
+  if #s > 1 and string.sub(s, 1, 1) == '0' then
+    return nil
+  end
+  return s
+end
+
+local function need_id(s, what)
+  if decimal_id(s) == nil then
+    bad(what)
+  end
+  return s
+end
+
+local function need_keys(keys, count)
+  if #keys ~= count then
+    bad('wrong KEYS count')
+  end
+end
+
+local function cursor(args)
+  return { args = args, pos = 0 }
+end
+
+local function take(c)
+  c.pos = c.pos + 1
+  local value = c.args[c.pos]
+  if value == nil then
+    bad('truncated arguments')
+  end
+  return value
+end
+
+local function finish(c)
+  if c.pos ~= #c.args then
+    bad('trailing arguments')
+  end
+end
+
+local function now_ms()
+  local t = redis.call('TIME')
+  return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+end
+
+local function expect_type(name, key, want)
+  local got = redis.call('TYPE', key)['ok']
+  if got ~= 'none' and got ~= want then
+    throw('WRONGTYPE', name, want, got)
+  end
+end
+
+local function decode_doc(raw)
+  if raw == nil or raw == false then
+    return nil
+  end
+  local ok, doc = pcall(cjson.decode, raw)
+  if ok and type(doc) == 'table' then
+    return doc
+  end
+  return nil
+end
+
+-- Parses "a:b:c" with exactly n canonical unsigned fields.
+local function parse_fields(raw, n, what)
+  local out = {}
+  for part in string.gmatch(raw .. ':', '([^:]*):') do
+    local v = uint(part)
+    if v == nil then
+      bad('malformed ' .. what)
+    end
+    out[#out + 1] = v
+  end
+  if #out ~= n then
+    bad('malformed ' .. what)
+  end
+  return out
+end
+
+local function valid_batch_range(first, last, count)
+  return first >= 1 and last >= first and count >= 1 and (last - first + 1) == count
+end
+
+-- Parses client:ack "<seq>:<first>:<last>:<count>" or "<seq>:<first>:<last>:<count>:<fp16>".
+local function parse_client_ack(raw)
+  local parts = {}
+  for part in string.gmatch(raw .. ':', '([^:]*):') do
+    parts[#parts + 1] = part
+  end
+  if #parts ~= 4 and #parts ~= 5 then
+    bad('malformed client ack')
+  end
+  local nums = {}
+  for i = 1, 4 do
+    local v = uint(parts[i])
+    if v == nil then
+      bad('malformed client ack')
+    end
+    nums[i] = v
+  end
+  local fp = nil
+  if #parts == 5 then
+    if #parts[5] ~= 16 or not string.match(parts[5], '^[0-9a-f]+$') then
+      bad('malformed client ack fingerprint')
+    end
+    fp = parts[5]
+  end
+  if nums[1] == 0 then
+    if nums[2] ~= 0 or nums[3] ~= 0 or nums[4] ~= 0 or fp ~= nil then
+      bad('malformed client ack')
+    end
+  elseif not valid_batch_range(nums[2], nums[3], nums[4]) then
+    bad('malformed client ack')
+  end
+  return nums, fp
+end
+
+-- Exact decimal encoding of `ns * 2^39 + counter` in Lua 5.1 (IEEE-754 double)
+-- without precision loss across the full 64-bit u64 range.
+-- Base 10^6 keeps every intermediate product <= 2.74e13, well below 2^53 (9.007e15).
+local function format_object_id(ns, counter)
+  local c_hi = math.floor(counter / 1000000)
+  local c_lo = counter - c_hi * 1000000
+  local lo = ns * 813888 + c_lo
+  local carry = math.floor(lo / 1000000)
+  lo = lo - carry * 1000000
+  local hi = ns * 549755 + c_hi + carry
+  if hi == 0 then
+    return string.format('%.0f', lo)
+  end
+  return string.format('%.0f%06.0f', hi, lo)
+end
+
+-- Reads an unsigned counter from a hash key; absent defaults to 0, malformed fails closed.
+local function read_counter(key, field)
+  local raw = redis.call('HGET', key, field)
+  if raw == false or raw == nil then
+    return 0
+  end
+  local n = uint(raw)
+  if n == nil then
+    bad('malformed counter ' .. field)
+  end
+  return n
+end
+
+-- ---------------------------------------------------------------------------
+-- Staged hash views: reads are cached, writes are staged until flushed
+-- ---------------------------------------------------------------------------
+
+local function view(key)
+  return { key = key, cache = {}, dirty = {} }
+end
+
+local function vget(v, field)
+  local cached = v.cache[field]
+  if cached == nil then
+    cached = redis.call('HGET', v.key, field) or false
+    v.cache[field] = cached
+  end
+  return cached or nil
+end
+
+local function vset(v, field, value)
+  v.cache[field] = value or false
+  v.dirty[field] = true
+end
+
+local function vflush(v)
+  for field in pairs(v.dirty) do
+    local value = v.cache[field]
+    if value then
+      redis.call('HSET', v.key, field, value)
+    else
+      redis.call('HDEL', v.key, field)
+    end
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Volume, session and publication fences (SFS-1014 checks 1-5)
+-- ---------------------------------------------------------------------------
+
+local function meta_view(key)
+  expect_type('meta', key, 'hash')
+  if redis.call('EXISTS', key) == 0 then
+    throw('VOLUME_NOT_FOUND')
+  end
+  local mv = view(key)
+  local state = vget(mv, 'state')
+  if state ~= 'active' then
+    throw('VOLUME_NOT_ACTIVE', state or '')
+  end
+  return mv
+end
+
+local function meta_count(mv, field, required)
+  local n = uint(vget(mv, field))
+  if n == nil then
+    if required then
+      bad('corrupt meta ' .. field)
+    end
+    return 0
+  end
+  return n
+end
+
+local function session_json(owner, build, caps, epoch, token, heartbeat, lease, active)
+  return '{"owner":' .. cjson.encode(owner)
+    .. ',"build":' .. cjson.encode(build)
+    .. ',"capabilities":' .. caps
+    .. ',"policy_epoch":' .. num(epoch)
+    .. ',"fencing_token":' .. num(token)
+    .. ',"heartbeat_at_ms":' .. num(heartbeat)
+    .. ',"lease_expires_at_ms":' .. num(lease)
+    .. ',"active":' .. (active and 'true' or 'false') .. '}'
+end
+
+local function session_check(sess_key, sid, owner, epoch, token, now)
+  expect_type('sess:data', sess_key, 'hash')
+  local s = decode_doc(redis.call('HGET', sess_key, sid) or nil)
+  if s == nil or s.active ~= true or s.owner ~= owner
+      or tonumber(s.policy_epoch) ~= epoch or tonumber(s.fencing_token) ~= token
+      or (tonumber(s.lease_expires_at_ms) or 0) <= now then
+    throw('SESSION_FENCE_LOST')
+  end
+end
+
+local function take_fence(c)
+  local f = {}
+  f.format = need_uint(take(c), 'expected_format_version')
+  f.write_req = need_uint(take(c), 'caller_write_requirement')
+  f.epoch = need_uint(take(c), 'caller_policy_epoch')
+  f.session_id = take(c)
+  f.owner = take(c)
+  f.token = need_uint(take(c), 'caller_fencing_token')
+  if f.session_id == '' then
+    bad('caller_session_id')
+  end
+  return f
+end
+
+local function publication_fence(mv, sess_key, f, now)
+  local found_format = meta_count(mv, 'metadata_format_version', true)
+  if found_format ~= f.format or found_format ~= FORMAT_VERSION then
+    throw('FORMAT_MISMATCH', f.format, found_format)
+  end
+  local write_req = meta_count(mv, 'write_requirement', true)
+  if write_req > f.write_req then
+    throw('WRITE_REQUIREMENT_NEWER', write_req, f.write_req)
+  end
+  local epoch = meta_count(mv, 'publication_epoch', true)
+  if epoch ~= f.epoch then
+    throw('POLICY_EPOCH_STALE', f.epoch, epoch)
+  end
+  session_check(sess_key, f.session_id, f.owner, f.epoch, f.token, now)
+end
+
+-- ---------------------------------------------------------------------------
+-- Event stream sizing (mirrors studiofs-meta redis_engine/wire_bytes.rs)
+-- ---------------------------------------------------------------------------
+
+local function bulk_len(n)
+  return n + digits(n) + 5
+end
+
+local function entry_wire(bv, seq, bid, et, ep_len, cid_len, cts)
+  local bv_len = digits(bv)
+  return FRAMING_BYTES
+    + bulk_len(bv_len + 1 + digits(seq))
+    + bulk_len(bv_len)
+    + bulk_len(#bid)
+    + bulk_len(digits(et))
+    + bulk_len(ep_len)
+    + bulk_len(cid_len)
+    + bulk_len(digits(cts))
+    + bulk_len(digits(ep_len))
+end
+
+local function stream_top_check(events_key, base, floor)
+  expect_type('events', events_key, 'stream')
+  local top = redis.call('XREVRANGE', events_key, '+', '-', 'COUNT', 1)
+  local top_ver = 0
+  if #top > 0 then
+    top_ver = tonumber(string.match(top[1][1], '^(%d+)%-') or '0')
+  end
+  local consistent
+  if base > floor then
+    consistent = (#top > 0 and top_ver == base)
+  elseif base == floor then
+    consistent = (top_ver <= base)
+  else
+    consistent = false
+  end
+  if not consistent then
+    throw('STREAM_TOP_MISMATCH', base, top_ver)
+  end
+end
+
+local function pack_u64(v)
+  local lo = v % TWO_32
+  local hi = math.floor(v / TWO_32)
+  return string.char(
+    lo % 256, math.floor(lo / 256) % 256, math.floor(lo / 65536) % 256, math.floor(lo / 16777216) % 256,
+    hi % 256, math.floor(hi / 256) % 256, math.floor(hi / 65536) % 256, math.floor(hi / 16777216) % 256)
+end
+
+-- ---------------------------------------------------------------------------
+-- Argument parsers for publish batches
+-- ---------------------------------------------------------------------------
+
+local function parse_trash(c)
+  local kind = take(c)
+  local receipt = take(c)
+  local ino = take(c)
+  local state = take(c)
+  local expiry = take(c)
+  local rev = take(c)
+  local base = take(c)
+  local record = take(c)
+  if kind == 'reject_xattr_removal' or kind == 'check_inode_removal' then
+    if receipt ~= '' or state ~= '' or expiry ~= '' or rev ~= '' or base ~= '' or record ~= '' then
+      bad('unused trash fields')
+    end
+    return { kind = kind, ino = need_id(ino, 'trash inode') }
+  end
+  if kind ~= 'upsert' then
+    bad('trash op kind')
+  end
+  need_id(ino, 'trash inode')
+  need_id(receipt, 'trash receipt')
+  if receipt == '0' or receipt == '1' or ino == '0' then
+    bad('trash id range')
+  end
+  if not TRASH_STATES[state] then
+    bad('trash state')
+  end
+  local expected_rev = '1'
+  if state == 'retained' then
+    expected_rev = '0'
+  end
+  if rev ~= expected_rev then
+    bad('trash revision')
+  end
+  local expiry_rev = nil
+  if state == 'purge_expired' then
+    expiry_rev = need_uint(expiry, 'expiry revision')
+  elseif expiry ~= '' then
+    bad('unexpected expiry revision')
+  end
+  if #base ~= 16 or not string.match(base, '^%x+$') then
+    bad('base hash')
+  end
+  if record == '' then
+    bad('retained record')
+  end
+  return {
+    kind = kind, receipt = receipt, ino = ino, state = state,
+    expiry = expiry_rev, rev = expected_rev, base = base, record = record,
+  }
+end
+
+local function parse_acl(c)
+  local kind = take(c)
+  local field = take(c)
+  local access = take(c)
+  if field == '' then
+    bad('acl field')
+  end
+  if kind == 'set' then
+    local level = need_uint(access, 'acl access level')
+    if level > MAX_ACCESS_LEVEL then
+      bad('acl access level')
+    end
+    return { kind = kind, field = field, access = num(level) }
+  end
+  if kind ~= 'del' or access ~= '' then
+    bad('acl op')
+  end
+  return { kind = kind, field = field }
+end
+
+local function parse_inode(c)
+  local ino = need_id(take(c), 'inode id')
+  local count = need_uint(take(c), 'object count')
+  local objects = {}
+  for i = 1, count do
+    local oid = need_id(take(c), 'object id')
+    local ns = need_uint(take(c), 'payload namespace')
+    local counter = need_uint(take(c), 'payload counter')
+    if ns < 1 or ns > MAX_NAMESPACE or counter > MAX_OBJECT_COUNTER then
+      bad('payload namespace or counter range')
+    end
+    if format_object_id(ns, counter) ~= oid then
+      bad('object id disagrees with payload namespace and counter')
+    end
+    objects[i] = { oid = oid, ns = num(ns), counter = counter }
+  end
+  return { ino = ino, objects = objects }
+end
+
+-- ---------------------------------------------------------------------------
+-- Reachability and payload fence (staged in the publish overlays)
+-- ---------------------------------------------------------------------------
+
+local function upload_doc(V, oid)
+  local raw = vget(V.gcu, oid)
+  if raw == nil then
+    return nil
+  end
+  local doc = decode_doc(raw)
+  if doc == nil then
+    throw('REACHABILITY_INVARIANT', 'malformed gc upload record')
+  end
+  return doc
+end
+
+local function check_payload_fence(V, o)
+  local doc = upload_doc(V, o.oid)
+  if doc ~= nil then
+    if doc.state == 'delete_pending' or doc.state == 'deleted'
+        or (doc.state == 'retry_wait' and doc.last_error == RETRY_MESSAGE) then
+      throw('PAYLOAD_PUBLICATION_FENCED', o.oid)
+    end
+    return
+  end
+  -- Untracked object below the pruned watermark, with no live reachability: fenced.
+  local wm_raw = vget(V.wm, o.ns)
+  if wm_raw ~= nil then
+    local watermark = uint(wm_raw)
+    if watermark == nil then
+      bad('malformed watermark')
+    end
+    if o.counter < watermark and vget(V.refcnt, o.oid) == nil
+        and vget(V.open, o.oid) == nil and vget(V.hist, o.oid) == nil then
+      throw('PAYLOAD_PUBLICATION_FENCED', o.oid)
+    end
+  end
+end
+
+local function decref(ctx, oid, bv)
+  local V = ctx.V
+  local count = uint(vget(V.refcnt, oid)) or 0
+  if count < 1 then
+    throw('REACHABILITY_INVARIANT', 'refcount underflow')
+  end
+  if count > 1 then
+    vset(V.refcnt, oid, num(count - 1))
+    return
+  end
+  local start = uint(vget(V.open, oid))
+  if start == nil then
+    throw('REACHABILITY_INVARIANT', 'missing open interval')
+  end
+  vset(V.hist, oid, (vget(V.hist, oid) or '') .. pack_u64(start) .. pack_u64(bv))
+  vset(V.open, oid, nil)
+  vset(V.refcnt, oid, nil)
+  local doc = upload_doc(V, oid)
+  if doc ~= nil and doc.state == 'published' then
+    table.insert(ctx.zops, { 'ZADD', ctx.K.gc_cand, num(ctx.now), oid })
+  end
+end
+
+local function incref(ctx, oid, bv)
+  local V = ctx.V
+  local count = uint(vget(V.refcnt, oid)) or 0
+  if count > 0 then
+    vset(V.refcnt, oid, num(count + 1))
+    return
+  end
+  if vget(V.open, oid) ~= nil then
+    throw('REACHABILITY_INVARIANT', 'open interval already exists')
+  end
+  vset(V.open, oid, num(bv))
+  vset(V.refcnt, oid, '1')
+  table.insert(ctx.zops, { 'ZREM', ctx.K.gc_cand, oid })
+  local doc = upload_doc(V, oid)
+  if doc ~= nil and doc.state ~= 'published' then
+    doc.state = 'published'
+    vset(V.gcu, oid, cjson.encode(doc))
+  end
+end
+
+local function apply_inode(ctx, op, bv)
+  local V = ctx.V
+  local ino = op.ino
+  local prev = {}
+  local prev_set = {}
+  local prev_raw = vget(V.iref, 'i:' .. ino)
+  if prev_raw then
+    for oid in string.gmatch(prev_raw, '[^,]+') do
+      prev[#prev + 1] = oid
+      prev_set[oid] = true
+    end
+  end
+  local new_set = {}
+  local new_ids = {}
+  for _, o in ipairs(op.objects) do
+    if new_set[o.oid] then
+      bad('duplicate object in inode replacement')
+    end
+    new_set[o.oid] = true
+    new_ids[#new_ids + 1] = o.oid
+    check_payload_fence(V, o)
+  end
+  for _, oid in ipairs(prev) do
+    if not new_set[oid] then
+      vset(V.iref, ino .. ':' .. oid, nil)
+      decref(ctx, oid, bv)
+    end
+  end
+  for _, o in ipairs(op.objects) do
+    if not prev_set[o.oid] then
+      vset(V.iref, ino .. ':' .. o.oid, '1')
+      incref(ctx, o.oid, bv)
+    end
+  end
+  if #new_ids > 0 then
+    vset(V.iref, 'i:' .. ino, table.concat(new_ids, ','))
+  else
+    vset(V.iref, 'i:' .. ino, nil)
+  end
+end
+
+local function apply_trash(ctx, t)
+  local tv = ctx.V.trash
+  if t.kind == 'reject_xattr_removal' then
+    throw('RETAINED_RECEIPT_REMOVAL', t.ino)
+  end
+  if t.kind == 'check_inode_removal' then
+    -- Mirrors PG reject_receipt_removal: protect published receipt inodes only,
+    -- not trashed payload inodes purged in unsplit child-purge groups.
+    if vget(tv, t.ino) then
+      throw('RETAINED_RECEIPT_REMOVAL', t.ino)
+    end
+    return
+  end
+  local meta_field = 'm:' .. t.receipt
+  local new_meta = t.state .. ':' .. t.rev .. ':' .. t.ino .. ':' .. t.base
+  local current = vget(tv, t.receipt)
+  if current == nil then
+    if t.state ~= 'retained' or t.rev ~= '0' then
+      throw('RETAINED_NO_SHARED_ADMISSION', t.receipt)
+    end
+    vset(tv, t.receipt, t.record)
+    vset(tv, meta_field, new_meta)
+    return
+  end
+  if current == t.record then
+    return
+  end
+  local cs, cr, ci, cb = string.match(vget(tv, meta_field) or '', '^([%w_]+):(%d+):(%d+):(%x+)$')
+  if cs ~= 'retained' or cr ~= '0' or ci ~= t.ino or cb ~= t.base
+      or t.rev ~= '1' or t.state == 'retained' then
+    throw('RETAINED_CONFLICTING_TRANSITION', t.ino)
+  end
+  if t.state == 'purge_expired' then
+    local settings_rev = uint(vget(ctx.V.settings, 'revision'))
+    if settings_rev == nil then
+      bad('settings revision missing')
+    end
+    if settings_rev ~= t.expiry then
+      throw('RETAINED_STALE_EXPIRY', t.receipt, t.expiry, settings_rev)
+    end
+  end
+  vset(tv, t.receipt, t.record)
+  vset(tv, meta_field, new_meta)
+end
+
+local function apply_acl(ctx, a)
+  if a.kind == 'set' then
+    vset(ctx.V.acl, a.field, a.access .. ':' .. num(ctx.now))
+  else
+    vset(ctx.V.acl, a.field, nil)
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Settings event staging (shared by CAS and S3 settings updates)
+-- ---------------------------------------------------------------------------
+
+local function settings_plan(K, mv, sv, client_id, cts, et, ep)
+  if #client_id == 0 then
+    bad('client_id')
+  end
+  if #client_id > MAX_CLIENT_ID_BYTES then
+    throw('EVENT_TOO_LARGE', #client_id, MAX_CLIENT_ID_BYTES)
+  end
+  if et > MAX_EVENT_TYPE or #ep > MAX_EVENT_PAYLOAD_BYTES then
+    bad('settings event size')
+  end
+  local revision = uint(vget(sv, 'revision'))
+  if revision == nil then
+    bad('settings revision missing')
+  end
+  local base = meta_count(mv, 'version', true)
+  local floor = meta_count(mv, 'event_log_prune_floor', false)
+  stream_top_check(K.events, base, floor)
+  local bv = base + 1
+  if bv >= COUNTER_LIMIT or revision + 1 >= COUNTER_LIMIT then
+    throw('COUNTER_OVERFLOW', 'version')
+  end
+  local total_before = meta_count(mv, 'total_event_payload_bytes', false)
+  if total_before + #ep >= COUNTER_LIMIT then
+    throw('COUNTER_OVERFLOW', 'total_event_payload_bytes')
+  end
+  local next_rev = revision + 1
+  local bid = 'settings:' .. num(next_rev)
+  local wire = entry_wire(bv, 1, bid, et, #ep, #client_id, cts)
+  local page_wire = wire + 1 + digits(1) + 2
+  if page_wire > MAX_WIRE_BYTES then
+    throw('EVENT_TOO_LARGE', page_wire, MAX_WIRE_BYTES)
+  end
+  return {
+    bv = bv, next_rev = next_rev, bid = bid, et = et, ep = ep, cid = client_id,
+    cts = cts, wire = wire, total = total_before + #ep,
+  }
+end
+
+local function settings_commit(K, plan, next_payload, now, ch, epoch)
+  redis.call('XADD', K.events, num(plan.bv) .. '-1',
+    'bv', num(plan.bv), 'bid', plan.bid, 'et', num(plan.et), 'ep', plan.ep,
+    'cid', plan.cid, 'cts', num(plan.cts), 'len', num(#plan.ep))
+  redis.call('HSET', K.events_idx, num(plan.bv), '1:' .. num(plan.wire))
+  redis.call('HSET', K.settings, 'revision', num(plan.next_rev))
+  redis.call('HSET', K.settings, 'payload', next_payload)
+  redis.call('HSET', K.settings, 'updated_at_ms', num(now))
+  redis.call('HSET', K.meta, 'version', num(plan.bv))
+  redis.call('HSET', K.meta, 'total_event_payload_bytes', num(plan.total))
+  local notified = pcall(redis.call, 'PUBLISH', ch,
+    '{"v":' .. num(plan.bv) .. ',"e":' .. num(epoch) .. '}')
+  return notified and 0 or 1
+end
+
+-- ---------------------------------------------------------------------------
+-- Guard wrapper: validate returns (reply, commit); refusals become replies
+-- ---------------------------------------------------------------------------
+
+local function guarded(validate)
+  return function(keys, args)
+    local ok, reply, commit = pcall(validate, keys, args)
+    if not ok then
+      return refusal(reply)
+    end
+    if commit == nil then
+      return reply
+    end
+    return commit()
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- sfs_publish_event_batch (19 KEYS)
+-- ---------------------------------------------------------------------------
+
+local function dup_reply(first, last, count, mv, slot_acked)
+  return {
+    'dup', first, last, count,
+    meta_count(mv, 'version', true),
+    meta_count(mv, 'checkpoint_version', false),
+    meta_count(mv, 'total_event_payload_bytes', false),
+    meta_count(mv, 'checkpoint_total_event_bytes', false),
+    -1,
+    slot_acked and 1 or 0,
+  }
+end
+
+local function publish_validate(keys, args)
+  need_keys(keys, 19)
+  local K = {
+    meta = keys[1], proto = keys[2], sess = keys[3], ack = keys[4], receipts = keys[5],
+    receipts_ver = keys[6], settings = keys[7], trash = keys[8], acl = keys[9],
+    events = keys[10], events_idx = keys[11], iref = keys[12], refcnt = keys[13],
+    open = keys[14], hist = keys[15], reach_batches = keys[16], gcu = keys[17],
+    gc_cand = keys[18], wm = keys[19],
+  }
+
+  -- Pure parse of the whole request before any read.
+  local c = cursor(args)
+  local f = take_fence(c)
+  local slot = need_uint(take(c), 'caller_client_slot')
+  local seq = need_uint(take(c), 'caller_slot_seq')
+  local req_fp = take(c)
+  if #req_fp ~= 16 or not string.match(req_fp, '^[0-9a-f]+$') then
+    bad('request_fingerprint')
+  end
+  local client_id = take(c)
+  if #client_id == 0 then
+    bad('client_id')
+  end
+  if #client_id > MAX_CLIENT_ID_BYTES then
+    throw('EVENT_TOO_LARGE', #client_id, MAX_CLIENT_ID_BYTES)
+  end
+  local cts = need_uint(take(c), 'client_timestamp_ms')
+  local digest = take(c)
+  if digest ~= '' and #digest ~= 32 then
+    bad('retained_publication_digest length')
+  end
+  local wm_ns_raw = take(c)
+  local wm_acked_raw = take(c)
+  local ch = take(c)
+  local batch_count = need_uint(take(c), 'batch_count')
+  if batch_count < 1 then
+    bad('batch_count')
+  end
+  local batches = {}
+  local total_events = 0
+  local total_ep = 0
+  for b = 1, batch_count do
+    local bat = { events = {}, trash = {}, acl = {}, inodes = {} }
+    local event_count = need_uint(take(c), 'event_count')
+    if event_count < 1 then
+      bad('event_count')
+    end
+    for e = 1, event_count do
+      local et = need_uint(take(c), 'event_type')
+      if et > MAX_EVENT_TYPE then
+        bad('event_type')
+      end
+      local ep = take(c)
+      bat.events[e] = { et = et, ep = ep }
+      total_events = total_events + 1
+      total_ep = total_ep + #ep
+    end
+    local trash_count = need_uint(take(c), 'trash_op_count')
+    for t = 1, trash_count do
+      bat.trash[t] = parse_trash(c)
+    end
+    local acl_count = need_uint(take(c), 'acl_op_count')
+    for a = 1, acl_count do
+      bat.acl[a] = parse_acl(c)
+    end
+    local inode_count = need_uint(take(c), 'inode_replace_count')
+    for i = 1, inode_count do
+      bat.inodes[i] = parse_inode(c)
+    end
+    batches[b] = bat
+  end
+  finish(c)
+
+  local wm = nil
+  if wm_ns_raw ~= '' or wm_acked_raw ~= '' then
+    local ns = uint(wm_ns_raw)
+    local acked = uint(wm_acked_raw)
+    if ns == nil or acked == nil or ns < 1 or ns > MAX_NAMESPACE or acked > MAX_ACKED_THROUGH then
+      bad('payload watermark')
+    end
+    wm = { ns = num(ns), acked = acked }
+  end
+
+  -- Phase 1: reads and fences (no writes).
+  local now = now_ms()
+  local mv = meta_view(K.meta)
+  expect_type('proto', K.proto, 'hash')
+  expect_type('client:ack', K.ack, 'hash')
+  expect_type('receipts', K.receipts, 'hash')
+  expect_type('receipts:ver', K.receipts_ver, 'zset')
+  expect_type('settings', K.settings, 'hash')
+  expect_type('trash:auth', K.trash, 'hash')
+  expect_type('acl', K.acl, 'hash')
+  expect_type('events:idx', K.events_idx, 'hash')
+  expect_type('snap:iref', K.iref, 'hash')
+  expect_type('snap:refcnt', K.refcnt, 'hash')
+  expect_type('snap:reach:open', K.open, 'hash')
+  expect_type('snap:reach:hist', K.hist, 'hash')
+  expect_type('snap:reach:batches', K.reach_batches, 'zset')
+  expect_type('gc:uploads', K.gcu, 'hash')
+  expect_type('gc:cand', K.gc_cand, 'zset')
+  expect_type('watermarks', K.wm, 'hash')
+  publication_fence(mv, K.sess, f, now)
+
+  local V = {
+    meta = mv, ack = view(K.ack), receipts = view(K.receipts), trash = view(K.trash),
+    acl = view(K.acl), iref = view(K.iref), refcnt = view(K.refcnt), open = view(K.open),
+    hist = view(K.hist), gcu = view(K.gcu), wm = view(K.wm), settings = view(K.settings),
+  }
+
+  local slot_field = num(slot)
+  local ack_raw = vget(V.ack, slot_field)
+  if ack_raw == nil then
+    throw('SLOT_RETIRED', slot_field)
+  end
+  local prev, prev_fp = parse_client_ack(ack_raw)
+  if seq == prev[1] then
+    if prev_fp ~= req_fp then
+      throw('CAS_CONFLICT', 'client_ack', prev[1] + 1, seq)
+    end
+    return dup_reply(prev[2], prev[3], prev[4], mv, true), nil
+  end
+  if seq ~= prev[1] + 1 then
+    throw('CAS_CONFLICT', 'client_ack', prev[1] + 1, seq)
+  end
+  if digest ~= '' then
+    local receipt_raw = vget(V.receipts, digest)
+    if receipt_raw ~= nil then
+      local r = parse_fields(receipt_raw, 3, 'receipt')
+      if not valid_batch_range(r[1], r[2], r[3]) then
+        bad('malformed receipt')
+      end
+      return dup_reply(r[1], r[2], r[3], mv, false), nil
+    end
+  end
+
+  if total_events > MAX_EVENTS then
+    throw('EVENT_TOO_LARGE', total_events, MAX_EVENTS)
+  end
+  if total_ep > MAX_EVENT_PAYLOAD_BYTES then
+    throw('EVENT_TOO_LARGE', total_ep, MAX_EVENT_PAYLOAD_BYTES)
+  end
+
+  local base = meta_count(mv, 'version', true)
+  local floor = meta_count(mv, 'event_log_prune_floor', false)
+  stream_top_check(K.events, base, floor)
+  if base + batch_count >= COUNTER_LIMIT then
+    throw('COUNTER_OVERFLOW', 'version')
+  end
+  local total_before = meta_count(mv, 'total_event_payload_bytes', false)
+  if total_before + total_ep >= COUNTER_LIMIT then
+    throw('COUNTER_OVERFLOW', 'total_event_payload_bytes')
+  end
+  local chk_ver = meta_count(mv, 'checkpoint_version', false)
+  local chk_total = meta_count(mv, 'checkpoint_total_event_bytes', false)
+  local epoch = f.epoch
+
+  local bid = slot_field .. ':' .. num(seq)
+  local cts_s = num(cts)
+  local cid_len = #client_id
+  local wire_total = 0
+  local binfo = {}
+  local events = {}
+  for b = 1, batch_count do
+    local bv = base + b
+    local bat = batches[b]
+    local bw = 0
+    for e, ev in ipairs(bat.events) do
+      bw = bw + entry_wire(bv, e, bid, ev.et, #ev.ep, cid_len, cts)
+      events[#events + 1] = {
+        id = num(bv) .. '-' .. num(e), bv = num(bv), bid = bid, et = num(ev.et),
+        ep = ev.ep, cid = client_id, cts = cts_s, len = num(#ev.ep),
+      }
+    end
+    binfo[b] = { bv = bv, count = #bat.events, wire = bw }
+    wire_total = wire_total + bw
+  end
+  local total_wire = wire_total + 1 + digits(total_events) + 2
+  if total_wire > MAX_WIRE_BYTES then
+    throw('EVENT_TOO_LARGE', total_wire, MAX_WIRE_BYTES)
+  end
+
+  -- Phase 1 overlays: per-batch trash, ACL and reachability, in batch order.
+  local zops = {}
+  local ctx = { V = V, K = K, zops = zops, now = now }
+  for b = 1, batch_count do
+    local bv = binfo[b].bv
+    if redis.call('ZSCORE', K.reach_batches, num(bv)) then
+      throw('REACHABILITY_INVARIANT', 'batch already recorded')
+    end
+    local bat = batches[b]
+    for _, t in ipairs(bat.trash) do
+      apply_trash(ctx, t)
+    end
+    for _, a in ipairs(bat.acl) do
+      apply_acl(ctx, a)
+    end
+    for _, op in ipairs(bat.inodes) do
+      apply_inode(ctx, op, bv)
+    end
+    zops[#zops + 1] = { 'ZADD', K.reach_batches, 'NX', num(bv), num(bv) }
+  end
+
+  local last = base + batch_count
+  local meta_total = total_before + total_ep
+  if wm ~= nil then
+    local wm_raw = vget(V.wm, wm.ns)
+    local wm_old = 0
+    if wm_raw ~= nil then
+      wm_old = uint(wm_raw)
+      if wm_old == nil then
+        bad('malformed watermark')
+      end
+    end
+    if wm.acked > wm_old then
+      vset(V.wm, wm.ns, num(wm.acked))
+    end
+  end
+  if digest ~= '' then
+    vset(V.receipts, digest, num(base + 1) .. ':' .. num(last) .. ':' .. num(batch_count))
+    table.insert(zops, { 'ZADD', K.receipts_ver, num(last), digest })
+  end
+  vset(V.ack, slot_field, num(seq) .. ':' .. num(base + 1) .. ':' .. num(last) .. ':' .. num(batch_count) .. ':' .. req_fp)
+  vset(V.meta, 'version', num(last))
+  vset(V.meta, 'total_event_payload_bytes', num(meta_total))
+
+  local commit = function()
+    for _, ev in ipairs(events) do
+      redis.call('XADD', K.events, ev.id, 'bv', ev.bv, 'bid', ev.bid, 'et', ev.et,
+        'ep', ev.ep, 'cid', ev.cid, 'cts', ev.cts, 'len', ev.len)
+    end
+    for _, bi in ipairs(binfo) do
+      redis.call('HSET', K.events_idx, num(bi.bv), num(bi.count) .. ':' .. num(bi.wire))
+    end
+    vflush(V.ack)
+    vflush(V.receipts)
+    vflush(V.meta)
+    vflush(V.trash)
+    vflush(V.acl)
+    vflush(V.iref)
+    vflush(V.refcnt)
+    vflush(V.open)
+    vflush(V.hist)
+    vflush(V.gcu)
+    vflush(V.wm)
+    for _, z in ipairs(zops) do
+      redis.call(unpack(z))
+    end
+    local notified = pcall(redis.call, 'PUBLISH', ch,
+      '{"v":' .. num(last) .. ',"e":' .. num(epoch) .. '}')
+    return {
+      'ok', base + 1, last, batch_count, last, chk_ver, meta_total, chk_total, -1,
+      notified and 0 or 1, total_wire,
+    }
+  end
+  return nil, commit
+end
+
+-- ---------------------------------------------------------------------------
+-- sfs_validate_publication_session (3 KEYS, read-only)
+-- ---------------------------------------------------------------------------
+
+local function validate_session_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local f = take_fence(c)
+  finish(c)
+  local now = now_ms()
+  local mv = meta_view(keys[1])
+  expect_type('proto', keys[2], 'hash')
+  publication_fence(mv, keys[3], f, now)
+  return { 'ok' }, nil
+end
+
+-- ---------------------------------------------------------------------------
+-- sfs_touch_aof_barrier (2 KEYS)
+-- ---------------------------------------------------------------------------
+
+local function touch_barrier_validate(keys, args)
+  need_keys(keys, 2)
+  finish(cursor(args))
+  meta_view(keys[1])
+  expect_type('meta:aof_barrier', keys[2], 'string')
+  return nil, function()
+    redis.call('SET', keys[2], '1')
+    return { 'ok' }
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Session lifecycle (3 or 4 KEYS)
+-- ---------------------------------------------------------------------------
+
+local function register_session_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local sid = take(c)
+  local owner = take(c)
+  local build = take(c)
+  local caps = take(c)
+  local ttl = need_uint(take(c), 'ttl_ms')
+  local expected_epoch = need_uint(take(c), 'expected_policy_epoch')
+  finish(c)
+  if sid == '' or ttl < 1 then
+    bad('session arguments')
+  end
+  if decode_doc(caps) == nil then
+    bad('capabilities json')
+  end
+  local mv = meta_view(keys[1])
+  expect_type('sess:data', keys[2], 'hash')
+  expect_type('sess:exp', keys[3], 'zset')
+  local epoch = meta_count(mv, 'publication_epoch', true)
+  if epoch ~= expected_epoch then
+    throw('POLICY_EPOCH_STALE', expected_epoch, epoch)
+  end
+  if redis.call('HEXISTS', keys[2], sid) == 1 then
+    bad('session already registered')
+  end
+  local now = now_ms()
+  if now + ttl >= COUNTER_LIMIT then
+    throw('COUNTER_OVERFLOW', 'lease_expires_at_ms')
+  end
+  local lease = now + ttl
+  local json = session_json(owner, build, caps, epoch, 1, now, lease, true)
+  return nil, function()
+    redis.call('HSET', keys[2], sid, json)
+    redis.call('ZADD', keys[3], num(lease), sid)
+    return { 'ok', 1, epoch, now, lease }
+  end
+end
+
+-- Extracts the stored owner/build/capabilities/epoch of a session record.
+local function stored_session(raw, s)
+  local build = ''
+  if type(s.build) == 'string' then
+    build = s.build
+  end
+  local caps = string.match(raw, '"capabilities":(%b{})')
+    or string.match(raw, '"capabilities":(%b[])')
+    or '[]'
+  return build, caps, tonumber(s.policy_epoch) or 0
+end
+
+local function renew_session_validate(keys, args)
+  need_keys(keys, 4)
+  local c = cursor(args)
+  local sid = take(c)
+  local owner = take(c)
+  local token = need_uint(take(c), 'caller_fencing_token')
+  local ttl = need_uint(take(c), 'ttl_ms')
+  local live = take(c)
+  local expected_epoch = need_uint(take(c), 'expected_policy_epoch')
+  finish(c)
+  if sid == '' or ttl < 1 or (live ~= '1' and live ~= '0') then
+    bad('renew arguments')
+  end
+  local mv = meta_view(keys[1])
+  local epoch = meta_count(mv, 'publication_epoch', true)
+  if epoch ~= expected_epoch then
+    throw('POLICY_EPOCH_STALE', expected_epoch, epoch)
+  end
+  expect_type('sess:data', keys[2], 'hash')
+  expect_type('sess:exp', keys[3], 'zset')
+  expect_type('client:ack', keys[4], 'hash')
+  local raw = redis.call('HGET', keys[2], sid) or nil
+  local s = decode_doc(raw)
+  if s == nil or s.active ~= true or s.owner ~= owner then
+    throw('SESSION_FENCE_LOST')
+  end
+  local stored_token = tonumber(s.fencing_token)
+  if stored_token == nil then
+    bad('corrupt session fencing token')
+  end
+  local build, caps, old_epoch = stored_session(raw, s)
+  if old_epoch ~= expected_epoch then
+    throw('POLICY_EPOCH_STALE', expected_epoch, old_epoch)
+  end
+  local now = now_ms()
+  local expired = (tonumber(s.lease_expires_at_ms) or 0) <= now
+  local new_token = stored_token
+  if live == '1' then
+    if expired or stored_token ~= token then
+      throw('SESSION_FENCE_LOST')
+    end
+  elseif expired then
+    -- Reacquire after expiry: a fresh fencing generation (SharedSessionPort::renew_session).
+    new_token = stored_token + 1
+  end
+  if new_token >= COUNTER_LIMIT or now + ttl >= COUNTER_LIMIT then
+    throw('COUNTER_OVERFLOW', 'fencing_token')
+  end
+  local lease = now + ttl
+  local json = session_json(owner, build, caps, epoch, new_token, now, lease, true)
+  return nil, function()
+    redis.call('HSET', keys[2], sid, json)
+    redis.call('ZADD', keys[3], num(lease), sid)
+    return { 'ok', new_token, epoch, now, lease }
+  end
+end
+
+local function close_session_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local sid = take(c)
+  local owner = take(c)
+  finish(c)
+  if sid == '' then
+    bad('session id')
+  end
+  meta_view(keys[1])
+  expect_type('sess:data', keys[2], 'hash')
+  expect_type('sess:exp', keys[3], 'zset')
+  local raw = redis.call('HGET', keys[2], sid) or nil
+  local s = decode_doc(raw)
+  if s == nil or s.owner ~= owner then
+    throw('SESSION_FENCE_LOST')
+  end
+  local token = tonumber(s.fencing_token)
+  if token == nil then
+    bad('corrupt session fencing token')
+  end
+  local now = now_ms()
+  local build, caps, epoch = stored_session(raw, s)
+  if s.active ~= true then
+    return { 'ok', token, epoch, now, tonumber(s.lease_expires_at_ms) or now }, nil
+  end
+  if token + 1 >= COUNTER_LIMIT then
+    throw('COUNTER_OVERFLOW', 'fencing_token')
+  end
+  local json = session_json(owner, build, caps, epoch, token + 1, now, now, false)
+  return nil, function()
+    redis.call('HSET', keys[2], sid, json)
+    redis.call('ZADD', keys[3], num(now), sid)
+    return { 'ok', token + 1, epoch, now, now }
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- sfs_release_client_ack (4 KEYS)
+-- ---------------------------------------------------------------------------
+
+local function release_ack_validate(keys, args)
+  need_keys(keys, 4)
+  local c = cursor(args)
+  local f = take_fence(c)
+  local slot = need_uint(take(c), 'client_slot')
+  local final_seq = need_uint(take(c), 'final_slot_seq')
+  finish(c)
+  local now = now_ms()
+  local mv = meta_view(keys[1])
+  expect_type('proto', keys[2], 'hash')
+  expect_type('client:ack', keys[4], 'hash')
+  publication_fence(mv, keys[3], f, now)
+  local slot_field = num(slot)
+  local raw = redis.call('HGET', keys[4], slot_field) or nil
+  if raw == nil then
+    throw('SLOT_RETIRED', slot_field)
+  end
+  local ack = parse_client_ack(raw)
+  if ack[1] ~= final_seq then
+    throw('CAS_CONFLICT', 'client_ack', final_seq, ack[1])
+  end
+  return nil, function()
+    redis.call('HDEL', keys[4], slot_field)
+    return { 'ok' }
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- sfs_reserve_counter (3 KEYS)
+-- ---------------------------------------------------------------------------
+
+local function reserve_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local kind = take(c)
+  finish(c)
+  meta_view(keys[1])
+  expect_type('counters', keys[2], 'hash')
+  expect_type('client:ack', keys[3], 'hash')
+  if kind == 'client_slot' then
+    local next_slot = read_counter(keys[2], 'next_client_slot') + 1
+    if next_slot >= COUNTER_LIMIT then
+      throw('COUNTER_OVERFLOW', 'next_client_slot')
+    end
+    local slot_field = num(next_slot)
+    if redis.call('HEXISTS', keys[3], slot_field) == 1 then
+      bad('client slot already exists')
+    end
+    return nil, function()
+      redis.call('HSET', keys[2], 'next_client_slot', slot_field)
+      redis.call('HSET', keys[3], slot_field, EMPTY_ACK)
+      return { 'ok', next_slot }
+    end
+  end
+  if kind ~= 'allocator_namespaces' then
+    bad('reserve kind')
+  end
+  local cur = read_counter(keys[2], 'next_allocator_namespace')
+  local second = cur + 2
+  if second > MAX_NAMESPACE then
+    throw('COUNTER_OVERFLOW', 'next_allocator_namespace')
+  end
+  return nil, function()
+    redis.call('HSET', keys[2], 'next_allocator_namespace', num(second))
+    return { 'ok', cur + 1, second }
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- sfs_advance_watermark (2 KEYS)
+-- ---------------------------------------------------------------------------
+
+local function advance_watermark_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local ns = need_uint(take(c), 'namespace')
+  local acked = need_uint(take(c), 'acked_through')
+  finish(c)
+  if ns < 1 or ns > MAX_NAMESPACE or acked > MAX_ACKED_THROUGH then
+    bad('watermark range')
+  end
+  meta_view(keys[1])
+  expect_type('watermarks', keys[2], 'hash')
+  local field = num(ns)
+  local old = read_counter(keys[2], field)
+  return nil, function()
+    if acked > old then
+      redis.call('HSET', keys[2], field, num(acked))
+    end
+    return { 'ok', math.max(old, acked) }
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- sfs_cas_volume_settings (6 KEYS)
+-- ---------------------------------------------------------------------------
+
+local function cas_settings_validate(keys, args)
+  need_keys(keys, 6)
+  local c = cursor(args)
+  local f = take_fence(c)
+  local expected = need_uint(take(c), 'expected_revision')
+  local client_id = take(c)
+  local cts = need_uint(take(c), 'client_timestamp_ms')
+  local et = need_uint(take(c), 'event_type')
+  local ep = take(c)
+  local next_payload = take(c)
+  local ch = take(c)
+  finish(c)
+  if next_payload == '' then
+    bad('next_payload')
+  end
+  local K = {
+    meta = keys[1], proto = keys[2], sess = keys[3], settings = keys[4],
+    events = keys[5], events_idx = keys[6],
+  }
+  local now = now_ms()
+  local mv = meta_view(K.meta)
+  expect_type('proto', K.proto, 'hash')
+  expect_type('settings', K.settings, 'hash')
+  expect_type('events:idx', K.events_idx, 'hash')
+  publication_fence(mv, K.sess, f, now)
+  local sv = view(K.settings)
+  local current = uint(vget(sv, 'revision'))
+  if current == nil then
+    bad('settings revision missing')
+  end
+  if current ~= expected then
+    return { 'err', 'SETTINGS_REVISION_CONFLICT', num(current), vget(sv, 'payload') or '' }, nil
+  end
+  local plan = settings_plan(K, mv, sv, client_id, cts, et, ep)
+  return nil, function()
+    return { 'ok', plan.bv, settings_commit(K, plan, next_payload, now, ch, f.epoch) }
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- sfs_update_s3_settings (7 KEYS, always 17 ARGV)
+-- ---------------------------------------------------------------------------
+
+local function update_s3_validate(keys, args)
+  need_keys(keys, 7)
+  local c = cursor(args)
+  local f = take_fence(c)
+  local expected_uuid = take(c)
+  local expected_info = take(c)
+  local next_info = take(c)
+  local has_update = take(c)
+  local expected_rev_raw = take(c)
+  local next_payload = take(c)
+  local client_id = take(c)
+  local cts_raw = take(c)
+  local et_raw = take(c)
+  local ep = take(c)
+  local ch = take(c)
+  finish(c)
+  if decode_doc(next_info) == nil then
+    bad('format_info json')
+  end
+  if has_update ~= '1' and has_update ~= '0' then
+    bad('has_settings_update')
+  end
+  local K = {
+    meta = keys[1], proto = keys[2], sess = keys[3], format_info = keys[4],
+    settings = keys[5], events = keys[6], events_idx = keys[7],
+  }
+  local now = now_ms()
+  local mv = meta_view(K.meta)
+  expect_type('proto', K.proto, 'hash')
+  expect_type('format_info', K.format_info, 'string')
+  expect_type('settings', K.settings, 'hash')
+  expect_type('events:idx', K.events_idx, 'hash')
+  publication_fence(mv, K.sess, f, now)
+  local uuid = vget(mv, 'uuid') or ''
+  if uuid ~= expected_uuid then
+    throw('VOLUME_UUID_MISMATCH', expected_uuid, uuid)
+  end
+  local current_info = redis.call('GET', K.format_info)
+  if current_info == false then
+    throw('FORMAT_INFO_NOT_FOUND')
+  end
+  if current_info ~= expected_info then
+    throw('FORMAT_INFO_CONFLICT')
+  end
+  if has_update == '0' then
+    return nil, function()
+      redis.call('SET', K.format_info, next_info)
+      return { 'ok', 0, 0, 0 }
+    end
+  end
+  if #next_payload == 0 then
+    bad('settings payload empty')
+  end
+  local expected_rev = need_uint(expected_rev_raw, 'expected_settings_revision')
+  local sv = view(K.settings)
+  local cur_rev = uint(vget(sv, 'revision'))
+  if cur_rev == nil then
+    bad('settings revision missing')
+  end
+  if cur_rev ~= expected_rev then
+    throw('SETTINGS_REVISION_CONFLICT', cur_rev, vget(sv, 'payload') or '')
+  end
+  local cts = need_uint(cts_raw, 'client_timestamp_ms')
+  local et = need_uint(et_raw, 'event_type')
+  local plan = settings_plan(K, mv, sv, client_id, cts, et, ep)
+  return nil, function()
+    redis.call('SET', K.format_info, next_info)
+    local notify = settings_commit(K, plan, next_payload, now, ch, f.epoch)
+    return { 'ok', plan.bv, plan.next_rev, notify }
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- sfs_prune_event_log (8 KEYS)
+-- ---------------------------------------------------------------------------
+
+local function min_score(key)
+  local r = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+  if #r == 0 then
+    return nil
+  end
+  return tonumber(r[2])
+end
+
+local function prune_validate(keys, args)
+  need_keys(keys, 8)
+  local c = cursor(args)
+  local epoch = need_uint(take(c), 'maintenance_epoch')
+  local owner = take(c)
+  local token = need_uint(take(c), 'fencing_token')
+  local max_batches = need_uint(take(c), 'max_batches')
+  local cap_count = need_uint(take(c), 'maintain_capability_count')
+  local caller_caps = {}
+  for _ = 1, cap_count do
+    local cap = take(c)
+    if cap == '' then
+      bad('empty maintain capability')
+    end
+    caller_caps[cap] = true
+  end
+  finish(c)
+  if max_batches < 1 then
+    bad('max_batches')
+  end
+  local now = now_ms()
+  local mv = meta_view(keys[1])
+  expect_type('proto', keys[2], 'hash')
+  expect_type('gc:lock', keys[3], 'hash')
+  expect_type('events', keys[4], 'stream')
+  expect_type('events:idx', keys[5], 'hash')
+  expect_type('snap:src_floor', keys[6], 'zset')
+  expect_type('snap:cuts', keys[7], 'zset')
+  expect_type('snap:reach:batches', keys[8], 'zset')
+  local found_epoch = meta_count(mv, 'publication_epoch', true)
+  if found_epoch ~= epoch then
+    throw('MAINTENANCE_FENCED', 'policy_epoch_stale', epoch, found_epoch)
+  end
+  local req_raw = redis.call('HGET', keys[2], 'requirements_json')
+  if req_raw == false or req_raw == nil then
+    if redis.call('EXISTS', keys[2]) == 1 or found_epoch > 0 then
+      bad('proto requirements_json missing')
+    end
+  else
+    local req_doc = decode_doc(req_raw)
+    if req_doc == nil or type(req_doc.maintain) ~= 'table' then
+      bad('corrupt proto requirements_json')
+    end
+    for _, cap in ipairs(req_doc.maintain) do
+      if type(cap) ~= 'string' or cap == '' then
+        bad('corrupt proto maintain capability')
+      end
+      if not caller_caps[cap] then
+        throw('MAINTENANCE_FENCED', 'maintenance_capability_missing', cap)
+      end
+    end
+  end
+  local lock_owner = redis.call('HGET', keys[3], 'owner') or nil
+  local lock_token = uint(redis.call('HGET', keys[3], 'fencing_token') or nil)
+  local lock_expiry = uint(redis.call('HGET', keys[3], 'expires_at_ms') or nil)
+  if lock_owner ~= owner or lock_token ~= token or lock_expiry == nil or lock_expiry <= now then
+    throw('MAINTENANCE_FENCED', 'gc_lock_not_held')
+  end
+  local floor = meta_count(mv, 'event_log_prune_floor', false)
+  local rows = meta_count(mv, 'event_log_pruned_rows', false)
+  local safe = meta_count(mv, 'checkpoint_version', false)
+  local src_min = min_score(keys[6])
+  if src_min ~= nil and src_min < safe then
+    safe = src_min
+  end
+  local cut_min = min_score(keys[7])
+  if cut_min ~= nil and cut_min < safe then
+    safe = cut_min
+  end
+  if safe <= floor then
+    return { 'ok', 0, floor }, nil
+  end
+  local step = math.min(max_batches, MAX_PRUNE_BATCHES)
+  local new_floor = math.min(safe, floor + step)
+  local members = redis.call('ZRANGEBYSCORE', keys[8], '-inf', num(new_floor),
+    'LIMIT', 0, MAX_PRUNE_BATCHES)
+  return nil, function()
+    local pruned = redis.call('XTRIM', keys[4], 'MINID', num(new_floor + 1) .. '-0')
+    for v = floor + 1, new_floor do
+      redis.call('HDEL', keys[5], num(v))
+    end
+    for _, m in ipairs(members) do
+      redis.call('ZREM', keys[8], m)
+    end
+    redis.call('HSET', keys[1], 'event_log_prune_floor', num(new_floor))
+    redis.call('HSET', keys[1], 'event_log_pruned_rows', num(rows + pruned))
+    return { 'ok', pruned, new_floor }
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Global volume identity reservation & rollback (4 {global} KEYS:
+-- vol:names, vol:uuids, vols, vol:init_owner). The reserving attempt's
+-- init token is recorded in vol:init_owner; release requires it, so a delayed
+-- or repeated release can never remove a newer attempt's reservation.
+-- ---------------------------------------------------------------------------
+
+local function reserve_volume_identity_validate(keys, args)
+  need_keys(keys, 4)
+  local c = cursor(args)
+  local vol_id = need_uint(take(c), 'volume_id')
+  local name = take(c)
+  local uuid = take(c)
+  local owner = take(c)
+  finish(c)
+  if vol_id < 1 or name == '' or uuid == '' or owner == '' then
+    bad('volume identity arguments')
+  end
+  expect_type('vol:names', keys[1], 'hash')
+  expect_type('vol:uuids', keys[2], 'hash')
+  expect_type('vols', keys[3], 'set')
+  expect_type('vol:init_owner', keys[4], 'hash')
+  local id_str = num(vol_id)
+  if redis.call('SISMEMBER', keys[3], id_str) == 1 then
+    throw('VOLUME_ALREADY_EXISTS', 'id')
+  end
+  if redis.call('HEXISTS', keys[1], name) == 1 then
+    throw('VOLUME_ALREADY_EXISTS', 'name')
+  end
+  if redis.call('HEXISTS', keys[2], uuid) == 1 then
+    throw('VOLUME_ALREADY_EXISTS', 'uuid')
+  end
+  return nil, function()
+    redis.call('HSET', keys[1], name, id_str)
+    redis.call('HSET', keys[2], uuid, id_str)
+    redis.call('SADD', keys[3], id_str)
+    redis.call('HSET', keys[4], id_str, owner)
+    return { 'ok' }
+  end
+end
+
+local function release_volume_identity_validate(keys, args)
+  need_keys(keys, 4)
+  local c = cursor(args)
+  local vol_id = need_uint(take(c), 'volume_id')
+  local name = take(c)
+  local uuid = take(c)
+  local owner = take(c)
+  finish(c)
+  if vol_id < 1 or name == '' or uuid == '' or owner == '' then
+    bad('volume identity arguments')
+  end
+  expect_type('vol:names', keys[1], 'hash')
+  expect_type('vol:uuids', keys[2], 'hash')
+  expect_type('vols', keys[3], 'set')
+  expect_type('vol:init_owner', keys[4], 'hash')
+  local id_str = num(vol_id)
+  -- The owner and the full identity must match, so a release never leaves
+  -- name/UUID mappings behind or removes another attempt's reservation.
+  if redis.call('HGET', keys[4], id_str) ~= owner
+      or redis.call('HGET', keys[1], name) ~= id_str
+      or redis.call('HGET', keys[2], uuid) ~= id_str then
+    throw('VOLUME_INIT_ABORTED')
+  end
+  return nil, function()
+    redis.call('HDEL', keys[1], name)
+    redis.call('HDEL', keys[2], uuid)
+    redis.call('SREM', keys[3], id_str)
+    redis.call('HDEL', keys[4], id_str)
+    return { 'ok' }
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Fenced 2-phase volume initialization (3 {v:<id>} KEYS: meta, format_info, settings)
+--
+-- Staging writes `format_info` and `settings` with a unique `init_token`.
+-- Activation (`sfs_activate_volume`) requires `settings.init_token == init_token`
+-- and `meta` absent, then atomically clears `init_token` and writes `meta=active`.
+-- Abort (`sfs_abort_volume_init`) atomically either observes `meta=active`
+-- (returning `{"active"}` with 0 writes) or deletes `format_info` & `settings`
+-- (destroying `init_token` so any delayed in-flight `sfs_activate_volume`
+-- carrying that token is permanently rejected by the server with 0 writes).
+-- ---------------------------------------------------------------------------
+
+local function stage_volume_init_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local init_token = take(c)
+  local format_json = take(c)
+  local settings_rev = need_uint(take(c), 'settings_revision')
+  local settings_json = take(c)
+  finish(c)
+  if init_token == '' or decode_doc(format_json) == nil or settings_json == '' then
+    bad('stage volume init arguments')
+  end
+  expect_type('meta', keys[1], 'hash')
+  expect_type('format_info', keys[2], 'string')
+  expect_type('settings', keys[3], 'hash')
+  if redis.call('EXISTS', keys[1]) == 1 then
+    throw('VOLUME_ALREADY_EXISTS', 'meta')
+  end
+  if redis.call('EXISTS', keys[2]) == 1 or redis.call('EXISTS', keys[3]) == 1 then
+    throw('VOLUME_ALREADY_EXISTS', 'staging')
+  end
+  local now = now_ms()
+  return nil, function()
+    redis.call('SET', keys[2], format_json)
+    redis.call(
+      'HSET', keys[3],
+      'revision', num(settings_rev),
+      'payload', settings_json,
+      'updated_at_ms', num(now),
+      'init_token', init_token
+    )
+    return { 'ok', now }
+  end
+end
+
+local function activate_volume_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local init_token = take(c)
+  local vol_id = need_uint(take(c), 'volume_id')
+  local name = take(c)
+  local uuid = take(c)
+  local format_version = need_uint(take(c), 'metadata_format_version')
+  local write_req = need_uint(take(c), 'write_requirement')
+  local created_at_ms = need_uint(take(c), 'created_at_ms')
+  finish(c)
+  if init_token == '' or vol_id < 1 or name == '' or uuid == '' then
+    bad('activate volume arguments')
+  end
+  expect_type('meta', keys[1], 'hash')
+  expect_type('format_info', keys[2], 'string')
+  expect_type('settings', keys[3], 'hash')
+  if redis.call('EXISTS', keys[1]) == 1 then
+    throw('VOLUME_ALREADY_EXISTS', 'meta')
+  end
+  if redis.call('EXISTS', keys[2]) == 0 then
+    throw('VOLUME_INIT_ABORTED')
+  end
+  local staged_token = redis.call('HGET', keys[3], 'init_token')
+  if staged_token ~= init_token then
+    throw('VOLUME_INIT_ABORTED')
+  end
+  local id_str = num(vol_id)
+  return nil, function()
+    redis.call('HDEL', keys[3], 'init_token')
+    redis.call(
+      'HSET', keys[1],
+      'volume_id', id_str,
+      'name', name,
+      'uuid', uuid,
+      'state', 'active',
+      'metadata_format_version', num(format_version),
+      'write_requirement', num(write_req),
+      'publication_epoch', '0',
+      'version', '0',
+      'checkpoint_version', '0',
+      'checkpoint_generation', '0',
+      'checkpoint_publication_state', 'pending',
+      'checkpoint_sha256', '',
+      'checkpoint_total_event_bytes', '0',
+      'event_log_prune_floor', '0',
+      'event_log_pruned_rows', '0',
+      'total_event_payload_bytes', '0',
+      'created_at_ms', num(created_at_ms)
+    )
+    return { 'ok' }
+  end
+end
+
+local function abort_volume_init_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local init_token = take(c)
+  local vol_id = need_uint(take(c), 'volume_id')
+  local name = take(c)
+  local uuid = take(c)
+  finish(c)
+  if init_token == '' or vol_id < 1 or name == '' or uuid == '' then
+    bad('abort volume init arguments')
+  end
+  expect_type('meta', keys[1], 'hash')
+  expect_type('format_info', keys[2], 'string')
+  expect_type('settings', keys[3], 'hash')
+  if redis.call('EXISTS', keys[1]) == 1 then
+    local mv = view(keys[1])
+    if vget(mv, 'state') == 'active'
+        and vget(mv, 'volume_id') == num(vol_id)
+        and vget(mv, 'name') == name
+        and vget(mv, 'uuid') == uuid then
+      return { 'active' }, nil
+    end
+    throw('VOLUME_ALREADY_EXISTS', 'meta')
+  end
+  local staged_token = redis.call('HGET', keys[3], 'init_token')
+  if staged_token ~= init_token then
+    throw('VOLUME_INIT_ABORTED')
+  end
+  -- Abort only the staging of this identity.
+  local staged = decode_doc(redis.call('GET', keys[2]))
+  if staged == nil or staged.name ~= name or staged.uuid ~= uuid then
+    throw('VOLUME_ALREADY_EXISTS', 'staging')
+  end
+  return nil, function()
+    redis.call('DEL', keys[2], keys[3])
+    return { 'aborted' }
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Atomic `{global}` layout registry commit (2 KEYS: layout, layout:lock)
+--
+-- Verifies lock ownership AND re-validates that no existing component in
+-- `layout` is newer, unknown, or malformed before writing all component records
+-- stamped with server `TIME` and releasing `layout:lock`.
+-- ---------------------------------------------------------------------------
+
+local function commit_layout_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local lock_token = take(c)
+  local count = need_uint(take(c), 'layout component count')
+  if lock_token == '' or count < 1 then
+    bad('commit layout arguments')
+  end
+  local entries = {}
+  local expected_versions = {}
+  for i = 1, count do
+    local name = take(c)
+    local ver = need_uint(take(c), 'layout component version')
+    local checksum = take(c)
+    if name == '' or ver < 1 or #checksum ~= 16 or not string.match(checksum, '^[0-9a-f]+$') then
+      bad('layout component entry')
+    end
+    entries[i] = { name = name, ver = ver, checksum = checksum }
+    expected_versions[name] = ver
+  end
+  finish(c)
+  expect_type('layout', keys[1], 'hash')
+  expect_type('layout:lock', keys[2], 'string')
+  if redis.call('GET', keys[2]) ~= lock_token then
+    throw('LAYOUT_LOCK_LOST')
+  end
+  local existing = redis.call('HGETALL', keys[1])
+  for i = 1, #existing, 2 do
+    local name = existing[i]
+    local raw = existing[i + 1]
+    local known = expected_versions[name]
+    if known == nil then
+      throw('LAYOUT_COMPONENT_UNKNOWN', name)
+    end
+    local ver_s, hex_s, ts_s = string.match(raw, '^(%d+):([0-9a-f]+):(%d+)$')
+    local found = uint(ver_s)
+    if found == nil or #hex_s ~= 16 or uint(ts_s) == nil then
+      throw('LAYOUT_COMPONENT_MALFORMED', name)
+    end
+    if found > known then
+      throw('LAYOUT_COMPONENT_NEWER', name, found, known)
+    end
+  end
+  local now = now_ms()
+  local now_s = num(now)
+  return nil, function()
+    for _, e in ipairs(entries) do
+      redis.call('HSET', keys[1], e.name, num(e.ver) .. ':' .. e.checksum .. ':' .. now_s)
+    end
+    redis.call('DEL', keys[2])
+    return { 'ok' }
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Registration
+-- ---------------------------------------------------------------------------
+
+redis.register_function{
+  function_name = 'sfs_publish_event_batch',
+  callback = guarded(publish_validate),
+}
+redis.register_function{
+  function_name = 'sfs_validate_publication_session',
+  callback = guarded(validate_session_validate),
+  flags = { 'no-writes' },
+}
+redis.register_function{
+  function_name = 'sfs_touch_aof_barrier',
+  callback = guarded(touch_barrier_validate),
+}
+redis.register_function{
+  function_name = 'sfs_register_session',
+  callback = guarded(register_session_validate),
+}
+redis.register_function{
+  function_name = 'sfs_renew_session',
+  callback = guarded(renew_session_validate),
+}
+redis.register_function{
+  function_name = 'sfs_close_session',
+  callback = guarded(close_session_validate),
+}
+redis.register_function{
+  function_name = 'sfs_release_client_ack',
+  callback = guarded(release_ack_validate),
+}
+redis.register_function{
+  function_name = 'sfs_reserve_counter',
+  callback = guarded(reserve_validate),
+}
+redis.register_function{
+  function_name = 'sfs_advance_watermark',
+  callback = guarded(advance_watermark_validate),
+}
+redis.register_function{
+  function_name = 'sfs_cas_volume_settings',
+  callback = guarded(cas_settings_validate),
+}
+redis.register_function{
+  function_name = 'sfs_update_s3_settings',
+  callback = guarded(update_s3_validate),
+}
+redis.register_function{
+  function_name = 'sfs_prune_event_log',
+  callback = guarded(prune_validate),
+}
+redis.register_function{
+  function_name = 'sfs_reserve_volume_identity',
+  callback = guarded(reserve_volume_identity_validate),
+}
+redis.register_function{
+  function_name = 'sfs_release_volume_identity',
+  callback = guarded(release_volume_identity_validate),
+}
+redis.register_function{
+  function_name = 'sfs_stage_volume_init',
+  callback = guarded(stage_volume_init_validate),
+}
+redis.register_function{
+  function_name = 'sfs_activate_volume',
+  callback = guarded(activate_volume_validate),
+}
+redis.register_function{
+  function_name = 'sfs_abort_volume_init',
+  callback = guarded(abort_volume_init_validate),
+}
+redis.register_function{
+  function_name = 'sfs_commit_layout',
+  callback = guarded(commit_layout_validate),
+}

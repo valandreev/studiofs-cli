@@ -77,13 +77,21 @@ pub enum RedisTransportError {
     /// The caller's cancellation token fired.
     #[error("Redis operation cancelled")]
     Cancelled,
+    /// The wrapped failure happened before the command was handed to a
+    /// connection, so the server cannot have executed it.
+    #[error("{0} (command not dispatched)")]
+    NotDispatched(Box<RedisTransportError>),
 }
 
 impl RedisTransportError {
     /// Returns `true` only for transient failures that a bounded retry may resolve.
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
-        matches!(self, Self::Unavailable { .. })
+        match self {
+            Self::Unavailable { .. } => true,
+            Self::NotDispatched(inner) => inner.is_retryable(),
+            _ => false,
+        }
     }
 }
 
