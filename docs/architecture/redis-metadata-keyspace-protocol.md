@@ -572,8 +572,9 @@ Every function below is an `FCALL` pipelined with `WAITAOF 1 0`.
    published entry for `<fmt>:<schema>` (else `CHECKPOINT_SUPERSEDED`, mapped
    to `LeaseLost` as in PostgreSQL), and
    `chunks == ceil(len / 1 MiB) <= 65,536`. Allocates
-   `gen = meta.checkpoint_gen_seq + 1` (a present but malformed sequence, or a
-   `gen` already in `chk:active`, `chk:staging`, or `chk:reap`, fails closed),
+   `gen = meta.checkpoint_gen_seq + 1` (a present but malformed sequence, an
+   exhausted one reaching `2^53`, or a `gen` already in `chk:active`,
+   `chk:staging`, or `chk:reap`, fails closed before any write),
    self-heals any state an interrupted commit left behind, and records the new
    staging document. Self-healing works on three kinds of entry. A staged
    generation that `chk:index` already references only has its staging records
@@ -632,7 +633,7 @@ Every function below is an `FCALL` pipelined with `WAITAOF 1 0`.
    the generation, verifies the exact key names and the resume cursor, then
    `UNLINK`s the chunks and advances or removes the `chk:reap` entry. A pass
    reads at most 64 queue entries (`HRANDFIELD` + `HMGET`), never the whole
-   queue. The publisher runs a bounded pass (`<= 8` steps) after staging and
+   queue, and reports whether work remains from `HLEN chk:reap` after the pass. The publisher runs a bounded pass (`<= 8` steps) after staging and
    after every successful commit; `RedisEventLogAdapter::reap_retired_checkpoints` exposes
    the same bounded pass for maintenance.
 

@@ -110,10 +110,14 @@ fn decode_sha256_hex(text: &str) -> Option<Vec<u8>> {
 /// Converts a lease TTL to milliseconds, rejecting zero and anything above
 /// `max` before any write, so a returned expiry always converts to a timestamp.
 fn ttl_millis(ttl: Duration, max: Duration, operation: &'static str) -> SharedMetadataResult<u64> {
-    if ttl.is_zero() || ttl > max {
+    if ttl > max {
         return Err(storage(operation, "lease ttl is out of range"));
     }
-    u64::try_from(ttl.as_millis()).map_err(|_| storage(operation, "lease ttl is out of range"))
+    // A nonzero TTL below 1 ms truncates to 0 ms, which the server rejects.
+    u64::try_from(ttl.as_millis())
+        .ok()
+        .filter(|millis| *millis > 0)
+        .ok_or_else(|| storage(operation, "lease ttl is out of range"))
 }
 
 fn timestamp(millis: i64, operation: &'static str) -> SharedMetadataResult<DateTime<Utc>> {
@@ -977,7 +981,8 @@ pub struct CheckpointReapSummary {
     pub pinned_generations: usize,
     /// Queued generations skipped because `chk:index` or `chk:active` references them.
     pub referenced_generations: usize,
-    /// Whether retired generations remain after the pass.
+    /// Whether `chk:reap` still holds entries after the pass (observed with
+    /// `HLEN` once the pass ends), including pinned or referenced generations.
     pub more_remaining: bool,
 }
 
@@ -995,6 +1000,7 @@ pub async fn reap_retired_checkpoints(
 ) -> SharedMetadataResult<CheckpointReapSummary> {
     let mut summary = CheckpointReapSummary::default();
     if max_steps == 0 {
+        summary.more_remaining = reap_queue_len(transport, keys, ctx).await? > 0;
         return Ok(summary);
     }
     // Read a bounded page of the queue: the pass never materializes it whole.
@@ -1012,10 +1018,8 @@ pub async fn reap_retired_checkpoints(
         _ => return Err(malformed(OP_REAP, "chk:reap sample is not an array")),
     };
     if fields.is_empty() {
+        // HRANDFIELD returns no field only for an empty queue.
         return Ok(summary);
-    }
-    if fields.len() >= page {
-        summary.more_remaining = true;
     }
     let mut hmget = redis::cmd("HMGET");
     hmget.arg(&keys.chk_reap);
@@ -1032,7 +1036,7 @@ pub async fn reap_retired_checkpoints(
         .into_iter()
         .zip(values)
         .filter_map(|(field, value)| bytes_of(&value).map(|entry| (field, entry)));
-    for (raw_gen, raw_entry) in queued {
+    'queue: for (raw_gen, raw_entry) in queued {
         let parse = |bytes: &[u8]| -> Option<u64> { std::str::from_utf8(bytes).ok()?.parse().ok() };
         let generation = parse(&raw_gen)
             .ok_or_else(|| malformed(OP_REAP, "chk:reap generation is malformed"))?;
@@ -1044,8 +1048,7 @@ pub async fn reap_retired_checkpoints(
         let (chunks, mut next) = entry;
         loop {
             if summary.steps >= max_steps {
-                summary.more_remaining = true;
-                return Ok(summary);
+                break 'queue;
             }
             let count = (chunks.saturating_sub(next)).min(MAX_REAP_CHUNKS as u64);
             if count == 0 {
@@ -1071,14 +1074,28 @@ pub async fn reap_retired_checkpoints(
                 }
                 LuaReapReply::Pinned => {
                     summary.pinned_generations += 1;
-                    summary.more_remaining = true;
                     break;
                 }
                 LuaReapReply::Gone => break,
             }
         }
     }
+    summary.more_remaining = reap_queue_len(transport, keys, ctx).await? > 0;
     Ok(summary)
+}
+
+/// Number of generations still queued in `chk:reap` (`HLEN`, O(1)).
+async fn reap_queue_len(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<i64> {
+    let mut hlen = redis::cmd("HLEN");
+    hlen.arg(&keys.chk_reap);
+    match query(transport, &hlen, OP_REAP, ctx).await? {
+        Value::Int(len) => Ok(len),
+        _ => Err(malformed(OP_REAP, "chk:reap length is not an integer")),
+    }
 }
 
 /// Runs one maintenance-fenced prune step and maps it onto the port response.
@@ -1785,6 +1802,66 @@ mod tests {
         assert_eq!(response.checkpoint_age_ms, 0);
         assert!(response.format_info_present);
         assert_eq!(transport.remaining(), 0, "every scripted step consumed");
+    }
+
+    #[tokio::test]
+    async fn claim_rejects_zero_sub_millisecond_and_oversized_ttl_without_transport_calls() {
+        for ttl in [
+            Duration::ZERO,
+            Duration::from_micros(999),
+            MAX_CHECKPOINT_LEASE_TTL + Duration::from_millis(1),
+        ] {
+            let transport = ScriptedTransport::new(Vec::new());
+            let error = claim_checkpoint_lease(&transport, &keys(), "owner", ttl, &ctx())
+                .await
+                .expect_err("ttl is out of range");
+            assert!(
+                matches!(error, SharedMetadataError::Storage { .. }),
+                "{ttl:?} -> {error:?}"
+            );
+            assert_eq!(transport.remaining(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn reap_reports_remaining_queue_from_hlen_after_the_pass() {
+        // Exactly one queued generation, reaped completely: nothing remains.
+        let transport = ScriptedTransport::new(vec![
+            step_query("HRANDFIELD", array(vec![bulk("9")])),
+            step_query("HMGET", array(vec![bulk("2:0")])),
+            step_fcall(FN_REAP_CHECKPOINT, array(vec![bulk("ok"), int(0)])),
+            step_query("HLEN", int(0)),
+        ]);
+        let summary = reap_retired_checkpoints(&transport, &keys(), 1, &ctx())
+            .await
+            .expect("reap pass");
+        assert_eq!(summary.chunks_unlinked, 2);
+        assert!(
+            !summary.more_remaining,
+            "a fully drained queue reports no work"
+        );
+        assert_eq!(transport.remaining(), 0);
+
+        // A pinned generation stays queued, so work remains.
+        let transport = ScriptedTransport::new(vec![
+            step_query("HRANDFIELD", array(vec![bulk("9")])),
+            step_query("HMGET", array(vec![bulk("2:0")])),
+            step_fcall(FN_REAP_CHECKPOINT, array(vec![bulk("pinned")])),
+            step_query("HLEN", int(1)),
+        ]);
+        let summary = reap_retired_checkpoints(&transport, &keys(), 4, &ctx())
+            .await
+            .expect("reap pass");
+        assert_eq!(summary.pinned_generations, 1);
+        assert!(summary.more_remaining);
+
+        // A zero-step pass still reports a nonempty queue.
+        let transport = ScriptedTransport::new(vec![step_query("HLEN", int(3))]);
+        let summary = reap_retired_checkpoints(&transport, &keys(), 0, &ctx())
+            .await
+            .expect("zero-step pass");
+        assert_eq!(summary.steps, 0);
+        assert!(summary.more_remaining);
     }
 
     #[tokio::test]

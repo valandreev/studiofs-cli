@@ -4431,6 +4431,29 @@ async fn staging_guards_scenario(vol: Arc<LiveVolume>) {
         matches!(corrupt, Err(SharedMetadataError::Integrity { .. })),
         "a corrupt generation sequence is refused, got {corrupt:?}"
     );
+    // An exhausted sequence (2^53 - 1) is refused before any write.
+    hset(
+        pool,
+        &vol.keys.meta,
+        &[("checkpoint_gen_seq", "9007199254740991")],
+    )
+    .await;
+    let exhausted = decode_begin_checkpoint_reply(
+        fcall_raw(
+            &vol,
+            &begin_checkpoint_cmd(vol.keys.begin_checkpoint_keys(), &begin(volume_total)),
+        )
+        .await,
+    );
+    assert!(
+        matches!(exhausted, Err(SharedMetadataError::Integrity { .. })),
+        "an exhausted generation sequence is refused, got {exhausted:?}"
+    );
+    assert_eq!(
+        hget_bytes(pool, &vol.keys.meta, "checkpoint_gen_seq").await,
+        Some(b"9007199254740991".to_vec()),
+        "the refused begin wrote nothing"
+    );
     // Rewinding the sequence onto a staged generation is refused too.
     hset(
         pool,

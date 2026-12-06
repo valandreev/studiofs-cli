@@ -1991,6 +1991,9 @@ local function begin_checkpoint_validate(keys, args)
     seq = need_uint(seq_raw, 'corrupt meta checkpoint_gen_seq')
   end
   local gen = seq + 1
+  if gen >= COUNTER_LIMIT then
+    throw('COUNTER_OVERFLOW', 'checkpoint_gen_seq')
+  end
   -- Never reuse a generation that is published, staged, or queued for reaping.
   if redis.call('HEXISTS', keys[8], num(gen)) == 1
       or redis.call('HEXISTS', keys[5], num(gen)) == 1
