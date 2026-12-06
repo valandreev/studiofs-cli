@@ -18,8 +18,10 @@ network access for `apk add`.
 
 `cleanup` only touches containers and volumes that carry this harness's
 `sfs1040.run` label; a name match is never enough, so other projects on a shared
-Docker host are safe. A labelled resource is kept while the harness process
-that created it may still be running (checked with a POSIX signal-0 probe). On
+Docker host are safe. A labelled container or volume is kept while the harness
+process that created it may still be running (checked with a POSIX signal-0
+probe), so a run that has created its volume but not yet its container is safe
+too. `SFS1040_DOCKER_TESTS=1` adds a Docker-backed test of that case. On
 Windows the owner cannot be checked without terminating it, so nothing is
 removed automatically there; `--force` removes all labelled resources.
 

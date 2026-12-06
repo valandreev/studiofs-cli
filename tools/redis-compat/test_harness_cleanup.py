@@ -50,11 +50,44 @@ class OwnerAliveTest(unittest.TestCase):
         del labels["sfs1040.pid"]
         self.assertFalse(harness._owner_alive(labels))
 
+    @unittest.skipUnless(os.name == "posix", "POSIX liveness probe")
+    def test_select_stale_keeps_live_owners_unless_forced(self) -> None:
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        entries = [("live-vol", _labels(os.getpid())), ("dead-vol", _labels(dead.pid))]
+        self.assertEqual(harness.select_stale(entries, force=False), (["dead-vol"], 1))
+        self.assertEqual(harness.select_stale(entries, force=True), (["live-vol", "dead-vol"], 0))
+
     def test_parse_labels(self) -> None:
         self.assertEqual(
             harness._parse_labels("sfs1040.run=x-1,sfs1040.pid=42,sfs1040.host=h"),
             {"sfs1040.run": "x-1", "sfs1040.pid": "42", "sfs1040.host": "h"},
         )
+
+
+
+@unittest.skipUnless(os.name == "posix" and os.environ.get("SFS1040_DOCKER_TESTS") == "1",
+                     "set SFS1040_DOCKER_TESTS=1 to run Docker-backed cleanup tests")
+class CleanupDuringStartupTest(unittest.TestCase):
+    """A run that has created its labelled volume but not yet its container."""
+
+    def _volume(self, name: str, pid: int) -> None:
+        labels = ["--label", "sfs1040.run=cleanup-test", "--label", f"sfs1040.pid={pid}",
+                  "--label", f"sfs1040.host={socket.gethostname()}"]
+        subprocess.run(["docker", "volume", "create", *labels, name], check=True, capture_output=True)
+        self.addCleanup(subprocess.run, ["docker", "volume", "rm", "-f", name], capture_output=True)
+
+    def _exists(self, name: str) -> bool:
+        return subprocess.run(["docker", "volume", "inspect", name], capture_output=True).returncode == 0
+
+    def test_cleanup_keeps_starting_runs_volume_and_removes_dead_owners(self) -> None:
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        self._volume("sfs1040-cleanup-test-live", os.getpid())
+        self._volume("sfs1040-cleanup-test-dead", dead.pid)
+        self.assertEqual(harness.cleanup_stale(), 0)
+        self.assertTrue(self._exists("sfs1040-cleanup-test-live"))
+        self.assertFalse(self._exists("sfs1040-cleanup-test-dead"))
 
 
 if __name__ == "__main__":

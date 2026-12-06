@@ -364,49 +364,68 @@ def _parse_labels(raw: str) -> dict[str, str]:
     return dict(kv.split("=", 1) for kv in raw.split(",") if "=" in kv)
 
 
+def select_stale(entries: list[tuple[str, dict[str, str]]], force: bool) -> tuple[list[str], int]:
+    """Split labelled resources into removal targets and a count of kept ones.
+
+    The same ownership rule applies to containers and volumes: a resource is a
+    target only with ``force`` or when its owning harness process is known to
+    have exited.
+    """
+    targets = [rid for rid, labels in entries if force or not _owner_alive(labels)]
+    return targets, len(entries) - len(targets)
+
+
 def cleanup_stale(force: bool = False) -> int:
     """Remove leftover harness containers and volumes.
 
     Only resources carrying the ``sfs1040.run`` label, which this harness sets on
     everything it creates, are considered; a name match alone is never enough,
-    so other projects' containers on a shared Docker host are not touched. A
-    labelled resource is kept while its owning harness process may be alive,
-    including a container that a crash probe SIGKILLed and has not restarted
-    yet. ``force`` removes labelled resources regardless of their owner; on
-    Windows it is the only way to remove them, because the owner cannot be
-    checked safely there. Docker discovery failures make the command exit
-    non-zero.
+    so other projects' resources on a shared Docker host are not touched. A
+    labelled container or volume is kept while its owning harness process may
+    be alive. That covers a container a crash probe SIGKILLed and has not
+    restarted yet, and a volume created by a starting run whose container does
+    not exist yet. ``force`` removes labelled resources regardless of their
+    owner; on Windows it is the only way to remove them, because the owner
+    cannot be checked safely there. Docker discovery failures make the command
+    exit non-zero.
     """
     listing = _docker(
         "ps", "-a", "--filter", f"label={OWNER_LABEL}",
-        "--format", "{{.ID}}\t{{.Names}}\t{{json .Labels}}", check=False,
+        "--format", "{{.ID}}\t{{json .Labels}}", check=False,
     )
     if listing.returncode != 0:
         print(f"docker ps failed: {listing.stderr.strip()[:300]}", file=sys.stderr)
         return 1
-    targets, kept = [], 0
-    for line in listing.stdout.splitlines():
-        cid, _name, raw_labels = line.split("\t", 2)
-        if force or not _owner_alive(_parse_labels(json.loads(raw_labels))):
-            targets.append(cid)
-        else:
-            kept += 1
-    if kept:
-        print(f"keeping {kept} harness container(s) whose owner may still be running; use --force to remove them")
+    containers = [
+        (cid, _parse_labels(json.loads(raw)))
+        for cid, raw in (line.split("\t", 1) for line in listing.stdout.splitlines())
+    ]
+    targets, kept = select_stale(containers, force)
     failures = 0
     if targets:
         res = _docker("rm", "-f", "-v", *targets, check=False)
         failures += res.returncode != 0
-    # Volumes: labelled and no longer attached to any container (a kept
-    # container keeps its volume attached, so its data survives).
-    vols = _docker("volume", "ls", "-q", "--filter", f"label={OWNER_LABEL}", "--filter", "dangling=true",
-                   check=False)
+    # Volumes: only unattached ones (a kept container keeps its volume attached),
+    # and only when their owner has exited, so a volume created by a run that is
+    # still starting its container is left alone.
+    vols = _docker(
+        "volume", "ls", "--filter", f"label={OWNER_LABEL}", "--filter", "dangling=true",
+        "--format", "{{.Name}}\t{{.Labels}}", check=False,
+    )
     if vols.returncode != 0:
         print(f"docker volume ls failed: {vols.stderr.strip()[:300]}", file=sys.stderr)
         return 1
-    if vols.stdout.split():
-        res = _docker("volume", "rm", *vols.stdout.split(), check=False)
+    volumes = [
+        (name, _parse_labels(raw))
+        for name, raw in (line.split("\t", 1) for line in vols.stdout.splitlines())
+    ]
+    vol_targets, vols_kept = select_stale(volumes, force)
+    if vol_targets:
+        res = _docker("volume", "rm", *vol_targets, check=False)
         failures += res.returncode != 0
+    if kept or vols_kept:
+        print(f"keeping {kept} container(s) and {vols_kept} volume(s) whose owner may still be running; "
+              "use --force to remove them")
     return 1 if failures else 0
 
 
@@ -419,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--out", default="")
     sub.add_parser("list")
     clean = sub.add_parser("cleanup")
-    clean.add_argument("--force", action="store_true", help="also remove running sfs1040-* containers")
+    clean.add_argument("--force", action="store_true", help="remove all labelled harness containers and volumes, whatever their owner")
     args = parser.parse_args(argv)
 
     if args.cmd == "list":
