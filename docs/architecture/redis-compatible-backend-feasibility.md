@@ -429,8 +429,8 @@ The `redis` feature of `studiofs-meta` (off by default) adds the
   through the workspace `rustls` and `ring` stack. There is no insecure mode.
   Sentinel, Cluster and Unix socket endpoints are refused.
 - **Admission.** Every new pooled connection runs the probe before use.
-  Refused, fail closed: Kvrocks (`kvrocks_version`), other or unknown
-  servers, cluster or sentinel mode, Redis OSS below 8.0.3, and Valkey below
+  Refused, fail closed: unknown servers (anything that does not identify as
+  Redis OSS or Valkey at the required version), cluster or sentinel mode, Redis OSS below 8.0.3, and Valkey below
   8.1.3. When readable, these must hold: `appendonly yes`,
   `appendfsync always`, `no-appendfsync-on-rewrite no`, and
   `maxmemory-policy noeviction`. An unreadable `maxmemory-policy` (no

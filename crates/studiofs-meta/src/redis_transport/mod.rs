@@ -8,7 +8,7 @@
 //!
 //! TLS always validates certificates through the workspace `rustls` + `ring`
 //! stack (`webpki-roots`, plus an optional operator CA file). There is no
-//! insecure mode. Kvrocks, Sentinel and Cluster are refused.
+//! insecure mode. Sentinel and Cluster are refused; only Redis OSS and Valkey are admitted.
 
 mod connect;
 mod dsn;

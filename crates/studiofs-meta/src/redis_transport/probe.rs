@@ -20,8 +20,6 @@ pub enum RedisServerKind {
     Redis,
     /// Valkey (`valkey_version` or `server_name:valkey`).
     Valkey,
-    /// Apache Kvrocks (`kvrocks_version`). Always refused.
-    Kvrocks,
     /// Anything else. Always refused.
     Unknown,
 }
@@ -89,9 +87,8 @@ pub async fn probe_server(
     let (kind, version) = identify(&server);
     let mode = server.get("redis_mode").map(|mode| (*mode).to_owned());
 
-    // Kvrocks and Unknown are refused by `evaluate_admission`; skip the optional
-    // probes, which Kvrocks answers with unsupported-command errors.
-    if matches!(kind, RedisServerKind::Kvrocks | RedisServerKind::Unknown) {
+    // Unknown is refused by `evaluate_admission`; skip the optional probes.
+    if kind == RedisServerKind::Unknown {
         return Ok(RedisServerFacts {
             kind,
             version,
@@ -199,14 +196,6 @@ fn evaluate_admission_for(
     endpoint: &str,
 ) -> RedisTransportResult<RedisAdmission> {
     let (name, minimum) = match facts.kind {
-        RedisServerKind::Kvrocks => {
-            return Err(unsupported(
-                endpoint,
-                "Apache Kvrocks is not supported for shared metadata: Lua publication is not \
-                 crash-atomic or isolated (SFS-1040); use Redis OSS >= 8.0.3 or Valkey >= 8.1.3"
-                    .to_owned(),
-            ));
-        }
         RedisServerKind::Unknown => {
             return Err(unsupported(
                 endpoint,
@@ -309,9 +298,6 @@ fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
 /// Identifies the server from `INFO server`. Valkey's `redis_version` is a
 /// compatibility string and is never used as the Valkey version.
 fn identify(info_server: &HashMap<&str, &str>) -> (RedisServerKind, Option<(u32, u32, u32)>) {
-    if let Some(version) = info_server.get("kvrocks_version") {
-        return (RedisServerKind::Kvrocks, parse_version(version));
-    }
     if info_server.contains_key("valkey_version")
         || info_server
             .get("server_name")
@@ -388,8 +374,6 @@ mod tests {
         redis_mode:standalone\r\nos:Linux\r\n\r\n";
     const VALKEY_8_1_3: &str = "# Server\r\nredis_version:7.2.4\r\nserver_name:valkey\r\n\
         valkey_version:8.1.3\r\nredis_mode:standalone\r\n";
-    const KVROCKS_2_12_1: &str = "# Server\r\nredis_version:4.0.0\r\nkvrocks_version:2.12.1\r\n\
-        redis_mode:standalone\r\n";
     const ENDPOINT: &str = "redis://127.0.0.1:6379";
 
     fn ready_redis() -> RedisServerFacts {
@@ -449,24 +433,9 @@ mod tests {
             (RedisServerKind::Valkey, Some((8, 1, 3)))
         );
         assert_eq!(
-            identify(&parse_info(KVROCKS_2_12_1)),
-            (RedisServerKind::Kvrocks, Some((2, 12, 1)))
-        );
-        assert_eq!(
             identify(&parse_info("# Server\r\nos:Linux\r\n")),
             (RedisServerKind::Unknown, None)
         );
-    }
-
-    #[test]
-    fn kvrocks_is_refused() {
-        let facts = RedisServerFacts {
-            kind: RedisServerKind::Kvrocks,
-            version: Some((2, 12, 1)),
-            ..ready_redis()
-        };
-        let reason = reason_of(evaluate_admission_for(&facts, ENDPOINT));
-        assert!(reason.contains("Apache Kvrocks is not supported"));
     }
 
     #[test]

@@ -1342,19 +1342,25 @@ and passwords are never printed.
 cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ignored
 ```
 
-- `STUDIOFS_TEST_REDIS_URL`: Redis OSS 8.0.3 or later (`redis://`).
-- `STUDIOFS_TEST_VALKEY_URL`: Valkey 8.1.3 or later (`redis://`).
-- `STUDIOFS_TEST_REDIS_TLS_URL` and `STUDIOFS_TEST_VALKEY_TLS_URL`: the same
-  servers over `rediss://...?tls_ca_file=<pem>`.
-- `STUDIOFS_TEST_KVROCKS_URL`: Kvrocks. The test checks that it is refused.
+- `STUDIOFS_TEST_REDIS_URL`: Redis 8.0.3 or later (`redis://` or
+  `rediss://`), for example a Redis Cloud database.
+- `STUDIOFS_TEST_REDIS_TLS_URL` (optional): the same database over
+  `rediss://...?tls_ca_file=<pem>`.
 
-Each server must run with `appendonly yes`, `appendfsync always`, and
+**The configured database is wiped.** Before the first test, the run sends
+`FLUSHDB` to every configured URL once. Point these variables only at a
+dedicated test database. Redis Cloud has only database 0, so the whole
+database is cleared.
+
+The server must run with `appendonly yes`, `appendfsync always`, and
 `maxmemory-policy noeviction`. Keep `no-appendfsync-on-rewrite no`, its
-default. Otherwise admission refuses the server.
+default. Otherwise admission refuses the server, and the tests fail with the
+reason. On Redis Cloud, persistence must be set to AOF every write.
 
-The eviction test temporarily changes `maxmemory-policy` and then restores
-it. Use a dedicated test server for this run, not a shared one. If the ACL
-user cannot run `CONFIG GET`, the check is skipped.
+Managed services restrict admin commands. The reconnect test skips when
+`CLIENT ID` or `CLIENT KILL` is refused. The eviction test skips when
+`CONFIG GET` or `CONFIG SET` is refused. When it can run, it changes
+`maxmemory-policy` temporarily and then restores it.
 
 ### SFS-1039 PostgreSQL no-regression gate (macOS)
 
