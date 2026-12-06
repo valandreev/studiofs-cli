@@ -1348,19 +1348,19 @@ cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ig
   `rediss://...?tls_ca_file=<pem>`.
 
 **The configured database is wiped.** Before the first test, the run sends
-`FLUSHDB` to every configured URL once. Point these variables only at a
+`FLUSHDB` once to every admitted URL. Point these variables only at a
 dedicated test database. Redis Cloud has only database 0, so the whole
 database is cleared.
 
-The server must run with `appendonly yes`, `appendfsync always`, and
-`maxmemory-policy noeviction`. Keep `no-appendfsync-on-rewrite no`, its
-default. Otherwise admission refuses the server, and the tests fail with the
-reason. On Redis Cloud, persistence must be set to AOF every write.
+The tests do not need AOF. They cover connect, TLS, AUTH, the admission
+probe, password redaction, the command pool and Pub/Sub. A server without
+`appendonly yes` / `appendfsync always`, such as a free Redis Cloud
+database, is refused for read-write. The tests accept that refusal as a pass
+for connect and TLS, because the probe only runs after TLS and AUTH succeed.
+Tests that need a pool, and the `FLUSHDB` reset, are skipped for that server.
 
-Managed services restrict admin commands. The reconnect test skips when
-`CLIENT ID` or `CLIENT KILL` is refused. The eviction test skips when
-`CONFIG GET` or `CONFIG SET` is refused. When it can run, it changes
-`maxmemory-policy` temporarily and then restores it.
+The `WAITAOF` durability, reconnect-after-kill and eviction-policy scenarios
+need a server the test controls. They belong in the `studiofs-e2e` suite.
 
 ### SFS-1039 PostgreSQL no-regression gate (macOS)
 
