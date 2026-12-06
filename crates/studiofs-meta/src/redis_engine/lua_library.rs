@@ -45,6 +45,22 @@ pub const FN_CAS_VOLUME_SETTINGS: &str = "sfs_cas_volume_settings";
 pub const FN_UPDATE_S3_SETTINGS: &str = "sfs_update_s3_settings";
 /// `FCALL` name of the bounded event-log prune.
 pub const FN_PRUNE_EVENT_LOG: &str = "sfs_prune_event_log";
+/// `FCALL` name of the checkpoint publisher lease claim or renewal.
+pub const FN_CLAIM_CHECKPOINT_LEASE: &str = "sfs_claim_checkpoint_lease";
+/// `FCALL` name of the checkpoint publisher lease release.
+pub const FN_RELEASE_CHECKPOINT_LEASE: &str = "sfs_release_checkpoint_lease";
+/// `FCALL` name of the fenced checkpoint generation staging.
+pub const FN_BEGIN_CHECKPOINT: &str = "sfs_begin_checkpoint";
+/// `FCALL` name of one fenced 1 MiB checkpoint chunk upload.
+pub const FN_PUT_CHECKPOINT_CHUNK: &str = "sfs_put_checkpoint_chunk";
+/// `FCALL` name of the atomic checkpoint index switch.
+pub const FN_COMMIT_CHECKPOINT: &str = "sfs_commit_checkpoint";
+/// `FCALL` name of compatible checkpoint selection and reader pinning.
+pub const FN_PIN_CHECKPOINT: &str = "sfs_pin_checkpoint";
+/// `FCALL` name of the checkpoint reader pin release.
+pub const FN_UNPIN_CHECKPOINT: &str = "sfs_unpin_checkpoint";
+/// `FCALL` name of one bounded retired-checkpoint reclamation step.
+pub const FN_REAP_CHECKPOINT: &str = "sfs_reap_checkpoint";
 /// `FCALL` name of the atomic `{global}` volume identity reservation.
 pub const FN_RESERVE_VOLUME_IDENTITY: &str = "sfs_reserve_volume_identity";
 /// `FCALL` name of the atomic `{global}` volume identity release (init rollback).
@@ -388,15 +404,11 @@ pub struct LuaReleaseClientAck {
     pub final_slot_seq: u64,
 }
 
-/// Request for `sfs_prune_event_log` (8 KEYS).
+/// Request for `sfs_prune_event_log` (7 KEYS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaPruneRequest {
     /// Policy epoch the maintenance actor validated.
     pub maintenance_epoch: u64,
-    /// Janitor lock owner.
-    pub owner: String,
-    /// Janitor lock fencing token.
-    pub fencing_token: i64,
     /// Maximum batches to prune in this step (the script caps it at 64).
     pub max_batches: u32,
     /// Maintenance capabilities declared by the acting binary, checked atomically
@@ -592,27 +604,35 @@ pub struct LuaPruneReply {
     pub pruned_rows: i64,
     /// Event-log prune floor after this step.
     pub event_log_prune_floor: i64,
+    /// Safe target floor observed in the same atomic step: the published
+    /// baseline checkpoint version bounded by retained snapshot sources and cuts.
+    pub safe_target_floor: i64,
+    /// Cumulative pruned event rows on the volume after this step.
+    pub total_pruned_rows: i64,
+    /// Whether this step deleted batches and advanced the floor. `false` means
+    /// nothing was eligible and the script performed zero writes.
+    pub advanced: bool,
 }
 
 #[derive(Default)]
-struct ArgList(Vec<Vec<u8>>);
+pub(super) struct ArgList(Vec<Vec<u8>>);
 
 impl ArgList {
-    fn bytes(&mut self, value: &[u8]) -> &mut Self {
+    pub(super) fn bytes(&mut self, value: &[u8]) -> &mut Self {
         self.0.push(value.to_vec());
         self
     }
 
-    fn text(&mut self, value: &str) -> &mut Self {
+    pub(super) fn text(&mut self, value: &str) -> &mut Self {
         self.bytes(value.as_bytes())
     }
 
-    fn number(&mut self, value: impl std::fmt::Display) -> &mut Self {
+    pub(super) fn number(&mut self, value: impl std::fmt::Display) -> &mut Self {
         self.text(&value.to_string())
     }
 }
 
-fn fcall(function: &str, keys: &[&str], args: ArgList) -> Cmd {
+pub(super) fn fcall(function: &str, keys: &[&str], args: ArgList) -> Cmd {
     let mut cmd = redis::cmd("FCALL");
     cmd.arg(function).arg(keys.len());
     for key in keys {
@@ -624,7 +644,7 @@ fn fcall(function: &str, keys: &[&str], args: ArgList) -> Cmd {
     cmd
 }
 
-fn push_fence(args: &mut ArgList, fence: &PublicationFence) {
+pub(super) fn push_fence(args: &mut ArgList, fence: &PublicationFence) {
     args.number(fence.expected_format_version)
         .number(fence.write_requirement)
         .number(fence.policy_epoch)
@@ -868,13 +888,11 @@ pub fn update_s3_settings_cmd(keys: [&str; 7], request: &LuaS3UpdateRequest) -> 
     fcall(FN_UPDATE_S3_SETTINGS, &keys, args)
 }
 
-/// Builds `FCALL sfs_prune_event_log` (8 keys).
+/// Builds `FCALL sfs_prune_event_log` (7 keys).
 #[must_use]
-pub fn prune_event_log_cmd(keys: [&str; 8], request: &LuaPruneRequest) -> Cmd {
+pub fn prune_event_log_cmd(keys: [&str; 7], request: &LuaPruneRequest) -> Cmd {
     let mut args = ArgList::default();
     args.number(request.maintenance_epoch)
-        .text(&request.owner)
-        .number(request.fencing_token)
         .number(request.max_batches)
         .number(request.maintain_capabilities.len());
     for capability in &request.maintain_capabilities {
@@ -967,7 +985,7 @@ pub fn commit_layout_cmd(keys: [&str; 2], request: &LuaCommitLayoutRequest) -> C
 // Reply decoding
 // ---------------------------------------------------------------------------
 
-fn text_of(value: &Value) -> Option<String> {
+pub(super) fn text_of(value: &Value) -> Option<String> {
     match value {
         Value::BulkString(bytes) => String::from_utf8(bytes.clone()).ok(),
         Value::SimpleString(text) => Some(text.clone()),
@@ -975,7 +993,7 @@ fn text_of(value: &Value) -> Option<String> {
     }
 }
 
-fn int_of(value: &Value) -> Option<i64> {
+pub(super) fn int_of(value: &Value) -> Option<i64> {
     match value {
         Value::Int(number) => Some(*number),
         Value::BulkString(_) | Value::SimpleString(_) => text_of(value)?.parse().ok(),
@@ -983,11 +1001,11 @@ fn int_of(value: &Value) -> Option<i64> {
     }
 }
 
-fn uint_of(value: &Value) -> Option<u64> {
+pub(super) fn uint_of(value: &Value) -> Option<u64> {
     u64::try_from(int_of(value)?).ok()
 }
 
-fn malformed(operation: &'static str, detail: &str) -> SharedMetadataError {
+pub(super) fn malformed(operation: &'static str, detail: &str) -> SharedMetadataError {
     SharedMetadataError::Integrity {
         operation,
         detail: RedactedBackendMessage::new(detail),
@@ -995,7 +1013,7 @@ fn malformed(operation: &'static str, detail: &str) -> SharedMetadataError {
 }
 
 /// Splits `[tag, fields...]` and returns the tag and the remaining fields.
-fn split(
+pub(super) fn split(
     value: Value,
     operation: &'static str,
 ) -> Result<(String, Vec<Value>), SharedMetadataError> {
@@ -1011,7 +1029,7 @@ fn split(
     Ok((tag, items.collect()))
 }
 
-fn exact(
+pub(super) fn exact(
     fields: &[Value],
     count: usize,
     operation: &'static str,
@@ -1023,7 +1041,7 @@ fn exact(
     }
 }
 
-fn field_i64(
+pub(super) fn field_i64(
     fields: &[Value],
     index: usize,
     operation: &'static str,
@@ -1034,7 +1052,7 @@ fn field_i64(
         .ok_or_else(|| malformed(operation, "reply field is not an integer"))
 }
 
-fn field_u64(
+pub(super) fn field_u64(
     fields: &[Value],
     index: usize,
     operation: &'static str,
@@ -1045,7 +1063,7 @@ fn field_u64(
         .ok_or_else(|| malformed(operation, "reply field is not an unsigned integer"))
 }
 
-fn field_flag(
+pub(super) fn field_flag(
     fields: &[Value],
     index: usize,
     operation: &'static str,
@@ -1206,6 +1224,46 @@ fn mapped_refusal(
             },
         }),
         "COUNTER_OVERFLOW" => malformed(operation, &format!("counter overflow {}", text(0)?)),
+        "CHECKPOINT_LEASE_LOST" => SharedMetadataError::LeaseLost {
+            lease_kind: "checkpoint",
+            detail: RedactedBackendMessage::new("checkpoint lease expired or was superseded"),
+        },
+        "CHECKPOINT_STAGING_LOST" => SharedMetadataError::LeaseLost {
+            lease_kind: "checkpoint",
+            detail: RedactedBackendMessage::new(format!(
+                "checkpoint generation {} is no longer staged",
+                uint(0)?
+            )),
+        },
+        // Mirrors PostgreSQL: a superseded or equal version is a lost
+        // coordination race, not a conflict the caller can repair.
+        "CHECKPOINT_SUPERSEDED" => SharedMetadataError::LeaseLost {
+            lease_kind: "checkpoint",
+            detail: RedactedBackendMessage::new(format!(
+                "checkpoint version {} does not advance published version {}",
+                uint(1)?,
+                uint(0)?
+            )),
+        },
+        "CHECKPOINT_AHEAD_OF_HEAD" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!(
+                "checkpoint version {} is ahead of head {}",
+                uint(0)?,
+                uint(1)?
+            )),
+        },
+        "CHECKPOINT_INCOMPLETE" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!(
+                "checkpoint has {} of {} chunks staged",
+                uint(0)?,
+                uint(1)?
+            )),
+        },
+        "NEED_COMPATIBLE_CHECKPOINT" => SharedMetadataError::NeedCompatibleCheckpoint {
+            replay_floor: int(0)?,
+        },
         _ => return None,
     })
 }
@@ -1213,7 +1271,7 @@ fn mapped_refusal(
 /// Maps a `{"err", CODE, fields...}` refusal onto its typed error.
 ///
 /// Unknown or malformed refusals fail closed as [`SharedMetadataError::Integrity`].
-fn refusal(operation: &'static str, fields: &[Value]) -> SharedMetadataError {
+pub(super) fn refusal(operation: &'static str, fields: &[Value]) -> SharedMetadataError {
     let code = fields.first().and_then(text_of).unwrap_or_default();
     let args = fields.get(1..).unwrap_or(&[]);
     mapped_refusal(operation, &code, args)
@@ -1591,10 +1649,13 @@ pub fn decode_prune_reply(value: Value) -> Result<LuaPruneReply, SharedMetadataE
     let (tag, fields) = split(value, OP_PRUNE)?;
     match tag.as_str() {
         "ok" => {
-            exact(&fields, 2, OP_PRUNE)?;
+            exact(&fields, 5, OP_PRUNE)?;
             Ok(LuaPruneReply {
                 pruned_rows: field_i64(&fields, 0, OP_PRUNE)?,
                 event_log_prune_floor: field_i64(&fields, 1, OP_PRUNE)?,
+                safe_target_floor: field_i64(&fields, 2, OP_PRUNE)?,
+                total_pruned_rows: field_i64(&fields, 3, OP_PRUNE)?,
+                advanced: field_flag(&fields, 4, OP_PRUNE)?,
             })
         }
         "err" => Err(refusal(OP_PRUNE, &fields)),
@@ -1699,6 +1760,14 @@ mod tests {
             FN_ACTIVATE_VOLUME,
             FN_ABORT_VOLUME_INIT,
             FN_COMMIT_LAYOUT,
+            FN_CLAIM_CHECKPOINT_LEASE,
+            FN_RELEASE_CHECKPOINT_LEASE,
+            FN_BEGIN_CHECKPOINT,
+            FN_PUT_CHECKPOINT_CHUNK,
+            FN_COMMIT_CHECKPOINT,
+            FN_PIN_CHECKPOINT,
+            FN_UNPIN_CHECKPOINT,
+            FN_REAP_CHECKPOINT,
         ] {
             assert!(
                 STUDIOFS_META_V1_SOURCE.contains(&format!("function_name = '{name}'")),
@@ -2145,9 +2214,25 @@ mod tests {
             decode_advance_watermark_reply(array(vec![bulk("ok"), Value::Int(7)])).unwrap(),
             7
         );
-        let prune =
-            decode_prune_reply(array(vec![bulk("ok"), Value::Int(4), Value::Int(4)])).unwrap();
-        assert_eq!((prune.pruned_rows, prune.event_log_prune_floor), (4, 4));
+        let prune = decode_prune_reply(array(vec![
+            bulk("ok"),
+            Value::Int(4),
+            Value::Int(4),
+            Value::Int(9),
+            Value::Int(12),
+            Value::Int(1),
+        ]))
+        .unwrap();
+        assert_eq!(
+            (
+                prune.pruned_rows,
+                prune.event_log_prune_floor,
+                prune.safe_target_floor,
+                prune.total_pruned_rows,
+                prune.advanced
+            ),
+            (4, 4, 9, 12, true)
+        );
         let s3 = decode_update_s3_reply(array(vec![
             bulk("ok"),
             Value::Int(0),
@@ -2250,11 +2335,9 @@ mod tests {
         ));
         assert_eq!(release[2], "4");
         let prune = args_of(&prune_event_log_cmd(
-            ["k"; 8],
+            ["k"; 7],
             &LuaPruneRequest {
                 maintenance_epoch: 3,
-                owner: "o".to_owned(),
-                fencing_token: 9,
                 max_batches: 64,
                 maintain_capabilities: vec!["payload_gc_v2".to_owned()],
             },
@@ -2269,10 +2352,7 @@ mod tests {
                 "k",
                 "k",
                 "k",
-                "k",
                 "3",
-                "o",
-                "9",
                 "64",
                 "1",
                 "payload_gc_v2"

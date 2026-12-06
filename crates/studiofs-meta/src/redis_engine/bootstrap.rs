@@ -34,15 +34,15 @@ use super::keyspace::{
 };
 use super::lua_library::{
     LuaAbortVolumeInit, LuaAbortVolumeInitReply, LuaActivateVolume, LuaCommitLayoutRequest,
-    LuaCounterReservation, LuaLayoutComponentEntry, LuaPruneRequest, LuaRegisterSession,
-    LuaRenewSession, LuaReserveReply, LuaSessionReply, LuaStageVolumeInit, STUDIOFS_META_V1_SOURCE,
-    abort_volume_init_cmd, activate_volume_cmd, advance_watermark_cmd, close_session_cmd,
-    commit_layout_cmd, decode_abort_volume_init_reply, decode_activate_volume_reply,
-    decode_advance_watermark_reply, decode_close_session_reply, decode_commit_layout_reply,
-    decode_prune_reply, decode_register_session_reply, decode_release_volume_identity_reply,
-    decode_renew_session_reply, decode_reserve_reply, decode_reserve_volume_identity_reply,
-    decode_stage_volume_init_reply, prune_event_log_cmd, register_session_cmd,
-    release_volume_identity_cmd, renew_session_cmd, reserve_counter_cmd,
+    LuaCounterReservation, LuaLayoutComponentEntry, LuaPruneReply, LuaPruneRequest,
+    LuaRegisterSession, LuaRenewSession, LuaReserveReply, LuaSessionReply, LuaStageVolumeInit,
+    STUDIOFS_META_V1_SOURCE, abort_volume_init_cmd, activate_volume_cmd, advance_watermark_cmd,
+    close_session_cmd, commit_layout_cmd, decode_abort_volume_init_reply,
+    decode_activate_volume_reply, decode_advance_watermark_reply, decode_close_session_reply,
+    decode_commit_layout_reply, decode_prune_reply, decode_register_session_reply,
+    decode_release_volume_identity_reply, decode_renew_session_reply, decode_reserve_reply,
+    decode_reserve_volume_identity_reply, decode_stage_volume_init_reply, prune_event_log_cmd,
+    register_session_cmd, release_volume_identity_cmd, renew_session_cmd, reserve_counter_cmd,
     reserve_volume_identity_cmd, stage_volume_init_cmd, studiofs_meta_v1_checksum,
 };
 use super::publish::{AOF_CONFIRM_TTL, ensure_aof_barrier};
@@ -938,48 +938,45 @@ pub async fn advance_payload_upload_watermark(
     decode_advance_watermark_reply(reply)
 }
 
-/// Runs one bounded event-log prune step and returns `(pruned_rows, prune_floor)`.
+/// Runs one bounded event-log prune step.
 ///
-/// `sfs_prune_event_log` fences on the Janitor lock, policy epoch, and the
-/// `maintain` capability set required by `proto.requirements_json`. The script
-/// caps `max_batches` at 64.
+/// `sfs_prune_event_log` fences on the policy epoch and the `maintain`
+/// capability set required by `proto.requirements_json`, then deletes at most
+/// `min(max_batches, 64)` complete batches at or below the safe target: the
+/// published baseline checkpoint version bounded by retained snapshot sources
+/// and cuts. Deletion and the floor advance are one atomic script, so replay
+/// readers either see the batches or the advanced floor, never a hole.
 ///
 /// # Errors
 ///
-/// - [`SharedMetadataError::Storage`] when `max_batches` does not fit in `u32`.
-/// - [`SharedMetadataError::Integrity`] for a negative row count from the script.
+/// - [`SharedMetadataError::Storage`] when `max_batches` is zero or does not fit in `u32`.
 /// - Typed refusals (`MAINTENANCE_FENCED`, etc.) and transport errors.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pruning requires transport, keys, epoch, lock owner/token, batch cap, maintain capabilities, and call context"
-)]
 pub async fn prune_event_log_step(
     transport: &dyn RedisCommandTransport,
     keys: &VolumeKeys,
     maintenance_epoch: u64,
-    owner: &str,
-    fencing_token: i64,
     max_batches: usize,
     maintain_capabilities: &[String],
     ctx: &RemoteCallContext,
-) -> SharedMetadataResult<(usize, i64)> {
-    let max_batches =
-        u32::try_from(max_batches).map_err(|_| storage(OP_PRUNE, "max batches out of range"))?;
+) -> SharedMetadataResult<LuaPruneReply> {
+    let max_batches = u32::try_from(max_batches)
+        .ok()
+        .filter(|batches| *batches > 0)
+        .ok_or_else(|| storage(OP_PRUNE, "max batches out of range"))?;
     let cmd = prune_event_log_cmd(
         keys.prune_event_log_keys(),
         &LuaPruneRequest {
             maintenance_epoch,
-            owner: owner.to_owned(),
-            fencing_token,
             max_batches,
             maintain_capabilities: maintain_capabilities.to_vec(),
         },
     );
     let reply = execute_fcall(transport, &cmd, OP_PRUNE, ctx).await?;
     let pruned = decode_prune_reply(reply)?;
-    let rows = usize::try_from(pruned.pruned_rows)
-        .map_err(|_| integrity(OP_PRUNE, "pruned row count out of range"))?;
-    Ok((rows, pruned.event_log_prune_floor))
+    if pruned.pruned_rows < 0 || pruned.total_pruned_rows < pruned.pruned_rows {
+        return Err(integrity(OP_PRUNE, "pruned row count out of range"));
+    }
+    Ok(pruned)
 }
 
 /// Removes every static key of one volume with a single bounded `UNLINK`.
@@ -1962,7 +1959,14 @@ mod tests {
             Value::Array(vec![bulk("ok"), Value::Int(5)]),
             Value::Array(vec![bulk("ok"), Value::Int(3), Value::Int(4)]),
             Value::Array(vec![bulk("ok"), Value::Int(10)]),
-            Value::Array(vec![bulk("ok"), Value::Int(2), Value::Int(9)]),
+            Value::Array(vec![
+                bulk("ok"),
+                Value::Int(2),
+                Value::Int(9),
+                Value::Int(12),
+                Value::Int(5),
+                Value::Int(1),
+            ]),
         ]);
         assert_eq!(
             reserve_client_slot(&transport, &keys(), &ctx())
@@ -1992,10 +1996,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(watermark, 10);
-        let (rows, floor) =
-            prune_event_log_step(&transport, &keys(), 0, "janitor:1", 9, 64, &[], &ctx())
-                .await
-                .unwrap();
-        assert_eq!((rows, floor), (2, 9));
+        let pruned = prune_event_log_step(&transport, &keys(), 0, 64, &[], &ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                pruned.pruned_rows,
+                pruned.event_log_prune_floor,
+                pruned.safe_target_floor,
+                pruned.total_pruned_rows
+            ),
+            (2, 9, 12, 5)
+        );
     }
 }

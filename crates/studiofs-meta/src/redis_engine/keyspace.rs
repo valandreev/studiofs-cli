@@ -463,17 +463,106 @@ impl VolumeKeys {
 
     /// `KEYS` for pruning the event log below the checkpoint floor.
     #[must_use]
-    pub fn prune_event_log_keys(&self) -> [&str; 8] {
+    pub fn prune_event_log_keys(&self) -> [&str; 7] {
         [
             self.meta.as_str(),
             self.proto.as_str(),
-            self.gc_lock.as_str(),
             self.events.as_str(),
             self.events_idx.as_str(),
             self.snap_src_floor.as_str(),
             self.snap_cuts.as_str(),
             self.snap_reach_batches.as_str(),
         ]
+    }
+
+    /// `KEYS` for claiming or renewing the checkpoint publisher lease.
+    #[must_use]
+    pub fn claim_checkpoint_lease_keys(&self) -> [&str; 2] {
+        [self.meta.as_str(), self.chk_lease.as_str()]
+    }
+
+    /// `KEYS` for releasing the checkpoint publisher lease.
+    #[must_use]
+    pub fn release_checkpoint_lease_keys(&self) -> [&str; 1] {
+        [self.chk_lease.as_str()]
+    }
+
+    /// `KEYS` for staging a new checkpoint generation.
+    #[must_use]
+    pub fn begin_checkpoint_keys(&self) -> [&str; 7] {
+        [
+            self.meta.as_str(),
+            self.sess_data.as_str(),
+            self.chk_lease.as_str(),
+            self.chk_index.as_str(),
+            self.chk_staging.as_str(),
+            self.chk_parts.as_str(),
+            self.chk_reap.as_str(),
+        ]
+    }
+
+    /// `KEYS` (without the chunk key) for uploading one checkpoint chunk.
+    #[must_use]
+    pub fn put_checkpoint_chunk_keys(&self) -> [&str; 3] {
+        [
+            self.chk_lease.as_str(),
+            self.chk_staging.as_str(),
+            self.chk_parts.as_str(),
+        ]
+    }
+
+    /// `KEYS` for atomically publishing a fully staged checkpoint generation.
+    #[must_use]
+    pub fn commit_checkpoint_keys(&self) -> [&str; 9] {
+        [
+            self.meta.as_str(),
+            self.sess_data.as_str(),
+            self.chk_lease.as_str(),
+            self.chk_index.as_str(),
+            self.chk_active.as_str(),
+            self.chk_staging.as_str(),
+            self.chk_parts.as_str(),
+            self.chk_reap.as_str(),
+            self.format_info.as_str(),
+        ]
+    }
+
+    /// `KEYS` for selecting and pinning a compatible checkpoint generation.
+    #[must_use]
+    pub fn pin_checkpoint_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.chk_index.as_str(),
+            self.chk_readers.as_str(),
+            self.format_info.as_str(),
+        ]
+    }
+
+    /// `KEYS` for releasing a checkpoint reader pin.
+    #[must_use]
+    pub fn unpin_checkpoint_keys(&self) -> [&str; 1] {
+        [self.chk_readers.as_str()]
+    }
+
+    /// Leading `KEYS` (before the chunk keys) for reaping a retired generation.
+    #[must_use]
+    pub fn reap_checkpoint_keys(&self) -> [&str; 3] {
+        [
+            self.chk_active.as_str(),
+            self.chk_reap.as_str(),
+            self.chk_readers.as_str(),
+        ]
+    }
+
+    /// Dynamic `chk:blob:<gen>:<idx>` key of one immutable checkpoint chunk,
+    /// in the same `{v:<vol_id>}` hash slot as every other volume key.
+    #[must_use]
+    pub fn checkpoint_blob_key(&self, generation: u64, index: u64) -> String {
+        let base = self
+            .chk_staging
+            .strip_suffix("chk:staging")
+            .unwrap_or(self.chk_staging.as_str());
+        format!("{base}chk:blob:{generation}:{index}")
     }
 
     /// `KEYS` for fenced 2-phase volume initialization (`stage`, `activate`, `abort`).
@@ -890,7 +979,6 @@ mod tests {
             [
                 p("meta"),
                 p("proto"),
-                p("gc:lock"),
                 p("events"),
                 p("events:idx"),
                 p("snap:src_floor"),
@@ -919,9 +1007,26 @@ mod tests {
             .publish_event_batch_keys()
             .into_iter()
             .chain(keys.prune_event_log_keys())
+            .chain(keys.begin_checkpoint_keys())
+            .chain(keys.commit_checkpoint_keys())
+            .chain(keys.pin_checkpoint_keys())
+            .chain(keys.claim_checkpoint_lease_keys())
+            .chain(keys.reap_checkpoint_keys())
         {
             assert!(all.contains(&key), "{key} must be torn down");
         }
+    }
+
+    #[test]
+    fn checkpoint_blob_keys_share_the_volume_hash_tag() {
+        let keys = VolumeKeys::new(&prefix(), 42).unwrap();
+        let blob = keys.checkpoint_blob_key(7, 3);
+        assert!(blob.ends_with("{v:42}:chk:blob:7:3"), "{blob}");
+        assert_eq!(blob.matches('{').count(), 1);
+        assert_eq!(
+            blob.strip_suffix("chk:blob:7:3"),
+            keys.chk_staging.strip_suffix("chk:staging")
+        );
     }
 
     #[test]

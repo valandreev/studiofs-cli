@@ -283,14 +283,14 @@ Payload-data encryption-at-rest remains at the S3 boundary per
 
 | Key | Type | PG Equivalent | Fields / Value Encoding | Invariants & Notes |
 | --- | --- | --- | --- | --- |
-| `P:{v:<id>}:chk:lease` | `HASH` | `bootstrap_checkpoint_leases` | `owner`, `fencing_token` (monotonic u64), `expires_at_ms` (server `TIME` lease-expiry field, no key `EXPIRE`) | Single-flight checkpoint publisher exclusion (default lease 300 s). Renewing `chk:lease` also extends the owner's `chk:staging` score. |
-| `P:{v:<id>}:chk:index` | `HASH` | `serving_checkpoint_encodings` | `<fmt>:<schema>:<version> -> JSON {"format", "schema", "version", "generation", "total_bytes", "chunk_size", "chunk_count", "sha256_hex", "published_at_ms"}` | Baseline `4:1:<ver>` is the prune anchor; alternate encodings (e.g., `5:1:<ver>` `SFS-CHK`) coexist. |
-| `P:{v:<id>}:chk:active` | `HASH` | — | `<fmt>:<schema> -> "<newest_version_dec>"` | O(1) compatible checkpoint selection (`min_fmt..=max_fmt`, preferring newer encoding on tie). |
-| `P:{v:<id>}:chk:staging` | `ZSET` | — | Score: `expires_at_ms`; Member: `"<gen>:<chunk_count>"` | Tracks in-flight chunk uploads. Must still be present at `sfs_publish_checkpoint`. |
-| `P:{v:<id>}:chk:parts` | `HASH` | — | `"<gen>:<idx>" -> "<byte_len_dec>"` | Written atomically inside `sfs_put_checkpoint_chunk` alongside each `chk:blob:<gen>:<idx>` `SET` (idempotent per-index record, never an increment counter); `sfs_publish_checkpoint` verifies every index `0..chunk_count-1` is present without accessing undeclared `chk:blob:*` keys. |
-| `P:{v:<id>}:chk:readers` | `ZSET` | — | Score: `expires_at_ms` (server `TIME`); Member: `"<gen>:<reader_uuid>"` | Short server-`TIME` reader pin (default 60 s) preventing `chk:reap` from unlinking chunks mid-download. |
-| `P:{v:<id>}:chk:reap` | `ZSET` | — | Score: `retired_at_ms`; Member: `"<gen>:<chunk_count>"` | Durable reclamation queue populated atomically inside `sfs_prune_superseded_checkpoints` and staging reaper so a crash before `UNLINK` never leaks chunks. |
-| `P:{v:<id>}:chk:blob:<gen>:<idx>` | `STRING` | `metadata_state.snapshot` / `serving_checkpoint_encodings.snapshot` | Raw binary chunk (`0 <= idx < chunk_count`, `<= 1 MiB`) | Immutable once written; pipeline depth `<= 8` (`R8.4`). |
+| `P:{v:<id>}:chk:lease` | `HASH` | `bootstrap_checkpoint_leases` | `owner`, `fencing_token` (monotonic u64), `expires_at_ms` (server `TIME` lease-expiry field, no key `EXPIRE`) | Single-flight checkpoint publisher exclusion. A live renewal by the same owner keeps the token; a takeover after expiry, or the same owner after expiry, increments it. Release expires the lease only when `(owner, fencing_token)` match and is otherwise a no-op. |
+| `P:{v:<id>}:chk:index` | `HASH` | `metadata_state` baseline slot + `serving_checkpoint_encodings` | `<fmt>:<schema> -> JSON {"gen", "format", "schema", "version", "chunks", "len", "sha256", "total_event_bytes", "published_at_ms", "publication_generation"}` (numbers as decimal strings) | One published generation per encoding, replaced only by a strictly newer version. Baseline `4:1` is the prune anchor and is mirrored into `meta.checkpoint_*`. |
+| `P:{v:<id>}:chk:active` | `HASH` | — | `<gen> -> "<fmt>:<schema>"` | Generations referenced by `chk:index`; `sfs_reap_checkpoint` refuses to reclaim them. |
+| `P:{v:<id>}:chk:staging` | `HASH` | — | `<gen> -> JSON {"owner", "token", "format", "schema", "version", "total_event_bytes", "len", "chunks", "sha256", "started_at_ms"}` | At most one in-flight upload: `sfs_begin_checkpoint` retires every earlier staging entry (an orphan of a crashed or abandoned publisher) to `chk:reap` in the same script. |
+| `P:{v:<id>}:chk:parts` | `HASH` | — | `<gen> -> "<distinct_chunks_received>"` | Incremented by `sfs_put_checkpoint_chunk` only when the chunk key did not exist, so retries are idempotent; `sfs_commit_checkpoint` requires it to equal `chunks` without reading undeclared `chk:blob:*` keys. |
+| `P:{v:<id>}:chk:readers` | `ZSET` | — | Score: `expires_at_ms` (server `TIME`); Member: `"<gen>:<reader_uuid>"` | Reader pin (15 min) taken atomically with checkpoint selection; prevents `sfs_reap_checkpoint` from unlinking a generation mid-download. Expired pins are purged on the next pin. |
+| `P:{v:<id>}:chk:reap` | `HASH` | — | `<gen> -> "<chunk_count>:<next_idx>"` | Durable reclamation queue, populated atomically when a commit supersedes a generation or a begin retires an orphan, so a crash before `UNLINK` never leaks chunks. |
+| `P:{v:<id>}:chk:blob:<gen>:<idx>` | `STRING` | `metadata_state.snapshot` / `serving_checkpoint_encodings.snapshot` | Raw binary chunk (`0 <= idx < chunk_count`, exactly 1 MiB except the last) | Immutable once written; uploads keep `<= 8` chunks in flight (`R8.4`). At most 65,536 chunks (64 GiB) per generation. |
 
 #### G. Snapshot v2 catalog, O(batch) reachability, leases, and policies
 
@@ -526,78 +526,91 @@ session violates readiness).
 `meta.publication_epoch`, `meta.write_requirement`, and non-fatally
 `pcall(redis.call, 'PUBLISH', ch_meta, ...)`.
 
-### 4.4 `sfs_prune_event_log` (SFS-1016)
+### 4.4 `sfs_prune_event_log` (SFS-1016, SFS-1044)
 
-**Inputs:** `caller_maintenance_epoch`, `caller_maintenance_capabilities`,
-`owner`, `fencing_token`, `max_batches` (default `64`, capped at `64`).
+**Inputs:** `caller_maintenance_epoch`, `max_batches` (`>= 1`, capped at `64`),
+`caller_maintenance_capabilities`.
 
-**Declared `KEYS` (8):** `meta`, `proto`, `gc:lock`, `events`, `events:idx`,
+**Declared `KEYS` (7):** `meta`, `proto`, `events`, `events:idx`,
 `snap:src_floor`, `snap:cuts`, `snap:reach:batches`.
 
 **Phase 1 (SFS-1016 Maintenance Fence):** Check `meta.state == "active"`,
-`meta.publication_epoch == caller_maintenance_epoch`, caller capabilities
-cover `proto.requirements.maintain`, and `gc:lock` matches `(owner, fencing_token)`
-with `expires_at_ms > now_ms`. Compute:
-`safe_ceiling = min(meta.checkpoint_version, min(snap:src_floor), min(snap:cuts))`.
-If `safe_ceiling <= meta.event_log_prune_floor`, return `None`. Compute
+`meta.publication_epoch == caller_maintenance_epoch`, and that the caller's
+capabilities cover `proto.requirements.maintain`. No publication session and no
+`gc:lock` are required: like the PostgreSQL port, the request carries only the
+maintenance fence, and the single atomic script replaces PostgreSQL's advisory
+prune exclusion. Compute
+`safe_ceiling = min(published_baseline_checkpoint_version, min(snap:src_floor), min(snap:cuts))`,
+where an unpublished baseline contributes `0`. If
+`safe_ceiling <= meta.event_log_prune_floor`, return
+`{"ok", 0, floor, safe_ceiling, total_rows, 0}` with zero writes (the port
+maps this to `None`). Otherwise
 `new_floor = min(safe_ceiling, cur_floor + min(max_batches, 64))`.
 
 **Phase 2:** `pruned = XTRIM events MINID <new_floor + 1>-0`, delete pruned
 version fields `HDEL events:idx <cur_floor + 1> ... <new_floor>` (`<= 64`
-fields), update `meta.event_log_prune_floor = new_floor`,
-`HINCRBY meta event_log_pruned_rows pruned`, and remove `<= 64`
-`snap:reach:batches` entries via
-`ZRANGEBYSCORE snap:reach:batches -inf <new_floor> LIMIT 0 64` + `ZREM`.
+fields), remove `<= 64` `snap:reach:batches` entries at or below
+`new_floor`, set `meta.event_log_prune_floor = new_floor` and
+`meta.event_log_pruned_rows += pruned`, and return
+`{"ok", pruned, new_floor, safe_ceiling, total_rows, 1}`. Because deletion and
+the floor advance are one script, a replay reader that observes a missing
+batch re-reads the floor and returns `RebootstrapRequired`, never a hole.
 
-### 4.5 Two-phase chunked checkpoint protocol (`sfs_publish_checkpoint`)
+### 4.5 Chunked checkpoint protocol (SFS-1044)
 
-1. **Lease & staging (`sfs_claim_checkpoint_lease`, `sfs_begin_checkpoint_staging`):**
-   - `KEYS` (5): `meta`, `chk:lease`, `chk:staging`, `chk:parts`, `chk:active`.
-   - Verifies `meta.state == "active"`, acquires/renews `chk:lease` (incrementing
-     `fencing_token` on takeover), allocates `gen = HINCRBY meta checkpoint_generation 1`,
-     sets `meta.checkpoint_publication_state = "pending"` if no baseline checkpoint
-     is published yet, and adds `<gen>:<chunk_count>` to `chk:staging` with
-     score `now_ms + lease_ms`.
-   - Renewing `chk:lease` also refreshes the owner's `chk:staging` score so
-     the staging reaper cannot reclaim an active upload.
-2. **Fenced chunk upload (`sfs_put_checkpoint_chunk`):**
-   - `KEYS` (5): `meta`, `chk:lease`, `chk:staging`, `chk:parts`,
-     `chk:blob:<gen>:<idx>`.
-   - Pipelined at depth `<= 8` (`<= 1 MiB` per chunk). Atomically verifies
-     `meta.state == "active"`, live `chk:lease` `(owner, fencing_token, expires_at_ms > now_ms)`,
-     `ZSCORE chk:staging <gen>:<chunk_count>` is present, and
-     `0 <= idx < chunk_count`; then executes `SET chk:blob:<gen>:<idx> <bytes>`
-     and idempotently records `HSET chk:parts <gen>:<idx> <byte_len>`. No
-     chunk can be written after `destroy` or staging reap, and retries are
-     idempotent.
-3. **Atomic manifest switch (`sfs_publish_checkpoint` + `WAITAOF 1 0`):**
-   - `KEYS` (8): `meta`, `proto`, `sess:data`, `chk:lease`, `chk:index`,
-     `chk:active`, `chk:staging`, `chk:parts`. *(Zero undeclared `chk:blob:*`
-     keys accessed inside Lua.)*
-   - **Phase 1:** Check `meta.state == "active"`, SFS-1014 publication fence,
-     live `chk:lease` (`owner`, `fencing_token`, `expires_at_ms > now_ms`),
-     `ZSCORE chk:staging <gen>:<chunk_count>` is non-nil (proving staging was
-     not reaped), every chunk index `0..chunk_count-1` exists in `chk:parts`
-     with summed lengths `== total_bytes`, `checkpoint_version <= meta.version`,
-     and `checkpoint_version > current_active` for `<fmt>:<schema>`.
-   - **Phase 2:** Write manifest to `chk:index`, update `chk:active`, remove
-     `<gen>:<chunk_count>` from `chk:staging`, and delete `<gen>:0..chunk_count-1`
-     from `chk:parts`. If `(fmt, schema) == (4, 1)`, update
-     `meta.checkpoint_version`, `meta.checkpoint_sha256`,
-     `meta.checkpoint_total_event_bytes`, and
-     `meta.checkpoint_publication_state = "published"`.
-4. **Reader pin & safe chunk reclamation (`sfs_prune_superseded_checkpoints`, `sfs_reap_staging`):**
-   - Readers register a server-`TIME` pin in `chk:readers` (`<gen>:<reader_uuid>`)
-     before downloading chunks and remove it when done; on any missing chunk
-     after lease expiry, the reader re-reads `chk:active`/`chk:index` and
-     retries (up to `MAX_ALTERNATIVE_CHECKPOINT_RETRIES = 8`).
-   - `sfs_prune_superseded_checkpoints` (SFS-1016 maintenance-fenced) preserves
-     the active baseline `4:1` anchor AND the newest `chk:active` for every
-     alternate `(fmt, schema)`, removes older `chk:index` entries, and
-     **atomically moves** their `<gen>:<chunk_count>` into `chk:reap`.
-   - The background reaper checks `chk:readers` for live pins on `<gen>`,
-     `UNLINK`s `<= 64` chunk keys per step, and removes `<gen>:<chunk_count>`
-     from `chk:reap` only after all chunks are unlinked.
+Every function below is an `FCALL` pipelined with `WAITAOF 1 0`.
+
+1. **Lease (`sfs_claim_checkpoint_lease`, 2 KEYS `meta`, `chk:lease`;
+   `sfs_release_checkpoint_lease`, 1 KEY `chk:lease`):** server-`TIME` lease as
+   described in §3.2 F. A live lease of another owner returns `{"busy"}` (the
+   port maps it to `None`).
+2. **Staging (`sfs_begin_checkpoint`, 7 KEYS `meta`, `sess:data`, `chk:lease`,
+   `chk:index`, `chk:staging`, `chk:parts`, `chk:reap`):** verifies the
+   SFS-1014 publication fence, the live checkpoint lease,
+   `checkpoint_version <= meta.version`, a strictly newer version than the
+   published entry for `<fmt>:<schema>` (else `CHECKPOINT_SUPERSEDED`, mapped
+   to `LeaseLost` as in PostgreSQL), and
+   `chunks == ceil(len / 1 MiB) <= 65,536`. Allocates
+   `gen = meta.checkpoint_gen_seq + 1`, retires every earlier staging entry to
+   `chk:reap`, and records the new staging document.
+3. **Chunk upload (`sfs_put_checkpoint_chunk`, 4 KEYS `chk:lease`,
+   `chk:staging`, `chk:parts`, `chk:blob:<gen>:<idx>`):** verifies the live
+   lease, that the staging entry still exists for the same lease, the exact
+   chunk key name, and the exact chunk length; then `SET`s the chunk and bumps
+   `chk:parts[gen]` only for a new key. Retries are idempotent. A chunk can
+   never be written for a retired or committed generation.
+4. **Atomic switch (`sfs_commit_checkpoint`, 9 KEYS `meta`, `sess:data`,
+   `chk:lease`, `chk:index`, `chk:active`, `chk:staging`, `chk:parts`,
+   `chk:reap`, `format_info`):** re-verifies the publication fence and lease,
+   that every chunk was received, and the version rules; then writes the
+   `chk:index` manifest, moves the superseded generation of the same encoding
+   from `chk:active` to `chk:reap`, clears staging, and for `4:1` updates
+   `meta.checkpoint_version`, `checkpoint_generation`
+   (`publication_generation`), `checkpoint_publication_state = "published"`,
+   `checkpoint_sha256`, `checkpoint_total_event_bytes`, and
+   `checkpoint_published_at_ms`. An unknown commit outcome is resolved by
+   reading `chk:index[<fmt>:<schema>]` and comparing its `gen`.
+5. **Selection and reader pin (`sfs_pin_checkpoint`, 4 KEYS `meta`,
+   `chk:index`, `chk:readers`, `format_info`):** in one script, observes head,
+   prune floor, and the index; selects the newest alternate encoding whose
+   format and schema are in the caller's range, whose version is in
+   `[prune_floor, head]` and not older than the published baseline, and which
+   is not excluded, ranking by `(version, format, schema)`; falls back to the
+   published baseline; returns `NEED_COMPATIBLE_CHECKPOINT <floor>` when no
+   published checkpoint covers the floor. More than eight exclusions select the
+   baseline only. Pins `<gen>:<reader>` and returns the descriptor with the
+   `FormatInfo` bytes. The client then `GET`s each chunk (one 1 MiB reply at a
+   time), unpins with `sfs_unpin_checkpoint` (1 KEY `chk:readers`), and re-pins
+   at most three times if a chunk is unexpectedly missing. Digest and payload
+   validation stay in `BootstrapCheckpointDescriptor::validate_and_decode`.
+6. **Reclamation (`sfs_reap_checkpoint`, 3 + n KEYS `chk:active`, `chk:reap`,
+   `chk:readers`, `chk:blob:<gen>:<start..start+n-1>`, `1 <= n <= 64`):**
+   refuses active generations, returns `{"pinned"}` while any live pin names
+   the generation, verifies the exact key names and the resume cursor, then
+   `UNLINK`s the chunks and advances or removes the `chk:reap` entry. The
+   publisher runs a bounded reclamation pass (`<= 8` steps) after every
+   successful commit; `RedisEventLogAdapter::reap_retired_checkpoints` exposes
+   the same bounded pass for maintenance.
 
 ### 4.6 Complete port-to-function mapping and fencing contracts
 
@@ -606,13 +619,14 @@ Every port method in `crates/studiofs-meta/src/shared_metadata/ports.rs`,
 
 | Trait & Method(s) | Execution / Lua function | Declared `KEYS` & Fencing Contract |
 | --- | --- | --- |
-| `SharedVolumeBootstrapPort::resolve_volume`, `read_volume_protocol`, `read_compatible_checkpoint`, `inspect_cutover_dry_run` | Read-only commands (`HGETALL`/`HMGET` on `meta`, `format_info`, `proto`, `chk:active`, `chk:index`, `sess:exp`) | Read-only; verifies `meta.state == "active"` and `P:{global}:layout`. |
+| `SharedVolumeBootstrapPort::resolve_volume`, `read_volume_protocol`, `inspect_cutover_dry_run` | Read-only commands (`HGETALL`/`HMGET` on `meta`, `format_info`, `proto`, `sess:exp`) | Read-only; verifies `meta.state == "active"` and `P:{global}:layout`. |
+| `SharedVolumeBootstrapPort::read_compatible_checkpoint` (currently `RedisEventLogAdapter::read_compatible_checkpoint`) | `sfs_pin_checkpoint`, chunk `GET`s, `sfs_unpin_checkpoint` (§4.5) | Selection, head, and prune floor observed in one script; the pinned generation cannot be reclaimed mid-download. |
 | `SharedVolumeBootstrapPort::execute_feature_cutover` | `sfs_execute_feature_cutover` (§4.3) | 7 fixed keys; `state == "active"`, `expected_epoch` CAS, drained maintenance leases. |
 | `SharedEventLogPort::validate_publication_session` | `sfs_validate_publication_session` (read-only Lua) | 3 keys (`meta`, `proto`, `sess:data`); runs SFS-1014 checks #1–#5. |
 | `SharedEventLogPort::publish_event_batch` | `sfs_publish_event_batch` (§4.2) | 19 fixed keys; full SFS-1014 fence + prune-proof `client:ack` + `WAITAOF 1 0`. |
 | `SharedEventLogPort::read_head_state`, `read_event_page` | `HGETALL meta` + `HMGET events:idx` page planner + bounded `XRANGE` (§5.1) | Read-only; bounds total RESP wire size (`<= 8 MiB`) and event count (`<= 4,096`) before payload read; returns `RebootstrapRequired` if `after < event_log_prune_floor`, or `ReplayGap` on missing version above floor. |
-| `SharedCheckpointPort::claim_checkpoint_lease`, `release_checkpoint_lease`, `publish_checkpoint` | `sfs_claim_checkpoint_lease`, `sfs_release_checkpoint_lease`, `sfs_begin_checkpoint_staging`, `sfs_put_checkpoint_chunk`, `sfs_publish_checkpoint` (§4.5) | `state == "active"`, server `TIME` lease; takeover increments `fencing_token`; release checks `(owner, fencing_token)`. |
-| `SharedCheckpointPort::prune_event_log` | `sfs_prune_event_log` (§4.4) | 8 keys; SFS-1016 maintenance fence + `gc:lock` + `min(chk, src_floor, cuts)` + `HDEL events:idx`. |
+| `SharedCheckpointPort::claim_checkpoint_lease`, `release_checkpoint_lease`, `publish_checkpoint` | `sfs_claim_checkpoint_lease`, `sfs_release_checkpoint_lease`, `sfs_begin_checkpoint`, `sfs_put_checkpoint_chunk`, `sfs_commit_checkpoint`, `sfs_reap_checkpoint` (§4.5) | `state == "active"`, server `TIME` lease; takeover increments `fencing_token`; release checks `(owner, fencing_token)`; begin and commit re-verify the SFS-1014 publication fence. |
+| `SharedCheckpointPort::prune_event_log` | `sfs_prune_event_log` (§4.4) | 7 keys; SFS-1016 maintenance fence + `min(published baseline, src_floor, cuts)` + `HDEL events:idx`. |
 | `SharedSessionPort::register_session`, `renew_session`, `close_session`, `list_sessions`, `prune_expired_sessions` (+ `client:ack` release/retire) | `sfs_register_session`, `sfs_renew_session`, `sfs_close_session`, `HGETALL sess:data`, `sfs_prune_expired_sessions`, `sfs_release_client_ack`, `sfs_retire_client_slot` | 4 keys (`meta`, `sess:data`, `sess:exp`, `client:ack`); `state == "active"`; `renew` fails closed if expired or `(owner, fencing_token)` mismatches; `close` increments token & marks inactive; `prune_expired_sessions` deletes `<= 128` inactive sessions past 86,400 s; session expiry/pruning never touches `client:ack`; `sfs_release_client_ack` (SFS-1014 #4 live-session fence for the caller's own slot, plus caller-supplied `final_slot_seq == last_acked_slot_seq`) `HDEL`s one field, after which the client discards its persisted slot and reserves a fresh one; `sfs_retire_client_slot` (SFS-1016 maintenance fence, explicit operator action) `HDEL`s the field; absence is itself the fail-closed marker. |
 | `SharedFileLockPort::read_file_lock`, `acquire_file_lock`, `renew_file_lock`, `release_file_lock` (+ expired lock pruner) | `sfs_read_file_lock`, `sfs_acquire_file_lock`, `sfs_renew_file_lock`, `sfs_release_file_lock`, `sfs_prune_expired_locks` | 3 keys (`meta`, `locks`, `locks:exp`); `state == "active"`; server `TIME` expiry; `renew` requires `(owner, expected_generation)`; `release` requires `owner` (`NotHeld` if absent); non-fatal `PUBLISH ch:lock`. |
 | `SharedChangeNotificationPort::subscribe`, `SharedChangeSubscription::next_notification` | Dedicated connection `SUBSCRIBE ch:meta` / `ch:lock` (§5.2) | Ephemeral only; emits `Reconnected` on every connect/reconnect. |
@@ -711,7 +725,8 @@ version range before reading any stream payload**:
 | `OOM` refusal before `FCALL` starts | Unchanged (`noeviction` refuses write; `R8.4`) | Surface retryable/storage-full error; do not advance local cursor. | Zero data loss or silent eviction. |
 | `FCALL` succeeded, `WAITAOF 1 0` returns `[0, 0]` or times out | Write is in server RAM, **not** proven on disk (`R4.10`); may be lost if server restarts before fsync | Publisher treats outcome as **unknown** (never locally acknowledges as durable). **If the same connection stays open:** re-probe `WAITAOF 1 0` on that same connection until `[1, 0]`. **If the connection dropped / reconnected:** NEVER run `sfs_touch_aof_barrier` + `WAITAOF` alone, and NEVER rely on absence from a possibly pruned `events` stream as proof the batch was not applied. Instead, check the **prune-proof** `P:{v:<id>}:client:ack[<client_slot>]` record (or retry `sfs_publish_event_batch` with the exact same `bid = <client_slot>:<slot_seq>` and any `retained_publication_digest`): **(a) `last_acked_slot_seq >= target_slot_seq` (`duplicate`):** the batch WAS committed (even if `events` was already pruned past it) -> run `sfs_renew_session`/`sfs_touch_aof_barrier` + `WAITAOF 1 0` on that same connection before advancing local state (or rebootstrap if `local_cursor < event_log_prune_floor`, without republishing); **(b) `last_acked_slot_seq == target_slot_seq - 1`:** server definitely did NOT commit it -> republish idempotently with the same `bid` + `WAITAOF 1 0`; **(c) proof missing or ambiguous:** fail closed and **never auto-republish**; **(d) `client:ack[<client_slot>]` absent (operator retired the slot while the client held an unknown-outcome batch):** slot-retired recovery — move every unresolved batch of that slot into a local recovery quarantine in `redb` (local namespace state and payload stay intact and readable; nothing is deleted), rebootstrap from the current checkpoint, reserve a fresh `client_slot`, and surface the quarantined batches as an operator-visible degraded status; they are re-applied only by an explicit operator decision, never automatically. *(Peers may transiently read an un-fsynced in-RAM batch; on crash before fsync, peers detect head regression and rebootstrap.)* | Survives event-log pruning; never republishes a committed batch and never confirms a batch lost on restart. |
 | Disconnect after `WAITAOF` committed, before client reads reply | Committed and fsynced on disk | Same prune-proof post-reconnect reconciliation via `client:ack[<client_slot>]` / `receipts`: if `last_acked_slot_seq >= target_slot_seq` (`duplicate`), confirm with `sfs_renew_session`/`sfs_touch_aof_barrier` + `WAITAOF 1 0` on that same connection before advancing cursor (rebootstrap without republishing if pruned past cursor); republish ONLY when `last_acked_slot_seq == target_slot_seq - 1`; fail closed if proof is unavailable. | Zero duplicate batches (even across event-log pruning), zero skipped versions, zero false confirmations. |
-| Publisher crashes mid-checkpoint chunk upload | Partial `chk:blob:<gen>:*` keys exist; `chk:index` and `chk:active` unchanged | After `chk:staging` score expires, staging reaper atomically moves `<gen>:<chunk_count>` to `chk:reap`, then unlinks `<= 64` chunks/step. | Readers never see an incomplete checkpoint; zero chunk leaks. |
+| Publisher crashes mid-checkpoint chunk upload | Partial `chk:blob:<gen>:*` keys exist; `chk:index`, `chk:active`, and `meta.checkpoint_*` unchanged | The next `sfs_begin_checkpoint` (by any lease holder) atomically moves the orphaned `<gen>` from `chk:staging` to `chk:reap`; the post-commit reclamation pass then unlinks `<= 64` chunks/step. | Readers never see an incomplete checkpoint; orphaned chunks are retired by the next publication and never leak. |
+| Disconnect after `sfs_commit_checkpoint` was sent | Commit either applied atomically or not at all | Read `chk:index[<fmt>:<schema>]`: if its `gen` equals the staged generation, the publication succeeded; otherwise return the transport error and let the next publication retire the staged generation. | No double publication; no torn manifest. |
 
 ### 6.2 Bounded garbage collection summary
 
@@ -719,8 +734,8 @@ Every growing key family has a bounded pruner (no `KEYS *`, no full scans):
 
 | Resource | Index | Bound per step | Guard |
 | --- | --- | --- | --- |
-| Event log batches & size index | `events` (`STREAM`), `events:idx` (`HASH`) | `<= 64` batches (`XTRIM MINID` + `HDEL`) | SFS-1016 maintenance fence + `min(chk, src_floor, cuts)` |
-| Superseded & staging checkpoint chunks | `chk:reap` (`ZSET`) | `<= 64` chunk keys per `UNLINK` | SFS-1016 fence (superseded) / expired staging score + zero live `chk:readers` pin |
+| Event log batches & size index | `events` (`STREAM`), `events:idx` (`HASH`) | `<= 64` batches (`XTRIM MINID` + `HDEL`) | SFS-1016 maintenance fence + `min(published baseline, src_floor, cuts)` |
+| Superseded & orphaned checkpoint chunks | `chk:reap` (`HASH`) | `<= 64` chunk keys per `UNLINK` | Generation absent from `chk:active` + zero live `chk:readers` pin |
 | Expired inactive sessions | `sess:exp` (`ZSET`) | `<= 128` sessions (`PRUNE_INACTIVE_BATCH_LIMIT`) | `score + 86_400_000 < server_now_ms` |
 | Client-slot acks | `client:ack` (`HASH`) | 1 field per explicit call (no time-based pruner) | Owner `sfs_release_client_ack` with confirmed `final_slot_seq`, or operator `sfs_retire_client_slot` (`HDEL`, SFS-1016 fence); retired slots leave no field. Never reclaimed by session expiry. |
 | Expired file locks | `locks:exp` (`ZSET`) | `<= 128` locks | `score < server_now_ms` |

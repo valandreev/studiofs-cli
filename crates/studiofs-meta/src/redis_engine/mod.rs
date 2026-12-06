@@ -11,6 +11,8 @@
 
 /// Deployment layout validation, explicit installation, sessions, and counters.
 pub mod bootstrap;
+/// Chunked lease-fenced serving checkpoints, reader pins, reaping, and pruning (SFS-1044).
+pub mod checkpoint;
 /// Thread-safe performance and size diagnostics recorder.
 pub mod diagnostics;
 /// Versioned `{global}` and `{v:<vol_id>}` keyspace and layout validator.
@@ -32,6 +34,7 @@ pub mod transport;
 /// Exact RESP2/RESP3 wire-size arithmetic and protocol size ceilings.
 pub mod wire_bytes;
 
+pub use checkpoint::CheckpointReapSummary;
 pub use diagnostics::{
     RedisDiagnosticsRecorder, RedisDiagnosticsSnapshot, RedisPublishMetrics, RedisReplayPageMetrics,
 };
