@@ -1334,16 +1334,44 @@ cargo test -p studiofs --test architecture_vocabulary_test
 
 ### SFS-1042 Redis-compatible transport live tests
 
-These tests need real servers and are `#[ignore]`. Each test skips with a
+These tests need a real server and are `#[ignore]`. Each test skips with a
 note when its variable is unset. The workspace `.env` is loaded first. URLs
 and passwords are never printed.
 
-```bash
+#### Local test server (Docker, plain + TLS)
+
+Requirements: Docker, PowerShell 7, and `openssl`. If `openssl` is not on
+`PATH`, the script uses the copy that ships with Git for Windows.
+
+```powershell
+pwsh tools/redis-test/start-redis-test-server.ps1   # start or recreate the server, write .env
 cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ignored
+pwsh tools/redis-test/start-redis-test-server.ps1 -Stop   # remove the container
 ```
 
+The script does the following:
+
+- It writes a private test CA, a server certificate for
+  `localhost`/`127.0.0.1`, a random ACL password and `redis.conf` to
+  `target/redis-test/`. Every run regenerates them.
+- It starts `studiofs-test-redis` from the same pinned `redis:8.0.3` image as
+  the SFS-1040 harness. The server listens on `127.0.0.1:6379` (plain) and
+  `localhost:6380` (TLS), and `-PlainPort` / `-TlsPort` change the ports.
+  The config satisfies admission: `appendonly yes`, `appendfsync always`,
+  `no-appendfsync-on-rewrite no`, `maxmemory-policy noeviction`, and an ACL
+  user with the `default` user disabled.
+- It waits until both endpoints answer `PING`. Then it sets
+  `STUDIOFS_TEST_REDIS_URL` and `STUDIOFS_TEST_REDIS_TLS_URL` in `.env`. The
+  TLS URL carries `tls_ca_file`. Other `.env` lines are kept.
+
+TLS is fully validated, as in production, so the URL host must match the
+certificate SAN (`localhost` or `127.0.0.1`). There is no option to skip
+certificate checks.
+
+#### Variables and server requirements
+
 - `STUDIOFS_TEST_REDIS_URL`: Redis 8.0.3 or later (`redis://` or
-  `rediss://`), for example a Redis Cloud database.
+  `rediss://`).
 - `STUDIOFS_TEST_REDIS_TLS_URL` (optional): the same database over
   `rediss://...?tls_ca_file=<pem>`.
 

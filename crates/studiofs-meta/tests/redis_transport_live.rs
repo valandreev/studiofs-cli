@@ -32,6 +32,10 @@ const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// dedicated test database.
 static RESET: tokio::sync::OnceCell<Result<(), String>> = tokio::sync::OnceCell::const_new();
 
+/// The eviction test changes server-wide config: it holds this exclusively,
+/// every other test shares it.
+static SERVER_CONFIG: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 fn load_env() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -148,6 +152,7 @@ async fn connect_admits_redis() {
         return;
     };
     reset_once().await;
+    let _config = SERVER_CONFIG.read().await;
     each(servers, check_connects).await;
 }
 
@@ -158,6 +163,7 @@ async fn tls_variant_connects() {
         return;
     };
     reset_once().await;
+    let _config = SERVER_CONFIG.read().await;
     each(servers, check_connects).await;
 }
 
@@ -181,6 +187,7 @@ async fn wrong_password_is_authentication_error_without_secret() {
         return;
     };
     reset_once().await;
+    let _config = SERVER_CONFIG.read().await;
     let (label, url) = &servers[0];
     let mut parsed = url::Url::parse(url).expect("configured Redis URL must parse");
     let real = match parsed.password() {
@@ -225,6 +232,7 @@ async fn durable_write_waitaof() {
         return;
     };
     reset_once().await;
+    let _config = SERVER_CONFIG.read().await;
     each(servers, durable_write_once).await;
 }
 
@@ -257,6 +265,7 @@ async fn reconnect_after_connection_killed() {
         return;
     };
     reset_once().await;
+    let _config = SERVER_CONFIG.read().await;
     each(servers, reconnect_once).await;
 }
 
@@ -313,6 +322,7 @@ async fn unsafe_eviction_policy_revokes_read_write() {
         return;
     };
     reset_once().await;
+    let _config = SERVER_CONFIG.write().await;
     each(servers, eviction_once).await;
 }
 
@@ -397,6 +407,7 @@ async fn subscriber_receives_and_detects_disconnect() {
         return;
     };
     reset_once().await;
+    let _config = SERVER_CONFIG.read().await;
     each(servers, subscriber_once).await;
 }
 
