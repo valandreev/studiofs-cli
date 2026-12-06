@@ -26,6 +26,7 @@ import importlib
 import json
 import os
 import pkgutil
+import re
 import socket
 import subprocess
 import sys
@@ -339,21 +340,21 @@ OWNER_LABEL = "sfs1040.run"
 def _owner_alive(labels: dict[str, str]) -> bool:
     """Whether the harness process that created a resource may still be running.
 
-    Answers True whenever liveness cannot be checked safely, so cleanup errs on
-    the side of keeping resources. On Windows ``os.kill(pid, 0)`` terminates the
+    Answers True whenever liveness cannot be established safely, so cleanup errs
+    on the side of keeping resources: Windows, a foreign host, and resources
+    from older harness revisions without owner labels are all kept until
+    ``cleanup --force``. On Windows ``os.kill(pid, 0)`` terminates the
     process instead of probing it, so no probe is made there at all.
     """
-    host = labels.get("sfs1040.host")
-    if host is not None and host != socket.gethostname():
-        return True  # another host's run: never judge it from here
-    if host is None and "sfs1040.pid" not in labels:
-        return False  # created by an older harness that recorded no owner at all
     if os.name != "posix":
-        return True
+        return True  # no safe liveness probe here
+    host = labels.get("sfs1040.host")
+    if host is None or host != socket.gethostname():
+        return True  # unknown or foreign owner: staleness cannot be established
     try:
         pid = int(labels["sfs1040.pid"])
     except (KeyError, ValueError):
-        return False  # labelled by an older harness that recorded no owner PID
+        return True  # no usable owner PID: keep it; --force is the explicit way out
     try:
         os.kill(pid, 0)  # POSIX: signal 0 only checks existence and permission
     except ProcessLookupError:
@@ -367,6 +368,16 @@ def _parse_labels(raw: str) -> dict[str, str]:
     return dict(kv.split("=", 1) for kv in raw.split(",") if "=" in kv)
 
 
+# Volume names produced by harness revisions that did not label volumes:
+# sfs1040-<server>-<profile>-<8 hex>-data. Matching is exact and opt-in.
+LEGACY_VOLUME_RE = re.compile(r"^sfs1040-(kvrocks|redis|valkey)-[a-z0-9-]+-[0-9a-f]{8}-data$")
+
+
+def legacy_volumes(names: list[str]) -> list[str]:
+    """Unlabelled volumes left by older harness revisions, by exact name pattern."""
+    return [n for n in names if LEGACY_VOLUME_RE.match(n)]
+
+
 def select_stale(entries: list[tuple[str, dict[str, str]]], force: bool) -> tuple[list[str], int]:
     """Split labelled resources into removal targets and a count of kept ones.
 
@@ -378,7 +389,7 @@ def select_stale(entries: list[tuple[str, dict[str, str]]], force: bool) -> tupl
     return targets, len(entries) - len(targets)
 
 
-def cleanup_stale(force: bool = False) -> int:
+def cleanup_stale(force: bool = False, legacy: bool = False) -> int:
     """Remove leftover harness containers and volumes.
 
     Only resources carrying the ``sfs1040.run`` label, which this harness sets on
@@ -426,6 +437,22 @@ def cleanup_stale(force: bool = False) -> int:
     if vol_targets:
         res = _docker("volume", "rm", *vol_targets, check=False)
         failures += res.returncode != 0
+    if legacy:
+        # Older revisions created volumes implicitly with `docker run -v`, without
+        # labels, and `docker rm -v` keeps named volumes. Remove them only on
+        # request, only when unattached, and only on an exact name match.
+        unlabelled = _docker("volume", "ls", "--filter", "dangling=true", "--format", "{{.Name}}\t{{.Labels}}",
+                             check=False)
+        if unlabelled.returncode != 0:
+            print(f"docker volume ls failed: {unlabelled.stderr.strip()[:300]}", file=sys.stderr)
+            return 1
+        candidates = [name for name, raw in (line.split("\t", 1) for line in unlabelled.stdout.splitlines())
+                      if OWNER_LABEL not in _parse_labels(raw)]
+        old = legacy_volumes(candidates)
+        if old:
+            res = _docker("volume", "rm", *old, check=False)
+            failures += res.returncode != 0
+            print(f"removed {len(old)} unlabelled legacy harness volume(s)")
     if kept or vols_kept:
         print(f"keeping {kept} container(s) and {vols_kept} volume(s) whose owner may still be running; "
               "use --force to remove them")
@@ -441,6 +468,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--out", default="")
     sub.add_parser("list")
     clean = sub.add_parser("cleanup")
+    clean.add_argument("--legacy", action="store_true",
+                       help="also remove unattached, unlabelled volumes left by older harness revisions "
+                            "(exact sfs1040-<server>-<profile>-<hex>-data names only)")
     clean.add_argument("--force", action="store_true", help="remove all labelled harness containers and volumes, whatever their owner")
     args = parser.parse_args(argv)
 
@@ -449,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
             print(m)
         return 0
     if args.cmd == "cleanup":
-        return cleanup_stale(force=args.force)
+        return cleanup_stale(force=args.force, legacy=args.legacy)
 
     servers = [ALL_SERVERS[s] for s in args.servers.split(",") if s]
     modules = [m for m in args.probes.split(",") if m] or discover_probe_modules()

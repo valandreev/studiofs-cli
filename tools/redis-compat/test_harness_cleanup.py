@@ -45,11 +45,12 @@ class OwnerAliveTest(unittest.TestCase):
             self.assertTrue(harness._owner_alive(_labels(12345)))
         kill.assert_not_called()
 
-    @unittest.skipUnless(os.name == "posix", "POSIX liveness probe")
-    def test_missing_pid_label_is_stale(self) -> None:
+    def test_missing_pid_label_is_kept(self) -> None:
         labels = _labels(1)
         del labels["sfs1040.pid"]
-        self.assertFalse(harness._owner_alive(labels))
+        with mock.patch.object(harness.os, "kill") as kill:
+            self.assertTrue(harness._owner_alive(labels))
+        kill.assert_not_called()
 
     @unittest.skipUnless(os.name == "posix", "POSIX liveness probe")
     def test_select_stale_keeps_live_owners_unless_forced(self) -> None:
@@ -59,11 +60,28 @@ class OwnerAliveTest(unittest.TestCase):
         self.assertEqual(harness.select_stale(entries, force=False), (["dead-vol"], 1))
         self.assertEqual(harness.select_stale(entries, force=True), (["live-vol", "dead-vol"], 0))
 
-    def test_legacy_resource_without_owner_labels_is_stale(self) -> None:
-        # Earlier harness revisions labelled only sfs1040.run.
+    def test_legacy_resource_without_owner_labels_is_kept(self) -> None:
+        # Earlier harness revisions labelled only sfs1040.run: ownership is
+        # unknown, so only `cleanup --force` may remove them.
         with mock.patch.object(harness.os, "kill") as kill:
-            self.assertFalse(harness._owner_alive({"sfs1040.run": "old-run"}))
+            self.assertTrue(harness._owner_alive({"sfs1040.run": "old-run"}))
         kill.assert_not_called()
+
+    def test_windows_guard_precedes_every_other_rule(self) -> None:
+        with mock.patch.object(harness.os, "name", "nt"), mock.patch.object(harness.os, "kill") as kill:
+            self.assertTrue(harness._owner_alive({"sfs1040.run": "old-run"}))
+        kill.assert_not_called()
+
+    def test_legacy_volume_names_match_exactly(self) -> None:
+        names = [
+            "sfs1040-redis-aof-always-1a2b3c4d-data",
+            "sfs1040-kvrocks-sync-lowram-deadbeef-data",
+            "sfs1040-redis-aof-always-1a2b3c4d-data-extra",
+            "sfs1040-foreign-unlabelled",
+            "other-sfs1040-redis-aof-always-1a2b3c4d-data",
+            "sfs1040-postgres-x-1a2b3c4d-data",
+        ]
+        self.assertEqual(harness.legacy_volumes(names), names[:2])
 
     def test_parse_labels(self) -> None:
         self.assertEqual(

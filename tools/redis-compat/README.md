@@ -24,6 +24,10 @@ probe), so a run that has created its volume but not yet its container is safe
 too. `SFS1040_DOCKER_TESTS=1` adds a Docker-backed test of that case. On
 Windows the owner cannot be checked without terminating it, so nothing is
 removed automatically there; `--force` removes all labelled resources.
+Resources from older harness revisions whose owner labels are missing are kept
+too, until `--force`. Those revisions also left unlabelled named volumes
+behind; `cleanup --legacy` removes them, but only when they are unattached and
+their name exactly matches `sfs1040-<server>-<profile>-<8 hex>-data`.
 
 Each run writes `target/redis-compat/<run-id>/results.json` (all evidence) and
 `summary.md` (one row per record). Statuses: `PASS`, `FAIL`, `LIMIT` (works with
