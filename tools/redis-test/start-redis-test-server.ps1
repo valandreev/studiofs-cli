@@ -112,8 +112,9 @@ $OpenSsl = Find-OpenSsl
 # The CA key stays in ca/ and is never mounted; only server/ goes into the container.
 $CaDir = Join-Path $OutDir "ca"
 $ServerDir = Join-Path $OutDir "server"
-# Creating or deleting below would follow a symlinked or junction component out of target/.
-foreach ($dir in @($BaseDir, (Join-Path $BaseDir "stands"), $OutDir)) {
+# Creating or deleting below would follow a symlinked or junction component out of
+# the repository, so every component below the repository root is checked.
+foreach ($dir in @((Join-Path $RepoRoot "target"), $BaseDir, (Join-Path $BaseDir "stands"), $OutDir)) {
     $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
     if ($item -and $item.LinkType) { throw "$dir is a $($item.LinkType); refusing to write or delete through it" }
 }

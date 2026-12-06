@@ -1395,8 +1395,10 @@ file, for example `-ContainerName sfs-redis-b -PlainPort 6381 -TlsPort 6382
 -EnvFile target/redis-b.env`. The first stand's files and `.env` entries stay
 valid. Container names are lowercase letters, digits, `_` and `-`, so each
 name maps to exactly one directory on case-insensitive filesystems. Both
-scripts refuse to work through a symlinked `target/redis-test`, `stands` or
-stand directory.
+scripts refuse to work when any directory below the repository root on the
+way to the stand (`target`, `target/redis-test`, `stands` or the stand
+directory) is a symlink or junction. A relocated `target` therefore needs
+the scripts run from a checkout whose `target` is a real directory.
 
 To run the live tests against the second stand, name its env file with
 `STUDIOFS_TEST_REDIS_ENV_FILE`, relative to the workspace root. That file is

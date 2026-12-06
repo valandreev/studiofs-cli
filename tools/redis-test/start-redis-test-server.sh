@@ -128,8 +128,9 @@ command -v docker >/dev/null || { echo "docker not found on PATH" >&2; exit 1; }
 umask 077
 CA_DIR="$OUT_DIR/ca"
 SERVER_DIR="$OUT_DIR/server"
-# mkdir, chmod and rm below would follow a symlinked component out of target/.
-for dir in "$BASE_DIR" "$BASE_DIR/stands" "$OUT_DIR"; do
+# mkdir, chmod and rm below would follow a symlinked component out of the
+# repository, so every component below the repository root is checked.
+for dir in "$REPO_ROOT/target" "$BASE_DIR" "$BASE_DIR/stands" "$OUT_DIR"; do
     if [ -L "$dir" ]; then
         echo "$dir is a symlink; refusing to write or delete through it" >&2
         exit 1
