@@ -121,6 +121,8 @@ impl RedisPool {
     }
 
     /// Runs one command on a pooled connection. Commands are never retried.
+    /// Not a durable write: it neither checks admission nor issues `WAITAOF`,
+    /// so metadata mutations must use [`Self::execute_durable_write`].
     pub async fn query<T: redis::FromRedisValue>(
         &self,
         cmd: &redis::Cmd,
@@ -150,12 +152,6 @@ impl RedisPool {
         cmd: &redis::Cmd,
         cancel: &CancellationToken,
     ) -> RedisTransportResult<(redis::Value, DurableWriteOutcome)> {
-        if let RedisAdmission::ReadOnly { reason } = self.admission() {
-            return Err(RedisTransportError::Unsupported {
-                endpoint: self.endpoint.to_string(),
-                reason,
-            });
-        }
         let waitaof_ms = u64::try_from(self.config.waitaof_timeout.as_millis()).unwrap_or(u64::MAX);
         let mut waitaof = redis::cmd("WAITAOF");
         waitaof.arg(1).arg(0).arg(waitaof_ms);
@@ -166,7 +162,14 @@ impl RedisPool {
             .add_command(waitaof)
             .ignore_errors();
 
+        // Checked after checkout so a revocation during the pool wait blocks the write.
         let mut checkout = self.checkout(cancel).await?;
+        if let RedisAdmission::ReadOnly { reason } = self.admission() {
+            return Err(RedisTransportError::Unsupported {
+                endpoint: self.endpoint.to_string(),
+                reason,
+            });
+        }
         let result: RedisTransportResult<Vec<redis::Value>> = bounded(
             &self.endpoint,
             self.config.response_timeout,
@@ -188,16 +191,27 @@ impl RedisPool {
         &self,
         cancel: &CancellationToken,
     ) -> RedisTransportResult<RedisAdmission> {
-        let mut checkout = self.checkout(cancel).await?;
-        let result = bounded(
-            &self.endpoint,
-            self.config.response_timeout,
-            "admission probe",
-            cancel,
-            self.prove_admission(&mut checkout.conn),
-        )
+        let result: RedisTransportResult<RedisAdmission> = async {
+            let mut checkout = self.checkout(cancel).await?;
+            let result = bounded(
+                &self.endpoint,
+                self.config.response_timeout,
+                "admission probe",
+                cancel,
+                self.prove_admission(&mut checkout.conn),
+            )
+            .await;
+            checkout.observe(&result);
+            result
+        }
         .await;
-        checkout.observe(&result);
+        // Checkout, timeout and cancellation errors skip `prove_admission`'s own store,
+        // so any failure revokes a prior ReadWrite proof here.
+        if let Err(error) = &result {
+            *lock(&self.admission) = RedisAdmission::ReadOnly {
+                reason: error.to_string(),
+            };
+        }
         result
     }
 

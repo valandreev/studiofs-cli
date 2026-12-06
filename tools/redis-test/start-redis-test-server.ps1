@@ -41,9 +41,13 @@ function Invoke-Checked {
 
 function Remove-TestContainer {
     $existing = docker ps -a --filter "name=^/$ContainerName$" --quiet
-    if ($existing) {
-        Invoke-Checked docker @("rm", "--force", $ContainerName) | Out-Null
+    if (-not $existing) { return }
+    # Only remove containers this script created (see the studiofs.test-server label in docker run).
+    $owner = docker inspect --format '{{ index .Config.Labels "studiofs.test-server" }}' $ContainerName
+    if ($LASTEXITCODE -ne 0 -or "$owner".Trim() -ne "redis-sfs1042") {
+        throw "container $ContainerName exists but was not created by this script; remove it yourself or pass -ContainerName/--name"
     }
+    Invoke-Checked docker @("rm", "--force", $ContainerName) | Out-Null
 }
 
 function Find-OpenSsl {
@@ -70,11 +74,17 @@ function Set-EnvValue {
 function Wait-RedisPing {
     param([string]$Password, [string[]]$CliArgs, [string]$Label)
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    while ([DateTime]::UtcNow -lt $deadline) {
-        # REDISCLI_AUTH keeps the password off the command line.
-        $reply = docker exec -e "REDISCLI_AUTH=$Password" $ContainerName redis-cli --user $User @CliArgs ping 2>$null
-        if ($LASTEXITCODE -eq 0 -and "$reply".Trim() -eq "PONG") { return }
-        Start-Sleep -Milliseconds 500
+    # REDISCLI_AUTH keeps the password off the command line: docker exec copies it from this process env.
+    $env:REDISCLI_AUTH = $Password
+    try {
+        while ([DateTime]::UtcNow -lt $deadline) {
+            $reply = docker exec -e REDISCLI_AUTH $ContainerName redis-cli --user $User @CliArgs ping 2>$null
+            if ($LASTEXITCODE -eq 0 -and "$reply".Trim() -eq "PONG") { return }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    finally {
+        Remove-Item Env:REDISCLI_AUTH -ErrorAction SilentlyContinue
     }
     docker logs --tail 30 $ContainerName
     throw "Redis $Label endpoint did not answer PING within 30 s"
@@ -87,18 +97,29 @@ if ($Stop) {
 }
 
 $OpenSsl = Find-OpenSsl
+# The CA key stays in ca/ and is never mounted; only server/ goes into the container.
+$CaDir = Join-Path $OutDir "ca"
+$ServerDir = Join-Path $OutDir "server"
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+# Drop earlier layouts, including files from older script versions.
+foreach ($stale in @($CaDir, $ServerDir, "ca.key", "ca.crt", "ca.srl", "redis.key", "redis.crt",
+        "redis.csr", "san.ext", "redis.conf")) {
+    $path = if ([IO.Path]::IsPathRooted($stale)) { $stale } else { Join-Path $OutDir $stale }
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+}
+New-Item -ItemType Directory -Force -Path $CaDir, $ServerDir | Out-Null
 Push-Location $OutDir
 try {
     # Private test CA plus a localhost server certificate. The SAN must match the
     # host in the URL because StudioFS always validates certificates.
     Invoke-Checked $OpenSsl @("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
-        "-keyout", "ca.key", "-out", "ca.crt", "-subj", "/CN=studiofs-test-ca")
+        "-keyout", "ca/ca.key", "-out", "server/ca.crt", "-subj", "/CN=studiofs-test-ca")
     Invoke-Checked $OpenSsl @("req", "-newkey", "rsa:2048", "-nodes",
-        "-keyout", "redis.key", "-out", "redis.csr", "-subj", "/CN=localhost")
-    Set-Content -LiteralPath "san.ext" -Value "subjectAltName=DNS:localhost,IP:127.0.0.1"
-    Invoke-Checked $OpenSsl @("x509", "-req", "-in", "redis.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
-        "-CAcreateserial", "-days", "3650", "-out", "redis.crt", "-extfile", "san.ext")
+        "-keyout", "server/redis.key", "-out", "ca/redis.csr", "-subj", "/CN=localhost")
+    Set-Content -LiteralPath "ca/san.ext" -Value "subjectAltName=DNS:localhost,IP:127.0.0.1"
+    Invoke-Checked $OpenSsl @("x509", "-req", "-in", "ca/redis.csr", "-CA", "server/ca.crt",
+        "-CAkey", "ca/ca.key", "-CAserial", "ca/ca.srl", "-CAcreateserial", "-days", "3650",
+        "-out", "server/redis.crt", "-extfile", "ca/san.ext")
 }
 finally {
     Pop-Location
@@ -109,7 +130,7 @@ $Password = -join (1..32 | ForEach-Object {
     })
 
 # Satisfies the SFS-1042 admission rules: AOF always, no rewrite fsync skip, noeviction.
-Set-Content -LiteralPath (Join-Path $OutDir "redis.conf") -Value @(
+Set-Content -LiteralPath (Join-Path $ServerDir "redis.conf") -Value @(
     "bind 0.0.0.0"
     "protected-mode no"
     "port 6379"
@@ -131,14 +152,15 @@ Remove-TestContainer
 Invoke-Checked docker @("run", "--detach", "--name", $ContainerName,
     "--publish", "127.0.0.1:${PlainPort}:6379",
     "--publish", "127.0.0.1:${TlsPort}:6380",
-    "--volume", "${OutDir}:${ConfDir}:ro",
+    "--label", "studiofs.test-server=redis-sfs1042",
+    "--volume", "${ServerDir}:${ConfDir}:ro",
     $Image, "redis-server", "$ConfDir/redis.conf") | Out-Null
 
 Wait-RedisPing -Password $Password -CliArgs @("-p", "6379") -Label "plain"
 Wait-RedisPing -Password $Password -Label "TLS" -CliArgs @(
     "--tls", "--cacert", "$ConfDir/ca.crt", "-h", "localhost", "-p", "6380")
 
-$CaPath = (Join-Path $OutDir "ca.crt") -replace '\\', '/' -replace ' ', '%20'
+$CaPath = [uri]::EscapeDataString(((Join-Path $ServerDir "ca.crt") -replace '\\', '/'))
 Set-EnvValue $EnvFile "STUDIOFS_TEST_REDIS_URL" "redis://${User}:${Password}@127.0.0.1:${PlainPort}/0"
 Set-EnvValue $EnvFile "STUDIOFS_TEST_REDIS_TLS_URL" "rediss://${User}:${Password}@localhost:${TlsPort}/0?tls_ca_file=$CaPath"
 

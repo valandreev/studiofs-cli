@@ -1,5 +1,21 @@
 # Rust dependency license audit for v0.2.0
 
+## Redis transport dependency (SFS-1042), 2026-12-06
+
+The opt-in `redis` feature of `studiofs-meta` adds `redis` 1.8.4
+(BSD-3-Clause) and `arcstr` 1.2.0 (`Apache-2.0 OR MIT OR Zlib`). It also moves
+`combine` from 4.6.7 to 4.6.9 (MIT) and several crates from `windows-sys` 0.59
+to 0.61. The feature is off by default, so release binaries do not contain
+these crates yet. Each package ships its license files in the crate archive,
+so no supplemental license text is needed.
+
+The inventory was regenerated on Linux (a `rust:1.95` container). It covers
+676 lock entries: 664 registry and 12 workspace packages. Metadata now uses
+`--all-features`, matching `deny.toml`, so the opt-in crates are covered. The
+notice generator does the same and reports zero unresolved entries. The
+LF-normalized lockfile SHA-256 is
+`97305b1a340129ab4905d14594c3462063850d9c07249c76b3945b6598590aec`.
+
 ## Compatible dependency refresh (SFS-1150), 2026-12-02
 
 The 0.2.6 refresh updates the locked async, TLS, CLI, allocator, compression,
@@ -502,7 +518,7 @@ and Cargo:
 
 ```bash
 mkdir -p target/sfs-849
-cargo metadata --locked --format-version 1 > target/sfs-849/metadata.json
+cargo metadata --locked --all-features --format-version 1 > target/sfs-849/metadata.json
 python3 docs/legal/generate-rust-dependency-inventory.py --self-test
 python3 docs/legal/generate-rust-dependency-inventory.py
 ```

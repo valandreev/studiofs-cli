@@ -188,17 +188,21 @@ async fn wrong_password_is_authentication_error_without_secret() {
     };
     reset_once().await;
     let _config = SERVER_CONFIG.read().await;
-    let (label, url) = &servers[0];
-    let mut parsed = url::Url::parse(url).expect("configured Redis URL must parse");
-    let real = match parsed.password() {
-        Some(password) if !password.is_empty() => password.to_owned(),
-        _ => {
-            eprintln!(
-                "wrong_password_is_authentication_error_without_secret: skipped, URL has no password"
-            );
-            return;
+    let mut selected = None;
+    for (label, url) in &servers {
+        let parsed = url::Url::parse(url).expect("configured Redis URL must parse");
+        if let Some(password) = parsed.password().filter(|password| !password.is_empty()) {
+            selected = Some((*label, url.clone(), password.to_owned()));
+            break;
         }
+    }
+    let Some((label, url, real)) = selected else {
+        eprintln!(
+            "wrong_password_is_authentication_error_without_secret: skipped, no configured URL has a password"
+        );
+        return;
     };
+    let mut parsed = url::Url::parse(&url).expect("configured Redis URL must parse");
     parsed
         .set_password(Some(WRONG_PASSWORD))
         .expect("configured Redis URL must accept a password");

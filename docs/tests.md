@@ -1359,15 +1359,24 @@ cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ig
 tools/redis-test/start-redis-test-server.sh --stop   # remove the container
 ```
 
-The bash script takes `--plain-port`, `--tls-port` and `--name`. It makes
-the test keys readable by all users (`chmod 644`), because the container's
-`redis` user must read them from the bind mount on Linux.
+The bash script takes `--plain-port`, `--tls-port` and `--name`. It creates
+the secrets owner-only (`umask 077`: directories `0700`, files `0600`) and runs
+Redis as the invoking user (`docker run --user $(id -u):$(id -g)`), so no file
+is widened for the container. Redis keeps its AOF in `/tmp` inside the
+container for the same reason.
 
 Each script does the following:
 
 - It writes a private test CA, a server certificate for
-  `localhost`/`127.0.0.1`, a random ACL password and `redis.conf` to
-  `target/redis-test/`. Every run regenerates them.
+  `localhost`/`127.0.0.1`, a random ACL password and `redis.conf` under
+  `target/redis-test/`. Every run regenerates them. The CA key and CSR stay
+  in `target/redis-test/ca/` and are never mounted; only
+  `target/redis-test/server/` (CA certificate, server key and certificate,
+  `redis.conf`) is mounted read-only into the container.
+- It removes or replaces only a container that carries its ownership label
+  `studiofs.test-server=redis-sfs1042`. A container with the same name but
+  without the label is left alone and the script stops with an error; remove
+  it yourself or pick another name.
 - It starts `studiofs-test-redis` from the same pinned `redis:8.0.3` image as
   the SFS-1040 harness. The server listens on `127.0.0.1:6379` (plain) and
   `localhost:6380` (TLS), and `-PlainPort` / `-TlsPort` change the ports.

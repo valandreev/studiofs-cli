@@ -40,9 +40,29 @@ ENV_FILE="$REPO_ROOT/.env"
 CONF_DIR="/usr/local/etc/redis"
 
 remove_container() {
+    local owner
     if [ -n "$(docker ps -a --filter "name=^/${CONTAINER_NAME}\$" --quiet)" ]; then
+        # Only remove containers this script created (see the studiofs.test-server label in docker run).
+        owner="$(docker inspect --format '{{ index .Config.Labels "studiofs.test-server" }}' "$CONTAINER_NAME")" || owner=""
+        if [ "$owner" != "redis-sfs1042" ]; then
+            echo "container $CONTAINER_NAME exists but was not created by this script; remove it yourself or pass -ContainerName/--name" >&2
+            exit 1
+        fi
         docker rm --force "$CONTAINER_NAME" >/dev/null
     fi
+}
+
+urlencode() {
+    # Percent-encodes every byte except unreserved characters; LC_ALL=C makes ${#s} count bytes.
+    local LC_ALL=C s="$1" out="" i c enc
+    for (( i=0; i<${#s}; i++ )); do
+        c="${s:i:1}"
+        case "$c" in
+            [A-Za-z0-9._~-]) out="$out$c" ;;
+            *) printf -v enc '%%%02X' "'$c"; out="$out$enc" ;;
+        esac
+    done
+    printf '%s' "$out"
 }
 
 set_env_value() {
@@ -64,8 +84,8 @@ wait_redis_ping() {
     shift
     deadline=$(( $(date +%s) + 30 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
-        # REDISCLI_AUTH keeps the password off the command line.
-        reply="$(docker exec -e "REDISCLI_AUTH=$PASSWORD" "$CONTAINER_NAME" \
+        # REDISCLI_AUTH keeps the password off the command line: docker exec copies it from this env prefix.
+        reply="$(REDISCLI_AUTH="$PASSWORD" docker exec -e REDISCLI_AUTH "$CONTAINER_NAME" \
             redis-cli --user "$REDIS_USER" "$@" ping 2>/dev/null || true)"
         if [ "$(printf '%s' "$reply" | tr -d '\r\n ')" = "PONG" ]; then
             return 0
@@ -86,26 +106,38 @@ fi
 command -v openssl >/dev/null || { echo "openssl not found on PATH" >&2; exit 1; }
 command -v docker >/dev/null || { echo "docker not found on PATH" >&2; exit 1; }
 
+# Secrets are owner-only (dirs 0700, files 0600). The CA key stays in ca/ and is
+# never mounted; only server/ is mounted, and Redis runs as the invoking user.
+umask 077
+CA_DIR="$OUT_DIR/ca"
+SERVER_DIR="$OUT_DIR/server"
 mkdir -p "$OUT_DIR"
+chmod 700 "$OUT_DIR"
+# Drop earlier layouts, including world-readable files from older script versions.
+rm -rf "$CA_DIR" "$SERVER_DIR"
+rm -f "$OUT_DIR"/ca.key "$OUT_DIR"/ca.crt "$OUT_DIR"/ca.srl "$OUT_DIR"/redis.key \
+    "$OUT_DIR"/redis.crt "$OUT_DIR"/redis.csr "$OUT_DIR"/san.ext "$OUT_DIR"/redis.conf
+mkdir -p "$CA_DIR" "$SERVER_DIR"
 (
     cd "$OUT_DIR"
     # Private test CA plus a localhost server certificate. The SAN must match
     # the host in the URL because StudioFS always validates certificates.
     openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
-        -keyout ca.key -out ca.crt -subj "/CN=studiofs-test-ca" 2>/dev/null
+        -keyout ca/ca.key -out server/ca.crt -subj "/CN=studiofs-test-ca" 2>/dev/null
     openssl req -newkey rsa:2048 -nodes \
-        -keyout redis.key -out redis.csr -subj "/CN=localhost" 2>/dev/null
-    printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\n' >san.ext
-    openssl x509 -req -in redis.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
-        -days 3650 -out redis.crt -extfile san.ext 2>/dev/null
-    # The container runs as uid redis; test-only keys must be readable by it on Linux.
-    chmod 644 ca.key redis.key
+        -keyout server/redis.key -out ca/redis.csr -subj "/CN=localhost" 2>/dev/null
+    printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\n' >ca/san.ext
+    openssl x509 -req -in ca/redis.csr -CA server/ca.crt -CAkey ca/ca.key \
+        -CAserial ca/ca.srl -CAcreateserial -days 3650 -out server/redis.crt \
+        -extfile ca/san.ext 2>/dev/null
 )
 
 PASSWORD="$(openssl rand -hex 32)"
 
 # Satisfies the SFS-1042 admission rules: AOF always, no rewrite fsync skip, noeviction.
-cat >"$OUT_DIR/redis.conf" <<EOF
+# AOF goes to /tmp because the image's /data belongs to uid redis, not the invoking user.
+cat >"$SERVER_DIR/redis.conf" <<EOF
+dir /tmp
 bind 0.0.0.0
 protected-mode no
 port 6379
@@ -121,21 +153,22 @@ maxmemory-policy noeviction
 user default off
 user $REDIS_USER on >$PASSWORD ~* &* +@all
 EOF
-chmod 644 "$OUT_DIR/redis.conf"
 
 remove_container
 # Host ports bind to 127.0.0.1 only, so protected-mode off does not expose the server.
+# --user lets Redis read the owner-only files without widening their permissions.
 docker run --detach --name "$CONTAINER_NAME" \
+    --label "studiofs.test-server=redis-sfs1042" \
+    --user "$(id -u):$(id -g)" \
     --publish "127.0.0.1:${PLAIN_PORT}:6379" \
     --publish "127.0.0.1:${TLS_PORT}:6380" \
-    --volume "${OUT_DIR}:${CONF_DIR}:ro" \
+    --volume "${SERVER_DIR}:${CONF_DIR}:ro" \
     "$IMAGE" redis-server "$CONF_DIR/redis.conf" >/dev/null
 
 wait_redis_ping plain -p 6379
 wait_redis_ping TLS --tls --cacert "$CONF_DIR/ca.crt" -h localhost -p 6380
 
-CA_PATH="$OUT_DIR/ca.crt"
-CA_PATH="${CA_PATH// /%20}"
+CA_PATH="$(urlencode "$SERVER_DIR/ca.crt")"
 set_env_value STUDIOFS_TEST_REDIS_URL "redis://${REDIS_USER}:${PASSWORD}@127.0.0.1:${PLAIN_PORT}/0"
 set_env_value STUDIOFS_TEST_REDIS_TLS_URL "rediss://${REDIS_USER}:${PASSWORD}@localhost:${TLS_PORT}/0?tls_ca_file=${CA_PATH}"
 

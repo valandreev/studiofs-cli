@@ -14,6 +14,7 @@ const TLS_CA_FILE: &str = "tls_ca_file";
 const SCHEME_MESSAGE: &str = "only redis:// and rediss:// standalone endpoints are supported; \
      Sentinel and Cluster are not";
 const DB_MESSAGE: &str = "database index must be a non-negative decimal integer in the path";
+const UNSUPPORTED_QUERY_MESSAGE: &str = "unsupported query parameter; only tls_ca_file is accepted";
 
 /// Whether the connection uses TLS (`rediss://`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,11 +194,9 @@ fn query_ca_file(query: Option<&str>, tls: RedisTlsMode) -> RedisTransportResult
     let mut ca_file = None;
     for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
         let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = decode(raw_key)?;
-        if key != TLS_CA_FILE {
-            return Err(invalid(format!(
-                "unsupported query parameter `{key}`; only tls_ca_file is accepted"
-            )));
+        // The key is never echoed: it may be a secret typed into the wrong slot.
+        if decode(raw_key)? != TLS_CA_FILE {
+            return Err(invalid(UNSUPPORTED_QUERY_MESSAGE.to_owned()));
         }
         if tls == RedisTlsMode::Disabled {
             return Err(invalid("tls_ca_file requires rediss://".to_owned()));
@@ -361,12 +360,16 @@ mod tests {
         assert_eq!(
             err,
             RedisTransportError::InvalidEndpoint(
-                "unsupported query parameter `insecure`; only tls_ca_file is accepted".to_owned()
+                "unsupported query parameter; only tls_ca_file is accepted".to_owned()
             )
         );
+        assert!(!err.to_string().contains("insecure"));
+        let leaked = parse_err(&format!("rediss://h/?{SECRET}=1"));
+        assert_no_secret(&leaked.to_string());
+        assert_no_secret(&format!("{leaked:?}"));
         let leaked = parse_err(&format!("rediss://h/?protocol={SECRET}"));
         assert_no_secret(&leaked.to_string());
-        assert!(leaked.to_string().contains("protocol"));
+        assert!(!leaked.to_string().contains("protocol"));
     }
 
     #[test]

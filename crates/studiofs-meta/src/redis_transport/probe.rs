@@ -208,13 +208,20 @@ fn evaluate_admission_for(
         RedisServerKind::Valkey => ("Valkey", VALKEY_MINIMUM),
     };
 
-    if let Some(mode) = facts.mode.as_deref()
-        && !mode.eq_ignore_ascii_case("standalone")
-    {
-        return Err(unsupported(
-            endpoint,
-            format!("redis_mode {mode} is not supported; use a standalone server"),
-        ));
+    match facts.mode.as_deref() {
+        Some(mode) if mode.eq_ignore_ascii_case("standalone") => {}
+        Some(mode) => {
+            return Err(unsupported(
+                endpoint,
+                format!("redis_mode {mode} is not supported; use a standalone server"),
+            ));
+        }
+        None => {
+            return Err(unsupported(
+                endpoint,
+                "redis_mode is not reported; cannot prove a standalone server".to_owned(),
+            ));
+        }
     }
 
     match facts.version {
@@ -447,6 +454,19 @@ mod tests {
         };
         let reason = reason_of(evaluate_admission_for(&facts, ENDPOINT));
         assert!(reason.contains("grant INFO"));
+    }
+
+    #[test]
+    fn absent_mode_is_refused_fail_closed() {
+        let facts = RedisServerFacts {
+            mode: None,
+            ..ready_redis()
+        };
+        let reason = reason_of(evaluate_admission_for(&facts, ENDPOINT));
+        assert_eq!(
+            reason,
+            "redis_mode is not reported; cannot prove a standalone server"
+        );
     }
 
     #[test]
