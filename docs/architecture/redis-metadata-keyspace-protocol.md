@@ -86,9 +86,13 @@ Every key is prefixed by a deployment-configured namespace prefix `P`:
 - Validation rule: non-empty ASCII (`[A-Za-z0-9:._-]`, length 1..=64), no
   whitespace, no `{` or `}` characters (so the protocol controls the sole
   cluster hash-tag).
-- Multi-tenant deployments on a shared Redis/Valkey instance isolate tenants
-  by assigning distinct prefixes `P` (or distinct DB indexes on servers where
-  `SELECT` isolation is verified; DB 0 is default).
+- Multi-tenant deployments on a shared Redis/Valkey instance avoid key
+  collisions by assigning distinct prefixes `P` (or distinct DB indexes on
+  servers where `SELECT` isolation is verified; DB 0 is default). Key
+  prefixes alone provide **namespace separation, not access-control
+  isolation**: enforcing tenant security boundaries on a shared instance
+  requires per-tenant Redis/Valkey ACL key-pattern rules (`~<P>:*`) or
+  dedicated server instances.
 
 Every key contains exactly one hash-tag:
 
@@ -233,7 +237,8 @@ and `ino` values are always handled as opaque decimal strings inside Lua
 (active volume key material) are stored inside the shared metadata store and
 persisted in Redis/Valkey AOF/RDB files. Operators MUST protect the link with
 TLS (`rediss://`, per [transport-encryption-contract.md](../transport-encryption-contract.md)),
-restrict AOF/RDB directories to mode `0600` on encrypted host volumes, and
+restrict AOF/RDB directories to mode `0700` and AOF/RDB files to mode `0600`
+on encrypted host volumes, and
 treat Redis/Valkey ACL access as equivalent to PostgreSQL metadata DB access.
 Payload-data encryption-at-rest remains at the S3 boundary per
 [encryption-at-rest-contract.md](../encryption-at-rest-contract.md).
@@ -395,9 +400,16 @@ benchmark and verify this exact 18-key script.)*
    `MAX_PUBLISH_BATCH_BYTES` (4 MiB, bounding Lua `ARGV` and `maxmemory`
    overshoot; no artificial event-count cap is enforced on the server so
    unsplit child-purge groups and large PG-compatible batches always succeed).
-   Read stream top via `XREVRANGE events + - COUNT 1` and verify its version
-   prefix is `<= tonumber(meta.version)` so `XADD` with `<base_ver + 1>-1`
-   cannot fail.
+   Read stream top via `XREVRANGE events + - COUNT 1`:
+   - If `tonumber(meta.version) > tonumber(meta.event_log_prune_floor)`, the
+     stream MUST be non-empty and its top version prefix MUST equal
+     `tonumber(meta.version)` **exactly** (failing closed on any gap below
+     head as well as any stream entry beyond head).
+   - If `tonumber(meta.version) == tonumber(meta.event_log_prune_floor)`
+     (brand-new volume at `version = 0` or fully pruned to head), the stream
+     must be empty or have top version prefix `<= tonumber(meta.version)`.
+   This guarantees `XADD` with `<base_ver + 1>-1` cannot fail and cannot
+   silently advance past a missing tail.
 8. **Payload upload deletion fence (SFS-1014 #6):** For every `object_id`
    referenced by `object_lifetime_changes` across the request's batches, read
    `gc:uploads[oid]`; reject `delete_pending` or `deleted` with
@@ -549,7 +561,7 @@ Every port method in `crates/studiofs-meta/src/shared_metadata/ports.rs`,
 | Trait & Method(s) | Execution / Lua function | Declared `KEYS` & Fencing Contract |
 | --- | --- | --- |
 | `SharedVolumeBootstrapPort::resolve_volume`, `read_volume_protocol`, `read_compatible_checkpoint`, `inspect_cutover_dry_run` | Read-only commands (`HGETALL`/`HMGET` on `meta`, `format_info`, `proto`, `chk:active`, `chk:index`, `sess:exp`) | Read-only; verifies `meta.state == "active"` and `P:{global}:layout`. |
-| `SharedVolumeBootstrapPort::execute_feature_cutover` | `sfs_execute_feature_cutover` (§4.3) | 8 fixed keys; `state == "active"`, `expected_epoch` CAS, drained maintenance leases. |
+| `SharedVolumeBootstrapPort::execute_feature_cutover` | `sfs_execute_feature_cutover` (§4.3) | 7 fixed keys; `state == "active"`, `expected_epoch` CAS, drained maintenance leases. |
 | `SharedEventLogPort::validate_publication_session` | `sfs_validate_publication_session` (read-only Lua) | 3 keys (`meta`, `proto`, `sess:data`); runs SFS-1014 checks #1–#5. |
 | `SharedEventLogPort::publish_event_batch` | `sfs_publish_event_batch` (§4.2) | 18 fixed keys; full SFS-1014 fence + `WAITAOF 1 0`. |
 | `SharedEventLogPort::read_head_state`, `read_event_page` | `HGETALL meta` + `HMGET events:idx` page planner + bounded `XRANGE` (§5.1) | Read-only; bounds server response to `<= 8 MiB` before payload read; returns `RebootstrapRequired` if `after < event_log_prune_floor`, or `ReplayGap` on missing version above floor. |
