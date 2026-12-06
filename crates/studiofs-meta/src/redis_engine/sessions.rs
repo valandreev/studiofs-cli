@@ -23,6 +23,7 @@ use crate::shared_metadata::types::{RemoteCallContext, SessionLease, SessionRegi
 use super::bootstrap;
 use super::keyspace::VolumeKeys;
 use super::lua_library::{LuaSessionListing, MAX_PRUNE_SESSIONS};
+use super::publish::{AOF_CONFIRM_TTL, ensure_aof_barrier};
 use super::shared_adapter::{RedisEventLogAdapter, is_definite_no_write_error};
 use super::transport::RedisCommandTransport;
 
@@ -221,7 +222,12 @@ impl SharedSessionPort for RedisEventLogAdapter {
                     .ok()
                     .and_then(|listing| registration_applied(&listing, request))
                 {
-                    Some(lease) => Ok(lease),
+                    // The write applied in memory; confirm it on disk before
+                    // reporting the grant.
+                    Some(lease) => {
+                        ensure_aof_barrier(transport, &keys, None, AOF_CONFIRM_TTL, ctx).await?;
+                        Ok(lease)
+                    }
                     None => Err(error),
                 },
             }
@@ -262,6 +268,7 @@ impl SharedSessionPort for RedisEventLogAdapter {
                     .ok()
                     .and_then(|listing| renewal_applied(&listing, lease, policy_epoch))
             {
+                ensure_aof_barrier(transport, &keys, None, AOF_CONFIRM_TTL, ctx).await?;
                 return Ok(renewed);
             }
             Err(match error {
@@ -354,11 +361,19 @@ mod tests {
     use super::*;
     use crate::redis_engine::keyspace::RedisKeyPrefix;
     use crate::redis_engine::lua_library::{
-        FN_CLOSE_SESSION, FN_REGISTER_SESSION, FN_RENEW_SESSION,
+        FN_CLOSE_SESSION, FN_REGISTER_SESSION, FN_RENEW_SESSION, FN_TOUCH_AOF_BARRIER,
     };
     use crate::redis_engine::publish::test_support::{
-        ScriptedTransport, Step, array, bulk, durable, refusal, unavailable,
+        ScriptedTransport, Step, array, bulk, durable, refusal, unavailable, unit_ok,
     };
+
+    /// The durability barrier a reconciled grant must pass before it is reported.
+    fn barrier_ok() -> Step {
+        Step::Fcall {
+            function: FN_TOUCH_AOF_BARRIER,
+            reply: Ok((unit_ok(), durable(1))),
+        }
+    }
     use crate::redis_engine::transport::map_transport_error;
 
     const NOW: i64 = 1_700_000_010_000;
@@ -591,6 +606,7 @@ mod tests {
         let (adapter, script) = port(vec![
             fcall_lost(FN_REGISTER_SESSION),
             query(own_record(1, LEASE, true)),
+            barrier_ok(),
         ]);
         let lease = adapter
             .register_session(&request("client-slot:1", 0), &ctx())
@@ -642,6 +658,7 @@ mod tests {
         let (adapter, script) = port(vec![
             fcall_lost(FN_RENEW_SESSION),
             query(own_record(1, LEASE, true)),
+            barrier_ok(),
         ]);
         let renewed = adapter
             .renew_session(

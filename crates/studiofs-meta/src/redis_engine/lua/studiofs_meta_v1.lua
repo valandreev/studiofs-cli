@@ -1134,7 +1134,10 @@ local function renew_session_validate(keys, args)
     bad('corrupt session fencing token')
   end
   local build, caps, old_epoch = stored_session(raw, s)
-  if old_epoch ~= expected_epoch then
+  -- Port renewals (live = 0) advance the stored epoch monotonically to the
+  -- server epoch, like PostgreSQL `GREATEST(policy_epoch, $5)`. Publication
+  -- refreshes (live = 1) keep the exact SFS-1014 epoch match.
+  if old_epoch > expected_epoch or (live == '1' and old_epoch ~= expected_epoch) then
     throw('POLICY_EPOCH_STALE', expected_epoch, old_epoch)
   end
   local now = now_ms()

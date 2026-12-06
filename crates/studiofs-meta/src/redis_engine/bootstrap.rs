@@ -816,7 +816,14 @@ pub async fn renew_session(
     require_live: bool,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<SessionLease> {
-    if lease.policy_epoch != policy_epoch {
+    // `require_live` (publication refresh) needs the exact epoch; a port
+    // renewal may carry an older lease epoch, which the script advances.
+    let stale = if require_live {
+        lease.policy_epoch != policy_epoch
+    } else {
+        lease.policy_epoch > policy_epoch
+    };
+    if stale {
         return Err(SharedMetadataError::PublicationFenced(
             PublicationFenceReason::PolicyEpochStale {
                 expected: policy_epoch,

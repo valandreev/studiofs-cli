@@ -5943,3 +5943,60 @@ async fn session_port_listing_refuses_tables_above_the_bound() {
     )
     .await;
 }
+
+/// A cutover advances `publication_epoch`. A held session must renew into the
+/// new epoch (PostgreSQL `GREATEST(policy_epoch, $5)`), and a renewal that still
+/// names the old epoch is refused instead of silently succeeding.
+async fn session_port_renew_advances_policy_epoch_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let adapter = vol.adapter();
+    let request = session_request("epoch-owner", Duration::from_secs(600));
+    let lease = adapter
+        .register_session(&request, &ctx())
+        .await
+        .expect("session registers at epoch 0");
+    assert_eq!(lease.policy_epoch, 0);
+
+    hset(&vol.pool, &vol.keys.meta, &[("publication_epoch", "1")]).await;
+
+    let stale = adapter
+        .renew_session(VOLUME_ID, &lease, 0, Duration::from_secs(600), &ctx())
+        .await;
+    assert!(
+        matches!(
+            stale,
+            Err(SharedMetadataError::PublicationFenced(
+                PublicationFenceReason::PolicyEpochStale { .. }
+            ))
+        ),
+        "a renewal naming the superseded epoch is refused: {stale:?}"
+    );
+
+    let renewed = adapter
+        .renew_session(VOLUME_ID, &lease, 1, Duration::from_secs(600), &ctx())
+        .await
+        .expect("a held session renews into the new epoch");
+    assert_eq!(renewed.policy_epoch, 1, "the stored epoch advances");
+    assert_eq!(renewed.fencing_token, lease.fencing_token);
+
+    let again = adapter
+        .renew_session(VOLUME_ID, &renewed, 1, Duration::from_secs(600), &ctx())
+        .await
+        .expect("renewal at the current epoch keeps working");
+    assert_eq!(again.policy_epoch, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn session_port_renew_advances_policy_epoch_after_cutover() {
+    let Some(server) =
+        DisposableRedisServer::start("session_port_renew_advances_policy_epoch_after_cutover")
+    else {
+        return;
+    };
+    run_live(
+        server.url(),
+        session_port_renew_advances_policy_epoch_scenario,
+    )
+    .await;
+}

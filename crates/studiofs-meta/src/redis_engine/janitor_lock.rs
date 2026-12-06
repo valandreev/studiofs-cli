@@ -434,9 +434,12 @@ pub async fn release_janitor_lock(
     }
 }
 
-/// Reports `true` only when the stored record is an expired tombstone with the
-/// caller's owner and token, so a successful but unacknowledged release is
-/// recognised without re-sending it.
+/// Resolves an unacknowledged release without re-sending it. A record that no
+/// longer carries the caller's `(owner, token)` proves the caller holds nothing,
+/// so the answer is `false` as the port contract requires. A record that still
+/// carries them is ambiguous: an expired one cannot tell this release's
+/// tombstone from a natural expiry, and a live one means the release did not
+/// apply. Both return the original error.
 async fn reconcile_release(
     transport: &dyn RedisCommandTransport,
     keys: &VolumeKeys,
@@ -447,13 +450,14 @@ async fn reconcile_release(
     let Ok(snapshot) = read_snapshot(transport, keys, OP_RELEASE, ctx).await else {
         return Err(original);
     };
-    Ok(matches!(
-        snapshot.record,
+    match snapshot.record {
         Some(stored)
-            if stored.owner == lease.owner
-                && stored.fencing_token == lease.fencing_token
-                && stored.expires_at_ms <= snapshot.now_ms
-    ))
+            if stored.owner == lease.owner && stored.fencing_token == lease.fencing_token =>
+        {
+            Err(original)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Read-only check that `(lease.owner, lease.fencing_token)` holds a live Janitor lease.
@@ -1000,40 +1004,43 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_release_reports_true_only_for_an_expired_tombstone_with_our_token() {
+    fn ambiguous_release_is_false_only_when_our_token_is_gone() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
+        let run = |transport: &ScriptedTransport| {
+            runtime.block_on(release_janitor_lock(
+                transport,
+                &keys(),
+                &lease("janitor-a", 2),
+                &ctx(),
+            ))
+        };
+
+        // An expired record with our token cannot tell our tombstone from a
+        // natural expiry, so the original error is returned.
         let tombstone = ScriptedTransport::new(vec![
             fcall_error(FN_JANITOR_LOCK_RELEASE),
             read_step(read_ok("janitor-a", 2, NOW_MS, NOW_MS)),
         ]);
-        assert!(
-            runtime
-                .block_on(release_janitor_lock(
-                    &tombstone,
-                    &keys(),
-                    &lease("janitor-a", 2),
-                    &ctx(),
-                ))
-                .expect("reconciled")
-        );
+        assert!(run(&tombstone).is_err());
+        assert_eq!(tombstone.remaining(), 0);
 
+        // Still live with our token: the release did not apply.
         let still_live = ScriptedTransport::new(vec![
             fcall_error(FN_JANITOR_LOCK_RELEASE),
             read_step(read_ok("janitor-a", 2, EXPIRES_MS, NOW_MS)),
         ]);
-        assert!(
-            !runtime
-                .block_on(release_janitor_lock(
-                    &still_live,
-                    &keys(),
-                    &lease("janitor-a", 2),
-                    &ctx(),
-                ))
-                .expect("reconciled")
-        );
+        assert!(run(&still_live).is_err());
         assert_eq!(still_live.remaining(), 0);
+
+        // A successor holds the lease: the caller holds nothing.
+        let successor = ScriptedTransport::new(vec![
+            fcall_error(FN_JANITOR_LOCK_RELEASE),
+            read_step(read_ok("janitor-b", 3, EXPIRES_MS, NOW_MS)),
+        ]);
+        assert!(!run(&successor).expect("reconciled"));
+        assert_eq!(successor.remaining(), 0);
     }
 
     #[test]

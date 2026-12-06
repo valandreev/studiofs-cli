@@ -557,8 +557,13 @@ pub async fn release_file_lock(
         Err(LockWriteFailure::Definite(error)) => Err(error),
         Err(LockWriteFailure::Ambiguous(error)) => {
             match observe_file_lock(transport, keys, ino, ctx).await {
-                Ok((_, None)) => Ok(FileLockLeaseReleaseOutcome::Released(None)),
+                Ok((_, None)) => {
+                    ensure_aof_barrier(transport, keys, None, AOF_CONFIRM_TTL, ctx).await?;
+                    Ok(FileLockLeaseReleaseOutcome::Released(None))
+                }
                 Ok((_, Some(lease))) if !is_file_lock_owner(&lease, owner) => {
+                    // Confirm the release on disk so a restart cannot revive the holder.
+                    ensure_aof_barrier(transport, keys, None, AOF_CONFIRM_TTL, ctx).await?;
                     Ok(FileLockLeaseReleaseOutcome::Released(Some(lease)))
                 }
                 _ => Err(error),
@@ -1252,6 +1257,7 @@ mod tests {
                 reply: Err(unavailable()),
             },
             read_ok("1700000000000", ""),
+            barrier_ok(),
         ]);
         let outcome = release_file_lock(&transport, &keys(), INO, "client-a", &ctx())
             .await
