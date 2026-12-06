@@ -3209,24 +3209,40 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
         pool.execute_fcall_waitaof(&delayed_stage, &CancellationToken::new())
             .await
             .expect("delayed stage executes");
-        assert!(
-            initialize_volume(
-                pool,
-                &vol.prefix,
-                VOLUME_ID,
-                &info,
-                &VolumeSettings::default(),
-                &ctx()
-            )
-            .await
-            .is_err(),
-            "plain retry cannot continue a reserved identity"
-        );
-
-        // Explicit recovery fences the staged token and releases the identity.
         let stale_owner = hget(pool, &vol.global.vol_init_owner, &VOLUME_ID.to_string())
             .await
             .expect("reservation records its owner token");
+        let retry = initialize_volume(
+            pool,
+            &vol.prefix,
+            VOLUME_ID,
+            &info,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&retry, SharedMetadataError::Storage { detail, .. } if detail.as_str().contains("already registered")),
+            "plain retry must stop at the reservation conflict, got {retry:?}"
+        );
+        assert_reserved(pool, &vol, "t1043-stage-unknown", Some(&stale_owner)).await;
+
+        // Recovery with the wrong identity must not destroy this staging.
+        let mut wrong = info.clone();
+        wrong.uuid = Uuid::new_v4().to_string();
+        assert!(
+            recover_volume_init(pool, &vol.prefix, VOLUME_ID, &wrong, &ctx())
+                .await
+                .is_err(),
+            "mismatched identity must fail closed"
+        );
+        let mut staging = redis::cmd("EXISTS");
+        staging.arg(&vol.keys.format_info).arg(&vol.keys.settings);
+        assert_eq!(query::<i64>(pool, &staging).await, 2, "staging survives");
+        assert_reserved(pool, &vol, "t1043-stage-unknown", Some(&stale_owner)).await;
+
+        // Explicit recovery fences the staged token and releases the identity.
         let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
             .await
             .expect("recovery resolves the wedged attempt");
@@ -3278,6 +3294,139 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
         let mut member = redis::cmd("SISMEMBER");
         member.arg(&vol.global.vols).arg(VOLUME_ID);
         assert_eq!(query::<i64>(pool, &member).await, 1);
+    })
+    .await;
+}
+
+/// Asserts the `{global}` reservation for `VOLUME_ID` is intact (and owned by
+/// `owner` when given).
+async fn assert_reserved(pool: &RedisPool, vol: &LiveVolume, name: &str, owner: Option<&str>) {
+    assert!(
+        hexists(pool, &vol.global.vol_names, name).await,
+        "name reserved"
+    );
+    assert!(
+        hexists(pool, &vol.global.vol_uuids, &vol.uuid).await,
+        "uuid reserved"
+    );
+    let mut member = redis::cmd("SISMEMBER");
+    member.arg(&vol.global.vols).arg(VOLUME_ID);
+    assert_eq!(query::<i64>(pool, &member).await, 1, "id reserved");
+    if let Some(owner) = owner {
+        assert_eq!(
+            hget(pool, &vol.global.vol_init_owner, &VOLUME_ID.to_string())
+                .await
+                .as_deref(),
+            Some(owner)
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
+    let Some(server) = DisposableRedisServer::start(
+        "delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let pool = vol.pool.as_ref();
+        install_layout_and_library(pool, &vol.global, &ctx())
+            .await
+            .expect("layout installs");
+        let name = "t1043-late-stage";
+        let info = FormatInfo::new(
+            name.to_owned(),
+            vol.uuid.clone(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1043-bucket".to_owned(),
+                access_key: "t1043-access".to_owned(),
+                secret_key: "t1043-secret".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info");
+        // Stage still in flight: the slot is empty, the reservation is kept.
+        let stage_fault = ActivateFaultTransport {
+            inner: Arc::clone(&vol.pool),
+            function: FN_STAGE_VOLUME_INIT,
+            commit_before_drop: false,
+            injected: AtomicUsize::new(0),
+            delayed_activate_cmd: Mutex::new(None),
+        };
+        let err = initialize_volume(
+            &stage_fault,
+            &vol.prefix,
+            VOLUME_ID,
+            &info,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, SharedMetadataError::RepairRequired { .. }),
+            "{err:?}"
+        );
+
+        // Empty-slot recovery releases the reservation...
+        let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
+            .await
+            .expect("empty-slot recovery");
+        assert!(matches!(recovery, VolumeInitRecovery::RolledBack));
+        assert!(!hexists(pool, &vol.global.vol_names, name).await);
+
+        // ...and only then does the delayed stage land, leaving orphan staging.
+        let delayed_stage = stage_fault.take_delayed_cmd().expect("captured stage");
+        pool.execute_fcall_waitaof(&delayed_stage, &CancellationToken::new())
+            .await
+            .expect("delayed stage executes");
+
+        // A plain retry reserves, is refused by the orphan staging, and releases
+        // its own reservation without activating anything.
+        let retry = initialize_volume(
+            pool,
+            &vol.prefix,
+            VOLUME_ID,
+            &info,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(retry, SharedMetadataError::Storage { .. }),
+            "{retry:?}"
+        );
+        assert!(!hexists(pool, &vol.global.vol_names, name).await);
+        assert!(!hexists(pool, &vol.global.vol_init_owner, &VOLUME_ID.to_string()).await);
+        let mut exists_meta = redis::cmd("EXISTS");
+        exists_meta.arg(&vol.keys.meta);
+        assert_eq!(query::<i64>(pool, &exists_meta).await, 0);
+
+        // A second recovery fences the orphan staging; initialization then completes.
+        let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
+            .await
+            .expect("orphan staging recovery");
+        assert!(matches!(recovery, VolumeInitRecovery::RolledBack));
+        initialize_volume(
+            pool,
+            &vol.prefix,
+            VOLUME_ID,
+            &info,
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .expect("initialization completes after the orphan is fenced");
+        assert_eq!(
+            hget(pool, &vol.keys.meta, "state").await.as_deref(),
+            Some("active")
+        );
+        assert_reserved(pool, &vol, name, None).await;
     })
     .await;
 }

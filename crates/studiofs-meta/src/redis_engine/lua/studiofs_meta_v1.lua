@@ -1572,18 +1572,16 @@ local function release_volume_identity_validate(keys, args)
   expect_type('vols', keys[3], 'set')
   expect_type('vol:init_owner', keys[4], 'hash')
   local id_str = num(vol_id)
-  if redis.call('HGET', keys[4], id_str) ~= owner then
+  -- The owner and the full identity must match, so a release never leaves
+  -- name/UUID mappings behind or removes another attempt's reservation.
+  if redis.call('HGET', keys[4], id_str) ~= owner
+      or redis.call('HGET', keys[1], name) ~= id_str
+      or redis.call('HGET', keys[2], uuid) ~= id_str then
     throw('VOLUME_INIT_ABORTED')
   end
-  local del_name = (redis.call('HGET', keys[1], name) == id_str)
-  local del_uuid = (redis.call('HGET', keys[2], uuid) == id_str)
   return nil, function()
-    if del_name then
-      redis.call('HDEL', keys[1], name)
-    end
-    if del_uuid then
-      redis.call('HDEL', keys[2], uuid)
-    end
+    redis.call('HDEL', keys[1], name)
+    redis.call('HDEL', keys[2], uuid)
     redis.call('SREM', keys[3], id_str)
     redis.call('HDEL', keys[4], id_str)
     return { 'ok' }
@@ -1717,6 +1715,11 @@ local function abort_volume_init_validate(keys, args)
   local staged_token = redis.call('HGET', keys[3], 'init_token')
   if staged_token ~= init_token then
     throw('VOLUME_INIT_ABORTED')
+  end
+  -- Abort only the staging of this identity.
+  local staged = decode_doc(redis.call('GET', keys[2]))
+  if staged == nil or staged.name ~= name or staged.uuid ~= uuid then
+    throw('VOLUME_ALREADY_EXISTS', 'staging')
   end
   return nil, function()
     redis.call('DEL', keys[2], keys[3])
