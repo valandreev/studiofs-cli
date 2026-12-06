@@ -33,13 +33,16 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# Docker's own name rule; it also keeps the name safe as a directory name.
+# Lowercase letters, digits, '_' and '-' only: a subset of Docker's rule that
+# also maps each name to exactly one directory on case-insensitive filesystems
+# (macOS, Windows) and has no trailing dot that Windows would strip.
+NAME_HINT="invalid container name: use lowercase letters, digits, '_' and '-', starting with a letter or digit"
 case "$CONTAINER_NAME" in
-    [A-Za-z0-9]*) ;;
-    *) echo "invalid container name: use letters, digits, '_', '.' and '-'" >&2; exit 2 ;;
+    [a-z0-9]*) ;;
+    *) echo "$NAME_HINT" >&2; exit 2 ;;
 esac
 case "$CONTAINER_NAME" in
-    *[!A-Za-z0-9_.-]*) echo "invalid container name: use letters, digits, '_', '.' and '-'" >&2; exit 2 ;;
+    *[!a-z0-9_-]*) echo "$NAME_HINT" >&2; exit 2 ;;
 esac
 
 # Same pinned image as the SFS-1040 harness (tools/redis-compat/servers.py).
@@ -125,6 +128,13 @@ command -v docker >/dev/null || { echo "docker not found on PATH" >&2; exit 1; }
 umask 077
 CA_DIR="$OUT_DIR/ca"
 SERVER_DIR="$OUT_DIR/server"
+# mkdir, chmod and rm below would follow a symlinked component out of target/.
+for dir in "$BASE_DIR" "$BASE_DIR/stands" "$OUT_DIR"; do
+    if [ -L "$dir" ]; then
+        echo "$dir is a symlink; refusing to write or delete through it" >&2
+        exit 1
+    fi
+done
 mkdir -p "$OUT_DIR"
 chmod 700 "$BASE_DIR" "$BASE_DIR/stands" "$OUT_DIR"
 # Drop this stand's previous files and the shared, world-readable layout of

@@ -25,9 +25,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Docker's own name rule; it also keeps the name safe as a directory name.
-if ($ContainerName -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_.-]*$') {
-    throw "invalid container name: use letters, digits, '_', '.' and '-'"
+# Lowercase letters, digits, '_' and '-' only: a subset of Docker's rule that maps
+# each name to exactly one directory on case-insensitive filesystems and has no
+# trailing dot that Windows would strip. Windows device names are refused too.
+if ($ContainerName -cnotmatch '^[a-z0-9][a-z0-9_-]*$' -or
+    $ContainerName -match '^(con|prn|aux|nul|com[0-9]|lpt[0-9])$') {
+    throw "invalid container name: use lowercase letters, digits, '_' and '-', starting with a letter or digit"
 }
 
 # Same pinned image as the SFS-1040 harness (tools/redis-compat/servers.py).
@@ -109,6 +112,11 @@ $OpenSsl = Find-OpenSsl
 # The CA key stays in ca/ and is never mounted; only server/ goes into the container.
 $CaDir = Join-Path $OutDir "ca"
 $ServerDir = Join-Path $OutDir "server"
+# Creating or deleting below would follow a symlinked or junction component out of target/.
+foreach ($dir in @($BaseDir, (Join-Path $BaseDir "stands"), $OutDir)) {
+    $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+    if ($item -and $item.LinkType) { throw "$dir is a $($item.LinkType); refusing to write or delete through it" }
+}
 # Drop this stand's previous files and the shared layout of older script versions.
 foreach ($stale in @($CaDir, $ServerDir, "ca", "server", "ca.key", "ca.crt", "ca.srl", "redis.key",
         "redis.crt", "redis.csr", "san.ext", "redis.conf")) {

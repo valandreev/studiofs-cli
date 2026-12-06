@@ -2,7 +2,9 @@
 //!
 //! Every test is `#[ignore]` and skips with an `eprintln!` note when its
 //! `STUDIOFS_TEST_REDIS_URL` / `STUDIOFS_TEST_REDIS_TLS_URL` variables are unset.
-//! The workspace `.env` is loaded first. URLs and passwords are never printed.
+//! The file named by `STUDIOFS_TEST_REDIS_ENV_FILE` (relative to the workspace
+//! root) is loaded first, then the workspace `.env`; process variables win over
+//! both. URLs and passwords are never printed.
 //! The tests never wipe a database or change server-wide config: they touch only
 //! their own random `sfs-test:sfs1042:` keys and channels, and clean up. The
 //! eviction-policy revocation scenario runs as a unit test against an in-process
@@ -32,7 +34,18 @@ const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
 fn load_env() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let path = studiofs_test_support::workspace_root().join(".env");
+        let root = studiofs_test_support::workspace_root();
+        // A second test stand writes its own env file; loaded first, it wins over
+        // `.env` (dotenvy never overrides a variable that is already set).
+        if let Some(file) = std::env::var_os("STUDIOFS_TEST_REDIS_ENV_FILE") {
+            let path = root.join(file);
+            assert!(
+                path.is_file(),
+                "STUDIOFS_TEST_REDIS_ENV_FILE does not name a file"
+            );
+            dotenvy::from_path(&path).expect("STUDIOFS_TEST_REDIS_ENV_FILE must parse");
+        }
+        let path = root.join(".env");
         if path.is_file() {
             let _ = dotenvy::from_path(&path);
         } else {
@@ -225,19 +238,19 @@ async fn durable_write_once(label: &'static str, url: String) {
 
     // A no-op reply (like an idempotent `duplicate`) writes nothing itself; the
     // proof must come from the anchor write on the same connection.
-    let (_, outcome) = pool
+    let noop = pool
         .execute_durable_write(redis::cmd("GET").arg(&key), &cancel)
-        .await
-        .unwrap_or_else(|e| panic!("{label}: no-op durable write failed: {e}"));
+        .await;
+    // Cleanup first: a failed call may still have set the anchor.
+    let anchored: RedisTransportResult<i64> =
+        pool.query(redis::cmd("DEL").arg(&anchor), &cancel).await;
+    let (_, outcome) = noop.unwrap_or_else(|e| panic!("{label}: no-op durable write failed: {e}"));
     assert!(
         outcome.numlocal >= 1,
         "{label}: numlocal was {}",
         outcome.numlocal
     );
-    let anchored: i64 = pool
-        .query(redis::cmd("DEL").arg(&anchor), &cancel)
-        .await
-        .unwrap_or_else(|e| panic!("{label}: anchor DEL failed: {e}"));
+    let anchored = anchored.unwrap_or_else(|e| panic!("{label}: anchor DEL failed: {e}"));
     assert_eq!(
         anchored, 1,
         "{label}: no-op durable write did not set the anchor"

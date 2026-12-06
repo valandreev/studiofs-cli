@@ -1393,7 +1393,24 @@ Each script does the following:
 To run a second stand next to the first, give it its own name, ports and env
 file, for example `-ContainerName sfs-redis-b -PlainPort 6381 -TlsPort 6382
 -EnvFile target/redis-b.env`. The first stand's files and `.env` entries stay
-valid.
+valid. Container names are lowercase letters, digits, `_` and `-`, so each
+name maps to exactly one directory on case-insensitive filesystems. Both
+scripts refuse to work through a symlinked `target/redis-test`, `stands` or
+stand directory.
+
+To run the live tests against the second stand, name its env file with
+`STUDIOFS_TEST_REDIS_ENV_FILE`, relative to the workspace root. That file is
+loaded before `.env`, so its URLs win:
+
+```powershell
+$env:STUDIOFS_TEST_REDIS_ENV_FILE = "target/redis-b.env"
+cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ignored
+```
+
+```bash
+STUDIOFS_TEST_REDIS_ENV_FILE=target/redis-b.env \
+  cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ignored
+```
 
 TLS is fully validated, as in production, so the URL host must match the
 certificate SAN (`localhost` or `127.0.0.1`). There is no option to skip
