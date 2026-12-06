@@ -79,10 +79,11 @@ where
     }
 }
 
-/// Default pool config with the durability anchor inside the test namespace.
+/// Default pool config with a per-pool random durability anchor inside the test
+/// namespace, so concurrent runs against one database never share it.
 fn test_config() -> RedisPoolConfig {
     RedisPoolConfig {
-        durability_anchor_key: format!("{KEY_PREFIX}durability-anchor"),
+        durability_anchor_key: format!("{KEY_PREFIX}durability-anchor:{}", Uuid::new_v4()),
         ..RedisPoolConfig::default()
     }
 }
@@ -199,14 +200,17 @@ async fn durable_write_waitaof() {
 }
 
 async fn durable_write_once(label: &'static str, url: String) {
-    let pool = connect_or_panic(label, &url, test_config()).await;
+    let config = test_config();
+    let anchor = config.durability_anchor_key.clone();
+    let pool = connect_or_panic(label, &url, config).await;
     let cancel = CancellationToken::new();
     let key = format!("{KEY_PREFIX}{}", Uuid::new_v4());
     let mut set = redis::cmd("SET");
     set.arg(&key).arg("v");
     let written = pool.execute_durable_write(&set, &cancel).await;
-    // Cleanup runs before any assertion so a failed write does not leave the key behind.
+    // Cleanup runs before any assertion so a failed write does not leave keys behind.
     let deleted: RedisTransportResult<i64> = pool.query(redis::cmd("DEL").arg(&key), &cancel).await;
+    let _: RedisTransportResult<i64> = pool.query(redis::cmd("DEL").arg(&anchor), &cancel).await;
     let (_, outcome) = written.unwrap_or_else(|e| panic!("{label}: durable write failed: {e}"));
     assert!(
         outcome.numlocal >= 1,
@@ -221,8 +225,6 @@ async fn durable_write_once(label: &'static str, url: String) {
 
     // A no-op reply (like an idempotent `duplicate`) writes nothing itself; the
     // proof must come from the anchor write on the same connection.
-    let anchor = test_config().durability_anchor_key;
-    let _: RedisTransportResult<i64> = pool.query(redis::cmd("DEL").arg(&anchor), &cancel).await;
     let (_, outcome) = pool
         .execute_durable_write(redis::cmd("GET").arg(&key), &cancel)
         .await
