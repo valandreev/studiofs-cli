@@ -1,0 +1,1567 @@
+//! Deployment layout validation, explicit init/upgrade installation, session and
+//! allocator helpers, and volume creation/teardown over `studiofs_meta_v1` (SFS-1043).
+//!
+//! Mount, read, and write paths call only [`validate_layout_and_library`]. It
+//! never installs or replaces anything. [`install_layout_and_library`],
+//! [`initialize_volume`], and [`unlink_volume_keys`] are explicit init, admin,
+//! or test operations.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use redis::Value;
+use uuid::Uuid;
+
+use crate::engine::UpgradeRequiredReason;
+use crate::schema::FormatInfo;
+use crate::shared_metadata::error::{
+    PublicationFenceReason, RedactedBackendMessage, SharedMetadataError, SharedMetadataResult,
+};
+use crate::shared_metadata::types::{
+    AllocatorNamespacePair, PayloadUploadWatermark, RemoteCallContext, SessionLease,
+    SessionRegistrationRequest,
+};
+use crate::trash::VolumeSettings;
+use crate::version::{SHARED_VOLUME_FORMAT, SHARED_WRITE_REQUIREMENT};
+
+use super::keyspace::{
+    GlobalKeys, LayoutComponentRecord, REDIS_LUA_LIBRARY_NAME, RedisKeyPrefix,
+    RedisLayoutComponent, VolumeKeys, sha256_hex_16, validate_layout_registry,
+};
+use super::lua_library::{
+    LuaAbortVolumeInit, LuaAbortVolumeInitReply, LuaActivateVolume, LuaCommitLayoutRequest,
+    LuaCounterReservation, LuaLayoutComponentEntry, LuaPruneRequest, LuaRegisterSession,
+    LuaRenewSession, LuaReserveReply, LuaSessionReply, LuaStageVolumeInit, STUDIOFS_META_V1_SOURCE,
+    abort_volume_init_cmd, activate_volume_cmd, advance_watermark_cmd, close_session_cmd,
+    commit_layout_cmd, decode_abort_volume_init_reply, decode_activate_volume_reply,
+    decode_advance_watermark_reply, decode_close_session_reply, decode_commit_layout_reply,
+    decode_prune_reply, decode_register_session_reply, decode_release_volume_identity_reply,
+    decode_renew_session_reply, decode_reserve_reply, decode_reserve_volume_identity_reply,
+    decode_stage_volume_init_reply, prune_event_log_cmd, register_session_cmd,
+    release_volume_identity_cmd, renew_session_cmd, reserve_counter_cmd,
+    reserve_volume_identity_cmd, stage_volume_init_cmd, studiofs_meta_v1_checksum,
+};
+use super::publish::{AOF_CONFIRM_TTL, ensure_aof_barrier};
+use super::settings::{
+    bytes_of, execute_durable, execute_fcall, integrity, query, read_hash, storage,
+};
+use super::transport::{RedisCommandTransport, query_typed};
+
+const OP_VALIDATE: &str = "validate_layout_and_library";
+const OP_INSTALL: &str = "install_layout_and_library";
+const OP_INIT_VOLUME: &str = "initialize_volume";
+const OP_REGISTER: &str = "register_session";
+const OP_RENEW: &str = "renew_session";
+const OP_CLOSE: &str = "close_session";
+const OP_RESERVE: &str = "reserve_counter";
+const OP_WATERMARK: &str = "advance_watermark";
+const OP_PRUNE: &str = "prune_event_log";
+const OP_UNLINK: &str = "unlink_volume_keys";
+
+/// Exclusive lease TTL for `P:{global}:layout:lock` while installing/upgrading layout & library.
+const LAYOUT_INSTALL_LOCK_TTL_MS: u64 = 60_000;
+const RELEASE_LOCK_EVAL: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end";
+
+/// Fails closed unless `P:{global}:layout` is complete and the library is loaded.
+///
+/// Reads `HGETALL <layout>`, validates it against this binary's expected
+/// components and library checksum, then confirms with
+/// `FUNCTION LIST LIBRARYNAME studiofs_meta_v1` that the library is loaded.
+/// Nothing is repaired, upgraded, or installed.
+///
+/// # Errors
+///
+/// - [`SharedMetadataError::RepairRequired`] when a layout component is missing,
+///   outdated, or malformed, the library checksum differs, or the library is
+///   not loaded on the server.
+/// - [`SharedMetadataError::UpgradeRequired`] when a component is newer than this binary.
+/// - [`SharedMetadataError::Integrity`] for an unexpected reply shape.
+/// - Transport errors mapped through [`super::transport::map_transport_error`].
+pub async fn validate_layout_and_library(
+    transport: &dyn RedisCommandTransport,
+    global: &GlobalKeys,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<()> {
+    let fields = read_hash(transport, &global.layout, OP_VALIDATE, ctx).await?;
+    let mut entries = BTreeMap::new();
+    for (name, value) in fields {
+        let name = String::from_utf8(name)
+            .map_err(|_| integrity(OP_VALIDATE, "layout component name is not UTF-8"))?;
+        let value = String::from_utf8(value)
+            .map_err(|_| integrity(OP_VALIDATE, "layout component record is not UTF-8"))?;
+        entries.insert(name, value);
+    }
+    validate_layout_registry(&entries, &studiofs_meta_v1_checksum())?;
+    ensure_library_loaded(transport, ctx).await
+}
+
+/// Confirms `studiofs_meta_v1` is loaded AND its actual loaded source code
+/// checksum matches this binary's [`studiofs_meta_v1_checksum`].
+///
+/// `FUNCTION LIST LIBRARYNAME` matches a glob, so the returned name is compared
+/// exactly, and `WITHCODE` fetches the live source currently registered on the
+/// server so an interrupted upgrade or same-name library replacement cannot
+/// silently pass validation.
+async fn ensure_library_loaded(
+    transport: &dyn RedisCommandTransport,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<()> {
+    let mut cmd = redis::cmd("FUNCTION");
+    cmd.arg("LIST")
+        .arg("LIBRARYNAME")
+        .arg(REDIS_LUA_LIBRARY_NAME)
+        .arg("WITHCODE");
+    let Value::Array(libraries) = query(transport, &cmd, OP_VALIDATE, ctx).await? else {
+        return Err(integrity(
+            OP_VALIDATE,
+            "FUNCTION LIST reply is not an array",
+        ));
+    };
+    let Some(entry) = libraries.iter().find(|library| {
+        library_field(library, b"library_name").as_deref()
+            == Some(REDIS_LUA_LIBRARY_NAME.as_bytes())
+    }) else {
+        return Err(SharedMetadataError::RepairRequired {
+            detail: RedactedBackendMessage::new(
+                "studiofs_meta_v1 Redis Function library is not loaded; explicit install required",
+            ),
+        });
+    };
+    let Some(loaded_code) = library_field(entry, b"library_code") else {
+        return Err(integrity(
+            OP_VALIDATE,
+            "FUNCTION LIST WITHCODE reply omitted library_code",
+        ));
+    };
+    let loaded_checksum = sha256_hex_16(&loaded_code);
+    let expected_checksum = studiofs_meta_v1_checksum();
+    if loaded_checksum != expected_checksum {
+        return Err(SharedMetadataError::RepairRequired {
+            detail: RedactedBackendMessage::new(format!(
+                "loaded studiofs_meta_v1 library checksum {loaded_checksum} disagrees with expected {expected_checksum}; explicit install or upgrade required"
+            )),
+        });
+    }
+    Ok(())
+}
+
+/// Extracts a named field from one `FUNCTION LIST` entry (RESP2 array or RESP3 map).
+fn library_field(library: &Value, field_name: &[u8]) -> Option<Vec<u8>> {
+    let pairs: Vec<(&Value, &Value)> = match library {
+        Value::Map(pairs) => pairs.iter().map(|(name, value)| (name, value)).collect(),
+        Value::Array(items) => items
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[a, b]| (a, b))
+            .collect(),
+        _ => return None,
+    };
+    pairs
+        .into_iter()
+        .find(|(name, _)| bytes_of(name).as_deref() == Some(field_name))
+        .and_then(|(_, value)| bytes_of(value))
+}
+
+/// Best-effort compare-and-delete release of `P:{global}:layout:lock`.
+/// Uses built-in `EVAL` so it works even before `studiofs_meta_v1` is loaded.
+async fn release_layout_lock(
+    transport: &dyn RedisCommandTransport,
+    lock_key: &str,
+    lock_token: &str,
+    ctx: &RemoteCallContext,
+) {
+    let mut cmd = redis::cmd("EVAL");
+    cmd.arg(RELEASE_LOCK_EVAL)
+        .arg(1_i64)
+        .arg(lock_key)
+        .arg(lock_token);
+    let _ = execute_durable(transport, &cmd, OP_INSTALL, ctx).await;
+}
+
+/// Checks that no existing record in `P:{global}:layout` is unknown, malformed, or newer.
+async fn check_layout_not_newer(
+    transport: &dyn RedisCommandTransport,
+    global: &GlobalKeys,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<()> {
+    let existing = read_hash(transport, &global.layout, OP_INSTALL, ctx).await?;
+    for (name, value) in existing {
+        let name = String::from_utf8(name)
+            .map_err(|_| integrity(OP_INSTALL, "layout component name is not UTF-8"))?;
+        let value = String::from_utf8(value)
+            .map_err(|_| integrity(OP_INSTALL, "layout component record is not UTF-8"))?;
+        let Some(component) = RedisLayoutComponent::from_name(&name) else {
+            return Err(SharedMetadataError::RepairRequired {
+                detail: RedactedBackendMessage::new(
+                    "unknown redis layout component; refusing to overwrite",
+                ),
+            });
+        };
+        let Some(record) = LayoutComponentRecord::parse(&value) else {
+            return Err(SharedMetadataError::RepairRequired {
+                detail: RedactedBackendMessage::new(
+                    "malformed redis layout component record; refusing to overwrite",
+                ),
+            });
+        };
+        let expected = component.expected_version();
+        if record.version > expected {
+            return Err(SharedMetadataError::UpgradeRequired {
+                reason: UpgradeRequiredReason::SchemaComponentNewer {
+                    component: name,
+                    found: i32::try_from(record.version).unwrap_or(i32::MAX),
+                    known: i32::try_from(expected).unwrap_or(i32::MAX),
+                },
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Loads the Redis Function library and records every layout component.
+///
+/// **Explicit init, upgrade, and test path only.** Serializes concurrent
+/// installers with an exclusive `P:{global}:layout:lock` (`SET NX PX`),
+/// validates before `FUNCTION LOAD REPLACE` that no existing component in
+/// `P:{global}:layout` is newer/unknown/malformed, loads the library, and then
+/// commits all eight `P:{global}:layout` records atomically via
+/// `sfs_commit_layout` (which re-checks both lock ownership and component
+/// versions before writing with server `TIME` and releasing the lock).
+///
+/// # Errors
+///
+/// - [`SharedMetadataError::LeaseLost`] when another installation holds the
+///   install lock or the lock expires before commit.
+/// - [`SharedMetadataError::UpgradeRequired`] when an existing layout component
+///   is newer than this binary supports.
+/// - [`SharedMetadataError::RepairRequired`] when an existing layout component
+///   is unknown or malformed.
+/// - Transport errors mapped through [`super::transport::map_transport_error`].
+/// - [`SharedMetadataError::Integrity`] for an unexpected reply shape.
+pub async fn install_layout_and_library(
+    transport: &dyn RedisCommandTransport,
+    global: &GlobalKeys,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<()> {
+    let lock_token = Uuid::new_v4().to_string();
+    let mut acquire = redis::cmd("SET");
+    acquire
+        .arg(&global.layout_lock)
+        .arg(&lock_token)
+        .arg("NX")
+        .arg("PX")
+        .arg(LAYOUT_INSTALL_LOCK_TTL_MS);
+    let acquired = execute_durable(transport, &acquire, OP_INSTALL, ctx).await?;
+    if matches!(acquired, Value::Nil) {
+        return Err(SharedMetadataError::LeaseLost {
+            lease_kind: "redis_layout_install",
+            detail: RedactedBackendMessage::new(
+                "another redis layout installation or upgrade is already in progress",
+            ),
+        });
+    }
+
+    let install_result: SharedMetadataResult<()> = async {
+        check_layout_not_newer(transport, global, ctx).await?;
+
+        let mut load = redis::cmd("FUNCTION");
+        load.arg("LOAD").arg("REPLACE").arg(STUDIOFS_META_V1_SOURCE);
+        execute_durable(transport, &load, OP_INSTALL, ctx).await?;
+
+        let lua_checksum = studiofs_meta_v1_checksum();
+        let components = RedisLayoutComponent::ALL
+            .into_iter()
+            .map(|component| {
+                let checksum = match component {
+                    RedisLayoutComponent::RedisLuaLibrary => lua_checksum.clone(),
+                    _ => sha256_hex_16(component.as_str().as_bytes()),
+                };
+                LuaLayoutComponentEntry {
+                    name: component.as_str().to_owned(),
+                    version: component.expected_version(),
+                    checksum,
+                }
+            })
+            .collect();
+        let commit_cmd = commit_layout_cmd(
+            global.layout_commit_keys(),
+            &LuaCommitLayoutRequest {
+                lock_token: lock_token.clone(),
+                components,
+            },
+        );
+        let commit_reply = execute_fcall(transport, &commit_cmd, OP_INSTALL, ctx).await?;
+        decode_commit_layout_reply(commit_reply)
+    }
+    .await;
+
+    if let Err(error) = install_result {
+        release_layout_lock(transport, &global.layout_lock, &lock_token, ctx).await;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Probes `{global}` indexes to confirm whether `(volume_id, name, uuid)` is
+/// already registered identically after an unknown `sfs_reserve_volume_identity` outcome.
+async fn probe_global_identity_reserved(
+    transport: &dyn RedisCommandTransport,
+    globals: &GlobalKeys,
+    volume_id: i64,
+    format_info: &FormatInfo,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<bool> {
+    let expected_id = volume_id.to_string();
+    let mut name_cmd = redis::cmd("HGET");
+    name_cmd.arg(&globals.vol_names).arg(&format_info.name);
+    let name_match = bytes_of(&query(transport, &name_cmd, OP_INIT_VOLUME, ctx).await?).as_deref()
+        == Some(expected_id.as_bytes());
+    if !name_match {
+        return Ok(false);
+    }
+
+    let mut uuid_cmd = redis::cmd("HGET");
+    uuid_cmd.arg(&globals.vol_uuids).arg(&format_info.uuid);
+    let uuid_match = bytes_of(&query(transport, &uuid_cmd, OP_INIT_VOLUME, ctx).await?).as_deref()
+        == Some(expected_id.as_bytes());
+    if !uuid_match {
+        return Ok(false);
+    }
+
+    let mut member_cmd = redis::cmd("SISMEMBER");
+    member_cmd.arg(&globals.vols).arg(volume_id);
+    let is_member: i64 = query_typed(transport, &member_cmd, OP_INIT_VOLUME, ctx).await?;
+    Ok(is_member == 1)
+}
+
+/// Releases the `{global}` volume identity reservation best-effort.
+///
+/// Must ONLY be called when activation cannot occur: either after a definite
+/// no-write refusal before activation, or after `sfs_abort_volume_init`
+/// atomically destroyed `init_token` on the server.
+async fn release_global_identity(
+    transport: &dyn RedisCommandTransport,
+    globals: &GlobalKeys,
+    volume_id: i64,
+    format_info: &FormatInfo,
+    ctx: &RemoteCallContext,
+) {
+    let release_cmd = release_volume_identity_cmd(
+        globals.volume_identity_keys(),
+        volume_id,
+        &format_info.name,
+        &format_info.uuid,
+    );
+    if let Ok(reply) = execute_fcall(transport, &release_cmd, OP_INIT_VOLUME, ctx).await {
+        let _ = decode_release_volume_identity_reply(reply);
+    }
+}
+
+/// Creates a fresh active volume under `prefix` and `volume_id`.
+///
+/// **Explicit init, admin, and test path only.** Uses a server-fenced 2-phase
+/// protocol so a delayed in-flight activation packet can never orphan an active
+/// volume outside the `{global}` registry:
+///
+/// 1. Refuses an existing `meta` hash and validates serialization locally.
+/// 2. Atomically reserves `(volume_id, name, uuid)` in `{global}` via
+///    `sfs_reserve_volume_identity`.
+/// 3. Atomically stages `format_info` + `settings` with a unique per-attempt
+///    `init_token` via `sfs_stage_volume_init`. On a definite Phase-1 refusal
+///    (zero writes), `{global}` is released; on an unknown outcome (`Unavailable`
+///    / `Cancelled`), `{global}` is preserved fail-closed.
+/// 4. Atomically activates `meta=active` and clears `init_token` via
+///    `sfs_activate_volume`, which requires `settings.init_token == init_token`
+///    and `meta` absent.
+/// 5. If `sfs_activate_volume` returns an error (including a timeout while the
+///    command is still in flight on another connection), calls the atomic
+///    server-side fence `sfs_abort_volume_init`:
+///    - `AlreadyActive`: `meta=active` already committed; proves AOF durability
+///      via [`ensure_aof_barrier`] and returns `Ok(keys)` with `{global}` intact.
+///    - `Aborted`: the server atomically deleted `format_info` and `settings`
+///      (destroying `init_token`), permanently preventing any delayed in-flight
+///      `sfs_activate_volume(init_token)` from activating the volume; `{global}`
+///      is then safely released and the original error is returned.
+///    - `Err(_)`: the server-side abort did not confirm; fails closed while
+///      preserving `{global}`.
+///
+/// # Errors
+///
+/// - [`SharedMetadataError::Storage`] when the volume, its name, or its UUID already exists.
+/// - [`SharedMetadataError::Integrity`] for an unexpected reply shape.
+/// - Transport errors mapped through [`super::transport::map_transport_error`].
+pub async fn initialize_volume(
+    transport: &dyn RedisCommandTransport,
+    prefix: &RedisKeyPrefix,
+    volume_id: i64,
+    format_info: &FormatInfo,
+    initial_settings: &VolumeSettings,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<VolumeKeys> {
+    let keys = VolumeKeys::new(prefix, volume_id)?;
+    let globals = GlobalKeys::new(prefix);
+
+    let mut exists = redis::cmd("EXISTS");
+    exists.arg(&keys.meta);
+    if query_typed::<i64>(transport, &exists, OP_INIT_VOLUME, ctx).await? != 0 {
+        return Err(storage(OP_INIT_VOLUME, "volume metadata already exists"));
+    }
+
+    let format_json = serde_json::to_vec(format_info)
+        .map_err(|_| storage(OP_INIT_VOLUME, "format info serialization failed"))?;
+    let settings_json = serde_json::to_vec(initial_settings)
+        .map_err(|_| storage(OP_INIT_VOLUME, "settings serialization failed"))?;
+
+    // Atomically check and reserve (volume_id, name, uuid) in the {global} slot.
+    // On an unknown transport outcome (`Unavailable`), probe `{global}` so a
+    // committed reservation whose reply dropped is reconciled instead of wedging
+    // subsequent retries.
+    let reserve_cmd = reserve_volume_identity_cmd(
+        globals.volume_identity_keys(),
+        volume_id,
+        &format_info.name,
+        &format_info.uuid,
+    );
+    let reserved_fresh = match execute_fcall(transport, &reserve_cmd, OP_INIT_VOLUME, ctx)
+        .await
+        .and_then(decode_reserve_volume_identity_reply)
+    {
+        Ok(()) => true,
+        Err(error) if matches!(error, SharedMetadataError::Unavailable { .. }) => {
+            match probe_global_identity_reserved(transport, &globals, volume_id, format_info, ctx)
+                .await
+            {
+                Ok(true) => false,
+                Ok(false) | Err(_) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+
+    let init_token = Uuid::new_v4().to_string();
+    let stage_cmd = stage_volume_init_cmd(
+        keys.volume_init_keys(),
+        &LuaStageVolumeInit {
+            init_token: init_token.clone(),
+            format_json,
+            settings_revision: initial_settings.revision,
+            settings_json,
+        },
+    );
+    let now_ms = match execute_fcall(transport, &stage_cmd, OP_INIT_VOLUME, ctx)
+        .await
+        .and_then(decode_stage_volume_init_reply)
+    {
+        Ok(now_ms) => now_ms,
+        Err(error) => {
+            if reserved_fresh
+                && !matches!(
+                    error,
+                    SharedMetadataError::Unavailable { .. } | SharedMetadataError::Cancelled { .. }
+                )
+            {
+                release_global_identity(transport, &globals, volume_id, format_info, ctx).await;
+            }
+            return Err(error);
+        }
+    };
+
+    let activate_cmd = activate_volume_cmd(
+        keys.volume_init_keys(),
+        &LuaActivateVolume {
+            init_token: init_token.clone(),
+            volume_id,
+            name: format_info.name.clone(),
+            uuid: format_info.uuid.clone(),
+            metadata_format_version: SHARED_VOLUME_FORMAT.current,
+            write_requirement: SHARED_WRITE_REQUIREMENT.current,
+            created_at_ms: now_ms,
+        },
+    );
+    if let Err(error) = execute_fcall(transport, &activate_cmd, OP_INIT_VOLUME, ctx)
+        .await
+        .and_then(decode_activate_volume_reply)
+    {
+        let abort_cmd = abort_volume_init_cmd(
+            keys.volume_init_keys(),
+            &LuaAbortVolumeInit {
+                init_token,
+                volume_id,
+                name: format_info.name.clone(),
+                uuid: format_info.uuid.clone(),
+            },
+        );
+        match execute_fcall(transport, &abort_cmd, OP_INIT_VOLUME, ctx)
+            .await
+            .and_then(decode_abort_volume_init_reply)
+        {
+            Ok(LuaAbortVolumeInitReply::AlreadyActive) => {
+                ensure_aof_barrier(transport, &keys, None, AOF_CONFIRM_TTL, ctx).await?;
+                return Ok(keys);
+            }
+            Ok(LuaAbortVolumeInitReply::Aborted) => {
+                release_global_identity(transport, &globals, volume_id, format_info, ctx).await;
+                return Err(error);
+            }
+            Err(_) => {
+                return Err(error);
+            }
+        }
+    }
+
+    Ok(keys)
+}
+
+/// Converts a `Duration` lease TTL into the milliseconds the Lua functions take.
+fn ttl_millis(ttl: Duration, operation: &'static str) -> SharedMetadataResult<u64> {
+    u64::try_from(ttl.as_millis()).map_err(|_| storage(operation, "lease ttl out of range"))
+}
+
+/// Converts the server's lease expiry into a UTC timestamp.
+fn lease_expiry(
+    session: &LuaSessionReply,
+    operation: &'static str,
+) -> SharedMetadataResult<DateTime<Utc>> {
+    DateTime::<Utc>::from_timestamp_millis(session.lease_expires_at_ms)
+        .ok_or_else(|| integrity(operation, "lease expiry out of range"))
+}
+
+/// Registers a client session lease, atomically checking `request.policy_epoch`
+/// against the server's `publication_epoch` inside `sfs_register_session`.
+///
+/// # Errors
+///
+/// - [`SharedMetadataError::PublicationFenced`] with `PolicyEpochStale` when the epochs differ.
+/// - [`SharedMetadataError::Storage`] when the TTL does not fit in milliseconds.
+/// - Typed refusals and transport errors from the session function.
+pub async fn register_session(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    request: &SessionRegistrationRequest,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<SessionLease> {
+    let capabilities_json = serde_json::to_string(&request.capabilities)
+        .map_err(|_| storage(OP_REGISTER, "capabilities serialization failed"))?;
+    let cmd = register_session_cmd(
+        keys.session_keys(),
+        &LuaRegisterSession {
+            session_id: request.session_id.to_string(),
+            owner: request.owner.clone(),
+            build: request.build.clone(),
+            capabilities_json,
+            ttl_ms: ttl_millis(request.ttl, OP_REGISTER)?,
+            expected_policy_epoch: request.policy_epoch,
+        },
+    );
+    let reply = execute_fcall(transport, &cmd, OP_REGISTER, ctx).await?;
+    let session = decode_register_session_reply(reply)?;
+    Ok(SessionLease {
+        session_id: request.session_id,
+        owner: request.owner.clone(),
+        fencing_token: session.fencing_token,
+        policy_epoch: session.policy_epoch,
+        expires_at: lease_expiry(&session, OP_REGISTER)?,
+    })
+}
+
+/// Renews a session lease and returns the refreshed lease.
+///
+/// The lease's stored policy epoch and the server's live `publication_epoch`
+/// must both equal `policy_epoch` (enforced atomically inside
+/// `sfs_renew_session`). `require_live` makes the script fail closed on
+/// expiry or a fencing-token mismatch, instead of reacquiring.
+///
+/// # Errors
+///
+/// - [`SharedMetadataError::PublicationFenced`] with `PolicyEpochStale` when the lease or server epoch differs.
+/// - Typed refusals (`SESSION_FENCE_LOST`, etc.) and transport errors.
+pub async fn renew_session(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    lease: &SessionLease,
+    policy_epoch: u64,
+    ttl: Duration,
+    require_live: bool,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<SessionLease> {
+    if lease.policy_epoch != policy_epoch {
+        return Err(SharedMetadataError::PublicationFenced(
+            PublicationFenceReason::PolicyEpochStale {
+                expected: policy_epoch,
+                found: lease.policy_epoch,
+            },
+        ));
+    }
+    let cmd = renew_session_cmd(
+        keys.renew_session_keys(),
+        &LuaRenewSession {
+            session_id: lease.session_id.to_string(),
+            owner: lease.owner.clone(),
+            fencing_token: lease.fencing_token,
+            ttl_ms: ttl_millis(ttl, OP_RENEW)?,
+            require_live,
+            expected_policy_epoch: policy_epoch,
+        },
+    );
+    let reply = execute_fcall(transport, &cmd, OP_RENEW, ctx).await?;
+    let session = decode_renew_session_reply(reply)?;
+    Ok(SessionLease {
+        session_id: lease.session_id,
+        owner: lease.owner.clone(),
+        fencing_token: session.fencing_token,
+        policy_epoch: session.policy_epoch,
+        expires_at: lease_expiry(&session, OP_RENEW)?,
+    })
+}
+
+/// Closes a session owned by `owner`, releasing its lease.
+///
+/// # Errors
+///
+/// Typed refusals and transport errors from the session function.
+pub async fn close_session(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    session_id: Uuid,
+    owner: &str,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<()> {
+    let cmd = close_session_cmd(keys.session_keys(), &session_id.to_string(), owner);
+    let reply = execute_fcall(transport, &cmd, OP_CLOSE, ctx).await?;
+    decode_close_session_reply(reply).map(|_| ())
+}
+
+/// Reserves one client slot from the monotonic `counters` hash.
+///
+/// # Errors
+///
+/// Typed refusals (`COUNTER_OVERFLOW`, etc.) and transport errors.
+pub async fn reserve_client_slot(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<u64> {
+    let cmd = reserve_counter_cmd(
+        keys.reserve_counter_keys(),
+        LuaCounterReservation::ClientSlot,
+    );
+    let reply = execute_fcall(transport, &cmd, OP_RESERVE, ctx).await?;
+    match decode_reserve_reply(reply, LuaCounterReservation::ClientSlot)? {
+        LuaReserveReply::ClientSlot(slot) => Ok(slot),
+        LuaReserveReply::AllocatorNamespaces { .. } => Err(integrity(
+            OP_RESERVE,
+            "client slot reply carried namespaces",
+        )),
+    }
+}
+
+/// Reserves a consecutive pair of allocator namespaces (inode, then payload).
+///
+/// # Errors
+///
+/// - [`SharedMetadataError::Integrity`] when a namespace does not fit in 32 bits.
+/// - Typed refusals and transport errors.
+pub async fn reserve_allocator_namespaces(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<AllocatorNamespacePair> {
+    let cmd = reserve_counter_cmd(
+        keys.reserve_counter_keys(),
+        LuaCounterReservation::AllocatorNamespaces,
+    );
+    let reply = execute_fcall(transport, &cmd, OP_RESERVE, ctx).await?;
+    match decode_reserve_reply(reply, LuaCounterReservation::AllocatorNamespaces)? {
+        LuaReserveReply::AllocatorNamespaces { first, second } => Ok(AllocatorNamespacePair {
+            inode_namespace: namespace(first)?,
+            payload_namespace: namespace(second)?,
+        }),
+        LuaReserveReply::ClientSlot(_) => Err(integrity(
+            OP_RESERVE,
+            "allocator reply carried a client slot",
+        )),
+    }
+}
+
+/// Converts a reserved namespace into its 24-bit `u32` form.
+fn namespace(value: u64) -> SharedMetadataResult<u32> {
+    u32::try_from(value).map_err(|_| integrity(OP_RESERVE, "allocator namespace out of range"))
+}
+
+/// Advances the payload upload watermark for one namespace, monotonically.
+///
+/// Returns the watermark after the call.
+///
+/// # Errors
+///
+/// Typed refusals and transport errors from the watermark function.
+pub async fn advance_payload_upload_watermark(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    watermark: PayloadUploadWatermark,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<u64> {
+    let cmd = advance_watermark_cmd(
+        keys.advance_watermark_keys(),
+        watermark.namespace,
+        watermark.acked_through,
+    );
+    let reply = execute_fcall(transport, &cmd, OP_WATERMARK, ctx).await?;
+    decode_advance_watermark_reply(reply)
+}
+
+/// Runs one bounded event-log prune step and returns `(pruned_rows, prune_floor)`.
+///
+/// `sfs_prune_event_log` fences on the Janitor lock, policy epoch, and the
+/// `maintain` capability set required by `proto.requirements_json`. The script
+/// caps `max_batches` at 64.
+///
+/// # Errors
+///
+/// - [`SharedMetadataError::Storage`] when `max_batches` does not fit in `u32`.
+/// - [`SharedMetadataError::Integrity`] for a negative row count from the script.
+/// - Typed refusals (`MAINTENANCE_FENCED`, etc.) and transport errors.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pruning requires transport, keys, epoch, lock owner/token, batch cap, maintain capabilities, and call context"
+)]
+pub async fn prune_event_log_step(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    maintenance_epoch: u64,
+    owner: &str,
+    fencing_token: i64,
+    max_batches: usize,
+    maintain_capabilities: &[String],
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<(usize, i64)> {
+    let max_batches =
+        u32::try_from(max_batches).map_err(|_| storage(OP_PRUNE, "max batches out of range"))?;
+    let cmd = prune_event_log_cmd(
+        keys.prune_event_log_keys(),
+        &LuaPruneRequest {
+            maintenance_epoch,
+            owner: owner.to_owned(),
+            fencing_token,
+            max_batches,
+            maintain_capabilities: maintain_capabilities.to_vec(),
+        },
+    );
+    let reply = execute_fcall(transport, &cmd, OP_PRUNE, ctx).await?;
+    let pruned = decode_prune_reply(reply)?;
+    let rows = usize::try_from(pruned.pruned_rows)
+        .map_err(|_| integrity(OP_PRUNE, "pruned row count out of range"))?;
+    Ok((rows, pruned.event_log_prune_floor))
+}
+
+/// Removes every static key of one volume with a single bounded `UNLINK`.
+///
+/// **Explicit admin and test teardown only.** It uses the fixed key list from
+/// [`VolumeKeys::all_volume_keys`], never `KEYS`, `SCAN`, or `FLUSHDB`. It does
+/// not touch the dynamic `chk:*` and `snap:proofs:*` keys, nor the global
+/// indexes. The caller removes those.
+///
+/// # Errors
+///
+/// Transport errors mapped through [`super::transport::map_transport_error`].
+pub async fn unlink_volume_keys(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<()> {
+    let mut cmd = redis::cmd("UNLINK");
+    for key in keys.all_volume_keys() {
+        cmd.arg(key);
+    }
+    execute_durable(transport, &cmd, OP_UNLINK, ctx)
+        .await
+        .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use redis::Arg;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::client_sessions::SessionCapabilities;
+    use crate::redis_engine::keyspace::RedisKeyPrefix;
+    use crate::redis_engine::transport::RedisTransportFuture;
+    use crate::redis_transport::{
+        DurableWriteOutcome, RedisAdmission, RedisTransportError, RedisTransportResult,
+    };
+    use crate::schema::FormatInfoDataStore;
+
+    /// Replays scripted replies in call order and records every command.
+    struct RecordingTransport {
+        replies: Mutex<VecDeque<RedisTransportResult<Value>>>,
+        commands: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl RecordingTransport {
+        fn new(replies: Vec<Value>) -> Self {
+            Self::new_results(replies.into_iter().map(Ok).collect())
+        }
+
+        fn new_results(replies: Vec<RedisTransportResult<Value>>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+                commands: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn next(&self, cmd: &redis::Cmd) -> RedisTransportResult<Value> {
+            self.commands.lock().expect("commands").push(args_of(cmd));
+            self.replies
+                .lock()
+                .expect("replies")
+                .pop_front()
+                .expect("unexpected Redis command")
+        }
+
+        fn commands(&self) -> Vec<Vec<String>> {
+            self.commands.lock().expect("commands").clone()
+        }
+    }
+
+    fn durable() -> DurableWriteOutcome {
+        DurableWriteOutcome {
+            numlocal: 1,
+            numreplicas: 0,
+        }
+    }
+
+    fn unavailable() -> RedisTransportError {
+        RedisTransportError::Unavailable {
+            endpoint: "redis://test".to_owned(),
+            detail: RedactedBackendMessage::new("connection dropped"),
+        }
+    }
+
+    impl RedisCommandTransport for RecordingTransport {
+        fn admission(&self) -> RedisAdmission {
+            RedisAdmission::ReadWrite
+        }
+
+        fn query_value<'a>(
+            &'a self,
+            cmd: &'a redis::Cmd,
+            _ctx: &'a RemoteCallContext,
+        ) -> RedisTransportFuture<'a, Value> {
+            let reply = self.next(cmd);
+            Box::pin(async move { reply })
+        }
+
+        fn execute_fcall_waitaof<'a>(
+            &'a self,
+            cmd: &'a redis::Cmd,
+            _ctx: &'a RemoteCallContext,
+        ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
+            let reply = self.next(cmd);
+            Box::pin(async move { reply.map(|value| (value, durable())) })
+        }
+
+        fn execute_durable_write<'a>(
+            &'a self,
+            cmd: &'a redis::Cmd,
+            _ctx: &'a RemoteCallContext,
+        ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
+            let reply = self.next(cmd);
+            Box::pin(async move { reply.map(|value| (value, durable())) })
+        }
+
+        fn execute_waitaof<'a>(
+            &'a self,
+            _ctx: &'a RemoteCallContext,
+        ) -> RedisTransportFuture<'a, DurableWriteOutcome> {
+            unreachable!("bootstrap tests issue no bare WAITAOF")
+        }
+
+        fn reprove_admission<'a>(
+            &'a self,
+            _ctx: &'a RemoteCallContext,
+        ) -> RedisTransportFuture<'a, RedisAdmission> {
+            unreachable!("bootstrap tests issue no admission probe")
+        }
+    }
+
+    fn args_of(cmd: &redis::Cmd) -> Vec<String> {
+        cmd.args_iter()
+            .map(|arg| match arg {
+                Arg::Simple(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    fn bulk(text: &str) -> Value {
+        Value::BulkString(text.as_bytes().to_vec())
+    }
+
+    fn keys() -> VolumeKeys {
+        VolumeKeys::new(&RedisKeyPrefix::default_v1(), 7).expect("valid volume id")
+    }
+
+    fn global() -> GlobalKeys {
+        GlobalKeys::new(&RedisKeyPrefix::default_v1())
+    }
+
+    fn ctx() -> RemoteCallContext {
+        RemoteCallContext::with_timeout(Duration::from_secs(30), CancellationToken::new())
+    }
+
+    fn full_layout_reply() -> Value {
+        let lua = studiofs_meta_v1_checksum();
+        let items = RedisLayoutComponent::ALL
+            .into_iter()
+            .flat_map(|component| {
+                let checksum = if component == RedisLayoutComponent::RedisLuaLibrary {
+                    lua.clone()
+                } else {
+                    sha256_hex_16(component.as_str().as_bytes())
+                };
+                let record = LayoutComponentRecord {
+                    version: 1,
+                    checksum,
+                    applied_at_ms: 1_700_000_000_000,
+                };
+                [bulk(component.as_str()), bulk(&record.encode())]
+            })
+            .collect();
+        Value::Array(items)
+    }
+
+    fn library_list_with_code(name: &str, code: &str) -> Value {
+        Value::Array(vec![Value::Map(vec![
+            (bulk("library_name"), bulk(name)),
+            (bulk("library_code"), bulk(code)),
+        ])])
+    }
+
+    fn library_list(name: &str) -> Value {
+        library_list_with_code(name, STUDIOFS_META_V1_SOURCE)
+    }
+
+    fn format_info() -> FormatInfo {
+        FormatInfo::new(
+            "vol".to_owned(),
+            "uuid-1".to_owned(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.com".to_owned(),
+                bucket: "bucket".to_owned(),
+                access_key: "ak".to_owned(),
+                secret_key: "sk-bootstrap-secret".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info")
+    }
+
+    fn fence_epoch(epoch: u64) -> PublicationFenceReason {
+        PublicationFenceReason::PolicyEpochStale {
+            expected: epoch,
+            found: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_layout_passes_with_full_registry_and_loaded_library() {
+        let transport = RecordingTransport::new(vec![
+            full_layout_reply(),
+            library_list(REDIS_LUA_LIBRARY_NAME),
+        ]);
+        validate_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap();
+        let commands = transport.commands();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(
+            commands[1],
+            vec![
+                "FUNCTION",
+                "LIST",
+                "LIBRARYNAME",
+                REDIS_LUA_LIBRARY_NAME,
+                "WITHCODE",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_layout_fails_closed_when_loaded_library_code_differs_from_registry() {
+        let transport = RecordingTransport::new(vec![
+            full_layout_reply(),
+            library_list_with_code(
+                REDIS_LUA_LIBRARY_NAME,
+                "#!lua name=studiofs_meta_v1\n-- tampered",
+            ),
+        ]);
+        let err = validate_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::RepairRequired { .. }));
+    }
+
+    #[tokio::test]
+    async fn validate_layout_fails_closed_when_library_code_field_is_missing() {
+        let transport = RecordingTransport::new(vec![
+            full_layout_reply(),
+            Value::Array(vec![Value::Map(vec![(
+                bulk("library_name"),
+                bulk(REDIS_LUA_LIBRARY_NAME),
+            )])]),
+        ]);
+        let err = validate_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::Integrity { .. }));
+    }
+
+    #[tokio::test]
+    async fn validate_layout_fails_closed_when_function_list_is_empty() {
+        let transport =
+            RecordingTransport::new(vec![full_layout_reply(), Value::Array(Vec::new())]);
+        let error = validate_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SharedMetadataError::RepairRequired { .. }));
+    }
+
+    #[tokio::test]
+    async fn validate_layout_ignores_glob_matches_that_are_not_the_exact_library() {
+        let transport = RecordingTransport::new(vec![
+            full_layout_reply(),
+            library_list("studiofs_meta_v1_old"),
+        ]);
+        let error = validate_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SharedMetadataError::RepairRequired { .. }));
+    }
+
+    #[tokio::test]
+    async fn validate_layout_rejects_empty_registry_before_library_check() {
+        let transport = RecordingTransport::new(vec![Value::Array(Vec::new())]);
+        let error = validate_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SharedMetadataError::RepairRequired { .. }));
+        assert_eq!(
+            transport.commands().len(),
+            1,
+            "no FUNCTION LIST after failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_acquires_lock_loads_library_then_commits_all_eight_components() {
+        let transport = RecordingTransport::new(vec![
+            Value::SimpleString("OK".to_owned()), // SET layout:lock NX PX
+            Value::Array(Vec::new()),             // HGETALL layout
+            bulk(REDIS_LUA_LIBRARY_NAME),         // FUNCTION LOAD REPLACE
+            Value::Array(vec![bulk("ok")]),       // FCALL sfs_commit_layout
+        ]);
+        install_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap();
+        let commands = transport.commands();
+        assert_eq!(commands[0][0], "SET");
+        assert_eq!(commands[0][1], global().layout_lock);
+        assert_eq!(commands[1][0], "HGETALL");
+        assert_eq!(&commands[2][..3], ["FUNCTION", "LOAD", "REPLACE"]);
+        assert_eq!(commands[3][0], "FCALL");
+        assert_eq!(commands[3][1], "sfs_commit_layout");
+        // FCALL, name, numkeys(2), 2 keys, lock_token, count(8), then 8 * 3 triples.
+        assert_eq!(commands[3].len(), 3 + 2 + 2 + 24);
+        let lua_entry = commands[3]
+            .windows(3)
+            .find(|triple| triple[0] == "redis_lua_library")
+            .expect("lua library component");
+        assert_eq!(lua_entry[1], "1");
+        assert_eq!(lua_entry[2], studiofs_meta_v1_checksum());
+    }
+
+    #[tokio::test]
+    async fn install_refuses_concurrent_installer_when_layout_lock_is_held() {
+        let transport = RecordingTransport::new(vec![Value::Nil]);
+        let error = install_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SharedMetadataError::LeaseLost {
+                lease_kind: "redis_layout_install",
+                ..
+            }
+        ));
+        assert_eq!(transport.commands().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn install_refuses_to_downgrade_newer_layout_before_loading_library_and_releases_lock() {
+        let transport = RecordingTransport::new(vec![
+            Value::SimpleString("OK".to_owned()), // SET layout:lock NX PX
+            Value::Array(vec![
+                bulk("redis_core"),
+                bulk("2:0123456789abcdef:1700000000000"),
+            ]), // HGETALL layout
+            Value::Int(1),                        // EVAL release layout:lock
+        ]);
+        let error = install_layout_and_library(&transport, &global(), &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            SharedMetadataError::UpgradeRequired {
+                reason: UpgradeRequiredReason::SchemaComponentNewer {
+                    component: "redis_core".to_owned(),
+                    found: 2,
+                    known: 1,
+                },
+            }
+        );
+        let commands = transport.commands();
+        assert_eq!(commands.len(), 3);
+        assert!(
+            commands.iter().all(|args| args[0] != "FUNCTION"),
+            "FUNCTION LOAD REPLACE must not run when layout is newer"
+        );
+        assert_eq!(commands[2][0], "EVAL");
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_reconciles_unknown_identity_reservation_when_committed() {
+        let transport = RecordingTransport::new_results(vec![
+            Ok(Value::Int(0)),  // EXISTS meta
+            Err(unavailable()), // sfs_reserve_volume_identity (lost reply after commit)
+            Ok(bulk("7")),      // HGET vol:names
+            Ok(bulk("7")),      // HGET vol:uuids
+            Ok(Value::Int(1)),  // SISMEMBER vols
+            Ok(Value::Array(vec![
+                bulk("ok"),
+                Value::Int(1_700_000_000_000),
+            ])), // sfs_stage_volume_init
+            Ok(Value::Array(vec![bulk("ok")])), // sfs_activate_volume
+        ]);
+        let keys = initialize_volume(
+            &transport,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .expect("reconciled identity reservation must complete initialization");
+        assert_eq!(keys.meta, "sfs:v1:{v:7}:meta");
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_reserves_identity_stages_then_activates_fenced() {
+        let transport = RecordingTransport::new(vec![
+            Value::Int(0),
+            Value::Array(vec![bulk("ok")]),
+            Value::Array(vec![bulk("ok"), Value::Int(1_700_000_000_000)]),
+            Value::Array(vec![bulk("ok")]),
+        ]);
+        let keys = initialize_volume(
+            &transport,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(keys.meta, "sfs:v1:{v:7}:meta");
+
+        let writes: Vec<String> = transport
+            .commands()
+            .iter()
+            .filter(|args| args[0] != "EXISTS")
+            .map(|args| format!("{} {}", args[0], args[1]))
+            .collect();
+        assert_eq!(
+            writes,
+            vec![
+                "FCALL sfs_reserve_volume_identity".to_owned(),
+                "FCALL sfs_stage_volume_init".to_owned(),
+                "FCALL sfs_activate_volume".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_refuses_existing_meta_without_writing() {
+        let transport = RecordingTransport::new(vec![Value::Int(1)]);
+        let error = initialize_volume(
+            &transport,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, SharedMetadataError::Storage { .. }));
+        assert_eq!(transport.commands().len(), 1);
+        assert!(!format!("{error:?}").contains("sk-bootstrap-secret"));
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_refuses_duplicate_identity_from_atomic_reservation() {
+        let transport = RecordingTransport::new(vec![
+            Value::Int(0),
+            Value::Array(vec![
+                bulk("err"),
+                bulk("VOLUME_ALREADY_EXISTS"),
+                bulk("name"),
+            ]),
+        ]);
+        let error = initialize_volume(
+            &transport,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, SharedMetadataError::Storage { .. }));
+        assert_eq!(transport.commands().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_reconciles_when_abort_fence_observes_active_volume() {
+        let transport = RecordingTransport::new_results(vec![
+            Ok(Value::Int(0)),                  // EXISTS meta
+            Ok(Value::Array(vec![bulk("ok")])), // sfs_reserve_volume_identity
+            Ok(Value::Array(vec![
+                bulk("ok"),
+                Value::Int(1_700_000_000_000),
+            ])), // sfs_stage_volume_init
+            Err(unavailable()),                 // sfs_activate_volume (lost reply after commit)
+            Ok(Value::Array(vec![bulk("active")])), // sfs_abort_volume_init -> already active!
+            Ok(Value::Array(vec![bulk("ok")])), // sfs_touch_aof_barrier
+        ]);
+        let keys = initialize_volume(
+            &transport,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .expect("reconciled active volume must succeed");
+        assert_eq!(keys.meta, "sfs:v1:{v:7}:meta");
+        let commands = transport.commands();
+        assert!(
+            commands
+                .iter()
+                .all(|args| args.get(1).map(String::as_str) != Some("sfs_release_volume_identity")),
+            "must NOT release global reservation when abort fence sees active volume"
+        );
+        assert_eq!(
+            commands
+                .last()
+                .and_then(|args| args.get(1))
+                .map(String::as_str),
+            Some("sfs_touch_aof_barrier")
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_preserves_global_registration_when_abort_fence_fails() {
+        let transport = RecordingTransport::new_results(vec![
+            Ok(Value::Int(0)),                  // EXISTS meta
+            Ok(Value::Array(vec![bulk("ok")])), // sfs_reserve_volume_identity
+            Ok(Value::Array(vec![
+                bulk("ok"),
+                Value::Int(1_700_000_000_000),
+            ])), // sfs_stage_volume_init
+            Err(unavailable()),                 // sfs_activate_volume (unknown outcome)
+            Err(unavailable()),                 // sfs_abort_volume_init (cannot fence server)
+        ]);
+        let error = initialize_volume(
+            &transport,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
+        assert!(
+            transport
+                .commands()
+                .iter()
+                .all(|args| args.get(1).map(String::as_str) != Some("sfs_release_volume_identity")),
+            "must NOT release global registration without server-side abort fence confirmation"
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_releases_global_only_after_server_abort_fence_confirms() {
+        let transport = RecordingTransport::new_results(vec![
+            Ok(Value::Int(0)),                  // EXISTS meta
+            Ok(Value::Array(vec![bulk("ok")])), // sfs_reserve_volume_identity
+            Ok(Value::Array(vec![
+                bulk("ok"),
+                Value::Int(1_700_000_000_000),
+            ])), // sfs_stage_volume_init
+            Err(unavailable()),                 // sfs_activate_volume (timed out / delayed)
+            Ok(Value::Array(vec![bulk("aborted")])), // sfs_abort_volume_init destroyed init_token
+            Ok(Value::Array(vec![bulk("ok")])), // sfs_release_volume_identity
+        ]);
+        let error = initialize_volume(
+            &transport,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
+        let commands = transport.commands();
+        assert_eq!(commands[4][1], "sfs_abort_volume_init");
+        assert_eq!(commands[5][1], "sfs_release_volume_identity");
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_preserves_global_on_unknown_staging_outcome_and_releases_on_definite_refusal()
+     {
+        let unknown = RecordingTransport::new_results(vec![
+            Ok(Value::Int(0)),                  // EXISTS meta
+            Ok(Value::Array(vec![bulk("ok")])), // sfs_reserve_volume_identity
+            Err(unavailable()),                 // sfs_stage_volume_init unknown outcome
+        ]);
+        let err = initialize_volume(
+            &unknown,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::Unavailable { .. }));
+        assert_eq!(
+            unknown.commands().len(),
+            3,
+            "unknown staging outcome must not speculatively release global identity"
+        );
+
+        let refused = RecordingTransport::new_results(vec![
+            Ok(Value::Int(0)),                  // EXISTS meta
+            Ok(Value::Array(vec![bulk("ok")])), // sfs_reserve_volume_identity
+            Ok(Value::Array(vec![
+                bulk("err"),
+                bulk("VOLUME_ALREADY_EXISTS"),
+                bulk("staging"),
+            ])), // definite Phase-1 refusal (0 writes)
+            Ok(Value::Array(vec![bulk("ok")])), // sfs_release_volume_identity
+        ]);
+        let err = initialize_volume(
+            &refused,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::Storage { .. }));
+        assert_eq!(refused.commands()[3][1], "sfs_release_volume_identity");
+    }
+
+    #[tokio::test]
+    async fn unlink_uses_one_bounded_command_over_known_keys() {
+        let transport = RecordingTransport::new(vec![Value::Int(54)]);
+        unlink_volume_keys(&transport, &keys(), &ctx())
+            .await
+            .unwrap();
+        let commands = transport.commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0][0], "UNLINK");
+        assert_eq!(commands[0].len(), 1 + keys().all_volume_keys().len());
+        for forbidden in ["KEYS", "SCAN", "FLUSHDB", "FLUSHALL"] {
+            assert!(commands.iter().all(|args| args[0] != forbidden));
+        }
+    }
+
+    #[tokio::test]
+    async fn session_lifecycle_decodes_fencing_token_policy_epoch_and_expiry() {
+        let request = SessionRegistrationRequest {
+            volume_id: 7,
+            session_id: Uuid::nil(),
+            owner: "client-slot:1".to_owned(),
+            build: "test".to_owned(),
+            capabilities: SessionCapabilities {
+                volume_format_min: 7,
+                volume_format_max: 7,
+                write_requirement_max: 1,
+                read: Vec::new(),
+                write: Vec::new(),
+                maintain: Vec::new(),
+            },
+            policy_epoch: 0,
+            ttl: Duration::from_secs(30),
+        };
+        let ok = |token: i64, epoch: i64| {
+            Value::Array(vec![
+                bulk("ok"),
+                Value::Int(token),
+                Value::Int(epoch),
+                Value::Int(1_700_000_000_000),
+                Value::Int(1_700_000_030_000),
+            ])
+        };
+        let transport = RecordingTransport::new(vec![ok(7, 0), ok(8, 0), ok(9, 0)]);
+        let lease = register_session(&transport, &keys(), &request, &ctx())
+            .await
+            .unwrap();
+        assert_eq!(lease.fencing_token, 7);
+        assert_eq!(lease.policy_epoch, 0);
+        assert_eq!(lease.expires_at.timestamp_millis(), 1_700_000_030_000);
+
+        let renewed = renew_session(
+            &transport,
+            &keys(),
+            &lease,
+            0,
+            Duration::from_secs(30),
+            true,
+            &ctx(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(renewed.fencing_token, 8);
+        assert_eq!(renewed.policy_epoch, 0);
+
+        close_session(&transport, &keys(), lease.session_id, &lease.owner, &ctx())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn register_refuses_epoch_mismatch_atomically_in_script() {
+        let request = SessionRegistrationRequest {
+            volume_id: 7,
+            session_id: Uuid::nil(),
+            owner: "o".to_owned(),
+            build: "b".to_owned(),
+            capabilities: SessionCapabilities {
+                volume_format_min: 7,
+                volume_format_max: 7,
+                write_requirement_max: 1,
+                read: Vec::new(),
+                write: Vec::new(),
+                maintain: Vec::new(),
+            },
+            policy_epoch: 5,
+            ttl: Duration::from_secs(30),
+        };
+        let transport = RecordingTransport::new(vec![Value::Array(vec![
+            bulk("err"),
+            bulk("POLICY_EPOCH_STALE"),
+            Value::Int(5),
+            Value::Int(0),
+        ])]);
+        let error = register_session(&transport, &keys(), &request, &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            SharedMetadataError::PublicationFenced(fence_epoch(5))
+        );
+        assert_eq!(transport.commands().len(), 1, "only one atomic FCALL ran");
+        assert_eq!(transport.commands()[0][0], "FCALL");
+    }
+
+    #[tokio::test]
+    async fn renew_refuses_stale_lease_epoch_without_io() {
+        let lease = SessionLease {
+            session_id: Uuid::nil(),
+            owner: "o".to_owned(),
+            fencing_token: 1,
+            policy_epoch: 2,
+            expires_at: DateTime::<Utc>::from_timestamp_millis(1_700_000_000_000).unwrap(),
+        };
+        let transport = RecordingTransport::new(Vec::new());
+        let error = renew_session(
+            &transport,
+            &keys(),
+            &lease,
+            3,
+            Duration::from_secs(30),
+            true,
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, SharedMetadataError::PublicationFenced(_)));
+        assert!(transport.commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reserve_and_watermark_decode_typed_replies() {
+        let transport = RecordingTransport::new(vec![
+            Value::Array(vec![bulk("ok"), Value::Int(5)]),
+            Value::Array(vec![bulk("ok"), Value::Int(3), Value::Int(4)]),
+            Value::Array(vec![bulk("ok"), Value::Int(10)]),
+            Value::Array(vec![bulk("ok"), Value::Int(2), Value::Int(9)]),
+        ]);
+        assert_eq!(
+            reserve_client_slot(&transport, &keys(), &ctx())
+                .await
+                .unwrap(),
+            5
+        );
+        let pair = reserve_allocator_namespaces(&transport, &keys(), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            pair,
+            AllocatorNamespacePair {
+                inode_namespace: 3,
+                payload_namespace: 4,
+            }
+        );
+        let watermark = advance_payload_upload_watermark(
+            &transport,
+            &keys(),
+            PayloadUploadWatermark {
+                namespace: 3,
+                acked_through: 10,
+            },
+            &ctx(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(watermark, 10);
+        let (rows, floor) =
+            prune_event_log_step(&transport, &keys(), 0, "janitor:1", 9, 64, &[], &ctx())
+                .await
+                .unwrap();
+        assert_eq!((rows, floor), (2, 9));
+    }
+}

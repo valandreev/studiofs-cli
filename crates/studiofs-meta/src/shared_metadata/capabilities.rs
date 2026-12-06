@@ -113,6 +113,21 @@ impl SharedBackendProfile {
         }
     }
 
+    /// Profile for the Redis OSS (>= 8.0.3) / Valkey (>= 8.1.3) adapter under
+    /// ADR 0020 (`studiofs_meta_v1` Lua functions + `WAITAOF 1 0`).
+    #[must_use]
+    pub fn redis_v1() -> Self {
+        let mut primitives: BTreeSet<SharedBackendPrimitive> =
+            SharedBackendPrimitive::ALL_REQUIRED_FOR_RW
+                .into_iter()
+                .collect();
+        primitives.insert(SharedBackendPrimitive::ChangeNotification);
+        Self {
+            backend_name: "redis",
+            primitives,
+        }
+    }
+
     /// Returns the adapter's static name.
     #[must_use]
     pub const fn backend_name(&self) -> &'static str {

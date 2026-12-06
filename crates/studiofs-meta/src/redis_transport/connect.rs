@@ -126,9 +126,22 @@ impl RedisPool {
         lock(&self.admission).clone()
     }
 
+    /// Returns the redacted display form of the configured Redis endpoint.
+    #[must_use]
+    pub fn endpoint_redacted(&self) -> String {
+        self.endpoint.to_string()
+    }
+
+    /// Returns the pool configuration.
+    #[must_use]
+    pub fn config(&self) -> &RedisPoolConfig {
+        &self.config
+    }
+
     /// Runs one command on a pooled connection. Commands are never retried.
     /// Not a durable write: it neither checks admission nor issues `WAITAOF`,
-    /// so metadata mutations must use [`Self::execute_durable_write`].
+    /// so metadata mutations must use [`Self::execute_durable_write`] or
+    /// [`Self::execute_fcall_waitaof`].
     pub async fn query<T: redis::FromRedisValue>(
         &self,
         cmd: &redis::Cmd,
@@ -149,6 +162,85 @@ impl RedisPool {
         .await;
         checkout.observe(&result);
         result
+    }
+
+    /// Sends a mutating `FCALL` (or write command) followed immediately by
+    /// `WAITAOF 1 0 <ms>` as one pipeline on one connection, without touching
+    /// any external un-tagged anchor key.
+    ///
+    /// Requires [`RedisAdmission::ReadWrite`]. Accepts only `numlocal >= 1`.
+    /// Callers handling a zero-write `duplicate` reply MUST follow up with a
+    /// volume-scoped barrier write (such as `sfs_renew_session` or
+    /// `sfs_touch_aof_barrier`) through this method so AOF ordering confirms
+    /// the prior commit is on disk.
+    pub async fn execute_fcall_waitaof(
+        &self,
+        cmd: &redis::Cmd,
+        cancel: &CancellationToken,
+    ) -> RedisTransportResult<(redis::Value, DurableWriteOutcome)> {
+        let waitaof_ms = u64::try_from(self.config.waitaof_timeout.as_millis()).unwrap_or(u64::MAX);
+        let mut waitaof = redis::cmd("WAITAOF");
+        waitaof.arg(1).arg(0).arg(waitaof_ms);
+        let mut pipe = redis::pipe();
+        pipe.add_command(cmd.clone())
+            .add_command(waitaof)
+            .ignore_errors();
+
+        let mut checkout = self.checkout(cancel).await?;
+        if let RedisAdmission::ReadOnly { reason } = self.admission() {
+            return Err(RedisTransportError::Unsupported {
+                endpoint: self.endpoint.to_string(),
+                reason,
+            });
+        }
+        let result: RedisTransportResult<Vec<redis::Value>> = bounded(
+            &self.endpoint,
+            self.config.response_timeout,
+            "durable fcall",
+            cancel,
+            async {
+                pipe.query_async::<Vec<redis::Value>>(&mut checkout.conn)
+                    .await
+                    .map_err(|e| classify_redis_error(&self.endpoint, &e))
+            },
+        )
+        .await;
+        checkout.observe(&result);
+        parse_fcall_waitaof_replies(&self.endpoint, result?)
+    }
+
+    /// Runs `WAITAOF 1 0 <ms>` on a pooled connection to verify AOF fsync
+    /// readiness. Requires [`RedisAdmission::ReadWrite`].
+    pub async fn execute_waitaof(
+        &self,
+        cancel: &CancellationToken,
+    ) -> RedisTransportResult<DurableWriteOutcome> {
+        let waitaof_ms = u64::try_from(self.config.waitaof_timeout.as_millis()).unwrap_or(u64::MAX);
+        let mut waitaof = redis::cmd("WAITAOF");
+        waitaof.arg(1).arg(0).arg(waitaof_ms);
+
+        let mut checkout = self.checkout(cancel).await?;
+        if let RedisAdmission::ReadOnly { reason } = self.admission() {
+            return Err(RedisTransportError::Unsupported {
+                endpoint: self.endpoint.to_string(),
+                reason,
+            });
+        }
+        let result: RedisTransportResult<redis::Value> = bounded(
+            &self.endpoint,
+            self.config.response_timeout,
+            "waitaof",
+            cancel,
+            async {
+                waitaof
+                    .query_async::<redis::Value>(&mut checkout.conn)
+                    .await
+                    .map_err(|e| classify_redis_error(&self.endpoint, &e))
+            },
+        )
+        .await;
+        checkout.observe(&result);
+        parse_waitaof_reply(&self.endpoint, result?)
     }
 
     /// Sends `cmd`, a `SET` of the durability anchor key and `WAITAOF 1 0 <ms>`
@@ -394,6 +486,53 @@ impl RedisPool {
             _permit: permit,
         })
     }
+}
+
+/// Converts the `[cmd, WAITAOF]` replies of [`RedisPool::execute_fcall_waitaof`].
+fn parse_fcall_waitaof_replies(
+    endpoint: &RedisEndpoint,
+    replies: Vec<redis::Value>,
+) -> RedisTransportResult<(redis::Value, DurableWriteOutcome)> {
+    let [write, waitaof]: [redis::Value; 2] = replies
+        .try_into()
+        .map_err(|_| server(endpoint, "unexpected durable fcall reply count"))?;
+    let write = write
+        .extract_error()
+        .map_err(|e| classify_redis_error(endpoint, &e))?;
+    let outcome = parse_waitaof_reply(endpoint, waitaof)?;
+    Ok((write, outcome))
+}
+
+fn parse_waitaof_reply(
+    endpoint: &RedisEndpoint,
+    waitaof: redis::Value,
+) -> RedisTransportResult<DurableWriteOutcome> {
+    let as_unsupported =
+        |e: &redis::RedisError, reason: &str| match classify_redis_error(endpoint, e) {
+            RedisTransportError::Server { .. } => RedisTransportError::Unsupported {
+                endpoint: endpoint.to_string(),
+                reason: reason.to_owned(),
+            },
+            transient => transient,
+        };
+    let waitaof = waitaof.extract_error().map_err(|e| {
+        as_unsupported(
+            &e,
+            "WAITAOF failed: enable appendonly yes and keep AOF on for shared metadata",
+        )
+    })?;
+    let (numlocal, numreplicas): (i64, i64) = redis::FromRedisValue::from_redis_value(waitaof)
+        .map_err(|_| server(endpoint, "unexpected WAITAOF reply"))?;
+    if numlocal < 1 {
+        return Err(RedisTransportError::NotDurable {
+            endpoint: endpoint.to_string(),
+            numlocal,
+        });
+    }
+    Ok(DurableWriteOutcome {
+        numlocal,
+        numreplicas,
+    })
 }
 
 /// Converts the `[cmd, anchor SET, WAITAOF]` replies of
