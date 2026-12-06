@@ -21,6 +21,7 @@ use crate::shared_metadata::ports::{SharedJanitorLockPort, SharedMetadataFuture}
 use crate::shared_metadata::types::{LeaseToken, RemoteCallContext};
 
 use super::checkpoint::{timestamp, ttl_millis};
+use super::file_locks::{LockWriteFailure, execute_lock_write};
 use super::keyspace::VolumeKeys;
 use super::lua_library::{
     ArgList, FN_JANITOR_LOCK_ACQUIRE, FN_JANITOR_LOCK_READ, FN_JANITOR_LOCK_RELEASE,
@@ -28,7 +29,7 @@ use super::lua_library::{
     malformed, refusal, split, text_of,
 };
 use super::publish::{AOF_CONFIRM_TTL, ensure_aof_barrier};
-use super::settings::{execute_fcall, query, storage};
+use super::settings::{query, storage};
 use super::shared_adapter::RedisEventLogAdapter;
 use super::transport::RedisCommandTransport;
 
@@ -299,12 +300,12 @@ pub async fn acquire_janitor_lock(
     check_owner(owner, OP_ACQUIRE)?;
     let ttl_ms = ttl_millis(ttl, MAX_JANITOR_LOCK_TTL, OP_ACQUIRE)?;
     let cmd = janitor_lock_acquire_cmd(keys.janitor_lock_keys(), owner, ttl_ms);
-    let decided = match execute_fcall(transport, &cmd, OP_ACQUIRE, ctx)
-        .await
-        .and_then(decode_janitor_lock_acquire_reply)
-    {
-        Ok(decided) => decided,
-        Err(error) => return reconcile_acquire(transport, keys, owner, error, ctx).await,
+    let decided = match execute_lock_write(transport, &cmd, OP_ACQUIRE, ctx).await {
+        Ok(reply) => decode_janitor_lock_acquire_reply(reply)?,
+        Err(LockWriteFailure::Definite(error)) => return Err(error),
+        Err(LockWriteFailure::Ambiguous(error)) => {
+            return reconcile_acquire(transport, keys, owner, error, ctx).await;
+        }
     };
     match decided {
         Some(grant) => confirm_grant(transport, keys, owner, grant, OP_ACQUIRE, ctx).await,
@@ -335,7 +336,11 @@ async fn reconcile_acquire(
             )
             .await
         }
-        _ => Ok(None),
+        // Another owner's live lease: the acquire lost, whether or not it ran.
+        Some(lease) if lease.expires_at_ms > snapshot.now_ms => Ok(None),
+        // No live lease at all: the acquire did not apply and nobody holds it,
+        // so `None` ("held by another") would be false. Report the original error.
+        _ => Err(original),
     }
 }
 
@@ -363,12 +368,12 @@ pub async fn renew_janitor_lock(
         lease.fencing_token,
         ttl_ms,
     );
-    let renewed = match execute_fcall(transport, &cmd, OP_RENEW, ctx)
-        .await
-        .and_then(decode_janitor_lock_renew_reply)
-    {
-        Ok(renewed) => renewed,
-        Err(error) => return reconcile_renew(transport, keys, lease, error, ctx).await,
+    let renewed = match execute_lock_write(transport, &cmd, OP_RENEW, ctx).await {
+        Ok(reply) => decode_janitor_lock_renew_reply(reply)?,
+        Err(LockWriteFailure::Definite(error)) => return Err(error),
+        Err(LockWriteFailure::Ambiguous(error)) => {
+            return reconcile_renew(transport, keys, lease, error, ctx).await;
+        }
     };
     match renewed {
         Some(grant) => confirm_grant(transport, keys, &lease.owner, grant, OP_RENEW, ctx).await,
@@ -392,6 +397,11 @@ async fn reconcile_renew(
                 && stored.fencing_token == lease.fencing_token
                 && stored.expires_at_ms > snapshot.now_ms =>
         {
+            // Still ours but not extended past the caller's lease: the old
+            // lease is no proof that this renewal applied.
+            if stored.expires_at_ms <= lease.expires_at.timestamp_millis() {
+                return Err(original);
+            }
             confirm_grant(
                 transport,
                 keys,
@@ -402,6 +412,7 @@ async fn reconcile_renew(
             )
             .await
         }
+        // Expired, superseded, or absent: ownership is lost either way.
         _ => Ok(None),
     }
 }
@@ -425,12 +436,12 @@ pub async fn release_janitor_lock(
     check_owner(&lease.owner, OP_RELEASE)?;
     check_token(lease.fencing_token, OP_RELEASE)?;
     let cmd = janitor_lock_release_cmd(keys.janitor_lock_keys(), &lease.owner, lease.fencing_token);
-    match execute_fcall(transport, &cmd, OP_RELEASE, ctx)
-        .await
-        .and_then(decode_janitor_lock_release_reply)
-    {
-        Ok(released) => Ok(released),
-        Err(error) => reconcile_release(transport, keys, lease, error, ctx).await,
+    match execute_lock_write(transport, &cmd, OP_RELEASE, ctx).await {
+        Ok(reply) => decode_janitor_lock_release_reply(reply),
+        Err(LockWriteFailure::Definite(error)) => Err(error),
+        Err(LockWriteFailure::Ambiguous(error)) => {
+            reconcile_release(transport, keys, lease, error, ctx).await
+        }
     }
 }
 
@@ -557,6 +568,8 @@ mod tests {
         ScriptedTransport, Step, array, bulk, command_args, durable, refusal as refusal_value,
         unavailable, unit_ok,
     };
+    use crate::redis_transport::RedisTransportError;
+    use crate::shared_metadata::error::RedactedBackendMessage;
 
     const EXPIRES_MS: i64 = 1_700_000_060_000;
     const NOW_MS: i64 = 1_700_000_000_000;
@@ -893,31 +906,93 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_acquire_reports_none_when_another_owner_holds_or_expired_record_remains() {
+    fn ambiguous_acquire_is_none_only_for_another_live_owner() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
-        for record in [
-            read_ok("janitor-b", 5, EXPIRES_MS, NOW_MS),
-            read_ok("janitor-a", 5, NOW_MS, NOW_MS),
-            read_absent(NOW_MS),
-        ] {
+        let run = |record| {
             let transport = ScriptedTransport::new(vec![
                 fcall_error(FN_JANITOR_LOCK_ACQUIRE),
                 read_step(record),
             ]);
-            let outcome = runtime
+            let outcome = runtime.block_on(acquire_janitor_lock(
+                &transport,
+                &keys(),
+                "janitor-a",
+                Duration::from_secs(60),
+                &ctx(),
+            ));
+            assert_eq!(transport.remaining(), 0);
+            outcome
+        };
+        assert!(
+            run(read_ok("janitor-b", 5, EXPIRES_MS, NOW_MS))
+                .expect("another live owner is a decision")
+                .is_none()
+        );
+        // Nobody holds a live lease: the acquire did not apply, and "held by
+        // another" would be false, so the original error is returned.
+        assert!(run(read_ok("janitor-a", 5, NOW_MS, NOW_MS)).is_err());
+        assert!(run(read_absent(NOW_MS)).is_err());
+    }
+
+    #[test]
+    fn definite_refusals_are_returned_without_reconciliation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        // A scripted read after these steps would panic as an unexpected command.
+        let refused_acquire = ScriptedTransport::new(vec![fcall_step(
+            FN_JANITOR_LOCK_ACQUIRE,
+            refusal_value("VOLUME_NOT_ACTIVE", &[]),
+        )]);
+        assert!(
+            runtime
                 .block_on(acquire_janitor_lock(
-                    &transport,
+                    &refused_acquire,
                     &keys(),
                     "janitor-a",
                     Duration::from_secs(60),
                     &ctx(),
                 ))
-                .expect("reconciled without error");
-            assert!(outcome.is_none());
-            assert_eq!(transport.remaining(), 0);
-        }
+                .is_err()
+        );
+        assert_eq!(refused_acquire.remaining(), 0);
+
+        let server_error = |function| Step::Fcall {
+            function,
+            reply: Err(RedisTransportError::Server {
+                endpoint: "redis".to_owned(),
+                detail: RedactedBackendMessage::new("refused"),
+            }),
+        };
+        let refused_renew = ScriptedTransport::new(vec![server_error(FN_JANITOR_LOCK_RENEW)]);
+        assert!(
+            runtime
+                .block_on(renew_janitor_lock(
+                    &refused_renew,
+                    &keys(),
+                    &lease("janitor-a", 2),
+                    Duration::from_secs(60),
+                    &ctx(),
+                ))
+                .is_err(),
+            "a refused renewal is never masked by the old live lease"
+        );
+        assert_eq!(refused_renew.remaining(), 0);
+
+        let refused_release = ScriptedTransport::new(vec![server_error(FN_JANITOR_LOCK_RELEASE)]);
+        assert!(
+            runtime
+                .block_on(release_janitor_lock(
+                    &refused_release,
+                    &keys(),
+                    &lease("janitor-a", 2),
+                    &ctx(),
+                ))
+                .is_err()
+        );
+        assert_eq!(refused_release.remaining(), 0);
     }
 
     #[test]
@@ -966,9 +1041,27 @@ mod tests {
                 .is_none()
         );
 
-        let applied = ScriptedTransport::new(vec![
+        // The old live lease alone proves nothing: the renewal did not extend it.
+        let unextended = ScriptedTransport::new(vec![
             fcall_error(FN_JANITOR_LOCK_RENEW),
             read_step(read_ok("janitor-a", 2, EXPIRES_MS, NOW_MS)),
+        ]);
+        assert!(
+            runtime
+                .block_on(renew_janitor_lock(
+                    &unextended,
+                    &keys(),
+                    &lease("janitor-a", 2),
+                    Duration::from_secs(60),
+                    &ctx(),
+                ))
+                .is_err()
+        );
+        assert_eq!(unextended.remaining(), 0);
+
+        let applied = ScriptedTransport::new(vec![
+            fcall_error(FN_JANITOR_LOCK_RENEW),
+            read_step(read_ok("janitor-a", 2, EXPIRES_MS + 60_000, NOW_MS)),
             barrier_ok(),
         ]);
         assert!(

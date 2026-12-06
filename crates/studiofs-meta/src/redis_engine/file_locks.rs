@@ -391,7 +391,7 @@ pub fn decode_prune_expired_file_locks_reply(value: Value) -> SharedMetadataResu
 }
 
 /// Outcome of a lock-changing `FCALL`, split by whether the server may have applied it.
-enum LockWriteFailure {
+pub(super) enum LockWriteFailure {
     /// The command was rejected or never dispatched; nothing was applied.
     Definite(SharedMetadataError),
     /// The reply was lost or durability was unconfirmed; the write may have applied.
@@ -399,7 +399,7 @@ enum LockWriteFailure {
 }
 
 /// Sends one lock-changing `FCALL` pipelined with `WAITAOF` and classifies failures.
-async fn execute_lock_write(
+pub(super) async fn execute_lock_write(
     transport: &dyn RedisCommandTransport,
     cmd: &Cmd,
     operation: &'static str,
@@ -1293,5 +1293,29 @@ mod tests {
             .expect("pruned");
         assert_eq!(removed, 2);
         assert_eq!(transport.remaining(), 0);
+    }
+
+    /// Redis does not roll back a script that stops part-way, so the prune
+    /// script must raise `locks:floor` before it deletes any record. An
+    /// overstated floor is safe; a deleted generation the floor does not cover
+    /// could be issued again.
+    #[test]
+    fn prune_script_raises_the_floor_before_deleting_records() {
+        let source = crate::redis_engine::lua_library::STUDIOFS_META_V1_SOURCE;
+        let start = source
+            .find("local function prune_expired_locks_validate")
+            .expect("prune script present");
+        let body = &source[start..];
+        let body = &body[..body.find("\nend\n").expect("prune script end")];
+        let floor = body
+            .find("redis.call('SET', keys[4]")
+            .expect("prune writes the floor");
+        let first_delete = body
+            .find("redis.call('HDEL', keys[2]")
+            .expect("prune deletes records");
+        assert!(
+            floor < first_delete,
+            "locks:floor must be written before the first HDEL"
+        );
     }
 }

@@ -136,6 +136,13 @@ You can see it working by running the live Redis tests listed under Validation. 
   Rationale: Changing shared semantics would diverge from the PostgreSQL backend and is outside this issue.
   Date/Author: 2026-12-06 / agent.
 
+- Decision (PR review P1): `sfs_prune_expired_locks` writes `locks:floor` before its first `HDEL`.
+  Rationale: Redis does not roll back a script that stops part-way. An overstated floor is safe, but a deleted record whose generation the floor does not yet cover would let a later acquire reissue it. Regression: `prune_script_raises_the_floor_before_deleting_records`.
+  Date/Author: 2026-12-06 / agent.
+- Decision (PR review P2): Janitor acquire, renew, and release classify failures at the transport, using the file-lock `execute_lock_write`. Only `Unavailable`, `NotDurable`, and `Cancelled` are reconciled. A refusal, server error, or malformed reply is returned unchanged. A reconciled renewal must also show an expiry past the caller's lease. A reconciled acquire returns `None` only when another owner holds a live lease, and otherwise returns the original error.
+  Rationale: Reconciling after a confirmed refusal could read the caller's old, still-live lease and report a renewal that never happened. Regressions: `definite_refusals_are_returned_without_reconciliation`, `ambiguous_acquire_is_none_only_for_another_live_owner`, and the unextended case in `renew_not_held_is_none_and_ambiguous_renew_checks_the_same_token`.
+  Date/Author: 2026-12-06 / agent.
+
 ## Outcomes & Retrospective
 
 The Redis backend now provides fenced, server-clock file-lock leases, a renewable fenced Janitor lease built on a reusable single-flight primitive, the `SharedSessionPort`, and an O(log N) maintenance-activity probe for the SFS-1048 cutover. Two Haiku 5.5 adversarial reviews found a session epoch defect, missing durability barriers on reconciled outcomes, and an overconfident Janitor release reconcile. All three are fixed. Evidence (2026-12-06, Docker `redis:8.0.3`): `cargo test -p studiofs-meta --features redis --lib redis_engine` (263 passed) and the full `redis_event_log_live` file with `--ignored` (40 passed).

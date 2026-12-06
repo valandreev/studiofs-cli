@@ -3026,7 +3026,10 @@ end
 
 -- sfs_prune_expired_locks (4 KEYS: meta, locks, locks:exp, locks:floor; no ARGS)
 -- Deletes at most LOCK_PRUNE_BATCH expired records and raises the floor to their
--- largest generation. Index entries whose record is missing are dropped.
+-- largest generation. Index entries whose record is missing are dropped. The
+-- floor is written before the first HDEL: Redis does not roll back a script
+-- that stops part-way, and an overstated floor is safe while a deleted record
+-- whose generation the floor does not yet cover would let acquire reuse it.
 local function prune_expired_locks_validate(keys, args)
   need_keys(keys, 4)
   finish(cursor(args))
@@ -3055,6 +3058,9 @@ local function prune_expired_locks_validate(keys, args)
     end
   end
   return nil, function()
+    if new_floor > floor then
+      redis.call('SET', keys[4], num(new_floor))
+    end
     for _, ino in ipairs(drop) do
       redis.call('HDEL', keys[2], ino)
       redis.call('ZREM', keys[3], ino)
@@ -3064,9 +3070,6 @@ local function prune_expired_locks_validate(keys, args)
     end
     for _, entry in ipairs(reindex) do
       redis.call('ZADD', keys[3], num(entry.expires), entry.ino)
-    end
-    if new_floor > floor then
-      redis.call('SET', keys[4], num(new_floor))
     end
     return { 'ok', #drop }
   end
