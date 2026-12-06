@@ -8,9 +8,7 @@ random ACL password and a redis.conf under target/redis-test/stands/<name>/,
 then (re)starts the Docker container and writes STUDIOFS_TEST_REDIS_URL and
 STUDIOFS_TEST_REDIS_TLS_URL into the env file (the repository .env by default).
 Each container name gets its own files, so a second stand (other name, ports
-and -EnvFile) does not touch the first. The password is never printed. The
-server is dedicated to tests: the live tests run FLUSHDB and change
-maxmemory-policy temporarily.
+and -EnvFile) does not touch the first. The password is never printed.
 
 .EXAMPLE
 pwsh tools/redis-test/start-redis-test-server.ps1

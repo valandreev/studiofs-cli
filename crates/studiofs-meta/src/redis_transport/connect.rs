@@ -800,6 +800,114 @@ mod tests {
         assert!(matches!(result, Err(RedisTransportError::Server { .. })));
     }
 
+    /// Minimal RESP2 server owned by one test: it reports Redis 8.0.3 with the
+    /// admission-safe config, except for a `maxmemory-policy` the test controls.
+    /// Unknown commands (handshake `CLIENT SETINFO`, `SET`) get `+OK`.
+    async fn fake_redis(policy: Arc<Mutex<String>>) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        async fn read_command<R: tokio::io::AsyncBufRead + Unpin>(
+            reader: &mut R,
+        ) -> Option<Vec<String>> {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.ok()?;
+            let count: usize = line.trim().strip_prefix('*')?.parse().ok()?;
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                line.clear();
+                reader.read_line(&mut line).await.ok()?;
+                let len: usize = line.trim().strip_prefix('$')?.parse().ok()?;
+                let mut buf = vec![0; len + 2];
+                reader.read_exact(&mut buf).await.ok()?;
+                buf.truncate(len);
+                args.push(String::from_utf8(buf).ok()?);
+            }
+            Some(args)
+        }
+
+        fn bulk(text: &str) -> String {
+            format!("${}\r\n{text}\r\n", text.len())
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let policy = Arc::clone(&policy);
+                tokio::spawn(async move {
+                    let (read, mut write) = socket.into_split();
+                    let mut reader = BufReader::new(read);
+                    while let Some(args) = read_command(&mut reader).await {
+                        let upper: Vec<String> =
+                            args.iter().map(|a| a.to_ascii_uppercase()).collect();
+                        let reply = match upper.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                            ["INFO", "SERVER"] => {
+                                bulk("# Server\r\nredis_version:8.0.3\r\nredis_mode:standalone\r\n")
+                            }
+                            ["INFO", "PERSISTENCE"] => bulk("# Persistence\r\naof_enabled:1\r\n"),
+                            ["INFO", "MEMORY"] => {
+                                bulk(&format!("maxmemory_policy:{}\r\n", lock(&policy)))
+                            }
+                            ["CONFIG", "GET", _] => {
+                                let value = match args[2].as_str() {
+                                    "appendfsync" => "always".to_owned(),
+                                    "no-appendfsync-on-rewrite" => "no".to_owned(),
+                                    _ => lock(&policy).clone(),
+                                };
+                                format!("*2\r\n{}{}", bulk(&args[2]), bulk(&value))
+                            }
+                            ["WAITAOF", ..] => "*2\r\n:1\r\n:0\r\n".to_owned(),
+                            ["PING", ..] => "+PONG\r\n".to_owned(),
+                            _ => "+OK\r\n".to_owned(),
+                        };
+                        if write.write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (port, server)
+    }
+
+    #[tokio::test]
+    async fn eviction_policy_change_revokes_read_write() {
+        let policy = Arc::new(Mutex::new("noeviction".to_owned()));
+        let (port, server) = fake_redis(Arc::clone(&policy)).await;
+        let endpoint = RedisEndpoint::parse(&format!("redis://127.0.0.1:{port}/0")).expect("parse");
+        let cancel = CancellationToken::new();
+        let pool = RedisPool::connect(endpoint.clone(), fast_config(1), &cancel)
+            .await
+            .expect("admits the safe fake server");
+        assert_eq!(pool.admission(), RedisAdmission::ReadWrite);
+        pool.execute_durable_write(redis::cmd("SET").arg("k").arg("v"), &cancel)
+            .await
+            .expect("durable write while ReadWrite");
+
+        *lock(&policy) = "allkeys-lru".to_owned();
+        let reprove = pool.reprove_admission(&cancel).await;
+        assert!(
+            matches!(&reprove, Err(RedisTransportError::Unsupported { reason, .. }) if reason.contains("noeviction")),
+            "got {reprove:?}"
+        );
+        assert!(matches!(pool.admission(), RedisAdmission::ReadOnly { .. }));
+        let refused = pool
+            .execute_durable_write(redis::cmd("SET").arg("k").arg("v"), &cancel)
+            .await;
+        assert!(
+            matches!(refused, Err(RedisTransportError::Unsupported { .. })),
+            "got {refused:?}"
+        );
+        let fresh = RedisPool::connect(endpoint, fast_config(1), &cancel).await;
+        assert!(
+            matches!(&fresh, Err(RedisTransportError::Unsupported { reason, .. }) if reason.contains("noeviction")),
+            "fresh connect must refuse allkeys-lru"
+        );
+        server.abort();
+    }
+
     #[test]
     fn backoff_doubles_and_respects_cap() {
         let base = Duration::from_millis(10);

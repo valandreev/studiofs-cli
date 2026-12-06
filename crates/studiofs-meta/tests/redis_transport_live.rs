@@ -3,9 +3,10 @@
 //! Every test is `#[ignore]` and skips with an `eprintln!` note when its
 //! `STUDIOFS_TEST_REDIS_URL` / `STUDIOFS_TEST_REDIS_TLS_URL` variables are unset.
 //! The workspace `.env` is loaded first. URLs and passwords are never printed.
-//! Before a test first uses a database, that database is wiped with `FLUSHDB`,
-//! but only when it is empty or holds nothing but `sfs-test:` keys; any other
-//! key aborts the run untouched. Run with:
+//! The tests never wipe a database or change server-wide config: they touch only
+//! their own random `sfs-test:sfs1042:` keys and channels, and clean up. The
+//! eviction-policy revocation scenario runs as a unit test against an in-process
+//! server instead. Run with:
 //! `cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ignored`
 #![cfg(feature = "redis")]
 
@@ -27,16 +28,6 @@ const ALL_VARS: [(&str, &str); 2] = [REDIS_VARS[0], TLS_VARS[0]];
 const WRONG_PASSWORD: &str = "wrong-s3cr3t-pa55";
 const KEY_PREFIX: &str = "sfs-test:sfs1042:";
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Only keys under this prefix may exist in a database the suite wipes.
-const TEST_NAMESPACE: &[u8] = b"sfs-test:";
-
-/// URLs already wiped by this process. Only the URLs a running test uses are wiped.
-static RESET: tokio::sync::Mutex<Vec<String>> = tokio::sync::Mutex::const_new(Vec::new());
-
-/// Server-wide exclusion: the eviction test and each first-use `FLUSHDB` hold it
-/// exclusively (two URLs may name the same database), every other test shares it.
-static SERVER_CONFIG: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 fn load_env() {
     static ONCE: Once = Once::new();
@@ -107,57 +98,6 @@ async fn connect_or_panic(label: &str, url: &str, config: RedisPoolConfig) -> Re
         .unwrap_or_else(|e| panic!("{label}: connect failed: {e}"))
 }
 
-/// Runs `FLUSHDB` on one URL after proving the database holds only test keys.
-/// Errors name only the redacted endpoint, never a key.
-async fn flush_db(url: &str) -> Result<(), String> {
-    let endpoint =
-        RedisEndpoint::parse(url).map_err(|_| "configured URL does not parse".to_owned())?;
-    let endpoint_text = endpoint.to_string();
-    let cancel = CancellationToken::new();
-    let pool = RedisPool::connect(endpoint, test_config(), &cancel)
-        .await
-        .map_err(|error| format!("FLUSHDB reset could not connect to {endpoint_text}: {error}"))?;
-    let mut cursor = 0_u64;
-    loop {
-        let mut scan = redis::cmd("SCAN");
-        scan.arg(cursor).arg("COUNT").arg(1000);
-        let (next, keys): (u64, Vec<Vec<u8>>) = pool
-            .query(&scan, &cancel)
-            .await
-            .map_err(|error| format!("SCAN before FLUSHDB failed on {endpoint_text}: {error}"))?;
-        if keys.iter().any(|key| !key.starts_with(TEST_NAMESPACE)) {
-            return Err(format!(
-                "{endpoint_text} holds keys outside sfs-test:; refusing FLUSHDB. \
-                 Point the variable at a dedicated, empty test database"
-            ));
-        }
-        if next == 0 {
-            break;
-        }
-        cursor = next;
-    }
-    pool.query::<()>(&redis::cmd("FLUSHDB"), &cancel)
-        .await
-        .map_err(|error| format!("FLUSHDB reset failed on {endpoint_text}: {error}"))
-}
-
-/// Wipes each URL of `servers` once per process, before the calling test uses
-/// it; panics if a database holds foreign keys or the reset fails.
-async fn reset_once(servers: &[(&'static str, String)]) {
-    let mut done = RESET.lock().await;
-    for (label, url) in servers {
-        if done.contains(url) {
-            continue;
-        }
-        // Exclusive: an aliasing URL must not be wiped under a running test.
-        let _exclusive = SERVER_CONFIG.write().await;
-        if let Err(message) = flush_db(url).await {
-            panic!("{label}: test database reset refused: {message}");
-        }
-        done.push(url.clone());
-    }
-}
-
 /// Skips a scenario when the server refuses an admin command (Redis Cloud restricts
 /// them). Any other error is a failure.
 fn skip_if_refused<T>(label: &str, command: &str, result: RedisTransportResult<T>) -> Option<T> {
@@ -171,20 +111,12 @@ fn skip_if_refused<T>(label: &str, command: &str, result: RedisTransportResult<T
     }
 }
 
-fn set_policy(policy: &str) -> redis::Cmd {
-    let mut cmd = redis::cmd("CONFIG");
-    cmd.arg("SET").arg("maxmemory-policy").arg(policy);
-    cmd
-}
-
 #[tokio::test]
 #[ignore = "requires STUDIOFS_TEST_REDIS_URL"]
 async fn connect_admits_redis() {
     let Some(servers) = servers_or_skip("connect_admits_redis", &REDIS_VARS) else {
         return;
     };
-    reset_once(&servers).await;
-    let _config = SERVER_CONFIG.read().await;
     each(servers, check_connects).await;
 }
 
@@ -194,8 +126,6 @@ async fn tls_variant_connects() {
     let Some(servers) = servers_or_skip("tls_variant_connects", &TLS_VARS) else {
         return;
     };
-    reset_once(&servers).await;
-    let _config = SERVER_CONFIG.read().await;
     each(servers, check_connects).await;
 }
 
@@ -218,8 +148,6 @@ async fn wrong_password_is_authentication_error_without_secret() {
     ) else {
         return;
     };
-    reset_once(&servers).await;
-    let _config = SERVER_CONFIG.read().await;
     let mut selected = None;
     for (label, url) in &servers {
         let parsed = url::Url::parse(url).expect("configured Redis URL must parse");
@@ -267,8 +195,6 @@ async fn durable_write_waitaof() {
     let Some(servers) = servers_or_skip("durable_write_waitaof", &ALL_VARS) else {
         return;
     };
-    reset_once(&servers).await;
-    let _config = SERVER_CONFIG.read().await;
     each(servers, durable_write_once).await;
 }
 
@@ -322,8 +248,6 @@ async fn reconnect_after_connection_killed() {
     let Some(servers) = servers_or_skip("reconnect_after_connection_killed", &ALL_VARS) else {
         return;
     };
-    reset_once(&servers).await;
-    let _config = SERVER_CONFIG.read().await;
     each(servers, reconnect_once).await;
 }
 
@@ -374,98 +298,11 @@ async fn reconnect_once(label: &'static str, url: String) {
 
 #[tokio::test]
 #[ignore = "requires STUDIOFS_TEST_REDIS_URL or STUDIOFS_TEST_REDIS_TLS_URL"]
-async fn unsafe_eviction_policy_revokes_read_write() {
-    let Some(servers) = servers_or_skip("unsafe_eviction_policy_revokes_read_write", &ALL_VARS)
-    else {
-        return;
-    };
-    reset_once(&servers).await;
-    let _config = SERVER_CONFIG.write().await;
-    each(servers, eviction_once).await;
-}
-
-async fn eviction_once(label: &'static str, url: String) {
-    let pool = connect_or_panic(label, &url, test_config()).await;
-    let cancel = CancellationToken::new();
-
-    let mut get = redis::cmd("CONFIG");
-    get.arg("GET").arg("maxmemory-policy");
-    let Some(original) =
-        skip_if_refused::<Vec<String>>(label, "CONFIG GET", pool.query(&get, &cancel).await)
-    else {
-        return;
-    };
-    let policy = original
-        .get(1)
-        .cloned()
-        .unwrap_or_else(|| panic!("{label}: CONFIG GET returned no policy value"));
-
-    // A refused SET changed nothing, so there is nothing to restore.
-    let changed: RedisTransportResult<String> =
-        pool.query(&set_policy("allkeys-lru"), &cancel).await;
-    if let Err(RedisTransportError::Server { .. }) = &changed {
-        eprintln!(
-            "{label}: CONFIG SET maxmemory-policy refused by the server, skipping eviction check"
-        );
-        return;
-    }
-
-    // Compute every observation before restoring, so restore always runs once SET succeeded.
-    let reprove = pool.reprove_admission(&cancel).await;
-    let admission_after = pool.admission();
-    let mut set = redis::cmd("SET");
-    set.arg(format!("{KEY_PREFIX}{}", Uuid::new_v4())).arg("v");
-    let durable = pool.execute_durable_write(&set, &cancel).await;
-    let fresh = connect(&url, test_config()).await;
-
-    let restored: RedisTransportResult<String> = pool.query(&set_policy(&policy), &cancel).await;
-    assert!(
-        restored.is_ok(),
-        "{label}: failed to restore maxmemory-policy to {policy}; restore it manually"
-    );
-
-    assert!(
-        changed.is_ok(),
-        "{label}: CONFIG SET maxmemory-policy allkeys-lru failed"
-    );
-    match reprove {
-        Err(RedisTransportError::Unsupported { reason, .. }) => {
-            assert!(
-                reason.contains("noeviction"),
-                "{label}: reason was {reason}"
-            );
-        }
-        other => panic!("{label}: reprove_admission expected Unsupported, got {other:?}"),
-    }
-    assert!(
-        matches!(admission_after, RedisAdmission::ReadOnly { .. }),
-        "{label}: admission still ReadWrite after eviction policy change"
-    );
-    assert!(
-        matches!(durable, Err(RedisTransportError::Unsupported { .. })),
-        "{label}: durable write was not refused while read-only"
-    );
-    match fresh {
-        Err(RedisTransportError::Unsupported { reason, .. }) => {
-            assert!(
-                reason.contains("noeviction"),
-                "{label}: reason was {reason}"
-            );
-        }
-        Err(other) => panic!("{label}: fresh connect expected Unsupported, got {other}"),
-        Ok(_) => panic!("{label}: fresh connect admitted while policy is allkeys-lru"),
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires STUDIOFS_TEST_REDIS_URL or STUDIOFS_TEST_REDIS_TLS_URL"]
 async fn subscriber_receives_and_detects_disconnect() {
     let Some(servers) = servers_or_skip("subscriber_receives_and_detects_disconnect", &ALL_VARS)
     else {
         return;
     };
-    reset_once(&servers).await;
-    let _config = SERVER_CONFIG.read().await;
     each(servers, subscriber_once).await;
 }
 

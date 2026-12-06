@@ -1406,12 +1406,12 @@ certificate checks.
 - `STUDIOFS_TEST_REDIS_TLS_URL` (optional): the same database over
   `rediss://...?tls_ca_file=<pem>`.
 
-**The configured database is wiped.** Before a test first uses a URL, the
-run sends `FLUSHDB` to that URL once; URLs no running test uses are not
-touched. The run first scans the database and refuses `FLUSHDB` (the test
-fails, nothing is deleted) when any key lies outside `sfs-test:`. Point these
-variables only at a dedicated, empty test database. Redis Cloud has only
-database 0, so the whole database is cleared.
+The tests never wipe a database and never change server-wide config. They
+write only random `sfs-test:sfs1042:` keys (including the durability anchor
+key) and channels, and delete the keys again. The eviction-policy revocation
+scenario runs as the unit test `eviction_policy_change_revokes_read_write`
+against an in-process server that the test starts itself, so it needs no live
+server.
 
 The server must run with `appendonly yes`, `appendfsync always`, and
 `maxmemory-policy noeviction`. Keep `no-appendfsync-on-rewrite no`, its
@@ -1419,9 +1419,8 @@ default. Otherwise admission refuses the server, and the tests fail with the
 reason. On Redis Cloud, persistence must be set to AOF every write.
 
 Managed services restrict admin commands. The reconnect test skips when
-`CLIENT ID` or `CLIENT KILL` is refused. The eviction test skips when
-`CONFIG GET` or `CONFIG SET` is refused. When it can run, it changes
-`maxmemory-policy` temporarily and then restores it.
+`CLIENT ID` or `CLIENT KILL` is refused. It kills only its own connection, by
+client ID.
 
 ### SFS-1039 PostgreSQL no-regression gate (macOS)
 

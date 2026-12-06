@@ -8,8 +8,7 @@
 # STUDIOFS_TEST_REDIS_TLS_URL into the env file (the repository .env by
 # default). Each container name gets its own files, so a second stand (other
 # name, ports and --env-file) does not touch the first. The password is never
-# printed. The server is dedicated to tests: the live tests run FLUSHDB and
-# change maxmemory-policy temporarily.
+# printed.
 #
 # Usage:
 #   tools/redis-test/start-redis-test-server.sh [--plain-port N] [--tls-port N] [--name NAME] [--env-file PATH]
@@ -29,7 +28,7 @@ while [ $# -gt 0 ]; do
         --name) CONTAINER_NAME="$2"; shift 2 ;;
         --env-file) ENV_FILE="$2"; shift 2 ;;
         --stop) STOP=1; shift ;;
-        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
