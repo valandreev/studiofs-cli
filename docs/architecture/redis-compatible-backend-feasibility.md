@@ -13,9 +13,16 @@ script-based publication design.**
   a same-connection `WAITAOF 1 0` after every publication, provide everything
   the publication path needs (section 5.1). A
   validate-then-write Lua script that declares all of its keys runs
-  serialized. Its effects survive SIGKILL all-or-nothing. Every acknowledged
-  write was fsynced before the reply. No acknowledged publication was lost in
-  1,000 ACK-then-SIGKILL batches per profile (5 rounds × 200).
+  serialized. Its effects survive SIGKILL all-or-nothing. In the measured
+  steady state (no AOF rewrite running), every acknowledged write was fsynced
+  before the reply (R2.2), and no acknowledged publication was lost in 1,000
+  ACK-then-SIGKILL batches per profile (5 rounds × 200).
+- **An acknowledgement alone is not a durability proof, even with
+  `appendfsync always`.** With `no-appendfsync-on-rewrite yes` set at runtime,
+  a publication acknowledged during an AOF rewrite was not on disk: the
+  same-connection `WAITAOF 1 0` returned `[0, 0]` (R4.10). The durability
+  guarantee therefore rests on that per-publication `WAITAOF`, on every
+  deployment, not only under restricted ACLs.
 - **Kvrocks 2.12.1** does not give Lua scripts transactional semantics. A
   script killed midway leaves its earlier writes durable. Other clients read a
   running script's uncommitted writes. Scripts only exclude each other on keys
@@ -233,9 +240,11 @@ The following design rules come from the evidence. SFS-1041 must adopt them.
 
 Required configuration:
 
-- `appendonly yes` and `appendfsync always`. With `always`, every
-  acknowledged publication was fsynced before the reply (R2.2) and survived
-  SIGKILL (R2.1).
+- `appendonly yes` and `appendfsync always`. With `always` and no rewrite
+  running, every acknowledged publication was fsynced before the reply (R2.2)
+  and survived SIGKILL (R2.1). This is the configuration that makes the
+  per-publication `WAITAOF` return promptly. It is not the proof by itself
+  (R4.10, condition 2 below).
 - `no-appendfsync-on-rewrite no` (the default, R4.9). With `yes`, the server
   skips AOF fsync while a background rewrite runs, so `appendfsync always`
   would no longer mean an acknowledged write is on disk.
