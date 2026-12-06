@@ -1332,6 +1332,30 @@ cargo check -p studiofs-meta --no-default-features --all-targets --locked
 cargo test -p studiofs --test architecture_vocabulary_test
 ```
 
+### SFS-1042 Redis-compatible transport live tests
+
+These tests need real servers and are `#[ignore]`. Each test skips with a
+note when its variable is unset. The workspace `.env` is loaded first. URLs
+and passwords are never printed.
+
+```bash
+cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ignored
+```
+
+- `STUDIOFS_TEST_REDIS_URL`: Redis OSS 8.0.3 or later (`redis://`).
+- `STUDIOFS_TEST_VALKEY_URL`: Valkey 8.1.3 or later (`redis://`).
+- `STUDIOFS_TEST_REDIS_TLS_URL` and `STUDIOFS_TEST_VALKEY_TLS_URL`: the same
+  servers over `rediss://...?tls_ca_file=<pem>`.
+- `STUDIOFS_TEST_KVROCKS_URL`: Kvrocks. The test checks that it is refused.
+
+Each server must run with `appendonly yes`, `appendfsync always`, and
+`maxmemory-policy noeviction`. Keep `no-appendfsync-on-rewrite no`, its
+default. Otherwise admission refuses the server.
+
+The eviction test temporarily changes `maxmemory-policy` and then restores
+it. Use a dedicated test server for this run, not a shared one. If the ACL
+user cannot run `CONFIG GET`, the check is skipped.
+
 ### SFS-1039 PostgreSQL no-regression gate (macOS)
 
 The tested source was `f7b2e430955caeefcbc7cd597111cb97d934e48f`. The baseline

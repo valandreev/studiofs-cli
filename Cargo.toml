@@ -103,6 +103,8 @@ tempfile = "3"
 home = "0.5"
 dotenvy = "0.15"
 url = "2"
+# Redis-compatible shared metadata transport (SFS-1042); TLS comes from the workspace rustls stack.
+redis = { version = "1.8.4", default-features = false, features = ["tokio-comp"] }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 smallvec = "1"
 rand = { version = "0.10.4", features = ["sys_rng"] }

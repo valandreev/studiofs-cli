@@ -418,6 +418,37 @@ StudioFS's fences and dense versions on top.
 - **Kvrocks**: open a separate spike only if Kvrocks support is still wanted.
   Scope it to section 5.3.
 
+### 7.1 SFS-1042 transport as implemented
+
+The `redis` feature of `studiofs-meta` (off by default) adds the
+`redis_transport` module. It implements the rules above:
+
+- **Endpoints.** Accepts `redis://[user[:password]@]host[:port][/db]` and
+  `rediss://...?tls_ca_file=<pem>`. `tls_ca_file` is the only query
+  parameter, and only on `rediss://`. TLS always validates certificates
+  through the workspace `rustls` and `ring` stack. There is no insecure mode.
+  Sentinel, Cluster and Unix socket endpoints are refused.
+- **Admission.** Every new pooled connection runs the probe before use.
+  Refused, fail closed: Kvrocks (`kvrocks_version`), other or unknown
+  servers, cluster or sentinel mode, Redis OSS below 8.0.3, and Valkey below
+  8.1.3. When readable, these must hold: `appendonly yes`,
+  `appendfsync always`, `no-appendfsync-on-rewrite no`, and
+  `maxmemory-policy noeviction`. An unreadable `maxmemory-policy` (no
+  `INFO memory` or `CONFIG GET` grant) gives read-only admission, not an error.
+- **Pool.** Up to four command connections by default. Connect retries only
+  transient errors (three attempts, 100 ms doubling to 2 s). Commands are
+  never retried.
+- **Re-proof.** `reprove_admission` re-runs the probe on the poll cycle. Any
+  failed probe, a refusal or a transient error, revokes read-write, and
+  durable writes then fail. The next successful probe restores it. The
+  `CONFIG` persistence checks therefore run on every new connection and poll
+  cycle, not only at startup; `WAITAOF` remains the per-publication proof.
+- **Durable write.** The publication and `WAITAOF 1 0 <ms>` go out as one
+  pipeline on one connection. Only `numlocal >= 1` counts as durable.
+- **Pub/Sub.** Subscribers use dedicated connections, outside the pool. A
+  keepalive `PING` runs every 15 seconds by default. A failed `PING` returns
+  a retryable unavailable error.
+
 ## 8. Evidence runs
 
 The reference full run covers all modules and all servers: run id
