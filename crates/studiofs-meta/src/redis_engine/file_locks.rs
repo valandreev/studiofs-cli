@@ -519,13 +519,17 @@ pub async fn renew_file_lock(
         Err(LockWriteFailure::Definite(error)) => Err(error),
         Err(LockWriteFailure::Ambiguous(error)) => {
             match observe_file_lock(transport, keys, ino, ctx).await {
+                // Every applied renewal advances `generation`, so a lease still
+                // at `expected_generation` is the old lease, not proof of this
+                // renewal: reporting it would let the holder outlive its expiry.
                 Ok((now_ms, Some(lease)))
-                    if !is_file_lock_owner_fenced(
-                        Some(&lease),
-                        owner,
-                        expected_generation,
-                        now_ms,
-                    ) =>
+                    if lease.generation > expected_generation
+                        && !is_file_lock_owner_fenced(
+                            Some(&lease),
+                            owner,
+                            expected_generation,
+                            now_ms,
+                        ) =>
                 {
                     ensure_aof_barrier(transport, keys, None, AOF_CONFIRM_TTL, ctx).await?;
                     Ok(FileLockLeaseRenewOutcome::Renewed(lease))
@@ -1207,7 +1211,35 @@ mod tests {
             read_ok("1700000000000", EXCL_JSON),
             barrier_ok(),
         ]);
+        // The caller held generation 2; the stored 3 shows the renewal applied.
         let outcome = renew_file_lock(
+            &transport,
+            &keys(),
+            INO,
+            "client-a",
+            2,
+            Duration::from_secs(1),
+            &ctx(),
+        )
+        .await
+        .expect("reconciled renew");
+        assert!(
+            matches!(outcome, FileLockLeaseRenewOutcome::Renewed(ref lease) if lease.generation == 3)
+        );
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn renew_unknown_outcome_is_not_renewed_when_generation_is_unchanged() {
+        let transport = ScriptedTransport::new(vec![
+            Step::Fcall {
+                function: RENEW,
+                reply: Err(unavailable()),
+            },
+            read_ok("1700000000000", EXCL_JSON),
+        ]);
+        // Still at the expected generation 3: the old lease, not this renewal.
+        let error = renew_file_lock(
             &transport,
             &keys(),
             INO,
@@ -1217,10 +1249,8 @@ mod tests {
             &ctx(),
         )
         .await
-        .expect("reconciled renew");
-        assert!(
-            matches!(outcome, FileLockLeaseRenewOutcome::Renewed(ref lease) if lease.generation == 3)
-        );
+        .expect_err("an unchanged lease is no proof of renewal");
+        assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
         assert_eq!(transport.remaining(), 0);
     }
 

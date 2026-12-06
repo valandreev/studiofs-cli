@@ -749,7 +749,8 @@ changed by this section.
    | Janitor | caller-supplied, ≤ 24 h; policy default 60 s | 15 s (policy default) | `DEFAULT_JANITOR_LOCK_TTL`, `DEFAULT_JANITOR_LOCK_RENEW_INTERVAL` (`leases.rs`). No production caller reads them yet |
    | Client sessions | 60 s | 15 s heartbeat; inactive retention 86,400 s | `LEASE_TTL`, `HEARTBEAT_INTERVAL`, `INACTIVE_SESSION_RETENTION` (`shared_metadata/replication/sessions.rs`) |
    | Checkpoint lease | caller-supplied, ≤ 24 h | caller-driven (policy default 300 s / 60 s) | `MAX_CHECKPOINT_LEASE_TTL`; `leases.rs` |
-   | Snapshot and deletion leases | policy default 60 s (deletion claim 300 s) | 15 s | `leases.rs`; applied by SFS-1047 |
+   | Snapshot creation, cleanup, and policy-evaluator leases | policy default 60 s | 15 s | `leases.rs`; applied by SFS-1047 |
+   | Per-object deletion claim | policy default 300 s | unspecified (`default_renew_interval: None`) | `lease_policy_for(PayloadDeletionClaim)` in `leases.rs`; applied by SFS-1047 |
    | Chunk reader pin | 15 min | none (re-pin) | `READER_PIN_TTL` |
 
    *Implementation gap (not changed here).* `coordination/file_locks.rs` sets
@@ -765,8 +766,9 @@ changed by this section.
    `is_file_lock_owner_fenced`) against the stored record in Phase 1, after
    reading `TIME`. A mismatch or an expired lease is refused: `FENCED_LEASE_NOT_HELD`
    (janitor renew), `not_held` (file-lock release), `ok 0` (janitor release),
-   `SESSION_FENCE_LOST` (session renew and close, mapped to `LeaseLost`), and
-   `busy` (acquire against a live different owner).
+   `SESSION_FENCE_LOST` (session renew, mapped to `LeaseLost`; session close
+   maps it to `Ok(())`, an idempotent no-op, like the in-memory and PostgreSQL
+   adapters), and `busy` (acquire against a live different owner).
 2. **Stale owners cannot reach a successor's record.** A successor's grant
    advances the token or generation, so a stale `(owner, token)` no longer
    matches. Its renew and release are refused, and its release of a successor's

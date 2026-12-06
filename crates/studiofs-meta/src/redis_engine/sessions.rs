@@ -177,7 +177,9 @@ fn renewal_applied(
         && token_consistent
         && u64::try_from(stored.session.policy_epoch).ok() == Some(policy_epoch)
         && lease_ms > listing.now_ms
-        && lease_ms >= lease.expires_at.timestamp_millis();
+        // An applied renewal always moves the expiry forward; an unchanged one
+        // is the held lease, not proof that this renewal ran.
+        && lease_ms > lease.expires_at.timestamp_millis();
     applied.then(|| SessionLease {
         session_id: lease.session_id,
         owner: lease.owner.clone(),
@@ -212,6 +214,9 @@ impl SharedSessionPort for RedisEventLogAdapter {
                 SharedBackendPrimitive::LeaseTtlWithFencingTokens,
                 OP_REGISTER,
             )?;
+            // Deterministic local refusals return before any command, so they
+            // are never reconciled as unknown outcomes.
+            bootstrap::lease_ttl_millis(request.ttl, OP_REGISTER)?;
             let keys = self.volume_keys(request.volume_id)?;
             let transport = self.transport();
             match bootstrap::register_session(transport, &keys, request, ctx).await {
@@ -245,6 +250,7 @@ impl SharedSessionPort for RedisEventLogAdapter {
         Box::pin(async move {
             self.profile
                 .require(SharedBackendPrimitive::LeaseTtlWithFencingTokens, OP_RENEW)?;
+            bootstrap::lease_ttl_millis(ttl, OP_RENEW)?;
             let keys = self.volume_keys(volume_id)?;
             let transport = self.transport();
             // `require_live = false`: an expired lease reacquires with token + 1.
@@ -672,6 +678,37 @@ mod tests {
             .expect("applied renewal is reconciled");
         assert_eq!(renewed.fencing_token, 1);
         assert_eq!(renewed.expires_at.timestamp_millis(), LEASE);
+        assert_eq!(script.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn renew_ambiguous_reply_with_unchanged_expiry_is_not_a_renewal() {
+        let (adapter, script) = port(vec![
+            fcall_lost(FN_RENEW_SESSION),
+            query(own_record(1, LEASE, true)),
+        ]);
+        let error = adapter
+            .renew_session(7, &held_lease(1, LEASE), 0, Duration::from_secs(60), &ctx())
+            .await
+            .expect_err("the held lease is no proof that the renewal ran");
+        assert_eq!(error, map_transport_error(OP_RENEW, unavailable(), &ctx()));
+        assert_eq!(script.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn sub_millisecond_ttl_is_refused_before_any_command() {
+        // An empty script panics on any command, proving nothing is sent.
+        let (adapter, script) = port(vec![]);
+        for ttl in [Duration::ZERO, Duration::from_micros(500)] {
+            let error = adapter
+                .renew_session(7, &held_lease(1, LEASE), 0, ttl, &ctx())
+                .await
+                .expect_err("a zero TTL is refused locally");
+            assert!(
+                matches!(error, SharedMetadataError::Storage { .. }),
+                "{error:?}"
+            );
+        }
         assert_eq!(script.remaining(), 0);
     }
 

@@ -2770,8 +2770,13 @@ local function list_has(list, value)
   return false
 end
 
--- Decodes one stored record; nil when the field is absent.
-local function lock_read(key, ino)
+-- Decodes one stored record; nil when the field is absent. Holder fields are
+-- validated against `kind` and never normalized: a malformed live record must
+-- fail closed instead of reading as free and being overwritten by a grant.
+-- With `now`, a live record without holders is also refused (a release always
+-- leaves an expired tombstone, so only corruption produces one). Prune passes
+-- no `now` and only drops expired rows.
+local function lock_read(key, ino, now)
   local raw = redis.call('HGET', key, ino)
   if raw == false then
     return nil
@@ -2784,23 +2789,35 @@ local function lock_read(key, ino)
     bad('corrupt file lock kind')
   end
   local excl = doc.exclusive_owner
-  if type(excl) ~= 'string' then
+  if excl == nil or excl == cjson.null then
     excl = nil
+  elseif type(excl) ~= 'string' or #excl == 0 then
+    bad('corrupt file lock exclusive owner')
+  end
+  if type(doc.shared_owners) ~= 'table' then
+    bad('corrupt file lock owners')
   end
   local shared = {}
-  if type(doc.shared_owners) == 'table' then
-    for _, owner in ipairs(doc.shared_owners) do
-      if type(owner) ~= 'string' then
-        bad('corrupt file lock owners')
-      end
-      shared[#shared + 1] = owner
+  for _, owner in ipairs(doc.shared_owners) do
+    if type(owner) ~= 'string' or #owner == 0 then
+      bad('corrupt file lock owners')
     end
+    shared[#shared + 1] = owner
   end
   table.sort(shared)
+  if doc.kind == 'exclusive' and #shared > 0 then
+    bad('corrupt file lock: exclusive record lists shared owners')
+  end
+  if doc.kind == 'shared' and excl ~= nil then
+    bad('corrupt file lock: shared record names an exclusive owner')
+  end
   local gen = uint(doc.generation)
   local expires = uint(doc.expires_at_ms)
   if gen == nil or expires == nil then
     bad('corrupt file lock record')
+  end
+  if now ~= nil and expires > now and excl == nil and #shared == 0 then
+    bad('corrupt file lock: live record without holders')
   end
   return { kind = doc.kind, excl = excl, shared = shared, gen = gen, expires = expires }
 end
@@ -2876,7 +2893,7 @@ local function read_file_lock_validate(keys, args)
   meta_view(keys[1])
   expect_type('locks', keys[2], 'hash')
   local now = now_ms()
-  local rec = lock_read(keys[2], ino)
+  local rec = lock_read(keys[2], ino, now)
   if not lock_live(rec, now) then
     rec = nil
   end
@@ -2897,7 +2914,7 @@ local function acquire_file_lock_validate(keys, args)
   expect_type('locks:exp', keys[3], 'zset')
   expect_type('locks:floor', keys[4], 'string')
   local now = now_ms()
-  local row = lock_read(keys[2], ino)
+  local row = lock_read(keys[2], ino, now)
   local expires = now + ttl
 
   if lock_live(row, now) then
@@ -2963,7 +2980,7 @@ local function renew_file_lock_validate(keys, args)
   expect_type('locks', keys[2], 'hash')
   expect_type('locks:exp', keys[3], 'zset')
   local now = now_ms()
-  local row = lock_read(keys[2], ino)
+  local row = lock_read(keys[2], ino, now)
   if not lock_live(row, now) then
     return { 'ok', 'lost', '' }, nil
   end
@@ -2990,7 +3007,7 @@ local function release_file_lock_validate(keys, args)
   expect_type('locks', keys[2], 'hash')
   expect_type('locks:exp', keys[3], 'zset')
   local now = now_ms()
-  local row = lock_read(keys[2], ino)
+  local row = lock_read(keys[2], ino, now)
   if not lock_live(row, now) then
     return { 'ok', 'not_held', '' }, nil
   end

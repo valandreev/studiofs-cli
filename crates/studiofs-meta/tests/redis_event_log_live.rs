@@ -5978,6 +5978,18 @@ async fn session_port_renew_advances_policy_epoch_scenario(vol: Arc<LiveVolume>)
         .expect("a held session renews into the new epoch");
     assert_eq!(renewed.policy_epoch, 1, "the stored epoch advances");
     assert_eq!(renewed.fencing_token, lease.fencing_token);
+    let stored_epoch = adapter
+        .list_sessions(VOLUME_ID, &ctx())
+        .await
+        .expect("session listing succeeds")
+        .into_iter()
+        .find(|session| session.session_id == lease.session_id)
+        .map(|session| session.policy_epoch);
+    assert_eq!(
+        stored_epoch,
+        Some(1),
+        "the advanced epoch is persisted in Redis"
+    );
 
     let again = adapter
         .renew_session(VOLUME_ID, &renewed, 1, Duration::from_secs(600), &ctx())
@@ -5998,5 +6010,51 @@ async fn session_port_renew_advances_policy_epoch_after_cutover() {
         server.url(),
         session_port_renew_advances_policy_epoch_scenario,
     )
+    .await;
+}
+
+/// A malformed live record must fail closed. Normalizing it (a missing owner
+/// read as "no holder") would let a conflicting acquire overwrite it.
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn file_lock_malformed_live_record_fails_closed() {
+    let Some(server) = DisposableRedisServer::start("file_lock_malformed_live_record_fails_closed")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let malformed = [
+            r#"{"kind":"exclusive","shared_owners":[],"generation":"4","expires_at_ms":"4000000000000"}"#,
+            r#"{"kind":"exclusive","exclusive_owner":7,"shared_owners":[],"generation":"4","expires_at_ms":"4000000000000"}"#,
+            r#"{"kind":"shared","exclusive_owner":null,"generation":"4","expires_at_ms":"4000000000000"}"#,
+            r#"{"kind":"shared","exclusive_owner":"client-x","shared_owners":["client-y"],"generation":"4","expires_at_ms":"4000000000000"}"#,
+            r#"{"kind":"exclusive","exclusive_owner":null,"shared_owners":[],"generation":"4","expires_at_ms":"4000000000000"}"#,
+        ];
+        for (index, record) in malformed.iter().enumerate() {
+            let ino = 40 + u64::try_from(index).expect("small index");
+            let field = ino.to_string();
+            hset(&vol.pool, &vol.keys.locks, &[(field.as_str(), record)]).await;
+            let outcome = SharedFileLockPort::acquire_file_lock(
+                &adapter,
+                VOLUME_ID,
+                ino,
+                "client-z",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+                &ctx(),
+            )
+            .await;
+            assert!(
+                outcome.is_err(),
+                "malformed record {index} must refuse, got {outcome:?}"
+            );
+            assert_eq!(
+                hget(&vol.pool, &vol.keys.locks, &field).await.as_deref(),
+                Some(*record),
+                "malformed record {index} is left untouched"
+            );
+        }
+    })
     .await;
 }

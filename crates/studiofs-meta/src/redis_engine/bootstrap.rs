@@ -747,6 +747,25 @@ fn ttl_millis(ttl: Duration, operation: &'static str) -> SharedMetadataResult<u6
     u64::try_from(ttl.as_millis()).map_err(|_| storage(operation, "lease ttl out of range"))
 }
 
+/// Converts a session lease TTL to milliseconds, refusing zero.
+///
+/// A zero or sub-millisecond TTL truncates to 0 ms, which the script refuses.
+/// Callers check it before any I/O, so a deterministic refusal can never be
+/// mistaken for an unknown outcome and reconciled.
+///
+/// # Errors
+///
+/// [`SharedMetadataError::Storage`] for a TTL below 1 ms or out of range.
+pub(super) fn lease_ttl_millis(
+    ttl: Duration,
+    operation: &'static str,
+) -> SharedMetadataResult<u64> {
+    match ttl_millis(ttl, operation)? {
+        0 => Err(storage(operation, "lease ttl out of range")),
+        millis => Ok(millis),
+    }
+}
+
 /// Converts the server's lease expiry into a UTC timestamp.
 fn lease_expiry(
     session: &LuaSessionReply,
@@ -779,7 +798,7 @@ pub async fn register_session(
             owner: request.owner.clone(),
             build: request.build.clone(),
             capabilities_json,
-            ttl_ms: ttl_millis(request.ttl, OP_REGISTER)?,
+            ttl_ms: lease_ttl_millis(request.ttl, OP_REGISTER)?,
             expected_policy_epoch: request.policy_epoch,
         },
     );
@@ -837,7 +856,7 @@ pub async fn renew_session(
             session_id: lease.session_id.to_string(),
             owner: lease.owner.clone(),
             fencing_token: lease.fencing_token,
-            ttl_ms: ttl_millis(ttl, OP_RENEW)?,
+            ttl_ms: lease_ttl_millis(ttl, OP_RENEW)?,
             require_live,
             expected_policy_epoch: policy_epoch,
         },
