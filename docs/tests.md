@@ -1340,8 +1340,10 @@ and passwords are never printed.
 
 #### Local test server (Docker, plain + TLS)
 
-Requirements: Docker, PowerShell 7, and `openssl`. If `openssl` is not on
-`PATH`, the script uses the copy that ships with Git for Windows.
+Requirements: Docker and `openssl`. There are two equivalent scripts.
+
+Windows (PowerShell 7). If `openssl` is not on `PATH`, the script uses the
+copy that ships with Git for Windows:
 
 ```powershell
 pwsh tools/redis-test/start-redis-test-server.ps1   # start or recreate the server, write .env
@@ -1349,7 +1351,19 @@ cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ig
 pwsh tools/redis-test/start-redis-test-server.ps1 -Stop   # remove the container
 ```
 
-The script does the following:
+Linux and macOS (bash 3.2 or later):
+
+```bash
+tools/redis-test/start-redis-test-server.sh   # start or recreate the server, write .env
+cargo test -p studiofs-meta --features redis --test redis_transport_live -- --ignored
+tools/redis-test/start-redis-test-server.sh --stop   # remove the container
+```
+
+The bash script takes `--plain-port`, `--tls-port` and `--name`. It makes
+the test keys readable by all users (`chmod 644`), because the container's
+`redis` user must read them from the bind mount on Linux.
+
+Each script does the following:
 
 - It writes a private test CA, a server certificate for
   `localhost`/`127.0.0.1`, a random ACL password and `redis.conf` to
