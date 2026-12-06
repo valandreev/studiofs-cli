@@ -8,8 +8,10 @@ protocol) and SFS-1042 (connection, probing and safe configuration).
 **Conditional GO for Redis OSS and Valkey. NO-GO for Kvrocks with the
 script-based publication design.**
 
-- **Redis OSS 8.0.3 and Valkey 8.1.3** with `appendonly yes` and
-  `appendfsync always` provide everything the publication path needs. A
+- **Redis OSS 8.0.3 and Valkey 8.1.3** with `appendonly yes`,
+  `appendfsync always`, `no-appendfsync-on-rewrite no` and `noeviction`, plus
+  a same-connection `WAITAOF 1 0` after every publication, provide everything
+  the publication path needs (section 5.1). A
   validate-then-write Lua script that declares all of its keys runs
   serialized. Its effects survive SIGKILL all-or-nothing. Every acknowledged
   write was fsynced before the reply. No acknowledged publication was lost in
@@ -67,7 +69,7 @@ row says otherwise.
 | R1.5e-concurrency | 4 × 200 end-to-end publications, plus 50 rounds of 2 clients racing one trash CAS | PASS | PASS | PASS | dense versions 1..800, 2400 events, 800 receipts, trash receipts and ACL rules. Exactly one CAS winner per round; the loser is `FENCED trash-cas`; final revision 50 |
 | R1.5e-notify-acl | End-to-end publication by a user with key access but no channel permission | n/a (no channel ACLs tested) | PASS with `redis.pcall`: returns the version plus `notify-failed`, state complete, retry `duplicate`. Hazard with `redis.call`: an error after the batch was written | same as Redis | plain `PUBLISH` is `NOPERM`; channel ACLs also apply inside scripts |
 | R1.5e-crash | SIGKILL during the end-to-end script, between the event appends and the remaining writes, while it provably runs | **FAIL**: `head` and `events` persisted without receipt, ACL or trash writes, 2/2 | PASS: no change, 2/2 | PASS: no change, 2/2 | Kvrocks showed the uncommitted head to another client before the kill. Redis/Valkey answered `BUSY` |
-| R1.6 | 2 × 300 concurrent publications, keys derived from ARGV | **FAIL** (9 of 11 runs) | PASS | PASS | Kvrocks: head 589, 585 receipts, 1171 stream entries for 600 calls; `XADD` id errors. With declared keys the same load passes on Kvrocks (R1.5e-concurrency, R3.1) |
+| R1.6 | 2 × 300 concurrent publications, keys derived from ARGV | **FAIL** (10 of 12 runs) | PASS | PASS | Kvrocks: head 589, 585 receipts, 1171 stream entries for 600 calls; `XADD` id errors. With declared keys the same load passes on Kvrocks (R1.5e-concurrency, R3.1) |
 | R3.1 | 4 × 500 concurrent scripts, keys declared in `KEYS` | PASS | PASS | PASS | dense versions 1..2000 |
 | R3.1 | the same with `numkeys=0` | **FAIL** | PASS | PASS | Kvrocks: 245 errors, 307 duplicate versions, head 1456 |
 | R3.2 | SIGKILL while a script provably runs (reply unread, 12 s script) | **FAIL**: partial state durable, 2/2 | PASS: nothing survives, 2/2 | PASS: nothing survives, 2/2 | the marker written first is present after restart, the final counter absent |
@@ -89,14 +91,14 @@ row says otherwise.
 | R2.1 | kvrocks/sync | 0 / 1000 | 5.00 (`fdatasync`) |
 | R2.1 | kvrocks/nosync | 0 / 1000 | 0.00: power loss can lose ACKed writes |
 | R2.1 | redis/aof-always | 0 / 1000 | 1.00 |
-| R2.1 | redis/aof-everysec | 0 / 1000 | 0.01 |
+| R2.1 | redis/aof-everysec | **199 / 1000** in the reference run (one round lost all 199 ACKed batches); 0 / 1000 in six earlier runs | 0.01 |
 | R2.1 | valkey/aof-always | 0 / 1000 | 1.00 |
-| R2.1 | valkey/aof-everysec | 0 / 1000 in the reference run and three other runs; **597 / 1000** and **143 / 1000** in two earlier runs | 0.01 |
+| R2.1 | valkey/aof-everysec | 0 / 1000 in the reference run and four other runs; **597 / 1000** and **143 / 1000** in two earlier runs | 0.01 |
 | R2.1 | redis, valkey / volatile | 1000 / 1000 (control) | 0 |
 
-Valkey `everysec` lost acknowledged writes to a process kill in two of six
-runs. Redis `everysec` did not in any run, but it is still only a one-second power-loss window. The
-mechanism behind the Valkey loss was not investigated. It does not change the
+Both servers lost acknowledged writes under `everysec` even to a process
+kill: Valkey in two of seven runs, Redis in one of seven (the reference run).
+The mechanism was not investigated. It does not change the
 conclusion, because `everysec` is not a supported profile.
 
 ### 3.3 Server clock, leases, fencing tokens and locks (primitives 4 and 5)
@@ -139,8 +141,9 @@ conclusion, because `everysec` is not a supported profile.
 | R4.5 | `SELECT 1` isolation | **FAIL**: returns OK but does not isolate. A key written "in db1" reads back from db0 | isolated | isolated |
 | R4.5 | Kvrocks namespace (`NAMESPACE ADD`, `AUTH <token>`) | PASS: isolated | n/a | n/a |
 | R4.6 | Capability checks as a restricted user | namespace user: `CONFIG GET` needs admin; `INFO` readable | `-@dangerous -config` user: `CONFIG GET`, `INFO`, `DEBUG` denied | same as Redis |
+| R4.10 | Same-connection `WAITAOF 1 0` as the per-publication gate | n/a | PASS: pipelined cost +0.01-0.03 ms. With `no-appendfsync-on-rewrite yes` during a rewrite, the publication is acknowledged but `WAITAOF` returns `[0, 0]`; after the rewrite, `[1, 0]` | same | a connect-time `CONFIG` check would have accepted the unsynced acknowledgement |
 | R4.9 | `no-appendfsync-on-rewrite` | n/a | default `no`, but `CONFIG SET … yes` works at runtime | same | with `yes`, AOF fsync is skipped during background rewrites |
-| R4.6 / R4.7 | `WAITAOF 1 0 <ms>` after a write on the same connection | UNSUPPORTED (unknown command) | `[1, 0]` on always and everysec, also for the restricted user writing on its own connection. Error on volatile. Control: a fresh connection with no writes also gets `[1, 0]`, so a `WAITAOF` without a preceding same-connection write proves nothing | same |
+| R4.6 / R4.7 | `WAITAOF 1 0 <ms>` after a write on the same connection | UNSUPPORTED (unknown command) | `[1, 0]` on always and everysec (everysec waits for the next fsync: 792 ms on Redis), also for the restricted user writing on its own connection. Error on volatile. Control: a fresh connection with no writes also gets `[1, 0]`, so a `WAITAOF` without a preceding same-connection write proves nothing | same |
 | R8.6 | `CONFIG GET maxmemory-policy` | not exposed (no eviction concept) | `noeviction` (default) | `noeviction` (default) |
 
 ### 3.7 Large serving checkpoints and memory caps
@@ -253,26 +256,35 @@ Runtime verification (SFS-1042), failing closed. Two independent conditions
 must both hold before a read-write mount. Neither one substitutes for the
 other.
 
-1. **No eviction (checked once per connection setup).** Prove
-   `maxmemory-policy noeviction` with `CONFIG GET maxmemory-policy`, or with
-   the `maxmemory_policy` field of `INFO memory`. `WAITAOF` says nothing about
-   eviction: a write that was fsynced can still be evicted later. If neither
-   source is readable, as for the restricted user in R4.6, refuse read-write.
-2. **Durable acknowledgement (checked per publication).** Either:
-   - `CONFIG GET` shows `appendonly yes`, `appendfsync always` and
-     `no-appendfsync-on-rewrite no` (R2.2, R4.9). These values can change at
-     runtime, so re-read them at least on every reconnect. Or:
-   - the client sends `WAITAOF 1 0 <timeout>` on the **same connection** that
-     sent the publication call, immediately after it, with no other command in
-     between. It accepts the publication only when `numlocal ≥ 1`. `WAITAOF`
-     only covers earlier write commands sent by that connection, so a pool
+1. **No eviction (checked on every connection and on every poll cycle).**
+   Prove `maxmemory-policy noeviction` with `CONFIG GET maxmemory-policy`, or
+   with the `maxmemory_policy` field of `INFO memory`. `WAITAOF` says nothing
+   about eviction: a write that was fsynced can still be evicted later. If
+   neither source is readable, as for the restricted user in R4.6, refuse
+   read-write. The policy can change at runtime, like the AOF settings (R4.9),
+   and no per-write server reply proves it. A switch to an evicting policy
+   between two checks is a residual risk the client cannot close. Operators
+   must treat `maxmemory-policy` as fixed configuration.
+2. **Durable acknowledgement (checked on every publication).** The client
+   sends `WAITAOF 1 0 <timeout>` on the **same connection** as the
+   publication call, pipelined right after it, with no other command in
+   between. It accepts the publication only when `numlocal ≥ 1`. This is
+   required on every deployment, including self-hosted servers whose `CONFIG`
+   is readable:
+   - Settings can change while a connection stays open. R4.10 switched
+     `no-appendfsync-on-rewrite` to `yes` during a background rewrite. The
+     publication was still acknowledged under `appendfsync always`, but
+     `WAITAOF 1 0 200` returned `[0, 0]`: the write was not on disk. After the
+     rewrite, `WAITAOF` returned `[1, 0]` again. A `CONFIG` check made at
+     connect time, or per reconnect, would have accepted that acknowledgement.
+   - The cost is negligible: pipelined after the publication, `WAITAOF` added
+     0.01-0.03 ms to the median round trip on Redis and Valkey (R4.10).
+   - `WAITAOF` only covers earlier writes sent on that connection, so a pool
      must not hand the connection to anyone else, or switch connections,
-     between the call and its `WAITAOF`. `WAITAOF` returned `[1, 0]` to a
-     restricted user (R4.6) and returns an error when AOF is off (R4.7). `WAITAOF`
-     counts only completed fsyncs. With `no-appendfsync-on-rewrite yes`, it
-     should therefore wait or time out with `numlocal = 0` during a rewrite
-     rather than confirm. That follows from its documented semantics and was
-     not tested.
+     between the call and its `WAITAOF`. It returned `[1, 0]` to a restricted
+     user (R4.6) and returns an error when AOF is off (R4.7). A fresh
+     connection with no writes also gets `[1, 0]`, so the write must come
+     first (R4.6 control).
    - A `duplicate` reply (receipt already present) writes nothing on this
      connection, so a following `WAITAOF` proves nothing about the original
      publication, which another connection may have written. The client must
@@ -281,9 +293,13 @@ other.
      an fsync that covers the later write also covers the original one. This
      rule follows from the documented `WAITAOF` semantics. The harness did not
      test it.
+   - `CONFIG GET appendonly`, `appendfsync` and `no-appendfsync-on-rewrite`
+     (R2.2, R4.9) remain useful as a startup diagnostic, so that an unsafe
+     configuration is refused with a clear message before any publication.
+     They are not the per-publication proof.
 - If either condition cannot be proven, refuse to mount read-write.
 
-`appendfsync everysec` is **not** supported. Valkey lost acknowledged writes to
+`appendfsync everysec` is **not** supported. Valkey and Redis both lost acknowledged writes to
 a process kill (R2.1). A configuration of `everysec` plus `WAITAOF` on every
 publication may be acceptable, but it has no crash evidence yet. It stays
 uncertified until a probe kills the server right after a `WAITAOF`-confirmed
@@ -380,11 +396,12 @@ StudioFS's fences and dense versions on top.
   section 4. Hash-tag every volume's keys, declare all keys, use dense head
   plus explicit stream ids, a receipt hash and chunked checkpoints with an
   atomic manifest switch. The target is Redis OSS and Valkey only.
-- **SFS-1042**: implement both fail-closed conditions in section 5.1: proven
-  `noeviction`, and a durable acknowledgement through `CONFIG` or a
-  same-connection `WAITAOF`. The `CONFIG` route also requires
-  `no-appendfsync-on-rewrite no`. The connection pool must keep a publication
-  and its `WAITAOF` on one connection. The publication function reports
+- **SFS-1042**: implement both fail-closed conditions in section 5.1:
+  `noeviction` re-proven on every connection and poll cycle, and a
+  same-connection `WAITAOF 1 0` pipelined after every publication. Use the
+  `CONFIG` values (including `no-appendfsync-on-rewrite no`) only as a startup
+  diagnostic. The connection pool must keep a publication and its `WAITAOF` on
+  one connection. The publication function reports
   notification failures in its reply instead of failing. Reject `everysec` without `WAITAOF`, reject
   Kvrocks (`INFO server` reports `kvrocks_version`), and reject a non-zero
   database index on servers that do not isolate it.
@@ -394,16 +411,20 @@ StudioFS's fences and dense versions on top.
 ## 8. Evidence runs
 
 The reference full run covers all modules and all servers: run id
-`20261206T004335Z-8836a5`, 383 s, 306 records (198 PASS, 67 INFO, 25 LIMIT,
-12 FAIL, 4 UNSUPPORTED, 0 ERROR). It includes the probes added or corrected
+`20261206T011045Z-737ecb`, 351 s, 310 records (198 PASS, 69 INFO, 25 LIMIT,
+14 FAIL, 4 UNSUPPORTED, 0 ERROR). It includes the probes added or corrected
 after the PR #1124 reviews: R1.5e (including the notification ACL case),
-R1.9, R2.1, R2.3, R2.4, R3.2/R3.3, R4.4, R4.6, R4.9, R7.2/R7.3/R7.5 and
-R1.7e. Its per-record table is committed as
+R1.9, R2.1, R2.3, R2.4, R3.2/R3.3, R4.4, R4.6, R4.9, R4.10, R7.2/R7.3/R7.5 and
+R1.7e. One of its 14 FAIL records was a probe defect: R4.7 on Redis
+`everysec` used a 1,000 ms `WAITAOF` timeout, which the once-a-second fsync can
+exceed, and got `[0, 0]`. With a 2,500 ms timeout,
+`20261206T011706Z-41711a-server_semantics` passes R4.7 on every AOF profile;
+Redis `everysec` waited 792 ms for its fsync. Its per-record table is committed as
 `docs/architecture/redis-compat-evidence/2026-12-06-full-run-summary.md`. The
 full `results.json` stays under `target/redis-compat/` on the evidence host.
 Earlier per-module runs from the same day agree with it, except for the
-run-to-run differences this document names (R2.1 Valkey everysec, R2.4
-Kvrocks, R1.7e). R1.6 failed on Kvrocks in 9 of 11 runs, including the
+run-to-run differences this document names (R2.1 Redis and Valkey everysec,
+R2.4 Kvrocks, R1.7e). R1.6 failed on Kvrocks in 10 of 12 runs, including the
 reference run. To reproduce:
 
     python3 tools/redis-compat/harness.py run
