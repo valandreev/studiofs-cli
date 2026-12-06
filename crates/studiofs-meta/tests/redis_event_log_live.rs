@@ -3384,6 +3384,9 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
         pool.execute_fcall_waitaof(&delayed_stage, &CancellationToken::new())
             .await
             .expect("delayed stage executes");
+        let orphan_token = hget(pool, &vol.keys.settings, "init_token")
+            .await
+            .expect("delayed stage wrote its token");
 
         // A plain retry reserves, is refused by the orphan staging, and releases
         // its own reservation without activating anything.
@@ -3401,17 +3404,35 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
             matches!(retry, SharedMetadataError::Storage { .. }),
             "{retry:?}"
         );
+        let mut staging = redis::cmd("EXISTS");
+        staging.arg(&vol.keys.format_info).arg(&vol.keys.settings);
+        assert_eq!(
+            query::<i64>(pool, &staging).await,
+            2,
+            "the failed retry must leave the orphan staging in place"
+        );
+        assert_eq!(
+            hget(pool, &vol.keys.settings, "init_token").await,
+            Some(orphan_token.clone()),
+            "the orphan staging still carries the delayed attempt's token"
+        );
         assert!(!hexists(pool, &vol.global.vol_names, name).await);
         assert!(!hexists(pool, &vol.global.vol_init_owner, &VOLUME_ID.to_string()).await);
         let mut exists_meta = redis::cmd("EXISTS");
         exists_meta.arg(&vol.keys.meta);
         assert_eq!(query::<i64>(pool, &exists_meta).await, 0);
 
-        // A second recovery fences the orphan staging; initialization then completes.
+        // A second recovery fences the orphan staging (no reservation is owned);
+        // initialization then completes.
         let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
             .await
             .expect("orphan staging recovery");
-        assert!(matches!(recovery, VolumeInitRecovery::RolledBack));
+        assert!(matches!(recovery, VolumeInitRecovery::NotReserved));
+        assert_eq!(
+            query::<i64>(pool, &staging).await,
+            0,
+            "orphan staging fenced"
+        );
         initialize_volume(
             pool,
             &vol.prefix,

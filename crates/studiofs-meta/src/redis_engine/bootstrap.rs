@@ -662,9 +662,14 @@ fn init_recovery_required(volume_id: i64) -> SharedMetadataError {
 pub enum VolumeInitRecovery {
     /// The attempt had committed: the volume is active and registered.
     Active(Box<VolumeKeys>),
-    /// The attempt is fenced and rolled back; `{global}` is released, so a plain
-    /// [`initialize_volume`] retry can proceed.
+    /// This call fenced the attempt and released its `{global}` reservation, so
+    /// a plain [`initialize_volume`] retry can proceed.
     RolledBack,
+    /// No reservation owner was found; any staging left for the volume ID was
+    /// fenced. This is not proof that none can appear: a reservation request
+    /// still in flight may commit later, and a retry then reports the identity
+    /// as already registered. Run this function again in that case.
+    NotReserved,
 }
 
 /// Resolves an initialization that [`initialize_volume`] left unknown (its
@@ -717,18 +722,19 @@ pub async fn recover_volume_init(
         InitResolution::Aborted | InitResolution::Unstaged => {
             // Release only the reservation read above: a delayed or repeated
             // release cannot remove a newer attempt's reservation.
-            if let Some(owner) = owner {
-                let release_cmd = release_volume_identity_cmd(
-                    globals.volume_identity_keys(),
-                    volume_id,
-                    &format_info.name,
-                    &format_info.uuid,
-                    &owner,
-                );
-                decode_release_volume_identity_reply(
-                    execute_fcall(transport, &release_cmd, OP_INIT_VOLUME, ctx).await?,
-                )?;
-            }
+            let Some(owner) = owner else {
+                return Ok(VolumeInitRecovery::NotReserved);
+            };
+            let release_cmd = release_volume_identity_cmd(
+                globals.volume_identity_keys(),
+                volume_id,
+                &format_info.name,
+                &format_info.uuid,
+                &owner,
+            );
+            decode_release_volume_identity_reply(
+                execute_fcall(transport, &release_cmd, OP_INIT_VOLUME, ctx).await?,
+            )?;
             Ok(VolumeInitRecovery::RolledBack)
         }
     }
@@ -1750,7 +1756,7 @@ mod tests {
             Value::Int(0),  // EXISTS
         ]);
         let outcome = recover_volume_7(&transport).await.unwrap();
-        assert!(matches!(outcome, VolumeInitRecovery::RolledBack));
+        assert!(matches!(outcome, VolumeInitRecovery::NotReserved));
         assert_eq!(
             transport.commands().len(),
             4,
