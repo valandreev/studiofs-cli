@@ -390,6 +390,23 @@ def _legacy_candidates() -> list[str] | None:
     return legacy_volumes(names)
 
 
+def list_legacy_volumes() -> int:
+    """List unattached, unlabelled volumes matching the older harness naming pattern.
+
+    Nothing is removed; a name match does not prove ownership, so removal
+    requires naming each volume explicitly via ``remove_legacy_volumes``.
+    """
+    candidates = _legacy_candidates()
+    if candidates is None:
+        return 1
+    for name in candidates:
+        print(f"legacy candidate (not removed): {name}")
+    if candidates:
+        print("remove a volume you know to be a harness leftover with: "
+              "harness.py cleanup --remove-legacy-volume NAME")
+    return 0
+
+
 def remove_legacy_volumes(names: list[str]) -> int:
     """Remove explicitly named legacy volumes, each re-checked as a current candidate.
 
@@ -422,7 +439,7 @@ def select_stale(entries: list[tuple[str, dict[str, str]]], force: bool) -> tupl
     return targets, len(entries) - len(targets)
 
 
-def cleanup_stale(force: bool = False, legacy: bool = False) -> int:
+def cleanup_stale(force: bool = False) -> int:
     """Remove leftover harness containers and volumes.
 
     Only resources carrying the ``sfs1040.run`` label, which this harness sets on
@@ -470,19 +487,6 @@ def cleanup_stale(force: bool = False, legacy: bool = False) -> int:
     if vol_targets:
         res = _docker("volume", "rm", *vol_targets, check=False)
         failures += res.returncode != 0
-    if legacy:
-        # Older revisions created volumes implicitly with `docker run -v`, without
-        # labels, and `docker rm -v` keeps named volumes. A name match does not
-        # prove ownership, so these are only listed; removal needs an explicit
-        # name (remove_legacy_volumes).
-        candidates = _legacy_candidates()
-        if candidates is None:
-            return 1
-        for name in candidates:
-            print(f"legacy candidate (not removed): {name}")
-        if candidates:
-            print("remove a volume you know to be a harness leftover with: "
-                  "harness.py cleanup --remove-legacy-volume NAME")
     if kept or vols_kept:
         print(f"keeping {kept} container(s) and {vols_kept} volume(s) whose owner may still be running; "
               "use --force to remove them")
@@ -498,12 +502,14 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--out", default="")
     sub.add_parser("list")
     clean = sub.add_parser("cleanup")
-    clean.add_argument("--legacy", action="store_true",
-                       help="list unattached, unlabelled volumes that match the naming pattern of older "
-                            "harness revisions; nothing is removed")
-    clean.add_argument("--remove-legacy-volume", action="append", metavar="NAME", default=[],
-                       help="remove this named legacy volume (repeatable); refused unless it is a listed candidate")
-    clean.add_argument("--force", action="store_true", help="remove all labelled harness containers and volumes, whatever their owner")
+    clean_mode = clean.add_mutually_exclusive_group()
+    clean_mode.add_argument("--legacy", action="store_true",
+                            help="list unattached, unlabelled volumes that match the naming pattern of older "
+                                 "harness revisions; nothing is removed")
+    clean_mode.add_argument("--remove-legacy-volume", action="append", metavar="NAME", default=[],
+                            help="remove this named legacy volume (repeatable); refused unless it is a listed candidate")
+    clean_mode.add_argument("--force", action="store_true",
+                            help="remove all labelled harness containers and volumes, whatever their owner")
     args = parser.parse_args(argv)
 
     if args.cmd == "list":
@@ -511,9 +517,11 @@ def main(argv: list[str] | None = None) -> int:
             print(m)
         return 0
     if args.cmd == "cleanup":
+        if args.legacy:
+            return list_legacy_volumes()
         if args.remove_legacy_volume:
             return remove_legacy_volumes(args.remove_legacy_volume)
-        return cleanup_stale(force=args.force, legacy=args.legacy)
+        return cleanup_stale(force=args.force)
 
     servers = [ALL_SERVERS[s] for s in args.servers.split(",") if s]
     modules = [m for m in args.probes.split(",") if m] or discover_probe_modules()

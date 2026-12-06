@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import socket
 import subprocess
@@ -92,6 +94,37 @@ class OwnerAliveTest(unittest.TestCase):
             docker.assert_not_called()
             self.assertEqual(harness.remove_legacy_volumes([candidate]), 0)
             docker.assert_called_once_with("volume", "rm", candidate, check=False)
+
+    def test_cleanup_legacy_lists_without_removing_anything(self) -> None:
+        candidate = "sfs1040-redis-aof-always-1a2b3c4d-data"
+        buf = io.StringIO()
+        with mock.patch.object(harness, "_legacy_candidates", return_value=[candidate]), \
+                mock.patch.object(harness, "cleanup_stale") as stale, \
+                mock.patch.object(harness, "_docker") as docker, \
+                contextlib.redirect_stdout(buf):
+            self.assertEqual(harness.main(["cleanup", "--legacy"]), 0)
+        stale.assert_not_called()
+        docker.assert_not_called()
+        self.assertIn(candidate, buf.getvalue())
+
+    def test_cleanup_legacy_rejects_force_and_remove(self) -> None:
+        for argv in (
+            ["cleanup", "--legacy", "--force"],
+            ["cleanup", "--legacy", "--remove-legacy-volume", "v"],
+            ["cleanup", "--force", "--remove-legacy-volume", "v"],
+        ):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    harness.main(argv)
+                self.assertEqual(cm.exception.code, 2)
+
+    def test_cleanup_remove_legacy_volume_repeatable(self) -> None:
+        with mock.patch.object(harness, "remove_legacy_volumes", return_value=0) as remove:
+            self.assertEqual(
+                harness.main(["cleanup", "--remove-legacy-volume", "a", "--remove-legacy-volume", "b"]),
+                0,
+            )
+        remove.assert_called_once_with(["a", "b"])
 
     def test_parse_labels(self) -> None:
         self.assertEqual(
