@@ -386,7 +386,7 @@ def _legacy_candidates() -> list[str] | None:
         print(f"docker volume ls failed: {unlabelled.stderr.strip()[:300]}", file=sys.stderr)
         return None
     names = [name for name, raw in (line.split("\t", 1) for line in unlabelled.stdout.splitlines())
-             if OWNER_LABEL not in _parse_labels(raw)]
+             if not _parse_labels(raw)]
     return legacy_volumes(names)
 
 
@@ -423,8 +423,15 @@ def remove_legacy_volumes(names: list[str]) -> int:
     failures = 0
     if allowed:
         res = _docker("volume", "rm", *allowed, check=False)
-        failures += res.returncode != 0
-        print(f"removed {len(allowed)} named legacy volume(s)")
+        if res.returncode == 0:
+            print(f"removed {len(allowed)} named legacy volume(s)")
+        else:
+            failures += 1
+            removed = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+            if removed:
+                print(f"removed {len(removed)} named legacy volume(s)")
+            detail = res.stderr.strip()[:300] or f"exit code {res.returncode}"
+            print(f"docker volume rm failed: {detail}", file=sys.stderr)
     return 1 if (failures or refused) else 0
 
 

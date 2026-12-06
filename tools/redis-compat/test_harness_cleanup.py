@@ -85,6 +85,47 @@ class OwnerAliveTest(unittest.TestCase):
         ]
         self.assertEqual(harness.legacy_volumes(names), names[:2])
 
+    def test_legacy_candidates_excludes_any_labelled_volume(self) -> None:
+        unlabelled = "sfs1040-redis-aof-always-1a2b3c4d-data"
+        other_label = "sfs1040-redis-aof-always-2b3c4d5e-data"
+        harness_label = "sfs1040-redis-aof-always-3c4d5e6f-data"
+        stdout = (
+            f"{unlabelled}\t\n"
+            f"{other_label}\tcom.example.app=prod\n"
+            f"{harness_label}\tsfs1040.run=r1\n"
+        )
+        with mock.patch.object(harness, "_docker", return_value=subprocess.CompletedProcess([], 0, stdout, "")):
+            self.assertEqual(harness._legacy_candidates(), [unlabelled])
+
+    def test_named_legacy_removal_reports_failure_and_confirmed_removals_only(self) -> None:
+        a = "sfs1040-redis-aof-always-1a2b3c4d-data"
+        b = "sfs1040-valkey-aof-always-2b3c4d5e-data"
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(harness, "_legacy_candidates", return_value=[a, b]), \
+                mock.patch.object(
+                    harness,
+                    "_docker",
+                    return_value=subprocess.CompletedProcess([], 1, "", "Error: volume is in use"),
+                ), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(harness.remove_legacy_volumes([a]), 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("volume is in use", err.getvalue())
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(harness, "_legacy_candidates", return_value=[a, b]), \
+                mock.patch.object(
+                    harness,
+                    "_docker",
+                    return_value=subprocess.CompletedProcess([], 1, f"{a}\n", "Error: b is in use"),
+                ), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(harness.remove_legacy_volumes([a, b]), 1)
+        self.assertIn("removed 1 named legacy volume(s)", out.getvalue())
+        self.assertIn("b is in use", err.getvalue())
+
     def test_named_legacy_removal_refuses_non_candidates(self) -> None:
         candidate = "sfs1040-redis-aof-always-1a2b3c4d-data"
         with mock.patch.object(harness, "_legacy_candidates", return_value=[candidate]), \
