@@ -189,9 +189,19 @@ class Server:
         out = _docker("stats", "--no-stream", "--format", "{{json .}}", self.name, check=False).stdout.strip()
         return json.loads(out) if out else {}
 
-    def remove(self) -> None:
-        _docker("rm", "-f", "-v", self.name, check=False)
-        _docker("volume", "rm", "-f", self.volume, check=False)
+    def remove(self) -> str | None:
+        """Remove the container and its volume; return a description of any real failure.
+
+        An already-absent container or volume is not a failure. Anything else
+        is reported so the run does not silently leave resources behind.
+        """
+        problems = []
+        for args in (("rm", "-f", "-v", self.name), ("volume", "rm", "-f", self.volume)):
+            res = _docker(*args, check=False)
+            err = (res.stderr or "").strip()
+            if res.returncode != 0 and "no such" not in err.lower():
+                problems.append(f"docker {' '.join(args)} exited {res.returncode}: {err[:300]}")
+        return "; ".join(problems) or None
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -235,7 +245,9 @@ class Context:
             srv.start()
             yield srv
         finally:
-            srv.remove()
+            problem = srv.remove()
+            if problem:
+                self.record("harness-teardown", srv, "ERROR", f"teardown failed: {problem}")
 
     def record(
         self,
@@ -308,13 +320,28 @@ def write_reports(ctx: Context, started: float) -> None:
     (ctx.out_dir / "summary.md").write_text("\n".join(lines) + "\n")
 
 
-def cleanup_stale() -> None:
-    names = _docker("ps", "-aq", "--filter", "name=sfs1040-", check=False).stdout.split()
-    if names:
-        _docker("rm", "-f", "-v", *names, check=False)
-    vols = _docker("volume", "ls", "-q", "--filter", "name=sfs1040-", check=False).stdout.split()
+def cleanup_stale(force: bool = False) -> int:
+    """Remove leftover sfs1040-* containers and volumes.
+
+    Running containers belong to an active harness run and are kept unless
+    ``force`` is set. Volumes still attached to a kept container are kept too,
+    because Docker refuses to remove a volume that is in use.
+    """
+    running = set(_docker("ps", "-q", "--filter", "name=sfs1040-", check=False).stdout.split())
+    every = _docker("ps", "-aq", "--filter", "name=sfs1040-", check=False).stdout.split()
+    targets = every if force else [c for c in every if c not in running]
+    if running and not force:
+        print(f"keeping {len(running)} running sfs1040-* container(s) (active run?); use --force to remove them")
+    failures = 0
+    if targets:
+        res = _docker("rm", "-f", "-v", *targets, check=False)
+        failures += res.returncode != 0
+    vols = _docker("volume", "ls", "-q", "--filter", "name=sfs1040-", "--filter", "dangling=true",
+                   check=False).stdout.split()
     if vols:
-        _docker("volume", "rm", "-f", *vols, check=False)
+        res = _docker("volume", "rm", *vols, check=False)
+        failures += res.returncode != 0
+    return 1 if failures else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -325,7 +352,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--probes", default="")
     run.add_argument("--out", default="")
     sub.add_parser("list")
-    sub.add_parser("cleanup")
+    clean = sub.add_parser("cleanup")
+    clean.add_argument("--force", action="store_true", help="also remove running sfs1040-* containers")
     args = parser.parse_args(argv)
 
     if args.cmd == "list":
@@ -333,13 +361,17 @@ def main(argv: list[str] | None = None) -> int:
             print(m)
         return 0
     if args.cmd == "cleanup":
-        cleanup_stale()
-        return 0
+        return cleanup_stale(force=args.force)
 
     servers = [ALL_SERVERS[s] for s in args.servers.split(",") if s]
     modules = [m for m in args.probes.split(",") if m] or discover_probe_modules()
-    run_id = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + "+".join(modules)
+    run_id = (
+        _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        + "-" + uuid.uuid4().hex[:6] + "-" + "+".join(modules)
+    )
     out_dir = Path(args.out) if args.out else REPO_ROOT / "target" / "redis-compat" / run_id
+    if (out_dir / "results.json").exists():
+        parser.error(f"{out_dir} already holds results; choose another --out")
     ctx = Context(servers, out_dir, run_id)
     started = time.time()
     failures = 0

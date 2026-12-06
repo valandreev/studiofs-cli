@@ -13,12 +13,14 @@ network access for `apk add`.
     python3 tools/redis-compat/harness.py list
     python3 tools/redis-compat/harness.py run                          # everything, ~10-15 min
     python3 tools/redis-compat/harness.py run --probes script_isolation --servers kvrocks
-    python3 tools/redis-compat/harness.py cleanup                      # remove stray sfs1040-* containers
+    python3 tools/redis-compat/harness.py cleanup                      # remove stopped sfs1040-* leftovers (--force: also running ones)
+    python3 -m unittest tools/redis-compat/test_resp.py                # RESP parser unit tests, no Docker
 
 Each run writes `target/redis-compat/<run-id>/results.json` (all evidence) and
 `summary.md` (one row per record). Statuses: `PASS`, `FAIL`, `LIMIT` (works with
 a documented bound), `INFO` (a fact, not a verdict), `UNSUPPORTED`, `ERROR`
-(harness problem; the run exits non-zero).
+(harness problem, including a failed container or volume teardown; the run
+exits non-zero). Run directories carry a random suffix and are never reused.
 
 | Module | Requirements |
 | --- | --- |
@@ -28,6 +30,7 @@ a documented bound), `INFO` (a fact, not a verdict), `UNSUPPORTED`, `ERROR`
 | `script_isolation` | R3 script serialization with declared vs undeclared keys, mid-script SIGKILL, dirty reads, EXEC visibility |
 | `server_semantics` | R4 server TIME in Lua, leases and fencing tokens, TTL visibility, SELECT/namespaces, restricted ACLs, WAITAOF, lock leases |
 | `pubsub_streams` | R7 Pub/Sub delivery, reconnect, slow subscribers, keyspace events, streams and sorted sets as a versioned log |
+| `oom` | R1.9 publication at the memory limit: refused before any write, or applied completely |
 | `limits` | R8 bulk length, large single-key vs chunked checkpoints, 1 GiB and 2 GiB memory caps, noeviction verification |
 
 SIGKILL tests prove process-crash behavior only: the kernel page cache survives

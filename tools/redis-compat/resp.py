@@ -67,6 +67,17 @@ def encode_command(args: Iterable[Arg]) -> bytes:
     return b"".join(out)
 
 
+def _length(raw: bytes) -> int:
+    """A RESP2 bulk/array length: -1 (null) or a non-negative integer."""
+    try:
+        n = int(raw)
+    except ValueError as exc:
+        raise ConnectionClosed(f"malformed RESP length {raw[:32]!r}") from exc
+    if n < -1:
+        raise ConnectionClosed(f"malformed RESP length {n}: only -1 denotes null")
+    return n
+
+
 class Conn:
     """One blocking RESP2 connection."""
 
@@ -140,6 +151,8 @@ class Conn:
     def _readexact(self, n: int) -> bytes:
         while len(self._buf) < n + 2:
             self._fill()
+        if self._buf[n : n + 2] != b"\r\n":
+            raise ConnectionClosed(f"malformed bulk reply: missing CRLF after {n} payload bytes")
         data = bytes(self._buf[:n])
         del self._buf[: n + 2]
         return data
@@ -156,15 +169,11 @@ class Conn:
         if tag == b":":
             return int(rest)
         if tag == b"$":
-            n = int(rest)
-            if n < 0:
-                return None
-            return self._readexact(n)
+            n = _length(rest)
+            return None if n == -1 else self._readexact(n)
         if tag == b"*":
-            n = int(rest)
-            if n < 0:
-                return None
-            return [self.read_reply() for _ in range(n)]
+            n = _length(rest)
+            return None if n == -1 else [self.read_reply() for _ in range(n)]
         # RESP3 types are not negotiated; treat anything else as a protocol bug.
         raise ConnectionClosed(f"unexpected RESP tag {line[:32]!r}")
 
