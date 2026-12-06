@@ -12,10 +12,13 @@ def run(ctx) -> None:
                 with srv.conn() as c:
                     info = c.call("INFO", "server").decode()
                     fields = dict(l.split(":", 1) for l in info.splitlines() if ":" in l)
-                    # Valkey also reports redis_version:7.2.4 for client compatibility.
+                    # Valkey, Garnet and EloqKV may also report redis_version for client compatibility,
+                    # so their own fields come first.
                     version = next(
-                        (fields[k].strip() for k in ("valkey_version", "kvrocks_version", "version", "redis_version")
-                         if k in fields),
+                        (fields[k].strip() for k in (
+                            "garnet_version", "eloqkv_version", "valkey_version", "kvrocks_version",
+                            "version", "lavik_version", "redis_version",
+                        ) if k in fields),
                         "?",
                     )
                     c.call("SET", b"k\x00\xff", b"v\x00\xff")

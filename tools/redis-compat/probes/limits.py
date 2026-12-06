@@ -200,15 +200,43 @@ def r81_proto_bulk(ctx: Any, srv: Any) -> None:
     ctx.record("R8.1", srv, status, f"{text}; bulk/proto-named params: {bulk or 'none'}", bulk_params=bulk, **ev)
 
 
+def info_memory(srv: Any) -> dict[str, str]:
+    """INFO memory as a dict; a server error is returned under the "error" key."""
+    with srv.conn(timeout=60) as c:
+        raw = c.call_raw("INFO", "memory")
+    if isinstance(raw, RespError):
+        return {"error": raw.message}
+    fields = {}
+    for line in _text(raw).splitlines():
+        key, sep, value = line.partition(":")
+        if sep and not line.startswith("#"):
+            fields[key] = value
+    return fields
+
+
 def r86_maxmemory_policy(ctx: Any, srv: Any) -> None:
     status, text, ev = config_probe(srv, "maxmemory-policy")
     _, mem_text, _ = config_probe(srv, "maxmemory")
+    info = info_memory(srv)
+    info_policy = info.get("maxmemory_policy")
+    # Memory/eviction-related INFO fields (Garnet and EloqKV may expose only some of them).
+    related = {k: v for k, v in info.items() if any(s in k for s in ("maxmemory", "policy", "evict", "used_memory"))}
+    if "error" in info:
+        info_text = f"INFO memory error: {info['error'][:120]}"
+    elif info_policy is not None:
+        info_text = f"INFO memory maxmemory_policy={info_policy}"
+    else:
+        info_text = "INFO memory has no maxmemory_policy field"
     if status == "INFO":
         note = "adapter can read the policy via CONFIG GET"
+    elif info_policy is not None:
+        status = "INFO"
+        note = "adapter can read the policy via INFO memory (CONFIG GET does not expose it)"
     else:
         status = "UNSUPPORTED"
         note = "adapter cannot verify noeviction through CONFIG GET"
-    ctx.record("R8.6", srv, status, f"{text}; {mem_text}; {note}", **ev)
+    ctx.record("R8.6", srv, status, f"{text}; {mem_text}; {info_text}; {note}",
+               info_memory=related, info_maxmemory_policy=info_policy, **ev)
 
 
 def r82_single(ctx: Any, srv: Any, size_mib: int) -> None:
@@ -511,6 +539,12 @@ CAPPED_R84 = [
     ("kvrocks", "sync-lowram", "512m", (), "kvrocks sync-lowram mem=512m"),
     ("redis", "aof-always", "700m", MAXMEM_450, "redis aof-always mem=700m maxmemory=450mb noeviction"),
     ("valkey", "aof-always", "700m", MAXMEM_450, "valkey aof-always mem=700m maxmemory=450mb noeviction"),
+    ("garnet", "aof-wait-tier", "700m", (), "garnet aof-wait-tier mem=700m"),
+    ("garnet", "aof-wait-tier", "512m", (), "garnet aof-wait-tier mem=512m"),
+    ("eloqkv", "wal-lowram", "700m", (), "eloqkv wal-lowram mem=700m"),
+    ("eloqkv", "wal-lowram", "512m", (), "eloqkv wal-lowram mem=512m"),
+    ("lavik", "direct-lowram", "700m", (), "lavik direct-lowram mem=700m"),
+    ("lavik", "direct-lowram", "512m", (), "lavik direct-lowram mem=512m"),
 ]
 
 CAPPED_R85 = [
@@ -518,6 +552,9 @@ CAPPED_R85 = [
     ("kvrocks", "sync", "2g", ("--rocksdb.block_cache_size", "512"), "kvrocks sync mem=2g block_cache=512"),
     ("redis", "aof-always", "2g", MAXMEM_1500, "redis aof-always mem=2g maxmemory=1500mb noeviction"),
     ("valkey", "aof-always", "2g", MAXMEM_1500, "valkey aof-always mem=2g maxmemory=1500mb noeviction"),
+    ("garnet", "aof-wait-tier", "2g", (), "garnet aof-wait-tier mem=2g"),
+    ("eloqkv", "wal-2g", "2g", (), "eloqkv wal-2g mem=2g"),
+    ("lavik", "direct-2g", "2g", (), "lavik direct-2g mem=2g"),
 ]
 
 
@@ -526,6 +563,8 @@ def _guard(ctx: Any, req: str, label: str, fn: Callable[[], None]) -> None:
         fn()
     except subprocess.CalledProcessError as exc:
         ctx.record(req, label, "FAIL", f"docker step failed: {(exc.stderr or str(exc)).strip()[-400:]}")
+    except TimeoutError as exc:  # e.g. a server OOM-killed under its cgroup before it answers PING
+        ctx.record(req, label, "FAIL", f"timed out during setup (server unresponsive or died): {exc}")
     except RuntimeError as exc:
         ctx.record(req, label, "FAIL", f"server did not start or died during setup: {exc}")
     except Exception as exc:  # probe/harness bug: keep the trace

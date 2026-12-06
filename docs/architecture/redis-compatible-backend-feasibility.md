@@ -33,6 +33,10 @@ script-based publication design.**
   noted for later work only (section 5.3).
 - A safe append/commit mechanism exists, so the spike does not fail as a
   whole. The Redis implementation path continues for Redis/Valkey only.
+- **SFS-1166 follow-up (Microsoft Garnet 2.2.14, EloqKV 1.3.8, EloqData Lavik
+  0.3.2)**: all three are NO-GO for shared metadata. Lavik is Apache-2.0. Their
+  evidence and admission analysis are in `garnet-eloqkv-backend-feasibility.md`.
+  That report does not change the verdicts above (section 5.5).
 
 ## 2. Harness and pinned servers
 
@@ -363,6 +367,33 @@ apply:
 - Certification requires running this harness's atomicity, durability and
   semantics probes against a real account, with credentials supplied outside
   the repository. That was not possible in this spike.
+
+### 5.5 Garnet 2.2.14, EloqKV 1.3.8 and EloqData Lavik 0.3.2 (SFS-1166): unsupported
+
+All three servers were evaluated with the same harness and requirements as
+Redis OSS and Valkey, in `garnet-eloqkv-backend-feasibility.md`. None may back
+shared metadata:
+
+- **Garnet 2.2.14** fails crash atomicity of a publication script under
+  `SIGKILL` (R1.5e-crash, R3.2, R2.3) even with `--lua-transaction-mode`, and
+  has no `WAITAOF` (R4.7). Its `noeviction`-equivalent setting cannot be read
+  (R8.6).
+- **EloqKV 1.3.8** has no `TIME` inside Lua (R4.1), so it cannot enforce
+  server-clock leases or fencing in a script. An expired key read through
+  `EVAL` hangs the connection (R4.3). Native transactions do not abort on
+  intermediate failures (R1.3-acid, R1.1-acid). It has no `WAITAOF` and no
+  `ACL` (R4.7, R4.6). Its licence is GPLv2/AGPLv3, so it may only be used as
+  an external, user-operated server, never vendored (companion document,
+  section 5).
+- **EloqData Lavik 0.3.2** (Apache-2.0) has no `TIME` in Lua (R4.1), so it
+  cannot enforce server-clock leases or fencing in a script. It has no `WAITAOF`
+  or `ACL` (R4.7, R4.6), and it makes no fsync per write (R2.2: 0 fsync-family
+  calls over 300 ACKed writes). Its crash-atomicity rows pass (R1.5e-crash, R3.2,
+  R2.3). The NO-GO rests on the clock, durability-fence and verification gaps
+  (companion document, section 7).
+
+The `studiofs-meta` transport refuses all three by its identification rules
+(`redis_transport/probe.rs`). It has no Garnet-, EloqKV- or Lavik-specific gate.
 
 ## 6. Upstream comparison: JuiceFS Redis engine (clean room)
 

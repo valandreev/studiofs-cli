@@ -36,8 +36,12 @@ STREAM_REQS = ("R7.7a", "R7.7b", "R7.7c", "R7.7d", "R7.7e", "R7.8", "R7.9")
 # ---------------------------------------------------------------------------
 
 def _is_unsupported(message: str) -> bool:
+    """Same rule as server_semantics: an unknown-command style reply means the feature is absent, not broken."""
     m = message.lower()
-    return "unknown command" in m or "not supported" in m or "unsupported" in m
+    return any(
+        s in m
+        for s in ("unknown command", "unknown subcommand", "not supported", "unsupported", "command is not supported")
+    )
 
 
 @contextlib.contextmanager
@@ -222,13 +226,19 @@ def _r75(ctx, srv) -> None:
         cfg_now = pub.call_raw("CONFIG", "GET", "client-output-buffer-limit")
 
         sub, ack = _subscribe(srv, chan, timeout=10)  # never read during the publish phase
-        clients_subscribed = sum(
-            1 for line in pub.call("CLIENT", "LIST").decode(errors="replace").splitlines() if " sub=1" in line
+        listing = pub.call_raw("CLIENT", "LIST")  # evidence only: a server may refuse it or omit sub=
+        clients_subscribed = None if isinstance(listing, RespError) else sum(
+            1 for line in listing.decode(errors="replace").splitlines() if " sub=1" in line
         )
         published, receivers, pub_error = 0, [], None
         t0 = time.monotonic()
         for _ in range(320):  # 320 x 64 KiB = 20 MiB
-            r = pub.call_raw("PUBLISH", chan, big)
+            try:
+                r = pub.call_raw("PUBLISH", chan, big)
+            except TimeoutError:
+                # socket.timeout: the server stopped accepting from the publisher while the subscriber is unread.
+                pub_error = f"PUBLISH stalled for the 10 s socket timeout after {published} messages"
+                break
             if isinstance(r, RespError):
                 pub_error = r.message
                 break
@@ -238,8 +248,13 @@ def _r75(ctx, srv) -> None:
                 break
         publish_s = round(time.monotonic() - t0, 3)
 
+        def probe_receivers() -> int:
+            # A fresh connection per attempt: a publisher that timed out may still receive a late reply.
+            with srv.conn(timeout=10) as p:
+                return p.call("PUBLISH", chan, b"probe")
+
         try:
-            wait_until(lambda: pub.call("PUBLISH", chan, b"probe") == 0, 30, "slow subscriber to be dropped")
+            wait_until(lambda: probe_receivers() == 0, 30, "slow subscriber to be dropped")
             gone = True
         except TimeoutError:
             gone = False
@@ -251,7 +266,7 @@ def _r75(ctx, srv) -> None:
         while end is None:
             try:
                 reply = sub.read_reply()
-                if isinstance(reply, list) and reply[2] == big:
+                if isinstance(reply, list) and len(reply) == 3 and reply[2] == big:
                     drained += 1
                 elif isinstance(reply, list):
                     probes += 1
@@ -274,10 +289,11 @@ def _r75(ctx, srv) -> None:
         ctx.record("R7.5", srv, "LIMIT",
                    f"inconclusive: subscription not confirmed (subscribe ack={ack!r}, first PUBLISH receivers="
                    f"{receivers[:1]}); " + observed_common, **evidence)
+    elif isinstance(cfg, RespError):
+        # The limit was never applied, so a drop under the server default would not test the stated limit.
+        ctx.record("R7.5", srv, "UNSUPPORTED", observed_common, **evidence)
     elif gone:
         ctx.record("R7.5", srv, "PASS", observed_common, **evidence)
-    elif isinstance(cfg, RespError):
-        ctx.record("R7.5", srv, "UNSUPPORTED", observed_common, **evidence)
     else:
         ctx.record("R7.5", srv, "FAIL", observed_common, **evidence)
 
@@ -377,7 +393,7 @@ def _vs(id_bytes: bytes) -> tuple[int, int]:
     return int(a), int(b)
 
 
-def _write_all(c) -> None:
+def _write_stream(c) -> None:
     cmds = [("XADD", SKEY, _id(v, s), b"payload", _payload(v, s)) for v, s in _events()]
     replies = c.pipeline(cmds)
     for r in replies:
@@ -386,6 +402,10 @@ def _write_all(c) -> None:
     bad = [(cmd[2], r) for cmd, r in zip(cmds, replies) if r.decode() != cmd[2]]
     if bad:
         raise AssertionError(f"XADD returned unexpected ids: {bad[:3]}")
+
+
+def _write_zset(c) -> None:
+    # Separate from the stream write: a server without XADD must still get the sorted-set log for R7.8 and R7.9.
     zargs: list = []
     for v, s in _events():
         zargs += [v, _zmember(v, s)]
@@ -508,39 +528,81 @@ def _r78(ctx, srv, c) -> None:
                ranges=detail)
 
 
-def _snapshot(c) -> dict:
+def _stream_digest(c) -> dict:
     return {
         "xlen": c.call("XLEN", SKEY),
         "xrange_sha256": hashlib.sha256(repr(c.call("XRANGE", SKEY, "-", "+")).encode()).hexdigest(),
+    }
+
+
+def _zset_digest(c) -> dict:
+    return {
         "zcard": c.call("ZCARD", ZKEY),
         "zrange_sha256": hashlib.sha256(repr(c.call("ZRANGE", ZKEY, 0, -1, "WITHSCORES")).encode()).hexdigest(),
     }
 
 
+def _snapshot(c) -> dict:
+    """Digest of the stream and of the sorted set, each taken on its own so one unsupported type cannot hide the other."""
+    snap: dict = {}
+    for name, digest in (("stream", _stream_digest), ("zset", _zset_digest)):
+        try:
+            snap[name] = digest(c)
+        except RespError as exc:
+            snap[name] = {"error": exc.message}
+    return snap
+
+
+def _record_r79(ctx, srv, before: dict, after: dict) -> None:
+    """One R7.9 verdict per structure: an unsupported stream is UNSUPPORTED and the sorted set is still judged."""
+    b_stream, a_stream = before["stream"], after["stream"]
+    if "error" in b_stream:
+        status = "UNSUPPORTED" if _is_unsupported(b_stream["error"]) else "FAIL"
+        ctx.record("R7.9", srv, status, f"stream SIGKILL durability not tested: {b_stream['error']}",
+                   before=b_stream, after=a_stream)
+    else:
+        # + 51-0 from R7.7e
+        ok = b_stream == a_stream and b_stream["xlen"] == len(_events(20, 50)) + 1
+        ctx.record("R7.9", srv, "PASS" if ok else "FAIL",
+                   f"stream after SIGKILL+restart: XLEN {b_stream['xlen']} -> {a_stream.get('xlen', a_stream)}; "
+                   f"XRANGE digest equal={b_stream == a_stream}",
+                   before=b_stream, after=a_stream)
+
+    b_zset, a_zset = before["zset"], after["zset"]
+    if "error" in b_zset:
+        status = "UNSUPPORTED" if _is_unsupported(b_zset["error"]) else "FAIL"
+        ctx.record("R7.9", srv, status, f"sorted-set SIGKILL durability not tested: {b_zset['error']}",
+                   before=b_zset, after=a_zset)
+    else:
+        ok = b_zset == a_zset and b_zset["zcard"] == len(_events(20, 50))
+        ctx.record("R7.9", srv, "PASS" if ok else "FAIL",
+                   f"sorted set after SIGKILL+restart: ZCARD {b_zset['zcard']} -> {a_zset.get('zcard', a_zset)}; "
+                   f"ZRANGE digest equal={b_zset == a_zset}",
+                   before=b_zset, after=a_zset)
+
+
 def _streams_group(ctx, srv) -> None:
-    before = None
     with srv.conn(timeout=30) as c:
         with guarded(ctx, "R7.7a", srv):
-            _write_all(c)
+            _write_stream(c)
             _r77a(ctx, srv, c)
         for req, fn in (("R7.7b", _r77b), ("R7.7c", _r77c), ("R7.7d", _r77d), ("R7.7e", _r77e)):
             with guarded(ctx, req, srv):
                 fn(ctx, srv, c)
         with guarded(ctx, "R7.8", srv):
+            _write_zset(c)
             _r78(ctx, srv, c)
+        before: dict | None = None
         with guarded(ctx, "R7.9", srv):
             before = _snapshot(c)
+    if before is None:
+        return  # the connection failed before the snapshot; guarded already recorded it
     with guarded(ctx, "R7.9", srv):
         srv.kill9()
         srv.restart()
         with srv.conn(timeout=30) as c2:
             after = _snapshot(c2)
-        ok = before is not None and before == after and before["xlen"] == len(_events(20, 50)) + 1  # + 51-0 from R7.7e
-        ctx.record("R7.9", srv, "PASS" if ok else "FAIL",
-                   f"after SIGKILL+restart: stream XLEN {before and before['xlen']} -> {after['xlen']}, "
-                   f"zset ZCARD {before and before['zcard']} -> {after['zcard']}, "
-                   f"XRANGE and ZRANGE digests equal={before == after}",
-                   before=before, after=after)
+        _record_r79(ctx, srv, before, after)
 
 
 def _single(req, fn):

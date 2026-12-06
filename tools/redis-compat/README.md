@@ -2,13 +2,16 @@
 
 A reproducible external-server harness that measures the storage semantics a
 StudioFS shared-metadata adapter would rely on. It runs against pinned Kvrocks,
-Redis OSS and Valkey images (tag and digest in `servers.py`) and writes
+Redis OSS, Valkey, Microsoft Garnet, EloqKV and EloqData Lavik servers (tag and
+digest in `servers.py`; EloqKV and Lavik are built locally) and writes
 requirement-by-requirement evidence. The conclusions live in
-`docs/architecture/redis-compatible-backend-feasibility.md`.
+`docs/architecture/redis-compatible-backend-feasibility.md` (SFS-1040) and
+`docs/architecture/garnet-eloqkv-backend-feasibility.md` (SFS-1166).
 
 Requirements: Docker and Python 3.11+ (stdlib only). The durability probe
 starts an `alpine:3.20` sidecar with `strace` (`--cap-add SYS_PTRACE`) and needs
-network access for `apk add`.
+network access for `apk add`. Lavik needs a Docker host kernel with io_uring
+(Linux 6.1 or newer); the harness runs it with `seccomp=unconfined`.
 
     python3 tools/redis-compat/harness.py list
     python3 tools/redis-compat/harness.py run                          # everything, ~10-15 min
@@ -54,3 +57,50 @@ a container kill. The fsync syscall counts from R2.2 are the power-loss proxy.
 
 The harness contains no JuiceFS code; the upstream comparison in the
 feasibility document is a clean-room prose summary.
+
+## Server matrix
+
+`python3 tools/redis-compat/harness.py run` runs every server in `servers.py`
+unless `--servers` selects some. Each server is listed with its pinned input and
+its profiles (the `--servers` names are in parentheses).
+
+| Server | Pinned input | Profiles |
+| --- | --- | --- |
+| Kvrocks 2.12.1 (`kvrocks`) | `apache/kvrocks:2.12.1@sha256:90ec54027bcad4abc786c70b2b4ec3b9f2ac0d8a5879907738707c7330ddc89c` | `sync`, `nosync`, `sync-lowram` |
+| Redis OSS 8.0.3 (`redis`) | `redis:8.0.3@sha256:be0a135f1955140436b9114da96dd22fbedb874469400b6ef458cc0d42155de0` | `aof-always`, `aof-everysec`, `volatile` |
+| Valkey 8.1.3 (`valkey`) | `valkey/valkey:8.1.3@sha256:fea8b3e67b15729d4bb70589eb03367bab9ad1ee89c876f54327fc7c6e618571` | `aof-always`, `aof-everysec`, `volatile` |
+| Microsoft Garnet 2.2.14 (`garnet`) | `ghcr.io/microsoft/garnet:2.2.14@sha256:9ea4c7f379e0366e5647c94ddbe17710d3aba434a92d974658dd90e4a3efc4ed`, pulled | `aof-wait-tx`, `aof-wait-notx`, `aof-async-tx`, `aof-wait-tier` |
+| EloqKV 1.3.8 (`eloqkv`) | Built from `docker/eloqkv.Dockerfile` over `ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391`. Release tarball `eloqkv-1.3.8-rocksdb-ubuntu24-amd64.tar.gz`, SHA-256 `5efa93fe78b3701a990eff7b55b85225467edff5146cd9c7414e4271fe74e857` | `wal`, `nowal`, `wal-lowram`, `wal-2g` |
+| EloqData Lavik 0.3.2 (`lavik`) | Built from `docker/lavik.Dockerfile` over the same Ubuntu 24.04 digest. Release tarball `lavik-v0.3.2-linux-x86_64-minimal.tar.gz`, SHA-256 `1c7d8ffcb1c048199882536465b6f6a5eff2c05787441023de0a4576351f39a0` | `direct`, `direct-default`, `direct-lowram`, `direct-2g` |
+
+The `docker/` Dockerfiles build their images only when the image is missing.
+Each downloads the release tarball at build time and checks its SHA-256, so
+`sha256sum -c` fails the build on a mismatch. Neither repository stores an
+EloqKV or Lavik binary or source.
+
+- **Garnet** is MIT-licensed (upstream).
+- **EloqKV** is dual GPLv2 / AGPLv3 (upstream). It may be used only as an
+  external, user-operated server over RESP. Never vendor, copy or link it into
+  `studiofs-cli`.
+- **Lavik** is Apache-2.0 (upstream). It needs `seccomp=unconfined` for io_uring,
+  which the harness sets on the container.
+- Kvrocks, Redis OSS and Valkey licences are not assessed here.
+
+Run one server or a subset:
+
+    python3 tools/redis-compat/harness.py run --servers lavik
+    python3 tools/redis-compat/harness.py run --servers eloqkv,garnet
+
+## Evidence
+
+- `docs/architecture/redis-compatible-backend-feasibility.md`: SFS-1040 verdicts
+  for Redis OSS and Valkey (conditional GO), and Kvrocks (NO-GO).
+- `docs/architecture/garnet-eloqkv-backend-feasibility.md`: SFS-1166 verdicts,
+  all NO-GO: Microsoft Garnet 2.2.14, EloqKV 1.3.8 and EloqData Lavik 0.3.2.
+  It has the compatibility matrix, the fail-closed admission rules and the
+  Lavik section (section 7).
+- `docs/architecture/redis-compat-evidence/`: committed run summaries. The
+  Garnet and EloqKV summaries cover their full runs. The Lavik summary is a
+  merged view of two runs, described in section 7.1 of the companion report.
+  Raw `results.json` and `summary.md` files stay under `target/redis-compat/`
+  and are not committed.
