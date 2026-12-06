@@ -13,7 +13,7 @@ script-based publication design.**
   validate-then-write Lua script that declares all of its keys runs
   serialized. Its effects survive SIGKILL all-or-nothing. Every acknowledged
   write was fsynced before the reply. No acknowledged publication was lost in
-  5,000 ACK-then-SIGKILL batches per profile.
+  1,000 ACK-then-SIGKILL batches per profile (5 rounds × 200).
 - **Kvrocks 2.12.1** does not give Lua scripts transactional semantics. A
   script killed midway leaves its earlier writes durable. Other clients read a
   running script's uncommitted writes. Scripts only exclude each other on keys
@@ -66,11 +66,11 @@ row says otherwise.
 | R1.5e-fences | Each fence of the end-to-end script | PASS | PASS | PASS | 9 refusals with zero writes: format, write requirement, epoch, fencing token, expired lease, pending-delete object, settings expiry revision, trash CAS mismatch, trash receipt already consumed. A duplicate publication receipt returns `duplicate` with zero writes |
 | R1.5e-concurrency | 4 × 200 end-to-end publications, plus 50 rounds of 2 clients racing one trash CAS | PASS | PASS | PASS | dense versions 1..800, 2400 events, 800 receipts, trash receipts and ACL rules. Exactly one CAS winner per round; the loser is `FENCED trash-cas`; final revision 50 |
 | R1.5e-crash | SIGKILL during the end-to-end script, between the event appends and the remaining writes, while it provably runs | **FAIL**: `head` and `events` persisted without receipt, ACL or trash writes, 2/2 | PASS: no change, 2/2 | PASS: no change, 2/2 | Kvrocks showed the uncommitted head to another client before the kill. Redis/Valkey answered `BUSY` |
-| R1.6 | 2 × 300 concurrent publications, keys derived from ARGV | **FAIL** (7 of 8 runs) | PASS | PASS | Kvrocks: head 589, 585 receipts, 1171 stream entries for 600 calls; `XADD` id errors. With declared keys the same load passes on Kvrocks (R1.5e-concurrency, R3.1) |
+| R1.6 | 2 × 300 concurrent publications, keys derived from ARGV | **FAIL** (8 of 10 runs) | PASS | PASS | Kvrocks: head 589, 585 receipts, 1171 stream entries for 600 calls; `XADD` id errors. With declared keys the same load passes on Kvrocks (R1.5e-concurrency, R3.1) |
 | R3.1 | 4 × 500 concurrent scripts, keys declared in `KEYS` | PASS | PASS | PASS | dense versions 1..2000 |
 | R3.1 | the same with `numkeys=0` | **FAIL** | PASS | PASS | Kvrocks: 245 errors, 307 duplicate versions, head 1456 |
 | R3.2 | SIGKILL while a script provably runs (reply unread, 12 s script) | **FAIL**: partial state durable, 2/2 | PASS: nothing survives, 2/2 | PASS: nothing survives, 2/2 | the marker written first is present after restart, the final counter absent |
-| R2.3 | SIGKILL during a 20,000-key script | **FAIL**: 174 / 264 / 415 keys persisted, head not bumped | script finished before the kill (no signal) | same as Redis | R3.2 is the valid mid-script test for Redis/Valkey |
+| R2.3 | SIGKILL during a 20,000-key script that spins after writing half of the keys; the kill is counted only when `BUSY` was seen and the reply was unread | **FAIL**: 3/3 in flight, hundreds to ~1,300 of the 20,000 keys persisted (varies per trial), head not bumped | PASS: 3/3 in flight, nothing persisted | PASS: same as Redis | Before the review fix, Redis/Valkey trials ended before the kill and were wrongly reported as PASS. They are now real mid-script kills, and a run with no in-flight trial reports LIMIT |
 | R3.3 | Another client reads during a running script | **FAIL**: dirty read of the uncommitted marker | blocked (`BUSY` after 5 s) | blocked (`BUSY`) | |
 | R3.4 | 1.5 M-command `EXEC` visibility polled every 1 ms | INFO: inconclusive | INFO | INFO | EXEC finished before the first poll |
 | R2.4 | Lost reply or lost request, then a retry with the same receipt | PASS 10/10 (one torn attempt in an earlier run of the old probe) | PASS 10/10 | PASS 10/10 | Odd iterations kill right after sending: the first attempt applied and the retry returned `duplicate`. Even iterations SIGSTOP the server before sending: the request was never applied and the retry returned `ok`. Both branches ran 5 times. An iteration passes only if exactly one complete batch exists (head, receipt and all 3 events, nothing beyond head). A torn first attempt fails it |
@@ -78,7 +78,8 @@ row says otherwise.
 | R1.7b | 8 MiB and 64 MiB `ARGV` | PASS | PASS | PASS | `proto-max-bulk-len` = 512 MiB on all three |
 | R1.7c | `EVALSHA` after SIGKILL + restart | cache survived | `NOSCRIPT` | `NOSCRIPT` | the script cache is not durable on Redis/Valkey |
 | R1.7d | `FUNCTION LOAD`/`FCALL` after SIGKILL + restart | PASS | PASS | PASS | functions are persisted |
-| R1.7e | Long read-only script | other clients keep running, no `SCRIPT KILL` | `BUSY` after 5 s, `SCRIPT KILL` works | same as Redis | timing-dependent; see the R1.7e notes in results.json |
+| R1.9 | Publication at the memory limit (`noeviction`), as EVAL, `#!lua` EVAL and FCALL | n/a (no `maxmemory`) | PASS | PASS | used_memory above the limit: refused with `OOM`, zero writes. Starting just below the limit with 3 MiB of events generated inside Lua: applied completely (head, 3 events, receipt), and used_memory overshot `maxmemory` by 4-6 MB. No partial publication in any form |
+| R1.7e | Long script: does another client's PING run while it is running? The script writes a start marker first, and PING is sent only after the start is proven | PING answered immediately (no serialization), no `SCRIPT KILL`. One earlier run saw PING held instead, so this classification is not reproducible | `BUSY` after 5 s. `SCRIPT KILL` → `UNKILLABLE` once the script has written | same as Redis | Before the review fix, a PING sent before the EVAL started could be misread as concurrency |
 
 ### 3.2 Acknowledgement durability
 
@@ -89,10 +90,10 @@ row says otherwise.
 | R2.1 | redis/aof-always | 0 / 1000 | 1.00 |
 | R2.1 | redis/aof-everysec | 0 / 1000 | 0.01 |
 | R2.1 | valkey/aof-always | 0 / 1000 | 1.00 |
-| R2.1 | valkey/aof-everysec | 0 / 1000 in the reference run and one other run; **597 / 1000** and **143 / 1000** in two earlier runs | 0.01 |
+| R2.1 | valkey/aof-everysec | 0 / 1000 in the reference run and two other runs; **597 / 1000** and **143 / 1000** in two earlier runs | 0.01 |
 | R2.1 | redis, valkey / volatile | 1000 / 1000 (control) | 0 |
 
-Valkey `everysec` lost acknowledged writes to a process kill in two of four
+Valkey `everysec` lost acknowledged writes to a process kill in two of five
 runs. Redis `everysec` did not in any run, but it is still only a one-second power-loss window. The
 mechanism behind the Valkey loss was not investigated. It does not change the
 conclusion, because `everysec` is not a supported profile.
@@ -106,7 +107,7 @@ conclusion, because `everysec` is not a supported profile.
 | R4.8 | Shared/exclusive lock lease with a generation counter | PASS | PASS | PASS | |
 | R4.3 | Expired key on read paths (`GET`, `EXISTS`, `PTTL`, Lua `GET`, `KEYS`, `SCAN`) | PASS | PASS | PASS | no read path returned an expired key |
 | R4.3 | `DBSIZE` / `INFO keyspace` | LIMIT: always 0, not a live count | LIMIT: counts 201 expired keys | LIMIT: same | never use counters for correctness |
-| R4.4 | `PEXPIRE 1000` precision | +0.4..13.7 ms | +7..20 ms | +7.6..20.2 ms | nothing expired early |
+| R4.4 | `PEXPIRE 1000` precision, measured in server time (acceptance `TIME` inside the PEXPIRE script, then the first poll that finds the key absent) | +0.1..11.6 ms | +1.2..18.3 ms | +0.5..12.3 ms | nothing expired early. An early expiry shorter than the ~10 ms poll interval would not be detected |
 
 ### 3.4 Versioned log and replay (primitive 3)
 
@@ -137,7 +138,7 @@ conclusion, because `everysec` is not a supported profile.
 | R4.5 | `SELECT 1` isolation | **FAIL**: returns OK but does not isolate. A key written "in db1" reads back from db0 | isolated | isolated |
 | R4.5 | Kvrocks namespace (`NAMESPACE ADD`, `AUTH <token>`) | PASS: isolated | n/a | n/a |
 | R4.6 | Capability checks as a restricted user | namespace user: `CONFIG GET` needs admin; `INFO` readable | `-@dangerous -config` user: `CONFIG GET`, `INFO`, `DEBUG` denied | same as Redis |
-| R4.6 / R4.7 | `WAITAOF 1 0 <ms>` after a write | UNSUPPORTED (unknown command) | `[1, 0]` on always and everysec, also for the restricted user. Error on volatile | same |
+| R4.6 / R4.7 | `WAITAOF 1 0 <ms>` after a write on the same connection | UNSUPPORTED (unknown command) | `[1, 0]` on always and everysec, also for the restricted user writing on its own connection. Error on volatile. Control: a fresh connection with no writes also gets `[1, 0]`, so a `WAITAOF` without a preceding same-connection write proves nothing | same |
 | R8.6 | `CONFIG GET maxmemory-policy` | not exposed (no eviction concept) | `noeviction` (default) | `noeviction` (default) |
 
 ### 3.7 Large serving checkpoints and memory caps
@@ -198,6 +199,21 @@ The following design rules come from the evidence. SFS-1041 must adopt them.
    becomes `BUSY` after 5 s (R1.7e, R3.3). A publication's size must be bounded
    so the script finishes in milliseconds. A 2,000-key script took 5 ms on
    Redis.
+10. **No mid-script OOM, but bounded overshoot.** The concern is that a later
+    write in the script could fail with `OOM` after earlier writes succeeded.
+    That did not happen in any form (R1.9). Functions and `#!lua` scripts are
+    checked for OOM before they start. A legacy EVAL is checked at its first
+    write. Once a script has started writing, its later writes are not
+    refused, so a publication either fails before writing anything or
+    completes. The cost is that a publication may push used_memory past
+    `maxmemory` by its own size: 4-6 MB for a 3 MiB batch in R1.9. The
+    adapter must bound the batch size, and operators must keep headroom
+    between `maxmemory` and the process memory limit (section 5.1). The other
+    mid-script errors are excluded by validation, not by the server: wrong key
+    types (the keyspace fixes every key's type) and stream id collisions (ids
+    come from the validated head). A writing script also cannot be stopped
+    with `SCRIPT KILL`. Redis only allows `SHUTDOWN NOSAVE`, which loses the
+    whole script (R3.2).
 
 ## 5. Supported configurations and what can be promised
 
@@ -213,6 +229,11 @@ Required configuration:
 - `maxmemory` sized for the full metadata dataset plus chunked checkpoints.
   Redis and Valkey hold everything in RAM. Under `noeviction`, an overflow
   becomes a refused write (`OOM`), not data loss (R8.4).
+- Headroom between `maxmemory` and the process or cgroup memory limit of at
+  least the largest allowed publication plus one checkpoint chunk. A
+  publication that starts just below `maxmemory` completes and overshoots it
+  (R1.9). Without headroom, the kernel OOM killer would end the process, and
+  the publication would be lost as a whole (R3.2), not torn.
 - A database index of 0, or a dedicated database. `SELECT` isolates on these
   servers (R4.5).
 
@@ -353,14 +374,15 @@ StudioFS's fences and dense versions on top.
 ## 8. Evidence runs
 
 The reference full run covers all modules and all servers: run id
-`20261206T000847Z`, 346 s, 284 records (184 PASS, 59 INFO, 25 LIMIT, 12 FAIL,
-4 UNSUPPORTED, 0 ERROR). It includes the end-to-end R1.5e group and the
-reworked R2.4 added after PR review. Its per-record table is committed as
+`20261206T002145Z-af9e4b`, 387 s, 299 records (196 PASS, 62 INFO, 25 LIMIT,
+12 FAIL, 4 UNSUPPORTED, 0 ERROR). It includes the probes added or corrected
+after the PR #1124 reviews: R1.5e, R1.9, R2.1, R2.3, R2.4, R3.2/R3.3, R4.4,
+R4.6, R7.2/R7.3/R7.5 and R1.7e. Its per-record table is committed as
 `docs/architecture/redis-compat-evidence/2026-12-06-full-run-summary.md`. The
 full `results.json` stays under `target/redis-compat/` on the evidence host.
 Earlier per-module runs from the same day agree with it, except for the
 run-to-run differences this document names (R2.1 Valkey everysec, R2.4
-Kvrocks, R1.7e). R1.6 failed on Kvrocks in 7 of 8 runs, including the
+Kvrocks, R1.7e). R1.6 failed on Kvrocks in 8 of 10 runs, including the
 reference run. To reproduce:
 
     python3 tools/redis-compat/harness.py run
