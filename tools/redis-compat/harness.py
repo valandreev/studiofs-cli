@@ -26,6 +26,7 @@ import importlib
 import json
 import os
 import pkgutil
+import socket
 import subprocess
 import sys
 import time
@@ -117,6 +118,10 @@ class Server:
             self.name,
             "--label",
             f"sfs1040.run={self.run_id}",
+            "--label",
+            f"sfs1040.pid={os.getpid()}",
+            "--label",
+            f"sfs1040.host={socket.gethostname()}",
             "-p",
             f"127.0.0.1::{self.spec.port}",
             "-v",
@@ -320,26 +325,59 @@ def write_reports(ctx: Context, started: float) -> None:
     (ctx.out_dir / "summary.md").write_text("\n".join(lines) + "\n")
 
 
+def _owner_alive(labels: dict[str, str]) -> bool:
+    """Whether the harness process that started a container is still running on this host."""
+    if labels.get("sfs1040.host") != socket.gethostname():
+        return True  # another host's run: never treat it as stale
+    try:
+        pid = int(labels["sfs1040.pid"])
+    except (KeyError, ValueError):
+        return False  # no owner label: a leftover from an older harness
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def cleanup_stale(force: bool = False) -> int:
     """Remove leftover sfs1040-* containers and volumes.
 
-    Running containers belong to an active harness run and are kept unless
-    ``force`` is set. Volumes still attached to a kept container are kept too,
-    because Docker refuses to remove a volume that is in use.
+    A container belongs to an active run while the harness process named in its
+    ``sfs1040.pid`` label is alive, even between a probe's SIGKILL and restart,
+    when Docker reports it as exited. Active containers, and running containers
+    with no owner label, are kept unless ``force`` is set. Only dangling volumes
+    are removed, so a kept container keeps its data. Docker discovery failures
+    are reported and make the command exit non-zero.
     """
-    running = set(_docker("ps", "-q", "--filter", "name=sfs1040-", check=False).stdout.split())
-    every = _docker("ps", "-aq", "--filter", "name=sfs1040-", check=False).stdout.split()
-    targets = every if force else [c for c in every if c not in running]
-    if running and not force:
-        print(f"keeping {len(running)} running sfs1040-* container(s) (active run?); use --force to remove them")
+    listing = _docker("ps", "-a", "--filter", "name=sfs1040-", "--format", "{{.ID}}\t{{.State}}\t{{json .Labels}}",
+                      check=False)
+    if listing.returncode != 0:
+        print(f"docker ps failed: {listing.stderr.strip()[:300]}", file=sys.stderr)
+        return 1
+    targets, kept = [], 0
+    for line in listing.stdout.splitlines():
+        cid, state, raw_labels = line.split("\t", 2)
+        labels = dict(kv.split("=", 1) for kv in json.loads(raw_labels).split(",") if "=" in kv)
+        active = _owner_alive(labels) if "sfs1040.pid" in labels else state == "running"
+        if active and not force:
+            kept += 1
+        else:
+            targets.append(cid)
+    if kept:
+        print(f"keeping {kept} sfs1040-* container(s) owned by an active run; use --force to remove them")
     failures = 0
     if targets:
         res = _docker("rm", "-f", "-v", *targets, check=False)
         failures += res.returncode != 0
-    vols = _docker("volume", "ls", "-q", "--filter", "name=sfs1040-", "--filter", "dangling=true",
-                   check=False).stdout.split()
-    if vols:
-        res = _docker("volume", "rm", *vols, check=False)
+    vols = _docker("volume", "ls", "-q", "--filter", "name=sfs1040-", "--filter", "dangling=true", check=False)
+    if vols.returncode != 0:
+        print(f"docker volume ls failed: {vols.stderr.strip()[:300]}", file=sys.stderr)
+        return 1
+    if vols.stdout.split():
+        res = _docker("volume", "rm", *vols.stdout.split(), check=False)
         failures += res.returncode != 0
     return 1 if failures else 0
 
