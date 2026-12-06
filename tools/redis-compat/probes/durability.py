@@ -346,15 +346,33 @@ def _r23(ctx: Any, spec: Any) -> None:
 
 
 # -- R2.4 ------------------------------------------------------------------
+def _batch_events_ok(c: Conn, prefix: str, rid: str, version: int) -> int:
+    """Number of the batch's EVENTS_PER_BATCH events present with the expected content."""
+    got = c.call("MGET", *[f"{prefix}:ev:{version}:{j}" for j in range(1, EVENTS_PER_BATCH + 1)])
+    return sum(1 for j, g in enumerate(got, start=1) if g == f"{rid}:{version}:{j}".encode())
+
+
 def _r24(ctx: Any, spec: Any) -> None:
+    """Lost reply, then retry with the same receipt: exactly one complete batch must exist.
+
+    Odd iterations kill the server right after the request is sent, so the
+    first attempt is usually applied ("reply lost"). Even iterations SIGSTOP
+    the server before sending, so the request is still in the socket buffer
+    when SIGKILL lands and the first attempt is never applied ("request
+    lost"). A batch counts only if its head bump, receipt and every event are
+    present; a torn first attempt fails the iteration.
+    """
     profile = ctx.durable_profile(spec)
     prefix = "r24"
     iterations: list[dict[str, Any]] = []
     with ctx.server(spec, profile) as srv:
         for i in range(1, RETRY_ITERATIONS + 1):
             rid = f"rid-{i}"
+            force_lost = i % 2 == 0
             c = srv.conn()
             h0 = _head(c, prefix)
+            if force_lost:
+                srv.stop_signal("STOP")  # server frozen: the request cannot be processed
             c.send(*_pub_args(prefix, rid))  # request sent, reply never read
             srv.kill9()
             c.close()
@@ -368,43 +386,51 @@ def _r24(ctx: Any, spec: Any) -> None:
                 first_applied = h1 - h0
                 # State left by the first attempt, before the retry.
                 pre_rcpt = c2.call("HGET", f"{prefix}:rcpt", rid)
-                pre_events = c2.call("MGET", *[f"{prefix}:ev:{h1}:{i}" for i in range(1, EVENTS_PER_BATCH + 1)]) if h1 > h0 else []
-                pre_ev_ok = sum(1 for i, g in enumerate(pre_events, start=1) if g == f"{rid}:{h1}:{i}".encode())
+                pre_events = _batch_events_ok(c2, prefix, rid, h1) if first_applied == 1 else 0
+                first_torn = first_applied == 1 and (
+                    pre_rcpt is None or int(pre_rcpt) != h1 or pre_events != EVENTS_PER_BATCH)
+                first_none = first_applied == 0 and pre_rcpt is None
                 status, ver = _pub_reply(c2.call(*_pub_args(prefix, rid)))  # retry, same receipt
                 h2 = _head(c2, prefix)
                 receipt = c2.call("HGET", f"{prefix}:rcpt", rid)
-                event = c2.call("GET", f"{prefix}:ev:{ver}:1")
+                final_events = _batch_events_ok(c2, prefix, rid, ver)
+                stray = _scan_count(c2, f"{prefix}:ev:{h2 + 1}:*")
             if first_applied == 1:
                 expect_status, expect_ver = "duplicate", h1
             else:
                 expect_status, expect_ver = "ok", h0 + 1
             ok = (
-                first_applied in (0, 1)
+                (first_none or (first_applied == 1 and not first_torn))
                 and h2 == h0 + 1
                 and status == expect_status
                 and ver == expect_ver
                 and receipt is not None and int(receipt) == ver
-                and event is not None and event.startswith(rid.encode() + b":")
+                and final_events == EVENTS_PER_BATCH
+                and stray == 0
             )
             iterations.append({
-                "i": i, "ok": ok, "first_attempt_applied": first_applied == 1,
+                "i": i, "ok": ok, "mode": "request-lost (SIGSTOP)" if force_lost else "reply-lost",
+                "first_attempt_applied": first_applied == 1, "first_attempt_torn": first_torn,
                 "retry_status": status, "retry_version": ver, "head_before": h0, "head_after": h2,
-                "after_crash_head_bumped": first_applied == 1,
                 "after_crash_receipt_present": pre_rcpt is not None,
-                "after_crash_events_present": pre_ev_ok,
+                "after_crash_events_present": pre_events,
+                "final_events_present": final_events, "events_beyond_head": stray,
             })
     ok_n = sum(1 for it in iterations if it.get("ok"))
     applied = sum(1 for it in iterations if it.get("first_attempt_applied"))
-    dup = sum(1 for it in iterations if it.get("retry_status") == "duplicate")
-    lost = sum(1 for it in iterations if it.get("retry_status") == "ok")
-    status = "PASS" if ok_n == RETRY_ITERATIONS else "FAIL"
+    not_applied = sum(1 for it in iterations if "first_attempt_applied" in it and not it["first_attempt_applied"])
+    torn = [it["i"] for it in iterations if it.get("first_attempt_torn")]
+    both_branches = applied > 0 and not_applied > 0
+    if ok_n == RETRY_ITERATIONS and both_branches:
+        status = "PASS"
+    elif ok_n == RETRY_ITERATIONS:
+        status = "LIMIT"  # correct, but one outcome branch was never exercised
+    else:
+        status = "FAIL"
     observed = (
-        f"exactly-once in {ok_n}/{RETRY_ITERATIONS}; first attempt applied before crash={applied}, "
-        f"not applied (reply and request lost)={RETRY_ITERATIONS - applied}; retry outcomes "
-        f"duplicate={dup}, ok={lost}"
+        f"exactly-once with a complete batch in {ok_n}/{RETRY_ITERATIONS}; first attempt applied={applied}, "
+        f"not applied={not_applied} (both branches exercised={both_branches})"
     )
-    torn = [it["i"] for it in iterations if it.get("after_crash_head_bumped") and (
-        not it.get("after_crash_receipt_present") or it.get("after_crash_events_present") != EVENTS_PER_BATCH)]
     if torn:
         observed += f"; TORN first attempt (head bumped, receipt or events missing) in iterations {torn}"
     ctx.record("R2.4", srv, status, observed, iterations=iterations)

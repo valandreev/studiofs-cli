@@ -95,6 +95,105 @@ end
 return n
 """
 
+# Full StudioFS publication (R1.5e). All keys of one volume are declared in KEYS
+# with the hash tag {<volume-id>}. Validate everything first, write last.
+#   KEYS: 1 format_version, 2 write_requirement, 3 publication_epoch,
+#         4 session hash, 5 receipts hash, 6 delete_pending set, 7 head,
+#         8 events stream, 9 reachable set, 10 watermark,
+#         11 trash_authority hash, 12 trash_receipts hash, 13 acl hash,
+#         14 volume_settings hash
+#   ARGV: 1 fmt, 2 caps, 3 epoch, 4 token, 5 receipt, 6 new_watermark,
+#         7 trash_entry ('' = none), 8 trash_expected_rev, 9 trash_new_rev,
+#         10 trash_receipt, 11 expected_settings_expiry_revision, 12 spin_ms,
+#         13 notify_channel, 14 n_obj, objs..., n_acl, (op, key, value)...,
+#         n_ev, events...
+FULL_PUBLISH_LUA = r"""
+local fmt = ARGV[1]
+local caps = tonumber(ARGV[2])
+local epoch = ARGV[3]
+local token = ARGV[4]
+local receipt = ARGV[5]
+local new_wm = tonumber(ARGV[6])
+local tid = ARGV[7]
+local texp = ARGV[8]
+local tnew = ARGV[9]
+local trid = ARGV[10]
+local sexp = ARGV[11]
+local spin = tonumber(ARGV[12])
+local chan = ARGV[13]
+local idx = 14
+local nobj = tonumber(ARGV[idx]); idx = idx + 1
+local objs = {}
+for i = 1, nobj do objs[i] = ARGV[idx]; idx = idx + 1 end
+local nacl = tonumber(ARGV[idx]); idx = idx + 1
+local aop, akey, aval = {}, {}, {}
+for i = 1, nacl do
+  aop[i] = ARGV[idx]; akey[i] = ARGV[idx + 1]; aval[i] = ARGV[idx + 2]
+  idx = idx + 3
+end
+local nev = tonumber(ARGV[idx]); idx = idx + 1
+local evs = {}
+for i = 1, nev do evs[i] = ARGV[idx]; idx = idx + 1 end
+
+if redis.call('GET', KEYS[1]) ~= fmt then return redis.error_reply('FENCED format_version') end
+local wr = tonumber(redis.call('GET', KEYS[2]) or '0')
+if wr > caps then return redis.error_reply('FENCED write_requirement') end
+if redis.call('GET', KEYS[3]) ~= epoch then return redis.error_reply('FENCED publication_epoch') end
+if redis.call('HGET', KEYS[4], 'fencing_token') ~= token then return redis.error_reply('FENCED fencing_token') end
+local t = redis.call('TIME')
+local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local lease = tonumber(redis.call('HGET', KEYS[4], 'lease_expiry_ms') or '0')
+if not (lease > now_ms) then return redis.error_reply('FENCED lease_expired') end
+local stored = redis.call('HGET', KEYS[5], receipt)
+if stored then return {'duplicate', tonumber(stored)} end
+for i = 1, nobj do
+  if redis.call('SISMEMBER', KEYS[6], objs[i]) == 1 then return redis.error_reply('FENCED delete_pending') end
+end
+if (redis.call('HGET', KEYS[14], 'expiry_revision') or '0') ~= sexp then
+  return redis.error_reply('FENCED settings-expiry-revision')
+end
+for i = 1, nacl do
+  if aop[i] ~= 'set' and aop[i] ~= 'del' then return redis.error_reply('FENCED acl-op') end
+end
+if tid ~= '' then
+  if (redis.call('HGET', KEYS[11], tid) or '0') ~= texp then return redis.error_reply('FENCED trash-cas') end
+  if redis.call('HEXISTS', KEYS[12], trid) == 1 then return redis.error_reply('FENCED trash-receipt') end
+end
+
+local version = redis.call('INCR', KEYS[7])
+for i = 1, nev do redis.call('XADD', KEYS[8], version .. '-' .. i, 'p', evs[i]) end
+if spin > 0 then
+  local t0 = redis.call('TIME')
+  local start = tonumber(t0[1]) * 1000 + math.floor(tonumber(t0[2]) / 1000)
+  while true do
+    local t1 = redis.call('TIME')
+    local now = tonumber(t1[1]) * 1000 + math.floor(tonumber(t1[2]) / 1000)
+    if now - start >= spin then break end
+  end
+end
+redis.call('HSET', KEYS[5], receipt, version)
+for i = 1, nobj do redis.call('SADD', KEYS[9], objs[i]) end
+local wm = tonumber(redis.call('GET', KEYS[10]) or '0')
+if new_wm > wm then wm = new_wm end
+redis.call('SET', KEYS[10], wm)
+if tid ~= '' then
+  redis.call('HSET', KEYS[11], tid, tnew)
+  redis.call('HSET', KEYS[12], trid, version)
+end
+for i = 1, nacl do
+  if aop[i] == 'set' then
+    redis.call('HSET', KEYS[13], akey[i], aval[i])
+  else
+    redis.call('HDEL', KEYS[13], akey[i])
+  end
+end
+redis.call('PUBLISH', chan, version)
+return {'ok', version}
+"""
+
+CRASH_SPIN_MS = 12_000
+
+
 def show(value: Any) -> str:
     if isinstance(value, RespError):
         return f"error({value.message})"
@@ -590,6 +689,348 @@ def _script_kill(srv) -> Any:
         return k.call_raw("SCRIPT", "KILL")
 
 
+# ---------------------------------------------------------------- R1.5e
+
+def _pfx(vol: str) -> str:
+    return f"{{{vol}}}:"
+
+
+def _full_keys(p: str) -> list[str]:
+    return [
+        p + "format_version", p + "write_requirement", p + "publication_epoch", p + "session:s1",
+        p + "receipts", p + "delete_pending", p + "head", p + "events", p + "reachable",
+        p + "watermark", p + "trash_authority", p + "trash_receipts", p + "acl", p + "volume_settings",
+    ]
+
+
+def _full_setup(c, p: str, *, lease_ms: int = 3_600_000, wr: str = "2", settings_rev: str = "0",
+                watermark: str | None = None) -> None:
+    now = _server_now_ms(c)
+    c.call("SET", p + "format_version", "3")
+    c.call("SET", p + "write_requirement", wr)
+    c.call("SET", p + "publication_epoch", "7")
+    c.call("SET", p + "head", "0")
+    c.call("HSET", p + "session:s1", "fencing_token", "tok-1", "lease_expiry_ms", str(now + lease_ms))
+    c.call("HSET", p + "volume_settings", "expiry_revision", settings_rev)
+    if watermark is not None:
+        c.call("SET", p + "watermark", watermark)
+
+
+def _full_args(p: str, receipt: str, *, fmt: str = "3", caps: int = 3, epoch: str = "7",
+               token: str = "tok-1", new_wm: int = 0, trash: tuple[str, str, str, str] | None = None,
+               settings_rev: str = "0", spin_ms: int = 0, channel: str | None = None,
+               objs: Any = (), acl: Any = (), events: Any = ()) -> list[Any]:
+    tid, texp, tnew, trid = trash if trash else ("", "", "", "")
+    argv: list[Any] = [
+        fmt, str(caps), epoch, token, receipt, str(new_wm), tid, texp, tnew, trid,
+        settings_rev, str(spin_ms), channel or p + "notify", str(len(objs)), *objs, str(len(acl)),
+    ]
+    for op, key, value in acl:
+        argv += [op, key, value]
+    argv += [str(len(events)), *events]
+    return ["EVAL", FULL_PUBLISH_LUA, "14", *_full_keys(p), *argv]
+
+
+def _full_publish(c, p: str, receipt: str, **kw: Any) -> Any:
+    return c.call_raw(*_full_args(p, receipt, **kw))
+
+
+def _is_ok(reply: Any) -> bool:
+    return isinstance(reply, list) and reply[0] == b"ok"
+
+
+def _brief(value: Any) -> str:
+    return repr(value)[:300]
+
+
+def _diff_state(before: dict, after: dict) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k in sorted(set(before) | set(after)):
+        b, a = before.get(k), after.get(k)
+        if b != a:
+            out[k.decode(errors="replace")] = {"before": _brief(b), "after": _brief(a)}
+    return out
+
+
+def r15e_success(ctx, srv, c) -> None:
+    p = _pfx(f"r15e-s-{_hex()}")
+    chan = p + "notify"
+    _full_setup(c, p, watermark="3")
+    c.call("HSET", p + "acl", "rule-old", "old-value")
+    events = [b"\x00\xffev-1", b"ev-2", bytes(range(256))]
+    sub = srv.conn(timeout=10)
+    try:
+        confirm = sub.call("SUBSCRIBE", chan)
+        res = _full_publish(
+            c, p, "rcpt-s", new_wm=2, trash=("te-1", "0", "1", "trr-1"),
+            objs=["obj-1", "obj-2"],
+            acl=[("set", "rule-a", "va"), ("set", "rule-b", "vb"), ("del", "rule-old", "")],
+            events=events, channel=chan,
+        )
+        notice = sub.read_reply()
+    finally:
+        sub.close()
+    entries = c.call("XRANGE", p + "events", "-", "+")
+    flat_acl = c.call("HGETALL", p + "acl")
+    checks = {
+        "subscribed before publish": confirm[0] == b"subscribe",
+        "reply ok,1": res == [b"ok", 1],
+        "head=1": c.call("GET", p + "head") == b"1",
+        "stream ids 1-1..1-3": [e[0] for e in entries] == [b"1-1", b"1-2", b"1-3"],
+        "stream payloads exact": [e[1] for e in entries] == [[b"p", e] for e in events],
+        "receipt->1": c.call("HGET", p + "receipts", "rcpt-s") == b"1",
+        "reachable obj-1,obj-2": [c.call("SISMEMBER", p + "reachable", o) for o in ("obj-1", "obj-2")] == [1, 1],
+        "watermark=max(3,2)=3": c.call("GET", p + "watermark") == b"3",
+        "trash_authority te-1=1": c.call("HGET", p + "trash_authority", "te-1") == b"1",
+        "trash_receipts trr-1=1": c.call("HGET", p + "trash_receipts", "trr-1") == b"1",
+        "acl set rules present": sorted(zip(flat_acl[::2], flat_acl[1::2])) == [(b"rule-a", b"va"), (b"rule-b", b"vb")],
+        "acl rule-old deleted": c.call("HGET", p + "acl", "rule-old") is None,
+        "notify payload == version": notice == [b"message", chan.encode(), b"1"],
+    }
+    ok = all(checks.values())
+    ctx.record(
+        "R1.5e-success", srv, "PASS" if ok else "FAIL",
+        f"full publication (2 objects, trash CAS 0->1, 2 ACL sets + 1 ACL del, 3 binary events, "
+        f"subscriber listening) reply={show(res)}; notice={show(notice)}; checks={checks}",
+        checks=checks, reply=show(res), entries=show(entries), notice=show(notice), acl=show(flat_acl),
+    )
+
+
+def r15e_fences(ctx, srv, c) -> None:
+    cases: list[tuple[str, dict[str, Any], dict[str, Any], str]] = [
+        ("bad format_version", {}, {"fmt": "2"}, "format_version"),
+        ("write requirement > client caps", {"wr": "2"}, {"caps": 1}, "write_requirement"),
+        ("bad publication_epoch", {}, {"epoch": "6"}, "publication_epoch"),
+        ("wrong fencing token", {}, {"token": "tok-wrong"}, "fencing_token"),
+        ("expired lease", {"lease_ms": -1000}, {}, "lease_expired"),
+        ("pending-delete object", {"pending": "obj-pending"}, {"objs": ["obj-pending"]}, "delete_pending"),
+        ("settings expiry revision mismatch (stored 5, expected 4)", {"settings_rev": "5"},
+         {"settings_rev": "4"}, "settings-expiry-revision"),
+        ("trash CAS mismatch (stored 5, expected 4)", {"trash_stored": "5"},
+         {"trash": ("te-1", "4", "5", "trr-cas")}, "trash-cas"),
+        ("trash receipt already consumed", {"trash_receipt_used": "trr-used"},
+         {"trash": ("te-2", "0", "1", "trr-used")}, "trash-receipt"),
+    ]
+    results: list[dict[str, Any]] = []
+    for label, setup_kw, pub_kw, reason in cases:
+        p = _pfx(f"r15e-f-{_hex()}")
+        setup_kw = dict(setup_kw)
+        pending = setup_kw.pop("pending", None)
+        trash_stored = setup_kw.pop("trash_stored", None)
+        trash_used = setup_kw.pop("trash_receipt_used", None)
+        _full_setup(c, p, **setup_kw)
+        if pending:
+            c.call("SADD", p + "delete_pending", pending)
+        if trash_stored:
+            c.call("HSET", p + "trash_authority", "te-1", trash_stored)
+        if trash_used:
+            c.call("HSET", p + "trash_receipts", trash_used, "1")
+        before = _snapshot(c, p)
+        res = _full_publish(c, p, "rcpt-fence", events=[b"should-not-write"], **pub_kw)
+        after = _snapshot(c, p)
+        refused = isinstance(res, RespError) and res.message.startswith("FENCED") and reason in res.message
+        results.append({"case": label, "reply": show(res), "passed": refused,
+                        "zero_writes": before == after})
+    p = _pfx(f"r15e-f-dup-{_hex()}")
+    _full_setup(c, p)
+    first = _full_publish(c, p, "rcpt-dup", objs=["o1"], events=[b"first"])
+    before = _snapshot(c, p)
+    second = _full_publish(c, p, "rcpt-dup", objs=["o2"], events=[b"second"])
+    after = _snapshot(c, p)
+    results.append({"case": "duplicate publication receipt", "reply": show(second),
+                    "passed": first == [b"ok", 1] and second == [b"duplicate", 1],
+                    "zero_writes": before == after})
+    ok = all(r["passed"] and r["zero_writes"] for r in results)
+    ctx.record(
+        "R1.5e-fences", srv, "PASS" if ok else "FAIL",
+        "; ".join(f"{r['case']}: passed={r['passed']} zero_writes={r['zero_writes']} ({r['reply']})"
+                  for r in results),
+        cases=results,
+    )
+
+
+def r15e_concurrency(ctx, srv, c) -> None:
+    threads_n, per_thread = 4, 200
+    n = threads_n * per_thread
+    p = _pfx(f"r15e-c-{_hex()}")
+    _full_setup(c, p)
+    replies: dict[int, list[Any]] = {}
+    errors: list[str] = []
+
+    def worker(tid: int) -> None:
+        try:
+            with srv.conn(timeout=120) as w:
+                out = []
+                for i in range(per_thread):
+                    out.append(_full_publish(
+                        w, p, f"c{tid}-{i}", objs=[f"o{tid}-{i}"],
+                        trash=(f"te{tid}-{i}", "0", "1", f"trr{tid}-{i}"),
+                        acl=[("set", f"rule{tid}-{i}", f"v{tid}-{i}")],
+                        events=[f"e{tid}-{i}-{j}".encode() for j in range(3)],
+                    ))
+                replies[tid] = out
+        except BaseException as exc:  # reported in checks
+            errors.append(f"thread {tid}: {exc!r}")
+
+    workers = [threading.Thread(target=worker, args=(t,)) for t in range(threads_n)]
+    t0 = time.monotonic()
+    for t in workers:
+        t.start()
+    for t in workers:
+        t.join(timeout=500)
+    elapsed = round(time.monotonic() - t0, 2)
+    if any(t.is_alive() for t in workers):
+        ctx.record("R1.5e-concurrency", srv, "FAIL", "worker thread did not finish within 500s", errors=errors)
+        return
+    flat = [r for lst in replies.values() for r in lst]
+    oks = [r for r in flat if _is_ok(r)]
+    entries = c.call("XRANGE", p + "events", "-", "+")
+    ids = [e[0] for e in entries]
+    checks = {
+        "no worker errors": not errors,
+        f"all {n} publications ok": len(flat) == n and len(oks) == n,
+        f"head=={n}": c.call("GET", p + "head") == str(n).encode(),
+        f"versions dense 1..{n}": sorted(r[1] for r in oks) == list(range(1, n + 1)),
+        f"XLEN=={3 * n} (3 events each)": c.call("XLEN", p + "events") == 3 * n,
+        "stream ids unique": len(set(ids)) == len(ids),
+        f"receipts=={n}": c.call("HLEN", p + "receipts") == n,
+        f"reachable=={n}": c.call("SCARD", p + "reachable") == n,
+        f"trash_authority=={n}": c.call("HLEN", p + "trash_authority") == n,
+        f"trash_receipts=={n}": c.call("HLEN", p + "trash_receipts") == n,
+        f"acl rules=={n}": c.call("HLEN", p + "acl") == n,
+    }
+
+    # Contention: two threads race the same trash entry, same expected revision per round.
+    rounds = 50
+    q = _pfx(f"r15e-k-{_hex()}")
+    _full_setup(c, q)
+    barrier = threading.Barrier(2, timeout=60)
+    race: dict[int, list[Any]] = {0: [], 1: []}
+    race_errors: list[str] = []
+
+    def racer(tid: int) -> None:
+        try:
+            with srv.conn(timeout=120) as w:
+                for r in range(rounds):
+                    barrier.wait()
+                    race[tid].append(_full_publish(
+                        w, q, f"cr{tid}-{r}", trash=("contend", str(r), str(r + 1), f"ctr{tid}-{r}")))
+        except BaseException as exc:
+            race_errors.append(f"racer {tid}: {exc!r}")
+            barrier.abort()
+
+    racers = [threading.Thread(target=racer, args=(t,)) for t in (0, 1)]
+    for t in racers:
+        t.start()
+    for t in racers:
+        t.join(timeout=500)
+    if any(t.is_alive() for t in racers):
+        ctx.record("R1.5e-concurrency", srv, "FAIL", "contention racer did not finish within 500s",
+                   errors=errors, race_errors=race_errors)
+        return
+    winners = [sum(_is_ok(race[t][r]) for t in (0, 1)) for r in range(rounds)] if all(
+        len(race[t]) == rounds for t in (0, 1)) else []
+    losers = [x for r in range(rounds) for x in (race[0][r], race[1][r]) if not _is_ok(x)] if winners else []
+    checks.update({
+        "contention: no racer errors": not race_errors,
+        f"contention: {rounds} rounds per thread": bool(winners),
+        "contention: exactly one winner per round": bool(winners) and all(w == 1 for w in winners),
+        "contention: every loser FENCED trash-cas": len(losers) == rounds and all(
+            isinstance(x, RespError) and x.message.startswith("FENCED trash-cas") for x in losers),
+        f"contention: final revision=={rounds}": c.call("HGET", q + "trash_authority", "contend") == str(rounds).encode(),
+        f"contention: trash_receipts=={rounds}": c.call("HLEN", q + "trash_receipts") == rounds,
+    })
+    ok = all(checks.values())
+    err_kinds: dict[str, int] = {}
+    for x in flat:
+        if not _is_ok(x):
+            msg = x.message if isinstance(x, RespError) else repr(x)
+            err_kinds[msg[:200]] = err_kinds.get(msg[:200], 0) + 1
+    ctx.record(
+        "R1.5e-concurrency", srv, "PASS" if ok else "FAIL",
+        f"{threads_n} threads x {per_thread} full publications in {elapsed}s; ok={len(oks)}/{len(flat)}; "
+        f"errors={errors}; contention {rounds} rounds x 2 threads, losers={len(losers)}; checks={checks}",
+        elapsed_s=elapsed, errors=errors, error_kinds=err_kinds, checks=checks,
+        contention_losers=len(losers), race_errors=race_errors,
+    )
+
+
+def _observe_inflight(srv, p: str) -> str:
+    def poll() -> str | None:
+        with srv.conn(timeout=0.5) as probe:
+            head = probe.call_raw("GET", p + "head")
+        if isinstance(head, RespError):
+            return f"BUSY reply ({head.message[:80]})" if "BUSY" in head.message else None
+        if head == b"1":
+            return "dirty read head=1 (uncommitted write visible)"
+        return None
+
+    return wait_until(poll, 30, f"{srv.name} EVAL in flight")
+
+
+def r15e_crash(ctx, srv) -> None:
+    trials: list[dict[str, Any]] = []
+    for t in range(2):
+        p = _pfx(f"r15e-x{t}-{_hex()}")
+        with srv.conn(timeout=60) as setup:
+            _full_setup(setup, p)
+            setup.call("HSET", p + "acl", "rule-old", "old-value")
+            before = _snapshot(setup, p)
+        args = _full_args(
+            p, "rcpt-crash", spin_ms=CRASH_SPIN_MS, objs=["obj-1", "obj-2"],
+            trash=("te-1", "0", "1", "trr-1"),
+            acl=[("set", "rule-a", "va"), ("del", "rule-old", "")],
+            events=[b"ev-1", b"ev-2", b"ev-3"],
+        )
+        inflight_conn = srv.conn(timeout=120)
+        inflight_conn.send(*args)
+        try:
+            observation = _observe_inflight(srv, p)
+            in_flight = True
+        except TimeoutError as exc:
+            observation = f"not observed within 30s ({exc})"[:200]
+            in_flight = False
+        inflight_conn.settimeout(0.01)
+        try:
+            early = inflight_conn.read_reply()
+            reply_readable, reply_text = True, show(early)
+        except TimeoutError:
+            reply_readable, reply_text = False, None
+        srv.kill9()
+        inflight_conn.close()
+        srv.restart()
+        with srv.conn(timeout=30) as c2:
+            after = _snapshot(c2, p)
+        trials.append({
+            "trial": t + 1, "in_flight_observed": in_flight, "observation": observation,
+            "reply_readable_before_kill": reply_readable, "reply_text": reply_text,
+            "diff": _diff_state(before, after),
+        })
+
+    any_diff = any(tr["diff"] for tr in trials)
+    all_in_flight = all(tr["in_flight_observed"] and not tr["reply_readable_before_kill"] for tr in trials)
+    status = "FAIL" if any_diff else ("PASS" if all_in_flight else "LIMIT")
+    parts = []
+    for tr in trials:
+        state = ("no partial state after restart" if not tr["diff"]
+                 else "PARTIAL state after restart, changed keys: " + ", ".join(tr["diff"]))
+        parts.append(f"trial {tr['trial']}: in-flight={tr['observation']}; EVAL reply readable before kill="
+                     f"{tr['reply_readable_before_kill']}; {state}")
+    ctx.record("R1.5e-crash", srv, status, "; ".join(parts), trials=trials)
+
+
+def _r15e_group(ctx, srv) -> None:
+    def on(label: str, fn: Callable[..., None]) -> None:
+        def inner() -> None:
+            with srv.conn(timeout=120) as c:
+                fn(ctx, srv, c)
+        _guard(ctx, label, srv, inner)
+
+    on("R1.5e-success", r15e_success)
+    on("R1.5e-fences", r15e_fences)
+    on("R1.5e-concurrency", r15e_concurrency)
+
+
 # ---------------------------------------------------------------- entry
 
 def run(ctx) -> None:
@@ -612,8 +1053,13 @@ def run(ctx) -> None:
             sub("R1.5d", r15d)
             _guard(ctx, "R1.6", srv, lambda: r16(ctx, srv))
         with ctx.server(spec) as srv:
+            _r15e_group(ctx, srv)
+        with ctx.server(spec) as srv:
             _guard(ctx, "R1.7a", srv, lambda: r17a(ctx, srv))
             _guard(ctx, "R1.7b", srv, lambda: r17b(ctx, srv))
             _guard(ctx, "R1.7c/d", srv, lambda: r17cd(ctx, srv))
         with ctx.server(spec) as srv:
             _guard(ctx, "R1.7e", srv, lambda: r17e(ctx, srv))
+        # Crash test kills the container, so it runs last in its own server lifetime.
+        with ctx.server(spec) as srv:
+            _guard(ctx, "R1.5e-crash", srv, lambda: r15e_crash(ctx, srv))
