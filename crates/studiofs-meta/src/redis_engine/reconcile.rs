@@ -364,11 +364,12 @@ pub async fn reconcile_unknown_outcome(
         let durable =
             ensure_aof_barrier(transport, keys, session_hint, AOF_CONFIRM_TTL, ctx).await?;
         let head_state = read_head_state(transport, keys, ctx).await?;
-        // Durable (barrier above) and head known: wake peers now, best effort.
+        // The barrier above covers this batch, not a peer batch committed after it,
+        // so the hint names this batch's version rather than the head read later.
         let notify_failed = !publish_hint(
             transport,
             &keys.ch_meta,
-            metadata_hint_payload(head_state.head_version),
+            metadata_hint_payload(last_batch_version),
             ctx,
         )
         .await;
@@ -393,11 +394,12 @@ pub async fn reconcile_unknown_outcome(
         let durable =
             ensure_aof_barrier(transport, keys, session_hint, AOF_CONFIRM_TTL, ctx).await?;
         let head_state = read_head_state(transport, keys, ctx).await?;
-        // Durable (barrier above) and head known: wake peers now, best effort.
+        // The barrier above covers this batch, not a peer batch committed after it,
+        // so the hint names this batch's version rather than the head read later.
         let notify_failed = !publish_hint(
             transport,
             &keys.ch_meta,
-            metadata_hint_payload(head_state.head_version),
+            metadata_hint_payload(record.last_batch_version),
             ctx,
         )
         .await;
@@ -1004,7 +1006,9 @@ mod tests {
             fcall(FN_TOUCH_AOF_BARRIER, unit_ok(), 1),
         ];
         steps.extend(head_steps(8));
-        steps.push(hint_published(TEST_CH_META, r#"{"v":8}"#));
+        // Head 8 may include a peer batch the barrier did not cover; the hint names
+        // only this committed batch (last version 5).
+        steps.push(hint_published(TEST_CH_META, r#"{"v":5}"#));
         let transport = ScriptedTransport::new(steps);
         let resolution = reconcile_unknown_outcome(
             &transport,

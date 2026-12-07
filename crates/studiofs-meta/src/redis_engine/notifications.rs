@@ -28,9 +28,10 @@ use super::diagnostics::RedisDiagnosticsRecorder;
 use super::shared_adapter::RedisEventLogAdapter;
 use super::transport::{RedisCommandTransport, map_transport_error};
 
-/// Metadata hint payload on `ch:meta`: `{"v":<head_version>}`.
-pub(super) fn metadata_hint_payload(head_version: i64) -> String {
-    serde_json::json!({ "v": head_version }).to_string()
+/// Metadata hint payload on `ch:meta`: `{"v":<version>}`, the last version of
+/// the write confirmed durable (not a later head read).
+pub(super) fn metadata_hint_payload(version: i64) -> String {
+    serde_json::json!({ "v": version }).to_string()
 }
 
 /// File-lock hint payload on `ch:lock`: `{"i":<ino>,"g":<generation>}`. The
@@ -56,7 +57,7 @@ pub(super) async fn publish_hint(
     transport.query_value(&cmd, ctx).await.is_ok()
 }
 
-/// Metadata hint payload published on `ch:meta`: `{"v":<head_version>}`.
+/// Metadata hint payload published on `ch:meta`: `{"v":<version>}`.
 #[derive(Deserialize)]
 struct MetadataHint {
     v: i64,

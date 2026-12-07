@@ -431,7 +431,7 @@ pub(super) async fn publish_prepared_event_batch_once(
     let notify_failed = !publish_hint(
         transport,
         &keys.ch_meta,
-        metadata_hint_payload(reply.head_version),
+        metadata_hint_payload(reply.last_batch_version),
         ctx,
     )
     .await;

@@ -343,7 +343,7 @@ Payload-data encryption-at-rest remains at the S3 boundary per
 
 | Channel | Payload | Producer / Consumer contract |
 | --- | --- | --- |
-| `P:{v:<id>}:ch:meta` | Compact hint `{"v": <head_version>}` | Published by the **client** (`PUBLISH` via `redis_engine::notifications::publish_hint`) only after `WAITAOF 1 0` confirms the write is durable: event-batch publication (including its dedup AOF barrier and reconciled commits), settings CAS, and S3 settings updates that append a settings event. Scripts never publish. A failed or unconfirmed write publishes nothing; a failed `PUBLISH` does not fail the committed write (`notify_failed`). |
+| `P:{v:<id>}:ch:meta` | Compact hint `{"v": <version>}`, the last version of the write that was confirmed durable (never a head read afterwards, which may include an unconfirmed peer batch) | Published by the **client** (`PUBLISH` via `redis_engine::notifications::publish_hint`) only after `WAITAOF 1 0` confirms the write is durable: event-batch publication (including its dedup AOF barrier and reconciled commits), settings CAS, and S3 settings updates that append a settings event. Scripts never publish. A failed or unconfirmed write publishes nothing; a failed `PUBLISH` does not fail the committed write (`notify_failed`). |
 | `P:{v:<id>}:ch:lock` | Compact hint `{"i": <ino>, "g": <generation>}` (`g` omitted when a full release leaves no record) | Published by the **client** after `WAITAOF` confirms a grant (`Acquired`), a renewal (`Renewed`), or a release (`Released`), using the new lease generation. Blocked, not-held, lost (fenced), and refused outcomes publish nothing; expired-lock pruning publishes nothing. A failed `PUBLISH` is not reported (the poll fallback covers it). |
 
 ---
@@ -519,7 +519,7 @@ benchmark and verify this exact 19-key script.)*
 6. If `payload_upload_watermark` is present and `new > old_wm`:
    `HSET watermarks <ns> <new>`.
 7. Return `{status = "ok", deduplicated = false, first_version = first_bv, last_version = last_bv, notify_failed = false}`.
-   The script does not publish. The client publishes `{"v": head_version}` on
+   The script does not publish. The client publishes `{"v": last_batch_version}` on
    `ch:meta` after its `WAITAOF` confirms this batch, and reports a failed
    `PUBLISH` as `notify_failed`; the reply slot is always `false` (§5.2).
 

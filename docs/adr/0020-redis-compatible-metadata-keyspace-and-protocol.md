@@ -182,7 +182,7 @@ avoiding `EVALSHA` `NOSCRIPT` churn after restarts; SFS-1040 `R1.7d`):
   are strictly ephemeral hints. Scripts never publish. The client issues
   `PUBLISH` only after `WAITAOF 1 0` confirms the write is durable (or after
   the dedup AOF barrier), so a failed durable write wakes no peer. Payloads
-  are `{"v":<head_version>}` on `ch:meta` and `{"i":<ino>,"g":<generation>}`
+  are `{"v":<version>}` (the confirmed write's last version) on `ch:meta` and `{"i":<ino>,"g":<generation>}`
   on `ch:lock`. A failed `PUBLISH` is reported (`notify_failed`) without
   failing the committed write (`R1.5e-notify-acl`), and every subscriber
   reconnect triggers a mandatory replay poll (`R7.3`).
