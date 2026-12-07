@@ -52,6 +52,7 @@ http = "1"
 
 # Metadata
 redb = "5.0"
+base64 = "0.22"
 
 # Pattern matching
 globset = "0.4"

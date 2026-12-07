@@ -10,15 +10,20 @@
 #![warn(missing_docs)]
 
 use std::collections::BTreeMap;
+use std::fmt;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use redis::Value;
+use zeroize::Zeroizing;
 
 use crate::engine::MetaError;
 use crate::redis_transport::DurableWriteOutcome;
-use crate::schema::{FormatInfo, Ino};
+use crate::schema::{ENCRYPTION_KEY_LENGTH, EncryptionAlgorithm, FormatInfo, Ino};
 use crate::shared_metadata::error::{
     RedactedBackendMessage, SharedMetadataError, SharedMetadataResult,
 };
+use crate::shared_metadata::lifecycle::crypto::{ACTIVE_CRYPTO_KEY_STATE, VolumeCryptoKeyRecord};
 use crate::shared_metadata::lifecycle::volume_settings::{
     VolumeSettingsCasEvaluation, VolumeSettingsChange, apply_shared_s3_settings_patch,
     evaluate_volume_settings_cas,
@@ -44,6 +49,7 @@ const OP_CAS: &str = "compare_and_set_volume_settings";
 const OP_S3: &str = "update_shared_s3_settings";
 const OP_LIST_AUTHORITY: &str = "list_retained_authority";
 const OP_READ_RECEIPTS: &str = "read_retained_authority_receipts";
+const OP_READ_CRYPTO: &str = "read_active_crypto_key";
 
 /// Every field of a hash, keyed by raw field name, in deterministic order.
 pub(crate) type HashFields = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -604,6 +610,144 @@ pub async fn read_retained_authority_receipts(
         entries.push(decode_authority_record(*receipt, &bytes, OP_READ_RECEIPTS)?);
     }
     Ok(entries)
+}
+
+/// Canonical JSON stored in `crypto:keys` for one active key record.
+#[derive(serde::Serialize)]
+struct StoredCryptoKey<'a> {
+    algorithm: &'a str,
+    key_material_b64: String,
+    state: &'a str,
+}
+
+/// Owned form of [`StoredCryptoKey`] read back from `crypto:keys`.
+#[derive(serde::Deserialize)]
+struct StoredCryptoKeyOwned {
+    algorithm: String,
+    // Wrapped as soon as it is parsed, so a later field error still scrubs it.
+    #[serde(deserialize_with = "zeroizing_string")]
+    key_material_b64: Zeroizing<String>,
+    state: String,
+}
+
+fn zeroizing_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Zeroizing<String>, D::Error> {
+    <String as serde::Deserialize>::deserialize(deserializer).map(Zeroizing::new)
+}
+
+/// Encodes an active key record as the canonical `crypto:keys` JSON value.
+///
+/// # Errors
+///
+/// Returns the serializer error; the message never contains key material.
+pub fn encode_crypto_key_json(
+    record: &VolumeCryptoKeyRecord<'_>,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&StoredCryptoKey {
+        algorithm: record.algorithm,
+        key_material_b64: STANDARD.encode(record.key_material),
+        state: record.state,
+    })
+}
+
+/// Active volume crypto key read back from `crypto:keys`.
+///
+/// [`fmt::Debug`] redacts `key_material`, so key bytes never reach logs or errors.
+pub struct ActiveVolumeCryptoKey {
+    /// Active key identifier from `meta.active_crypto_key_id`.
+    pub key_id: u32,
+    /// Cipher algorithm identifier (for example `xchacha20poly1305-v1`).
+    pub algorithm: String,
+    /// Raw volume master key bytes, zeroized on drop.
+    pub key_material: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for ActiveVolumeCryptoKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveVolumeCryptoKey")
+            .field("key_id", &self.key_id)
+            .field("algorithm", &self.algorithm)
+            .field("key_material", &"<redacted>")
+            .finish()
+    }
+}
+
+async fn read_field(
+    transport: &dyn RedisCommandTransport,
+    key: &str,
+    field: &str,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<Option<Vec<u8>>> {
+    let mut cmd = redis::cmd("HGET");
+    cmd.arg(key).arg(field);
+    Ok(bytes_of(
+        &query(transport, &cmd, OP_READ_CRYPTO, ctx).await?,
+    ))
+}
+
+/// Reads the active volume crypto key: `meta.active_crypto_key_id` selects the
+/// `crypto:keys` record, which must be `state == "active"`.
+///
+/// # Errors
+///
+/// - [`SharedMetadataError::Integrity`] when the active key ID, the record, or its
+///   encoding is missing or malformed, or the record is not active. Messages never
+///   include key bytes.
+/// - Transport errors mapped through [`map_transport_error`].
+pub async fn read_active_crypto_key(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<ActiveVolumeCryptoKey> {
+    let id_raw = read_field(transport, &keys.meta, "active_crypto_key_id", ctx)
+        .await?
+        .ok_or_else(|| integrity(OP_READ_CRYPTO, "active crypto key id is missing"))?;
+    let key_id = std::str::from_utf8(&id_raw)
+        .ok()
+        .and_then(|text| text.parse::<u32>().ok().filter(|id| id.to_string() == text))
+        .ok_or_else(|| integrity(OP_READ_CRYPTO, "active crypto key id is malformed"))?;
+
+    let record_raw = read_field(transport, &keys.crypto_keys, &key_id.to_string(), ctx)
+        .await?
+        .map(Zeroizing::new)
+        .ok_or_else(|| integrity(OP_READ_CRYPTO, "active crypto key record is missing"))?;
+    let StoredCryptoKeyOwned {
+        algorithm,
+        key_material_b64,
+        state,
+    } = serde_json::from_slice(&record_raw)
+        .map_err(|_| integrity(OP_READ_CRYPTO, "active crypto key record is malformed"))?;
+    if state != ACTIVE_CRYPTO_KEY_STATE {
+        return Err(integrity(
+            OP_READ_CRYPTO,
+            "active crypto key record is not active",
+        ));
+    }
+    if algorithm != EncryptionAlgorithm::XChaCha20Poly1305V1.as_str() {
+        return Err(integrity(
+            OP_READ_CRYPTO,
+            "active crypto key algorithm is unsupported",
+        ));
+    }
+    // Decode into a pre-sized zeroizing buffer, so a failed decode is scrubbed too.
+    let mut key_material = Zeroizing::new(Vec::with_capacity(base64::decoded_len_estimate(
+        key_material_b64.len(),
+    )));
+    STANDARD
+        .decode_vec(key_material_b64.as_bytes(), &mut key_material)
+        .map_err(|_| integrity(OP_READ_CRYPTO, "active crypto key material is malformed"))?;
+    if key_material.len() != ENCRYPTION_KEY_LENGTH {
+        return Err(integrity(
+            OP_READ_CRYPTO,
+            "active crypto key material has the wrong length",
+        ));
+    }
+    Ok(ActiveVolumeCryptoKey {
+        key_id,
+        algorithm,
+        key_material,
+    })
 }
 
 #[cfg(test)]
@@ -1191,6 +1335,91 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, SharedMetadataError::Integrity { .. }));
         assert!(!format!("{error:?}").contains("file.txt"));
+    }
+
+    fn bytes(text: &str) -> Value {
+        Value::BulkString(text.as_bytes().to_vec())
+    }
+
+    /// Canonical `crypto:keys` JSON for a 32-byte key, with `state` overridden.
+    fn active_key_json(state: &str) -> String {
+        let encryption = crate::schema::EncryptionConfig::new([0xAB; 32]);
+        let record = VolumeCryptoKeyRecord::from_encryption(&encryption);
+        encode_crypto_key_json(&record)
+            .expect("encodes")
+            .replace("\"state\":\"active\"", &format!("\"state\":\"{state}\""))
+    }
+
+    #[tokio::test]
+    async fn read_active_crypto_key_follows_meta_pointer_and_redacts_debug() {
+        let keys = VolumeKeys::new(&RedisKeyPrefix::default_v1(), 7).expect("keys");
+        let transport =
+            RecordingTransport::new(vec![bytes("1"), bytes(&active_key_json("active"))]);
+        let key = read_active_crypto_key(&transport, &keys, &ctx())
+            .await
+            .expect("active key reads");
+        assert_eq!(key.key_id, 1);
+        assert_eq!(key.algorithm, "xchacha20poly1305-v1");
+        assert_eq!(key.key_material.as_slice(), &[0xAB; 32][..]);
+        let rendered = format!("{key:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("171"), "key bytes leaked: {rendered}");
+        let commands = transport.commands();
+        assert_eq!(
+            commands[0],
+            ["HGET", keys.meta.as_str(), "active_crypto_key_id"]
+        );
+        assert_eq!(commands[1], ["HGET", keys.crypto_keys.as_str(), "1"]);
+    }
+
+    #[tokio::test]
+    async fn read_active_crypto_key_refuses_inactive_missing_or_malformed_records() {
+        let keys = VolumeKeys::new(&RedisKeyPrefix::default_v1(), 7).expect("keys");
+        let cases = [
+            RecordingTransport::new(vec![bytes("1"), bytes(&active_key_json("pending"))]),
+            RecordingTransport::new(vec![Value::Nil]),
+            RecordingTransport::new(vec![bytes("2"), Value::Nil]),
+            RecordingTransport::new(vec![
+                bytes("1"),
+                bytes(r#"{"algorithm":"x","key_material_b64":"!!!","state":"active"}"#),
+            ]),
+        ];
+        for transport in &cases {
+            let err = read_active_crypto_key(transport, &keys, &ctx())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SharedMetadataError::Integrity { .. }),
+                "expected integrity, got {err:?}"
+            );
+            assert!(!format!("{err:?}").contains("!!!"));
+        }
+    }
+
+    #[tokio::test]
+    async fn read_active_crypto_key_rejects_unexpected_algorithm_or_key_length() {
+        let keys = VolumeKeys::new(&RedisKeyPrefix::default_v1(), 7).expect("keys");
+        let wrong_algorithm = format!(
+            r#"{{"algorithm":"aes-gcm-v9","key_material_b64":"{}","state":"active"}}"#,
+            STANDARD.encode([0xAB; 32])
+        );
+        let short_key = format!(
+            r#"{{"algorithm":"xchacha20poly1305-v1","key_material_b64":"{}","state":"active"}}"#,
+            STANDARD.encode([0xAB; 31])
+        );
+        for record in [wrong_algorithm, short_key] {
+            let transport = RecordingTransport::new(vec![bytes("1"), bytes(&record)]);
+            let err = read_active_crypto_key(&transport, &keys, &ctx())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SharedMetadataError::Integrity { .. }),
+                "expected integrity, got {err:?}"
+            );
+            let rendered = format!("{err:?}");
+            assert!(!rendered.contains(&STANDARD.encode([0xAB; 32])));
+            assert!(!rendered.contains(&STANDARD.encode([0xAB; 31])));
+        }
     }
 
     #[tokio::test]

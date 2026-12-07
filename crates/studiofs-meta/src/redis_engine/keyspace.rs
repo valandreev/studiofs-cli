@@ -185,7 +185,7 @@ pub struct VolumeKeys {
     pub client_ack: String,
     /// `receipts`, the publication idempotency receipts.
     pub receipts: String,
-    /// `receipts:ver`, the receipt pruning index.
+    /// `receipts:ver`, the receipt index by last batch (no pruner; see the protocol doc).
     pub receipts_ver: String,
     /// `trash:auth`, the trash entry authority records.
     pub trash_auth: String,
@@ -252,6 +252,9 @@ pub struct VolumeKeys {
     pub gc_lock: String,
     /// `gc:uploads`, the payload upload ledger.
     pub gc_uploads: String,
+    /// `gc:uploads:open`, the reconcile candidate index of uploading and
+    /// retry_wait objects, keyed by zero-padded object id (SFS-1047 WU3).
+    pub gc_uploads_open: String,
     /// `gc:uploads:lease_exp`, the live object reconcile lease expiry index for
     /// `delete_pending` objects (maintained by SFS-1047 writers).
     pub gc_uploads_lease_exp: String,
@@ -341,6 +344,7 @@ impl VolumeKeys {
             snap_policy_slots: key("snap:policy:slots"),
             gc_lock: key("gc:lock"),
             gc_uploads: key("gc:uploads"),
+            gc_uploads_open: key("gc:uploads:open"),
             gc_uploads_lease_exp: key("gc:uploads:lease_exp"),
             gc_cand: key("gc:cand"),
             gc_fences: key("gc:fences"),
@@ -472,7 +476,13 @@ impl VolumeKeys {
         ]
     }
 
-    /// `KEYS` for pruning the event log below the checkpoint floor.
+    /// `KEYS` for `sfs_seed_trash_authority` (SFS-1047 WU2).
+    #[must_use]
+    pub fn seed_trash_authority_keys(&self) -> [&str; 2] {
+        [self.meta.as_str(), self.trash_auth.as_str()]
+    }
+
+    /// `KEYS` for `sfs_prune_event_log`.
     #[must_use]
     pub fn prune_event_log_keys(&self) -> [&str; 7] {
         [
@@ -496,6 +506,173 @@ impl VolumeKeys {
     #[must_use]
     pub fn janitor_lock_keys(&self) -> [&str; 2] {
         [self.meta.as_str(), self.gc_lock.as_str()]
+    }
+
+    /// `KEYS` for `sfs_frag_upload_begin` (SFS-1047 WU3), in script order.
+    #[must_use]
+    pub fn frag_upload_begin_keys(&self) -> [&str; 5] {
+        [
+            self.meta.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_frags.as_str(),
+            self.gc_uploads_open.as_str(),
+            self.watermarks.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_frag_upload_confirm`.
+    #[must_use]
+    pub fn frag_upload_confirm_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_frags.as_str(),
+            self.gc_uploads_open.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_frag_reconcile_claim`.
+    #[must_use]
+    pub fn frag_reconcile_claim_keys(&self) -> [&str; 5] {
+        [
+            self.meta.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_frags.as_str(),
+            self.gc_uploads_open.as_str(),
+            self.gc_reconcile_cur.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_frag_reconcile_finish`.
+    #[must_use]
+    pub fn frag_reconcile_finish_keys(&self) -> [&str; 5] {
+        [
+            self.meta.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_frags.as_str(),
+            self.gc_uploads_open.as_str(),
+            self.gc_cand.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_claim_uploaded_object_deletion`: the maintenance fence,
+    /// the object record and lease index, the pin inputs, and the candidate queue.
+    #[must_use]
+    pub fn claim_uploaded_object_deletion_keys(&self) -> [&str; 9] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_uploads_lease_exp.as_str(),
+            self.snap_cuts.as_str(),
+            self.snap_refcnt.as_str(),
+            self.snap_reach_open.as_str(),
+            self.snap_reach_hist.as_str(),
+            self.gc_cand.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_janitor_protection` (read-only eligibility inputs).
+    #[must_use]
+    pub fn janitor_protection_keys(&self) -> [&str; 7] {
+        [
+            self.meta.as_str(),
+            self.gc_uploads.as_str(),
+            self.snap_refcnt.as_str(),
+            self.snap_cuts.as_str(),
+            self.snap_reach_open.as_str(),
+            self.snap_reach_hist.as_str(),
+            self.gc_cand.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_gc_candidate_page` (read-only).
+    #[must_use]
+    pub fn gc_candidate_page_keys(&self) -> [&str; 2] {
+        [self.meta.as_str(), self.gc_cand.as_str()]
+    }
+
+    /// `KEYS` for `sfs_claim_object_deletions`: the maintenance fence, the Janitor
+    /// lock, the object record and lease index, the candidate queue, and the pins.
+    #[must_use]
+    pub fn claim_object_deletions_keys(&self) -> [&str; 10] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.gc_lock.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_uploads_lease_exp.as_str(),
+            self.gc_cand.as_str(),
+            self.snap_refcnt.as_str(),
+            self.snap_cuts.as_str(),
+            self.snap_reach_open.as_str(),
+            self.snap_reach_hist.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_settle_object_deletions`.
+    #[must_use]
+    pub fn settle_object_deletions_keys(&self) -> [&str; 5] {
+        [
+            self.meta.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_uploads_lease_exp.as_str(),
+            self.gc_cand.as_str(),
+            self.gc_fences.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_prune_deletion_fences`.
+    #[must_use]
+    pub fn prune_deletion_fences_keys(&self) -> [&str; 8] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.gc_lock.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_frags.as_str(),
+            self.gc_fences.as_str(),
+            self.watermarks.as_str(),
+            self.snap_reach_hist.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_retire_abandoned_uploads`.
+    #[must_use]
+    pub fn retire_abandoned_uploads_keys(&self) -> [&str; 10] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.gc_lock.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_uploads_open.as_str(),
+            self.gc_cand.as_str(),
+            self.snap_refcnt.as_str(),
+            self.snap_cuts.as_str(),
+            self.snap_reach_open.as_str(),
+            self.snap_reach_hist.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_save_sweep_checkpoint`.
+    #[must_use]
+    pub fn save_sweep_checkpoint_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.gc_lock.as_str(),
+            self.gc_sweep.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_finish_uploaded_object_deletion`.
+    #[must_use]
+    pub fn finish_uploaded_object_deletion_keys(&self) -> [&str; 3] {
+        [
+            self.meta.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_uploads_lease_exp.as_str(),
+        ]
     }
 
     /// `KEYS` for `sfs_maintenance_activity`: the Janitor lease and both expiry indexes.
@@ -641,13 +818,259 @@ impl VolumeKeys {
         format!("{base}chk:blob:{generation}:{index}")
     }
 
-    /// `KEYS` for fenced 2-phase volume initialization (`stage`, `activate`, `abort`).
+    /// Dynamic `snap:proofs:<snapshot_id>` hash of one snapshot's verified payload
+    /// proofs, in the same `{v:<vol_id>}` hash slot. Reclaimed by snapshot cleanup
+    /// (SFS-1047 WU6) or volume destroy through the `snap:cat` index, never `KEYS`.
+    #[must_use]
+    pub fn snapshot_proofs_key(&self, snapshot_id: &str) -> String {
+        let base = self
+            .snap_cat
+            .strip_suffix("snap:cat")
+            .unwrap_or(self.snap_cat.as_str());
+        format!("{base}snap:proofs:{snapshot_id}")
+    }
+
+    /// `KEYS` for `sfs_snap_capture_cut` (9 keys).
+    #[must_use]
+    pub fn snapshot_capture_keys(&self) -> [&str; 9] {
+        [
+            self.meta.as_str(),
+            self.chk_index.as_str(),
+            self.chk_readers.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_cuts.as_str(),
+            self.snap_src.as_str(),
+            self.snap_src_floor.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_jobs_q.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_snap_job_claim` (4 keys: meta, catalog, jobs, queue).
+    #[must_use]
+    pub fn snapshot_claim_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_jobs_q.as_str(),
+        ]
+    }
+
+    /// `KEYS` for the job lease functions renew, release, and retry-wait (3 keys).
+    #[must_use]
+    pub fn snapshot_lease_keys(&self) -> [&str; 3] {
+        [
+            self.meta.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_jobs_q.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_snap_job_fail` (4 keys).
+    #[must_use]
+    pub fn snapshot_fail_keys(&self) -> [&str; 4] {
+        self.snapshot_claim_keys()
+    }
+
+    /// `KEYS` for `sfs_snap_delete` (6 keys: meta, catalog, jobs, jobs queue, cleanup queue, proto).
+    #[must_use]
+    pub fn snapshot_delete_keys(&self) -> [&str; 6] {
+        [
+            self.meta.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_jobs_q.as_str(),
+            self.snap_cleanup_q.as_str(),
+            self.proto.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_snap_job_publish_ready` (8 keys: adds the policy hash and cleanup queue).
+    #[must_use]
+    pub fn snapshot_publish_keys(&self) -> [&str; 8] {
+        [
+            self.meta.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_jobs_q.as_str(),
+            self.snap_art.as_str(),
+            self.snap_art_att.as_str(),
+            self.snap_policy.as_str(),
+            self.snap_cleanup_q.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_snap_cleanup_claim` (10 keys).
+    #[must_use]
+    pub fn snapshot_cleanup_claim_keys(&self) -> [&str; 10] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.snap_cleanup.as_str(),
+            self.snap_cleanup_q.as_str(),
+            self.snap_cleanup_lease_exp.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_jobs_q.as_str(),
+            self.snap_mounts.as_str(),
+            self.snap_mounts_exp.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_snap_cleanup_renew` (4 keys).
+    #[must_use]
+    pub fn snapshot_cleanup_renew_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.snap_cleanup.as_str(),
+            self.snap_cleanup_lease_exp.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_snap_cleanup_release` (2 keys).
+    #[must_use]
+    pub fn snapshot_cleanup_release_keys(&self) -> [&str; 2] {
+        [
+            self.snap_cleanup.as_str(),
+            self.snap_cleanup_lease_exp.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_snap_cleanup_finalize` (16 keys). The per-snapshot proof hash is
+    /// dynamic and comes last; it is reclaimed with `UNLINK`, never by a scan.
+    #[must_use]
+    pub fn snapshot_cleanup_finalize_keys(&self, snapshot_id: &str) -> Vec<String> {
+        let mut keys: Vec<String> = [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.snap_cleanup.as_str(),
+            self.snap_cleanup_q.as_str(),
+            self.snap_cleanup_lease_exp.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_mounts.as_str(),
+            self.snap_mounts_exp.as_str(),
+            self.snap_cuts.as_str(),
+            self.snap_src.as_str(),
+            self.snap_src_floor.as_str(),
+            self.snap_art.as_str(),
+            self.snap_art_att.as_str(),
+            self.chk_readers.as_str(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        keys.push(self.snapshot_proofs_key(snapshot_id));
+        keys
+    }
+
+    /// `KEYS` for `sfs_snap_mount_acquire` (4 keys).
+    #[must_use]
+    pub fn snapshot_mount_acquire_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_mounts.as_str(),
+            self.snap_mounts_exp.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_snap_mount_renew` (5 keys, including the cleanup lease).
+    #[must_use]
+    pub fn snapshot_mount_renew_keys(&self) -> [&str; 5] {
+        [
+            self.meta.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_mounts.as_str(),
+            self.snap_mounts_exp.as_str(),
+            self.snap_cleanup.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_snap_mount_active` (2 keys).
+    #[must_use]
+    pub fn snapshot_mount_keys(&self) -> [&str; 2] {
+        [self.snap_mounts.as_str(), self.snap_mounts_exp.as_str()]
+    }
+
+    /// `KEYS` for `sfs_snap_mount_release` (4 keys: mounts, mounts index, cleanup queue, catalog).
+    #[must_use]
+    pub fn snapshot_mount_release_keys(&self) -> [&str; 4] {
+        [
+            self.snap_mounts.as_str(),
+            self.snap_mounts_exp.as_str(),
+            self.snap_cleanup_q.as_str(),
+            self.snap_cat.as_str(),
+        ]
+    }
+
+    /// `KEYS` for the policy set, load, cancel and evaluator-lease scripts (2 keys).
+    #[must_use]
+    pub fn snapshot_policy_keys(&self) -> [&str; 2] {
+        [self.meta.as_str(), self.snap_policy.as_str()]
+    }
+
+    /// `KEYS` for `sfs_snap_policy_evaluate` (11 keys: capture keys, then policy and slots).
+    #[must_use]
+    pub fn snapshot_policy_evaluate_keys(&self) -> [&str; 11] {
+        [
+            self.meta.as_str(),
+            self.chk_index.as_str(),
+            self.chk_readers.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_cuts.as_str(),
+            self.snap_src.as_str(),
+            self.snap_src_floor.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_jobs_q.as_str(),
+            self.snap_policy.as_str(),
+            self.snap_policy_slots.as_str(),
+        ]
+    }
+
+    /// `KEYS` for the read-only catalog functions (4 keys: meta, catalog, jobs, artifacts).
+    #[must_use]
+    pub fn snapshot_read_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_art.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_put_snapshot_proofs` (4 keys, with the dynamic proof hash last).
+    #[must_use]
+    pub fn snapshot_put_proofs_keys(&self, snapshot_id: &str) -> [String; 4] {
+        [
+            self.meta.clone(),
+            self.snap_cat.clone(),
+            self.snap_jobs.clone(),
+            self.snapshot_proofs_key(snapshot_id),
+        ]
+    }
+
+    /// `KEYS` for fenced 2-phase volume initialization (`stage`, `abort`).
     #[must_use]
     pub fn volume_init_keys(&self) -> [&str; 3] {
         [
             self.meta.as_str(),
             self.format_info.as_str(),
             self.settings.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_activate_volume`: the init keys plus `crypto:keys`, so the
+    /// active key record commits with `meta` in one script.
+    #[must_use]
+    pub fn volume_activate_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.format_info.as_str(),
+            self.settings.as_str(),
+            self.crypto_keys.as_str(),
         ]
     }
 
@@ -705,6 +1128,7 @@ impl VolumeKeys {
             self.snap_policy_slots.as_str(),
             self.gc_lock.as_str(),
             self.gc_uploads.as_str(),
+            self.gc_uploads_open.as_str(),
             self.gc_uploads_lease_exp.as_str(),
             self.gc_cand.as_str(),
             self.gc_fences.as_str(),
@@ -1080,7 +1504,7 @@ mod tests {
     fn operation_keys_are_subset_of_teardown_list_and_hash_tagged() {
         let keys = VolumeKeys::new(&prefix(), 42).unwrap();
         let all = keys.all_volume_keys();
-        assert_eq!(all.len(), 57);
+        assert_eq!(all.len(), 58);
         let mut unique = all.clone();
         unique.sort_unstable();
         unique.dedup();
@@ -1105,6 +1529,26 @@ mod tests {
             .chain(keys.maintenance_activity_keys())
         {
             assert!(all.contains(&key), "{key} must be torn down");
+        }
+    }
+
+    #[test]
+    fn snapshot_proof_and_capture_keys_share_the_volume_hash_tag() {
+        let keys = VolumeKeys::new(&prefix(), 42).unwrap();
+        let all = keys.all_volume_keys();
+        let proof = keys.snapshot_proofs_key("snap-1");
+        assert!(proof.ends_with("{v:42}:snap:proofs:snap-1"), "{proof}");
+        assert_eq!(proof.matches('{').count(), 1);
+        for key in keys
+            .snapshot_claim_keys()
+            .into_iter()
+            .chain(keys.snapshot_publish_keys())
+            .chain(keys.snapshot_read_keys())
+        {
+            assert!(all.contains(&key), "{key} must be torn down");
+        }
+        for key in keys.snapshot_put_proofs_keys("snap-1") {
+            assert!(key.contains("{v:42}"), "{key} must use the volume hash tag");
         }
     }
 

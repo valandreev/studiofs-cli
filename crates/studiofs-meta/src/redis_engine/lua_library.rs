@@ -6,6 +6,8 @@
 //! 3 and 4. Every ARGV layout here mirrors the positional cursor of
 //! `lua/studiofs_meta_v1.lua`; change both together.
 
+use std::fmt;
+
 use redis::{Cmd, Value};
 
 use super::keyspace::sha256_hex_16;
@@ -106,6 +108,36 @@ pub const FN_RENEW_FILE_LOCK: &str = "sfs_renew_file_lock";
 pub const FN_RELEASE_FILE_LOCK: &str = "sfs_release_file_lock";
 /// `FCALL` name of the bounded expired file-lock pruner (SFS-1045).
 pub const FN_PRUNE_EXPIRED_LOCKS: &str = "sfs_prune_expired_locks";
+/// `FCALL` name of upload-fragment registration, with the watermark fence (SFS-1047 WU3).
+pub const FN_FRAG_UPLOAD_BEGIN: &str = "sfs_frag_upload_begin";
+/// `FCALL` name of upload-fragment proof confirmation (SFS-1047 WU3).
+pub const FN_FRAG_UPLOAD_CONFIRM: &str = "sfs_frag_upload_confirm";
+/// `FCALL` name of the bounded reconcile claim over uploading objects (SFS-1047 WU3).
+pub const FN_FRAG_RECONCILE_CLAIM: &str = "sfs_frag_reconcile_claim";
+/// `FCALL` name of one fenced reconcile finish (SFS-1047 WU3).
+pub const FN_FRAG_RECONCILE_FINISH: &str = "sfs_frag_reconcile_finish";
+/// `FCALL` name of the fenced object deletion claim (SFS-1047 WU3).
+pub const FN_CLAIM_UPLOADED_OBJECT_DELETION: &str = "sfs_claim_uploaded_object_deletion";
+/// `FCALL` name of the fenced object deletion settlement (SFS-1047 WU3).
+pub const FN_FINISH_UPLOADED_OBJECT_DELETION: &str = "sfs_finish_uploaded_object_deletion";
+
+/// Seeds `trash:auth` for a loaded volume (SFS-1047 WU2, 2 keys).
+pub const FN_SEED_TRASH_AUTHORITY: &str = "sfs_seed_trash_authority";
+
+/// Read-only Janitor eligibility flags per object (SFS-1047 WU4).
+pub const FN_JANITOR_PROTECTION: &str = "sfs_janitor_protection";
+/// Read-only bounded page of GC candidates (SFS-1047 WU4).
+pub const FN_GC_CANDIDATE_PAGE: &str = "sfs_gc_candidate_page";
+/// Batch fenced Janitor deletion claims (SFS-1047 WU4).
+pub const FN_CLAIM_OBJECT_DELETIONS: &str = "sfs_claim_object_deletions";
+/// Batch deletion settlement under per-object fences (SFS-1047 WU4).
+pub const FN_SETTLE_OBJECT_DELETIONS: &str = "sfs_settle_object_deletions";
+/// Bounded fence pruning under the Janitor lock (SFS-1047 WU4).
+pub const FN_PRUNE_DELETION_FENCES: &str = "sfs_prune_deletion_fences";
+/// Abandoned-upload retirement, dry-run capable (SFS-1047 WU4).
+pub const FN_RETIRE_ABANDONED_UPLOADS: &str = "sfs_retire_abandoned_uploads";
+/// Fenced Janitor sweep checkpoint save (SFS-1047 WU4).
+pub const FN_SAVE_SWEEP_CHECKPOINT: &str = "sfs_save_sweep_checkpoint";
 
 /// Payload object ids pack `namespace << 39 | counter`.
 const PAYLOAD_COUNTER_BITS: u32 = 39;
@@ -130,6 +162,7 @@ const OP_STAGE_VOL_INIT: &str = "stage_volume_init";
 const OP_ACTIVATE_VOL: &str = "activate_volume";
 const OP_ABORT_VOL_INIT: &str = "abort_volume_init";
 const OP_COMMIT_LAYOUT: &str = "commit_layout";
+const OP_SEED_TRASH: &str = "seed_retained_authority";
 
 /// Returns the SHA-256 checksum (16 hex characters) of the embedded source.
 ///
@@ -555,8 +588,8 @@ pub struct LuaStageVolumeInit {
     pub settings_json: Vec<u8>,
 }
 
-/// Request for `sfs_activate_volume` (3 `{v:<id>}` KEYS).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Request for `sfs_activate_volume` (4 `{v:<id>}` KEYS).
+#[derive(Clone, PartialEq, Eq)]
 pub struct LuaActivateVolume {
     /// Unique per-attempt nonce that must match `settings.init_token`.
     pub init_token: String,
@@ -572,6 +605,34 @@ pub struct LuaActivateVolume {
     pub write_requirement: u16,
     /// Server-clock creation timestamp returned by `sfs_stage_volume_init`.
     pub created_at_ms: i64,
+    /// Whether transparent encryption is enabled (`meta.encryption_enabled`).
+    pub encryption_enabled: bool,
+    /// Persisted encryption envelope format version.
+    pub encryption_format_version: u16,
+    /// Active key ID (`meta.active_crypto_key_id` and the `crypto:keys` field).
+    pub active_crypto_key_id: u32,
+    /// Canonical JSON of the active key record stored in `crypto:keys`.
+    ///
+    /// Contains key material, so the `Debug` implementation redacts it.
+    pub crypto_key_json: String,
+}
+
+impl fmt::Debug for LuaActivateVolume {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LuaActivateVolume")
+            .field("init_token", &"<redacted>")
+            .field("volume_id", &self.volume_id)
+            .field("name", &self.name)
+            .field("uuid", &self.uuid)
+            .field("metadata_format_version", &self.metadata_format_version)
+            .field("write_requirement", &self.write_requirement)
+            .field("created_at_ms", &self.created_at_ms)
+            .field("encryption_enabled", &self.encryption_enabled)
+            .field("encryption_format_version", &self.encryption_format_version)
+            .field("active_crypto_key_id", &self.active_crypto_key_id)
+            .field("crypto_key_json", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Request for `sfs_abort_volume_init` (3 `{v:<id>}` KEYS).
@@ -674,25 +735,28 @@ pub(super) fn push_fence(args: &mut ArgList, fence: &PublicationFence) {
         .number(fence.session_fencing_token);
 }
 
+/// Encodes one `upsert` trash record (eight arguments, as `parse_trash` reads them).
+fn encode_upsert(args: &mut ArgList, upsert: &LuaRetainedUpsert) {
+    args.text("upsert")
+        .number(upsert.receipt)
+        .number(upsert.inode)
+        .text(upsert.state.wire_name());
+    match &upsert.state {
+        LuaRetainedState::PurgeExpired { settings_revision } => {
+            args.number(settings_revision);
+        }
+        _ => {
+            args.text("");
+        }
+    }
+    args.text(upsert.state.revision_text())
+        .text(&upsert.base_hash)
+        .bytes(&upsert.record);
+}
+
 fn encode_trash(args: &mut ArgList, op: &LuaTrashOp) {
     match op {
-        LuaTrashOp::Upsert(upsert) => {
-            args.text("upsert")
-                .number(upsert.receipt)
-                .number(upsert.inode)
-                .text(upsert.state.wire_name());
-            match &upsert.state {
-                LuaRetainedState::PurgeExpired { settings_revision } => {
-                    args.number(settings_revision);
-                }
-                _ => {
-                    args.text("");
-                }
-            }
-            args.text(upsert.state.revision_text())
-                .text(&upsert.base_hash)
-                .bytes(&upsert.record);
-        }
+        LuaTrashOp::Upsert(upsert) => encode_upsert(args, upsert),
         LuaTrashOp::RejectXattrRemoval { ino } => {
             args.text("reject_xattr_removal")
                 .text("")
@@ -933,6 +997,17 @@ pub fn prune_event_log_cmd(keys: [&str; 7], request: &LuaPruneRequest) -> Cmd {
     fcall(FN_PRUNE_EVENT_LOG, &keys, args)
 }
 
+/// Builds `FCALL sfs_seed_trash_authority` (2 keys: `meta`, `trash:auth`).
+#[must_use]
+pub fn seed_trash_authority_cmd(keys: [&str; 2], upserts: &[LuaRetainedUpsert]) -> Cmd {
+    let mut args = ArgList::default();
+    args.number(upserts.len());
+    for upsert in upserts {
+        encode_upsert(&mut args, upsert);
+    }
+    fcall(FN_SEED_TRASH_AUTHORITY, &keys, args)
+}
+
 /// Builds `FCALL sfs_reserve_volume_identity` (4 `{global}` keys), recording
 /// `owner` (the attempt's init token) as the reservation owner.
 #[must_use]
@@ -974,9 +1049,9 @@ pub fn stage_volume_init_cmd(keys: [&str; 3], request: &LuaStageVolumeInit) -> C
     fcall(FN_STAGE_VOLUME_INIT, &keys, args)
 }
 
-/// Builds `FCALL sfs_activate_volume` (3 `{v:<id>}` keys).
+/// Builds `FCALL sfs_activate_volume` (4 `{v:<id>}` keys, including `crypto:keys`).
 #[must_use]
-pub fn activate_volume_cmd(keys: [&str; 3], request: &LuaActivateVolume) -> Cmd {
+pub fn activate_volume_cmd(keys: [&str; 4], request: &LuaActivateVolume) -> Cmd {
     let mut args = ArgList::default();
     args.text(&request.init_token)
         .number(request.volume_id)
@@ -984,7 +1059,11 @@ pub fn activate_volume_cmd(keys: [&str; 3], request: &LuaActivateVolume) -> Cmd 
         .text(&request.uuid)
         .number(request.metadata_format_version)
         .number(request.write_requirement)
-        .number(request.created_at_ms);
+        .number(request.created_at_ms)
+        .number(u8::from(request.encryption_enabled))
+        .number(request.encryption_format_version)
+        .number(request.active_crypto_key_id)
+        .text(&request.crypto_key_json);
     fcall(FN_ACTIVATE_VOLUME, &keys, args)
 }
 
@@ -1223,6 +1302,10 @@ fn mapped_refusal(
             },
         ),
         "VOLUME_UUID_MISMATCH" => malformed(operation, "volume uuid does not match"),
+        "VOLUME_CRYPTO_KEY_CONFLICT" => malformed(
+            operation,
+            "active crypto key record differs from the stored record",
+        ),
         "FORMAT_INFO_NOT_FOUND" => SharedMetadataError::NotFound {
             resource: "redis format info",
         },
@@ -1347,6 +1430,31 @@ fn mapped_refusal(
         },
         "NEED_COMPATIBLE_CHECKPOINT" => SharedMetadataError::NeedCompatibleCheckpoint {
             replay_floor: int(0)?,
+        },
+        // Upload ledger refusals (SFS-1047 WU3). Each writes nothing.
+        "UPLOAD_STATE_CONFLICT" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!(
+                "upload object {} is in state {}, which does not accept fragments",
+                text(0)?,
+                text(1)?
+            )),
+        },
+        "FRAGMENT_PROOF_MISMATCH" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!(
+                "upload object {} fragment {} differs from its recorded proof",
+                text(0)?,
+                text(1)?
+            )),
+        },
+        "FRAGMENT_PROOF_MISSING" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!(
+                "upload object {} fragment {} has no recorded proof",
+                text(0)?,
+                text(1)?
+            )),
         },
         _ => return None,
     })
@@ -1815,6 +1923,28 @@ pub fn decode_prune_reply(value: Value) -> Result<LuaPruneReply, SharedMetadataE
     }
 }
 
+/// Decodes the `ok <count>` reply of one retained-authority script.
+fn decode_count_reply(value: Value, operation: &'static str) -> Result<u64, SharedMetadataError> {
+    let (tag, fields) = split(value, operation)?;
+    match tag.as_str() {
+        "ok" => {
+            exact(&fields, 1, operation)?;
+            field_u64(&fields, 0, operation)
+        }
+        "err" => Err(refusal(operation, &fields)),
+        _ => Err(malformed(operation, "unknown reply tag")),
+    }
+}
+
+/// Decodes `sfs_seed_trash_authority`: the number of records newly written.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_seed_trash_reply(value: Value) -> Result<u64, SharedMetadataError> {
+    decode_count_reply(value, OP_SEED_TRASH)
+}
+
 #[cfg(test)]
 mod tests {
     use redis::Arg;
@@ -1928,6 +2058,7 @@ mod tests {
             FN_JANITOR_LOCK_VALIDATE,
             FN_JANITOR_LOCK_READ,
             FN_MAINTENANCE_ACTIVITY,
+            FN_SEED_TRASH_AUTHORITY,
         ] {
             assert!(
                 STUDIOFS_META_V1_SOURCE.contains(&format!("function_name = '{name}'")),

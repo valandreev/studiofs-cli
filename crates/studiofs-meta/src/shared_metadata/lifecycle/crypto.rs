@@ -55,9 +55,11 @@ impl<'a> VolumeCryptoKeyRecord<'a> {
 pub struct VolumeIdentityProvisioning<'a> {
     /// Block size in bytes (validated within signed 32-bit storage bounds).
     pub block_size: u32,
+    /// Whether transparent encryption is enabled (`EncryptionConfig::enabled`).
+    pub encryption_enabled: bool,
     /// Persisted encryption format version.
     pub encryption_format_version: u16,
-    /// Active key record when encryption is enabled.
+    /// Active key record; written even when encryption is disabled, as PostgreSQL does.
     pub active_key: VolumeCryptoKeyRecord<'a>,
 }
 
@@ -88,6 +90,7 @@ pub fn validate_volume_crypto_provisioning<'a>(
     let active_key = VolumeCryptoKeyRecord::from_encryption(encryption);
     Ok(VolumeIdentityProvisioning {
         block_size,
+        encryption_enabled: encryption.enabled,
         encryption_format_version: encryption.format_version,
         active_key,
     })

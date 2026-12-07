@@ -21,6 +21,7 @@ use crate::schema::FormatInfo;
 use crate::shared_metadata::error::{
     PublicationFenceReason, RedactedBackendMessage, SharedMetadataError, SharedMetadataResult,
 };
+use crate::shared_metadata::lifecycle::crypto::VolumeIdentityProvisioning;
 use crate::shared_metadata::types::{
     AllocatorNamespacePair, PayloadUploadWatermark, RemoteCallContext, SessionLease,
     SessionRegistrationRequest,
@@ -49,7 +50,8 @@ use super::lua_library::{
 };
 use super::publish::{AOF_CONFIRM_TTL, ensure_aof_barrier};
 use super::settings::{
-    bytes_of, execute_durable, execute_fcall, integrity, query, read_hash, storage,
+    bytes_of, encode_crypto_key_json, execute_durable, execute_fcall, integrity, query, read_hash,
+    storage,
 };
 use super::transport::{RedisCommandTransport, query_typed};
 
@@ -440,6 +442,7 @@ pub async fn initialize_volume(
     volume_id: i64,
     format_info: &FormatInfo,
     initial_settings: &VolumeSettings,
+    identity: &VolumeIdentityProvisioning<'_>,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<VolumeKeys> {
     let keys = VolumeKeys::new(prefix, volume_id)?;
@@ -455,6 +458,8 @@ pub async fn initialize_volume(
         .map_err(|_| storage(OP_INIT_VOLUME, "format info serialization failed"))?;
     let settings_json = serde_json::to_vec(initial_settings)
         .map_err(|_| storage(OP_INIT_VOLUME, "settings serialization failed"))?;
+    let crypto_key_json = encode_crypto_key_json(&identity.active_key)
+        .map_err(|_| storage(OP_INIT_VOLUME, "crypto key serialization failed"))?;
 
     // Atomically check and reserve (volume_id, name, uuid) in the {global} slot.
     // An unknown outcome is never resumed here: only the call that saw the
@@ -533,7 +538,7 @@ pub async fn initialize_volume(
     };
 
     let activate_cmd = activate_volume_cmd(
-        keys.volume_init_keys(),
+        keys.volume_activate_keys(),
         &LuaActivateVolume {
             init_token: init_token.clone(),
             volume_id,
@@ -542,6 +547,10 @@ pub async fn initialize_volume(
             metadata_format_version: SHARED_VOLUME_FORMAT.current,
             write_requirement: SHARED_WRITE_REQUIREMENT.current,
             created_at_ms: now_ms,
+            encryption_enabled: identity.encryption_enabled,
+            encryption_format_version: identity.encryption_format_version,
+            active_crypto_key_id: identity.active_key.key_id,
+            crypto_key_json,
         },
     );
     if let Err(error) = execute_fcall(transport, &activate_cmd, OP_INIT_VOLUME, ctx)
@@ -1094,7 +1103,8 @@ mod tests {
     use crate::redis_transport::{
         DurableWriteOutcome, RedisAdmission, RedisTransportError, RedisTransportResult,
     };
-    use crate::schema::FormatInfoDataStore;
+    use crate::schema::{EncryptionConfig, FormatInfoDataStore};
+    use crate::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
 
     /// Replays scripted replies in call order and records every command.
     struct RecordingTransport {
@@ -1540,6 +1550,7 @@ mod tests {
             7,
             &format_info(),
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -1571,6 +1582,7 @@ mod tests {
             7,
             &format_info(),
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -1596,6 +1608,7 @@ mod tests {
             7,
             &format_info(),
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -1623,6 +1636,7 @@ mod tests {
             7,
             &format_info(),
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -1662,6 +1676,7 @@ mod tests {
             7,
             &format_info(),
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -1695,6 +1710,7 @@ mod tests {
             7,
             &format_info(),
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -1716,6 +1732,7 @@ mod tests {
             7,
             &format_info(),
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -1865,6 +1882,7 @@ mod tests {
             7,
             &format_info(),
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -1892,12 +1910,145 @@ mod tests {
             7,
             &format_info(),
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
         .unwrap_err();
         assert!(matches!(err, SharedMetadataError::Storage { .. }));
         assert_eq!(refused.commands()[3][1], "sfs_release_volume_identity");
+    }
+
+    fn encryption_fixture() -> EncryptionConfig {
+        EncryptionConfig::new([0xAB; 32])
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_activation_commits_crypto_record_with_meta() {
+        use base64::Engine as _;
+        let encryption = encryption_fixture();
+        let identity = validate_volume_crypto_provisioning(4096, &encryption).expect("identity");
+        let transport = RecordingTransport::new(vec![
+            Value::Int(0),
+            Value::Array(vec![bulk("ok")]),
+            Value::Array(vec![bulk("ok"), Value::Int(1_700_000_000_000)]),
+            Value::Array(vec![bulk("ok")]),
+        ]);
+        initialize_volume(
+            &transport,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &identity,
+            &ctx(),
+        )
+        .await
+        .expect("volume initializes");
+
+        let activate = transport
+            .commands()
+            .into_iter()
+            .find(|args| args[1] == "sfs_activate_volume")
+            .expect("activation command");
+        // FCALL, function, numkeys, then the four KEYS, then the arguments.
+        assert_eq!(activate[2], "4");
+        assert_eq!(activate[6], "sfs:v1:{v:7}:crypto:keys");
+        assert_eq!(activate[14], "1", "encryption_enabled");
+        assert_eq!(activate[15], "1", "encryption_format_version");
+        assert_eq!(activate[16], "1", "active_crypto_key_id");
+        let json = &activate[17];
+        assert!(json.contains("\"state\":\"active\""));
+        assert!(json.contains("\"algorithm\":\"xchacha20poly1305-v1\""));
+        let material = base64::engine::general_purpose::STANDARD.encode([0xAB; 32]);
+        assert!(json.contains(&material), "record carries the key material");
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_takes_the_encryption_flag_from_the_config() {
+        // Disabled encryption still writes the active key record, as PostgreSQL does.
+        let mut encryption = encryption_fixture();
+        encryption.enabled = false;
+        let identity = validate_volume_crypto_provisioning(4096, &encryption).expect("identity");
+        let transport = RecordingTransport::new(vec![
+            Value::Int(0),
+            Value::Array(vec![bulk("ok")]),
+            Value::Array(vec![bulk("ok"), Value::Int(1_700_000_000_000)]),
+            Value::Array(vec![bulk("ok")]),
+        ]);
+        initialize_volume(
+            &transport,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &identity,
+            &ctx(),
+        )
+        .await
+        .expect("volume initializes");
+
+        let activate = transport
+            .commands()
+            .into_iter()
+            .find(|args| args[1] == "sfs_activate_volume")
+            .expect("activation command");
+        assert_eq!(activate[14], "0", "encryption_enabled follows the config");
+        assert_eq!(activate[16], "1", "active_crypto_key_id");
+        assert!(activate[17].contains("\"state\":\"active\""));
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_maps_conflicting_crypto_key_refusal_to_integrity() {
+        let encryption = encryption_fixture();
+        let identity = validate_volume_crypto_provisioning(4096, &encryption).expect("identity");
+        let transport = RecordingTransport::new(vec![
+            Value::Int(0),
+            Value::Array(vec![bulk("ok")]),
+            Value::Array(vec![bulk("ok"), Value::Int(1_700_000_000_000)]),
+            Value::Array(vec![
+                bulk("err"),
+                bulk("VOLUME_CRYPTO_KEY_CONFLICT"),
+                bulk("1"),
+            ]),
+            Value::Array(vec![bulk("aborted")]),
+            Value::Array(vec![bulk("ok")]),
+        ]);
+        let err = initialize_volume(
+            &transport,
+            &RedisKeyPrefix::default_v1(),
+            7,
+            &format_info(),
+            &VolumeSettings::default(),
+            &identity,
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, SharedMetadataError::Integrity { .. }),
+            "a conflicting key record is an integrity failure, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn activate_request_debug_redacts_key_material() {
+        let request = LuaActivateVolume {
+            init_token: "token".to_owned(),
+            volume_id: 7,
+            name: "vol".to_owned(),
+            uuid: "uuid-1".to_owned(),
+            metadata_format_version: 7,
+            write_requirement: 1,
+            created_at_ms: 1,
+            encryption_enabled: true,
+            encryption_format_version: 1,
+            active_crypto_key_id: 1,
+            crypto_key_json: "{\"key_material_b64\":\"SECRET-KEY-BYTES\"}".to_owned(),
+        };
+        let rendered = format!("{request:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("SECRET-KEY-BYTES"));
     }
 
     #[tokio::test]

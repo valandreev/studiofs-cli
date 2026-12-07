@@ -17,6 +17,8 @@ pub mod checkpoint;
 pub mod diagnostics;
 /// Fenced file-lock leases: `FCALL` builders, decoders, and `SharedFileLockPort` (SFS-1045).
 pub mod file_locks;
+/// Redis `JanitorRemoteBackend` for one volume: deletion claims, settlement, candidates, sweep checkpoints (SFS-1047 WU4).
+pub mod janitor_backend;
 /// Fenced Janitor lock over `gc:lock` and its ambiguous-outcome reconciliation (SFS-1045 WU2).
 pub mod janitor_lock;
 /// Versioned `{global}` and `{v:<vol_id>}` keyspace and layout validator.
@@ -33,14 +35,24 @@ pub mod publish;
 pub mod reconcile;
 /// Bounded ordered replay planner and head-state reader.
 pub mod replay;
+/// Retained trash authority: load seeding, lifecycle sweep, and bounded pruners (SFS-1047 WU2).
+pub mod retained;
 /// `SharedSessionPort` for the Redis backend: leases, listing, bounded pruning (SFS-1045 WU3).
 pub mod sessions;
 /// VolumeSettings (tags 19–21), `umeta` S3 settings, and retained authority.
 pub mod settings;
 /// Backend-neutral shared metadata port adapter (`RedisEventLogAdapter`).
 pub mod shared_adapter;
+/// Snapshot v2 cleanup claims and mount leases (SFS-1047 WU6).
+pub mod snapshot_leases;
+/// Snapshot v2 automatic policies: generation CAS, evaluator lease, idempotent slots (SFS-1047 WU6).
+pub mod snapshot_policy;
+/// Snapshot v2 catalog, creation jobs, cut capture, and payload proofs (SFS-1047 WU5).
+pub mod snapshots;
 /// Object-safe Redis command transport seam and error/deadline mapping.
 pub mod transport;
+/// Upload-fragment ledger and fenced payload deletion claims on `gc:uploads` (SFS-1047 WU3).
+pub mod upload_ledger;
 /// Exact RESP2/RESP3 wire-size arithmetic and protocol size ceilings.
 pub mod wire_bytes;
 

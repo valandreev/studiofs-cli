@@ -20,7 +20,7 @@
 #![cfg(feature = "redis")]
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, resume_unwind};
@@ -30,9 +30,23 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use chrono::Utc;
 use futures::FutureExt;
 use redis::Value;
 use sha2::{Digest, Sha256};
+use studiofs_meta::engine::{MetaFormat, MetaFsOps, MetaInodes, MetaNamespace};
+use studiofs_meta::redb_engine::RedbMetaEngine;
+use studiofs_meta::redis_engine::snapshots::backend::RedisSnapshotBackend;
+use studiofs_meta::shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend;
+use studiofs_meta::snapshot::{
+    SnapshotArtifactDescriptor, SnapshotCreationState, SnapshotCut, SnapshotLifecycle,
+    SnapshotOrigin, SnapshotRetention, SnapshotSha256,
+};
+use studiofs_meta::snapshot_ports::SnapshotSourceReader;
+use studiofs_meta::snapshot_ports::{
+    SnapshotClaimOrFollow, SnapshotJobStore, SnapshotPayloadProof, SnapshotWorkerId,
+};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -40,6 +54,10 @@ use uuid::Uuid;
 use studiofs_meta::client_sessions::SessionCapabilities;
 use studiofs_meta::engine::CheckpointEncoding;
 use studiofs_meta::events::{MetaEvent, encode_event, persisted_event_revision};
+use studiofs_meta::janitor::{
+    JanitorDeletionSettlement, JanitorMetadataError, JanitorRemoteBackend, JanitorSweepCheckpoint,
+    JanitorSweepScope,
+};
 use studiofs_meta::redis_engine::bootstrap::{
     VolumeInitRecovery, close_session, initialize_volume, install_layout_and_library,
     recover_volume_init, register_session, renew_session, unlink_volume_keys,
@@ -52,18 +70,20 @@ use studiofs_meta::redis_engine::checkpoint::{
     pin_checkpoint_cmd, put_checkpoint_chunk_cmd, reap_checkpoint_cmd, unpin_checkpoint_cmd,
 };
 use studiofs_meta::redis_engine::file_locks::FILE_LOCK_PRUNE_BATCH;
+use studiofs_meta::redis_engine::janitor_backend::RedisJanitorBackend;
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::{
-    FN_ACTIVATE_VOLUME, FN_PUBLISH_EVENT_BATCH, FN_STAGE_VOLUME_INIT, LuaS3UpdateReply,
-    LuaS3UpdateRequest, decode_activate_volume_reply, decode_publish_reply,
-    decode_release_volume_identity_reply, decode_update_s3_reply, release_volume_identity_cmd,
-    update_s3_settings_cmd,
+    FN_ACTIVATE_VOLUME, FN_PUBLISH_EVENT_BATCH, FN_STAGE_VOLUME_INIT, LuaRetainedUpsert,
+    LuaS3UpdateReply, LuaS3UpdateRequest, decode_activate_volume_reply, decode_publish_reply,
+    decode_release_volume_identity_reply, decode_seed_trash_reply, decode_update_s3_reply,
+    release_volume_identity_cmd, seed_trash_authority_cmd, update_s3_settings_cmd,
 };
 use studiofs_meta::redis_engine::maintenance_probe::{
     RedisMaintenanceActivity, require_no_maintenance,
 };
 use studiofs_meta::redis_engine::publish::publication_request_fingerprint;
 use studiofs_meta::redis_engine::reconcile::UnknownOutcomeResolution;
+use studiofs_meta::redis_engine::settings::read_active_crypto_key;
 use studiofs_meta::redis_engine::transport::{RedisCommandTransport, RedisTransportFuture};
 use studiofs_meta::redis_engine::wire_bytes::{
     BatchIndexEntry, MAX_CLIENT_ID_BYTES, MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES,
@@ -74,13 +94,16 @@ use studiofs_meta::redis_transport::{
     DurableWriteOutcome, RedisEndpoint, RedisPool, RedisPoolConfig, RedisTransportError,
 };
 use studiofs_meta::schema::{
-    ChunkId, FileLockLease, FileLockLeaseAcquireOutcome, FileLockLeaseReleaseOutcome,
-    FileLockLeaseRenewOutcome, FormatInfo, FormatInfoDataStore, HardLockKind, PayloadRef,
-    PayloadRefState, SliceId, SliceOrder, SliceRange, SliceRecord,
+    ChunkId, EncryptionConfig, FileLockLease, FileLockLeaseAcquireOutcome,
+    FileLockLeaseReleaseOutcome, FileLockLeaseRenewOutcome, FormatInfo, FormatInfoDataStore,
+    HardLockKind, PayloadRef, PayloadRefState, SliceId, SliceOrder, SliceRange, SliceRecord,
 };
 use studiofs_meta::shared_metadata::error::{
     MaintenanceFenceReason, PublicationFenceReason, RedactedBackendMessage,
     RetainedAuthorityRejection, SharedMetadataError,
+};
+use studiofs_meta::shared_metadata::lifecycle::crypto::{
+    VolumeCryptoKeyRecord, validate_volume_crypto_provisioning,
 };
 use studiofs_meta::shared_metadata::ports::{
     SharedAllocatorPort, SharedChangeNotificationPort, SharedChangeSubscription,
@@ -94,6 +117,11 @@ use studiofs_meta::shared_metadata::types::{
     PublishEventBatchRequest, PublishEventBatchResponse, RemoteCallContext, ReplayPage,
     ReplayPageRequest, ReplayedEventRow, SessionRegistrationRequest, SharedS3SettingsPatch,
     SharedS3SettingsUpdateRequest, VolumeSettingsCasOutcome, VolumeSettingsCasRequest,
+};
+use studiofs_meta::snapshot_ports::{
+    UploadedFragmentLedger, UploadedFragmentLedgerEntry, UploadedFragmentReconciliationClaim,
+    UploadedFragmentReconciliationOutcome, UploadedObjectDeletionClaim,
+    UploadedObjectDeletionOutcome,
 };
 use studiofs_meta::trash::{
     CompressionPolicy, RetainedEntry, RetainedEntryState, RetainedPurgeReason, VolumeSettings,
@@ -306,6 +334,11 @@ fn ctx() -> RemoteCallContext {
     RemoteCallContext::with_timeout(Duration::from_secs(60), CancellationToken::new())
 }
 
+/// Encrypted volume key material for provisioning; the key bytes are test-only.
+fn encryption_fixture() -> EncryptionConfig {
+    EncryptionConfig::new([0xAB; 32])
+}
+
 /// One unique volume with its own prefix, pool, layout, and library.
 struct LiveVolume {
     pool: Arc<RedisPool>,
@@ -383,6 +416,7 @@ impl LiveVolume {
             VOLUME_ID,
             &format_info,
             settings,
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -742,6 +776,123 @@ fn parse_stream(value: Value) -> Vec<StreamEntry> {
 // ---------------------------------------------------------------------------
 // Test 1: layout validation
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn crypto_key_record_persists_with_encrypted_init_and_refuses_conflicts() {
+    let Some(server) = DisposableRedisServer::start(
+        "crypto_key_record_persists_with_encrypted_init_and_refuses_conflicts",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let pool = vol.pool.as_ref();
+        install_layout_and_library(pool, &vol.global, &ctx())
+            .await
+            .expect("layout and library install");
+        let encryption = encryption_fixture();
+        let identity = validate_volume_crypto_provisioning(4096, &encryption).expect("identity");
+        let format_info = FormatInfo::new(
+            "t1047-crypto".to_owned(),
+            vol.uuid.clone(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1047-bucket".to_owned(),
+                access_key: "t1047-access".to_owned(),
+                secret_key: format!("t1047-secret-{}", Uuid::new_v4().simple()),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info is valid");
+        let settings = VolumeSettings::default();
+
+        // A different key under id 1 with no `meta` must refuse without any write.
+        let other_material = base64::engine::general_purpose::STANDARD.encode([0x11; 32]);
+        let conflicting = format!(
+            r#"{{"algorithm":"xchacha20poly1305-v1","key_material_b64":"{other_material}","state":"active"}}"#
+        );
+        hset(pool, &vol.keys.crypto_keys, &[("1", conflicting.as_str())]).await;
+        let err = initialize_volume(
+            pool,
+            &vol.prefix,
+            VOLUME_ID,
+            &format_info,
+            &settings,
+            &identity,
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, SharedMetadataError::Integrity { .. }),
+            "a conflicting stored key must refuse with integrity, got {err:?}"
+        );
+        assert_eq!(
+            hget(pool, &vol.keys.crypto_keys, "1").await.as_deref(),
+            Some(conflicting.as_str()),
+            "the stored key must not be overwritten"
+        );
+        let mut exists = redis::cmd("EXISTS");
+        exists.arg(&vol.keys.meta);
+        let meta_count: i64 = query(pool, &exists).await;
+        assert_eq!(meta_count, 0, "a refused activation writes no metadata");
+
+        // An identical stored record is a no-op, and the record reads back as active.
+        let identical = studiofs_meta::redis_engine::settings::encode_crypto_key_json(
+            &VolumeCryptoKeyRecord::from_encryption(&encryption),
+        )
+        .expect("crypto key record encodes");
+        hset(pool, &vol.keys.crypto_keys, &[("1", identical.as_str())]).await;
+        initialize_volume(
+            pool,
+            &vol.prefix,
+            VOLUME_ID,
+            &format_info,
+            &settings,
+            &identity,
+            &ctx(),
+        )
+        .await
+        .expect("identical stored key record is a no-op");
+        let active = read_active_crypto_key(pool, &vol.keys, &ctx())
+            .await
+            .expect("active key reads back");
+        assert_eq!(active.key_id, 1);
+        assert_eq!(active.algorithm, "xchacha20poly1305-v1");
+        assert_eq!(active.key_material.as_slice(), &[0xAB; 32][..]);
+        assert!(!format!("{active:?}").contains("171"), "key bytes must stay redacted");
+        assert_eq!(
+            hget(pool, &vol.keys.meta, "active_crypto_key_id").await.as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            hget(pool, &vol.keys.meta, "encryption_enabled").await.as_deref(),
+            Some("1")
+        );
+
+        // Re-initializing an existing volume with another key is refused by `meta`.
+        let other = EncryptionConfig::new([0x11; 32]);
+        let other_identity = validate_volume_crypto_provisioning(4096, &other).expect("identity");
+        let err = initialize_volume(
+            pool,
+            &vol.prefix,
+            VOLUME_ID,
+            &format_info,
+            &settings,
+            &other_identity,
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::Storage { .. }), "{err:?}");
+        let after = read_active_crypto_key(pool, &vol.keys, &ctx())
+            .await
+            .expect("active key still reads back");
+        assert_eq!(after.key_material.as_slice(), &[0xAB; 32][..]);
+    })
+    .await;
+}
 
 #[tokio::test]
 #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
@@ -1865,6 +2016,325 @@ async fn digest_dedup_keeps_slot_sequence_in_sync() {
     run_live(server.url(), digest_dedup_scenario).await;
 }
 
+// ---------------------------------------------------------------------------
+// Upload ledger (SFS-1047 WU3): begin/confirm, reconcile and deletion fences.
+// The ledger port is synchronous, so these run on the multi-thread runtime.
+// ---------------------------------------------------------------------------
+
+/// Runs one synchronous ledger port call without starving the Redis driver.
+fn blocking<T>(call: impl FnOnce() -> T) -> T {
+    tokio::task::block_in_place(call)
+}
+
+fn upload_entry(object: u64, fragment_index: u32) -> UploadedFragmentLedgerEntry {
+    UploadedFragmentLedgerEntry {
+        volume_id: VOLUME_ID,
+        object_id: object,
+        fragment_index,
+        object_key: format!("volume/{object}/{fragment_index}"),
+        expected_byte_length: 4,
+        expected_sha256: [7; 32],
+    }
+}
+
+async fn upload_state(pool: &RedisPool, keys: &VolumeKeys, object: u64) -> Option<String> {
+    let raw = hget(pool, &keys.gc_uploads, &object.to_string()).await?;
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("upload record is JSON");
+    doc["state"].as_str().map(str::to_owned)
+}
+
+async fn lease_indexed(pool: &RedisPool, keys: &VolumeKeys, object: u64) -> bool {
+    let mut zscore = redis::cmd("ZSCORE");
+    zscore
+        .arg(&keys.gc_uploads_lease_exp)
+        .arg(object.to_string());
+    let score: Option<f64> = query(pool, &zscore).await;
+    score.is_some()
+}
+
+async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("upload-ledger-owner").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let pool = vol.pool.as_ref();
+    let keys = &vol.keys;
+    let client = "upload-ledger-client";
+    let ledger = adapter.upload_ledger(VOLUME_ID);
+
+    // Fragment indices must be exactly 0..count-1: a gap or an out-of-range index is
+    // refused by the script before staging, so no upload record appears.
+    let gapped = object_id(9, 9);
+    let gapped_batch = [upload_entry(gapped, 0), upload_entry(gapped, 2)];
+    assert!(
+        blocking(|| ledger.begin_fragment_uploads(&gapped_batch)).is_err(),
+        "a gapped fragment index set is refused"
+    );
+    assert!(
+        blocking(|| ledger.begin_fragment_upload(&upload_entry(gapped, 1))).is_err(),
+        "a single fragment at index 1 (count 1) is out of range"
+    );
+    assert!(
+        upload_state(pool, keys, gapped).await.is_none(),
+        "a refused fragment batch writes no upload record"
+    );
+
+    // Begin records the attempt; a single-fragment confirm completes the object.
+    let confirmed = object_id(9, 1);
+    let entry = upload_entry(confirmed, 0);
+    blocking(|| ledger.begin_fragment_upload(&entry)).expect("begin records the attempt");
+    assert_eq!(
+        upload_state(pool, keys, confirmed).await.as_deref(),
+        Some("uploading"),
+        "begin records uploading"
+    );
+    blocking(|| ledger.confirm_fragment_uploaded(&entry)).expect("confirm records the PUT");
+    assert_eq!(
+        upload_state(pool, keys, confirmed).await.as_deref(),
+        Some("uploaded"),
+        "confirm completes the object"
+    );
+
+    // Reconcile: an uploading object is claimed once, under a live lease.
+    let pending = object_id(9, 2);
+    let pending_entry = upload_entry(pending, 0);
+    blocking(|| ledger.begin_fragment_upload(&pending_entry)).expect("begin");
+    let claims = blocking(|| ledger.claim_uploaded_fragment_reconciliation("reconciler-a"))
+        .expect("reconcile claim");
+    assert_eq!(claims.len(), 1, "the one uploading object is claimed");
+    let claim = claims[0].clone();
+    assert_eq!(
+        claim.entry, pending_entry,
+        "claim carries the immutable proof"
+    );
+    assert!(claim.fencing_token > 0, "claim carries a positive fence");
+    let contended = blocking(|| ledger.claim_uploaded_fragment_reconciliation("reconciler-b"))
+        .expect("second reconcile claim");
+    assert!(
+        contended.is_empty(),
+        "a live lease excludes a second reconciler"
+    );
+
+    // A stale fence does not settle the claim.
+    let stale = UploadedFragmentReconciliationClaim {
+        fencing_token: claim.fencing_token - 1,
+        ..claim.clone()
+    };
+    blocking(|| {
+        ledger.finish_uploaded_fragment_reconciliation(
+            "reconciler-a",
+            &stale,
+            UploadedFragmentReconciliationOutcome::RemoteConfirmed,
+        )
+    })
+    .expect("stale settlement is a no-op");
+    assert_eq!(
+        upload_state(pool, keys, pending).await.as_deref(),
+        Some("uploading"),
+        "stale settlement leaves the object uploading"
+    );
+
+    // A retryable settlement releases the lease and waits before the next claim.
+    blocking(|| {
+        ledger.finish_uploaded_fragment_reconciliation(
+            "reconciler-a",
+            &claim,
+            UploadedFragmentReconciliationOutcome::Retryable,
+        )
+    })
+    .expect("retryable settlement");
+    assert_eq!(
+        upload_state(pool, keys, pending).await.as_deref(),
+        Some("uploading"),
+        "retryable settlement keeps the object uploading"
+    );
+    let not_due = blocking(|| ledger.claim_uploaded_fragment_reconciliation("reconciler-c"))
+        .expect("claim before retry is due");
+    assert!(
+        not_due.is_empty(),
+        "a retried object is not claimable before its retry is due"
+    );
+
+    // A remote-confirmed settlement leaves the object out of the reconcile set.
+    let remote = object_id(9, 3);
+    let remote_entry = upload_entry(remote, 0);
+    blocking(|| ledger.begin_fragment_upload(&remote_entry)).expect("begin");
+    let remote_claims = blocking(|| ledger.claim_uploaded_fragment_reconciliation("reconciler-a"))
+        .expect("claim remote object");
+    assert_eq!(
+        remote_claims.len(),
+        1,
+        "only the new uploading object is claimed"
+    );
+    blocking(|| {
+        ledger.finish_uploaded_fragment_reconciliation(
+            "reconciler-a",
+            &remote_claims[0],
+            UploadedFragmentReconciliationOutcome::RemoteConfirmed,
+        )
+    })
+    .expect("remote-confirmed settlement");
+    assert_ne!(
+        upload_state(pool, keys, remote).await.as_deref(),
+        Some("uploading"),
+        "remote-confirmed settlement leaves uploading"
+    );
+
+    // Deletion: a referenced object is protected.
+    let live = object_id(9, 4);
+    hset(
+        pool,
+        &keys.gc_uploads,
+        &[(
+            &live.to_string(),
+            r#"{"state":"uploaded","updated_at_ms":1}"#,
+        )],
+    )
+    .await;
+    let first = publish(
+        &adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![base_slices(20, &[live])])],
+        ),
+    )
+    .await;
+    let v1 = first.last_batch_version;
+    let claim_deletion = |object: u64, owner: &str| {
+        blocking(|| ledger.claim_uploaded_object_deletion(object, owner)).expect("deletion claim")
+    };
+    assert_eq!(
+        claim_deletion(live, "gc-1"),
+        UploadedObjectDeletionClaim::Protected,
+        "a referenced object is protected"
+    );
+
+    let removed = publish(
+        &adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![enc(MetaEvent::RemoveRegularFileGraph {
+                ino: 20,
+            })])],
+        ),
+    )
+    .await;
+    let _v2 = removed.last_batch_version;
+
+    // A snapshot cut inside the closed interval pins the object.
+    zset_add(pool, &keys.snap_cuts, v1, "pin-1").await;
+    assert_eq!(
+        claim_deletion(live, "gc-1"),
+        UploadedObjectDeletionClaim::Protected,
+        "a snapshot pin protects the closed interval"
+    );
+    zset_remove(pool, &keys.snap_cuts, "pin-1").await;
+
+    let token = match claim_deletion(live, "gc-1") {
+        UploadedObjectDeletionClaim::Claimed { fencing_token } => fencing_token,
+        other => panic!("unpinned unreferenced object is claimable, got {other:?}"),
+    };
+    assert!(
+        lease_indexed(pool, keys, live).await,
+        "the live deletion lease is indexed"
+    );
+    assert_eq!(
+        claim_deletion(live, "gc-2"),
+        UploadedObjectDeletionClaim::Protected,
+        "a live deletion lease excludes a second claimant"
+    );
+
+    // A stale deletion fence is a no-op.
+    blocking(|| {
+        ledger.finish_uploaded_object_deletion(
+            live,
+            "gc-1",
+            token - 1,
+            UploadedObjectDeletionOutcome::Retryable,
+        )
+    })
+    .expect("stale deletion settlement is a no-op");
+    assert!(
+        lease_indexed(pool, keys, live).await,
+        "stale settlement keeps the deletion lease"
+    );
+
+    // A retryable deletion keeps the object claimable and releases the lease.
+    blocking(|| {
+        ledger.finish_uploaded_object_deletion(
+            live,
+            "gc-1",
+            token,
+            UploadedObjectDeletionOutcome::Retryable,
+        )
+    })
+    .expect("retryable deletion settlement");
+    assert!(
+        !lease_indexed(pool, keys, live).await,
+        "retryable settlement releases the deletion lease"
+    );
+    assert_eq!(
+        upload_state(pool, keys, live).await.as_deref(),
+        Some("delete_pending"),
+        "retryable deletion stays delete_pending"
+    );
+    let reclaimed = match claim_deletion(live, "gc-3") {
+        UploadedObjectDeletionClaim::Claimed { fencing_token } => fencing_token,
+        other => panic!("retryable object is claimable again, got {other:?}"),
+    };
+    assert!(reclaimed > token, "the deletion fence advances");
+    blocking(|| {
+        ledger.finish_uploaded_object_deletion(
+            live,
+            "gc-3",
+            reclaimed,
+            UploadedObjectDeletionOutcome::Deleted,
+        )
+    })
+    .expect("deleted settlement");
+    assert_eq!(
+        upload_state(pool, keys, live).await.as_deref(),
+        Some("deleted"),
+        "a successful deletion is terminal"
+    );
+    assert!(
+        blocking(|| ledger.begin_fragment_upload(&upload_entry(live, 0))).is_err(),
+        "a deleted object cannot restart an upload"
+    );
+
+    // The payload watermark fences uploads below the acknowledged counter.
+    let advanced = adapter
+        .advance_payload_upload_watermark(
+            VOLUME_ID,
+            PayloadUploadWatermark {
+                namespace: 9,
+                acked_through: 100,
+            },
+            &ctx(),
+        )
+        .await
+        .expect("watermark advances");
+    assert_eq!(advanced, 100, "watermark after advance");
+    assert!(
+        blocking(|| ledger.begin_fragment_upload(&upload_entry(object_id(9, 5), 0))).is_err(),
+        "an upload below the watermark is fenced"
+    );
+    blocking(|| ledger.begin_fragment_upload(&upload_entry(object_id(9, 150), 0)))
+        .expect("an upload at or above the watermark begins");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis() {
+    let Some(server) = DisposableRedisServer::start(
+        "upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis",
+    ) else {
+        return;
+    };
+    run_live(server.url(), upload_ledger_scenario).await;
+}
+
 async fn cocommit(vol: Arc<LiveVolume>) {
     vol.create_volume(&VolumeSettings::default()).await;
     let session = vol.register("cocommit-owner").await;
@@ -2829,6 +3299,7 @@ async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
             2,
             &dup_name_info,
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3032,6 +3503,7 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
             VOLUME_ID,
             &info_active,
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3093,6 +3565,7 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
             2,
             &info_delayed,
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3134,6 +3607,7 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
             2,
             &info_delayed,
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3198,6 +3672,7 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3222,6 +3697,7 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3266,6 +3742,7 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3367,6 +3844,7 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3400,6 +3878,7 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3443,6 +3922,7 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -6327,4 +6807,2001 @@ async fn pubsub_dropping_subscription_leaves_no_pubsub_client() {
         }
     })
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1047 WU2: retained trash seed, receipt and orphan pruners
+// ---------------------------------------------------------------------------
+
+/// Deletion time of records old enough to pass the orphan age floor.
+const OLD_DELETE_SECS: u64 = 1_700_000_000;
+
+fn authority_entry(
+    receipt: u64,
+    state: RetainedEntryState,
+    revision: u64,
+    deleted_at_unix_secs: u64,
+) -> RetainedEntry {
+    RetainedEntry {
+        version: 1,
+        revision,
+        receipt,
+        inode: receipt + 1_000,
+        original_parent: 1,
+        original_name: format!("file-{receipt}.txt").into_bytes(),
+        deleted_at_unix_secs,
+        state,
+    }
+}
+
+fn purge_user_state() -> RetainedEntryState {
+    RetainedEntryState::PurgeRequested {
+        reason: RetainedPurgeReason::User,
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock is after the epoch")
+        .as_secs()
+}
+
+/// Seeds records through the `sfs_seed_trash_authority` builder; returns the
+/// count written, or the refusal text.
+async fn seed_authority(
+    pool: &RedisPool,
+    keys: &VolumeKeys,
+    entries: &[RetainedEntry],
+) -> Result<u64, String> {
+    let upserts: Vec<LuaRetainedUpsert> = entries
+        .iter()
+        .map(|entry| LuaRetainedUpsert::from_entry(entry).expect("entry encodes"))
+        .collect();
+    let cmd = seed_trash_authority_cmd(keys.seed_trash_authority_keys(), &upserts);
+    let reply: Value = pool
+        .query(&cmd, &CancellationToken::new())
+        .await
+        .map_err(|error| error.to_string())?;
+    decode_seed_trash_reply(reply).map_err(|error| format!("{error:?}"))
+}
+
+async fn hlen(pool: &RedisPool, key: &str) -> i64 {
+    let mut cmd = redis::cmd("HLEN");
+    cmd.arg(key);
+    query(pool, &cmd).await
+}
+
+async fn zcard(pool: &RedisPool, key: &str) -> i64 {
+    let mut cmd = redis::cmd("ZCARD");
+    cmd.arg(key);
+    query(pool, &cmd).await
+}
+
+async fn listed(adapter: &RedisEventLogAdapter) -> Vec<RetainedEntry> {
+    adapter
+        .list_retained_authority(VOLUME_ID, &ctx())
+        .await
+        .expect("retained authority lists")
+}
+
+async fn retained_authority_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let adapter = vol.adapter();
+    let pool = vol.pool.as_ref();
+    let keys = &vol.keys;
+    let retained = authority_entry(101, RetainedEntryState::Retained, 0, OLD_DELETE_SECS);
+    let old_purge = authority_entry(102, purge_user_state(), 1, OLD_DELETE_SECS);
+    let young_purge = authority_entry(103, purge_user_state(), 1, unix_now_secs());
+    let seeded = [retained.clone(), old_purge.clone(), young_purge.clone()];
+
+    // Seed admits every record; a rerun is idempotent and writes nothing.
+    assert_eq!(seed_authority(pool, keys, &seeded).await, Ok(3));
+    assert_eq!(
+        seed_authority(pool, keys, &seeded).await,
+        Ok(0),
+        "rerun writes nothing"
+    );
+    assert_eq!(listed(&adapter).await, seeded.to_vec());
+
+    // A different record for an existing receipt refuses the whole call.
+    let conflicting = authority_entry(
+        101,
+        RetainedEntryState::Restored {
+            parent: 1,
+            name: b"restored.txt".to_vec(),
+        },
+        1,
+        OLD_DELETE_SECS,
+    );
+    assert!(
+        seed_authority(pool, keys, &[conflicting]).await.is_err(),
+        "a conflicting transition must be refused"
+    );
+    assert_eq!(
+        listed(&adapter).await,
+        seeded.to_vec(),
+        "refusal wrote nothing"
+    );
+    assert_eq!(
+        hlen(pool, &keys.trash_auth).await,
+        6,
+        "three records plus three m: fields"
+    );
+
+    // Receipt and trash-orphan pruning is deferred: no pruner runs, so every seeded
+    // record stays (PostgreSQL never deletes trash authority).
+    assert_eq!(
+        listed(&adapter).await,
+        seeded.to_vec(),
+        "authority is never pruned"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn retained_authority_seed_is_idempotent_and_refuses_conflicts() {
+    let Some(server) =
+        DisposableRedisServer::start("retained_authority_seed_is_idempotent_and_refuses_conflicts")
+    else {
+        return;
+    };
+    run_live(server.url(), retained_authority_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1047 WU4: Redis JanitorRemoteBackend
+// ---------------------------------------------------------------------------
+
+const JANITOR_OWNER: &str = "janitor-backend-deleter";
+const UPLOADED_DOC: &str = r#"{"state":"uploaded","updated_at_ms":1}"#;
+const PUBLISHED_DOC: &str = r#"{"state":"published","updated_at_ms":1}"#;
+const DELETED_DOC: &str = r#"{"state":"deleted","updated_at_ms":1}"#;
+
+fn janitor_format(vol: &LiveVolume) -> FormatInfo {
+    FormatInfo::new(
+        "t1047-janitor".to_owned(),
+        vol.uuid.clone(),
+        FormatInfoDataStore {
+            endpoint: "https://s3.example.invalid".to_owned(),
+            bucket: "t1047-bucket".to_owned(),
+            access_key: "t1047-access".to_owned(),
+            secret_key: format!("t1047-secret-{}", Uuid::new_v4().simple()),
+            region: "us-east-1".to_owned(),
+        },
+        4,
+    )
+    .expect("format info is valid")
+}
+
+/// Sets each member's ZSET score in one `ZADD`.
+async fn zadd(pool: &RedisPool, key: &str, pairs: &[(i64, String)]) {
+    let mut cmd = redis::cmd("ZADD");
+    cmd.arg(key);
+    for (score, member) in pairs {
+        cmd.arg(*score).arg(member.as_str());
+    }
+    let _: i64 = query(pool, &cmd).await;
+}
+
+async fn zrem(pool: &RedisPool, key: &str, member: &str) {
+    let mut cmd = redis::cmd("ZREM");
+    cmd.arg(key).arg(member);
+    let _: i64 = query(pool, &cmd).await;
+}
+
+/// Calls the synchronous backend on a blocking section of the multi-thread runtime.
+async fn janitor_lock_held(adapter: &Arc<RedisEventLogAdapter>) -> RedisJanitorBackend {
+    let mut backend =
+        RedisJanitorBackend::new(Arc::clone(adapter), VOLUME_ID).expect("backend binds");
+    let acquired = blocking(|| backend.try_acquire_global_janitor_lock());
+    assert!(acquired.expect("janitor lock acquires"), "lock is free");
+    backend
+}
+
+async fn janitor_backend_protection_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("janitor-backend-owner").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let adapter = Arc::new(adapter);
+    let pool = vol.pool.as_ref();
+    let keys = &vol.keys;
+    let referenced = object_id(8, 1);
+    let pinned = object_id(8, 2);
+    let free = object_id(8, 3);
+    let stale = object_id(8, 4);
+    for oid in [referenced, pinned] {
+        hset(pool, &keys.gc_uploads, &[(&oid.to_string(), UPLOADED_DOC)]).await;
+    }
+    // An uploaded object is in flight and stays protected; only published objects are claimable.
+    for oid in [free, stale] {
+        hset(pool, &keys.gc_uploads, &[(&oid.to_string(), PUBLISHED_DOC)]).await;
+    }
+    // A published slice keeps `snap:refcnt` for `referenced`.
+    publish(
+        &adapter,
+        &request(
+            "janitor-backend-client",
+            session.fence(),
+            vec![batch(vec![base_slices(10, &[referenced])])],
+        ),
+    )
+    .await;
+    // `pinned` has no reference, but an open reachability interval started at 1
+    // and a cut at 2 keeps it pinned.
+    hset(pool, &keys.snap_reach_open, &[(&pinned.to_string(), "1")]).await;
+    zadd(pool, &keys.snap_cuts, &[(2, "2".to_owned())]).await;
+
+    let referenced_before = upload_state(pool, keys, referenced).await;
+    let pinned_before = upload_state(pool, keys, pinned).await;
+
+    let mut backend = janitor_lock_held(&adapter).await;
+    let mut rival = RedisJanitorBackend::new(Arc::clone(&adapter), VOLUME_ID).expect("rival binds");
+    let rival_acquired = blocking(|| rival.try_acquire_global_janitor_lock());
+    assert!(
+        !rival_acquired.expect("rival lock query"),
+        "a second holder must not acquire a held lock"
+    );
+
+    let format = janitor_format(&vol);
+    let protection =
+        blocking(|| backend.check_eligibility(&format, 0, &[referenced, pinned, free], 0))
+            .expect("protection reads");
+    assert!(protection.referenced.contains(&referenced));
+    assert!(protection.snapshot_pins.contains(&pinned));
+    assert!(!protection.referenced.contains(&free));
+    assert!(!protection.snapshot_pins.contains(&free));
+
+    let claimed =
+        blocking(|| backend.claim_object_deletions(&[referenced, pinned, free], JANITOR_OWNER))
+            .expect("claim reads");
+    assert_eq!(
+        claimed.keys().copied().collect::<BTreeSet<u64>>(),
+        BTreeSet::from([free]),
+        "only the unprotected object may be claimed"
+    );
+    let free_fence = claimed[&free];
+    assert!(free_fence >= 1, "claim returns a positive fence");
+    assert_eq!(
+        upload_state(pool, keys, free).await.as_deref(),
+        Some("delete_pending")
+    );
+    assert_eq!(
+        upload_state(pool, keys, referenced).await,
+        referenced_before
+    );
+    assert_eq!(upload_state(pool, keys, pinned).await, pinned_before);
+
+    let stale_settle = blocking(|| {
+        backend.settle_object_deletions(
+            &[JanitorDeletionSettlement::Finished {
+                object_id: free,
+                fencing_token: free_fence + 1,
+                outcome: UploadedObjectDeletionOutcome::Deleted,
+            }],
+            JANITOR_OWNER,
+        )
+    })
+    .expect("stale settle reads");
+    assert!(stale_settle.is_empty(), "a stale fence settles nothing");
+    assert_eq!(
+        upload_state(pool, keys, free).await.as_deref(),
+        Some("delete_pending")
+    );
+
+    let settled = blocking(|| {
+        backend.settle_object_deletions(
+            &[JanitorDeletionSettlement::Finished {
+                object_id: free,
+                fencing_token: free_fence,
+                outcome: UploadedObjectDeletionOutcome::Deleted,
+            }],
+            JANITOR_OWNER,
+        )
+    })
+    .expect("settle reads");
+    assert_eq!(settled, HashSet::from([free]));
+    assert_eq!(
+        upload_state(pool, keys, free).await.as_deref(),
+        Some("deleted")
+    );
+
+    // Releasing the lock makes every later Janitor write refuse without writing.
+    blocking(|| backend.release_global_janitor_lock()).expect("release");
+    assert!(!backend.lock_is_held());
+    let refused = blocking(|| backend.claim_object_deletions(&[stale], JANITOR_OWNER));
+    assert!(
+        matches!(refused, Err(JanitorMetadataError::UnsafeToDelete(_))),
+        "a claim without the lock must be refused, got {refused:?}"
+    );
+    assert_eq!(
+        upload_state(pool, keys, stale).await.as_deref(),
+        Some("published"),
+        "a refused claim leaves the object untouched"
+    );
+
+    // Settlement needs the held Janitor lock too (PostgreSQL refuses the same way).
+    let refused_settle = blocking(|| {
+        backend.settle_object_deletions(
+            &[JanitorDeletionSettlement::Finished {
+                object_id: stale,
+                fencing_token: 1,
+                outcome: UploadedObjectDeletionOutcome::Deleted,
+            }],
+            JANITOR_OWNER,
+        )
+    });
+    assert!(
+        matches!(refused_settle, Err(JanitorMetadataError::UnsafeToDelete(_))),
+        "a settlement without the lock must be refused, got {refused_settle:?}"
+    );
+    assert_eq!(
+        upload_state(pool, keys, stale).await.as_deref(),
+        Some("published"),
+        "a refused settlement leaves the object untouched"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn janitor_backend_protects_referenced_and_pinned_objects_and_fences_settlements() {
+    let Some(server) = DisposableRedisServer::start(
+        "janitor_backend_protects_referenced_and_pinned_objects_and_fences_settlements",
+    ) else {
+        return;
+    };
+    run_live(server.url(), janitor_backend_protection_scenario).await;
+}
+
+async fn janitor_backend_paging_and_prune_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("janitor-backend-pager").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let adapter = Arc::new(adapter);
+    let pool = vol.pool.as_ref();
+    let keys = &vol.keys;
+    let mut backend = janitor_lock_held(&adapter).await;
+
+    // Two ties at 1 s, then 2 s (tie) and 3 s, then a 40-member tie group at 4 s
+    // (paged by rank with a fixed read bound), plus one candidate beyond the bound.
+    let members: Vec<u64> = (1..=45).map(|counter| object_id(9, counter)).collect();
+    let scores: Vec<i64> = [1_000, 1_000, 2_000, 2_000, 3_000]
+        .into_iter()
+        .chain(std::iter::repeat_n(4_000, 40))
+        .collect();
+    let mut pairs: Vec<(i64, String)> = members
+        .iter()
+        .zip(scores.iter().copied())
+        .map(|(oid, score)| (score, oid.to_string()))
+        .collect();
+    pairs.push((20_000, object_id(9, 1_000).to_string()));
+    zadd(pool, &keys.gc_cand, &pairs).await;
+
+    let mut collected: Vec<(u64, i64)> = Vec::new();
+    let mut after: Option<(i64, u64)> = None;
+    loop {
+        let page = blocking(|| backend.gc_candidate_page(after, 2, 10, false))
+            .expect("candidate page reads");
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= 2, "a page never exceeds its limit");
+        after = page.last().map(|&(oid, micros)| (micros, oid));
+        collected.extend(page);
+        assert!(collected.len() <= members.len(), "paging must terminate");
+    }
+    let mut expected: Vec<(u64, i64)> = members
+        .iter()
+        .zip(scores.iter().copied())
+        .map(|(oid, score)| (*oid, score * 1_000))
+        .collect();
+    // Redis orders equal scores by member bytes, not by numeric object id.
+    expected.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| a.0.to_string().cmp(&b.0.to_string()))
+    });
+    assert_eq!(
+        collected, expected,
+        "paging resumes without skips or repeats"
+    );
+
+    // The Janitor claims (removes) each page before reading the next, so the cursor
+    // member is usually gone; paging a tie group must still skip nothing.
+    let tied: Vec<u64> = (1..=30).map(|counter| object_id(12, counter)).collect();
+    let tied_pairs: Vec<(i64, String)> = tied.iter().map(|oid| (5_000, oid.to_string())).collect();
+    zadd(pool, &keys.gc_cand, &tied_pairs).await;
+    for oid in &members {
+        zrem(pool, &keys.gc_cand, &oid.to_string()).await;
+    }
+    let mut drained: Vec<u64> = Vec::new();
+    let mut after: Option<(i64, u64)> = None;
+    loop {
+        let page = blocking(|| backend.gc_candidate_page(after, 3, 10, false))
+            .expect("candidate page reads");
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= 3, "a page never exceeds its limit");
+        after = page.last().map(|&(oid, micros)| (micros, oid));
+        for &(oid, _) in &page {
+            zrem(pool, &keys.gc_cand, &oid.to_string()).await;
+            drained.push(oid);
+        }
+        assert!(drained.len() <= tied.len(), "paging must terminate");
+    }
+    let mut want: Vec<u64> = tied.clone();
+    want.sort_by_key(|oid| oid.to_string());
+    assert_eq!(
+        drained, want,
+        "removing the cursor member skips no tied candidate"
+    );
+
+    // Watermark 1_000_000 covers counters below it: 1030 of them are terminal and
+    // prunable. The two counters above it are kept even at the head of the window.
+    let ns_field = "10";
+    hset(pool, &keys.watermarks, &[(ns_field, "1000000")]).await;
+    let kept_low = object_id(10, 2_000_000);
+    let kept_high = object_id(10, 2_000_001);
+    let mut docs: Vec<(String, String)> = Vec::new();
+    let mut fences: Vec<(i64, String)> =
+        vec![(1, kept_low.to_string()), (2, kept_high.to_string())];
+    docs.push((kept_low.to_string(), DELETED_DOC.to_owned()));
+    docs.push((kept_high.to_string(), DELETED_DOC.to_owned()));
+    for counter in 1..=1030_u64 {
+        let oid = object_id(10, counter);
+        docs.push((oid.to_string(), DELETED_DOC.to_owned()));
+        fences.push((1_000 + counter as i64, oid.to_string()));
+    }
+    let doc_refs: Vec<(&str, &str)> = docs
+        .iter()
+        .map(|(field, value)| (field.as_str(), value.as_str()))
+        .collect();
+    hset(pool, &keys.gc_uploads, &doc_refs).await;
+    zadd(pool, &keys.gc_fences, &fences).await;
+    // A deleted object keeps the closed interval of its last reference until pruned.
+    let gone = object_id(10, 7);
+    hset(
+        pool,
+        &keys.snap_reach_hist,
+        &[(&gone.to_string(), "closed")],
+    )
+    .await;
+
+    let pruned = blocking(|| backend.prune_object_deletion_fences()).expect("prune runs");
+    assert_eq!(
+        pruned, 1030,
+        "every below-watermark terminal fence is pruned"
+    );
+    assert_eq!(
+        zcard(pool, &keys.gc_fences).await,
+        2,
+        "fences at or above the watermark survive"
+    );
+    assert_eq!(
+        hget(pool, &keys.gc_uploads, &kept_high.to_string())
+            .await
+            .as_deref(),
+        Some(DELETED_DOC),
+        "the record of a kept fence is not dropped"
+    );
+    assert_eq!(
+        hget(pool, &keys.snap_reach_hist, &gone.to_string()).await,
+        None,
+        "a pruned fence drops the deleted object's reachability history"
+    );
+    blocking(|| backend.release_global_janitor_lock()).expect("release");
+
+    // With its fence and history gone, the deleted object stays unpublishable.
+    assert_refused_without_writes(
+        &vol,
+        &adapter,
+        &request(
+            "janitor-backend-pager",
+            session.fence(),
+            vec![batch(vec![base_slices(11, &[gone])])],
+        ),
+        SharedMetadataError::PublicationFenced(PublicationFenceReason::PayloadObjectFenced),
+        "republish of a pruned deleted object",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn janitor_backend_candidate_paging_resumes_and_fence_prune_is_bounded() {
+    let Some(server) = DisposableRedisServer::start(
+        "janitor_backend_candidate_paging_resumes_and_fence_prune_is_bounded",
+    ) else {
+        return;
+    };
+    run_live(server.url(), janitor_backend_paging_and_prune_scenario).await;
+}
+
+async fn janitor_backend_sweep_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let adapter = Arc::new(adapter);
+    let mut backend = janitor_lock_held(&adapter).await;
+    let prefix = "data/";
+    let scope = || JanitorSweepScope {
+        volume_uuid: vol.uuid.as_str(),
+        endpoint: "https://s3.example.invalid",
+        bucket: "t1047-bucket",
+        data_prefix: prefix,
+        listing_strategy: "t1047-v1",
+    };
+
+    let initial = blocking(|| backend.load_sweep_checkpoint(scope(), true)).expect("initial load");
+    assert!(initial.after_key.is_none() && initial.pending_key.is_none());
+
+    let pending_oid = object_id(11, 7);
+    let pending_key = format!("{prefix}{:04x}/{:016x}", pending_oid as u16, pending_oid);
+    let after_key = format!("{pending_key}-after");
+    let checkpoint = JanitorSweepCheckpoint {
+        after_key: Some(after_key.clone()),
+        pending_object_id: Some(pending_oid),
+        pending_key: Some(pending_key.clone()),
+    };
+    blocking(|| backend.save_sweep_checkpoint(scope(), &checkpoint)).expect("save checkpoint");
+    let loaded = blocking(|| backend.load_sweep_checkpoint(scope(), false)).expect("load");
+    assert_eq!(loaded.after_key, Some(after_key.clone()));
+    assert_eq!(loaded.pending_object_id, Some(pending_oid));
+    assert_eq!(loaded.pending_key, Some(pending_key));
+
+    // A different storage scope starts the sweep over and keeps the stored record.
+    let other = || JanitorSweepScope {
+        bucket: "other-bucket",
+        ..scope()
+    };
+    let reset = blocking(|| backend.load_sweep_checkpoint(other(), false)).expect("scope load");
+    assert!(reset.after_key.is_none() && reset.pending_object_id.is_none());
+    let kept = blocking(|| backend.load_sweep_checkpoint(scope(), false)).expect("kept load");
+    assert_eq!(kept.after_key, Some(after_key));
+
+    // A traversal key is refused before anything is written.
+    let escaping = JanitorSweepCheckpoint {
+        after_key: Some(format!("{prefix}../escape")),
+        pending_object_id: None,
+        pending_key: None,
+    };
+    let refused = blocking(|| backend.save_sweep_checkpoint(scope(), &escaping));
+    assert!(refused.is_err(), "a traversal checkpoint key is rejected");
+    let still = blocking(|| backend.load_sweep_checkpoint(scope(), false)).expect("still loads");
+    assert_eq!(still.pending_object_id, Some(pending_oid));
+    blocking(|| backend.release_global_janitor_lock()).expect("release");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn janitor_backend_sweep_checkpoint_round_trips_and_rejects_unsafe_keys() {
+    let Some(server) = DisposableRedisServer::start(
+        "janitor_backend_sweep_checkpoint_round_trips_and_rejects_unsafe_keys",
+    ) else {
+        return;
+    };
+    run_live(server.url(), janitor_backend_sweep_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1047 WU5: Snapshot v2 catalog and creation jobs
+// ---------------------------------------------------------------------------
+
+/// Publishes a baseline checkpoint so a Snapshot v2 capture has a source to cut.
+async fn snapshot_source(vol: &LiveVolume) -> (Arc<RedisEventLogAdapter>, Session, LeaseToken) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("snap-a").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 10).await;
+    let lease = claim_lease(&adapter, "snap-a").await;
+    let bytes = pattern_bytes(MULTI_CHUNK_BYTES, 7);
+    publish_ckpt(&adapter, &session, &lease, 6, &bytes, 4, 1)
+        .await
+        .expect("source checkpoint publishes");
+    (Arc::new(adapter), session, lease)
+}
+
+fn snapshot_backend(adapter: &Arc<RedisEventLogAdapter>) -> RedisSnapshotBackend {
+    RedisSnapshotBackend::new(Arc::clone(adapter), VOLUME_ID)
+}
+
+fn snapshot_artifact(cut: SnapshotCut, sha: [u8; 32]) -> SnapshotArtifactDescriptor {
+    SnapshotArtifactDescriptor::new(
+        "snapshots/t1047/artifact.tar",
+        1,
+        1,
+        SnapshotSha256::from_bytes(sha),
+        42,
+        cut,
+        Utc::now(),
+    )
+    .expect("artifact descriptor is valid")
+}
+
+async fn snapshot_create_claim_publish_scenario(vol: Arc<LiveVolume>) {
+    let (adapter, _session, _lease) = snapshot_source(&vol).await;
+    let backend = snapshot_backend(&adapter);
+    let created = blocking(|| {
+        backend.create_snapshot_v2(
+            SnapshotOrigin::Manual,
+            SnapshotRetention::manual(None).expect("manual retention"),
+        )
+    })
+    .expect("capture commits the cut");
+    assert_eq!(created.lifecycle, SnapshotLifecycle::Creating);
+    assert_eq!(created.creation_state, SnapshotCreationState::Queued);
+    assert_eq!(
+        created.cut.cut_version(),
+        10,
+        "cut is the head at capture time"
+    );
+
+    let worker = SnapshotWorkerId::new("worker-a").expect("worker id");
+    let claim = backend
+        .claim_next(&worker, Duration::from_secs(60))
+        .await
+        .expect("claim reads")
+        .expect("queued job is claimable");
+    assert_eq!(claim.job.snapshot_id, created.snapshot_id);
+
+    let rival = SnapshotWorkerId::new("worker-b").expect("worker id");
+    let follow = backend
+        .claim_id_or_follow(&created.snapshot_id, &rival, Duration::from_secs(60))
+        .await
+        .expect("follow reads");
+    assert!(
+        matches!(follow, SnapshotClaimOrFollow::Follow(_)),
+        "a live lease must be followed, not re-claimed"
+    );
+
+    let sha = sha256_of(b"t1047-artifact");
+    let descriptor = snapshot_artifact(created.cut, sha);
+    let proofs = vec![SnapshotPayloadProof {
+        object_id: 1,
+        offset: 0,
+        length: 42,
+        sha256: SnapshotSha256::from_bytes(sha),
+    }];
+    let ready = backend
+        .publish_ready(&claim, &descriptor, &proofs)
+        .await
+        .expect("publish_ready commits the artifact");
+    assert_eq!(ready.lifecycle, SnapshotLifecycle::Ready);
+    assert_eq!(ready.creation_state, SnapshotCreationState::Completed);
+    assert_eq!(
+        ready.artifact.as_ref().map(|artifact| artifact.byte_length),
+        Some(42)
+    );
+
+    let loaded = backend
+        .load_catalog(&created.snapshot_id)
+        .await
+        .expect("catalog entry loads");
+    assert_eq!(loaded.lifecycle, SnapshotLifecycle::Ready);
+    let listed = backend.list_catalog().await.expect("catalog lists");
+    assert!(
+        listed
+            .iter()
+            .any(|entry| entry.snapshot_id == created.snapshot_id
+                && entry.lifecycle == SnapshotLifecycle::Ready),
+        "paged catalog lists the ready snapshot"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn snapshot_v2_redis_create_claim_follow_and_publish_ready() {
+    let Some(server) =
+        DisposableRedisServer::start("snapshot_v2_redis_create_claim_follow_and_publish_ready")
+    else {
+        return;
+    };
+    run_live(server.url(), snapshot_create_claim_publish_scenario).await;
+}
+
+async fn snapshot_delete_scenario(vol: Arc<LiveVolume>) {
+    let (adapter, _session, _lease) = snapshot_source(&vol).await;
+    let backend = snapshot_backend(&adapter);
+    let created = blocking(|| {
+        backend.create_snapshot_v2(
+            SnapshotOrigin::Manual,
+            SnapshotRetention::manual(None).expect("manual retention"),
+        )
+    })
+    .expect("capture commits the cut");
+    let deleting = blocking(|| backend.delete_snapshot_v2(&created.snapshot_id))
+        .expect("delete marks the snapshot");
+    assert_eq!(deleting.lifecycle, SnapshotLifecycle::Deleting);
+    let again = blocking(|| backend.delete_snapshot_v2(&created.snapshot_id))
+        .expect("delete is idempotent");
+    assert_eq!(again.lifecycle, SnapshotLifecycle::Deleting);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn snapshot_v2_redis_delete_marks_deleting_and_is_idempotent() {
+    let Some(server) =
+        DisposableRedisServer::start("snapshot_v2_redis_delete_marks_deleting_and_is_idempotent")
+    else {
+        return;
+    };
+    run_live(server.url(), snapshot_delete_scenario).await;
+}
+
+async fn snapshot_takeover_scenario(vol: Arc<LiveVolume>) {
+    let (adapter, _session, _lease) = snapshot_source(&vol).await;
+    let backend = snapshot_backend(&adapter);
+    let created = blocking(|| {
+        backend.create_snapshot_v2(
+            SnapshotOrigin::Manual,
+            SnapshotRetention::manual(None).expect("manual retention"),
+        )
+    })
+    .expect("capture commits the cut");
+
+    let worker_a = SnapshotWorkerId::new("worker-a").expect("worker id");
+    let stale = backend
+        .claim_next(&worker_a, Duration::from_secs(1))
+        .await
+        .expect("claim reads")
+        .expect("queued job is claimable");
+
+    // Bounded poll on the observable lease expiry; no fixed coordination sleep.
+    let worker_b = SnapshotWorkerId::new("worker-b").expect("worker id");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let taken = loop {
+        match backend
+            .claim_id_or_follow(&created.snapshot_id, &worker_b, Duration::from_secs(60))
+            .await
+            .expect("takeover read")
+        {
+            SnapshotClaimOrFollow::Claimed(claim) => break claim,
+            SnapshotClaimOrFollow::Follow(_) => {
+                assert!(Instant::now() < deadline, "lease never expired");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    };
+    assert_eq!(taken.lease.owner, "worker-b");
+    assert_eq!(
+        taken.lease.fencing_token,
+        stale.lease.fencing_token + 1,
+        "takeover advances the fencing token"
+    );
+
+    let sha = sha256_of(b"t1047-takeover");
+    let descriptor = snapshot_artifact(created.cut, sha);
+    let proofs = vec![SnapshotPayloadProof {
+        object_id: 1,
+        offset: 0,
+        length: 42,
+        sha256: SnapshotSha256::from_bytes(sha),
+    }];
+    assert!(
+        backend
+            .publish_ready(&stale, &descriptor, &proofs)
+            .await
+            .is_err(),
+        "a stale token must not publish"
+    );
+    let ready = backend
+        .publish_ready(&taken, &descriptor, &proofs)
+        .await
+        .expect("current holder publishes");
+    assert_eq!(ready.lifecycle, SnapshotLifecycle::Ready);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn snapshot_v2_redis_expired_lease_is_taken_over_and_fences_stale_holder() {
+    let Some(server) = DisposableRedisServer::start(
+        "snapshot_v2_redis_expired_lease_is_taken_over_and_fences_stale_holder",
+    ) else {
+        return;
+    };
+    run_live(server.url(), snapshot_takeover_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1047 WU5: reconstruct, source-floor pruning and crash resume
+// ---------------------------------------------------------------------------
+
+/// Local redb writer that produces real serving-checkpoint bytes and the event
+/// batches published to the Redis volume, so reconstruction replays namespace
+/// events rather than opaque filler.
+struct SnapshotWriter {
+    engine: RedbMetaEngine,
+    cursor: u64,
+    _dir: tempfile::TempDir,
+}
+
+impl SnapshotWriter {
+    fn new(uuid: &str) -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("snapshot-v2-redis-writer-")
+            .tempdir()
+            .expect("writer tempdir");
+        let engine = RedbMetaEngine::open(dir.path().join("meta.redb")).expect("writer opens");
+        let format = FormatInfo::new(
+            "t1047-volume".to_owned(),
+            uuid.to_owned(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1047-bucket".to_owned(),
+                access_key: "t1047-access".to_owned(),
+                secret_key: format!("t1047-secret-{}", Uuid::new_v4().simple()),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info is valid");
+        engine.set_format_info(&format).expect("writer format info");
+        engine.init_root(0, 0).expect("writer root");
+        let cursor = engine
+            .get_counter(studiofs_meta::schema::counters::NEXT_EVENT_SEQ)
+            .expect("writer event cursor");
+        Self {
+            engine,
+            cursor,
+            _dir: dir,
+        }
+    }
+
+    /// Creates `name` in the root and returns the events it produced as one batch.
+    fn mkdir(&mut self, name: &[u8]) -> EncodedEventBatch {
+        self.engine
+            .create_dir(studiofs_meta::schema::ROOT_INO, name, 0, 0, 0o755)
+            .expect("writer creates directory");
+        let end = self
+            .engine
+            .get_counter(studiofs_meta::schema::counters::NEXT_EVENT_SEQ)
+            .expect("writer event cursor");
+        let events = self
+            .engine
+            .read_events_range(self.cursor, end)
+            .expect("writer reads its events");
+        assert!(!events.is_empty(), "directory creation emits events");
+        self.cursor = end;
+        batch(events.into_iter().map(enc).collect())
+    }
+
+    fn checkpoint(&self) -> Vec<u8> {
+        self.engine
+            .export_serving_checkpoint_bytes()
+            .expect("writer exports its serving checkpoint")
+    }
+}
+
+/// Publishes one writer directory as the next event version and returns the head.
+async fn publish_mkdir(
+    adapter: &RedisEventLogAdapter,
+    session: &Session,
+    writer: &mut SnapshotWriter,
+    name: &[u8],
+) -> i64 {
+    let batch = writer.mkdir(name);
+    publish(
+        adapter,
+        &request(&client_name(0), session.fence(), vec![batch]),
+    )
+    .await;
+    head(adapter).await
+}
+
+fn root_has(meta: &RedbMetaEngine, name: &[u8]) -> bool {
+    meta.lookup(studiofs_meta::schema::ROOT_INO, name).is_ok()
+}
+
+/// Checkpoints the `checkpointed` directories, captures a cut, then adds one
+/// directory at the cut and one after it. The reconstructed cut must contain
+/// everything up to and including the cut and nothing after it.
+async fn snapshot_reconstruct_scenario(vol: Arc<LiveVolume>, checkpointed: &[&str]) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("reconstruct").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let adapter = Arc::new(adapter);
+    let mut writer = SnapshotWriter::new(&vol.uuid);
+    for name in checkpointed {
+        publish_mkdir(&adapter, &session, &mut writer, name.as_bytes()).await;
+    }
+    let checkpoint_version = head(&adapter).await;
+    assert_eq!(
+        checkpoint_version,
+        i64::try_from(checkpointed.len()).expect("small fixture")
+    );
+    let lease = claim_lease(&adapter, "reconstruct").await;
+    publish_ckpt(
+        &adapter,
+        &session,
+        &lease,
+        checkpoint_version,
+        &writer.checkpoint(),
+        4,
+        1,
+    )
+    .await
+    .expect("writer checkpoint publishes");
+
+    let at_cut = publish_mkdir(&adapter, &session, &mut writer, b"at-cut").await;
+    let backend = snapshot_backend(&adapter);
+    let created = blocking(|| {
+        backend.create_snapshot_v2(
+            SnapshotOrigin::Manual,
+            SnapshotRetention::manual(None).expect("manual retention"),
+        )
+    })
+    .expect("capture commits the cut");
+    assert_eq!(created.cut.cut_version(), at_cut, "cut is the head");
+    publish_mkdir(&adapter, &session, &mut writer, b"after-cut").await;
+
+    let descriptor = backend
+        .load_descriptor(&created.snapshot_id)
+        .await
+        .expect("source descriptor loads");
+    let dir = tempfile::Builder::new()
+        .prefix("snapshot-v2-redis-reconstruct-")
+        .tempdir()
+        .expect("destination tempdir");
+    let destination = dir.path().join("meta.redb");
+    let reconstruction = backend
+        .reconstruct(&created.cut, &descriptor, &destination)
+        .await
+        .expect("captured cut reconstructs");
+    let reconstructed = RedbMetaEngine::open(&reconstruction.path).expect("reconstruction opens");
+
+    for name in checkpointed.iter().copied().chain(["at-cut"]) {
+        assert!(
+            root_has(&reconstructed, name.as_bytes()),
+            "cut must contain {name}"
+        );
+    }
+    assert!(
+        !root_has(&reconstructed, b"after-cut"),
+        "events after the cut must be absent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn snapshot_v2_redis_reconstruct_empty_volume_cut_excludes_later_events() {
+    let Some(server) = DisposableRedisServer::start(
+        "snapshot_v2_redis_reconstruct_empty_volume_cut_excludes_later_events",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| snapshot_reconstruct_scenario(vol, &[])).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn snapshot_v2_redis_reconstruct_populated_cut_excludes_later_events() {
+    let Some(server) = DisposableRedisServer::start(
+        "snapshot_v2_redis_reconstruct_populated_cut_excludes_later_events",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| {
+        snapshot_reconstruct_scenario(vol, &["before-a", "before-b"])
+    })
+    .await;
+}
+
+/// Worker A claims with a short lease and vanishes. Worker B re-claims after
+/// expiry and publishes; the catalog then holds exactly one ready entry and no
+/// further claim is possible.
+async fn snapshot_crash_resume_scenario(vol: Arc<LiveVolume>) {
+    let (adapter, _session, _lease) = snapshot_source(&vol).await;
+    let backend = snapshot_backend(&adapter);
+    let created = blocking(|| {
+        backend.create_snapshot_v2(
+            SnapshotOrigin::Manual,
+            SnapshotRetention::manual(None).expect("manual retention"),
+        )
+    })
+    .expect("capture commits the cut");
+
+    let worker_a = SnapshotWorkerId::new("worker-a").expect("worker id");
+    let vanished = backend
+        .claim_next(&worker_a, Duration::from_secs(1))
+        .await
+        .expect("claim reads")
+        .expect("queued job is claimable");
+
+    let worker_b = SnapshotWorkerId::new("worker-b").expect("worker id");
+    let taken = poll_until("expired lease takeover", || {
+        let backend = &backend;
+        let id = &created.snapshot_id;
+        let worker = &worker_b;
+        async move {
+            match backend
+                .claim_id_or_follow(id, worker, Duration::from_secs(60))
+                .await
+                .expect("takeover read")
+            {
+                SnapshotClaimOrFollow::Claimed(claim) => Some(claim),
+                SnapshotClaimOrFollow::Follow(_) => None,
+            }
+        }
+    })
+    .await;
+    assert_eq!(taken.lease.owner, "worker-b");
+
+    let sha = sha256_of(b"t1047-crash-resume");
+    let descriptor = snapshot_artifact(created.cut, sha);
+    let proofs = vec![SnapshotPayloadProof {
+        object_id: 1,
+        offset: 0,
+        length: 42,
+        sha256: SnapshotSha256::from_bytes(sha),
+    }];
+    let ready = backend
+        .publish_ready(&taken, &descriptor, &proofs)
+        .await
+        .expect("new holder publishes");
+    assert_eq!(ready.lifecycle, SnapshotLifecycle::Ready);
+
+    let worker_c = SnapshotWorkerId::new("worker-c").expect("worker id");
+    assert!(
+        backend
+            .claim_next(&worker_c, Duration::from_secs(60))
+            .await
+            .expect("claim reads")
+            .is_none(),
+        "a ready snapshot is never re-claimed"
+    );
+    assert!(
+        backend
+            .publish_ready(&vanished, &descriptor, &proofs)
+            .await
+            .is_err(),
+        "the vanished holder cannot publish after takeover"
+    );
+
+    let listed = backend.list_catalog().await.expect("catalog lists");
+    let matches: Vec<_> = listed
+        .iter()
+        .filter(|entry| entry.snapshot_id == created.snapshot_id)
+        .collect();
+    assert_eq!(matches.len(), 1, "catalog holds the snapshot exactly once");
+    assert_eq!(matches[0].lifecycle, SnapshotLifecycle::Ready);
+    assert_eq!(matches[0].creation_state, SnapshotCreationState::Completed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn snapshot_v2_redis_crash_resume_publishes_ready_exactly_once() {
+    let Some(server) =
+        DisposableRedisServer::start("snapshot_v2_redis_crash_resume_publishes_ready_exactly_once")
+    else {
+        return;
+    };
+    run_live(server.url(), snapshot_crash_resume_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1047 WU6: snapshot cleanup, mount leases, and automatic policies
+// ---------------------------------------------------------------------------
+
+/// WU6 scenarios. Trait methods that share names across ports (`claim_next`,
+/// `renew_lease`, `release_lease`) are called fully qualified, so the scenarios
+/// name the exact port they test.
+mod wu6 {
+    use super::*;
+    use chrono::NaiveTime;
+    use studiofs_meta::snapshot::{
+        SnapshotCatalogEntry, SnapshotDailyPolicy, SnapshotPolicyEvaluation, SnapshotVolumeContext,
+    };
+    use studiofs_meta::snapshot_ports::{
+        SnapshotCleanupStore, SnapshotMountStore, SnapshotPolicyEvaluatorId, SnapshotPolicyStore,
+        SnapshotPortError,
+    };
+
+    /// Captures a manual snapshot; it starts Creating with its cut pinned.
+    async fn capture(backend: &RedisSnapshotBackend) -> SnapshotCatalogEntry {
+        blocking(|| {
+            backend.create_snapshot_v2(
+                SnapshotOrigin::Manual,
+                SnapshotRetention::manual(None).expect("manual retention"),
+            )
+        })
+        .expect("capture commits the cut")
+    }
+
+    /// Runs the creation job for `created` and publishes it, so it is Ready.
+    async fn publish(
+        backend: &RedisSnapshotBackend,
+        created: &SnapshotCatalogEntry,
+    ) -> SnapshotCatalogEntry {
+        let maker = SnapshotWorkerId::new("maker").expect("worker id");
+        let claim = SnapshotJobStore::claim_next(backend, &maker, Duration::from_secs(60))
+            .await
+            .expect("claim reads")
+            .expect("queued job is claimable");
+        let sha = sha256_of(b"wu6-artifact");
+        let descriptor = snapshot_artifact(created.cut, sha);
+        let proofs = vec![SnapshotPayloadProof {
+            object_id: 1,
+            offset: 0,
+            length: 42,
+            sha256: SnapshotSha256::from_bytes(sha),
+        }];
+        SnapshotJobStore::publish_ready(backend, &claim, &descriptor, &proofs)
+            .await
+            .expect("publish_ready commits the artifact")
+    }
+
+    fn worker(name: &str) -> SnapshotWorkerId {
+        SnapshotWorkerId::new(name).expect("worker id")
+    }
+
+    fn cache_sha(seed: &[u8]) -> SnapshotSha256 {
+        SnapshotSha256::from_bytes(sha256_of(seed))
+    }
+
+    /// Score of `member` in the sorted set `key`, or `None` when absent.
+    async fn zscore(vol: &LiveVolume, key: &str, member: &str) -> Option<f64> {
+        let mut cmd = redis::cmd("ZSCORE");
+        cmd.arg(key).arg(member);
+        query::<Option<f64>>(vol.pool.as_ref(), &cmd).await
+    }
+
+    fn is_permanent(result: &Result<impl Sized, SnapshotPortError>, expected: &str) -> bool {
+        matches!(
+            result,
+            Err(SnapshotPortError::Permanent { code, .. }) if code.as_str() == expected
+        )
+    }
+
+    async fn delete_waits_for_mount_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let id = publish(&backend, &capture(&backend).await)
+            .await
+            .snapshot_id;
+        let sha = cache_sha(b"cache-a");
+
+        let mount = SnapshotMountStore::acquire(
+            &backend,
+            &id,
+            "mount-a",
+            "cache-a",
+            &sha,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("ready snapshot mounts");
+        assert!(
+            SnapshotMountStore::has_active_lease(&backend, &id, "cache-a", &sha)
+                .await
+                .expect("active check reads"),
+            "the mount is active"
+        );
+
+        let deleting = SnapshotCleanupStore::request_delete(&backend, &id)
+            .await
+            .expect("delete enters deleting");
+        assert_eq!(deleting.lifecycle, SnapshotLifecycle::Deleting);
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_some(),
+            "the cut stays pinned while the snapshot is mounted"
+        );
+
+        let blocked = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim reads");
+        assert!(
+            blocked.is_none(),
+            "cleanup waits while a mount lease is live"
+        );
+
+        SnapshotMountStore::release(&backend, &mount)
+            .await
+            .expect("mount releases");
+        let claim = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim reads")
+        .expect("cleanup claims once the mount is released");
+        assert_eq!(claim.catalog.snapshot_id, id);
+
+        let deleted = SnapshotCleanupStore::finalize_deleted(&backend, &claim)
+            .await
+            .expect("finalize deletes");
+        assert_eq!(deleted.lifecycle, SnapshotLifecycle::Deleted);
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_none(),
+            "finalize removes the cut"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_delete_waits_for_mount_release_and_pins_cut() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_delete_waits_for_mount_release_and_pins_cut",
+        ) else {
+            return;
+        };
+        run_live(server.url(), delete_waits_for_mount_scenario).await;
+    }
+
+    async fn cut_pin_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let created = capture(&backend).await;
+        let id = created.snapshot_id.clone();
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_some(),
+            "the cut is pinned while creating"
+        );
+
+        let ready = publish(&backend, &created).await;
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_some(),
+            "the cut is pinned while ready"
+        );
+
+        SnapshotCleanupStore::request_delete(&backend, &ready.snapshot_id)
+            .await
+            .expect("delete enters deleting");
+        let claim = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim reads")
+        .expect("unmounted deleting snapshot is claimable");
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_some(),
+            "the cut is removed only by finalize"
+        );
+
+        SnapshotCleanupStore::finalize_deleted(&backend, &claim)
+            .await
+            .expect("finalize deletes");
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_none(),
+            "finalize removes the cut"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_cut_stays_pinned_until_finalize() {
+        let Some(server) =
+            DisposableRedisServer::start("snapshot_v2_redis_cut_stays_pinned_until_finalize")
+        else {
+            return;
+        };
+        run_live(server.url(), cut_pin_scenario).await;
+    }
+
+    async fn lease_exp_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let id = publish(&backend, &capture(&backend).await)
+            .await
+            .snapshot_id;
+        SnapshotCleanupStore::request_delete(&backend, &id)
+            .await
+            .expect("delete enters deleting");
+
+        let first = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("claim reads")
+        .expect("deleting snapshot is claimable");
+        assert_eq!(
+            zscore(&vol, &vol.keys.snap_cleanup_lease_exp, id.as_str()).await,
+            Some(first.lease.expires_at.timestamp_millis() as f64),
+            "lease_exp indexes the live expiry"
+        );
+
+        // The lease expires without release; a rival takes it over, so the index
+        // member is replaced by the new expiry rather than duplicated.
+        let rival = worker("cleaner-b");
+        let (backend_ref, rival_ref) = (&backend, &rival);
+        let taken = poll_until("cleanup lease expiry", || async move {
+            SnapshotCleanupStore::claim_next(backend_ref, rival_ref, Duration::from_secs(60))
+                .await
+                .expect("takeover reads")
+        })
+        .await;
+        assert_eq!(taken.lease.owner, "cleaner-b");
+        assert_eq!(
+            taken.lease.fencing_token,
+            first.lease.fencing_token + 1,
+            "takeover advances the cleanup fencing token"
+        );
+        assert_eq!(
+            zscore(&vol, &vol.keys.snap_cleanup_lease_exp, id.as_str()).await,
+            Some(taken.lease.expires_at.timestamp_millis() as f64),
+            "lease_exp is replaced by the takeover expiry"
+        );
+
+        let stale =
+            SnapshotCleanupStore::renew_lease(&backend, &first, Duration::from_secs(60)).await;
+        assert!(
+            is_permanent(&stale, "stale_lease"),
+            "the expired holder cannot renew"
+        );
+
+        SnapshotCleanupStore::release_lease(&backend, &taken)
+            .await
+            .expect("current holder releases");
+        assert_eq!(
+            zscore(&vol, &vol.keys.snap_cleanup_lease_exp, id.as_str()).await,
+            None,
+            "release removes the lease_exp member"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_cleanup_lease_exp_follows_the_live_lease_and_takeover() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_cleanup_lease_exp_follows_the_live_lease_and_takeover",
+        ) else {
+            return;
+        };
+        run_live(server.url(), lease_exp_scenario).await;
+    }
+
+    /// A caller without a required maintenance capability is refused by the SFS-1016
+    /// fence before the delete; nothing is written (no deleting, no cleanup queue row).
+    async fn delete_fenced_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let id = publish(&backend, &capture(&backend).await)
+            .await
+            .snapshot_id;
+        let before = SnapshotJobStore::load_catalog(&backend, &id)
+            .await
+            .expect("catalog reads");
+        hset(
+            vol.pool.as_ref(),
+            &vol.keys.proto,
+            &[("requirements_json", r#"{"maintain":["janitor"]}"#)],
+        )
+        .await;
+
+        let refused = SnapshotCleanupStore::request_delete(&backend, &id).await;
+        assert!(
+            matches!(refused, Err(SnapshotPortError::Retryable { .. })),
+            "delete is refused by the maintenance fence: {refused:?}"
+        );
+        let after = SnapshotJobStore::load_catalog(&backend, &id)
+            .await
+            .expect("catalog reads");
+        assert_eq!(after.lifecycle, before.lifecycle, "fence wrote nothing");
+        assert!(
+            zscore(&vol, &vol.keys.snap_cleanup_q, id.as_str())
+                .await
+                .is_none(),
+            "no cleanup queue row was added"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_delete_refused_by_maintenance_fence_writes_nothing() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_delete_refused_by_maintenance_fence_writes_nothing",
+        ) else {
+            return;
+        };
+        run_live(server.url(), delete_fenced_scenario).await;
+    }
+
+    /// 64 queued deletions ahead of one free deletion: the mounted head must not stall
+    /// the claim. Scores are pinned so the mounted candidates are scanned first.
+    async fn cleanup_skips_do_not_stall_queue_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let mut blocked = Vec::new();
+        let mut mounts = Vec::new();
+        for i in 0..64 {
+            let id = publish(&backend, &capture(&backend).await)
+                .await
+                .snapshot_id;
+            let cache = format!("cache-{i}");
+            let mount = SnapshotMountStore::acquire(
+                &backend,
+                &id,
+                &format!("mount-{i}"),
+                &cache,
+                &cache_sha(cache.as_bytes()),
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("ready snapshot mounts");
+            mounts.push(mount);
+            blocked.push(id);
+        }
+        let target = publish(&backend, &capture(&backend).await)
+            .await
+            .snapshot_id;
+        for id in blocked.iter().chain(std::iter::once(&target)) {
+            SnapshotCleanupStore::request_delete(&backend, id)
+                .await
+                .expect("delete enters deleting");
+        }
+        for id in &blocked {
+            zset_add(&vol.pool, &vol.keys.snap_cleanup_q, 1, id.as_str()).await;
+        }
+        zset_add(&vol.pool, &vol.keys.snap_cleanup_q, 2, target.as_str()).await;
+
+        let claim = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim reads")
+        .expect("the 65th candidate is claimable past the mounted head");
+        assert_eq!(claim.catalog.snapshot_id, target);
+
+        // Each skipped candidate moved past now, to at least one second ahead or the
+        // blocker's expiry (60 s), so later claims do not rescan it at the head.
+        let now_ms = 1_000_000_000_000.0;
+        for id in &blocked {
+            let score = zscore(&vol, &vol.keys.snap_cleanup_q, id.as_str())
+                .await
+                .expect("blocked candidate stays queued");
+            assert!(score > now_ms, "blocked candidate was rescheduled: {score}");
+        }
+        drop(mounts);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_blocked_cleanup_head_does_not_stall_later_claims() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_blocked_cleanup_head_does_not_stall_later_claims",
+        ) else {
+            return;
+        };
+        run_live(server.url(), cleanup_skips_do_not_stall_queue_scenario).await;
+    }
+
+    async fn stale_epoch_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let id = publish(&backend, &capture(&backend).await)
+            .await
+            .snapshot_id;
+        SnapshotCleanupStore::request_delete(&backend, &id)
+            .await
+            .expect("delete enters deleting");
+        let claim = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim reads")
+        .expect("deleting snapshot is claimable");
+
+        // A maintenance epoch advance: the epoch recorded at claim no longer matches.
+        // This simulates the SFS-1016 transition by writing the meta field directly.
+        let mut bump = redis::cmd("HINCRBY");
+        bump.arg(vol.keys.meta.as_str())
+            .arg("publication_epoch")
+            .arg(1);
+        let _: i64 = query(vol.pool.as_ref(), &bump).await;
+
+        let renew =
+            SnapshotCleanupStore::renew_lease(&backend, &claim, Duration::from_secs(60)).await;
+        assert!(
+            matches!(renew, Err(SnapshotPortError::Retryable { .. })),
+            "renew refuses a stale maintenance epoch"
+        );
+        let finalize = SnapshotCleanupStore::finalize_deleted(&backend, &claim).await;
+        assert!(
+            matches!(finalize, Err(SnapshotPortError::Retryable { .. })),
+            "finalize refuses a stale maintenance epoch"
+        );
+
+        let entry = SnapshotJobStore::load_catalog(&backend, &id)
+            .await
+            .expect("catalog reads");
+        assert_eq!(
+            entry.lifecycle,
+            SnapshotLifecycle::Deleting,
+            "nothing was finalized"
+        );
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_some(),
+            "the cut is still pinned"
+        );
+        assert!(
+            zscore(&vol, &vol.keys.snap_cleanup_lease_exp, id.as_str())
+                .await
+                .is_some(),
+            "the cleanup lease is still indexed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_stale_maintenance_epoch_finalizes_nothing() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_stale_maintenance_epoch_finalizes_nothing",
+        ) else {
+            return;
+        };
+        run_live(server.url(), stale_epoch_scenario).await;
+    }
+
+    async fn mount_requires_ready_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let created = capture(&backend).await;
+        let sha = cache_sha(b"cache-a");
+
+        let refused = SnapshotMountStore::acquire(
+            &backend,
+            &created.snapshot_id,
+            "mount-a",
+            "cache-a",
+            &sha,
+            Duration::from_secs(60),
+        )
+        .await;
+        assert!(
+            is_permanent(&refused, "snapshot_not_ready"),
+            "a creating snapshot refuses a mount"
+        );
+        assert!(
+            !SnapshotMountStore::has_active_lease(&backend, &created.snapshot_id, "cache-a", &sha)
+                .await
+                .expect("active check reads"),
+            "a refused mount leaves no lease"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_mount_acquire_refuses_non_ready() {
+        let Some(server) =
+            DisposableRedisServer::start("snapshot_v2_redis_mount_acquire_refuses_non_ready")
+        else {
+            return;
+        };
+        run_live(server.url(), mount_requires_ready_scenario).await;
+    }
+
+    fn daily_policy(daily_at: (u32, u32, u32)) -> SnapshotDailyPolicy {
+        SnapshotDailyPolicy::new(
+            NaiveTime::from_hms_opt(daily_at.0, daily_at.1, daily_at.2).expect("valid time"),
+            "UTC",
+            Duration::from_secs(86_400),
+        )
+        .expect("policy is valid")
+    }
+
+    async fn policy_cas_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let policy = daily_policy((0, 0, 0));
+
+        let first = SnapshotPolicyStore::set_policy(&backend, &policy, None)
+            .await
+            .expect("first generation sets");
+        assert_eq!(first.generation, 1);
+        let second = SnapshotPolicyStore::set_policy(&backend, &policy, Some(1))
+            .await
+            .expect("CAS on the current generation sets");
+        assert_eq!(second.generation, 2);
+
+        let stale = SnapshotPolicyStore::set_policy(&backend, &policy, Some(1)).await;
+        assert!(
+            is_permanent(&stale, "stale_policy_generation"),
+            "a stale expected generation conflicts"
+        );
+        let loaded = SnapshotPolicyStore::load_policy(&backend)
+            .await
+            .expect("policy loads")
+            .expect("policy is active");
+        assert_eq!(loaded.generation, 2, "the conflict wrote nothing");
+
+        let stale_cancel = SnapshotPolicyStore::cancel_policy(&backend, 1).await;
+        assert!(
+            is_permanent(&stale_cancel, "stale_policy_generation"),
+            "a stale cancel conflicts"
+        );
+        SnapshotPolicyStore::cancel_policy(&backend, 2)
+            .await
+            .expect("cancel at the current generation");
+        assert!(
+            SnapshotPolicyStore::load_policy(&backend)
+                .await
+                .expect("policy loads")
+                .is_none(),
+            "a cancelled policy is no longer active"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_policy_generation_cas_conflicts() {
+        let Some(server) =
+            DisposableRedisServer::start("snapshot_v2_redis_policy_generation_cas_conflicts")
+        else {
+            return;
+        };
+        run_live(server.url(), policy_cas_scenario).await;
+    }
+
+    /// A snapshot source below the published checkpoint bounds pruning at its floor
+    /// until its `snap:src_floor` member is gone. The member is removed only by the
+    /// real delete path (request, claim, finalize), which this scenario drives.
+    async fn snapshot_prune_floor_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, session, lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let created = blocking(|| {
+            backend.create_snapshot_v2(
+                SnapshotOrigin::Manual,
+                SnapshotRetention::manual(None).expect("manual retention"),
+            )
+        })
+        .expect("capture commits the cut");
+        assert_eq!(created.cut.cut_version(), 10);
+
+        // Supersede the source checkpoint (6) with a newer one (9) below the cut.
+        publish_ckpt(
+            &adapter,
+            &session,
+            &lease,
+            9,
+            &pattern_bytes(4096, 11),
+            4,
+            1,
+        )
+        .await
+        .expect("newer checkpoint publishes");
+
+        prune_until_idle(&adapter, 4, 16).await;
+        assert_eq!(
+            event_floor(&adapter).await,
+            6,
+            "pruning stops at the snapshot source floor"
+        );
+        let retained = adapter
+            .read_event_page(&page_request(6, 10, 64, FULL_PAGE_BYTES), &ctx())
+            .await
+            .expect("events above the snapshot floor remain readable");
+        let versions: Vec<i64> = retained.rows.iter().map(|row| row.batch_version).collect();
+        assert_eq!(versions, (7..=10).collect::<Vec<i64>>());
+
+        // Delete through the real path (request, claim, finalize). Finalize removes the
+        // cut and the source-floor member, so pruning may advance past the source.
+        let ready = publish(&backend, &created).await;
+        SnapshotCleanupStore::request_delete(&backend, &ready.snapshot_id)
+            .await
+            .expect("delete enters deleting");
+        let claim = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim reads")
+        .expect("unmounted deleting snapshot is claimable");
+        SnapshotCleanupStore::finalize_deleted(&backend, &claim)
+            .await
+            .expect("finalize deletes");
+        let id = created.snapshot_id.as_str();
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id).await.is_none(),
+            "finalize removes the cut member"
+        );
+        assert!(
+            zscore(&vol, &vol.keys.snap_src_floor, id).await.is_none(),
+            "finalize removes the source-floor member"
+        );
+        prune_until_idle(&adapter, 4, 16).await;
+        assert_eq!(
+            event_floor(&adapter).await,
+            9,
+            "pruning advances to the checkpoint once the floor member is removed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_source_floor_bounds_prune_until_member_removed() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_source_floor_bounds_prune_until_member_removed",
+        ) else {
+            return;
+        };
+        run_live(server.url(), snapshot_prune_floor_scenario).await;
+    }
+
+    /// The one catalog entry still in `Creating`; scenarios keep at most one queued job.
+    async fn creating_entry(backend: &RedisSnapshotBackend) -> SnapshotCatalogEntry {
+        SnapshotJobStore::list_catalog(backend)
+            .await
+            .expect("catalog lists")
+            .into_iter()
+            .find(|entry| entry.lifecycle == SnapshotLifecycle::Creating)
+            .expect("one snapshot is creating")
+    }
+
+    async fn capture_refuses_wrong_typed_source_key_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let pool = vol.pool.as_ref();
+        // A string where the source hash belongs: the preflight refuses before any write.
+        let mut set = redis::cmd("SET");
+        set.arg(&vol.keys.snap_src).arg("not-a-hash");
+        let _: String = query(pool, &set).await;
+        let catalog_before = hash_len(pool, &vol.keys.snap_cat).await;
+        let captured = blocking(|| {
+            backend.create_snapshot_v2(
+                SnapshotOrigin::Manual,
+                SnapshotRetention::manual(None).expect("manual retention"),
+            )
+        });
+        assert!(
+            captured.is_err(),
+            "a wrong-typed snap:src refuses the capture"
+        );
+        assert_eq!(
+            hash_len(pool, &vol.keys.snap_cat).await,
+            catalog_before,
+            "the refused capture writes no catalog row"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_capture_refuses_wrong_typed_source_key_without_writes() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_capture_refuses_wrong_typed_source_key_without_writes",
+        ) else {
+            return;
+        };
+        run_live(
+            server.url(),
+            capture_refuses_wrong_typed_source_key_scenario,
+        )
+        .await;
+    }
+
+    /// Only the generation that scheduled a slot may advance the policy's completed
+    /// marker; a superseded generation and a manual snapshot leave it alone.
+    async fn policy_marker_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let pool = vol.pool.as_ref();
+        SnapshotPolicyStore::set_policy(&backend, &daily_policy((0, 0, 0)), None)
+            .await
+            .expect("generation 1 sets");
+        let context = SnapshotVolumeContext::new(VOLUME_ID, "t1043-volume", vol.uuid.clone())
+            .expect("volume context is valid");
+        let owner = SnapshotPolicyEvaluatorId::new("evaluator-a").expect("evaluator id");
+        let lease = SnapshotPolicyStore::claim_evaluator_lease(
+            &backend,
+            &context,
+            &owner,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("evaluator claims the lease");
+        let now = Utc::now();
+        let created = SnapshotPolicyStore::evaluate_due_slot(&backend, &context, &lease, now)
+            .await
+            .expect("generation 1 evaluation");
+        assert!(matches!(created, SnapshotPolicyEvaluation::Created { .. }));
+        let gen1 = creating_entry(&backend).await;
+
+        // Generation 2 clears the marker; gen1's snapshot publishes afterwards.
+        SnapshotPolicyStore::set_policy(&backend, &daily_policy((0, 0, 0)), Some(1))
+            .await
+            .expect("generation 2 sets");
+        publish(&backend, &gen1).await;
+        assert!(
+            hget(pool, &vol.keys.snap_policy, "latest_completed_ms")
+                .await
+                .is_none(),
+            "a superseded generation does not mark the current policy"
+        );
+
+        let manual = capture(&backend).await;
+        publish(&backend, &manual).await;
+        assert!(
+            hget(pool, &vol.keys.snap_policy, "latest_completed_ms")
+                .await
+                .is_none(),
+            "a manual snapshot never touches the marker"
+        );
+
+        // Positive control: the current generation's own slot advances the marker.
+        let created = SnapshotPolicyStore::evaluate_due_slot(&backend, &context, &lease, now)
+            .await
+            .expect("generation 2 evaluation");
+        assert!(matches!(created, SnapshotPolicyEvaluation::Created { .. }));
+        let gen2 = creating_entry(&backend).await;
+        publish(&backend, &gen2).await;
+        assert!(
+            hget(pool, &vol.keys.snap_policy, "latest_completed_ms")
+                .await
+                .is_some(),
+            "the current generation advances the marker"
+        );
+        SnapshotPolicyStore::release_evaluator_lease(&backend, &lease)
+            .await
+            .expect("evaluator releases the lease");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_policy_marker_follows_only_the_current_generation() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_policy_marker_follows_only_the_current_generation",
+        ) else {
+            return;
+        };
+        run_live(server.url(), policy_marker_scenario).await;
+    }
+
+    async fn cleanup_finalize_refuses_foreign_proof_key_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let id = publish(&backend, &capture(&backend).await)
+            .await
+            .snapshot_id;
+        SnapshotCleanupStore::request_delete(&backend, &id)
+            .await
+            .expect("delete enters deleting");
+        let claim = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim reads")
+        .expect("deleting snapshot is claimable");
+
+        // KEYS[16] names another snapshot's proof hash, which finalize would UNLINK.
+        let mut owned = vol.keys.snapshot_cleanup_finalize_keys(id.as_str());
+        owned[15] = vol.keys.snapshot_proofs_key("snap-foreign");
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let caps: Vec<String> = studiofs_meta::compat::ClientCapabilities::current()
+            .maintain
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let cmd = studiofs_meta::redis_engine::snapshot_leases::cleanup_finalize_cmd(
+            &refs,
+            id.as_str(),
+            &claim.lease.owner,
+            claim.lease.fencing_token,
+            &caps,
+        );
+        // The guard must answer with an `{'err', code, ...}` reply; a transport or
+        // protocol error would not prove the script ran.
+        let reply = RedisCommandTransport::execute_fcall_waitaof(vol.pool.as_ref(), &cmd, &ctx())
+            .await
+            .expect("finalize reaches the Lua guard");
+        assert!(
+            matches!(&reply.0, Value::Array(items)
+                if matches!(items.first(), Some(Value::BulkString(tag)) if tag == b"err")),
+            "a foreign proof key refuses finalize with an err reply, got {:?}",
+            reply.0
+        );
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_some(),
+            "the refused finalize keeps the cut"
+        );
+
+        SnapshotCleanupStore::finalize_deleted(&backend, &claim)
+            .await
+            .expect("the correct finalize deletes");
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_none(),
+            "the correct finalize removes the cut"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_cleanup_finalize_refuses_foreign_proof_key() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_cleanup_finalize_refuses_foreign_proof_key",
+        ) else {
+            return;
+        };
+        run_live(
+            server.url(),
+            cleanup_finalize_refuses_foreign_proof_key_scenario,
+        )
+        .await;
+    }
+
+    async fn evaluate_idempotent_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        SnapshotPolicyStore::set_policy(&backend, &daily_policy((0, 0, 0)), None)
+            .await
+            .expect("policy sets");
+
+        let context = SnapshotVolumeContext::new(VOLUME_ID, "t1043-volume", vol.uuid.clone())
+            .expect("volume context is valid");
+        let owner = SnapshotPolicyEvaluatorId::new("evaluator-a").expect("evaluator id");
+        let lease = SnapshotPolicyStore::claim_evaluator_lease(
+            &backend,
+            &context,
+            &owner,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("evaluator claims the lease");
+
+        let now = Utc::now();
+        let created = SnapshotPolicyStore::evaluate_due_slot(&backend, &context, &lease, now)
+            .await
+            .expect("first evaluation");
+        assert!(
+            matches!(created, SnapshotPolicyEvaluation::Created { .. }),
+            "the daily slot is due and captured"
+        );
+        let followed = SnapshotPolicyStore::evaluate_due_slot(&backend, &context, &lease, now)
+            .await
+            .expect("second evaluation");
+        assert!(
+            matches!(followed, SnapshotPolicyEvaluation::Followed { .. }),
+            "the recorded slot is followed, not captured again"
+        );
+        assert_eq!(
+            hash_len(vol.pool.as_ref(), &vol.keys.snap_policy_slots).await,
+            1
+        );
+        assert_eq!(hash_len(vol.pool.as_ref(), &vol.keys.snap_cat).await, 1);
+
+        SnapshotPolicyStore::release_evaluator_lease(&backend, &lease)
+            .await
+            .expect("evaluator releases the lease");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_evaluate_due_slot_is_idempotent() {
+        let Some(server) =
+            DisposableRedisServer::start("snapshot_v2_redis_evaluate_due_slot_is_idempotent")
+        else {
+            return;
+        };
+        run_live(server.url(), evaluate_idempotent_scenario).await;
+    }
 }
