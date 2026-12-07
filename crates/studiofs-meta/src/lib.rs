@@ -141,6 +141,10 @@ fn snapshot_postgres_binding(
             .as_ref()
             .ok_or(RemoteSnapshotAccessError::MissingBinding),
         schema::MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
+        // SFS-1048 WU-B wires the Redis snapshot binding.
+        schema::MetadataBackend::RedisCompatible => Err(RemoteSnapshotAccessError::Backend(
+            MetaError::RedisSupportDisabled,
+        )),
     }
 }
 
@@ -342,6 +346,10 @@ pub(crate) fn open_janitor_remote_backend(
         }
         #[cfg(not(feature = "postgres"))]
         schema::MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled.into()),
+        // SFS-1048 WU-B wires the Redis Janitor binding.
+        schema::MetadataBackend::RedisCompatible => Err(JanitorMetadataError::UnsafeToDelete(
+            "Redis-backed Janitor binding is not wired yet",
+        )),
         schema::MetadataBackend::RedbLocal => Err(JanitorMetadataError::UnsafeToDelete(
             "shared remote metadata is required for destructive janitor work",
         )),
@@ -586,6 +594,7 @@ pub fn open_meta_engine_with_options(
             }
             #[cfg(not(feature = "postgres"))]
             MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled),
+            MetadataBackend::RedisCompatible => Err(MetaError::RedisMountUnsupported),
             MetadataBackend::RedbLocal => {
                 ensure_supported_format_version(&info)?;
                 let redb = RedbMetaEngine::open(path)?;
@@ -635,6 +644,9 @@ pub fn open_meta_engine_with_options(
                         #[cfg(not(feature = "postgres"))]
                         return Err(MetaError::PostgresSupportDisabled);
                     }
+                    MetadataBackend::RedisCompatible => {
+                        return Err(MetaError::RedisMountUnsupported);
+                    }
                     MetadataBackend::RedbLocal => {}
                 }
                 info
@@ -656,6 +668,7 @@ pub fn open_meta_engine_with_options(
                 }
                 #[cfg(not(feature = "postgres"))]
                 MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled),
+                MetadataBackend::RedisCompatible => Err(MetaError::RedisMountUnsupported),
                 MetadataBackend::RedbLocal => {
                     let redb = RedbMetaEngine::open(path)?;
                     Ok(Arc::new(redb))
@@ -910,6 +923,58 @@ mod tests {
                 variant: "redis".to_string(),
             },
         );
+    }
+
+    /// 0.2.5/0.2.6 readers know only these backends; a Redis volume must reach
+    /// them as a typed `UpgradeRequired`, not a generic decode error.
+    #[test]
+    fn redis_format_info_is_upgrade_required_for_pre_redis_readers() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum PreRedisBackend {
+            RedbLocal,
+            Postgres,
+        }
+        #[derive(serde::Deserialize)]
+        struct PreRedisMetadata {
+            #[serde(rename = "backend")]
+            _backend: PreRedisBackend,
+        }
+
+        let mut info: FormatInfo = serde_json::from_value(baseline_format_info_json()).unwrap();
+        info.metadata = schema::MetadataConfig {
+            backend: MetadataBackend::RedisCompatible,
+            remote: None,
+            postgres: None,
+            redis: Some(schema::RedisConfig {
+                url: "rediss://app:hunter2@cache.local:6380/0".to_string(),
+                volume_id: 9,
+                key_prefix: "sfs:v1".to_string(),
+            }),
+        };
+        let bytes = serde_json::to_vec(&info).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let error = serde_json::from_value::<PreRedisMetadata>(json["metadata"].clone())
+            .err()
+            .expect("pre-Redis readers refuse the new backend");
+        assert!(matches!(
+            format_info_decode_error(error),
+            MetaError::UpgradeRequired {
+                reason: UpgradeRequiredReason::UnknownFormatInfoVariant { ref variant }
+            } if variant == "redis_compatible"
+        ));
+
+        let decoded = decode_format_info(&bytes).expect("current readers decode Redis volumes");
+        assert_eq!(decoded.metadata.shared_volume_id(), Some(9));
+        assert!(decoded.metadata.backend.is_shared_remote());
+        assert!(!format!("{:?}", decoded.metadata).contains("hunter2"));
+    }
+
+    #[test]
+    fn postgres_format_info_omits_redis_binding() {
+        let info: FormatInfo = serde_json::from_value(baseline_format_info_json()).unwrap();
+        let json = serde_json::to_value(&info).unwrap();
+        assert!(json["metadata"].get("redis").is_none());
     }
 
     #[test]

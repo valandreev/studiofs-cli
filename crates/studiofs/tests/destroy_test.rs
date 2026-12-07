@@ -304,6 +304,7 @@ fn create_local_metadata(
         region: env.s3_region.clone(),
         data_prefix: format!("{name}/objects/"),
         metadata: MetadataConfig {
+            redis: None,
             backend: MetadataBackend::Postgres,
             remote: None,
             postgres: Some(PostgresConfig {
@@ -342,6 +343,7 @@ fn create_local_metadata_with_bad_s3_secret(
         region: env.s3_region.clone(),
         data_prefix: format!("{name}/objects/"),
         metadata: MetadataConfig {
+            redis: None,
             backend: MetadataBackend::Postgres,
             remote: None,
             postgres: Some(PostgresConfig {

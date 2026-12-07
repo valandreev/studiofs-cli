@@ -271,6 +271,7 @@ mod tests {
         )
         .expect("create test format info");
         format_info.metadata = MetadataConfig {
+            redis: None,
             backend: MetadataBackend::Postgres,
             remote: None,
             postgres: Some(PostgresConfig {

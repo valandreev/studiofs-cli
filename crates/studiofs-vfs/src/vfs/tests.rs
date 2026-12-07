@@ -17856,6 +17856,7 @@ fn cancelled_orphan_cleanup_unregisters_open_handle_without_dropping_active_barr
     let db_path = tmp.path().join("meta.redb");
     let mut format_info = test_format_info("orphan-cancel");
     format_info.metadata = MetadataConfig {
+        redis: None,
         backend: MetadataBackend::Postgres,
         remote: None,
         postgres: Some(PostgresConfig {

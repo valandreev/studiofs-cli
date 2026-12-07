@@ -694,6 +694,7 @@ mod tests {
             region: "region".into(),
             data_prefix: "volume/objects/".into(),
             metadata: MetadataConfig {
+                redis: None,
                 backend: MetadataBackend::Postgres,
                 remote: None,
                 postgres: Some(PostgresConfig {

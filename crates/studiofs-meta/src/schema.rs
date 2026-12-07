@@ -1795,6 +1795,9 @@ pub enum MetadataBackend {
     RedbLocal,
     /// Use PostgreSQL as the authoritative shared metadata backend.
     Postgres,
+    /// Use a Redis-compatible server (Redis OSS / Valkey) as the
+    /// authoritative shared metadata backend (ADR 0020).
+    RedisCompatible,
 }
 
 impl MetadataBackend {
@@ -1804,7 +1807,7 @@ impl MetadataBackend {
     pub const fn is_shared_remote(self) -> bool {
         match self {
             Self::RedbLocal => false,
-            Self::Postgres => true,
+            Self::Postgres | Self::RedisCompatible => true,
         }
     }
 }
@@ -1854,6 +1857,11 @@ pub struct MetadataConfig {
     #[serde(default)]
     /// Optional PostgreSQL authority configuration.
     pub postgres: Option<PostgresConfig>,
+    // Omitted when absent so PostgreSQL `FormatInfo` stays byte-identical for
+    // 0.2.5/0.2.6 readers (SFS-1003 rule).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional Redis-compatible authority configuration.
+    pub redis: Option<RedisConfig>,
 }
 
 impl MetadataConfig {
@@ -1863,6 +1871,7 @@ impl MetadataConfig {
     pub fn shared_volume_id(&self) -> Option<i64> {
         match self.backend {
             MetadataBackend::Postgres => self.postgres.as_ref().map(|pg| pg.volume_id),
+            MetadataBackend::RedisCompatible => self.redis.as_ref().map(|redis| redis.volume_id),
             MetadataBackend::RedbLocal => None,
         }
     }
@@ -1886,6 +1895,33 @@ impl fmt::Debug for PostgresConfig {
             .field("volume_id", &self.volume_id)
             .finish()
     }
+}
+
+/// Connection details for the Redis-compatible metadata backend.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedisConfig {
+    /// `redis://` or `rediss://` endpoint URL; may carry credentials.
+    pub url: String,
+    /// Logical volume id in the shared Redis keyspace.
+    pub volume_id: i64,
+    /// Keyspace prefix the volume keys live under.
+    #[serde(default = "default_redis_key_prefix")]
+    pub key_prefix: String,
+}
+
+impl fmt::Debug for RedisConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedisConfig")
+            .field("url", &"***")
+            .field("volume_id", &self.volume_id)
+            .field("key_prefix", &self.key_prefix)
+            .finish()
+    }
+}
+
+fn default_redis_key_prefix() -> String {
+    "sfs:v1".to_string()
 }
 
 fn default_metadata_prefix() -> String {

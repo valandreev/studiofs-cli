@@ -432,6 +432,7 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
         region: object_store.region.clone(),
         data_prefix,
         metadata: MetadataConfig {
+            redis: None,
             backend: MetadataBackend::Postgres,
             remote: None,
             postgres: Some(PostgresConfig {
@@ -569,6 +570,7 @@ mod tests {
                 region: "us-east-1".into(),
                 data_prefix: "summary-volume/objects/".into(),
                 metadata: MetadataConfig {
+                    redis: None,
                     backend: MetadataBackend::Postgres,
                     remote: None,
                     postgres: Some(PostgresConfig {

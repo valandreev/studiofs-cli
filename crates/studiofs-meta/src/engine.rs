@@ -326,6 +326,14 @@ pub enum MetaError {
     #[error("studiofs-meta was built without postgres support")]
     PostgresSupportDisabled,
 
+    /// This build excludes the Redis-compatible metadata adapter.
+    #[error("studiofs-meta was built without Redis-compatible metadata support")]
+    RedisSupportDisabled,
+
+    /// Mounting a Redis-compatible volume is not implemented in this build yet.
+    #[error("mounting a Redis-backed volume is not supported by this build yet")]
+    RedisMountUnsupported,
+
     /// Backend-specific storage or transport failure.
     #[error("storage error: {0}")]
     Storage(String),

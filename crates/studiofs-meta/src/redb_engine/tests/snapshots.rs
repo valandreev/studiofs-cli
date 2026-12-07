@@ -639,6 +639,7 @@ fn import_serving_checkpoint_rebuilds_local_counters() {
 fn postgres_test_format_info() -> FormatInfo {
     let mut format_info = test_format_info("discovered");
     format_info.metadata = MetadataConfig {
+        redis: None,
         backend: MetadataBackend::Postgres,
         remote: None,
         postgres: Some(PostgresConfig {

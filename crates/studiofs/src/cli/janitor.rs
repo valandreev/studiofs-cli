@@ -3978,6 +3978,7 @@ mod tests {
             meta_dir,
             endpoint,
             MetadataConfig {
+                redis: None,
                 backend: MetadataBackend::Postgres,
                 postgres: Some(PostgresConfig {
                     url: postgres_url.to_string(),
@@ -4909,6 +4910,7 @@ mod tests {
             )
             .await?;
         let metadata = MetadataConfig {
+            redis: None,
             backend: MetadataBackend::Postgres,
             postgres: Some(PostgresConfig {
                 url: postgres_url.to_string(),
