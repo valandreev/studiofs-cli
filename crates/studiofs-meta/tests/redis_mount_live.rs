@@ -11,6 +11,7 @@
 #![cfg(all(feature = "postgres", feature = "redis"))]
 #![forbid(unsafe_code)]
 
+use std::path::Path;
 use std::time::Duration;
 
 use studiofs_meta::engine::{MetaFormat, PgSyncLifecycle};
@@ -18,7 +19,8 @@ use studiofs_meta::redb_engine::RedbMetaEngine;
 use studiofs_meta::redis_engine::bootstrap::{
     initialize_volume, install_layout_and_library, unlink_volume_keys,
 };
-use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix};
+use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
+use studiofs_meta::redis_engine::replay::read_head_state;
 use studiofs_meta::redis_transport::{RedisEndpoint, RedisPool, RedisPoolConfig};
 use studiofs_meta::schema::{
     FormatInfo, FormatInfoDataStore, MetadataBackend, MetadataConfig, RedisConfig,
@@ -27,7 +29,7 @@ use studiofs_meta::shared_metadata::lifecycle::crypto::validate_volume_crypto_pr
 use studiofs_meta::shared_metadata::types::RemoteCallContext;
 use studiofs_meta::trash::VolumeSettings;
 use studiofs_meta::types::ROOT_INO;
-use studiofs_meta::{MetaOpenOptions, open_meta_engine_with_options};
+use studiofs_meta::{MetaEngine, MetaOpenOptions, open_meta_engine_with_options};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -38,73 +40,108 @@ fn test_redis_url() -> String {
         .expect("STUDIOFS_TEST_REDIS_URL must be set to run live Redis mount tests")
 }
 
+/// A freshly initialized Redis volume under an isolated key prefix.
+struct LiveVolume {
+    rt: tokio::runtime::Runtime,
+    pool: RedisPool,
+    globals: GlobalKeys,
+    keys: VolumeKeys,
+    format: FormatInfo,
+    ctx: RemoteCallContext,
+}
+
+impl LiveVolume {
+    fn new(tag: &str) -> Self {
+        let redis_url = test_redis_url();
+        let suffix = Uuid::new_v4().simple().to_string();
+        let key_prefix = format!("sfs-{tag}1168-{}", &suffix[..8]);
+        let volume_id = 1_i64;
+        let format = redis_format(
+            &format!("redis-{tag}-{}", &suffix[..8]),
+            &redis_url,
+            &key_prefix,
+            volume_id,
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let endpoint = RedisEndpoint::parse(&redis_url).expect("parse redis url");
+        let pool = rt
+            .block_on(RedisPool::connect(
+                endpoint,
+                RedisPoolConfig::default(),
+                &CancellationToken::new(),
+            ))
+            .expect("connect redis pool");
+        let prefix = RedisKeyPrefix::new(&key_prefix).expect("valid prefix");
+        let globals = GlobalKeys::new(&prefix);
+        let ctx =
+            RemoteCallContext::with_timeout(Duration::from_secs(30), CancellationToken::new());
+        rt.block_on(install_layout_and_library(&pool, &globals, &ctx))
+            .expect("install layout and library");
+        let identity = validate_volume_crypto_provisioning(format.block_size, &format.encryption)
+            .expect("crypto provisioning");
+        let keys = rt
+            .block_on(initialize_volume(
+                &pool,
+                &prefix,
+                volume_id,
+                &format,
+                &VolumeSettings::default(),
+                &identity,
+                &ctx,
+            ))
+            .expect("initialize redis volume");
+        Self {
+            rt,
+            pool,
+            globals,
+            keys,
+            format,
+            ctx,
+        }
+    }
+
+    fn head_version(&self) -> i64 {
+        self.rt
+            .block_on(read_head_state(&self.pool, &self.keys, &self.ctx))
+            .expect("read redis head")
+            .head_version
+    }
+
+    fn cleanup(self) {
+        let _ = self
+            .rt
+            .block_on(unlink_volume_keys(&self.pool, &self.keys, &self.ctx));
+    }
+}
+
+fn eager_open_options(fresh_client: bool) -> MetaOpenOptions {
+    MetaOpenOptions {
+        background_poll: false,
+        fresh_client,
+        ..MetaOpenOptions::default()
+    }
+}
+
 #[test]
 #[ignore = "requires live Redis OSS >= 8.0.3 or Valkey >= 8.1.3 via STUDIOFS_TEST_REDIS_URL"]
 fn redis_mount_two_clients_read_write_sync_and_local_first_invariants() {
-    let redis_url = test_redis_url();
-    let suffix = Uuid::new_v4().simple().to_string();
-    let key_prefix = format!("sfs-m1168-{}", &suffix[..8]);
-    let volume_name = format!("redis-mount-{}", &suffix[..8]);
-    let volume_id = 1_i64;
-
-    let format = redis_format(&volume_name, &redis_url, &key_prefix, volume_id);
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build runtime");
-    let endpoint = RedisEndpoint::parse(&redis_url).expect("parse redis url");
-    let pool = rt
-        .block_on(RedisPool::connect(
-            endpoint,
-            RedisPoolConfig::default(),
-            &CancellationToken::new(),
-        ))
-        .expect("connect redis pool");
-    let prefix = RedisKeyPrefix::new(&key_prefix).expect("valid prefix");
-    let globals = GlobalKeys::new(&prefix);
-    let ctx = RemoteCallContext::with_timeout(Duration::from_secs(30), CancellationToken::new());
-    rt.block_on(install_layout_and_library(&pool, &globals, &ctx))
-        .expect("install layout and library");
-
-    let identity = validate_volume_crypto_provisioning(format.block_size, &format.encryption)
-        .expect("crypto provisioning");
-    let keys = rt
-        .block_on(initialize_volume(
-            &pool,
-            &prefix,
-            volume_id,
-            &format,
-            &VolumeSettings::default(),
-            &identity,
-            &ctx,
-        ))
-        .expect("initialize redis volume");
-
+    let live = LiveVolume::new("m");
     let dir_a = TempDir::new().expect("tempdir a");
     let dir_b = TempDir::new().expect("tempdir b");
     let db_a = dir_a.path().join("meta.redb");
     let db_b = dir_b.path().join("meta.redb");
 
     // Seed local redb format info and root inode (simulating init + discover).
-    seed_local(&db_a, &format);
-    seed_local(&db_b, &format);
+    seed_local(&db_a, &live.format);
+    seed_local(&db_b, &live.format);
 
-    let open_opts = MetaOpenOptions {
-        background_poll: false,
-        fresh_client: false,
-        ..MetaOpenOptions::default()
-    };
-    let client_a = open_meta_engine_with_options(&db_a, open_opts).expect("open client A");
-    let client_b = open_meta_engine_with_options(
-        &db_b,
-        MetaOpenOptions {
-            background_poll: false,
-            fresh_client: true,
-            ..MetaOpenOptions::default()
-        },
-    )
-    .expect("open client B");
+    let client_a =
+        open_meta_engine_with_options(&db_a, eager_open_options(false)).expect("open client A");
+    let client_b =
+        open_meta_engine_with_options(&db_b, eager_open_options(true)).expect("open client B");
 
     // Client A writes locally first (local-first: visible immediately on A before flush,
     // not yet visible on B). Use directories/symlinks because empty newly-created regular
@@ -131,12 +168,17 @@ fn redis_mount_two_clients_read_write_sync_and_local_first_invariants() {
         .expect("client B should see client A's directory after sync");
     assert_eq!(seen_on_b.ino, dir_from_a.ino);
 
-    // Local-first authority preservation: client B creates a local-only entry,
-    // client A publishes a second entry, client B syncs and keeps its local entry
-    // while also observing client A's second entry.
-    let dir_from_b = client_b
-        .create_dir(ROOT_INO, b"local-on-b", 1000, 1000, 0o755)
-        .expect("client B create local dir");
+    // Local-first authority on a real conflict: both clients change the mode of
+    // the same directory. B's change is newer local state that has not been
+    // published, so applying A's published change must not overwrite it.
+    let set_mode = |engine: &dyn MetaEngine, mode: u16| {
+        let mut attr = engine.get_attr(dir_from_a.ino).expect("dir attr");
+        attr.mode = (attr.mode & !0o7777) | mode;
+        engine.set_attr(&attr).expect("set dir mode");
+    };
+    let mode_of = |engine: &dyn MetaEngine| engine.get_attr(dir_from_a.ino).unwrap().mode & 0o7777;
+    set_mode(client_b.as_ref(), 0o700);
+    set_mode(client_a.as_ref(), 0o750);
     let link_from_a = client_a
         .create_symlink(ROOT_INO, b"second-from-a", b"dir-from-a", 1000, 1000)
         .expect("client A create symlink");
@@ -146,8 +188,8 @@ fn redis_mount_two_clients_read_write_sync_and_local_first_invariants() {
         .expect("client B sync over local overlay");
 
     assert_eq!(
-        client_b.lookup(ROOT_INO, b"local-on-b").unwrap().ino,
-        dir_from_b.ino,
+        mode_of(client_b.as_ref()),
+        0o700,
         "foreign apply must preserve newer local authority"
     );
     assert_eq!(
@@ -155,13 +197,10 @@ fn redis_mount_two_clients_read_write_sync_and_local_first_invariants() {
         link_from_a.ino
     );
 
-    // Client B flushes its entry -> Client A syncs and observes it.
+    // Client B publishes its change last -> Client A syncs and adopts it.
     client_b.flush_metadata().expect("client B flush");
     client_a.sync_metadata().expect("client A sync");
-    assert_eq!(
-        client_a.lookup(ROOT_INO, b"local-on-b").unwrap().ino,
-        dir_from_b.ino
-    );
+    assert_eq!(mode_of(client_a.as_ref()), 0o700);
 
     // Snapshot mount store is wired on Redis (smount support).
     assert!(client_a.snapshot_mount_store().is_some());
@@ -169,9 +208,73 @@ fn redis_mount_two_clients_read_write_sync_and_local_first_invariants() {
     // Clean shutdown.
     client_a.prepare_for_close().expect("close client A");
     client_b.prepare_for_close().expect("close client B");
+    live.cleanup();
+}
 
-    // Cleanup Redis keys for this isolated test prefix.
-    let _ = rt.block_on(unlink_volume_keys(&pool, &keys, &ctx));
+/// A batch that committed on Redis while the local flush record was lost
+/// (process died between the two) is republished as a state-equal batch, as
+/// on PostgreSQL. The slot binding read from server `client:ack` must keep
+/// publication working, and a peer replaying both batches must converge.
+#[test]
+#[ignore = "requires live Redis OSS >= 8.0.3 or Valkey >= 8.1.3 via STUDIOFS_TEST_REDIS_URL"]
+fn redis_batch_committed_before_local_flush_record_republishes_and_converges() {
+    let live = LiveVolume::new("d");
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("meta.redb");
+    let unflushed = dir.path().join("unflushed.redb");
+    let peer_db = dir.path().join("peer.redb");
+    seed_local(&db, &live.format);
+    seed_local(&peer_db, &live.format);
+
+    // Reserve and persist the client slot, then journal one unflushed mutation.
+    let engine = open_meta_engine_with_options(&db, eager_open_options(false)).expect("open");
+    engine.flush_metadata().expect("initial flush");
+    engine
+        .create_dir(ROOT_INO, b"crash-dir", 1000, 1000, 0o755)
+        .expect("create dir");
+    engine.prepare_for_close().expect("close");
+    drop(engine);
+    std::fs::copy(&db, &unflushed).expect("save unflushed redb");
+
+    // Publish the batch, then roll redb back to before the flush record.
+    let engine = open_meta_engine_with_options(&db, eager_open_options(false)).expect("reopen");
+    engine.flush_metadata().expect("publish crash-dir");
+    engine.prepare_for_close().expect("close");
+    drop(engine);
+    let published_head = live.head_version();
+    std::fs::copy(&unflushed, &db).expect("restore unflushed redb");
+
+    let engine =
+        open_meta_engine_with_options(&db, eager_open_options(false)).expect("reopen after crash");
+    engine.flush_metadata().expect("flush after crash");
+    engine
+        .create_dir(ROOT_INO, b"after-crash", 1000, 1000, 0o755)
+        .expect("create dir after crash");
+    engine
+        .flush_metadata()
+        .expect("publication keeps working after the republish");
+    assert!(live.head_version() > published_head);
+
+    let peer = open_meta_engine_with_options(&peer_db, eager_open_options(true)).expect("peer");
+    peer.sync_metadata().expect("peer sync");
+    let names: Vec<_> = peer
+        .readdir(ROOT_INO)
+        .expect("peer readdir")
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| name.as_slice() == b"crash-dir")
+            .count(),
+        1,
+        "the republished batch must converge to one entry: {names:?}"
+    );
+    assert!(peer.lookup(ROOT_INO, b"after-crash").is_ok());
+    engine.prepare_for_close().expect("close");
+    peer.prepare_for_close().expect("close peer");
+    live.cleanup();
 }
 
 fn redis_format(
@@ -206,7 +309,7 @@ fn redis_format(
     format
 }
 
-fn seed_local(db: &std::path::Path, format: &FormatInfo) {
+fn seed_local(db: &Path, format: &FormatInfo) {
     use studiofs_meta::engine::MetaInodes;
     let root_attr = studiofs_meta::types::InodeAttr::new_dir(ROOT_INO, ROOT_INO, 0, 0, 0o755);
     let redb = RedbMetaEngine::open(db).expect("open redb");
@@ -216,10 +319,8 @@ fn seed_local(db: &std::path::Path, format: &FormatInfo) {
 
 fn deferred_open_options() -> MetaOpenOptions {
     MetaOpenOptions {
-        background_poll: false,
-        fresh_client: false,
         defer_remote_startup_probes: true,
-        ..MetaOpenOptions::default()
+        ..eager_open_options(false)
     }
 }
 
@@ -244,61 +345,21 @@ fn redis_volume_opens_offline_with_deferred_probes() {
 #[test]
 #[ignore = "requires live Redis OSS >= 8.0.3 or Valkey >= 8.1.3 via STUDIOFS_TEST_REDIS_URL"]
 fn redis_deferred_open_revalidates_layout_before_remote_use() {
-    let redis_url = test_redis_url();
-    let suffix = Uuid::new_v4().simple().to_string();
-    let key_prefix = format!("sfs-l1168-{}", &suffix[..8]);
-    let volume_id = 1_i64;
-    let format = redis_format(
-        &format!("redis-layout-{}", &suffix[..8]),
-        &redis_url,
-        &key_prefix,
-        volume_id,
-    );
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build runtime");
-    let endpoint = RedisEndpoint::parse(&redis_url).expect("parse redis url");
-    let pool = rt
-        .block_on(RedisPool::connect(
-            endpoint,
-            RedisPoolConfig::default(),
-            &CancellationToken::new(),
-        ))
-        .expect("connect redis pool");
-    let prefix = RedisKeyPrefix::new(&key_prefix).expect("valid prefix");
-    let globals = GlobalKeys::new(&prefix);
-    let ctx = RemoteCallContext::with_timeout(Duration::from_secs(30), CancellationToken::new());
-    rt.block_on(install_layout_and_library(&pool, &globals, &ctx))
-        .expect("install layout and library");
-    let identity = validate_volume_crypto_provisioning(format.block_size, &format.encryption)
-        .expect("crypto provisioning");
-    let keys = rt
-        .block_on(initialize_volume(
-            &pool,
-            &prefix,
-            volume_id,
-            &format,
-            &VolumeSettings::default(),
-            &identity,
-            &ctx,
-        ))
-        .expect("initialize redis volume");
-
+    let live = LiveVolume::new("l");
     let dir = TempDir::new().expect("tempdir");
     let db = dir.path().join("meta.redb");
-    seed_local(&db, &format);
+    seed_local(&db, &live.format);
     let engine =
         open_meta_engine_with_options(&db, deferred_open_options()).expect("deferred open");
 
     // An unknown component makes this prefix's layout registry incompatible.
     let mut tamper = redis::cmd("HSET");
     tamper
-        .arg(&globals.layout)
+        .arg(&live.globals.layout)
         .arg("sfs-1168-foreign-component")
         .arg("1");
-    rt.block_on(pool.query::<i64>(&tamper, &CancellationToken::new()))
+    live.rt
+        .block_on(live.pool.query::<i64>(&tamper, &CancellationToken::new()))
         .expect("tamper layout");
     let error = engine
         .sync_metadata()
@@ -313,14 +374,15 @@ fn redis_deferred_open_revalidates_layout_before_remote_use() {
 
     let mut restore = redis::cmd("HDEL");
     restore
-        .arg(&globals.layout)
+        .arg(&live.globals.layout)
         .arg("sfs-1168-foreign-component");
-    rt.block_on(pool.query::<i64>(&restore, &CancellationToken::new()))
+    live.rt
+        .block_on(live.pool.query::<i64>(&restore, &CancellationToken::new()))
         .expect("restore layout");
     engine
         .sync_metadata()
         .expect("sync revalidates and proceeds once the layout matches");
 
     engine.prepare_for_close().expect("close engine");
-    let _ = rt.block_on(unlink_volume_keys(&pool, &keys, &ctx));
+    live.cleanup();
 }
