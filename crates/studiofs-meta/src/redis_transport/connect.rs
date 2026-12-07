@@ -363,12 +363,17 @@ impl RedisPool {
         let (sink, stream) = pubsub.split();
         // `interval` panics on a zero period; clamp so a zero config cannot abort.
         let keepalive = self.config.keepalive_interval.max(Duration::from_millis(1));
+        let mut ticker =
+            tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
+        // A caller that stalls must not trigger a burst of back-to-back keepalives.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         Ok(RedisSubscriber {
             endpoint: self.endpoint.clone(),
             sink,
             stream,
-            ticker: tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive),
+            ticker,
             response_timeout: self.config.response_timeout,
+            pending_ping: None,
         })
     }
 
@@ -610,6 +615,9 @@ impl Drop for Checkout<'_> {
     }
 }
 
+/// One keepalive `PING` in flight; resolves to its failure, if any.
+type KeepalivePing = Pin<Box<dyn Future<Output = RedisTransportResult<()>> + Send>>;
+
 /// Dedicated Pub/Sub connection with keepalive `PING`.
 pub struct RedisSubscriber {
     endpoint: RedisEndpoint,
@@ -617,47 +625,78 @@ pub struct RedisSubscriber {
     stream: PubSubStream,
     ticker: tokio::time::Interval,
     response_timeout: Duration,
+    /// Keepalive started on a tick and not yet answered. It lives across
+    /// `next_message` calls, so a caller that drops a call (its poll deadline
+    /// fired first) keeps the deadline running instead of restarting it.
+    pending_ping: Option<KeepalivePing>,
 }
 
 impl RedisSubscriber {
     /// Waits for the next message, sending a keepalive `PING` every
-    /// `keepalive_interval`. A failed keepalive or closed stream returns
-    /// `Unavailable`; the caller resubscribes and polls (messages sent while
-    /// disconnected are lost).
+    /// `keepalive_interval`. A keepalive with no reply within `response_timeout`
+    /// of its tick, or a closed stream, returns `Unavailable`; the caller
+    /// resubscribes and polls (messages sent while disconnected are lost).
+    /// Dropping this future does not cancel an in-flight keepalive.
     pub async fn next_message(
         &mut self,
         cancel: &CancellationToken,
     ) -> RedisTransportResult<redis::Msg> {
+        let Self {
+            endpoint,
+            sink,
+            stream,
+            ticker,
+            response_timeout,
+            pending_ping,
+        } = self;
         loop {
-            let keepalive_due = tokio::select! {
+            tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(RedisTransportError::Cancelled),
-                message = self.stream.next() => {
+                // Keepalive branches come before the stream so steady or backlogged
+                // traffic cannot starve them on a half-open connection.
+                ping = async {
+                    match pending_ping.as_mut() {
+                        Some(ping) => ping.await,
+                        // Disabled by the precondition below; never polled.
+                        None => std::future::pending().await,
+                    }
+                }, if pending_ping.is_some() => {
+                    *pending_ping = None;
+                    ping?;
+                }
+                _ = ticker.tick(), if pending_ping.is_none() => {
+                    *pending_ping = Some(keepalive_ping(sink, endpoint, *response_timeout));
+                }
+                message = stream.next() => {
                     return message.ok_or_else(|| RedisTransportError::Unavailable {
-                        endpoint: self.endpoint.to_string(),
+                        endpoint: endpoint.to_string(),
                         detail: RedactedBackendMessage::new("subscription stream closed"),
                     });
                 }
-                _ = self.ticker.tick() => true,
-            };
-            if keepalive_due {
-                let endpoint = &self.endpoint;
-                let sink = &mut self.sink;
-                bounded(
-                    endpoint,
-                    self.response_timeout,
-                    "keepalive",
-                    cancel,
-                    async {
-                        sink.ping::<String>().await.map(|_| ()).map_err(|e| {
-                            unavailable(endpoint, format!("keepalive PING failed: {e}"))
-                        })
-                    },
-                )
-                .await?;
             }
         }
     }
+}
+
+/// Starts one keepalive `PING` on a clone of the sink (clones share the
+/// connection). The deadline is fixed here, at the tick, so it expires on
+/// schedule even if the caller stops polling.
+fn keepalive_ping(sink: &PubSubSink, endpoint: &RedisEndpoint, limit: Duration) -> KeepalivePing {
+    let endpoint = endpoint.clone();
+    let mut sink = sink.clone();
+    // Computed now, not on first poll: the async block below is lazy.
+    let deadline = tokio::time::Instant::now() + limit;
+    Box::pin(async move {
+        match tokio::time::timeout_at(deadline, sink.ping::<String>()).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(unavailable(
+                &endpoint,
+                format!("keepalive PING failed: {e}"),
+            )),
+            Err(_) => Err(unavailable(&endpoint, "keepalive PING timed out")),
+        }
+    })
 }
 
 /// Builds the pool's TLS state. Plain `redis://` endpoints need none.

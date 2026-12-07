@@ -341,8 +341,6 @@ pub struct LuaPublishRequest {
     pub retained_publication_digest: Option<[u8; 32]>,
     /// Optional quiescent payload upload watermark.
     pub payload_watermark: Option<LuaPayloadWatermark>,
-    /// Channel for the post-commit `PUBLISH` hint (`ch:meta`).
-    pub ch_meta_channel: String,
     /// One or more batches published atomically.
     pub batches: Vec<LuaPublishBatch>,
 }
@@ -371,8 +369,6 @@ pub struct LuaSettingsCasRequest {
     pub expected_revision: u64,
     /// Settings replacement and its event.
     pub change: LuaSettingsEvent,
-    /// Channel for the post-commit `PUBLISH` hint.
-    pub ch_meta_channel: String,
 }
 
 /// Request for `sfs_update_s3_settings` (7 KEYS).
@@ -388,8 +384,6 @@ pub struct LuaS3UpdateRequest {
     pub next_format_info: Vec<u8>,
     /// Optional settings revision CAS + change (trash-days update) committed with it.
     pub settings: Option<(u64, LuaSettingsEvent)>,
-    /// Channel for the post-commit `PUBLISH` hint.
-    pub ch_meta_channel: String,
 }
 
 /// Request for `sfs_register_session` (3 KEYS).
@@ -483,8 +477,6 @@ pub struct LuaPublishReply {
     pub checkpoint_total_event_bytes: i64,
     /// Checkpoint age in milliseconds, `None` when the script cannot know it.
     pub checkpoint_age_ms: Option<i64>,
-    /// `true` when the post-commit `PUBLISH` hint failed (commit still stands).
-    pub notify_failed: bool,
     /// Exact RESP bytes of the stream entries published (zero for duplicates).
     pub total_wire_bytes: i64,
 }
@@ -496,8 +488,6 @@ pub enum LuaSettingsCasReply {
     Applied {
         /// Batch version of the `SetVolumeSettings` event.
         batch_version: i64,
-        /// `true` when the post-commit `PUBLISH` hint failed.
-        notify_failed: bool,
     },
     /// The stored revision differed; nothing was written.
     RevisionConflict {
@@ -515,8 +505,6 @@ pub enum LuaS3UpdateReply {
         batch_version: Option<i64>,
         /// New settings revision, when settings changed.
         settings_revision: Option<u64>,
-        /// `true` when the post-commit `PUBLISH` hint failed.
-        notify_failed: bool,
     },
     /// The stored `format_info` changed concurrently; nothing was written.
     FormatInfoConflict,
@@ -760,8 +748,7 @@ fn encode_publish(request: &LuaPublishRequest) -> ArgList {
             .number(watermark.acked_through),
         None => args.text("").text(""),
     };
-    args.text(&request.ch_meta_channel)
-        .number(request.batches.len());
+    args.number(request.batches.len());
     for batch in &request.batches {
         args.number(batch.events.len());
         for event in &batch.events {
@@ -898,12 +885,11 @@ pub fn cas_volume_settings_cmd(keys: [&str; 6], request: &LuaSettingsCasRequest)
         .number(request.change.client_timestamp_ms)
         .number(request.change.event_type)
         .bytes(&request.change.event_payload)
-        .bytes(&request.change.next_payload)
-        .text(&request.ch_meta_channel);
+        .bytes(&request.change.next_payload);
     fcall(FN_CAS_VOLUME_SETTINGS, &keys, args)
 }
 
-/// Builds `FCALL sfs_update_s3_settings` (7 keys, always 17 ARGV).
+/// Builds `FCALL sfs_update_s3_settings` (7 keys, always 16 ARGV).
 #[must_use]
 pub fn update_s3_settings_cmd(keys: [&str; 7], request: &LuaS3UpdateRequest) -> Cmd {
     let mut args = ArgList::default();
@@ -931,7 +917,6 @@ pub fn update_s3_settings_cmd(keys: [&str; 7], request: &LuaS3UpdateRequest) -> 
                 .text("");
         }
     }
-    args.text(&request.ch_meta_channel);
     fcall(FN_UPDATE_S3_SETTINGS, &keys, args)
 }
 
@@ -1119,6 +1104,19 @@ pub(super) fn field_flag(
         0 => Ok(false),
         1 => Ok(true),
         _ => Err(malformed(operation, "reply flag is not 0 or 1")),
+    }
+}
+
+/// Validates a reserved notify slot: the script must reply exactly 0 there
+/// (hints are published by the client after WAITAOF).
+fn reserved_notify_slot(
+    fields: &[Value],
+    index: usize,
+    operation: &'static str,
+) -> Result<(), SharedMetadataError> {
+    match field_i64(fields, index, operation)? {
+        0 => Ok(()),
+        _ => Err(malformed(operation, "reserved notify slot is not 0")),
     }
 }
 
@@ -1375,6 +1373,7 @@ pub fn decode_publish_reply(value: Value) -> Result<LuaPublishReply, SharedMetad
     match tag.as_str() {
         "ok" => {
             exact(&fields, 10, OP_PUBLISH)?;
+            reserved_notify_slot(&fields, 8, OP_PUBLISH)?;
             let age = field_i64(&fields, 7, OP_PUBLISH)?;
             Ok(LuaPublishReply {
                 deduplicated: false,
@@ -1388,7 +1387,6 @@ pub fn decode_publish_reply(value: Value) -> Result<LuaPublishReply, SharedMetad
                 total_event_payload_bytes: field_i64(&fields, 5, OP_PUBLISH)?,
                 checkpoint_total_event_bytes: field_i64(&fields, 6, OP_PUBLISH)?,
                 checkpoint_age_ms: (age >= 0).then_some(age),
-                notify_failed: field_flag(&fields, 8, OP_PUBLISH)?,
                 total_wire_bytes: field_i64(&fields, 9, OP_PUBLISH)?,
             })
         }
@@ -1407,7 +1405,6 @@ pub fn decode_publish_reply(value: Value) -> Result<LuaPublishReply, SharedMetad
                 total_event_payload_bytes: field_i64(&fields, 5, OP_PUBLISH)?,
                 checkpoint_total_event_bytes: field_i64(&fields, 6, OP_PUBLISH)?,
                 checkpoint_age_ms: (age >= 0).then_some(age),
-                notify_failed: false,
                 total_wire_bytes: 0,
             })
         }
@@ -1633,9 +1630,9 @@ pub fn decode_cas_settings_reply(value: Value) -> Result<LuaSettingsCasReply, Sh
     match tag.as_str() {
         "ok" => {
             exact(&fields, 2, OP_CAS)?;
+            reserved_notify_slot(&fields, 1, OP_CAS)?;
             Ok(LuaSettingsCasReply::Applied {
                 batch_version: field_i64(&fields, 0, OP_CAS)?,
-                notify_failed: field_flag(&fields, 1, OP_CAS)?,
             })
         }
         "err"
@@ -1684,10 +1681,10 @@ pub fn decode_update_s3_reply(value: Value) -> Result<LuaS3UpdateReply, SharedMe
                     "batch version and settings revision presence disagree",
                 ));
             }
+            reserved_notify_slot(&fields, 2, OP_S3)?;
             Ok(LuaS3UpdateReply::Applied {
                 batch_version: (batch_version > 0).then_some(batch_version),
                 settings_revision: (revision > 0).then_some(revision),
-                notify_failed: field_flag(&fields, 2, OP_S3)?,
             })
         }
         "err" if fields.first().and_then(text_of).as_deref() == Some("FORMAT_INFO_CONFLICT") => {
@@ -1874,7 +1871,6 @@ mod tests {
             client_timestamp_ms: 1_000,
             retained_publication_digest: None,
             payload_watermark: None,
-            ch_meta_channel: "ch".to_owned(),
             batches,
         }
     }
@@ -2001,8 +1997,8 @@ mod tests {
         assert_eq!(&args[..3], ["FCALL", FN_PUBLISH_EVENT_BATCH, "19"]);
         assert_eq!(
             args.len(),
-            3 + 19 + 16 + 6,
-            "keys, 16 header ARGV, 6 batch ARGV"
+            3 + 19 + 15 + 6,
+            "keys, 15 header ARGV, 6 batch ARGV"
         );
         let session_id = fence().session_id.to_string();
         assert_eq!(
@@ -2022,7 +2018,6 @@ mod tests {
                 "",
                 "",
                 "",
-                "ch",
                 "1",
                 "1",
                 "7",
@@ -2066,7 +2061,7 @@ mod tests {
             &sample_publish(vec![batch]),
         ));
         assert_eq!(
-            &args[3 + 19 + 16..],
+            &args[3 + 19 + 15..],
             [
                 "0",
                 "2",
@@ -2153,6 +2148,44 @@ mod tests {
     }
 
     #[test]
+    fn nonzero_reserved_notify_slot_is_an_integrity_error() {
+        let publish = |slot: Value| {
+            decode_publish_reply(array(vec![
+                bulk("ok"),
+                Value::Int(4),
+                Value::Int(5),
+                Value::Int(2),
+                Value::Int(5),
+                Value::Int(3),
+                Value::Int(100),
+                Value::Int(90),
+                Value::Int(-1),
+                slot,
+                Value::Int(270),
+            ]))
+        };
+        assert!(publish(Value::Int(1)).is_err());
+        assert!(publish(bulk("x")).is_err());
+        assert!(
+            decode_cas_settings_reply(array(vec![bulk("ok"), Value::Int(3), Value::Int(1)]))
+                .is_err()
+        );
+        assert!(
+            decode_update_s3_reply(array(vec![
+                bulk("ok"),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(2),
+            ]))
+            .is_err()
+        );
+        assert!(
+            decode_cas_settings_reply(array(vec![bulk("ok"), Value::Int(3), Value::Int(0)]))
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn publish_ok_and_dup_decode_into_typed_reply() {
         let ok = array(vec![
             bulk("ok"),
@@ -2164,7 +2197,7 @@ mod tests {
             Value::Int(100),
             Value::Int(90),
             Value::Int(-1),
-            Value::Int(1),
+            Value::Int(0),
             Value::Int(270),
         ]);
         let reply = decode_publish_reply(ok).unwrap();
@@ -2175,7 +2208,6 @@ mod tests {
         );
         assert_eq!(reply.batch_count, 2);
         assert_eq!(reply.checkpoint_age_ms, None);
-        assert!(reply.notify_failed);
         assert_eq!(reply.total_wire_bytes, 270);
 
         let dup = array(vec![
@@ -2194,7 +2226,6 @@ mod tests {
         assert!(reply.deduplicated);
         assert!(!reply.slot_seq_acked);
         assert_eq!(reply.checkpoint_age_ms, Some(42));
-        assert!(!reply.notify_failed);
         assert_eq!(reply.total_wire_bytes, 0);
     }
 
@@ -2416,7 +2447,6 @@ mod tests {
             LuaS3UpdateReply::Applied {
                 batch_version: None,
                 settings_revision: None,
-                notify_failed: false,
             }
         );
         assert_eq!(
@@ -2462,12 +2492,11 @@ mod tests {
                 fence: fence(),
                 expected_revision: 2,
                 change: change.clone(),
-                ch_meta_channel: "ch".to_owned(),
             },
         ));
-        // FCALL, name, numkeys, 6 keys, then 6 fence + 7 CAS ARGV.
-        assert_eq!(cas.len(), 3 + 6 + 13);
-        assert_eq!(&cas[3 + 6 + 6..], ["2", "c", "5", "19", "ev", "{}", "ch"]);
+        // FCALL, name, numkeys, 6 keys, then 6 fence + 6 CAS ARGV.
+        assert_eq!(cas.len(), 3 + 6 + 12);
+        assert_eq!(&cas[3 + 6 + 6..], ["2", "c", "5", "19", "ev", "{}"]);
 
         let s3_none = args_of(&update_s3_settings_cmd(
             ["k"; 7],
@@ -2477,11 +2506,10 @@ mod tests {
                 expected_format_info: b"{\"old\":1}".to_vec(),
                 next_format_info: b"{}".to_vec(),
                 settings: None,
-                ch_meta_channel: "ch".to_owned(),
             },
         ));
-        // FCALL, name, numkeys, 7 keys, then 17 ARGV.
-        assert_eq!(s3_none.len(), 3 + 7 + 17);
+        // FCALL, name, numkeys, 7 keys, then 16 ARGV.
+        assert_eq!(s3_none.len(), 3 + 7 + 16);
         // ARGV: 6 fence, uuid, expected format info, next format info, then the has-settings flag.
         assert_eq!(
             s3_none[3 + 7 + 6 + 1],

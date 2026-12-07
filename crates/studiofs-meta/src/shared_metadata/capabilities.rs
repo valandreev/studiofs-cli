@@ -113,6 +113,13 @@ impl SharedBackendProfile {
         }
     }
 
+    /// Returns this profile without `primitive`, for adapters that lack one optional primitive.
+    #[must_use]
+    pub fn without(mut self, primitive: SharedBackendPrimitive) -> Self {
+        self.primitives.remove(&primitive);
+        self
+    }
+
     /// Profile for the Redis OSS (>= 8.0.3) / Valkey (>= 8.1.3) adapter under
     /// ADR 0020 (`studiofs_meta_v1` Lua functions + `WAITAOF 1 0`).
     #[must_use]

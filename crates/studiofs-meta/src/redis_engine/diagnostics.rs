@@ -102,6 +102,12 @@ pub struct RedisDiagnosticsSnapshot {
     pub replay_gaps: u64,
     /// Times a client was required to rebootstrap.
     pub rebootstrap_required: u64,
+    /// Pub/Sub change-notification subscriptions opened.
+    pub subscriptions_opened: u64,
+    /// Pub/Sub notifications received on a subscribed channel.
+    pub notifications_received: u64,
+    /// Received notifications whose payload did not decode (treated as broad hints).
+    pub malformed_notifications: u64,
     /// Largest publish duration observed, in microseconds.
     pub max_publish_duration_us: u64,
     /// Largest replay page duration observed, in microseconds.
@@ -132,6 +138,9 @@ pub struct RedisDiagnosticsRecorder {
     replayed_wire_bytes: AtomicU64,
     replay_gaps: AtomicU64,
     rebootstrap_required: AtomicU64,
+    subscriptions_opened: AtomicU64,
+    notifications_received: AtomicU64,
+    malformed_notifications: AtomicU64,
     max_publish_duration_us: AtomicU64,
     max_replay_duration_us: AtomicU64,
     last_publish: Mutex<Option<RedisPublishMetrics>>,
@@ -219,6 +228,21 @@ impl RedisDiagnosticsRecorder {
         bump(&self.rebootstrap_required, 1);
     }
 
+    /// Counts one opened change-notification subscription.
+    pub fn record_subscription_opened(&self) {
+        bump(&self.subscriptions_opened, 1);
+    }
+
+    /// Counts one notification received on a subscribed channel.
+    pub fn record_notification_received(&self) {
+        bump(&self.notifications_received, 1);
+    }
+
+    /// Counts one notification whose payload failed to decode.
+    pub fn record_malformed_notification(&self) {
+        bump(&self.malformed_notifications, 1);
+    }
+
     /// Returns a copy of every counter and the last-operation metrics.
     #[must_use]
     pub fn snapshot(&self) -> RedisDiagnosticsSnapshot {
@@ -241,6 +265,9 @@ impl RedisDiagnosticsRecorder {
             replayed_wire_bytes: load(&self.replayed_wire_bytes),
             replay_gaps: load(&self.replay_gaps),
             rebootstrap_required: load(&self.rebootstrap_required),
+            subscriptions_opened: load(&self.subscriptions_opened),
+            notifications_received: load(&self.notifications_received),
+            malformed_notifications: load(&self.malformed_notifications),
             max_publish_duration_us: load(&self.max_publish_duration_us),
             max_replay_duration_us: load(&self.max_replay_duration_us),
             last_publish: lock_slot(&self.last_publish).clone(),
@@ -359,6 +386,21 @@ mod tests {
         assert_eq!(snapshot.rebootstrap_required, 2);
         assert_eq!(snapshot.publish_calls, 0);
         assert_eq!(snapshot.last_publish, None);
+    }
+
+    #[test]
+    fn subscription_counters_increment_independently() {
+        let recorder = RedisDiagnosticsRecorder::default();
+        recorder.record_subscription_opened();
+        recorder.record_notification_received();
+        recorder.record_notification_received();
+        recorder.record_malformed_notification();
+        let snapshot = recorder.snapshot();
+        assert_eq!(snapshot.subscriptions_opened, 1);
+        assert_eq!(snapshot.notifications_received, 2);
+        assert_eq!(snapshot.malformed_notifications, 1);
+        assert_eq!(snapshot.publish_calls, 0);
+        assert_eq!(snapshot.replay_pages, 0);
     }
 
     #[test]

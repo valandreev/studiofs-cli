@@ -13,13 +13,19 @@
 #![cfg(feature = "redis")]
 
 use std::future::Future;
-use std::sync::Once;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use studiofs_meta::redis_transport::{
     RedisAdmission, RedisEndpoint, RedisPool, RedisPoolConfig, RedisTransportError,
     RedisTransportResult,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -352,4 +358,188 @@ async fn subscriber_once(label: &'static str, url: String) {
         .get_payload()
         .unwrap_or_else(|e| panic!("{label}: payload decode failed: {e}"));
     assert_eq!(received, payload, "{label}");
+}
+
+// Regression for SFS-1046 review P2. The caller polls `next_message` with a
+// deadline shorter than `response_timeout`, so every poll drops the call. Before
+// the keepalive was kept across calls, each dropped PING was discarded and the
+// `response_timeout` never expired, so the loop only saw poll timeouts. The
+// freezing proxy keeps the socket open while the server's replies stop, which is
+// the silent-but-open case; the expected `Unavailable` must arrive within
+// SILENT_DETECT_WITHIN. Only the plain server runs here: the proxy address would
+// not match TLS host verification.
+const SILENT_DETECT_WITHIN: Duration = Duration::from_millis(2500);
+const SILENT_POLL: Duration = Duration::from_millis(100);
+
+#[tokio::test]
+#[ignore = "requires STUDIOFS_TEST_REDIS_URL"]
+async fn subscriber_detects_silent_connection_across_short_polls() {
+    let Some(servers) = servers_or_skip(
+        "subscriber_detects_silent_connection_across_short_polls",
+        &REDIS_VARS,
+    ) else {
+        return;
+    };
+    each(servers, silent_connection_once).await;
+}
+
+async fn silent_connection_once(label: &'static str, url: String) {
+    let proxy = FreezableProxy::start(upstream_of(&url)).await;
+    let config = RedisPoolConfig {
+        keepalive_interval: Duration::from_millis(200),
+        response_timeout: Duration::from_millis(500),
+        ..test_config()
+    };
+    let pool = connect_or_panic(label, &through_proxy(&url, proxy.addr), config).await;
+    let cancel = CancellationToken::new();
+    let channel = format!("{KEY_PREFIX}{}", Uuid::new_v4());
+    let mut subscriber = pool
+        .subscribe(std::slice::from_ref(&channel), &cancel)
+        .await
+        .unwrap_or_else(|e| panic!("{label}: subscribe failed: {e}"));
+
+    proxy.freeze();
+    let started = tokio::time::Instant::now();
+    let detected = loop {
+        assert!(
+            started.elapsed() <= SILENT_DETECT_WITHIN,
+            "{label}: no keepalive error within {SILENT_DETECT_WITHIN:?} of a silent connection"
+        );
+        match tokio::time::timeout(SILENT_POLL, subscriber.next_message(&cancel)).await {
+            // An ordinary poll deadline, as the caller's select sees it.
+            Err(_elapsed) => {}
+            Ok(result) => break result,
+        }
+    };
+    let error = match detected {
+        Err(error) => error,
+        Ok(_) => panic!("{label}: received a message from a frozen connection"),
+    };
+    assert!(
+        matches!(error, RedisTransportError::Unavailable { .. }),
+        "{label}: expected Unavailable, got {error:?}"
+    );
+    let display = format!("{error}");
+    assert!(
+        display.contains("keepalive"),
+        "{label}: expected a keepalive failure, got {display}"
+    );
+}
+
+/// Upstream `(host, port)` of a configured URL. The URL is never printed.
+fn upstream_of(url: &str) -> (String, u16) {
+    let parsed = url::Url::parse(url).expect("configured Redis URL must parse");
+    let host = parsed
+        .host_str()
+        .expect("configured Redis URL must name a host")
+        .trim_matches(['[', ']'])
+        .to_owned();
+    (host, parsed.port().unwrap_or(6379))
+}
+
+/// The configured URL with its host and port replaced by the proxy address.
+/// Credentials, database path and query are kept.
+fn through_proxy(url: &str, proxy: SocketAddr) -> String {
+    let mut parsed = url::Url::parse(url).expect("configured Redis URL must parse");
+    parsed
+        .set_ip_host(proxy.ip())
+        .expect("configured Redis URL must accept the proxy host");
+    parsed
+        .set_port(Some(proxy.port()))
+        .expect("configured Redis URL must accept the proxy port");
+    parsed.to_string()
+}
+
+/// TCP relay to one upstream address. `freeze` stops forwarding in both directions
+/// but keeps every socket open, so the client sees silence rather than a close.
+struct FreezableProxy {
+    addr: SocketAddr,
+    frozen: watch::Sender<bool>,
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    accept: JoinHandle<()>,
+}
+
+impl FreezableProxy {
+    async fn start(upstream: (String, u16)) -> Self {
+        let listener = TcpListener::bind((IpAddr::from([127, 0, 0, 1]), 0))
+            .await
+            .expect("bind loopback proxy");
+        let addr = listener.local_addr().expect("loopback proxy address");
+        let (frozen, receiver) = watch::channel(false);
+        let tasks = Arc::new(Mutex::new(Vec::new()));
+        let accept = tokio::spawn({
+            let tasks = Arc::clone(&tasks);
+            async move {
+                while let Ok((client, _)) = listener.accept().await {
+                    let relay = tokio::spawn(relay(client, upstream.clone(), receiver.clone()));
+                    tasks.lock().expect("proxy task list").push(relay);
+                }
+            }
+        });
+        Self {
+            addr,
+            frozen,
+            tasks,
+            accept,
+        }
+    }
+
+    fn freeze(&self) {
+        self.frozen.send_replace(true);
+    }
+}
+
+impl Drop for FreezableProxy {
+    fn drop(&mut self) {
+        self.accept.abort();
+        for task in self.tasks.lock().expect("proxy task list").drain(..) {
+            task.abort();
+        }
+    }
+}
+
+async fn relay(client: TcpStream, upstream: (String, u16), frozen: watch::Receiver<bool>) {
+    let Ok(server) = TcpStream::connect((upstream.0.as_str(), upstream.1)).await else {
+        return;
+    };
+    let (client_read, client_write) = client.into_split();
+    let (server_read, server_write) = server.into_split();
+    tokio::join!(
+        forward(client_read, server_write, frozen.clone()),
+        forward(server_read, client_write, frozen),
+    );
+}
+
+/// Completes once the proxy is frozen. The `Ref` stays inside this future, so the
+/// caller's select never holds a lock guard across an await.
+async fn wait_frozen(frozen: &mut watch::Receiver<bool>) {
+    let _ = frozen.wait_for(|frozen| *frozen).await;
+}
+
+/// Copies bytes one way until EOF or error. Once frozen it parks forever while
+/// still holding both halves, so no read or write completes and no socket closes.
+async fn forward(
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    mut frozen: watch::Receiver<bool>,
+) {
+    let mut buf = [0_u8; 8192];
+    loop {
+        let read = tokio::select! {
+            biased;
+            () = wait_frozen(&mut frozen) => std::future::pending().await,
+            read = from.read(&mut buf) => read,
+        };
+        let n = match read {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        // A freeze can land between the read and this write.
+        if *frozen.borrow() {
+            std::future::pending::<()>().await;
+        }
+        if to.write_all(&buf[..n]).await.is_err() {
+            return;
+        }
+    }
 }

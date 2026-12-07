@@ -58,9 +58,9 @@ standard collection/reclamation commands not individually probed in
 - **Clocks, diagnostics & durability:** `TIME` (inside scripts for all
   leases), `CONFIG GET`, `INFO`, and `WAITAOF 1 0 <timeout_ms>` (pipelined on
   the same connection after every durable write; `R4.10`).
-- **Ephemeral notifications:** `PUBLISH` (inside scripts via
-  `pcall(redis.call, 'PUBLISH', ...)` only; `R1.5e-notify-acl`), `SUBSCRIBE` /
-  `UNSUBSCRIBE`.
+- **Ephemeral notifications:** `PUBLISH` (issued by the client only after
+  `WAITAOF` confirms the write is durable, never inside a script;
+  `R1.5e-notify-acl`), `SUBSCRIBE` / `UNSUBSCRIBE`.
 - **Reclamation:** `UNLINK` (async non-blocking key deletion).
 
 **Forbidden:**
@@ -343,8 +343,8 @@ Payload-data encryption-at-rest remains at the S3 boundary per
 
 | Channel | Payload | Producer / Consumer contract |
 | --- | --- | --- |
-| `P:{v:<id>}:ch:meta` | Compact hint `{"v": <head_version>, "e": <epoch>}` | Published via `pcall(redis.call, 'PUBLISH', ...)` at end of `sfs_publish_event_batch`, `sfs_cas_volume_settings`, `sfs_execute_feature_cutover`. |
-| `P:{v:<id>}:ch:lock` | Compact hint `{"ino": <ino>, "gen": <generation>}` | Published via `pcall(redis.call, 'PUBLISH', ...)` at end of `sfs_acquire_file_lock` / `sfs_release_file_lock`. |
+| `P:{v:<id>}:ch:meta` | Compact hint `{"v": <version>}`, the last version of the write that was confirmed durable (never a head read afterwards, which may include an unconfirmed peer batch) | Published by the **client** (`PUBLISH` via `redis_engine::notifications::publish_hint`) only after `WAITAOF 1 0` confirms the write is durable: event-batch publication (including its dedup AOF barrier and reconciled commits), settings CAS, and S3 settings updates that append a settings event. Scripts never publish. A failed or unconfirmed write publishes nothing; a failed `PUBLISH` does not fail the committed write (`notify_failed`). |
+| `P:{v:<id>}:ch:lock` | Compact hint `{"i": <ino>, "g": <generation>}` (`g` omitted after a full release: the reply carries no live lease, although the expired tombstone with the advanced generation stays in `locks` until pruning) | Published by the **client** after `WAITAOF` confirms a grant (`Acquired`), a renewal (`Renewed`), or a release (`Released`). `g` is the new generation and is included only when the reply carries a live lease; a full release publishes `{"i": <ino>}` only, and the tombstone generation stays in Redis. Blocked, not-held, lost (fenced), and refused outcomes publish nothing; expired-lock pruning publishes nothing. A failed `PUBLISH` is not reported (the poll fallback covers it). |
 
 ---
 
@@ -372,7 +372,8 @@ Payload-data encryption-at-rest remains at the S3 boundary per
      Return a structured refusal immediately with **zero writes**.
    - **Phase 2 (Commit):** Execute ONLY infallible deterministic writes using
      values already validated in Phase 1, followed by non-fatal
-     `pcall(redis.call, 'PUBLISH', ...)`. No error path or unchecked read is
+     no `PUBLISH` (change hints are sent by the client after `WAITAOF`, §5.2).
+     No error path or unchecked read is
      permitted after the first write.
 4. **Same-connection `WAITAOF 1 0` durability gate:** Every durable mutating
    `FCALL` is pipelined on the **same TCP connection** with
@@ -517,8 +518,10 @@ benchmark and verify this exact 19-key script.)*
    added in batch 3 and deleted in batch 5 of the same multi-batch call.)*
 6. If `payload_upload_watermark` is present and `new > old_wm`:
    `HSET watermarks <ns> <new>`.
-7. `local ok = pcall(redis.call, 'PUBLISH', ch_meta, hint_payload)`.
-8. Return `{status = "ok", deduplicated = false, first_version = first_bv, last_version = last_bv, notify_failed = not ok}`.
+7. Return `{status = "ok", deduplicated = false, first_version = first_bv, last_version = last_bv, notify_failed = false}`.
+   The script does not publish. The client publishes `{"v": last_batch_version}` on
+   `ch:meta` after its `WAITAOF` confirms this batch, and reports a failed
+   `PUBLISH` as `notify_failed`; the reply slot is always `false` (§5.2).
 
 ### 4.3 `sfs_execute_feature_cutover` (SFS-1014 / SFS-1016)
 
@@ -541,8 +544,7 @@ session violates readiness).
 
 **Phase 2:** If unchanged, return current epoch. Otherwise bump
 `new_epoch = expected_epoch + 1`, update `proto`, `proto:hist[new_epoch]`,
-`meta.publication_epoch`, `meta.write_requirement`, and non-fatally
-`pcall(redis.call, 'PUBLISH', ch_meta, ...)`.
+`meta.publication_epoch`, `meta.write_requirement`. It does not publish.
 
 ### 4.4 `sfs_prune_event_log` (SFS-1016, SFS-1044)
 
@@ -676,8 +678,8 @@ Every port method in `crates/studiofs-meta/src/shared_metadata/ports.rs`,
 | `SharedCheckpointPort::claim_checkpoint_lease`, `release_checkpoint_lease`, `publish_checkpoint` | `sfs_claim_checkpoint_lease`, `sfs_release_checkpoint_lease`, `sfs_begin_checkpoint`, `sfs_put_checkpoint_chunk`, `sfs_commit_checkpoint`, `sfs_reap_checkpoint` (§4.5) | `state == "active"`, server `TIME` lease; takeover increments `fencing_token`; release checks `(owner, fencing_token)`; begin and commit re-verify the SFS-1014 publication fence. |
 | `SharedCheckpointPort::prune_event_log` | `sfs_prune_event_log` (§4.4) | 7 keys; SFS-1016 maintenance fence + `min(published baseline, src_floor, cuts)` + `HDEL events:idx`. |
 | `SharedSessionPort::register_session`, `renew_session`, `close_session`, `list_sessions`, `prune_expired_sessions` (+ `client:ack` release/retire) | `sfs_register_session`, `sfs_renew_session` (`require_live = false`), `sfs_close_session`, `sfs_list_sessions` (read-only), `sfs_prune_expired_sessions`, `sfs_release_client_ack`, `sfs_retire_client_slot` | `renew`: 4 keys (`meta`, `sess:data`, `sess:exp`, `client:ack`); `register`/`close`/`prune`: 3 keys (`meta`, `sess:data`, `sess:exp`); `list`: 2 keys (`meta`, `sess:data`). `state == "active"` on every call. `renew` fails closed when the record is closed, or when `(owner, fencing_token)` mismatches (checked whether or not the lease is live). An expired lease reacquires with `fencing_token + 1`, as the port contract requires. `close` increments the token and marks the record inactive; a foreign or absent session is a no-op. `list` returns every record (at most 256, else `SESSION_LIMIT`) with `active = record.active && lease_expires_at_ms > server now`; the Rust side never reads a local clock. `prune_expired_sessions` deletes, in one script, up to `min(max_sessions, 128)` records whose lease expired before `now - retention`, where `retention` is caller-supplied; it never names `client:ack`; `sfs_release_client_ack` (SFS-1014 #4 live-session fence for the caller's own slot, plus caller-supplied `final_slot_seq == last_acked_slot_seq`) `HDEL`s one field, after which the client discards its persisted slot and reserves a fresh one; `sfs_retire_client_slot` (SFS-1016 maintenance fence, explicit operator action) `HDEL`s the field; absence is itself the fail-closed marker. |
-| `SharedFileLockPort::read_file_lock`, `acquire_file_lock`, `renew_file_lock`, `release_file_lock` (+ expired lock pruner) | `FCALL_RO sfs_read_file_lock`, `sfs_acquire_file_lock` (`WAITAOF`), `sfs_renew_file_lock` (`WAITAOF`), `sfs_release_file_lock`, `sfs_prune_expired_locks` | Read: 2 keys (`meta`, `locks`). Acquire and prune: 4 keys (`meta`, `locks`, `locks:exp`, `locks:floor`). Renew and release: 3 keys (`meta`, `locks`, `locks:exp`). `state == "active"`; server `TIME` expiry and `ttl <= 24 h`; `renew` requires `(owner, expected_generation)` and is fenced by `is_file_lock_owner_fenced`; `release` by a non-holder returns `not_held` with zero writes; ambiguous acquire/renew/release outcomes are never resent. Acquire and renew are never reconciled; a release is reconciled by `sfs_read_file_lock`. No `PUBLISH ch:lock` (SFS-1046). |
-| `SharedChangeNotificationPort::subscribe`, `SharedChangeSubscription::next_notification` | Dedicated connection `SUBSCRIBE ch:meta` / `ch:lock` (§5.2) | Ephemeral only; emits `Reconnected` on every connect/reconnect. |
+| `SharedFileLockPort::read_file_lock`, `acquire_file_lock`, `renew_file_lock`, `release_file_lock` (+ expired lock pruner) | `FCALL_RO sfs_read_file_lock`, `sfs_acquire_file_lock` (`WAITAOF`), `sfs_renew_file_lock` (`WAITAOF`), `sfs_release_file_lock`, `sfs_prune_expired_locks` | Read: 2 keys (`meta`, `locks`). Acquire and prune: 4 keys (`meta`, `locks`, `locks:exp`, `locks:floor`). Renew and release: 3 keys (`meta`, `locks`, `locks:exp`). `state == "active"`; server `TIME` expiry and `ttl <= 24 h`; `renew` requires `(owner, expected_generation)` and is fenced by `is_file_lock_owner_fenced`; `release` by a non-holder returns `not_held` with zero writes; ambiguous acquire/renew/release outcomes are never resent. Acquire and renew are never reconciled; a release is reconciled by `sfs_read_file_lock`. Scripts take no channel and never publish; after `WAITAOF` confirms a grant, renewal, or release, the client publishes the `ch:lock` hint (SFS-1046, §5.2). |
+| `SharedChangeNotificationPort::subscribe`, `SharedChangeSubscription::next_notification` | Dedicated connection `SUBSCRIBE ch:meta` / `ch:lock` (§5.2) with keepalive `PING` | Ephemeral only; requires an adapter built with `RedisEventLogAdapter::from_pool`. A closed or half-open connection surfaces as an error; the backend-neutral notification loop then reconnects with backoff and runs its mandatory post-subscribe safety refresh. Malformed payloads still wake the caller (`observed_version: None` / `ino: None`). |
 | `SharedAllocatorPort::reserve_client_slot`, `reserve_allocator_namespaces`, `advance_payload_upload_watermark` | `sfs_reserve_counter`, `sfs_advance_upload_watermark` | 2 keys (`meta`, `counters` or `watermarks`), 3 for `reserve_client_slot` (+ `client:ack`, seeded with `"0:0:0:0"` in the same script); `state == "active"`; atomic `HINCRBY` / monotonic `max(old, new)`. |
 | `SharedVolumeSettingsPort::read_volume_settings`, `compare_and_set_volume_settings`, `update_shared_s3_settings` | `HGETALL settings`, `sfs_cas_volume_settings`, `sfs_update_s3_settings` | `cas`: 6 keys (`meta`, `proto`, `sess:data`, `settings`, `events`, `events:idx`), SFS-1014 fence + `expected_revision` CAS + `SetVolumeSettings` event. `s3`: checks `expected_uuid`, updates `format_info` (plus settings CAS if `trash_days` set). |
 | `SharedRetainedAuthorityPort::list_retained_authority`, `read_retained_authority_receipts` (+ pruners) | `HGETALL trash:auth`, `HMGET trash:auth <receipts...>`, `sfs_prune_receipts`, `sfs_prune_trash_orphans` | Read-only for queries; pruners check `meta.state == "active"` + SFS-1016 maintenance fence and delete `<= 256` receipts (`receipts`, `receipts:ver`) / `<= 1,024` finalized orphans (`trash:auth`). |
@@ -914,6 +916,11 @@ version range before reading any stream payload**:
 
 - Subscribers use a dedicated connection for `P:{v:<id>}:ch:meta` and
   `P:{v:<id>}:ch:lock`.
+- Publishers never send a hint before the write is durable. The client runs
+  `PUBLISH` only after `WAITAOF 1 0` returns `numlocal >= 1` (or after the
+  dedup AOF barrier), so a failed or unknown durable write wakes no peer. A
+  peer woken by a hint still re-reads durable state; the payload is never
+  trusted as data.
 - Messages sent while disconnected are lost (`R7.3`), and slow subscribers
   may be dropped at `client-output-buffer-limit pubsub` (`R7.5`).
 - Every subscribe/reconnect emits `ChangeNotification::Reconnected` and
@@ -1082,5 +1089,5 @@ SFS-1165 bumps `DUMP_VERSION` to `6` with:
 | **Durability verification** | Warns when `aof_enabled == 0`; does not check `appendfsync` or `WAITAOF` | Fail-closed per-publication same-connection `WAITAOF 1 0` (`numlocal >= 1`) + startup `CONFIG` diagnostics | SFS-1040 `R2.1`/`R4.10` proved `everysec` and runtime `no-appendfsync-on-rewrite yes` can acknowledge non-fsynced writes. |
 | **Eviction guard** | Reads `maxmemory_policy` at startup, attempts `CONFIG SET noeviction`, logs on failure | Fail-closed `noeviction` verification on every connection and poll cycle | Silent eviction of metadata keys would corrupt dense event history and reachability intervals. |
 | **Clocks & leases** | Client wall clock (`time.Now()`) | Server `TIME` inside Lua scripts; never key TTL for correctness | SFS-1014/SFS-1016 fencing tokens and lease takeovers require a single monotonic authority immune to client clock skew. |
-| **Notifications** | No Pub/Sub for metadata; optional RESP3 invalidation + TTL | Ephemeral `PUBLISH` via `pcall(redis.call, 'PUBLISH', ...)` + mandatory replay poll on `Reconnected` | Event stream is the sole source of truth; ACL-denied `PUBLISH` must never fail a durable publication (`R1.5e-notify-acl`). |
+| **Notifications** | No Pub/Sub for metadata; optional RESP3 invalidation + TTL | Ephemeral `PUBLISH` by the client after `WAITAOF` confirms the write + mandatory replay poll on `Reconnected` | Event stream is the sole source of truth; ACL-denied `PUBLISH` must never fail a durable publication (`R1.5e-notify-acl`). |
 | **Kvrocks** | Not targeted at v1.4.2 | Explicitly rejected fail-closed until a `WATCH`/`MULTI`/`EXEC` crash-atomicity spike succeeds | Lua crash-atomicity failed on Kvrocks 2.12.1 (`R1.5e-crash`, `R3.2`); StudioFS refuses unsafe backends rather than weakening fencing. |
