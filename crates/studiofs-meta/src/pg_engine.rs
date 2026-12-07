@@ -276,15 +276,15 @@ pub struct PgSnapshotBackend {
 }
 
 trait SnapshotBackendAccess {
-    fn snapshot_postgres_url(&self) -> &str;
+    fn snapshot_postgres_url(&self) -> MetaResult<&str>;
     fn snapshot_volume_id(&self) -> i64;
     fn snapshot_command_timeout(&self) -> Duration;
     fn snapshot_command_pool(&self) -> MetaResult<Arc<runtime::PgConnectionPool>>;
 }
 
 impl SnapshotBackendAccess for PgSnapshotBackend {
-    fn snapshot_postgres_url(&self) -> &str {
-        &self.postgres_url
+    fn snapshot_postgres_url(&self) -> MetaResult<&str> {
+        Ok(&self.postgres_url)
     }
 
     fn snapshot_volume_id(&self) -> i64 {
@@ -301,8 +301,8 @@ impl SnapshotBackendAccess for PgSnapshotBackend {
 }
 
 impl SnapshotBackendAccess for PgMetaEngine {
-    fn snapshot_postgres_url(&self) -> &str {
-        self.backend.postgres_url()
+    fn snapshot_postgres_url(&self) -> MetaResult<&str> {
+        self.backend.postgres_url("snapshot operation")
     }
 
     fn snapshot_volume_id(&self) -> i64 {
@@ -322,7 +322,10 @@ impl PgSnapshotBackend {
     pub(crate) fn from_engine(engine: &PgMetaEngine) -> MetaResult<Arc<Self>> {
         let command_pool = engine.require_pg_pool("PgSnapshotBackend::from_engine")?;
         Ok(Arc::new(Self {
-            postgres_url: engine.backend.postgres_url().to_owned(),
+            postgres_url: engine
+                .backend
+                .postgres_url("PgSnapshotBackend::from_engine")?
+                .to_owned(),
             volume_id: engine.volume_id,
             command_timeout: engine.command_timeout,
             command_pool,
@@ -523,11 +526,10 @@ impl PgMetaEngine {
         &self,
         operation: &'static str,
     ) -> MetaResult<Arc<runtime::PgConnectionPool>> {
-        self.backend.postgres_pool().cloned().ok_or_else(|| {
-            MetaError::Storage(format!(
-                "{operation} is only supported on PostgreSQL-backed volumes"
-            ))
-        })
+        self.backend
+            .postgres_pool()
+            .cloned()
+            .ok_or_else(|| shared_backend::postgres_only(operation))
     }
 
     fn port_deadline_budget(&self) -> Duration {
@@ -1850,8 +1852,12 @@ impl PgMetaEngine {
     }
 
     /// Return the configured PostgreSQL DSN for this engine instance.
-    pub fn postgres_url(&self) -> &str {
-        self.backend.postgres_url()
+    ///
+    /// # Errors
+    ///
+    /// Fails on volumes whose shared metadata is not PostgreSQL.
+    pub fn postgres_url(&self) -> MetaResult<&str> {
+        self.backend.postgres_url("postgres_url")
     }
 
     /// Opens snapshot capabilities without opening the volume's local redb

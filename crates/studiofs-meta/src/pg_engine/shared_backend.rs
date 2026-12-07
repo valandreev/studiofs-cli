@@ -42,6 +42,13 @@ use super::runtime::PgConnectionPool;
 use super::shared_adapter::PgSharedMetadataAdapter;
 use super::{PgMetaEngine, StartupSchemaValidation};
 
+/// Refuses a PostgreSQL-only operation on another shared backend.
+pub(super) fn postgres_only(operation: &'static str) -> MetaError {
+    MetaError::Storage(format!(
+        "{operation} is only supported on PostgreSQL-backed volumes"
+    ))
+}
+
 /// Held per-volume global janitor exclusion lock for either shared backend.
 pub(super) enum SharedJanitorLock {
     Postgres(PgJanitorLock),
@@ -124,12 +131,11 @@ impl SharedBackendHandle {
         }
     }
 
-    pub(super) fn postgres_url(&self) -> &str {
-        match self {
-            Self::Postgres { command_pool, .. } => command_pool.postgres_url(),
-            #[cfg(feature = "redis")]
-            Self::Redis { .. } => "",
-        }
+    /// The PostgreSQL DSN; a typed refusal on other backends.
+    pub(super) fn postgres_url(&self, operation: &'static str) -> MetaResult<&str> {
+        self.postgres_pool()
+            .map(|pool| pool.postgres_url())
+            .ok_or_else(|| postgres_only(operation))
     }
 
     #[cfg(feature = "redis")]
@@ -221,7 +227,10 @@ impl SharedBackendHandle {
     /// PostgreSQL keeps its existing startup-only schema check.
     pub(super) async fn revalidate_remote_layout(&self, ctx: &RemoteCallContext) -> MetaResult<()> {
         match self {
-            Self::Postgres { .. } => Ok(()),
+            Self::Postgres { .. } => {
+                let _ = ctx;
+                Ok(())
+            }
             #[cfg(feature = "redis")]
             Self::Redis { adapter, .. } => adapter
                 .validate_layout_and_library(ctx)

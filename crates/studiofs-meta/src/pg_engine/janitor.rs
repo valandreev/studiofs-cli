@@ -1438,7 +1438,7 @@ impl PgMetaEngine {
             .enable_all()
             .build()
             .map_err(|e| MetaError::Storage(format!("failed to build tokio runtime: {e}")))?;
-        let connect = connect_studiofs_postgres(self.backend.postgres_url());
+        let connect = connect_studiofs_postgres(self.backend.postgres_url("janitor lock")?);
         let (client, connection) = runtime
             .block_on(async { tokio::time::timeout(self.connect_timeout, connect).await })
             .map_err(|_| {

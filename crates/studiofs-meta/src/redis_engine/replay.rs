@@ -76,6 +76,8 @@ pub async fn read_head_state(
         head_version: meta.head_version,
         checkpoint_version: meta.checkpoint_version,
         checkpoint_published: meta.checkpoint_published,
+        // Volume init stages `format_info` before it commits `meta`, so a
+        // present `meta` hash (checked above) implies `format_info` exists.
         format_info_present: true,
         event_log_prune_floor: meta.event_log_prune_floor,
         total_event_payload_bytes: meta.total_event_payload_bytes,
