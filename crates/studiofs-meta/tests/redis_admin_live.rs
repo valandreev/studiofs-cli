@@ -18,7 +18,9 @@
 use studiofs_meta::engine::MetaFormat;
 use studiofs_meta::redb_engine::RedbMetaEngine;
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
-use studiofs_meta::redis_engine::lua_library::reserve_volume_identity_cmd;
+use studiofs_meta::redis_engine::lua_library::{
+    LuaStageVolumeInit, reserve_volume_identity_cmd, stage_volume_init_cmd,
+};
 use studiofs_meta::redis_engine::metadata_admin::RedisMetadataAdminBackend;
 use studiofs_meta::shared_metadata::admin::{SharedMetadataAdminBackend, check_init_name};
 use studiofs_meta::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
@@ -379,6 +381,34 @@ async fn run_reserved_only_flow(url: &str, prefix: &str) -> TestResult {
         .query_async(&mut conn)
         .await?;
     check(leftover == 0, "release left the reservation time behind")?;
+
+    // The stalled attempt wakes up and stages under its old token: refused,
+    // so no volume can appear under the released ID.
+    let keys = VolumeKeys::new(&RedisKeyPrefix::new(prefix)?, volume_id)?;
+    let late = stage_volume_init_cmd(
+        keys.volume_init_keys(),
+        &LuaStageVolumeInit {
+            init_token: "crashed-attempt".to_owned(),
+            format_json: br#"{"name":"late"}"#.to_vec(),
+            settings_revision: 0,
+            settings_json: b"{}".to_vec(),
+        },
+    )
+    .query_async::<redis::Value>(&mut conn)
+    .await;
+    let staged: i64 = redis::cmd("EXISTS")
+        .arg(&keys.format_info)
+        .query_async(&mut conn)
+        .await?;
+    let payload: i64 = redis::cmd("HEXISTS")
+        .arg(&keys.settings)
+        .arg("payload")
+        .query_async(&mut conn)
+        .await?;
+    check(
+        staged == 0 && payload == 0,
+        &format!("a late stage of the reclaimed attempt landed: {late:?}"),
+    )?;
     Box::new(admin).close().await?;
     Ok(())
 }

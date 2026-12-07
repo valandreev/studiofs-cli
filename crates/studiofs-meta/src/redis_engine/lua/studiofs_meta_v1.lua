@@ -1682,9 +1682,13 @@ end
 -- `init_token`, stores the active key record (refusing a different existing one),
 -- and writes `meta=active`.
 -- Abort (`sfs_abort_volume_init`) atomically either observes `meta=active`
--- (returning `{"active"}` with 0 writes) or deletes `format_info` & `settings`
+-- (returning `{"active"}` with 0 writes) or removes the staging of its token
 -- (destroying `init_token` so any delayed in-flight `sfs_activate_volume`
 -- carrying that token is permanently rejected by the server with 0 writes).
+-- Abort also leaves `settings.fenced:<init_token>`, even on an empty slot, so a
+-- delayed `sfs_stage_volume_init` of that token is refused as well: a stalled
+-- init can never stage under an identity that was released. Volume IDs are
+-- never reused, so the fence field is never in the way of another attempt.
 -- ---------------------------------------------------------------------------
 
 local function stage_volume_init_validate(keys, args)
@@ -1704,7 +1708,11 @@ local function stage_volume_init_validate(keys, args)
   if redis.call('EXISTS', keys[1]) == 1 then
     throw('VOLUME_ALREADY_EXISTS', 'meta')
   end
-  if redis.call('EXISTS', keys[2]) == 1 or redis.call('EXISTS', keys[3]) == 1 then
+  if redis.call('HEXISTS', keys[3], 'fenced:' .. init_token) == 1 then
+    throw('VOLUME_INIT_ABORTED')
+  end
+  -- `settings` may hold only abort fences of earlier tokens; `payload` marks staging.
+  if redis.call('EXISTS', keys[2]) == 1 or redis.call('HEXISTS', keys[3], 'payload') == 1 then
     throw('VOLUME_ALREADY_EXISTS', 'staging')
   end
   local now = now_ms()
@@ -1819,7 +1827,15 @@ local function abort_volume_init_validate(keys, args)
     end
     throw('VOLUME_ALREADY_EXISTS', 'meta')
   end
+  local fence = 'fenced:' .. init_token
   local staged_token = redis.call('HGET', keys[3], 'init_token')
+  if staged_token == false and redis.call('EXISTS', keys[2]) == 0 then
+    -- Nothing staged: fence the token so its delayed stage cannot land later.
+    return nil, function()
+      redis.call('HSET', keys[3], fence, '1')
+      return { 'aborted' }
+    end
+  end
   if staged_token ~= init_token then
     throw('VOLUME_INIT_ABORTED')
   end
@@ -1829,7 +1845,9 @@ local function abort_volume_init_validate(keys, args)
     throw('VOLUME_ALREADY_EXISTS', 'staging')
   end
   return nil, function()
-    redis.call('DEL', keys[2], keys[3])
+    redis.call('DEL', keys[2])
+    redis.call('HDEL', keys[3], 'revision', 'payload', 'updated_at_ms', 'init_token')
+    redis.call('HSET', keys[3], fence, '1')
     return { 'aborted' }
   end
 end
