@@ -1,4 +1,4 @@
-//! Connects a volume's [`RedisConfig`] binding to an admitted adapter (SFS-1048).
+//! Connects a volume's [`RedisConfig`](crate::schema::RedisConfig) binding to an admitted adapter (SFS-1048).
 
 use std::sync::Arc;
 use std::time::Duration;

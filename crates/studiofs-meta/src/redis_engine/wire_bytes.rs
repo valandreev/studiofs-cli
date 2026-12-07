@@ -2,7 +2,7 @@
 //!
 //! `events:idx` stores the exact encoded size of each batch so that replay can
 //! plan a page before issuing `XRANGE`. The formulas here must agree byte for
-//! byte with [`encode_resp_stream_entry`], which the tests enforce.
+//! byte with [`encode_resp_stream_entry`](crate::redis_engine::wire_bytes::encode_resp_stream_entry), which the tests enforce.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

@@ -9,8 +9,8 @@
 //! transition, while this module builds the commands, decodes replies strictly,
 //! and maps refusals onto typed errors.
 //!
-//! [`UploadedFragmentLedger`] is volume-bound on the PostgreSQL side, and its
-//! deletion claims carry no volume identity, so [`RedisUploadLedger`] binds one
+//! [`UploadedFragmentLedger`](crate::snapshot_ports::UploadedFragmentLedger) is volume-bound on the PostgreSQL side, and its
+//! deletion claims carry no volume identity, so [`RedisUploadLedger`](crate::redis_engine::upload_ledger::RedisUploadLedger) binds one
 //! volume of a [`RedisEventLogAdapter`]. The trait is synchronous while the
 //! adapter is asynchronous, so each call runs its command on a short-lived
 //! current-thread runtime in a scoped thread. Callers on a runtime worker block
@@ -71,7 +71,7 @@ const OP_DELETION_FINISH: &str = "finish_uploaded_object_deletion";
 ///
 /// # Errors
 ///
-/// Returns [`SharedMetadataError::Storage`] when an entry cannot be encoded:
+/// Returns [`SharedMetadataError::Storage`](crate::shared_metadata::error::SharedMetadataError::Storage) when an entry cannot be encoded:
 /// an object id without a payload namespace, an empty object key, or a
 /// duplicate fragment within one object.
 pub fn frag_upload_begin_cmd(
@@ -101,7 +101,7 @@ pub fn frag_upload_begin_cmd(
 ///
 /// # Errors
 ///
-/// Returns [`SharedMetadataError::Storage`] when `entries` is empty.
+/// Returns [`SharedMetadataError::Storage`](crate::shared_metadata::error::SharedMetadataError::Storage) when `entries` is empty.
 pub fn frag_upload_confirm_cmd(
     keys: [&str; 4],
     entries: &[UploadedFragmentLedgerEntry],
@@ -207,7 +207,7 @@ pub fn finish_uploaded_object_deletion_cmd(
 ///
 /// # Errors
 ///
-/// Returns the mapped refusal for `err`, or [`SharedMetadataError::Integrity`]
+/// Returns the mapped refusal for `err`, or [`SharedMetadataError::Integrity`](crate::shared_metadata::error::SharedMetadataError::Integrity)
 /// for a malformed reply.
 pub fn decode_count_reply(value: Value, operation: &'static str) -> SharedMetadataResult<u64> {
     let (tag, fields) = split(value, operation)?;
@@ -226,7 +226,7 @@ pub fn decode_count_reply(value: Value, operation: &'static str) -> SharedMetada
 ///
 /// # Errors
 ///
-/// Returns the mapped refusal for `err`, or [`SharedMetadataError::Integrity`]
+/// Returns the mapped refusal for `err`, or [`SharedMetadataError::Integrity`](crate::shared_metadata::error::SharedMetadataError::Integrity)
 /// for a malformed reply, including a fence below 1 or a digest that is not 64 hex characters.
 pub fn decode_reconcile_claim_reply(
     value: Value,
@@ -276,7 +276,7 @@ pub fn decode_reconcile_claim_reply(
 ///
 /// # Errors
 ///
-/// Returns the mapped refusal for `err`, or [`SharedMetadataError::Integrity`]
+/// Returns the mapped refusal for `err`, or [`SharedMetadataError::Integrity`](crate::shared_metadata::error::SharedMetadataError::Integrity)
 /// for a malformed reply.
 pub fn decode_deletion_claim_reply(
     value: Value,
@@ -304,7 +304,7 @@ pub fn decode_deletion_claim_reply(
 ///
 /// # Errors
 ///
-/// Returns the mapped refusal for `err`, or [`SharedMetadataError::Integrity`]
+/// Returns the mapped refusal for `err`, or [`SharedMetadataError::Integrity`](crate::shared_metadata::error::SharedMetadataError::Integrity)
 /// for a malformed reply.
 pub fn decode_settlement_reply(
     value: Value,

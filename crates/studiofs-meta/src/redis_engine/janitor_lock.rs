@@ -1,6 +1,6 @@
 //! Fenced global Janitor lock over `gc:lock` (SFS-1045 WU2).
 //!
-//! Implements [`SharedJanitorLockPort`] for [`RedisEventLogAdapter`] on the
+//! Implements [`SharedJanitorLockPort`](crate::shared_metadata::ports::SharedJanitorLockPort) for [`RedisEventLogAdapter`] on the
 //! generic single-flight fenced lease in `studiofs_meta_v1.lua`. Lua decides
 //! every grant, renewal, and release against server `TIME`. This module builds
 //! the commands, decodes replies strictly, and returns a grant only after the AOF

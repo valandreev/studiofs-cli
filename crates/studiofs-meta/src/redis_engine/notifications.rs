@@ -1,6 +1,6 @@
 //! Redis Pub/Sub change notifications over `ch:meta` and `ch:lock` (SFS-1046).
 //!
-//! [`SharedChangeNotificationPort`] for [`RedisEventLogAdapter`]. Messages are
+//! [`SharedChangeNotificationPort`](crate::shared_metadata::ports::SharedChangeNotificationPort) for [`RedisEventLogAdapter`]. Messages are
 //! ephemeral hints: a payload is never trusted as data, malformed payloads still
 //! wake the caller, and a dropped or disconnected subscription is surfaced as an
 //! error so the backend-neutral notification loop reconnects and runs its

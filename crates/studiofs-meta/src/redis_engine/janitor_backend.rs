@@ -1,12 +1,12 @@
-//! Redis [`JanitorRemoteBackend`] for one volume (SFS-1047 WU4).
+//! Redis [`JanitorRemoteBackend`](crate::janitor::JanitorRemoteBackend) for one volume (SFS-1047 WU4).
 //!
-//! The Janitor lock delegates to [`SharedJanitorLockPort`] (`janitor_lock.rs`);
+//! The Janitor lock delegates to [`SharedJanitorLockPort`](crate::shared_metadata::ports::SharedJanitorLockPort) (`janitor_lock.rs`);
 //! every other operation is one `studiofs_meta_v1` function (`sfs_janitor_*`,
 //! `sfs_claim_object_deletions`, `sfs_settle_object_deletions`,
 //! `sfs_prune_deletion_fences`, `sfs_retire_abandoned_uploads`,
 //! `sfs_gc_candidate_page`, `sfs_save_sweep_checkpoint`). Lua decides every
 //! transition against server `TIME`; this module builds commands, decodes replies
-//! strictly, and maps refusals onto [`JanitorMetadataError`].
+//! strictly, and maps refusals onto [`JanitorMetadataError`](crate::janitor::JanitorMetadataError).
 //!
 //! A deletion claim is granted only when the object has no current reference
 //! (`snap:refcnt`), no snapshot pin (`snap:cuts` against the reachability
@@ -15,7 +15,7 @@
 //!
 //! The trait is synchronous while the adapter is asynchronous, so each call runs
 //! on a short-lived current-thread runtime in a scoped thread (the same bridge as
-//! [`super::upload_ledger`]). Callers on a runtime worker block that worker for
+//! [`super::upload_ledger`](crate::redis_engine::upload_ledger)). Callers on a runtime worker block that worker for
 //! the call, and no runtime is nested. A write is never re-sent after an unknown
 //! outcome; a claim whose reply was lost keeps its lease until it expires.
 

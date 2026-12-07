@@ -1,8 +1,8 @@
 //! Redis implementation of the backend-neutral CLI administration port
-//! [`SharedMetadataAdminBackend`] (SFS-1048).
+//! [`SharedMetadataAdminBackend`](crate::shared_metadata::admin::SharedMetadataAdminBackend) (SFS-1048).
 //!
 //! Each method delegates to an existing Redis engine helper. Operations with no
-//! helper yet, such as dump/load, fail closed with a typed [`MetaError::Storage`]
+//! helper yet, such as dump/load, fail closed with a typed [`MetaError::Storage`](crate::engine::MetaError::Storage)
 //! that names the gap instead of inventing protocol.
 //!
 //! Volume creation spans three trait calls on one session: `create_volume`

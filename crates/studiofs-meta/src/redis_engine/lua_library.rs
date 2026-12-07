@@ -1,6 +1,6 @@
 //! Redis Function library `studiofs_meta_v1`: the embedded Lua source, typed
 //! `FCALL` builders for its twelve functions, and strict reply decoders that
-//! map every refusal code onto its [`SharedMetadataError`] variant.
+//! map every refusal code onto its [`SharedMetadataError`](crate::shared_metadata::error::SharedMetadataError) variant.
 //!
 //! Protocol: `docs/architecture/redis-metadata-keyspace-protocol.md` sections
 //! 3 and 4. Every ARGV layout here mirrors the positional cursor of
