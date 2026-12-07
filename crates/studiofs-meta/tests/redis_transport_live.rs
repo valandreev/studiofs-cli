@@ -353,3 +353,86 @@ async fn subscriber_once(label: &'static str, url: String) {
         .unwrap_or_else(|e| panic!("{label}: payload decode failed: {e}"));
     assert_eq!(received, payload, "{label}");
 }
+
+// Regression for SFS-1046 review P2. The caller polls `next_message` with a
+// deadline shorter than `response_timeout`, so every poll drops the call. Before
+// the keepalive was kept across calls, each dropped PING was discarded and the
+// `response_timeout` never expired, so the loop only saw poll timeouts. `CLIENT
+// PAUSE ALL` stalls the server while the socket stays open, which is the
+// silent-but-open case; the expected `Unavailable` must arrive before the pause ends.
+const SILENT_PAUSE_MS: u64 = 3000;
+const SILENT_DETECT_WITHIN: Duration = Duration::from_millis(2500);
+const SILENT_POLL: Duration = Duration::from_millis(100);
+
+#[tokio::test]
+#[ignore = "requires STUDIOFS_TEST_REDIS_URL or STUDIOFS_TEST_REDIS_TLS_URL"]
+async fn subscriber_detects_silent_connection_across_short_polls() {
+    let Some(servers) = servers_or_skip(
+        "subscriber_detects_silent_connection_across_short_polls",
+        &ALL_VARS,
+    ) else {
+        return;
+    };
+    each(servers, silent_connection_once).await;
+}
+
+async fn silent_connection_once(label: &'static str, url: String) {
+    let config = RedisPoolConfig {
+        keepalive_interval: Duration::from_millis(200),
+        response_timeout: Duration::from_millis(500),
+        ..test_config()
+    };
+    let pool = connect_or_panic(label, &url, config).await;
+    // A second pool issues the pause; the subscriber pool's own socket stays open.
+    let controller = connect_or_panic(label, &url, test_config()).await;
+    let cancel = CancellationToken::new();
+    let channel = format!("{KEY_PREFIX}{}", Uuid::new_v4());
+    let mut subscriber = pool
+        .subscribe(std::slice::from_ref(&channel), &cancel)
+        .await
+        .unwrap_or_else(|e| panic!("{label}: subscribe failed: {e}"));
+
+    let mut pause = redis::cmd("CLIENT");
+    pause.arg("PAUSE").arg(SILENT_PAUSE_MS).arg("ALL");
+    let paused = controller.query::<String>(&pause, &cancel).await;
+    let Some(paused) = skip_if_refused(label, "CLIENT PAUSE", paused) else {
+        return;
+    };
+    assert_eq!(paused, "OK", "{label}");
+
+    // Cleanup: the pause blocks this connection too, so the UNPAUSE is best effort
+    // and bounded. The pause ends on its own after SILENT_PAUSE_MS regardless.
+    let started = tokio::time::Instant::now();
+    let detected = loop {
+        assert!(
+            started.elapsed() <= SILENT_DETECT_WITHIN,
+            "{label}: no keepalive error within {SILENT_DETECT_WITHIN:?} of a silent connection"
+        );
+        match tokio::time::timeout(SILENT_POLL, subscriber.next_message(&cancel)).await {
+            // An ordinary poll deadline, as the caller's select sees it.
+            Err(_elapsed) => {}
+            Ok(result) => break result,
+        }
+    };
+    let error = match detected {
+        Err(error) => error,
+        Ok(_) => panic!("{label}: received a message from a paused server"),
+    };
+    assert!(
+        matches!(error, RedisTransportError::Unavailable { .. }),
+        "{label}: expected Unavailable, got {error:?}"
+    );
+    let display = format!("{error}");
+    assert!(
+        display.contains("keepalive"),
+        "{label}: expected a keepalive failure, got {display}"
+    );
+
+    let mut unpause = redis::cmd("CLIENT");
+    unpause.arg("UNPAUSE");
+    let _ = tokio::time::timeout(
+        Duration::from_millis(200),
+        controller.query::<String>(&unpause, &cancel),
+    )
+    .await;
+}
