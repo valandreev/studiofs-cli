@@ -95,10 +95,8 @@ impl UmetaArgs {
             let format = super::trash::local_format_info(&name)?;
             let volume_id = format
                 .metadata
-                .postgres
-                .as_ref()
-                .context("This volume has no PostgreSQL authority binding")?
-                .volume_id;
+                .shared_volume_id()
+                .context("This volume has no PostgreSQL authority binding")?;
             Some((format, volume_id))
         } else {
             None

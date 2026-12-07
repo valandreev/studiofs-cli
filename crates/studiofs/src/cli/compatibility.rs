@@ -26,6 +26,8 @@ const SESSION_ACTION: &str = "upgrade or unmount that client";
 const UNPUBLISHED_ACTION: &str = "do not reinitialize or clear this cache; mount it with a compatible release so it publishes, or keep it until upgraded";
 const UNKNOWN_ACTION: &str = "check that this cache points at the right PostgreSQL database and volume; run `studiofs discover` to list the volumes there";
 const MISSING_POLICY_ACTION: &str = "mounts refuse this volume; do not reinitialize it or clear any cache; restore the PostgreSQL backup or ask for support";
+const REDIS_POLICY_ACTION: &str =
+    "nothing to change on this volume; the Redis policy read is not available in this build yet";
 const MOUNTED_HERE: &str = "This volume is mounted on this computer, and the mount holds its local metadata lock. The mount already enforces compatibility. Unmount it to run this report, or run the report on another computer. Nothing was changed.";
 
 #[derive(Args, Debug)]
@@ -51,6 +53,8 @@ pub(crate) enum SharedPolicy {
     Missing,
     /// Written by a newer StudioFS; the text names versions only.
     Newer(String),
+    /// The backend has no policy read yet (Redis, SFS-1048 gap).
+    Unavailable,
     Read {
         policy: VolumeProtocol,
         /// Serving checkpoint encodings a bootstrap can choose from.
@@ -97,6 +101,7 @@ pub(crate) async fn read_shared_facts(
     admin: &mut dyn SharedMetadataAdminBackend,
     volume: i64,
     repair_schema: bool,
+    backend: MetadataBackend,
 ) -> anyhow::Result<SharedFacts> {
     let (recorded, pending, schema_newer) = match admin.schema_status(repair_schema).await {
         Ok(status) => (status.recorded, status.pending, None),
@@ -117,6 +122,8 @@ pub(crate) async fn read_shared_facts(
     let schema_ready = pending.is_empty() && schema_newer.is_none();
     let policy = if !schema_ready || shared_format != Some(CURRENT_FORMAT_VERSION) {
         SharedPolicy::NotRead
+    } else if backend == MetadataBackend::RedisCompatible {
+        SharedPolicy::Unavailable
     } else {
         match admin.collect_cutover_shared_state(volume).await {
             Ok((policy, state)) => SharedPolicy::Read {
@@ -192,6 +199,13 @@ fn volume_refusal(local: &LocalFacts, shared: &SharedFacts) -> Option<VolumeRefu
                 overall: Compatibility::Incompatible.as_str(),
                 reason: "volume_policy_missing".to_owned(),
                 action: MISSING_POLICY_ACTION,
+            });
+        }
+        SharedPolicy::Unavailable => {
+            return Some(VolumeRefusal {
+                overall: "unknown",
+                reason: "volume policy is not available for Redis-backed volumes yet".to_owned(),
+                action: REDIS_POLICY_ACTION,
             });
         }
         SharedPolicy::NotRead | SharedPolicy::Read { .. } => {}
@@ -343,6 +357,7 @@ pub(crate) fn format_report(
         ),
         SharedPolicy::Missing => "missing".to_owned(),
         SharedPolicy::Newer(_) => "written by a newer StudioFS".to_owned(),
+        SharedPolicy::Unavailable => "not available for Redis-backed volumes yet".to_owned(),
         SharedPolicy::NotRead if !shared.pending.is_empty() => format!(
             "not read; {} schema migration(s) pending, run `studiofs upgrade`",
             shared.pending.len()
@@ -483,14 +498,20 @@ impl CompatibilityArgs {
             bail!(MOUNTED_HERE);
         }
         let local = read_local_facts(&path)?;
-        let pg = super::upgrade::postgres_binding(&local.format, &self.name)?;
+        let binding = super::upgrade::shared_binding(&local.format, &self.name)?;
         let local = &local;
         let runtime = tokio::runtime::Runtime::new()?;
         let report = runtime
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(45), async {
-                    let mut admin = studiofs_meta::open_shared_metadata_admin(&pg.url).await?;
-                    let shared = read_shared_facts(admin.as_mut(), pg.volume_id, false).await;
+                    let mut admin = studiofs_meta::open_shared_metadata_admin(binding.url).await?;
+                    let shared = read_shared_facts(
+                        admin.as_mut(),
+                        binding.volume_id,
+                        false,
+                        local.format.metadata.backend,
+                    )
+                    .await;
                     admin.abort().await;
                     Ok::<_, anyhow::Error>(format_report(
                         &ClientCapabilities::for_backend(local.format.metadata.backend),
@@ -654,6 +675,23 @@ mod tests {
         assert!(report.contains("Overall: compatible_rw"), "{report}");
         assert!(report.contains("  publication  allowed"), "{report}");
         assert!(report.contains("Actions\n  none"), "{report}");
+    }
+
+    #[test]
+    fn compatibility_report_says_redis_policy_is_not_available_yet() {
+        let mut local = local_facts(CURRENT_FORMAT_VERSION, CutoverLocalState::default());
+        local.format.metadata.backend = MetadataBackend::RedisCompatible;
+        let shared = SharedFacts {
+            policy: SharedPolicy::Unavailable,
+            ..healthy_shared()
+        };
+        let report = report(&local, &shared);
+        assert!(
+            report.contains("Policy:             not available for Redis-backed volumes yet"),
+            "{report}"
+        );
+        assert!(report.contains("Overall: unknown"), "{report}");
+        assert!(report.contains("  publication  not evaluated"), "{report}");
     }
 
     #[test]

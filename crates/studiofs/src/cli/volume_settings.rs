@@ -70,10 +70,8 @@ pub(super) fn read_or_update_shared_settings(
     let format = super::trash::local_format_info(name)?;
     let volume = format
         .metadata
-        .postgres
-        .as_ref()
-        .context("This volume has no PostgreSQL authority binding")?
-        .volume_id;
+        .shared_volume_id()
+        .context("This volume has no PostgreSQL authority binding")?;
     let uuid = &format.uuid;
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime
