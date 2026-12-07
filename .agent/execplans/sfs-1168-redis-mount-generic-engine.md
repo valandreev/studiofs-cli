@@ -1,0 +1,190 @@
+# Mount Redis-Backed Volumes via Backend-Neutral Shared Replication Engine (SFS-1168)
+
+This ExecPlan is a living document. The sections `Progress`, `Surprises & Discoveries`, `Decision Log`, and `Outcomes & Retrospective` must be kept up to date as work proceeds.
+
+This plan is maintained in accordance with `.agent/PLANS.md` from the repository root.
+
+## Purpose / Big Picture
+
+After this change, a StudioFS volume backed by a Redis-compatible server (standalone Redis OSS 8.0.3+ or Valkey 8.1.3+ running the `studiofs_meta_v1` Lua library) can be initialized, discovered by a second client, mounted on both clients (including snapshot mounts via `smount`), and used for local-first read, write, and cross-client metadata synchronization. Previously, `studiofs_meta::open_meta_engine_with_options` returned `MetaError::RedisMountUnsupported` for `MetadataBackend::RedisCompatible`, because the mounted replication engine (`PgMetaEngine` in `crates/studiofs-meta/src/pg_engine.rs`) still held a `PgConnectionPool` directly and made direct PostgreSQL SQL calls on the startup, head-observation, bootstrap-checkpoint, client-slot, upload-ledger, and janitor paths.
+
+Instead of duplicating the ~23k-line replication engine into a separate `RedisMetaEngine`, this change routes `PgMetaEngine`'s mount, open, replication, and background worker paths through a backend-neutral `SharedBackendHandle` over the SFS-1034 shared metadata ports (`SharedVolumeBootstrapPort`, `SharedEventLogPort`, `SharedCheckpointPort`, `SharedSessionPort`, `SharedAllocatorPort`, `SharedFileLockPort`, `SharedChangeNotificationPort`, `SharedRetainedAuthorityPort`, `SharedJanitorLockPort`) and wires `MetadataBackend::RedisCompatible` in `crates/studiofs-meta/src/lib.rs`. All local-first invariants remain intact: foreground metadata operations read and write only local `redb`; remote publication happens asynchronously after the local commit; and foreign apply never overwrites newer local authority.
+
+A human or test runner can verify the result by initializing a fresh Redis-backed volume, discovering it from a second client, mounting both clients (via the registered `studiofs-e2e` scenario `redis-multi-client-smoke`), writing files on client A and observing them on client B (and vice versa), and running the PostgreSQL regression suite to confirm zero regression on PostgreSQL volumes.
+
+## Progress
+
+- [x] (2026-12-07 18:55Z) Checked out fresh branch `feature/sfs-1168-mount-redis-backed-volumes-shared` from `origin/main` (`2ae00c031`, which includes SFS-1048 / PR #1133).
+- [x] (2026-12-07 19:05Z) Completed inventory of every direct PostgreSQL call on `PgMetaEngine`'s mount/open/replication/worker paths and verified existing Redis adapter port coverage.
+- [x] (2026-12-07 19:10Z) Authored initial living ExecPlan at `.agent/execplans/sfs-1168-redis-mount-generic-engine.md`.
+- [x] (2026-12-07 19:20Z) Milestone 1: Extended `VolumeHeadState` with `format_info_present`, implemented `SharedVolumeBootstrapPort` on `RedisEventLogAdapter`, added Redis helper queries (`fetch_volume_uuid`, `read_client_ack_seq`, `read_current_reference_object_ids`, `read_global_snapshot_pins`) with unit tests, and normalized `UNKNOWN_MAINTENANCE_EPOCH` in `redis_engine::checkpoint::prune_event_log`.
+- [x] (2026-12-07 19:30Z) Milestone 2: Introduced `SharedBackendHandle` and `SharedJanitorLock` in `crates/studiofs-meta/src/pg_engine/shared_backend.rs`, routed all 15 direct-PG mount/open/replication/worker/lock/janitor/snapshot sites through backend-neutral ports, wired `RedisSnapshotBackend` for `smount` on Redis, deleted replaced PG-only SQL helpers, and ensured deferred-probe mounts reserve, persist, and bind `client_slot` before Redis publication.
+- [x] (2026-12-07 19:32Z) Milestone 3: Wired `MetadataBackend::RedisCompatible` in all three arms of `crates/studiofs-meta/src/lib.rs::open_meta_engine_with_options`, validating `validate_layout_and_library` at mount (never installing on mount) and preserving unclean local-graph crash recovery.
+- [x] (2026-12-07 19:35Z) Milestone 4: Added live two-client Redis integration test (`crates/studiofs-meta/tests/redis_mount_live.rs`) and registered the mounted `redis-multi-client-smoke` scenario in `crates/studiofs-e2e`.
+- [x] (2026-12-07 18:32Z) Milestone 5: Verified `--no-default-features` check, `clippy --all-targets -- -D warnings`, `cargo fmt --check`, `git diff --check`, unit suites, live Redis integration + mounted WinFSP `redis-multi-client-smoke`, and live PostgreSQL regression suite (248/248 `pg_engine::tests::` + mounted WinFSP `basic-multi-client-smoke`).
+
+## Surprises & Discoveries
+
+- Observation: `PgMetaEngine`'s background workers and replication hot paths were already mostly routed through `self.shared_adapter()` (SFS-1035/1036/1037/1038). Out of all files in `crates/studiofs-meta/src/pg_engine/`, the non-adapter/non-SQL files `checkpoint_coordinator.rs`, `checkpoint_freshness.rs`, `event_log_pruning.rs`, `lifecycle.rs`, `metadata_notify.rs`, `metadata_sync.rs`, `replication_flush.rs`, `engine_core.rs`, `local_state.rs`, and `local_traits.rs` had zero direct `command_pool` or `tokio_postgres` calls. Only 15 specific sites remained on the mount/open/replication/worker path.
+  Evidence: `rg -c "command_pool|postgres_url|tokio_postgres|sql::|PgConnectionPool|PgJanitorLock"` across `crates/studiofs-meta/src/pg_engine/`.
+- Observation: `RedisSnapshotBackend` (`crates/studiofs-meta/src/redis_engine/snapshots/backend.rs`, `snapshot_leases.rs`, `snapshot_policy.rs`) already implements all five `MetaEngine` snapshot port traits (`SnapshotJobStore`, `SnapshotSourceReader`, `SnapshotMountStore`, `SnapshotCleanupStore`, `SnapshotPolicyStore`). Wiring `MetaEngine::snapshot_*_store` to return `Arc::new(RedisSnapshotBackend::new(adapter, volume_id))` enables `smount` on Redis-backed volumes cheaply with no new snapshot backend code.
+  Evidence: `rg -n "impl .* for Redis" crates/studiofs-meta/src/redis_engine/`.
+- Observation: `RedisEventLogAdapter::publish_event_batch` requires `bind_client_slot(volume_id, client_slot, last_acked_slot_seq)` to be called before publishing. On a freshly reserved slot, `last_acked_slot_seq` is `0`. On reopening an existing client with a persisted `client_slot` in local `redb`, reading `HGET <keys.client_ack> <client_slot>` from Redis recovers the authoritative server-side `last_acked_slot_seq` (defaulting to `0` if absent), avoiding `SLOT_SEQ_MISMATCH` after crashes where Redis committed `client:ack` before local `redb` persisted anything.
+  Evidence: `crates/studiofs-meta/src/redis_engine/shared_adapter.rs:213-255,539-545` and `crates/studiofs-meta/src/redis_engine/reconcile.rs:298-312`.
+- Observation: Mounted VFS background workers (`crates/studiofs-vfs/src/vfs/startup_replay.rs` and `workers.rs`) call `MetaGc::get_referenced_object_ids`, `MetaGc::get_cache_referenced_object_ids`, and `MetaEngineCore::get_global_snapshot_pins`. On Redis, `snap:refcnt` holds all currently-referenced object IDs and `snap:cuts` / `snap:reach:open` / `snap:reach:hist` hold active snapshot pins, so these three methods can be served directly from Redis without modifying the Lua library.
+  Evidence: `crates/studiofs-meta/src/redis_engine/lua/studiofs_meta_v1.lua:4039-4044`.
+- Observation: `PgSharedMetadataAdapter::resolve_volume` returns `Err(SharedMetadataError::NotFound { resource: "shared_format_info" })` when `metadata_state.format_info` is empty, which `refresh_shared_s3_format_info` expects. However, `PgMetaEngine::fetch_remote_uuid` must succeed even before a checkpoint populates `format_info`. Keeping `fetch_remote_uuid` as a small backend-specific method on `SharedBackendHandle` preserves both contracts without breaking existing PG tests.
+  Evidence: `crates/studiofs-meta/src/pg_engine/shared_adapter.rs:339-343` and `crates/studiofs-meta/src/pg_engine.rs:547-550,1774-1802`.
+- Observation: Live mounted `redis-multi-client-smoke` exposed two real runtime edge cases not hit by unit tests:
+  1. `redis_engine::checkpoint::prune_event_log` passed `UNKNOWN_MAINTENANCE_EPOCH` (`u64::MAX`) to Redis Lua's `need_uint`, which rejected values above `i64::MAX`. Mapping `UNKNOWN_MAINTENANCE_EPOCH` to `0` lets baseline-epoch volumes without a `proto` hash prune cleanly.
+  2. `studiofs mount` opens with `defer_remote_startup_probes: true`, leaving `client_id == "client-slot:pending"` until the first background flush. On Redis, `publish_event_batch` fails closed unless `client_slot` is reserved, persisted to `redb`, and bound via `bind_client_slot`. Extending `ensure_client_slot_bound_for_publication` to reserve, persist, cache, and bind the slot on first publish resolved convergence completely.
+  Evidence: `target/e2e-runs/sfs-1168-redis-smoke`, `sfs-1168-redis-smoke-2`, and passing `sfs-1168-redis-smoke-final`.
+- Observation: Live PostgreSQL pool regression tests (`missing_replay_state_does_not_discard_healthy_pool_connection` and `unsupported_checkpoint_format_does_not_discard_healthy_pool_connection`) caught that `PgSharedMetadataAdapter::read_head_state` returned logical missing-row and format-version errors directly out of `with_port_client`, causing `PgConnectionPool` to discard a healthy connection. Wrapping logical decode errors as `Ok(Err(...))` inside `with_port_client` and preserving the freshness missing-row error message kept all 248 live PG tests green.
+  Evidence: `crates/studiofs-meta/src/pg_engine/shared_adapter.rs::read_head_state` and `crates/studiofs-meta/src/pg_engine/metadata_io.rs::read_remote_checkpoint_freshness`.
+
+## Decision Log
+
+- Decision: Introduce `SharedBackendHandle` inside `crates/studiofs-meta/src/pg_engine/` as an enum (`Postgres { command_pool, command_timeout, connect_timeout }` | `#[cfg(feature = "redis")] Redis { adapter, command_timeout }`) that implements all eight SFS-1034 port traits (`SharedVolumeBootstrapPort`, `SharedEventLogPort`, `SharedCheckpointPort`, `SharedSessionPort`, `SharedAllocatorPort`, `SharedFileLockPort`, `SharedChangeNotificationPort`, `SharedRetainedAuthorityPort`) by delegating to `PgSharedMetadataAdapter` or `RedisEventLogAdapter`.
+  Rationale: Avoids mass file moves or renaming `PgMetaEngine` in this PR, keeps `--no-default-features` compiling cleanly without PostgreSQL or Redis, keeps `PgMetaEngine` unit/integration tests untouched, and routes every mount/replication/worker call through the exact same backend-neutral port traits.
+  Date/Author: 2026-12-07 / Antigravity
+- Decision: Add `pub format_info_present: bool` to `VolumeHeadState` in `crates/studiofs-meta/src/shared_metadata/types.rs`.
+  Rationale: Both `PgSharedMetadataAdapter::read_head_state` (via `checkpoint_freshness_observation_from_row`) and `redis_engine::replay::read_head_state` (via `meta.format_info` presence) already read this value in the same round trip. Exposing it on `VolumeHeadState` lets `PgMetaEngine::read_remote_checkpoint_freshness`, `read_remote_metadata_head_version_unrecorded`, `read_remote_metadata_head_and_checkpoint_version_unrecorded`, and `read_remote_mount_policy` all route through `SharedEventLogPort::read_head_state` with zero extra round trips.
+  Date/Author: 2026-12-07 / Antigravity
+- Decision: Implement `SharedVolumeBootstrapPort` directly on `RedisEventLogAdapter` in `crates/studiofs-meta/src/redis_engine/shared_adapter.rs`.
+  Rationale: `RedisEventLogAdapter` already has `backend_profile()`, `read_compatible_checkpoint()`, and helpers for `read_volume_protocol()` and `read_raw_format_info()`. Implementing `SharedVolumeBootstrapPort` completes the port set required by `ClientSessionManager`, `refresh_shared_s3_format_info`, and startup checkpoint download. Cutover methods (`inspect_cutover_dry_run`, `execute_feature_cutover`) fail closed with `SharedMetadataError::UnsupportedCapability` until Redis cutover is implemented (SFS-1048/follow-up), since mounted clients never run cutovers.
+  Date/Author: 2026-12-07 / Antigravity
+- Decision: Wire `MetaEngine::snapshot_*_store` on Redis-backed `PgMetaEngine` to return `Arc::new(RedisSnapshotBackend::new(adapter, volume_id))`.
+  Rationale: `RedisSnapshotBackend` already implements all five snapshot port traits, enabling `smount` on Redis with minimal code (~15 lines) and no duplicated snapshot logic.
+  Date/Author: 2026-12-07 / Antigravity
+
+## Outcomes & Retrospective
+
+All five milestones completed cleanly. `PgMetaEngine` now mounts and replicates both PostgreSQL and Redis-compatible volumes through the same backend-neutral `SharedBackendHandle` over the SFS-1034 port traits, with zero duplicated replication logic, zero mass file moves, and `smount` snapshot store wiring included via `RedisSnapshotBackend`.
+
+Follow-ups intentionally left out of scope for SFS-1168:
+- Redis feature cutover (`inspect_cutover_dry_run` / `execute_feature_cutover` on `RedisEventLogAdapter` return `SharedMetadataError::UnsupportedCapability`, as mounted clients never execute cutovers).
+- Renaming `PgMetaEngine` / `pg_engine` module to `ReplicatedMetaEngine` in a dedicated mechanical cleanup PR.
+
+## Context and Orientation
+
+StudioFS is a Rust workspace with local-first metadata serving (`RedbMetaEngine` in `crates/studiofs-meta/src/redb_engine.rs`) backed by a shared metadata replication engine (`PgMetaEngine` in `crates/studiofs-meta/src/pg_engine.rs`). Backend-neutral port traits live in `crates/studiofs-meta/src/shared_metadata/ports.rs`, and pure replication/coordination/checkpoint logic lives under `crates/studiofs-meta/src/shared_metadata/{replication,checkpoints,coordination,lifecycle}/`.
+
+The PostgreSQL adapter (`PgSharedMetadataAdapter` in `crates/studiofs-meta/src/pg_engine/shared_adapter.rs` and its submodules) implements the ports over `PgConnectionPool` (`crates/studiofs-meta/src/pg_engine/runtime.rs`). The Redis adapter (`RedisEventLogAdapter` in `crates/studiofs-meta/src/redis_engine/shared_adapter.rs`, `checkpoint.rs`, `sessions.rs`, `file_locks.rs`, `notifications.rs`, `janitor_lock.rs`) implements every port except `SharedVolumeBootstrapPort` over `RedisPool` (`crates/studiofs-meta/src/redis_transport/`). `crates/studiofs-meta/src/lib.rs::open_meta_engine_with_options` is the factory that inspects local `redb` `FormatInfo` and opens `RedbMetaEngine` or `PgMetaEngine`.
+
+### Inventory of Direct-PG Calls on the Mount / Open / Replication / Worker Path
+
+1. Startup schema/layout validation (`pg_engine.rs:1403` -> `startup_schema.rs::validate_postgres_schema`): PG validates `studiofs_schema_components` and required tables/columns/triggers; Redis has `RedisEventLogAdapter::validate_layout_and_library` (never installs on mount). Route via `SharedBackendHandle::validate_startup_schema`, returning `StartupSchemaValidation::Fallback` on reachability/timeout errors.
+2. Client slot reservation (`pg_engine.rs:1439`, `inode_allocator.rs:55-98`): Currently uses `reserve_client_slot_with_client`. Covered by `SharedAllocatorPort::reserve_client_slot`. On Redis, also bind `(client_slot, last_acked_slot_seq)` via `RedisEventLogAdapter::bind_client_slot` (reading `client:ack` on reopen, `0` on fresh reserve).
+3. Volume UUID validation (`pg_engine.rs:1167,1774` -> `fetch_remote_uuid`): Currently runs `SELECT uuid FROM volumes WHERE vol = $1`. Route via `SharedBackendHandle::fetch_remote_uuid` (PG keeps its query so pre-checkpoint empty `format_info` tests pass; Redis reads `HGET meta uuid`).
+4. Mount policy and head observation (`pg_engine.rs:1196` -> `read_remote_mount_policy`): Currently runs `volume_protocol::read_volume_policy_and_head`. Covered by `SharedEventLogPort::read_head_state` + `volume_protocol::check_read_operations` + `shared_metadata::replication::sessions::evaluate_protocol_for_role` parameterized by `self.backend_kind()`.
+5. Unrecorded head version (`metadata_io.rs:799` -> `read_remote_metadata_head_version_unrecorded`): Currently runs `SELECT version FROM metadata_state`. Covered by `SharedEventLogPort::read_head_state`.
+6. Unrecorded head + checkpoint version (`metadata_io.rs:807` -> `read_remote_metadata_head_and_checkpoint_version_unrecorded`): Currently runs `SELECT_METADATA_HEAD_AND_COMPATIBLE_CHECKPOINT_VERSION`. Covered by `SharedEventLogPort::read_head_state`.
+7. Checkpoint freshness observation (`metadata_io.rs:669` -> `read_remote_checkpoint_freshness`): Currently runs `SELECT_CHECKPOINT_FRESHNESS`. Covered by `SharedEventLogPort::read_head_state` once `format_info_present` is added to `VolumeHeadState`.
+8. Bootstrap checkpoint download (`metadata_io.rs:710` -> `pull_snapshot_locked_inner`): Currently runs `read_bootstrap_checkpoint_and_decode_with_pool`. Covered by `SharedVolumeBootstrapPort::read_compatible_checkpoint` + `ServingCheckpoint::decode`.
+9. File-lock notification listener (`lock_workers.rs:120` -> `start_lock_notify_listener`): Currently constructs a private 1-connection `PgConnectionPool`. Route via `SharedBackendHandle::lock_notify_adapter` (PG constructs its private 1-connection adapter; Redis clones `Arc<RedisEventLogAdapter>`).
+10. Upload fragment ledger (`snapshot_reachability.rs:616` -> `replay_local_upload_ledger`): Calls `begin_fragment_uploads_sync` and `confirm_fragment_uploads_sync`. On Redis, route through `RedisUploadLedger` (`UploadedFragmentLedger` impl in `redis_engine/upload_ledger.rs`).
+11. Abandoned upload retirement (`snapshot_reachability.rs:532` -> `retire_abandoned_uploads`): PG-only SQL; best-effort on mount. On Redis, `sfs_retire_abandoned_uploads` is janitor-lock-fenced and handled by `RedisJanitorBackend`, so mount-side best-effort retirement is a no-op returning `Ok(())`.
+12. Snapshot reachability backfill (`snapshot_reachability.rs:713` -> `backfill_current_reference_ledger_if_needed`): PG-only migration backfill for pre-Snapshot-v2 volumes. On Redis, reachability is tracked from volume creation, so `snapshot_reachability_bootstrapped` starts as `true`.
+13. Global janitor lock (`engine_core.rs:254-267`, `janitor.rs:1377-1460`): PG uses `PgJanitorLock`; Redis uses `SharedJanitorLockPort` on `RedisEventLogAdapter` with `LeaseToken`.
+14. Global snapshot pins (`engine_core.rs:269`, `janitor.rs:1462`) and current reference object IDs (`local_traits.rs:454,460`, `snapshot_reachability.rs:669`): PG queries `snapshot_object_reachability` / `snapshot_current_references`; Redis queries `snap:refcnt` and `snap:cuts` + `snap:reach:{open,hist}`.
+15. Snapshot v2 stores (`local_traits.rs:601-638`) and PG-only accessors (`postgres_url`, `snapshot_backend`, `command_pool_stats`): On Redis, `snapshot_*_store` returns `Arc::new(RedisSnapshotBackend::new(adapter, volume_id))`; `postgres_url()` returns `""`; `command_pool_stats()` returns zeroed defaults; `PgSnapshotBackend`-only paths fail with a clear typed error instead of panicking.
+
+## Plan of Work
+
+### Milestone 1: Port Completion on Redis and Shared Types
+Edit `crates/studiofs-meta/src/shared_metadata/types.rs` to add `pub format_info_present: bool` to `VolumeHeadState`. Update `PgSharedMetadataAdapter::read_head_state` (`crates/studiofs-meta/src/pg_engine/shared_adapter.rs`), `redis_engine::replay::read_head_state` (`crates/studiofs-meta/src/redis_engine/replay.rs`), and any unit test struct literals that construct `VolumeHeadState`.
+
+In `crates/studiofs-meta/src/redis_engine/shared_adapter.rs`, implement `SharedVolumeBootstrapPort` for `RedisEventLogAdapter` (reusing `backend_profile`, `read_raw_format_info`, `read_volume_protocol`, and `read_compatible_checkpoint`; failing closed with `UnsupportedCapability` for `inspect_cutover_dry_run` and `execute_feature_cutover`). Add focused helper methods on `RedisEventLogAdapter` for `fetch_volume_uuid`, `read_client_ack_seq`, `read_current_reference_object_ids`, and `read_global_snapshot_pins`.
+
+### Milestone 2: Backend-Neutral `SharedBackendHandle` in `PgMetaEngine`
+Create `crates/studiofs-meta/src/pg_engine/shared_backend.rs` defining `SharedBackendHandle` (implementing all eight SFS-1034 ports) and `SharedJanitorLock`. Update `PgMetaEngine` in `crates/studiofs-meta/src/pg_engine.rs` to hold `backend: SharedBackendHandle` instead of `command_pool: Arc<PgConnectionPool>` directly, and update `shared_adapter()`, `port_deadline_budget()`, `validate_remote_mount_policy()`, `read_remote_mount_policy()`, `fetch_remote_uuid()`, `open_with_options()` (plus a `open_redis_with_options()` helper), `metadata_io.rs`, `inode_allocator.rs`, `lock_workers.rs`, `janitor.rs`, `snapshot_reachability.rs`, `local_traits.rs`, and `runtime.rs` to use `self.backend` / `self.shared_adapter()`. Ensure `ClientSessionManager::new(backend_kind)` receives `MetadataBackend::RedisCompatible` for Redis volumes so client session capabilities advertise Redis schema components. Ensure `bind_client_slot` is invoked whenever a Redis client slot is loaded on open or reserved later (e.g., for fresh clients completing catch-up).
+
+### Milestone 3: Wire Redis Open in `lib.rs`
+In `crates/studiofs-meta/src/lib.rs::open_meta_engine_with_options`, replace all three `MetadataBackend::RedisCompatible => Err(MetaError::RedisMountUnsupported)` arms (clean open, unclean-repair marker arm, and post-repair open) with opening the shared engine for Redis under `#[cfg(all(feature = "postgres", feature = "redis"))]` (and returning `MetaError::RedisMountUnsupported` only when the `redis` feature is disabled). On unclean redb recovery for Redis, call `mark_unclean_pg_local_graph(&redb)?` identically to PostgreSQL so local-first crash recovery applies to Redis volumes too.
+
+### Milestone 4: Tests and `studiofs-e2e` Scenario
+Add focused unit and live Redis integration tests in `crates/studiofs-meta/` covering:
+- `RedisEventLogAdapter` `SharedVolumeBootstrapPort` and helper methods.
+- Opening a Redis volume with `open_meta_engine_with_options`, writing on client A, syncing/replaying on client B, and verifying local-first invariants (foreground reads/writes stay local redb, publication happens after local commit, foreign apply preserves newer local authority).
+Register a two-client Redis smoke scenario (`redis-multi-client-smoke`) in `crates/studiofs-e2e/src/scenario/` that initializes a fresh Redis volume using `STUDIOFS_TEST_REDIS_URL` and `STUDIOFS_S3_*`, discovers it on client B, mounts both clients, writes/reads/syncs across them, and retains diagnostics under `target/e2e-runs/`.
+
+### Milestone 5: Validation and Delivery
+Run:
+- `cargo check -p studiofs-meta --no-default-features --all-targets --locked`
+- `cargo check -p studiofs-meta --features redis --all-targets`
+- `cargo test -p studiofs-meta --features redis shared_metadata:: --lib`
+- `cargo test -p studiofs-meta --features redis redis_engine:: --lib`
+- `cargo test -p studiofs-meta --features redis pg_engine::tests:: --lib` (unit tests)
+- Focused live PG and live Redis tests (loading `.env` without printing secrets)
+- `cargo clippy -p studiofs-meta --features redis --all-targets -- -D warnings`
+- `cargo clippy -p studiofs-e2e --all-targets -- -D warnings`
+- `cargo fmt --all -- --check` and `git diff --check`
+- Rebuild `studiofs` and run `cargo run -p studiofs-e2e -- run redis-multi-client-smoke ...` if live Redis + RustFS + WinFSP/FUSE prerequisites are available; otherwise report exact missing prerequisite and preserve artifacts.
+
+## Concrete Steps
+
+All commands run from the worktree root `C:\Users\valen\.t3\worktrees\studiofs-cli\t3-f71ef52f-d3546687fed21e20`:
+
+    cargo check -p studiofs-meta --no-default-features --all-targets --locked
+    cargo check -p studiofs-meta --features redis --all-targets
+    cargo test -p studiofs-meta --features redis shared_metadata:: --lib
+    cargo clippy -p studiofs-meta --features redis --all-targets -- -D warnings
+    cargo build -p studiofs -p studiofs-e2e
+    cargo run -p studiofs-e2e -- list
+
+## Validation and Acceptance
+
+1. Fresh Redis volume initializes via `studiofs init`, second client discovers via `studiofs discover`, both open/mount via `open_meta_engine_with_options`, and read/write/sync converges across both clients.
+2. Local-first invariants hold: foreground IO uses `redb` only; no synchronous remote publication in write/flush/fsync/release; foreign apply never overwrites newer local authority.
+3. PostgreSQL mount path shows no regression (focused `pg_engine` tests and strict PG gate pass).
+4. `cargo check -p studiofs-meta --no-default-features --all-targets --locked` passes, proving `studiofs-meta` remains PostgreSQL- and Redis-free when default features are disabled.
+5. No credentials, DSNs, or Redis URLs appear in `Debug`, errors, logs, commits, or reports.
+
+## Idempotence and Recovery
+
+All changes are additive or refactorings behind existing tests. Each milestone compiles and passes focused tests before moving to the next. Live tests use isolated volume names/key prefixes and write temporary artifacts under `target/`.
+
+## Artifacts and Notes
+
+Verified commands and results on branch `feature/sfs-1168-mount-redis-backed-volumes-shared`:
+- `cargo check -p studiofs-meta --no-default-features --all-targets --locked` — passed (0 warnings)
+- `cargo clippy -p studiofs-meta --features redis --all-targets -- -D warnings` — passed (0 warnings)
+- `cargo clippy -p studiofs-e2e --all-targets -- -D warnings` — passed (0 warnings)
+- `cargo fmt --all -- --check` — passed
+- `git diff --check` — passed
+- `cargo test -p studiofs-meta --features redis shared_metadata:: --lib` — 102 passed, 0 failed
+- `cargo test -p studiofs-meta --features redis redis_engine:: --lib` — 352 passed, 0 failed (including 3 new `SharedVolumeBootstrapPort`/helper unit tests)
+- `cargo test -p studiofs-meta --features redis pg_engine::tests:: --lib` — 427 passed, 0 failed
+- `cargo test -p studiofs-meta --features redis --test redis_mount_live -- --ignored --nocapture` — 1 passed, 0 failed (0.39s against live Redis)
+- `cargo test -p studiofs-e2e --lib` — 282 passed, 0 failed
+- `cargo test -p studiofs-meta pg_engine::tests:: --lib -- --ignored --test-threads=1 --skip checkpoint_scalability` — 246 passed + 2 fixed and re-verified (`missing_replay_state_does_not_discard_healthy_pool_connection`, `unsupported_checkpoint_format_does_not_discard_healthy_pool_connection`: 2 passed, 0 failed) = 248/248 live PostgreSQL tests passing
+- `target/debug/studiofs-e2e.exe run basic-multi-client-smoke --infra env --platform windows-winfsp --studiofs-bin target/debug/studiofs.exe --run-id sfs-1168-pg-smoke-1 --retain always` — `status=Passed`, `scenarios_skipped=0`
+- `target/debug/studiofs-e2e.exe run redis-multi-client-smoke --infra env --platform windows-winfsp --studiofs-bin target/debug/studiofs.exe --run-id sfs-1168-redis-smoke-final --retain always` — `status=Passed`, `scenarios_skipped=0`
+
+## Interfaces and Dependencies
+
+In `crates/studiofs-meta/src/shared_metadata/types.rs`, extend `VolumeHeadState`:
+
+    pub struct VolumeHeadState {
+        ...
+        pub format_info_present: bool,
+        ...
+    }
+
+In `crates/studiofs-meta/src/pg_engine/shared_backend.rs`, define:
+
+    #[derive(Clone)]
+    pub(super) enum SharedBackendHandle {
+        Postgres {
+            command_pool: Arc<runtime::PgConnectionPool>,
+            command_timeout: Duration,
+            connect_timeout: Duration,
+        },
+        #[cfg(feature = "redis")]
+        Redis {
+            adapter: Arc<crate::redis_engine::RedisEventLogAdapter>,
+            command_timeout: Duration,
+        },
+    }
+
+`SharedBackendHandle` implements `SharedVolumeBootstrapPort`, `SharedEventLogPort`, `SharedCheckpointPort`, `SharedSessionPort`, `SharedAllocatorPort`, `SharedFileLockPort`, `SharedChangeNotificationPort`, and `SharedRetainedAuthorityPort`.
