@@ -620,9 +620,22 @@ fn unit_pg_engine_from_local(local: Arc<RedbMetaEngine>) -> PgMetaEngine {
     };
 
     let metadata_invalidation_notify = Arc::clone(&local.invalidation_notify);
+    let backend = super::shared_backend::SharedBackendHandle::postgres(
+        Arc::new(
+            PgConnectionPool::new(
+                "postgres://127.0.0.1:1/studiofs".to_string(),
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                4,
+            )
+            .expect("non-zero command pool size"),
+        ),
+        Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
     PgMetaEngine {
         local,
-        postgres_url: "postgres://127.0.0.1:1/studiofs".to_string(),
+        backend,
         volume_id: 1,
         client_id: Mutex::new("unit-test".to_string()),
         client_slot_plus_one: AtomicU64::new(0),
@@ -656,15 +669,6 @@ fn unit_pg_engine_from_local(local: Arc<RedbMetaEngine>) -> PgMetaEngine {
             crate::shared_metadata::checkpoints::pruning::UNKNOWN_MAINTENANCE_EPOCH,
         )),
         checkpoint_single_flight: Mutex::new(()),
-        command_pool: Arc::new(
-            PgConnectionPool::new(
-                "postgres://127.0.0.1:1/studiofs".to_string(),
-                Duration::from_millis(50),
-                Duration::from_millis(50),
-                4,
-            )
-            .expect("non-zero command pool size"),
-        ),
         inflight_replication_ops: AtomicU32::new(0),
         pending_state: Mutex::new(PendingReplicationState::default()),
         pending_hidden_window: Mutex::new(None),

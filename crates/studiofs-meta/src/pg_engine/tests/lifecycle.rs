@@ -5890,14 +5890,18 @@ fn regular_consistency_check_retries_after_startup_remote_transport_failure() {
         .remote_transport_unavailable
         .store(true, std::sync::atomic::Ordering::Release);
     engine.command_timeout = Duration::from_millis(1);
-    engine.command_pool = Arc::new(
-        PgConnectionPool::new(
-            "postgres://127.0.0.1:1/studiofs".to_string(),
-            Duration::from_millis(1),
-            Duration::from_millis(1),
-            1,
-        )
-        .expect("non-zero command pool size"),
+    engine.backend = super::shared_backend::SharedBackendHandle::postgres(
+        Arc::new(
+            PgConnectionPool::new(
+                "postgres://127.0.0.1:1/studiofs".to_string(),
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                1,
+            )
+            .expect("non-zero command pool size"),
+        ),
+        Duration::from_millis(1),
+        Duration::from_millis(1),
     );
 
     let error = engine
@@ -6235,7 +6239,7 @@ fn deferred_mount_startup_uses_trusted_local_state_without_remote_probe() {
     )
     .expect("trusted local metadata should open without PostgreSQL");
 
-    assert_eq!(opened.command_pool.stats().checkouts, 0);
+    assert_eq!(opened.command_pool_stats().checkouts, 0);
     assert!(!opened.remote_format_validated.load(Ordering::Acquire));
     assert_eq!(
         opened.metadata_remote_head_version.load(Ordering::Acquire),
@@ -7791,7 +7795,7 @@ fn pg_checkpoint_encodings_keep_baseline_and_successor_replayable() {
     let writer_path = dir.path().join("writer.redb");
     seed_local(&writer_path, &info);
     let writer = retained_test_engine(&writer_path);
-    let backend = writer.snapshot_backend();
+    let backend = writer.snapshot_backend().unwrap();
 
     writer.create_dir(ROOT_INO, b"first", 0, 0, 0o700).unwrap();
     writer.flush_metadata().unwrap();
@@ -8479,7 +8483,10 @@ fn invalid_bootstrap_descriptor_does_not_discard_healthy_pool_connection() {
     .expect("mark checkpoint publication pending");
 
     let before = engine.command_pool_stats();
-    let error = engine.snapshot_backend().read_bootstrap_checkpoint();
+    let error = engine
+        .snapshot_backend()
+        .unwrap()
+        .read_bootstrap_checkpoint();
 
     assert!(matches!(
         error,
@@ -10244,7 +10251,7 @@ fn command_pool_capacity_is_bounded_by_configured_pool_size() {
     .expect("open pg engine with one command-pool slot");
 
     let before = engine.command_pool_stats();
-    let pool = engine.command_pool.clone();
+    let pool = engine.require_pg_pool("test").unwrap();
     let command_timeout = Duration::from_secs(5);
     let (first_result, second_result, observed_wait) = engine
         .run_async(async move {
@@ -10393,7 +10400,7 @@ fn command_pool_discards_client_after_cancellation_and_reuses_success() {
     )
     .unwrap();
 
-    let pool = engine.command_pool.clone();
+    let pool = engine.require_pg_pool("test").unwrap();
     let before = pool.stats();
     let timeout = Duration::from_secs(10);
     engine
@@ -10466,7 +10473,7 @@ fn command_pool_discards_client_after_application_error() {
     .expect("open pg engine");
 
     let before = engine.command_pool_stats();
-    let command_pool = engine.command_pool.clone();
+    let command_pool = engine.require_pg_pool("test").unwrap();
     let command_timeout = engine.command_timeout;
     let bad_query = engine.run_async(async move {
         PgMetaEngine::with_postgres_client_timeout(
@@ -11798,7 +11805,11 @@ fn retained_losing_restore_post_restore_write_survives_winner_apply(
         a.flush_metadata().unwrap();
     }
     if let Some(source) = winner_epoch_source {
-        let descriptor = a.snapshot_backend().read_bootstrap_checkpoint().unwrap();
+        let descriptor = a
+            .snapshot_backend()
+            .unwrap()
+            .read_bootstrap_checkpoint()
+            .unwrap();
         match source {
             RetainedWinnerEpochSource::EventTail => {
                 assert!(descriptor.checkpoint_version < descriptor.remote_head_version);

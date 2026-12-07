@@ -71,6 +71,7 @@ pub(super) struct PgConnectionPool {
 }
 
 #[cfg(test)]
+#[derive(Default)]
 pub(super) struct PgConnectionPoolStats {
     pub(super) max_size: usize,
     pub(super) connection_creations: u64,
@@ -444,7 +445,9 @@ impl PgMetaEngine {
 
     #[cfg(test)]
     pub(super) fn command_pool_stats(&self) -> PgConnectionPoolStats {
-        self.command_pool.stats()
+        self.backend
+            .postgres_pool()
+            .map_or_else(PgConnectionPoolStats::default, |pool| pool.stats())
     }
 
     pub(super) fn run_async<T, F>(&self, fut: F) -> MetaResult<T>

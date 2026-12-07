@@ -161,7 +161,7 @@ impl PgSnapshotBackend {
         hint.validate()
             .map_err(|_| MetaError::Storage("invalid local snapshot volume identity".into()))?;
         let hint = hint.clone();
-        let command_pool = self.snapshot_command_pool().clone();
+        let command_pool = self.snapshot_command_pool()?;
         let command_timeout = self.snapshot_command_timeout();
         PgMetaEngine::run_async_once(async move {
             PgMetaEngine::with_postgres_client_timeout(
@@ -509,7 +509,7 @@ impl PgMetaEngine {
         &self,
         hint: &SnapshotVolumeIdentityHint,
     ) -> MetaResult<SnapshotVolumeContext> {
-        self.snapshot_backend()
+        self.snapshot_backend()?
             .validate_snapshot_volume_context(hint)
     }
 
@@ -519,13 +519,13 @@ impl PgMetaEngine {
         origin: SnapshotOrigin,
         retention: SnapshotRetention,
     ) -> MetaResult<SnapshotCatalogEntry> {
-        self.snapshot_backend()
+        self.snapshot_backend()?
             .create_snapshot_v2(origin, retention)
     }
 
     /// Requests deletion of one Snapshot v2 catalog entry.
     pub fn delete_snapshot_v2(&self, snapshot_id: &SnapshotId) -> MetaResult<SnapshotCatalogEntry> {
-        self.snapshot_backend().delete_snapshot_v2(snapshot_id)
+        self.snapshot_backend()?.delete_snapshot_v2(snapshot_id)
     }
 }
 

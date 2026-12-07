@@ -164,7 +164,7 @@ type PgBackgroundWorker = crate::shared_metadata::coordination::workers::Backgro
 /// - foreign batches are pulled in `batch_version` order
 pub struct PgMetaEngine {
     local: Arc<RedbMetaEngine>,
-    postgres_url: String,
+    backend: shared_backend::SharedBackendHandle,
     volume_id: i64,
     client_id: Mutex<String>,
     client_slot_plus_one: AtomicU64,
@@ -191,7 +191,6 @@ pub struct PgMetaEngine {
     client_session_manager: client_sessions::ClientSessionManager,
     checkpoint_coordinator_state: checkpoint_coordinator::CheckpointCoordinatorState,
     checkpoint_single_flight: Mutex<()>,
-    command_pool: Arc<runtime::PgConnectionPool>,
     inflight_replication_ops: AtomicU32,
     pending_state: Mutex<PendingReplicationState>,
     /// Projection of the pending window while it holds no remote-visible
@@ -207,7 +206,7 @@ pub struct PgMetaEngine {
     inode_id_headroom_available: AtomicBool,
     object_id_headroom_available: AtomicBool,
     pg_sync_lifecycle: AtomicU8,
-    janitor_lock: Mutex<Option<PgJanitorLock>>,
+    janitor_lock: Mutex<Option<shared_backend::SharedJanitorLock>>,
     file_lock_coordinator:
         Arc<crate::shared_metadata::coordination::file_locks::FileLockLeaseCoordinator>,
     active_open_inodes: Mutex<HashMap<Ino, u32>>,
@@ -280,7 +279,7 @@ trait SnapshotBackendAccess {
     fn snapshot_postgres_url(&self) -> &str;
     fn snapshot_volume_id(&self) -> i64;
     fn snapshot_command_timeout(&self) -> Duration;
-    fn snapshot_command_pool(&self) -> Arc<runtime::PgConnectionPool>;
+    fn snapshot_command_pool(&self) -> MetaResult<Arc<runtime::PgConnectionPool>>;
 }
 
 impl SnapshotBackendAccess for PgSnapshotBackend {
@@ -296,14 +295,14 @@ impl SnapshotBackendAccess for PgSnapshotBackend {
         self.command_timeout
     }
 
-    fn snapshot_command_pool(&self) -> Arc<runtime::PgConnectionPool> {
-        self.command_pool.clone()
+    fn snapshot_command_pool(&self) -> MetaResult<Arc<runtime::PgConnectionPool>> {
+        Ok(self.command_pool.clone())
     }
 }
 
 impl SnapshotBackendAccess for PgMetaEngine {
     fn snapshot_postgres_url(&self) -> &str {
-        &self.postgres_url
+        self.backend.postgres_url()
     }
 
     fn snapshot_volume_id(&self) -> i64 {
@@ -314,19 +313,20 @@ impl SnapshotBackendAccess for PgMetaEngine {
         self.command_timeout
     }
 
-    fn snapshot_command_pool(&self) -> Arc<runtime::PgConnectionPool> {
-        self.command_pool.clone()
+    fn snapshot_command_pool(&self) -> MetaResult<Arc<runtime::PgConnectionPool>> {
+        self.require_pg_pool("snapshot operation")
     }
 }
 
 impl PgSnapshotBackend {
-    pub(crate) fn from_engine(engine: &PgMetaEngine) -> Arc<Self> {
-        Arc::new(Self {
-            postgres_url: engine.postgres_url.clone(),
+    pub(crate) fn from_engine(engine: &PgMetaEngine) -> MetaResult<Arc<Self>> {
+        let command_pool = engine.require_pg_pool("PgSnapshotBackend::from_engine")?;
+        Ok(Arc::new(Self {
+            postgres_url: engine.backend.postgres_url().to_owned(),
             volume_id: engine.volume_id,
             command_timeout: engine.command_timeout,
-            command_pool: engine.command_pool.clone(),
-        })
+            command_pool,
+        }))
     }
 
     /// Opens snapshot capabilities without opening any local metadata file.
@@ -460,6 +460,8 @@ mod runtime;
 pub mod schema;
 #[path = "pg_engine/shared_adapter.rs"]
 mod shared_adapter;
+#[path = "pg_engine/shared_backend.rs"]
+mod shared_backend;
 #[path = "pg_engine/snapshot_cleanup.rs"]
 mod snapshot_cleanup;
 /// PostgreSQL Snapshot v2 capture and control-plane queries.
@@ -481,7 +483,6 @@ mod volume_settings;
 pub(crate) use admin::PgMetadataAdminBackend;
 pub use client_sessions::{PublicationSession, read_client_sessions};
 pub use format_upgrade::{upgrade_shared_format5, upgrade_shared_format6};
-use janitor::PgJanitorLock;
 #[cfg(test)]
 use remote_apply::DecodedReplayBatch;
 use remote_apply::{
@@ -518,15 +519,47 @@ use crate::shared_metadata::replication::{
 type AllocatorBootstrapHook = Arc<dyn Fn() -> MetaResult<AllocatorStateV1> + Send + Sync>;
 
 impl PgMetaEngine {
-    fn port_deadline_budget(&self) -> Duration {
-        self.command_pool.port_deadline_budget(self.command_timeout)
+    fn require_pg_pool(
+        &self,
+        operation: &'static str,
+    ) -> MetaResult<Arc<runtime::PgConnectionPool>> {
+        self.backend.postgres_pool().cloned().ok_or_else(|| {
+            MetaError::Storage(format!(
+                "{operation} is only supported on PostgreSQL-backed volumes"
+            ))
+        })
     }
 
-    fn shared_adapter(&self) -> Arc<shared_adapter::PgSharedMetadataAdapter> {
-        Arc::new(shared_adapter::PgSharedMetadataAdapter::new(
-            Arc::clone(&self.command_pool),
-            self.command_timeout,
-        ))
+    fn port_deadline_budget(&self) -> Duration {
+        self.backend.port_deadline_budget()
+    }
+
+    fn shared_adapter(&self) -> Arc<shared_backend::SharedBackendHandle> {
+        Arc::new(self.backend.clone())
+    }
+
+    pub(super) fn ensure_client_slot_bound_for_publication(&self) -> MetaResult<()> {
+        let mut slot_plus_one = self.client_slot_plus_one.load(Ordering::Acquire);
+        let mut freshly_reserved = false;
+        if slot_plus_one == 0 {
+            if self.current_client_id()? != "client-slot:pending" {
+                return Ok(());
+            }
+            let existed = common_allocator::load_persisted_client_slot(&self.local)?.is_some();
+            let slot =
+                Self::ensure_client_slot_with_backend(&self.local, &self.backend, self.volume_id)?;
+            self.cache_client_slot(slot)?;
+            slot_plus_one = slot.saturating_add(1);
+            freshly_reserved = !existed;
+        }
+        let client_slot = slot_plus_one - 1;
+        let backend = self.backend.clone();
+        let volume_id = self.volume_id;
+        self.run_async(async move {
+            backend
+                .ensure_client_slot_bound(volume_id, client_slot, freshly_reserved)
+                .await
+        })
     }
 
     pub(super) fn refresh_shared_s3_format_info(&self) -> MetaResult<()> {
@@ -1194,31 +1227,35 @@ impl PgMetaEngine {
     }
 
     fn read_remote_mount_policy(&self) -> MetaResult<(i64, u64, MetaResult<()>)> {
-        let command_pool = Arc::clone(&self.command_pool);
+        let adapter = self.shared_adapter();
+        let backend_kind = self.backend.backend_kind();
         let volume_id = self.volume_id;
-        let command_timeout = self.command_timeout;
+        let deadline_budget = self.port_deadline_budget();
         self.run_async(async move {
-            Self::with_postgres_client_timeout(
-                command_pool,
-                command_timeout,
-                "validate postgres mount policy",
-                move |client| {
-                    Box::pin(async move {
-                        let (policy, head) =
-                            volume_protocol::read_volume_policy_and_head(client, volume_id).await?;
-                        volume_protocol::check_read_operations(&policy, None)?;
-                        Ok((
-                            head,
-                            policy.epoch,
-                            client_sessions::evaluate_protocol_for_role(
-                                &policy,
-                                client_sessions::SessionRole::Mount,
-                            ),
-                        ))
-                    })
-                },
-            )
-            .await
+            use crate::shared_metadata::{
+                RemoteCallContext, SharedEventLogPort, SharedMetadataError,
+            };
+            let ctx = RemoteCallContext::with_timeout(
+                deadline_budget,
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let head_state = adapter
+                .read_head_state(volume_id, &ctx)
+                .await
+                .map_err(SharedMetadataError::into_meta_error)?;
+            let policy = head_state
+                .policy
+                .unwrap_or_else(crate::volume_protocol::VolumeProtocol::baseline);
+            volume_protocol::check_read_operations(&policy, None)?;
+            Ok((
+                head_state.head_version,
+                policy.epoch,
+                crate::shared_metadata::replication::sessions::evaluate_protocol_for_role(
+                    &policy,
+                    client_sessions::SessionRole::Mount,
+                    backend_kind,
+                ),
+            ))
         })
     }
 
@@ -1316,9 +1353,12 @@ impl PgMetaEngine {
         let repair_local_graph_recovery_pending =
             local.get_counter(LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER)? != 0;
         let info = local.get_format_info()?;
-        if info.metadata.backend != MetadataBackend::Postgres {
+        if !matches!(
+            info.metadata.backend,
+            MetadataBackend::Postgres | MetadataBackend::RedisCompatible
+        ) {
             return Err(MetaError::Storage(
-                "PgMetaEngine open requested for non-Postgres volume".to_string(),
+                "shared metadata engine open requested for local-only volume".to_string(),
             ));
         }
         if repair_local_graph_recovery_pending {
@@ -1332,14 +1372,6 @@ impl PgMetaEngine {
         // Every publication from this engine is fenced (`push_projected_event_log_batch_locked`).
         local.set_counter(LOCAL_PG_PUBLICATION_FENCE_COUNTER, 1)?;
 
-        let pg = info.metadata.postgres.as_ref().ok_or_else(|| {
-            MetaError::Storage("missing metadata.postgres config for Postgres backend".to_string())
-        })?;
-        if pg.url.trim().is_empty() {
-            return Err(MetaError::Storage(
-                "metadata.postgres.url must not be empty".to_string(),
-            ));
-        }
         if options.fresh_client {
             local.set_counter(LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, 1)?;
         }
@@ -1347,7 +1379,6 @@ impl PgMetaEngine {
         let defer_remote_startup_probes = options.defer_remote_startup_probes
             && !repair_local_graph_recovery_pending
             && !fresh_client_pending;
-        let pool_size = resolve_pg_pool_size(options.pg_pool_size)?;
 
         let poll_secs = pg_env_var("STUDIOFS_PG_SYNC_POLL_SECS")
             .and_then(|v| v.parse::<u64>().ok())
@@ -1397,20 +1428,58 @@ impl PgMetaEngine {
                 checkpoint_freshness::DEFAULT_MAX_CHECKPOINT_AGE_SECS,
             )),
         );
+
+        let (backend, volume_id) = match info.metadata.backend {
+            MetadataBackend::Postgres => {
+                let pg = info.metadata.postgres.as_ref().ok_or_else(|| {
+                    MetaError::Storage(
+                        "missing metadata.postgres config for Postgres backend".to_string(),
+                    )
+                })?;
+                if pg.url.trim().is_empty() {
+                    return Err(MetaError::Storage(
+                        "metadata.postgres.url must not be empty".to_string(),
+                    ));
+                }
+                let pool_size = resolve_pg_pool_size(options.pg_pool_size)?;
+                let command_pool = Arc::new(runtime::PgConnectionPool::new(
+                    pg.url.clone(),
+                    connect_timeout,
+                    connect_timeout,
+                    pool_size,
+                )?);
+                (
+                    shared_backend::SharedBackendHandle::postgres(
+                        command_pool,
+                        connect_timeout,
+                        command_timeout,
+                    ),
+                    pg.volume_id,
+                )
+            }
+            #[cfg(feature = "redis")]
+            MetadataBackend::RedisCompatible => {
+                let redis = crate::redis_engine::binding::volume_binding(&info)?;
+                let adapter = crate::redis_engine::binding::connect_volume_adapter_blocking(redis)?;
+                (
+                    shared_backend::SharedBackendHandle::redis(adapter, command_timeout),
+                    redis.volume_id,
+                )
+            }
+            #[cfg(not(feature = "redis"))]
+            MetadataBackend::RedisCompatible => return Err(MetaError::RedisMountUnsupported),
+            MetadataBackend::RedbLocal => unreachable!("checked above"),
+        };
+
         let remote_transport_unavailable = if defer_remote_startup_probes {
             false
         } else {
-            match Self::validate_postgres_schema(
-                &pg.url,
-                pg.volume_id,
-                connect_timeout,
-                command_timeout,
-            ) {
+            match backend.validate_startup_schema(volume_id) {
                 Ok(StartupSchemaValidation::Available) => false,
                 Ok(StartupSchemaValidation::Fallback(error)) => {
                     warn!(
                         error = %error,
-                        "postgres schema validation unavailable; continuing with local-first startup"
+                        "shared metadata schema/layout validation unavailable; continuing with local-first startup"
                     );
                     true
                 }
@@ -1432,12 +1501,38 @@ impl PgMetaEngine {
             OFFLINE_AUTHORITY_ELIGIBLE
         };
 
-        let client_slot = match persisted_client_slot {
-            Some(slot) => Some(slot),
-            None if fresh_client_pending => None,
-            None if defer_remote_startup_probes => None,
-            None => Some(Self::ensure_client_slot(&local, &pg.url, pg.volume_id)?),
+        let (client_slot, freshly_reserved_slot) = match persisted_client_slot {
+            Some(slot) => (Some(slot), false),
+            None if fresh_client_pending => (None, false),
+            None if defer_remote_startup_probes => (None, false),
+            None => (
+                Some(Self::ensure_client_slot_with_backend(
+                    &local, &backend, volume_id,
+                )?),
+                true,
+            ),
         };
+        if let Some(slot) = client_slot
+            && (freshly_reserved_slot
+                || (!defer_remote_startup_probes && !remote_transport_unavailable))
+        {
+            let backend_for_bind = backend.clone();
+            if let Err(error) = Self::run_async_once(async move {
+                backend_for_bind
+                    .ensure_client_slot_bound(volume_id, slot, freshly_reserved_slot)
+                    .await
+            }) {
+                if error.is_reachability_error() {
+                    warn!(
+                        error = %error,
+                        volume_id,
+                        "redis client slot binding deferred until backend is reachable"
+                    );
+                } else {
+                    return Err(error);
+                }
+            }
+        }
         let restored_local_version = common_local_state::load_persisted_local_version(&local)?;
         let restored_namespace_version =
             common_local_state::load_persisted_namespace_version(&local)?;
@@ -1456,11 +1551,12 @@ impl PgMetaEngine {
             } else {
                 common_local_state::startup_snapshot_import_mode(&local, restored_local_version)?
             };
+        let backend_kind = backend.backend_kind();
         let metadata_invalidation_notify = Arc::clone(&local.invalidation_notify);
         let engine = Arc::new(Self {
             local,
-            postgres_url: pg.url.clone(),
-            volume_id: pg.volume_id,
+            backend,
+            volume_id,
             client_id: Mutex::new(
                 client_slot
                     .map(|slot| format!("client-slot:{slot}"))
@@ -1491,20 +1587,12 @@ impl PgMetaEngine {
                 checkpoint_freshness::CheckpointFreshnessState::new(&checkpoint_freshness_policy),
             ),
             pg_sync_progress_state: Mutex::new(PgSyncProgressState::default()),
-            client_session_manager: client_sessions::ClientSessionManager::new(
-                crate::schema::MetadataBackend::Postgres,
-            ),
+            client_session_manager: client_sessions::ClientSessionManager::new(backend_kind),
             checkpoint_coordinator_state: checkpoint_coordinator::CheckpointCoordinatorState::new(),
             maintenance_policy_epoch: Arc::new(AtomicU64::new(
                 crate::shared_metadata::checkpoints::pruning::UNKNOWN_MAINTENANCE_EPOCH,
             )),
             checkpoint_single_flight: Mutex::new(()),
-            command_pool: Arc::new(runtime::PgConnectionPool::new(
-                pg.url.clone(),
-                connect_timeout,
-                connect_timeout,
-                pool_size,
-            )?),
             inflight_replication_ops: AtomicU32::new(0),
             pending_state: Mutex::new(PendingReplicationState::default()),
             pending_hidden_window: Mutex::new(None),
@@ -1544,7 +1632,9 @@ impl PgMetaEngine {
             metadata_last_successful_sync_unix_ms: AtomicI64::new(0),
             metadata_remote_head_version: AtomicI64::new(-1),
             metadata_startup_target_version: AtomicI64::new(-1),
-            snapshot_reachability_bootstrapped: AtomicBool::new(false),
+            snapshot_reachability_bootstrapped: AtomicBool::new(
+                backend_kind != MetadataBackend::Postgres,
+            ),
             snapshot_reachability_bootstrap_lock: Mutex::new(()),
             metadata_source_connected: AtomicBool::new(false),
             remote_format_validated: AtomicBool::new(remote_format_validated),
@@ -1755,7 +1845,7 @@ impl PgMetaEngine {
 
     /// Return the configured PostgreSQL DSN for this engine instance.
     pub fn postgres_url(&self) -> &str {
-        &self.postgres_url
+        self.backend.postgres_url()
     }
 
     /// Opens snapshot capabilities without opening the volume's local redb
@@ -1767,38 +1857,13 @@ impl PgMetaEngine {
         PgSnapshotBackend::open(postgres_url, volume_id)
     }
 
-    pub(crate) fn snapshot_backend(&self) -> Arc<PgSnapshotBackend> {
+    pub(crate) fn snapshot_backend(&self) -> MetaResult<Arc<PgSnapshotBackend>> {
         PgSnapshotBackend::from_engine(self)
     }
 
     fn fetch_remote_uuid(&self, volume_id: i64) -> MetaResult<String> {
-        let command_pool = self.command_pool.clone();
-        let command_timeout = self.command_timeout;
-        self.run_async(async move {
-            Self::with_postgres_client_timeout(
-                command_pool,
-                command_timeout,
-                "fetch volume uuid",
-                move |client| {
-                    Box::pin(async move {
-                        let row = client
-                            .query_opt("SELECT uuid FROM volumes WHERE vol = $1", &[&volume_id])
-                            .await
-                            .map_err(|e| {
-                                Self::classify_pg_error("postgres volume uuid query failed", e)
-                            })?;
-                        let row = row.ok_or_else(|| {
-                            MetaError::Storage(format!(
-                                "volume id {} not found in postgres",
-                                volume_id
-                            ))
-                        })?;
-                        Ok(row.get::<_, String>(0))
-                    })
-                },
-            )
-            .await
-        })
+        let backend = self.backend.clone();
+        self.run_async(async move { backend.fetch_remote_uuid(volume_id).await })
     }
 
     fn now_millis() -> i64 {

@@ -1,5 +1,7 @@
+#[cfg(test)]
 pub(super) const SELECT_METADATA_VERSION: &str = "SELECT version FROM metadata_state WHERE vol=$1";
 
+#[cfg(test)]
 pub(super) const SELECT_METADATA_HEAD_AND_CHECKPOINT_VERSION: &str =
     "SELECT version, checkpoint_version, event_log_prune_floor FROM metadata_state WHERE vol=$1";
 
@@ -20,12 +22,6 @@ macro_rules! compatible_checkpoint_version {
     };
 }
 
-pub(super) const SELECT_METADATA_HEAD_AND_COMPATIBLE_CHECKPOINT_VERSION: &str = concat!(
-    "SELECT ms.version, ",
-    compatible_checkpoint_version!(),
-    " AS checkpoint_version, ms.event_log_prune_floor FROM metadata_state AS ms WHERE ms.vol = $1",
-);
-
 macro_rules! checkpoint_freshness_columns {
     () => {
         r#"
@@ -43,6 +39,7 @@ macro_rules! checkpoint_freshness_columns {
     };
 }
 
+#[cfg(test)]
 pub(super) const SELECT_CHECKPOINT_FRESHNESS: &str = concat!(
     "SELECT ",
     checkpoint_freshness_columns!(),

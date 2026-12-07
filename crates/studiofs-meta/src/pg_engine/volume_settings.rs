@@ -126,7 +126,7 @@ impl PgMetaEngine {
         let client_id = self.current_client_id()?;
         let mut attempt = 0_u8;
         let accepted = loop {
-            let pool = self.command_pool.clone();
+            let pool = self.require_pg_pool("update volume settings")?;
             let timeout = self.command_timeout;
             let volume = self.volume_id;
             let current_client_id = client_id.clone();

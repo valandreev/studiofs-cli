@@ -1383,13 +1383,39 @@ impl PgMetaEngine {
             return Ok(false);
         }
 
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter().cloned() {
+            let volume_id = self.volume_id;
+            let owner = self.current_client_id()?;
+            let ttl = Duration::from_secs(60);
+            let timeout = self.port_deadline_budget();
+            let lease = self.run_async(async move {
+                use crate::shared_metadata::{
+                    RemoteCallContext, SharedJanitorLockPort, SharedMetadataError,
+                };
+                let ctx = RemoteCallContext::with_timeout(
+                    timeout,
+                    tokio_util::sync::CancellationToken::new(),
+                );
+                adapter
+                    .try_acquire_janitor_lock(volume_id, &owner, ttl, &ctx)
+                    .await
+                    .map_err(SharedMetadataError::into_meta_error)
+            })?;
+            let Some(lease) = lease else {
+                return Ok(false);
+            };
+            *state = Some(super::shared_backend::SharedJanitorLock::Redis(lease));
+            return Ok(true);
+        }
+
         let lock_key = self.janitor_lock_key();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|e| MetaError::Storage(format!("failed to build tokio runtime: {e}")))?;
-        let connect = connect_studiofs_postgres(&self.postgres_url);
+        let connect = connect_studiofs_postgres(self.backend.postgres_url());
         let (client, connection) = runtime
             .block_on(async { tokio::time::timeout(self.connect_timeout, connect).await })
             .map_err(|_| {
@@ -1439,11 +1465,13 @@ impl PgMetaEngine {
                 )
             })?
         })?;
-        *state = Some(PgJanitorLock {
-            _runtime: runtime,
-            _client: client,
-            connection_task,
-        });
+        *state = Some(super::shared_backend::SharedJanitorLock::Postgres(
+            PgJanitorLock {
+                _runtime: runtime,
+                _client: client,
+                connection_task,
+            },
+        ));
         Ok(true)
     }
 
@@ -1455,12 +1483,54 @@ impl PgMetaEngine {
         let Some(lock) = state.take() else {
             return Ok(());
         };
-        lock.connection_task.abort();
-        Ok(())
+        match lock {
+            super::shared_backend::SharedJanitorLock::Postgres(pg_lock) => {
+                pg_lock.connection_task.abort();
+                Ok(())
+            }
+            #[cfg(feature = "redis")]
+            super::shared_backend::SharedJanitorLock::Redis(lease) => {
+                if let Some(adapter) = self.backend.redis_adapter().cloned() {
+                    let volume_id = self.volume_id;
+                    let timeout = self.port_deadline_budget();
+                    let _ = self.run_async(async move {
+                        use crate::shared_metadata::{
+                            RemoteCallContext, SharedJanitorLockPort, SharedMetadataError,
+                        };
+                        let ctx = RemoteCallContext::with_timeout(
+                            timeout,
+                            tokio_util::sync::CancellationToken::new(),
+                        );
+                        adapter
+                            .release_janitor_lock(volume_id, &lease, &ctx)
+                            .await
+                            .map_err(SharedMetadataError::into_meta_error)
+                    })?;
+                }
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn load_pg_global_snapshot_pins(&self) -> MetaResult<HashSet<u64>> {
-        let command_pool = self.command_pool.clone();
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter().cloned() {
+            let volume_id = self.volume_id;
+            let timeout = self.port_deadline_budget();
+            return self.run_async(async move {
+                use crate::shared_metadata::{RemoteCallContext, SharedMetadataError};
+                let ctx = RemoteCallContext::with_timeout(
+                    timeout,
+                    tokio_util::sync::CancellationToken::new(),
+                );
+                adapter
+                    .read_global_snapshot_pins(volume_id, &ctx)
+                    .await
+                    .map_err(SharedMetadataError::into_meta_error)
+            });
+        }
+
+        let command_pool = self.require_pg_pool("janitor snapshot pin query")?;
         let volume_id = self.volume_id;
         let command_timeout = self.command_timeout;
         let rows = self.run_async(async move {

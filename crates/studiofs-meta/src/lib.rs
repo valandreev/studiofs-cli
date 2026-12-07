@@ -740,6 +740,28 @@ pub fn open_meta_engine_with_options(
             }
             #[cfg(not(feature = "postgres"))]
             MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled),
+            #[cfg(all(feature = "postgres", feature = "redis"))]
+            MetadataBackend::RedisCompatible => {
+                ensure_supported_format_version(&info)?;
+                let engine = PgMetaEngine::open_with_options(
+                    path,
+                    PgOpenOptions {
+                        background_poll: options.background_poll,
+                        fresh_client: options.fresh_client,
+                        pg_pool_size: options.pg_pool_size,
+                        defer_remote_startup_probes: options.defer_remote_startup_probes,
+                    },
+                )?;
+                let opened_info = engine.get_format_info()?;
+                ensure_supported_format_version(&opened_info)?;
+                if opened_info.metadata.backend != MetadataBackend::RedisCompatible {
+                    return Err(MetaError::Storage(
+                        "metadata backend switched during Redis engine open".to_string(),
+                    ));
+                }
+                Ok(engine)
+            }
+            #[cfg(not(all(feature = "postgres", feature = "redis")))]
             MetadataBackend::RedisCompatible => Err(MetaError::RedisMountUnsupported),
             MetadataBackend::RedbLocal => {
                 ensure_supported_format_version(&info)?;
@@ -791,6 +813,8 @@ pub fn open_meta_engine_with_options(
                         return Err(MetaError::PostgresSupportDisabled);
                     }
                     MetadataBackend::RedisCompatible => {
+                        mark_unclean_pg_local_graph(&redb)?;
+                        #[cfg(not(all(feature = "postgres", feature = "redis")))]
                         return Err(MetaError::RedisMountUnsupported);
                     }
                     MetadataBackend::RedbLocal => {}
@@ -814,6 +838,20 @@ pub fn open_meta_engine_with_options(
                 }
                 #[cfg(not(feature = "postgres"))]
                 MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled),
+                #[cfg(all(feature = "postgres", feature = "redis"))]
+                MetadataBackend::RedisCompatible => {
+                    let engine = PgMetaEngine::open_with_options(
+                        path,
+                        PgOpenOptions {
+                            background_poll: options.background_poll,
+                            fresh_client: options.fresh_client,
+                            pg_pool_size: options.pg_pool_size,
+                            defer_remote_startup_probes: options.defer_remote_startup_probes,
+                        },
+                    )?;
+                    Ok(engine)
+                }
+                #[cfg(not(all(feature = "postgres", feature = "redis")))]
                 MetadataBackend::RedisCompatible => Err(MetaError::RedisMountUnsupported),
                 MetadataBackend::RedbLocal => {
                     let redb = RedbMetaEngine::open(path)?;
