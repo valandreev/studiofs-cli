@@ -415,7 +415,13 @@ async fn dry_run_report(
     )
     .await;
     admin.abort().await;
-    let shared = shared?;
+    Ok(render_dry_run(local, &shared?))
+}
+
+fn render_dry_run(
+    local: &compatibility::LocalFacts,
+    shared: &compatibility::SharedFacts,
+) -> String {
     let mut report = String::from("Dry run: nothing was changed.\nSchema components:\n");
     for row in &shared.recorded {
         report.push_str(&format!("  {} = {}\n", row.component, row.version));
@@ -430,21 +436,32 @@ async fn dry_run_report(
     if shared.pending.is_empty() {
         report.push_str("  none\n");
     }
-    report.push_str(&format!(
-        "Volume format: local {}, shared {}; upgrade writes {}.\n",
-        local.format.format_version,
-        shared
-            .shared_format
-            .map_or_else(|| "missing".to_owned(), |v| v.to_string()),
-        studiofs_meta::schema::CURRENT_FORMAT_VERSION
-    ));
+    let shared_format = shared
+        .shared_format
+        .map_or_else(|| "missing".to_owned(), |v| v.to_string());
+    if local.format.metadata.backend == MetadataBackend::RedisCompatible {
+        // Mirrors the apply path: schema migrations only, then the same refusal.
+        report.push_str(&format!(
+            "Volume format: local {}, shared {}; the format step is not available for Redis-backed volumes yet.\n",
+            local.format.format_version, shared_format
+        ));
+        report.push_str(REDIS_UPGRADE_GAP);
+        report.push('\n');
+    } else {
+        report.push_str(&format!(
+            "Volume format: local {}, shared {}; upgrade writes {}.\n",
+            local.format.format_version,
+            shared_format,
+            studiofs_meta::schema::CURRENT_FORMAT_VERSION
+        ));
+    }
     report.push_str(&compatibility::format_report(
         &ClientCapabilities::for_backend(local.format.metadata.backend),
         env!("STUDIOFS_BUILD_VERSION"),
         local,
-        &shared,
+        shared,
     ));
-    Ok(report)
+    report
 }
 
 #[cfg(test)]
@@ -706,5 +723,53 @@ mod tests {
 
         format.metadata = shared_metadata_config("postgres://u:p@db:5432/x", 1);
         ensure_cutover_supported(&format).expect("postgres cutover is not refused");
+    }
+
+    #[test]
+    fn dry_run_reports_schema_only_plan_and_refusal_for_redis_volume() {
+        use super::{REDIS_UPGRADE_GAP, render_dry_run};
+        use crate::cli::compatibility::{LocalFacts, SharedFacts, SharedPolicy};
+        use studiofs_meta::schema::{FormatInfo, FormatInfoDataStore, shared_metadata_config};
+        use studiofs_meta::volume_protocol::CutoverLocalState;
+
+        let mut format = FormatInfo::new(
+            "redis-dry".to_owned(),
+            uuid::Uuid::new_v4().to_string(),
+            FormatInfoDataStore {
+                endpoint: "http://127.0.0.1:9000".to_owned(),
+                bucket: "bucket".to_owned(),
+                access_key: "ak".to_owned(),
+                secret_key: "sk".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            1,
+        )
+        .expect("format info");
+        format.format_version = studiofs_meta::schema::CURRENT_FORMAT_VERSION;
+        format.metadata = shared_metadata_config("redis://:SECRETPW@cache:6379/0", 9);
+        let local = LocalFacts {
+            format,
+            state: CutoverLocalState::default(),
+            stores: std::collections::BTreeMap::new(),
+        };
+        let shared = SharedFacts {
+            recorded: Vec::new(),
+            pending: vec!["studiofs_meta_v1 layout".to_owned()],
+            schema_newer: None,
+            shared_format: Some(studiofs_meta::schema::CURRENT_FORMAT_VERSION),
+            remote_head: None,
+            policy: SharedPolicy::NotRead,
+            sessions: None,
+        };
+
+        let report = render_dry_run(&local, &shared);
+        assert!(
+            report.contains("Schema migrations to apply:\n  studiofs_meta_v1 layout\n"),
+            "{report}"
+        );
+        assert!(report.contains(REDIS_UPGRADE_GAP), "{report}");
+        assert!(!report.contains("upgrade writes"), "{report}");
+        assert!(!report.contains("compatible_rw"), "{report}");
+        assert!(!report.contains("SECRETPW"), "{report}");
     }
 }

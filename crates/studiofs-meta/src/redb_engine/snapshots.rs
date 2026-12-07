@@ -440,6 +440,20 @@ impl RedbMetaEngine {
         self.sync_local_metadata()
     }
 
+    /// Initialize a local database from a validated PostgreSQL serving checkpoint.
+    ///
+    /// Forwards to [`Self::initialize_discovered_checkpoint`]; see it for the
+    /// contract.
+    #[deprecated(note = "use initialize_discovered_checkpoint")]
+    pub fn initialize_discovered_postgres_checkpoint(
+        &self,
+        format_info: &FormatInfo,
+        checkpoint_bytes: &[u8],
+        checkpoint_version: i64,
+    ) -> MetaResult<()> {
+        self.initialize_discovered_checkpoint(format_info, checkpoint_bytes, checkpoint_version)
+    }
+
     /// Replace the serving view while retaining the local event journal used
     /// by the repair/replay path.
     pub(crate) fn import_serving_checkpoint_preserving_local_event_log(

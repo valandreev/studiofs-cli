@@ -28,6 +28,7 @@ const UNKNOWN_ACTION: &str = "check that this cache points at the right PostgreS
 const MISSING_POLICY_ACTION: &str = "mounts refuse this volume; do not reinitialize it or clear any cache; restore the PostgreSQL backup or ask for support";
 const REDIS_POLICY_ACTION: &str =
     "nothing to change on this volume; the Redis policy read is not available in this build yet";
+const REDIS_SCHEMA_ACTION: &str = "run `studiofs upgrade` to apply the pending schema migrations; nothing else changes on this volume";
 const MOUNTED_HERE: &str = "This volume is mounted on this computer, and the mount holds its local metadata lock. The mount already enforces compatibility. Unmount it to run this report, or run the report on another computer. Nothing was changed.";
 
 #[derive(Args, Debug)]
@@ -184,6 +185,18 @@ fn volume_refusal(local: &LocalFacts, shared: &SharedFacts) -> Option<VolumeRefu
             overall: Compatibility::UpgradeRequired.as_str(),
             reason: reason.clone(),
             action: upgrade,
+        });
+    }
+    // Redis reads its policy only after the schema is ready; without this the
+    // baseline protocol would be evaluated over pending migrations.
+    if shared.shared_format == Some(CURRENT_FORMAT_VERSION)
+        && matches!(shared.policy, SharedPolicy::NotRead)
+        && local.format.metadata.backend == MetadataBackend::RedisCompatible
+    {
+        return Some(VolumeRefusal {
+            overall: "unknown",
+            reason: "schema_migrations_pending".to_owned(),
+            action: REDIS_SCHEMA_ACTION,
         });
     }
     match &shared.policy {
@@ -692,6 +705,25 @@ mod tests {
         );
         assert!(report.contains("Overall: unknown"), "{report}");
         assert!(report.contains("  publication  not evaluated"), "{report}");
+    }
+
+    #[test]
+    fn compatibility_report_keeps_redis_volume_unknown_while_schema_is_pending() {
+        let mut local = local_facts(CURRENT_FORMAT_VERSION, CutoverLocalState::default());
+        local.format.metadata.backend = MetadataBackend::RedisCompatible;
+        let shared = SharedFacts {
+            pending: vec!["studiofs_meta_v1 layout".to_owned()],
+            policy: SharedPolicy::NotRead,
+            ..healthy_shared()
+        };
+        let report = report(&local, &shared);
+        assert!(
+            report.contains("Overall: unknown\n  reason: schema_migrations_pending"),
+            "{report}"
+        );
+        assert!(!report.contains("compatible_rw"), "{report}");
+        assert!(report.contains("  publication  not evaluated"), "{report}");
+        assert!(report.contains(REDIS_SCHEMA_ACTION), "{report}");
     }
 
     #[test]

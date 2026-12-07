@@ -536,6 +536,18 @@ fn destroy_full_refuses_redis_volume_without_deleting_anything() {
         meta_dir.exists(),
         "refused destroy must keep local metadata"
     );
+    let db_path = meta_dir.join(format!("{name}.db"));
+    assert!(
+        db_path.exists(),
+        "refused destroy must keep the local redb database"
+    );
+    let format = RedbMetaEngine::read_format_info_readonly(&db_path)
+        .expect("refused destroy must leave the Redis format header readable");
+    assert_eq!(
+        format.metadata.backend,
+        MetadataBackend::RedisCompatible,
+        "refused destroy must not change the volume's metadata backend"
+    );
 }
 
 #[test]
