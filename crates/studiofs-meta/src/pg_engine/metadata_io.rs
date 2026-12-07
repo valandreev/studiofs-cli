@@ -389,6 +389,138 @@ pub(super) fn pg_rows_to_replayed_rows(
     Ok(out)
 }
 
+async fn read_remote_metadata_head_version_with_pool(
+    command_pool: Arc<runtime::PgConnectionPool>,
+    volume_id: i64,
+    command_timeout: std::time::Duration,
+) -> MetaResult<i64> {
+    PgMetaEngine::with_postgres_client_timeout(
+        command_pool,
+        command_timeout,
+        "metadata head version",
+        move |client| {
+            Box::pin(async move {
+                let row = client
+                    .query_opt(sql::SELECT_METADATA_VERSION, &[&volume_id])
+                    .await
+                    .map_err(|e| {
+                        PgMetaEngine::classify_pg_error(
+                            "postgres metadata head version select failed",
+                            e,
+                        )
+                    })?;
+                let head = match row {
+                    Some(row) => row
+                        .try_get::<_, Option<i64>>(0)
+                        .map_err(|e| {
+                            PgMetaEngine::classify_pg_error(
+                                "postgres metadata head version row parse failed",
+                                e,
+                            )
+                        })?
+                        .unwrap_or(0),
+                    None => 0,
+                };
+                Ok(head)
+            })
+        },
+    )
+    .await
+}
+
+async fn read_remote_metadata_head_and_checkpoint_version_with_pool(
+    command_pool: Arc<runtime::PgConnectionPool>,
+    volume_id: i64,
+    command_timeout: std::time::Duration,
+) -> MetaResult<RemoteHeadCheckpointState> {
+    PgMetaEngine::with_postgres_client_timeout(
+        command_pool,
+        command_timeout,
+        "metadata head and checkpoint version",
+        move |client| {
+            Box::pin(async move {
+                let row = match client
+                    .query_opt(
+                        sql::SELECT_METADATA_HEAD_AND_COMPATIBLE_CHECKPOINT_VERSION,
+                        &[
+                            &volume_id,
+                            &(SERVING_CHECKPOINT_FORMAT.min_supported as i16),
+                            &ServingCheckpoint::FORMAT_VERSION,
+                            &(SERVING_CHECKPOINT_SCHEMA.min_supported as i16),
+                            &ServingCheckpoint::SCHEMA_VERSION,
+                        ],
+                    )
+                    .await
+                {
+                    Err(error)
+                        if error.code()
+                            == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) =>
+                    {
+                        client
+                            .query_opt(
+                                sql::SELECT_METADATA_HEAD_AND_CHECKPOINT_VERSION,
+                                &[&volume_id],
+                            )
+                            .await
+                            .map_err(|e| {
+                                PgMetaEngine::classify_pg_error(
+                                    "postgres metadata head and checkpoint version select failed",
+                                    e,
+                                )
+                            })?
+                    }
+                    result => result.map_err(|e| {
+                        PgMetaEngine::classify_pg_error(
+                            "postgres metadata head and checkpoint version select failed",
+                            e,
+                        )
+                    })?,
+                };
+                let Some(row) = row else {
+                    return Ok(RemoteHeadCheckpointState {
+                        remote_head_version: 0,
+                        checkpoint_version: -1,
+                        replay_floor: 0,
+                    });
+                };
+                let head = row
+                    .try_get::<_, Option<i64>>(0)
+                    .map_err(|e| {
+                        PgMetaEngine::classify_pg_error(
+                            "postgres metadata head version row parse failed",
+                            e,
+                        )
+                    })?
+                    .unwrap_or(0);
+                let checkpoint = row
+                    .try_get::<_, Option<i64>>(1)
+                    .map_err(|e| {
+                        PgMetaEngine::classify_pg_error(
+                            "postgres checkpoint version row parse failed",
+                            e,
+                        )
+                    })?
+                    .unwrap_or(-1);
+                let replay_floor = row
+                    .try_get::<_, Option<i64>>(2)
+                    .map_err(|e| {
+                        PgMetaEngine::classify_pg_error(
+                            "postgres event-log prune floor row parse failed",
+                            e,
+                        )
+                    })?
+                    .unwrap_or(0);
+                Ok(RemoteHeadCheckpointState {
+                    remote_head_version: head,
+                    checkpoint_version: checkpoint,
+                    replay_floor,
+                })
+            })
+        },
+    )
+    .await
+}
+
 pub(super) use crate::shared_metadata::checkpoints::freshness::CheckpointFreshnessObservation;
 
 fn nonnegative_counter(value: i64, name: &str) -> MetaResult<u64> {
@@ -456,6 +588,49 @@ pub(super) fn checkpoint_freshness_observation_from_row(
     })
 }
 
+async fn read_checkpoint_freshness_with_pool(
+    command_pool: Arc<runtime::PgConnectionPool>,
+    volume_id: i64,
+    command_timeout: std::time::Duration,
+) -> MetaResult<CheckpointFreshnessObservation> {
+    let observation = PgMetaEngine::with_postgres_client_timeout(
+        command_pool,
+        command_timeout,
+        "checkpoint freshness observation",
+        move |client| {
+            Box::pin(async move {
+                let row = client
+                    .query_opt(sql::SELECT_CHECKPOINT_FRESHNESS, &[&volume_id])
+                    .await
+                    .map_err(|e| {
+                        PgMetaEngine::classify_pg_error(
+                            "postgres checkpoint freshness select failed",
+                            e,
+                        )
+                    })?;
+                match row
+                    .as_ref()
+                    .map(checkpoint_freshness_observation_from_row)
+                    .transpose()
+                {
+                    Err(
+                        error @ (MetaError::NeedsMigration { .. }
+                        | MetaError::UnsupportedFormatVersion { .. }),
+                    ) => Ok(Err(error)),
+                    result => Ok(Ok(result?)),
+                }
+            })
+        },
+    )
+    .await??;
+    observation.ok_or_else(|| {
+        MetaError::Storage(
+            "postgres metadata_state row missing during checkpoint freshness observation"
+                .to_string(),
+        )
+    })
+}
+
 #[cfg(test)]
 use crate::shared_metadata::replication::batching::{
     encoded_event_response_bytes, split_projected_event_batches,
@@ -495,31 +670,14 @@ impl PgMetaEngine {
     pub(super) fn read_remote_checkpoint_freshness(
         &self,
     ) -> MetaResult<CheckpointFreshnessObservation> {
-        let adapter = self.shared_adapter();
-        let volume_id = self.volume_id;
-        let deadline_budget = self.port_deadline_budget();
-        let state = self.run_async(async move {
-            use crate::shared_metadata::{
-                RemoteCallContext, SharedEventLogPort, SharedMetadataError,
-            };
-            let ctx = RemoteCallContext::with_timeout(
-                deadline_budget,
-                tokio_util::sync::CancellationToken::new(),
-            );
-            adapter
-                .read_head_state(volume_id, &ctx)
-                .await
-                .map_err(SharedMetadataError::into_meta_error)
-        })
-        .map_err(|error| match error {
-            MetaError::Storage(message) if message == "postgres metadata replay state row missing" => {
-                MetaError::Storage(
-                    "postgres metadata_state row missing during checkpoint freshness observation"
-                        .to_string(),
-                )
-            }
-            other => other,
-        })?;
+        if let Some(pool) = self.backend.postgres_pool() {
+            return self.run_async(read_checkpoint_freshness_with_pool(
+                Arc::clone(pool),
+                self.volume_id,
+                self.command_timeout,
+            ));
+        }
+        let state = self.read_head_state_via_port()?;
         let total = u64::try_from(state.total_event_payload_bytes.max(0)).unwrap_or_default();
         let checkpoint_bytes =
             u64::try_from(state.checkpoint_total_event_bytes.max(0)).unwrap_or_default();
@@ -532,6 +690,28 @@ impl PgMetaEngine {
             checkpoint_age: std::time::Duration::from_millis(
                 u64::try_from(state.checkpoint_age_ms.max(0)).unwrap_or_default(),
             ),
+        })
+    }
+
+    /// Head state of a non-PostgreSQL backend. PostgreSQL keeps its narrower
+    /// head and freshness queries, whose missing-row and baseline-checkpoint
+    /// semantics the callers rely on.
+    fn read_head_state_via_port(&self) -> MetaResult<crate::shared_metadata::VolumeHeadState> {
+        let adapter = self.shared_adapter();
+        let volume_id = self.volume_id;
+        let deadline_budget = self.port_deadline_budget();
+        self.run_async(async move {
+            use crate::shared_metadata::{
+                RemoteCallContext, SharedEventLogPort, SharedMetadataError,
+            };
+            let ctx = RemoteCallContext::with_timeout(
+                deadline_budget,
+                tokio_util::sync::CancellationToken::new(),
+            );
+            adapter
+                .read_head_state(volume_id, &ctx)
+                .await
+                .map_err(SharedMetadataError::into_meta_error)
         })
     }
 
@@ -662,44 +842,27 @@ impl PgMetaEngine {
     }
 
     pub(super) fn read_remote_metadata_head_version_unrecorded(&self) -> MetaResult<i64> {
-        let adapter = self.shared_adapter();
-        let volume_id = self.volume_id;
-        let deadline_budget = self.port_deadline_budget();
-        let state = self.run_async(async move {
-            use crate::shared_metadata::{
-                RemoteCallContext, SharedEventLogPort, SharedMetadataError,
-            };
-            let ctx = RemoteCallContext::with_timeout(
-                deadline_budget,
-                tokio_util::sync::CancellationToken::new(),
-            );
-            adapter
-                .read_head_state(volume_id, &ctx)
-                .await
-                .map_err(SharedMetadataError::into_meta_error)
-        })?;
-        Ok(state.head_version)
+        if let Some(pool) = self.backend.postgres_pool() {
+            return self.run_async(read_remote_metadata_head_version_with_pool(
+                Arc::clone(pool),
+                self.volume_id,
+                self.command_timeout,
+            ));
+        }
+        Ok(self.read_head_state_via_port()?.head_version)
     }
 
     fn read_remote_metadata_head_and_checkpoint_version_unrecorded(
         &self,
     ) -> MetaResult<RemoteHeadCheckpointState> {
-        let adapter = self.shared_adapter();
-        let volume_id = self.volume_id;
-        let deadline_budget = self.port_deadline_budget();
-        let state = self.run_async(async move {
-            use crate::shared_metadata::{
-                RemoteCallContext, SharedEventLogPort, SharedMetadataError,
-            };
-            let ctx = RemoteCallContext::with_timeout(
-                deadline_budget,
-                tokio_util::sync::CancellationToken::new(),
-            );
-            adapter
-                .read_head_state(volume_id, &ctx)
-                .await
-                .map_err(SharedMetadataError::into_meta_error)
-        })?;
+        if let Some(pool) = self.backend.postgres_pool() {
+            return self.run_async(read_remote_metadata_head_and_checkpoint_version_with_pool(
+                Arc::clone(pool),
+                self.volume_id,
+                self.command_timeout,
+            ));
+        }
+        let state = self.read_head_state_via_port()?;
         Ok(RemoteHeadCheckpointState {
             remote_head_version: state.head_version,
             checkpoint_version: state.checkpoint_version,
