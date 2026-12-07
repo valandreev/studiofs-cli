@@ -8705,18 +8705,17 @@ mod wu6 {
             claim.lease.fencing_token,
             &caps,
         );
-        // A domain refusal is an `{'err', code, ...}` reply, not a transport error.
-        let refused =
-            match RedisCommandTransport::execute_fcall_waitaof(vol.pool.as_ref(), &cmd, &ctx())
-                .await
-            {
-                Ok((Value::Array(items), _)) => {
-                    matches!(items.first(), Some(Value::BulkString(tag)) if tag == b"err")
-                }
-                Ok(_) => false,
-                Err(_) => true,
-            };
-        assert!(refused, "a foreign proof key refuses finalize");
+        // The guard must answer with an `{'err', code, ...}` reply; a transport or
+        // protocol error would not prove the script ran.
+        let reply = RedisCommandTransport::execute_fcall_waitaof(vol.pool.as_ref(), &cmd, &ctx())
+            .await
+            .expect("finalize reaches the Lua guard");
+        assert!(
+            matches!(&reply.0, Value::Array(items)
+                if matches!(items.first(), Some(Value::BulkString(tag)) if tag == b"err")),
+            "a foreign proof key refuses finalize with an err reply, got {:?}",
+            reply.0
+        );
         assert!(
             zscore(&vol, &vol.keys.snap_cuts, id.as_str())
                 .await

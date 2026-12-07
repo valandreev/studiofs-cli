@@ -624,8 +624,16 @@ struct StoredCryptoKey<'a> {
 #[derive(serde::Deserialize)]
 struct StoredCryptoKeyOwned {
     algorithm: String,
-    key_material_b64: String,
+    // Wrapped as soon as it is parsed, so a later field error still scrubs it.
+    #[serde(deserialize_with = "zeroizing_string")]
+    key_material_b64: Zeroizing<String>,
     state: String,
+}
+
+fn zeroizing_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Zeroizing<String>, D::Error> {
+    <String as serde::Deserialize>::deserialize(deserializer).map(Zeroizing::new)
 }
 
 /// Encodes an active key record as the canonical `crypto:keys` JSON value.
@@ -710,7 +718,6 @@ pub async fn read_active_crypto_key(
         state,
     } = serde_json::from_slice(&record_raw)
         .map_err(|_| integrity(OP_READ_CRYPTO, "active crypto key record is malformed"))?;
-    let key_material_b64 = Zeroizing::new(key_material_b64);
     if state != ACTIVE_CRYPTO_KEY_STATE {
         return Err(integrity(
             OP_READ_CRYPTO,
@@ -723,9 +730,12 @@ pub async fn read_active_crypto_key(
             "active crypto key algorithm is unsupported",
         ));
     }
-    let key_material = STANDARD
-        .decode(key_material_b64.as_bytes())
-        .map(Zeroizing::new)
+    // Decode into a pre-sized zeroizing buffer, so a failed decode is scrubbed too.
+    let mut key_material = Zeroizing::new(Vec::with_capacity(base64::decoded_len_estimate(
+        key_material_b64.len(),
+    )));
+    STANDARD
+        .decode_vec(key_material_b64.as_bytes(), &mut key_material)
         .map_err(|_| integrity(OP_READ_CRYPTO, "active crypto key material is malformed"))?;
     if key_material.len() != ENCRYPTION_KEY_LENGTH {
         return Err(integrity(
