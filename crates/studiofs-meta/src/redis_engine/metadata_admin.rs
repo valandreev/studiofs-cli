@@ -2,51 +2,73 @@
 //! [`SharedMetadataAdminBackend`] (SFS-1048).
 //!
 //! Each method delegates to an existing Redis engine helper. Operations with no
-//! helper yet, such as volume-ID allocation or dump/load, fail closed with a
-//! typed [`MetaError::Storage`] that names the gap instead of inventing protocol.
+//! helper yet, such as dump/load, fail closed with a typed [`MetaError::Storage`]
+//! that names the gap instead of inventing protocol.
+//!
+//! Volume creation spans three trait calls on one session: `create_volume`
+//! allocates the ID and keeps the pending init here, then
+//! `seed_initial_metadata_state` initializes the volume under that ID.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::client_sessions::ClientSession;
 use crate::compat::ClientCapabilities;
-use crate::engine::{BootstrapCheckpointDescriptor, MetaError, MetaResult};
+use crate::engine::{BootstrapCheckpointDescriptor, CheckpointEncoding, MetaError, MetaResult};
 use crate::schema::FormatInfo;
 use crate::shared_metadata::admin::{
     AdminFuture, SchemaComponentRecord, SharedAdminError, SharedMetadataAdminBackend,
     SharedSchemaStatus, SharedVolumeExport, SharedVolumeHead, SharedVolumeRestore,
 };
 use crate::shared_metadata::error::{SharedMetadataError, SharedMetadataResult};
-use crate::shared_metadata::lifecycle::crypto::VolumeIdentityProvisioning;
+use crate::shared_metadata::lifecycle::crypto::{
+    VolumeCryptoKeyRecord, VolumeIdentityProvisioning,
+};
+use crate::shared_metadata::lifecycle::volume_settings::VolumeSettingsChange;
 use crate::shared_metadata::ports::SharedSessionPort;
 use crate::shared_metadata::replication::remote_apply::RemoteApplyCoordinator;
 use crate::shared_metadata::types::{
-    CompatibleCheckpointQuery, RemoteCallContext, ReplayPageRequest,
+    CheckpointPublishRequest, CompatibleCheckpointQuery, LeaseToken, RemoteCallContext,
+    ReplayPageRequest,
 };
 use crate::snapshot::ServingCheckpoint;
 use crate::trash::{CompressionPolicy, VolumeSettings};
-use crate::version::{SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA};
+use crate::version::{
+    BASELINE_SERVING_CHECKPOINT_FORMAT, BASELINE_SERVING_CHECKPOINT_SCHEMA,
+    SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA, SHARED_VOLUME_FORMAT,
+};
 use crate::volume_protocol::{
     CutoverDryRunReport, CutoverLocalState, CutoverRequest, CutoverSharedState, VolumeProtocol,
 };
 
 use super::binding::connect_redis_adapter;
 use super::bootstrap::{
-    install_layout_and_library, unlink_volume_keys, validate_layout_and_library,
+    initialize_volume, install_layout_and_library, unlink_volume_keys, validate_layout_and_library,
 };
-use super::checkpoint::read_compatible_checkpoint;
+use super::checkpoint::{
+    claim_checkpoint_lease, publish_checkpoint, read_compatible_checkpoint,
+    release_checkpoint_lease,
+};
 use super::diagnostics::RedisDiagnosticsRecorder;
-use super::keyspace::{GlobalKeys, LayoutComponentRecord};
+use super::keyspace::{GlobalKeys, LayoutComponentRecord, VolumeKeys};
 use super::lua_library::{decode_release_volume_identity_reply, release_volume_identity_cmd};
 use super::replay::{read_event_page, read_head_state};
-use super::settings::{HashFields, bytes_of, execute_fcall, integrity, query, read_hash};
+use super::settings::{
+    HashFields, bytes_of, execute_fcall, integrity, query, read_hash, read_volume_protocol,
+};
 use super::shared_adapter::RedisEventLogAdapter;
 use super::transport::query_typed;
+use super::volume_admin::{AdminSession, RedisVolumeAdminBackend};
 
 /// Bound on one admin round trip; the CLI enforces its own overall deadline.
 const ADMIN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Checkpoint lease held only while the head-0 checkpoint is published.
+const SEED_CHECKPOINT_LEASE_TTL: Duration = Duration::from_secs(60);
+const OP_CREATE: &str = "create volume";
+const OP_SEED: &str = "seed initial metadata state";
 /// Replay tail page limits, matching the PostgreSQL discovery path.
 const REPLAY_PAGE_BATCHES: usize = 64;
 const REPLAY_PAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -64,6 +86,24 @@ const OP_SCHEMA: &str = "read layout registry";
 /// `Debug` omits the adapter: its transport endpoint carries credentials.
 pub struct RedisMetadataAdminBackend {
     adapter: Arc<RedisEventLogAdapter>,
+    /// The volume created by this session and not yet seeded (SFS-1048).
+    pending: Option<PendingVolumeInit>,
+}
+
+/// Owned copy of one `create_volume` request, consumed by the seed step.
+///
+/// Holds key material, so it intentionally has no `Debug` derive.
+struct PendingVolumeInit {
+    volume_id: i64,
+    name: String,
+    uuid: String,
+    block_size: u32,
+    encryption_enabled: bool,
+    encryption_format_version: u16,
+    key_id: u32,
+    key_algorithm: &'static str,
+    key_material: Vec<u8>,
+    key_state: &'static str,
 }
 
 impl std::fmt::Debug for RedisMetadataAdminBackend {
@@ -81,12 +121,16 @@ impl RedisMetadataAdminBackend {
     pub async fn connect(url: &str, key_prefix: &str) -> MetaResult<Self> {
         Ok(Self {
             adapter: connect_redis_adapter(url, key_prefix).await?,
+            pending: None,
         })
     }
 
     #[cfg(test)]
     fn from_adapter(adapter: Arc<RedisEventLogAdapter>) -> Self {
-        Self { adapter }
+        Self {
+            adapter,
+            pending: None,
+        }
     }
 }
 
@@ -323,6 +367,144 @@ async fn delete_volume(adapter: &RedisEventLogAdapter, volume_id: i64) -> MetaRe
     Ok(1)
 }
 
+/// Allocates the next volume ID with `INCR`, the only write `create_volume` makes.
+/// IDs are never reused, so an unknown `INCR` outcome only wastes one ID.
+async fn allocate_volume_id(adapter: &RedisEventLogAdapter) -> MetaResult<i64> {
+    let mut cmd = redis::cmd("INCR");
+    cmd.arg(&adapter.global_keys().vol_next_id);
+    Ok(query_typed(adapter.transport(), &cmd, OP_CREATE, &admin_ctx()).await?)
+}
+
+/// Initializes the pending volume under `volume_id` and publishes `checkpoint`
+/// as its head-0 serving checkpoint.
+///
+/// Refusals before `initialize_volume` perform no Redis write: the ID must match
+/// the pending init, and `format_info` must name the same volume, UUID, and
+/// Redis binding (volume ID and key prefix) as this session.
+async fn seed_initial_state(
+    adapter: &Arc<RedisEventLogAdapter>,
+    pending: Option<&PendingVolumeInit>,
+    volume_id: i64,
+    checkpoint: &[u8],
+    format_info_bytes: &[u8],
+) -> MetaResult<()> {
+    let pending = pending
+        .filter(|pending| pending.volume_id == volume_id)
+        .ok_or_else(|| {
+            MetaError::Storage(format!(
+                "no pending Redis volume initialization for volume {volume_id}"
+            ))
+        })?;
+    let format = crate::decode_format_info(format_info_bytes)?;
+    let binding_matches = format.metadata.redis.as_ref().is_some_and(|redis| {
+        redis.volume_id == volume_id && redis.key_prefix == adapter.prefix().as_str()
+    });
+    if format.name != pending.name || format.uuid != pending.uuid || !binding_matches {
+        return Err(MetaError::Storage(format!(
+            "format info does not match the pending Redis volume {volume_id}"
+        )));
+    }
+    let identity = VolumeIdentityProvisioning {
+        block_size: pending.block_size,
+        encryption_enabled: pending.encryption_enabled,
+        encryption_format_version: pending.encryption_format_version,
+        active_key: VolumeCryptoKeyRecord {
+            key_id: pending.key_id,
+            algorithm: pending.key_algorithm,
+            key_material: &pending.key_material,
+            state: pending.key_state,
+        },
+    };
+    let ctx = admin_ctx();
+    let keys = initialize_volume(
+        adapter.transport(),
+        adapter.prefix(),
+        volume_id,
+        &format,
+        &VolumeSettings::default(),
+        &identity,
+        &ctx,
+    )
+    .await?;
+    publish_head_zero_checkpoint(
+        adapter,
+        &keys,
+        volume_id,
+        format_info_bytes,
+        checkpoint,
+        &ctx,
+    )
+    .await
+}
+
+/// Publishes the head-0 checkpoint under a registered publication session and
+/// a checkpoint lease, the same fences the mounted publisher uses.
+async fn publish_head_zero_checkpoint(
+    adapter: &Arc<RedisEventLogAdapter>,
+    keys: &VolumeKeys,
+    volume_id: i64,
+    format_info_bytes: &[u8],
+    checkpoint: &[u8],
+    ctx: &RemoteCallContext,
+) -> MetaResult<()> {
+    let protocol = read_volume_protocol(adapter.transport(), keys, OP_SEED, ctx).await?;
+    let backend = RedisVolumeAdminBackend::over(Arc::clone(adapter));
+    let session = backend.open_session(volume_id, protocol.epoch, ctx).await?;
+    let published = publish_under_session(
+        adapter,
+        keys,
+        volume_id,
+        &session,
+        format_info_bytes,
+        checkpoint,
+        ctx,
+    )
+    .await;
+    backend.close_session(&session, ctx).await;
+    published
+}
+
+async fn publish_under_session(
+    adapter: &Arc<RedisEventLogAdapter>,
+    keys: &VolumeKeys,
+    volume_id: i64,
+    session: &AdminSession,
+    format_info_bytes: &[u8],
+    checkpoint: &[u8],
+    ctx: &RemoteCallContext,
+) -> MetaResult<()> {
+    let transport = adapter.transport();
+    let lease: LeaseToken = claim_checkpoint_lease(transport, keys, &session.owner, SEED_CHECKPOINT_LEASE_TTL, ctx)
+        .await?
+        .ok_or_else(|| {
+            MetaError::Storage(
+                "the checkpoint lease is held by another publisher; the head-0 checkpoint was not published"
+                    .to_owned(),
+            )
+        })?;
+    let request = CheckpointPublishRequest {
+        volume_id,
+        metadata_format_version: SHARED_VOLUME_FORMAT.current,
+        head_version: 0,
+        checkpoint_version: 0,
+        total_event_payload_bytes: 0,
+        checkpoint_bytes: Arc::new(checkpoint.to_vec()),
+        checkpoint_sha256: Sha256::digest(checkpoint).into(),
+        format_info_bytes: format_info_bytes.to_vec(),
+        encoding: CheckpointEncoding {
+            format: i16::try_from(BASELINE_SERVING_CHECKPOINT_FORMAT).unwrap_or(i16::MAX),
+            schema: i16::try_from(BASELINE_SERVING_CHECKPOINT_SCHEMA).unwrap_or(i16::MAX),
+        },
+        fence: session.fence.clone(),
+        lease: lease.clone(),
+    };
+    let published = publish_checkpoint(transport, keys, &request, ctx).await;
+    // Release is best-effort, as in the mounted publisher: a failed release only delays expiry.
+    let _ = release_checkpoint_lease(transport, keys, &lease, ctx).await;
+    published?;
+    Ok(())
+}
+
 async fn read_volume_head(
     adapter: &RedisEventLogAdapter,
     volume_id: i64,
@@ -366,38 +548,81 @@ impl SharedMetadataAdminBackend for RedisMetadataAdminBackend {
         Box::pin(async move { volume_name_exists(&self.adapter, name).await })
     }
 
-    /// Unsupported: no volume-ID allocator exists, and `initialize_volume`
-    /// needs the ID, `FormatInfo`, and settings together.
+    /// Allocates the volume ID with `INCR` and keeps the pending init in this
+    /// session; nothing else is written until the seed step.
     fn create_volume<'a>(
         &'a mut self,
-        _name: &'a str,
-        _uuid: &'a str,
-        _encryption_enabled: bool,
-        _identity: &'a VolumeIdentityProvisioning<'a>,
+        name: &'a str,
+        uuid: &'a str,
+        encryption_enabled: bool,
+        identity: &'a VolumeIdentityProvisioning<'a>,
     ) -> AdminFuture<'a, MetaResult<i64>> {
-        Box::pin(async move { Err(gap("creating a volume")) })
+        Box::pin(async move {
+            if encryption_enabled != identity.encryption_enabled {
+                return Err(MetaError::Storage(
+                    "volume encryption flag disagrees with its provisioning".to_owned(),
+                ));
+            }
+            let volume_id = allocate_volume_id(&self.adapter).await?;
+            self.pending = Some(PendingVolumeInit {
+                volume_id,
+                name: name.to_owned(),
+                uuid: uuid.to_owned(),
+                block_size: identity.block_size,
+                encryption_enabled,
+                encryption_format_version: identity.encryption_format_version,
+                key_id: identity.active_key.key_id,
+                key_algorithm: identity.active_key.algorithm,
+                key_material: identity.active_key.key_material.to_vec(),
+                key_state: identity.active_key.state,
+            });
+            Ok(volume_id)
+        })
     }
 
-    /// Unsupported: `initialize_volume` publishes the initial state atomically.
+    /// Initializes the pending volume atomically and publishes `checkpoint` at head 0.
     fn seed_initial_metadata_state<'a>(
         &'a mut self,
-        _volume_id: i64,
-        _checkpoint: &'a [u8],
-        _format_info: &'a [u8],
+        volume_id: i64,
+        checkpoint: &'a [u8],
+        format_info: &'a [u8],
     ) -> AdminFuture<'a, MetaResult<()>> {
-        Box::pin(async move { Err(gap("seeding initial metadata state")) })
+        Box::pin(async move {
+            seed_initial_state(
+                &self.adapter,
+                self.pending.as_ref(),
+                volume_id,
+                checkpoint,
+                format_info,
+            )
+            .await
+        })
     }
 
-    /// Unsupported: `initialize_volume` stages the initial settings atomically.
+    /// Applies the initial compression and trash policy through the settings CAS
+    /// at revision 0, the revision `initialize_volume` stages.
     fn set_initial_volume_settings<'a>(
         &'a mut self,
-        _volume_id: i64,
-        _compression: CompressionPolicy,
-        _trash_days: u32,
-        _client_id: &'a str,
-        _now_ms: i64,
+        volume_id: i64,
+        compression: CompressionPolicy,
+        trash_days: u32,
+        client_id: &'a str,
+        now_ms: i64,
     ) -> AdminFuture<'a, MetaResult<Option<VolumeSettings>>> {
-        Box::pin(async move { Err(gap("setting initial volume settings")) })
+        Box::pin(async move {
+            RedisVolumeAdminBackend::over(Arc::clone(&self.adapter))
+                .apply_change(
+                    volume_id,
+                    Some(0),
+                    VolumeSettingsChange::Initial {
+                        compression,
+                        trash_days,
+                    },
+                    client_id,
+                    now_ms,
+                )
+                .await
+        })
     }
 
     fn read_discovery_checkpoint<'a>(
@@ -534,7 +759,11 @@ mod tests {
         SharedCounterView, SharedEventView, SharedMetadataStateView, SharedVolumeRestore,
         SharedVolumeRestoreRows,
     };
+    use crate::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
     use crate::volume_protocol::VolumeProtocol;
+    use crate::{
+        CURRENT_FORMAT_VERSION, DEFAULT_BLOCK_SIZE, ENCRYPTION_KEY_LENGTH, EncryptionConfig,
+    };
 
     /// Replays scripted query replies in order, recording each command line.
     /// An unscripted query or any write panics, so a test proves no further I/O ran.
@@ -700,6 +929,84 @@ mod tests {
         assert!(!rendered.contains("sk-delete-secret"), "{rendered}");
         // Only the four identity reads ran: no release FCALL and no unlink.
         assert_eq!(scripted.commands.lock().unwrap().len(), 4);
+    }
+
+    fn sample_identity(encryption: &EncryptionConfig) -> VolumeIdentityProvisioning<'_> {
+        validate_volume_crypto_provisioning(DEFAULT_BLOCK_SIZE, encryption).expect("provisioning")
+    }
+
+    fn sample_format(volume_id: i64, secret_key: &str) -> FormatInfo {
+        FormatInfo {
+            format_version: CURRENT_FORMAT_VERSION,
+            name: "v".to_owned(),
+            uuid: "u-1".to_owned(),
+            endpoint: "https://s3.example.com".to_owned(),
+            bucket: "bucket".to_owned(),
+            access_key: "ak".to_owned(),
+            secret_key: secret_key.to_owned(),
+            region: "us-east-1".to_owned(),
+            data_prefix: "v/objects/".to_owned(),
+            metadata: crate::schema::shared_metadata_config("redis://127.0.0.1:6379/0", volume_id),
+            encryption: EncryptionConfig::new([7; ENCRYPTION_KEY_LENGTH]),
+            block_size: DEFAULT_BLOCK_SIZE,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_volume_allocates_the_id_with_incr_and_writes_nothing_else() {
+        let (mut backend, scripted) = scripted_backend(vec![Value::Int(41)]);
+        let encryption = EncryptionConfig::new([7; ENCRYPTION_KEY_LENGTH]);
+        let identity = sample_identity(&encryption);
+
+        let volume_id = SharedMetadataAdminBackend::create_volume(
+            &mut backend,
+            "v",
+            "u-1",
+            encryption.enabled,
+            &identity,
+        )
+        .await
+        .expect("volume id");
+
+        assert_eq!(volume_id, 41);
+        let incr = format!(
+            "INCR {}",
+            GlobalKeys::new(&RedisKeyPrefix::default_v1()).vol_next_id
+        );
+        assert_eq!(*scripted.commands.lock().unwrap(), vec![incr]);
+    }
+
+    #[tokio::test]
+    async fn seed_refuses_a_mismatched_volume_id_without_redis_writes() {
+        let (mut backend, scripted) = scripted_backend(vec![Value::Int(41)]);
+        let encryption = EncryptionConfig::new([7; ENCRYPTION_KEY_LENGTH]);
+        let identity = sample_identity(&encryption);
+        SharedMetadataAdminBackend::create_volume(
+            &mut backend,
+            "v",
+            "u-1",
+            encryption.enabled,
+            &identity,
+        )
+        .await
+        .expect("volume id");
+        let format_bytes =
+            serde_json::to_vec(&sample_format(42, "sk-seed-secret")).expect("format json");
+
+        let error = SharedMetadataAdminBackend::seed_initial_metadata_state(
+            &mut backend,
+            42,
+            b"checkpoint",
+            &format_bytes,
+        )
+        .await
+        .expect_err("a volume ID other than the pending one must be refused");
+
+        let rendered = error.to_string();
+        assert!(rendered.contains("no pending Redis volume"), "{rendered}");
+        assert!(!rendered.contains("sk-seed-secret"), "{rendered}");
+        // Only the create-step INCR ran; the refused seed made no Redis call.
+        assert_eq!(scripted.commands.lock().unwrap().len(), 1);
     }
 
     #[test]

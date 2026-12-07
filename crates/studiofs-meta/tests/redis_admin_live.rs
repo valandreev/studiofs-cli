@@ -1,0 +1,180 @@
+//! Live admin round trip for a Redis-backed `studiofs init` volume (SFS-1048).
+//!
+//! Provisions the schema, creates a volume, seeds its head-0 state, applies the
+//! initial settings, reads the head and the discovery checkpoint back by name,
+//! and deletes the volume.
+//!
+//! **Isolation rule:** the test runs only against `STUDIOFS_TEST_REDIS_URL` and
+//! writes only under a fresh random `sfs:test:<uuid>` prefix, which it deletes
+//! at the end. It never touches the default `sfs:v1` namespace or any other
+//! deployment's keys on a shared server.
+//!
+//! Run with:
+//! `cargo test -p studiofs-meta --features redis --test redis_admin_live -- --ignored --nocapture`
+
+#![cfg(feature = "redis")]
+#![forbid(unsafe_code)]
+
+use studiofs_meta::redis_engine::metadata_admin::RedisMetadataAdminBackend;
+use studiofs_meta::shared_metadata::admin::SharedMetadataAdminBackend;
+use studiofs_meta::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
+use studiofs_meta::trash::CompressionPolicy;
+use studiofs_meta::{
+    CURRENT_FORMAT_VERSION, DEFAULT_BLOCK_SIZE, ENCRYPTION_KEY_LENGTH, EncryptionConfig, FormatInfo,
+};
+use uuid::Uuid;
+
+const URL_ENV: &str = "STUDIOFS_TEST_REDIS_URL";
+const CHECKPOINT: &[u8] = b"sfs-1048 live head-0 checkpoint";
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn check(condition: bool, message: &str) -> TestResult {
+    if condition {
+        Ok(())
+    } else {
+        Err(message.into())
+    }
+}
+
+/// Provisions and exercises one volume under `prefix`. Errors never echo the URL.
+async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
+    let mut admin = RedisMetadataAdminBackend::connect(url, prefix)
+        .await
+        .map_err(|_| "cannot connect the admin backend to the test Redis server")?;
+    admin.provision_schema().await?;
+
+    let name = format!("live-{}", Uuid::new_v4().simple());
+    let volume_uuid = Uuid::new_v4().to_string();
+    let encryption = EncryptionConfig::new([0x5a; ENCRYPTION_KEY_LENGTH]);
+    let identity = validate_volume_crypto_provisioning(DEFAULT_BLOCK_SIZE, &encryption)?;
+    let volume_id = admin
+        .create_volume(&name, &volume_uuid, encryption.enabled, &identity)
+        .await?;
+
+    let mut metadata = studiofs_meta::schema::shared_metadata_config(url, volume_id);
+    if let Some(redis) = metadata.redis.as_mut() {
+        redis.key_prefix = prefix.to_owned();
+    }
+    let format = FormatInfo {
+        format_version: CURRENT_FORMAT_VERSION,
+        name: name.clone(),
+        uuid: volume_uuid.clone(),
+        endpoint: "https://s3.example.invalid".to_owned(),
+        bucket: "live-test".to_owned(),
+        access_key: "live-test-access".to_owned(),
+        secret_key: "live-test-secret".to_owned(),
+        region: "us-east-1".to_owned(),
+        data_prefix: format!("{name}/objects/"),
+        metadata,
+        encryption,
+        block_size: DEFAULT_BLOCK_SIZE,
+    };
+    let format_bytes = serde_json::to_vec(&format)?;
+    admin
+        .seed_initial_metadata_state(volume_id, CHECKPOINT, &format_bytes)
+        .await?;
+
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    let settings = admin
+        .set_initial_volume_settings(
+            volume_id,
+            CompressionPolicy::zstd_default(),
+            0,
+            "live-test-client",
+            now_ms,
+        )
+        .await?
+        .ok_or("initial settings hit a revision conflict")?;
+    check(
+        settings.compression == CompressionPolicy::zstd_default(),
+        "initial compression policy was not stored",
+    )?;
+
+    let head = admin
+        .read_volume_head(volume_id)
+        .await?
+        .ok_or("volume head is missing after seed")?;
+    let descriptor = admin
+        .read_discovery_checkpoint(&name)
+        .await
+        .map_err(|error| format!("discovery failed: {error}"))?;
+    check(head.head_version == 0, "head is not at version 0")?;
+    check(
+        descriptor.volume_id == volume_id,
+        "discovery resolved another volume ID",
+    )?;
+    check(
+        descriptor.remote_head_version == head.head_version
+            && descriptor.checkpoint_version == head.head_version,
+        "discovered checkpoint does not match the volume head",
+    )?;
+    check(
+        descriptor.volume_uuid == volume_uuid,
+        "discovered UUID does not match the created volume",
+    )?;
+    check(
+        descriptor.checkpoint_bytes == CHECKPOINT,
+        "discovered checkpoint bytes differ from the seeded bytes",
+    )?;
+
+    check(
+        admin.delete_volume(volume_id).await? == 1,
+        "delete did not remove the volume identity",
+    )?;
+    Box::new(admin).close().await?;
+    Ok(())
+}
+
+/// Deletes every key under `<prefix>:` with SCAN, so no test key outlives the run.
+async fn delete_prefix_keys(url: &str, prefix: &str) -> TestResult<usize> {
+    let client = redis::Client::open(url).map_err(|_| "invalid test Redis URL")?;
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|_| "cannot connect to the test Redis server for cleanup")?;
+    let pattern = format!("{prefix}:*");
+    let mut cursor: u64 = 0;
+    let mut removed = 0;
+    loop {
+        let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(&pattern)
+            .arg("COUNT")
+            .arg(500)
+            .query_async(&mut conn)
+            .await?;
+        if !keys.is_empty() {
+            removed += redis::cmd("UNLINK")
+                .arg(&keys)
+                .query_async::<usize>(&mut conn)
+                .await?;
+        }
+        if next == 0 {
+            return Ok(removed);
+        }
+        cursor = next;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires STUDIOFS_TEST_REDIS_URL pointing at a Redis-compatible server"]
+async fn redis_init_volume_round_trips_under_a_private_prefix() {
+    let Ok(url) = std::env::var(URL_ENV) else {
+        eprintln!("skipped: {URL_ENV} is not set; no Redis server was contacted");
+        return;
+    };
+    let prefix = format!("sfs:test:{}", Uuid::new_v4());
+
+    let flow = run_admin_flow(&url, &prefix).await;
+    let cleanup = delete_prefix_keys(&url, &prefix).await;
+
+    flow.expect("Redis admin round trip");
+    let removed = cleanup.expect("delete test keys");
+    eprintln!("deleted {removed} test key(s) under the run prefix");
+}

@@ -42,7 +42,7 @@ const ADMIN_SESSION_TTL: Duration = Duration::from_secs(60);
 
 /// One Redis connection pool for a CLI volume admin command.
 pub struct RedisVolumeAdminBackend {
-    adapter: Arc<RedisEventLogAdapter>,
+    pub(super) adapter: Arc<RedisEventLogAdapter>,
 }
 
 impl RedisVolumeAdminBackend {
@@ -51,6 +51,11 @@ impl RedisVolumeAdminBackend {
         Ok(Self {
             adapter: binding::connect_redis_adapter(url, key_prefix).await?,
         })
+    }
+
+    /// Wraps a shared adapter so the metadata admin backend reuses the settings CAS (SFS-1048).
+    pub(super) fn over(adapter: Arc<RedisEventLogAdapter>) -> Self {
+        Self { adapter }
     }
 
     #[cfg(test)]
@@ -129,7 +134,7 @@ impl RedisVolumeAdminBackend {
             .map_err(settings_read_error)
     }
 
-    async fn apply_change(
+    pub(super) async fn apply_change(
         &self,
         volume_id: i64,
         expected_revision: Option<u64>,
@@ -224,7 +229,7 @@ impl RedisVolumeAdminBackend {
     }
 
     /// Registers a short-lived admin session and derives the fence it proves.
-    async fn open_session(
+    pub(super) async fn open_session(
         &self,
         volume_id: i64,
         policy_epoch: u64,
@@ -264,7 +269,7 @@ impl RedisVolumeAdminBackend {
 
     /// Releases the admin session. A failed close is not reported: the write
     /// outcome is already decided, and the lease expires on its TTL.
-    async fn close_session(&self, session: &AdminSession, ctx: &RemoteCallContext) {
+    pub(super) async fn close_session(&self, session: &AdminSession, ctx: &RemoteCallContext) {
         let _ = self
             .adapter
             .close_session(session.volume_id, session.session_id, &session.owner, ctx)
@@ -273,11 +278,11 @@ impl RedisVolumeAdminBackend {
 }
 
 /// A registered admin lease and the publication fence it proves.
-struct AdminSession {
-    volume_id: i64,
-    session_id: Uuid,
-    owner: String,
-    fence: PublicationFence,
+pub(super) struct AdminSession {
+    pub(super) volume_id: i64,
+    pub(super) session_id: Uuid,
+    pub(super) owner: String,
+    pub(super) fence: PublicationFence,
 }
 
 fn admin_context() -> RemoteCallContext {
