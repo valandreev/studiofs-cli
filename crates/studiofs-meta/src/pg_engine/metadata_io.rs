@@ -85,7 +85,8 @@ fn try_descriptor_from_row(row: &tokio_postgres::Row) -> MetaResult<BootstrapChe
 }
 
 use crate::shared_metadata::checkpoints::selection::{
-    CheckpointSelection, check_bootstrap_descriptor_compatibility, select_and_decode_checkpoint,
+    CheckpointSelection, check_bootstrap_descriptor_compatibility,
+    read_serving_checkpoint_via_port, select_and_decode_checkpoint,
 };
 
 pub(super) async fn read_bootstrap_checkpoint_and_decode_with_pool(
@@ -569,35 +570,11 @@ impl PgMetaEngine {
             let volume_id = self.volume_id;
             let deadline_budget = self.port_deadline_budget();
             self.run_async(async move {
-                use crate::shared_metadata::{
-                    CompatibleCheckpointQuery, RemoteCallContext, SharedMetadataError,
-                    SharedVolumeBootstrapPort,
-                };
-                use crate::version::{SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA};
-                let ctx = RemoteCallContext::with_timeout(
+                let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
                     deadline_budget,
                     tokio_util::sync::CancellationToken::new(),
                 );
-                let query = CompatibleCheckpointQuery {
-                    min_format: SERVING_CHECKPOINT_FORMAT.min_supported as i16,
-                    max_format: ServingCheckpoint::FORMAT_VERSION,
-                    min_schema: SERVING_CHECKPOINT_SCHEMA.min_supported as i16,
-                    max_schema: ServingCheckpoint::SCHEMA_VERSION,
-                    excluded: Vec::new(),
-                };
-                let result = adapter
-                    .read_compatible_checkpoint(volume_id, &query, &ctx)
-                    .await
-                    .map_err(SharedMetadataError::into_meta_error)?;
-                let descriptor = result.descriptor;
-                descriptor.validate()?;
-                let checkpoint =
-                    ServingCheckpoint::decode(&descriptor.checkpoint_bytes).map_err(|error| {
-                        MetaError::Serialization(format!(
-                            "serving checkpoint decode failed: {error}"
-                        ))
-                    })?;
-                Ok((descriptor, checkpoint))
+                read_serving_checkpoint_via_port(adapter.as_ref(), volume_id, &ctx).await
             })?
         };
         let Some(replay_start_version) = downloaded_checkpoint_replay_start(

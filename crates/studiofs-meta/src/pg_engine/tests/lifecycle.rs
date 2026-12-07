@@ -7484,6 +7484,117 @@ fn valid_bootstrap_checkpoint_descriptor() -> crate::BootstrapCheckpointDescript
     }
 }
 
+/// Serves one corrupt alternative encoding until it is excluded, then the
+/// valid baseline slot.
+struct CorruptAlternativePort {
+    queries: std::sync::Mutex<Vec<crate::shared_metadata::CompatibleCheckpointQuery>>,
+}
+
+impl crate::shared_metadata::SharedVolumeBootstrapPort for CorruptAlternativePort {
+    fn backend_profile(&self) -> crate::shared_metadata::capabilities::SharedBackendProfile {
+        unreachable!("selection reads checkpoints only")
+    }
+
+    fn resolve_volume<'a>(
+        &'a self,
+        _volume_id: i64,
+        _ctx: &'a crate::shared_metadata::RemoteCallContext,
+    ) -> crate::shared_metadata::SharedMetadataFuture<
+        'a,
+        crate::shared_metadata::SharedVolumeIdentity,
+    > {
+        unreachable!("selection reads checkpoints only")
+    }
+
+    fn read_volume_protocol<'a>(
+        &'a self,
+        _volume_id: i64,
+        _ctx: &'a crate::shared_metadata::RemoteCallContext,
+    ) -> crate::shared_metadata::SharedMetadataFuture<
+        'a,
+        Option<crate::volume_protocol::VolumeProtocol>,
+    > {
+        unreachable!("selection reads checkpoints only")
+    }
+
+    fn inspect_cutover_dry_run<'a>(
+        &'a self,
+        _volume_id: i64,
+        _request: &'a crate::volume_protocol::CutoverRequest,
+        _actor: &'a crate::compat::ClientCapabilities,
+        _local: &'a crate::volume_protocol::CutoverLocalState,
+        _ctx: &'a crate::shared_metadata::RemoteCallContext,
+    ) -> crate::shared_metadata::SharedMetadataFuture<'a, crate::volume_protocol::CutoverDryRunReport>
+    {
+        unreachable!("selection reads checkpoints only")
+    }
+
+    fn execute_feature_cutover<'a>(
+        &'a self,
+        _volume_id: i64,
+        _expected_epoch: u64,
+        _request: &'a crate::volume_protocol::CutoverRequest,
+        _actor: &'a crate::compat::ClientCapabilities,
+        _actor_id: &'a str,
+        _local: &'a crate::volume_protocol::CutoverLocalState,
+        _ctx: &'a crate::shared_metadata::RemoteCallContext,
+    ) -> crate::shared_metadata::SharedMetadataFuture<'a, crate::volume_protocol::CutoverDryRunReport>
+    {
+        unreachable!("selection reads checkpoints only")
+    }
+
+    fn read_compatible_checkpoint<'a>(
+        &'a self,
+        _volume_id: i64,
+        query: &'a crate::shared_metadata::CompatibleCheckpointQuery,
+        _ctx: &'a crate::shared_metadata::RemoteCallContext,
+    ) -> crate::shared_metadata::SharedMetadataFuture<
+        'a,
+        crate::shared_metadata::CompatibleCheckpointResult,
+    > {
+        self.queries.lock().unwrap().push(query.clone());
+        let mut descriptor = valid_bootstrap_checkpoint_descriptor();
+        if query.min_format <= query.max_format && query.excluded.is_empty() {
+            descriptor.checkpoint_encoding = Some(crate::CheckpointEncoding {
+                format: 5,
+                schema: 1,
+            });
+            descriptor.checkpoint_sha256 = vec![0; 32];
+        }
+        Box::pin(std::future::ready(Ok(
+            crate::shared_metadata::CompatibleCheckpointResult {
+                descriptor,
+                event_log_prune_floor: 0,
+            },
+        )))
+    }
+}
+
+#[test]
+fn port_checkpoint_selection_excludes_a_corrupt_alternative_and_falls_back() {
+    let port = CorruptAlternativePort {
+        queries: std::sync::Mutex::new(Vec::new()),
+    };
+    let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
+        Duration::from_secs(5),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let (descriptor, _checkpoint) = futures::executor::block_on(
+        crate::shared_metadata::checkpoints::selection::read_serving_checkpoint_via_port(
+            &port, 7, &ctx,
+        ),
+    )
+    .expect("fall back past the corrupt alternative");
+    assert_eq!(descriptor.checkpoint_encoding, None);
+    let queries = port.queries.into_inner().unwrap();
+    assert_eq!(
+        queries.len(),
+        2,
+        "one retry excluding the corrupt alternative"
+    );
+    assert_eq!(queries[1].excluded, vec![(5, 1, 3)]);
+}
+
 fn assert_descriptor_failure(
     descriptor: crate::BootstrapCheckpointDescriptor,
     expected: CheckpointDescriptorFailure,
