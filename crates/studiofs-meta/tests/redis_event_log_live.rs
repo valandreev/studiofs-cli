@@ -35,12 +35,15 @@ use chrono::Utc;
 use futures::FutureExt;
 use redis::Value;
 use sha2::{Digest, Sha256};
+use studiofs_meta::engine::{MetaFormat, MetaFsOps, MetaInodes, MetaNamespace};
+use studiofs_meta::redb_engine::RedbMetaEngine;
 use studiofs_meta::redis_engine::snapshots::backend::RedisSnapshotBackend;
 use studiofs_meta::shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend;
 use studiofs_meta::snapshot::{
     SnapshotArtifactDescriptor, SnapshotCreationState, SnapshotCut, SnapshotLifecycle,
     SnapshotOrigin, SnapshotRetention, SnapshotSha256,
 };
+use studiofs_meta::snapshot_ports::SnapshotSourceReader;
 use studiofs_meta::snapshot_ports::{
     SnapshotClaimOrFollow, SnapshotJobStore, SnapshotPayloadProof, SnapshotWorkerId,
 };
@@ -7689,4 +7692,347 @@ async fn snapshot_v2_redis_expired_lease_is_taken_over_and_fences_stale_holder()
         return;
     };
     run_live(server.url(), snapshot_takeover_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1047 WU5: reconstruct, source-floor pruning and crash resume
+// ---------------------------------------------------------------------------
+
+/// Local redb writer that produces real serving-checkpoint bytes and the event
+/// batches published to the Redis volume, so reconstruction replays namespace
+/// events rather than opaque filler.
+struct SnapshotWriter {
+    engine: RedbMetaEngine,
+    cursor: u64,
+    _dir: tempfile::TempDir,
+}
+
+impl SnapshotWriter {
+    fn new(uuid: &str) -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("snapshot-v2-redis-writer-")
+            .tempdir()
+            .expect("writer tempdir");
+        let engine = RedbMetaEngine::open(dir.path().join("meta.redb")).expect("writer opens");
+        let format = FormatInfo::new(
+            "t1047-volume".to_owned(),
+            uuid.to_owned(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1047-bucket".to_owned(),
+                access_key: "t1047-access".to_owned(),
+                secret_key: format!("t1047-secret-{}", Uuid::new_v4().simple()),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info is valid");
+        engine.set_format_info(&format).expect("writer format info");
+        engine.init_root(0, 0).expect("writer root");
+        let cursor = engine
+            .get_counter(studiofs_meta::schema::counters::NEXT_EVENT_SEQ)
+            .expect("writer event cursor");
+        Self {
+            engine,
+            cursor,
+            _dir: dir,
+        }
+    }
+
+    /// Creates `name` in the root and returns the events it produced as one batch.
+    fn mkdir(&mut self, name: &[u8]) -> EncodedEventBatch {
+        self.engine
+            .create_dir(studiofs_meta::schema::ROOT_INO, name, 0, 0, 0o755)
+            .expect("writer creates directory");
+        let end = self
+            .engine
+            .get_counter(studiofs_meta::schema::counters::NEXT_EVENT_SEQ)
+            .expect("writer event cursor");
+        let events = self
+            .engine
+            .read_events_range(self.cursor, end)
+            .expect("writer reads its events");
+        assert!(!events.is_empty(), "directory creation emits events");
+        self.cursor = end;
+        batch(events.into_iter().map(enc).collect())
+    }
+
+    fn checkpoint(&self) -> Vec<u8> {
+        self.engine
+            .export_serving_checkpoint_bytes()
+            .expect("writer exports its serving checkpoint")
+    }
+}
+
+/// Publishes one writer directory as the next event version and returns the head.
+async fn publish_mkdir(
+    adapter: &RedisEventLogAdapter,
+    session: &Session,
+    writer: &mut SnapshotWriter,
+    name: &[u8],
+) -> i64 {
+    let batch = writer.mkdir(name);
+    publish(
+        adapter,
+        &request(&client_name(0), session.fence(), vec![batch]),
+    )
+    .await;
+    head(adapter).await
+}
+
+fn root_has(meta: &RedbMetaEngine, name: &[u8]) -> bool {
+    meta.lookup(studiofs_meta::schema::ROOT_INO, name).is_ok()
+}
+
+/// Checkpoints the `checkpointed` directories, captures a cut, then adds one
+/// directory at the cut and one after it. The reconstructed cut must contain
+/// everything up to and including the cut and nothing after it.
+async fn snapshot_reconstruct_scenario(vol: Arc<LiveVolume>, checkpointed: &[&str]) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("reconstruct").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let adapter = Arc::new(adapter);
+    let mut writer = SnapshotWriter::new(&vol.uuid);
+    for name in checkpointed {
+        publish_mkdir(&adapter, &session, &mut writer, name.as_bytes()).await;
+    }
+    let checkpoint_version = head(&adapter).await;
+    assert_eq!(
+        checkpoint_version,
+        i64::try_from(checkpointed.len()).expect("small fixture")
+    );
+    let lease = claim_lease(&adapter, "reconstruct").await;
+    publish_ckpt(
+        &adapter,
+        &session,
+        &lease,
+        checkpoint_version,
+        &writer.checkpoint(),
+        4,
+        1,
+    )
+    .await
+    .expect("writer checkpoint publishes");
+
+    let at_cut = publish_mkdir(&adapter, &session, &mut writer, b"at-cut").await;
+    let backend = snapshot_backend(&adapter);
+    let created = blocking(|| {
+        backend.create_snapshot_v2(
+            SnapshotOrigin::Manual,
+            SnapshotRetention::manual(None).expect("manual retention"),
+        )
+    })
+    .expect("capture commits the cut");
+    assert_eq!(created.cut.cut_version(), at_cut, "cut is the head");
+    publish_mkdir(&adapter, &session, &mut writer, b"after-cut").await;
+
+    let descriptor = backend
+        .load_descriptor(&created.snapshot_id)
+        .await
+        .expect("source descriptor loads");
+    let dir = tempfile::Builder::new()
+        .prefix("snapshot-v2-redis-reconstruct-")
+        .tempdir()
+        .expect("destination tempdir");
+    let destination = dir.path().join("meta.redb");
+    let reconstruction = backend
+        .reconstruct(&created.cut, &descriptor, &destination)
+        .await
+        .expect("captured cut reconstructs");
+    let reconstructed = RedbMetaEngine::open(&reconstruction.path).expect("reconstruction opens");
+
+    for name in checkpointed.iter().copied().chain(["at-cut"]) {
+        assert!(
+            root_has(&reconstructed, name.as_bytes()),
+            "cut must contain {name}"
+        );
+    }
+    assert!(
+        !root_has(&reconstructed, b"after-cut"),
+        "events after the cut must be absent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn snapshot_v2_redis_reconstruct_empty_volume_cut_excludes_later_events() {
+    let Some(server) = DisposableRedisServer::start(
+        "snapshot_v2_redis_reconstruct_empty_volume_cut_excludes_later_events",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| snapshot_reconstruct_scenario(vol, &[])).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn snapshot_v2_redis_reconstruct_populated_cut_excludes_later_events() {
+    let Some(server) = DisposableRedisServer::start(
+        "snapshot_v2_redis_reconstruct_populated_cut_excludes_later_events",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| {
+        snapshot_reconstruct_scenario(vol, &["before-a", "before-b"])
+    })
+    .await;
+}
+
+/// A snapshot source below the published checkpoint bounds pruning at its floor
+/// until its `snap:src_floor` member is gone. The WU5 delete path does not remove
+/// that member, so the test removes it directly.
+async fn snapshot_prune_floor_scenario(vol: Arc<LiveVolume>) {
+    let (adapter, session, lease) = snapshot_source(&vol).await;
+    let backend = snapshot_backend(&adapter);
+    let created = blocking(|| {
+        backend.create_snapshot_v2(
+            SnapshotOrigin::Manual,
+            SnapshotRetention::manual(None).expect("manual retention"),
+        )
+    })
+    .expect("capture commits the cut");
+    assert_eq!(created.cut.cut_version(), 10);
+
+    // Supersede the source checkpoint (6) with a newer one (9) below the cut.
+    publish_ckpt(
+        &adapter,
+        &session,
+        &lease,
+        9,
+        &pattern_bytes(4096, 11),
+        4,
+        1,
+    )
+    .await
+    .expect("newer checkpoint publishes");
+
+    prune_until_idle(&adapter, 4, 16).await;
+    assert_eq!(
+        event_floor(&adapter).await,
+        6,
+        "pruning stops at the snapshot source floor"
+    );
+    let retained = adapter
+        .read_event_page(&page_request(6, 10, 64, FULL_PAGE_BYTES), &ctx())
+        .await
+        .expect("events above the snapshot floor remain readable");
+    let versions: Vec<i64> = retained.rows.iter().map(|row| row.batch_version).collect();
+    assert_eq!(versions, (7..=10).collect::<Vec<i64>>());
+
+    // Remove the snapshot's floor member directly (delete does not do it yet).
+    zset_remove(
+        vol.pool.as_ref(),
+        &vol.keys.snap_src_floor,
+        created.snapshot_id.as_str(),
+    )
+    .await;
+    prune_until_idle(&adapter, 4, 16).await;
+    assert_eq!(
+        event_floor(&adapter).await,
+        9,
+        "pruning advances to the checkpoint once the floor member is removed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn snapshot_v2_redis_source_floor_bounds_prune_until_member_removed() {
+    let Some(server) = DisposableRedisServer::start(
+        "snapshot_v2_redis_source_floor_bounds_prune_until_member_removed",
+    ) else {
+        return;
+    };
+    run_live(server.url(), snapshot_prune_floor_scenario).await;
+}
+
+/// Worker A claims with a short lease and vanishes. Worker B re-claims after
+/// expiry and publishes; the catalog then holds exactly one ready entry and no
+/// further claim is possible.
+async fn snapshot_crash_resume_scenario(vol: Arc<LiveVolume>) {
+    let (adapter, _session, _lease) = snapshot_source(&vol).await;
+    let backend = snapshot_backend(&adapter);
+    let created = blocking(|| {
+        backend.create_snapshot_v2(
+            SnapshotOrigin::Manual,
+            SnapshotRetention::manual(None).expect("manual retention"),
+        )
+    })
+    .expect("capture commits the cut");
+
+    let worker_a = SnapshotWorkerId::new("worker-a").expect("worker id");
+    let vanished = backend
+        .claim_next(&worker_a, Duration::from_secs(1))
+        .await
+        .expect("claim reads")
+        .expect("queued job is claimable");
+
+    let worker_b = SnapshotWorkerId::new("worker-b").expect("worker id");
+    let taken = poll_until("expired lease takeover", || {
+        let backend = &backend;
+        let id = &created.snapshot_id;
+        let worker = &worker_b;
+        async move {
+            match backend
+                .claim_id_or_follow(id, worker, Duration::from_secs(60))
+                .await
+                .expect("takeover read")
+            {
+                SnapshotClaimOrFollow::Claimed(claim) => Some(claim),
+                SnapshotClaimOrFollow::Follow(_) => None,
+            }
+        }
+    })
+    .await;
+    assert_eq!(taken.lease.owner, "worker-b");
+
+    let sha = sha256_of(b"t1047-crash-resume");
+    let descriptor = snapshot_artifact(created.cut, sha);
+    let proofs = vec![SnapshotPayloadProof {
+        object_id: 1,
+        offset: 0,
+        length: 42,
+        sha256: SnapshotSha256::from_bytes(sha),
+    }];
+    let ready = backend
+        .publish_ready(&taken, &descriptor, &proofs)
+        .await
+        .expect("new holder publishes");
+    assert_eq!(ready.lifecycle, SnapshotLifecycle::Ready);
+
+    let worker_c = SnapshotWorkerId::new("worker-c").expect("worker id");
+    assert!(
+        backend
+            .claim_next(&worker_c, Duration::from_secs(60))
+            .await
+            .expect("claim reads")
+            .is_none(),
+        "a ready snapshot is never re-claimed"
+    );
+    assert!(
+        backend
+            .publish_ready(&vanished, &descriptor, &proofs)
+            .await
+            .is_err(),
+        "the vanished holder cannot publish after takeover"
+    );
+
+    let listed = backend.list_catalog().await.expect("catalog lists");
+    let matches: Vec<_> = listed
+        .iter()
+        .filter(|entry| entry.snapshot_id == created.snapshot_id)
+        .collect();
+    assert_eq!(matches.len(), 1, "catalog holds the snapshot exactly once");
+    assert_eq!(matches[0].lifecycle, SnapshotLifecycle::Ready);
+    assert_eq!(matches[0].creation_state, SnapshotCreationState::Completed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn snapshot_v2_redis_crash_resume_publishes_ready_exactly_once() {
+    let Some(server) =
+        DisposableRedisServer::start("snapshot_v2_redis_crash_resume_publishes_ready_exactly_once")
+    else {
+        return;
+    };
+    run_live(server.url(), snapshot_crash_resume_scenario).await;
 }
