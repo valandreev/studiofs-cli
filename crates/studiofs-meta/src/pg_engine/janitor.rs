@@ -1573,6 +1573,37 @@ impl PgMetaEngine {
         Ok(())
     }
 
+    /// Redis side of [`Self::retire_abandoned_uploads`]. The script is fenced by
+    /// the janitor lease, so only a mount holding it retires; otherwise the local
+    /// markers wait for the next Janitor pass, as a PostgreSQL failure does.
+    #[cfg(feature = "redis")]
+    pub(super) fn retire_redis_abandoned_uploads(
+        &self,
+        adapter: std::sync::Arc<crate::redis_engine::RedisEventLogAdapter>,
+        object_ids: Vec<u64>,
+    ) -> MetaResult<()> {
+        self.renew_held_janitor_lease()?;
+        let lease = {
+            let state = self
+                .janitor_lock
+                .lock()
+                .map_err(|_| MetaError::Storage("pg janitor lock state poisoned".to_string()))?;
+            match state.as_ref() {
+                Some(super::shared_backend::SharedJanitorLock::Redis(held)) => held.lease.clone(),
+                _ => return Ok(()),
+            }
+        };
+        let volume_id = self.volume_id;
+        let ctx = self.janitor_lock_port_ctx();
+        self.run_async(async move {
+            adapter
+                .retire_mounted_abandoned_uploads(volume_id, &lease, &object_ids, &ctx)
+                .await
+                .map(drop)
+                .map_err(SharedMetadataError::into_meta_error)
+        })
+    }
+
     #[cfg(feature = "redis")]
     fn janitor_lock_port_ctx(&self) -> crate::shared_metadata::RemoteCallContext {
         crate::shared_metadata::RemoteCallContext::with_timeout(

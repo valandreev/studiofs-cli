@@ -111,6 +111,30 @@ impl LiveVolume {
             .head_version
     }
 
+    /// The `gc:uploads` state of `object_id`, or `None` without a record.
+    fn upload_state(&self, object_id: u64) -> Option<String> {
+        let mut cmd = redis::cmd("HGET");
+        cmd.arg(&self.keys.gc_uploads).arg(object_id);
+        let raw: Option<String> = self
+            .rt
+            .block_on(self.pool.query(&cmd, &CancellationToken::new()))
+            .expect("read gc:uploads");
+        raw.map(|raw| {
+            let doc: serde_json::Value = serde_json::from_str(&raw).expect("gc:uploads JSON");
+            doc["state"].as_str().expect("upload state").to_owned()
+        })
+    }
+
+    fn is_gc_candidate(&self, object_id: u64) -> bool {
+        let mut cmd = redis::cmd("ZSCORE");
+        cmd.arg(&self.keys.gc_cand).arg(object_id);
+        let score: Option<f64> = self
+            .rt
+            .block_on(self.pool.query(&cmd, &CancellationToken::new()))
+            .expect("read gc:cand");
+        score.is_some()
+    }
+
     /// Every key under this test's prefix, dynamic and `{global}` keys included.
     fn prefix_keys(&self) -> Vec<String> {
         scan_prefix_keys(&self.rt, &self.pool, &self.key_prefix)
@@ -465,4 +489,76 @@ fn redis_live_volume_drop_unlinks_every_prefix_key() {
     drop(live);
     let left = scan_prefix_keys(&rt, &pool, &key_prefix);
     assert!(left.is_empty(), "keys left after drop: {left:?}");
+}
+
+/// The mounted Janitor retires this client's abandoned uploads on Redis under
+/// its janitor lease, as the PostgreSQL mount does: an acknowledged local
+/// deletion marker turns an `uploaded` object `delete_pending` and enqueues it,
+/// while an `uploading` object, whose PUT may still be in flight, stays put.
+#[test]
+#[ignore = "requires live Redis OSS >= 8.0.3 or Valkey >= 8.1.3 via STUDIOFS_TEST_REDIS_URL"]
+fn redis_mounted_janitor_retires_abandoned_uploads_under_its_lease() {
+    use studiofs_meta::snapshot_ports::{UploadedFragmentLedger, UploadedFragmentLedgerEntry};
+
+    const PAYLOAD_COUNTER_BITS: u32 = 39;
+    const UPLOADED: u64 = (4000 << PAYLOAD_COUNTER_BITS) | 11;
+    const UPLOADING: u64 = (4000 << PAYLOAD_COUNTER_BITS) | 12;
+
+    let live = LiveVolume::new("r");
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("meta.redb");
+    seed_local(&db, &live.format);
+    let engine = open_meta_engine_with_options(&db, eager_open_options(false)).expect("open");
+    engine.flush_metadata().expect("reserve slot and settle");
+
+    let redis = live.format.metadata.redis.as_ref().expect("redis config");
+    let adapter = live
+        .rt
+        .block_on(studiofs_meta::redis_engine::binding::connect_redis_adapter(
+            &redis.url,
+            &redis.key_prefix,
+        ))
+        .expect("connect adapter");
+    let ledger = adapter.upload_ledger(redis.volume_id);
+    let entry = |object_id: u64| UploadedFragmentLedgerEntry {
+        volume_id: redis.volume_id,
+        object_id,
+        fragment_index: 0,
+        object_key: format!("objects/{object_id}/0"),
+        expected_byte_length: 1,
+        expected_sha256: [7; 32],
+    };
+    ledger
+        .begin_fragment_uploads(&[entry(UPLOADED), entry(UPLOADING)])
+        .expect("begin uploads");
+    ledger
+        .confirm_fragment_uploads(&[entry(UPLOADED)])
+        .expect("confirm upload");
+    engine
+        .add_pending_deletions(&[(UPLOADED, 1), (UPLOADING, 1)])
+        .expect("record local deletions");
+
+    // Without the janitor lease the fenced script cannot run; markers wait.
+    engine
+        .flush_metadata()
+        .expect("flush without janitor lease");
+    assert_eq!(live.upload_state(UPLOADED).as_deref(), Some("uploaded"));
+
+    assert!(
+        engine
+            .try_acquire_global_janitor_lock()
+            .expect("acquire janitor lock")
+    );
+    assert_eq!(
+        live.upload_state(UPLOADED).as_deref(),
+        Some("delete_pending")
+    );
+    assert!(live.is_gc_candidate(UPLOADED));
+    assert_eq!(live.upload_state(UPLOADING).as_deref(), Some("uploading"));
+    assert!(!live.is_gc_candidate(UPLOADING));
+
+    engine
+        .release_global_janitor_lock()
+        .expect("release janitor lock");
+    engine.prepare_for_close().expect("close");
 }

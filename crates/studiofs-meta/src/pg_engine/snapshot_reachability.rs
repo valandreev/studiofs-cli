@@ -548,17 +548,21 @@ impl PgMetaEngine {
             pending
                 .into_iter()
                 .filter(|(object_id, _)| !referenced.contains(object_id))
-                .map(|(object_id, _)| checked_i64(object_id, "object id"))
-                .collect::<MetaResult<Vec<_>>>()?
+                .map(|(object_id, _)| object_id)
+                .collect::<Vec<u64>>()
         };
         if object_ids.is_empty() {
             return Ok(());
         }
-        let Some(command_pool) = self.backend.postgres_pool().cloned() else {
-            // Redis abandoned upload retirement is janitor-lock-fenced and
-            // handled by RedisJanitorBackend.
-            return Ok(());
-        };
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter().cloned() {
+            return self.retire_redis_abandoned_uploads(adapter, object_ids);
+        }
+        let object_ids = object_ids
+            .into_iter()
+            .map(|object_id| checked_i64(object_id, "object id"))
+            .collect::<MetaResult<Vec<_>>>()?;
+        let command_pool = self.require_pg_pool("retire abandoned payload uploads")?;
         let volume_id = self.volume_id;
         let command_timeout = self.command_timeout;
         self.run_async(async move {
