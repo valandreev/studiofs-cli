@@ -143,7 +143,9 @@ impl SharedBackendHandle {
     /// Builds the adapter used by the dedicated file-lock notification thread.
     ///
     /// PostgreSQL requires a private single-connection pool bound to that
-    /// thread's Tokio runtime; Redis clones its pool-backed adapter.
+    /// thread's Tokio runtime. Redis shares the engine adapter: its pooled
+    /// connections live on the process-wide Redis connection runtime, not on
+    /// the runtime that opened them (`redis_transport::connect`).
     pub(super) fn lock_notify_adapter(&self) -> MetaResult<Arc<Self>> {
         match self {
             Self::Postgres {

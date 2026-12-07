@@ -91,6 +91,7 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}
 type BoxedTransport = Pin<Box<dyn Transport>>;
 
 /// Client TLS state built once per pool.
+#[derive(Clone)]
 struct TlsSetup {
     connector: tokio_rustls::TlsConnector,
     server_name: ServerName<'static>,
@@ -340,7 +341,7 @@ impl RedisPool {
                 "subscribe connect",
                 cancel,
                 async {
-                    let stream = self.dial().await?;
+                    let stream = dial(&self.endpoint, self.tls.as_ref()).await?;
                     PubSub::new(&info, stream)
                         .await
                         .map_err(|e| classify_redis_error(&self.endpoint, &e))
@@ -432,48 +433,33 @@ impl RedisPool {
         let config = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(self.config.connect_timeout))
             .set_response_timeout(Some(self.config.response_timeout));
+        let (endpoint, tls) = (self.endpoint.clone(), self.tls.clone());
         bounded(
             &self.endpoint,
             self.config.connect_timeout,
             "connect",
             cancel,
             async {
-                let stream = self.dial().await?;
-                let (conn, driver) = MultiplexedConnection::new_with_config(&info, stream, config)
-                    .await
-                    .map_err(|e| classify_redis_error(&self.endpoint, &e))?;
-                // The driver ends by itself when the last connection handle is dropped.
-                tokio::spawn(driver);
-                Ok(conn)
+                // Pooled connections outlive the caller's runtime (sync bridges
+                // build short-lived ones), so the socket and its driver live on
+                // the process-wide connection runtime instead.
+                let task = connection_runtime(&self.endpoint)?.spawn(async move {
+                    let stream = dial(&endpoint, tls.as_ref()).await?;
+                    let (conn, driver) =
+                        MultiplexedConnection::new_with_config(&info, stream, config)
+                            .await
+                            .map_err(|e| classify_redis_error(&endpoint, &e))?;
+                    // The driver ends by itself when the last connection handle is dropped.
+                    tokio::spawn(driver);
+                    Ok(conn)
+                });
+                // A timed-out or cancelled connect must not keep dialing.
+                let _abort = AbortOnDrop(task.abort_handle());
+                task.await
+                    .map_err(|_| unavailable(&self.endpoint, "connect task failed"))?
             },
         )
         .await
-    }
-
-    /// Opens TCP, then TLS when the endpoint requests it. No timeout here; callers bound it.
-    async fn dial(&self) -> RedisTransportResult<BoxedTransport> {
-        let tcp = TcpStream::connect((self.endpoint.host(), self.endpoint.port()))
-            .await
-            .map_err(|e| unavailable(&self.endpoint, e.to_string()))?;
-        tcp.set_nodelay(true)
-            .map_err(|e| unavailable(&self.endpoint, e.to_string()))?;
-        match &self.tls {
-            None => {
-                let stream: BoxedTransport = Box::pin(tcp);
-                Ok(stream)
-            }
-            Some(tls) => {
-                // Handshake failures are reported as Unavailable: the taxonomy has no
-                // TLS variant, and the fixed detail never carries certificate contents.
-                let stream = tls
-                    .connector
-                    .connect(tls.server_name.clone(), tcp)
-                    .await
-                    .map_err(|_| unavailable(&self.endpoint, "TLS handshake failed"))?;
-                let stream: BoxedTransport = Box::pin(stream);
-                Ok(stream)
-            }
-        }
     }
 
     /// Checks out a connection, opening one when the idle list is empty.
@@ -786,6 +772,60 @@ fn backoff_delay(base: Duration, max: Duration, retry: u32) -> Duration {
 }
 
 /// Runs `fut` under cancellation and a deadline; expiry is a transient `Unavailable`.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runtime that owns every pooled connection's socket and driver task.
+fn connection_runtime(
+    endpoint: &RedisEndpoint,
+) -> RedisTransportResult<&'static tokio::runtime::Runtime> {
+    static RUNTIME: std::sync::LazyLock<std::io::Result<tokio::runtime::Runtime>> =
+        std::sync::LazyLock::new(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("studiofs-redis-io")
+                .enable_all()
+                .build()
+        });
+    RUNTIME
+        .as_ref()
+        .map_err(|e| unavailable(endpoint, format!("connection runtime: {e}")))
+}
+
+/// Opens TCP, then TLS when the endpoint requests it. No timeout here; callers bound it.
+async fn dial(
+    endpoint: &RedisEndpoint,
+    tls: Option<&TlsSetup>,
+) -> RedisTransportResult<BoxedTransport> {
+    let tcp = TcpStream::connect((endpoint.host(), endpoint.port()))
+        .await
+        .map_err(|e| unavailable(endpoint, e.to_string()))?;
+    tcp.set_nodelay(true)
+        .map_err(|e| unavailable(endpoint, e.to_string()))?;
+    match tls {
+        None => {
+            let stream: BoxedTransport = Box::pin(tcp);
+            Ok(stream)
+        }
+        Some(tls) => {
+            // Handshake failures are reported as Unavailable: the taxonomy has no
+            // TLS variant, and the fixed detail never carries certificate contents.
+            let stream = tls
+                .connector
+                .connect(tls.server_name.clone(), tcp)
+                .await
+                .map_err(|_| unavailable(endpoint, "TLS handshake failed"))?;
+            let stream: BoxedTransport = Box::pin(stream);
+            Ok(stream)
+        }
+    }
+}
+
 async fn bounded<T>(
     endpoint: &RedisEndpoint,
     limit: Duration,

@@ -159,6 +159,33 @@ async fn check_connects(label: &'static str, url: String) {
     assert_eq!(pong, "PONG", "{label}");
 }
 
+/// A pooled connection opened on a short-lived runtime (as the synchronous
+/// bridges build) must keep working after that runtime is dropped.
+#[test]
+#[ignore = "requires STUDIOFS_TEST_REDIS_URL"]
+fn pooled_connection_outlives_the_runtime_that_opened_it() {
+    let Some(servers) = servers_or_skip(
+        "pooled_connection_outlives_the_runtime_that_opened_it",
+        &REDIS_VARS,
+    ) else {
+        return;
+    };
+    let ping = |pool: &RedisPool| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(pool.query::<String>(&redis::cmd("PING"), &CancellationToken::new()))
+    };
+    for (label, url) in servers {
+        let endpoint = RedisEndpoint::parse(&url).expect("configured Redis URL must parse");
+        let pool = RedisPool::lazy(endpoint, test_config()).expect("lazy pool");
+        assert_eq!(ping(&pool).expect("first PING"), "PONG", "{label}");
+        let reused = ping(&pool).unwrap_or_else(|e| panic!("{label}: reused PING failed: {e}"));
+        assert_eq!(reused, "PONG", "{label}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires STUDIOFS_TEST_REDIS_URL"]
 async fn wrong_password_is_authentication_error_without_secret() {
