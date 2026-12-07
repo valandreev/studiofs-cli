@@ -33,6 +33,8 @@ pub mod publish;
 pub mod reconcile;
 /// Bounded ordered replay planner and head-state reader.
 pub mod replay;
+/// Retained trash authority: load seeding, lifecycle sweep, and bounded pruners (SFS-1047 WU2).
+pub mod retained;
 /// `SharedSessionPort` for the Redis backend: leases, listing, bounded pruning (SFS-1045 WU3).
 pub mod sessions;
 /// VolumeSettings (tags 19–21), `umeta` S3 settings, and retained authority.

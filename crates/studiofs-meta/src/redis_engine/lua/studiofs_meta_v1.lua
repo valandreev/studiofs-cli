@@ -1427,38 +1427,29 @@ local function min_score(key)
   return tonumber(r[2])
 end
 
-local function prune_validate(keys, args)
-  need_keys(keys, 7)
-  local c = cursor(args)
-  local epoch = need_uint(take(c), 'maintenance_epoch')
-  local max_batches = need_uint(take(c), 'max_batches')
-  local cap_count = need_uint(take(c), 'maintain_capability_count')
-  local caller_caps = {}
-  for _ = 1, cap_count do
+-- Reads a maintain-capability list: count, then non-empty capability names.
+local function take_caps(c, count)
+  local caps = {}
+  for _ = 1, count do
     local cap = take(c)
     if cap == '' then
       bad('empty maintain capability')
     end
-    caller_caps[cap] = true
+    caps[cap] = true
   end
-  finish(c)
-  if max_batches < 1 then
-    bad('max_batches')
-  end
-  local mv = meta_view(keys[1])
-  expect_type('proto', keys[2], 'hash')
-  expect_type('events', keys[3], 'stream')
-  expect_type('events:idx', keys[4], 'hash')
-  expect_type('snap:src_floor', keys[5], 'zset')
-  expect_type('snap:cuts', keys[6], 'zset')
-  expect_type('snap:reach:batches', keys[7], 'zset')
+  return caps
+end
+
+-- SFS-1016 maintenance fence: the caller's policy epoch must be current and its
+-- capabilities must cover proto.requirements_json.maintain. Writes nothing.
+local function maintenance_fence(mv, proto_key, epoch, caller_caps)
   local found_epoch = meta_count(mv, 'publication_epoch', true)
   if found_epoch ~= epoch then
     throw('MAINTENANCE_FENCED', 'policy_epoch_stale', epoch, found_epoch)
   end
-  local req_raw = redis.call('HGET', keys[2], 'requirements_json')
+  local req_raw = redis.call('HGET', proto_key, 'requirements_json')
   if req_raw == false or req_raw == nil then
-    if redis.call('EXISTS', keys[2]) == 1 or found_epoch > 0 then
+    if redis.call('EXISTS', proto_key) == 1 or found_epoch > 0 then
       bad('proto requirements_json missing')
     end
   else
@@ -1475,22 +1466,47 @@ local function prune_validate(keys, args)
       end
     end
   end
-  local floor = meta_count(mv, 'event_log_prune_floor', false)
-  local rows = meta_count(mv, 'event_log_pruned_rows', false)
-  -- Only a published baseline checkpoint anchors pruning.
+end
+
+-- Safe pruning ceiling: the published baseline checkpoint version bounded by
+-- retained Snapshot v2 sources and cuts. An unpublished baseline contributes 0.
+local function prune_safe_ceiling(mv, src_key, cut_key)
   local safe = 0
   if vget(mv, 'checkpoint_publication_state') == 'published' then
     safe = meta_count(mv, 'checkpoint_version', false)
   end
-  -- Retained Snapshot v2 sources and cuts keep their history.
-  local src_min = min_score(keys[5])
+  local src_min = min_score(src_key)
   if src_min ~= nil and src_min < safe then
     safe = src_min
   end
-  local cut_min = min_score(keys[6])
+  local cut_min = min_score(cut_key)
   if cut_min ~= nil and cut_min < safe then
     safe = cut_min
   end
+  return safe
+end
+
+local function prune_validate(keys, args)
+  need_keys(keys, 7)
+  local c = cursor(args)
+  local epoch = need_uint(take(c), 'maintenance_epoch')
+  local max_batches = need_uint(take(c), 'max_batches')
+  local caller_caps = take_caps(c, need_uint(take(c), 'maintain_capability_count'))
+  finish(c)
+  if max_batches < 1 then
+    bad('max_batches')
+  end
+  local mv = meta_view(keys[1])
+  expect_type('proto', keys[2], 'hash')
+  expect_type('events', keys[3], 'stream')
+  expect_type('events:idx', keys[4], 'hash')
+  expect_type('snap:src_floor', keys[5], 'zset')
+  expect_type('snap:cuts', keys[6], 'zset')
+  expect_type('snap:reach:batches', keys[7], 'zset')
+  maintenance_fence(mv, keys[2], epoch, caller_caps)
+  local floor = meta_count(mv, 'event_log_prune_floor', false)
+  local rows = meta_count(mv, 'event_log_pruned_rows', false)
+  local safe = prune_safe_ceiling(mv, keys[5], keys[6])
   if safe <= floor then
     return { 'ok', 0, floor, safe, rows, 0 }, nil
   end
@@ -3364,4 +3380,148 @@ redis.register_function{
 redis.register_function{
   function_name = 'sfs_prune_expired_sessions',
   callback = guarded(prune_sessions_validate),
+}
+
+-- ===== SFS-1047 WU2: retained trash authority seed and pruners =====
+-- Seed (load): writes the authority records of a loaded volume into trash:auth.
+-- A record already present must be identical (idempotent rerun); any other
+-- existing record refuses the whole call with zero writes.
+-- Pruners: SFS-1016 maintenance fence first; they delete only receipts below the
+-- safe floor, or finalized orphans older than the caller's age floor. Time uses
+-- server TIME.
+
+local MAX_SEED_TRASH_RECORDS = 4096
+local MAX_PRUNE_RECEIPTS = 256
+local MAX_PRUNE_ORPHANS = 1024
+local PURGE_STATES = { purge_user = true, purge_expired = true }
+
+local function seed_trash_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local count = need_uint(take(c), 'trash_record_count')
+  if count > MAX_SEED_TRASH_RECORDS then
+    bad('trash_record_count')
+  end
+  local ops = {}
+  for i = 1, count do
+    local t = parse_trash(c)
+    if t.kind ~= 'upsert' then
+      bad('seed trash kind')
+    end
+    ops[i] = t
+  end
+  finish(c)
+  meta_view(keys[1])
+  expect_type('trash:auth', keys[2], 'hash')
+  local tv = view(keys[2])
+  local written = 0
+  for _, t in ipairs(ops) do
+    local meta_value = t.state .. ':' .. t.rev .. ':' .. t.ino .. ':' .. t.base
+    local current = vget(tv, t.receipt)
+    if current == nil then
+      vset(tv, t.receipt, t.record)
+      vset(tv, 'm:' .. t.receipt, meta_value)
+      written = written + 1
+    elseif current ~= t.record or vget(tv, 'm:' .. t.receipt) ~= meta_value then
+      throw('RETAINED_CONFLICTING_TRANSITION', t.ino)
+    end
+  end
+  return nil, function()
+    vflush(tv)
+    return { 'ok', written }
+  end
+end
+
+local function prune_receipts_validate(keys, args)
+  need_keys(keys, 6)
+  local c = cursor(args)
+  local epoch = need_uint(take(c), 'maintenance_epoch')
+  local caller_caps = take_caps(c, need_uint(take(c), 'maintain_capability_count'))
+  local max_receipts = need_uint(take(c), 'max_receipts')
+  finish(c)
+  if max_receipts < 1 or max_receipts > MAX_PRUNE_RECEIPTS then
+    bad('max_receipts')
+  end
+  local mv = meta_view(keys[1])
+  expect_type('proto', keys[2], 'hash')
+  expect_type('receipts', keys[3], 'hash')
+  expect_type('receipts:ver', keys[4], 'zset')
+  expect_type('snap:src_floor', keys[5], 'zset')
+  expect_type('snap:cuts', keys[6], 'zset')
+  maintenance_fence(mv, keys[2], epoch, caller_caps)
+  -- Receipts score on last_bv; only batches already pruned from the log go.
+  local ceiling = math.min(meta_count(mv, 'event_log_prune_floor', false),
+    prune_safe_ceiling(mv, keys[5], keys[6]))
+  local members = {}
+  if ceiling > 0 then
+    members = redis.call('ZRANGEBYSCORE', keys[4], '-inf', '(' .. num(ceiling),
+      'LIMIT', 0, max_receipts)
+  end
+  return nil, function()
+    for _, digest in ipairs(members) do
+      redis.call('HDEL', keys[3], digest)
+      redis.call('ZREM', keys[4], digest)
+    end
+    return { 'ok', #members }
+  end
+end
+
+local function prune_trash_orphans_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local epoch = need_uint(take(c), 'maintenance_epoch')
+  local caller_caps = take_caps(c, need_uint(take(c), 'maintain_capability_count'))
+  local min_age = need_uint(take(c), 'min_age_secs')
+  local count = need_uint(take(c), 'receipt_count')
+  if count > MAX_PRUNE_ORPHANS then
+    bad('receipt_count')
+  end
+  local receipts = {}
+  for i = 1, count do
+    receipts[i] = need_id(take(c), 'orphan receipt')
+  end
+  finish(c)
+  local mv = meta_view(keys[1])
+  expect_type('proto', keys[2], 'hash')
+  expect_type('trash:auth', keys[3], 'hash')
+  maintenance_fence(mv, keys[2], epoch, caller_caps)
+  local cutoff = math.floor(now_ms() / 1000) - min_age
+  local doomed = {}
+  local seen = {}
+  for _, receipt in ipairs(receipts) do
+    local raw = redis.call('HGET', keys[3], receipt)
+    local meta_raw = redis.call('HGET', keys[3], 'm:' .. receipt) or ''
+    local state = string.match(meta_raw, '^([%w_]+):')
+    if raw ~= false and PURGE_STATES[state] and not seen[receipt] then
+      local entry = decode_doc(raw)
+      local deleted = entry and tonumber(entry.deleted_at_unix_secs)
+      if deleted == nil then
+        bad('corrupt retained record')
+      end
+      seen[receipt] = true
+      if deleted <= cutoff then
+        doomed[#doomed + 1] = receipt
+      end
+    end
+  end
+  return nil, function()
+    for _, receipt in ipairs(doomed) do
+      redis.call('HDEL', keys[3], receipt)
+      redis.call('HDEL', keys[3], 'm:' .. receipt)
+    end
+    return { 'ok', #doomed }
+  end
+end
+
+redis.register_function{
+  function_name = 'sfs_seed_trash_authority',
+  callback = guarded(seed_trash_validate),
+}
+redis.register_function{
+  function_name = 'sfs_prune_receipts',
+  callback = guarded(prune_receipts_validate),
+}
+redis.register_function{
+  function_name = 'sfs_prune_trash_orphans',
+  callback = guarded(prune_trash_orphans_validate),
 }

@@ -55,10 +55,10 @@ use studiofs_meta::redis_engine::checkpoint::{
 use studiofs_meta::redis_engine::file_locks::FILE_LOCK_PRUNE_BATCH;
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::{
-    FN_ACTIVATE_VOLUME, FN_PUBLISH_EVENT_BATCH, FN_STAGE_VOLUME_INIT, LuaS3UpdateReply,
-    LuaS3UpdateRequest, decode_activate_volume_reply, decode_publish_reply,
-    decode_release_volume_identity_reply, decode_update_s3_reply, release_volume_identity_cmd,
-    update_s3_settings_cmd,
+    FN_ACTIVATE_VOLUME, FN_PUBLISH_EVENT_BATCH, FN_STAGE_VOLUME_INIT, LuaRetainedUpsert,
+    LuaS3UpdateReply, LuaS3UpdateRequest, decode_activate_volume_reply, decode_publish_reply,
+    decode_release_volume_identity_reply, decode_seed_trash_reply, decode_update_s3_reply,
+    release_volume_identity_cmd, seed_trash_authority_cmd, update_s3_settings_cmd,
 };
 use studiofs_meta::redis_engine::maintenance_probe::{
     RedisMaintenanceActivity, require_no_maintenance,
@@ -66,6 +66,10 @@ use studiofs_meta::redis_engine::maintenance_probe::{
 use studiofs_meta::redis_engine::publish::publication_request_fingerprint;
 use studiofs_meta::redis_engine::reconcile::UnknownOutcomeResolution;
 use studiofs_meta::redis_engine::settings::read_active_crypto_key;
+use studiofs_meta::redis_engine::retained::{
+    MIN_TRASH_ORPHAN_AGE_SECS, finalized_orphan_candidates, prune_retained_receipts,
+    prune_trash_orphans,
+};
 use studiofs_meta::redis_engine::transport::{RedisCommandTransport, RedisTransportFuture};
 use studiofs_meta::redis_engine::wire_bytes::{
     BatchIndexEntry, MAX_CLIENT_ID_BYTES, MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES,
@@ -6479,4 +6483,331 @@ async fn pubsub_dropping_subscription_leaves_no_pubsub_client() {
         }
     })
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1047 WU2: retained trash seed, receipt and orphan pruners
+// ---------------------------------------------------------------------------
+
+/// Deletion time of records old enough to pass the orphan age floor.
+const OLD_DELETE_SECS: u64 = 1_700_000_000;
+
+fn authority_entry(
+    receipt: u64,
+    state: RetainedEntryState,
+    revision: u64,
+    deleted_at_unix_secs: u64,
+) -> RetainedEntry {
+    RetainedEntry {
+        version: 1,
+        revision,
+        receipt,
+        inode: receipt + 1_000,
+        original_parent: 1,
+        original_name: format!("file-{receipt}.txt").into_bytes(),
+        deleted_at_unix_secs,
+        state,
+    }
+}
+
+fn purge_user_state() -> RetainedEntryState {
+    RetainedEntryState::PurgeRequested {
+        reason: RetainedPurgeReason::User,
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock is after the epoch")
+        .as_secs()
+}
+
+/// Seeds records through the `sfs_seed_trash_authority` builder; returns the
+/// count written, or the refusal text.
+async fn seed_authority(
+    pool: &RedisPool,
+    keys: &VolumeKeys,
+    entries: &[RetainedEntry],
+) -> Result<u64, String> {
+    let upserts: Vec<LuaRetainedUpsert> = entries
+        .iter()
+        .map(|entry| LuaRetainedUpsert::from_entry(entry).expect("entry encodes"))
+        .collect();
+    let cmd = seed_trash_authority_cmd(keys.seed_trash_authority_keys(), &upserts);
+    let reply: Value = pool
+        .query(&cmd, &CancellationToken::new())
+        .await
+        .map_err(|error| error.to_string())?;
+    decode_seed_trash_reply(reply).map_err(|error| format!("{error:?}"))
+}
+
+async fn hlen(pool: &RedisPool, key: &str) -> i64 {
+    let mut cmd = redis::cmd("HLEN");
+    cmd.arg(key);
+    query(pool, &cmd).await
+}
+
+async fn zcard(pool: &RedisPool, key: &str) -> i64 {
+    let mut cmd = redis::cmd("ZCARD");
+    cmd.arg(key);
+    query(pool, &cmd).await
+}
+
+async fn listed(adapter: &RedisEventLogAdapter) -> Vec<RetainedEntry> {
+    adapter
+        .list_retained_authority(VOLUME_ID, &ctx())
+        .await
+        .expect("retained authority lists")
+}
+
+async fn retained_authority_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let adapter = vol.adapter();
+    let pool = vol.pool.as_ref();
+    let keys = &vol.keys;
+    let retained = authority_entry(101, RetainedEntryState::Retained, 0, OLD_DELETE_SECS);
+    let old_purge = authority_entry(102, purge_user_state(), 1, OLD_DELETE_SECS);
+    let young_purge = authority_entry(103, purge_user_state(), 1, unix_now_secs());
+    let seeded = [retained.clone(), old_purge.clone(), young_purge.clone()];
+
+    // Seed admits every record; a rerun is idempotent and writes nothing.
+    assert_eq!(seed_authority(pool, keys, &seeded).await, Ok(3));
+    assert_eq!(
+        seed_authority(pool, keys, &seeded).await,
+        Ok(0),
+        "rerun writes nothing"
+    );
+    assert_eq!(listed(&adapter).await, seeded.to_vec());
+
+    // A different record for an existing receipt refuses the whole call.
+    let conflicting = authority_entry(
+        101,
+        RetainedEntryState::Restored {
+            parent: 1,
+            name: b"restored.txt".to_vec(),
+        },
+        1,
+        OLD_DELETE_SECS,
+    );
+    assert!(
+        seed_authority(pool, keys, &[conflicting]).await.is_err(),
+        "a conflicting transition must be refused"
+    );
+    assert_eq!(
+        listed(&adapter).await,
+        seeded.to_vec(),
+        "refusal wrote nothing"
+    );
+    assert_eq!(
+        hlen(pool, &keys.trash_auth).await,
+        6,
+        "three records plus three m: fields"
+    );
+
+    // Orphan prune: a stale maintenance epoch refuses with zero writes.
+    let candidates = finalized_orphan_candidates(&listed(&adapter).await);
+    assert_eq!(
+        candidates,
+        vec![102, 103],
+        "purges are candidates, retained is not"
+    );
+    assert!(
+        prune_trash_orphans(
+            pool,
+            keys,
+            1,
+            &[],
+            MIN_TRASH_ORPHAN_AGE_SECS,
+            &candidates,
+            &ctx()
+        )
+        .await
+        .is_err(),
+        "stale maintenance epoch must refuse"
+    );
+    assert_eq!(
+        hlen(pool, &keys.trash_auth).await,
+        6,
+        "fence refusal wrote nothing"
+    );
+
+    // The capability fence applies too: a missing maintain capability refuses.
+    hset(
+        pool,
+        &keys.proto,
+        &[("requirements_json", r#"{"maintain":["janitor"]}"#)],
+    )
+    .await;
+    assert!(
+        prune_trash_orphans(
+            pool,
+            keys,
+            0,
+            &[],
+            MIN_TRASH_ORPHAN_AGE_SECS,
+            &candidates,
+            &ctx()
+        )
+        .await
+        .is_err(),
+        "missing maintain capability must refuse"
+    );
+    let janitor = vec!["janitor".to_owned()];
+
+    // Only the finalized purge past the age floor is removed; a rerun removes nothing.
+    assert_eq!(
+        prune_trash_orphans(
+            pool,
+            keys,
+            0,
+            &janitor,
+            MIN_TRASH_ORPHAN_AGE_SECS,
+            &candidates,
+            &ctx()
+        )
+        .await
+        .expect("orphan prune succeeds"),
+        1,
+        "only the old purge is past the age floor"
+    );
+    assert_eq!(
+        listed(&adapter).await,
+        vec![retained.clone(), young_purge.clone()]
+    );
+    assert_eq!(
+        prune_trash_orphans(
+            pool,
+            keys,
+            0,
+            &janitor,
+            MIN_TRASH_ORPHAN_AGE_SECS,
+            &candidates,
+            &ctx()
+        )
+        .await
+        .expect("rerun succeeds"),
+        0,
+        "rerun removes nothing"
+    );
+    assert_eq!(
+        prune_trash_orphans(
+            pool,
+            keys,
+            0,
+            &janitor,
+            MIN_TRASH_ORPHAN_AGE_SECS,
+            &[101],
+            &ctx()
+        )
+        .await
+        .expect("retained receipt is named"),
+        0,
+        "a retained receipt is never pruned"
+    );
+    assert_eq!(listed(&adapter).await, vec![retained, young_purge]);
+}
+
+async fn retained_receipt_prune_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let pool = vol.pool.as_ref();
+    let keys = &vol.keys;
+    // Published baseline at 10 and an event log floor of 5: receipts whose last
+    // batch is below 5 are eligible; receipt 7 is not.
+    hset(
+        pool,
+        &keys.meta,
+        &[
+            ("checkpoint_version", "10"),
+            ("checkpoint_publication_state", "published"),
+            ("event_log_prune_floor", "5"),
+        ],
+    )
+    .await;
+    hset(
+        pool,
+        &keys.proto,
+        &[("requirements_json", r#"{"maintain":["janitor"]}"#)],
+    )
+    .await;
+    for (digest, last_batch) in [
+        ("digest-1", 1),
+        ("digest-2", 2),
+        ("digest-3", 3),
+        ("digest-7", 7),
+    ] {
+        hset(pool, &keys.receipts, &[(digest, "1:1:1")]).await;
+        let mut zadd = redis::cmd("ZADD");
+        zadd.arg(&keys.receipts_ver).arg(last_batch).arg(digest);
+        let _: i64 = query(pool, &zadd).await;
+    }
+    let janitor = vec!["janitor".to_owned()];
+
+    assert!(
+        prune_retained_receipts(pool, keys, 0, &[], 256, &ctx())
+            .await
+            .is_err(),
+        "missing maintain capability must refuse"
+    );
+    assert!(
+        prune_retained_receipts(pool, keys, 1, &janitor, 256, &ctx())
+            .await
+            .is_err(),
+        "stale maintenance epoch must refuse"
+    );
+    assert_eq!(
+        hlen(pool, &keys.receipts).await,
+        4,
+        "refusals wrote nothing"
+    );
+
+    assert_eq!(
+        prune_retained_receipts(pool, keys, 0, &janitor, 2, &ctx())
+            .await
+            .expect("first bounded batch"),
+        2,
+        "the batch size bounds one call"
+    );
+    assert_eq!(
+        prune_retained_receipts(pool, keys, 0, &janitor, 2, &ctx())
+            .await
+            .expect("second batch"),
+        1,
+        "only receipt 3 remains below the floor"
+    );
+    assert_eq!(
+        prune_retained_receipts(pool, keys, 0, &janitor, 2, &ctx())
+            .await
+            .expect("rerun"),
+        0,
+        "rerun removes nothing"
+    );
+    assert_eq!(hlen(pool, &keys.receipts).await, 1, "receipt 7 survives");
+    assert_eq!(
+        zcard(pool, &keys.receipts_ver).await,
+        1,
+        "the index matches the hash"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn retained_authority_seed_and_orphan_prune_are_fenced_and_idempotent() {
+    let Some(server) = DisposableRedisServer::start(
+        "retained_authority_seed_and_orphan_prune_are_fenced_and_idempotent",
+    ) else {
+        return;
+    };
+    run_live(server.url(), retained_authority_scenario).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn retained_receipt_prune_respects_floor_batch_and_fence() {
+    let Some(server) =
+        DisposableRedisServer::start("retained_receipt_prune_respects_floor_batch_and_fence")
+    else {
+        return;
+    };
+    run_live(server.url(), retained_receipt_prune_scenario).await;
 }

@@ -472,7 +472,36 @@ impl VolumeKeys {
         ]
     }
 
-    /// `KEYS` for pruning the event log below the checkpoint floor.
+    /// `KEYS` for `sfs_seed_trash_authority` (SFS-1047 WU2).
+    #[must_use]
+    pub fn seed_trash_authority_keys(&self) -> [&str; 2] {
+        [self.meta.as_str(), self.trash_auth.as_str()]
+    }
+
+    /// `KEYS` for `sfs_prune_receipts` (SFS-1047 WU2).
+    #[must_use]
+    pub fn prune_receipts_keys(&self) -> [&str; 6] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.receipts.as_str(),
+            self.receipts_ver.as_str(),
+            self.snap_src_floor.as_str(),
+            self.snap_cuts.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_prune_trash_orphans` (SFS-1047 WU2).
+    #[must_use]
+    pub fn prune_trash_orphans_keys(&self) -> [&str; 3] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.trash_auth.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_prune_event_log`.
     #[must_use]
     pub fn prune_event_log_keys(&self) -> [&str; 7] {
         [
