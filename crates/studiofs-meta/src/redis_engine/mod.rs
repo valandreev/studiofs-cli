@@ -55,6 +55,8 @@ pub mod snapshots;
 pub mod transport;
 /// Upload-fragment ledger and fenced payload deletion claims on `gc:uploads` (SFS-1047 WU3).
 pub mod upload_ledger;
+/// Redis `SharedVolumeAdminBackend` for the `quota`, `trash-days`, `compression` and `umeta` CLI commands (SFS-1048).
+pub mod volume_admin;
 /// Exact RESP2/RESP3 wire-size arithmetic and protocol size ceilings.
 pub mod wire_bytes;
 

@@ -362,7 +362,7 @@ pub async fn compare_and_set_volume_settings(
 }
 
 /// Reads the raw `format_info` JSON bytes from Redis, returning `NotFound` if absent.
-async fn read_raw_format_info(
+pub(crate) async fn read_raw_format_info(
     transport: &dyn RedisCommandTransport,
     keys: &VolumeKeys,
     ctx: &RemoteCallContext,

@@ -194,26 +194,60 @@ pub fn open_remote_snapshot_backend(
 pub async fn open_shared_volume_admin_backend(
     format_info: &schema::FormatInfo,
 ) -> MetaResult<Box<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
-    if format_info.metadata.backend != schema::MetadataBackend::Postgres {
-        return Err(MetaError::Storage(
+    match format_info.metadata.backend {
+        schema::MetadataBackend::RedbLocal => Err(MetaError::Storage(
             "volume settings require a PostgreSQL-backed volume".to_owned(),
-        ));
+        )),
+        schema::MetadataBackend::Postgres => {
+            #[cfg(feature = "postgres")]
+            {
+                let pg = format_info.metadata.postgres.as_ref().ok_or_else(|| {
+                    MetaError::Storage("This volume has no PostgreSQL authority binding".to_owned())
+                })?;
+                open_shared_volume_admin_backend_by_dsn(&pg.url).await
+            }
+            #[cfg(not(feature = "postgres"))]
+            Err(MetaError::PostgresSupportDisabled)
+        }
+        schema::MetadataBackend::RedisCompatible => {
+            #[cfg(feature = "redis")]
+            {
+                let binding = redis_engine::binding::volume_binding(format_info)?;
+                Ok(Box::new(
+                    redis_engine::volume_admin::RedisVolumeAdminBackend::connect(
+                        &binding.url,
+                        &binding.key_prefix,
+                    )
+                    .await?,
+                ))
+            }
+            #[cfg(not(feature = "redis"))]
+            Err(MetaError::RedisSupportDisabled)
+        }
     }
-    #[cfg(feature = "postgres")]
-    {
-        let pg = format_info.metadata.postgres.as_ref().ok_or_else(|| {
-            MetaError::Storage("This volume has no PostgreSQL authority binding".to_owned())
-        })?;
-        open_shared_volume_admin_backend_by_dsn(&pg.url).await
-    }
-    #[cfg(not(feature = "postgres"))]
-    Err(MetaError::PostgresSupportDisabled)
 }
 
 /// Connects a shared volume admin session using a resolved metadata DSN.
+///
+/// `redis://` and `rediss://` select the Redis backend under the default key
+/// prefix; any other DSN is a PostgreSQL metadata DSN.
 pub async fn open_shared_volume_admin_backend_by_dsn(
     metadata_dsn: &str,
 ) -> MetaResult<Box<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
+    if metadata_dsn.starts_with("redis://") || metadata_dsn.starts_with("rediss://") {
+        #[cfg(feature = "redis")]
+        {
+            return Ok(Box::new(
+                redis_engine::volume_admin::RedisVolumeAdminBackend::connect(
+                    metadata_dsn,
+                    redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX,
+                )
+                .await?,
+            ));
+        }
+        #[cfg(not(feature = "redis"))]
+        return Err(MetaError::RedisSupportDisabled);
+    }
     #[cfg(feature = "postgres")]
     {
         Ok(Box::new(
