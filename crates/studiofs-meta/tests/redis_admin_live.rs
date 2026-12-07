@@ -20,7 +20,7 @@ use studiofs_meta::redb_engine::RedbMetaEngine;
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::reserve_volume_identity_cmd;
 use studiofs_meta::redis_engine::metadata_admin::RedisMetadataAdminBackend;
-use studiofs_meta::shared_metadata::admin::SharedMetadataAdminBackend;
+use studiofs_meta::shared_metadata::admin::{SharedMetadataAdminBackend, check_init_name};
 use studiofs_meta::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
 use studiofs_meta::trash::CompressionPolicy;
 use studiofs_meta::{
@@ -239,22 +239,23 @@ async fn run_interrupted_init_flow(url: &str, prefix: &str) -> TestResult {
         young.is_err_and(|error| error.to_string().contains("started recently")),
         "reclaim did not protect a recent initialization",
     )?;
+    let volume_pattern = keys.meta.replace(":meta", ":*");
+    check(
+        count_keys(url, &volume_pattern).await? > 0,
+        "the volume key pattern matches nothing before reclaim",
+    )?;
     backdate(url, &keys.settings, "updated_at_ms").await?;
+    // The same call `studiofs init` makes before its name check.
+    let name_check = check_init_name(&mut retry, &name).await?;
     check(
-        retry.reclaim_abandoned_init(&name).await?,
-        "reclaim did not remove the unfinished registration",
+        name_check.reclaimed && !name_check.exists,
+        "the init name check did not free the unfinished registration",
     )?;
+    // Nothing of the volume survives: static keys, crypto:keys, and blobs.
     check(
-        !retry.volume_name_exists(&name).await?,
-        "the name is still registered after reclaim",
+        count_keys(url, &volume_pattern).await? == 0,
+        "reclaim left keys of the volume behind",
     )?;
-    let leftover: i64 = redis::cmd("EXISTS")
-        .arg(&keys.meta)
-        .arg(&keys.format_info)
-        .arg(&keys.settings)
-        .query_async(&mut conn)
-        .await?;
-    check(leftover == 0, "reclaim left volume keys behind")?;
 
     // The freed name is usable again by a fresh init.
     let encryption = EncryptionConfig::new([0x3d; ENCRYPTION_KEY_LENGTH]);
@@ -270,6 +271,32 @@ async fn run_interrupted_init_flow(url: &str, prefix: &str) -> TestResult {
     check(again != volume_id, "a reclaimed volume ID was reused")?;
     Box::new(retry).close().await?;
     Ok(())
+}
+
+/// Counts the keys matching a SCAN `pattern`.
+async fn count_keys(url: &str, pattern: &str) -> TestResult<usize> {
+    let client = redis::Client::open(url).map_err(|_| "invalid test Redis URL")?;
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|_| "cannot connect to the test Redis server")?;
+    let mut cursor: u64 = 0;
+    let mut found = 0;
+    loop {
+        let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(pattern)
+            .arg("COUNT")
+            .arg(500)
+            .query_async(&mut conn)
+            .await?;
+        found += keys.len();
+        if next == 0 {
+            return Ok(found);
+        }
+        cursor = next;
+    }
 }
 
 /// Moves a server-time field ten minutes back, past the reclaim grace period.

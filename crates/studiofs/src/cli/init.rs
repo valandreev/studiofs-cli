@@ -275,17 +275,16 @@ fn volume_name_exists(rt: &tokio::runtime::Runtime, dsn: &str, name: &str) -> an
         let mut admin = studiofs_meta::open_shared_metadata_admin(dsn).await?;
         // An interrupted earlier `init` of this name may have left an unfinished
         // registration; the backend removes it only when it is safe to.
-        let result = match admin.reclaim_abandoned_init(name).await {
-            Ok(reclaimed) => {
-                if reclaimed {
-                    println!("✓ Removed an unfinished registration of '{name}' left by an interrupted init.");
-                }
-                admin.volume_name_exists(name).await
-            }
-            Err(error) => Err(error),
-        };
+        let result =
+            studiofs_meta::shared_metadata::admin::check_init_name(admin.as_mut(), name).await;
         admin.abort().await;
-        result.map_err(super::utils::shared_admin_error)
+        let check = result.map_err(super::utils::shared_admin_error)?;
+        if check.reclaimed {
+            println!(
+                "✓ Removed an unfinished registration of '{name}' left by an interrupted init."
+            );
+        }
+        Ok(check.exists)
     })
 }
 

@@ -461,7 +461,7 @@ async fn delete_volume(adapter: &RedisEventLogAdapter, volume_id: i64) -> MetaRe
     let registry_present = owner.is_some() || name_id.is_some() || uuid_id.is_some();
     // The release script re-checks owner, name, and UUID atomically; this call only
     // selects the owner it must present.
-    let release_owner = owner.filter(|_| {
+    let mut release_owner = owner.filter(|_| {
         name_id.as_deref() == Some(id_text.as_str()) && uuid_id.as_deref() == Some(id_text.as_str())
     });
     if names_elsewhere || (registry_present && release_owner.is_none()) {
@@ -470,11 +470,36 @@ async fn delete_volume(adapter: &RedisEventLogAdapter, volume_id: i64) -> MetaRe
         )));
     }
 
-    // Without `meta` no studiofs_meta_v1 writer can act on the volume, so only a
-    // volume that still has it needs the fence.
+    // Without `meta` no studiofs_meta_v1 writer can act on the volume, except a
+    // staged init: its token can still activate it. Recovery aborts that token
+    // atomically (then nothing can activate) or reports the activation that won,
+    // which the fence below then covers.
     let mut exists = redis::cmd("EXISTS");
     exists.arg(&keys.meta);
-    if query_typed::<i64>(transport, &exists, OP_DELETE, &ctx).await? != 0 {
+    let mut active = query_typed::<i64>(transport, &exists, OP_DELETE, &ctx).await? != 0;
+    if !active
+        && hget_text(adapter, &keys.settings, "init_token", OP_DELETE, &ctx)
+            .await?
+            .is_some()
+    {
+        match recover_volume_init(
+            transport,
+            adapter.prefix(),
+            volume_id,
+            &format.name,
+            &format.uuid,
+            &ctx,
+        )
+        .await?
+        {
+            VolumeInitRecovery::Active(_) => active = true,
+            // Recovery released the reservation it found, if any.
+            VolumeInitRecovery::RolledBack | VolumeInitRecovery::NotReserved => {
+                release_owner = None;
+            }
+        }
+    }
+    if active {
         let fence = begin_destroy_cmd(
             [
                 keys.meta.as_str(),
@@ -1599,6 +1624,53 @@ mod tests {
             format!("UNLINK {} {}", keys.meta, keys.format_info)
         );
         assert!(!commands.iter().any(|line| line.contains("{v:2}")));
+    }
+
+    #[tokio::test]
+    async fn delete_volume_aborts_a_staged_init_before_unlinking() {
+        let format_bytes = serde_json::to_vec(&sample_format(1, "sk-delete-secret")).expect("json");
+        // No meta yet, but a staged init token that could still activate.
+        let (mut backend, scripted) = scripted_backend_with_writes(
+            vec![
+                Value::BulkString(format_bytes),
+                bulk("tok"), // HGET vol:init_owner 1
+                bulk("1"),   // HGET vol:names
+                bulk("1"),   // HGET vol:uuids
+                Value::Int(0),
+                bulk("tok"), // HGET settings init_token
+                bulk("tok"), // recover: HGET vol:init_owner 1
+                bulk("tok"), // recover: HGET settings init_token
+                Value::Nil,
+                Value::Nil,
+                Value::Nil,
+                Value::Nil,
+            ],
+            vec![
+                Value::Array(vec![bulk("aborted")]), // atomic abort of the staged token
+                Value::Array(vec![bulk("ok")]),      // recovery releases the reservation
+                Value::Int(1),                       // static UNLINK
+                Value::Int(1),                       // final UNLINK
+            ],
+        );
+
+        SharedMetadataAdminBackend::delete_volume(&mut backend, 1)
+            .await
+            .expect("delete");
+
+        let commands = scripted.commands.lock().unwrap().clone();
+        let count = |needle: &str| commands.iter().filter(|line| line.contains(needle)).count();
+        assert_eq!(count("sfs_abort_volume_init"), 1, "{commands:?}");
+        assert_eq!(count("sfs_release_volume_identity"), 1, "{commands:?}");
+        assert_eq!(count("sfs_begin_destroy"), 0, "{commands:?}");
+        let abort = commands
+            .iter()
+            .position(|line| line.contains("sfs_abort_volume_init"))
+            .expect("abort");
+        let first_unlink = commands
+            .iter()
+            .position(|line| line.starts_with("UNLINK "))
+            .expect("unlink");
+        assert!(abort < first_unlink, "{commands:?}");
     }
 
     #[tokio::test]
