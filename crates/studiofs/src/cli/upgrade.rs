@@ -389,6 +389,15 @@ pub(super) fn shared_binding<'a>(
     let no_binding = "This volume has no PostgreSQL authority binding";
     let url = format.metadata.shared_metadata_url().context(no_binding)?;
     let volume_id = format.metadata.shared_volume_id().context(no_binding)?;
+    // ponytail: the URL-only admin entry opens Redis under the default prefix;
+    // add a binding-aware open when init/discover can write another prefix.
+    if let Some(redis) = &format.metadata.redis
+        && redis.key_prefix != studiofs_meta::redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX
+    {
+        bail!(
+            "This Redis volume uses a non-default key prefix, which this command does not support yet; metadata was not changed."
+        );
+    }
     Ok(SharedBinding { url, volume_id })
 }
 
