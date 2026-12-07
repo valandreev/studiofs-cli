@@ -140,7 +140,9 @@ impl RedisEventLogAdapter {
             transport,
             subscriber_pool: None,
             prefix,
-            profile: SharedBackendProfile::redis_v1(),
+            // Pub/Sub needs a concrete pool; only `from_pool` advertises it.
+            profile: SharedBackendProfile::redis_v1()
+                .without(SharedBackendPrimitive::ChangeNotification),
             diagnostics: Arc::new(RedisDiagnosticsRecorder::default()),
             max_reconcile_attempts: DEFAULT_MAX_RECONCILE_ATTEMPTS,
             volume_slots: Mutex::new(BTreeMap::new()),
@@ -152,6 +154,7 @@ impl RedisEventLogAdapter {
     pub fn from_pool(pool: Arc<RedisPool>, prefix: RedisKeyPrefix) -> Self {
         Self {
             subscriber_pool: Some(Arc::clone(&pool)),
+            profile: SharedBackendProfile::redis_v1(),
             ..Self::new(pool, prefix)
         }
     }
@@ -563,7 +566,7 @@ impl SharedEventLogPort for RedisEventLogAdapter {
             // check and BEFORE recording `pending_unknown`, so neither local
             // validation nor deadline expiry during projection can ever wedge the
             // slot before any RPC is issued.
-            let lua = build_lua_publish_request(&keys, request, identity)?;
+            let lua = build_lua_publish_request(request, identity)?;
             let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
             ctx.check("publish_event_batch")?;
             {
@@ -817,6 +820,8 @@ mod tests {
             Result<(Value, DurableWriteOutcome), RedisTransportError>,
         ),
         Reprove(RedisAdmission),
+        /// The next call must be the post-WAITAOF change hint on `ch:meta` (volume 1).
+        Hint(&'static str),
     }
 
     struct Scripted {
@@ -867,6 +872,10 @@ mod tests {
                     Step::Query(expected, reply) => {
                         assert_eq!(args[0], expected);
                         reply
+                    }
+                    Step::Hint(payload) => {
+                        assert_eq!(args, ["PUBLISH", "sfs:v1:{v:1}:ch:meta", payload]);
+                        Ok(Value::Int(1))
                     }
                     _ => panic!("expected non-query step, got {args:?}"),
                 }
@@ -1046,7 +1055,9 @@ mod tests {
             ),
             Step::Query("HGETALL", Ok(head_meta(1))),
             Step::Query("HGETALL", Ok(Value::Array(Vec::new()))),
+            Step::Hint(r#"{"v":1}"#),
             Step::Fcall(FN_PUBLISH_EVENT_BATCH, Ok((publish_ok(2), durable()))),
+            Step::Hint(r#"{"v":2}"#),
         ]);
         let adapter = RedisEventLogAdapter::new(
             Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
@@ -1142,6 +1153,7 @@ mod tests {
                     durable(),
                 )),
             ),
+            Step::Hint(r#"{"v":1}"#),
         ]);
         let adapter = RedisEventLogAdapter::new(
             Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
@@ -1174,6 +1186,7 @@ mod tests {
                 )),
             ),
             Step::Fcall(FN_PUBLISH_EVENT_BATCH, Ok((publish_ok(1), durable()))),
+            Step::Hint(r#"{"v":1}"#),
         ]);
         let adapter = RedisEventLogAdapter::new(
             Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
@@ -1201,6 +1214,7 @@ mod tests {
             Step::Reprove(RedisAdmission::ReadWrite),
             Step::Query("HGET", Ok(bulk("0:0:0:0"))),
             Step::Fcall(FN_PUBLISH_EVENT_BATCH, Ok((publish_ok(1), durable()))),
+            Step::Hint(r#"{"v":1}"#),
         ]);
         let adapter = RedisEventLogAdapter::new(
             Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
@@ -1265,6 +1279,7 @@ mod tests {
             ),
             Step::Query("HGETALL", Ok(head_meta(1))),
             Step::Query("HGETALL", Ok(Value::Array(Vec::new()))),
+            Step::Hint(r#"{"v":1}"#),
         ]);
         let adapter = RedisEventLogAdapter::new(
             Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
@@ -1340,10 +1355,10 @@ mod tests {
         let mut invalid_req = sample_request(101);
         invalid_req.batches.clear();
 
-        let transport = Scripted::new(vec![Step::Fcall(
-            FN_PUBLISH_EVENT_BATCH,
-            Ok((publish_ok(1), durable())),
-        )]);
+        let transport = Scripted::new(vec![
+            Step::Fcall(FN_PUBLISH_EVENT_BATCH, Ok((publish_ok(1), durable()))),
+            Step::Hint(r#"{"v":1}"#),
+        ]);
         let adapter = RedisEventLogAdapter::new(
             Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
             RedisKeyPrefix::default_v1(),
@@ -1402,10 +1417,10 @@ mod tests {
     async fn expired_deadline_before_send_does_not_wedge_pending_unknown() {
         let req_a = sample_request(101);
         let req_b = sample_request(202);
-        let transport = Scripted::new(vec![Step::Fcall(
-            FN_PUBLISH_EVENT_BATCH,
-            Ok((publish_ok(1), durable())),
-        )]);
+        let transport = Scripted::new(vec![
+            Step::Fcall(FN_PUBLISH_EVENT_BATCH, Ok((publish_ok(1), durable()))),
+            Step::Hint(r#"{"v":1}"#),
+        ]);
         let adapter = RedisEventLogAdapter::new(
             Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
             RedisKeyPrefix::default_v1(),

@@ -36,6 +36,7 @@ use super::lua_library::{
     LuaSettingsEvent, cas_volume_settings_cmd, decode_cas_settings_reply, decode_update_s3_reply,
     update_s3_settings_cmd,
 };
+use super::notifications::{metadata_hint_payload, publish_hint};
 use super::transport::{RedisCommandTransport, map_transport_error, query_typed};
 
 const OP_READ_SETTINGS: &str = "read_volume_settings";
@@ -330,12 +331,19 @@ pub async fn compare_and_set_volume_settings(
             fence: request.fence.clone(),
             expected_revision: request.expected_revision,
             change,
-            ch_meta_channel: keys.ch_meta.clone(),
         },
     );
     let reply = execute_fcall(transport, &cmd, OP_CAS, ctx).await?;
     match decode_cas_settings_reply(reply)? {
         LuaSettingsCasReply::Applied { batch_version, .. } => {
+            // Durable (execute_fcall waited on WAITAOF); the hint is best effort.
+            publish_hint(
+                transport,
+                &keys.ch_meta,
+                metadata_hint_payload(batch_version),
+                ctx,
+            )
+            .await;
             Ok(VolumeSettingsCasOutcome::Applied {
                 settings,
                 batch_version,
@@ -456,7 +464,6 @@ pub async fn update_shared_s3_settings(
                 expected_format_info: stored_format_info.clone(),
                 next_format_info,
                 settings: lua_settings,
-                ch_meta_channel: keys.ch_meta.clone(),
             },
         );
         let reply = execute_fcall(transport, &cmd, OP_S3, ctx).await?;
@@ -467,6 +474,15 @@ pub async fn update_shared_s3_settings(
                         OP_S3,
                         "settings event state disagrees with request",
                     ));
+                }
+                if let Some(version) = batch_version {
+                    publish_hint(
+                        transport,
+                        &keys.ch_meta,
+                        metadata_hint_payload(version),
+                        ctx,
+                    )
+                    .await;
                 }
                 return Ok(updated);
             }
@@ -899,6 +915,7 @@ mod tests {
             settings_reply(&current),
             Value::Array(Vec::new()),
             Value::Array(vec![bulk("ok"), Value::Int(5), Value::Int(0)]),
+            Value::Int(1),
         ]);
         let next = VolumeSettings {
             revision: 1,
@@ -935,6 +952,7 @@ mod tests {
             settings_reply(&current),
             Value::Array(Vec::new()),
             Value::Array(vec![bulk("ok"), Value::Int(42), Value::Int(0)]),
+            Value::Int(1),
         ]);
         let next = VolumeSettings {
             revision: 1,
@@ -968,6 +986,9 @@ mod tests {
         // FCALL, name, numkeys, 6 keys, 6 fence args, then expected revision and the event.
         let event_type = &fcall[3 + 6 + 6 + 3];
         assert_eq!(event_type, "19", "default settings encode as tag 19");
+        // The hint goes out after the durable CAS, carrying the committed version.
+        let hint = transport.commands().last().cloned().expect("hint");
+        assert_eq!(hint, ["PUBLISH", "sfs:v1:{v:7}:ch:meta", r#"{"v":42}"#]);
     }
 
     #[tokio::test]
@@ -1040,6 +1061,7 @@ mod tests {
             settings_reply(&current),
             Value::Array(Vec::new()),
             s3_ok(9, 1),
+            Value::Int(1),
         ]);
         let request = SharedS3SettingsUpdateRequest {
             volume_id: 7,
@@ -1062,6 +1084,8 @@ mod tests {
             .expect("s3 FCALL");
         assert_eq!(fcall[3 + 7 + 6 + 3], "1", "has_settings_update");
         assert_eq!(fcall[3 + 7 + 6 + 4], "0", "expected_settings_revision");
+        let hint = transport.commands().last().cloned().expect("hint");
+        assert_eq!(hint, ["PUBLISH", "sfs:v1:{v:7}:ch:meta", r#"{"v":9}"#]);
     }
 
     #[tokio::test]
@@ -1084,6 +1108,7 @@ mod tests {
             Value::Array(Vec::new()),
             conflict,
             s3_ok(10, 2),
+            Value::Int(1),
         ]);
         let request = SharedS3SettingsUpdateRequest {
             volume_id: 7,

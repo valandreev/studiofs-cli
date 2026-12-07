@@ -25,6 +25,7 @@ use crate::shared_metadata::types::{
 use super::diagnostics::{RedisDiagnosticsRecorder, RedisPublishMetrics};
 use super::keyspace::VolumeKeys;
 use super::lua_library::publish_event_batch_cmd;
+use super::notifications::{metadata_hint_payload, publish_hint};
 use super::publish::{
     AOF_CONFIRM_TTL, RedisBatchIdentity, RedisPublishOutcome, build_lua_publish_request,
     elapsed_us, ensure_aof_barrier, integrity_error, publish_prepared_event_batch_once,
@@ -180,6 +181,8 @@ pub enum UnknownOutcomeResolution {
         head_state: VolumeHeadState,
         /// `true` when `client:ack[slot]` has reached `identity.slot_seq`.
         slot_seq_acked: bool,
+        /// `true` when the post-commit change hint failed (the commit still stands).
+        notify_failed: bool,
     },
     /// The publication did not commit, so republishing with the same identity is safe.
     NotCommittedSafeToRepublish {
@@ -361,6 +364,14 @@ pub async fn reconcile_unknown_outcome(
         let durable =
             ensure_aof_barrier(transport, keys, session_hint, AOF_CONFIRM_TTL, ctx).await?;
         let head_state = read_head_state(transport, keys, ctx).await?;
+        // Durable (barrier above) and head known: wake peers now, best effort.
+        let notify_failed = !publish_hint(
+            transport,
+            &keys.ch_meta,
+            metadata_hint_payload(head_state.head_version),
+            ctx,
+        )
+        .await;
         diagnostics.record_reconcile_committed();
         return Ok(UnknownOutcomeResolution::CommittedAndDurable {
             first_batch_version,
@@ -369,6 +380,7 @@ pub async fn reconcile_unknown_outcome(
             waitaof_numlocal: durable.numlocal,
             head_state,
             slot_seq_acked: true,
+            notify_failed,
         });
     }
 
@@ -381,6 +393,14 @@ pub async fn reconcile_unknown_outcome(
         let durable =
             ensure_aof_barrier(transport, keys, session_hint, AOF_CONFIRM_TTL, ctx).await?;
         let head_state = read_head_state(transport, keys, ctx).await?;
+        // Durable (barrier above) and head known: wake peers now, best effort.
+        let notify_failed = !publish_hint(
+            transport,
+            &keys.ch_meta,
+            metadata_hint_payload(head_state.head_version),
+            ctx,
+        )
+        .await;
         diagnostics.record_reconcile_committed();
         return Ok(UnknownOutcomeResolution::CommittedAndDurable {
             first_batch_version: record.first_batch_version,
@@ -389,6 +409,7 @@ pub async fn reconcile_unknown_outcome(
             waitaof_numlocal: durable.numlocal,
             head_state,
             slot_seq_acked: false,
+            notify_failed,
         });
     }
 
@@ -461,6 +482,7 @@ pub(super) async fn publish_prepared_event_batch_reconciled(
                 waitaof_numlocal,
                 head_state,
                 slot_seq_acked,
+                notify_failed,
             } => {
                 // This call wrote nothing, so the metrics keep zero work counters.
                 diagnostics.record_publish(RedisPublishMetrics {
@@ -470,7 +492,7 @@ pub(super) async fn publish_prepared_event_batch_reconciled(
                     wire_bytes: 0,
                     duration_us: elapsed_us(started),
                     deduplicated: true,
-                    notify_failed: false,
+                    notify_failed,
                     reconciled: true,
                     waitaof_numlocal,
                     first_batch_version,
@@ -489,7 +511,7 @@ pub(super) async fn publish_prepared_event_batch_reconciled(
                     first_batch_version,
                     batch_count,
                     wire_bytes: 0,
-                    notify_failed: false,
+                    notify_failed,
                     waitaof_numlocal,
                     reconciled: true,
                     slot_seq_acked,
@@ -538,7 +560,7 @@ pub async fn publish_event_batch_reconciled(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<RedisPublishOutcome> {
     ctx.check("publish_event_batch")?;
-    let lua = build_lua_publish_request(keys, request, identity)?;
+    let lua = build_lua_publish_request(request, identity)?;
     let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
     publish_prepared_event_batch_reconciled(
         transport,
@@ -567,8 +589,8 @@ mod tests {
     };
     use super::super::publish::publication_request_fingerprint;
     use super::super::publish::test_support::{
-        ScriptedTransport, Step, array, bulk, durable, empty_hash, meta_hash, publish_ok, refusal,
-        unavailable, unit_ok,
+        ScriptedTransport, Step, TEST_CH_META, array, bulk, durable, empty_hash, hint_published,
+        meta_hash, publish_ok, refusal, unavailable, unit_ok,
     };
     use super::*;
     use crate::events::MetaEvent;
@@ -870,6 +892,7 @@ mod tests {
             fcall(FN_RENEW_SESSION, renew_ok(), 4),
         ];
         steps.extend(head_steps(5));
+        steps.push(hint_published(TEST_CH_META, r#"{"v":5}"#));
         let transport = ScriptedTransport::new(steps);
         let diagnostics = RedisDiagnosticsRecorder::default();
         let resolution = reconcile_unknown_outcome(
@@ -891,11 +914,13 @@ mod tests {
             waitaof_numlocal,
             head_state,
             slot_seq_acked,
+            notify_failed,
         } = resolution
         else {
             panic!("expected a committed resolution");
         };
         assert!(slot_seq_acked);
+        assert!(!notify_failed);
         assert_eq!(
             (first_batch_version, last_batch_version, batch_count),
             (4, 5, 2)
@@ -943,6 +968,7 @@ mod tests {
             fcall(FN_TOUCH_AOF_BARRIER, unit_ok(), 2),
         ];
         steps.extend(head_steps(5));
+        steps.push(hint_published(TEST_CH_META, r#"{"v":5}"#));
         let transport = ScriptedTransport::new(steps);
         let resolution = reconcile_unknown_outcome(
             &transport,
@@ -978,6 +1004,7 @@ mod tests {
             fcall(FN_TOUCH_AOF_BARRIER, unit_ok(), 1),
         ];
         steps.extend(head_steps(8));
+        steps.push(hint_published(TEST_CH_META, r#"{"v":8}"#));
         let transport = ScriptedTransport::new(steps);
         let resolution = reconcile_unknown_outcome(
             &transport,
@@ -1062,6 +1089,7 @@ mod tests {
             fcall(FN_TOUCH_AOF_BARRIER, unit_ok(), 1),
         ];
         steps.extend(head_steps(5));
+        steps.push(hint_published(TEST_CH_META, r#"{"v":5}"#));
         let transport = ScriptedTransport::new(steps);
         let diagnostics = RedisDiagnosticsRecorder::default();
         let resolution = reconcile_unknown_outcome(
@@ -1178,11 +1206,10 @@ mod tests {
 
     #[tokio::test]
     async fn first_attempt_success_skips_reconciliation() {
-        let transport = ScriptedTransport::new(vec![fcall(
-            FN_PUBLISH_EVENT_BATCH,
-            publish_ok(4, 6, 2, 80),
-            1,
-        )]);
+        let transport = ScriptedTransport::new(vec![
+            fcall(FN_PUBLISH_EVENT_BATCH, publish_ok(4, 6, 2, 80), 1),
+            hint_published(TEST_CH_META, r#"{"v":6}"#),
+        ]);
         let diagnostics = RedisDiagnosticsRecorder::default();
         let outcome = publish_event_batch_reconciled(
             &transport,
@@ -1211,6 +1238,7 @@ mod tests {
             Step::Reprove(RedisAdmission::ReadWrite),
             query("HGET", bulk("8:1:3:3")),
             fcall(FN_PUBLISH_EVENT_BATCH, publish_ok(4, 4, 1, 50), 1),
+            hint_published(TEST_CH_META, r#"{"v":4}"#),
         ]);
         let diagnostics = RedisDiagnosticsRecorder::default();
         let outcome = publish_event_batch_reconciled(
@@ -1247,6 +1275,7 @@ mod tests {
             fcall(FN_RENEW_SESSION, renew_ok(), 3),
         ];
         steps.extend(head_steps(5));
+        steps.push(hint_published(TEST_CH_META, r#"{"v":5}"#));
         let transport = ScriptedTransport::new(steps);
         let diagnostics = RedisDiagnosticsRecorder::default();
         let outcome = publish_event_batch_reconciled(
@@ -1444,6 +1473,7 @@ mod tests {
             fcall(FN_TOUCH_AOF_BARRIER, unit_ok(), 5),
         ];
         steps.extend(head_steps(5));
+        steps.push(hint_published(TEST_CH_META, r#"{"v":5}"#));
         let transport = ScriptedTransport::new(steps);
         let resolution = reconcile_unknown_outcome(
             &transport,

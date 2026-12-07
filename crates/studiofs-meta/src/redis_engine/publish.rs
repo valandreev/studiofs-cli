@@ -36,6 +36,7 @@ use super::lua_library::{
     decode_validate_reply, publish_event_batch_cmd, release_client_ack_cmd, renew_session_cmd,
     touch_aof_barrier_cmd, validate_publication_session_cmd,
 };
+use super::notifications::{metadata_hint_payload, publish_hint};
 use super::transport::{RedisCommandTransport, map_transport_error};
 use super::wire_bytes::{
     MAX_CLIENT_ID_BYTES, MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES,
@@ -290,7 +291,6 @@ pub fn publication_request_fingerprint(request: &PublishEventBatchRequest) -> St
 ///   [`MAX_EVENTS_PER_PUBLISHED_BATCH`] events across all batches.
 /// - [`SharedMetadataError::Integrity`] for a retained receipt that does not decode.
 pub fn build_lua_publish_request(
-    keys: &VolumeKeys,
     request: &PublishEventBatchRequest,
     identity: RedisBatchIdentity,
 ) -> SharedMetadataResult<LuaPublishRequest> {
@@ -339,7 +339,6 @@ pub fn build_lua_publish_request(
                 namespace: watermark.namespace,
                 acked_through: watermark.acked_through,
             }),
-        ch_meta_channel: keys.ch_meta.clone(),
         batches,
     })
 }
@@ -428,6 +427,14 @@ pub(super) async fn publish_prepared_event_batch_once(
     } else {
         write
     };
+    // Durable now (WAITAOF or the dedup barrier), so peers may be woken.
+    let notify_failed = !publish_hint(
+        transport,
+        &keys.ch_meta,
+        metadata_hint_payload(reply.head_version),
+        ctx,
+    )
+    .await;
 
     let batch_count = usize::try_from(reply.batch_count).unwrap_or(usize::MAX);
     let wire_bytes = usize::try_from(reply.total_wire_bytes).unwrap_or(0);
@@ -444,7 +451,7 @@ pub(super) async fn publish_prepared_event_batch_once(
         wire_bytes: written_wire,
         duration_us: elapsed_us(started),
         deduplicated: reply.deduplicated,
-        notify_failed: reply.notify_failed,
+        notify_failed,
         reconciled: false,
         waitaof_numlocal: durable.numlocal,
         first_batch_version: reply.first_batch_version,
@@ -465,7 +472,7 @@ pub(super) async fn publish_prepared_event_batch_once(
         first_batch_version: reply.first_batch_version,
         batch_count,
         wire_bytes: written_wire,
-        notify_failed: reply.notify_failed,
+        notify_failed,
         waitaof_numlocal: durable.numlocal,
         reconciled: false,
         slot_seq_acked: reply.slot_seq_acked,
@@ -491,7 +498,7 @@ pub async fn publish_event_batch_once(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<RedisPublishOutcome> {
     ctx.check(OP_PUBLISH)?;
-    let lua = build_lua_publish_request(keys, request, identity)?;
+    let lua = build_lua_publish_request(request, identity)?;
     let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
     publish_prepared_event_batch_once(
         transport,
@@ -586,6 +593,12 @@ pub(super) mod test_support {
             function: &'static str,
             reply: RedisTransportResult<(redis::Value, DurableWriteOutcome)>,
         },
+        /// The next call must be the post-WAITAOF change hint `PUBLISH channel payload`.
+        Publish {
+            channel: &'static str,
+            payload: &'static str,
+            reply: RedisTransportResult<redis::Value>,
+        },
     }
 
     /// Replays `steps` in order and panics on any unexpected or missing call.
@@ -637,6 +650,18 @@ pub(super) mod test_support {
             let reply = match self.pop() {
                 Step::Query { command, reply } => {
                     assert_eq!(command_args(cmd)[0], command, "unexpected query");
+                    reply
+                }
+                Step::Publish {
+                    channel,
+                    payload,
+                    reply,
+                } => {
+                    assert_eq!(
+                        command_args(cmd),
+                        ["PUBLISH", channel, payload],
+                        "unexpected PUBLISH"
+                    );
                     reply
                 }
                 other => panic!("expected a query, got {other:?}"),
@@ -707,6 +732,20 @@ pub(super) mod test_support {
     pub(crate) fn unit_ok() -> redis::Value {
         array(vec![bulk("ok")])
     }
+
+    /// Hint publish that reaches one subscriber.
+    pub(crate) fn hint_published(channel: &'static str, payload: &'static str) -> Step {
+        Step::Publish {
+            channel,
+            payload,
+            reply: Ok(redis::Value::Int(1)),
+        }
+    }
+
+    /// Metadata hint channel of the test volume (`keys()`).
+    pub(crate) const TEST_CH_META: &str = "sfs:v1:{v:7}:ch:meta";
+    /// File-lock hint channel of the test volume (`keys()`).
+    pub(crate) const TEST_CH_LOCK: &str = "sfs:v1:{v:7}:ch:lock";
 
     /// Durable outcome with the given local acknowledgement count.
     pub(crate) fn durable(numlocal: i64) -> DurableWriteOutcome {
@@ -792,8 +831,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::test_support::{
-        ScriptedTransport, Step, array, bulk, durable, publish_dup, publish_ok, refusal,
-        unavailable, unit_ok,
+        ScriptedTransport, Step, TEST_CH_META, array, bulk, durable, hint_published, publish_dup,
+        publish_ok, refusal, unavailable, unit_ok,
     };
     use super::*;
     use crate::redis_engine::keyspace::RedisKeyPrefix;
@@ -908,17 +947,12 @@ mod tests {
 
     #[test]
     fn rejects_empty_request_and_empty_batch() {
-        expect_storage(build_lua_publish_request(
-            &keys(),
-            &request(Vec::new()),
-            identity(),
-        ));
+        expect_storage(build_lua_publish_request(&request(Vec::new()), identity()));
         let empty_batch = EncodedEventBatch {
             events: Vec::new(),
             payload_bytes: 0,
         };
         expect_storage(build_lua_publish_request(
-            &keys(),
             &request(vec![one_event_request().batches.remove(0), empty_batch]),
             identity(),
         ));
@@ -928,7 +962,6 @@ mod tests {
     fn rejects_zero_identity_components() {
         let req = one_event_request();
         expect_storage(build_lua_publish_request(
-            &keys(),
             &req,
             RedisBatchIdentity {
                 client_slot: 0,
@@ -936,7 +969,6 @@ mod tests {
             },
         ));
         expect_storage(build_lua_publish_request(
-            &keys(),
             &req,
             RedisBatchIdentity {
                 client_slot: SLOT,
@@ -950,7 +982,7 @@ mod tests {
         let mut req = one_event_request();
         req.client_id = "c".repeat(MAX_CLIENT_ID_BYTES + 1);
         assert_eq!(
-            build_lua_publish_request(&keys(), &req, identity()),
+            build_lua_publish_request(&req, identity()),
             Err(SharedMetadataError::EventTooLarge {
                 estimated: 129,
                 limit: 128,
@@ -965,7 +997,7 @@ mod tests {
         req.batches
             .push(batch(vec![MetaEvent::RemoveAttr { ino: 61 }]));
         assert_eq!(
-            build_lua_publish_request(&keys(), &req, identity()),
+            build_lua_publish_request(&req, identity()),
             Err(SharedMetadataError::EventTooLarge {
                 estimated: i64::try_from(MAX_PUBLISH_BATCH_BYTES + 1).unwrap(),
                 limit: i64::try_from(MAX_PUBLISH_BATCH_BYTES).unwrap(),
@@ -980,7 +1012,7 @@ mod tests {
             .collect();
         let req = request(vec![batch(events)]);
         assert_eq!(
-            build_lua_publish_request(&keys(), &req, identity()),
+            build_lua_publish_request(&req, identity()),
             Err(SharedMetadataError::EventTooLarge {
                 estimated: 4097,
                 limit: 4096,
@@ -989,19 +1021,18 @@ mod tests {
     }
 
     #[test]
-    fn projects_identity_fence_watermark_and_channel() {
+    fn projects_identity_fence_and_watermark() {
         let mut req = one_event_request();
         req.payload_watermark = Some(PayloadUploadWatermark {
             namespace: 3,
             acked_through: 44,
         });
         req.retained_publication_digest = Some([9; 32]);
-        let lua = build_lua_publish_request(&keys(), &req, identity()).unwrap();
+        let lua = build_lua_publish_request(&req, identity()).unwrap();
         assert_eq!(lua.client_slot, SLOT);
         assert_eq!(lua.slot_seq, SEQ);
         assert_eq!(lua.client_id, "client-slot:2");
         assert_eq!(lua.fence, fence());
-        assert_eq!(lua.ch_meta_channel, keys().ch_meta);
         assert_eq!(lua.retained_publication_digest, Some([9; 32]));
         assert_eq!(
             lua.payload_watermark,
@@ -1033,7 +1064,7 @@ mod tests {
                 name: RETAINED_RECEIPT_XATTR.to_vec(),
             },
         ])]);
-        let lua = build_lua_publish_request(&keys(), &req, identity()).unwrap();
+        let lua = build_lua_publish_request(&req, identity()).unwrap();
         assert_eq!(
             lua.batches[0].trash_ops,
             vec![
@@ -1048,7 +1079,7 @@ mod tests {
     fn undecodable_retained_receipt_is_integrity_error() {
         let req = request(vec![batch(vec![retained_xattr(50, b"not json".to_vec())])]);
         assert!(matches!(
-            build_lua_publish_request(&keys(), &req, identity()),
+            build_lua_publish_request(&req, identity()),
             Err(SharedMetadataError::Integrity { .. })
         ));
     }
@@ -1059,7 +1090,7 @@ mod tests {
         let value = serde_json::to_vec(&retained_entry(51)).unwrap();
         let req = request(vec![batch(vec![retained_xattr(50, value)])]);
         assert!(matches!(
-            build_lua_publish_request(&keys(), &req, identity()),
+            build_lua_publish_request(&req, identity()),
             Err(SharedMetadataError::Integrity { .. })
         ));
     }
@@ -1082,7 +1113,7 @@ mod tests {
                 access_level: AccessLevel::NoAccess,
             },
         ])]);
-        let lua = build_lua_publish_request(&keys(), &req, identity()).unwrap();
+        let lua = build_lua_publish_request(&req, identity()).unwrap();
         assert_eq!(
             lua.batches[0].acl_ops,
             vec![
@@ -1118,7 +1149,7 @@ mod tests {
             },
             MetaEvent::RemoveAttr { ino: 30 },
         ])]);
-        let lua = build_lua_publish_request(&keys(), &req, identity()).unwrap();
+        let lua = build_lua_publish_request(&req, identity()).unwrap();
         assert_eq!(
             lua.batches[0].inode_replacements,
             vec![
@@ -1147,7 +1178,7 @@ mod tests {
                 chunk_slices: chunk(vec![slice(7, PayloadRefState::Published)]),
             }]),
         ]);
-        let lua = build_lua_publish_request(&keys(), &req, identity()).unwrap();
+        let lua = build_lua_publish_request(&req, identity()).unwrap();
         assert_eq!(
             lua.batches[0].inode_replacements[0].object_ids,
             Vec::<u64>::new()
@@ -1239,10 +1270,13 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_publish_reports_outcome_and_metrics() {
-        let transport = ScriptedTransport::new(vec![Step::Fcall {
-            function: FN_PUBLISH_EVENT_BATCH,
-            reply: Ok((publish_ok(5, 6, 2, 300), durable(1))),
-        }]);
+        let transport = ScriptedTransport::new(vec![
+            Step::Fcall {
+                function: FN_PUBLISH_EVENT_BATCH,
+                reply: Ok((publish_ok(5, 6, 2, 300), durable(1))),
+            },
+            hint_published(TEST_CH_META, r#"{"v":6}"#),
+        ]);
         let diagnostics = RedisDiagnosticsRecorder::default();
         let req = request(vec![
             batch(vec![MetaEvent::RemoveAttr { ino: 60 }]),
@@ -1258,6 +1292,7 @@ mod tests {
         assert_eq!(outcome.response.last_batch_version, 6);
         assert!(!outcome.response.deduplicated);
         assert!(!outcome.reconciled);
+        assert!(!outcome.notify_failed);
         assert_eq!(outcome.waitaof_numlocal, 1);
         let snapshot = diagnostics.snapshot();
         assert_eq!(snapshot.publish_calls, 1);
@@ -1288,6 +1323,7 @@ mod tests {
                     durable(2),
                 )),
             },
+            hint_published(TEST_CH_META, r#"{"v":5}"#),
         ]);
         let diagnostics = RedisDiagnosticsRecorder::default();
         let outcome = publish_event_batch_once(
@@ -1308,6 +1344,65 @@ mod tests {
         assert_eq!(snapshot.deduplicated_publishes, 1);
         assert_eq!(snapshot.published_batches, 0);
         assert_eq!(snapshot.published_wire_bytes, 0);
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn non_durable_publish_never_publishes_a_hint() {
+        // The WAITAOF failure leaves no durable write, so no PUBLISH may follow.
+        let transport = ScriptedTransport::new(vec![Step::Fcall {
+            function: FN_PUBLISH_EVENT_BATCH,
+            reply: Err(RedisTransportError::NotDurable {
+                endpoint: "redis://test".to_owned(),
+                numlocal: 0,
+            }),
+        }]);
+        let diagnostics = RedisDiagnosticsRecorder::default();
+        let error = publish_event_batch_once(
+            &transport,
+            &keys(),
+            &one_event_request(),
+            identity(),
+            &diagnostics,
+            &ctx(),
+        )
+        .await
+        .expect_err("not durable");
+        assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
+        assert_eq!(transport.remaining(), 0);
+        assert_eq!(diagnostics.snapshot().publish_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_hint_publish_keeps_the_commit_and_sets_notify_failed() {
+        let transport = ScriptedTransport::new(vec![
+            Step::Fcall {
+                function: FN_PUBLISH_EVENT_BATCH,
+                reply: Ok((publish_ok(5, 6, 2, 300), durable(1))),
+            },
+            Step::Publish {
+                channel: TEST_CH_META,
+                payload: r#"{"v":6}"#,
+                reply: Err(unavailable()),
+            },
+        ]);
+        let diagnostics = RedisDiagnosticsRecorder::default();
+        let outcome = publish_event_batch_once(
+            &transport,
+            &keys(),
+            &request(vec![
+                batch(vec![MetaEvent::RemoveAttr { ino: 60 }]),
+                batch(vec![MetaEvent::RemoveAttr { ino: 61 }]),
+            ]),
+            identity(),
+            &diagnostics,
+            &ctx(),
+        )
+        .await
+        .expect("the durable commit still succeeds");
+        assert!(outcome.notify_failed);
+        assert_eq!(outcome.response.last_batch_version, 6);
+        assert_eq!(diagnostics.snapshot().notify_failures, 1);
         assert_eq!(transport.remaining(), 0);
     }
 

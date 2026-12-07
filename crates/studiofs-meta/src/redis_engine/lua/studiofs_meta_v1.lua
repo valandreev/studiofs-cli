@@ -10,8 +10,8 @@
 -- Two-phase rule. Every function first reads and validates (Phase 1), staging
 -- every write into in-memory overlays. Any refusal is returned as
 -- {"err", CODE, ...} or an idempotent {"dup", ...} with zero writes. Phase 2
--- only flushes staged values, has no error path, and ends with a non-fatal
--- PUBLISH.
+-- only flushes staged values and has no error path. Scripts never PUBLISH: the
+-- client publishes change hints only after WAITAOF confirms durability.
 --
 -- Reply conventions: {"ok", ...} success, {"dup", ...} duplicate, and
 -- {"err", CODE, fields...} refusal. A checkpoint age of -1 means unknown: the
@@ -711,7 +711,7 @@ local function settings_plan(K, mv, sv, client_id, cts, et, ep)
   }
 end
 
-local function settings_commit(K, plan, next_payload, now, ch, epoch)
+local function settings_commit(K, plan, next_payload, now)
   redis.call('XADD', K.events, num(plan.bv) .. '-1',
     'bv', num(plan.bv), 'bid', plan.bid, 'et', num(plan.et), 'ep', plan.ep,
     'cid', plan.cid, 'cts', num(plan.cts), 'len', num(#plan.ep))
@@ -721,9 +721,9 @@ local function settings_commit(K, plan, next_payload, now, ch, epoch)
   redis.call('HSET', K.settings, 'updated_at_ms', num(now))
   redis.call('HSET', K.meta, 'version', num(plan.bv))
   redis.call('HSET', K.meta, 'total_event_payload_bytes', num(plan.total))
-  local notified = pcall(redis.call, 'PUBLISH', ch,
-    '{"v":' .. num(plan.bv) .. ',"e":' .. num(epoch) .. '}')
-  return notified and 0 or 1
+  -- Notify slot kept for reply-decoder stability (always 0): the client
+  -- publishes the hint only after WAITAOF confirms the write is durable.
+  return 0
 end
 
 -- ---------------------------------------------------------------------------
@@ -792,7 +792,6 @@ local function publish_validate(keys, args)
   end
   local wm_ns_raw = take(c)
   local wm_acked_raw = take(c)
-  local ch = take(c)
   local batch_count = need_uint(take(c), 'batch_count')
   if batch_count < 1 then
     bad('batch_count')
@@ -914,8 +913,6 @@ local function publish_validate(keys, args)
   end
   local chk_ver = meta_count(mv, 'checkpoint_version', false)
   local chk_total = meta_count(mv, 'checkpoint_total_event_bytes', false)
-  local epoch = f.epoch
-
   local bid = slot_field .. ':' .. num(seq)
   local cts_s = num(cts)
   local cid_len = #client_id
@@ -1007,11 +1004,10 @@ local function publish_validate(keys, args)
     for _, z in ipairs(zops) do
       redis.call(unpack(z))
     end
-    local notified = pcall(redis.call, 'PUBLISH', ch,
-      '{"v":' .. num(last) .. ',"e":' .. num(epoch) .. '}')
     return {
+      -- Notify slot is always 0: the client publishes the hint after WAITAOF.
       'ok', base + 1, last, batch_count, last, chk_ver, meta_total, chk_total, -1,
-      notified and 0 or 1, total_wire,
+      0, total_wire,
     }
   end
   return nil, commit
@@ -1316,7 +1312,6 @@ local function cas_settings_validate(keys, args)
   local et = need_uint(take(c), 'event_type')
   local ep = take(c)
   local next_payload = take(c)
-  local ch = take(c)
   finish(c)
   if next_payload == '' then
     bad('next_payload')
@@ -1341,12 +1336,12 @@ local function cas_settings_validate(keys, args)
   end
   local plan = settings_plan(K, mv, sv, client_id, cts, et, ep)
   return nil, function()
-    return { 'ok', plan.bv, settings_commit(K, plan, next_payload, now, ch, f.epoch) }
+    return { 'ok', plan.bv, settings_commit(K, plan, next_payload, now) }
   end
 end
 
 -- ---------------------------------------------------------------------------
--- sfs_update_s3_settings (7 KEYS, always 17 ARGV)
+-- sfs_update_s3_settings (7 KEYS, always 16 ARGV)
 -- ---------------------------------------------------------------------------
 
 local function update_s3_validate(keys, args)
@@ -1363,7 +1358,6 @@ local function update_s3_validate(keys, args)
   local cts_raw = take(c)
   local et_raw = take(c)
   local ep = take(c)
-  local ch = take(c)
   finish(c)
   if decode_doc(next_info) == nil then
     bad('format_info json')
@@ -1416,7 +1410,7 @@ local function update_s3_validate(keys, args)
   local plan = settings_plan(K, mv, sv, client_id, cts, et, ep)
   return nil, function()
     redis.call('SET', K.format_info, next_info)
-    local notify = settings_commit(K, plan, next_payload, now, ch, f.epoch)
+    local notify = settings_commit(K, plan, next_payload, now)
     return { 'ok', plan.bv, plan.next_rev, notify }
   end
 end
@@ -2761,13 +2755,6 @@ local function need_lock_ttl(s)
   return n
 end
 
-local function need_lock_channel(s)
-  if type(s) ~= 'string' or #s == 0 then
-    bad('file lock channel')
-  end
-  return s
-end
-
 local function list_has(list, value)
   for _, item in ipairs(list) do
     if item == value then
@@ -2898,12 +2885,6 @@ local function lock_store(lock_key, exp_key, ino, rec)
   redis.call('ZADD', exp_key, num(rec.expires), ino)
 end
 
--- Best-effort hint after a lock write; peers re-read durable state. ino is a
--- validated decimal string, so it is not converted to a Lua number.
-local function publish_lock(ch, ino, rec)
-  pcall(redis.call, 'PUBLISH', ch, '{"i":' .. ino .. ',"g":' .. num(rec.gen) .. '}')
-end
-
 -- sfs_read_file_lock (2 KEYS: meta, locks; ARGS: ino)
 local function read_file_lock_validate(keys, args)
   need_keys(keys, 2)
@@ -2920,7 +2901,7 @@ local function read_file_lock_validate(keys, args)
   return { 'ok', num(now), rec and lock_encode(rec) or '' }, nil
 end
 
--- sfs_acquire_file_lock (4 KEYS: meta, locks, locks:exp, locks:floor; ARGS: ino, owner, kind, ttl_ms, ch)
+-- sfs_acquire_file_lock (4 KEYS: meta, locks, locks:exp, locks:floor; ARGS: ino, owner, kind, ttl_ms)
 local function acquire_file_lock_validate(keys, args)
   need_keys(keys, 4)
   local c = cursor(args)
@@ -2928,7 +2909,6 @@ local function acquire_file_lock_validate(keys, args)
   local owner = need_owner(take(c))
   local kind = need_kind(take(c))
   local ttl = need_lock_ttl(take(c))
-  local ch = need_lock_channel(take(c))
   finish(c)
   meta_view(keys[1])
   expect_type('locks', keys[2], 'hash')
@@ -2954,7 +2934,6 @@ local function acquire_file_lock_validate(keys, args)
       next.expires = expires
       return nil, function()
         lock_store(keys[2], keys[3], ino, next)
-        publish_lock(ch, ino, next)
         return { 'ok', 'acquired', lock_encode(next) }
       end
     end
@@ -2965,7 +2944,6 @@ local function acquire_file_lock_validate(keys, args)
         gen = next_lock_gen(row.gen, ino), expires = expires }
       return nil, function()
         lock_store(keys[2], keys[3], ino, next)
-        publish_lock(ch, ino, next)
         return { 'ok', 'acquired', lock_encode(next) }
       end
     end
@@ -2986,12 +2964,11 @@ local function acquire_file_lock_validate(keys, args)
   end
   return nil, function()
     lock_store(keys[2], keys[3], ino, next)
-    publish_lock(ch, ino, next)
     return { 'ok', 'acquired', lock_encode(next) }
   end
 end
 
--- sfs_renew_file_lock (3 KEYS: meta, locks, locks:exp; ARGS: ino, owner, expected_generation, ttl_ms, ch)
+-- sfs_renew_file_lock (3 KEYS: meta, locks, locks:exp; ARGS: ino, owner, expected_generation, ttl_ms)
 local function renew_file_lock_validate(keys, args)
   need_keys(keys, 3)
   local c = cursor(args)
@@ -2999,7 +2976,6 @@ local function renew_file_lock_validate(keys, args)
   local owner = need_owner(take(c))
   local expected = need_uint(take(c), 'expected_generation')
   local ttl = need_lock_ttl(take(c))
-  local ch = need_lock_channel(take(c))
   finish(c)
   meta_view(keys[1])
   expect_type('locks', keys[2], 'hash')
@@ -3017,18 +2993,16 @@ local function renew_file_lock_validate(keys, args)
   next.expires = now + ttl
   return nil, function()
     lock_store(keys[2], keys[3], ino, next)
-    publish_lock(ch, ino, next)
     return { 'ok', 'renewed', lock_encode(next) }
   end
 end
 
--- sfs_release_file_lock (3 KEYS: meta, locks, locks:exp; ARGS: ino, owner, ch)
+-- sfs_release_file_lock (3 KEYS: meta, locks, locks:exp; ARGS: ino, owner)
 local function release_file_lock_validate(keys, args)
   need_keys(keys, 3)
   local c = cursor(args)
   local ino = need_id(take(c), 'ino')
   local owner = need_owner(take(c))
-  local ch = need_lock_channel(take(c))
   finish(c)
   meta_view(keys[1])
   expect_type('locks', keys[2], 'hash')
@@ -3056,7 +3030,6 @@ local function release_file_lock_validate(keys, args)
       expires = now }
     return nil, function()
       lock_store(keys[2], keys[3], ino, next)
-      publish_lock(ch, ino, next)
       return { 'ok', 'released', '' }
     end
   end
@@ -3065,7 +3038,6 @@ local function release_file_lock_validate(keys, args)
   next.gen = next_lock_gen(row.gen, ino)
   return nil, function()
     lock_store(keys[2], keys[3], ino, next)
-    publish_lock(ch, ino, next)
     return { 'ok', 'released', lock_encode(next) }
   end
 end

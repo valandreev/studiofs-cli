@@ -26,15 +26,43 @@ use crate::types::Ino;
 
 use super::diagnostics::RedisDiagnosticsRecorder;
 use super::shared_adapter::RedisEventLogAdapter;
-use super::transport::map_transport_error;
+use super::transport::{RedisCommandTransport, map_transport_error};
 
-/// Metadata hint payload published on `ch:meta`: `{"v":<version>,"e":<epoch>}`.
+/// Metadata hint payload on `ch:meta`: `{"v":<head_version>}`.
+pub(super) fn metadata_hint_payload(head_version: i64) -> String {
+    serde_json::json!({ "v": head_version }).to_string()
+}
+
+/// File-lock hint payload on `ch:lock`: `{"i":<ino>,"g":<generation>}`. The
+/// generation is omitted when the script reply carries no record (a full release).
+pub(super) fn lock_hint_payload(ino: Ino, generation: Option<u64>) -> String {
+    match generation {
+        Some(generation) => format!(r#"{{"i":{ino},"g":{generation}}}"#),
+        None => format!(r#"{{"i":{ino}}}"#),
+    }
+}
+
+/// Publishes one change hint with `PUBLISH channel payload` and reports whether
+/// it succeeded. Called only after the write is confirmed durable by `WAITAOF`.
+/// Never fails the caller: a lost hint is covered by the poll fallback.
+pub(super) async fn publish_hint(
+    transport: &dyn RedisCommandTransport,
+    channel: &str,
+    payload: String,
+    ctx: &RemoteCallContext,
+) -> bool {
+    let mut cmd = redis::cmd("PUBLISH");
+    cmd.arg(channel).arg(payload);
+    transport.query_value(&cmd, ctx).await.is_ok()
+}
+
+/// Metadata hint payload published on `ch:meta`: `{"v":<head_version>}`.
 #[derive(Deserialize)]
 struct MetadataHint {
     v: i64,
 }
 
-/// File-lock hint payload published on `ch:lock`: `{"i":<ino>,"g":<generation>}`.
+/// File-lock hint payload published on `ch:lock`: `{"i":<ino>,"g":<generation>}` (`g` optional).
 #[derive(Deserialize)]
 struct LockHint {
     i: Ino,
@@ -191,6 +219,35 @@ impl SharedChangeNotificationPort for RedisEventLogAdapter {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn adapter_without_pool_does_not_advertise_or_subscribe() {
+        use super::super::keyspace::RedisKeyPrefix;
+        use super::super::publish::test_support::ScriptedTransport;
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let adapter = RedisEventLogAdapter::new(
+            Arc::new(ScriptedTransport::new(Vec::new())),
+            RedisKeyPrefix::default_v1(),
+        );
+        assert!(
+            !adapter
+                .backend_profile()
+                .supports(SharedBackendPrimitive::ChangeNotification)
+        );
+        let ctx = RemoteCallContext::with_timeout(Duration::from_secs(5), CancellationToken::new());
+        let result = adapter
+            .subscribe(1, ChangeNotificationScope::Metadata, &ctx)
+            .await;
+        assert!(matches!(
+            result,
+            Err(SharedMetadataError::UnsupportedCapability {
+                primitive: SharedBackendPrimitive::ChangeNotification,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn metadata_hint_decodes_version_and_ignores_epoch() {
         assert_eq!(decode_metadata_hint(br#"{"v":42,"e":7}"#), Some(42));
@@ -203,6 +260,22 @@ mod tests {
         assert_eq!(decode_metadata_hint(br#"{"e":7}"#), None);
         assert_eq!(decode_metadata_hint(br#"{"v":"4"}"#), None);
         assert_eq!(decode_metadata_hint(b""), None);
+    }
+
+    #[test]
+    fn published_payloads_round_trip_through_decoders() {
+        assert_eq!(
+            decode_metadata_hint(metadata_hint_payload(17).as_bytes()),
+            Some(17)
+        );
+        assert_eq!(
+            decode_lock_hint(lock_hint_payload(9, Some(4)).as_bytes()),
+            Some(9)
+        );
+        assert_eq!(
+            decode_lock_hint(lock_hint_payload(9, None).as_bytes()),
+            Some(9)
+        );
     }
 
     #[test]

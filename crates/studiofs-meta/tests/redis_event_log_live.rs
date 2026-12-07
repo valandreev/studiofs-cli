@@ -2750,7 +2750,6 @@ async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
                 expected_format_info: b"{\"stale\":true}".to_vec(),
                 next_format_info: live_fi.clone(),
                 settings: None,
-                ch_meta_channel: vol.keys.ch_meta.clone(),
             },
         );
         let (raw_s3, _) = pool

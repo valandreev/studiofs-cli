@@ -179,11 +179,13 @@ avoiding `EVALSHA` `NOSCRIPT` churn after restarts; SFS-1040 `R1.7d`):
   steps of at most 64 batches, bounded by
   `min(checkpoint_version, min(snap:src_floor), min(snap:cuts))`.
 - Change notifications (`P:{v:<vol_id>}:ch:meta`, `P:{v:<vol_id>}:ch:lock`)
-  are strictly ephemeral hints published inside scripts via
-  `pcall(redis.call, 'PUBLISH', ...)` after durable writes succeed.
-  Notification failure is reported in the reply (`notify_failed`) without
-  failing publication (`R1.5e-notify-acl`), and every subscriber reconnect
-  triggers a mandatory replay poll (`R7.3`).
+  are strictly ephemeral hints. Scripts never publish. The client issues
+  `PUBLISH` only after `WAITAOF 1 0` confirms the write is durable (or after
+  the dedup AOF barrier), so a failed durable write wakes no peer. Payloads
+  are `{"v":<head_version>}` on `ch:meta` and `{"i":<ino>,"g":<generation>}`
+  on `ch:lock`. A failed `PUBLISH` is reported (`notify_failed`) without
+  failing the committed write (`R1.5e-notify-acl`), and every subscriber
+  reconnect triggers a mandatory replay poll (`R7.3`).
 
 ### 6. Chunked multi-format serving checkpoints and O(batch) reachability
 

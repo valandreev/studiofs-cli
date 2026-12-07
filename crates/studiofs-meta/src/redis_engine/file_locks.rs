@@ -4,8 +4,9 @@
 //! expiry decision is made by the server clock inside Lua. An `Acquired` or
 //! `Renewed` grant is returned only after `WAITAOF` confirms it. An
 //! unknown-outcome transport error is reconciled by re-reading the lease and
-//! never by resending the write. Lock change hints (`ch:lock`) belong to
-//! SFS-1046 and are intentionally not published here.
+//! never by resending the write. After `WAITAOF` confirms a grant, renewal or
+//! release, the client publishes a `ch:lock` change hint (SFS-1046); a failed
+//! or unconfirmed write publishes nothing.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -32,6 +33,7 @@ use super::lua_library::{
     ArgList, FN_ACQUIRE_FILE_LOCK, FN_PRUNE_EXPIRED_LOCKS, FN_READ_FILE_LOCK, FN_RELEASE_FILE_LOCK,
     FN_RENEW_FILE_LOCK, exact, fcall, malformed, refusal, split, text_of,
 };
+use super::notifications::{lock_hint_payload, publish_hint};
 use super::publish::{AOF_CONFIRM_TTL, ensure_aof_barrier};
 use super::settings::{execute_fcall, query, storage};
 use super::shared_adapter::RedisEventLogAdapter;
@@ -88,8 +90,7 @@ pub fn read_file_lock_cmd(keys: [&str; 2], ino: Ino) -> Cmd {
     cmd
 }
 
-/// Builds `FCALL sfs_acquire_file_lock` (4 keys). `channel` is the volume's
-/// `ch:lock` Pub/Sub channel, passed as the last argument.
+/// Builds `FCALL sfs_acquire_file_lock` (4 keys).
 #[must_use]
 pub fn acquire_file_lock_cmd(
     keys: [&str; 4],
@@ -97,19 +98,16 @@ pub fn acquire_file_lock_cmd(
     owner: &str,
     kind: HardLockKind,
     ttl_ms: u64,
-    channel: &str,
 ) -> Cmd {
     let mut args = ArgList::default();
     args.number(ino)
         .text(owner)
         .text(kind_text(kind))
-        .number(ttl_ms)
-        .text(channel);
+        .number(ttl_ms);
     fcall(FN_ACQUIRE_FILE_LOCK, &keys, args)
 }
 
-/// Builds `FCALL sfs_renew_file_lock` (3 keys). `channel` is the volume's
-/// `ch:lock` Pub/Sub channel, passed as the last argument.
+/// Builds `FCALL sfs_renew_file_lock` (3 keys).
 #[must_use]
 pub fn renew_file_lock_cmd(
     keys: [&str; 3],
@@ -117,23 +115,20 @@ pub fn renew_file_lock_cmd(
     owner: &str,
     expected_generation: u64,
     ttl_ms: u64,
-    channel: &str,
 ) -> Cmd {
     let mut args = ArgList::default();
     args.number(ino)
         .text(owner)
         .number(expected_generation)
-        .number(ttl_ms)
-        .text(channel);
+        .number(ttl_ms);
     fcall(FN_RENEW_FILE_LOCK, &keys, args)
 }
 
-/// Builds `FCALL sfs_release_file_lock` (3 keys). `channel` is the volume's
-/// `ch:lock` Pub/Sub channel, passed as the last argument.
+/// Builds `FCALL sfs_release_file_lock` (3 keys).
 #[must_use]
-pub fn release_file_lock_cmd(keys: [&str; 3], ino: Ino, owner: &str, channel: &str) -> Cmd {
+pub fn release_file_lock_cmd(keys: [&str; 3], ino: Ino, owner: &str) -> Cmd {
     let mut args = ArgList::default();
-    args.number(ino).text(owner).text(channel);
+    args.number(ino).text(owner);
     fcall(FN_RELEASE_FILE_LOCK, &keys, args)
 }
 
@@ -480,16 +475,15 @@ pub async fn acquire_file_lock(
 ) -> SharedMetadataResult<FileLockLeaseAcquireOutcome> {
     validate_owner(owner, OP_ACQUIRE)?;
     let ttl_ms = lock_ttl_millis(ttl, OP_ACQUIRE)?;
-    let cmd = acquire_file_lock_cmd(
-        keys.acquire_file_lock_keys(),
-        ino,
-        owner,
-        kind,
-        ttl_ms,
-        &keys.ch_lock,
-    );
+    let cmd = acquire_file_lock_cmd(keys.acquire_file_lock_keys(), ino, owner, kind, ttl_ms);
     match execute_lock_write(transport, &cmd, OP_ACQUIRE, ctx).await {
-        Ok(reply) => decode_acquire_file_lock_reply(reply, ino, owner, kind),
+        Ok(reply) => {
+            let outcome = decode_acquire_file_lock_reply(reply, ino, owner, kind)?;
+            if let FileLockLeaseAcquireOutcome::Acquired(lease) = &outcome {
+                publish_lock_hint(transport, keys, ino, Some(lease.generation), ctx).await;
+            }
+            Ok(outcome)
+        }
         Err(LockWriteFailure::Definite(error)) => Err(error),
         // Not reconciled: a same-owner acquire or renewal also leaves the
         // owner holding a newer lease, possibly with a shorter TTL, so a read
@@ -524,10 +518,15 @@ pub async fn renew_file_lock(
         owner,
         expected_generation,
         ttl_ms,
-        &keys.ch_lock,
     );
     match execute_lock_write(transport, &cmd, OP_RENEW, ctx).await {
-        Ok(reply) => decode_renew_file_lock_reply(reply, ino, owner),
+        Ok(reply) => {
+            let outcome = decode_renew_file_lock_reply(reply, ino, owner)?;
+            if let FileLockLeaseRenewOutcome::Renewed(lease) = &outcome {
+                publish_lock_hint(transport, keys, ino, Some(lease.generation), ctx).await;
+            }
+            Ok(outcome)
+        }
         Err(LockWriteFailure::Definite(error)) => Err(error),
         // Not reconciled: every grant on the row (this renewal, a same-owner
         // acquire, or on a shared row any holder's acquire) advances the
@@ -553,19 +552,28 @@ pub async fn release_file_lock(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<FileLockLeaseReleaseOutcome> {
     validate_owner(owner, OP_RELEASE)?;
-    let cmd = release_file_lock_cmd(keys.renew_file_lock_keys(), ino, owner, &keys.ch_lock);
+    let cmd = release_file_lock_cmd(keys.renew_file_lock_keys(), ino, owner);
     match execute_lock_write(transport, &cmd, OP_RELEASE, ctx).await {
-        Ok(reply) => decode_release_file_lock_reply(reply, ino, owner),
+        Ok(reply) => {
+            let outcome = decode_release_file_lock_reply(reply, ino, owner)?;
+            if let FileLockLeaseReleaseOutcome::Released(lease) = &outcome {
+                let generation = lease.as_ref().map(|lease| lease.generation);
+                publish_lock_hint(transport, keys, ino, generation, ctx).await;
+            }
+            Ok(outcome)
+        }
         Err(LockWriteFailure::Definite(error)) => Err(error),
         Err(LockWriteFailure::Ambiguous(error)) => {
             match observe_file_lock(transport, keys, ino, ctx).await {
                 Ok((_, None)) => {
                     ensure_aof_barrier(transport, keys, None, AOF_CONFIRM_TTL, ctx).await?;
+                    publish_lock_hint(transport, keys, ino, None, ctx).await;
                     Ok(FileLockLeaseReleaseOutcome::Released(None))
                 }
                 Ok((_, Some(lease))) if !is_file_lock_owner(&lease, owner) => {
                     // Confirm the release on disk so a restart cannot revive the holder.
                     ensure_aof_barrier(transport, keys, None, AOF_CONFIRM_TTL, ctx).await?;
+                    publish_lock_hint(transport, keys, ino, Some(lease.generation), ctx).await;
                     Ok(FileLockLeaseReleaseOutcome::Released(Some(lease)))
                 }
                 _ => Err(error),
@@ -677,7 +685,23 @@ impl SharedFileLockPort for RedisEventLogAdapter {
     }
 }
 
-// Lock change hints (`ch:lock` PUBLISH) are owned by SFS-1046 and are not sent here.
+/// Publishes the `ch:lock` hint for a durable grant, renewal or release. Best
+/// effort: a lost hint is covered by the poll fallback, so the result is ignored.
+async fn publish_lock_hint(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    ino: Ino,
+    generation: Option<u64>,
+    ctx: &RemoteCallContext,
+) {
+    publish_hint(
+        transport,
+        &keys.ch_lock,
+        lock_hint_payload(ino, generation),
+        ctx,
+    )
+    .await;
+}
 
 #[cfg(test)]
 mod tests {
@@ -693,7 +717,8 @@ mod tests {
         FN_RELEASE_FILE_LOCK as RELEASE, FN_RENEW_FILE_LOCK as RENEW, FN_TOUCH_AOF_BARRIER,
     };
     use crate::redis_engine::publish::test_support::{
-        ScriptedTransport, Step, array, bulk, command_args, durable, unavailable, unit_ok,
+        ScriptedTransport, Step, TEST_CH_LOCK, array, bulk, command_args, durable, hint_published,
+        unavailable, unit_ok,
     };
     use crate::schema::HardLockKind::{Exclusive, Shared};
 
@@ -742,36 +767,6 @@ mod tests {
     }
 
     #[test]
-    fn lock_builders_pass_ch_lock_as_last_argument() {
-        let channel = keys().ch_lock.clone();
-        assert_eq!(channel, "sfs:v1:{v:7}:ch:lock");
-        let acquire = acquire_file_lock_cmd(
-            keys().acquire_file_lock_keys(),
-            INO,
-            "client-a",
-            Exclusive,
-            300,
-            &channel,
-        );
-        let renew = renew_file_lock_cmd(
-            keys().renew_file_lock_keys(),
-            INO,
-            "client-a",
-            1,
-            300,
-            &channel,
-        );
-        let release =
-            release_file_lock_cmd(keys().renew_file_lock_keys(), INO, "client-a", &channel);
-        for cmd in [&acquire, &renew, &release] {
-            assert_eq!(
-                raw_args(cmd).last().map(String::as_str),
-                Some(channel.as_str())
-            );
-        }
-    }
-
-    #[test]
     fn builders_send_declared_keys_and_arguments() {
         let acquire = acquire_file_lock_cmd(
             keys().acquire_file_lock_keys(),
@@ -779,7 +774,6 @@ mod tests {
             "client-a",
             Exclusive,
             300,
-            &keys().ch_lock,
         );
         let args = raw_args(&acquire);
         assert_eq!(args[0], "FCALL");
@@ -794,10 +788,7 @@ mod tests {
                 "sfs:v1:{v:7}:locks:floor"
             ]
         );
-        assert_eq!(
-            &args[7..],
-            ["42", "client-a", "exclusive", "300", "sfs:v1:{v:7}:ch:lock"]
-        );
+        assert_eq!(&args[7..], ["42", "client-a", "exclusive", "300"]);
 
         let read = read_file_lock_cmd(keys().read_file_lock_keys(), INO);
         let args = raw_args(&read);
@@ -806,31 +797,16 @@ mod tests {
         assert_eq!(args[2], "2");
         assert_eq!(&args[5..], ["42"]);
 
-        let renew = renew_file_lock_cmd(
-            keys().renew_file_lock_keys(),
-            INO,
-            "client-b",
-            9,
-            1000,
-            &keys().ch_lock,
-        );
+        let renew = renew_file_lock_cmd(keys().renew_file_lock_keys(), INO, "client-b", 9, 1000);
         let args = raw_args(&renew);
         assert_eq!(args[1], RENEW);
         assert_eq!(args[2], "3");
-        assert_eq!(
-            &args[6..],
-            ["42", "client-b", "9", "1000", "sfs:v1:{v:7}:ch:lock"]
-        );
+        assert_eq!(&args[6..], ["42", "client-b", "9", "1000"]);
 
-        let release = release_file_lock_cmd(
-            keys().renew_file_lock_keys(),
-            INO,
-            "client-a",
-            &keys().ch_lock,
-        );
+        let release = release_file_lock_cmd(keys().renew_file_lock_keys(), INO, "client-a");
         let args = raw_args(&release);
         assert_eq!(args[1], RELEASE);
-        assert_eq!(&args[6..], ["42", "client-a", "sfs:v1:{v:7}:ch:lock"]);
+        assert_eq!(&args[6..], ["42", "client-a"]);
 
         let prune = prune_expired_file_locks_cmd(keys().prune_expired_file_locks_keys());
         let args = raw_args(&prune);
@@ -1154,8 +1130,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blocked_acquire_publishes_no_hint() {
+        // No PUBLISH step is scripted: any hint would panic the scripted transport.
+        let transport = ScriptedTransport::new(vec![fcall_ok(ACQUIRE, "blocked", EXCL_JSON)]);
+        let outcome = acquire_file_lock(
+            &transport,
+            &keys(),
+            INO,
+            "client-b",
+            Exclusive,
+            Duration::from_secs(1),
+            &ctx(),
+        )
+        .await
+        .expect("blocked is a normal outcome");
+        assert!(matches!(outcome, FileLockLeaseAcquireOutcome::Blocked(_)));
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
     async fn acquire_success_is_one_fcall_and_returns_acquired() {
-        let transport = ScriptedTransport::new(vec![fcall_ok(ACQUIRE, "acquired", EXCL_JSON)]);
+        let transport = ScriptedTransport::new(vec![
+            fcall_ok(ACQUIRE, "acquired", EXCL_JSON),
+            hint_published(TEST_CH_LOCK, r#"{"i":42,"g":3}"#),
+        ]);
         let outcome = acquire_file_lock(
             &transport,
             &keys(),
@@ -1247,6 +1245,7 @@ mod tests {
             },
             read_ok("1700000000000", ""),
             barrier_ok(),
+            hint_published(TEST_CH_LOCK, r#"{"i":42}"#),
         ]);
         let outcome = release_file_lock(&transport, &keys(), INO, "client-a", &ctx())
             .await

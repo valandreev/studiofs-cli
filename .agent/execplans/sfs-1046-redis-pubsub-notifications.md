@@ -19,13 +19,13 @@ safety refresh after reconnect, and cancellation) can run over Redis.
 
 ADR 0020 section 5 fixes the design: channels `P:{v:<vol>}:ch:meta` and
 `P:{v:<vol>}:ch:lock` (`VolumeKeys::ch_meta` / `ch_lock` in
-`redis_engine/keyspace.rs`) carry ephemeral hints published inside the Lua
-scripts with `pcall(redis.call, 'PUBLISH', ...)` after the script's writes.
-Already implemented: event-batch publish, settings CAS and S3 settings update
-publish `{"v":<version>,"e":<epoch>}` on `ch:meta` and report `notify_failed`.
-Missing: file-lock acquire/renew/release do not publish on `ch:lock`; the
-adapter has no subscription; nothing proves reconnect/missed-message
-convergence or teardown against a live Redis.
+`redis_engine/keyspace.rs`) carry ephemeral hints. The client publishes each
+hint with `PUBLISH` only after `WAITAOF 1 0` confirms the write is durable
+(`redis_engine/notifications.rs::publish_hint`); Lua scripts never publish
+(review P1, see Decision Log). Event-batch, settings CAS, S3 settings, and
+file-lock grants, renewals, and releases all publish this way. The adapter has
+a subscription; nothing yet proves reconnect/missed-message convergence or
+teardown against a live Redis (covered by the WU-C live tests).
 
 `RedisPool::subscribe` / `RedisSubscriber::next_message`
 (`redis_transport/connect.rs`) already open a dedicated Pub/Sub connection with
@@ -34,14 +34,12 @@ when the stream closes.
 
 ## Plan of Work
 
-WU-A (Lua + lock builders). In `redis_engine/lua/studiofs_meta_v1.lua`,
-`sfs_acquire_file_lock`, `sfs_renew_file_lock`, and `sfs_release_file_lock`
-take one trailing ARGV, the `ch:lock` channel name, and in each commit closure,
-after `lock_store`, run `pcall(redis.call, 'PUBLISH', ch, '{"i":<ino>,"g":<gen>}')`.
-Refusals (blocked, not_held, fenced) publish nothing. Reply shapes stay
-unchanged; a lock notify failure is not reported (the poll fallback covers it).
-`redis_engine/file_locks.rs` builders gain a `channel: &str` argument and the
-`SharedFileLockPort` impl passes `keys.ch_lock`.
+WU-A (hints out of Lua, client side). No script publishes. The ch:meta
+`{"v":N}` hint (event batch, settings CAS, S3 settings) and the ch:lock
+`{"i":N,"g":N}` hint (acquire `Acquired`, renew `Renewed`, release `Released`)
+are sent by `publish_hint` only after the durable outcome is known to be Ok.
+Blocked, not-held, lost, and refused outcomes publish nothing. Script reply
+shapes keep their arity; the notify slot is a literal `0`.
 
 WU-B (subscription). New `redis_engine/notifications.rs` implements
 `SharedChangeNotificationPort for RedisEventLogAdapter`. The adapter gains an
@@ -65,15 +63,26 @@ client in `CLIENT LIST`.
 
 ## Progress
 
-- [x] WU-A Lua lock-channel publish (2026-12-07)
+- [x] WU-A Lua lock-channel publish (2026-12-07), superseded by the review P1
+  fix below (hints moved out of Lua)
+- [x] Review P1 fix (2026-12-07): all hint publication moved out of Lua into
+  Rust after the WAITAOF-confirmed outcome; unit tests cover durable-then-hint
+  ordering, no hint on a non-durable write, failed hint with `notify_failed`,
+  and no hint for a blocked acquire
 - [x] WU-B adapter subscription and diagnostics counters (2026-12-07)
 - [x] WU-C live tests: 5 `pubsub_` tests pass on disposable Redis 8.0.3 (2026-12-07)
 - [x] Protocol doc updated; fmt, clippy, `git diff --check` clean
 
 ## Decision Log
 
-- Keep publish inside Lua (ADR 0020) rather than after `WAITAOF` in Rust:
-  consistent with the existing `ch:meta` path; hints are never trusted.
+- Publish hints from the client after the durable outcome, never inside Lua
+  (review P1, 2026-12-07). The original choice (publish inside Lua, before
+  `WAITAOF`) woke peers even when `WAITAOF` then failed and the writer got an
+  error, so peers reacted to a write that never confirmed durability. Every
+  hint now follows `WAITAOF` (or the dedup AOF barrier) returning `numlocal >=
+  1`. Cost: a client that crashes between the write and the `PUBLISH` leaves
+  peers to the poll fallback, which the design already requires. Hints stay
+  untrusted: payloads are never data.
 - Renew notifies like PostgreSQL; prune of expired locks does not.
 - Subscription needs a concrete `RedisPool`; the transport trait is unchanged
   to avoid touching seven test transports.
@@ -86,3 +95,7 @@ clippy `-D warnings` clean. The subscription does not emit `Reconnected`: like
 PostgreSQL, the generic loop runs its safety refresh after every subscribe.
 Remaining (later issues): wiring the Redis adapter into a mounted engine so the
 notification workers actually run over Redis.
+
+Review P1 fix evidence (2026-12-07): `cargo test -p studiofs-meta --features redis --lib redis_engine` 274 passed;
+`cargo test -p studiofs-meta --features redis --test redis_event_log_live -- --ignored pubsub_ file_lock publish settings`
+17 passed (5 `pubsub_`, 7 file-lock, plus publish/settings live tests) on disposable Redis; clippy `-D warnings` clean; `rustfmt --check` clean on touched files.
