@@ -46,6 +46,15 @@ WU7 — Integration, documentation and reviews. Merge WUs, update the protocol d
 - [ ] (2026-12-07T10:20Z) WU5 snapshot catalog/jobs/sources/proofs and detached backend. Partial: `sfs_snap_*` capture, claim, renew, release, retry, fail, publish_ready, proofs, delete, catalog read and page are implemented in Lua and `redis_engine/snapshots/`; `RedisSnapshotBackend` implements the job, source and remote-backend traits. Evidence: `cargo test -p studiofs-meta --features redis --lib redis_engine` 309 passed, 0 failed; `cargo clippy -p studiofs-meta --features redis --all-targets -- -D warnings` clean; live `--ignored snapshot` 4 passed (create/claim/follow/publish_ready/list, delete idempotence, expired-lease takeover with stale-token refusal). Open: no live scenario yet for `reconstruct` (source materialisation) or for `sfs_prune_event_log` respecting `snap:src_floor`; the policy and mount stores were a temporary WU6 seam, removed in WU6.
 - [x] (2026-12-07T10:51Z) WU6 cleanup, mount leases and policies. New `redis_engine/snapshot_leases.rs` (cleanup claim, renew, release and finalize; mount acquire, renew, release and active check) and `redis_engine/snapshot_policy.rs` (policy set, load and cancel; evaluator claim, renew and release; idempotent `evaluate_due_slot`). The WU5 seam is removed. Lua: 15 `sfs_snap_*` functions in `studiofs_meta_v1.lua`; `sfs_snap_delete` and `sfs_snap_job_publish_ready` now maintain `snap:cleanup:q`, and publish advances `latest_completed_ms`. Evidence: `cargo test -p studiofs-meta --features redis --lib redis_engine` 327 passed, 0 failed; `cargo clippy -p studiofs-meta --features redis --all-targets -- -D warnings` clean; `cargo fmt --all` applied; `cargo test -p studiofs-meta --features redis --test redis_event_log_live -- --ignored snapshot --nocapture` 11 passed, 0 failed (3 WU5 and 8 WU6 scenarios against a disposable `redis:8.0.3` container, no skip notes).
 - [ ] WU7 integration, docs, reviews.
+- [ ] (2026-12-07T11:14Z) WU7 review fixes (lead finishes WU7). Fixed, each with a test:
+  (1) `sfs_snap_delete` runs the SFS-1016 maintenance fence first (6 KEYS, capabilities as ARGV); a refused delete writes nothing. Live `snapshot_v2_redis_delete_refused_by_maintenance_fence_writes_nothing`.
+  (2) Cleanup claim pages through up to 256 candidates and rescores skipped ones; a mount release of a deleting snapshot moves it back to now. Live `snapshot_v2_redis_blocked_cleanup_head_does_not_stall_later_claims` (65 queued, 64 mounted: the 65th is claimed in one call); the existing `snapshot_v2_redis_delete_waits_for_mount_release_and_pins_cut` still passes.
+  (3) Evaluate refusals `SNAP_POLICY_NONE` / `SNAP_POLICY_STALE` map to `NoPolicy` in both branches. Unit `cancelled_or_replaced_policy_between_load_and_evaluate_is_no_policy`.
+  (4) `RedisJanitorBackend::settle_object_deletions` refuses `UnsafeToDelete` without the lock. Live `janitor_backend_protects_referenced_and_pinned_objects_and_fences_settlements`.
+  (5) Receipt and trash-orphan pruners removed from Lua, Rust, unit and live tests; protocol doc §3.2 E, §4.6, §6.2 mark them deferred; Decision Log entry added.
+  (6) Seed chunks at most 4,096 records per `FCALL`. Unit `seed_chunks_records_into_calls_of_at_most_the_script_cap`.
+  (7) `initialize_volume` derives `encryption_enabled` from `VolumeIdentityProvisioning` (set from `EncryptionConfig::enabled`); the parameter and its `too_many_arguments` expect are gone. Unit `initialize_volume_takes_the_encryption_flag_from_the_config`.
+  Evidence: `cargo test -p studiofs-meta --features redis --lib redis_engine` 329 passed, 0 failed; `cargo clippy -p studiofs-meta --features redis --all-targets -- -D warnings` clean; `cargo test -p studiofs-meta --features redis --test redis_event_log_live -- --ignored` 68 passed, 0 failed (disposable `redis:8.0.3`); `cargo fmt --all` applied; `git diff --check` clean. The Lua library loads in every live scenario. Not done: red-first runs for items 1, 2 and 4 (new tests were written with their fixes and pass; the pre-fix failure was not captured).
 
 ## Surprises & Discoveries
 
@@ -116,8 +125,8 @@ WU7 — Integration, documentation and reviews. Merge WUs, update the protocol d
 - Decision (WU4 lock lifetime): `RedisJanitorBackend` keeps local `held_until` (`T_start + ttl - renew`) and `renew_after` (`T_start + renew`) deadlines, and renews inside each protected call.
   Rationale: Protocol §4.7.2 requires the renewal margin to equal the renewal interval, so a write cannot start after the server lease may have lapsed.
   Date/Author: 2026-12-07 / agent.
-- Decision (WU4 settlement): settlement is authorized by the claim's owner and fencing token alone and does not require the Janitor lock.
-  Rationale: A deletion claim already carries its own fence, so a settlement from a peer that holds only the deletion lease stays valid. Reviewers should confirm this against PostgreSQL before WU7.
+- Decision (WU4 settlement, WRONG, corrected in WU7): the WU4 entry said settlement needs no Janitor lock and matches PostgreSQL. That was incorrect. PostgreSQL `settle_object_deletions` (`pg_engine/janitor.rs`) refuses with `UnsafeToDelete` when the janitor lock is not held, and `RedisJanitorBackend::settle_object_deletions` now calls `live_lease()` first and refuses the same way (live scenario `janitor_backend_protection_scenario`, run by `janitor_backend_protects_referenced_and_pinned_objects_and_fences_settlements`, covers the refusal).
+  Rationale: The claim fence still guards each settlement, but the lock is the volume-wide Janitor ownership that PostgreSQL also requires, so a peer without the lock must not settle.
   Date/Author: 2026-12-07 / agent.
 
 - Decision (WU6): An expired cleanup lease leaves its `snap:cleanup:lease_exp` member in place until a claim replaces it or a release or finalize removes it. The maintenance probe reads only members scored above `now`, so a lingering member never blocks cutover.
@@ -128,6 +137,25 @@ WU7 — Integration, documentation and reviews. Merge WUs, update the protocol d
   Date/Author: 2026-12-07 / agent.
 - Decision (WU6): The stale-epoch live scenario advances `meta.publication_epoch` with a direct `HINCRBY`, because the Redis backend has no Rust writer for the SFS-1016 maintenance transition yet.
   Rationale: The test needs only the epoch change that the cleanup scripts observe. The real transition belongs to the cutover (SFS-1048).
+  Date/Author: 2026-12-07 / agent.
+
+- Decision (WU7): Receipt and trash-orphan pruners are deferred, not implemented. `sfs_prune_receipts` and `sfs_prune_trash_orphans` (WU2) are removed from the Lua library, the Rust builders and the tests.
+  Rationale: PostgreSQL never deletes `trash_entry_authority` or publication receipts in production. An age-only orphan rule can drop authority that a client's unsettled purge still needs. `sfs_seed_trash_authority`, the retained sweep and the shared `maintenance_fence` and `prune_safe_ceiling` helpers stay (the last two are used by `sfs_prune_event_log`). Protocol doc §3.2 E, §4.6 and §6.2 mark the pruners as deferred.
+  Date/Author: 2026-12-07 / agent.
+- Decision (WU7): `sfs_snap_delete` runs the SFS-1016 `maintenance_fence` first, with the same inputs as the cleanup claim (the maintain capabilities; the epoch is read in-script, as in PostgreSQL `fence_maintenance`). A refusal writes nothing.
+  Rationale: Matches `request_snapshot_delete_in_transaction`. The caller has no epoch to pass, so an epoch-mismatch test does not apply to delete; the live test covers the capability refusal.
+  Date/Author: 2026-12-07 / agent.
+- Decision (WU7): A cleanup claim that skips a candidate for a live mount or creation lease rescores it to `max(now + 1000 ms, blocker expiry)` and pages through up to 256 candidates per claim. A mount release of a deleting snapshot rescores it back to `now` (`ZADD XX`, so a ready snapshot's retention score is untouched).
+  Rationale: Without the release rescore, a deleting snapshot stayed hidden until the mount expired after the mount was released. An expired, unreleased mount keeps its expiry score, so it becomes claimable when it expires.
+  Date/Author: 2026-12-07 / agent.
+- Decision (WU7): Evaluate refusals `SNAP_POLICY_NONE` and `SNAP_POLICY_STALE` return `NoPolicy` with the next poll time, in the skipped and due branches, instead of a permanent error.
+  Rationale: The policy was cancelled or replaced between the load and evaluate scripts. PostgreSQL re-reads under `FOR UPDATE` and reports no policy.
+  Date/Author: 2026-12-07 / agent.
+- Decision (WU7): `seed_retained_authority` sends at most 4,096 records per `FCALL`. A rerun after a partial failure is safe because identical records are idempotent.
+  Rationale: Matches the Lua cap; an empty authority still sends one call.
+  Date/Author: 2026-12-07 / agent.
+- Decision (WU7): `initialize_volume` takes the encryption flag from `VolumeIdentityProvisioning::encryption_enabled`, which `validate_volume_crypto_provisioning` sets from `EncryptionConfig::enabled`. The crypto key record is written whether or not encryption is enabled.
+  Rationale: PostgreSQL `create_volume` always inserts the key row; only `encryption_enabled` varies. One source for the flag removes the separate parameter.
   Date/Author: 2026-12-07 / agent.
 
 ## Validation
