@@ -16,9 +16,7 @@ use std::time::Duration;
 
 use studiofs_meta::engine::{MetaFormat, PgSyncLifecycle};
 use studiofs_meta::redb_engine::RedbMetaEngine;
-use studiofs_meta::redis_engine::bootstrap::{
-    initialize_volume, install_layout_and_library, unlink_volume_keys,
-};
+use studiofs_meta::redis_engine::bootstrap::{initialize_volume, install_layout_and_library};
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::replay::read_head_state;
 use studiofs_meta::redis_transport::{RedisEndpoint, RedisPool, RedisPoolConfig};
@@ -40,10 +38,12 @@ fn test_redis_url() -> String {
         .expect("STUDIOFS_TEST_REDIS_URL must be set to run live Redis mount tests")
 }
 
-/// A freshly initialized Redis volume under an isolated key prefix.
+/// A freshly initialized Redis volume under an isolated key prefix. Dropping it,
+/// including during a panic, unlinks every key under that prefix.
 struct LiveVolume {
     rt: tokio::runtime::Runtime,
     pool: RedisPool,
+    key_prefix: String,
     globals: GlobalKeys,
     keys: VolumeKeys,
     format: FormatInfo,
@@ -96,6 +96,7 @@ impl LiveVolume {
         Self {
             rt,
             pool,
+            key_prefix,
             globals,
             keys,
             format,
@@ -110,10 +111,49 @@ impl LiveVolume {
             .head_version
     }
 
-    fn cleanup(self) {
-        let _ = self
-            .rt
-            .block_on(unlink_volume_keys(&self.pool, &self.keys, &self.ctx));
+    /// Every key under this test's prefix, dynamic and `{global}` keys included.
+    fn prefix_keys(&self) -> Vec<String> {
+        scan_prefix_keys(&self.rt, &self.pool, &self.key_prefix)
+    }
+}
+
+/// Scans every key under `key_prefix`. Prefix characters are never glob
+/// metacharacters (`RedisKeyPrefix::new`), so the pattern matches only this prefix.
+fn scan_prefix_keys(
+    rt: &tokio::runtime::Runtime,
+    pool: &RedisPool,
+    key_prefix: &str,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut cursor = "0".to_owned();
+    loop {
+        let mut scan = redis::cmd("SCAN");
+        scan.arg(&cursor)
+            .arg("MATCH")
+            .arg(format!("{key_prefix}:*"))
+            .arg("COUNT")
+            .arg(1000);
+        let (next, batch): (String, Vec<String>) = rt
+            .block_on(pool.query(&scan, &CancellationToken::new()))
+            .expect("scan test keys");
+        keys.extend(batch);
+        if next == "0" {
+            return keys;
+        }
+        cursor = next;
+    }
+}
+
+impl Drop for LiveVolume {
+    fn drop(&mut self) {
+        let keys = self.prefix_keys();
+        for batch in keys.chunks(500) {
+            let mut unlink = redis::cmd("UNLINK");
+            unlink.arg(batch);
+            let _ = self
+                .rt
+                .block_on(self.pool.query::<i64>(&unlink, &CancellationToken::new()));
+        }
     }
 }
 
@@ -208,7 +248,6 @@ fn redis_mount_two_clients_read_write_sync_and_local_first_invariants() {
     // Clean shutdown.
     client_a.prepare_for_close().expect("close client A");
     client_b.prepare_for_close().expect("close client B");
-    live.cleanup();
 }
 
 /// A batch that committed on Redis while the local flush record was lost
@@ -274,7 +313,6 @@ fn redis_batch_committed_before_local_flush_record_republishes_and_converges() {
     assert!(peer.lookup(ROOT_INO, b"after-crash").is_ok());
     engine.prepare_for_close().expect("close");
     peer.prepare_for_close().expect("close peer");
-    live.cleanup();
 }
 
 fn redis_format(
@@ -384,5 +422,47 @@ fn redis_deferred_open_revalidates_layout_before_remote_use() {
         .expect("sync revalidates and proceeds once the layout matches");
 
     engine.prepare_for_close().expect("close engine");
-    live.cleanup();
+}
+
+/// Dropping a live volume, as a failing test does while unwinding, unlinks the
+/// dynamic volume keys and the prefix's `{global}` keys.
+#[test]
+#[ignore = "requires live Redis OSS >= 8.0.3 or Valkey >= 8.1.3 via STUDIOFS_TEST_REDIS_URL"]
+fn redis_live_volume_drop_unlinks_every_prefix_key() {
+    let live = LiveVolume::new("c");
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("meta.redb");
+    seed_local(&db, &live.format);
+    let engine = open_meta_engine_with_options(&db, eager_open_options(false)).expect("open");
+    engine
+        .create_dir(ROOT_INO, b"cleanup-dir", 1000, 1000, 0o755)
+        .expect("create dir");
+    engine.flush_metadata().expect("publish");
+    engine.prepare_for_close().expect("close");
+    drop(engine);
+    let keys = live.prefix_keys();
+    assert!(
+        keys.iter().any(|key| key.contains(":{global}:")),
+        "expected global keys: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|key| key.contains(":{v:1}:")),
+        "expected volume keys: {keys:?}"
+    );
+
+    let key_prefix = live.key_prefix.clone();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    let pool = rt
+        .block_on(RedisPool::connect(
+            RedisEndpoint::parse(&test_redis_url()).expect("parse redis url"),
+            RedisPoolConfig::default(),
+            &CancellationToken::new(),
+        ))
+        .expect("connect redis pool");
+    drop(live);
+    let left = scan_prefix_keys(&rt, &pool, &key_prefix);
+    assert!(left.is_empty(), "keys left after drop: {left:?}");
 }
