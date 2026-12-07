@@ -24,6 +24,7 @@ A human or test runner can verify the result by initializing a fresh Redis-backe
 - [x] (2026-12-07 18:32Z) Milestone 5: Verified `--no-default-features` check, `clippy --all-targets -- -D warnings`, `cargo fmt --check`, `git diff --check`, unit suites, live Redis integration + mounted WinFSP `redis-multi-client-smoke`, and live PostgreSQL regression suite (248/248 `pg_engine::tests::` + mounted WinFSP `basic-multi-client-smoke`).
 
 - [x] (2026-12-07 20:25Z) PR #1134 review fixes on `sfs-1168-review-fixes` (findings 1-8 below in the Decision Log); validation recorded in Artifacts and Notes.
+- [x] (2026-12-07) PR #1134 review round 2 on `sfs-1168-review-fixes-2`: e2e Debug redaction, mounted Redis abandoned-upload retirement, missing `client:ack` as a retired slot, a bounded snapshot pin read, live test key cleanup, and the workloads.rs split (Decision Log "review round 2"). Validation is recorded in Artifacts and Notes.
 
 ## Surprises & Discoveries
 
@@ -87,8 +88,31 @@ A human or test runner can verify the result by initializing a fresh Redis-backe
   Rationale: about 550 lines of delegation removed; trait upcasting is within the 1.95 MSRV.
   Date/Author: 2026-12-07 / Claude
 - Decision (review finding 8, skipped): keep `read_global_snapshot_pins` and `read_current_reference_object_ids` as whole-set reads.
-  Rationale: performance only (the Lua deletion claim re-checks protection atomically). Switching to per-batch `sfs_janitor_protection` changes the mounted VFS GC flow, which consumes whole sets, and is out of scope.
+  Rationale: performance only (the Lua deletion claim re-checks protection atomically). Switching to per-batch `sfs_janitor_protection` changes the mounted VFS GC flow, which consumes whole sets, and is out of scope. (Round 2 bounds the pin read without changing that flow; see below.)
   Date/Author: 2026-12-07 / Claude
+- Decision (review round 2, e2e Debug leak): `ClientControllerConfig` and `S3Config` in `studiofs-e2e/src/client.rs` get manual `Debug` impls that print `<redacted>` for `meta_dsn` (PostgreSQL DSN or Redis URL), `access_key` and `secret_key`.
+  Rationale: both derived `Debug` with credential-bearing fields. `ClientCommand`/`CommandSpec` were not changed in this PR and are left as they are.
+  Evidence: `controller_config_debug_redacts_meta_dsn_and_s3_keys`.
+  Date/Author: 2026-12-07 / Claude
+- Decision (review round 2, abandoned uploads on Redis): the mount retires its settled abandoned uploads on Redis through `sfs_retire_abandoned_uploads` under the mounted janitor lease, called right after `try_acquire_global_janitor_lock` takes the Redis lease (and on flush while a lease is held). `RedisEventLogAdapter::retire_mounted_abandoned_uploads` sends only objects whose `gc:uploads` state is `uploaded`, as the PostgreSQL mount passes only `uploaded`. That filter cannot race an in-flight PUT, because `sfs_frag_upload_begin` refuses an `uploaded` object (`UPLOAD_STATE_CONFLICT`). The deletion time is `u32::MAX` seconds, so the script enqueues at the server clock, like PostgreSQL's NULL. The CLI Janitor and the mount share one command builder. The Lua library is unchanged.
+  Rationale: the Redis branch returned early, so a mounted Redis client never made its own abandoned uploads deletable. The script needs a live janitor lease, so retirement without the lease is deferred, as a PostgreSQL failure is.
+  Evidence: `redis_mounted_janitor_retires_abandoned_uploads_under_its_lease` (live) fails without the engine wiring (`uploaded` instead of `delete_pending`) and passes with it. It also asserts an `uploading` object is not retired.
+  Date/Author: 2026-12-07 / Claude
+- Decision (review round 2, missing `client:ack`): `read_client_ack_seq` returns `LeaseLost { lease_kind: "client_slot" }` for a missing record instead of `0`.
+  Rationale: `sfs_reserve_counter` writes the empty ack `0:0:0:0` in the same script that reserves the slot, so a fresh slot is never missing its record. A missing record means the slot was released or retired. `sfs_publish_event_batch` (`SLOT_RETIRED`) and unknown-outcome reconcile already raise this error for that state. Binding at 0 only delayed the failure to the first publish. PostgreSQL has no slot retirement (slots are a counter), so this is the nearest equivalent state. A just-reserved slot still binds at 0 without reading.
+  Evidence: `fetch_volume_uuid_and_read_client_ack_seq_decode_redis_replies` (missing → `LeaseLost`, `0:0:0:0` → 0).
+  Date/Author: 2026-12-07 / Claude
+- Decision (review round 2, unbounded pin scan): `read_global_snapshot_pins` caches the pin set per volume, keyed by the sorted cut versions. It reads `snap:reach:hist` only when those versions change. Otherwise it reads `snap:cuts` and `snap:reach:open` and adds the open-pinned objects to the cached set.
+  Rationale: the mounted VFS GC needs whole-set membership. The janitor phase checks every object of an unbounded S3 listing, so a per-candidate `sfs_janitor_protection` call would mean one round trip per listed object and a restructure of two VFS loops. The cache is exact for new pins. A cut is the meta version at its creation, and `decref` closes an interval at a later batch version. So an interval that closed after the previous read pins only if it started at or below the newest cut, and then that read saw it open. `snap:reach:hist` is never pruned, so cached pins never go stale while the cut versions stay the same. Each pass now costs O(cuts + open intervals), the same order as the existing `snap:refcnt` read. A full history read happens once per cut-set change. The deletion claims (`claim_upload_deletion_validate`, `claim_objects_validate`) still re-check pins atomically. `read_current_reference_object_ids` stays a whole read of current references, like PostgreSQL's `snapshot_current_references` query; it does not grow with history.
+  Evidence: `global_snapshot_pins_read_history_only_when_the_cut_set_changes` fails before the change (the second call issued `HGETALL` history) and passes after.
+  Date/Author: 2026-12-07 / Claude
+- Decision (review round 2, live test cleanup): `LiveVolume` in `tests/redis_mount_live.rs` unlinks every key under its unique prefix, `{global}` keys included, from `Drop`, using `SCAN MATCH <prefix>:*` and batched `UNLINK`. It never uses FLUSHDB. Prefix characters cannot be glob metacharacters (`RedisKeyPrefix::new`).
+  Evidence: `redis_live_volume_drop_unlinks_every_prefix_key`.
+  Date/Author: 2026-12-07 / Claude
+- Decision (review round 2, CI architecture test): the Redis smoke scenario moved to `studiofs-e2e/src/scenario/workloads/redis_smoke.rs`, registered like the other focused modules. The two smoke-only payload constants moved into `smoke_outage.rs`, which brings `scenario/workloads.rs` to 299 lines (limit 300).
+  Evidence: `architecture_vocabulary_test` 56/56.
+  Date/Author: 2026-12-07 / Claude
+- Note (round 2, not this branch): `studiofs-vfs` `committed_random_unaligned_reads_match_payload_after_publish_and_cold_reopen` (live S3) failed 3/3 on clean `main` `2ae00c031` with "committed-random-read file must reach published Ready state", so the failure predates this branch.
 - Note for the PR description: deferred-probe PostgreSQL mounts (`studiofs mount`) now reserve and persist their client slot on the first publication (`ensure_client_slot_bound_for_publication`) instead of leaving `client-slot:pending` until a later sync.
 - Note (smount): Redis snapshot create/claim/publish/reconstruct is live-tested at the backend (`redis_event_log_live::snapshot_v2_redis_*`), and the engine returns `RedisSnapshotBackend` stores. A mounted Redis `smount` run is not proven: the snapshot-v2 e2e scenarios observe snapshot state with direct PostgreSQL SQL (`studiofs-e2e/src/scenario/workloads/snapshot_v2.rs` `query_snapshot_state`), so a Redis run needs that observer ported first.
 
@@ -195,6 +219,16 @@ Verified commands and results on branch `feature/sfs-1168-mount-redis-backed-vol
 - `cargo test -p studiofs-meta pg_engine::tests:: --lib -- --ignored --test-threads=1 --skip checkpoint_scalability` — 246 passed + 2 fixed and re-verified (`missing_replay_state_does_not_discard_healthy_pool_connection`, `unsupported_checkpoint_format_does_not_discard_healthy_pool_connection`: 2 passed, 0 failed) = 248/248 live PostgreSQL tests passing
 - `target/debug/studiofs-e2e.exe run basic-multi-client-smoke --infra env --platform windows-winfsp --studiofs-bin target/debug/studiofs.exe --run-id sfs-1168-pg-smoke-1 --retain always` — `status=Passed`, `scenarios_skipped=0`
 - `target/debug/studiofs-e2e.exe run redis-multi-client-smoke --infra env --platform windows-winfsp --studiofs-bin target/debug/studiofs.exe --run-id sfs-1168-redis-smoke-final --retain always` — `status=Passed`, `scenarios_skipped=0`
+
+Review round 2 on `sfs-1168-review-fixes-2` (`.env` services, Windows):
+- `cargo fmt --all -- --check`, `git diff --check main...HEAD`: passed.
+- `cargo clippy -p studiofs-meta --features redis --all-targets -- -D warnings`, the same without `redis`, and `cargo clippy` for `studiofs-e2e` and `studiofs`: passed. `cargo check -p studiofs-meta --no-default-features --all-targets`: passed.
+- `cargo test -p studiofs-meta --features redis --lib`: 1677 passed, 255 ignored.
+- `cargo test -p studiofs-e2e --lib scenario`: 195 passed; `controller_config_debug_redacts_meta_dsn_and_s3_keys`: 1 passed.
+- `cargo test -p studiofs --test architecture_vocabulary_test`: 56 passed.
+- Live: `redis_mount_live -- --include-ignored` 6 passed; `redis_transport_live -- --include-ignored` 8 passed; `--lib -- --ignored pg_engine::tests::janitor pg_engine::tests::snapshot_reachability abandoned` 27 passed.
+- Live: `redis_event_log_live -- --include-ignored` 68 passed and 3 failed: `initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activation_on_live_redis`, `delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis`, and `recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis` (`Unavailable` "simulated drop on volume activation" instead of `RepairRequired`). The same three fail on clean `main` `2ae00c031` and on the round-1 tip `8883c4d1e`, so this branch did not cause them.
+- After rebuilding `studiofs` and `studiofs-e2e`: `redis-multi-client-smoke` (run `sfs-1168-r2-redis-multi-client-smoke`) and `basic-multi-client-smoke` (run `sfs-1168-r2-basic-multi-client-smoke`), both `--infra env --platform windows-winfsp`: `status=Passed`, `scenarios_skipped=0`.
 
 ## Interfaces and Dependencies
 
