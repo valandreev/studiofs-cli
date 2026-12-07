@@ -1,0 +1,83 @@
+# Port Snapshot v2, encryption, Janitor and GC durable records to the Redis backend (SFS-1047)
+
+This ExecPlan is a living document. The sections `Progress`, `Surprises & Discoveries`, `Decision Log`, and `Outcomes & Retrospective` must be kept up to date as work proceeds. It is maintained in accordance with `.agent/PLANS.md`.
+
+## Purpose / Big Picture
+
+StudioFS keeps shared volume metadata in a remote store. PostgreSQL is the shipped store; a Redis-compatible store (crate `studiofs-meta`, Cargo feature `redis`, module `crates/studiofs-meta/src/redis_engine/`) is being built in milestone "03 — Redis backend implementation". The earlier issues delivered event publication and replay (SFS-1043), checkpoints (SFS-1044), fenced leases and a maintenance probe (SFS-1045), and Pub/Sub hints (SFS-1046). A Redis-backed volume still lacks every durable record that snapshots, encryption key storage, recoverable trash retention and payload garbage collection (GC) need, so it would be a reduced-feature filesystem. After this plan the Redis adapter implements the same backend-neutral ports the PostgreSQL engine implements, with the same safety rules: a payload object is never deleted while a snapshot cut or a live reference can still reach it, destructive maintenance is fenced by the volume maintenance epoch (SFS-1016), and every queue is processed in bounded batches without scanning the keyspace.
+
+Selecting Redis from the CLI (`MetadataBackend::Redis`, `studiofs format/mount/snapshot/janitor` wiring) is SFS-1048 and is out of scope. This plan is demonstrated by unit tests with fake transports and by live tests against a disposable `redis:8.0.3` container (see Validation).
+
+## Orientation
+
+The Redis adapter type is `RedisEventLogAdapter` (`redis_engine/mod.rs`). Every durable mutation is one Lua function in `redis_engine/lua/studiofs_meta_v1.lua`, registered with `redis.register_function`, called through `FCALL` from a Rust builder in a feature module (pattern: `janitor_lock.rs` — a `*_cmd` builder over `fcall()` from `lua_library.rs`, a strict `decode_*_reply` matching `ok`/`dup`/`busy`/`err` tags, and errors mapped by `mapped_refusal` in `lua_library.rs`; unknown replies fail closed as `SharedMetadataError::Integrity`). A Lua function first validates, then writes; a refusal writes nothing. Lua never calls `PUBLISH`. Grants are confirmed with `WAITAOF 1 0` (`execute_fcall_waitaof` in `transport.rs`) before they are reported. All time decisions use `redis.call('TIME')` inside the script. Keys are built in `redis_engine/keyspace.rs` (`VolumeKeys`), all share the hash tag `{v:<id>}`, and every new key must also be added to the teardown list (test `operation_keys_are_subset_of_teardown_list_and_hash_tagged`). The Lua library is loaded with non-replacing `FUNCTION LOAD`, and its checksum is recorded in the layout, so a Lua change is fine during this pre-release milestone (no deployed Redis volumes exist yet; see Decision Log).
+
+The design reference is `docs/architecture/redis-metadata-keyspace-protocol.md`: §3.2 A (crypto keys), §3.2 E (trash authority), §3.2 G (snapshot keys), §3.2 H (GC keys), §4.6 (port-to-function mapping), §4.7 (leases, fencing, the writer contract for the maintenance-probe indexes `snap:cleanup:lease_exp` and `gc:uploads:lease_exp`). The generic fenced single-flight lease helpers `fenced_lease_*` in the Lua library (section `SFS-1045 WU2`) must be reused for creation, cleanup, policy-evaluator and per-object deletion leases; do not write a second lease algorithm.
+
+The PostgreSQL reference implementations are the behavioural contract: `pg_engine/snapshot_jobs.rs`, `snapshot_control.rs`, `snapshot_policy.rs`, `snapshot_mount_leases.rs`, `snapshot_cleanup.rs`, `snapshot_reachability.rs`, `janitor.rs`, `retained.rs`, `admin.rs`. Port traits live in `snapshot_ports.rs` (`UploadedFragmentLedger`, `SnapshotJobStore`, `SnapshotCleanupStore`, `SnapshotMountStore`, `SnapshotPolicyStore`, `SnapshotSourceReader`), `shared_metadata/lifecycle/snapshot_policy.rs` (`RemoteSnapshotBackend`, the detached handle used by `smount` and the snapshot CLI), `janitor.rs` (`JanitorRemoteBackend`), `shared_metadata/ports.rs` (`SharedRetainedAuthorityPort`), and `shared_metadata/replication/retained.rs` (`apply_retained_lifecycle_sweep`, pure retention logic). "Do not clone PG policy logic" means: reuse the pure functions in `shared_metadata/` (policy evaluation, retention decisions, lease policy in `coordination/leases.rs`) and only implement storage in Redis.
+
+## Milestones
+
+Work is split into work units (WU). Each WU is independently verifiable, lands as its own commit(s), and is implemented in its own git worktree when run in parallel; Lua and `keyspace.rs` conflicts are resolved at integration by keeping both sides (sections are appended per WU, registration lines are appended at the end of the Lua file).
+
+WU1 — Volume crypto key records and identity verification. `initialize_volume` in `redis_engine/bootstrap.rs` accepts the validated `VolumeIdentityProvisioning` (from `validate_volume_crypto_provisioning`, `shared_metadata/lifecycle/crypto.rs`) and, in the same staging/activation protocol as `format_info`, writes `crypto:keys` (`<key_id> -> JSON {"algorithm","key_material_b64","state":"active"}`) plus `meta` fields `encryption_enabled`, `encryption_format_version`, `active_crypto_key_id`. Existing key material is never overwritten (HSETNX semantics; a different existing value refuses with an integrity error). A read function returns the active key record for verification and the Rust type keeps a redacting `Debug`. Acceptance: unit tests prove the command shape, no-overwrite, redaction in `Debug` and in rendered errors; a live test initializes an encrypted volume and reads the key back.
+
+WU2 — Recoverable trash retention on Redis. Implement the Redis equivalents of `seed_retained_authority` (used by `load`) and `run_retained_lifecycle_once` by driving the pure `apply_retained_lifecycle_sweep` with Redis reads of `trash:auth` and bounded writes, plus the pruners `sfs_prune_receipts` (≤ 256 receipts from `receipts`/`receipts:ver`) and `sfs_prune_trash_orphans` (≤ 1,024 finalized orphans from `trash:auth`), each checking `meta.state == "active"` and the SFS-1016 maintenance fence exactly like `sfs_prune_event_log`. Acceptance: unit + live tests show expiry/settle/orphan finalize and that a stale maintenance epoch writes nothing.
+
+WU3 — Publication-side reachability and the upload ledger. Extend `sfs_publish_event_batch` to co-commit O(delta) reachability (`snap:iref`, `snap:refcnt`, `snap:reach:open`, `snap:reach:hist`, `snap:reach:batches`, `gc:cand` on 1→0) as specified in §3.2 G, keyed to the batch version, idempotent per batch. Implement `UploadedFragmentLedger` for the adapter with `sfs_frag_upload_*`, `sfs_frag_reconcile_*`, `sfs_claim_uploaded_object_deletion`, `sfs_finish_uploaded_object_deletion`, `sfs_advance_upload_watermark` over `gc:uploads`, `gc:frags`, `gc:reconcile_cur`, `watermarks`, maintaining `gc:uploads:lease_exp` atomically, never reviving `delete_pending`, and keeping the upload watermark monotonic (non-regression, never deleted except by volume destroy). Acceptance: unit + live tests: reference add/remove opens/closes intervals, replaying the same batch is a no-op, a reference to a `delete_pending` object is refused with `PAYLOAD_PUBLICATION_FENCED`, watermark regression is refused.
+
+WU4 — `JanitorRemoteBackend` for Redis. Lock methods delegate to the existing `SharedJanitorLockPort` (`janitor_lock.rs`). `sfs_claim_object_deletions` (10 keys per §4.6) performs the SFS-1016 fence and the atomic O(batch) pin check (`cut_version >= start && (end is none || cut_version < end)` against `snap:cuts` and live `snap:mounts`) before moving objects to `delete_pending` with an incremented `reconcile_fence`; `sfs_settle_object_deletions`, `sfs_prune_deletion_fences` (≤ 1,024), `gc_candidate_page` over `gc:cand`, sweep checkpoints in `gc:sweep`, `retire_abandoned_uploads`, `check_eligibility`, `validate_protection`, `verify_payload_gc_schema` (layout check). Wire `open_janitor_remote_backend` only behind a constructor the SFS-1048 CLI will call; no CLI change. Acceptance: the existing `InMemoryJanitorBackend` scenarios rerun against Redis live; a claim on a pinned object returns it as protected; a stale epoch claims nothing.
+
+WU5 — Snapshot catalog, creation jobs, sources, proofs and the detached backend. `sfs_snap_capture_cut` (reads `meta.version`, writes `snap:cat`, `snap:cuts`, `snap:src`, `snap:src_floor` atomically), `sfs_snap_job_*` on `fenced_lease_*` (`snap:jobs`, `snap:jobs:q`), `sfs_put_snapshot_proofs`, artifacts in `snap:art`/`snap:art:att`, and a Redis `RemoteSnapshotBackend` implementing `SnapshotJobStore` + `SnapshotSourceReader` + `SnapshotPolicyStore` + `SnapshotMountStore` + `create_snapshot_v2`/`delete_snapshot_v2`/`validate_snapshot_volume_context`, including `list_catalog` (no "unsupported" default). Acceptance: create → claim → publish_ready → list/load matches the PG contract; crash between claim and publish resumes via lease expiry; `sfs_prune_event_log` respects `snap:src_floor`.
+
+WU6 — Snapshot cleanup, mount leases and policies. `sfs_snap_cleanup_*` (SFS-1016 fence, refuses while any live `snap:mounts` lease exists, maintains `snap:cleanup:lease_exp`, `deleting -> deleted` transition fenced), `sfs_snap_mount_*` (per-mount fencing token, only `ready` snapshots), `sfs_snap_policy_*` (generation CAS, evaluator lease, slot map; evaluation logic reused from the shared policy module). Acceptance: delete of a mounted snapshot waits; cleanup continues after restart; policy slot evaluation is idempotent.
+
+WU7 — Integration, documentation and reviews. Merge WUs, update the protocol doc (§3.2, §4.6 "implemented" markers, §6.2), `docs/local-first-validation-matrix.md` rows, run the focused gates, two adversarial reviews, fix findings.
+
+## Progress
+
+- [x] (2026-12-07) Read SFS-1047 and its 2026-12-04 addendum; mapped port traits, PG implementations and Redis gaps with four read-only scouts.
+- [ ] WU1 crypto key records.
+- [ ] WU2 retained lifecycle and pruners.
+- [ ] WU3 publication reachability and upload ledger.
+- [ ] WU4 Redis `JanitorRemoteBackend`.
+- [ ] WU5 snapshot catalog/jobs/sources/proofs and detached backend.
+- [ ] WU6 cleanup, mount leases, policies.
+- [ ] WU7 integration, docs, reviews.
+
+## Surprises & Discoveries
+
+- Observation: there is no `RedisMetaEngine`; the Redis entry point is `RedisEventLogAdapter`, and `schema::MetadataBackend` has only `RedbLocal` and `Postgres`.
+  Evidence: `crates/studiofs-meta/src/schema.rs` `enum MetadataBackend`; `lib.rs` `open_janitor_remote_backend` and `open_remote_snapshot_backend` have no Redis arm.
+- Observation: `sfs_publish_event_batch` co-commits ACL rules and trash authority but no reachability; the snapshot and GC keys in `keyspace.rs` are declared without writers.
+  Evidence: `grep -n "reach" redis_engine/publish.rs` returns nothing.
+- Observation (to verify in WU1): `FormatInfo.encryption` (`EncryptionConfig`) derives `Serialize` without a skip, so `format_info` JSON stored by both backends contains `volume_master_key`. Both backends treat `format_info` as secret-bearing (protocol doc §3.2 A); this plan does not change that contract.
+
+## Decision Log
+
+- Decision: Implement ports on `RedisEventLogAdapter` and leave backend selection to SFS-1048.
+  Rationale: SFS-1048 owns `MetadataBackend` and CLI lifecycle wiring; adding the enum here would ship a half-wired backend.
+  Date/Author: 2026-12-07 / agent.
+- Decision: Edit the `studiofs_meta_v1` Lua library in place rather than versioning a new library.
+  Rationale: Redis volumes are not yet selectable (SFS-1048), so no deployed volume has the old checksum; the 0.2 client-support window applies to released formats only.
+  Date/Author: 2026-12-07 / agent.
+- Decision: Implementers for each WU are Haiku 5.5 subagents in separate worktrees (user request, 2026-12-07); integration and review by the lead agent.
+  Date/Author: 2026-12-07 / agent.
+
+## Validation
+
+From the repository root:
+
+    cargo test -p studiofs-meta --features redis --lib redis_engine
+    cargo clippy -p studiofs-meta --features redis --all-targets -- -D warnings
+    cargo test -p studiofs-meta --features redis --test redis_event_log_live -- --ignored <wu-filter> --nocapture
+
+The live tests start a disposable `redis:8.0.3` container (Docker required) on a loopback port; they do not use the shared `.env` server. A result reporting `running 0 tests` is not evidence.
+
+## Idempotence and Recovery
+
+Every Lua writer validates before writing, so a refused or retried call leaves no partial state. Ambiguous replies (connection lost after send) are never resent blindly; they are reconciled by a read-only function, as in `janitor_lock.rs`.
+
+## Outcomes & Retrospective
+
+(none yet)
