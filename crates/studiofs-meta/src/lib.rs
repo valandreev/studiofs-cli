@@ -267,6 +267,9 @@ pub async fn open_shared_volume_admin_backend_by_dsn(
 /// PostgreSQL is the default and only production shared backend; the returned
 /// DSN may carry credentials and must not be printed.
 pub async fn prepare_shared_metadata_dsn(server_dsn: &str) -> MetaResult<String> {
+    if is_redis_url(server_dsn) {
+        return validate_redis_url(server_dsn).map(|()| server_dsn.to_owned());
+    }
     #[cfg(feature = "postgres")]
     {
         Ok(ensure_studiofs_database(server_dsn).await?.metadata_dsn)
@@ -278,11 +281,34 @@ pub async fn prepare_shared_metadata_dsn(server_dsn: &str) -> MetaResult<String>
     }
 }
 
+/// Whether `url` selects the Redis-compatible shared metadata backend (SFS-1048).
+fn is_redis_url(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("redis") || scheme.eq_ignore_ascii_case("rediss")
+    })
+}
+
+/// Validates a Redis metadata URL without connecting. Errors never echo the URL.
+#[cfg(feature = "redis")]
+fn validate_redis_url(url: &str) -> MetaResult<()> {
+    redis_transport::RedisEndpoint::parse(url)
+        .map(drop)
+        .map_err(|error| MetaError::Storage(error.to_string()))
+}
+
+#[cfg(not(feature = "redis"))]
+fn validate_redis_url(_url: &str) -> MetaResult<()> {
+    Err(MetaError::RedisSupportDisabled)
+}
+
 /// Resolves an operator-supplied shared metadata server DSN to the StudioFS
 /// metadata DSN without contacting the server or creating anything.
 ///
 /// The returned DSN may carry credentials and must not be printed.
 pub fn resolve_shared_metadata_dsn(server_dsn: &str) -> MetaResult<String> {
+    if is_redis_url(server_dsn) {
+        return validate_redis_url(server_dsn).map(|()| server_dsn.to_owned());
+    }
     #[cfg(feature = "postgres")]
     {
         Ok(resolve_studiofs_pg_dsns(server_dsn)?.metadata_dsn)
@@ -322,6 +348,9 @@ pub async fn connect_shared_metadata_admin(
 pub async fn open_shared_metadata_admin(
     metadata_dsn: &str,
 ) -> MetaResult<Box<dyn shared_metadata::admin::SharedMetadataAdminBackend>> {
+    if is_redis_url(metadata_dsn) {
+        return open_redis_metadata_admin(metadata_dsn).await;
+    }
     #[cfg(feature = "postgres")]
     {
         Ok(Box::new(
@@ -333,6 +362,26 @@ pub async fn open_shared_metadata_admin(
         let _ = metadata_dsn;
         Err(MetaError::PostgresSupportDisabled)
     }
+}
+
+#[cfg(feature = "redis")]
+async fn open_redis_metadata_admin(
+    url: &str,
+) -> MetaResult<Box<dyn shared_metadata::admin::SharedMetadataAdminBackend>> {
+    Ok(Box::new(
+        redis_engine::metadata_admin::RedisMetadataAdminBackend::connect(
+            url,
+            redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX,
+        )
+        .await?,
+    ))
+}
+
+#[cfg(not(feature = "redis"))]
+async fn open_redis_metadata_admin(
+    _url: &str,
+) -> MetaResult<Box<dyn shared_metadata::admin::SharedMetadataAdminBackend>> {
+    Err(MetaError::RedisSupportDisabled)
 }
 
 /// Checks the backend schema component revisions recorded in a metadata dump
@@ -1409,5 +1458,22 @@ mod tests {
         assert!(!MetaError::Storage("Database repair aborted".to_string()).is_redb_repair_needed());
         assert!(!MetaError::RepairRequired("unrelated repair".to_owned()).is_redb_repair_needed());
         assert!(MetaError::RedbRepairRequired.is_redb_repair_needed());
+    }
+}
+
+#[cfg(test)]
+mod redis_url_dispatch_tests {
+    use super::is_redis_url;
+
+    #[test]
+    fn is_redis_url_matches_redis_schemes_case_insensitively_only() {
+        assert!(is_redis_url("redis://h:6379/0"));
+        assert!(is_redis_url("rediss://h"));
+        assert!(is_redis_url("REDIS://h"));
+        assert!(is_redis_url("RedisS://h"));
+        assert!(!is_redis_url("postgres://u:p@h/db"));
+        assert!(!is_redis_url("redis:h"));
+        assert!(!is_redis_url("host=h redis://x"));
+        assert!(!is_redis_url(""));
     }
 }
