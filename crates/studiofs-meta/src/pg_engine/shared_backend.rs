@@ -46,7 +46,7 @@ use super::{PgMetaEngine, StartupSchemaValidation};
 pub(super) enum SharedJanitorLock {
     Postgres(PgJanitorLock),
     #[cfg(feature = "redis")]
-    Redis(LeaseToken),
+    Redis(super::janitor::HeldJanitorLease),
 }
 
 /// Unified handle to the active shared metadata backend adapter.
