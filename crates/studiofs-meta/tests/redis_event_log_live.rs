@@ -8036,3 +8036,523 @@ async fn snapshot_v2_redis_crash_resume_publishes_ready_exactly_once() {
     };
     run_live(server.url(), snapshot_crash_resume_scenario).await;
 }
+
+// ---------------------------------------------------------------------------
+// SFS-1047 WU6: snapshot cleanup, mount leases, and automatic policies
+// ---------------------------------------------------------------------------
+
+/// WU6 scenarios. Trait methods that share names across ports (`claim_next`,
+/// `renew_lease`, `release_lease`) are called fully qualified, so the scenarios
+/// name the exact port they test.
+mod wu6 {
+    use super::*;
+    use chrono::NaiveTime;
+    use studiofs_meta::snapshot::{
+        SnapshotCatalogEntry, SnapshotDailyPolicy, SnapshotPolicyEvaluation, SnapshotVolumeContext,
+    };
+    use studiofs_meta::snapshot_ports::{
+        SnapshotCleanupStore, SnapshotMountStore, SnapshotPolicyEvaluatorId, SnapshotPolicyStore,
+        SnapshotPortError,
+    };
+
+    /// Captures a manual snapshot; it starts Creating with its cut pinned.
+    async fn capture(backend: &RedisSnapshotBackend) -> SnapshotCatalogEntry {
+        blocking(|| {
+            backend.create_snapshot_v2(
+                SnapshotOrigin::Manual,
+                SnapshotRetention::manual(None).expect("manual retention"),
+            )
+        })
+        .expect("capture commits the cut")
+    }
+
+    /// Runs the creation job for `created` and publishes it, so it is Ready.
+    async fn publish(
+        backend: &RedisSnapshotBackend,
+        created: &SnapshotCatalogEntry,
+    ) -> SnapshotCatalogEntry {
+        let maker = SnapshotWorkerId::new("maker").expect("worker id");
+        let claim = SnapshotJobStore::claim_next(backend, &maker, Duration::from_secs(60))
+            .await
+            .expect("claim reads")
+            .expect("queued job is claimable");
+        let sha = sha256_of(b"wu6-artifact");
+        let descriptor = snapshot_artifact(created.cut, sha);
+        let proofs = vec![SnapshotPayloadProof {
+            object_id: 1,
+            offset: 0,
+            length: 42,
+            sha256: SnapshotSha256::from_bytes(sha),
+        }];
+        SnapshotJobStore::publish_ready(backend, &claim, &descriptor, &proofs)
+            .await
+            .expect("publish_ready commits the artifact")
+    }
+
+    fn worker(name: &str) -> SnapshotWorkerId {
+        SnapshotWorkerId::new(name).expect("worker id")
+    }
+
+    fn cache_sha(seed: &[u8]) -> SnapshotSha256 {
+        SnapshotSha256::from_bytes(sha256_of(seed))
+    }
+
+    /// Score of `member` in the sorted set `key`, or `None` when absent.
+    async fn zscore(vol: &LiveVolume, key: &str, member: &str) -> Option<f64> {
+        let mut cmd = redis::cmd("ZSCORE");
+        cmd.arg(key).arg(member);
+        query::<Option<f64>>(vol.pool.as_ref(), &cmd).await
+    }
+
+    fn is_permanent(result: &Result<impl Sized, SnapshotPortError>, expected: &str) -> bool {
+        matches!(
+            result,
+            Err(SnapshotPortError::Permanent { code, .. }) if code.as_str() == expected
+        )
+    }
+
+    async fn delete_waits_for_mount_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let id = publish(&backend, &capture(&backend).await)
+            .await
+            .snapshot_id;
+        let sha = cache_sha(b"cache-a");
+
+        let mount = SnapshotMountStore::acquire(
+            &backend,
+            &id,
+            "mount-a",
+            "cache-a",
+            &sha,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("ready snapshot mounts");
+        assert!(
+            SnapshotMountStore::has_active_lease(&backend, &id, "cache-a", &sha)
+                .await
+                .expect("active check reads"),
+            "the mount is active"
+        );
+
+        let deleting = SnapshotCleanupStore::request_delete(&backend, &id)
+            .await
+            .expect("delete enters deleting");
+        assert_eq!(deleting.lifecycle, SnapshotLifecycle::Deleting);
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_some(),
+            "the cut stays pinned while the snapshot is mounted"
+        );
+
+        let blocked = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim reads");
+        assert!(
+            blocked.is_none(),
+            "cleanup waits while a mount lease is live"
+        );
+
+        SnapshotMountStore::release(&backend, &mount)
+            .await
+            .expect("mount releases");
+        let claim = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim reads")
+        .expect("cleanup claims once the mount is released");
+        assert_eq!(claim.catalog.snapshot_id, id);
+
+        let deleted = SnapshotCleanupStore::finalize_deleted(&backend, &claim)
+            .await
+            .expect("finalize deletes");
+        assert_eq!(deleted.lifecycle, SnapshotLifecycle::Deleted);
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_none(),
+            "finalize removes the cut"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_delete_waits_for_mount_release_and_pins_cut() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_delete_waits_for_mount_release_and_pins_cut",
+        ) else {
+            return;
+        };
+        run_live(server.url(), delete_waits_for_mount_scenario).await;
+    }
+
+    async fn cut_pin_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let created = capture(&backend).await;
+        let id = created.snapshot_id.clone();
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_some(),
+            "the cut is pinned while creating"
+        );
+
+        let ready = publish(&backend, &created).await;
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_some(),
+            "the cut is pinned while ready"
+        );
+
+        SnapshotCleanupStore::request_delete(&backend, &ready.snapshot_id)
+            .await
+            .expect("delete enters deleting");
+        let claim = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim reads")
+        .expect("unmounted deleting snapshot is claimable");
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_some(),
+            "the cut is removed only by finalize"
+        );
+
+        SnapshotCleanupStore::finalize_deleted(&backend, &claim)
+            .await
+            .expect("finalize deletes");
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_none(),
+            "finalize removes the cut"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_cut_stays_pinned_until_finalize() {
+        let Some(server) =
+            DisposableRedisServer::start("snapshot_v2_redis_cut_stays_pinned_until_finalize")
+        else {
+            return;
+        };
+        run_live(server.url(), cut_pin_scenario).await;
+    }
+
+    async fn lease_exp_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let id = publish(&backend, &capture(&backend).await)
+            .await
+            .snapshot_id;
+        SnapshotCleanupStore::request_delete(&backend, &id)
+            .await
+            .expect("delete enters deleting");
+
+        let first = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("claim reads")
+        .expect("deleting snapshot is claimable");
+        assert_eq!(
+            zscore(&vol, &vol.keys.snap_cleanup_lease_exp, id.as_str()).await,
+            Some(first.lease.expires_at.timestamp_millis() as f64),
+            "lease_exp indexes the live expiry"
+        );
+
+        // The lease expires without release; a rival takes it over, so the index
+        // member is replaced by the new expiry rather than duplicated.
+        let rival = worker("cleaner-b");
+        let (backend_ref, rival_ref) = (&backend, &rival);
+        let taken = poll_until("cleanup lease expiry", || async move {
+            SnapshotCleanupStore::claim_next(backend_ref, rival_ref, Duration::from_secs(60))
+                .await
+                .expect("takeover reads")
+        })
+        .await;
+        assert_eq!(taken.lease.owner, "cleaner-b");
+        assert_eq!(
+            taken.lease.fencing_token,
+            first.lease.fencing_token + 1,
+            "takeover advances the cleanup fencing token"
+        );
+        assert_eq!(
+            zscore(&vol, &vol.keys.snap_cleanup_lease_exp, id.as_str()).await,
+            Some(taken.lease.expires_at.timestamp_millis() as f64),
+            "lease_exp is replaced by the takeover expiry"
+        );
+
+        let stale =
+            SnapshotCleanupStore::renew_lease(&backend, &first, Duration::from_secs(60)).await;
+        assert!(
+            is_permanent(&stale, "stale_lease"),
+            "the expired holder cannot renew"
+        );
+
+        SnapshotCleanupStore::release_lease(&backend, &taken)
+            .await
+            .expect("current holder releases");
+        assert_eq!(
+            zscore(&vol, &vol.keys.snap_cleanup_lease_exp, id.as_str()).await,
+            None,
+            "release removes the lease_exp member"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_cleanup_lease_exp_follows_the_live_lease_and_takeover() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_cleanup_lease_exp_follows_the_live_lease_and_takeover",
+        ) else {
+            return;
+        };
+        run_live(server.url(), lease_exp_scenario).await;
+    }
+
+    async fn stale_epoch_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let id = publish(&backend, &capture(&backend).await)
+            .await
+            .snapshot_id;
+        SnapshotCleanupStore::request_delete(&backend, &id)
+            .await
+            .expect("delete enters deleting");
+        let claim = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim reads")
+        .expect("deleting snapshot is claimable");
+
+        // A maintenance epoch advance: the epoch recorded at claim no longer matches.
+        // This simulates the SFS-1016 transition by writing the meta field directly.
+        let mut bump = redis::cmd("HINCRBY");
+        bump.arg(vol.keys.meta.as_str())
+            .arg("publication_epoch")
+            .arg(1);
+        let _: i64 = query(vol.pool.as_ref(), &bump).await;
+
+        let renew =
+            SnapshotCleanupStore::renew_lease(&backend, &claim, Duration::from_secs(60)).await;
+        assert!(
+            matches!(renew, Err(SnapshotPortError::Retryable { .. })),
+            "renew refuses a stale maintenance epoch"
+        );
+        let finalize = SnapshotCleanupStore::finalize_deleted(&backend, &claim).await;
+        assert!(
+            matches!(finalize, Err(SnapshotPortError::Retryable { .. })),
+            "finalize refuses a stale maintenance epoch"
+        );
+
+        let entry = SnapshotJobStore::load_catalog(&backend, &id)
+            .await
+            .expect("catalog reads");
+        assert_eq!(
+            entry.lifecycle,
+            SnapshotLifecycle::Deleting,
+            "nothing was finalized"
+        );
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_some(),
+            "the cut is still pinned"
+        );
+        assert!(
+            zscore(&vol, &vol.keys.snap_cleanup_lease_exp, id.as_str())
+                .await
+                .is_some(),
+            "the cleanup lease is still indexed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_stale_maintenance_epoch_finalizes_nothing() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_stale_maintenance_epoch_finalizes_nothing",
+        ) else {
+            return;
+        };
+        run_live(server.url(), stale_epoch_scenario).await;
+    }
+
+    async fn mount_requires_ready_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let created = capture(&backend).await;
+        let sha = cache_sha(b"cache-a");
+
+        let refused = SnapshotMountStore::acquire(
+            &backend,
+            &created.snapshot_id,
+            "mount-a",
+            "cache-a",
+            &sha,
+            Duration::from_secs(60),
+        )
+        .await;
+        assert!(
+            is_permanent(&refused, "snapshot_not_ready"),
+            "a creating snapshot refuses a mount"
+        );
+        assert!(
+            !SnapshotMountStore::has_active_lease(&backend, &created.snapshot_id, "cache-a", &sha)
+                .await
+                .expect("active check reads"),
+            "a refused mount leaves no lease"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_mount_acquire_refuses_non_ready() {
+        let Some(server) =
+            DisposableRedisServer::start("snapshot_v2_redis_mount_acquire_refuses_non_ready")
+        else {
+            return;
+        };
+        run_live(server.url(), mount_requires_ready_scenario).await;
+    }
+
+    fn daily_policy(daily_at: (u32, u32, u32)) -> SnapshotDailyPolicy {
+        SnapshotDailyPolicy::new(
+            NaiveTime::from_hms_opt(daily_at.0, daily_at.1, daily_at.2).expect("valid time"),
+            "UTC",
+            Duration::from_secs(86_400),
+        )
+        .expect("policy is valid")
+    }
+
+    async fn policy_cas_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let policy = daily_policy((0, 0, 0));
+
+        let first = SnapshotPolicyStore::set_policy(&backend, &policy, None)
+            .await
+            .expect("first generation sets");
+        assert_eq!(first.generation, 1);
+        let second = SnapshotPolicyStore::set_policy(&backend, &policy, Some(1))
+            .await
+            .expect("CAS on the current generation sets");
+        assert_eq!(second.generation, 2);
+
+        let stale = SnapshotPolicyStore::set_policy(&backend, &policy, Some(1)).await;
+        assert!(
+            is_permanent(&stale, "stale_policy_generation"),
+            "a stale expected generation conflicts"
+        );
+        let loaded = SnapshotPolicyStore::load_policy(&backend)
+            .await
+            .expect("policy loads")
+            .expect("policy is active");
+        assert_eq!(loaded.generation, 2, "the conflict wrote nothing");
+
+        let stale_cancel = SnapshotPolicyStore::cancel_policy(&backend, 1).await;
+        assert!(
+            is_permanent(&stale_cancel, "stale_policy_generation"),
+            "a stale cancel conflicts"
+        );
+        SnapshotPolicyStore::cancel_policy(&backend, 2)
+            .await
+            .expect("cancel at the current generation");
+        assert!(
+            SnapshotPolicyStore::load_policy(&backend)
+                .await
+                .expect("policy loads")
+                .is_none(),
+            "a cancelled policy is no longer active"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_policy_generation_cas_conflicts() {
+        let Some(server) =
+            DisposableRedisServer::start("snapshot_v2_redis_policy_generation_cas_conflicts")
+        else {
+            return;
+        };
+        run_live(server.url(), policy_cas_scenario).await;
+    }
+
+    async fn evaluate_idempotent_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        SnapshotPolicyStore::set_policy(&backend, &daily_policy((0, 0, 0)), None)
+            .await
+            .expect("policy sets");
+
+        let context = SnapshotVolumeContext::new(VOLUME_ID, "t1043-volume", vol.uuid.clone())
+            .expect("volume context is valid");
+        let owner = SnapshotPolicyEvaluatorId::new("evaluator-a").expect("evaluator id");
+        let lease = SnapshotPolicyStore::claim_evaluator_lease(
+            &backend,
+            &context,
+            &owner,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("evaluator claims the lease");
+
+        let now = Utc::now();
+        let created = SnapshotPolicyStore::evaluate_due_slot(&backend, &context, &lease, now)
+            .await
+            .expect("first evaluation");
+        assert!(
+            matches!(created, SnapshotPolicyEvaluation::Created { .. }),
+            "the daily slot is due and captured"
+        );
+        let followed = SnapshotPolicyStore::evaluate_due_slot(&backend, &context, &lease, now)
+            .await
+            .expect("second evaluation");
+        assert!(
+            matches!(followed, SnapshotPolicyEvaluation::Followed { .. }),
+            "the recorded slot is followed, not captured again"
+        );
+        assert_eq!(
+            hash_len(vol.pool.as_ref(), &vol.keys.snap_policy_slots).await,
+            1
+        );
+        assert_eq!(hash_len(vol.pool.as_ref(), &vol.keys.snap_cat).await, 1);
+
+        SnapshotPolicyStore::release_evaluator_lease(&backend, &lease)
+            .await
+            .expect("evaluator releases the lease");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_evaluate_due_slot_is_idempotent() {
+        let Some(server) =
+            DisposableRedisServer::start("snapshot_v2_redis_evaluate_due_slot_is_idempotent")
+        else {
+            return;
+        };
+        run_live(server.url(), evaluate_idempotent_scenario).await;
+    }
+}

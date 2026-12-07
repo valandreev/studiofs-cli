@@ -2552,8 +2552,14 @@ local function fenced_lease_read(key)
     return nil
   end
   local owner = redis.call('HGET', key, 'owner')
-  local token = uint(redis.call('HGET', key, 'fencing_token') or nil)
-  local expires = uint(redis.call('HGET', key, 'expires_at_ms') or nil)
+  local token_raw = redis.call('HGET', key, 'fencing_token')
+  local expires_raw = redis.call('HGET', key, 'expires_at_ms')
+  if owner == false and token_raw == false and expires_raw == false then
+    -- A hash without any lease field (the policy record) holds no lease.
+    return nil
+  end
+  local token = uint(token_raw or nil)
+  local expires = uint(expires_raw or nil)
   if type(owner) ~= 'string' or owner == '' or #owner > FENCED_LEASE_MAX_OWNER_BYTES
       or token == nil or token < 1 or expires == nil then
     throw('FENCED_LEASE_CORRUPT')
@@ -4920,28 +4926,20 @@ local function snap_cat_load(key, id)
   return cat
 end
 
--- sfs_snap_capture_cut (9 KEYS: meta, chk:index, chk:readers, snap:cat, snap:cuts,
--- snap:src, snap:src_floor, snap:jobs, snap:jobs:q; ARGV: snapshot_id, origin,
--- retention_secs (0 = none)). Replies {'ok', captured_ms, cut, checkpoint_version},
--- {'dup', cat} for an identical retry, or refuses SNAPSHOT_ID_TAKEN.
-local function snap_capture_validate(keys, args)
-  need_keys(keys, 9)
-  local c = cursor(args)
-  local id = snap_id(take(c), 'snapshot id')
-  local origin = take(c)
-  if origin ~= 'manual' and origin ~= 'automatic' then
-    bad('snapshot origin')
-  end
-  local retention = need_uint(take(c), 'retention_secs')
-  finish(c)
-  local mv = meta_view(keys[1])
-  expect_type('chk:index', keys[2], 'hash')
-  expect_type('chk:readers', keys[3], 'zset')
-  expect_type('snap:cuts', keys[5], 'zset')
-  expect_type('snap:src_floor', keys[7], 'zset')
-  expect_type('snap:jobs:q', keys[9], 'zset')
+-- Capture plan shared by sfs_snap_capture_cut and sfs_snap_policy_evaluate. K holds
+-- chk_index, chk_readers, cat, cuts, src, src_floor, jobs, jobs_q. Returns
+-- (reply, commit): reply {'dup', cat} for an identical retry (commit is nil), else
+-- commit writes the rows and returns {'ok', captured_ms, cut, checkpoint_version}.
+-- due_ms is set only for automatic policy slots; publication advances the policy's
+-- latest completed slot from it (SFS-1047 WU6).
+local function snap_capture_plan(mv, K, id, origin, retention, due_ms)
+  expect_type('chk:index', K.chk_index, 'hash')
+  expect_type('chk:readers', K.chk_readers, 'zset')
+  expect_type('snap:cuts', K.cuts, 'zset')
+  expect_type('snap:src_floor', K.src_floor, 'zset')
+  expect_type('snap:jobs:q', K.jobs_q, 'zset')
   local cut = meta_count(mv, 'version', true)
-  local existing = snap_get(keys[4], id, 'snap:cat')
+  local existing = snap_get(K.cat, id, 'snap:cat')
   if existing ~= nil then
     if existing.origin == origin and need_uint(existing.cut, 'snapshot cut') == cut
         and (existing.retention_secs or '0') == num(retention) then
@@ -4952,7 +4950,7 @@ local function snap_capture_validate(keys, args)
   if vget(mv, 'checkpoint_publication_state') ~= 'published' then
     throw('SNAPSHOT_NO_CHECKPOINT')
   end
-  local base = manifest(keys[2], BASELINE_ENCODING)
+  local base = manifest(K.chk_index, BASELINE_ENCODING)
   if base == nil then
     throw('SNAPSHOT_NO_CHECKPOINT')
   end
@@ -4969,6 +4967,9 @@ local function snap_capture_validate(keys, args)
   if retention > 0 then
     cat.retention_secs = num(retention)
   end
+  if due_ms ~= nil then
+    cat.due_ms = num(due_ms)
+  end
   local src = {
     gen = num(gen), chk_version = num(chk_version), chunks = num(doc_uint(base, 'chunks')),
     byte_len = num(doc_uint(base, 'len')), sha256 = base.sha256, enc = BASELINE_ENCODING,
@@ -4976,15 +4977,36 @@ local function snap_capture_validate(keys, args)
   }
   local job = { state = 'queued', owner = '', token = '0', expires_ms = '0', retry_count = '0' }
   return nil, function()
-    snap_put(keys[4], id, cat)
-    redis.call('ZADD', keys[5], num(cut), id)
-    snap_put(keys[6], id, src)
-    redis.call('ZADD', keys[7], num(chk_version), id)
-    snap_put(keys[8], id, job)
-    snap_queue_set(keys[9], id, 0)
-    redis.call('ZADD', keys[3], '+inf', num(gen) .. ':snap:' .. id)
+    snap_put(K.cat, id, cat)
+    redis.call('ZADD', K.cuts, num(cut), id)
+    snap_put(K.src, id, src)
+    redis.call('ZADD', K.src_floor, num(chk_version), id)
+    snap_put(K.jobs, id, job)
+    snap_queue_set(K.jobs_q, id, 0)
+    redis.call('ZADD', K.chk_readers, '+inf', num(gen) .. ':snap:' .. id)
     return { 'ok', num(captured), num(cut), num(chk_version) }
   end
+end
+
+-- sfs_snap_capture_cut (9 KEYS: meta, chk:index, chk:readers, snap:cat, snap:cuts,
+-- snap:src, snap:src_floor, snap:jobs, snap:jobs:q; ARGV: snapshot_id, origin,
+-- retention_secs (0 = none)). Replies {'ok', captured_ms, cut, checkpoint_version},
+-- {'dup', cat} for an identical retry, or refuses SNAPSHOT_ID_TAKEN.
+local function snap_capture_validate(keys, args)
+  need_keys(keys, 9)
+  local c = cursor(args)
+  local id = snap_id(take(c), 'snapshot id')
+  local origin = take(c)
+  if origin ~= 'manual' and origin ~= 'automatic' then
+    bad('snapshot origin')
+  end
+  local retention = need_uint(take(c), 'retention_secs')
+  finish(c)
+  local mv = meta_view(keys[1])
+  return snap_capture_plan(mv, {
+    chk_index = keys[2], chk_readers = keys[3], cat = keys[4], cuts = keys[5],
+    src = keys[6], src_floor = keys[7], jobs = keys[8], jobs_q = keys[9],
+  }, id, origin, retention, nil)
 end
 
 -- sfs_snap_job_claim (4 KEYS: meta, snap:cat, snap:jobs, snap:jobs:q; ARGV:
@@ -5167,13 +5189,14 @@ local function snap_fail_validate(keys, args)
   end
 end
 
--- sfs_snap_job_publish_ready (6 KEYS: meta, snap:cat, snap:jobs, snap:jobs:q,
--- snap:art, snap:art:att; ARGV: snapshot_id, owner, token, artifact_json). Under
--- the held lease it stores the artifact descriptor, clears the attempt record,
--- marks the catalog entry ready, and completes the job. Proofs were written
--- earlier by sfs_put_snapshot_proofs. Policy slot completion is SFS-1047 WU6.
+-- sfs_snap_job_publish_ready (8 KEYS: meta, snap:cat, snap:jobs, snap:jobs:q,
+-- snap:art, snap:art:att, snap:policy, snap:cleanup:q; ARGV: snapshot_id, owner,
+-- token, artifact_json). Under the held lease it stores the artifact descriptor,
+-- clears the attempt record, marks the catalog entry ready, completes the job,
+-- queues retention expiry for cleanup, and advances the automatic policy's latest
+-- completed slot (SFS-1047 WU6). Proofs were written earlier by sfs_put_snapshot_proofs.
 local function snap_publish_validate(keys, args)
-  need_keys(keys, 6)
+  need_keys(keys, 8)
   local c = cursor(args)
   local id = snap_id(take(c), 'snapshot id')
   local owner = take(c)
@@ -5191,6 +5214,8 @@ local function snap_publish_validate(keys, args)
   expect_type('snap:jobs:q', keys[4], 'zset')
   expect_type('snap:art', keys[5], 'hash')
   expect_type('snap:art:att', keys[6], 'hash')
+  expect_type('snap:policy', keys[7], 'hash')
+  expect_type('snap:cleanup:q', keys[8], 'zset')
   local now = now_ms()
   local job = snap_job_load(keys[3], id)
   snap_job_require_held(job, owner, token, now)
@@ -5208,6 +5233,7 @@ local function snap_publish_validate(keys, args)
     cat.ready_ms = num(now)
     if cat.retention_secs ~= nil then
       cat.expires_ms = num(now + need_uint(cat.retention_secs, 'snapshot retention') * 1000)
+      redis.call('ZADD', keys[8], cat.expires_ms, id)
     end
     snap_put(keys[2], id, cat)
     job.state = 'completed'
@@ -5215,6 +5241,13 @@ local function snap_publish_validate(keys, args)
     job.next_retry_ms = nil
     snap_put(keys[3], id, job)
     snap_queue_drop(keys[4], id)
+    if cat.due_ms ~= nil then
+      local due = need_uint(cat.due_ms, 'policy slot due')
+      local latest = uint(redis.call('HGET', keys[7], 'latest_completed_ms') or nil)
+      if latest == nil or due > latest then
+        redis.call('HSET', keys[7], 'latest_completed_ms', num(due))
+      end
+    end
     return { 'ok' }
   end
 end
@@ -5263,11 +5296,32 @@ local function snap_proofs_validate(keys, args)
   end
 end
 
--- sfs_snap_delete (4 KEYS: meta, snap:cat, snap:jobs, snap:jobs:q; ARGV: snapshot_id).
--- Enters deleting and cancels creation under a fencing bump. The cut and source
--- rows stay until cleanup finalizes (SFS-1047 WU6), as on PostgreSQL.
+-- Enters deleting from creating, ready, or failed. Mutates cat and job in memory;
+-- the caller writes them. The job fence is bumped so a stale creator is refused.
+local function snap_mark_deleting(cat, job, now)
+  local old_token = need_uint(job.token, 'snapshot job token')
+  if old_token + 1 > FENCED_LEASE_MAX_TOKEN then
+    throw('SNAP_TOKEN_EXHAUSTED')
+  end
+  cat.lifecycle = 'deleting'
+  job.state = 'failed'
+  job.failure_code = 'snapshot_deleted'
+  job.failure_msg = 'snapshot deletion requested'
+  job.next_retry_ms = nil
+  job.token = num(old_token + 1)
+  local lease = snap_job_lease(job)
+  if lease == nil or lease.expires <= now then
+    job.owner = ''
+    job.expires_ms = num(now)
+  end
+end
+
+-- sfs_snap_delete (5 KEYS: meta, snap:cat, snap:jobs, snap:jobs:q, snap:cleanup:q;
+-- ARGV: snapshot_id). Enters deleting and cancels creation under a fencing bump, then
+-- queues the snapshot for cleanup at the server request instant. The cut and source
+-- rows stay until sfs_snap_cleanup_finalize removes them.
 local function snap_delete_validate(keys, args)
-  need_keys(keys, 4)
+  need_keys(keys, 5)
   local c = cursor(args)
   local id = snap_id(take(c), 'snapshot id')
   finish(c)
@@ -5275,6 +5329,7 @@ local function snap_delete_validate(keys, args)
   expect_type('snap:cat', keys[2], 'hash')
   expect_type('snap:jobs', keys[3], 'hash')
   expect_type('snap:jobs:q', keys[4], 'zset')
+  expect_type('snap:cleanup:q', keys[5], 'zset')
   local cat = snap_cat_load(keys[2], id)
   if cat.lifecycle == 'deleting' or cat.lifecycle == 'deleted' then
     return { 'ok' }, nil
@@ -5284,25 +5339,12 @@ local function snap_delete_validate(keys, args)
   end
   local now = now_ms()
   local job = snap_job_load(keys[3], id)
-  local old_token = need_uint(job.token, 'snapshot job token')
-  if old_token + 1 > FENCED_LEASE_MAX_TOKEN then
-    throw('SNAP_TOKEN_EXHAUSTED')
-  end
+  snap_mark_deleting(cat, job, now)
   return nil, function()
-    cat.lifecycle = 'deleting'
     snap_put(keys[2], id, cat)
-    job.state = 'failed'
-    job.failure_code = 'snapshot_deleted'
-    job.failure_msg = 'snapshot deletion requested'
-    job.next_retry_ms = nil
-    job.token = num(old_token + 1)
-    local lease = snap_job_lease(job)
-    if lease == nil or lease.expires <= now then
-      job.owner = ''
-      job.expires_ms = num(now)
-    end
     snap_put(keys[3], id, job)
     snap_queue_drop(keys[4], id)
+    redis.call('ZADD', keys[5], num(now), id)
     return { 'ok' }
   end
 end
@@ -5401,6 +5443,720 @@ redis.register_function{
   callback = guarded(snap_page_validate),
   flags = { 'no-writes' },
 }
+
+-- ===== SFS-1047 WU6: snapshot cleanup, mount leases, and policies =====
+-- Installed inside sfs_snap_install, so the locals stay under the 200-local limit.
+--
+--   snap:cleanup       one volume-wide fenced lease (owner, fencing_token,
+--                      expires_at_ms) plus snapshot_id (the claimed snapshot) and
+--                      epoch (the SFS-1016 publication epoch observed at claim).
+--   snap:cleanup:q     ZSET snapshot id -> the instant it becomes claimable: the
+--                      delete request time, or the retention expiry of a Ready row.
+--   snap:cleanup:lease_exp  ZSET; the member is the claimed snapshot id while the
+--                      cleanup lease is live. Claim, renew, release and finalize
+--                      maintain it in the same script (protocol section 4.7.5).
+--   snap:mounts        HASH "<lease_id>" -> mount JSON {snapshot_id, owner,
+--                      cache_uuid, cache_sha256, token, expires_ms}, plus "seq", the
+--                      last lease_id issued. A mount's fencing token is its lease_id.
+--   snap:mounts:exp    ZSET member "<lease_id>", score expires_ms (server TIME).
+--   snap:policy        HASH: generation, daily_at, timezone, retention_secs, enabled,
+--                      latest_completed_ms, and the evaluator lease fields.
+--   snap:policy:slots  HASH "<generation>:<local_date>:<daily_at>" -> slot JSON.
+--
+-- Slot decisions come from the shared Rust policy module. This script only checks
+-- the generation and the evaluator lease, then writes each slot once (idempotent).
+
+local SNAP_MAX_LIVE_MOUNTS = 256
+local SNAP_MOUNT_PRUNE = 64
+local SNAP_CLEANUP_SCAN = 64
+
+local function snap_mount_load(key, mid)
+  local raw = redis.call('HGET', key, mid)
+  if raw == false then
+    return nil
+  end
+  local doc = decode_doc(raw)
+  if doc == nil then
+    throw('SNAPSHOT_CORRUPT', 'snap:mounts')
+  end
+  return doc
+end
+
+-- Live mount ids, bounded. Fails closed past the bound rather than scanning.
+local function snap_mount_live_ids(exp_key, now)
+  local ids = redis.call('ZRANGEBYSCORE', exp_key, '(' .. num(now), '+inf', 'LIMIT', 0, SNAP_MAX_LIVE_MOUNTS + 1)
+  if #ids > SNAP_MAX_LIVE_MOUNTS then
+    throw('SNAP_MOUNT_LIMIT')
+  end
+  return ids
+end
+
+-- True when a live mount lease names snapshot id. A live index member without its
+-- record is corruption and refuses.
+local function snap_mounted(mounts_key, exp_key, id, now)
+  for _, mid in ipairs(snap_mount_live_ids(exp_key, now)) do
+    local rec = snap_mount_load(mounts_key, mid)
+    if rec == nil then
+      throw('SNAP_MOUNT_CORRUPT')
+    end
+    if rec.snapshot_id == id then
+      return true
+    end
+  end
+  return false
+end
+
+-- A creation lease is live while the job's fenced lease has not expired.
+local function snap_creation_live(job, now)
+  local lease = snap_job_lease(job)
+  return lease ~= nil and lease.expires > now
+end
+
+-- The cleanup lease must be live, held by (owner, token), and name snapshot id.
+local function snap_cleanup_require(key, id, owner, token, now)
+  fenced_lease_require_live(key, owner, token, now)
+  if redis.call('HGET', key, 'snapshot_id') ~= id then
+    throw('FENCED_LEASE_NOT_HELD')
+  end
+end
+
+-- The publication epoch recorded at claim. A later change refuses renew and finalize.
+local function snap_cleanup_epoch(key)
+  local stored = uint(redis.call('HGET', key, 'epoch') or nil)
+  if stored == nil then
+    throw('FENCED_LEASE_CORRUPT')
+  end
+  return stored
+end
+
+-- sfs_snap_cleanup_claim (10 KEYS: meta, proto, snap:cleanup, snap:cleanup:q,
+-- snap:cleanup:lease_exp, snap:cat, snap:jobs, snap:jobs:q, snap:mounts,
+-- snap:mounts:exp; ARGV: owner, ttl_ms, maintain_caps_count, caps...).
+-- Replies {'ok', snapshot_id, token, expires_ms, epoch} or {'none'}. Expired Ready
+-- rows enter deleting in the same script. A candidate with a live mount or a live
+-- creation lease is skipped, not dropped, so it is retried later.
+local function snap_cleanup_claim_validate(keys, args)
+  need_keys(keys, 10)
+  local c = cursor(args)
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local ttl = need_uint(take(c), 'ttl_ms')
+  fenced_lease_check_ttl(ttl)
+  local caps = take_caps(c)
+  finish(c)
+  local mv = meta_view(keys[1])
+  expect_type('maintenance proto', keys[2], 'hash')
+  expect_type('snap:cleanup', keys[3], 'hash')
+  expect_type('snap:cleanup:q', keys[4], 'zset')
+  expect_type('snap:cleanup:lease_exp', keys[5], 'zset')
+  expect_type('snap:cat', keys[6], 'hash')
+  expect_type('snap:jobs', keys[7], 'hash')
+  expect_type('snap:jobs:q', keys[8], 'zset')
+  expect_type('snap:mounts', keys[9], 'hash')
+  expect_type('snap:mounts:exp', keys[10], 'zset')
+  local now = now_ms()
+  local epoch = maintenance_fence(mv, keys[2], nil, caps)
+  local lease = fenced_lease_read(keys[3])
+  if fenced_lease_is_live(lease, now) then
+    return { 'none' }, nil
+  end
+  local token, expires = fenced_lease_grant(lease, owner, ttl, now)
+  if token == nil then
+    return { 'none' }, nil
+  end
+  local converts = {}
+  local drops = {}
+  local grant = nil
+  for _, id in ipairs(redis.call('ZRANGEBYSCORE', keys[4], '-inf', num(now), 'LIMIT', 0, SNAP_CLEANUP_SCAN)) do
+    local cat = snap_cat_load(keys[6], id)
+    local job = snap_job_load(keys[7], id)
+    local expired = cat.lifecycle == 'ready' and cat.expires_ms ~= nil
+        and need_uint(cat.expires_ms, 'snapshot expiry') <= now
+    if cat.lifecycle ~= 'deleting' and not expired then
+      drops[#drops + 1] = id
+    else
+      if expired then
+        snap_mark_deleting(cat, job, now)
+        converts[#converts + 1] = { id = id, cat = cat, job = job }
+      end
+      if not snap_mounted(keys[9], keys[10], id, now) and not snap_creation_live(job, now) then
+        grant = id
+        break
+      end
+    end
+  end
+  return nil, function()
+    for _, cv in ipairs(converts) do
+      snap_put(keys[6], cv.id, cv.cat)
+      snap_put(keys[7], cv.id, cv.job)
+      snap_queue_drop(keys[8], cv.id)
+    end
+    for _, id in ipairs(drops) do
+      redis.call('ZREM', keys[4], id)
+    end
+    if grant == nil then
+      return { 'none' }
+    end
+    local prev = redis.call('HGET', keys[3], 'snapshot_id')
+    if prev ~= false then
+      redis.call('ZREM', keys[5], prev)
+    end
+    fenced_lease_write(keys[3], owner, token, expires)
+    redis.call('HSET', keys[3], 'snapshot_id', grant, 'epoch', num(epoch))
+    redis.call('ZADD', keys[5], num(expires), grant)
+    return { 'ok', grant, num(token), num(expires), num(epoch) }
+  end
+end
+
+-- sfs_snap_cleanup_renew (4 KEYS: meta, proto, snap:cleanup, snap:cleanup:lease_exp;
+-- ARGV: snapshot_id, owner, token, ttl_ms, maintain_caps_count, caps...).
+local function snap_cleanup_renew_validate(keys, args)
+  need_keys(keys, 4)
+  local c = cursor(args)
+  local id = snap_id(take(c), 'snapshot id')
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local token = need_uint(take(c), 'fencing token')
+  local ttl = need_uint(take(c), 'ttl_ms')
+  fenced_lease_check_ttl(ttl)
+  local caps = take_caps(c)
+  finish(c)
+  local mv = meta_view(keys[1])
+  expect_type('maintenance proto', keys[2], 'hash')
+  expect_type('snap:cleanup', keys[3], 'hash')
+  expect_type('snap:cleanup:lease_exp', keys[4], 'zset')
+  local now = now_ms()
+  snap_cleanup_require(keys[3], id, owner, token, now)
+  maintenance_fence(mv, keys[2], snap_cleanup_epoch(keys[3]), caps)
+  local expires = now + ttl
+  return nil, function()
+    fenced_lease_write(keys[3], owner, token, expires)
+    redis.call('ZADD', keys[4], num(expires), id)
+    return { 'ok', num(expires) }
+  end
+end
+
+-- sfs_snap_cleanup_release (2 KEYS: snap:cleanup, snap:cleanup:lease_exp; ARGV:
+-- snapshot_id, owner, token). The queue entry stays, so cleanup can be retried.
+local function snap_cleanup_release_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local id = snap_id(take(c), 'snapshot id')
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local token = need_uint(take(c), 'fencing token')
+  finish(c)
+  expect_type('snap:cleanup', keys[1], 'hash')
+  expect_type('snap:cleanup:lease_exp', keys[2], 'zset')
+  local now = now_ms()
+  snap_cleanup_require(keys[1], id, owner, token, now)
+  return nil, function()
+    fenced_lease_release_apply(keys[1], now)
+    redis.call('ZREM', keys[2], id)
+    return { 'ok' }
+  end
+end
+
+-- sfs_snap_cleanup_finalize (16 KEYS: meta, proto, snap:cleanup, snap:cleanup:q,
+-- snap:cleanup:lease_exp, snap:cat, snap:jobs, snap:mounts, snap:mounts:exp,
+-- snap:cuts, snap:src, snap:src_floor, snap:art, snap:art:att, chk:readers,
+-- snap:proofs:<id>; ARGV: snapshot_id, owner, token, maintain_caps_count, caps...).
+-- Moves deleting -> deleted only while no live mount or creation lease exists. It
+-- removes the cut, the retention floor, the source pin, source, artifact, attempt and
+-- proof rows, and the queue entry, and releases the cleanup lease. A refusal writes
+-- nothing, so a cut stays in snap:cuts until this step.
+local function snap_cleanup_finalize_validate(keys, args)
+  need_keys(keys, 16)
+  local c = cursor(args)
+  local id = snap_id(take(c), 'snapshot id')
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local token = need_uint(take(c), 'fencing token')
+  local caps = take_caps(c)
+  finish(c)
+  local mv = meta_view(keys[1])
+  expect_type('maintenance proto', keys[2], 'hash')
+  expect_type('snap:cleanup', keys[3], 'hash')
+  expect_type('snap:cleanup:q', keys[4], 'zset')
+  expect_type('snap:cleanup:lease_exp', keys[5], 'zset')
+  expect_type('snap:cat', keys[6], 'hash')
+  expect_type('snap:jobs', keys[7], 'hash')
+  expect_type('snap:mounts', keys[8], 'hash')
+  expect_type('snap:mounts:exp', keys[9], 'zset')
+  expect_type('snap:cuts', keys[10], 'zset')
+  expect_type('snap:src', keys[11], 'hash')
+  expect_type('snap:src_floor', keys[12], 'zset')
+  expect_type('snap:art', keys[13], 'hash')
+  expect_type('snap:art:att', keys[14], 'hash')
+  expect_type('chk:readers', keys[15], 'zset')
+  local now = now_ms()
+  snap_cleanup_require(keys[3], id, owner, token, now)
+  maintenance_fence(mv, keys[2], snap_cleanup_epoch(keys[3]), caps)
+  local cat = snap_cat_load(keys[6], id)
+  if cat.lifecycle == 'deleted' then
+    return { 'ok' }, function()
+      fenced_lease_release_apply(keys[3], now)
+      redis.call('ZREM', keys[5], id)
+      return { 'ok' }
+    end
+  end
+  if cat.lifecycle ~= 'deleting' then
+    throw('SNAPSHOT_STATE', cat.lifecycle)
+  end
+  if snap_mounted(keys[8], keys[9], id, now) then
+    throw('SNAP_MOUNTED')
+  end
+  local job = snap_job_load(keys[7], id)
+  if snap_creation_live(job, now) then
+    throw('SNAP_CREATING')
+  end
+  local src = snap_get(keys[11], id, 'snap:src')
+  return { 'ok' }, function()
+    cat.lifecycle = 'deleted'
+    snap_put(keys[6], id, cat)
+    redis.call('ZREM', keys[10], id)
+    redis.call('ZREM', keys[12], id)
+    if src ~= nil then
+      redis.call('ZREM', keys[15], num(need_uint(src.gen, 'source generation')) .. ':snap:' .. id)
+      redis.call('HDEL', keys[11], id)
+    end
+    redis.call('HDEL', keys[13], id)
+    redis.call('HDEL', keys[14], id)
+    redis.call('UNLINK', keys[16])
+    redis.call('ZREM', keys[4], id)
+    redis.call('ZREM', keys[5], id)
+    fenced_lease_release_apply(keys[3], now)
+    return { 'ok' }
+  end
+end
+
+-- sfs_snap_mount_acquire (4 KEYS: meta, snap:cat, snap:mounts, snap:mounts:exp;
+-- ARGV: snapshot_id, owner, cache_uuid, cache_sha256_hex, ttl_ms). Admits only a Ready,
+-- unexpired snapshot. The mount's lease_id is its fencing token. Expired mounts are
+-- pruned in a bounded batch.
+local function snap_mount_acquire_validate(keys, args)
+  need_keys(keys, 4)
+  local c = cursor(args)
+  local id = snap_id(take(c), 'snapshot id')
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local uuid = take(c)
+  if #uuid == 0 or #uuid > 200 then
+    bad('cache volume uuid')
+  end
+  local sha = take(c)
+  if #sha ~= 64 or not string.match(sha, '^%x+$') then
+    bad('cache sha256')
+  end
+  local ttl = need_uint(take(c), 'ttl_ms')
+  fenced_lease_check_ttl(ttl)
+  finish(c)
+  meta_view(keys[1])
+  expect_type('snap:cat', keys[2], 'hash')
+  expect_type('snap:mounts', keys[3], 'hash')
+  expect_type('snap:mounts:exp', keys[4], 'zset')
+  local now = now_ms()
+  local cat = snap_cat_load(keys[2], id)
+  if cat.lifecycle ~= 'ready' or (cat.expires_ms ~= nil and need_uint(cat.expires_ms, 'snapshot expiry') <= now) then
+    throw('SNAP_NOT_READY')
+  end
+  if redis.call('ZCOUNT', keys[4], '(' .. num(now), '+inf') >= SNAP_MAX_LIVE_MOUNTS then
+    throw('SNAP_MOUNT_LIMIT')
+  end
+  local seq_raw = redis.call('HGET', keys[3], 'seq')
+  local seq = 0
+  if seq_raw ~= false then
+    seq = need_uint(seq_raw, 'mount sequence')
+  end
+  if seq + 1 > FENCED_LEASE_MAX_TOKEN then
+    throw('SNAP_TOKEN_EXHAUSTED')
+  end
+  local lease_id = seq + 1
+  local expires = now + ttl
+  local expired = redis.call('ZRANGEBYSCORE', keys[4], '-inf', num(now), 'LIMIT', 0, SNAP_MOUNT_PRUNE)
+  local rec = {
+    snapshot_id = id, owner = owner, cache_uuid = uuid, cache_sha256 = sha,
+    token = num(lease_id), expires_ms = num(expires),
+  }
+  return nil, function()
+    for _, mid in ipairs(expired) do
+      redis.call('HDEL', keys[3], mid)
+      redis.call('ZREM', keys[4], mid)
+    end
+    redis.call('HSET', keys[3], 'seq', num(lease_id), num(lease_id), cjson.encode(rec))
+    redis.call('ZADD', keys[4], num(expires), num(lease_id))
+    return { 'ok', num(lease_id), num(now), num(expires) }
+  end
+end
+
+-- The mount record must match the complete identity and its token, and be live
+-- unless the caller is releasing (renew passes need_live = true).
+local function snap_mount_held(mounts_key, mid, owner, uuid, sha, token, now, need_live)
+  local rec = snap_mount_load(mounts_key, mid)
+  if rec == nil or rec.owner ~= owner or rec.cache_uuid ~= uuid
+      or rec.cache_sha256 ~= sha or uint(rec.token) ~= token then
+    throw('SNAP_NOT_HELD')
+  end
+  if need_live and need_uint(rec.expires_ms, 'mount expiry') <= now then
+    throw('SNAP_NOT_HELD')
+  end
+  return rec
+end
+
+-- sfs_snap_mount_renew (5 KEYS: meta, snap:cat, snap:mounts, snap:mounts:exp,
+-- snap:cleanup; ARGV: lease_id, owner, cache_uuid, cache_sha256_hex, token, ttl_ms).
+-- Refuses once cleanup has claimed the snapshot.
+local function snap_mount_renew_validate(keys, args)
+  need_keys(keys, 5)
+  local c = cursor(args)
+  local mid = take(c)
+  need_uint(mid, 'lease id')
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local uuid = take(c)
+  local sha = take(c)
+  local token = need_uint(take(c), 'fencing token')
+  local ttl = need_uint(take(c), 'ttl_ms')
+  fenced_lease_check_ttl(ttl)
+  finish(c)
+  meta_view(keys[1])
+  expect_type('snap:cat', keys[2], 'hash')
+  expect_type('snap:mounts', keys[3], 'hash')
+  expect_type('snap:mounts:exp', keys[4], 'zset')
+  expect_type('snap:cleanup', keys[5], 'hash')
+  local now = now_ms()
+  local rec = snap_mount_held(keys[3], mid, owner, uuid, sha, token, now, true)
+  local cat = snap_cat_load(keys[2], rec.snapshot_id)
+  if cat.lifecycle ~= 'ready' and cat.lifecycle ~= 'deleting' then
+    throw('SNAP_NOT_HELD')
+  end
+  local cleanup = fenced_lease_read(keys[5])
+  if fenced_lease_is_live(cleanup, now) and redis.call('HGET', keys[5], 'snapshot_id') == rec.snapshot_id then
+    throw('SNAP_NOT_HELD')
+  end
+  local expires = now + ttl
+  rec.expires_ms = num(expires)
+  return nil, function()
+    redis.call('HSET', keys[3], mid, cjson.encode(rec))
+    redis.call('ZADD', keys[4], num(expires), mid)
+    return { 'ok', num(now), num(expires) }
+  end
+end
+
+-- sfs_snap_mount_release (2 KEYS: snap:mounts, snap:mounts:exp; ARGV: lease_id, owner,
+-- cache_uuid, cache_sha256_hex, token). Releasing an expired lease is allowed; a
+-- released or pruned one is not held.
+local function snap_mount_release_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local mid = take(c)
+  need_uint(mid, 'lease id')
+  local owner = take(c)
+  local uuid = take(c)
+  local sha = take(c)
+  local token = need_uint(take(c), 'fencing token')
+  finish(c)
+  expect_type('snap:mounts', keys[1], 'hash')
+  expect_type('snap:mounts:exp', keys[2], 'zset')
+  snap_mount_held(keys[1], mid, owner, uuid, sha, token, now_ms(), false)
+  return nil, function()
+    redis.call('HDEL', keys[1], mid)
+    redis.call('ZREM', keys[2], mid)
+    return { 'ok' }
+  end
+end
+
+-- sfs_snap_mount_active (read-only in effect; 2 KEYS: snap:mounts, snap:mounts:exp;
+-- ARGV: snapshot_id, cache_uuid, cache_sha256_hex). Replies {'ok', '1' | '0'}.
+local function snap_mount_active_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local id = snap_id(take(c), 'snapshot id')
+  local uuid = take(c)
+  local sha = take(c)
+  finish(c)
+  expect_type('snap:mounts', keys[1], 'hash')
+  expect_type('snap:mounts:exp', keys[2], 'zset')
+  local now = now_ms()
+  for _, mid in ipairs(snap_mount_live_ids(keys[2], now)) do
+    local rec = snap_mount_load(keys[1], mid)
+    if rec == nil then
+      throw('SNAP_MOUNT_CORRUPT')
+    end
+    if rec.snapshot_id == id and rec.cache_uuid == uuid and rec.cache_sha256 == sha then
+      return { 'ok', '1' }, nil
+    end
+  end
+  return { 'ok', '0' }, nil
+end
+
+-- sfs_snap_policy_set (2 KEYS: meta, snap:policy; ARGV: expected_generation or '',
+-- daily_at 'HH:MM:SS', timezone, retention_secs). A generation CAS: when expected is
+-- given it must equal the stored generation. Clears the completed-slot marker.
+local function snap_policy_set_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local expected_raw = take(c)
+  local daily = take(c)
+  local tz = take(c)
+  local retention = need_uint(take(c), 'retention_secs')
+  finish(c)
+  meta_view(keys[1])
+  expect_type('snap:policy', keys[2], 'hash')
+  if not string.match(daily, '^%d%d:%d%d:%d%d$') or #tz == 0 or #tz > 64 or retention < 1 then
+    bad('policy')
+  end
+  local current = uint(redis.call('HGET', keys[2], 'generation') or nil)
+  local expected = nil
+  if expected_raw ~= '' then
+    expected = need_uint(expected_raw, 'expected generation')
+  end
+  if expected ~= nil and current ~= expected then
+    throw('SNAP_POLICY_STALE')
+  end
+  local gen = (current or 0) + 1
+  if gen >= COUNTER_LIMIT then
+    bad('policy generation')
+  end
+  return nil, function()
+    redis.call('HSET', keys[2], 'generation', num(gen), 'daily_at', daily, 'timezone', tz,
+      'retention_secs', num(retention), 'enabled', '1')
+    redis.call('HDEL', keys[2], 'latest_completed_ms')
+    return { 'ok', num(gen) }
+  end
+end
+
+-- sfs_snap_policy_load (read-only; 2 KEYS: meta, snap:policy). Replies {'ok', enabled,
+-- generation, daily_at, timezone, retention_secs, latest_completed_ms}, '' when absent.
+local function snap_policy_load_validate(keys, args)
+  need_keys(keys, 2)
+  finish(cursor(args))
+  meta_view(keys[1])
+  expect_type('snap:policy', keys[2], 'hash')
+  local function get(field)
+    return redis.call('HGET', keys[2], field) or ''
+  end
+  return { 'ok', get('enabled'), get('generation'), get('daily_at'), get('timezone'),
+    get('retention_secs'), get('latest_completed_ms') }, nil
+end
+
+-- sfs_snap_policy_cancel (2 KEYS; ARGV: expected_generation). Disables the active policy
+-- only while its generation still matches.
+local function snap_policy_cancel_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local expected = need_uint(take(c), 'expected generation')
+  finish(c)
+  meta_view(keys[1])
+  expect_type('snap:policy', keys[2], 'hash')
+  local current = uint(redis.call('HGET', keys[2], 'generation') or nil)
+  if current ~= expected or redis.call('HGET', keys[2], 'enabled') ~= '1' then
+    throw('SNAP_POLICY_STALE')
+  end
+  return nil, function()
+    redis.call('HSET', keys[2], 'enabled', '0')
+    return { 'ok' }
+  end
+end
+
+-- sfs_snap_policy_claim / renew / release (2 KEYS: meta, snap:policy). The evaluator
+-- lease is the shared fenced lease over the policy hash (SFS-1045 WU2 helpers).
+local function snap_policy_claim_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local ttl = need_uint(take(c), 'ttl_ms')
+  fenced_lease_check_ttl(ttl)
+  finish(c)
+  meta_view(keys[1])
+  expect_type('snap:policy', keys[2], 'hash')
+  local now = now_ms()
+  local token, expires = fenced_lease_acquire_validate(keys[2], owner, ttl, now)
+  if token == nil then
+    throw('SNAP_LEASE_BUSY')
+  end
+  return nil, function()
+    fenced_lease_write(keys[2], owner, token, expires)
+    return { 'ok', num(token), num(expires) }
+  end
+end
+
+local function snap_policy_renew_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local token = need_uint(take(c), 'fencing token')
+  local ttl = need_uint(take(c), 'ttl_ms')
+  fenced_lease_check_ttl(ttl)
+  finish(c)
+  meta_view(keys[1])
+  expect_type('snap:policy', keys[2], 'hash')
+  local now = now_ms()
+  fenced_lease_require_live(keys[2], owner, token, now)
+  local expires = now + ttl
+  return nil, function()
+    fenced_lease_write(keys[2], owner, token, expires)
+    return { 'ok', num(expires) }
+  end
+end
+
+local function snap_policy_release_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local token = need_uint(take(c), 'fencing token')
+  finish(c)
+  meta_view(keys[1])
+  expect_type('snap:policy', keys[2], 'hash')
+  local now = now_ms()
+  if not fenced_lease_release_validate(keys[2], owner, token, now) then
+    throw('FENCED_LEASE_NOT_HELD')
+  end
+  return nil, function()
+    fenced_lease_release_apply(keys[2], now)
+    return { 'ok' }
+  end
+end
+
+-- sfs_snap_policy_evaluate (11 KEYS: meta, chk:index, chk:readers, snap:cat, snap:cuts,
+-- snap:src, snap:src_floor, snap:jobs, snap:jobs:q, snap:policy, snap:policy:slots;
+-- ARGV: owner, token, generation, slot_field, kind ('due' | 'skipped'), due_ms or '',
+-- candidate_snapshot_id or '', retention_secs). Requires the evaluator lease and the
+-- expected generation. A slot already present is followed without writes. A new due
+-- slot captures the cut and records the slot in the same script. Replies {'created', id},
+-- {'followed', id}, {'skipped'}, or {'none'} (a skipped slot that already exists).
+local function snap_policy_evaluate_validate(keys, args)
+  need_keys(keys, 11)
+  local c = cursor(args)
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local token = need_uint(take(c), 'fencing token')
+  local gen = need_uint(take(c), 'policy generation')
+  local slot = take(c)
+  local kind = take(c)
+  local due_raw = take(c)
+  local cand = take(c)
+  local retention = need_uint(take(c), 'retention_secs')
+  finish(c)
+  if kind ~= 'due' and kind ~= 'skipped' then
+    bad('slot kind')
+  end
+  if #slot > 96 or string.sub(slot, 1, #num(gen) + 1) ~= num(gen) .. ':' then
+    bad('slot key')
+  end
+  local mv = meta_view(keys[1])
+  expect_type('chk:index', keys[2], 'hash')
+  expect_type('snap:policy', keys[10], 'hash')
+  expect_type('snap:policy:slots', keys[11], 'hash')
+  local now = now_ms()
+  fenced_lease_require_live(keys[10], owner, token, now)
+  if redis.call('HGET', keys[10], 'enabled') ~= '1' then
+    throw('SNAP_POLICY_NONE')
+  end
+  if uint(redis.call('HGET', keys[10], 'generation') or nil) ~= gen then
+    throw('SNAP_POLICY_STALE')
+  end
+  local existing = redis.call('HGET', keys[11], slot)
+  if existing ~= false then
+    local doc = decode_doc(existing)
+    if doc == nil or type(doc.kind) ~= 'string' then
+      throw('SNAPSHOT_CORRUPT', 'policy slot')
+    end
+    if doc.kind == 'skipped' then
+      return { 'none' }, nil
+    end
+    if type(doc.snapshot_id) ~= 'string' then
+      throw('SNAPSHOT_CORRUPT', 'policy slot')
+    end
+    return { 'followed', doc.snapshot_id }, nil
+  end
+  if kind == 'skipped' then
+    return { 'skipped' }, function()
+      redis.call('HSET', keys[11], slot, cjson.encode({ kind = 'skipped' }))
+      return { 'skipped' }
+    end
+  end
+  local due = need_uint(due_raw, 'due_ms')
+  snap_id(cand, 'candidate snapshot id')
+  local _, commit = snap_capture_plan(mv, {
+    chk_index = keys[2], chk_readers = keys[3], cat = keys[4], cuts = keys[5],
+    src = keys[6], src_floor = keys[7], jobs = keys[8], jobs_q = keys[9],
+  }, cand, 'automatic', retention, due)
+  return nil, function()
+    -- A duplicate capture (commit is nil) only links the slot to the existing snapshot.
+    if commit ~= nil then
+      commit()
+    end
+    redis.call('HSET', keys[11], slot, cjson.encode({ kind = 'due', due_ms = num(due), snapshot_id = cand }))
+    return { 'created', cand }
+  end
+end
+
+redis.register_function{
+  function_name = 'sfs_snap_cleanup_claim',
+  callback = guarded(snap_cleanup_claim_validate),
+}
+redis.register_function{
+  function_name = 'sfs_snap_cleanup_renew',
+  callback = guarded(snap_cleanup_renew_validate),
+}
+redis.register_function{
+  function_name = 'sfs_snap_cleanup_release',
+  callback = guarded(snap_cleanup_release_validate),
+}
+redis.register_function{
+  function_name = 'sfs_snap_cleanup_finalize',
+  callback = guarded(snap_cleanup_finalize_validate),
+}
+redis.register_function{
+  function_name = 'sfs_snap_mount_acquire',
+  callback = guarded(snap_mount_acquire_validate),
+}
+redis.register_function{
+  function_name = 'sfs_snap_mount_renew',
+  callback = guarded(snap_mount_renew_validate),
+}
+redis.register_function{
+  function_name = 'sfs_snap_mount_release',
+  callback = guarded(snap_mount_release_validate),
+}
+redis.register_function{
+  function_name = 'sfs_snap_mount_active',
+  callback = guarded(snap_mount_active_validate),
+}
+redis.register_function{
+  function_name = 'sfs_snap_policy_set',
+  callback = guarded(snap_policy_set_validate),
+}
+redis.register_function{
+  function_name = 'sfs_snap_policy_load',
+  callback = guarded(snap_policy_load_validate),
+  flags = { 'no-writes' },
+}
+redis.register_function{
+  function_name = 'sfs_snap_policy_cancel',
+  callback = guarded(snap_policy_cancel_validate),
+}
+redis.register_function{
+  function_name = 'sfs_snap_policy_claim',
+  callback = guarded(snap_policy_claim_validate),
+}
+redis.register_function{
+  function_name = 'sfs_snap_policy_renew',
+  callback = guarded(snap_policy_renew_validate),
+}
+redis.register_function{
+  function_name = 'sfs_snap_policy_release',
+  callback = guarded(snap_policy_release_validate),
+}
+redis.register_function{
+  function_name = 'sfs_snap_policy_evaluate',
+  callback = guarded(snap_policy_evaluate_validate),
+}
+
 end
 
 sfs_snap_install()

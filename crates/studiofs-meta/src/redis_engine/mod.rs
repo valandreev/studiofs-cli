@@ -43,8 +43,10 @@ pub mod sessions;
 pub mod settings;
 /// Backend-neutral shared metadata port adapter (`RedisEventLogAdapter`).
 pub mod shared_adapter;
-/// Temporary policy and mount port seam; replaced by SFS-1047 WU6 before the PR.
+/// Snapshot v2 cleanup claims and mount leases (SFS-1047 WU6).
 pub mod snapshot_leases;
+/// Snapshot v2 automatic policies: generation CAS, evaluator lease, idempotent slots (SFS-1047 WU6).
+pub mod snapshot_policy;
 /// Snapshot v2 catalog, creation jobs, cut capture, and payload proofs (SFS-1047 WU5).
 pub mod snapshots;
 /// Object-safe Redis command transport seam and error/deadline mapping.

@@ -9,8 +9,8 @@
 //! to a JSON job record, so no second lease algorithm exists.
 //!
 //! [`backend::RedisSnapshotBackend`] adapts these operations to the port traits
-//! and the detached `RemoteSnapshotBackend` handle. Snapshot cleanup, mount
-//! leases, and policies are SFS-1047 WU6.
+//! and the detached `RemoteSnapshotBackend` handle. Cleanup and mount leases are
+//! in `snapshot_leases`, and automatic policies are in `snapshot_policy` (SFS-1047 WU6).
 
 pub mod backend;
 
@@ -303,10 +303,10 @@ pub fn fail_cmd(
     fcall(FN_FAIL, &keys, args)
 }
 
-/// Builds `FCALL sfs_snap_job_publish_ready` (6 keys).
+/// Builds `FCALL sfs_snap_job_publish_ready` (8 keys).
 #[must_use]
 pub fn publish_ready_cmd(
-    keys: [&str; 6],
+    keys: [&str; 8],
     snapshot_id: &str,
     owner: &str,
     token: i64,
@@ -343,9 +343,9 @@ pub fn put_proofs_cmd(
     fcall(FN_PROOFS, &keys, args)
 }
 
-/// Builds `FCALL sfs_snap_delete` (4 keys).
+/// Builds `FCALL sfs_snap_delete` (5 keys).
 #[must_use]
-pub fn delete_cmd(keys: [&str; 4], snapshot_id: &str) -> Cmd {
+pub fn delete_cmd(keys: [&str; 5], snapshot_id: &str) -> Cmd {
     let mut args = ArgList::default();
     args.text(snapshot_id);
     fcall(FN_DELETE, &keys, args)
@@ -817,7 +817,7 @@ pub async fn delete_snapshot(
     snapshot_id: &str,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<SnapOutcome<()>> {
-    let cmd = delete_cmd(keys.snapshot_fail_keys(), snapshot_id);
+    let cmd = delete_cmd(keys.snapshot_delete_keys(), snapshot_id);
     decode_ok_reply(
         execute_fcall(transport, &cmd, OP_DELETE, ctx).await?,
         OP_DELETE,

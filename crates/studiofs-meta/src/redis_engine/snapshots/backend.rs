@@ -9,8 +9,8 @@
 //! Source reconstruction reuses the existing readers: the baseline bytes come
 //! from the pinned checkpoint generation (`download_generation`), the event range
 //! from `read_event_page`, and the local apply from `RemoteApplyCoordinator`,
-//! exactly as the PostgreSQL reader does. Policies and mount leases are in
-//! `snapshot_leases.rs` until SFS-1047 WU6.
+//! exactly as the PostgreSQL reader does. Cleanup and mount leases are in
+//! `snapshot_leases.rs`, and policies are in `snapshot_policy.rs` (SFS-1047 WU6).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -90,16 +90,16 @@ impl RedisSnapshotBackend {
         self.volume_id
     }
 
-    fn keys(&self) -> SharedMetadataResult<VolumeKeys> {
+    pub(crate) fn keys(&self) -> SharedMetadataResult<VolumeKeys> {
         self.adapter.volume_keys(self.volume_id)
     }
 
-    fn transport(&self) -> &dyn crate::redis_engine::transport::RedisCommandTransport {
+    pub(crate) fn transport(&self) -> &dyn crate::redis_engine::transport::RedisCommandTransport {
         self.adapter.transport()
     }
 
     /// Reads the verified identity of the volume from `meta`, refusing when it is not active.
-    async fn volume_context(
+    pub(crate) async fn volume_context(
         &self,
         keys: &VolumeKeys,
         ctx: &RemoteCallContext,
@@ -345,7 +345,7 @@ fn lease_ms(lease_for: Duration) -> Result<Duration, SnapshotPortError> {
     Ok(lease_for.min(MAX_SNAPSHOT_LEASE))
 }
 
-fn call_context() -> RemoteCallContext {
+pub(crate) fn call_context() -> RemoteCallContext {
     RemoteCallContext::with_timeout(SNAPSHOT_CALL_TIMEOUT, CancellationToken::new())
 }
 
@@ -382,7 +382,7 @@ impl RedisSnapshotBackend {
         })
     }
 
-    async fn read_entry(
+    pub(crate) async fn read_entry(
         &self,
         keys: &VolumeKeys,
         snapshot_id: &SnapshotId,
