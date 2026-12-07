@@ -252,6 +252,9 @@ pub struct VolumeKeys {
     pub gc_lock: String,
     /// `gc:uploads`, the payload upload ledger.
     pub gc_uploads: String,
+    /// `gc:uploads:open`, the reconcile candidate index of uploading and
+    /// retry_wait objects, keyed by zero-padded object id (SFS-1047 WU3).
+    pub gc_uploads_open: String,
     /// `gc:uploads:lease_exp`, the live object reconcile lease expiry index for
     /// `delete_pending` objects (maintained by SFS-1047 writers).
     pub gc_uploads_lease_exp: String,
@@ -341,6 +344,7 @@ impl VolumeKeys {
             snap_policy_slots: key("snap:policy:slots"),
             gc_lock: key("gc:lock"),
             gc_uploads: key("gc:uploads"),
+            gc_uploads_open: key("gc:uploads:open"),
             gc_uploads_lease_exp: key("gc:uploads:lease_exp"),
             gc_cand: key("gc:cand"),
             gc_fences: key("gc:fences"),
@@ -525,6 +529,79 @@ impl VolumeKeys {
     #[must_use]
     pub fn janitor_lock_keys(&self) -> [&str; 2] {
         [self.meta.as_str(), self.gc_lock.as_str()]
+    }
+
+    /// `KEYS` for `sfs_frag_upload_begin` (SFS-1047 WU3), in script order.
+    #[must_use]
+    pub fn frag_upload_begin_keys(&self) -> [&str; 5] {
+        [
+            self.meta.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_frags.as_str(),
+            self.gc_uploads_open.as_str(),
+            self.watermarks.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_frag_upload_confirm`.
+    #[must_use]
+    pub fn frag_upload_confirm_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_frags.as_str(),
+            self.gc_uploads_open.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_frag_reconcile_claim`.
+    #[must_use]
+    pub fn frag_reconcile_claim_keys(&self) -> [&str; 5] {
+        [
+            self.meta.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_frags.as_str(),
+            self.gc_uploads_open.as_str(),
+            self.gc_reconcile_cur.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_frag_reconcile_finish`.
+    #[must_use]
+    pub fn frag_reconcile_finish_keys(&self) -> [&str; 5] {
+        [
+            self.meta.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_frags.as_str(),
+            self.gc_uploads_open.as_str(),
+            self.gc_cand.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_claim_uploaded_object_deletion`: the maintenance fence,
+    /// the object record and lease index, and the pin inputs.
+    #[must_use]
+    pub fn claim_uploaded_object_deletion_keys(&self) -> [&str; 8] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_uploads_lease_exp.as_str(),
+            self.snap_cuts.as_str(),
+            self.snap_refcnt.as_str(),
+            self.snap_reach_open.as_str(),
+            self.snap_reach_hist.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_finish_uploaded_object_deletion`.
+    #[must_use]
+    pub fn finish_uploaded_object_deletion_keys(&self) -> [&str; 3] {
+        [
+            self.meta.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_uploads_lease_exp.as_str(),
+        ]
     }
 
     /// `KEYS` for `sfs_maintenance_activity`: the Janitor lease and both expiry indexes.
@@ -746,6 +823,7 @@ impl VolumeKeys {
             self.snap_policy_slots.as_str(),
             self.gc_lock.as_str(),
             self.gc_uploads.as_str(),
+            self.gc_uploads_open.as_str(),
             self.gc_uploads_lease_exp.as_str(),
             self.gc_cand.as_str(),
             self.gc_fences.as_str(),
@@ -1121,7 +1199,7 @@ mod tests {
     fn operation_keys_are_subset_of_teardown_list_and_hash_tagged() {
         let keys = VolumeKeys::new(&prefix(), 42).unwrap();
         let all = keys.all_volume_keys();
-        assert_eq!(all.len(), 57);
+        assert_eq!(all.len(), 58);
         let mut unique = all.clone();
         unique.sort_unstable();
         unique.dedup();

@@ -108,6 +108,18 @@ pub const FN_RENEW_FILE_LOCK: &str = "sfs_renew_file_lock";
 pub const FN_RELEASE_FILE_LOCK: &str = "sfs_release_file_lock";
 /// `FCALL` name of the bounded expired file-lock pruner (SFS-1045).
 pub const FN_PRUNE_EXPIRED_LOCKS: &str = "sfs_prune_expired_locks";
+/// `FCALL` name of upload-fragment registration, with the watermark fence (SFS-1047 WU3).
+pub const FN_FRAG_UPLOAD_BEGIN: &str = "sfs_frag_upload_begin";
+/// `FCALL` name of upload-fragment proof confirmation (SFS-1047 WU3).
+pub const FN_FRAG_UPLOAD_CONFIRM: &str = "sfs_frag_upload_confirm";
+/// `FCALL` name of the bounded reconcile claim over uploading objects (SFS-1047 WU3).
+pub const FN_FRAG_RECONCILE_CLAIM: &str = "sfs_frag_reconcile_claim";
+/// `FCALL` name of one fenced reconcile finish (SFS-1047 WU3).
+pub const FN_FRAG_RECONCILE_FINISH: &str = "sfs_frag_reconcile_finish";
+/// `FCALL` name of the fenced object deletion claim (SFS-1047 WU3).
+pub const FN_CLAIM_UPLOADED_OBJECT_DELETION: &str = "sfs_claim_uploaded_object_deletion";
+/// `FCALL` name of the fenced object deletion settlement (SFS-1047 WU3).
+pub const FN_FINISH_UPLOADED_OBJECT_DELETION: &str = "sfs_finish_uploaded_object_deletion";
 
 /// Seeds `trash:auth` for a loaded volume (SFS-1047 WU2, 2 keys).
 pub const FN_SEED_TRASH_AUTHORITY: &str = "sfs_seed_trash_authority";
@@ -1451,6 +1463,31 @@ fn mapped_refusal(
         },
         "NEED_COMPATIBLE_CHECKPOINT" => SharedMetadataError::NeedCompatibleCheckpoint {
             replay_floor: int(0)?,
+        },
+        // Upload ledger refusals (SFS-1047 WU3). Each writes nothing.
+        "UPLOAD_STATE_CONFLICT" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!(
+                "upload object {} is in state {}, which does not accept fragments",
+                text(0)?,
+                text(1)?
+            )),
+        },
+        "FRAGMENT_PROOF_MISMATCH" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!(
+                "upload object {} fragment {} differs from its recorded proof",
+                text(0)?,
+                text(1)?
+            )),
+        },
+        "FRAGMENT_PROOF_MISSING" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!(
+                "upload object {} fragment {} has no recorded proof",
+                text(0)?,
+                text(1)?
+            )),
         },
         _ => return None,
     })

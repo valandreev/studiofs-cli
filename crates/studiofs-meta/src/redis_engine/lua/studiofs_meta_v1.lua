@@ -1427,25 +1427,28 @@ local function min_score(key)
   return tonumber(r[2])
 end
 
--- Reads a maintain-capability list: count, then non-empty capability names.
-local function take_caps(c, count)
-  local caps = {}
-  for _ = 1, count do
+-- Parses `<count> <cap>...` maintain capabilities from the cursor into a set.
+local function take_caps(c)
+  local cap_count = need_uint(take(c), 'maintain_capability_count')
+  local caller_caps = {}
+  for _ = 1, cap_count do
     local cap = take(c)
     if cap == '' then
       bad('empty maintain capability')
     end
-    caps[cap] = true
+    caller_caps[cap] = true
   end
-  return caps
+  return caller_caps
 end
 
--- SFS-1016 maintenance fence: the caller's policy epoch must be current and its
--- capabilities must cover proto.requirements_json.maintain. Writes nothing.
-local function maintenance_fence(mv, proto_key, epoch, caller_caps)
+-- SFS-1016 maintenance fence, shared by event-log prune and object deletion
+-- claims. `expected_epoch` nil skips the epoch compare (deletion claims read the
+-- epoch inside their own script); the capability check always applies.
+-- Returns the locked publication epoch.
+local function maintenance_fence(mv, proto_key, expected_epoch, caller_caps)
   local found_epoch = meta_count(mv, 'publication_epoch', true)
-  if found_epoch ~= epoch then
-    throw('MAINTENANCE_FENCED', 'policy_epoch_stale', epoch, found_epoch)
+  if expected_epoch ~= nil and found_epoch ~= expected_epoch then
+    throw('MAINTENANCE_FENCED', 'policy_epoch_stale', expected_epoch, found_epoch)
   end
   local req_raw = redis.call('HGET', proto_key, 'requirements_json')
   if req_raw == false or req_raw == nil then
@@ -1466,6 +1469,7 @@ local function maintenance_fence(mv, proto_key, epoch, caller_caps)
       end
     end
   end
+  return found_epoch
 end
 
 -- Safe pruning ceiling: the published baseline checkpoint version bounded by
@@ -1491,7 +1495,7 @@ local function prune_validate(keys, args)
   local c = cursor(args)
   local epoch = need_uint(take(c), 'maintenance_epoch')
   local max_batches = need_uint(take(c), 'max_batches')
-  local caller_caps = take_caps(c, need_uint(take(c), 'maintain_capability_count'))
+  local caller_caps = take_caps(c)
   finish(c)
   if max_batches < 1 then
     bad('max_batches')
@@ -2576,9 +2580,10 @@ local function fenced_lease_require_live(key, owner, token, now)
   return lease
 end
 
--- Phase 1 for acquire. Returns token and expires_at_ms, or nil when busy.
-local function fenced_lease_acquire_validate(key, owner, ttl, now)
-  local lease = fenced_lease_read(key)
+-- Pure grant policy over an already-read record (nil when absent). Hash-backed
+-- records and per-object JSON leases (SFS-1047 WU3) share it.
+-- Returns token and expires_at_ms, or nil when busy.
+local function fenced_lease_grant(lease, owner, ttl, now)
   local token
   if lease == nil then
     token = 1
@@ -2594,6 +2599,11 @@ local function fenced_lease_acquire_validate(key, owner, ttl, now)
     return nil
   end
   return token, now + ttl
+end
+
+-- Phase 1 for acquire. Returns token and expires_at_ms, or nil when busy.
+local function fenced_lease_acquire_validate(key, owner, ttl, now)
+  return fenced_lease_grant(fenced_lease_read(key), owner, ttl, now)
 end
 
 -- Phase 2 for acquire and renew: the only record writes.
@@ -3131,6 +3141,711 @@ local function prune_expired_locks_validate(keys, args)
   end
 end
 
+-- ===== SFS-1047 WU3: upload ledger and object deletion claims =====
+-- gc:uploads        HASH  <oid> -> upload record JSON (see upload_doc_get)
+-- gc:frags          HASH  <oid>:<idx> -> {"key","len","sha","confirmed"}
+-- gc:uploads:open   ZSET  member = 20-digit zero-padded <oid>, score 0. Lexicographic
+--                   order is numeric order, so ZRANGEBYLEX pages objects without a
+--                   scan. Holds uploading/retry_wait objects; members that left those
+--                   states are removed lazily by the reconcile claim.
+-- gc:reconcile_cur  HASH  "reconcile" -> {"after": "<padded oid>"}
+-- gc:uploads:lease_exp ZSET  delete_pending objects holding a live deletion lease.
+--
+-- Upload record numeric fields are decimal strings (cjson would round large
+-- numbers): fragments, pending, reconcile_fence, lease_expires_at_ms,
+-- next_retry_at_ms, updated_at_ms. An absent numeric field reads as 0, so the
+-- records written before this section (`{"state","updated_at_ms"}`) stay valid.
+-- Per-object leases use the generic fenced-lease policy (fenced_lease_grant)
+-- over reconcile_owner / reconcile_fence / lease_expires_at_ms. A released lease
+-- keeps its token, so the next grant advances past it.
+--
+-- Terminal states: delete_pending and deleted never return to uploading,
+-- uploaded or published. A publication of a delete_pending or deleted object is
+-- refused by PAYLOAD_PUBLICATION_FENCED (check_payload_fence above).
+
+local UPLOAD_STATES = {
+  uploading = true, uploaded = true, published = true,
+  retry_wait = true, delete_pending = true, deleted = true,
+}
+local UPLOAD_OPEN_WIDTH = 20
+local MAX_UPLOAD_OBJECTS = 256
+local MAX_UPLOAD_FRAGMENTS = 4096
+local MAX_RECONCILE_OBJECTS = 64
+local MAX_RECONCILE_FRAGMENTS = 256
+local RECONCILE_RETRY_MESSAGE = 'remote proof retry required'
+
+local function upload_pad(oid)
+  return string.rep('0', UPLOAD_OPEN_WIDTH - #oid) .. oid
+end
+
+local function upload_unpad(member)
+  if #member ~= UPLOAD_OPEN_WIDTH or not string.match(member, '^%d+$') then
+    throw('REACHABILITY_INVARIANT', 'malformed upload index member')
+  end
+  local oid = (string.gsub(member, '^0+', ''))
+  if oid == '' then
+    throw('REACHABILITY_INVARIANT', 'malformed upload index member')
+  end
+  return oid
+end
+
+local function need_sha256(s)
+  if #s ~= 64 or not string.match(s, '^[0-9a-f]+$') then
+    bad('fragment sha256')
+  end
+  return s
+end
+
+-- Numeric upload-record field: decimal string or integer; absent reads as 0.
+local function upload_num(doc, field)
+  local v = doc[field]
+  if v == nil then
+    return 0
+  end
+  local n = nil
+  if type(v) == 'number' then
+    if v >= 0 and v < COUNTER_LIMIT and v == math.floor(v) then
+      n = v
+    end
+  else
+    n = uint(v)
+  end
+  if n == nil then
+    throw('REACHABILITY_INVARIANT', 'malformed gc upload field ' .. field)
+  end
+  return n
+end
+
+-- Staged view over one gc:uploads and one gc:frags key. Reads are cached and
+-- only dirty entries are written, in Phase 2.
+local function upload_stage(gcu_key, frags_key)
+  return {
+    gcu = gcu_key, frags = frags_key,
+    docs = {}, doc_dirty = {}, frag = {}, frag_dirty = {},
+  }
+end
+
+local function upload_doc_get(S, oid)
+  local cached = S.docs[oid]
+  if cached ~= nil then
+    return cached or nil
+  end
+  local raw = redis.call('HGET', S.gcu, oid)
+  local doc = nil
+  if raw ~= false then
+    doc = decode_doc(raw)
+    if doc == nil or not UPLOAD_STATES[doc.state] then
+      throw('REACHABILITY_INVARIANT', 'malformed gc upload record')
+    end
+  end
+  S.docs[oid] = doc or false
+  return doc
+end
+
+local function upload_doc_put(S, oid, doc)
+  S.docs[oid] = doc
+  S.doc_dirty[oid] = true
+end
+
+local function frag_key(oid, idx)
+  return oid .. ':' .. num(idx)
+end
+
+local function frag_get(S, oid, idx)
+  local key = frag_key(oid, idx)
+  local cached = S.frag[key]
+  if cached ~= nil then
+    return cached or nil
+  end
+  local raw = redis.call('HGET', S.frags, key)
+  local f = nil
+  if raw ~= false then
+    f = decode_doc(raw)
+    if f == nil or type(f.key) ~= 'string' or uint(f.len) == nil
+        or type(f.sha) ~= 'string' or type(f.confirmed) ~= 'boolean' then
+      throw('REACHABILITY_INVARIANT', 'malformed gc fragment record')
+    end
+  end
+  S.frag[key] = f or false
+  return f
+end
+
+local function frag_put(S, oid, idx, f)
+  local key = frag_key(oid, idx)
+  S.frag[key] = f
+  S.frag_dirty[key] = true
+end
+
+local function upload_flush(S)
+  for oid in pairs(S.doc_dirty) do
+    redis.call('HSET', S.gcu, oid, cjson.encode(S.docs[oid]))
+  end
+  for key in pairs(S.frag_dirty) do
+    redis.call('HSET', S.frags, key, cjson.encode(S.frag[key]))
+  end
+end
+
+-- The per-object lease as the generic fenced-lease record; nil before the first grant.
+local function upload_lease(doc)
+  local token = upload_num(doc, 'reconcile_fence')
+  if token == 0 then
+    return nil
+  end
+  local owner = doc.reconcile_owner or ''
+  if type(owner) ~= 'string' then
+    throw('REACHABILITY_INVARIANT', 'malformed gc upload lease owner')
+  end
+  return { owner = owner, token = token, expires = upload_num(doc, 'lease_expires_at_ms') }
+end
+
+local function upload_lease_set(doc, owner, token, expires)
+  doc.reconcile_owner = owner
+  doc.reconcile_fence = num(token)
+  doc.lease_expires_at_ms = num(expires)
+end
+
+-- Releases the lease as a tombstone (expires = now), keeping the token.
+local function upload_lease_release(doc, now)
+  doc.reconcile_owner = ''
+  doc.lease_expires_at_ms = num(now)
+end
+
+local function unpack_u64(s)
+  local b1, b2, b3, b4, b5, b6, b7, b8 = string.byte(s, 1, 8)
+  local lo = b1 + b2 * 256 + b3 * 65536 + b4 * 16777216
+  local hi = b5 + b6 * 256 + b7 * 65536 + b8 * 16777216
+  return hi * TWO_32 + lo
+end
+
+-- sfs_frag_upload_begin (5 KEYS: meta, gc:uploads, gc:frags, gc:uploads:open,
+-- watermarks). ARGS: object_count, then per object: oid, ns, counter,
+-- fragment_count, then per fragment: idx, len, sha256_hex, object_key.
+-- Registers new uploads as uploading and their fragment proofs. Re-begin of an
+-- identical fragment is a no-op. A new upload below its namespace watermark, or
+-- any object in delete_pending/deleted, is refused as a fenced payload object.
+local function frag_upload_begin_validate(keys, args)
+  need_keys(keys, 5)
+  local K = { meta = keys[1], gcu = keys[2], frags = keys[3], open = keys[4], wm = keys[5] }
+  local c = cursor(args)
+  local object_count = need_uint(take(c), 'object_count')
+  if object_count < 1 or object_count > MAX_UPLOAD_OBJECTS then
+    bad('object_count')
+  end
+  local objects = {}
+  local total = 0
+  local seen = {}
+  for o = 1, object_count do
+    local oid = need_id(take(c), 'upload object id')
+    if seen[oid] then
+      bad('duplicate upload object')
+    end
+    seen[oid] = true
+    local ns = need_uint(take(c), 'payload namespace')
+    local counter = need_uint(take(c), 'payload counter')
+    if ns < 1 or ns > MAX_NAMESPACE or counter > MAX_OBJECT_COUNTER then
+      bad('payload namespace or counter range')
+    end
+    if format_object_id(ns, counter) ~= oid then
+      bad('object id disagrees with payload namespace and counter')
+    end
+    local frag_count = need_uint(take(c), 'fragment count')
+    if frag_count < 1 then
+      bad('fragment count')
+    end
+    total = total + frag_count
+    if total > MAX_UPLOAD_FRAGMENTS then
+      bad('fragment count')
+    end
+    local frags = {}
+    local idx_seen = {}
+    for f = 1, frag_count do
+      local idx = need_uint(take(c), 'fragment index')
+      if idx_seen[idx] then
+        bad('duplicate fragment index')
+      end
+      idx_seen[idx] = true
+      local len = need_uint(take(c), 'fragment length')
+      local sha = need_sha256(take(c))
+      local key = take(c)
+      if key == '' then
+        bad('fragment object key')
+      end
+      frags[f] = { idx = idx, len = num(len), sha = sha, key = key }
+    end
+    objects[o] = { oid = oid, ns = ns, counter = counter, frags = frags }
+  end
+  finish(c)
+
+  meta_view(K.meta)
+  expect_type('gc:uploads', K.gcu, 'hash')
+  expect_type('gc:frags', K.frags, 'hash')
+  expect_type('gc:uploads:open', K.open, 'zset')
+  expect_type('watermarks', K.wm, 'hash')
+
+  local S = upload_stage(K.gcu, K.frags)
+  local opened = {}
+  local new_frags = 0
+  for _, o in ipairs(objects) do
+    local wm_raw = redis.call('HGET', K.wm, num(o.ns))
+    if wm_raw ~= false then
+      local watermark = uint(wm_raw)
+      if watermark == nil then
+        bad('malformed watermark')
+      end
+      if o.counter < watermark then
+        throw('PAYLOAD_PUBLICATION_FENCED', o.oid)
+      end
+    end
+    local doc = upload_doc_get(S, o.oid)
+    if doc == nil then
+      doc = { state = 'uploading', fragments = '0', pending = '0',
+        reconcile_owner = '', lease_expires_at_ms = '0', reconcile_fence = '0',
+        next_retry_at_ms = '0', last_error = '' }
+      opened[#opened + 1] = o.oid
+    elseif doc.state == 'delete_pending' or doc.state == 'deleted' then
+      throw('PAYLOAD_PUBLICATION_FENCED', o.oid)
+    elseif doc.state ~= 'uploading' and doc.state ~= 'retry_wait' then
+      throw('UPLOAD_STATE_CONFLICT', o.oid, doc.state)
+    end
+    for _, f in ipairs(o.frags) do
+      local existing = frag_get(S, o.oid, f.idx)
+      if existing ~= nil then
+        if existing.key ~= f.key or existing.len ~= f.len or existing.sha ~= f.sha then
+          throw('FRAGMENT_PROOF_MISMATCH', o.oid, num(f.idx))
+        end
+      else
+        frag_put(S, o.oid, f.idx, { key = f.key, len = f.len, sha = f.sha, confirmed = false })
+        doc.fragments = num(upload_num(doc, 'fragments') + 1)
+        doc.pending = num(upload_num(doc, 'pending') + 1)
+        new_frags = new_frags + 1
+      end
+    end
+    upload_doc_put(S, o.oid, doc)
+  end
+
+  return nil, function()
+    for _, oid in ipairs(opened) do
+      redis.call('ZADD', K.open, '0', upload_pad(oid))
+    end
+    upload_flush(S)
+    return { 'ok', num(new_frags) }
+  end
+end
+
+-- sfs_frag_upload_confirm (4 KEYS: meta, gc:uploads, gc:frags, gc:uploads:open).
+-- ARGS: fragment_count, then per fragment: oid, idx, len, sha256_hex.
+-- Confirms fragment proofs. An uploading object whose last pending fragment is
+-- confirmed becomes uploaded and leaves the reconcile index. Already confirmed
+-- fragments are no-ops.
+local function frag_upload_confirm_validate(keys, args)
+  need_keys(keys, 4)
+  local c = cursor(args)
+  local count = need_uint(take(c), 'fragment_count')
+  if count < 1 or count > MAX_UPLOAD_FRAGMENTS then
+    bad('fragment_count')
+  end
+  local entries = {}
+  for i = 1, count do
+    entries[i] = {
+      oid = need_id(take(c), 'upload object id'),
+      idx = need_uint(take(c), 'fragment index'),
+      len = num(need_uint(take(c), 'fragment length')),
+      sha = need_sha256(take(c)),
+    }
+  end
+  finish(c)
+
+  meta_view(keys[1])
+  expect_type('gc:uploads', keys[2], 'hash')
+  expect_type('gc:frags', keys[3], 'hash')
+  expect_type('gc:uploads:open', keys[4], 'zset')
+
+  local S = upload_stage(keys[2], keys[3])
+  local confirmed = 0
+  local touched = {}
+  local touched_seen = {}
+  for _, e in ipairs(entries) do
+    local f = frag_get(S, e.oid, e.idx)
+    if f == nil then
+      throw('FRAGMENT_PROOF_MISSING', e.oid, num(e.idx))
+    end
+    if f.len ~= e.len or f.sha ~= e.sha then
+      throw('FRAGMENT_PROOF_MISMATCH', e.oid, num(e.idx))
+    end
+    if not f.confirmed then
+      local doc = upload_doc_get(S, e.oid)
+      if doc == nil then
+        throw('REACHABILITY_INVARIANT', 'fragment without upload record')
+      end
+      local pending = upload_num(doc, 'pending')
+      if pending < 1 then
+        throw('REACHABILITY_INVARIANT', 'pending fragment count underflow')
+      end
+      doc.pending = num(pending - 1)
+      upload_doc_put(S, e.oid, doc)
+      f.confirmed = true
+      frag_put(S, e.oid, e.idx, f)
+      confirmed = confirmed + 1
+      if not touched_seen[e.oid] then
+        touched_seen[e.oid] = true
+        touched[#touched + 1] = e.oid
+      end
+    end
+  end
+
+  local closed = {}
+  for _, oid in ipairs(touched) do
+    local doc = upload_doc_get(S, oid)
+    if doc.state == 'uploading' and upload_num(doc, 'pending') == 0 then
+      doc.state = 'uploaded'
+      upload_doc_put(S, oid, doc)
+      closed[#closed + 1] = oid
+    end
+  end
+
+  return nil, function()
+    for _, oid in ipairs(closed) do
+      redis.call('ZREM', keys[4], upload_pad(oid))
+    end
+    upload_flush(S)
+    return { 'ok', num(confirmed) }
+  end
+end
+
+-- sfs_frag_reconcile_claim (5 KEYS: meta, gc:uploads, gc:frags, gc:uploads:open,
+-- gc:reconcile_cur). ARGS: owner, ttl_ms, max_fragments.
+-- Pages uploading or retry_wait objects after the stored cursor, skipping those
+-- not yet due or leased, and grants each claimed object a reconcile lease with
+-- a new fence. Every fragment of a claimed object is returned, so the object
+-- finishes as one unit. The first object is always taken even when it alone
+-- exceeds max_fragments, which keeps the cursor moving.
+-- Reply: {"ok", count, then per fragment: oid, idx, key, len, sha256_hex, fence}.
+local function frag_reconcile_claim_validate(keys, args)
+  need_keys(keys, 5)
+  local c = cursor(args)
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local ttl = need_uint(take(c), 'lease ttl_ms')
+  fenced_lease_check_ttl(ttl)
+  local max_frags = need_uint(take(c), 'max_fragments')
+  finish(c)
+  if max_frags < 1 or max_frags > MAX_RECONCILE_FRAGMENTS then
+    bad('max_fragments')
+  end
+
+  meta_view(keys[1])
+  expect_type('gc:uploads', keys[2], 'hash')
+  expect_type('gc:frags', keys[3], 'hash')
+  expect_type('gc:uploads:open', keys[4], 'zset')
+  expect_type('gc:reconcile_cur', keys[5], 'hash')
+
+  local now = now_ms()
+  local after = nil
+  local cur_raw = redis.call('HGET', keys[5], 'reconcile')
+  if cur_raw ~= false then
+    local cur = decode_doc(cur_raw)
+    if cur == nil or type(cur.after) ~= 'string' or #cur.after ~= UPLOAD_OPEN_WIDTH then
+      throw('REACHABILITY_INVARIANT', 'malformed reconcile cursor')
+    end
+    after = cur.after
+  end
+  local members = redis.call('ZRANGEBYLEX', keys[4],
+    after and ('(' .. after) or '-', '+', 'LIMIT', 0, MAX_RECONCILE_OBJECTS)
+
+  local S = upload_stage(keys[2], keys[3])
+  local stale = {}
+  local claims = {}
+  local claimed_objects = 0
+  local last_done = nil
+  local truncated = false
+  for _, m in ipairs(members) do
+    local oid = upload_unpad(m)
+    local doc = upload_doc_get(S, oid)
+    if doc == nil or (doc.state ~= 'uploading' and doc.state ~= 'retry_wait') then
+      stale[#stale + 1] = m
+    elseif upload_num(doc, 'next_retry_at_ms') > now then
+      -- Not due yet.
+    elseif fenced_lease_is_live(upload_lease(doc), now) then
+      -- Another worker holds this object.
+    else
+      local frag_count = upload_num(doc, 'fragments')
+      if claimed_objects > 0 and #claims + frag_count > max_frags then
+        truncated = true
+        break
+      end
+      local token, expires = fenced_lease_grant(upload_lease(doc), owner, ttl, now)
+      if token ~= nil then
+        upload_lease_set(doc, owner, token, expires)
+        upload_doc_put(S, oid, doc)
+        for i = 0, frag_count - 1 do
+          local f = frag_get(S, oid, i)
+          if f == nil then
+            throw('REACHABILITY_INVARIANT', 'upload object without fragment record')
+          end
+          claims[#claims + 1] = { oid, num(i), f.key, f.len, f.sha, num(token) }
+        end
+        claimed_objects = claimed_objects + 1
+      end
+    end
+    last_done = m
+  end
+
+  local next_after = nil
+  if truncated or #members == MAX_RECONCILE_OBJECTS then
+    next_after = last_done
+  end
+
+  return nil, function()
+    for _, m in ipairs(stale) do
+      redis.call('ZREM', keys[4], m)
+    end
+    upload_flush(S)
+    if next_after ~= nil then
+      redis.call('HSET', keys[5], 'reconcile', cjson.encode({ after = next_after }))
+    else
+      redis.call('HDEL', keys[5], 'reconcile')
+    end
+    local reply = { 'ok', num(#claims) }
+    for _, cl in ipairs(claims) do
+      for _, v in ipairs(cl) do
+        reply[#reply + 1] = v
+      end
+    end
+    return reply
+  end
+end
+
+-- sfs_frag_reconcile_finish (5 KEYS: meta, gc:uploads, gc:frags, gc:uploads:open,
+-- gc:cand). ARGS: owner, fence, oid, idx, len, sha256_hex, object_key, outcome
+-- ('confirmed' | 'retry'), retry_ms.
+-- A stale (owner, fence) or a record that left uploading/retry_wait is a no-op
+-- reply {"ok", 0} with zero writes, as the PostgreSQL ledger ignores it. A
+-- fragment whose proof does not match the ledger is refused. The lease is kept
+-- until the last pending fragment is confirmed, so the claim's remaining
+-- fragments can still finish under the same fence.
+local function frag_reconcile_finish_validate(keys, args)
+  need_keys(keys, 5)
+  local c = cursor(args)
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local fence = need_uint(take(c), 'reconcile fence')
+  local oid = need_id(take(c), 'upload object id')
+  local idx = need_uint(take(c), 'fragment index')
+  local len = num(need_uint(take(c), 'fragment length'))
+  local sha = need_sha256(take(c))
+  local key = take(c)
+  if key == '' then
+    bad('fragment object key')
+  end
+  local outcome = take(c)
+  local retry_ms = need_uint(take(c), 'retry_ms')
+  finish(c)
+  if outcome ~= 'confirmed' and outcome ~= 'retry' then
+    bad('reconcile outcome')
+  end
+  if retry_ms < 1 or retry_ms > FENCED_LEASE_MAX_TTL_MS then
+    bad('retry_ms')
+  end
+
+  meta_view(keys[1])
+  expect_type('gc:uploads', keys[2], 'hash')
+  expect_type('gc:frags', keys[3], 'hash')
+  expect_type('gc:uploads:open', keys[4], 'zset')
+  expect_type('gc:cand', keys[5], 'zset')
+
+  local now = now_ms()
+  local S = upload_stage(keys[2], keys[3])
+  local doc = upload_doc_get(S, oid)
+  if doc == nil or doc.reconcile_owner ~= owner or upload_num(doc, 'reconcile_fence') ~= fence
+      or (doc.state ~= 'uploading' and doc.state ~= 'retry_wait') then
+    return { 'ok', '0' }, nil
+  end
+  local f = frag_get(S, oid, idx)
+  if f == nil or f.key ~= key or f.len ~= len or f.sha ~= sha then
+    throw('FRAGMENT_PROOF_MISMATCH', oid, num(idx))
+  end
+
+  local leave_index = false
+  local enqueue = false
+  if outcome == 'confirmed' then
+    if not f.confirmed then
+      local pending = upload_num(doc, 'pending')
+      if pending < 1 then
+        throw('REACHABILITY_INVARIANT', 'pending fragment count underflow')
+      end
+      doc.pending = num(pending - 1)
+      f.confirmed = true
+      frag_put(S, oid, idx, f)
+    end
+    if upload_num(doc, 'pending') == 0 then
+      if doc.state == 'uploading' then
+        doc.state = 'uploaded'
+      else
+        -- Proof complete for a retry_wait upload: the bytes exist and nothing
+        -- will publish them, so they become a GC candidate.
+        doc.state = 'delete_pending'
+        enqueue = true
+      end
+      leave_index = true
+      upload_lease_release(doc, now)
+      doc.next_retry_at_ms = '0'
+      doc.last_error = ''
+    end
+  else
+    doc.next_retry_at_ms = num(now + retry_ms)
+    doc.last_error = RECONCILE_RETRY_MESSAGE
+    upload_lease_release(doc, now)
+  end
+  upload_doc_put(S, oid, doc)
+
+  return nil, function()
+    if leave_index then
+      redis.call('ZREM', keys[4], upload_pad(oid))
+    end
+    if enqueue then
+      redis.call('ZADD', keys[5], num(now), oid)
+    end
+    upload_flush(S)
+    return { 'ok', '1' }
+  end
+end
+
+-- sfs_claim_uploaded_object_deletion (8 KEYS: meta, proto, gc:uploads,
+-- gc:uploads:lease_exp, snap:cuts, snap:refcnt, snap:reach:open, snap:reach:hist).
+-- ARGS: owner, ttl_ms, oid, maintain_capability_count, capabilities...
+-- Replies {"claimed", fence} or {"protected"}. Protected refusals write nothing.
+-- An object is claimable only when it is untracked, published, or delete_pending
+-- with no live lease. It must have no current reference (snap:refcnt) and no
+-- snapshot cut inside any of its reachability intervals: a cut c pins the
+-- closed interval [start, end) and the open interval [start, inf). Cut checks
+-- are one ZRANGEBYSCORE each. The SFS-1016 capability fence applies first.
+local function claim_upload_deletion_validate(keys, args)
+  need_keys(keys, 8)
+  local c = cursor(args)
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local ttl = need_uint(take(c), 'lease ttl_ms')
+  fenced_lease_check_ttl(ttl)
+  local oid = need_id(take(c), 'upload object id')
+  local caps = take_caps(c)
+  finish(c)
+
+  local mv = meta_view(keys[1])
+  expect_type('proto', keys[2], 'hash')
+  expect_type('gc:uploads', keys[3], 'hash')
+  expect_type('gc:uploads:lease_exp', keys[4], 'zset')
+  expect_type('snap:cuts', keys[5], 'zset')
+  expect_type('snap:refcnt', keys[6], 'hash')
+  expect_type('snap:reach:open', keys[7], 'hash')
+  expect_type('snap:reach:hist', keys[8], 'hash')
+  maintenance_fence(mv, keys[2], nil, caps)
+  local now = now_ms()
+
+  local S = upload_stage(keys[3], nil)
+  local doc = upload_doc_get(S, oid)
+  if doc ~= nil and doc.state ~= 'published' and doc.state ~= 'delete_pending' then
+    return { 'protected' }, nil
+  end
+  local lease = nil
+  if doc ~= nil then
+    lease = upload_lease(doc)
+  end
+  if fenced_lease_is_live(lease, now) then
+    return { 'protected' }, nil
+  end
+  if redis.call('HEXISTS', keys[6], oid) == 1 then
+    return { 'protected' }, nil
+  end
+  local open_raw = redis.call('HGET', keys[7], oid)
+  if open_raw ~= false then
+    local start = uint(open_raw)
+    if start == nil then
+      throw('REACHABILITY_INVARIANT', 'malformed open reachability interval')
+    end
+    if #redis.call('ZRANGEBYSCORE', keys[5], num(start), '+inf', 'LIMIT', 0, 1) > 0 then
+      return { 'protected' }, nil
+    end
+  end
+  local hist = redis.call('HGET', keys[8], oid)
+  if hist ~= false then
+    if #hist % 16 ~= 0 then
+      throw('REACHABILITY_INVARIANT', 'malformed reachability history')
+    end
+    for i = 1, #hist, 16 do
+      local start = unpack_u64(string.sub(hist, i, i + 7))
+      local stop = unpack_u64(string.sub(hist, i + 8, i + 15))
+      if #redis.call('ZRANGEBYSCORE', keys[5], num(start), '(' .. num(stop), 'LIMIT', 0, 1) > 0 then
+        return { 'protected' }, nil
+      end
+    end
+  end
+
+  local token, expires = fenced_lease_grant(lease, owner, ttl, now)
+  if token == nil then
+    return { 'protected' }, nil
+  end
+  if doc == nil then
+    doc = { state = 'delete_pending', fragments = '0', pending = '0',
+      reconcile_owner = '', lease_expires_at_ms = '0', reconcile_fence = '0',
+      next_retry_at_ms = '0', last_error = '' }
+  end
+  doc.state = 'delete_pending'
+  doc.last_error = ''
+  upload_lease_set(doc, owner, token, expires)
+  upload_doc_put(S, oid, doc)
+
+  return nil, function()
+    upload_flush(S)
+    redis.call('ZADD', keys[4], num(expires), oid)
+    return { 'claimed', num(token) }
+  end
+end
+
+-- sfs_finish_uploaded_object_deletion (3 KEYS: meta, gc:uploads, gc:uploads:lease_exp).
+-- ARGS: owner, fence, oid, outcome ('deleted' | 'retry').
+-- Deleted settles the object as the terminal `deleted`; retry keeps it
+-- delete_pending and claimable again. Either way the lease is released and its
+-- index member removed. A stale (owner, fence) is a zero-write {"ok", 0}.
+local function finish_upload_deletion_validate(keys, args)
+  need_keys(keys, 3)
+  local c = cursor(args)
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local fence = need_uint(take(c), 'deletion fence')
+  local oid = need_id(take(c), 'upload object id')
+  local outcome = take(c)
+  finish(c)
+  if outcome ~= 'deleted' and outcome ~= 'retry' then
+    bad('deletion outcome')
+  end
+
+  meta_view(keys[1])
+  expect_type('gc:uploads', keys[2], 'hash')
+  expect_type('gc:uploads:lease_exp', keys[3], 'zset')
+
+  local now = now_ms()
+  local S = upload_stage(keys[2], nil)
+  local doc = upload_doc_get(S, oid)
+  if doc == nil or doc.state ~= 'delete_pending' or doc.reconcile_owner ~= owner
+      or upload_num(doc, 'reconcile_fence') ~= fence then
+    return { 'ok', '0' }, nil
+  end
+  if outcome == 'deleted' then
+    doc.state = 'deleted'
+    doc.last_error = ''
+  else
+    doc.last_error = RETRY_MESSAGE
+  end
+  upload_lease_release(doc, now)
+  upload_doc_put(S, oid, doc)
+
+  return nil, function()
+    redis.call('ZREM', keys[3], oid)
+    upload_flush(S)
+    return { 'ok', '1' }
+  end
+end
+
 -- ---------------------------------------------------------------------------
 -- Registration
 -- ---------------------------------------------------------------------------
@@ -3436,7 +4151,7 @@ local function prune_receipts_validate(keys, args)
   need_keys(keys, 6)
   local c = cursor(args)
   local epoch = need_uint(take(c), 'maintenance_epoch')
-  local caller_caps = take_caps(c, need_uint(take(c), 'maintain_capability_count'))
+  local caller_caps = take_caps(c)
   local max_receipts = need_uint(take(c), 'max_receipts')
   finish(c)
   if max_receipts < 1 or max_receipts > MAX_PRUNE_RECEIPTS then
@@ -3470,7 +4185,7 @@ local function prune_trash_orphans_validate(keys, args)
   need_keys(keys, 3)
   local c = cursor(args)
   local epoch = need_uint(take(c), 'maintenance_epoch')
-  local caller_caps = take_caps(c, need_uint(take(c), 'maintain_capability_count'))
+  local caller_caps = take_caps(c)
   local min_age = need_uint(take(c), 'min_age_secs')
   local count = need_uint(take(c), 'receipt_count')
   if count > MAX_PRUNE_ORPHANS then
@@ -3524,4 +4239,28 @@ redis.register_function{
 redis.register_function{
   function_name = 'sfs_prune_trash_orphans',
   callback = guarded(prune_trash_orphans_validate),
+-- SFS-1047 WU3 upload ledger and deletion claims.
+redis.register_function{
+  function_name = 'sfs_frag_upload_begin',
+  callback = guarded(frag_upload_begin_validate),
+}
+redis.register_function{
+  function_name = 'sfs_frag_upload_confirm',
+  callback = guarded(frag_upload_confirm_validate),
+}
+redis.register_function{
+  function_name = 'sfs_frag_reconcile_claim',
+  callback = guarded(frag_reconcile_claim_validate),
+}
+redis.register_function{
+  function_name = 'sfs_frag_reconcile_finish',
+  callback = guarded(frag_reconcile_finish_validate),
+}
+redis.register_function{
+  function_name = 'sfs_claim_uploaded_object_deletion',
+  callback = guarded(claim_upload_deletion_validate),
+}
+redis.register_function{
+  function_name = 'sfs_finish_uploaded_object_deletion',
+  callback = guarded(finish_upload_deletion_validate),
 }

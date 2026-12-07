@@ -104,6 +104,11 @@ use studiofs_meta::shared_metadata::types::{
     ReplayPageRequest, ReplayedEventRow, SessionRegistrationRequest, SharedS3SettingsPatch,
     SharedS3SettingsUpdateRequest, VolumeSettingsCasOutcome, VolumeSettingsCasRequest,
 };
+use studiofs_meta::snapshot_ports::{
+    UploadedFragmentLedger, UploadedFragmentLedgerEntry, UploadedFragmentReconciliationClaim,
+    UploadedFragmentReconciliationOutcome, UploadedObjectDeletionClaim,
+    UploadedObjectDeletionOutcome,
+};
 use studiofs_meta::trash::{
     CompressionPolicy, RetainedEntry, RetainedEntryState, RetainedPurgeReason, VolumeSettings,
 };
@@ -1999,6 +2004,308 @@ async fn digest_dedup_keeps_slot_sequence_in_sync() {
         return;
     };
     run_live(server.url(), digest_dedup_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// Upload ledger (SFS-1047 WU3): begin/confirm, reconcile and deletion fences.
+// The ledger port is synchronous, so these run on the multi-thread runtime.
+// ---------------------------------------------------------------------------
+
+/// Runs one synchronous ledger port call without starving the Redis driver.
+fn blocking<T>(call: impl FnOnce() -> T) -> T {
+    tokio::task::block_in_place(call)
+}
+
+fn upload_entry(object: u64, fragment_index: u32) -> UploadedFragmentLedgerEntry {
+    UploadedFragmentLedgerEntry {
+        volume_id: VOLUME_ID,
+        object_id: object,
+        fragment_index,
+        object_key: format!("volume/{object}/{fragment_index}"),
+        expected_byte_length: 4,
+        expected_sha256: [7; 32],
+    }
+}
+
+async fn upload_state(pool: &RedisPool, keys: &VolumeKeys, object: u64) -> Option<String> {
+    let raw = hget(pool, &keys.gc_uploads, &object.to_string()).await?;
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("upload record is JSON");
+    doc["state"].as_str().map(str::to_owned)
+}
+
+async fn lease_indexed(pool: &RedisPool, keys: &VolumeKeys, object: u64) -> bool {
+    let mut zscore = redis::cmd("ZSCORE");
+    zscore
+        .arg(&keys.gc_uploads_lease_exp)
+        .arg(object.to_string());
+    let score: Option<f64> = query(pool, &zscore).await;
+    score.is_some()
+}
+
+async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("upload-ledger-owner").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let pool = vol.pool.as_ref();
+    let keys = &vol.keys;
+    let client = "upload-ledger-client";
+    let ledger = adapter.upload_ledger(VOLUME_ID);
+
+    // Begin records the attempt; a single-fragment confirm completes the object.
+    let confirmed = object_id(9, 1);
+    let entry = upload_entry(confirmed, 0);
+    blocking(|| ledger.begin_fragment_upload(&entry)).expect("begin records the attempt");
+    assert_eq!(
+        upload_state(pool, keys, confirmed).await.as_deref(),
+        Some("uploading"),
+        "begin records uploading"
+    );
+    blocking(|| ledger.confirm_fragment_uploaded(&entry)).expect("confirm records the PUT");
+    assert_eq!(
+        upload_state(pool, keys, confirmed).await.as_deref(),
+        Some("uploaded"),
+        "confirm completes the object"
+    );
+
+    // Reconcile: an uploading object is claimed once, under a live lease.
+    let pending = object_id(9, 2);
+    let pending_entry = upload_entry(pending, 0);
+    blocking(|| ledger.begin_fragment_upload(&pending_entry)).expect("begin");
+    let claims = blocking(|| ledger.claim_uploaded_fragment_reconciliation("reconciler-a"))
+        .expect("reconcile claim");
+    assert_eq!(claims.len(), 1, "the one uploading object is claimed");
+    let claim = claims[0].clone();
+    assert_eq!(
+        claim.entry, pending_entry,
+        "claim carries the immutable proof"
+    );
+    assert!(claim.fencing_token > 0, "claim carries a positive fence");
+    let contended = blocking(|| ledger.claim_uploaded_fragment_reconciliation("reconciler-b"))
+        .expect("second reconcile claim");
+    assert!(
+        contended.is_empty(),
+        "a live lease excludes a second reconciler"
+    );
+
+    // A stale fence does not settle the claim.
+    let stale = UploadedFragmentReconciliationClaim {
+        fencing_token: claim.fencing_token - 1,
+        ..claim.clone()
+    };
+    blocking(|| {
+        ledger.finish_uploaded_fragment_reconciliation(
+            "reconciler-a",
+            &stale,
+            UploadedFragmentReconciliationOutcome::RemoteConfirmed,
+        )
+    })
+    .expect("stale settlement is a no-op");
+    assert_eq!(
+        upload_state(pool, keys, pending).await.as_deref(),
+        Some("uploading"),
+        "stale settlement leaves the object uploading"
+    );
+
+    // A retryable settlement releases the lease and waits before the next claim.
+    blocking(|| {
+        ledger.finish_uploaded_fragment_reconciliation(
+            "reconciler-a",
+            &claim,
+            UploadedFragmentReconciliationOutcome::Retryable,
+        )
+    })
+    .expect("retryable settlement");
+    assert_eq!(
+        upload_state(pool, keys, pending).await.as_deref(),
+        Some("uploading"),
+        "retryable settlement keeps the object uploading"
+    );
+    let not_due = blocking(|| ledger.claim_uploaded_fragment_reconciliation("reconciler-c"))
+        .expect("claim before retry is due");
+    assert!(
+        not_due.is_empty(),
+        "a retried object is not claimable before its retry is due"
+    );
+
+    // A remote-confirmed settlement leaves the object out of the reconcile set.
+    let remote = object_id(9, 3);
+    let remote_entry = upload_entry(remote, 0);
+    blocking(|| ledger.begin_fragment_upload(&remote_entry)).expect("begin");
+    let remote_claims = blocking(|| ledger.claim_uploaded_fragment_reconciliation("reconciler-a"))
+        .expect("claim remote object");
+    assert_eq!(
+        remote_claims.len(),
+        1,
+        "only the new uploading object is claimed"
+    );
+    blocking(|| {
+        ledger.finish_uploaded_fragment_reconciliation(
+            "reconciler-a",
+            &remote_claims[0],
+            UploadedFragmentReconciliationOutcome::RemoteConfirmed,
+        )
+    })
+    .expect("remote-confirmed settlement");
+    assert_ne!(
+        upload_state(pool, keys, remote).await.as_deref(),
+        Some("uploading"),
+        "remote-confirmed settlement leaves uploading"
+    );
+
+    // Deletion: a referenced object is protected.
+    let live = object_id(9, 4);
+    hset(
+        pool,
+        &keys.gc_uploads,
+        &[(
+            &live.to_string(),
+            r#"{"state":"uploaded","updated_at_ms":1}"#,
+        )],
+    )
+    .await;
+    let first = publish(
+        &adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![base_slices(20, &[live])])],
+        ),
+    )
+    .await;
+    let v1 = first.last_batch_version;
+    let claim_deletion = |object: u64, owner: &str| {
+        blocking(|| ledger.claim_uploaded_object_deletion(object, owner)).expect("deletion claim")
+    };
+    assert_eq!(
+        claim_deletion(live, "gc-1"),
+        UploadedObjectDeletionClaim::Protected,
+        "a referenced object is protected"
+    );
+
+    let removed = publish(
+        &adapter,
+        &request(
+            client,
+            session.fence(),
+            vec![batch(vec![enc(MetaEvent::RemoveRegularFileGraph {
+                ino: 20,
+            })])],
+        ),
+    )
+    .await;
+    let _v2 = removed.last_batch_version;
+
+    // A snapshot cut inside the closed interval pins the object.
+    zset_add(pool, &keys.snap_cuts, v1, "pin-1").await;
+    assert_eq!(
+        claim_deletion(live, "gc-1"),
+        UploadedObjectDeletionClaim::Protected,
+        "a snapshot pin protects the closed interval"
+    );
+    zset_remove(pool, &keys.snap_cuts, "pin-1").await;
+
+    let token = match claim_deletion(live, "gc-1") {
+        UploadedObjectDeletionClaim::Claimed { fencing_token } => fencing_token,
+        other => panic!("unpinned unreferenced object is claimable, got {other:?}"),
+    };
+    assert!(
+        lease_indexed(pool, keys, live).await,
+        "the live deletion lease is indexed"
+    );
+    assert_eq!(
+        claim_deletion(live, "gc-2"),
+        UploadedObjectDeletionClaim::Protected,
+        "a live deletion lease excludes a second claimant"
+    );
+
+    // A stale deletion fence is a no-op.
+    blocking(|| {
+        ledger.finish_uploaded_object_deletion(
+            live,
+            "gc-1",
+            token - 1,
+            UploadedObjectDeletionOutcome::Retryable,
+        )
+    })
+    .expect("stale deletion settlement is a no-op");
+    assert!(
+        lease_indexed(pool, keys, live).await,
+        "stale settlement keeps the deletion lease"
+    );
+
+    // A retryable deletion keeps the object claimable and releases the lease.
+    blocking(|| {
+        ledger.finish_uploaded_object_deletion(
+            live,
+            "gc-1",
+            token,
+            UploadedObjectDeletionOutcome::Retryable,
+        )
+    })
+    .expect("retryable deletion settlement");
+    assert!(
+        !lease_indexed(pool, keys, live).await,
+        "retryable settlement releases the deletion lease"
+    );
+    assert_eq!(
+        upload_state(pool, keys, live).await.as_deref(),
+        Some("delete_pending"),
+        "retryable deletion stays delete_pending"
+    );
+    let reclaimed = match claim_deletion(live, "gc-3") {
+        UploadedObjectDeletionClaim::Claimed { fencing_token } => fencing_token,
+        other => panic!("retryable object is claimable again, got {other:?}"),
+    };
+    assert!(reclaimed > token, "the deletion fence advances");
+    blocking(|| {
+        ledger.finish_uploaded_object_deletion(
+            live,
+            "gc-3",
+            reclaimed,
+            UploadedObjectDeletionOutcome::Deleted,
+        )
+    })
+    .expect("deleted settlement");
+    assert_eq!(
+        upload_state(pool, keys, live).await.as_deref(),
+        Some("deleted"),
+        "a successful deletion is terminal"
+    );
+    assert!(
+        blocking(|| ledger.begin_fragment_upload(&upload_entry(live, 0))).is_err(),
+        "a deleted object cannot restart an upload"
+    );
+
+    // The payload watermark fences uploads below the acknowledged counter.
+    let advanced = adapter
+        .advance_payload_upload_watermark(
+            VOLUME_ID,
+            PayloadUploadWatermark {
+                namespace: 9,
+                acked_through: 100,
+            },
+            &ctx(),
+        )
+        .await
+        .expect("watermark advances");
+    assert_eq!(advanced, 100, "watermark after advance");
+    assert!(
+        blocking(|| ledger.begin_fragment_upload(&upload_entry(object_id(9, 5), 0))).is_err(),
+        "an upload below the watermark is fenced"
+    );
+    blocking(|| ledger.begin_fragment_upload(&upload_entry(object_id(9, 150), 0)))
+        .expect("an upload at or above the watermark begins");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis() {
+    let Some(server) = DisposableRedisServer::start(
+        "upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis",
+    ) else {
+        return;
+    };
+    run_live(server.url(), upload_ledger_scenario).await;
 }
 
 async fn cocommit(vol: Arc<LiveVolume>) {

@@ -24,7 +24,7 @@ WU1 — Volume crypto key records and identity verification. `initialize_volume`
 
 WU2 — Recoverable trash retention on Redis. Implement the Redis equivalents of `seed_retained_authority` (used by `load`) and `run_retained_lifecycle_once` by driving the pure `apply_retained_lifecycle_sweep` with Redis reads of `trash:auth` and bounded writes, plus the pruners `sfs_prune_receipts` (≤ 256 receipts from `receipts`/`receipts:ver`) and `sfs_prune_trash_orphans` (≤ 1,024 finalized orphans from `trash:auth`), each checking `meta.state == "active"` and the SFS-1016 maintenance fence exactly like `sfs_prune_event_log`. Acceptance: unit + live tests show expiry/settle/orphan finalize and that a stale maintenance epoch writes nothing.
 
-WU3 — Publication-side reachability and the upload ledger. Extend `sfs_publish_event_batch` to co-commit O(delta) reachability (`snap:iref`, `snap:refcnt`, `snap:reach:open`, `snap:reach:hist`, `snap:reach:batches`, `gc:cand` on 1→0) as specified in §3.2 G, keyed to the batch version, idempotent per batch. Implement `UploadedFragmentLedger` for the adapter with `sfs_frag_upload_*`, `sfs_frag_reconcile_*`, `sfs_claim_uploaded_object_deletion`, `sfs_finish_uploaded_object_deletion`, `sfs_advance_upload_watermark` over `gc:uploads`, `gc:frags`, `gc:reconcile_cur`, `watermarks`, maintaining `gc:uploads:lease_exp` atomically, never reviving `delete_pending`, and keeping the upload watermark monotonic (non-regression, never deleted except by volume destroy). Acceptance: unit + live tests: reference add/remove opens/closes intervals, replaying the same batch is a no-op, a reference to a `delete_pending` object is refused with `PAYLOAD_PUBLICATION_FENCED`, watermark regression is refused.
+WU3 — Publication-side reachability and the upload ledger. Extend `sfs_publish_event_batch` to co-commit O(delta) reachability (`snap:iref`, `snap:refcnt`, `snap:reach:open`, `snap:reach:hist`, `snap:reach:batches`, `gc:cand` on 1→0) as specified in §3.2 G, keyed to the batch version, idempotent per batch. Implement `UploadedFragmentLedger` for the adapter with `sfs_frag_upload_*`, `sfs_frag_reconcile_*`, `sfs_claim_uploaded_object_deletion`, `sfs_finish_uploaded_object_deletion`, `sfs_advance_watermark` over `gc:uploads`, `gc:frags`, `gc:reconcile_cur`, `watermarks`, maintaining `gc:uploads:lease_exp` atomically, never reviving `delete_pending`, and keeping the upload watermark monotonic (non-regression, never deleted except by volume destroy). Acceptance: unit + live tests: reference add/remove opens/closes intervals, replaying the same batch is a no-op, a reference to a `delete_pending` object is refused with `PAYLOAD_PUBLICATION_FENCED`, watermark regression is refused.
 
 WU4 — `JanitorRemoteBackend` for Redis. Lock methods delegate to the existing `SharedJanitorLockPort` (`janitor_lock.rs`). `sfs_claim_object_deletions` (10 keys per §4.6) performs the SFS-1016 fence and the atomic O(batch) pin check (`cut_version >= start && (end is none || cut_version < end)` against `snap:cuts` and live `snap:mounts`) before moving objects to `delete_pending` with an incremented `reconcile_fence`; `sfs_settle_object_deletions`, `sfs_prune_deletion_fences` (≤ 1,024), `gc_candidate_page` over `gc:cand`, sweep checkpoints in `gc:sweep`, `retire_abandoned_uploads`, `check_eligibility`, `validate_protection`, `verify_payload_gc_schema` (layout check). Wire `open_janitor_remote_backend` only behind a constructor the SFS-1048 CLI will call; no CLI change. Acceptance: the existing `InMemoryJanitorBackend` scenarios rerun against Redis live; a claim on a pinned object returns it as protected; a stale epoch claims nothing.
 
@@ -39,7 +39,7 @@ WU7 — Integration, documentation and reviews. Merge WUs, update the protocol d
 - [x] (2026-12-07) Read SFS-1047 and its 2026-12-04 addendum; mapped port traits, PG implementations and Redis gaps with four read-only scouts.
 - [x] (2026-12-07T09:38Z) WU1 crypto key records. `sfs_activate_volume` (now 4 KEYS) commits `crypto:keys` and `meta.encryption_enabled` / `encryption_format_version` / `active_crypto_key_id` atomically with `meta`; `read_active_crypto_key` verifies the active record. Evidence: `cargo test -p studiofs-meta --features redis --lib redis_engine` 280 passed, 1 failed (pre-existing CRLF checkout issue, see Surprises); `cargo clippy ... -D warnings` clean; `cargo test ... --test redis_event_log_live -- --ignored crypto --nocapture` 1 passed against a disposable Docker Redis.
 - [ ] WU2 retained lifecycle and pruners.
-- [ ] WU3 publication reachability and upload ledger.
+- [x] (2026-12-07T09:52Z) WU3 publication reachability and upload ledger. Reachability co-commit already lived in `sfs_publish_event_batch`; this WU adds the `UploadedFragmentLedger` implementation (`RedisUploadLedger`, bound to one volume) over `sfs_frag_*`, `sfs_claim_uploaded_object_deletion`, `sfs_finish_uploaded_object_deletion`, `sfs_advance_watermark`, and the `gc:uploads:open` reconcile index. Evidence: `cargo test -p studiofs-meta --features redis --lib redis_engine` 284 passed, 1 failed (the `file_locks` prune-floor test, pre-existing and CRLF-dependent); `cargo clippy -p studiofs-meta --features redis --all-targets -- -D warnings` clean; `cargo fmt --all -- --check` clean; live `--ignored upload` 2 passed and `--ignored reach` 1 passed against a disposable `redis:8.0.3` container (Docker 29.9.3).
 - [ ] WU4 Redis `JanitorRemoteBackend`.
 - [ ] WU5 snapshot catalog/jobs/sources/proofs and detached backend.
 - [ ] WU6 cleanup, mount leases, policies.
@@ -66,6 +66,27 @@ WU7 — Integration, documentation and reviews. Merge WUs, update the protocol d
   Rationale: Redis volumes are not yet selectable (SFS-1048), so no deployed volume has the old checksum; the 0.2 client-support window applies to released formats only.
   Date/Author: 2026-12-07 / agent.
 - Decision: Implementers for each WU are Haiku 5.5 subagents in separate worktrees (user request, 2026-12-07); integration and review by the lead agent.
+  Date/Author: 2026-12-07 / agent.
+- Decision: Redis deletion claims on an object with no ledger row return `Claimed` (creating a `delete_pending` row), where the redb engine returns `Untracked`.
+  Rationale: The Lua claim cannot distinguish a never-begun object from a settled one without the same row, and the claim still refuses every referenced, pinned, uploading, or live-leased object. Granting a fence is the conservative choice; the caller then deletes only remote bytes, and a later publish or begin is refused by `delete_pending`/`deleted`.
+  Date/Author: 2026-12-07 / agent.
+- Decision: `UploadedFragmentLedger` is synchronous, so `RedisUploadLedger` runs each Redis call on a scoped thread with its own current-thread runtime (`run_sync`).
+  Rationale: The port has no async form and must not nest a runtime in the caller's. The caller's worker thread blocks for the call; live tests therefore use a multi-thread runtime with `block_in_place`. A later async port should replace this bridge.
+  Date/Author: 2026-12-07 / agent.
+- Decision: `RedisUploadLedger` carries the volume id that `RedisEventLogAdapter::upload_ledger(volume_id)` binds, and rejects entries for another volume.
+  Rationale: `UploadedFragmentLedger` has no volume parameter, but every Lua key is volume-scoped.
+  Date/Author: 2026-12-07 / agent.
+- Decision: Add the `gc:uploads:open` ZSET (20-digit zero-padded member, score 0) as a reconcile index, documented in protocol §3.2 H.
+  Rationale: `gc:uploads` is a HASH and cannot be paged without a full scan. The index is maintained in the same script as `gc:uploads`. Reconcile leases are not indexed in `gc:uploads:lease_exp`, which stays deletion-only per protocol §4.7.1.
+  Date/Author: 2026-12-07 / agent.
+- Decision: Retryable reconcile settlement on an `uploading` object keeps it `uploading` and sets `next_retry_at_ms`; the claim script gates every claimable state on that deadline.
+  Rationale: This matches the PostgreSQL ledger (`snapshot_reachability.rs`). The first draft gated only `retry_wait`, so a failing remote proof would be re-claimed immediately; a live test caught it and the claim was corrected.
+  Date/Author: 2026-12-07 / agent.
+- Decision: Begin refuses a fragment whose counter is below its namespace's payload watermark (`PAYLOAD_PUBLICATION_FENCED`), and `deleted` is terminal after a successful remote deletion.
+  Rationale: The protocol forbids reviving settled payload; the watermark and terminal state are the two fences that keep a late upload from re-creating deleted bytes.
+  Date/Author: 2026-12-07 / agent.
+- Decision: Reachability co-commit remains O(objects referenced by the inode), not strictly O(delta), and `snap:reach:batches` is not yet pruned.
+  Rationale: Per-inode work is bounded by the inode's own object list, and pruning the batch index needs the snapshot-retention cut that WU5 owns. Both are deferred, not forgotten.
   Date/Author: 2026-12-07 / agent.
 
 ## Validation

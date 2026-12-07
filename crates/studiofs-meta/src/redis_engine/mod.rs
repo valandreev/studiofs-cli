@@ -43,6 +43,8 @@ pub mod settings;
 pub mod shared_adapter;
 /// Object-safe Redis command transport seam and error/deadline mapping.
 pub mod transport;
+/// Upload-fragment ledger and fenced payload deletion claims on `gc:uploads` (SFS-1047 WU3).
+pub mod upload_ledger;
 /// Exact RESP2/RESP3 wire-size arithmetic and protocol size ceilings.
 pub mod wire_bytes;
 
