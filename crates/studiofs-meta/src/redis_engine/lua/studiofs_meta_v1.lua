@@ -3963,10 +3963,12 @@ end
 -- sfs_gc_candidate_page (read-only; 2 KEYS: meta, gc:cand). ARGS: has_after (0|1),
 -- after_score_ms, after_oid, limit, max_score_ms. Returns up to `limit` candidates
 -- in (score, member) order, strictly after the cursor and with score <=
--- max_score_ms. Ties at the cursor score are counted with ZCOUNT first, so the
--- bounded window never hides a candidate.
--- ponytail: a single cursor score with more than MAX_JANITOR_OBJECTS members makes
--- the window that wide; upgrade to a compound index if millisecond ties grow.
+-- max_score_ms. Every read is bounded by `limit`: a cursor member still present at
+-- the cursor score resumes by rank (O(log N)); otherwise the page resumes after the
+-- cursor score.
+-- ponytail: when the cursor member is gone, later members tied at its score are
+-- skipped until the next sweep from the start; they stay queued, so this delays
+-- but never loses a candidate.
 function J.gc_candidate_page_validate(keys, args)
   need_keys(keys, 2)
   local c = cursor(args)
@@ -3984,21 +3986,22 @@ function J.gc_candidate_page_validate(keys, args)
   end
   meta_view(keys[1])
   expect_type('gc:cand', keys[2], 'zset')
-  local lo = '-inf'
-  local ties = 0
-  if has_after == 1 then
-    lo = num(after_score)
-    ties = tonumber(redis.call('ZCOUNT', keys[2], lo, lo))
+  local rows
+  local rank = has_after == 1 and redis.call('ZRANK', keys[2], after_oid) or false
+  if rank ~= false and tonumber(redis.call('ZSCORE', keys[2], after_oid)) == after_score then
+    rows = redis.call('ZRANGE', keys[2], rank + 1, rank + limit, 'WITHSCORES')
+  else
+    local lo = has_after == 1 and ('(' .. num(after_score)) or '-inf'
+    rows = redis.call('ZRANGEBYSCORE', keys[2], lo, num(max_score),
+      'WITHSCORES', 'LIMIT', 0, limit)
   end
-  local rows = redis.call('ZRANGEBYSCORE', keys[2], lo, num(max_score),
-    'WITHSCORES', 'LIMIT', 0, limit + ties)
   local reply = { 'ok', '0' }
   local n = 0
   for i = 1, #rows, 2 do
     local member, score = rows[i], tonumber(rows[i + 1])
     local after = has_after == 0 or score > after_score
       or (score == after_score and member > after_oid)
-    if after and n < limit then
+    if after and score <= max_score and n < limit then
       reply[#reply + 1] = member
       reply[#reply + 1] = num(score)
       n = n + 1
@@ -4181,8 +4184,11 @@ function J.settle_objects_validate(keys, args)
   end
 end
 
--- sfs_prune_deletion_fences (7 KEYS: meta, proto, gc:lock, gc:uploads, gc:frags,
--- gc:fences, watermarks). ARGS: janitor_owner, janitor_token, maintain caps...
+-- sfs_prune_deletion_fences (8 KEYS: meta, proto, gc:lock, gc:uploads, gc:frags,
+-- gc:fences, watermarks, snap:reach:hist). ARGS: janitor_owner, janitor_token,
+-- maintain caps... The closed reachability history of each pruned object is
+-- dropped with its record: a deleted object is no longer pinnable, and a leftover
+-- interval would exempt it from the row-less watermark fence in publication.
 -- Inspects the oldest MAX_FENCE_PRUNE fences and removes each fence whose object is
 -- below its namespace watermark (permanently fenced by the watermark) and whose
 -- record is terminal with no lease or retry error, together with that record and
@@ -4191,7 +4197,7 @@ end
 -- is revisited each call and can hold back older fences until its watermark moves.
 -- Upgrade to a cursor if fence backlogs grow.
 function J.prune_fences_validate(keys, args)
-  need_keys(keys, 7)
+  need_keys(keys, 8)
   local c = cursor(args)
   local jowner = take(c)
   fenced_lease_check_owner(jowner)
@@ -4206,6 +4212,7 @@ function J.prune_fences_validate(keys, args)
   expect_type('gc:frags', keys[5], 'hash')
   expect_type('gc:fences', keys[6], 'zset')
   expect_type('watermarks', keys[7], 'hash')
+  expect_type('snap:reach:hist', keys[8], 'hash')
   maintenance_fence(mv, keys[2], nil, caps)
   local now = now_ms()
   fenced_lease_require_live(keys[3], jowner, jtoken, now)
@@ -4241,6 +4248,7 @@ function J.prune_fences_validate(keys, args)
     for _, d in ipairs(doomed) do
       redis.call('ZREM', keys[6], d.oid)
       redis.call('HDEL', keys[4], d.oid)
+      redis.call('HDEL', keys[8], d.oid)
       for idx = 0, d.frags - 1 do
         redis.call('HDEL', keys[5], d.oid .. ':' .. num(idx))
       end

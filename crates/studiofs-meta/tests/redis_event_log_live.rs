@@ -7132,21 +7132,26 @@ async fn janitor_backend_protects_referenced_and_pinned_objects_and_fences_settl
 
 async fn janitor_backend_paging_and_prune_scenario(vol: Arc<LiveVolume>) {
     vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("janitor-backend-pager").await;
     let (adapter, _) = vol.bound_adapter().await;
     let adapter = Arc::new(adapter);
     let pool = vol.pool.as_ref();
     let keys = &vol.keys;
     let mut backend = janitor_lock_held(&adapter).await;
 
-    // Two ties at 1 s, then 2 s (tie) and 3 s, plus one candidate beyond the bound.
-    let members: Vec<u64> = (1..=5).map(|counter| object_id(9, counter)).collect();
-    let scores: [i64; 5] = [1_000, 1_000, 2_000, 2_000, 3_000];
+    // Two ties at 1 s, then 2 s (tie) and 3 s, then a 40-member tie group at 4 s
+    // (paged by rank with a fixed read bound), plus one candidate beyond the bound.
+    let members: Vec<u64> = (1..=45).map(|counter| object_id(9, counter)).collect();
+    let scores: Vec<i64> = [1_000, 1_000, 2_000, 2_000, 3_000]
+        .into_iter()
+        .chain(std::iter::repeat_n(4_000, 40))
+        .collect();
     let mut pairs: Vec<(i64, String)> = members
         .iter()
-        .zip(scores)
+        .zip(scores.iter().copied())
         .map(|(oid, score)| (score, oid.to_string()))
         .collect();
-    pairs.push((20_000, object_id(9, 6).to_string()));
+    pairs.push((20_000, object_id(9, 1_000).to_string()));
     zadd(pool, &keys.gc_cand, &pairs).await;
 
     let mut collected: Vec<(u64, i64)> = Vec::new();
@@ -7162,11 +7167,16 @@ async fn janitor_backend_paging_and_prune_scenario(vol: Arc<LiveVolume>) {
         collected.extend(page);
         assert!(collected.len() <= members.len(), "paging must terminate");
     }
-    let expected: Vec<(u64, i64)> = members
+    let mut expected: Vec<(u64, i64)> = members
         .iter()
-        .zip(scores)
+        .zip(scores.iter().copied())
         .map(|(oid, score)| (*oid, score * 1_000))
         .collect();
+    // Redis orders equal scores by member bytes, not by numeric object id.
+    expected.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| a.0.to_string().cmp(&b.0.to_string()))
+    });
     assert_eq!(
         collected, expected,
         "paging resumes without skips or repeats"
@@ -7194,6 +7204,14 @@ async fn janitor_backend_paging_and_prune_scenario(vol: Arc<LiveVolume>) {
         .collect();
     hset(pool, &keys.gc_uploads, &doc_refs).await;
     zadd(pool, &keys.gc_fences, &fences).await;
+    // A deleted object keeps the closed interval of its last reference until pruned.
+    let gone = object_id(10, 7);
+    hset(
+        pool,
+        &keys.snap_reach_hist,
+        &[(&gone.to_string(), "closed")],
+    )
+    .await;
 
     let pruned = blocking(|| backend.prune_object_deletion_fences()).expect("prune runs");
     assert_eq!(
@@ -7212,7 +7230,26 @@ async fn janitor_backend_paging_and_prune_scenario(vol: Arc<LiveVolume>) {
         Some(DELETED_DOC),
         "the record of a kept fence is not dropped"
     );
+    assert_eq!(
+        hget(pool, &keys.snap_reach_hist, &gone.to_string()).await,
+        None,
+        "a pruned fence drops the deleted object's reachability history"
+    );
     blocking(|| backend.release_global_janitor_lock()).expect("release");
+
+    // With its fence and history gone, the deleted object stays unpublishable.
+    assert_refused_without_writes(
+        &vol,
+        &adapter,
+        &request(
+            "janitor-backend-pager",
+            session.fence(),
+            vec![batch(vec![base_slices(11, &[gone])])],
+        ),
+        SharedMetadataError::PublicationFenced(PublicationFenceReason::PayloadObjectFenced),
+        "republish of a pruned deleted object",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

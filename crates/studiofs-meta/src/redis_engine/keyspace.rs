@@ -624,7 +624,7 @@ impl VolumeKeys {
 
     /// `KEYS` for `sfs_prune_deletion_fences`.
     #[must_use]
-    pub fn prune_deletion_fences_keys(&self) -> [&str; 7] {
+    pub fn prune_deletion_fences_keys(&self) -> [&str; 8] {
         [
             self.meta.as_str(),
             self.proto.as_str(),
@@ -633,6 +633,7 @@ impl VolumeKeys {
             self.gc_frags.as_str(),
             self.gc_fences.as_str(),
             self.watermarks.as_str(),
+            self.snap_reach_hist.as_str(),
         ]
     }
 
