@@ -210,9 +210,13 @@ resumability:
 also keeps `format_info`, which is removed together with `meta` after the
 `{global}` identity release, so a retried delete can still verify the volume
 identity. `WAITAOF` is not issued. `studiofs init` uses the same delete to
-reclaim a registration whose init stopped before its head-0 checkpoint
-(`active`, version `0`, checkpoint not `published`) or whose delete stopped
-after the fence (`destroying`).
+reclaim a registration whose init stopped before its head-0 checkpoint, after
+a 5-minute grace period by server time. With `meta`, `sfs_begin_destroy` in
+`reclaim` mode checks head `0`, an unpublished checkpoint, no live session,
+and the stage age (`settings.updated_at_ms`) in the same call that sets
+`destroying`; a seeded volume replies `seeded` with no writes. Without `meta`,
+the reservation age (`vol:init_owner` `at:<id>`) gates `recover_volume_init`,
+which fences any staging before it releases the reservation.
 
 ---
 
@@ -235,7 +239,7 @@ and `ino` values are always handled as opaque decimal strings inside Lua
 | `P:{global}:vol:names` | `HASH` | `<vol_name> -> "<vol_id>"` | Unique volume name constraint. |
 | `P:{global}:vol:uuids` | `HASH` | `<vol_uuid_str> -> "<vol_id>"` | Unique volume UUID constraint. |
 | `P:{global}:vols` | `SET` | Members: `"<vol_id>"` | Authoritative volume membership set. |
-| `P:{global}:vol:init_owner` | `HASH` | `<vol_id> -> "<init_token>"` | Owner of the identity reservation; `sfs_release_volume_identity` removes the reservation only for the matching token. |
+| `P:{global}:vol:init_owner` | `HASH` | `<vol_id> -> "<init_token>"`, `uuid:<vol_id> -> "<uuid>"`, `at:<vol_id> -> <server ms>` | Owner of the identity reservation; `sfs_release_volume_identity` removes the reservation (all three fields) only for the matching token. The UUID and reservation time let a later init reclaim a reservation that never staged. |
 | `P:{global}:layout:lock` | `STRING` | Install-lock UUID token | Prefix-wide installer lock taken with `SET NX PX 60000` and released by token. **Key expiry, not a fenced lease.** See §4.7 (ephemeral choice and open conflict with §1.2). |
 
 ### 3.2 Volume-scoped keys (`P:{v:<id>}:*`)

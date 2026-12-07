@@ -1568,7 +1568,10 @@ local function reserve_volume_identity_validate(keys, args)
     redis.call('HSET', keys[1], name, id_str)
     redis.call('HSET', keys[2], uuid, id_str)
     redis.call('SADD', keys[3], id_str)
-    redis.call('HSET', keys[4], id_str, owner)
+    -- The UUID and server time let a later init reclaim a reservation whose
+    -- attempt stopped before staging; see `sfs_begin_destroy` reclaim mode.
+    redis.call('HSET', keys[4], id_str, owner, 'uuid:' .. id_str, uuid,
+      'at:' .. id_str, num(now_ms()))
     return { 'ok' }
   end
 end
@@ -1600,32 +1603,40 @@ local function release_volume_identity_validate(keys, args)
     redis.call('HDEL', keys[1], name)
     redis.call('HDEL', keys[2], uuid)
     redis.call('SREM', keys[3], id_str)
-    redis.call('HDEL', keys[4], id_str)
+    redis.call('HDEL', keys[4], id_str, 'uuid:' .. id_str, 'at:' .. id_str)
     return { 'ok' }
   end
 end
 
 -- ---------------------------------------------------------------------------
--- Destroy fence (protocol 2.3 step 1; 2 {v:<id>} KEYS: meta, sess:exp)
+-- Destroy fence (protocol 2.3 step 1; 3 {v:<id>} KEYS: meta, sess:exp, settings)
 --
 -- Verifies the (volume_id, name, uuid) identity and that no client session
 -- lease is live, then sets `meta.state = "destroying"`. Every mutating function
 -- requires `state == "active"`, so nothing recreates volume keys afterwards.
 -- Idempotent: a volume already destroying replies `ok` with zero writes.
+--
+-- Mode `reclaim` fences only an init that stopped before its head-0 checkpoint:
+-- head still 0, checkpoint not published, and the stage (`settings.updated_at_ms`,
+-- server time, unchanged until the first settings event moves the head) at
+-- least `min_age_ms` old. A seeded volume replies `seeded` with zero writes.
 -- ---------------------------------------------------------------------------
 
 local function begin_destroy_validate(keys, args)
-  need_keys(keys, 2)
+  need_keys(keys, 3)
   local c = cursor(args)
   local vol_id = need_uint(take(c), 'volume_id')
   local name = take(c)
   local uuid = take(c)
+  local mode = take(c)
+  local min_age_ms = need_uint(take(c), 'min_age_ms')
   finish(c)
-  if vol_id < 1 or name == '' or uuid == '' then
+  if vol_id < 1 or name == '' or uuid == '' or (mode ~= 'destroy' and mode ~= 'reclaim') then
     bad('begin destroy arguments')
   end
   expect_type('meta', keys[1], 'hash')
   expect_type('sess:exp', keys[2], 'zset')
+  expect_type('settings', keys[3], 'hash')
   if redis.call('EXISTS', keys[1]) == 0 then
     throw('VOLUME_NOT_FOUND')
   end
@@ -1641,7 +1652,18 @@ local function begin_destroy_validate(keys, args)
   if state ~= 'active' then
     throw('VOLUME_NOT_ACTIVE', state or '')
   end
-  local live = redis.call('ZCOUNT', keys[2], '(' .. num(now_ms()), '+inf')
+  local now = now_ms()
+  if mode == 'reclaim' then
+    if vget(mv, 'version') ~= '0'
+        or vget(mv, 'checkpoint_publication_state') == 'published' then
+      return { 'seeded' }, nil
+    end
+    local staged_at = uint(redis.call('HGET', keys[3], 'updated_at_ms') or nil)
+    if staged_at == nil or now - staged_at < min_age_ms then
+      throw('VOLUME_INIT_RECENT')
+    end
+  end
+  local live = redis.call('ZCOUNT', keys[2], '(' .. num(now), '+inf')
   if live > 0 then
     throw('VOLUME_SESSIONS_LIVE', live)
   end

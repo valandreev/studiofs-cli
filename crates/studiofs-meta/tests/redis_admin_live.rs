@@ -17,7 +17,8 @@
 
 use studiofs_meta::engine::MetaFormat;
 use studiofs_meta::redb_engine::RedbMetaEngine;
-use studiofs_meta::redis_engine::keyspace::{RedisKeyPrefix, VolumeKeys};
+use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
+use studiofs_meta::redis_engine::lua_library::reserve_volume_identity_cmd;
 use studiofs_meta::redis_engine::metadata_admin::RedisMetadataAdminBackend;
 use studiofs_meta::shared_metadata::admin::SharedMetadataAdminBackend;
 use studiofs_meta::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
@@ -66,6 +67,18 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
     admin
         .seed_initial_metadata_state(volume_id, &checkpoint, &format_bytes)
         .await?;
+    // Head 0 with a published checkpoint is a finished seed: the atomic fence
+    // must refuse it however old the stage is.
+    backdate(
+        url,
+        &VolumeKeys::new(&RedisKeyPrefix::new(prefix)?, volume_id)?.settings,
+        "updated_at_ms",
+    )
+    .await?;
+    check(
+        !admin.reclaim_abandoned_init(&name).await?,
+        "reclaim removed a volume whose head-0 checkpoint is published",
+    )?;
 
     let now_ms = i64::try_from(
         std::time::SystemTime::now()
@@ -220,6 +233,13 @@ async fn run_interrupted_init_flow(url: &str, prefix: &str) -> TestResult {
         retry.volume_name_exists(&name).await?,
         "the interrupted init did not leave its name registered",
     )?;
+    // A young stage may belong to an init that is still running.
+    let young = retry.reclaim_abandoned_init(&name).await;
+    check(
+        young.is_err_and(|error| error.to_string().contains("started recently")),
+        "reclaim did not protect a recent initialization",
+    )?;
+    backdate(url, &keys.settings, "updated_at_ms").await?;
     check(
         retry.reclaim_abandoned_init(&name).await?,
         "reclaim did not remove the unfinished registration",
@@ -249,6 +269,90 @@ async fn run_interrupted_init_flow(url: &str, prefix: &str) -> TestResult {
         .await?;
     check(again != volume_id, "a reclaimed volume ID was reused")?;
     Box::new(retry).close().await?;
+    Ok(())
+}
+
+/// Moves a server-time field ten minutes back, past the reclaim grace period.
+async fn backdate(url: &str, key: &str, field: &str) -> TestResult {
+    let client = redis::Client::open(url).map_err(|_| "invalid test Redis URL")?;
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|_| "cannot connect to the test Redis server")?;
+    let at: u64 = redis::cmd("HGET")
+        .arg(key)
+        .arg(field)
+        .query_async(&mut conn)
+        .await?;
+    redis::cmd("HSET")
+        .arg(key)
+        .arg(field)
+        .arg(at.saturating_sub(600_000))
+        .query_async::<()>(&mut conn)
+        .await?;
+    Ok(())
+}
+
+/// An init that stopped right after reserving its identity, before staging
+/// `format_info`: the name must still be reclaimable once the reservation is old.
+async fn run_reserved_only_flow(url: &str, prefix: &str) -> TestResult {
+    let mut admin = RedisMetadataAdminBackend::connect(url, prefix)
+        .await
+        .map_err(|_| "cannot connect the admin backend to the test Redis server")?;
+    admin.provision_schema().await?;
+    let name = format!("reserved-{}", Uuid::new_v4().simple());
+    let encryption = EncryptionConfig::new([0x4e; ENCRYPTION_KEY_LENGTH]);
+    let identity = validate_volume_crypto_provisioning(DEFAULT_BLOCK_SIZE, &encryption)?;
+    let volume_id = admin
+        .create_volume(
+            &name,
+            &Uuid::new_v4().to_string(),
+            encryption.enabled,
+            &identity,
+        )
+        .await?;
+
+    let globals = GlobalKeys::new(&RedisKeyPrefix::new(prefix)?);
+    let client = redis::Client::open(url).map_err(|_| "invalid test Redis URL")?;
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|_| "cannot connect to the test Redis server")?;
+    reserve_volume_identity_cmd(
+        globals.volume_identity_keys(),
+        volume_id,
+        &name,
+        &Uuid::new_v4().to_string(),
+        "crashed-attempt",
+    )
+    .query_async::<redis::Value>(&mut conn)
+    .await?;
+    check(
+        admin.volume_name_exists(&name).await?,
+        "the reservation did not register the name",
+    )?;
+    let young = admin.reclaim_abandoned_init(&name).await;
+    check(
+        young.is_err_and(|error| error.to_string().contains("started recently")),
+        "reclaim did not protect a recent reservation",
+    )?;
+    let at_field = format!("at:{volume_id}");
+    backdate(url, &globals.vol_init_owner, &at_field).await?;
+    check(
+        admin.reclaim_abandoned_init(&name).await?,
+        "reclaim did not release the stale reservation",
+    )?;
+    check(
+        !admin.volume_name_exists(&name).await?,
+        "the name is still registered after reclaim",
+    )?;
+    let leftover: i64 = redis::cmd("HEXISTS")
+        .arg(&globals.vol_init_owner)
+        .arg(&at_field)
+        .query_async(&mut conn)
+        .await?;
+    check(leftover == 0, "release left the reservation time behind")?;
+    Box::new(admin).close().await?;
     Ok(())
 }
 
@@ -314,5 +418,21 @@ async fn redis_interrupted_init_is_reclaimed_by_the_next_init() {
     let cleanup = delete_prefix_keys(&url, &prefix).await;
 
     flow.expect("interrupted init reclaim");
+    cleanup.expect("delete test keys");
+}
+
+#[tokio::test]
+#[ignore = "requires STUDIOFS_TEST_REDIS_URL pointing at a Redis-compatible server"]
+async fn redis_init_stopped_after_reservation_is_reclaimed() {
+    let Ok(url) = std::env::var(URL_ENV) else {
+        eprintln!("skipped: {URL_ENV} is not set; no Redis server was contacted");
+        return;
+    };
+    let prefix = format!("sfs:test:{}", Uuid::new_v4());
+
+    let flow = run_reserved_only_flow(&url, &prefix).await;
+    let cleanup = delete_prefix_keys(&url, &prefix).await;
+
+    flow.expect("reserved-only reclaim");
     cleanup.expect("delete test keys");
 }

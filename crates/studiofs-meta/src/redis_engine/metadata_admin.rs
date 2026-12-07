@@ -57,8 +57,8 @@ use super::checkpoint::{
 use super::diagnostics::RedisDiagnosticsRecorder;
 use super::keyspace::{GlobalKeys, LayoutComponentRecord, VolumeKeys};
 use super::lua_library::{
-    begin_destroy_cmd, decode_begin_destroy_reply, decode_release_volume_identity_reply,
-    release_volume_identity_cmd,
+    BeginDestroyReply, DestroyFence, begin_destroy_cmd, decode_begin_destroy_reply,
+    decode_release_volume_identity_reply, release_volume_identity_cmd,
 };
 use super::replay::{read_event_page, read_head_state};
 use super::settings::{
@@ -476,10 +476,15 @@ async fn delete_volume(adapter: &RedisEventLogAdapter, volume_id: i64) -> MetaRe
     exists.arg(&keys.meta);
     if query_typed::<i64>(transport, &exists, OP_DELETE, &ctx).await? != 0 {
         let fence = begin_destroy_cmd(
-            [keys.meta.as_str(), keys.sess_exp.as_str()],
+            [
+                keys.meta.as_str(),
+                keys.sess_exp.as_str(),
+                keys.settings.as_str(),
+            ],
             volume_id,
             &format.name,
             &format.uuid,
+            DestroyFence::Destroy,
         );
         decode_begin_destroy_reply(execute_fcall(transport, &fence, OP_DELETE, &ctx).await?)?;
     }
@@ -512,17 +517,28 @@ async fn delete_volume(adapter: &RedisEventLogAdapter, volume_id: i64) -> MetaRe
     Ok(1)
 }
 
+/// How old, by server time, an unfinished init must be before a later `init`
+/// reclaims it. Every init step is one admin call bounded by
+/// [`ADMIN_CALL_TIMEOUT`], so an init that is still running stays far younger.
+const RECLAIM_MIN_AGE: Duration = Duration::from_secs(300);
+
 /// Removes the registration of `name` when an interrupted `init` left it
 /// unfinished, and reports whether it did (SFS-1048).
 ///
-/// Unfinished means: the volume is active but its head-0 checkpoint was never
-/// published and its head is still 0, or its destroy already began, or it was
-/// only staged (no `meta`). An active volume goes through the fenced
-/// [`delete_volume`], whose fence refuses while any client session lease is
-/// live, so an `init` still publishing is never removed. Staging is settled by
-/// [`recover_volume_init`]. Anything else is left alone and reported as `false`.
+/// Every decision that a concurrent init could invalidate is made atomically by
+/// the server:
+/// - With `meta`, the reclaim-mode `sfs_begin_destroy` fences the volume only if
+///   its head is still 0, its checkpoint is unpublished, no session lease is
+///   live, and its stage is at least [`RECLAIM_MIN_AGE`] old. A volume seeded in
+///   the meantime is reported as `false` with nothing written.
+/// - Without `meta`, the reservation must be [`RECLAIM_MIN_AGE`] old; then
+///   [`recover_volume_init`] fences any staging (so a delayed activation fails)
+///   and releases the reservation only for its recorded owner, name, and UUID.
+///   If the attempt activated meanwhile, recovery reports it active and nothing
+///   is removed.
 async fn reclaim_abandoned_init(adapter: &RedisEventLogAdapter, name: &str) -> MetaResult<bool> {
     let ctx = admin_ctx();
+    let min_age_ms = u64::try_from(RECLAIM_MIN_AGE.as_millis()).unwrap_or(u64::MAX);
     let globals = adapter.global_keys();
     let Some(id_text) = hget_text(adapter, &globals.vol_names, name, OP_RECLAIM, &ctx).await?
     else {
@@ -534,36 +550,76 @@ async fn reclaim_abandoned_init(adapter: &RedisEventLogAdapter, name: &str) -> M
     let keys = adapter.volume_keys(volume_id)?;
     let meta = read_hash(adapter.transport(), &keys.meta, OP_RECLAIM, &ctx).await?;
     if meta.is_empty() {
-        let mut get = redis::cmd("GET");
-        get.arg(&keys.format_info);
-        let Some(bytes) = bytes_of(&query(adapter.transport(), &get, OP_RECLAIM, &ctx).await?)
-        else {
-            return Ok(false);
-        };
-        let format = crate::decode_format_info(&bytes)?;
-        if format.name != name {
-            return Ok(false);
-        }
-        let recovery = recover_volume_init(
-            adapter.transport(),
-            adapter.prefix(),
-            volume_id,
-            &format,
-            &ctx,
-        )
-        .await?;
-        return Ok(matches!(recovery, VolumeInitRecovery::RolledBack));
+        return reclaim_reservation(adapter, name, volume_id, min_age_ms, &ctx).await;
     }
-    let field = |name: &str| meta.get(name.as_bytes()).map(Vec::as_slice);
-    let destroying = field("state") == Some(b"destroying");
-    let unseeded = field("state") == Some(b"active")
-        && field("checkpoint_publication_state") != Some(b"published")
-        && field("version") == Some(b"0");
-    if field("name") != Some(name.as_bytes()) || !(destroying || unseeded) {
+    let field = |field: &str| meta.get(field.as_bytes()).map(Vec::as_slice);
+    let (Some(stored_name), Some(uuid)) = (field("name"), field("uuid")) else {
+        return Ok(false);
+    };
+    if stored_name != name.as_bytes() {
+        return Ok(false);
+    }
+    let uuid = String::from_utf8_lossy(uuid).into_owned();
+    let fence = begin_destroy_cmd(
+        [
+            keys.meta.as_str(),
+            keys.sess_exp.as_str(),
+            keys.settings.as_str(),
+        ],
+        volume_id,
+        name,
+        &uuid,
+        DestroyFence::Reclaim { min_age_ms },
+    );
+    let reply = decode_begin_destroy_reply(
+        execute_fcall(adapter.transport(), &fence, OP_RECLAIM, &ctx).await?,
+    )?;
+    if reply == BeginDestroyReply::Seeded {
         return Ok(false);
     }
     delete_volume(adapter, volume_id).await?;
     Ok(true)
+}
+
+/// Reclaims a reservation whose init never activated (see [`reclaim_abandoned_init`]).
+async fn reclaim_reservation(
+    adapter: &RedisEventLogAdapter,
+    name: &str,
+    volume_id: i64,
+    min_age_ms: u64,
+    ctx: &RemoteCallContext,
+) -> MetaResult<bool> {
+    let id = volume_id.to_string();
+    let mut hmget = redis::cmd("HMGET");
+    hmget
+        .arg(&adapter.global_keys().vol_init_owner)
+        .arg(&id)
+        .arg(format!("uuid:{id}"))
+        .arg(format!("at:{id}"));
+    let (owner, uuid, reserved_at): (Option<String>, Option<String>, Option<u64>) =
+        query_typed(adapter.transport(), &hmget, OP_RECLAIM, ctx).await?;
+    // A reservation without its UUID and time cannot be proven abandoned.
+    let (Some(_), Some(uuid), Some(reserved_at)) = (owner, uuid, reserved_at) else {
+        return Ok(false);
+    };
+    let (seconds, micros): (u64, u64) =
+        query_typed(adapter.transport(), &redis::cmd("TIME"), OP_RECLAIM, ctx).await?;
+    let now_ms = seconds.saturating_mul(1000).saturating_add(micros / 1000);
+    if now_ms.saturating_sub(reserved_at) < min_age_ms {
+        return Err(MetaError::Storage(format!(
+            "an initialization of volume {name} started recently and may still be running; retry after it finishes or fails"
+        )));
+    }
+    let recovery = recover_volume_init(
+        adapter.transport(),
+        adapter.prefix(),
+        volume_id,
+        name,
+        &uuid,
+        ctx,
+    )
+    .await?;
+    Ok(matches!(recovery, VolumeInitRecovery::RolledBack))
 }
 
 /// Allocates the next volume ID with `INCR`, the only write `create_volume` makes.
@@ -577,7 +633,7 @@ async fn allocate_volume_id(adapter: &RedisEventLogAdapter) -> MetaResult<i64> {
 /// Hint appended to every seed failure that leaves Redis state behind. A new
 /// `studiofs init` cannot resume it (new ID and UUID), but it reclaims the
 /// unfinished registration first; see [`reclaim_abandoned_init`].
-const UNRESUMABLE_HINT: &str = "Re-run `studiofs init` with the same name: it removes this unfinished registration once no client session lease is live, then creates the volume again.";
+const UNRESUMABLE_HINT: &str = "Re-run `studiofs init` with the same name after 5 minutes: it removes this unfinished registration once no client session lease is live, then creates the volume again.";
 
 /// Initializes the pending volume under `volume_id` and publishes `checkpoint`
 /// as its head-0 serving checkpoint.
@@ -720,7 +776,8 @@ async fn activate_pending_volume(
         adapter.transport(),
         adapter.prefix(),
         volume_id,
-        format,
+        &format.name,
+        &format.uuid,
         ctx,
     )
     .await

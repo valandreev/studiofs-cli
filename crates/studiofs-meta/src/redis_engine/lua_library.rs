@@ -1081,11 +1081,47 @@ pub fn abort_volume_init_cmd(keys: [&str; 3], request: &LuaAbortVolumeInit) -> C
     fcall(FN_ABORT_VOLUME_INIT, &keys, args)
 }
 
-/// Builds `FCALL sfs_begin_destroy` (2 `{v:<id>}` keys: `meta`, `sess:exp`).
+/// What `sfs_begin_destroy` fences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestroyFence {
+    /// Any active volume without a live session lease (`studiofs destroy`).
+    Destroy,
+    /// Only an init that stopped before its head-0 checkpoint and whose stage is
+    /// at least `min_age_ms` old by server time.
+    Reclaim {
+        /// Minimum stage age, so an init that is still running is never fenced.
+        min_age_ms: u64,
+    },
+}
+
+/// Outcome of `sfs_begin_destroy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeginDestroyReply {
+    /// The volume is `destroying` (now or already).
+    Fenced,
+    /// Reclaim mode only: the volume is seeded; nothing was written.
+    Seeded,
+}
+
+/// Builds `FCALL sfs_begin_destroy` (3 keys: `meta`, `sess:exp`, `settings`).
 #[must_use]
-pub fn begin_destroy_cmd(keys: [&str; 2], volume_id: i64, name: &str, uuid: &str) -> Cmd {
+pub fn begin_destroy_cmd(
+    keys: [&str; 3],
+    volume_id: i64,
+    name: &str,
+    uuid: &str,
+    fence: DestroyFence,
+) -> Cmd {
+    let (mode, min_age_ms) = match fence {
+        DestroyFence::Destroy => ("destroy", 0),
+        DestroyFence::Reclaim { min_age_ms } => ("reclaim", min_age_ms),
+    };
     let mut args = ArgList::default();
-    args.number(volume_id).text(name).text(uuid);
+    args.number(volume_id)
+        .text(name)
+        .text(uuid)
+        .text(mode)
+        .number(min_age_ms);
     fcall(FN_BEGIN_DESTROY, &keys, args)
 }
 
@@ -1094,8 +1130,14 @@ pub fn begin_destroy_cmd(keys: [&str; 2], volume_id: i64, name: &str, uuid: &str
 /// # Errors
 ///
 /// Returns the mapped refusal or an integrity error.
-pub fn decode_begin_destroy_reply(value: Value) -> Result<(), SharedMetadataError> {
-    decode_ok_reply(value, OP_BEGIN_DESTROY)
+pub fn decode_begin_destroy_reply(value: Value) -> Result<BeginDestroyReply, SharedMetadataError> {
+    let (tag, fields) = split(value, OP_BEGIN_DESTROY)?;
+    match tag.as_str() {
+        "ok" => exact(&fields, 0, OP_BEGIN_DESTROY).map(|()| BeginDestroyReply::Fenced),
+        "seeded" => exact(&fields, 0, OP_BEGIN_DESTROY).map(|()| BeginDestroyReply::Seeded),
+        "err" => Err(refusal(OP_BEGIN_DESTROY, &fields)),
+        _ => Err(malformed(OP_BEGIN_DESTROY, "unknown reply tag")),
+    }
 }
 
 /// Builds `FCALL sfs_commit_layout` (2 `{global}` keys).
@@ -1339,6 +1381,12 @@ fn mapped_refusal(
                 "volume has {} live client session lease(s); stop its clients or wait for the leases to expire",
                 uint(0)?
             )),
+        },
+        "VOLUME_INIT_RECENT" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(
+                "an initialization of this volume started recently and may still be running; retry after it finishes or fails",
+            ),
         },
         "VOLUME_INIT_ABORTED" => SharedMetadataError::Storage {
             operation,
