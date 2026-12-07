@@ -465,7 +465,7 @@ impl RedisUploadLedger<'_> {
 
 /// Runs one ledger future on a scoped thread with its own current-thread runtime,
 /// so the synchronous port never nests a runtime inside the caller's runtime.
-fn run_sync<T: Send>(
+pub(super) fn run_sync<T: Send>(
     future: impl Future<Output = SharedMetadataResult<T>> + Send,
 ) -> MetaResult<T> {
     std::thread::scope(|scope| {

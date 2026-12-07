@@ -939,10 +939,29 @@ async fn download_pinned(
     pinned: &LuaPinnedCheckpoint,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<Option<Vec<u8>>> {
-    let (Ok(len), Ok(chunks)) = (
-        usize::try_from(pinned.byte_len),
-        usize::try_from(pinned.chunks),
-    ) else {
+    download_generation(
+        transport,
+        keys,
+        pinned.generation,
+        pinned.chunks,
+        pinned.byte_len,
+        ctx,
+    )
+    .await
+}
+
+/// Downloads every chunk of one published generation, verifying each chunk's
+/// length. `Ok(None)` when a chunk is missing. The caller must hold a reader pin
+/// or a source pin that keeps the generation from being reaped.
+pub(super) async fn download_generation(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    generation: u64,
+    chunks: u64,
+    byte_len: u64,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<Option<Vec<u8>>> {
+    let (Ok(len), Ok(chunks)) = (usize::try_from(byte_len), usize::try_from(chunks)) else {
         return Err(malformed(OP_READ, "checkpoint size is out of range"));
     };
     if len == 0 || chunks > MAX_CHECKPOINT_CHUNKS || chunk_count(len) != chunks {
@@ -952,16 +971,16 @@ async fn download_pinned(
         ));
     }
     let mut out = Vec::with_capacity(len);
-    for index in 0..pinned.chunks {
+    for index in 0..chunks as u64 {
         let mut get = redis::cmd("GET");
-        get.arg(keys.checkpoint_blob_key(pinned.generation, index));
+        get.arg(keys.checkpoint_blob_key(generation, index));
         let reply = query(transport, &get, OP_READ, ctx).await?;
         if matches!(reply, Value::Nil) {
             return Ok(None);
         }
         let chunk =
             bytes_of(&reply).ok_or_else(|| malformed(OP_READ, "chunk is not a bulk string"))?;
-        let expected = if index + 1 == pinned.chunks {
+        let expected = if index + 1 == chunks as u64 {
             len - (chunks - 1) * CHECKPOINT_CHUNK_BYTES
         } else {
             CHECKPOINT_CHUNK_BYTES

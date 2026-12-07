@@ -31,9 +31,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use chrono::Utc;
 use futures::FutureExt;
 use redis::Value;
 use sha2::{Digest, Sha256};
+use studiofs_meta::redis_engine::snapshots::backend::RedisSnapshotBackend;
+use studiofs_meta::shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend;
+use studiofs_meta::snapshot::{
+    SnapshotArtifactDescriptor, SnapshotCreationState, SnapshotCut, SnapshotLifecycle,
+    SnapshotOrigin, SnapshotRetention, SnapshotSha256,
+};
+use studiofs_meta::snapshot_ports::{
+    SnapshotClaimOrFollow, SnapshotJobStore, SnapshotPayloadProof, SnapshotWorkerId,
+};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -7460,4 +7470,223 @@ async fn janitor_backend_sweep_checkpoint_round_trips_and_rejects_unsafe_keys() 
         return;
     };
     run_live(server.url(), janitor_backend_sweep_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1047 WU5: Snapshot v2 catalog and creation jobs
+// ---------------------------------------------------------------------------
+
+/// Publishes a baseline checkpoint so a Snapshot v2 capture has a source to cut.
+async fn snapshot_source(vol: &LiveVolume) -> (Arc<RedisEventLogAdapter>, Session, LeaseToken) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("snap-a").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    publish_batches(&adapter, &session, 10).await;
+    let lease = claim_lease(&adapter, "snap-a").await;
+    let bytes = pattern_bytes(MULTI_CHUNK_BYTES, 7);
+    publish_ckpt(&adapter, &session, &lease, 6, &bytes, 4, 1)
+        .await
+        .expect("source checkpoint publishes");
+    (Arc::new(adapter), session, lease)
+}
+
+fn snapshot_backend(adapter: &Arc<RedisEventLogAdapter>) -> RedisSnapshotBackend {
+    RedisSnapshotBackend::new(Arc::clone(adapter), VOLUME_ID)
+}
+
+fn snapshot_artifact(cut: SnapshotCut, sha: [u8; 32]) -> SnapshotArtifactDescriptor {
+    SnapshotArtifactDescriptor::new(
+        "snapshots/t1047/artifact.tar",
+        1,
+        1,
+        SnapshotSha256::from_bytes(sha),
+        42,
+        cut,
+        Utc::now(),
+    )
+    .expect("artifact descriptor is valid")
+}
+
+async fn snapshot_create_claim_publish_scenario(vol: Arc<LiveVolume>) {
+    let (adapter, _session, _lease) = snapshot_source(&vol).await;
+    let backend = snapshot_backend(&adapter);
+    let created = blocking(|| {
+        backend.create_snapshot_v2(
+            SnapshotOrigin::Manual,
+            SnapshotRetention::manual(None).expect("manual retention"),
+        )
+    })
+    .expect("capture commits the cut");
+    assert_eq!(created.lifecycle, SnapshotLifecycle::Creating);
+    assert_eq!(created.creation_state, SnapshotCreationState::Queued);
+    assert_eq!(
+        created.cut.cut_version(),
+        10,
+        "cut is the head at capture time"
+    );
+
+    let worker = SnapshotWorkerId::new("worker-a").expect("worker id");
+    let claim = backend
+        .claim_next(&worker, Duration::from_secs(60))
+        .await
+        .expect("claim reads")
+        .expect("queued job is claimable");
+    assert_eq!(claim.job.snapshot_id, created.snapshot_id);
+
+    let rival = SnapshotWorkerId::new("worker-b").expect("worker id");
+    let follow = backend
+        .claim_id_or_follow(&created.snapshot_id, &rival, Duration::from_secs(60))
+        .await
+        .expect("follow reads");
+    assert!(
+        matches!(follow, SnapshotClaimOrFollow::Follow(_)),
+        "a live lease must be followed, not re-claimed"
+    );
+
+    let sha = sha256_of(b"t1047-artifact");
+    let descriptor = snapshot_artifact(created.cut, sha);
+    let proofs = vec![SnapshotPayloadProof {
+        object_id: 1,
+        offset: 0,
+        length: 42,
+        sha256: SnapshotSha256::from_bytes(sha),
+    }];
+    let ready = backend
+        .publish_ready(&claim, &descriptor, &proofs)
+        .await
+        .expect("publish_ready commits the artifact");
+    assert_eq!(ready.lifecycle, SnapshotLifecycle::Ready);
+    assert_eq!(ready.creation_state, SnapshotCreationState::Completed);
+    assert_eq!(
+        ready.artifact.as_ref().map(|artifact| artifact.byte_length),
+        Some(42)
+    );
+
+    let loaded = backend
+        .load_catalog(&created.snapshot_id)
+        .await
+        .expect("catalog entry loads");
+    assert_eq!(loaded.lifecycle, SnapshotLifecycle::Ready);
+    let listed = backend.list_catalog().await.expect("catalog lists");
+    assert!(
+        listed
+            .iter()
+            .any(|entry| entry.snapshot_id == created.snapshot_id
+                && entry.lifecycle == SnapshotLifecycle::Ready),
+        "paged catalog lists the ready snapshot"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn snapshot_v2_redis_create_claim_follow_and_publish_ready() {
+    let Some(server) =
+        DisposableRedisServer::start("snapshot_v2_redis_create_claim_follow_and_publish_ready")
+    else {
+        return;
+    };
+    run_live(server.url(), snapshot_create_claim_publish_scenario).await;
+}
+
+async fn snapshot_delete_scenario(vol: Arc<LiveVolume>) {
+    let (adapter, _session, _lease) = snapshot_source(&vol).await;
+    let backend = snapshot_backend(&adapter);
+    let created = blocking(|| {
+        backend.create_snapshot_v2(
+            SnapshotOrigin::Manual,
+            SnapshotRetention::manual(None).expect("manual retention"),
+        )
+    })
+    .expect("capture commits the cut");
+    let deleting = blocking(|| backend.delete_snapshot_v2(&created.snapshot_id))
+        .expect("delete marks the snapshot");
+    assert_eq!(deleting.lifecycle, SnapshotLifecycle::Deleting);
+    let again = blocking(|| backend.delete_snapshot_v2(&created.snapshot_id))
+        .expect("delete is idempotent");
+    assert_eq!(again.lifecycle, SnapshotLifecycle::Deleting);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn snapshot_v2_redis_delete_marks_deleting_and_is_idempotent() {
+    let Some(server) =
+        DisposableRedisServer::start("snapshot_v2_redis_delete_marks_deleting_and_is_idempotent")
+    else {
+        return;
+    };
+    run_live(server.url(), snapshot_delete_scenario).await;
+}
+
+async fn snapshot_takeover_scenario(vol: Arc<LiveVolume>) {
+    let (adapter, _session, _lease) = snapshot_source(&vol).await;
+    let backend = snapshot_backend(&adapter);
+    let created = blocking(|| {
+        backend.create_snapshot_v2(
+            SnapshotOrigin::Manual,
+            SnapshotRetention::manual(None).expect("manual retention"),
+        )
+    })
+    .expect("capture commits the cut");
+
+    let worker_a = SnapshotWorkerId::new("worker-a").expect("worker id");
+    let stale = backend
+        .claim_next(&worker_a, Duration::from_secs(1))
+        .await
+        .expect("claim reads")
+        .expect("queued job is claimable");
+
+    // Bounded poll on the observable lease expiry; no fixed coordination sleep.
+    let worker_b = SnapshotWorkerId::new("worker-b").expect("worker id");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let taken = loop {
+        match backend
+            .claim_id_or_follow(&created.snapshot_id, &worker_b, Duration::from_secs(60))
+            .await
+            .expect("takeover read")
+        {
+            SnapshotClaimOrFollow::Claimed(claim) => break claim,
+            SnapshotClaimOrFollow::Follow(_) => {
+                assert!(Instant::now() < deadline, "lease never expired");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    };
+    assert_eq!(taken.lease.owner, "worker-b");
+    assert_eq!(
+        taken.lease.fencing_token,
+        stale.lease.fencing_token + 1,
+        "takeover advances the fencing token"
+    );
+
+    let sha = sha256_of(b"t1047-takeover");
+    let descriptor = snapshot_artifact(created.cut, sha);
+    let proofs = vec![SnapshotPayloadProof {
+        object_id: 1,
+        offset: 0,
+        length: 42,
+        sha256: SnapshotSha256::from_bytes(sha),
+    }];
+    assert!(
+        backend
+            .publish_ready(&stale, &descriptor, &proofs)
+            .await
+            .is_err(),
+        "a stale token must not publish"
+    );
+    let ready = backend
+        .publish_ready(&taken, &descriptor, &proofs)
+        .await
+        .expect("current holder publishes");
+    assert_eq!(ready.lifecycle, SnapshotLifecycle::Ready);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn snapshot_v2_redis_expired_lease_is_taken_over_and_fences_stale_holder() {
+    let Some(server) = DisposableRedisServer::start(
+        "snapshot_v2_redis_expired_lease_is_taken_over_and_fences_stale_holder",
+    ) else {
+        return;
+    };
+    run_live(server.url(), snapshot_takeover_scenario).await;
 }

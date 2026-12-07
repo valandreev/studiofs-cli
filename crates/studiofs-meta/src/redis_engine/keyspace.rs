@@ -840,6 +840,96 @@ impl VolumeKeys {
         format!("{base}chk:blob:{generation}:{index}")
     }
 
+    /// Dynamic `snap:proofs:<snapshot_id>` hash of one snapshot's verified payload
+    /// proofs, in the same `{v:<vol_id>}` hash slot. Reclaimed by snapshot cleanup
+    /// (SFS-1047 WU6) or volume destroy through the `snap:cat` index, never `KEYS`.
+    #[must_use]
+    pub fn snapshot_proofs_key(&self, snapshot_id: &str) -> String {
+        let base = self
+            .snap_cat
+            .strip_suffix("snap:cat")
+            .unwrap_or(self.snap_cat.as_str());
+        format!("{base}snap:proofs:{snapshot_id}")
+    }
+
+    /// `KEYS` for `sfs_snap_capture_cut` (9 keys).
+    #[must_use]
+    pub fn snapshot_capture_keys(&self) -> [&str; 9] {
+        [
+            self.meta.as_str(),
+            self.chk_index.as_str(),
+            self.chk_readers.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_cuts.as_str(),
+            self.snap_src.as_str(),
+            self.snap_src_floor.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_jobs_q.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_snap_job_claim` (4 keys: meta, catalog, jobs, queue).
+    #[must_use]
+    pub fn snapshot_claim_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_jobs_q.as_str(),
+        ]
+    }
+
+    /// `KEYS` for the job lease functions renew, release, and retry-wait (3 keys).
+    #[must_use]
+    pub fn snapshot_lease_keys(&self) -> [&str; 3] {
+        [
+            self.meta.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_jobs_q.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_snap_job_fail` and `sfs_snap_delete` (4 keys).
+    #[must_use]
+    pub fn snapshot_fail_keys(&self) -> [&str; 4] {
+        self.snapshot_claim_keys()
+    }
+
+    /// `KEYS` for `sfs_snap_job_publish_ready` (6 keys).
+    #[must_use]
+    pub fn snapshot_publish_keys(&self) -> [&str; 6] {
+        [
+            self.meta.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_jobs_q.as_str(),
+            self.snap_art.as_str(),
+            self.snap_art_att.as_str(),
+        ]
+    }
+
+    /// `KEYS` for the read-only catalog functions (4 keys: meta, catalog, jobs, artifacts).
+    #[must_use]
+    pub fn snapshot_read_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.snap_cat.as_str(),
+            self.snap_jobs.as_str(),
+            self.snap_art.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_put_snapshot_proofs` (4 keys, with the dynamic proof hash last).
+    #[must_use]
+    pub fn snapshot_put_proofs_keys(&self, snapshot_id: &str) -> [String; 4] {
+        [
+            self.meta.clone(),
+            self.snap_cat.clone(),
+            self.snap_jobs.clone(),
+            self.snapshot_proofs_key(snapshot_id),
+        ]
+    }
+
     /// `KEYS` for fenced 2-phase volume initialization (`stage`, `abort`).
     #[must_use]
     pub fn volume_init_keys(&self) -> [&str; 3] {
@@ -1317,6 +1407,26 @@ mod tests {
             .chain(keys.maintenance_activity_keys())
         {
             assert!(all.contains(&key), "{key} must be torn down");
+        }
+    }
+
+    #[test]
+    fn snapshot_proof_and_capture_keys_share_the_volume_hash_tag() {
+        let keys = VolumeKeys::new(&prefix(), 42).unwrap();
+        let all = keys.all_volume_keys();
+        let proof = keys.snapshot_proofs_key("snap-1");
+        assert!(proof.ends_with("{v:42}:snap:proofs:snap-1"), "{proof}");
+        assert_eq!(proof.matches('{').count(), 1);
+        for key in keys
+            .snapshot_claim_keys()
+            .into_iter()
+            .chain(keys.snapshot_publish_keys())
+            .chain(keys.snapshot_read_keys())
+        {
+            assert!(all.contains(&key), "{key} must be torn down");
+        }
+        for key in keys.snapshot_put_proofs_keys("snap-1") {
+            assert!(key.contains("{v:42}"), "{key} must use the volume hash tag");
         }
     }
 
