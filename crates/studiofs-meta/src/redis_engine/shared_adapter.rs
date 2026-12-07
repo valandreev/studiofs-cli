@@ -940,8 +940,12 @@ impl RedisEventLogAdapter {
         String::from_utf8(bytes).map_err(|_| integrity(OP, "volume uuid is not valid UTF-8"))
     }
 
-    /// Reads the authoritative `last_acked_slot_seq` from `client:ack[client_slot]`,
-    /// returning `0` when the slot has not published any batch yet.
+    /// Reads the authoritative `last_acked_slot_seq` from `client:ack[client_slot]`.
+    ///
+    /// `sfs_reserve_counter` writes the empty ack (`0`) in the same script that
+    /// reserves the slot, so a missing record means the slot was released or
+    /// retired. That surfaces as `LeaseLost { lease_kind: "client_slot" }`, the
+    /// error `sfs_publish_event_batch` and unknown-outcome reconcile raise for it.
     pub async fn read_client_ack_seq(
         &self,
         volume_id: i64,
@@ -954,7 +958,12 @@ impl RedisEventLogAdapter {
         cmd.arg(&keys.client_ack).arg(client_slot);
         let value = query(self.transport.as_ref(), &cmd, OP, ctx).await?;
         let Some(bytes) = bytes_of(&value) else {
-            return Ok(0);
+            return Err(SharedMetadataError::LeaseLost {
+                lease_kind: "client_slot",
+                detail: RedactedBackendMessage::new(format!(
+                    "client slot {client_slot} retired; quarantine and rebootstrap required"
+                )),
+            });
         };
         let raw = String::from_utf8(bytes)
             .map_err(|_| integrity(OP, "client ack record is not valid UTF-8"))?;
@@ -1743,6 +1752,7 @@ mod tests {
                 )),
             ),
             Step::Query("HGET", Ok(Value::Nil)),
+            Step::Query("HGET", Ok(Value::BulkString(b"0:0:0:0".to_vec()))),
             Step::Query(
                 "HGET",
                 Ok(Value::BulkString(b"7:10:12:3:0123456789abcdef".to_vec())),
@@ -1755,6 +1765,19 @@ mod tests {
 
         let uuid = adapter.fetch_volume_uuid(1, &ctx()).await.unwrap();
         assert_eq!(uuid, "11111111-2222-3333-4444-555555555555");
+        // A missing record means the slot was released or retired, never "fresh".
+        let retired = adapter.read_client_ack_seq(1, 3, &ctx()).await.unwrap_err();
+        assert!(
+            matches!(
+                retired,
+                SharedMetadataError::LeaseLost {
+                    lease_kind: "client_slot",
+                    ..
+                }
+            ),
+            "{retired:?}"
+        );
+        // Reservation writes the empty ack, so a fresh slot reads as sequence 0.
         assert_eq!(adapter.read_client_ack_seq(1, 3, &ctx()).await.unwrap(), 0);
         assert_eq!(adapter.read_client_ack_seq(1, 3, &ctx()).await.unwrap(), 7);
         assert_eq!(transport.remaining(), 0);
