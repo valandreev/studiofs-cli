@@ -19,7 +19,8 @@ use studiofs_meta::engine::MetaFormat;
 use studiofs_meta::redb_engine::RedbMetaEngine;
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::{
-    LuaStageVolumeInit, reserve_volume_identity_cmd, stage_volume_init_cmd,
+    LuaStageVolumeInit, decode_stage_volume_init_reply, reserve_volume_identity_cmd,
+    stage_volume_init_cmd,
 };
 use studiofs_meta::redis_engine::metadata_admin::RedisMetadataAdminBackend;
 use studiofs_meta::shared_metadata::admin::{SharedMetadataAdminBackend, check_init_name};
@@ -395,7 +396,28 @@ async fn run_reserved_only_flow(url: &str, prefix: &str) -> TestResult {
         },
     )
     .query_async::<redis::Value>(&mut conn)
-    .await;
+    .await?;
+    // The fence itself must refuse it (VOLUME_INIT_ABORTED), not any other
+    // error; the decoder's rendered message is redacted, so read the raw reply.
+    let refusal = match &late {
+        redis::Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                redis::Value::BulkString(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                _ => String::new(),
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    check(
+        refusal.first().map(String::as_str) == Some("err")
+            && refusal.get(1).map(String::as_str) == Some("VOLUME_INIT_ABORTED"),
+        &format!("the late stage was not refused by the token fence: {refusal:?}"),
+    )?;
+    check(
+        decode_stage_volume_init_reply(late).is_err(),
+        "the library accepted the late stage",
+    )?;
     let staged: i64 = redis::cmd("EXISTS")
         .arg(&keys.format_info)
         .query_async(&mut conn)
@@ -407,7 +429,7 @@ async fn run_reserved_only_flow(url: &str, prefix: &str) -> TestResult {
         .await?;
     check(
         staged == 0 && payload == 0,
-        &format!("a late stage of the reclaimed attempt landed: {late:?}"),
+        "a late stage of the reclaimed attempt landed",
     )?;
     Box::new(admin).close().await?;
     Ok(())
