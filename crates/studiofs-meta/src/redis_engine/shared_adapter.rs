@@ -125,6 +125,7 @@ pub struct RedisEventLogAdapter {
     pub(super) diagnostics: Arc<RedisDiagnosticsRecorder>,
     max_reconcile_attempts: usize,
     volume_slots: Mutex<BTreeMap<i64, Arc<PerVolumeSlotSlot>>>,
+    snapshot_pins: Mutex<BTreeMap<i64, SnapshotPinCache>>,
 }
 
 impl std::fmt::Debug for RedisEventLogAdapter {
@@ -151,6 +152,7 @@ impl RedisEventLogAdapter {
             diagnostics: Arc::new(RedisDiagnosticsRecorder::default()),
             max_reconcile_attempts: DEFAULT_MAX_RECONCILE_ATTEMPTS,
             volume_slots: Mutex::new(BTreeMap::new()),
+            snapshot_pins: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1000,6 +1002,15 @@ impl RedisEventLogAdapter {
     }
 
     /// Returns all object IDs pinned by active or leased Snapshot v2 cuts.
+    ///
+    /// `snap:reach:hist` only grows, so it is read only when the cut versions
+    /// differ from the previous call for this volume. Otherwise every new pin
+    /// enters through `snap:reach:open`: a cut is the meta version when it was
+    /// taken and `decref` closes an interval at a later batch version, so an
+    /// interval that closed since then is pinned only if it started at or below
+    /// the newest cut, which means the previous call saw it open. Pins are never
+    /// dropped while the cut versions stay the same. The deletion claim scripts
+    /// re-check pins atomically, so this set only filters candidates.
     pub async fn read_global_snapshot_pins(
         &self,
         volume_id: i64,
@@ -1037,11 +1048,16 @@ impl RedisEventLogAdapter {
             cuts.push(cut);
         }
         if cuts.is_empty() {
+            self.lock_snapshot_pin_cache().remove(&volume_id);
             return Ok(HashSet::new());
         }
         cuts.sort_unstable();
         cuts.dedup();
         let max_cut = *cuts.last().expect("non-empty cuts");
+        let cached = self
+            .lock_snapshot_pin_cache()
+            .get(&volume_id)
+            .is_some_and(|cache| cache.cuts == cuts);
 
         let mut pinned = HashSet::new();
         let open_rows = read_hash(self.transport.as_ref(), &keys.snap_reach_open, OP, ctx).await?;
@@ -1056,6 +1072,17 @@ impl RedisEventLogAdapter {
                 .ok_or_else(|| integrity(OP, "snap:reach:open start version is invalid"))?;
             if max_cut >= start {
                 pinned.insert(oid);
+            }
+        }
+        if cached {
+            let mut caches = self.lock_snapshot_pin_cache();
+            // Re-checked under the lock: a concurrent call may have changed the cuts.
+            if let Some(cache) = caches
+                .get_mut(&volume_id)
+                .filter(|cache| cache.cuts == cuts)
+            {
+                cache.pinned.extend(pinned);
+                return Ok(cache.pinned.clone());
             }
         }
         let hist_rows = read_hash(self.transport.as_ref(), &keys.snap_reach_hist, OP, ctx).await?;
@@ -1080,8 +1107,30 @@ impl RedisEventLogAdapter {
                 }
             }
         }
+        self.lock_snapshot_pin_cache().insert(
+            volume_id,
+            SnapshotPinCache {
+                cuts,
+                pinned: pinned.clone(),
+            },
+        );
         Ok(pinned)
     }
+
+    fn lock_snapshot_pin_cache(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<i64, SnapshotPinCache>> {
+        self.snapshot_pins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Pins computed for one set of cut versions; see
+/// [`RedisEventLogAdapter::read_global_snapshot_pins`].
+struct SnapshotPinCache {
+    cuts: Vec<u64>,
+    pinned: HashSet<u64>,
 }
 
 #[cfg(test)]
@@ -1849,6 +1898,74 @@ mod tests {
         );
         let pins = adapter.read_global_snapshot_pins(1, &ctx()).await.unwrap();
         assert_eq!(pins, std::collections::HashSet::from([300_u64, 400_u64]));
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn global_snapshot_pins_read_history_only_when_the_cut_set_changes() {
+        fn interval(start: u64, stop: u64) -> Vec<u8> {
+            [start.to_le_bytes(), stop.to_le_bytes()].concat()
+        }
+        fn bulk(bytes: &[u8]) -> Value {
+            Value::BulkString(bytes.to_vec())
+        }
+        let cuts = |pairs: &[(&[u8], &[u8])]| {
+            Step::Query(
+                "ZRANGE",
+                Ok(Value::Array(
+                    pairs
+                        .iter()
+                        .flat_map(|(id, cut)| [bulk(id), bulk(cut)])
+                        .collect(),
+                )),
+            )
+        };
+        let hash = |pairs: Vec<(&[u8], Vec<u8>)>| {
+            Step::Query(
+                "HGETALL",
+                Ok(Value::Array(
+                    pairs
+                        .into_iter()
+                        .flat_map(|(field, value)| [bulk(field), Value::BulkString(value)])
+                        .collect(),
+                )),
+            )
+        };
+        let transport = Scripted::new(vec![
+            // First pass: full history read at cut 10.
+            cuts(&[(b"snap-1", b"10")]),
+            hash(vec![(b"300", b"8".to_vec()), (b"301", b"11".to_vec())]),
+            hash(vec![(b"400", interval(5, 12)), (b"401", interval(1, 4))]),
+            // Same cut set: only the open intervals are read. 300 has closed since,
+            // so it is in history now, and 500 opened at version 9.
+            cuts(&[(b"snap-1", b"10")]),
+            hash(vec![(b"500", b"9".to_vec())]),
+            // A changed cut set recomputes from history and drops stale pins.
+            cuts(&[(b"snap-2", b"3")]),
+            hash(vec![(b"500", b"9".to_vec())]),
+            hash(vec![
+                (b"300", interval(8, 15)),
+                (b"400", interval(5, 12)),
+                (b"401", interval(1, 4)),
+            ]),
+        ]);
+        let adapter = RedisEventLogAdapter::new(
+            Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
+            RedisKeyPrefix::default_v1(),
+        );
+        let pins = |expected: &[u64]| {
+            expected
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<u64>>()
+        };
+
+        let first = adapter.read_global_snapshot_pins(1, &ctx()).await.unwrap();
+        assert_eq!(first, pins(&[300, 400]));
+        let second = adapter.read_global_snapshot_pins(1, &ctx()).await.unwrap();
+        assert_eq!(second, pins(&[300, 400, 500]));
+        let third = adapter.read_global_snapshot_pins(1, &ctx()).await.unwrap();
+        assert_eq!(third, pins(&[401]));
         assert_eq!(transport.remaining(), 0);
     }
 
