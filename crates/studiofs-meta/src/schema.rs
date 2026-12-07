@@ -1875,6 +1875,19 @@ impl MetadataConfig {
             MetadataBackend::RedbLocal => None,
         }
     }
+
+    /// Returns the shared metadata connection URL (PostgreSQL DSN or Redis URL)
+    /// of the selected backend, or `None` for a local-only volume.
+    ///
+    /// The result may carry credentials and must not be printed.
+    #[must_use]
+    pub fn shared_metadata_url(&self) -> Option<&str> {
+        match self.backend {
+            MetadataBackend::Postgres => self.postgres.as_ref().map(|pg| pg.url.as_str()),
+            MetadataBackend::RedisCompatible => self.redis.as_ref().map(|redis| redis.url.as_str()),
+            MetadataBackend::RedbLocal => None,
+        }
+    }
 }
 
 /// Connection details for PostgreSQL metadata backend.
@@ -2810,6 +2823,28 @@ mod tests {
             assert_eq!(config.shared_volume_id(), Some(9));
             assert!(is_redis_meta_url(url));
         }
+    }
+
+    #[test]
+    fn shared_metadata_url_follows_the_selected_backend() {
+        let pg = shared_metadata_config("postgres://u:p@db:5432", 7);
+        assert_eq!(pg.shared_metadata_url(), Some("postgres://u:p@db:5432"));
+
+        let redis = shared_metadata_config("redis://:secret@cache:6379/0", 9);
+        assert_eq!(
+            redis.shared_metadata_url(),
+            Some("redis://:secret@cache:6379/0")
+        );
+
+        let local = MetadataConfig {
+            backend: MetadataBackend::RedbLocal,
+            postgres: Some(PostgresConfig {
+                url: "postgres://u:p@db:5432".to_owned(),
+                volume_id: 7,
+            }),
+            ..MetadataConfig::default()
+        };
+        assert_eq!(local.shared_metadata_url(), None);
     }
 
     #[test]
