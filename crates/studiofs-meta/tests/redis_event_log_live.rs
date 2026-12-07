@@ -65,11 +65,11 @@ use studiofs_meta::redis_engine::maintenance_probe::{
 };
 use studiofs_meta::redis_engine::publish::publication_request_fingerprint;
 use studiofs_meta::redis_engine::reconcile::UnknownOutcomeResolution;
-use studiofs_meta::redis_engine::settings::read_active_crypto_key;
 use studiofs_meta::redis_engine::retained::{
     MIN_TRASH_ORPHAN_AGE_SECS, finalized_orphan_candidates, prune_retained_receipts,
     prune_trash_orphans,
 };
+use studiofs_meta::redis_engine::settings::read_active_crypto_key;
 use studiofs_meta::redis_engine::transport::{RedisCommandTransport, RedisTransportFuture};
 use studiofs_meta::redis_engine::wire_bytes::{
     BatchIndexEntry, MAX_CLIENT_ID_BYTES, MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES,

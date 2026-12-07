@@ -4239,6 +4239,8 @@ redis.register_function{
 redis.register_function{
   function_name = 'sfs_prune_trash_orphans',
   callback = guarded(prune_trash_orphans_validate),
+}
+
 -- SFS-1047 WU3 upload ledger and deletion claims.
 redis.register_function{
   function_name = 'sfs_frag_upload_begin',
