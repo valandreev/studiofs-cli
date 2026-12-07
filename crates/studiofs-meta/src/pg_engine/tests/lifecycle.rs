@@ -1558,7 +1558,7 @@ fn test_pg_retained_restore_purge_conflict_preserves_local_loser() {
         let cold_path = dir.path().join("cold");
         let cold_seed = RedbMetaEngine::open(&cold_path).unwrap();
         cold_seed
-            .initialize_discovered_postgres_checkpoint(&volume.format_info(), &checkpoint, head)
+            .initialize_discovered_checkpoint(&volume.format_info(), &checkpoint, head)
             .unwrap();
         drop(cold_seed);
         let cold = PgMetaEngine::open_with_options(
@@ -7960,7 +7960,7 @@ fn pg_checkpoint_encodings_keep_baseline_and_successor_replayable() {
     let returning_path = dir.path().join("returning.redb");
     let returning = RedbMetaEngine::open(&returning_path).unwrap();
     returning
-        .initialize_discovered_postgres_checkpoint(&info, &baseline_bytes, first_cut)
+        .initialize_discovered_checkpoint(&info, &baseline_bytes, first_cut)
         .unwrap();
     drop(returning);
     let returning = retained_test_engine(&returning_path);
@@ -7984,7 +7984,7 @@ fn pg_checkpoint_encodings_keep_baseline_and_successor_replayable() {
     assert_eq!(fresh_cut.checkpoint_version, first_cut);
     let fresh = RedbMetaEngine::open(&fresh_path).unwrap();
     fresh
-        .initialize_discovered_postgres_checkpoint(
+        .initialize_discovered_checkpoint(
             &info,
             &fresh_cut.checkpoint_bytes,
             fresh_cut.checkpoint_version,
@@ -8049,7 +8049,7 @@ fn pg_checkpoint_encodings_keep_baseline_and_successor_replayable() {
     let raced_path = dir.path().join("raced.redb");
     let raced = RedbMetaEngine::open(&raced_path).unwrap();
     raced
-        .initialize_discovered_postgres_checkpoint(
+        .initialize_discovered_checkpoint(
             &info,
             &fresh_cut.checkpoint_bytes,
             fresh_cut.checkpoint_version,
