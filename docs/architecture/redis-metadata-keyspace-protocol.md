@@ -203,10 +203,16 @@ resumability:
    `P:{global}:vol:init_owner`,
    followed by `WAITAOF 1 0 <timeout_ms>`.
 
-*Implementation status (SFS-1045):* `sfs_begin_destroy` is not yet in
-`studiofs_meta_v1`. `unlink_volume_keys` (`redis_engine/bootstrap.rs`) currently
-issues one `UNLINK` over `all_volume_keys()`, which includes `meta`, without
-the fence in step 1. Conforming to steps 1–5 is outstanding.
+*Implementation status (SFS-1048):* `sfs_begin_destroy` is in
+`studiofs_meta_v1` and refuses while any session lease in `sess:exp` is live
+(there is no `--force` yet). The admin `delete_volume`
+(`redis_engine/metadata_admin.rs`) follows steps 1–5 with one deviation: step 4
+also keeps `format_info`, which is removed together with `meta` after the
+`{global}` identity release, so a retried delete can still verify the volume
+identity. `WAITAOF` is not issued. `studiofs init` uses the same delete to
+reclaim a registration whose init stopped before its head-0 checkpoint
+(`active`, version `0`, checkpoint not `published`) or whose delete stopped
+after the fence (`destroying`).
 
 ---
 

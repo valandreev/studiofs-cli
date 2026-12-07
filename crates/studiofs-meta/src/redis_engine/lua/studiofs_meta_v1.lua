@@ -1606,6 +1606,52 @@ local function release_volume_identity_validate(keys, args)
 end
 
 -- ---------------------------------------------------------------------------
+-- Destroy fence (protocol 2.3 step 1; 2 {v:<id>} KEYS: meta, sess:exp)
+--
+-- Verifies the (volume_id, name, uuid) identity and that no client session
+-- lease is live, then sets `meta.state = "destroying"`. Every mutating function
+-- requires `state == "active"`, so nothing recreates volume keys afterwards.
+-- Idempotent: a volume already destroying replies `ok` with zero writes.
+-- ---------------------------------------------------------------------------
+
+local function begin_destroy_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local vol_id = need_uint(take(c), 'volume_id')
+  local name = take(c)
+  local uuid = take(c)
+  finish(c)
+  if vol_id < 1 or name == '' or uuid == '' then
+    bad('begin destroy arguments')
+  end
+  expect_type('meta', keys[1], 'hash')
+  expect_type('sess:exp', keys[2], 'zset')
+  if redis.call('EXISTS', keys[1]) == 0 then
+    throw('VOLUME_NOT_FOUND')
+  end
+  local mv = view(keys[1])
+  if vget(mv, 'volume_id') ~= num(vol_id) or vget(mv, 'name') ~= name
+      or vget(mv, 'uuid') ~= uuid then
+    throw('VOLUME_ALREADY_EXISTS', 'meta')
+  end
+  local state = vget(mv, 'state')
+  if state == 'destroying' then
+    return { 'ok' }, nil
+  end
+  if state ~= 'active' then
+    throw('VOLUME_NOT_ACTIVE', state or '')
+  end
+  local live = redis.call('ZCOUNT', keys[2], '(' .. num(now_ms()), '+inf')
+  if live > 0 then
+    throw('VOLUME_SESSIONS_LIVE', live)
+  end
+  return nil, function()
+    redis.call('HSET', keys[1], 'state', 'destroying')
+    return { 'ok' }
+  end
+end
+
+-- ---------------------------------------------------------------------------
 -- Fenced 2-phase volume initialization (3 {v:<id>} KEYS: meta, format_info, settings)
 --
 -- Staging writes `format_info` and `settings` with a unique `init_token`.
@@ -4449,6 +4495,10 @@ redis.register_function{
 redis.register_function{
   function_name = 'sfs_abort_volume_init',
   callback = guarded(abort_volume_init_validate),
+}
+redis.register_function{
+  function_name = 'sfs_begin_destroy',
+  callback = guarded(begin_destroy_validate),
 }
 redis.register_function{
   function_name = 'sfs_commit_layout',

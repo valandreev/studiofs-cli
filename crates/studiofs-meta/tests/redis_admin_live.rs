@@ -17,6 +17,7 @@
 
 use studiofs_meta::engine::MetaFormat;
 use studiofs_meta::redb_engine::RedbMetaEngine;
+use studiofs_meta::redis_engine::keyspace::{RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::metadata_admin::RedisMetadataAdminBackend;
 use studiofs_meta::shared_metadata::admin::SharedMetadataAdminBackend;
 use studiofs_meta::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
@@ -53,24 +54,7 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
         .create_volume(&name, &volume_uuid, encryption.enabled, &identity)
         .await?;
 
-    let mut metadata = studiofs_meta::schema::shared_metadata_config(url, volume_id);
-    if let Some(redis) = metadata.redis.as_mut() {
-        redis.key_prefix = prefix.to_owned();
-    }
-    let format = FormatInfo {
-        format_version: CURRENT_FORMAT_VERSION,
-        name: name.clone(),
-        uuid: volume_uuid.clone(),
-        endpoint: "https://s3.example.invalid".to_owned(),
-        bucket: "live-test".to_owned(),
-        access_key: "live-test-access".to_owned(),
-        secret_key: "live-test-secret".to_owned(),
-        region: "us-east-1".to_owned(),
-        data_prefix: format!("{name}/objects/"),
-        metadata,
-        encryption,
-        block_size: DEFAULT_BLOCK_SIZE,
-    };
+    let format = live_format(url, prefix, volume_id, &name, &volume_uuid, encryption);
     let format_bytes = serde_json::to_vec(&format)?;
     // A real serving checkpoint, built the way `studiofs init` builds it.
     let local_dir = studiofs_test_support::workspace_target_tempdir("redis-admin-live-");
@@ -135,10 +119,136 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
     )?;
 
     check(
+        !admin.reclaim_abandoned_init(&name).await?,
+        "reclaim touched a fully seeded volume",
+    )?;
+    check(
         admin.delete_volume(volume_id).await? == 1,
         "delete did not remove the volume identity",
     )?;
     Box::new(admin).close().await?;
+    Ok(())
+}
+
+fn live_format(
+    url: &str,
+    prefix: &str,
+    volume_id: i64,
+    name: &str,
+    volume_uuid: &str,
+    encryption: EncryptionConfig,
+) -> FormatInfo {
+    let mut metadata = studiofs_meta::schema::shared_metadata_config(url, volume_id);
+    if let Some(redis) = metadata.redis.as_mut() {
+        redis.key_prefix = prefix.to_owned();
+    }
+    FormatInfo {
+        format_version: CURRENT_FORMAT_VERSION,
+        name: name.to_owned(),
+        uuid: volume_uuid.to_owned(),
+        endpoint: "https://s3.example.invalid".to_owned(),
+        bucket: "live-test".to_owned(),
+        access_key: "live-test-access".to_owned(),
+        secret_key: "live-test-secret".to_owned(),
+        region: "us-east-1".to_owned(),
+        data_prefix: format!("{name}/objects/"),
+        metadata,
+        encryption,
+        block_size: DEFAULT_BLOCK_SIZE,
+    }
+}
+
+/// An init that stopped after activation but before its head-0 checkpoint: a
+/// foreign checkpoint lease makes the publish fail after the volume is active.
+/// A later admin connection must reclaim the name (P1 of the SFS-1048 review).
+async fn run_interrupted_init_flow(url: &str, prefix: &str) -> TestResult {
+    let mut admin = RedisMetadataAdminBackend::connect(url, prefix)
+        .await
+        .map_err(|_| "cannot connect the admin backend to the test Redis server")?;
+    admin.provision_schema().await?;
+    let name = format!("crash-{}", Uuid::new_v4().simple());
+    let volume_uuid = Uuid::new_v4().to_string();
+    let encryption = EncryptionConfig::new([0x3c; ENCRYPTION_KEY_LENGTH]);
+    let identity = validate_volume_crypto_provisioning(DEFAULT_BLOCK_SIZE, &encryption)?;
+    let volume_id = admin
+        .create_volume(&name, &volume_uuid, encryption.enabled, &identity)
+        .await?;
+    let format_bytes = serde_json::to_vec(&live_format(
+        url,
+        prefix,
+        volume_id,
+        &name,
+        &volume_uuid,
+        encryption.clone(),
+    ))?;
+
+    let keys = VolumeKeys::new(&RedisKeyPrefix::new(prefix)?, volume_id)?;
+    let client = redis::Client::open(url).map_err(|_| "invalid test Redis URL")?;
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|_| "cannot connect to the test Redis server")?;
+    let far_future = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )? + 600_000;
+    redis::cmd("HSET")
+        .arg(&keys.chk_lease)
+        .arg("owner")
+        .arg("crash-blocker")
+        .arg("fencing_token")
+        .arg(1)
+        .arg("expires_at_ms")
+        .arg(far_future)
+        .query_async::<()>(&mut conn)
+        .await?;
+    let seeded = admin
+        .seed_initial_metadata_state(volume_id, b"unpublished", &format_bytes)
+        .await;
+    check(seeded.is_err(), "seed published despite the foreign lease")?;
+    Box::new(admin).close().await?;
+    redis::cmd("UNLINK")
+        .arg(&keys.chk_lease)
+        .query_async::<()>(&mut conn)
+        .await?;
+
+    let mut retry = RedisMetadataAdminBackend::connect(url, prefix)
+        .await
+        .map_err(|_| "cannot reconnect the admin backend")?;
+    check(
+        retry.volume_name_exists(&name).await?,
+        "the interrupted init did not leave its name registered",
+    )?;
+    check(
+        retry.reclaim_abandoned_init(&name).await?,
+        "reclaim did not remove the unfinished registration",
+    )?;
+    check(
+        !retry.volume_name_exists(&name).await?,
+        "the name is still registered after reclaim",
+    )?;
+    let leftover: i64 = redis::cmd("EXISTS")
+        .arg(&keys.meta)
+        .arg(&keys.format_info)
+        .arg(&keys.settings)
+        .query_async(&mut conn)
+        .await?;
+    check(leftover == 0, "reclaim left volume keys behind")?;
+
+    // The freed name is usable again by a fresh init.
+    let encryption = EncryptionConfig::new([0x3d; ENCRYPTION_KEY_LENGTH]);
+    let identity = validate_volume_crypto_provisioning(DEFAULT_BLOCK_SIZE, &encryption)?;
+    let again = retry
+        .create_volume(
+            &name,
+            &Uuid::new_v4().to_string(),
+            encryption.enabled,
+            &identity,
+        )
+        .await?;
+    check(again != volume_id, "a reclaimed volume ID was reused")?;
+    Box::new(retry).close().await?;
     Ok(())
 }
 
@@ -189,4 +299,20 @@ async fn redis_init_volume_round_trips_under_a_private_prefix() {
     flow.expect("Redis admin round trip");
     let removed = cleanup.expect("delete test keys");
     eprintln!("deleted {removed} test key(s) under the run prefix");
+}
+
+#[tokio::test]
+#[ignore = "requires STUDIOFS_TEST_REDIS_URL pointing at a Redis-compatible server"]
+async fn redis_interrupted_init_is_reclaimed_by_the_next_init() {
+    let Ok(url) = std::env::var(URL_ENV) else {
+        eprintln!("skipped: {URL_ENV} is not set; no Redis server was contacted");
+        return;
+    };
+    let prefix = format!("sfs:test:{}", Uuid::new_v4());
+
+    let flow = run_interrupted_init_flow(&url, &prefix).await;
+    let cleanup = delete_prefix_keys(&url, &prefix).await;
+
+    flow.expect("interrupted init reclaim");
+    cleanup.expect("delete test keys");
 }

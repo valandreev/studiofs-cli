@@ -394,6 +394,18 @@ pub trait SharedMetadataAdminBackend: Send {
     /// Reports whether a volume with `name` exists; `false` before the schema exists.
     fn volume_name_exists<'a>(&'a mut self, name: &'a str) -> AdminFuture<'a, MetaResult<bool>>;
 
+    /// Removes the unfinished registration of `name` that an interrupted `init`
+    /// left behind (registered but never seeded), and reports whether it removed
+    /// one. A finished or still-running initialization is never touched. Backends
+    /// that do not track unfinished registrations keep the default, `false`.
+    fn reclaim_abandoned_init<'a>(
+        &'a mut self,
+        name: &'a str,
+    ) -> AdminFuture<'a, MetaResult<bool>> {
+        let _ = name;
+        Box::pin(async { Ok(false) })
+    }
+
     /// Atomically creates (or adopts by UUID) a volume row, its active
     /// encryption key, its seed counters and its baseline volume policy.
     /// Returns the shared volume ID.

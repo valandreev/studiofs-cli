@@ -96,6 +96,8 @@ pub const FN_STAGE_VOLUME_INIT: &str = "sfs_stage_volume_init";
 pub const FN_ACTIVATE_VOLUME: &str = "sfs_activate_volume";
 /// `FCALL` name of atomic `{v:<id>}` volume init abort / activation-status fence.
 pub const FN_ABORT_VOLUME_INIT: &str = "sfs_abort_volume_init";
+/// `FCALL` name of the `{v:<id>}` destroy fence (`meta.state` -> `destroying`).
+pub const FN_BEGIN_DESTROY: &str = "sfs_begin_destroy";
 /// `FCALL` name of atomic `{global}` layout registry commit with lock & downgrade check.
 pub const FN_COMMIT_LAYOUT: &str = "sfs_commit_layout";
 /// `FCALL_RO` name of the read-only file-lock lease lookup (SFS-1045).
@@ -161,6 +163,7 @@ const OP_RELEASE_VOL_ID: &str = "release_volume_identity";
 const OP_STAGE_VOL_INIT: &str = "stage_volume_init";
 const OP_ACTIVATE_VOL: &str = "activate_volume";
 const OP_ABORT_VOL_INIT: &str = "abort_volume_init";
+const OP_BEGIN_DESTROY: &str = "begin_destroy";
 const OP_COMMIT_LAYOUT: &str = "commit_layout";
 const OP_SEED_TRASH: &str = "seed_retained_authority";
 
@@ -1078,6 +1081,23 @@ pub fn abort_volume_init_cmd(keys: [&str; 3], request: &LuaAbortVolumeInit) -> C
     fcall(FN_ABORT_VOLUME_INIT, &keys, args)
 }
 
+/// Builds `FCALL sfs_begin_destroy` (2 `{v:<id>}` keys: `meta`, `sess:exp`).
+#[must_use]
+pub fn begin_destroy_cmd(keys: [&str; 2], volume_id: i64, name: &str, uuid: &str) -> Cmd {
+    let mut args = ArgList::default();
+    args.number(volume_id).text(name).text(uuid);
+    fcall(FN_BEGIN_DESTROY, &keys, args)
+}
+
+/// Decodes `sfs_begin_destroy`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_begin_destroy_reply(value: Value) -> Result<(), SharedMetadataError> {
+    decode_ok_reply(value, OP_BEGIN_DESTROY)
+}
+
 /// Builds `FCALL sfs_commit_layout` (2 `{global}` keys).
 #[must_use]
 pub fn commit_layout_cmd(keys: [&str; 2], request: &LuaCommitLayoutRequest) -> Cmd {
@@ -1312,6 +1332,13 @@ fn mapped_refusal(
         "VOLUME_ALREADY_EXISTS" => SharedMetadataError::Storage {
             operation,
             detail: RedactedBackendMessage::new(format!("volume {} already registered", text(0)?)),
+        },
+        "VOLUME_SESSIONS_LIVE" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(format!(
+                "volume has {} live client session lease(s); stop its clients or wait for the leases to expire",
+                uint(0)?
+            )),
         },
         "VOLUME_INIT_ABORTED" => SharedMetadataError::Storage {
             operation,
@@ -2040,6 +2067,7 @@ mod tests {
             FN_STAGE_VOLUME_INIT,
             FN_ACTIVATE_VOLUME,
             FN_ABORT_VOLUME_INIT,
+            FN_BEGIN_DESTROY,
             FN_COMMIT_LAYOUT,
             FN_CLAIM_CHECKPOINT_LEASE,
             FN_RELEASE_CHECKPOINT_LEASE,
