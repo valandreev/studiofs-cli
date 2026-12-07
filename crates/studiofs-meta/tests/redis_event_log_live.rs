@@ -6984,6 +6984,12 @@ async fn zadd(pool: &RedisPool, key: &str, pairs: &[(i64, String)]) {
     let _: i64 = query(pool, &cmd).await;
 }
 
+async fn zrem(pool: &RedisPool, key: &str, member: &str) {
+    let mut cmd = redis::cmd("ZREM");
+    cmd.arg(key).arg(member);
+    let _: i64 = query(pool, &cmd).await;
+}
+
 /// Calls the synchronous backend on a blocking section of the multi-thread runtime.
 async fn janitor_lock_held(adapter: &Arc<RedisEventLogAdapter>) -> RedisJanitorBackend {
     let mut backend =
@@ -7197,6 +7203,37 @@ async fn janitor_backend_paging_and_prune_scenario(vol: Arc<LiveVolume>) {
     assert_eq!(
         collected, expected,
         "paging resumes without skips or repeats"
+    );
+
+    // The Janitor claims (removes) each page before reading the next, so the cursor
+    // member is usually gone; paging a tie group must still skip nothing.
+    let tied: Vec<u64> = (1..=30).map(|counter| object_id(12, counter)).collect();
+    let tied_pairs: Vec<(i64, String)> = tied.iter().map(|oid| (5_000, oid.to_string())).collect();
+    zadd(pool, &keys.gc_cand, &tied_pairs).await;
+    for oid in &members {
+        zrem(pool, &keys.gc_cand, &oid.to_string()).await;
+    }
+    let mut drained: Vec<u64> = Vec::new();
+    let mut after: Option<(i64, u64)> = None;
+    loop {
+        let page = blocking(|| backend.gc_candidate_page(after, 3, 10, false))
+            .expect("candidate page reads");
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= 3, "a page never exceeds its limit");
+        after = page.last().map(|&(oid, micros)| (micros, oid));
+        for &(oid, _) in &page {
+            zrem(pool, &keys.gc_cand, &oid.to_string()).await;
+            drained.push(oid);
+        }
+        assert!(drained.len() <= tied.len(), "paging must terminate");
+    }
+    let mut want: Vec<u64> = tied.clone();
+    want.sort_by_key(|oid| oid.to_string());
+    assert_eq!(
+        drained, want,
+        "removing the cursor member skips no tied candidate"
     );
 
     // Watermark 1_000_000 covers counters below it: 1030 of them are terminal and

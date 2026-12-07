@@ -3967,12 +3967,11 @@ end
 -- sfs_gc_candidate_page (read-only; 2 KEYS: meta, gc:cand). ARGS: has_after (0|1),
 -- after_score_ms, after_oid, limit, max_score_ms. Returns up to `limit` candidates
 -- in (score, member) order, strictly after the cursor and with score <=
--- max_score_ms. Every read is bounded by `limit`: a cursor member still present at
--- the cursor score resumes by rank (O(log N)); otherwise the page resumes after the
--- cursor score.
--- ponytail: when the cursor member is gone, later members tied at its score are
--- skipped until the next sweep from the start; they stay queued, so this delays
--- but never loses a candidate.
+-- max_score_ms. The cursor is the (score, member) pair, so it does not need the
+-- cursor member to still exist (the Janitor claims a page before reading the next).
+-- Members tied at one score are ordered by bytes; a binary search over that tie
+-- range finds the first member after the cursor in O(log^2 N) single-member reads,
+-- and the page itself reads at most `limit` members.
 function J.gc_candidate_page_validate(keys, args)
   need_keys(keys, 2)
   local c = cursor(args)
@@ -3990,15 +3989,22 @@ function J.gc_candidate_page_validate(keys, args)
   end
   meta_view(keys[1])
   expect_type('gc:cand', keys[2], 'zset')
-  local rows
-  local rank = has_after == 1 and redis.call('ZRANK', keys[2], after_oid) or false
-  if rank ~= false and tonumber(redis.call('ZSCORE', keys[2], after_oid)) == after_score then
-    rows = redis.call('ZRANGE', keys[2], rank + 1, rank + limit, 'WITHSCORES')
-  else
-    local lo = has_after == 1 and ('(' .. num(after_score)) or '-inf'
-    rows = redis.call('ZRANGEBYSCORE', keys[2], lo, num(max_score),
-      'WITHSCORES', 'LIMIT', 0, limit)
+  local start = 0
+  if has_after == 1 then
+    local score = num(after_score)
+    local lo = tonumber(redis.call('ZCOUNT', keys[2], '-inf', '(' .. score))
+    local hi = tonumber(redis.call('ZCOUNT', keys[2], '-inf', score))
+    while lo < hi do
+      local mid = math.floor((lo + hi) / 2)
+      if redis.call('ZRANGE', keys[2], mid, mid)[1] > after_oid then
+        hi = mid
+      else
+        lo = mid + 1
+      end
+    end
+    start = lo
   end
+  local rows = redis.call('ZRANGE', keys[2], start, start + limit - 1, 'WITHSCORES')
   local reply = { 'ok', '0' }
   local n = 0
   for i = 1, #rows, 2 do
