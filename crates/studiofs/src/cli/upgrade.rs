@@ -440,13 +440,11 @@ fn render_dry_run(
         .shared_format
         .map_or_else(|| "missing".to_owned(), |v| v.to_string());
     if local.format.metadata.backend == MetadataBackend::RedisCompatible {
-        // Mirrors the apply path: schema migrations only, then the same refusal.
+        // Mirrors the apply path: schema migrations only, then the format refusal.
         report.push_str(&format!(
-            "Volume format: local {}, shared {}; the format step is not available for Redis-backed volumes yet.\n",
+            "Volume format: local {}, shared {}; the format step is not available for Redis-backed volumes yet (SFS-1048 gap), so upgrade applies only the schema migrations above.\n",
             local.format.format_version, shared_format
         ));
-        report.push_str(REDIS_UPGRADE_GAP);
-        report.push('\n');
     } else {
         report.push_str(&format!(
             "Volume format: local {}, shared {}; upgrade writes {}.\n",
@@ -727,7 +725,7 @@ mod tests {
 
     #[test]
     fn dry_run_reports_schema_only_plan_and_refusal_for_redis_volume() {
-        use super::{REDIS_UPGRADE_GAP, render_dry_run};
+        use super::render_dry_run;
         use crate::cli::compatibility::{LocalFacts, SharedFacts, SharedPolicy};
         use studiofs_meta::schema::{FormatInfo, FormatInfoDataStore, shared_metadata_config};
         use studiofs_meta::volume_protocol::CutoverLocalState;
@@ -767,7 +765,11 @@ mod tests {
             report.contains("Schema migrations to apply:\n  studiofs_meta_v1 layout\n"),
             "{report}"
         );
-        assert!(report.contains(REDIS_UPGRADE_GAP), "{report}");
+        assert!(
+            report.contains("the format step is not available for Redis-backed volumes"),
+            "{report}"
+        );
+        assert!(!report.contains("stay applied"), "{report}");
         assert!(!report.contains("upgrade writes"), "{report}");
         assert!(!report.contains("compatible_rw"), "{report}");
         assert!(!report.contains("SECRETPW"), "{report}");
