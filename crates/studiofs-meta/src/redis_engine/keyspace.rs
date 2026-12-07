@@ -579,9 +579,9 @@ impl VolumeKeys {
     }
 
     /// `KEYS` for `sfs_claim_uploaded_object_deletion`: the maintenance fence,
-    /// the object record and lease index, and the pin inputs.
+    /// the object record and lease index, the pin inputs, and the candidate queue.
     #[must_use]
-    pub fn claim_uploaded_object_deletion_keys(&self) -> [&str; 8] {
+    pub fn claim_uploaded_object_deletion_keys(&self) -> [&str; 9] {
         [
             self.meta.as_str(),
             self.proto.as_str(),
@@ -591,6 +591,99 @@ impl VolumeKeys {
             self.snap_refcnt.as_str(),
             self.snap_reach_open.as_str(),
             self.snap_reach_hist.as_str(),
+            self.gc_cand.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_janitor_protection` (read-only eligibility inputs).
+    #[must_use]
+    pub fn janitor_protection_keys(&self) -> [&str; 7] {
+        [
+            self.meta.as_str(),
+            self.gc_uploads.as_str(),
+            self.snap_refcnt.as_str(),
+            self.snap_cuts.as_str(),
+            self.snap_reach_open.as_str(),
+            self.snap_reach_hist.as_str(),
+            self.gc_cand.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_gc_candidate_page` (read-only).
+    #[must_use]
+    pub fn gc_candidate_page_keys(&self) -> [&str; 2] {
+        [self.meta.as_str(), self.gc_cand.as_str()]
+    }
+
+    /// `KEYS` for `sfs_claim_object_deletions`: the maintenance fence, the Janitor
+    /// lock, the object record and lease index, the candidate queue, and the pins.
+    #[must_use]
+    pub fn claim_object_deletions_keys(&self) -> [&str; 10] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.gc_lock.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_uploads_lease_exp.as_str(),
+            self.gc_cand.as_str(),
+            self.snap_refcnt.as_str(),
+            self.snap_cuts.as_str(),
+            self.snap_reach_open.as_str(),
+            self.snap_reach_hist.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_settle_object_deletions`.
+    #[must_use]
+    pub fn settle_object_deletions_keys(&self) -> [&str; 5] {
+        [
+            self.meta.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_uploads_lease_exp.as_str(),
+            self.gc_cand.as_str(),
+            self.gc_fences.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_prune_deletion_fences`.
+    #[must_use]
+    pub fn prune_deletion_fences_keys(&self) -> [&str; 7] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.gc_lock.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_frags.as_str(),
+            self.gc_fences.as_str(),
+            self.watermarks.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_retire_abandoned_uploads`.
+    #[must_use]
+    pub fn retire_abandoned_uploads_keys(&self) -> [&str; 10] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.gc_lock.as_str(),
+            self.gc_uploads.as_str(),
+            self.gc_uploads_open.as_str(),
+            self.gc_cand.as_str(),
+            self.snap_refcnt.as_str(),
+            self.snap_cuts.as_str(),
+            self.snap_reach_open.as_str(),
+            self.snap_reach_hist.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_save_sweep_checkpoint`.
+    #[must_use]
+    pub fn save_sweep_checkpoint_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.gc_lock.as_str(),
+            self.gc_sweep.as_str(),
         ]
     }
 

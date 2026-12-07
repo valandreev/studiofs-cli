@@ -160,12 +160,12 @@ pub fn frag_reconcile_finish_cmd(
     fcall(FN_FRAG_RECONCILE_FINISH, &keys, args)
 }
 
-/// Builds `FCALL sfs_claim_uploaded_object_deletion` (8 keys). `capabilities`
+/// Builds `FCALL sfs_claim_uploaded_object_deletion` (9 keys). `capabilities`
 /// are the maintenance capabilities of this binary, checked against the volume
 /// protocol inside the script (SFS-1016).
 #[must_use]
 pub fn claim_uploaded_object_deletion_cmd(
-    keys: [&str; 8],
+    keys: [&str; 9],
     owner: &str,
     ttl_ms: u64,
     object_id: u64,

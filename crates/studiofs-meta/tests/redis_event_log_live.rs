@@ -20,7 +20,7 @@
 #![cfg(feature = "redis")]
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, resume_unwind};
@@ -41,6 +41,10 @@ use uuid::Uuid;
 use studiofs_meta::client_sessions::SessionCapabilities;
 use studiofs_meta::engine::CheckpointEncoding;
 use studiofs_meta::events::{MetaEvent, encode_event, persisted_event_revision};
+use studiofs_meta::janitor::{
+    JanitorDeletionSettlement, JanitorMetadataError, JanitorRemoteBackend, JanitorSweepCheckpoint,
+    JanitorSweepScope,
+};
 use studiofs_meta::redis_engine::bootstrap::{
     VolumeInitRecovery, close_session, initialize_volume, install_layout_and_library,
     recover_volume_init, register_session, renew_session, unlink_volume_keys,
@@ -53,6 +57,7 @@ use studiofs_meta::redis_engine::checkpoint::{
     pin_checkpoint_cmd, put_checkpoint_chunk_cmd, reap_checkpoint_cmd, unpin_checkpoint_cmd,
 };
 use studiofs_meta::redis_engine::file_locks::FILE_LOCK_PRUNE_BATCH;
+use studiofs_meta::redis_engine::janitor_backend::RedisJanitorBackend;
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::{
     FN_ACTIVATE_VOLUME, FN_PUBLISH_EVENT_BATCH, FN_STAGE_VOLUME_INIT, LuaRetainedUpsert,
@@ -7117,4 +7122,342 @@ async fn retained_receipt_prune_respects_floor_batch_and_fence() {
         return;
     };
     run_live(server.url(), retained_receipt_prune_scenario).await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1047 WU4: Redis JanitorRemoteBackend
+// ---------------------------------------------------------------------------
+
+const JANITOR_OWNER: &str = "janitor-backend-deleter";
+const UPLOADED_DOC: &str = r#"{"state":"uploaded","updated_at_ms":1}"#;
+const PUBLISHED_DOC: &str = r#"{"state":"published","updated_at_ms":1}"#;
+const DELETED_DOC: &str = r#"{"state":"deleted","updated_at_ms":1}"#;
+
+fn janitor_format(vol: &LiveVolume) -> FormatInfo {
+    FormatInfo::new(
+        "t1047-janitor".to_owned(),
+        vol.uuid.clone(),
+        FormatInfoDataStore {
+            endpoint: "https://s3.example.invalid".to_owned(),
+            bucket: "t1047-bucket".to_owned(),
+            access_key: "t1047-access".to_owned(),
+            secret_key: format!("t1047-secret-{}", Uuid::new_v4().simple()),
+            region: "us-east-1".to_owned(),
+        },
+        4,
+    )
+    .expect("format info is valid")
+}
+
+/// Sets each member's ZSET score in one `ZADD`.
+async fn zadd(pool: &RedisPool, key: &str, pairs: &[(i64, String)]) {
+    let mut cmd = redis::cmd("ZADD");
+    cmd.arg(key);
+    for (score, member) in pairs {
+        cmd.arg(*score).arg(member.as_str());
+    }
+    let _: i64 = query(pool, &cmd).await;
+}
+
+/// Calls the synchronous backend on a blocking section of the multi-thread runtime.
+async fn janitor_lock_held(adapter: &Arc<RedisEventLogAdapter>) -> RedisJanitorBackend {
+    let mut backend =
+        RedisJanitorBackend::new(Arc::clone(adapter), VOLUME_ID).expect("backend binds");
+    let acquired = blocking(|| backend.try_acquire_global_janitor_lock());
+    assert!(acquired.expect("janitor lock acquires"), "lock is free");
+    backend
+}
+
+async fn janitor_backend_protection_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let session = vol.register("janitor-backend-owner").await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let adapter = Arc::new(adapter);
+    let pool = vol.pool.as_ref();
+    let keys = &vol.keys;
+    let referenced = object_id(8, 1);
+    let pinned = object_id(8, 2);
+    let free = object_id(8, 3);
+    let stale = object_id(8, 4);
+    for oid in [referenced, pinned] {
+        hset(pool, &keys.gc_uploads, &[(&oid.to_string(), UPLOADED_DOC)]).await;
+    }
+    // An uploaded object is in flight and stays protected; only published objects are claimable.
+    for oid in [free, stale] {
+        hset(pool, &keys.gc_uploads, &[(&oid.to_string(), PUBLISHED_DOC)]).await;
+    }
+    // A published slice keeps `snap:refcnt` for `referenced`.
+    publish(
+        &adapter,
+        &request(
+            "janitor-backend-client",
+            session.fence(),
+            vec![batch(vec![base_slices(10, &[referenced])])],
+        ),
+    )
+    .await;
+    // `pinned` has no reference, but an open reachability interval started at 1
+    // and a cut at 2 keeps it pinned.
+    hset(pool, &keys.snap_reach_open, &[(&pinned.to_string(), "1")]).await;
+    zadd(pool, &keys.snap_cuts, &[(2, "2".to_owned())]).await;
+
+    let referenced_before = upload_state(pool, keys, referenced).await;
+    let pinned_before = upload_state(pool, keys, pinned).await;
+
+    let mut backend = janitor_lock_held(&adapter).await;
+    let mut rival = RedisJanitorBackend::new(Arc::clone(&adapter), VOLUME_ID).expect("rival binds");
+    let rival_acquired = blocking(|| rival.try_acquire_global_janitor_lock());
+    assert!(
+        !rival_acquired.expect("rival lock query"),
+        "a second holder must not acquire a held lock"
+    );
+
+    let format = janitor_format(&vol);
+    let protection =
+        blocking(|| backend.check_eligibility(&format, 0, &[referenced, pinned, free], 0))
+            .expect("protection reads");
+    assert!(protection.referenced.contains(&referenced));
+    assert!(protection.snapshot_pins.contains(&pinned));
+    assert!(!protection.referenced.contains(&free));
+    assert!(!protection.snapshot_pins.contains(&free));
+
+    let claimed =
+        blocking(|| backend.claim_object_deletions(&[referenced, pinned, free], JANITOR_OWNER))
+            .expect("claim reads");
+    assert_eq!(
+        claimed.keys().copied().collect::<BTreeSet<u64>>(),
+        BTreeSet::from([free]),
+        "only the unprotected object may be claimed"
+    );
+    let free_fence = claimed[&free];
+    assert!(free_fence >= 1, "claim returns a positive fence");
+    assert_eq!(
+        upload_state(pool, keys, free).await.as_deref(),
+        Some("delete_pending")
+    );
+    assert_eq!(
+        upload_state(pool, keys, referenced).await,
+        referenced_before
+    );
+    assert_eq!(upload_state(pool, keys, pinned).await, pinned_before);
+
+    let stale_settle = blocking(|| {
+        backend.settle_object_deletions(
+            &[JanitorDeletionSettlement::Finished {
+                object_id: free,
+                fencing_token: free_fence + 1,
+                outcome: UploadedObjectDeletionOutcome::Deleted,
+            }],
+            JANITOR_OWNER,
+        )
+    })
+    .expect("stale settle reads");
+    assert!(stale_settle.is_empty(), "a stale fence settles nothing");
+    assert_eq!(
+        upload_state(pool, keys, free).await.as_deref(),
+        Some("delete_pending")
+    );
+
+    let settled = blocking(|| {
+        backend.settle_object_deletions(
+            &[JanitorDeletionSettlement::Finished {
+                object_id: free,
+                fencing_token: free_fence,
+                outcome: UploadedObjectDeletionOutcome::Deleted,
+            }],
+            JANITOR_OWNER,
+        )
+    })
+    .expect("settle reads");
+    assert_eq!(settled, HashSet::from([free]));
+    assert_eq!(
+        upload_state(pool, keys, free).await.as_deref(),
+        Some("deleted")
+    );
+
+    // Releasing the lock makes every later Janitor write refuse without writing.
+    blocking(|| backend.release_global_janitor_lock()).expect("release");
+    assert!(!backend.lock_is_held());
+    let refused = blocking(|| backend.claim_object_deletions(&[stale], JANITOR_OWNER));
+    assert!(
+        matches!(refused, Err(JanitorMetadataError::UnsafeToDelete(_))),
+        "a claim without the lock must be refused, got {refused:?}"
+    );
+    assert_eq!(
+        upload_state(pool, keys, stale).await.as_deref(),
+        Some("published"),
+        "a refused claim leaves the object untouched"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn janitor_backend_protects_referenced_and_pinned_objects_and_fences_settlements() {
+    let Some(server) = DisposableRedisServer::start(
+        "janitor_backend_protects_referenced_and_pinned_objects_and_fences_settlements",
+    ) else {
+        return;
+    };
+    run_live(server.url(), janitor_backend_protection_scenario).await;
+}
+
+async fn janitor_backend_paging_and_prune_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let adapter = Arc::new(adapter);
+    let pool = vol.pool.as_ref();
+    let keys = &vol.keys;
+    let mut backend = janitor_lock_held(&adapter).await;
+
+    // Two ties at 1 s, then 2 s (tie) and 3 s, plus one candidate beyond the bound.
+    let members: Vec<u64> = (1..=5).map(|counter| object_id(9, counter)).collect();
+    let scores: [i64; 5] = [1_000, 1_000, 2_000, 2_000, 3_000];
+    let mut pairs: Vec<(i64, String)> = members
+        .iter()
+        .zip(scores)
+        .map(|(oid, score)| (score, oid.to_string()))
+        .collect();
+    pairs.push((20_000, object_id(9, 6).to_string()));
+    zadd(pool, &keys.gc_cand, &pairs).await;
+
+    let mut collected: Vec<(u64, i64)> = Vec::new();
+    let mut after: Option<(i64, u64)> = None;
+    loop {
+        let page = blocking(|| backend.gc_candidate_page(after, 2, 10, false))
+            .expect("candidate page reads");
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= 2, "a page never exceeds its limit");
+        after = page.last().map(|&(oid, micros)| (micros, oid));
+        collected.extend(page);
+        assert!(collected.len() <= members.len(), "paging must terminate");
+    }
+    let expected: Vec<(u64, i64)> = members
+        .iter()
+        .zip(scores)
+        .map(|(oid, score)| (*oid, score * 1_000))
+        .collect();
+    assert_eq!(
+        collected, expected,
+        "paging resumes without skips or repeats"
+    );
+
+    // Watermark 1_000_000 covers counters below it: 1030 of them are terminal and
+    // prunable. The two counters above it are kept even at the head of the window.
+    let ns_field = "10";
+    hset(pool, &keys.watermarks, &[(ns_field, "1000000")]).await;
+    let kept_low = object_id(10, 2_000_000);
+    let kept_high = object_id(10, 2_000_001);
+    let mut docs: Vec<(String, String)> = Vec::new();
+    let mut fences: Vec<(i64, String)> =
+        vec![(1, kept_low.to_string()), (2, kept_high.to_string())];
+    docs.push((kept_low.to_string(), DELETED_DOC.to_owned()));
+    docs.push((kept_high.to_string(), DELETED_DOC.to_owned()));
+    for counter in 1..=1030_u64 {
+        let oid = object_id(10, counter);
+        docs.push((oid.to_string(), DELETED_DOC.to_owned()));
+        fences.push((1_000 + counter as i64, oid.to_string()));
+    }
+    let doc_refs: Vec<(&str, &str)> = docs
+        .iter()
+        .map(|(field, value)| (field.as_str(), value.as_str()))
+        .collect();
+    hset(pool, &keys.gc_uploads, &doc_refs).await;
+    zadd(pool, &keys.gc_fences, &fences).await;
+
+    let pruned = blocking(|| backend.prune_object_deletion_fences()).expect("prune runs");
+    assert_eq!(
+        pruned, 1030,
+        "every below-watermark terminal fence is pruned"
+    );
+    assert_eq!(
+        zcard(pool, &keys.gc_fences).await,
+        2,
+        "fences at or above the watermark survive"
+    );
+    assert_eq!(
+        hget(pool, &keys.gc_uploads, &kept_high.to_string())
+            .await
+            .as_deref(),
+        Some(DELETED_DOC),
+        "the record of a kept fence is not dropped"
+    );
+    blocking(|| backend.release_global_janitor_lock()).expect("release");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn janitor_backend_candidate_paging_resumes_and_fence_prune_is_bounded() {
+    let Some(server) = DisposableRedisServer::start(
+        "janitor_backend_candidate_paging_resumes_and_fence_prune_is_bounded",
+    ) else {
+        return;
+    };
+    run_live(server.url(), janitor_backend_paging_and_prune_scenario).await;
+}
+
+async fn janitor_backend_sweep_scenario(vol: Arc<LiveVolume>) {
+    vol.create_volume(&VolumeSettings::default()).await;
+    let (adapter, _) = vol.bound_adapter().await;
+    let adapter = Arc::new(adapter);
+    let mut backend = janitor_lock_held(&adapter).await;
+    let prefix = "data/";
+    let scope = || JanitorSweepScope {
+        volume_uuid: vol.uuid.as_str(),
+        endpoint: "https://s3.example.invalid",
+        bucket: "t1047-bucket",
+        data_prefix: prefix,
+        listing_strategy: "t1047-v1",
+    };
+
+    let initial = blocking(|| backend.load_sweep_checkpoint(scope(), true)).expect("initial load");
+    assert!(initial.after_key.is_none() && initial.pending_key.is_none());
+
+    let pending_oid = object_id(11, 7);
+    let pending_key = format!("{prefix}{:04x}/{:016x}", pending_oid as u16, pending_oid);
+    let after_key = format!("{pending_key}-after");
+    let checkpoint = JanitorSweepCheckpoint {
+        after_key: Some(after_key.clone()),
+        pending_object_id: Some(pending_oid),
+        pending_key: Some(pending_key.clone()),
+    };
+    blocking(|| backend.save_sweep_checkpoint(scope(), &checkpoint)).expect("save checkpoint");
+    let loaded = blocking(|| backend.load_sweep_checkpoint(scope(), false)).expect("load");
+    assert_eq!(loaded.after_key, Some(after_key.clone()));
+    assert_eq!(loaded.pending_object_id, Some(pending_oid));
+    assert_eq!(loaded.pending_key, Some(pending_key));
+
+    // A different storage scope starts the sweep over and keeps the stored record.
+    let other = || JanitorSweepScope {
+        bucket: "other-bucket",
+        ..scope()
+    };
+    let reset = blocking(|| backend.load_sweep_checkpoint(other(), false)).expect("scope load");
+    assert!(reset.after_key.is_none() && reset.pending_object_id.is_none());
+    let kept = blocking(|| backend.load_sweep_checkpoint(scope(), false)).expect("kept load");
+    assert_eq!(kept.after_key, Some(after_key));
+
+    // A traversal key is refused before anything is written.
+    let escaping = JanitorSweepCheckpoint {
+        after_key: Some(format!("{prefix}../escape")),
+        pending_object_id: None,
+        pending_key: None,
+    };
+    let refused = blocking(|| backend.save_sweep_checkpoint(scope(), &escaping));
+    assert!(refused.is_err(), "a traversal checkpoint key is rejected");
+    let still = blocking(|| backend.load_sweep_checkpoint(scope(), false)).expect("still loads");
+    assert_eq!(still.pending_object_id, Some(pending_oid));
+    blocking(|| backend.release_global_janitor_lock()).expect("release");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn janitor_backend_sweep_checkpoint_round_trips_and_rejects_unsafe_keys() {
+    let Some(server) = DisposableRedisServer::start(
+        "janitor_backend_sweep_checkpoint_round_trips_and_rejects_unsafe_keys",
+    ) else {
+        return;
+    };
+    run_live(server.url(), janitor_backend_sweep_scenario).await;
 }

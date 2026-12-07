@@ -3710,17 +3710,55 @@ local function frag_reconcile_finish_validate(keys, args)
   end
 end
 
--- sfs_claim_uploaded_object_deletion (8 KEYS: meta, proto, gc:uploads,
--- gc:uploads:lease_exp, snap:cuts, snap:refcnt, snap:reach:open, snap:reach:hist).
--- ARGS: owner, ttl_ms, oid, maintain_capability_count, capabilities...
+-- Snapshot pin test shared by the WU3 and WU4 deletion paths. A cut version c
+-- pins the closed interval [start, end) and the open interval [start, inf), so
+-- one ZRANGEBYSCORE per interval is enough. Called only after unpack_u64.
+local J = {}
+function J.snapshot_pinned(open_key, hist_key, cuts_key, oid)
+  local open_raw = redis.call('HGET', open_key, oid)
+  if open_raw ~= false then
+    local start = uint(open_raw)
+    if start == nil then
+      throw('REACHABILITY_INVARIANT', 'malformed open reachability interval')
+    end
+    if #redis.call('ZRANGEBYSCORE', cuts_key, num(start), '+inf', 'LIMIT', 0, 1) > 0 then
+      return true
+    end
+  end
+  local hist = redis.call('HGET', hist_key, oid)
+  if hist ~= false then
+    if #hist % 16 ~= 0 then
+      throw('REACHABILITY_INVARIANT', 'malformed reachability history')
+    end
+    for i = 1, #hist, 16 do
+      local start = unpack_u64(string.sub(hist, i, i + 7))
+      local stop = unpack_u64(string.sub(hist, i + 8, i + 15))
+      if #redis.call('ZRANGEBYSCORE', cuts_key, num(start), '(' .. num(stop), 'LIMIT', 0, 1) > 0 then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+-- True when oid has no current reference (snap:refcnt) and no snapshot pin.
+function J.object_unpinned(refcnt_key, open_key, hist_key, cuts_key, oid)
+  if redis.call('HEXISTS', refcnt_key, oid) == 1 then
+    return false
+  end
+  return not J.snapshot_pinned(open_key, hist_key, cuts_key, oid)
+end
+
+-- sfs_claim_uploaded_object_deletion (9 KEYS: meta, proto, gc:uploads,
+-- gc:uploads:lease_exp, snap:cuts, snap:refcnt, snap:reach:open, snap:reach:hist,
+-- gc:cand). ARGS: owner, ttl_ms, oid, maintain_capability_count, capabilities...
 -- Replies {"claimed", fence} or {"protected"}. Protected refusals write nothing.
 -- An object is claimable only when it is untracked, published, or delete_pending
 -- with no live lease. It must have no current reference (snap:refcnt) and no
--- snapshot cut inside any of its reachability intervals: a cut c pins the
--- closed interval [start, end) and the open interval [start, inf). Cut checks
--- are one ZRANGEBYSCORE each. The SFS-1016 capability fence applies first.
+-- snapshot pin (object_unpinned). The SFS-1016 capability fence applies first.
+-- A claim enqueues the object in gc:cand (WU4 backfill semantics) if absent.
 local function claim_upload_deletion_validate(keys, args)
-  need_keys(keys, 8)
+  need_keys(keys, 9)
   local c = cursor(args)
   local owner = take(c)
   fenced_lease_check_owner(owner)
@@ -3738,6 +3776,7 @@ local function claim_upload_deletion_validate(keys, args)
   expect_type('snap:refcnt', keys[6], 'hash')
   expect_type('snap:reach:open', keys[7], 'hash')
   expect_type('snap:reach:hist', keys[8], 'hash')
+  expect_type('gc:cand', keys[9], 'zset')
   maintenance_fence(mv, keys[2], nil, caps)
   local now = now_ms()
 
@@ -3753,31 +3792,8 @@ local function claim_upload_deletion_validate(keys, args)
   if fenced_lease_is_live(lease, now) then
     return { 'protected' }, nil
   end
-  if redis.call('HEXISTS', keys[6], oid) == 1 then
+  if not J.object_unpinned(keys[6], keys[7], keys[8], keys[5], oid) then
     return { 'protected' }, nil
-  end
-  local open_raw = redis.call('HGET', keys[7], oid)
-  if open_raw ~= false then
-    local start = uint(open_raw)
-    if start == nil then
-      throw('REACHABILITY_INVARIANT', 'malformed open reachability interval')
-    end
-    if #redis.call('ZRANGEBYSCORE', keys[5], num(start), '+inf', 'LIMIT', 0, 1) > 0 then
-      return { 'protected' }, nil
-    end
-  end
-  local hist = redis.call('HGET', keys[8], oid)
-  if hist ~= false then
-    if #hist % 16 ~= 0 then
-      throw('REACHABILITY_INVARIANT', 'malformed reachability history')
-    end
-    for i = 1, #hist, 16 do
-      local start = unpack_u64(string.sub(hist, i, i + 7))
-      local stop = unpack_u64(string.sub(hist, i + 8, i + 15))
-      if #redis.call('ZRANGEBYSCORE', keys[5], num(start), '(' .. num(stop), 'LIMIT', 0, 1) > 0 then
-        return { 'protected' }, nil
-      end
-    end
   end
 
   local token, expires = fenced_lease_grant(lease, owner, ttl, now)
@@ -3797,6 +3813,7 @@ local function claim_upload_deletion_validate(keys, args)
   return nil, function()
     upload_flush(S)
     redis.call('ZADD', keys[4], num(expires), oid)
+    redis.call('ZADD', keys[9], 'NX', num(now), oid)
     return { 'claimed', num(token) }
   end
 end
@@ -3842,6 +3859,496 @@ local function finish_upload_deletion_validate(keys, args)
   return nil, function()
     redis.call('ZREM', keys[3], oid)
     upload_flush(S)
+    return { 'ok', '1' }
+  end
+end
+
+-- ===== SFS-1047 WU4: Janitor backend (candidates, claims, settlement, sweeps) =====
+-- gc:cand      ZSET  member <oid>, score eligible_at_ms (server clock). A member is an
+--              unacknowledged candidate. Settling a confirmed deletion removes it; a
+--              deferral moves the score to now + JANITOR_DEFER_MS.
+-- gc:fences    ZSET  member <oid>, score deleted_at_ms. Finished deletion fences.
+-- gc:sweep     HASH  "objects" -> JSON sweep checkpoint (schema_version 1).
+-- Janitor writers (claim, retire, prune, sweep save) require a live
+-- (janitor owner, token) on gc:lock, checked in Phase 1 with server TIME, and
+-- the SFS-1016 maintenance fence. Settlement needs only the per-object fence.
+-- Every write is validated first; a refusal writes nothing.
+
+J.JANITOR_DEFER_MS = 60000
+J.JANITOR_RETRY_MESSAGE = 'cli janitor remote deletion retry required'
+J.MAX_JANITOR_OBJECTS = 1000
+J.MAX_FENCE_PRUNE = 1024
+J.MAX_SWEEP_JSON = 16384
+J.PAYLOAD_DIVISOR = 549755813888
+J.SETTLE_KINDS = { deleted = true, retry = true, released = true, deferred = true }
+
+-- Splits a canonical decimal object id into (namespace, counter) with exact long
+-- division by 2^39. Each step stays below 10 * 2^39, far under 2^53.
+function J.split_object_id(oid)
+  local rem = 0
+  local digits = {}
+  for i = 1, #oid do
+    local cur = rem * 10 + tonumber(string.sub(oid, i, i))
+    local q = math.floor(cur / J.PAYLOAD_DIVISOR)
+    rem = cur - q * J.PAYLOAD_DIVISOR
+    digits[#digits + 1] = num(q)
+  end
+  return tonumber(table.concat(digits)) or 0, rem
+end
+
+function J.fresh_upload_doc()
+  return { state = 'uploading', fragments = '0', pending = '0',
+    reconcile_owner = '', lease_expires_at_ms = '0', reconcile_fence = '0',
+    next_retry_at_ms = '0', last_error = '' }
+end
+
+-- sfs_janitor_protection (read-only; 7 KEYS: meta, gc:uploads, snap:refcnt,
+-- snap:cuts, snap:reach:open, snap:reach:hist, gc:cand). ARGS: count, oid...
+-- Reply {'ok', n, then per object: oid, flags, score_ms or ''}. Flags: 'r' current
+-- reference, 'a' upload still in flight or reconcile lease live, 'p' snapshot pin.
+function J.janitor_protection_validate(keys, args)
+  need_keys(keys, 7)
+  local c = cursor(args)
+  local count = need_uint(take(c), 'object_count')
+  if count > J.MAX_JANITOR_OBJECTS then
+    bad('object_count')
+  end
+  local oids = {}
+  for i = 1, count do
+    oids[i] = need_id(take(c), 'object id')
+  end
+  finish(c)
+  meta_view(keys[1])
+  expect_type('gc:uploads', keys[2], 'hash')
+  expect_type('snap:refcnt', keys[3], 'hash')
+  expect_type('snap:cuts', keys[4], 'zset')
+  expect_type('snap:reach:open', keys[5], 'hash')
+  expect_type('snap:reach:hist', keys[6], 'hash')
+  expect_type('gc:cand', keys[7], 'zset')
+  local now = now_ms()
+  local reply = { 'ok', num(count) }
+  for _, oid in ipairs(oids) do
+    local flags = ''
+    local raw = redis.call('HGET', keys[2], oid)
+    if raw ~= false then
+      local doc = decode_doc(raw)
+      if doc == nil or not UPLOAD_STATES[doc.state] then
+        throw('REACHABILITY_INVARIANT', 'malformed gc upload record')
+      end
+      if doc.state == 'uploading' or doc.state == 'uploaded' or doc.state == 'retry_wait'
+          or fenced_lease_is_live(upload_lease(doc), now) then
+        flags = flags .. 'a'
+      end
+    end
+    if redis.call('HEXISTS', keys[3], oid) == 1 then
+      flags = flags .. 'r'
+    end
+    if J.snapshot_pinned(keys[5], keys[6], keys[4], oid) then
+      flags = flags .. 'p'
+    end
+    local score = redis.call('ZSCORE', keys[7], oid)
+    reply[#reply + 1] = oid
+    reply[#reply + 1] = flags
+    reply[#reply + 1] = score or ''
+  end
+  return reply, nil
+end
+
+-- sfs_gc_candidate_page (read-only; 2 KEYS: meta, gc:cand). ARGS: has_after (0|1),
+-- after_score_ms, after_oid, limit, max_score_ms. Returns up to `limit` candidates
+-- in (score, member) order, strictly after the cursor and with score <=
+-- max_score_ms. Ties at the cursor score are counted with ZCOUNT first, so the
+-- bounded window never hides a candidate.
+-- ponytail: a single cursor score with more than MAX_JANITOR_OBJECTS members makes
+-- the window that wide; upgrade to a compound index if millisecond ties grow.
+function J.gc_candidate_page_validate(keys, args)
+  need_keys(keys, 2)
+  local c = cursor(args)
+  local has_after = need_uint(take(c), 'has_after')
+  local after_score = need_uint(take(c), 'after_score_ms')
+  local after_oid = take(c)
+  local limit = need_uint(take(c), 'limit')
+  local max_score = need_uint(take(c), 'max_score_ms')
+  finish(c)
+  if has_after > 1 or limit < 1 or limit > J.MAX_JANITOR_OBJECTS then
+    bad('candidate page')
+  end
+  if has_after == 1 then
+    need_id(after_oid, 'candidate cursor object')
+  end
+  meta_view(keys[1])
+  expect_type('gc:cand', keys[2], 'zset')
+  local lo = '-inf'
+  local ties = 0
+  if has_after == 1 then
+    lo = num(after_score)
+    ties = tonumber(redis.call('ZCOUNT', keys[2], lo, lo))
+  end
+  local rows = redis.call('ZRANGEBYSCORE', keys[2], lo, num(max_score),
+    'WITHSCORES', 'LIMIT', 0, limit + ties)
+  local reply = { 'ok', '0' }
+  local n = 0
+  for i = 1, #rows, 2 do
+    local member, score = rows[i], tonumber(rows[i + 1])
+    local after = has_after == 0 or score > after_score
+      or (score == after_score and member > after_oid)
+    if after and n < limit then
+      reply[#reply + 1] = member
+      reply[#reply + 1] = num(score)
+      n = n + 1
+    end
+  end
+  reply[2] = num(n)
+  return reply, nil
+end
+
+-- sfs_claim_object_deletions (10 KEYS: meta, proto, gc:lock, gc:uploads,
+-- gc:uploads:lease_exp, gc:cand, snap:refcnt, snap:cuts, snap:reach:open,
+-- snap:reach:hist). ARGS: janitor_owner, janitor_token, deletion_owner, ttl_ms,
+-- object_count, oid..., maintain_capability_count, capabilities...
+-- An object is claimed only when untracked, published, deleted, or delete_pending
+-- with no live lease, no current reference, and no snapshot pin. A claim moves it
+-- to delete_pending under a fresh fence, indexes the lease, and enqueues the
+-- candidate. Protected objects are skipped with zero writes. Reply: {'ok', n,
+-- then per claim: oid, fence}.
+function J.claim_objects_validate(keys, args)
+  need_keys(keys, 10)
+  local c = cursor(args)
+  local jowner = take(c)
+  fenced_lease_check_owner(jowner)
+  local jtoken = need_uint(take(c), 'janitor fencing_token')
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local ttl = need_uint(take(c), 'lease ttl_ms')
+  fenced_lease_check_ttl(ttl)
+  local count = need_uint(take(c), 'object_count')
+  if count < 1 or count > J.MAX_JANITOR_OBJECTS then
+    bad('object_count')
+  end
+  local oids = {}
+  local seen = {}
+  for i = 1, count do
+    local oid = need_id(take(c), 'object id')
+    if seen[oid] then
+      bad('duplicate object')
+    end
+    seen[oid] = true
+    oids[i] = oid
+  end
+  local caps = take_caps(c)
+  finish(c)
+
+  local mv = meta_view(keys[1])
+  expect_type('proto', keys[2], 'hash')
+  expect_type('gc:lock', keys[3], 'hash')
+  expect_type('gc:uploads', keys[4], 'hash')
+  expect_type('gc:uploads:lease_exp', keys[5], 'zset')
+  expect_type('gc:cand', keys[6], 'zset')
+  expect_type('snap:refcnt', keys[7], 'hash')
+  expect_type('snap:cuts', keys[8], 'zset')
+  expect_type('snap:reach:open', keys[9], 'hash')
+  expect_type('snap:reach:hist', keys[10], 'hash')
+  maintenance_fence(mv, keys[2], nil, caps)
+  local now = now_ms()
+  fenced_lease_require_live(keys[3], jowner, jtoken, now)
+
+  local S = upload_stage(keys[4], nil)
+  local granted = {}
+  for _, oid in ipairs(oids) do
+    local doc = upload_doc_get(S, oid)
+    local claimable = doc == nil or doc.state == 'published'
+      or doc.state == 'delete_pending' or doc.state == 'deleted'
+    local lease = nil
+    if claimable and doc ~= nil then
+      lease = upload_lease(doc)
+      claimable = not fenced_lease_is_live(lease, now)
+    end
+    if claimable then
+      claimable = J.object_unpinned(keys[7], keys[9], keys[10], keys[8], oid)
+    end
+    local token, expires = nil, nil
+    if claimable then
+      token, expires = fenced_lease_grant(lease, owner, ttl, now)
+    end
+    if token ~= nil then
+      doc = doc or J.fresh_upload_doc()
+      doc.state = 'delete_pending'
+      doc.last_error = ''
+      upload_lease_set(doc, owner, token, expires)
+      upload_doc_put(S, oid, doc)
+      granted[#granted + 1] = { oid, token, expires }
+    end
+  end
+
+  return nil, function()
+    upload_flush(S)
+    local reply = { 'ok', num(#granted) }
+    for _, g in ipairs(granted) do
+      redis.call('ZADD', keys[5], num(g[3]), g[1])
+      redis.call('ZADD', keys[6], 'NX', num(now), g[1])
+      reply[#reply + 1] = g[1]
+      reply[#reply + 1] = num(g[2])
+    end
+    return reply
+  end
+end
+
+-- sfs_settle_object_deletions (5 KEYS: meta, gc:uploads, gc:uploads:lease_exp,
+-- gc:cand, gc:fences). ARGS: owner, settlement_count, then per settlement:
+-- kind, oid, fence. Kinds: deleted (confirmed: terminal, fenced, acknowledged),
+-- retry (not confirmed: lease released, candidate deferred), released (lease
+-- returned, candidate kept), deferred (queue-only: candidate deferred, fence
+-- ignored). A (owner, fence) that is no longer current writes nothing and is not
+-- reported. Reply: {'ok', n, then the settled oids}.
+function J.settle_objects_validate(keys, args)
+  need_keys(keys, 5)
+  local c = cursor(args)
+  local owner = take(c)
+  fenced_lease_check_owner(owner)
+  local count = need_uint(take(c), 'settlement_count')
+  if count < 1 or count > J.MAX_JANITOR_OBJECTS then
+    bad('settlement_count')
+  end
+  local items = {}
+  for i = 1, count do
+    local kind = take(c)
+    if not J.SETTLE_KINDS[kind] then
+      bad('settlement kind')
+    end
+    items[i] = { kind = kind, oid = need_id(take(c), 'settlement object id'),
+      fence = need_uint(take(c), 'settlement fence') }
+  end
+  finish(c)
+
+  meta_view(keys[1])
+  expect_type('gc:uploads', keys[2], 'hash')
+  expect_type('gc:uploads:lease_exp', keys[3], 'zset')
+  expect_type('gc:cand', keys[4], 'zset')
+  expect_type('gc:fences', keys[5], 'zset')
+  local now = now_ms()
+  local S = upload_stage(keys[2], nil)
+  local actions = {}
+  for _, it in ipairs(items) do
+    if it.kind == 'deferred' then
+      actions[#actions + 1] = { 'defer', it.oid }
+    else
+      local doc = upload_doc_get(S, it.oid)
+      if doc ~= nil and doc.state == 'delete_pending' and doc.reconcile_owner == owner
+          and upload_num(doc, 'reconcile_fence') == it.fence then
+        if it.kind == 'deleted' then
+          doc.state = 'deleted'
+          doc.last_error = ''
+          actions[#actions + 1] = { 'deleted', it.oid }
+        else
+          doc.last_error = J.JANITOR_RETRY_MESSAGE
+          actions[#actions + 1] = { it.kind == 'retry' and 'retry' or 'released', it.oid }
+        end
+        upload_lease_release(doc, now)
+        upload_doc_put(S, it.oid, doc)
+      end
+    end
+  end
+
+  return nil, function()
+    upload_flush(S)
+    local settled = {}
+    for _, a in ipairs(actions) do
+      local kind, oid = a[1], a[2]
+      if kind == 'defer' then
+        redis.call('ZADD', keys[4], 'XX', num(now + J.JANITOR_DEFER_MS), oid)
+      else
+        redis.call('ZREM', keys[3], oid)
+        if kind == 'deleted' then
+          redis.call('ZREM', keys[4], oid)
+          redis.call('ZADD', keys[5], num(now), oid)
+        elseif kind == 'retry' then
+          redis.call('ZADD', keys[4], 'XX', num(now + J.JANITOR_DEFER_MS), oid)
+        end
+        settled[#settled + 1] = oid
+      end
+    end
+    local reply = { 'ok', num(#settled) }
+    for _, oid in ipairs(settled) do
+      reply[#reply + 1] = oid
+    end
+    return reply
+  end
+end
+
+-- sfs_prune_deletion_fences (7 KEYS: meta, proto, gc:lock, gc:uploads, gc:frags,
+-- gc:fences, watermarks). ARGS: janitor_owner, janitor_token, maintain caps...
+-- Inspects the oldest MAX_FENCE_PRUNE fences and removes each fence whose object is
+-- below its namespace watermark (permanently fenced by the watermark) and whose
+-- record is terminal with no lease or retry error, together with that record and
+-- its fragment proofs. Reply: {'ok', pruned, inspected}.
+-- ponytail: only the oldest window is inspected per call; an unprunable head entry
+-- is revisited each call and can hold back older fences until its watermark moves.
+-- Upgrade to a cursor if fence backlogs grow.
+function J.prune_fences_validate(keys, args)
+  need_keys(keys, 7)
+  local c = cursor(args)
+  local jowner = take(c)
+  fenced_lease_check_owner(jowner)
+  local jtoken = need_uint(take(c), 'janitor fencing_token')
+  local caps = take_caps(c)
+  finish(c)
+
+  local mv = meta_view(keys[1])
+  expect_type('proto', keys[2], 'hash')
+  expect_type('gc:lock', keys[3], 'hash')
+  expect_type('gc:uploads', keys[4], 'hash')
+  expect_type('gc:frags', keys[5], 'hash')
+  expect_type('gc:fences', keys[6], 'zset')
+  expect_type('watermarks', keys[7], 'hash')
+  maintenance_fence(mv, keys[2], nil, caps)
+  local now = now_ms()
+  fenced_lease_require_live(keys[3], jowner, jtoken, now)
+
+  local members = redis.call('ZRANGE', keys[6], 0, J.MAX_FENCE_PRUNE - 1)
+  local doomed = {}
+  for _, oid in ipairs(members) do
+    local ns, counter = J.split_object_id(oid)
+    local wm_raw = redis.call('HGET', keys[7], num(ns))
+    if wm_raw ~= false then
+      local watermark = uint(wm_raw)
+      if watermark == nil then
+        bad('malformed watermark')
+      end
+      if counter < watermark then
+        local raw = redis.call('HGET', keys[4], oid)
+        local doc = nil
+        if raw ~= false then
+          doc = decode_doc(raw)
+          if doc == nil then
+            throw('REACHABILITY_INVARIANT', 'malformed gc upload record')
+          end
+        end
+        if doc == nil or ((doc.state == 'deleted' or doc.state == 'delete_pending')
+            and (doc.reconcile_owner or '') == '' and (doc.last_error or '') == '') then
+          doomed[#doomed + 1] = { oid = oid, frags = doc and upload_num(doc, 'fragments') or 0 }
+        end
+      end
+    end
+  end
+
+  return nil, function()
+    for _, d in ipairs(doomed) do
+      redis.call('ZREM', keys[6], d.oid)
+      redis.call('HDEL', keys[4], d.oid)
+      for idx = 0, d.frags - 1 do
+        redis.call('HDEL', keys[5], d.oid .. ':' .. num(idx))
+      end
+    end
+    return { 'ok', num(#doomed), num(#members) }
+  end
+end
+
+-- sfs_retire_abandoned_uploads (10 KEYS: meta, proto, gc:lock, gc:uploads,
+-- gc:uploads:open, gc:cand, snap:refcnt, snap:cuts, snap:reach:open,
+-- snap:reach:hist). ARGS: janitor_owner, janitor_token, dry_run (0|1),
+-- maintain caps..., object_count, then per object: oid, deleted_at_secs.
+-- An uploaded or uploading object with no live lease, no reference and no pin
+-- becomes delete_pending and enqueues at min(now, deleted_at). dry_run only counts
+-- and skips the maintenance fence, as the PostgreSQL dry run does. Reply {'ok', n}.
+function J.retire_abandoned_validate(keys, args)
+  need_keys(keys, 10)
+  local c = cursor(args)
+  local jowner = take(c)
+  fenced_lease_check_owner(jowner)
+  local jtoken = need_uint(take(c), 'janitor fencing_token')
+  local dry = need_uint(take(c), 'dry_run')
+  if dry > 1 then
+    bad('dry_run')
+  end
+  local caps = take_caps(c)
+  local count = need_uint(take(c), 'object_count')
+  if count > J.MAX_JANITOR_OBJECTS then
+    bad('object_count')
+  end
+  local items = {}
+  for i = 1, count do
+    items[i] = { oid = need_id(take(c), 'upload object id'),
+      deleted_at = need_uint(take(c), 'deleted_at_secs') }
+  end
+  finish(c)
+
+  local mv = meta_view(keys[1])
+  expect_type('proto', keys[2], 'hash')
+  expect_type('gc:lock', keys[3], 'hash')
+  expect_type('gc:uploads', keys[4], 'hash')
+  expect_type('gc:uploads:open', keys[5], 'zset')
+  expect_type('gc:cand', keys[6], 'zset')
+  expect_type('snap:refcnt', keys[7], 'hash')
+  expect_type('snap:cuts', keys[8], 'zset')
+  expect_type('snap:reach:open', keys[9], 'hash')
+  expect_type('snap:reach:hist', keys[10], 'hash')
+  if dry == 0 then
+    maintenance_fence(mv, keys[2], nil, caps)
+  end
+  local now = now_ms()
+  fenced_lease_require_live(keys[3], jowner, jtoken, now)
+
+  local S = upload_stage(keys[4], nil)
+  local retired = {}
+  for _, it in ipairs(items) do
+    local doc = upload_doc_get(S, it.oid)
+    if doc ~= nil and (doc.state == 'uploaded' or doc.state == 'uploading')
+        and not fenced_lease_is_live(upload_lease(doc), now)
+        and J.object_unpinned(keys[7], keys[9], keys[10], keys[8], it.oid) then
+      local was_open = doc.state == 'uploading'
+      doc.state = 'delete_pending'
+      doc.last_error = ''
+      doc.next_retry_at_ms = '0'
+      upload_lease_release(doc, now)
+      upload_doc_put(S, it.oid, doc)
+      retired[#retired + 1] = { it.oid, math.min(now, it.deleted_at * 1000), was_open }
+    end
+  end
+  if dry == 1 then
+    return { 'ok', num(#retired) }, nil
+  end
+
+  return nil, function()
+    upload_flush(S)
+    for _, r in ipairs(retired) do
+      if r[3] then
+        redis.call('ZREM', keys[5], upload_pad(r[1]))
+      end
+      redis.call('ZADD', keys[6], 'NX', num(r[2]), r[1])
+    end
+    return { 'ok', num(#retired) }
+  end
+end
+
+-- sfs_save_sweep_checkpoint (4 KEYS: meta, proto, gc:lock, gc:sweep). ARGS:
+-- janitor_owner, janitor_token, maintain caps..., checkpoint JSON. The JSON must
+-- decode to an object with schema_version 1; the caller validates its positions.
+function J.save_sweep_validate(keys, args)
+  need_keys(keys, 4)
+  local c = cursor(args)
+  local jowner = take(c)
+  fenced_lease_check_owner(jowner)
+  local jtoken = need_uint(take(c), 'janitor fencing_token')
+  local caps = take_caps(c)
+  local json = take(c)
+  finish(c)
+  if #json == 0 or #json > J.MAX_SWEEP_JSON then
+    bad('sweep checkpoint size')
+  end
+  local doc = decode_doc(json)
+  if doc == nil or doc.schema_version ~= 1 then
+    bad('sweep checkpoint schema')
+  end
+
+  local mv = meta_view(keys[1])
+  expect_type('proto', keys[2], 'hash')
+  expect_type('gc:lock', keys[3], 'hash')
+  expect_type('gc:sweep', keys[4], 'hash')
+  maintenance_fence(mv, keys[2], nil, caps)
+  fenced_lease_require_live(keys[3], jowner, jtoken, now_ms())
+
+  return nil, function()
+    redis.call('HSET', keys[4], 'objects', json)
     return { 'ok', '1' }
   end
 end
@@ -4265,4 +4772,36 @@ redis.register_function{
 redis.register_function{
   function_name = 'sfs_finish_uploaded_object_deletion',
   callback = guarded(finish_upload_deletion_validate),
+}
+
+-- SFS-1047 WU4 Janitor backend.
+redis.register_function{
+  function_name = 'sfs_janitor_protection',
+  callback = guarded(J.janitor_protection_validate),
+  flags = { 'no-writes' },
+}
+redis.register_function{
+  function_name = 'sfs_gc_candidate_page',
+  callback = guarded(J.gc_candidate_page_validate),
+  flags = { 'no-writes' },
+}
+redis.register_function{
+  function_name = 'sfs_claim_object_deletions',
+  callback = guarded(J.claim_objects_validate),
+}
+redis.register_function{
+  function_name = 'sfs_settle_object_deletions',
+  callback = guarded(J.settle_objects_validate),
+}
+redis.register_function{
+  function_name = 'sfs_prune_deletion_fences',
+  callback = guarded(J.prune_fences_validate),
+}
+redis.register_function{
+  function_name = 'sfs_retire_abandoned_uploads',
+  callback = guarded(J.retire_abandoned_validate),
+}
+redis.register_function{
+  function_name = 'sfs_save_sweep_checkpoint',
+  callback = guarded(J.save_sweep_validate),
 }

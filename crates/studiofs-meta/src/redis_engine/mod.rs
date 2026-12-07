@@ -17,6 +17,8 @@ pub mod checkpoint;
 pub mod diagnostics;
 /// Fenced file-lock leases: `FCALL` builders, decoders, and `SharedFileLockPort` (SFS-1045).
 pub mod file_locks;
+/// Redis `JanitorRemoteBackend` for one volume: deletion claims, settlement, candidates, sweep checkpoints (SFS-1047 WU4).
+pub mod janitor_backend;
 /// Fenced Janitor lock over `gc:lock` and its ambiguous-outcome reconciliation (SFS-1045 WU2).
 pub mod janitor_lock;
 /// Versioned `{global}` and `{v:<vol_id>}` keyspace and layout validator.

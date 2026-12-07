@@ -41,7 +41,7 @@ WU7 — Integration, documentation and reviews. Merge WUs, update the protocol d
 - [x] (2026-12-07T10:10Z) WU2 retained lifecycle and pruners. New `redis_engine/retained.rs`: `sfs_seed_trash_authority` (load seed, identical-record idempotence, ≤ 4,096 per call), `sfs_prune_receipts` (≤ 256), `sfs_prune_trash_orphans` (≤ 1,024), both behind the shared SFS-1016 `maintenance_fence` and `prune_safe_ceiling` helpers factored out of `sfs_prune_event_log`; the Redis lifecycle sweep drives `apply_retained_lifecycle_sweep` and, like PostgreSQL, writes nothing shared. Evidence: live `--ignored retained` 2 passed.
 - [x] (2026-12-07T10:40Z) Integration of WU1–WU3 on the feature branch. Lua conflicts: both WUs refactored `take_caps`/`maintenance_fence`; kept the WU3 signature (`take_caps(c)` reads the count, `maintenance_fence` accepts a nil epoch and returns the epoch) and the WU2 `prune_safe_ceiling`. Evidence: `cargo test -p studiofs-meta --features redis --lib redis_engine` 298 passed, 0 failed; `cargo clippy -p studiofs-meta --features redis --all-targets -- -D warnings` clean; `cargo test -p studiofs-meta --features redis --test redis_event_log_live -- --ignored` 50 passed, 0 failed (disposable `redis:8.0.3`).
 - [x] (2026-12-07T09:52Z) WU3 publication reachability and upload ledger. Reachability co-commit already lived in `sfs_publish_event_batch`; this WU adds the `UploadedFragmentLedger` implementation (`RedisUploadLedger`, bound to one volume) over `sfs_frag_*`, `sfs_claim_uploaded_object_deletion`, `sfs_finish_uploaded_object_deletion`, `sfs_advance_watermark`, and the `gc:uploads:open` reconcile index. Evidence: `cargo test -p studiofs-meta --features redis --lib redis_engine` 284 passed, 1 failed (the `file_locks` prune-floor test, pre-existing and CRLF-dependent); `cargo clippy -p studiofs-meta --features redis --all-targets -- -D warnings` clean; `cargo fmt --all -- --check` clean; live `--ignored upload` 2 passed and `--ignored reach` 1 passed against a disposable `redis:8.0.3` container (Docker 29.9.3).
-- [ ] WU4 Redis `JanitorRemoteBackend`.
+- [x] (2026-12-07T10:20Z) WU4 Redis `JanitorRemoteBackend`. New `redis_engine/janitor_backend.rs` (`RedisJanitorBackend`, one volume) implements every `JanitorRemoteBackend` method over seven new `studiofs_meta_v1` functions (`sfs_janitor_protection`, `sfs_gc_candidate_page`, `sfs_claim_object_deletions`, `sfs_settle_object_deletions`, `sfs_prune_deletion_fences`, `sfs_retire_abandoned_uploads`, `sfs_save_sweep_checkpoint`); the lock delegates to `SharedJanitorLockPort`. The WU3 claim now also enqueues `gc:cand` (9 keys). Evidence: `cargo test -p studiofs-meta --features redis --lib redis_engine` 306 passed, 0 failed; `cargo clippy -p studiofs-meta --features redis --all-targets -- -D warnings` clean; `cargo fmt --all -- --check` clean; live `--ignored janitor` 6 passed and `--ignored upload_ledger` 1 passed against a disposable `redis:8.0.3` container (Docker available).
 - [ ] WU5 snapshot catalog/jobs/sources/proofs and detached backend.
 - [ ] WU6 cleanup, mount leases, policies.
 - [ ] WU7 integration, docs, reviews.
@@ -56,6 +56,8 @@ WU7 — Integration, documentation and reviews. Merge WUs, update the protocol d
 - Observation (WU1): `base64` 0.22 was in `Cargo.lock` only transitively; it is now an optional direct dependency gated by the `redis` feature (no new crate version).
 - Observation (WU1): `block_size` is validated but not persisted to Redis `meta`, because the protocol doc §3.2 A field list does not include it. PG `volumes.block_size` is the only persisted copy.
 - Observation (WU1): `prune_script_raises_the_floor_before_deleting_records` (file_locks tests) fails on this machine. The test searches the Lua source for `"\nend\n"`, but the working tree is CRLF (index is LF, `core.autocrlf` on Windows), so the search cannot match. This predates WU1 and the function body is not changed by WU1. Root cause, fixed at integration: `.gitattributes` had no rule for `*.lua`, so a Windows build embedded CRLF Lua and its `studiofs_meta_v1_checksum` differed from a Linux build of the same commit; a second-platform client would fail closed on the layout check. `*.lua text eol=lf` now pins the bytes.
+- Observation (WU4): Redis rejects a library whose main chunk declares more than 200 top-level locals (`ERR Error compiling function: ... main function has more than 200 local variables`); the redacted Rust error hides it. The WU4 validators and helpers live in one table `J` to stay under the limit. Check with `redis-cli -x FUNCTION LOAD REPLACE < studiofs_meta_v1.lua` against `redis:8.0.3` after any Lua edit.
+- Observation (WU4): a Janitor claim refuses an `uploaded` or `uploading` object as protected, because it is in flight, not because it is referenced. Tests must use `published` for a claimable object.
 - Observation (to verify in WU1): `FormatInfo.encryption` (`EncryptionConfig`) derives `Serialize` without a skip, so `format_info` JSON stored by both backends contains `volume_master_key`. Both backends treat `format_info` as secret-bearing (protocol doc §3.2 A); this plan does not change that contract.
 
 ## Decision Log
@@ -88,6 +90,21 @@ WU7 — Integration, documentation and reviews. Merge WUs, update the protocol d
   Date/Author: 2026-12-07 / agent.
 - Decision: Reachability co-commit remains O(objects referenced by the inode), not strictly O(delta), and `snap:reach:batches` is not yet pruned.
   Rationale: Per-inode work is bounded by the inode's own object list, and pruning the batch index needs the snapshot-retention cut that WU5 owns. Both are deferred, not forgotten.
+  Date/Author: 2026-12-07 / agent.
+- Decision (WU4 deviation): `sfs_claim_object_deletions` takes `gc:uploads:lease_exp` and `snap:refcnt` in place of the `gc:fences` and `watermarks` keys listed in protocol §4.6.
+  Rationale: The claim must index its lease for the maintenance probe and must read the reference count; `gc:fences` and `watermarks` are written by settlement and prune, which own them.
+  Date/Author: 2026-12-07 / agent.
+- Decision (WU4 pin set): the Redis pin check does not read `snap:mounts`. It pins on any `snap:cuts` score inside an object's interval, which is a superset of the PostgreSQL `SNAPSHOT_PIN_QUERY`.
+  Rationale: PostgreSQL pins a cut only while its snapshot is creating, ready, or deleting with a live mount lease. A superset is GC-safe. WU5/WU6 must keep a cut in `snap:cuts` for as long as any of those states holds, and must not remove it while a mount lease is live; WU6 has to test this.
+  Date/Author: 2026-12-07 / agent.
+- Decision (WU4 deferral): a protected candidate's `gc:cand` score moves to `now + 60000` ms with `ZADD XX`, and the candidate page does not backfill.
+  Rationale: The PostgreSQL 60 s deferral becomes a score change, so the head of the queue moves on. Every delete_pending transition enqueues in Redis, so no legacy backlog exists to backfill; the `backfill` argument is accepted and ignored.
+  Date/Author: 2026-12-07 / agent.
+- Decision (WU4 lock lifetime): `RedisJanitorBackend` keeps local `held_until` (`T_start + ttl - renew`) and `renew_after` (`T_start + renew`) deadlines, and renews inside each protected call.
+  Rationale: Protocol §4.7.2 requires the renewal margin to equal the renewal interval, so a write cannot start after the server lease may have lapsed.
+  Date/Author: 2026-12-07 / agent.
+- Decision (WU4 settlement): settlement is authorized by the claim's owner and fencing token alone and does not require the Janitor lock.
+  Rationale: A deletion claim already carries its own fence, so a settlement from a peer that holds only the deletion lease stays valid. Reviewers should confirm this against PostgreSQL before WU7.
   Date/Author: 2026-12-07 / agent.
 
 ## Validation

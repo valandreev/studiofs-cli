@@ -130,6 +130,21 @@ pub const FN_PRUNE_RECEIPTS: &str = "sfs_prune_receipts";
 /// Prunes finalized trash orphans from `trash:auth` (SFS-1047 WU2, 3 keys).
 pub const FN_PRUNE_TRASH_ORPHANS: &str = "sfs_prune_trash_orphans";
 
+/// Read-only Janitor eligibility flags per object (SFS-1047 WU4).
+pub const FN_JANITOR_PROTECTION: &str = "sfs_janitor_protection";
+/// Read-only bounded page of GC candidates (SFS-1047 WU4).
+pub const FN_GC_CANDIDATE_PAGE: &str = "sfs_gc_candidate_page";
+/// Batch fenced Janitor deletion claims (SFS-1047 WU4).
+pub const FN_CLAIM_OBJECT_DELETIONS: &str = "sfs_claim_object_deletions";
+/// Batch deletion settlement under per-object fences (SFS-1047 WU4).
+pub const FN_SETTLE_OBJECT_DELETIONS: &str = "sfs_settle_object_deletions";
+/// Bounded fence pruning under the Janitor lock (SFS-1047 WU4).
+pub const FN_PRUNE_DELETION_FENCES: &str = "sfs_prune_deletion_fences";
+/// Abandoned-upload retirement, dry-run capable (SFS-1047 WU4).
+pub const FN_RETIRE_ABANDONED_UPLOADS: &str = "sfs_retire_abandoned_uploads";
+/// Fenced Janitor sweep checkpoint save (SFS-1047 WU4).
+pub const FN_SAVE_SWEEP_CHECKPOINT: &str = "sfs_save_sweep_checkpoint";
+
 /// Payload object ids pack `namespace << 39 | counter`.
 const PAYLOAD_COUNTER_BITS: u32 = 39;
 /// Mask extracting the payload counter from an object id.
