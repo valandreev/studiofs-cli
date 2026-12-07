@@ -1139,10 +1139,17 @@ pub async fn prune_event_log(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<Option<EventLogPruneResponse>> {
     let capabilities: Vec<String> = request.fence.capabilities.iter().cloned().collect();
+    let maintenance_epoch = if request.fence.policy_epoch
+        == crate::shared_metadata::checkpoints::pruning::UNKNOWN_MAINTENANCE_EPOCH
+    {
+        0
+    } else {
+        request.fence.policy_epoch
+    };
     let reply = prune_event_log_step(
         transport,
         keys,
-        request.fence.policy_epoch,
+        maintenance_epoch,
         request.max_batches,
         &capabilities,
         ctx,

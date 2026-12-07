@@ -13,12 +13,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::compat::ClientCapabilities;
 use crate::redis_transport::RedisPool;
 use crate::schema::FormatInfo;
 use crate::shared_metadata::capabilities::{SharedBackendPrimitive, SharedBackendProfile};
@@ -27,16 +28,19 @@ use crate::shared_metadata::error::{
 };
 use crate::shared_metadata::ports::{
     SharedAllocatorPort, SharedEventLogPort, SharedMetadataFuture, SharedRetainedAuthorityPort,
-    SharedVolumeSettingsPort,
+    SharedVolumeBootstrapPort, SharedVolumeSettingsPort,
 };
 use crate::shared_metadata::types::{
-    AllocatorNamespacePair, PayloadUploadWatermark, PublicationFence, PublishEventBatchRequest,
-    PublishEventBatchResponse, RemoteCallContext, ReplayPage, ReplayPageRequest,
-    SharedS3SettingsUpdateRequest, VolumeHeadState, VolumeSettingsCasOutcome,
-    VolumeSettingsCasRequest,
+    AllocatorNamespacePair, CompatibleCheckpointQuery, CompatibleCheckpointResult,
+    PayloadUploadWatermark, PublicationFence, PublishEventBatchRequest, PublishEventBatchResponse,
+    RemoteCallContext, ReplayPage, ReplayPageRequest, SharedS3SettingsUpdateRequest,
+    SharedVolumeIdentity, VolumeHeadState, VolumeSettingsCasOutcome, VolumeSettingsCasRequest,
 };
 use crate::trash::{RetainedEntry, VolumeSettings};
 use crate::types::Ino;
+use crate::volume_protocol::{
+    CutoverDryRunReport, CutoverLocalState, CutoverRequest, VolumeProtocol,
+};
 
 use super::bootstrap::{
     advance_payload_upload_watermark, prune_event_log_step, reserve_allocator_namespaces,
@@ -51,13 +55,14 @@ use super::publish::{
     validate_publication_session,
 };
 use super::reconcile::{
-    UnknownOutcomeResolution, publish_event_batch_reconciled,
+    ClientAckRecord, UnknownOutcomeResolution, publish_event_batch_reconciled,
     publish_prepared_event_batch_reconciled, reconcile_unknown_outcome,
 };
 use super::replay::{read_event_page, read_head_state};
 use super::settings::{
-    compare_and_set_volume_settings, list_retained_authority, read_retained_authority_receipts,
-    read_volume_settings, update_shared_s3_settings,
+    bytes_of, compare_and_set_volume_settings, integrity, list_retained_authority, query,
+    read_hash, read_raw_format_info, read_retained_authority_receipts, read_volume_protocol,
+    read_volume_settings, storage, update_shared_s3_settings,
 };
 use super::transport::RedisCommandTransport;
 
@@ -786,6 +791,290 @@ impl SharedRetainedAuthorityPort for RedisEventLogAdapter {
     }
 }
 
+impl SharedVolumeBootstrapPort for RedisEventLogAdapter {
+    fn backend_profile(&self) -> SharedBackendProfile {
+        self.profile.clone()
+    }
+
+    fn resolve_volume<'a>(
+        &'a self,
+        volume_id: i64,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, SharedVolumeIdentity> {
+        const OP: &str = "resolve_volume";
+        Box::pin(async move {
+            let keys = self.volume_keys(volume_id)?;
+            let mut cmd = redis::cmd("HMGET");
+            cmd.arg(&keys.meta)
+                .arg("uuid")
+                .arg("metadata_format_version");
+            let redis::Value::Array(parts) = query(self.transport.as_ref(), &cmd, OP, ctx).await?
+            else {
+                return Err(integrity(OP, "HMGET meta reply is not an array"));
+            };
+            let uuid_bytes =
+                parts
+                    .first()
+                    .and_then(bytes_of)
+                    .ok_or(SharedMetadataError::NotFound {
+                        resource: "redis volume metadata",
+                    })?;
+            let volume_uuid = String::from_utf8(uuid_bytes)
+                .map_err(|_| integrity(OP, "volume uuid is not valid UTF-8"))?;
+            let format_version = parts
+                .get(1)
+                .and_then(bytes_of)
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|text| text.parse::<u16>().ok());
+
+            let raw_format = match read_raw_format_info(self.transport.as_ref(), &keys, ctx).await {
+                Ok(bytes) => bytes,
+                Err(SharedMetadataError::NotFound { .. }) => {
+                    return Err(SharedMetadataError::NotFound {
+                        resource: "shared_format_info",
+                    });
+                }
+                Err(error) => return Err(error),
+            };
+            if raw_format.is_empty() {
+                return Err(SharedMetadataError::NotFound {
+                    resource: "shared_format_info",
+                });
+            }
+            let format_info = crate::decode_format_info(&raw_format)
+                .map_err(|error| storage(OP, &format!("decode shared format info: {error}")))?;
+            if format_info.uuid != volume_uuid {
+                return Err(storage(OP, "shared volume identity mismatch"));
+            }
+            let metadata_format_version = format_version.unwrap_or(format_info.format_version);
+            Ok(SharedVolumeIdentity {
+                volume_id,
+                volume_uuid,
+                metadata_format_version,
+                format_info,
+            })
+        })
+    }
+
+    fn read_volume_protocol<'a>(
+        &'a self,
+        volume_id: i64,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, Option<VolumeProtocol>> {
+        const OP: &str = "read_volume_protocol";
+        Box::pin(async move {
+            let keys = self.volume_keys(volume_id)?;
+            let fields = read_hash(self.transport.as_ref(), &keys.proto, OP, ctx).await?;
+            if fields.is_empty() {
+                return Ok(None);
+            }
+            read_volume_protocol(self.transport.as_ref(), &keys, OP, ctx)
+                .await
+                .map(Some)
+        })
+    }
+
+    fn inspect_cutover_dry_run<'a>(
+        &'a self,
+        _volume_id: i64,
+        _request: &'a CutoverRequest,
+        _actor: &'a ClientCapabilities,
+        _local: &'a CutoverLocalState,
+        _ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, CutoverDryRunReport> {
+        Box::pin(async move {
+            Err(SharedMetadataError::UnsupportedCapability {
+                primitive: SharedBackendPrimitive::ServerSideMaintenanceFencing,
+                operation: "inspect_cutover_dry_run",
+            })
+        })
+    }
+
+    fn execute_feature_cutover<'a>(
+        &'a self,
+        _volume_id: i64,
+        _expected_epoch: u64,
+        _request: &'a CutoverRequest,
+        _actor: &'a ClientCapabilities,
+        _actor_id: &'a str,
+        _local: &'a CutoverLocalState,
+        _ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, CutoverDryRunReport> {
+        Box::pin(async move {
+            Err(SharedMetadataError::UnsupportedCapability {
+                primitive: SharedBackendPrimitive::ServerSideMaintenanceFencing,
+                operation: "execute_feature_cutover",
+            })
+        })
+    }
+
+    fn read_compatible_checkpoint<'a>(
+        &'a self,
+        volume_id: i64,
+        query: &'a CompatibleCheckpointQuery,
+        ctx: &'a RemoteCallContext,
+    ) -> SharedMetadataFuture<'a, CompatibleCheckpointResult> {
+        Box::pin(async move {
+            RedisEventLogAdapter::read_compatible_checkpoint(self, volume_id, query, ctx).await
+        })
+    }
+}
+
+impl RedisEventLogAdapter {
+    /// Reads the authoritative volume UUID from `meta` without requiring `format_info`.
+    pub async fn fetch_volume_uuid(
+        &self,
+        volume_id: i64,
+        ctx: &RemoteCallContext,
+    ) -> SharedMetadataResult<String> {
+        const OP: &str = "fetch_volume_uuid";
+        let keys = self.volume_keys(volume_id)?;
+        let mut cmd = redis::cmd("HGET");
+        cmd.arg(&keys.meta).arg("uuid");
+        let value = query(self.transport.as_ref(), &cmd, OP, ctx).await?;
+        let Some(bytes) = bytes_of(&value) else {
+            return Err(SharedMetadataError::NotFound {
+                resource: "redis volume metadata",
+            });
+        };
+        String::from_utf8(bytes).map_err(|_| integrity(OP, "volume uuid is not valid UTF-8"))
+    }
+
+    /// Reads the authoritative `last_acked_slot_seq` from `client:ack[client_slot]`,
+    /// returning `0` when the slot has not published any batch yet.
+    pub async fn read_client_ack_seq(
+        &self,
+        volume_id: i64,
+        client_slot: u64,
+        ctx: &RemoteCallContext,
+    ) -> SharedMetadataResult<u64> {
+        const OP: &str = "read_client_ack_seq";
+        let keys = self.volume_keys(volume_id)?;
+        let mut cmd = redis::cmd("HGET");
+        cmd.arg(&keys.client_ack).arg(client_slot);
+        let value = query(self.transport.as_ref(), &cmd, OP, ctx).await?;
+        let Some(bytes) = bytes_of(&value) else {
+            return Ok(0);
+        };
+        let raw = String::from_utf8(bytes)
+            .map_err(|_| integrity(OP, "client ack record is not valid UTF-8"))?;
+        let record = ClientAckRecord::parse(&raw)
+            .ok_or_else(|| integrity(OP, "client ack record is malformed"))?;
+        Ok(record.last_acked_slot_seq)
+    }
+
+    /// Returns all currently-referenced object IDs recorded in `snap:refcnt`.
+    pub async fn read_current_reference_object_ids(
+        &self,
+        volume_id: i64,
+        ctx: &RemoteCallContext,
+    ) -> SharedMetadataResult<HashSet<u64>> {
+        const OP: &str = "read_current_reference_object_ids";
+        let keys = self.volume_keys(volume_id)?;
+        let mut cmd = redis::cmd("HKEYS");
+        cmd.arg(&keys.snap_refcnt);
+        let redis::Value::Array(items) = query(self.transport.as_ref(), &cmd, OP, ctx).await?
+        else {
+            return Err(integrity(OP, "HKEYS snap:refcnt reply is not an array"));
+        };
+        let mut out = HashSet::with_capacity(items.len());
+        for item in items {
+            let raw = bytes_of(&item)
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .ok_or_else(|| integrity(OP, "snap:refcnt object id is not UTF-8"))?;
+            let oid = raw
+                .parse::<u64>()
+                .map_err(|_| integrity(OP, "snap:refcnt object id is invalid"))?;
+            out.insert(oid);
+        }
+        Ok(out)
+    }
+
+    /// Returns all object IDs pinned by active or leased Snapshot v2 cuts.
+    pub async fn read_global_snapshot_pins(
+        &self,
+        volume_id: i64,
+        ctx: &RemoteCallContext,
+    ) -> SharedMetadataResult<HashSet<u64>> {
+        const OP: &str = "read_global_snapshot_pins";
+        let keys = self.volume_keys(volume_id)?;
+        let mut cuts_cmd = redis::cmd("ZRANGE");
+        cuts_cmd
+            .arg(&keys.snap_cuts)
+            .arg(0_i64)
+            .arg(-1_i64)
+            .arg("WITHSCORES");
+        let redis::Value::Array(raw_cuts) =
+            query(self.transport.as_ref(), &cuts_cmd, OP, ctx).await?
+        else {
+            return Err(integrity(OP, "ZRANGE snap:cuts reply is not an array"));
+        };
+        let mut cuts: Vec<u64> = Vec::with_capacity(raw_cuts.len() / 2);
+        for pair in raw_cuts.as_chunks::<2>().0 {
+            let score_str = bytes_of(&pair[1])
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .ok_or_else(|| integrity(OP, "snap:cuts score is not UTF-8"))?;
+            let cut = score_str
+                .parse::<u64>()
+                .or_else(|_| {
+                    score_str
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v >= 0.0 && v.fract() == 0.0)
+                        .map(|v| v as u64)
+                        .ok_or(())
+                })
+                .map_err(|_| integrity(OP, "snap:cuts score is not a valid version"))?;
+            cuts.push(cut);
+        }
+        if cuts.is_empty() {
+            return Ok(HashSet::new());
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let max_cut = *cuts.last().expect("non-empty cuts");
+
+        let mut pinned = HashSet::new();
+        let open_rows = read_hash(self.transport.as_ref(), &keys.snap_reach_open, OP, ctx).await?;
+        for (oid_bytes, start_bytes) in open_rows {
+            let oid = String::from_utf8(oid_bytes)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| integrity(OP, "snap:reach:open object id is invalid"))?;
+            let start = String::from_utf8(start_bytes)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| integrity(OP, "snap:reach:open start version is invalid"))?;
+            if max_cut >= start {
+                pinned.insert(oid);
+            }
+        }
+        let hist_rows = read_hash(self.transport.as_ref(), &keys.snap_reach_hist, OP, ctx).await?;
+        for (oid_bytes, blob) in hist_rows {
+            let oid = String::from_utf8(oid_bytes)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| integrity(OP, "snap:reach:hist object id is invalid"))?;
+            if pinned.contains(&oid) {
+                continue;
+            }
+            if blob.len() % 16 != 0 {
+                return Err(integrity(OP, "snap:reach:hist blob length is malformed"));
+            }
+            for chunk in blob.as_chunks::<16>().0 {
+                let start = u64::from_le_bytes(chunk[0..8].try_into().expect("8 bytes"));
+                let stop = u64::from_le_bytes(chunk[8..16].try_into().expect("8 bytes"));
+                let idx = cuts.partition_point(|&cut| cut < start);
+                if cuts.get(idx).is_some_and(|&cut| cut < stop) {
+                    pinned.insert(oid);
+                    break;
+                }
+            }
+        }
+        Ok(pinned)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -1441,6 +1730,151 @@ mod tests {
 
         let resp = adapter.publish_event_batch(&req_b, &ctx()).await.unwrap();
         assert_eq!(resp.last_batch_version, 1);
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn fetch_volume_uuid_and_read_client_ack_seq_decode_redis_replies() {
+        let transport = Scripted::new(vec![
+            Step::Query(
+                "HGET",
+                Ok(Value::BulkString(
+                    b"11111111-2222-3333-4444-555555555555".to_vec(),
+                )),
+            ),
+            Step::Query("HGET", Ok(Value::Nil)),
+            Step::Query(
+                "HGET",
+                Ok(Value::BulkString(b"7:10:12:3:0123456789abcdef".to_vec())),
+            ),
+        ]);
+        let adapter = RedisEventLogAdapter::new(
+            Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
+            RedisKeyPrefix::default_v1(),
+        );
+
+        let uuid = adapter.fetch_volume_uuid(1, &ctx()).await.unwrap();
+        assert_eq!(uuid, "11111111-2222-3333-4444-555555555555");
+        assert_eq!(adapter.read_client_ack_seq(1, 3, &ctx()).await.unwrap(), 0);
+        assert_eq!(adapter.read_client_ack_seq(1, 3, &ctx()).await.unwrap(), 7);
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_current_reference_object_ids_and_global_snapshot_pins_match_lua_intervals() {
+        let mut hist_blob = Vec::new();
+        hist_blob.extend_from_slice(&5_u64.to_le_bytes());
+        hist_blob.extend_from_slice(&12_u64.to_le_bytes());
+        let mut unpinned_blob = Vec::new();
+        unpinned_blob.extend_from_slice(&1_u64.to_le_bytes());
+        unpinned_blob.extend_from_slice(&4_u64.to_le_bytes());
+
+        let transport = Scripted::new(vec![
+            Step::Query(
+                "HKEYS",
+                Ok(Value::Array(vec![
+                    Value::BulkString(b"100".to_vec()),
+                    Value::BulkString(b"200".to_vec()),
+                ])),
+            ),
+            // Empty cuts -> no pins, no extra HGETALL calls.
+            Step::Query("ZRANGE", Ok(Value::Array(vec![]))),
+            // Active cut at version 10: pins open oid 300 (start=8 <= 10) and hist oid 400 ([5, 12)),
+            // but not open oid 301 (start=11 > 10) or hist oid 401 ([1, 4)).
+            Step::Query(
+                "ZRANGE",
+                Ok(Value::Array(vec![
+                    Value::BulkString(b"snap-1".to_vec()),
+                    Value::BulkString(b"10".to_vec()),
+                ])),
+            ),
+            Step::Query(
+                "HGETALL",
+                Ok(Value::Array(vec![
+                    Value::BulkString(b"300".to_vec()),
+                    Value::BulkString(b"8".to_vec()),
+                    Value::BulkString(b"301".to_vec()),
+                    Value::BulkString(b"11".to_vec()),
+                ])),
+            ),
+            Step::Query(
+                "HGETALL",
+                Ok(Value::Array(vec![
+                    Value::BulkString(b"400".to_vec()),
+                    Value::BulkString(hist_blob),
+                    Value::BulkString(b"401".to_vec()),
+                    Value::BulkString(unpinned_blob),
+                ])),
+            ),
+        ]);
+        let adapter = RedisEventLogAdapter::new(
+            Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
+            RedisKeyPrefix::default_v1(),
+        );
+
+        let refs = adapter
+            .read_current_reference_object_ids(1, &ctx())
+            .await
+            .unwrap();
+        assert_eq!(refs, std::collections::HashSet::from([100_u64, 200_u64]));
+        assert!(
+            adapter
+                .read_global_snapshot_pins(1, &ctx())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let pins = adapter.read_global_snapshot_pins(1, &ctx()).await.unwrap();
+        assert_eq!(pins, std::collections::HashSet::from([300_u64, 400_u64]));
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn shared_volume_bootstrap_port_resolves_volume_and_protocol() {
+        use crate::shared_metadata::ports::SharedVolumeBootstrapPort;
+
+        let format = crate::schema::FormatInfo::new(
+            "vol-test".to_owned(),
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+            crate::schema::FormatInfoDataStore {
+                bucket: "bkt".to_owned(),
+                endpoint: "http://127.0.0.1:9000".to_owned(),
+                region: "us-east-1".to_owned(),
+                access_key: "ak".to_owned(),
+                secret_key: "sk".to_owned(),
+            },
+            4,
+        )
+        .unwrap();
+        let format_bytes = serde_json::to_vec(&format).unwrap();
+
+        let transport = Scripted::new(vec![
+            Step::Query(
+                "HMGET",
+                Ok(Value::Array(vec![
+                    Value::BulkString(format.uuid.as_bytes().to_vec()),
+                    Value::BulkString(format.format_version.to_string().into_bytes()),
+                ])),
+            ),
+            Step::Query("GET", Ok(Value::BulkString(format_bytes))),
+            Step::Query("HGETALL", Ok(Value::Array(vec![]))),
+        ]);
+        let adapter = RedisEventLogAdapter::new(
+            Arc::clone(&transport) as Arc<dyn RedisCommandTransport>,
+            RedisKeyPrefix::default_v1(),
+        );
+
+        let identity = adapter.resolve_volume(1, &ctx()).await.unwrap();
+        assert_eq!(identity.volume_id, 1);
+        assert_eq!(identity.volume_uuid, format.uuid);
+        assert_eq!(identity.format_info.name, "vol-test");
+        assert!(
+            adapter
+                .read_volume_protocol(1, &ctx())
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(transport.remaining(), 0);
     }
 }
