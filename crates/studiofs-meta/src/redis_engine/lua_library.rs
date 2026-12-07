@@ -1107,6 +1107,19 @@ pub(super) fn field_flag(
     }
 }
 
+/// Validates a reserved notify slot: the script must reply exactly 0 there
+/// (hints are published by the client after WAITAOF).
+fn reserved_notify_slot(
+    fields: &[Value],
+    index: usize,
+    operation: &'static str,
+) -> Result<(), SharedMetadataError> {
+    match field_i64(fields, index, operation)? {
+        0 => Ok(()),
+        _ => Err(malformed(operation, "reserved notify slot is not 0")),
+    }
+}
+
 fn static_resource(name: &str) -> Option<&'static str> {
     match name {
         "client_ack" => Some("client_ack"),
@@ -1360,6 +1373,7 @@ pub fn decode_publish_reply(value: Value) -> Result<LuaPublishReply, SharedMetad
     match tag.as_str() {
         "ok" => {
             exact(&fields, 10, OP_PUBLISH)?;
+            reserved_notify_slot(&fields, 8, OP_PUBLISH)?;
             let age = field_i64(&fields, 7, OP_PUBLISH)?;
             Ok(LuaPublishReply {
                 deduplicated: false,
@@ -1373,7 +1387,6 @@ pub fn decode_publish_reply(value: Value) -> Result<LuaPublishReply, SharedMetad
                 total_event_payload_bytes: field_i64(&fields, 5, OP_PUBLISH)?,
                 checkpoint_total_event_bytes: field_i64(&fields, 6, OP_PUBLISH)?,
                 checkpoint_age_ms: (age >= 0).then_some(age),
-                // Field 8 is a reserved notify slot (always 0); the client publishes hints.
                 total_wire_bytes: field_i64(&fields, 9, OP_PUBLISH)?,
             })
         }
@@ -1617,9 +1630,9 @@ pub fn decode_cas_settings_reply(value: Value) -> Result<LuaSettingsCasReply, Sh
     match tag.as_str() {
         "ok" => {
             exact(&fields, 2, OP_CAS)?;
+            reserved_notify_slot(&fields, 1, OP_CAS)?;
             Ok(LuaSettingsCasReply::Applied {
                 batch_version: field_i64(&fields, 0, OP_CAS)?,
-                // Field 1 is a reserved notify slot (always 0).
             })
         }
         "err"
@@ -1668,10 +1681,10 @@ pub fn decode_update_s3_reply(value: Value) -> Result<LuaS3UpdateReply, SharedMe
                     "batch version and settings revision presence disagree",
                 ));
             }
+            reserved_notify_slot(&fields, 2, OP_S3)?;
             Ok(LuaS3UpdateReply::Applied {
                 batch_version: (batch_version > 0).then_some(batch_version),
                 settings_revision: (revision > 0).then_some(revision),
-                // Field 2 is a reserved notify slot (always 0).
             })
         }
         "err" if fields.first().and_then(text_of).as_deref() == Some("FORMAT_INFO_CONFLICT") => {
@@ -2135,6 +2148,44 @@ mod tests {
     }
 
     #[test]
+    fn nonzero_reserved_notify_slot_is_an_integrity_error() {
+        let publish = |slot: Value| {
+            decode_publish_reply(array(vec![
+                bulk("ok"),
+                Value::Int(4),
+                Value::Int(5),
+                Value::Int(2),
+                Value::Int(5),
+                Value::Int(3),
+                Value::Int(100),
+                Value::Int(90),
+                Value::Int(-1),
+                slot,
+                Value::Int(270),
+            ]))
+        };
+        assert!(publish(Value::Int(1)).is_err());
+        assert!(publish(bulk("x")).is_err());
+        assert!(
+            decode_cas_settings_reply(array(vec![bulk("ok"), Value::Int(3), Value::Int(1)]))
+                .is_err()
+        );
+        assert!(
+            decode_update_s3_reply(array(vec![
+                bulk("ok"),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(2),
+            ]))
+            .is_err()
+        );
+        assert!(
+            decode_cas_settings_reply(array(vec![bulk("ok"), Value::Int(3), Value::Int(0)]))
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn publish_ok_and_dup_decode_into_typed_reply() {
         let ok = array(vec![
             bulk("ok"),
@@ -2146,7 +2197,7 @@ mod tests {
             Value::Int(100),
             Value::Int(90),
             Value::Int(-1),
-            Value::Int(1),
+            Value::Int(0),
             Value::Int(270),
         ]);
         let reply = decode_publish_reply(ok).unwrap();
