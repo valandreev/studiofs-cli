@@ -459,11 +459,8 @@ fn destroy_local_only_succeeds_without_remote_services() {
     );
 }
 
-#[test]
-fn destroy_local_only_succeeds_for_redis_volume_without_remote_services() {
-    let home = studiofs_test_support::workspace_target_tempdir("home-");
-    let name = random_name("destroy-local-redis");
-    let meta_dir = home_meta_dir(home.path(), &name);
+fn write_redis_volume(home: &Path, name: &str) -> std::path::PathBuf {
+    let meta_dir = home_meta_dir(home, name);
     std::fs::create_dir_all(&meta_dir).expect("create metadata dir");
     let db_path = meta_dir.join(format!("{name}.db"));
     let meta = RedbMetaEngine::open(&db_path).expect("open redb");
@@ -471,7 +468,7 @@ fn destroy_local_only_succeeds_for_redis_volume_without_remote_services() {
     // Port 1 refuses connections: any Redis contact would fail the command.
     let format_info = FormatInfo {
         format_version: CURRENT_FORMAT_VERSION,
-        name: name.clone(),
+        name: name.to_owned(),
         uuid: Uuid::new_v4().to_string(),
         endpoint: "http://127.0.0.1:1".to_string(),
         bucket: "unreachable".to_string(),
@@ -488,6 +485,15 @@ fn destroy_local_only_succeeds_for_redis_volume_without_remote_services() {
     meta.set_format_info(&format_info).expect("set format info");
     drop(meta);
 
+    meta_dir
+}
+
+#[test]
+fn destroy_local_only_succeeds_for_redis_volume_without_remote_services() {
+    let home = studiofs_test_support::workspace_target_tempdir("home-");
+    let name = random_name("destroy-local-redis");
+    let meta_dir = write_redis_volume(home.path(), &name);
+
     let output = run_destroy_cmd(home.path(), &name, true, &name);
     let text = output_text(&output);
 
@@ -502,6 +508,33 @@ fn destroy_local_only_succeeds_for_redis_volume_without_remote_services() {
     assert!(
         !meta_dir.exists(),
         "--local destroy should remove local metadata"
+    );
+}
+
+#[test]
+fn destroy_full_refuses_redis_volume_without_deleting_anything() {
+    let home = studiofs_test_support::workspace_target_tempdir("home-");
+    let name = random_name("destroy-full-redis");
+    let meta_dir = write_redis_volume(home.path(), &name);
+
+    let output = run_destroy_cmd(home.path(), &name, false, &name);
+    let text = output_text(&output);
+
+    assert!(
+        !output.status.success(),
+        "full destroy of a Redis volume must refuse: {text}"
+    );
+    assert!(
+        text.contains("not supported yet"),
+        "unexpected output: {text}"
+    );
+    assert!(
+        !text.contains("rediss://"),
+        "destroy output must not echo the Redis URL: {text}"
+    );
+    assert!(
+        meta_dir.exists(),
+        "refused destroy must keep local metadata"
     );
 }
 

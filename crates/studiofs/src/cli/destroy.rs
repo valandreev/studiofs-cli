@@ -44,6 +44,11 @@ pub enum DestroyError {
 
     #[error("input/output error: {0}")]
     Io(#[from] io::Error),
+
+    #[error(
+        "full destroy of a Redis-backed volume is not supported yet; nothing was deleted. Use `studiofs destroy {0} --local` to remove the local copy"
+    )]
+    RedisFullDestroyUnsupported(String),
 }
 
 type DestroyResult<T> = std::result::Result<T, DestroyError>;
@@ -126,6 +131,13 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
             }
         }
         DestroyMode::Full => {
+            // Full destroy deletes S3 data and only PostgreSQL metadata, so a
+            // Redis volume must not reach it until SFS-1168 wires its engine.
+            if let Ok(info) = studiofs_meta::RedbMetaEngine::read_format_info_readonly(&db_path)
+                && info.metadata.backend == studiofs_meta::MetadataBackend::RedisCompatible
+            {
+                return Err(DestroyError::RedisFullDestroyUnsupported(name.to_owned()));
+            }
             let options = studiofs_meta::MetaOpenOptions {
                 background_poll: false,
                 ..Default::default()

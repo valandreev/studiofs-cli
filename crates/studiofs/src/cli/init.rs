@@ -174,7 +174,6 @@ pub(crate) struct InitArgs {
     #[arg(long, hide = true)]
     metadata_endpoint: Option<String>,
 
-    /// PostgreSQL server DSN; StudioFS uses database `studiofs`
     /// Metadata server URL: `postgres://` / `postgresql://`, or `redis://` / `rediss://` for the Redis-compatible backend.
     #[arg(long = "meta", required = true)]
     meta: String,
@@ -447,14 +446,17 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
         println!("✓ Trash keeps native Move to Trash entries for {trash_days} day(s).");
     }
 
-    let primed_engine = open_meta_engine_with_options(
-        &db_path,
-        MetaOpenOptions {
-            background_poll: false,
-            ..Default::default()
-        },
-    )?;
-    drop(primed_engine);
+    // Redis volumes cannot open the mounted engine yet (SFS-1168).
+    if format_info.metadata.backend != studiofs_meta::MetadataBackend::RedisCompatible {
+        let primed_engine = open_meta_engine_with_options(
+            &db_path,
+            MetaOpenOptions {
+                background_poll: false,
+                ..Default::default()
+            },
+        )?;
+        drop(primed_engine);
+    }
 
     // ── 7. Report success ─────────────────────────────────────────────────────
     info!("volume {name:?} initialized successfully");

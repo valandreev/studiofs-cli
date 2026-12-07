@@ -1933,8 +1933,11 @@ impl fmt::Debug for RedisConfig {
     }
 }
 
+// Mirrors `redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX`, which is feature-gated.
+const DEFAULT_REDIS_KEY_PREFIX: &str = "sfs:v1";
+
 fn default_redis_key_prefix() -> String {
-    "sfs:v1".to_string()
+    DEFAULT_REDIS_KEY_PREFIX.to_string()
 }
 
 /// Builds the shared-metadata config for a `--meta` URL and its volume id.
@@ -2194,6 +2197,15 @@ pub struct RenameAtomicResult {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_default_prefix_matches_keyspace() {
+        assert_eq!(
+            super::DEFAULT_REDIS_KEY_PREFIX,
+            crate::redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX
+        );
+    }
+
     use super::*;
 
     #[test]

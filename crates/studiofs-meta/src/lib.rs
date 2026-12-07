@@ -267,7 +267,7 @@ pub async fn open_shared_volume_admin_backend(
 pub async fn open_shared_volume_admin_backend_by_dsn(
     metadata_dsn: &str,
 ) -> MetaResult<Box<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
-    if metadata_dsn.starts_with("redis://") || metadata_dsn.starts_with("rediss://") {
+    if is_redis_url(metadata_dsn) {
         #[cfg(feature = "redis")]
         {
             return Ok(Box::new(
