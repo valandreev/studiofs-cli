@@ -9,6 +9,7 @@
 //! allocates the ID and keeps the pending init here, then
 //! `seed_initial_metadata_state` initializes the volume under that ID.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,10 +47,11 @@ use crate::volume_protocol::{
 
 use super::binding::connect_redis_adapter;
 use super::bootstrap::{
-    initialize_volume, install_layout_and_library, unlink_volume_keys, validate_layout_and_library,
+    VolumeInitRecovery, initialize_volume, install_layout_and_library, recover_volume_init,
+    unlink_volume_keys, validate_layout_and_library,
 };
 use super::checkpoint::{
-    claim_checkpoint_lease, publish_checkpoint, read_compatible_checkpoint,
+    MAX_CHECKPOINT_CHUNKS, claim_checkpoint_lease, publish_checkpoint, read_compatible_checkpoint,
     release_checkpoint_lease,
 };
 use super::diagnostics::RedisDiagnosticsRecorder;
@@ -57,10 +59,11 @@ use super::keyspace::{GlobalKeys, LayoutComponentRecord, VolumeKeys};
 use super::lua_library::{decode_release_volume_identity_reply, release_volume_identity_cmd};
 use super::replay::{read_event_page, read_head_state};
 use super::settings::{
-    HashFields, bytes_of, execute_fcall, integrity, query, read_hash, read_volume_protocol,
+    HashFields, bytes_of, execute_durable, execute_fcall, integrity, query, read_hash,
+    read_volume_protocol,
 };
 use super::shared_adapter::RedisEventLogAdapter;
-use super::transport::query_typed;
+use super::transport::{RedisCommandTransport, query_typed};
 use super::volume_admin::{AdminSession, RedisVolumeAdminBackend};
 
 /// Bound on one admin round trip; the CLI enforces its own overall deadline.
@@ -307,12 +310,111 @@ async fn read_discovery_checkpoint(
     Ok(descriptor)
 }
 
-/// Deletes one volume: verifies its identity, releases its global registry
-/// entries atomically, then unlinks its `{v:<id>}` keys.
+/// Keys per `UNLINK`, matching the keyspace protocol's destroy batches.
+const UNLINK_BATCH_KEYS: usize = 64;
+
+/// One `chk:index` entry; `gen` is the generation, both numbers are decimal strings.
+#[derive(serde::Deserialize)]
+struct IndexedManifest {
+    #[serde(rename = "gen")]
+    generation: String,
+    chunks: String,
+}
+
+/// One `chk:staging` entry; its hash field already names the generation.
+#[derive(serde::Deserialize)]
+struct StagedManifest {
+    chunks: String,
+}
+
+fn corrupt_checkpoint_index(field: &str) -> MetaError {
+    MetaError::Storage(format!(
+        "volume checkpoint {field} is corrupt; refusing to delete"
+    ))
+}
+
+fn text_field(bytes: Vec<u8>) -> MetaResult<String> {
+    String::from_utf8(bytes).map_err(|_| corrupt_checkpoint_index("field"))
+}
+
+/// Records `count` chunks for `generation`, keeping the largest count seen so a
+/// conflicting record never leaves chunks behind.
+fn note_generation(
+    generations: &mut BTreeMap<u64, u64>,
+    generation: &str,
+    count: &str,
+) -> MetaResult<()> {
+    let generation = generation
+        .parse::<u64>()
+        .map_err(|_| corrupt_checkpoint_index("generation"))?;
+    let count = count
+        .parse::<u64>()
+        .map_err(|_| corrupt_checkpoint_index("chunk count"))?;
+    if count > u64::try_from(MAX_CHECKPOINT_CHUNKS).unwrap_or(u64::MAX) {
+        return Err(corrupt_checkpoint_index("chunk count"));
+    }
+    let slot = generations.entry(generation).or_default();
+    *slot = (*slot).max(count);
+    Ok(())
+}
+
+/// Lists the dynamic keys that `unlink_volume_keys` never removes: every chunk of
+/// each generation the volume's checkpoint hashes name, and each snapshot's proof
+/// hash. Reads only this volume's hashes, never `KEYS` or `SCAN`.
+async fn dynamic_volume_keys(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    ctx: &RemoteCallContext,
+) -> MetaResult<Vec<String>> {
+    let mut generations = BTreeMap::new();
+    for (_, value) in read_hash(transport, &keys.chk_index, OP_DELETE, ctx).await? {
+        let manifest: IndexedManifest =
+            serde_json::from_slice(&value).map_err(|_| corrupt_checkpoint_index("index entry"))?;
+        note_generation(&mut generations, &manifest.generation, &manifest.chunks)?;
+    }
+    for (generation, value) in read_hash(transport, &keys.chk_staging, OP_DELETE, ctx).await? {
+        let manifest: StagedManifest = serde_json::from_slice(&value)
+            .map_err(|_| corrupt_checkpoint_index("staging entry"))?;
+        note_generation(&mut generations, &text_field(generation)?, &manifest.chunks)?;
+    }
+    for (generation, value) in read_hash(transport, &keys.chk_reap, OP_DELETE, ctx).await? {
+        // Reap entries are "<chunk_count>:<next_idx>".
+        let entry = text_field(value)?;
+        let count = entry.split(':').next().unwrap_or_default();
+        note_generation(&mut generations, &text_field(generation)?, count)?;
+    }
+    let mut dynamic = Vec::new();
+    for (generation, count) in generations {
+        dynamic.extend((0..count).map(|index| keys.checkpoint_blob_key(generation, index)));
+    }
+    for (snapshot_id, _) in read_hash(transport, &keys.snap_cat, OP_DELETE, ctx).await? {
+        dynamic.push(keys.snapshot_proofs_key(&text_field(snapshot_id)?));
+    }
+    Ok(dynamic)
+}
+
+async fn unlink_in_batches(
+    transport: &dyn RedisCommandTransport,
+    keys: &[String],
+    ctx: &RemoteCallContext,
+) -> MetaResult<()> {
+    for batch in keys.chunks(UNLINK_BATCH_KEYS) {
+        let mut cmd = redis::cmd("UNLINK");
+        for key in batch {
+            cmd.arg(key);
+        }
+        execute_durable(transport, &cmd, OP_DELETE, ctx).await?;
+    }
+    Ok(())
+}
+
+/// Deletes one volume: verifies its identity, lists its dynamic checkpoint and
+/// snapshot-proof keys, releases its global registry entries atomically, then
+/// unlinks the dynamic keys and the static `{v:<id>}` keys.
 ///
-/// Release runs before unlink so a released name can be reused at once; the
-/// unlinked keys are never discoverable again. A failed unlink leaves orphaned
-/// keys that this call cannot re-find, because the identity is already released.
+/// Release runs before unlink so a released name can be reused at once. A retry
+/// after a lost release reply finds the registry entries absent and continues
+/// with the unlink; an entry naming another volume refuses.
 async fn delete_volume(adapter: &RedisEventLogAdapter, volume_id: i64) -> MetaResult<u64> {
     let ctx = admin_ctx();
     let transport = adapter.transport();
@@ -342,27 +444,37 @@ async fn delete_volume(adapter: &RedisEventLogAdapter, volume_id: i64) -> MetaRe
     let name_id = hget_text(adapter, &globals.vol_names, &format.name, OP_DELETE, &ctx).await?;
     let uuid_id = hget_text(adapter, &globals.vol_uuids, &format.uuid, OP_DELETE, &ctx).await?;
     let id_text = volume_id.to_string();
-    let (Some(owner), true, true) = (
-        owner,
-        name_id.as_deref() == Some(id_text.as_str()),
-        uuid_id.as_deref() == Some(id_text.as_str()),
-    ) else {
+    let names_elsewhere = [name_id.as_deref(), uuid_id.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|id| id != id_text);
+    let registry_present = owner.is_some() || name_id.is_some() || uuid_id.is_some();
+    // The release script re-checks owner, name, and UUID atomically; this call only
+    // selects the owner it must present.
+    let release_owner = owner.filter(|_| {
+        name_id.as_deref() == Some(id_text.as_str()) && uuid_id.as_deref() == Some(id_text.as_str())
+    });
+    if names_elsewhere || (registry_present && release_owner.is_none()) {
         return Err(MetaError::Storage(format!(
             "volume {volume_id} identity does not match its global registry entries; refusing to delete"
         )));
-    };
+    }
 
-    // The script re-checks owner, name, and UUID atomically before removing them.
-    let release = release_volume_identity_cmd(
-        globals.volume_identity_keys(),
-        volume_id,
-        &format.name,
-        &format.uuid,
-        &owner,
-    );
-    decode_release_volume_identity_reply(
-        execute_fcall(transport, &release, OP_DELETE, &ctx).await?,
-    )?;
+    // Enumerated before release, so a corrupt index refuses while the identity is intact.
+    let dynamic = dynamic_volume_keys(transport, &keys, &ctx).await?;
+    if let Some(owner) = release_owner {
+        let release = release_volume_identity_cmd(
+            globals.volume_identity_keys(),
+            volume_id,
+            &format.name,
+            &format.uuid,
+            &owner,
+        );
+        decode_release_volume_identity_reply(
+            execute_fcall(transport, &release, OP_DELETE, &ctx).await?,
+        )?;
+    }
+    unlink_in_batches(transport, &dynamic, &ctx).await?;
     unlink_volume_keys(transport, &keys, &ctx).await?;
     Ok(1)
 }
@@ -375,12 +487,19 @@ async fn allocate_volume_id(adapter: &RedisEventLogAdapter) -> MetaResult<i64> {
     Ok(query_typed(adapter.transport(), &cmd, OP_CREATE, &admin_ctx()).await?)
 }
 
+/// Hint appended to every seed failure that leaves Redis state behind. A new
+/// `studiofs init` allocates a new volume ID and UUID, so it never resumes one.
+const UNRESUMABLE_HINT: &str = "A new `studiofs init` allocates a new volume ID and UUID and cannot resume this one; admin recovery is needed (SFS-1168).";
+
 /// Initializes the pending volume under `volume_id` and publishes `checkpoint`
 /// as its head-0 serving checkpoint.
 ///
-/// Refusals before `initialize_volume` perform no Redis write: the ID must match
-/// the pending init, and `format_info` must name the same volume, UUID, and
-/// Redis binding (volume ID and key prefix) as this session.
+/// Refusals before any Redis write: the ID must match the pending init, and
+/// `format_info` must name the same volume, UUID, and Redis binding.
+///
+/// Resumable within this admin session (SFS-1048): an already active volume is
+/// reused only when its stored format names this same pending identity, and then
+/// only the head-0 checkpoint is published again.
 async fn seed_initial_state(
     adapter: &Arc<RedisEventLogAdapter>,
     pending: Option<&PendingVolumeInit>,
@@ -396,14 +515,82 @@ async fn seed_initial_state(
             ))
         })?;
     let format = crate::decode_format_info(format_info_bytes)?;
-    let binding_matches = format.metadata.redis.as_ref().is_some_and(|redis| {
-        redis.volume_id == volume_id && redis.key_prefix == adapter.prefix().as_str()
-    });
-    if format.name != pending.name || format.uuid != pending.uuid || !binding_matches {
+    if !names_pending_volume(&format, pending, adapter.prefix().as_str()) {
         return Err(MetaError::Storage(format!(
             "format info does not match the pending Redis volume {volume_id}"
         )));
     }
+    let ctx = admin_ctx();
+    let keys = adapter.volume_keys(volume_id)?;
+    let keys = if volume_is_active(adapter, &keys, &ctx).await? {
+        let stored = stored_format(adapter, &keys, &ctx).await?;
+        if !names_pending_volume(&stored, pending, adapter.prefix().as_str()) {
+            return Err(MetaError::Storage(format!(
+                "volume {volume_id} is already active with a different identity; refusing to seed it"
+            )));
+        }
+        keys
+    } else {
+        activate_pending_volume(adapter, pending, &format, &ctx).await?
+    };
+    publish_head_zero_checkpoint(adapter, &keys, volume_id, format_info_bytes, checkpoint, &ctx)
+        .await
+        .map_err(|error| {
+            MetaError::Storage(format!(
+                "volume {} (ID {volume_id}) is active but its head-0 checkpoint publish is unconfirmed ({error}); the name stays registered. {UNRESUMABLE_HINT}",
+                pending.name
+            ))
+        })
+}
+
+/// True when `format` names the pending volume's name, UUID, and Redis binding.
+fn names_pending_volume(
+    format: &FormatInfo,
+    pending: &PendingVolumeInit,
+    key_prefix: &str,
+) -> bool {
+    format.name == pending.name
+        && format.uuid == pending.uuid
+        && format.metadata.redis.as_ref().is_some_and(|redis| {
+            redis.volume_id == pending.volume_id && redis.key_prefix == key_prefix
+        })
+}
+
+async fn volume_is_active(
+    adapter: &RedisEventLogAdapter,
+    keys: &VolumeKeys,
+    ctx: &RemoteCallContext,
+) -> MetaResult<bool> {
+    let mut exists = redis::cmd("EXISTS");
+    exists.arg(&keys.meta);
+    Ok(query_typed::<i64>(adapter.transport(), &exists, OP_SEED, ctx).await? != 0)
+}
+
+/// Reads and decodes the stored `format_info` of an active volume.
+async fn stored_format(
+    adapter: &RedisEventLogAdapter,
+    keys: &VolumeKeys,
+    ctx: &RemoteCallContext,
+) -> MetaResult<FormatInfo> {
+    let mut get = redis::cmd("GET");
+    get.arg(&keys.format_info);
+    let bytes =
+        bytes_of(&query(adapter.transport(), &get, OP_SEED, ctx).await?).ok_or_else(|| {
+            MetaError::Storage(
+                "active volume has no stored format info; refusing to seed it".to_owned(),
+            )
+        })?;
+    crate::decode_format_info(&bytes)
+}
+
+/// Activates the pending volume with `initialize_volume`. An unknown outcome gets
+/// one `recover_volume_init` pass; anything it cannot settle is reported.
+async fn activate_pending_volume(
+    adapter: &RedisEventLogAdapter,
+    pending: &PendingVolumeInit,
+    format: &FormatInfo,
+    ctx: &RemoteCallContext,
+) -> MetaResult<VolumeKeys> {
     let identity = VolumeIdentityProvisioning {
         block_size: pending.block_size,
         encryption_enabled: pending.encryption_enabled,
@@ -415,26 +602,42 @@ async fn seed_initial_state(
             state: pending.key_state,
         },
     };
-    let ctx = admin_ctx();
-    let keys = initialize_volume(
+    let volume_id = pending.volume_id;
+    let initialized = initialize_volume(
         adapter.transport(),
         adapter.prefix(),
         volume_id,
-        &format,
+        format,
         &VolumeSettings::default(),
         &identity,
-        &ctx,
+        ctx,
     )
-    .await?;
-    publish_head_zero_checkpoint(
-        adapter,
-        &keys,
-        volume_id,
-        format_info_bytes,
-        checkpoint,
-        &ctx,
-    )
-    .await
+    .await;
+    match initialized {
+        Ok(keys) => Ok(keys),
+        Err(SharedMetadataError::RepairRequired { .. }) => {
+            match recover_volume_init(
+                adapter.transport(),
+                adapter.prefix(),
+                volume_id,
+                format,
+                ctx,
+            )
+            .await
+            {
+                Ok(VolumeInitRecovery::Active(keys)) => Ok(*keys),
+                Ok(VolumeInitRecovery::RolledBack) => Err(MetaError::Storage(format!(
+                    "volume {} (ID {volume_id}) initialization did not commit and was rolled back; nothing is active and its name is released. Re-running `studiofs init` creates a new volume.",
+                    pending.name
+                ))),
+                Ok(VolumeInitRecovery::NotReserved) | Err(_) => Err(MetaError::Storage(format!(
+                    "volume {} (ID {volume_id}) initialization outcome is unresolved and its name may stay registered. {UNRESUMABLE_HINT}",
+                    pending.name
+                ))),
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Publishes the head-0 checkpoint under a registered publication session and
@@ -769,7 +972,32 @@ mod tests {
     /// An unscripted query or any write panics, so a test proves no further I/O ran.
     struct Scripted {
         replies: Mutex<VecDeque<Value>>,
+        /// Replies for `FCALL` and durable writes, in call order.
+        writes: Mutex<VecDeque<Value>>,
         commands: Mutex<Vec<String>>,
+    }
+
+    impl Scripted {
+        /// Records one command line and pops its scripted reply from `queue`.
+        fn reply(&self, cmd: &redis::Cmd, queue: &Mutex<VecDeque<Value>>) -> Value {
+            let line = command_line(cmd);
+            self.commands.lock().unwrap().push(line.clone());
+            queue
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| panic!("unexpected command: {line}"))
+        }
+    }
+
+    fn command_line(cmd: &redis::Cmd) -> String {
+        cmd.args_iter()
+            .filter_map(|arg| match arg {
+                Arg::Simple(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     impl RedisCommandTransport for Scripted {
@@ -782,38 +1010,34 @@ mod tests {
             cmd: &'a redis::Cmd,
             _ctx: &'a RemoteCallContext,
         ) -> RedisTransportFuture<'a, Value> {
-            let line = cmd
-                .args_iter()
-                .filter_map(|arg| match arg {
-                    Arg::Simple(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            self.commands.lock().unwrap().push(line.clone());
-            let reply = self
-                .replies
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_else(|| panic!("unexpected query: {line}"));
+            let reply = self.reply(cmd, &self.replies);
             Box::pin(async move { Ok(reply) })
         }
 
         fn execute_fcall_waitaof<'a>(
             &'a self,
-            _cmd: &'a redis::Cmd,
+            cmd: &'a redis::Cmd,
             _ctx: &'a RemoteCallContext,
         ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
-            panic!("unexpected FCALL")
+            let reply = self.reply(cmd, &self.writes);
+            let outcome = DurableWriteOutcome {
+                numlocal: 1,
+                numreplicas: 0,
+            };
+            Box::pin(async move { Ok((reply, outcome)) })
         }
 
         fn execute_durable_write<'a>(
             &'a self,
-            _cmd: &'a redis::Cmd,
+            cmd: &'a redis::Cmd,
             _ctx: &'a RemoteCallContext,
         ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
-            panic!("unexpected durable write")
+            let reply = self.reply(cmd, &self.writes);
+            let outcome = DurableWriteOutcome {
+                numlocal: 1,
+                numreplicas: 0,
+            };
+            Box::pin(async move { Ok((reply, outcome)) })
         }
 
         fn execute_waitaof<'a>(
@@ -832,8 +1056,16 @@ mod tests {
     }
 
     fn scripted_backend(replies: Vec<Value>) -> (RedisMetadataAdminBackend, Arc<Scripted>) {
+        scripted_backend_with_writes(replies, Vec::new())
+    }
+
+    fn scripted_backend_with_writes(
+        replies: Vec<Value>,
+        writes: Vec<Value>,
+    ) -> (RedisMetadataAdminBackend, Arc<Scripted>) {
         let scripted = Arc::new(Scripted {
             replies: Mutex::new(replies.into()),
+            writes: Mutex::new(writes.into()),
             commands: Mutex::new(Vec::new()),
         });
         let adapter = Arc::new(RedisEventLogAdapter::new(
@@ -1007,6 +1239,185 @@ mod tests {
         assert!(!rendered.contains("sk-seed-secret"), "{rendered}");
         // Only the create-step INCR ran; the refused seed made no Redis call.
         assert_eq!(scripted.commands.lock().unwrap().len(), 1);
+    }
+
+    /// Seeds an already active volume whose stored format is `stored`; the first
+    /// protocol read is the publish path, so `initialize_volume` must not run.
+    async fn seed_over_active_volume(stored: &FormatInfo) -> (MetaResult<()>, Arc<Scripted>) {
+        let encryption = EncryptionConfig::new([7; ENCRYPTION_KEY_LENGTH]);
+        let identity = sample_identity(&encryption);
+        let stored_bytes = serde_json::to_vec(stored).expect("format json");
+        let (mut backend, scripted) = scripted_backend_with_writes(
+            vec![
+                Value::Int(41),                          // create: INCR
+                Value::Int(1),                           // seed: EXISTS meta, already active
+                Value::BulkString(stored_bytes.clone()), // stored format_info
+                Value::Nil,                              // publish: proto is absent (baseline)
+                Value::Nil, // publish: session list read, empty (after register)
+            ],
+            vec![Value::Nil], // publish: session register FCALL, refused by the script
+        );
+        SharedMetadataAdminBackend::create_volume(
+            &mut backend,
+            "v",
+            "u-1",
+            encryption.enabled,
+            &identity,
+        )
+        .await
+        .expect("volume id");
+        let format_bytes = serde_json::to_vec(&sample_format(41, "sk-seed-secret")).expect("json");
+        let result = SharedMetadataAdminBackend::seed_initial_metadata_state(
+            &mut backend,
+            41,
+            b"checkpoint",
+            &format_bytes,
+        )
+        .await;
+        (result, scripted)
+    }
+
+    #[tokio::test]
+    async fn seed_resumes_an_active_matching_volume_by_publishing_only() {
+        let (result, scripted) = seed_over_active_volume(&sample_format(41, "sk-stored")).await;
+
+        assert!(
+            result.is_err(),
+            "the refused session FCALL ends the publish"
+        );
+        let keys = VolumeKeys::new(&RedisKeyPrefix::default_v1(), 41).expect("keys");
+        // No initialize_volume: the only write is the publish's session FCALL, and
+        // no command follows it, so no reservation or staging ran.
+        let commands = scripted.commands.lock().unwrap().clone();
+        assert_eq!(
+            commands[..4],
+            [
+                format!(
+                    "INCR {}",
+                    GlobalKeys::new(&RedisKeyPrefix::default_v1()).vol_next_id
+                ),
+                format!("EXISTS {}", keys.meta),
+                format!("GET {}", keys.format_info),
+                format!("HGETALL {}", keys.proto),
+            ]
+        );
+        // The publish path opens its session next; no initialize FCALL may appear.
+        assert!(
+            commands[4].starts_with("FCALL sfs_register_session "),
+            "{commands:?}"
+        );
+        for init_fcall in [
+            "sfs_reserve_volume_identity",
+            "sfs_stage_volume_init",
+            "sfs_activate_volume",
+        ] {
+            assert!(
+                !commands.iter().any(|line| line.contains(init_fcall)),
+                "{commands:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn seed_refuses_an_active_volume_with_a_different_identity_without_writes() {
+        let mut other = sample_format(41, "sk-stored");
+        other.uuid = "u-other".to_owned();
+
+        let (result, scripted) = seed_over_active_volume(&other).await;
+
+        let rendered = result
+            .expect_err("a different active identity must be refused")
+            .to_string();
+        assert!(rendered.contains("different identity"), "{rendered}");
+        assert!(!rendered.contains("sk-stored"), "{rendered}");
+        // Only the create INCR and the seed's EXISTS and GET ran; nothing was written.
+        assert_eq!(scripted.commands.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn delete_volume_unlinks_only_its_own_dynamic_checkpoint_and_proof_keys() {
+        let prefix = RedisKeyPrefix::default_v1();
+        let keys = VolumeKeys::new(&prefix, 1).expect("keys");
+        let format_bytes = serde_json::to_vec(&sample_format(1, "sk-delete-secret")).expect("json");
+        let (mut backend, scripted) = scripted_backend_with_writes(
+            vec![
+                Value::BulkString(format_bytes),
+                bulk("owner-token"),
+                bulk("1"),
+                bulk("1"),
+                // chk:index: generation 3 with two chunks.
+                Value::Array(vec![
+                    bulk("4:1"),
+                    bulk(r#"{"gen":"3","chunks":"2","format":"4","schema":"1"}"#),
+                ]),
+                // chk:staging: generation 4 with one chunk.
+                Value::Array(vec![bulk("4"), bulk(r#"{"chunks":"1"}"#)]),
+                // chk:reap: generation 5, one chunk, next index 0.
+                Value::Array(vec![bulk("5"), bulk("1:0")]),
+                // snap:cat: one snapshot.
+                Value::Array(vec![bulk("snap-a"), bulk("{}")]),
+            ],
+            vec![
+                Value::Array(vec![bulk("ok")]), // release FCALL
+                Value::Int(4),                  // dynamic UNLINK
+                Value::Int(0),                  // static UNLINK
+            ],
+        );
+
+        let deleted = SharedMetadataAdminBackend::delete_volume(&mut backend, 1)
+            .await
+            .expect("delete");
+
+        assert_eq!(deleted, 1);
+        let commands = scripted.commands.lock().unwrap().clone();
+        assert_eq!(commands.len(), 11, "{commands:?}");
+        let dynamic = [
+            keys.checkpoint_blob_key(3, 0),
+            keys.checkpoint_blob_key(3, 1),
+            keys.checkpoint_blob_key(4, 0),
+            keys.checkpoint_blob_key(5, 0),
+            keys.snapshot_proofs_key("snap-a"),
+        ];
+        assert_eq!(commands[9], format!("UNLINK {}", dynamic.join(" ")));
+        assert!(commands[10].starts_with("UNLINK ") && commands[10].contains(&keys.meta));
+        assert!(!commands.iter().any(|line| line.contains("{v:2}")));
+    }
+
+    #[tokio::test]
+    async fn delete_volume_retry_after_a_lost_release_reply_finishes_the_unlink() {
+        let prefix = RedisKeyPrefix::default_v1();
+        let keys = VolumeKeys::new(&prefix, 1).expect("keys");
+        let format_bytes = serde_json::to_vec(&sample_format(1, "sk-delete-secret")).expect("json");
+        // The release ran before the reply was lost: every registry entry is absent.
+        let (mut backend, scripted) = scripted_backend_with_writes(
+            vec![
+                Value::BulkString(format_bytes),
+                Value::Nil,
+                Value::Nil,
+                Value::Nil,
+                Value::Nil,
+                Value::Nil,
+                Value::Array(vec![bulk("5"), bulk("1:0")]),
+                Value::Nil,
+            ],
+            vec![Value::Int(1), Value::Int(0)],
+        );
+
+        SharedMetadataAdminBackend::delete_volume(&mut backend, 1)
+            .await
+            .expect("retry finishes the delete");
+
+        let commands = scripted.commands.lock().unwrap().clone();
+        assert!(
+            !commands.iter().any(|line| line.starts_with("FCALL")),
+            "{commands:?}"
+        );
+        let n = commands.len();
+        assert_eq!(
+            commands[n - 2],
+            format!("UNLINK {}", keys.checkpoint_blob_key(5, 0))
+        );
+        assert!(commands[n - 1].starts_with("UNLINK ") && commands[n - 1].contains(&keys.meta));
     }
 
     #[test]
