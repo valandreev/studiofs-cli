@@ -7,3 +7,5 @@ crates/studiofs-meta/tests/fixtures/baseline-0.2.5/** -text
 crates/studiofs-meta/tests/fixtures/published-v*/** -text
 crates/*/tests/fixtures/**/*.bin binary
 crates/studiofs/tests/fixtures/*.json -text
+# Embedded Lua is checksummed into the Redis layout; CRLF on Windows would change it.
+*.lua text eol=lf
