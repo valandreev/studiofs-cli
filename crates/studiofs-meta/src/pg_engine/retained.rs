@@ -239,7 +239,6 @@ impl PgMetaEngine {
         &self,
         now_unix_secs: u64,
     ) -> MetaResult<RetainedLifecycleSweep> {
-        use crate::shared_metadata::SharedRetainedAuthorityPort;
         use crate::trash::MetaVolumeSettings;
         let settings = self.local.volume_settings()?;
         if settings.trash.existing_entry_days() == 0 {

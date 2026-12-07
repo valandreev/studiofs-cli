@@ -60,12 +60,10 @@ impl PgMetaEngine {
         if let Some(slot) = common_allocator::load_persisted_client_slot(local)? {
             return Ok(slot);
         }
-        let backend = backend.clone();
         let timeout = backend.port_deadline_budget();
+        let backend = backend.ports();
         let slot = Self::run_async_once(async move {
-            use crate::shared_metadata::{
-                RemoteCallContext, SharedAllocatorPort, SharedMetadataError,
-            };
+            use crate::shared_metadata::{RemoteCallContext, SharedMetadataError};
             let ctx = RemoteCallContext::with_timeout(
                 timeout,
                 tokio_util::sync::CancellationToken::new(),

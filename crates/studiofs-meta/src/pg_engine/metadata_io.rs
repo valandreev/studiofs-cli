@@ -701,9 +701,7 @@ impl PgMetaEngine {
         let volume_id = self.volume_id;
         let deadline_budget = self.port_deadline_budget();
         self.run_async(async move {
-            use crate::shared_metadata::{
-                RemoteCallContext, SharedEventLogPort, SharedMetadataError,
-            };
+            use crate::shared_metadata::{RemoteCallContext, SharedMetadataError};
             let ctx = RemoteCallContext::with_timeout(
                 deadline_budget,
                 tokio_util::sync::CancellationToken::new(),

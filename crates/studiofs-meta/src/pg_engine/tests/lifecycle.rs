@@ -1889,8 +1889,7 @@ fn volume_settings_port_deadline_bounds_pool_checkout() {
 fn volume_settings_ports_reject_stale_session_token_without_writing() {
     use crate::shared_metadata::{
         PublicationFenceReason, RemoteCallContext, SharedMetadataError, SharedS3SettingsPatch,
-        SharedS3SettingsUpdateRequest, SharedVolumeBootstrapPort, SharedVolumeSettingsPort,
-        VolumeSettingsCasRequest,
+        SharedS3SettingsUpdateRequest, VolumeSettingsCasRequest,
     };
 
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
@@ -2019,8 +2018,7 @@ fn volume_settings_ports_reject_stale_session_token_without_writing() {
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
 fn volume_settings_port_cas_conflict_releases_row_lock_before_returning() {
     use crate::shared_metadata::{
-        RemoteCallContext, SharedVolumeSettingsPort, VolumeSettingsCasOutcome,
-        VolumeSettingsCasRequest,
+        RemoteCallContext, VolumeSettingsCasOutcome, VolumeSettingsCasRequest,
     };
     use crate::trash::VolumeSettings;
 

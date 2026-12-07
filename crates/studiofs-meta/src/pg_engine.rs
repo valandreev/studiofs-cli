@@ -536,8 +536,8 @@ impl PgMetaEngine {
         self.backend.port_deadline_budget()
     }
 
-    fn shared_adapter(&self) -> Arc<shared_backend::SharedBackendHandle> {
-        Arc::new(self.backend.clone())
+    fn shared_adapter(&self) -> Arc<dyn shared_backend::MountPorts> {
+        self.backend.ports()
     }
 
     pub(super) fn ensure_client_slot_bound_for_publication(&self) -> MetaResult<()> {
@@ -570,9 +570,7 @@ impl PgMetaEngine {
         let volume_id = self.volume_id;
         let deadline_budget = self.port_deadline_budget();
         let shared = self.run_async(async move {
-            use crate::shared_metadata::{
-                RemoteCallContext, SharedMetadataError, SharedVolumeBootstrapPort,
-            };
+            use crate::shared_metadata::{RemoteCallContext, SharedMetadataError};
             let ctx = RemoteCallContext::with_timeout(
                 deadline_budget,
                 tokio_util::sync::CancellationToken::new(),
@@ -1230,6 +1228,7 @@ impl PgMetaEngine {
 
     fn read_remote_mount_policy(&self) -> MetaResult<(i64, u64, MetaResult<()>)> {
         let adapter = self.shared_adapter();
+        let backend = self.backend.clone();
         let backend_kind = self.backend.backend_kind();
         let volume_id = self.volume_id;
         let deadline_budget = self.port_deadline_budget();
@@ -1237,15 +1236,13 @@ impl PgMetaEngine {
         // this flag, so the check also reruns after a reconnect.
         let revalidate_layout = !self.remote_format_validated.load(Ordering::Acquire);
         self.run_async(async move {
-            use crate::shared_metadata::{
-                RemoteCallContext, SharedEventLogPort, SharedMetadataError,
-            };
+            use crate::shared_metadata::{RemoteCallContext, SharedMetadataError};
             let ctx = RemoteCallContext::with_timeout(
                 deadline_budget,
                 tokio_util::sync::CancellationToken::new(),
             );
             if revalidate_layout {
-                adapter.revalidate_remote_layout(&ctx).await?;
+                backend.revalidate_remote_layout(&ctx).await?;
             }
             let head_state = adapter
                 .read_head_state(volume_id, &ctx)
