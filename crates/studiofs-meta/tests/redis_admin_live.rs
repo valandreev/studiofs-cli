@@ -15,6 +15,8 @@
 #![cfg(feature = "redis")]
 #![forbid(unsafe_code)]
 
+use studiofs_meta::engine::MetaFormat;
+use studiofs_meta::redb_engine::RedbMetaEngine;
 use studiofs_meta::redis_engine::metadata_admin::RedisMetadataAdminBackend;
 use studiofs_meta::shared_metadata::admin::SharedMetadataAdminBackend;
 use studiofs_meta::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
@@ -25,7 +27,6 @@ use studiofs_meta::{
 use uuid::Uuid;
 
 const URL_ENV: &str = "STUDIOFS_TEST_REDIS_URL";
-const CHECKPOINT: &[u8] = b"sfs-1048 live head-0 checkpoint";
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -71,8 +72,15 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
         block_size: DEFAULT_BLOCK_SIZE,
     };
     let format_bytes = serde_json::to_vec(&format)?;
+    // A real serving checkpoint, built the way `studiofs init` builds it.
+    let local_dir = studiofs_test_support::workspace_target_tempdir("redis-admin-live-");
+    let local = RedbMetaEngine::open(local_dir.path().join("volume.db"))?;
+    local.set_format_info(&format)?;
+    local.init_root(0, 0)?;
+    let checkpoint = local.export_serving_checkpoint_bytes()?;
+    drop(local);
     admin
-        .seed_initial_metadata_state(volume_id, CHECKPOINT, &format_bytes)
+        .seed_initial_metadata_state(volume_id, &checkpoint, &format_bytes)
         .await?;
 
     let now_ms = i64::try_from(
@@ -103,14 +111,18 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
         .read_discovery_checkpoint(&name)
         .await
         .map_err(|error| format!("discovery failed: {error}"))?;
-    check(head.head_version == 0, "head is not at version 0")?;
+    // The initial settings are their own event, so they advance the head past
+    // the head-0 checkpoint; discovery replays that tail.
+    check(
+        head.head_version == 1,
+        "head is not at version 1 after settings",
+    )?;
     check(
         descriptor.volume_id == volume_id,
         "discovery resolved another volume ID",
     )?;
     check(
-        descriptor.remote_head_version == head.head_version
-            && descriptor.checkpoint_version == head.head_version,
+        descriptor.remote_head_version == head.head_version && descriptor.checkpoint_version == 0,
         "discovered checkpoint does not match the volume head",
     )?;
     check(
@@ -118,7 +130,7 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
         "discovered UUID does not match the created volume",
     )?;
     check(
-        descriptor.checkpoint_bytes == CHECKPOINT,
+        descriptor.checkpoint_bytes == checkpoint,
         "discovered checkpoint bytes differ from the seeded bytes",
     )?;
 

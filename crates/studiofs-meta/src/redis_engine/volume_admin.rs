@@ -162,7 +162,7 @@ impl RedisVolumeAdminBackend {
                 VolumeSettingsCasEvaluation::RevisionConflict { .. } => return Ok(None),
                 VolumeSettingsCasEvaluation::Ready { settings, .. } => settings,
             };
-        let session = self.open_session(volume_id, protocol.epoch, &ctx).await?;
+        let session = self.open_session(volume_id, &ctx).await?;
         let outcome = self
             .adapter
             .compare_and_set_volume_settings(
@@ -202,14 +202,7 @@ impl RedisVolumeAdminBackend {
                 "shared format identity mismatch".to_owned(),
             ));
         }
-        let keys = self
-            .adapter
-            .volume_keys(volume_id)
-            .map_err(SharedMetadataError::into_meta_error)?;
-        let protocol = read_volume_protocol(self.adapter.transport(), &keys, OP_ADMIN_UPDATE, &ctx)
-            .await
-            .map_err(SharedMetadataError::into_meta_error)?;
-        let session = self.open_session(volume_id, protocol.epoch, &ctx).await?;
+        let session = self.open_session(volume_id, &ctx).await?;
         let outcome = self
             .adapter
             .update_shared_s3_settings(
@@ -232,9 +225,19 @@ impl RedisVolumeAdminBackend {
     pub(super) async fn open_session(
         &self,
         volume_id: i64,
-        policy_epoch: u64,
         ctx: &RemoteCallContext,
     ) -> MetaResult<AdminSession> {
+        // Sessions register at the server's `meta.publication_epoch`; a volume
+        // with no adopted `proto` policy is at 0, not the baseline policy epoch.
+        let keys = self.adapter.volume_keys(volume_id)?;
+        let mut epoch_cmd = redis::cmd("HGET");
+        epoch_cmd.arg(&keys.meta).arg("publication_epoch");
+        let policy_epoch: Option<u64> =
+            query_typed(self.adapter.transport(), &epoch_cmd, OP_ADMIN_UPDATE, ctx)
+                .await
+                .map_err(SharedMetadataError::into_meta_error)?;
+        let policy_epoch = policy_epoch
+            .ok_or_else(|| MetaError::Storage("Redis volume metadata is missing".to_owned()))?;
         let session_id = Uuid::new_v4();
         let owner = format!("volume-admin:{}", std::process::id());
         let request = SessionRegistrationRequest {

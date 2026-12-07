@@ -60,7 +60,6 @@ use super::lua_library::{decode_release_volume_identity_reply, release_volume_id
 use super::replay::{read_event_page, read_head_state};
 use super::settings::{
     HashFields, bytes_of, execute_durable, execute_fcall, integrity, query, read_hash,
-    read_volume_protocol,
 };
 use super::shared_adapter::RedisEventLogAdapter;
 use super::transport::{RedisCommandTransport, query_typed};
@@ -650,9 +649,8 @@ async fn publish_head_zero_checkpoint(
     checkpoint: &[u8],
     ctx: &RemoteCallContext,
 ) -> MetaResult<()> {
-    let protocol = read_volume_protocol(adapter.transport(), keys, OP_SEED, ctx).await?;
     let backend = RedisVolumeAdminBackend::over(Arc::clone(adapter));
-    let session = backend.open_session(volume_id, protocol.epoch, ctx).await?;
+    let session = backend.open_session(volume_id, ctx).await?;
     let published = publish_under_session(
         adapter,
         keys,
@@ -1252,7 +1250,7 @@ mod tests {
                 Value::Int(41),                          // create: INCR
                 Value::Int(1),                           // seed: EXISTS meta, already active
                 Value::BulkString(stored_bytes.clone()), // stored format_info
-                Value::Nil,                              // publish: proto is absent (baseline)
+                Value::BulkString(b"0".to_vec()),        // publish: meta publication_epoch
                 Value::Nil, // publish: session list read, empty (after register)
             ],
             vec![Value::Nil], // publish: session register FCALL, refused by the script
@@ -1298,7 +1296,7 @@ mod tests {
                 ),
                 format!("EXISTS {}", keys.meta),
                 format!("GET {}", keys.format_info),
-                format!("HGETALL {}", keys.proto),
+                format!("HGET {} publication_epoch", keys.meta),
             ]
         );
         // The publish path opens its session next; no initialize FCALL may appear.
