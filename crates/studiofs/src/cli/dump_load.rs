@@ -331,6 +331,10 @@ fn load_remote_dump(
     Ok(dump)
 }
 
+/// Dump and load only speak PostgreSQL; Redis volumes and URLs are refused (SFS-1165).
+const REDIS_DUMP_LOAD_UNSUPPORTED: &str =
+    "dump/load does not support redis-backed metadata yet, see SFS-1165";
+
 pub fn dump(name: &str, meta_dir: &Path, output: &Path) -> DumpLoadResult<()> {
     let db_path = meta_dir.join(format!("{name}.db"));
     if !db_path.exists() {
@@ -338,6 +342,14 @@ pub fn dump(name: &str, meta_dir: &Path, output: &Path) -> DumpLoadResult<()> {
             "local metadata DB not found: {}",
             db_path.display()
         )));
+    }
+    // Checked before opening the engine, which would otherwise refuse with a generic error.
+    if let Ok(info) = RedbMetaEngine::read_format_info_readonly(&db_path)
+        && info.metadata.backend == studiofs_meta::MetadataBackend::RedisCompatible
+    {
+        return Err(DumpLoadError::Message(
+            REDIS_DUMP_LOAD_UNSUPPORTED.to_string(),
+        ));
     }
 
     // Ensure local pending mutations are flushed to PG before dumping from PG.
@@ -632,6 +644,11 @@ fn validate_dump(dump: &MetadataDump) -> DumpLoadResult<()> {
 }
 
 pub fn load(input: &Path, postgres_address: &str) -> DumpLoadResult<()> {
+    if studiofs_meta::schema::is_redis_meta_url(postgres_address) {
+        return Err(DumpLoadError::Message(
+            REDIS_DUMP_LOAD_UNSUPPORTED.to_string(),
+        ));
+    }
     let bytes = std::fs::read(input).map_err(|e| {
         DumpLoadError::Message(format!("failed to read dump {}: {e}", input.display()))
     })?;
@@ -2016,5 +2033,47 @@ mod tests {
         let next = next.expect("CAS from the loaded revision is not stale");
         assert_eq!(next.revision, disabled.revision + 1);
         assert_eq!(next.trash.days(), 3);
+    }
+
+    #[test]
+    fn dump_and_load_refuse_redis_metadata_before_io() {
+        use studiofs_meta::MetaFormat as _;
+
+        let load_error = load(
+            Path::new("does-not-exist.json"),
+            "rediss://app:hunter2@127.0.0.1:6380/0",
+        )
+        .expect_err("load must refuse a redis:// address before reading the dump");
+        let message = load_error.to_string();
+        assert!(message.contains("SFS-1165"), "{message}");
+        assert!(!message.contains("hunter2"), "{message}");
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let meta = RedbMetaEngine::open(dir.path().join("redis-vol.db")).expect("open redb");
+        meta.init_root(0, 0).expect("init root inode");
+        let format_info = studiofs_meta::FormatInfo {
+            format_version: studiofs_meta::CURRENT_FORMAT_VERSION,
+            name: "redis-vol".to_string(),
+            uuid: "redis-vol-uuid".to_string(),
+            endpoint: "http://127.0.0.1:1".to_string(),
+            bucket: "unused".to_string(),
+            access_key: "unused".to_string(),
+            secret_key: "unused".to_string(),
+            region: "us-east-1".to_string(),
+            data_prefix: "redis-vol/objects/".to_string(),
+            metadata: studiofs_meta::schema::shared_metadata_config("rediss://127.0.0.1:1/0", 1),
+            encryption: studiofs_meta::EncryptionConfig::new(
+                [0xA5; studiofs_meta::ENCRYPTION_KEY_LENGTH],
+            ),
+            block_size: studiofs_meta::DEFAULT_BLOCK_SIZE,
+        };
+        meta.set_format_info(&format_info).expect("set format info");
+        drop(meta);
+
+        let dump_error = dump("redis-vol", dir.path(), &dir.path().join("out.json"))
+            .expect_err("dump must refuse a redis-backed volume");
+        let message = dump_error.to_string();
+        assert!(message.contains("SFS-1165"), "{message}");
+        assert!(!dir.path().join("out.json").exists());
     }
 }

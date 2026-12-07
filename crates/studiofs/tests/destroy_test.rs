@@ -460,6 +460,52 @@ fn destroy_local_only_succeeds_without_remote_services() {
 }
 
 #[test]
+fn destroy_local_only_succeeds_for_redis_volume_without_remote_services() {
+    let home = studiofs_test_support::workspace_target_tempdir("home-");
+    let name = random_name("destroy-local-redis");
+    let meta_dir = home_meta_dir(home.path(), &name);
+    std::fs::create_dir_all(&meta_dir).expect("create metadata dir");
+    let db_path = meta_dir.join(format!("{name}.db"));
+    let meta = RedbMetaEngine::open(&db_path).expect("open redb");
+    meta.init_root(0, 0).expect("init root inode");
+    // Port 1 refuses connections: any Redis contact would fail the command.
+    let format_info = FormatInfo {
+        format_version: CURRENT_FORMAT_VERSION,
+        name: name.clone(),
+        uuid: Uuid::new_v4().to_string(),
+        endpoint: "http://127.0.0.1:1".to_string(),
+        bucket: "unreachable".to_string(),
+        access_key: "unused".to_string(),
+        secret_key: "unused".to_string(),
+        region: "us-east-1".to_string(),
+        data_prefix: format!("{name}/objects/"),
+        metadata: studiofs_meta::schema::shared_metadata_config("rediss://127.0.0.1:1/0", 1),
+        encryption: studiofs_meta::EncryptionConfig::new(
+            [0xA5; studiofs_meta::ENCRYPTION_KEY_LENGTH],
+        ),
+        block_size: DEFAULT_BLOCK_SIZE,
+    };
+    meta.set_format_info(&format_info).expect("set format info");
+    drop(meta);
+
+    let output = run_destroy_cmd(home.path(), &name, true, &name);
+    let text = output_text(&output);
+
+    assert!(
+        output.status.success(),
+        "--local destroy of a Redis volume must not contact Redis or S3, got: {text}"
+    );
+    assert!(
+        !text.contains("rediss://"),
+        "destroy output must not echo the Redis URL: {text}"
+    );
+    assert!(
+        !meta_dir.exists(),
+        "--local destroy should remove local metadata"
+    );
+}
+
+#[test]
 fn destroy_local_only_refuses_active_local_metadata() {
     let home = studiofs_test_support::workspace_target_tempdir("home-");
     let name = random_name("destroy-local-active");
