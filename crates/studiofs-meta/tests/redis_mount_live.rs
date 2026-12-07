@@ -47,29 +47,7 @@ fn redis_mount_two_clients_read_write_sync_and_local_first_invariants() {
     let volume_name = format!("redis-mount-{}", &suffix[..8]);
     let volume_id = 1_i64;
 
-    let mut format = FormatInfo::new(
-        volume_name.clone(),
-        Uuid::new_v4().to_string(),
-        FormatInfoDataStore {
-            bucket: "studiofs-test".to_owned(),
-            endpoint: "http://127.0.0.1:9000".to_owned(),
-            region: "us-east-1".to_owned(),
-            access_key: "test-ak".to_owned(),
-            secret_key: "test-sk".to_owned(),
-        },
-        4,
-    )
-    .expect("format info");
-    format.metadata = MetadataConfig {
-        backend: MetadataBackend::RedisCompatible,
-        postgres: None,
-        redis: Some(RedisConfig {
-            url: redis_url.clone(),
-            volume_id,
-            key_prefix: key_prefix.clone(),
-        }),
-        remote: None,
-    };
+    let format = redis_format(&volume_name, &redis_url, &key_prefix, volume_id);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -108,17 +86,9 @@ fn redis_mount_two_clients_read_write_sync_and_local_first_invariants() {
     let db_a = dir_a.path().join("meta.redb");
     let db_b = dir_b.path().join("meta.redb");
 
-    // Seed local redb format info and root inode for client A and client B (simulating init + discover).
-    {
-        use studiofs_meta::engine::MetaInodes;
-        let root_attr = studiofs_meta::types::InodeAttr::new_dir(ROOT_INO, ROOT_INO, 0, 0, 0o755);
-        let redb_a = RedbMetaEngine::open(&db_a).expect("open redb a");
-        redb_a.set_format_info(&format).expect("set format a");
-        redb_a.set_attr(&root_attr).expect("seed root a");
-        let redb_b = RedbMetaEngine::open(&db_b).expect("open redb b");
-        redb_b.set_format_info(&format).expect("set format b");
-        redb_b.set_attr(&root_attr).expect("seed root b");
-    }
+    // Seed local redb format info and root inode (simulating init + discover).
+    seed_local(&db_a, &format);
+    seed_local(&db_b, &format);
 
     let open_opts = MetaOpenOptions {
         background_poll: false,
@@ -201,5 +171,156 @@ fn redis_mount_two_clients_read_write_sync_and_local_first_invariants() {
     client_b.prepare_for_close().expect("close client B");
 
     // Cleanup Redis keys for this isolated test prefix.
+    let _ = rt.block_on(unlink_volume_keys(&pool, &keys, &ctx));
+}
+
+fn redis_format(
+    volume_name: &str,
+    redis_url: &str,
+    key_prefix: &str,
+    volume_id: i64,
+) -> FormatInfo {
+    let mut format = FormatInfo::new(
+        volume_name.to_owned(),
+        Uuid::new_v4().to_string(),
+        FormatInfoDataStore {
+            bucket: "studiofs-test".to_owned(),
+            endpoint: "http://127.0.0.1:9000".to_owned(),
+            region: "us-east-1".to_owned(),
+            access_key: "test-ak".to_owned(),
+            secret_key: "test-sk".to_owned(),
+        },
+        4,
+    )
+    .expect("format info");
+    format.metadata = MetadataConfig {
+        backend: MetadataBackend::RedisCompatible,
+        postgres: None,
+        redis: Some(RedisConfig {
+            url: redis_url.to_owned(),
+            volume_id,
+            key_prefix: key_prefix.to_owned(),
+        }),
+        remote: None,
+    };
+    format
+}
+
+fn seed_local(db: &std::path::Path, format: &FormatInfo) {
+    use studiofs_meta::engine::MetaInodes;
+    let root_attr = studiofs_meta::types::InodeAttr::new_dir(ROOT_INO, ROOT_INO, 0, 0, 0o755);
+    let redb = RedbMetaEngine::open(db).expect("open redb");
+    redb.set_format_info(format).expect("set format");
+    redb.set_attr(&root_attr).expect("seed root");
+}
+
+fn deferred_open_options() -> MetaOpenOptions {
+    MetaOpenOptions {
+        background_poll: false,
+        fresh_client: false,
+        defer_remote_startup_probes: true,
+        ..MetaOpenOptions::default()
+    }
+}
+
+/// A persisted Redis volume opens local-first while the server is down: the
+/// deferred startup must not touch the network (port 1 refuses connections).
+#[test]
+fn redis_volume_opens_offline_with_deferred_probes() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("meta.redb");
+    let format = redis_format("redis-offline", "redis://127.0.0.1:1", "sfs-offline", 1);
+    seed_local(&db, &format);
+
+    let engine = open_meta_engine_with_options(&db, deferred_open_options())
+        .expect("deferred open must not need Redis");
+    assert_eq!(engine.get_attr(ROOT_INO).expect("local root").ino, ROOT_INO);
+    engine.prepare_for_close().expect("close offline engine");
+}
+
+/// After a deferred open, the first remote read/publish re-checks the Redis
+/// layout and library and refuses a mismatch; once the layout matches again,
+/// the next attempt revalidates and proceeds.
+#[test]
+#[ignore = "requires live Redis OSS >= 8.0.3 or Valkey >= 8.1.3 via STUDIOFS_TEST_REDIS_URL"]
+fn redis_deferred_open_revalidates_layout_before_remote_use() {
+    let redis_url = test_redis_url();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let key_prefix = format!("sfs-l1168-{}", &suffix[..8]);
+    let volume_id = 1_i64;
+    let format = redis_format(
+        &format!("redis-layout-{}", &suffix[..8]),
+        &redis_url,
+        &key_prefix,
+        volume_id,
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    let endpoint = RedisEndpoint::parse(&redis_url).expect("parse redis url");
+    let pool = rt
+        .block_on(RedisPool::connect(
+            endpoint,
+            RedisPoolConfig::default(),
+            &CancellationToken::new(),
+        ))
+        .expect("connect redis pool");
+    let prefix = RedisKeyPrefix::new(&key_prefix).expect("valid prefix");
+    let globals = GlobalKeys::new(&prefix);
+    let ctx = RemoteCallContext::with_timeout(Duration::from_secs(30), CancellationToken::new());
+    rt.block_on(install_layout_and_library(&pool, &globals, &ctx))
+        .expect("install layout and library");
+    let identity = validate_volume_crypto_provisioning(format.block_size, &format.encryption)
+        .expect("crypto provisioning");
+    let keys = rt
+        .block_on(initialize_volume(
+            &pool,
+            &prefix,
+            volume_id,
+            &format,
+            &VolumeSettings::default(),
+            &identity,
+            &ctx,
+        ))
+        .expect("initialize redis volume");
+
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("meta.redb");
+    seed_local(&db, &format);
+    let engine =
+        open_meta_engine_with_options(&db, deferred_open_options()).expect("deferred open");
+
+    // An unknown component makes this prefix's layout registry incompatible.
+    let mut tamper = redis::cmd("HSET");
+    tamper
+        .arg(&globals.layout)
+        .arg("sfs-1168-foreign-component")
+        .arg("1");
+    rt.block_on(pool.query::<i64>(&tamper, &CancellationToken::new()))
+        .expect("tamper layout");
+    let error = engine
+        .sync_metadata()
+        .expect_err("sync must refuse a mismatched Redis layout");
+    assert!(
+        error.to_string().contains("layout"),
+        "unexpected sync error: {error}"
+    );
+    engine
+        .flush_metadata()
+        .expect_err("publication must refuse a mismatched Redis layout");
+
+    let mut restore = redis::cmd("HDEL");
+    restore
+        .arg(&globals.layout)
+        .arg("sfs-1168-foreign-component");
+    rt.block_on(pool.query::<i64>(&restore, &CancellationToken::new()))
+        .expect("restore layout");
+    engine
+        .sync_metadata()
+        .expect("sync revalidates and proceeds once the layout matches");
+
+    engine.prepare_for_close().expect("close engine");
     let _ = rt.block_on(unlink_volume_keys(&pool, &keys, &ctx));
 }

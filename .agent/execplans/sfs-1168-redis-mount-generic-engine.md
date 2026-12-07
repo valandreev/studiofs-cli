@@ -56,6 +56,10 @@ A human or test runner can verify the result by initializing a fresh Redis-backe
 - Decision: Wire `MetaEngine::snapshot_*_store` on Redis-backed `PgMetaEngine` to return `Arc::new(RedisSnapshotBackend::new(adapter, volume_id))`.
   Rationale: `RedisSnapshotBackend` already implements all five snapshot port traits, enabling `smount` on Redis with minimal code (~15 lines) and no duplicated snapshot logic.
   Date/Author: 2026-12-07 / Antigravity
+- Decision (PR #1134 review, two P1s): open the Redis adapter lazily (`RedisPool::lazy`, `binding::volume_adapter_lazy`), and re-check the Redis layout and Lua library in `read_remote_mount_policy` whenever `remote_format_validated` is false.
+  Rationale: a persisted volume with deferred probes must open while Redis is down; the eager admitted connect failed the open before local-first fallback. Deferred startup skipped `validate_layout_and_library`, so remote replay and publication could run against a mismatched layout or library. Every remote failure clears `remote_format_validated`, so the check also reruns after a reconnect. PostgreSQL keeps its startup-only schema check (no-op branch).
+  Evidence: `redis_volume_opens_offline_with_deferred_probes` (no network) and the live `redis_deferred_open_revalidates_layout_before_remote_use` both fail without the fix and pass with it; `redis-multi-client-smoke` passed on a rebuilt binary (run `sfs-1168-p1-fix-redis-2`).
+  Date/Author: 2026-12-07 / Claude
 
 ## Outcomes & Retrospective
 

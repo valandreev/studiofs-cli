@@ -42,6 +42,21 @@ pub async fn connect_volume_adapter(config: &RedisConfig) -> MetaResult<Arc<Redi
     connect_redis_adapter(&config.url, &config.key_prefix).await
 }
 
+/// Builds the volume's adapter without contacting the server, so a local-first
+/// mount opens while Redis is down. The first command connects and proves
+/// admission; callers validate layout and library before remote use.
+pub fn volume_adapter_lazy(config: &RedisConfig) -> MetaResult<Arc<RedisEventLogAdapter>> {
+    let prefix = RedisKeyPrefix::new(&config.key_prefix)?;
+    let endpoint =
+        RedisEndpoint::parse(&config.url).map_err(|error| MetaError::Storage(error.to_string()))?;
+    let pool = RedisPool::lazy(endpoint, RedisPoolConfig::default())
+        .map_err(|error| MetaError::Storage(error.to_string()))?;
+    Ok(Arc::new(RedisEventLogAdapter::from_pool(
+        Arc::new(pool),
+        prefix,
+    )))
+}
+
 /// Returns the volume's Redis binding, failing closed when it is missing.
 pub fn volume_binding(format_info: &crate::schema::FormatInfo) -> MetaResult<&RedisConfig> {
     format_info

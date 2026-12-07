@@ -103,8 +103,17 @@ impl RedisPool {
         config: RedisPoolConfig,
         cancel: &CancellationToken,
     ) -> RedisTransportResult<Self> {
+        let pool = Self::lazy(endpoint, config)?;
+        let conn = pool.open_admitted(cancel).await?;
+        lock(&pool.idle).push(conn);
+        Ok(pool)
+    }
+
+    /// Builds the pool without contacting the server. The first command
+    /// connects and proves admission; until then admission is `ReadOnly`.
+    pub fn lazy(endpoint: RedisEndpoint, config: RedisPoolConfig) -> RedisTransportResult<Self> {
         let tls = build_tls(&endpoint)?;
-        let pool = Self {
+        Ok(Self {
             permits: Arc::new(Semaphore::new(config.max_connections.max(1))),
             idle: Mutex::new(Vec::new()),
             // Replaced by the first admission proof inside `open_admitted`.
@@ -114,10 +123,7 @@ impl RedisPool {
             endpoint,
             config,
             tls,
-        };
-        let conn = pool.open_admitted(cancel).await?;
-        lock(&pool.idle).push(conn);
-        Ok(pool)
+        })
     }
 
     /// Latest admission decision (refreshed on every new connection and [`Self::reprove_admission`]).

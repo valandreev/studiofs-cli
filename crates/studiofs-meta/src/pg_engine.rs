@@ -1231,6 +1231,9 @@ impl PgMetaEngine {
         let backend_kind = self.backend.backend_kind();
         let volume_id = self.volume_id;
         let deadline_budget = self.port_deadline_budget();
+        // Deferred startup skipped the layout check, and a remote failure clears
+        // this flag, so the check also reruns after a reconnect.
+        let revalidate_layout = !self.remote_format_validated.load(Ordering::Acquire);
         self.run_async(async move {
             use crate::shared_metadata::{
                 RemoteCallContext, SharedEventLogPort, SharedMetadataError,
@@ -1239,6 +1242,9 @@ impl PgMetaEngine {
                 deadline_budget,
                 tokio_util::sync::CancellationToken::new(),
             );
+            if revalidate_layout {
+                adapter.revalidate_remote_layout(&ctx).await?;
+            }
             let head_state = adapter
                 .read_head_state(volume_id, &ctx)
                 .await
@@ -1460,7 +1466,7 @@ impl PgMetaEngine {
             #[cfg(feature = "redis")]
             MetadataBackend::RedisCompatible => {
                 let redis = crate::redis_engine::binding::volume_binding(&info)?;
-                let adapter = crate::redis_engine::binding::connect_volume_adapter_blocking(redis)?;
+                let adapter = crate::redis_engine::binding::volume_adapter_lazy(redis)?;
                 (
                     shared_backend::SharedBackendHandle::redis(adapter, command_timeout),
                     redis.volume_id,

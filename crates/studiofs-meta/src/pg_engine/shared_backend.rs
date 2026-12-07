@@ -214,6 +214,20 @@ impl SharedBackendHandle {
         }
     }
 
+    /// Fail-closed check that the Redis layout and Lua library match this
+    /// binary, run whenever remote format validation is (re)established.
+    /// PostgreSQL keeps its existing startup-only schema check.
+    pub(super) async fn revalidate_remote_layout(&self, ctx: &RemoteCallContext) -> MetaResult<()> {
+        match self {
+            Self::Postgres { .. } => Ok(()),
+            #[cfg(feature = "redis")]
+            Self::Redis { adapter, .. } => adapter
+                .validate_layout_and_library(ctx)
+                .await
+                .map_err(SharedMetadataError::into_meta_error),
+        }
+    }
+
     /// Reads the authoritative remote volume UUID even before a checkpoint has
     /// populated shared `format_info`.
     pub(super) async fn fetch_remote_uuid(&self, volume_id: i64) -> MetaResult<String> {
