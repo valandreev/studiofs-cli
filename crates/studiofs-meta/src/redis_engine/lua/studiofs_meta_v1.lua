@@ -1589,8 +1589,10 @@ end
 -- Fenced 2-phase volume initialization (3 {v:<id>} KEYS: meta, format_info, settings)
 --
 -- Staging writes `format_info` and `settings` with a unique `init_token`.
--- Activation (`sfs_activate_volume`) requires `settings.init_token == init_token`
--- and `meta` absent, then atomically clears `init_token` and writes `meta=active`.
+-- Activation (`sfs_activate_volume`, 4 KEYS incl. `crypto:keys`) requires
+-- `settings.init_token == init_token` and `meta` absent, then atomically clears
+-- `init_token`, stores the active key record (refusing a different existing one),
+-- and writes `meta=active`.
 -- Abort (`sfs_abort_volume_init`) atomically either observes `meta=active`
 -- (returning `{"active"}` with 0 writes) or deletes `format_info` & `settings`
 -- (destroying `init_token` so any delayed in-flight `sfs_activate_volume`
@@ -1632,7 +1634,7 @@ local function stage_volume_init_validate(keys, args)
 end
 
 local function activate_volume_validate(keys, args)
-  need_keys(keys, 3)
+  need_keys(keys, 4)
   local c = cursor(args)
   local init_token = take(c)
   local vol_id = need_uint(take(c), 'volume_id')
@@ -1641,13 +1643,21 @@ local function activate_volume_validate(keys, args)
   local format_version = need_uint(take(c), 'metadata_format_version')
   local write_req = need_uint(take(c), 'write_requirement')
   local created_at_ms = need_uint(take(c), 'created_at_ms')
+  local encryption_enabled = need_uint(take(c), 'encryption_enabled')
+  local encryption_format = need_uint(take(c), 'encryption_format_version')
+  local active_key_id = need_uint(take(c), 'active_crypto_key_id')
+  local crypto_json = take(c)
   finish(c)
   if init_token == '' or vol_id < 1 or name == '' or uuid == '' then
     bad('activate volume arguments')
   end
+  if encryption_enabled > 1 or decode_doc(crypto_json) == nil then
+    bad('activate crypto arguments')
+  end
   expect_type('meta', keys[1], 'hash')
   expect_type('format_info', keys[2], 'string')
   expect_type('settings', keys[3], 'hash')
+  expect_type('crypto:keys', keys[4], 'hash')
   if redis.call('EXISTS', keys[1]) == 1 then
     throw('VOLUME_ALREADY_EXISTS', 'meta')
   end
@@ -1658,9 +1668,18 @@ local function activate_volume_validate(keys, args)
   if staged_token ~= init_token then
     throw('VOLUME_INIT_ABORTED')
   end
+  -- Key material is written once: an identical record is a no-op, a different one refuses.
+  local key_field = num(active_key_id)
+  local existing_key = redis.call('HGET', keys[4], key_field)
+  if existing_key ~= false and existing_key ~= crypto_json then
+    throw('VOLUME_CRYPTO_KEY_CONFLICT', key_field)
+  end
   local id_str = num(vol_id)
   return nil, function()
     redis.call('HDEL', keys[3], 'init_token')
+    if existing_key == false then
+      redis.call('HSET', keys[4], key_field, crypto_json)
+    end
     redis.call(
       'HSET', keys[1],
       'volume_id', id_str,
@@ -1679,7 +1698,10 @@ local function activate_volume_validate(keys, args)
       'event_log_prune_floor', '0',
       'event_log_pruned_rows', '0',
       'total_event_payload_bytes', '0',
-      'created_at_ms', num(created_at_ms)
+      'created_at_ms', num(created_at_ms),
+      'encryption_enabled', num(encryption_enabled),
+      'encryption_format_version', num(encryption_format),
+      'active_crypto_key_id', key_field
     )
     return { 'ok' }
   end

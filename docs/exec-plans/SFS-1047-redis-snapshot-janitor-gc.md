@@ -37,7 +37,7 @@ WU7 — Integration, documentation and reviews. Merge WUs, update the protocol d
 ## Progress
 
 - [x] (2026-12-07) Read SFS-1047 and its 2026-12-04 addendum; mapped port traits, PG implementations and Redis gaps with four read-only scouts.
-- [ ] WU1 crypto key records.
+- [x] (2026-12-07T09:38Z) WU1 crypto key records. `sfs_activate_volume` (now 4 KEYS) commits `crypto:keys` and `meta.encryption_enabled` / `encryption_format_version` / `active_crypto_key_id` atomically with `meta`; `read_active_crypto_key` verifies the active record. Evidence: `cargo test -p studiofs-meta --features redis --lib redis_engine` 280 passed, 1 failed (pre-existing CRLF checkout issue, see Surprises); `cargo clippy ... -D warnings` clean; `cargo test ... --test redis_event_log_live -- --ignored crypto --nocapture` 1 passed against a disposable Docker Redis.
 - [ ] WU2 retained lifecycle and pruners.
 - [ ] WU3 publication reachability and upload ledger.
 - [ ] WU4 Redis `JanitorRemoteBackend`.
@@ -51,6 +51,10 @@ WU7 — Integration, documentation and reviews. Merge WUs, update the protocol d
   Evidence: `crates/studiofs-meta/src/schema.rs` `enum MetadataBackend`; `lib.rs` `open_janitor_remote_backend` and `open_remote_snapshot_backend` have no Redis arm.
 - Observation: `sfs_publish_event_batch` co-commits ACL rules and trash authority but no reachability; the snapshot and GC keys in `keyspace.rs` are declared without writers.
   Evidence: `grep -n "reach" redis_engine/publish.rs` returns nothing.
+- Observation (WU1): the plan file was absent from this worktree's branch and lived only on `feature/sfs-1047-port-snapshot-v2-encryption-janitor-and-gc`; its commit was cherry-picked onto the WU1 branch so the Progress line could be updated.
+- Observation (WU1): `base64` 0.22 was in `Cargo.lock` only transitively; it is now an optional direct dependency gated by the `redis` feature (no new crate version).
+- Observation (WU1): `block_size` is validated but not persisted to Redis `meta`, because the protocol doc §3.2 A field list does not include it. PG `volumes.block_size` is the only persisted copy.
+- Observation (WU1): `prune_script_raises_the_floor_before_deleting_records` (file_locks tests) fails on this machine. The test searches the Lua source for `"\nend\n"`, but the working tree is CRLF (index is LF, `core.autocrlf` on Windows), so the search cannot match. This predates WU1 and the function body is not changed by WU1.
 - Observation (to verify in WU1): `FormatInfo.encryption` (`EncryptionConfig`) derives `Serialize` without a skip, so `format_info` JSON stored by both backends contains `volume_master_key`. Both backends treat `format_info` as secret-bearing (protocol doc §3.2 A); this plan does not change that contract.
 
 ## Decision Log

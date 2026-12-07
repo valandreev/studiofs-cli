@@ -641,13 +641,25 @@ impl VolumeKeys {
         format!("{base}chk:blob:{generation}:{index}")
     }
 
-    /// `KEYS` for fenced 2-phase volume initialization (`stage`, `activate`, `abort`).
+    /// `KEYS` for fenced 2-phase volume initialization (`stage`, `abort`).
     #[must_use]
     pub fn volume_init_keys(&self) -> [&str; 3] {
         [
             self.meta.as_str(),
             self.format_info.as_str(),
             self.settings.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_activate_volume`: the init keys plus `crypto:keys`, so the
+    /// active key record commits with `meta` in one script.
+    #[must_use]
+    pub fn volume_activate_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.format_info.as_str(),
+            self.settings.as_str(),
+            self.crypto_keys.as_str(),
         ]
     }
 

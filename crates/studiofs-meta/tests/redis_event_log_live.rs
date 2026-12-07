@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use futures::FutureExt;
 use redis::Value;
 use sha2::{Digest, Sha256};
@@ -64,6 +65,7 @@ use studiofs_meta::redis_engine::maintenance_probe::{
 };
 use studiofs_meta::redis_engine::publish::publication_request_fingerprint;
 use studiofs_meta::redis_engine::reconcile::UnknownOutcomeResolution;
+use studiofs_meta::redis_engine::settings::read_active_crypto_key;
 use studiofs_meta::redis_engine::transport::{RedisCommandTransport, RedisTransportFuture};
 use studiofs_meta::redis_engine::wire_bytes::{
     BatchIndexEntry, MAX_CLIENT_ID_BYTES, MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES,
@@ -74,13 +76,16 @@ use studiofs_meta::redis_transport::{
     DurableWriteOutcome, RedisEndpoint, RedisPool, RedisPoolConfig, RedisTransportError,
 };
 use studiofs_meta::schema::{
-    ChunkId, FileLockLease, FileLockLeaseAcquireOutcome, FileLockLeaseReleaseOutcome,
-    FileLockLeaseRenewOutcome, FormatInfo, FormatInfoDataStore, HardLockKind, PayloadRef,
-    PayloadRefState, SliceId, SliceOrder, SliceRange, SliceRecord,
+    ChunkId, EncryptionConfig, FileLockLease, FileLockLeaseAcquireOutcome,
+    FileLockLeaseReleaseOutcome, FileLockLeaseRenewOutcome, FormatInfo, FormatInfoDataStore,
+    HardLockKind, PayloadRef, PayloadRefState, SliceId, SliceOrder, SliceRange, SliceRecord,
 };
 use studiofs_meta::shared_metadata::error::{
     MaintenanceFenceReason, PublicationFenceReason, RedactedBackendMessage,
     RetainedAuthorityRejection, SharedMetadataError,
+};
+use studiofs_meta::shared_metadata::lifecycle::crypto::{
+    VolumeCryptoKeyRecord, validate_volume_crypto_provisioning,
 };
 use studiofs_meta::shared_metadata::ports::{
     SharedAllocatorPort, SharedChangeNotificationPort, SharedChangeSubscription,
@@ -306,6 +311,11 @@ fn ctx() -> RemoteCallContext {
     RemoteCallContext::with_timeout(Duration::from_secs(60), CancellationToken::new())
 }
 
+/// Encrypted volume key material for provisioning; the key bytes are test-only.
+fn encryption_fixture() -> EncryptionConfig {
+    EncryptionConfig::new([0xAB; 32])
+}
+
 /// One unique volume with its own prefix, pool, layout, and library.
 struct LiveVolume {
     pool: Arc<RedisPool>,
@@ -383,6 +393,8 @@ impl LiveVolume {
             VOLUME_ID,
             &format_info,
             settings,
+            false,
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -742,6 +754,126 @@ fn parse_stream(value: Value) -> Vec<StreamEntry> {
 // ---------------------------------------------------------------------------
 // Test 1: layout validation
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn crypto_key_record_persists_with_encrypted_init_and_refuses_conflicts() {
+    let Some(server) = DisposableRedisServer::start(
+        "crypto_key_record_persists_with_encrypted_init_and_refuses_conflicts",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let pool = vol.pool.as_ref();
+        install_layout_and_library(pool, &vol.global, &ctx())
+            .await
+            .expect("layout and library install");
+        let encryption = encryption_fixture();
+        let identity = validate_volume_crypto_provisioning(4096, &encryption).expect("identity");
+        let format_info = FormatInfo::new(
+            "t1047-crypto".to_owned(),
+            vol.uuid.clone(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".to_owned(),
+                bucket: "t1047-bucket".to_owned(),
+                access_key: "t1047-access".to_owned(),
+                secret_key: format!("t1047-secret-{}", Uuid::new_v4().simple()),
+                region: "us-east-1".to_owned(),
+            },
+            4,
+        )
+        .expect("format info is valid");
+        let settings = VolumeSettings::default();
+
+        // A different key under id 1 with no `meta` must refuse without any write.
+        let other_material = base64::engine::general_purpose::STANDARD.encode([0x11; 32]);
+        let conflicting = format!(
+            r#"{{"algorithm":"xchacha20poly1305-v1","key_material_b64":"{other_material}","state":"active"}}"#
+        );
+        hset(pool, &vol.keys.crypto_keys, &[("1", conflicting.as_str())]).await;
+        let err = initialize_volume(
+            pool,
+            &vol.prefix,
+            VOLUME_ID,
+            &format_info,
+            &settings,
+            true,
+            &identity,
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, SharedMetadataError::Integrity { .. }),
+            "a conflicting stored key must refuse with integrity, got {err:?}"
+        );
+        assert_eq!(
+            hget(pool, &vol.keys.crypto_keys, "1").await.as_deref(),
+            Some(conflicting.as_str()),
+            "the stored key must not be overwritten"
+        );
+        let mut exists = redis::cmd("EXISTS");
+        exists.arg(&vol.keys.meta);
+        let meta_count: i64 = query(pool, &exists).await;
+        assert_eq!(meta_count, 0, "a refused activation writes no metadata");
+
+        // An identical stored record is a no-op, and the record reads back as active.
+        let identical = studiofs_meta::redis_engine::settings::encode_crypto_key_json(
+            &VolumeCryptoKeyRecord::from_encryption(&encryption),
+        )
+        .expect("crypto key record encodes");
+        hset(pool, &vol.keys.crypto_keys, &[("1", identical.as_str())]).await;
+        initialize_volume(
+            pool,
+            &vol.prefix,
+            VOLUME_ID,
+            &format_info,
+            &settings,
+            true,
+            &identity,
+            &ctx(),
+        )
+        .await
+        .expect("identical stored key record is a no-op");
+        let active = read_active_crypto_key(pool, &vol.keys, &ctx())
+            .await
+            .expect("active key reads back");
+        assert_eq!(active.key_id, 1);
+        assert_eq!(active.algorithm, "xchacha20poly1305-v1");
+        assert_eq!(active.key_material.as_slice(), &[0xAB; 32][..]);
+        assert!(!format!("{active:?}").contains("171"), "key bytes must stay redacted");
+        assert_eq!(
+            hget(pool, &vol.keys.meta, "active_crypto_key_id").await.as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            hget(pool, &vol.keys.meta, "encryption_enabled").await.as_deref(),
+            Some("1")
+        );
+
+        // Re-initializing an existing volume with another key is refused by `meta`.
+        let other = EncryptionConfig::new([0x11; 32]);
+        let other_identity = validate_volume_crypto_provisioning(4096, &other).expect("identity");
+        let err = initialize_volume(
+            pool,
+            &vol.prefix,
+            VOLUME_ID,
+            &format_info,
+            &settings,
+            true,
+            &other_identity,
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::Storage { .. }), "{err:?}");
+        let after = read_active_crypto_key(pool, &vol.keys, &ctx())
+            .await
+            .expect("active key still reads back");
+        assert_eq!(after.key_material.as_slice(), &[0xAB; 32][..]);
+    })
+    .await;
+}
 
 #[tokio::test]
 #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
@@ -2829,6 +2961,8 @@ async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
             2,
             &dup_name_info,
             &VolumeSettings::default(),
+            false,
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3032,6 +3166,8 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
             VOLUME_ID,
             &info_active,
             &VolumeSettings::default(),
+            false,
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3093,6 +3229,8 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
             2,
             &info_delayed,
             &VolumeSettings::default(),
+            false,
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3134,6 +3272,8 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
             2,
             &info_delayed,
             &VolumeSettings::default(),
+            false,
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3198,6 +3338,8 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
+            false,
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3222,6 +3364,8 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
+            false,
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3266,6 +3410,8 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
+            false,
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3367,6 +3513,8 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
+            false,
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3400,6 +3548,8 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
+            false,
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await
@@ -3443,6 +3593,8 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
+            false,
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
         .await

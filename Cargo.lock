@@ -5200,6 +5200,7 @@ dependencies = [
 name = "studiofs-meta"
 version = "0.2.7"
 dependencies = [
+ "base64 0.22.1",
  "bitflags 2.13.2",
  "chrono",
  "chrono-tz",

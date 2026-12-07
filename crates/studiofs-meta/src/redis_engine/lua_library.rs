@@ -6,6 +6,8 @@
 //! 3 and 4. Every ARGV layout here mirrors the positional cursor of
 //! `lua/studiofs_meta_v1.lua`; change both together.
 
+use std::fmt;
+
 use redis::{Cmd, Value};
 
 use super::keyspace::sha256_hex_16;
@@ -555,8 +557,8 @@ pub struct LuaStageVolumeInit {
     pub settings_json: Vec<u8>,
 }
 
-/// Request for `sfs_activate_volume` (3 `{v:<id>}` KEYS).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Request for `sfs_activate_volume` (4 `{v:<id>}` KEYS).
+#[derive(Clone, PartialEq, Eq)]
 pub struct LuaActivateVolume {
     /// Unique per-attempt nonce that must match `settings.init_token`.
     pub init_token: String,
@@ -572,6 +574,34 @@ pub struct LuaActivateVolume {
     pub write_requirement: u16,
     /// Server-clock creation timestamp returned by `sfs_stage_volume_init`.
     pub created_at_ms: i64,
+    /// Whether transparent encryption is enabled (`meta.encryption_enabled`).
+    pub encryption_enabled: bool,
+    /// Persisted encryption envelope format version.
+    pub encryption_format_version: u16,
+    /// Active key ID (`meta.active_crypto_key_id` and the `crypto:keys` field).
+    pub active_crypto_key_id: u32,
+    /// Canonical JSON of the active key record stored in `crypto:keys`.
+    ///
+    /// Contains key material, so the `Debug` implementation redacts it.
+    pub crypto_key_json: String,
+}
+
+impl fmt::Debug for LuaActivateVolume {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LuaActivateVolume")
+            .field("init_token", &"<redacted>")
+            .field("volume_id", &self.volume_id)
+            .field("name", &self.name)
+            .field("uuid", &self.uuid)
+            .field("metadata_format_version", &self.metadata_format_version)
+            .field("write_requirement", &self.write_requirement)
+            .field("created_at_ms", &self.created_at_ms)
+            .field("encryption_enabled", &self.encryption_enabled)
+            .field("encryption_format_version", &self.encryption_format_version)
+            .field("active_crypto_key_id", &self.active_crypto_key_id)
+            .field("crypto_key_json", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Request for `sfs_abort_volume_init` (3 `{v:<id>}` KEYS).
@@ -974,9 +1004,9 @@ pub fn stage_volume_init_cmd(keys: [&str; 3], request: &LuaStageVolumeInit) -> C
     fcall(FN_STAGE_VOLUME_INIT, &keys, args)
 }
 
-/// Builds `FCALL sfs_activate_volume` (3 `{v:<id>}` keys).
+/// Builds `FCALL sfs_activate_volume` (4 `{v:<id>}` keys, including `crypto:keys`).
 #[must_use]
-pub fn activate_volume_cmd(keys: [&str; 3], request: &LuaActivateVolume) -> Cmd {
+pub fn activate_volume_cmd(keys: [&str; 4], request: &LuaActivateVolume) -> Cmd {
     let mut args = ArgList::default();
     args.text(&request.init_token)
         .number(request.volume_id)
@@ -984,7 +1014,11 @@ pub fn activate_volume_cmd(keys: [&str; 3], request: &LuaActivateVolume) -> Cmd 
         .text(&request.uuid)
         .number(request.metadata_format_version)
         .number(request.write_requirement)
-        .number(request.created_at_ms);
+        .number(request.created_at_ms)
+        .number(u8::from(request.encryption_enabled))
+        .number(request.encryption_format_version)
+        .number(request.active_crypto_key_id)
+        .text(&request.crypto_key_json);
     fcall(FN_ACTIVATE_VOLUME, &keys, args)
 }
 
@@ -1223,6 +1257,10 @@ fn mapped_refusal(
             },
         ),
         "VOLUME_UUID_MISMATCH" => malformed(operation, "volume uuid does not match"),
+        "VOLUME_CRYPTO_KEY_CONFLICT" => malformed(
+            operation,
+            "active crypto key record differs from the stored record",
+        ),
         "FORMAT_INFO_NOT_FOUND" => SharedMetadataError::NotFound {
             resource: "redis format info",
         },
