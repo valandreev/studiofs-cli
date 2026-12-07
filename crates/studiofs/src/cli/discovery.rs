@@ -1,10 +1,12 @@
-//! `studiofs discover` — attach local metadata DB to an existing PG volume.
+//! `studiofs discover` — attach local metadata DB to an existing shared volume (PostgreSQL or Redis).
 
 use clap::Args;
 use std::path::Path;
+use studiofs_meta::redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX;
+use studiofs_meta::schema::is_redis_meta_url;
 use studiofs_meta::shared_metadata::admin::SharedAdminError;
 use studiofs_meta::{
-    FormatInfo, RedbMetaEngine, decode_format_info as decode_persisted_format_info,
+    FormatInfo, MetadataBackend, RedbMetaEngine, decode_format_info as decode_persisted_format_info,
 };
 use thiserror::Error;
 
@@ -41,7 +43,7 @@ pub(crate) struct DiscoverArgs {
     /// Volume name to discover
     name: String,
 
-    /// Metadata server URL: `postgres://` / `postgresql://` (`redis://` / `rediss://` are recognized but not yet supported by discover); PostgreSQL uses database `studiofs`
+    /// Metadata server URL: `postgres://` / `postgresql://` (database `studiofs`) or `redis://` / `rediss://`
     #[arg(long = "meta")]
     meta: String,
 }
@@ -61,10 +63,60 @@ struct DiscoveredState {
     format_info: FormatInfo,
 }
 
+/// Builds the local binding from the remote format, replacing the remote's
+/// endpoint with this client's own `binding_dsn`. Fails closed if the remote
+/// backend does not match the `--meta` scheme, so a binding is never rewritten
+/// to a different backend.
+fn bind_discovered_format(
+    format_info_bytes: &[u8],
+    binding_dsn: &str,
+    volume_id: i64,
+) -> DiscoveryResult<FormatInfo> {
+    let mut format_info = decode_persisted_format_info(format_info_bytes)?;
+    let backend = format_info.metadata.backend;
+    if is_redis_meta_url(binding_dsn) != (backend == MetadataBackend::RedisCompatible) {
+        return Err(DiscoveryError::Message(
+            "discovered format backend does not match the --meta scheme".to_string(),
+        ));
+    }
+    match backend {
+        MetadataBackend::Postgres => {
+            let pg = format_info.metadata.postgres.as_mut().ok_or_else(|| {
+                DiscoveryError::Message("discovered format is not postgres-backed".to_string())
+            })?;
+            pg.url = binding_dsn.to_owned();
+        }
+        MetadataBackend::RedisCompatible => {
+            let redis = format_info.metadata.redis.as_mut().ok_or_else(|| {
+                DiscoveryError::Message("discovered format is not redis-backed".to_string())
+            })?;
+            if redis.volume_id != volume_id {
+                return Err(DiscoveryError::Message(
+                    "discovered Redis volume id does not match the checkpoint".to_string(),
+                ));
+            }
+            // The descriptor was read under the default keyspace prefix, so a
+            // different stored prefix would bind this cache to another keyspace.
+            if redis.key_prefix != DEFAULT_REDIS_KEY_PREFIX {
+                return Err(DiscoveryError::Message(
+                    "discovered Redis key prefix does not match this build's default".to_string(),
+                ));
+            }
+            redis.url = binding_dsn.to_owned();
+        }
+        MetadataBackend::RedbLocal => {
+            return Err(DiscoveryError::Message(
+                "discovered format is not shared-remote".to_string(),
+            ));
+        }
+    }
+    Ok(format_info)
+}
+
 fn load_remote_discovery_state(name: &str, meta_dsn: &str) -> DiscoveryResult<DiscoveredState> {
-    let (postgres_dsn, descriptor) = crate::runtime_bridge::block_on(async move {
+    let (binding_dsn, descriptor) = crate::runtime_bridge::block_on(async move {
         let connection = studiofs_meta::connect_shared_metadata_admin(meta_dsn).await?;
-        let postgres_dsn = connection.metadata_dsn;
+        let binding_dsn = connection.metadata_dsn;
         let mut admin = connection.backend;
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -75,13 +127,13 @@ fn load_remote_discovery_state(name: &str, meta_dsn: &str) -> DiscoveryResult<Di
         let descriptor = result
             .map_err(|_| DiscoveryError::Message("discovery timed out".into()))?
             .map_err(discovery_error)?;
-        Ok::<_, DiscoveryError>((postgres_dsn, descriptor))
+        Ok::<_, DiscoveryError>((binding_dsn, descriptor))
     })?;
-    let mut format_info = decode_persisted_format_info(&descriptor.format_info_bytes)?;
-    let pg = format_info.metadata.postgres.as_mut().ok_or_else(|| {
-        DiscoveryError::Message("discovered format is not postgres-backed".to_string())
-    })?;
-    pg.url = postgres_dsn;
+    let format_info = bind_discovered_format(
+        &descriptor.format_info_bytes,
+        &binding_dsn,
+        descriptor.volume_id,
+    )?;
 
     Ok(DiscoveredState {
         volume_id: descriptor.volume_id,
@@ -201,7 +253,7 @@ fn create_local_snapshot(
     let temp_db_path = temp_dir.path().join(format!("{name}.db"));
 
     let engine = RedbMetaEngine::open(&temp_db_path)?;
-    engine.initialize_discovered_postgres_checkpoint(
+    engine.initialize_discovered_checkpoint(
         &format_info,
         &serving_checkpoint,
         checkpoint_version,
@@ -217,22 +269,22 @@ fn create_local_snapshot(
 }
 
 pub fn run(name: &str, meta_dsn: &str, meta_dir: &Path) -> DiscoveryResult<()> {
-    // Refuse before touching local state: discovery loads PostgreSQL checkpoints only.
-    if studiofs_meta::schema::is_redis_meta_url(meta_dsn) {
-        return Err(DiscoveryError::Message(
-            "`studiofs discover` does not support redis:// metadata yet".to_string(),
-        ));
-    }
     let active_db_path = meta_dir.join(format!("{name}.db"));
     ensure_active_database_absent(&active_db_path)?;
 
     let discovered = load_remote_discovery_state(name, meta_dsn)?;
     let volume_id = discovered.volume_id;
+    let backend = discovered.format_info.metadata.backend;
     let db_path = create_local_snapshot(name, meta_dir, discovered)?;
     println!("✓ Volume '{}' discovered", name);
     println!("  Local metadata: {}", db_path.display());
-    println!("  Postgres volume_id: {}", volume_id);
-    println!("Run `studiofs mount {} <mount-point>` to mount.", name);
+    if backend == MetadataBackend::RedisCompatible {
+        println!("  Redis volume_id: {}", volume_id);
+        println!("Mounting Redis-backed volumes is not supported yet.");
+    } else {
+        println!("  Postgres volume_id: {}", volume_id);
+        println!("Run `studiofs mount {} <mount-point>` to mount.", name);
+    }
     Ok(())
 }
 
@@ -463,6 +515,114 @@ mod tests {
 
         assert!(
             matches!(error, DiscoveryError::Message(message) if message.contains("already exists"))
+        );
+    }
+
+    fn remote_format_bytes(metadata: MetadataConfig) -> Vec<u8> {
+        let mut format_info = test_discovered_state(Vec::new()).format_info;
+        format_info.metadata = metadata;
+        serde_json::to_vec(&format_info).expect("encode remote format")
+    }
+
+    fn redis_metadata(url: &str, volume_id: i64, key_prefix: &str) -> MetadataConfig {
+        MetadataConfig {
+            backend: MetadataBackend::RedisCompatible,
+            remote: None,
+            postgres: None,
+            redis: Some(studiofs_meta::schema::RedisConfig {
+                url: url.to_owned(),
+                volume_id,
+                key_prefix: key_prefix.to_owned(),
+            }),
+        }
+    }
+
+    #[test]
+    fn discover_binds_redis_remote_format_to_local_redis_binding() {
+        let remote = remote_format_bytes(redis_metadata(
+            "rediss://remote:secret@remote-host:6379",
+            7,
+            "sfs:v1",
+        ));
+
+        let format = bind_discovered_format(&remote, "rediss://me:pw@local-host:6379", 7)
+            .expect("bind redis format");
+
+        assert_eq!(format.metadata.backend, MetadataBackend::RedisCompatible);
+        assert!(format.metadata.postgres.is_none());
+        let redis = format.metadata.redis.expect("redis binding");
+        assert_eq!(redis.url, "rediss://me:pw@local-host:6379");
+        assert_eq!(redis.volume_id, 7);
+        assert_eq!(redis.key_prefix, "sfs:v1");
+    }
+
+    #[test]
+    fn discover_persists_redis_local_format_and_checkpoint() {
+        let checkpoint_dir = tempfile::tempdir().expect("create checkpoint source directory");
+        let checkpoint_source =
+            RedbMetaEngine::open(checkpoint_dir.path().join("source.db")).expect("open source");
+        checkpoint_source.init_root(0, 0).expect("init root");
+        let checkpoint = checkpoint_source
+            .export_serving_checkpoint_bytes()
+            .expect("encode serving checkpoint");
+        drop(checkpoint_source);
+        let remote = remote_format_bytes(redis_metadata("redis://remote-host:6379", 7, "sfs:v1"));
+        let format_info = bind_discovered_format(&remote, "redis://me@local-host:6379", 7)
+            .expect("bind redis format");
+        let state = DiscoveredState {
+            volume_id: 7,
+            checkpoint_version: 42,
+            serving_checkpoint: checkpoint,
+            format_info,
+        };
+        let meta_dir = tempfile::tempdir().expect("create metadata directory");
+
+        let db_path =
+            create_local_snapshot("discovered", meta_dir.path(), state).expect("install redis");
+
+        let stored =
+            RedbMetaEngine::read_format_info_readonly(&db_path).expect("read local format");
+        assert_eq!(stored.metadata.backend, MetadataBackend::RedisCompatible);
+        assert_eq!(stored.metadata.shared_volume_id(), Some(7));
+        let redis = stored.metadata.redis.expect("stored redis binding");
+        assert_eq!(redis.url, "redis://me@local-host:6379");
+        assert_eq!(redis.key_prefix, "sfs:v1");
+    }
+
+    #[test]
+    fn discover_rejects_redis_binding_that_mismatches_remote() {
+        let wrong_volume = remote_format_bytes(redis_metadata("redis://remote:6379", 8, "sfs:v1"));
+        let wrong_prefix =
+            remote_format_bytes(redis_metadata("redis://remote:6379", 7, "other:v1"));
+        let wrong_scheme = remote_format_bytes(redis_metadata("redis://remote:6379", 7, "sfs:v1"));
+
+        assert!(bind_discovered_format(&wrong_volume, "redis://local:6379", 7).is_err());
+        assert!(bind_discovered_format(&wrong_prefix, "redis://local:6379", 7).is_err());
+        assert!(
+            bind_discovered_format(&wrong_scheme, "postgres://local/studiofs", 7).is_err(),
+            "a redis remote format must never bind to a postgres DSN"
+        );
+    }
+
+    #[test]
+    fn discover_binds_postgres_remote_format_unchanged() {
+        let mut metadata = redis_metadata("unused", 7, "sfs:v1");
+        metadata.backend = MetadataBackend::Postgres;
+        metadata.redis = None;
+        metadata.postgres = Some(PostgresConfig {
+            url: "postgres://remote@host/studiofs".to_owned(),
+            volume_id: 7,
+        });
+        let remote = remote_format_bytes(metadata);
+
+        let format = bind_discovered_format(&remote, "postgres://me@local/studiofs", 7)
+            .expect("bind postgres format");
+
+        assert_eq!(format.metadata.backend, MetadataBackend::Postgres);
+        assert!(format.metadata.redis.is_none());
+        assert_eq!(
+            format.metadata.postgres.expect("pg binding").url,
+            "postgres://me@local/studiofs"
         );
     }
 

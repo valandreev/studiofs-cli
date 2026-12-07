@@ -654,7 +654,7 @@ use crate::shared_metadata::replication::local_state::{LOCAL_PG_VERSION_COUNTER,
 use crate::CheckpointDescriptorFailure;
 
 #[test]
-fn initialize_discovered_postgres_checkpoint_persists_ready_local_state() {
+fn initialize_discovered_checkpoint_persists_ready_local_state() {
     let source = temp_engine();
     let checkpoint = source.export_serving_checkpoint_bytes().unwrap();
 
@@ -663,7 +663,7 @@ fn initialize_discovered_postgres_checkpoint_persists_ready_local_state() {
     let format_info = postgres_test_format_info();
 
     target
-        .initialize_discovered_postgres_checkpoint(&format_info, &checkpoint, 42)
+        .initialize_discovered_checkpoint(&format_info, &checkpoint, 42)
         .unwrap();
 
     assert_eq!(target.get_attr(ROOT_INO).unwrap().kind, FileType::Directory);
@@ -694,14 +694,14 @@ fn initialize_discovered_postgres_checkpoint_persists_ready_local_state() {
 }
 
 #[test]
-fn initialize_discovered_postgres_checkpoint_rejects_invalid_root_and_bytes() {
+fn initialize_discovered_checkpoint_rejects_invalid_root_and_bytes() {
     let format_info = postgres_test_format_info();
 
     let local_backend_dir = studiofs_test_support::workspace_target_tempdir("discovered-local-");
     let local_backend_target =
         RedbMetaEngine::open(local_backend_dir.path().join("target.db")).unwrap();
     let local_backend_error = local_backend_target
-        .initialize_discovered_postgres_checkpoint(&test_format_info("local"), b"invalid", 42)
+        .initialize_discovered_checkpoint(&test_format_info("local"), b"invalid", 42)
         .expect_err("local-only format must not use the PostgreSQL bootstrap seam");
     assert!(matches!(
         local_backend_error,
@@ -715,7 +715,7 @@ fn initialize_discovered_postgres_checkpoint_rejects_invalid_root_and_bytes() {
     let empty_checkpoint = empty_source.export_serving_checkpoint_bytes().unwrap();
     let empty_target = RedbMetaEngine::open(empty_dir.path().join("target.db")).unwrap();
     assert!(matches!(
-        empty_target.initialize_discovered_postgres_checkpoint(
+        empty_target.initialize_discovered_checkpoint(
             &format_info,
             &empty_checkpoint,
             42
@@ -725,7 +725,7 @@ fn initialize_discovered_postgres_checkpoint_rejects_invalid_root_and_bytes() {
 
     let malformed_target = RedbMetaEngine::open(empty_dir.path().join("malformed.db")).unwrap();
     assert!(matches!(
-        malformed_target.initialize_discovered_postgres_checkpoint(&format_info, b"invalid", 42),
+        malformed_target.initialize_discovered_checkpoint(&format_info, b"invalid", 42),
         Err(MetaError::InvalidCheckpointDescriptor {
             reason: CheckpointDescriptorFailure::CheckpointBytes
         })
@@ -740,7 +740,7 @@ fn initialize_discovered_postgres_checkpoint_rejects_invalid_root_and_bytes() {
     let wrong_root_checkpoint = wrong_root_source.export_serving_checkpoint_bytes().unwrap();
     let wrong_root_target = RedbMetaEngine::open(wrong_root_dir.path().join("target.db")).unwrap();
     assert!(matches!(
-        wrong_root_target.initialize_discovered_postgres_checkpoint(
+        wrong_root_target.initialize_discovered_checkpoint(
             &format_info,
             &wrong_root_checkpoint,
             42
@@ -750,7 +750,7 @@ fn initialize_discovered_postgres_checkpoint_rejects_invalid_root_and_bytes() {
 }
 
 #[test]
-fn initialize_discovered_postgres_checkpoint_rejects_unusable_format_and_version() {
+fn initialize_discovered_checkpoint_rejects_unusable_format_and_version() {
     let source_dir = studiofs_test_support::workspace_target_tempdir("discovered-validation-");
     let source = RedbMetaEngine::open(source_dir.path().join("source.db")).unwrap();
     source.init_root(0, 0).unwrap();
@@ -763,7 +763,7 @@ fn initialize_discovered_postgres_checkpoint_rejects_unusable_format_and_version
     let mut missing_postgres = postgres_test_format_info();
     missing_postgres.metadata.postgres = None;
     assert!(matches!(
-        missing_postgres_target.initialize_discovered_postgres_checkpoint(
+        missing_postgres_target.initialize_discovered_checkpoint(
             &missing_postgres,
             &checkpoint,
             42,
@@ -783,7 +783,7 @@ fn initialize_discovered_postgres_checkpoint_rejects_unusable_format_and_version
         .unwrap()
         .url = "  ".to_string();
     assert!(matches!(
-        blank_url_target.initialize_discovered_postgres_checkpoint(&blank_url, &checkpoint, 42),
+        blank_url_target.initialize_discovered_checkpoint(&blank_url, &checkpoint, 42),
         Err(MetaError::InvalidCheckpointDescriptor {
             reason: CheckpointDescriptorFailure::FormatInfo
         })
@@ -792,7 +792,7 @@ fn initialize_discovered_postgres_checkpoint_rejects_unusable_format_and_version
     let negative_dir = studiofs_test_support::workspace_target_tempdir("discovered-version-");
     let negative_target = RedbMetaEngine::open(negative_dir.path().join("target.db")).unwrap();
     assert!(matches!(
-        negative_target.initialize_discovered_postgres_checkpoint(
+        negative_target.initialize_discovered_checkpoint(
             &postgres_test_format_info(),
             &checkpoint,
             -1,
