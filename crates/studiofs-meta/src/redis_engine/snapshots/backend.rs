@@ -53,7 +53,7 @@ use super::{
 use crate::redis_engine::checkpoint::download_generation;
 use crate::redis_engine::keyspace::VolumeKeys;
 use crate::redis_engine::replay::read_event_page;
-use crate::redis_engine::settings::storage;
+use crate::redis_engine::settings::{integrity, storage};
 use crate::redis_engine::shared_adapter::RedisEventLogAdapter;
 use crate::redis_engine::upload_ledger::run_sync;
 
@@ -153,14 +153,18 @@ fn meta_storage(operation: &'static str, error: MetaError) -> SharedMetadataErro
     storage(operation, &error.to_string())
 }
 
-fn parse_digest(hex: &str, operation: &'static str) -> SharedMetadataResult<SnapshotSha256> {
-    if hex.len() != 64 {
-        return Err(storage(operation, "snapshot digest is malformed"));
+pub(super) fn parse_digest(
+    hex: &str,
+    operation: &'static str,
+) -> SharedMetadataResult<SnapshotSha256> {
+    // Check ASCII hex before byte-slicing: a multibyte string would panic on slice.
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(integrity(operation, "snapshot digest is malformed"));
     }
     let mut bytes = [0u8; 32];
     for (index, byte) in bytes.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
-            .map_err(|_| storage(operation, "snapshot digest is malformed"))?;
+            .map_err(|_| integrity(operation, "snapshot digest is malformed"))?;
     }
     Ok(SnapshotSha256::from_bytes(bytes))
 }

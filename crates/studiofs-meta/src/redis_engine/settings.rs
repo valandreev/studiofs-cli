@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 use crate::engine::MetaError;
 use crate::redis_transport::DurableWriteOutcome;
-use crate::schema::{FormatInfo, Ino};
+use crate::schema::{ENCRYPTION_KEY_LENGTH, EncryptionAlgorithm, FormatInfo, Ino};
 use crate::shared_metadata::error::{
     RedactedBackendMessage, SharedMetadataError, SharedMetadataResult,
 };
@@ -702,22 +702,41 @@ pub async fn read_active_crypto_key(
 
     let record_raw = read_field(transport, &keys.crypto_keys, &key_id.to_string(), ctx)
         .await?
+        .map(Zeroizing::new)
         .ok_or_else(|| integrity(OP_READ_CRYPTO, "active crypto key record is missing"))?;
-    let stored: StoredCryptoKeyOwned = serde_json::from_slice(&record_raw)
+    let StoredCryptoKeyOwned {
+        algorithm,
+        key_material_b64,
+        state,
+    } = serde_json::from_slice(&record_raw)
         .map_err(|_| integrity(OP_READ_CRYPTO, "active crypto key record is malformed"))?;
-    if stored.state != ACTIVE_CRYPTO_KEY_STATE {
+    let key_material_b64 = Zeroizing::new(key_material_b64);
+    if state != ACTIVE_CRYPTO_KEY_STATE {
         return Err(integrity(
             OP_READ_CRYPTO,
             "active crypto key record is not active",
         ));
     }
+    if algorithm != EncryptionAlgorithm::XChaCha20Poly1305V1.as_str() {
+        return Err(integrity(
+            OP_READ_CRYPTO,
+            "active crypto key algorithm is unsupported",
+        ));
+    }
     let key_material = STANDARD
-        .decode(stored.key_material_b64.as_bytes())
+        .decode(key_material_b64.as_bytes())
+        .map(Zeroizing::new)
         .map_err(|_| integrity(OP_READ_CRYPTO, "active crypto key material is malformed"))?;
+    if key_material.len() != ENCRYPTION_KEY_LENGTH {
+        return Err(integrity(
+            OP_READ_CRYPTO,
+            "active crypto key material has the wrong length",
+        ));
+    }
     Ok(ActiveVolumeCryptoKey {
         key_id,
-        algorithm: stored.algorithm,
-        key_material: Zeroizing::new(key_material),
+        algorithm,
+        key_material,
     })
 }
 
@@ -1364,6 +1383,32 @@ mod tests {
                 "expected integrity, got {err:?}"
             );
             assert!(!format!("{err:?}").contains("!!!"));
+        }
+    }
+
+    #[tokio::test]
+    async fn read_active_crypto_key_rejects_unexpected_algorithm_or_key_length() {
+        let keys = VolumeKeys::new(&RedisKeyPrefix::default_v1(), 7).expect("keys");
+        let wrong_algorithm = format!(
+            r#"{{"algorithm":"aes-gcm-v9","key_material_b64":"{}","state":"active"}}"#,
+            STANDARD.encode([0xAB; 32])
+        );
+        let short_key = format!(
+            r#"{{"algorithm":"xchacha20poly1305-v1","key_material_b64":"{}","state":"active"}}"#,
+            STANDARD.encode([0xAB; 31])
+        );
+        for record in [wrong_algorithm, short_key] {
+            let transport = RecordingTransport::new(vec![bytes("1"), bytes(&record)]);
+            let err = read_active_crypto_key(&transport, &keys, &ctx())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SharedMetadataError::Integrity { .. }),
+                "expected integrity, got {err:?}"
+            );
+            let rendered = format!("{err:?}");
+            assert!(!rendered.contains(&STANDARD.encode([0xAB; 32])));
+            assert!(!rendered.contains(&STANDARD.encode([0xAB; 31])));
         }
     }
 

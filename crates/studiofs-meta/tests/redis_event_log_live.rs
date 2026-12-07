@@ -2061,6 +2061,23 @@ async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
     let client = "upload-ledger-client";
     let ledger = adapter.upload_ledger(VOLUME_ID);
 
+    // Fragment indices must be exactly 0..count-1: a gap or an out-of-range index is
+    // refused by the script before staging, so no upload record appears.
+    let gapped = object_id(9, 9);
+    let gapped_batch = [upload_entry(gapped, 0), upload_entry(gapped, 2)];
+    assert!(
+        blocking(|| ledger.begin_fragment_uploads(&gapped_batch)).is_err(),
+        "a gapped fragment index set is refused"
+    );
+    assert!(
+        blocking(|| ledger.begin_fragment_upload(&upload_entry(gapped, 1))).is_err(),
+        "a single fragment at index 1 (count 1) is out of range"
+    );
+    assert!(
+        upload_state(pool, keys, gapped).await.is_none(),
+        "a refused fragment batch writes no upload record"
+    );
+
     // Begin records the attempt; a single-fragment confirm completes the object.
     let confirmed = object_id(9, 1);
     let entry = upload_entry(confirmed, 0);
@@ -7731,73 +7748,6 @@ async fn snapshot_v2_redis_reconstruct_populated_cut_excludes_later_events() {
     .await;
 }
 
-/// A snapshot source below the published checkpoint bounds pruning at its floor
-/// until its `snap:src_floor` member is gone. The WU5 delete path does not remove
-/// that member, so the test removes it directly.
-async fn snapshot_prune_floor_scenario(vol: Arc<LiveVolume>) {
-    let (adapter, session, lease) = snapshot_source(&vol).await;
-    let backend = snapshot_backend(&adapter);
-    let created = blocking(|| {
-        backend.create_snapshot_v2(
-            SnapshotOrigin::Manual,
-            SnapshotRetention::manual(None).expect("manual retention"),
-        )
-    })
-    .expect("capture commits the cut");
-    assert_eq!(created.cut.cut_version(), 10);
-
-    // Supersede the source checkpoint (6) with a newer one (9) below the cut.
-    publish_ckpt(
-        &adapter,
-        &session,
-        &lease,
-        9,
-        &pattern_bytes(4096, 11),
-        4,
-        1,
-    )
-    .await
-    .expect("newer checkpoint publishes");
-
-    prune_until_idle(&adapter, 4, 16).await;
-    assert_eq!(
-        event_floor(&adapter).await,
-        6,
-        "pruning stops at the snapshot source floor"
-    );
-    let retained = adapter
-        .read_event_page(&page_request(6, 10, 64, FULL_PAGE_BYTES), &ctx())
-        .await
-        .expect("events above the snapshot floor remain readable");
-    let versions: Vec<i64> = retained.rows.iter().map(|row| row.batch_version).collect();
-    assert_eq!(versions, (7..=10).collect::<Vec<i64>>());
-
-    // Remove the snapshot's floor member directly (delete does not do it yet).
-    zset_remove(
-        vol.pool.as_ref(),
-        &vol.keys.snap_src_floor,
-        created.snapshot_id.as_str(),
-    )
-    .await;
-    prune_until_idle(&adapter, 4, 16).await;
-    assert_eq!(
-        event_floor(&adapter).await,
-        9,
-        "pruning advances to the checkpoint once the floor member is removed"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
-async fn snapshot_v2_redis_source_floor_bounds_prune_until_member_removed() {
-    let Some(server) = DisposableRedisServer::start(
-        "snapshot_v2_redis_source_floor_bounds_prune_until_member_removed",
-    ) else {
-        return;
-    };
-    run_live(server.url(), snapshot_prune_floor_scenario).await;
-}
-
 /// Worker A claims with a short lease and vanishes. Worker B re-claims after
 /// expiry and publishes; the catalog then holds exactly one ready entry and no
 /// further claim is possible.
@@ -8468,6 +8418,299 @@ mod wu6 {
             return;
         };
         run_live(server.url(), policy_cas_scenario).await;
+    }
+
+    /// A snapshot source below the published checkpoint bounds pruning at its floor
+    /// until its `snap:src_floor` member is gone. The member is removed only by the
+    /// real delete path (request, claim, finalize), which this scenario drives.
+    async fn snapshot_prune_floor_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, session, lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let created = blocking(|| {
+            backend.create_snapshot_v2(
+                SnapshotOrigin::Manual,
+                SnapshotRetention::manual(None).expect("manual retention"),
+            )
+        })
+        .expect("capture commits the cut");
+        assert_eq!(created.cut.cut_version(), 10);
+
+        // Supersede the source checkpoint (6) with a newer one (9) below the cut.
+        publish_ckpt(
+            &adapter,
+            &session,
+            &lease,
+            9,
+            &pattern_bytes(4096, 11),
+            4,
+            1,
+        )
+        .await
+        .expect("newer checkpoint publishes");
+
+        prune_until_idle(&adapter, 4, 16).await;
+        assert_eq!(
+            event_floor(&adapter).await,
+            6,
+            "pruning stops at the snapshot source floor"
+        );
+        let retained = adapter
+            .read_event_page(&page_request(6, 10, 64, FULL_PAGE_BYTES), &ctx())
+            .await
+            .expect("events above the snapshot floor remain readable");
+        let versions: Vec<i64> = retained.rows.iter().map(|row| row.batch_version).collect();
+        assert_eq!(versions, (7..=10).collect::<Vec<i64>>());
+
+        // Delete through the real path (request, claim, finalize). Finalize removes the
+        // cut and the source-floor member, so pruning may advance past the source.
+        let ready = publish(&backend, &created).await;
+        SnapshotCleanupStore::request_delete(&backend, &ready.snapshot_id)
+            .await
+            .expect("delete enters deleting");
+        let claim = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim reads")
+        .expect("unmounted deleting snapshot is claimable");
+        SnapshotCleanupStore::finalize_deleted(&backend, &claim)
+            .await
+            .expect("finalize deletes");
+        let id = created.snapshot_id.as_str();
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id).await.is_none(),
+            "finalize removes the cut member"
+        );
+        assert!(
+            zscore(&vol, &vol.keys.snap_src_floor, id).await.is_none(),
+            "finalize removes the source-floor member"
+        );
+        prune_until_idle(&adapter, 4, 16).await;
+        assert_eq!(
+            event_floor(&adapter).await,
+            9,
+            "pruning advances to the checkpoint once the floor member is removed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_source_floor_bounds_prune_until_member_removed() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_source_floor_bounds_prune_until_member_removed",
+        ) else {
+            return;
+        };
+        run_live(server.url(), snapshot_prune_floor_scenario).await;
+    }
+
+    /// The one catalog entry still in `Creating`; scenarios keep at most one queued job.
+    async fn creating_entry(backend: &RedisSnapshotBackend) -> SnapshotCatalogEntry {
+        SnapshotJobStore::list_catalog(backend)
+            .await
+            .expect("catalog lists")
+            .into_iter()
+            .find(|entry| entry.lifecycle == SnapshotLifecycle::Creating)
+            .expect("one snapshot is creating")
+    }
+
+    async fn capture_refuses_wrong_typed_source_key_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let pool = vol.pool.as_ref();
+        // A string where the source hash belongs: the preflight refuses before any write.
+        let mut set = redis::cmd("SET");
+        set.arg(&vol.keys.snap_src).arg("not-a-hash");
+        let _: String = query(pool, &set).await;
+        let catalog_before = hash_len(pool, &vol.keys.snap_cat).await;
+        let captured = blocking(|| {
+            backend.create_snapshot_v2(
+                SnapshotOrigin::Manual,
+                SnapshotRetention::manual(None).expect("manual retention"),
+            )
+        });
+        assert!(
+            captured.is_err(),
+            "a wrong-typed snap:src refuses the capture"
+        );
+        assert_eq!(
+            hash_len(pool, &vol.keys.snap_cat).await,
+            catalog_before,
+            "the refused capture writes no catalog row"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_capture_refuses_wrong_typed_source_key_without_writes() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_capture_refuses_wrong_typed_source_key_without_writes",
+        ) else {
+            return;
+        };
+        run_live(
+            server.url(),
+            capture_refuses_wrong_typed_source_key_scenario,
+        )
+        .await;
+    }
+
+    /// Only the generation that scheduled a slot may advance the policy's completed
+    /// marker; a superseded generation and a manual snapshot leave it alone.
+    async fn policy_marker_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let pool = vol.pool.as_ref();
+        SnapshotPolicyStore::set_policy(&backend, &daily_policy((0, 0, 0)), None)
+            .await
+            .expect("generation 1 sets");
+        let context = SnapshotVolumeContext::new(VOLUME_ID, "t1043-volume", vol.uuid.clone())
+            .expect("volume context is valid");
+        let owner = SnapshotPolicyEvaluatorId::new("evaluator-a").expect("evaluator id");
+        let lease = SnapshotPolicyStore::claim_evaluator_lease(
+            &backend,
+            &context,
+            &owner,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("evaluator claims the lease");
+        let now = Utc::now();
+        let created = SnapshotPolicyStore::evaluate_due_slot(&backend, &context, &lease, now)
+            .await
+            .expect("generation 1 evaluation");
+        assert!(matches!(created, SnapshotPolicyEvaluation::Created { .. }));
+        let gen1 = creating_entry(&backend).await;
+
+        // Generation 2 clears the marker; gen1's snapshot publishes afterwards.
+        SnapshotPolicyStore::set_policy(&backend, &daily_policy((0, 0, 0)), Some(1))
+            .await
+            .expect("generation 2 sets");
+        publish(&backend, &gen1).await;
+        assert!(
+            hget(pool, &vol.keys.snap_policy, "latest_completed_ms")
+                .await
+                .is_none(),
+            "a superseded generation does not mark the current policy"
+        );
+
+        let manual = capture(&backend).await;
+        publish(&backend, &manual).await;
+        assert!(
+            hget(pool, &vol.keys.snap_policy, "latest_completed_ms")
+                .await
+                .is_none(),
+            "a manual snapshot never touches the marker"
+        );
+
+        // Positive control: the current generation's own slot advances the marker.
+        let created = SnapshotPolicyStore::evaluate_due_slot(&backend, &context, &lease, now)
+            .await
+            .expect("generation 2 evaluation");
+        assert!(matches!(created, SnapshotPolicyEvaluation::Created { .. }));
+        let gen2 = creating_entry(&backend).await;
+        publish(&backend, &gen2).await;
+        assert!(
+            hget(pool, &vol.keys.snap_policy, "latest_completed_ms")
+                .await
+                .is_some(),
+            "the current generation advances the marker"
+        );
+        SnapshotPolicyStore::release_evaluator_lease(&backend, &lease)
+            .await
+            .expect("evaluator releases the lease");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_policy_marker_follows_only_the_current_generation() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_policy_marker_follows_only_the_current_generation",
+        ) else {
+            return;
+        };
+        run_live(server.url(), policy_marker_scenario).await;
+    }
+
+    async fn cleanup_finalize_refuses_foreign_proof_key_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let id = publish(&backend, &capture(&backend).await)
+            .await
+            .snapshot_id;
+        SnapshotCleanupStore::request_delete(&backend, &id)
+            .await
+            .expect("delete enters deleting");
+        let claim = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim reads")
+        .expect("deleting snapshot is claimable");
+
+        // KEYS[16] names another snapshot's proof hash, which finalize would UNLINK.
+        let mut owned = vol.keys.snapshot_cleanup_finalize_keys(id.as_str());
+        owned[15] = vol.keys.snapshot_proofs_key("snap-foreign");
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let caps: Vec<String> = studiofs_meta::compat::ClientCapabilities::current()
+            .maintain
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let cmd = studiofs_meta::redis_engine::snapshot_leases::cleanup_finalize_cmd(
+            &refs,
+            id.as_str(),
+            &claim.lease.owner,
+            claim.lease.fencing_token,
+            &caps,
+        );
+        // A domain refusal is an `{'err', code, ...}` reply, not a transport error.
+        let refused =
+            match RedisCommandTransport::execute_fcall_waitaof(vol.pool.as_ref(), &cmd, &ctx())
+                .await
+            {
+                Ok((Value::Array(items), _)) => {
+                    matches!(items.first(), Some(Value::BulkString(tag)) if tag == b"err")
+                }
+                Ok(_) => false,
+                Err(_) => true,
+            };
+        assert!(refused, "a foreign proof key refuses finalize");
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_some(),
+            "the refused finalize keeps the cut"
+        );
+
+        SnapshotCleanupStore::finalize_deleted(&backend, &claim)
+            .await
+            .expect("the correct finalize deletes");
+        assert!(
+            zscore(&vol, &vol.keys.snap_cuts, id.as_str())
+                .await
+                .is_none(),
+            "the correct finalize removes the cut"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_cleanup_finalize_refuses_foreign_proof_key() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_cleanup_finalize_refuses_foreign_proof_key",
+        ) else {
+            return;
+        };
+        run_live(
+            server.url(),
+            cleanup_finalize_refuses_foreign_proof_key_scenario,
+        )
+        .await;
     }
 
     async fn evaluate_idempotent_scenario(vol: Arc<LiveVolume>) {

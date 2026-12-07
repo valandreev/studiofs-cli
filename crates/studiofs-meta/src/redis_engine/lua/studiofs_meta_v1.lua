@@ -3366,6 +3366,10 @@ local function frag_upload_begin_validate(keys, args)
     local idx_seen = {}
     for f = 1, frag_count do
       local idx = need_uint(take(c), 'fragment index')
+      -- Distinct indices below frag_count are exactly the range 0..frag_count-1.
+      if idx >= frag_count then
+        bad('fragment index out of range')
+      end
       if idx_seen[idx] then
         bad('duplicate fragment index')
       end
@@ -4845,13 +4849,17 @@ end
 -- chk_index, chk_readers, cat, cuts, src, src_floor, jobs, jobs_q. Returns
 -- (reply, commit): reply {'dup', cat} for an identical retry (commit is nil), else
 -- commit writes the rows and returns {'ok', captured_ms, cut, checkpoint_version}.
--- due_ms is set only for automatic policy slots; publication advances the policy's
--- latest completed slot from it (SFS-1047 WU6).
-local function snap_capture_plan(mv, K, id, origin, retention, due_ms)
+-- due_ms and policy_gen are set only for automatic policy slots; publication advances
+-- the policy's latest completed slot from them while that generation is current
+-- (SFS-1047 WU6).
+local function snap_capture_plan(mv, K, id, origin, retention, due_ms, policy_gen)
   expect_type('chk:index', K.chk_index, 'hash')
   expect_type('chk:readers', K.chk_readers, 'zset')
+  expect_type('snap:cat', K.cat, 'hash')
   expect_type('snap:cuts', K.cuts, 'zset')
+  expect_type('snap:src', K.src, 'hash')
   expect_type('snap:src_floor', K.src_floor, 'zset')
+  expect_type('snap:jobs', K.jobs, 'hash')
   expect_type('snap:jobs:q', K.jobs_q, 'zset')
   local cut = meta_count(mv, 'version', true)
   local existing = snap_get(K.cat, id, 'snap:cat')
@@ -4884,6 +4892,7 @@ local function snap_capture_plan(mv, K, id, origin, retention, due_ms)
   end
   if due_ms ~= nil then
     cat.due_ms = num(due_ms)
+    cat.policy_generation = num(policy_gen)
   end
   local src = {
     gen = num(gen), chk_version = num(chk_version), chunks = num(doc_uint(base, 'chunks')),
@@ -4921,7 +4930,7 @@ local function snap_capture_validate(keys, args)
   return snap_capture_plan(mv, {
     chk_index = keys[2], chk_readers = keys[3], cat = keys[4], cuts = keys[5],
     src = keys[6], src_floor = keys[7], jobs = keys[8], jobs_q = keys[9],
-  }, id, origin, retention, nil)
+  }, id, origin, retention, nil, nil)
 end
 
 -- sfs_snap_job_claim (4 KEYS: meta, snap:cat, snap:jobs, snap:jobs:q; ARGV:
@@ -5141,6 +5150,14 @@ local function snap_publish_validate(keys, args)
   if cat.lifecycle ~= 'creating' or art.cut ~= cat.cut then
     throw('SNAPSHOT_STATE', cat.lifecycle)
   end
+  -- Only the slot's own generation, while still enabled, may move the marker: a
+  -- snapshot scheduled before a policy change must not mark the new policy.
+  local advance_due = nil
+  if cat.due_ms ~= nil and redis.call('HGET', keys[7], 'enabled') == '1'
+      and uint(redis.call('HGET', keys[7], 'generation') or nil)
+        == need_uint(cat.policy_generation, 'policy generation') then
+    advance_due = need_uint(cat.due_ms, 'policy slot due')
+  end
   return nil, function()
     redis.call('HSET', keys[5], id, artifact_raw)
     redis.call('HDEL', keys[6], id)
@@ -5156,11 +5173,10 @@ local function snap_publish_validate(keys, args)
     job.next_retry_ms = nil
     snap_put(keys[3], id, job)
     snap_queue_drop(keys[4], id)
-    if cat.due_ms ~= nil then
-      local due = need_uint(cat.due_ms, 'policy slot due')
+    if advance_due ~= nil then
       local latest = uint(redis.call('HGET', keys[7], 'latest_completed_ms') or nil)
-      if latest == nil or due > latest then
-        redis.call('HSET', keys[7], 'latest_completed_ms', num(due))
+      if latest == nil or advance_due > latest then
+        redis.call('HSET', keys[7], 'latest_completed_ms', num(advance_due))
       end
     end
     return { 'ok' }
@@ -5642,6 +5658,10 @@ local function snap_cleanup_finalize_validate(keys, args)
   expect_type('snap:art', keys[13], 'hash')
   expect_type('snap:art:att', keys[14], 'hash')
   expect_type('chk:readers', keys[15], 'zset')
+  -- The proof key is UNLINKed below, so it must be this snapshot's own proof hash.
+  if keys[16] ~= key_base(keys[6], 'snap:cat') .. 'snap:proofs:' .. id then
+    bad('proof key name')
+  end
   local now = now_ms()
   snap_cleanup_require(keys[3], id, owner, token, now)
   maintenance_fence(mv, keys[2], snap_cleanup_epoch(keys[3]), caps)
@@ -6047,7 +6067,7 @@ local function snap_policy_evaluate_validate(keys, args)
   local _, commit = snap_capture_plan(mv, {
     chk_index = keys[2], chk_readers = keys[3], cat = keys[4], cuts = keys[5],
     src = keys[6], src_floor = keys[7], jobs = keys[8], jobs_q = keys[9],
-  }, cand, 'automatic', retention, due)
+  }, cand, 'automatic', retention, due, gen)
   return nil, function()
     -- A duplicate capture (commit is nil) only links the slot to the existing snapshot.
     if commit ~= nil then

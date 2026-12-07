@@ -413,7 +413,7 @@ impl JanitorRemoteBackend for RedisJanitorBackend {
             // The reply of an unsent or unknown claim is never retried: a claim
             // whose reply was lost keeps its lease until the lease expires.
             let reply = self.write(cmd, OP_CLAIM)?;
-            claimed.extend(decode_pairs_reply(reply, OP_CLAIM)?);
+            claimed.extend(decode_claim_reply(reply)?);
         }
         Ok(claimed)
     }
@@ -753,6 +753,19 @@ fn decode_pairs_fields<A: FromStr, B: FromStr>(
             ))
         })
         .collect()
+}
+
+/// Decodes a claim reply; a granted claim always carries a positive fence, so a
+/// non-positive one is refused before any claimed map reaches the Janitor.
+fn decode_claim_reply(value: Value) -> SharedMetadataResult<Vec<(u64, i64)>> {
+    let pairs = decode_pairs_reply(value, OP_CLAIM)?;
+    if pairs.iter().any(|(_, fence)| *fence <= 0) {
+        return Err(malformed(
+            OP_CLAIM,
+            "claimed deletion fence is not positive",
+        ));
+    }
+    Ok(pairs)
 }
 
 fn decode_pairs_reply(

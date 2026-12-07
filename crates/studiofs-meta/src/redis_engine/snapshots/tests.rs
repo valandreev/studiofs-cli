@@ -240,6 +240,25 @@ fn source_descriptor_names_event_bounds_only_when_the_cut_is_ahead() {
 }
 
 #[test]
+fn digest_parse_refuses_non_hex_and_multibyte_input_without_panicking() {
+    use super::backend::parse_digest;
+    let good = "ab".repeat(32);
+    assert!(parse_digest(&good, "test").is_ok());
+    // 64 bytes, but multibyte: a byte-slice at index 2 would split a character.
+    let multibyte = "é".repeat(32);
+    assert_eq!(multibyte.len(), 64);
+    assert!(matches!(
+        parse_digest(&multibyte, "test"),
+        Err(SharedMetadataError::Integrity { .. })
+    ));
+    let non_hex = format!("{}zz", "a".repeat(62));
+    assert!(matches!(
+        parse_digest(&non_hex, "test"),
+        Err(SharedMetadataError::Integrity { .. })
+    ));
+}
+
+#[test]
 fn proof_batches_are_bounded_per_call() {
     let rows: Vec<ProofRow> = (0..(MAX_PROOFS_PER_CALL as u64 + 1))
         .map(|object_id| ProofRow {

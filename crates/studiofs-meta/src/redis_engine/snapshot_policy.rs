@@ -169,12 +169,22 @@ fn policy_state(
         SnapOutcome::Refused(code) => SnapOutcome::Refused(code),
         SnapOutcome::Done((tag, fields)) if tag == "ok" => {
             exact(&fields, 6, OP_LOAD)?;
+            // The load script emits "" for an absent flag; anything but "0"/"1" is corrupt.
             let enabled = text_field(&fields, 0, OP_LOAD)?;
-            if enabled != "1" {
-                return Ok(SnapOutcome::Done(PolicyState {
-                    record: None,
-                    latest_completed: None,
-                }));
+            match enabled.as_str() {
+                "1" => {}
+                "" | "0" => {
+                    return Ok(SnapOutcome::Done(PolicyState {
+                        record: None,
+                        latest_completed: None,
+                    }));
+                }
+                _ => {
+                    return Err(malformed(
+                        OP_LOAD,
+                        "stored policy enabled flag is malformed",
+                    ));
+                }
             }
             let generation = int_field(&fields, 1, OP_LOAD)?;
             let daily_at =
@@ -624,6 +634,20 @@ mod tests {
 
     fn policy_state_of(value: Value) -> SharedMetadataResult<SnapOutcome<PolicyState>> {
         policy_state(lease_reply(value, OP_LOAD)?)
+    }
+
+    #[test]
+    fn unknown_enabled_flag_is_malformed_not_disabled() {
+        assert!(policy_state_of(reply(&["ok", "yes", "", "", "", "", ""])).is_err());
+        assert!(policy_state_of(reply(&["ok", "2", "", "", "", "", ""])).is_err());
+        let absent = policy_state_of(reply(&["ok", "", "", "", "", "", ""])).unwrap();
+        assert_eq!(
+            absent,
+            SnapOutcome::Done(PolicyState {
+                record: None,
+                latest_completed: None
+            })
+        );
     }
 
     #[test]

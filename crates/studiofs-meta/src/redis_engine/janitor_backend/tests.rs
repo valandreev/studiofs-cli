@@ -27,6 +27,16 @@ fn pairs_reply_rejects_a_count_that_does_not_match_its_fields() {
 }
 
 #[test]
+fn claim_reply_rejects_non_positive_fences_before_exposing_pairs() {
+    assert_eq!(
+        decode_claim_reply(reply(&["ok", "1", "7", "1"])).expect("positive fence decodes"),
+        vec![(7, 1)]
+    );
+    assert!(decode_claim_reply(reply(&["ok", "1", "7", "0"])).is_err());
+    assert!(decode_claim_reply(reply(&["ok", "2", "7", "4", "9", "-3"])).is_err());
+}
+
+#[test]
 fn refusal_reply_maps_to_an_error_not_to_empty_success() {
     assert!(decode_count_reply(reply(&["err", "MAINTENANCE_FENCED"]), OP_RETIRE).is_err());
 }
