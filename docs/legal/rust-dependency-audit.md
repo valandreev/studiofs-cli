@@ -16,6 +16,21 @@ notice generator does the same and reports zero unresolved entries. The
 LF-normalized lockfile SHA-256 is
 `97305b1a340129ab4905d14594c3462063850d9c07249c76b3945b6598590aec`.
 
+## serde_json 1.0.157 security refresh (SFS-1047), 2026-12-07
+
+`cargo audit` reports RUSTSEC-2026-0649 and RUSTSEC-2026-0650 against
+`serde_json 1.0.154`. The lockfile moves to `1.0.157` with
+`cargo +1.95.0 update -p serde_json --precise 1.0.157`; no other package
+identity changes. The manifest expression stays `MIT OR Apache-2.0`, the
+license and notice evidence is unchanged in kind, and `rust-version` stays
+1.71. The same change records the new direct `base64 0.22.1` edge from
+`studiofs-meta` (feature `redis`); `base64` was already locked and reviewed.
+The Linux-generated inventory (`rust:1.95.0` container,
+`cargo metadata --locked --all-features --format-version 1`, then
+`generate-rust-dependency-inventory.py --metadata <file>`) covers 676 lock
+entries, 664 registry and 12 workspace packages, and the strict notice
+generator reports zero unresolved entries.
+
 ## Compatible dependency refresh (SFS-1150), 2026-12-02
 
 The 0.2.6 refresh updates the locked async, TLS, CLI, allocator, compression,

@@ -4,7 +4,7 @@
   "inputs": {
     "lockfile": {
       "path": "Cargo.lock",
-      "sha256": "97305b1a340129ab4905d14594c3462063850d9c07249c76b3945b6598590aec",
+      "sha256": "27a7df395017e10ffb635229455f928343383d16d7f587d4d0f0f31ee2e9aba2",
       "sha256_input": "LF-normalized bytes"
     },
     "metadata_snapshot": {
@@ -5730,6 +5730,20 @@
             "name": "postgres-protocol",
             "version": "0.6.12",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "studiofs-meta",
+            "version": "0.2.7",
+            "source": null,
+            "workspace_path": "crates/studiofs-meta"
           },
           "dependency_kinds": [
             {
@@ -25323,7 +25337,7 @@
         {
           "from": {
             "name": "serde_json",
-            "version": "1.0.154",
+            "version": "1.0.157",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -30334,7 +30348,7 @@
         {
           "from": {
             "name": "serde_json",
-            "version": "1.0.154",
+            "version": "1.0.157",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -48151,7 +48165,7 @@
         {
           "from": {
             "name": "serde_json",
-            "version": "1.0.154",
+            "version": "1.0.157",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -48852,7 +48866,7 @@
         {
           "from": {
             "name": "serde_json",
-            "version": "1.0.154",
+            "version": "1.0.157",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -49093,22 +49107,22 @@
     },
     {
       "name": "serde_json",
-      "version": "1.0.154",
+      "version": "1.0.157",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6",
+      "checksum": "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc",
       "package_kind": "third-party",
       "license_expression": "MIT OR Apache-2.0",
       "license_expression_id": "spdx:db11fec9946737df",
       "repository": "https://github.com/serde-rs/json",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.154/Cargo.toml",
-        "sha256": "548aafeb7c702b69b9de950033f10b59f70baf38592d275d8ca8cff19f7750c3"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.157/Cargo.toml",
+        "sha256": "eb2ec9a4646cb8f29a48474fdcf89a88db77934ffc8ecc137dde42c0487b337a"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "548aafeb7c702b69b9de950033f10b59f70baf38592d275d8ca8cff19f7750c3",
-          "archive_member_sha256": "548aafeb7c702b69b9de950033f10b59f70baf38592d275d8ca8cff19f7750c3",
+          "sha256": "eb2ec9a4646cb8f29a48474fdcf89a88db77934ffc8ecc137dde42c0487b337a",
+          "archive_member_sha256": "eb2ec9a4646cb8f29a48474fdcf89a88db77934ffc8ecc137dde42c0487b337a",
           "archive_member_status": "verified"
         },
         {
@@ -49126,8 +49140,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/serde_json-1.0.154.crate",
-        "sha256": "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+        "path": "registry/cache/crates-io/serde_json-1.0.157.crate",
+        "sha256": "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -52304,12 +52318,12 @@
       "repository": null,
       "manifest": {
         "path": "crates/studiofs-meta/Cargo.toml",
-        "sha256": "16d31c7d2e3f8ab1f6a3154935da58987a3d86b448806bed04e03e3041e5f081"
+        "sha256": "b600b2da9039af56fe662b0fd46d7c6415609d25948412c833939d750c14cdf7"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "16d31c7d2e3f8ab1f6a3154935da58987a3d86b448806bed04e03e3041e5f081"
+          "sha256": "b600b2da9039af56fe662b0fd46d7c6415609d25948412c833939d750c14cdf7"
         }
       ],
       "cargo_cache_checksum_evidence": null,
@@ -70225,7 +70239,7 @@
         {
           "from": {
             "name": "serde_json",
-            "version": "1.0.154",
+            "version": "1.0.157",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
