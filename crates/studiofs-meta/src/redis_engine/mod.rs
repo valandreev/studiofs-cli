@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+/// Connects a volume's `RedisConfig` binding to an admitted adapter (SFS-1048).
+pub mod binding;
 /// Deployment layout validation, explicit installation, sessions, and counters.
 pub mod bootstrap;
 /// Chunked lease-fenced serving checkpoints, reader pins, reaping, and pruning (SFS-1044).
