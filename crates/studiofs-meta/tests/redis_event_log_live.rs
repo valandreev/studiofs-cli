@@ -3712,7 +3712,7 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
         let mut wrong = info.clone();
         wrong.uuid = Uuid::new_v4().to_string();
         assert!(
-            recover_volume_init(pool, &vol.prefix, VOLUME_ID, &wrong.name, &wrong.uuid, &ctx())
+            recover_volume_init(pool, &vol.prefix, VOLUME_ID, &wrong, &ctx())
                 .await
                 .is_err(),
             "mismatched identity must fail closed"
@@ -3723,7 +3723,7 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
         assert_reserved(pool, &vol, "t1043-stage-unknown", Some(&stale_owner)).await;
 
         // Explicit recovery fences the staged token and releases the identity.
-        let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info.name, &info.uuid, &ctx())
+        let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
             .await
             .expect("recovery resolves the wedged attempt");
         assert!(matches!(recovery, VolumeInitRecovery::RolledBack));
@@ -3747,7 +3747,7 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
         )
         .await
         .expect("retry after recovery succeeds");
-        let again = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info.name, &info.uuid, &ctx())
+        let again = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
             .await
             .expect("recovery on active volume");
         assert!(matches!(again, VolumeInitRecovery::Active(_)));
@@ -3855,10 +3855,9 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
         );
 
         // Empty-slot recovery releases the reservation...
-        let recovery =
-            recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info.name, &info.uuid, &ctx())
-                .await
-                .expect("empty-slot recovery");
+        let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
+            .await
+            .expect("empty-slot recovery");
         assert!(matches!(recovery, VolumeInitRecovery::RolledBack));
         assert!(!hexists(pool, &vol.global.vol_names, name).await);
 
@@ -3908,10 +3907,9 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
 
         // A second recovery fences the orphan staging (no reservation is owned);
         // initialization then completes.
-        let recovery =
-            recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info.name, &info.uuid, &ctx())
-                .await
-                .expect("orphan staging recovery");
+        let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
+            .await
+            .expect("orphan staging recovery");
         assert!(matches!(recovery, VolumeInitRecovery::NotReserved));
         assert_eq!(
             query::<i64>(pool, &staging).await,

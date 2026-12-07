@@ -47,8 +47,8 @@ use crate::volume_protocol::{
 
 use super::binding::connect_redis_adapter;
 use super::bootstrap::{
-    VolumeInitRecovery, initialize_volume, install_layout_and_library, recover_volume_init,
-    validate_layout_and_library,
+    VolumeInitRecovery, initialize_volume, install_layout_and_library,
+    recover_volume_init_by_identity, validate_layout_and_library,
 };
 use super::checkpoint::{
     MAX_CHECKPOINT_CHUNKS, claim_checkpoint_lease, publish_checkpoint, read_compatible_checkpoint,
@@ -471,18 +471,14 @@ async fn delete_volume(adapter: &RedisEventLogAdapter, volume_id: i64) -> MetaRe
     }
 
     // Without `meta` no studiofs_meta_v1 writer can act on the volume, except a
-    // staged init: its token can still activate it. Recovery aborts that token
-    // atomically (then nothing can activate) or reports the activation that won,
-    // which the fence below then covers.
-    let mut exists = redis::cmd("EXISTS");
-    exists.arg(&keys.meta);
-    let mut active = query_typed::<i64>(transport, &exists, OP_DELETE, &ctx).await? != 0;
-    if !active
-        && hget_text(adapter, &keys.settings, "init_token", OP_DELETE, &ctx)
-            .await?
-            .is_some()
-    {
-        match recover_volume_init(
+    // staged init: its token can still activate it. The token is read before
+    // `meta`: without a token nothing can activate any more (activation needs it,
+    // and no new stage lands while `format_info` exists), so the later `EXISTS`
+    // sees every activation. With a token, recovery aborts it atomically or
+    // reports the activation that won; the fence below then covers it.
+    let staged = hget_text(adapter, &keys.settings, "init_token", OP_DELETE, &ctx).await?;
+    let active = if staged.is_some() {
+        match recover_volume_init_by_identity(
             transport,
             adapter.prefix(),
             volume_id,
@@ -492,13 +488,18 @@ async fn delete_volume(adapter: &RedisEventLogAdapter, volume_id: i64) -> MetaRe
         )
         .await?
         {
-            VolumeInitRecovery::Active(_) => active = true,
+            VolumeInitRecovery::Active(_) => true,
             // Recovery released the reservation it found, if any.
             VolumeInitRecovery::RolledBack | VolumeInitRecovery::NotReserved => {
                 release_owner = None;
+                false
             }
         }
-    }
+    } else {
+        let mut exists = redis::cmd("EXISTS");
+        exists.arg(&keys.meta);
+        query_typed::<i64>(transport, &exists, OP_DELETE, &ctx).await? != 0
+    };
     if active {
         let fence = begin_destroy_cmd(
             [
@@ -557,7 +558,7 @@ const RECLAIM_MIN_AGE: Duration = Duration::from_secs(300);
 ///   live, and its stage is at least [`RECLAIM_MIN_AGE`] old. A volume seeded in
 ///   the meantime is reported as `false` with nothing written.
 /// - Without `meta`, the reservation must be [`RECLAIM_MIN_AGE`] old; then
-///   [`recover_volume_init`] fences any staging (so a delayed activation fails)
+///   [`recover_volume_init_by_identity`] fences any staging (so a delayed activation fails)
 ///   and releases the reservation only for its recorded owner, name, and UUID.
 ///   If the attempt activated meanwhile, recovery reports it active and nothing
 ///   is removed.
@@ -635,7 +636,7 @@ async fn reclaim_reservation(
             "an initialization of volume {name} started recently and may still be running; retry after it finishes or fails"
         )));
     }
-    let recovery = recover_volume_init(
+    let recovery = recover_volume_init_by_identity(
         adapter.transport(),
         adapter.prefix(),
         volume_id,
@@ -797,7 +798,7 @@ async fn activate_pending_volume(
     // outcome, or a failed best-effort release), so settle it once here; a new
     // `init` allocates another ID and could never claim the stranded name.
     let unknown_outcome = matches!(error, SharedMetadataError::RepairRequired { .. });
-    match recover_volume_init(
+    match recover_volume_init_by_identity(
         adapter.transport(),
         adapter.prefix(),
         volume_id,
@@ -1571,6 +1572,7 @@ mod tests {
                 bulk("owner-token"),
                 bulk("1"),
                 bulk("1"),
+                Value::Nil,    // HGET settings init_token: nothing staged
                 Value::Int(1), // EXISTS meta: the volume is fenced first
                 // chk:index: generation 3 with two chunks.
                 Value::Array(vec![
@@ -1599,9 +1601,9 @@ mod tests {
 
         assert_eq!(deleted, 1);
         let commands = scripted.commands.lock().unwrap().clone();
-        assert_eq!(commands.len(), 14, "{commands:?}");
+        assert_eq!(commands.len(), 15, "{commands:?}");
         assert!(
-            commands[5].starts_with("FCALL sfs_begin_destroy "),
+            commands[6].starts_with("FCALL sfs_begin_destroy "),
             "{commands:?}"
         );
         let dynamic = [
@@ -1611,16 +1613,16 @@ mod tests {
             keys.checkpoint_blob_key(5, 0),
             keys.snapshot_proofs_key("snap-a"),
         ];
-        assert_eq!(commands[10], format!("UNLINK {}", dynamic.join(" ")));
+        assert_eq!(commands[11], format!("UNLINK {}", dynamic.join(" ")));
         // The bulk unlink keeps meta and format_info so a retry can verify identity.
-        let bulk: Vec<&str> = commands[11].split_whitespace().collect();
+        let bulk: Vec<&str> = commands[12].split_whitespace().collect();
         assert_eq!(bulk[0], "UNLINK");
         assert!(bulk.contains(&keys.settings.as_str()), "{bulk:?}");
         assert!(!bulk.contains(&keys.meta.as_str()) && !bulk.contains(&keys.format_info.as_str()));
         // The identity is released only after the bulk unlink succeeded.
-        assert!(commands[12].starts_with("FCALL sfs_release_volume_identity "));
+        assert!(commands[13].starts_with("FCALL sfs_release_volume_identity "));
         assert_eq!(
-            commands[13],
+            commands[14],
             format!("UNLINK {} {}", keys.meta, keys.format_info)
         );
         assert!(!commands.iter().any(|line| line.contains("{v:2}")));
@@ -1636,8 +1638,7 @@ mod tests {
                 bulk("tok"), // HGET vol:init_owner 1
                 bulk("1"),   // HGET vol:names
                 bulk("1"),   // HGET vol:uuids
-                Value::Int(0),
-                bulk("tok"), // HGET settings init_token
+                bulk("tok"), // HGET settings init_token: staged, so no EXISTS
                 bulk("tok"), // recover: HGET vol:init_owner 1
                 bulk("tok"), // recover: HGET settings init_token
                 Value::Nil,
@@ -1686,6 +1687,7 @@ mod tests {
                 Value::Nil,
                 Value::Nil,
                 Value::Nil,
+                Value::Nil,    // HGET settings init_token
                 Value::Int(1), // EXISTS meta (state destroying)
                 Value::Nil,
                 Value::Nil,

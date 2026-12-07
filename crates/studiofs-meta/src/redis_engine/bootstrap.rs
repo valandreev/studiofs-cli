@@ -714,6 +714,30 @@ pub async fn recover_volume_init(
     transport: &dyn RedisCommandTransport,
     prefix: &RedisKeyPrefix,
     volume_id: i64,
+    format_info: &FormatInfo,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<VolumeInitRecovery> {
+    recover_volume_init_by_identity(
+        transport,
+        prefix,
+        volume_id,
+        &format_info.name,
+        &format_info.uuid,
+        ctx,
+    )
+    .await
+}
+
+/// [`recover_volume_init`] by the reserved name and UUID, for a reservation
+/// whose `format_info` was never staged.
+///
+/// # Errors
+///
+/// As [`recover_volume_init`].
+pub async fn recover_volume_init_by_identity(
+    transport: &dyn RedisCommandTransport,
+    prefix: &RedisKeyPrefix,
+    volume_id: i64,
     name: &str,
     uuid: &str,
     ctx: &RemoteCallContext,
@@ -1799,8 +1823,7 @@ mod tests {
             transport,
             &RedisKeyPrefix::default_v1(),
             7,
-            &format_info().name,
-            &format_info().uuid,
+            &format_info(),
             &ctx(),
         )
         .await
