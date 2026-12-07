@@ -44,7 +44,7 @@ impl LocalDiagnosticsClient {
             })
             .await?
         {
-            DiagnosticsResponse::SnapshotFormatInfo { format_info } => Ok(format_info),
+            DiagnosticsResponse::SnapshotFormatInfo { format_info } => Ok(*format_info),
             DiagnosticsResponse::Error { message, .. } => Err(anyhow!(message)),
             other => Err(anyhow!("unexpected diagnostics response: {other:?}")),
         }

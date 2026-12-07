@@ -41,7 +41,7 @@ pub(crate) struct DiscoverArgs {
     /// Volume name to discover
     name: String,
 
-    /// PostgreSQL server DSN; StudioFS uses database `studiofs`
+    /// Metadata server URL: `postgres://` / `postgresql://` (`redis://` / `rediss://` are recognized but not yet supported by discover); PostgreSQL uses database `studiofs`
     #[arg(long = "meta")]
     meta: String,
 }
@@ -217,6 +217,12 @@ fn create_local_snapshot(
 }
 
 pub fn run(name: &str, meta_dsn: &str, meta_dir: &Path) -> DiscoveryResult<()> {
+    // Refuse before touching local state: discovery loads PostgreSQL checkpoints only.
+    if studiofs_meta::schema::is_redis_meta_url(meta_dsn) {
+        return Err(DiscoveryError::Message(
+            "`studiofs discover` does not support redis:// metadata yet".to_string(),
+        ));
+    }
     let active_db_path = meta_dir.join(format!("{name}.db"));
     ensure_active_database_absent(&active_db_path)?;
 

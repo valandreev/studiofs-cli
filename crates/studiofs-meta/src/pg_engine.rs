@@ -200,7 +200,7 @@ pub struct PgMetaEngine {
     /// Projection of the pending window while it holds remote-visible
     /// operations. Locked only while `pending_state` is held.
     pending_visible_window: Mutex<Option<PendingVisibleWindow>>,
-    remote_runtime: runtime::PgRemoteRuntime,
+    remote_runtime: runtime::RemoteRuntime,
     allocator_runtime: Mutex<inode_allocator::AllocatorRuntime>,
     allocator_refill_lock: Mutex<()>,
     allocator_bootstrap_retry_state: common_allocator::AllocatorBootstrapRetry,
@@ -1509,7 +1509,7 @@ impl PgMetaEngine {
             pending_state: Mutex::new(PendingReplicationState::default()),
             pending_hidden_window: Mutex::new(None),
             pending_visible_window: Mutex::new(None),
-            remote_runtime: runtime::PgRemoteRuntime::new("studiofs-pg-remote-runtime")?,
+            remote_runtime: runtime::RemoteRuntime::new("studiofs-pg-remote-runtime")?,
             allocator_runtime: Mutex::new(inode_allocator::AllocatorRuntime::default()),
             allocator_refill_lock: Mutex::new(()),
             allocator_bootstrap_retry_state: common_allocator::AllocatorBootstrapRetry::default(),

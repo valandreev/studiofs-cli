@@ -13,8 +13,7 @@ use studiofs_data::{
 };
 use studiofs_meta::{
     CURRENT_FORMAT_VERSION, DEFAULT_BLOCK_SIZE, ENCRYPTION_KEY_LENGTH, EncryptionConfig,
-    FormatInfo, MetaFormat, MetaOpenOptions, MetadataBackend, MetadataConfig, PostgresConfig,
-    RedbMetaEngine, open_meta_engine_with_options,
+    FormatInfo, MetaFormat, MetaOpenOptions, RedbMetaEngine, open_meta_engine_with_options,
 };
 use tracing::info;
 use uuid::Uuid;
@@ -24,6 +23,8 @@ use studiofs_meta::shared_metadata::lifecycle::crypto::VolumeCryptoKeyRecord;
 use studiofs_meta::shared_metadata::lifecycle::crypto::{
     VolumeCryptoProvisioningError, validate_volume_crypto_provisioning,
 };
+#[cfg(test)]
+use studiofs_meta::{MetadataBackend, MetadataConfig, PostgresConfig};
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -115,9 +116,11 @@ for the current client.
 Path layout is fixed by disk name:
   • Data objects: <disk-name>/objects/...
 
-`--meta` is required and must point at the PostgreSQL server. StudioFS always \
-stores metadata in database `studiofs`; it will create that database during \
-`init` when the server allows it.
+`--meta` is required. A `postgres://` or `postgresql://` URL points at the \
+PostgreSQL server; StudioFS always stores metadata in database `studiofs`, and \
+creates that database during `init` when the server allows it. `redis://` and \
+`rediss://` URLs select the Redis-compatible backend, which `init` does not \
+create yet.
 
 The target S3 bucket is created automatically if it does not exist and the \
 provided credentials allow it.")]
@@ -174,6 +177,7 @@ pub(crate) struct InitArgs {
     metadata_endpoint: Option<String>,
 
     /// PostgreSQL server DSN; StudioFS uses database `studiofs`
+    /// Metadata server URL: `postgres://` / `postgresql://` (or `redis://` / `rediss://`, not yet supported by init).
     #[arg(long = "meta", required = true)]
     meta: String,
 
@@ -350,6 +354,12 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
         meta_dir,
         trash_days,
     } = request;
+    // Refuse before any side effect: the init steps below are PostgreSQL-only.
+    if studiofs_meta::schema::is_redis_meta_url(&postgres_dsn) {
+        return Err(anyhow::anyhow!(
+            "`studiofs init` does not support redis:// metadata yet; Redis-backed volume creation is not available in this build"
+        ));
+    }
     let rt = tokio::runtime::Runtime::new()?;
     let postgres_dsn = rt
         .block_on(studiofs_meta::prepare_shared_metadata_dsn(&postgres_dsn))
@@ -431,15 +441,7 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
         secret_key: object_store.secret_key.clone(),
         region: object_store.region.clone(),
         data_prefix,
-        metadata: MetadataConfig {
-            redis: None,
-            backend: MetadataBackend::Postgres,
-            remote: None,
-            postgres: Some(PostgresConfig {
-                url: postgres_dsn.to_string(),
-                volume_id: postgres_volume_id,
-            }),
-        },
+        metadata: studiofs_meta::schema::shared_metadata_config(&postgres_dsn, postgres_volume_id),
         encryption,
         block_size: actual_block_size,
     };

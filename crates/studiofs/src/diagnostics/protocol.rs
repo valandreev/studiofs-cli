@@ -183,7 +183,7 @@ pub(super) enum DiagnosticsResponse {
         session: DiagnosticsSessionInfo,
     },
     SnapshotFormatInfo {
-        format_info: FormatInfo,
+        format_info: Box<FormatInfo>,
     },
     WorkflowPresets {
         workflows: Vec<InvestigationWorkflowPreset>,

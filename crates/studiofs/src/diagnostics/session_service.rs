@@ -804,7 +804,9 @@ pub(super) fn dispatch_protocol(
             &provided,
             auth_token,
             || service.snapshot_format_info(),
-            |format_info| DiagnosticsResponse::SnapshotFormatInfo { format_info },
+            |format_info| DiagnosticsResponse::SnapshotFormatInfo {
+                format_info: Box::new(format_info),
+            },
         ),
         DiagnosticsRequest::ListWorkflows {
             auth_token: provided,
