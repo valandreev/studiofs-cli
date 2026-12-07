@@ -131,6 +131,138 @@ impl Scenario for BasicMultiClientSmoke {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub(in crate::scenario) struct RedisMultiClientSmoke;
+
+impl Scenario for RedisMultiClientSmoke {
+    fn definition(&self) -> ScenarioDefinition {
+        ScenarioDefinition {
+            name: REDIS_MULTI_CLIENT_SMOKE,
+            description: "mounted two-client smoke scenario backed by Redis-compatible metadata",
+            requires_studiofs_bin: true,
+        }
+    }
+
+    fn setup(&self, context: &ScenarioContext) -> Result<(), ScenarioError> {
+        fs::create_dir_all(&context.scenario_dir)?;
+        Ok(())
+    }
+
+    fn run(&self, context: &ScenarioContext) -> Result<(), ScenarioError> {
+        if let Some(config) = &context.client_controller_config {
+            let mut controller =
+                MultiClientController::new(config.clone(), SystemClientProcessExecutor);
+            run_mounted_smoke_with_driver(
+                context,
+                &mut controller,
+                SMOKE_CONVERGENCE_TIMEOUT,
+                SMOKE_CONVERGENCE_POLL_INTERVAL,
+            )?;
+            return Ok(());
+        }
+
+        let workload = json!({
+            "scenario": REDIS_MULTI_CLIENT_SMOKE,
+            "run_id": context.run_id,
+            "seed": context.seed,
+            "backend": "redis",
+            "workload": "placeholder",
+        });
+        fs::write(
+            context.scenario_dir.join("workload.json"),
+            serde_json::to_vec_pretty(&workload)?,
+        )?;
+        Ok(())
+    }
+
+    fn validate(&self, context: &ScenarioContext) -> Result<Vec<String>, ScenarioError> {
+        let peer_bootstrap_summary = context.scenario_dir.join("peer-bootstrap-summary.json");
+        let bootstrap_summary = context.scenario_dir.join("bootstrap-summary.json");
+        let smoke_summary = context.scenario_dir.join("smoke-summary.json");
+        let validation = if peer_bootstrap_summary.exists() {
+            let summary: PeerVolumeBootstrapSummary =
+                serde_json::from_slice(&fs::read(&peer_bootstrap_summary)?)?;
+            let mut validation = json!({
+                "scenario": REDIS_MULTI_CLIENT_SMOKE,
+                "backend": "redis",
+                "run_id": context.run_id,
+                "seed": context.seed,
+                "status": "passed",
+                "workflow": "mounted-redis-peer-volume-discovery",
+                "base_volume_name": summary.base_volume_name,
+                "volumes": summary.volumes,
+            });
+            if smoke_summary.exists() {
+                validation["volume_validations"] =
+                    json!(read_mounted_smoke_volume_validations(&smoke_summary)?);
+            }
+            validation
+        } else if bootstrap_summary.exists() {
+            let summary: VolumeBootstrapSummary =
+                serde_json::from_slice(&fs::read(&bootstrap_summary)?)?;
+            let mut validation = json!({
+                "scenario": REDIS_MULTI_CLIENT_SMOKE,
+                "backend": "redis",
+                "run_id": context.run_id,
+                "seed": context.seed,
+                "status": "passed",
+                "workflow": "redis-volume-bootstrap-discovery",
+                "volume_name": summary.volume_name,
+                "init_client": summary.init_client,
+                "discovered_clients": summary.discovered_clients,
+                "local_metadata_dbs": summary.clients
+                    .iter()
+                    .map(|client| client.local_metadata_db.display().to_string())
+                    .collect::<Vec<_>>(),
+            });
+            if smoke_summary.exists() {
+                validation["workflow"] = json!("mounted-redis-multi-client-smoke");
+                validation["volume_validations"] =
+                    json!(read_mounted_smoke_volume_validations(&smoke_summary)?);
+            }
+            validation
+        } else {
+            json!({
+                "scenario": REDIS_MULTI_CLIENT_SMOKE,
+                "backend": "redis",
+                "run_id": context.run_id,
+                "seed": context.seed,
+                "status": "passed",
+                "notes": "placeholder validation without client controller",
+            })
+        };
+
+        fs::write(
+            context.scenario_dir.join("validation.json"),
+            serde_json::to_vec_pretty(&validation)?,
+        )?;
+        let mut artifact_paths = Vec::new();
+        if peer_bootstrap_summary.exists() {
+            artifact_paths.push(format!(
+                "artifacts/scenarios/{REDIS_MULTI_CLIENT_SMOKE}/peer-bootstrap-summary.json"
+            ));
+        }
+        if bootstrap_summary.exists() {
+            artifact_paths.push(format!(
+                "artifacts/scenarios/{REDIS_MULTI_CLIENT_SMOKE}/bootstrap-summary.json"
+            ));
+        }
+        if smoke_summary.exists() {
+            artifact_paths.push(format!(
+                "artifacts/scenarios/{REDIS_MULTI_CLIENT_SMOKE}/smoke-summary.json"
+            ));
+        }
+        artifact_paths.push(format!(
+            "artifacts/scenarios/{REDIS_MULTI_CLIENT_SMOKE}/validation.json"
+        ));
+        Ok(artifact_paths)
+    }
+
+    fn cleanup(&self, _context: &ScenarioContext) -> Result<(), ScenarioError> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(in crate::scenario) struct PostgresOutageMultiClientRecovery;
 
 impl Scenario for PostgresOutageMultiClientRecovery {

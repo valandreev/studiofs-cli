@@ -45,6 +45,8 @@ use crate::report::RunManifest;
 
 /// Basic multi-client smoke scenario identifier.
 pub const BASIC_MULTI_CLIENT_SMOKE: &str = "basic-multi-client-smoke";
+/// Mounted two-client smoke scenario backed by a Redis-compatible metadata server.
+pub const REDIS_MULTI_CLIENT_SMOKE: &str = "redis-multi-client-smoke";
 /// Multi-client recovery scenario for PostgreSQL outages.
 pub const POSTGRES_OUTAGE_MULTI_CLIENT_RECOVERY: &str = "postgres-outage-multi-client-recovery";
 /// Multi-client recovery scenario for RustFS/S3 outages.

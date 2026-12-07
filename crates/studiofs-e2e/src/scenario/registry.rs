@@ -28,6 +28,7 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
     SCENARIOS.get_or_init(|| {
         vec![
             BasicMultiClientSmoke.definition(),
+            RedisMultiClientSmoke.definition(),
             PostgresOutageMultiClientRecovery.definition(),
             RustfsOutageMultiClientRecovery.definition(),
             MountedClientCrashRestartRecovery.definition(),
@@ -100,10 +101,11 @@ pub const RELEASE_GATE_SELECTOR: &str = "release-gate";
 /// capture and the Janitor benchmark are opt-in tools. The forward-compat matrix
 /// migrates the shared PostgreSQL irreversibly, so `tools/release/e2e_gate.py`
 /// runs it in its own sandbox.
-const RELEASE_GATE_EXCLUDED: [&str; 3] = [
+const RELEASE_GATE_EXCLUDED: [&str; 4] = [
     "published-volume-fixture-capture",
     "janitor-live-benchmark",
     MOUNTED_FORWARD_COMPAT_MATRIX,
+    REDIS_MULTI_CLIENT_SMOKE,
 ];
 
 /// Returns the registered scenario names the `release-gate` selector runs, in
@@ -156,6 +158,7 @@ pub(crate) fn resolve_scenario(name: &str) -> Option<Box<dyn Scenario>> {
             Some(Box::new(ConcurrentMkdirMerge))
         }
         BASIC_MULTI_CLIENT_SMOKE | "smoke" => Some(Box::new(BasicMultiClientSmoke)),
+        REDIS_MULTI_CLIENT_SMOKE | "redis-smoke" => Some(Box::new(RedisMultiClientSmoke)),
         POSTGRES_OUTAGE_MULTI_CLIENT_RECOVERY | "postgres-outage" => {
             Some(Box::new(PostgresOutageMultiClientRecovery))
         }

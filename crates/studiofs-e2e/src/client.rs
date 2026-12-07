@@ -135,11 +135,16 @@ impl ClientControllerConfig {
             &format!("{sanitized_run_id}-{seed}-{scenario}"),
             S3_BUCKET_NAME_MAX_CHARS,
         );
+        let meta_dsn = if scenario_name == crate::scenario::REDIS_MULTI_CLIENT_SMOKE {
+            required_external_env(&env_file, "STUDIOFS_TEST_REDIS_URL")?
+        } else {
+            required_external_env(&env_file, "STUDIOFS_TEST_PG_DSN")?
+        };
         Ok(Self {
             studiofs_bin,
             sandbox,
             volume_name: volume_stem,
-            meta_dsn: required_external_env(&env_file, "STUDIOFS_TEST_PG_DSN")?,
+            meta_dsn,
             s3: S3Config {
                 endpoint: required_external_env(&env_file, "STUDIOFS_S3_ENDPOINT")?,
                 bucket: required_external_env(&env_file, "STUDIOFS_S3_BUCKET")?,
