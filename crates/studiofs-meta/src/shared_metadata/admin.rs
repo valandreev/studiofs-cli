@@ -396,15 +396,9 @@ pub trait SharedMetadataAdminBackend: Send {
 
     /// Removes the unfinished registration of `name` that an interrupted `init`
     /// left behind (registered but never seeded), and reports whether it removed
-    /// one. A finished or still-running initialization is never touched. Backends
-    /// that do not track unfinished registrations keep the default, `false`.
-    fn reclaim_abandoned_init<'a>(
-        &'a mut self,
-        name: &'a str,
-    ) -> AdminFuture<'a, MetaResult<bool>> {
-        let _ = name;
-        Box::pin(async { Ok(false) })
-    }
+    /// one. A finished or still-running initialization is never touched.
+    fn reclaim_abandoned_init<'a>(&'a mut self, name: &'a str)
+    -> AdminFuture<'a, MetaResult<bool>>;
 
     /// Atomically creates (or adopts by UUID) a volume row, its active
     /// encryption key, its seed counters and its baseline volume policy.

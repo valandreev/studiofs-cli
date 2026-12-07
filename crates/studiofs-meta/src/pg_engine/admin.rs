@@ -178,6 +178,15 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
         })
     }
 
+    fn reclaim_abandoned_init<'a>(
+        &'a mut self,
+        _name: &'a str,
+    ) -> AdminFuture<'a, MetaResult<bool>> {
+        // ponytail: PostgreSQL reclaim is out of SFS-1048 scope; its interrupted
+        // init keeps the existing destroy/UUID-adoption recovery.
+        Box::pin(async { Ok(false) })
+    }
+
     fn volume_name_exists<'a>(&'a mut self, name: &'a str) -> AdminFuture<'a, MetaResult<bool>> {
         Box::pin(async move {
             let has_volumes_table = self
