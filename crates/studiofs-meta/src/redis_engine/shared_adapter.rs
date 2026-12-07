@@ -3,7 +3,10 @@
 //! [`RedisEventLogAdapter`] implements [`SharedEventLogPort`],
 //! [`SharedAllocatorPort`], [`SharedVolumeSettingsPort`], and
 //! [`SharedRetainedAuthorityPort`] over a [`RedisCommandTransport`] (typically
-//! an admitted [`RedisPool`]). It also exposes Redis-specific slot-addressed
+//! an admitted [`RedisPool`]). An adapter built with
+//! [`RedisEventLogAdapter::from_pool`] also implements
+//! [`SharedChangeNotificationPort`] over Pub/Sub (SFS-1046), in
+//! `notifications.rs`. It also exposes Redis-specific slot-addressed
 //! publication, unknown-outcome reconciliation, `client:ack` release, and
 //! diagnostics snapshots.
 
@@ -110,9 +113,11 @@ struct PerVolumeSlotSlot {
 /// Valkey (>= 8.1.3) running the `studiofs_meta_v1` Lua library.
 pub struct RedisEventLogAdapter {
     transport: Arc<dyn RedisCommandTransport>,
+    /// Pool used to open Pub/Sub connections; `None` for custom transports.
+    pub(super) subscriber_pool: Option<Arc<RedisPool>>,
     prefix: RedisKeyPrefix,
     pub(super) profile: SharedBackendProfile,
-    diagnostics: Arc<RedisDiagnosticsRecorder>,
+    pub(super) diagnostics: Arc<RedisDiagnosticsRecorder>,
     max_reconcile_attempts: usize,
     volume_slots: Mutex<BTreeMap<i64, Arc<PerVolumeSlotSlot>>>,
 }
@@ -133,6 +138,7 @@ impl RedisEventLogAdapter {
     pub fn new(transport: Arc<dyn RedisCommandTransport>, prefix: RedisKeyPrefix) -> Self {
         Self {
             transport,
+            subscriber_pool: None,
             prefix,
             profile: SharedBackendProfile::redis_v1(),
             diagnostics: Arc::new(RedisDiagnosticsRecorder::default()),
@@ -144,7 +150,10 @@ impl RedisEventLogAdapter {
     /// Creates an adapter directly from an admitted [`RedisPool`].
     #[must_use]
     pub fn from_pool(pool: Arc<RedisPool>, prefix: RedisKeyPrefix) -> Self {
-        Self::new(pool, prefix)
+        Self {
+            subscriber_pool: Some(Arc::clone(&pool)),
+            ..Self::new(pool, prefix)
+        }
     }
 
     /// Overrides the maximum number of unknown-outcome reconciliation rounds

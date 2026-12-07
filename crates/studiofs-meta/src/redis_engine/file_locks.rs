@@ -88,7 +88,8 @@ pub fn read_file_lock_cmd(keys: [&str; 2], ino: Ino) -> Cmd {
     cmd
 }
 
-/// Builds `FCALL sfs_acquire_file_lock` (4 keys).
+/// Builds `FCALL sfs_acquire_file_lock` (4 keys). `channel` is the volume's
+/// `ch:lock` Pub/Sub channel, passed as the last argument.
 #[must_use]
 pub fn acquire_file_lock_cmd(
     keys: [&str; 4],
@@ -96,16 +97,19 @@ pub fn acquire_file_lock_cmd(
     owner: &str,
     kind: HardLockKind,
     ttl_ms: u64,
+    channel: &str,
 ) -> Cmd {
     let mut args = ArgList::default();
     args.number(ino)
         .text(owner)
         .text(kind_text(kind))
-        .number(ttl_ms);
+        .number(ttl_ms)
+        .text(channel);
     fcall(FN_ACQUIRE_FILE_LOCK, &keys, args)
 }
 
-/// Builds `FCALL sfs_renew_file_lock` (3 keys).
+/// Builds `FCALL sfs_renew_file_lock` (3 keys). `channel` is the volume's
+/// `ch:lock` Pub/Sub channel, passed as the last argument.
 #[must_use]
 pub fn renew_file_lock_cmd(
     keys: [&str; 3],
@@ -113,20 +117,23 @@ pub fn renew_file_lock_cmd(
     owner: &str,
     expected_generation: u64,
     ttl_ms: u64,
+    channel: &str,
 ) -> Cmd {
     let mut args = ArgList::default();
     args.number(ino)
         .text(owner)
         .number(expected_generation)
-        .number(ttl_ms);
+        .number(ttl_ms)
+        .text(channel);
     fcall(FN_RENEW_FILE_LOCK, &keys, args)
 }
 
-/// Builds `FCALL sfs_release_file_lock` (3 keys).
+/// Builds `FCALL sfs_release_file_lock` (3 keys). `channel` is the volume's
+/// `ch:lock` Pub/Sub channel, passed as the last argument.
 #[must_use]
-pub fn release_file_lock_cmd(keys: [&str; 3], ino: Ino, owner: &str) -> Cmd {
+pub fn release_file_lock_cmd(keys: [&str; 3], ino: Ino, owner: &str, channel: &str) -> Cmd {
     let mut args = ArgList::default();
-    args.number(ino).text(owner);
+    args.number(ino).text(owner).text(channel);
     fcall(FN_RELEASE_FILE_LOCK, &keys, args)
 }
 
@@ -473,7 +480,14 @@ pub async fn acquire_file_lock(
 ) -> SharedMetadataResult<FileLockLeaseAcquireOutcome> {
     validate_owner(owner, OP_ACQUIRE)?;
     let ttl_ms = lock_ttl_millis(ttl, OP_ACQUIRE)?;
-    let cmd = acquire_file_lock_cmd(keys.acquire_file_lock_keys(), ino, owner, kind, ttl_ms);
+    let cmd = acquire_file_lock_cmd(
+        keys.acquire_file_lock_keys(),
+        ino,
+        owner,
+        kind,
+        ttl_ms,
+        &keys.ch_lock,
+    );
     match execute_lock_write(transport, &cmd, OP_ACQUIRE, ctx).await {
         Ok(reply) => decode_acquire_file_lock_reply(reply, ino, owner, kind),
         Err(LockWriteFailure::Definite(error)) => Err(error),
@@ -510,6 +524,7 @@ pub async fn renew_file_lock(
         owner,
         expected_generation,
         ttl_ms,
+        &keys.ch_lock,
     );
     match execute_lock_write(transport, &cmd, OP_RENEW, ctx).await {
         Ok(reply) => decode_renew_file_lock_reply(reply, ino, owner),
@@ -538,7 +553,7 @@ pub async fn release_file_lock(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<FileLockLeaseReleaseOutcome> {
     validate_owner(owner, OP_RELEASE)?;
-    let cmd = release_file_lock_cmd(keys.renew_file_lock_keys(), ino, owner);
+    let cmd = release_file_lock_cmd(keys.renew_file_lock_keys(), ino, owner, &keys.ch_lock);
     match execute_lock_write(transport, &cmd, OP_RELEASE, ctx).await {
         Ok(reply) => decode_release_file_lock_reply(reply, ino, owner),
         Err(LockWriteFailure::Definite(error)) => Err(error),
@@ -727,6 +742,36 @@ mod tests {
     }
 
     #[test]
+    fn lock_builders_pass_ch_lock_as_last_argument() {
+        let channel = keys().ch_lock.clone();
+        assert_eq!(channel, "sfs:v1:{v:7}:ch:lock");
+        let acquire = acquire_file_lock_cmd(
+            keys().acquire_file_lock_keys(),
+            INO,
+            "client-a",
+            Exclusive,
+            300,
+            &channel,
+        );
+        let renew = renew_file_lock_cmd(
+            keys().renew_file_lock_keys(),
+            INO,
+            "client-a",
+            1,
+            300,
+            &channel,
+        );
+        let release =
+            release_file_lock_cmd(keys().renew_file_lock_keys(), INO, "client-a", &channel);
+        for cmd in [&acquire, &renew, &release] {
+            assert_eq!(
+                raw_args(cmd).last().map(String::as_str),
+                Some(channel.as_str())
+            );
+        }
+    }
+
+    #[test]
     fn builders_send_declared_keys_and_arguments() {
         let acquire = acquire_file_lock_cmd(
             keys().acquire_file_lock_keys(),
@@ -734,6 +779,7 @@ mod tests {
             "client-a",
             Exclusive,
             300,
+            &keys().ch_lock,
         );
         let args = raw_args(&acquire);
         assert_eq!(args[0], "FCALL");
@@ -748,7 +794,10 @@ mod tests {
                 "sfs:v1:{v:7}:locks:floor"
             ]
         );
-        assert_eq!(&args[7..], ["42", "client-a", "exclusive", "300"]);
+        assert_eq!(
+            &args[7..],
+            ["42", "client-a", "exclusive", "300", "sfs:v1:{v:7}:ch:lock"]
+        );
 
         let read = read_file_lock_cmd(keys().read_file_lock_keys(), INO);
         let args = raw_args(&read);
@@ -757,16 +806,31 @@ mod tests {
         assert_eq!(args[2], "2");
         assert_eq!(&args[5..], ["42"]);
 
-        let renew = renew_file_lock_cmd(keys().renew_file_lock_keys(), INO, "client-b", 9, 1000);
+        let renew = renew_file_lock_cmd(
+            keys().renew_file_lock_keys(),
+            INO,
+            "client-b",
+            9,
+            1000,
+            &keys().ch_lock,
+        );
         let args = raw_args(&renew);
         assert_eq!(args[1], RENEW);
         assert_eq!(args[2], "3");
-        assert_eq!(&args[6..], ["42", "client-b", "9", "1000"]);
+        assert_eq!(
+            &args[6..],
+            ["42", "client-b", "9", "1000", "sfs:v1:{v:7}:ch:lock"]
+        );
 
-        let release = release_file_lock_cmd(keys().renew_file_lock_keys(), INO, "client-a");
+        let release = release_file_lock_cmd(
+            keys().renew_file_lock_keys(),
+            INO,
+            "client-a",
+            &keys().ch_lock,
+        );
         let args = raw_args(&release);
         assert_eq!(args[1], RELEASE);
-        assert_eq!(&args[6..], ["42", "client-a"]);
+        assert_eq!(&args[6..], ["42", "client-a", "sfs:v1:{v:7}:ch:lock"]);
 
         let prune = prune_expired_file_locks_cmd(keys().prune_expired_file_locks_keys());
         let args = raw_args(&prune);

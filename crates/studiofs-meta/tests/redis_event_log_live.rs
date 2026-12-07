@@ -83,17 +83,17 @@ use studiofs_meta::shared_metadata::error::{
     RetainedAuthorityRejection, SharedMetadataError,
 };
 use studiofs_meta::shared_metadata::ports::{
-    SharedAllocatorPort, SharedCheckpointPort, SharedEventLogPort, SharedFileLockPort,
-    SharedJanitorLockPort, SharedRetainedAuthorityPort, SharedSessionPort,
-    SharedVolumeSettingsPort,
+    SharedAllocatorPort, SharedChangeNotificationPort, SharedChangeSubscription,
+    SharedCheckpointPort, SharedEventLogPort, SharedFileLockPort, SharedJanitorLockPort,
+    SharedRetainedAuthorityPort, SharedSessionPort, SharedVolumeSettingsPort,
 };
 use studiofs_meta::shared_metadata::types::{
-    CheckpointPublishRequest, CheckpointPublishResponse, CompatibleCheckpointQuery, EncodedEvent,
-    EncodedEventBatch, EventLogPruneRequest, LeaseToken, MaintenanceFence, PayloadUploadWatermark,
-    PublicationFence, PublishEventBatchRequest, PublishEventBatchResponse, RemoteCallContext,
-    ReplayPage, ReplayPageRequest, ReplayedEventRow, SessionRegistrationRequest,
-    SharedS3SettingsPatch, SharedS3SettingsUpdateRequest, VolumeSettingsCasOutcome,
-    VolumeSettingsCasRequest,
+    ChangeNotificationKind, ChangeNotificationScope, CheckpointPublishRequest,
+    CheckpointPublishResponse, CompatibleCheckpointQuery, EncodedEvent, EncodedEventBatch,
+    EventLogPruneRequest, LeaseToken, MaintenanceFence, PayloadUploadWatermark, PublicationFence,
+    PublishEventBatchRequest, PublishEventBatchResponse, RemoteCallContext, ReplayPage,
+    ReplayPageRequest, ReplayedEventRow, SessionRegistrationRequest, SharedS3SettingsPatch,
+    SharedS3SettingsUpdateRequest, VolumeSettingsCasOutcome, VolumeSettingsCasRequest,
 };
 use studiofs_meta::trash::{
     CompressionPolicy, RetainedEntry, RetainedEntryState, RetainedPurgeReason, VolumeSettings,
@@ -6055,6 +6055,276 @@ async fn file_lock_malformed_live_record_fails_closed() {
                 Some(*record),
                 "malformed record {index} is left untouched"
             );
+        }
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// SFS-1046 WU-C: Redis Pub/Sub change notifications
+// ---------------------------------------------------------------------------
+
+/// Upper bound for a notification that must arrive.
+const PUBSUB_BOUND: Duration = Duration::from_secs(5);
+/// Window in which a notification must NOT arrive.
+const PUBSUB_QUIET: Duration = Duration::from_millis(300);
+const PUBSUB_CLIENT_BOUND: Duration = Duration::from_secs(5);
+
+fn bounded_ctx(bound: Duration) -> RemoteCallContext {
+    RemoteCallContext::with_timeout(bound, CancellationToken::new())
+}
+
+/// `subscribe` returns only after SUBSCRIBE is confirmed by the server.
+async fn subscribe_scope(
+    adapter: &RedisEventLogAdapter,
+    scope: ChangeNotificationScope,
+) -> Box<dyn SharedChangeSubscription> {
+    SharedChangeNotificationPort::subscribe(adapter, VOLUME_ID, scope, &ctx())
+        .await
+        .expect("subscribe succeeds")
+}
+
+async fn next_change(
+    subscription: &mut Box<dyn SharedChangeSubscription>,
+    bound: Duration,
+) -> ChangeNotificationKind {
+    subscription
+        .next_notification(&bounded_ctx(bound))
+        .await
+        .expect("notification arrives within bound")
+        .kind
+}
+
+async fn pubsub_client_count(pool: &RedisPool) -> usize {
+    let mut cmd = redis::cmd("CLIENT");
+    cmd.arg("LIST").arg("TYPE").arg("pubsub");
+    let listing: String = query(pool, &cmd).await;
+    listing
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn pubsub_metadata_publish_wakes_subscriber_with_committed_version() {
+    let Some(server) = DisposableRedisServer::start(
+        "pubsub_metadata_publish_wakes_subscriber_with_committed_version",
+    ) else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        vol.create_volume(&VolumeSettings::default()).await;
+        let subscriber = vol.adapter();
+        let (publisher, _) = vol.bound_adapter().await;
+        let session = vol.register(&client_name(0)).await;
+        let mut sub = subscribe_scope(&subscriber, ChangeNotificationScope::Metadata).await;
+
+        let response = publish(
+            &publisher,
+            &request(
+                &client_name(0),
+                session.fence(),
+                vec![batch(vec![remove_attr(ino_for(0, 0, 0))])],
+            ),
+        )
+        .await;
+
+        let ChangeNotificationKind::MetadataChanged { observed_version } =
+            next_change(&mut sub, PUBSUB_BOUND).await
+        else {
+            panic!("publish must wake a Metadata subscriber with MetadataChanged");
+        };
+        let version = observed_version.expect("well-formed ch:meta hint carries a version");
+        assert_eq!(
+            version,
+            head(&subscriber).await,
+            "hint version matches the durable head"
+        );
+        assert_eq!(version, response.head_version);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn pubsub_settings_cas_wakes_metadata_subscriber() {
+    let Some(server) =
+        DisposableRedisServer::start("pubsub_settings_cas_wakes_metadata_subscriber")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        vol.create_volume(&VolumeSettings::default()).await;
+        let subscriber = vol.adapter();
+        let writer = vol.adapter();
+        let session = vol.register("client-a").await;
+        let mut sub = subscribe_scope(&subscriber, ChangeNotificationScope::Metadata).await;
+
+        let outcome = writer
+            .compare_and_set_volume_settings(&cas_request(0, settings(1), session.fence()), &ctx())
+            .await
+            .expect("settings CAS succeeds");
+        assert!(matches!(outcome, VolumeSettingsCasOutcome::Applied { .. }));
+
+        let ChangeNotificationKind::MetadataChanged { observed_version } =
+            next_change(&mut sub, PUBSUB_BOUND).await
+        else {
+            panic!("settings CAS must wake a Metadata subscriber with MetadataChanged");
+        };
+        let version = observed_version.expect("well-formed ch:meta hint carries a version");
+        assert_eq!(version, head(&subscriber).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn pubsub_file_lock_acquire_release_wake_lock_subscriber() {
+    let Some(server) =
+        DisposableRedisServer::start("pubsub_file_lock_acquire_release_wake_lock_subscriber")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let mut sub = subscribe_scope(&adapter, ChangeNotificationScope::FileLocks).await;
+
+        acquired(
+            lock_acquire(
+                &adapter,
+                5,
+                "client-a",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        assert_eq!(
+            next_change(&mut sub, PUBSUB_BOUND).await,
+            ChangeNotificationKind::FileLockChanged { ino: Some(5) }
+        );
+
+        blocked(
+            lock_acquire(
+                &adapter,
+                5,
+                "client-b",
+                HardLockKind::Exclusive,
+                LOCK_LONG_TTL,
+            )
+            .await,
+        );
+        let quiet = sub
+            .next_notification(&bounded_ctx(PUBSUB_QUIET))
+            .await
+            .expect_err("a refused acquire publishes nothing");
+        assert!(
+            matches!(quiet, SharedMetadataError::DeadlineExceeded { .. }),
+            "quiet window must end as DeadlineExceeded, got {quiet:?}"
+        );
+
+        assert_eq!(
+            lock_release(&adapter, 5, "client-a").await,
+            FileLockLeaseReleaseOutcome::Released(None)
+        );
+        assert_eq!(
+            next_change(&mut sub, PUBSUB_BOUND).await,
+            ChangeNotificationKind::FileLockChanged { ino: Some(5) }
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn pubsub_dropped_connection_errors_and_resubscribe_converges() {
+    let Some(server) =
+        DisposableRedisServer::start("pubsub_dropped_connection_errors_and_resubscribe_converges")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        vol.create_volume(&VolumeSettings::default()).await;
+        let (adapter, _) = vol.bound_adapter().await;
+        let session = vol.register(&client_name(0)).await;
+        let mut sub = subscribe_scope(&adapter, ChangeNotificationScope::Metadata).await;
+
+        let mut kill = redis::cmd("CLIENT");
+        kill.arg("KILL").arg("TYPE").arg("pubsub");
+        let killed: i64 = query(&vol.pool, &kill).await;
+        assert!(killed >= 1, "the pubsub client must be killed");
+
+        let error = sub
+            .next_notification(&bounded_ctx(PUBSUB_BOUND))
+            .await
+            .expect_err("a killed subscription must surface an error");
+        assert!(
+            matches!(error, SharedMetadataError::Unavailable { .. }),
+            "dropped connection maps to Unavailable, got {error:?}"
+        );
+        drop(sub);
+
+        // Published while no subscription exists: the hint is lost, durable state is not.
+        let missed = publish(
+            &adapter,
+            &request(
+                &client_name(0),
+                session.fence(),
+                vec![batch(vec![remove_attr(ino_for(0, 0, 0))])],
+            ),
+        )
+        .await;
+
+        let mut resubscribed = subscribe_scope(&adapter, ChangeNotificationScope::Metadata).await;
+        assert_eq!(
+            head(&adapter).await,
+            missed.head_version,
+            "durable head converges to the missed publish"
+        );
+
+        let fresh = publish(
+            &adapter,
+            &request(
+                &client_name(0),
+                session.fence(),
+                vec![batch(vec![remove_attr(ino_for(0, 1, 0))])],
+            ),
+        )
+        .await;
+        let ChangeNotificationKind::MetadataChanged { observed_version } =
+            next_change(&mut resubscribed, PUBSUB_BOUND).await
+        else {
+            panic!("resubscribed Metadata subscriber must receive the next publish");
+        };
+        assert_eq!(observed_version, Some(fresh.head_version));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+async fn pubsub_dropping_subscription_leaves_no_pubsub_client() {
+    let Some(server) =
+        DisposableRedisServer::start("pubsub_dropping_subscription_leaves_no_pubsub_client")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        let adapter = file_lock_adapter(&vol).await;
+        let metadata = subscribe_scope(&adapter, ChangeNotificationScope::Metadata).await;
+        let locks = subscribe_scope(&adapter, ChangeNotificationScope::FileLocks).await;
+        assert_eq!(pubsub_client_count(&vol.pool).await, 2);
+
+        drop(metadata);
+        drop(locks);
+        let deadline = Instant::now() + PUBSUB_CLIENT_BOUND;
+        while pubsub_client_count(&vol.pool).await != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "dropped subscriptions must close their pubsub clients within {PUBSUB_CLIENT_BOUND:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await;

@@ -2761,6 +2761,13 @@ local function need_lock_ttl(s)
   return n
 end
 
+local function need_lock_channel(s)
+  if type(s) ~= 'string' or #s == 0 then
+    bad('file lock channel')
+  end
+  return s
+end
+
 local function list_has(list, value)
   for _, item in ipairs(list) do
     if item == value then
@@ -2891,6 +2898,12 @@ local function lock_store(lock_key, exp_key, ino, rec)
   redis.call('ZADD', exp_key, num(rec.expires), ino)
 end
 
+-- Best-effort hint after a lock write; peers re-read durable state. ino is a
+-- validated decimal string, so it is not converted to a Lua number.
+local function publish_lock(ch, ino, rec)
+  pcall(redis.call, 'PUBLISH', ch, '{"i":' .. ino .. ',"g":' .. num(rec.gen) .. '}')
+end
+
 -- sfs_read_file_lock (2 KEYS: meta, locks; ARGS: ino)
 local function read_file_lock_validate(keys, args)
   need_keys(keys, 2)
@@ -2907,7 +2920,7 @@ local function read_file_lock_validate(keys, args)
   return { 'ok', num(now), rec and lock_encode(rec) or '' }, nil
 end
 
--- sfs_acquire_file_lock (4 KEYS: meta, locks, locks:exp, locks:floor; ARGS: ino, owner, kind, ttl_ms)
+-- sfs_acquire_file_lock (4 KEYS: meta, locks, locks:exp, locks:floor; ARGS: ino, owner, kind, ttl_ms, ch)
 local function acquire_file_lock_validate(keys, args)
   need_keys(keys, 4)
   local c = cursor(args)
@@ -2915,6 +2928,7 @@ local function acquire_file_lock_validate(keys, args)
   local owner = need_owner(take(c))
   local kind = need_kind(take(c))
   local ttl = need_lock_ttl(take(c))
+  local ch = need_lock_channel(take(c))
   finish(c)
   meta_view(keys[1])
   expect_type('locks', keys[2], 'hash')
@@ -2940,6 +2954,7 @@ local function acquire_file_lock_validate(keys, args)
       next.expires = expires
       return nil, function()
         lock_store(keys[2], keys[3], ino, next)
+        publish_lock(ch, ino, next)
         return { 'ok', 'acquired', lock_encode(next) }
       end
     end
@@ -2950,6 +2965,7 @@ local function acquire_file_lock_validate(keys, args)
         gen = next_lock_gen(row.gen, ino), expires = expires }
       return nil, function()
         lock_store(keys[2], keys[3], ino, next)
+        publish_lock(ch, ino, next)
         return { 'ok', 'acquired', lock_encode(next) }
       end
     end
@@ -2970,11 +2986,12 @@ local function acquire_file_lock_validate(keys, args)
   end
   return nil, function()
     lock_store(keys[2], keys[3], ino, next)
+    publish_lock(ch, ino, next)
     return { 'ok', 'acquired', lock_encode(next) }
   end
 end
 
--- sfs_renew_file_lock (3 KEYS: meta, locks, locks:exp; ARGS: ino, owner, expected_generation, ttl_ms)
+-- sfs_renew_file_lock (3 KEYS: meta, locks, locks:exp; ARGS: ino, owner, expected_generation, ttl_ms, ch)
 local function renew_file_lock_validate(keys, args)
   need_keys(keys, 3)
   local c = cursor(args)
@@ -2982,6 +2999,7 @@ local function renew_file_lock_validate(keys, args)
   local owner = need_owner(take(c))
   local expected = need_uint(take(c), 'expected_generation')
   local ttl = need_lock_ttl(take(c))
+  local ch = need_lock_channel(take(c))
   finish(c)
   meta_view(keys[1])
   expect_type('locks', keys[2], 'hash')
@@ -2999,16 +3017,18 @@ local function renew_file_lock_validate(keys, args)
   next.expires = now + ttl
   return nil, function()
     lock_store(keys[2], keys[3], ino, next)
+    publish_lock(ch, ino, next)
     return { 'ok', 'renewed', lock_encode(next) }
   end
 end
 
--- sfs_release_file_lock (3 KEYS: meta, locks, locks:exp; ARGS: ino, owner)
+-- sfs_release_file_lock (3 KEYS: meta, locks, locks:exp; ARGS: ino, owner, ch)
 local function release_file_lock_validate(keys, args)
   need_keys(keys, 3)
   local c = cursor(args)
   local ino = need_id(take(c), 'ino')
   local owner = need_owner(take(c))
+  local ch = need_lock_channel(take(c))
   finish(c)
   meta_view(keys[1])
   expect_type('locks', keys[2], 'hash')
@@ -3036,6 +3056,7 @@ local function release_file_lock_validate(keys, args)
       expires = now }
     return nil, function()
       lock_store(keys[2], keys[3], ino, next)
+      publish_lock(ch, ino, next)
       return { 'ok', 'released', '' }
     end
   end
@@ -3044,6 +3065,7 @@ local function release_file_lock_validate(keys, args)
   next.gen = next_lock_gen(row.gen, ino)
   return nil, function()
     lock_store(keys[2], keys[3], ino, next)
+    publish_lock(ch, ino, next)
     return { 'ok', 'released', lock_encode(next) }
   end
 end
