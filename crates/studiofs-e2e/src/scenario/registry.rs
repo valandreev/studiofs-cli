@@ -12,6 +12,7 @@ use super::workloads::janitor_cli::{JanitorLiveBenchmark, JanitorPostgresRestart
 use super::workloads::macos_mmap_exec::MacosMmapExec;
 use super::workloads::macos_recoverable_trash::{MACOS_RECOVERABLE_TRASH, MacosRecoverableTrash};
 use super::workloads::published_volume_capture::PublishedVolumeFixtureCapture;
+use super::workloads::redis_smoke::{REDIS_MULTI_CLIENT_SMOKE, RedisMultiClientSmoke};
 use super::workloads::scratch_auto_promote::{SCRATCH_AUTO_PROMOTE, ScratchAutoPromote};
 use super::workloads::scratch_demote::{SCRATCH_DEMOTE, ScratchDemote};
 use super::workloads::scratch_e2e::{

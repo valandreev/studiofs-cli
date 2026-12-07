@@ -7,6 +7,7 @@ mod workloads;
 pub(crate) use registry::resolve_scenario;
 pub use registry::{RELEASE_GATE_SELECTOR, available_scenarios, release_gate_scenarios};
 pub use types::{Scenario, ScenarioContext, ScenarioDefinition, ScenarioError};
+pub use workloads::redis_smoke::REDIS_MULTI_CLIENT_SMOKE;
 pub use workloads::{
     BASIC_MULTI_CLIENT_SMOKE, COLLISION_MKDIR_RMDIR_VS_CREATE, COLLISION_OVERWRITE_VS_READ,
     COLLISION_READDIR_STAT_DURING_MUTATION, COLLISION_RENAME_VS_RENAME, COLLISION_RENAME_VS_UNLINK,
@@ -18,9 +19,9 @@ pub use workloads::{
     MOUNTED_LARGE_HISTORY_COLD_BOOTSTRAP_CONVERGENCE, MOUNTED_LWW_RECONNECT_CHAOS_CONVERGENCE,
     MOUNTED_OPEN_HANDLE_CONVERGENCE, MOUNTED_SPARSE_FILE_RANGE_CONVERGENCE,
     MOUNTED_STALE_REMOUNT_COLD_DISCOVER_CATCHUP_CONVERGENCE, MOUNTED_SYMLINK_ATTRIBUTE_CONVERGENCE,
-    POSTGRES_OUTAGE_MULTI_CLIENT_RECOVERY, REDIS_MULTI_CLIENT_SMOKE,
-    RUSTFS_OUTAGE_MULTI_CLIENT_RECOVERY, SNAPSHOT_MANUAL_RECOVERY, SNAPSHOT_MATERIALIZER_TAKEOVER,
-    SparseOpHelperRequest, run_hotspot_op_helper_with_timeout, run_open_handle_op_helper,
+    POSTGRES_OUTAGE_MULTI_CLIENT_RECOVERY, RUSTFS_OUTAGE_MULTI_CLIENT_RECOVERY,
+    SNAPSHOT_MANUAL_RECOVERY, SNAPSHOT_MATERIALIZER_TAKEOVER, SparseOpHelperRequest,
+    run_hotspot_op_helper_with_timeout, run_open_handle_op_helper,
     run_sparse_op_helper_with_timeout,
 };
 #[cfg(test)]

@@ -45,8 +45,6 @@ use crate::report::RunManifest;
 
 /// Basic multi-client smoke scenario identifier.
 pub const BASIC_MULTI_CLIENT_SMOKE: &str = "basic-multi-client-smoke";
-/// Mounted two-client smoke scenario backed by a Redis-compatible metadata server.
-pub const REDIS_MULTI_CLIENT_SMOKE: &str = "redis-multi-client-smoke";
 /// Multi-client recovery scenario for PostgreSQL outages.
 pub const POSTGRES_OUTAGE_MULTI_CLIENT_RECOVERY: &str = "postgres-outage-multi-client-recovery";
 /// Multi-client recovery scenario for RustFS/S3 outages.
@@ -137,8 +135,6 @@ const LARGE_HISTORY_REPLAY_BATCHES_ENV: &str = "STUDIOFS_E2E_LARGE_HISTORY_REPLA
 const POSTGRES_OUTAGE_CLIENT_NAMES: &[&str] = &["client-a", "client-b", "client-c"];
 const RUSTFS_OUTAGE_CLIENT_NAMES: &[&str] = &["client-a", "client-b", "client-c", "client-d"];
 const CRASH_RESTART_CLIENT_NAMES: &[&str] = &["client-a", "client-b"];
-const SMOKE_FILE_NAME: &str = "studiofs-e2e-smoke.txt";
-const SMOKE_FILE_PAYLOAD: &[u8] = b"studiofs e2e mounted multi-client smoke\n";
 const SMOKE_CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(60);
 const SMOKE_CONVERGENCE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const OUTAGE_INITIAL_FILE_NAME: &str = "studiofs-e2e-outage-initial.txt";
@@ -263,6 +259,7 @@ mod recoverable_trash;
 mod recoverable_trash_durability;
 mod recoverable_trash_gvfs;
 mod recoverable_trash_janitor;
+pub(super) mod redis_smoke;
 pub(super) mod scratch_auto_promote;
 pub(super) mod scratch_demote;
 pub(super) mod scratch_e2e;
