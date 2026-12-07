@@ -80,6 +80,7 @@ pub(crate) fn fixture_format_info() -> FormatInfo {
         region: "us-east-1".to_string(),
         data_prefix: "baseline-0-2-5/objects/".to_string(),
         metadata: MetadataConfig {
+            redis: None,
             backend: MetadataBackend::Postgres,
             remote: None,
             postgres: Some(PostgresConfig {

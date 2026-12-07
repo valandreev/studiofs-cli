@@ -89,7 +89,9 @@ const POSTGRES_SCHEMA_COMPONENTS: [VersionIdentity; 1] = [POSTGRES_PAYLOAD_GC_SC
 pub const fn shared_schema_components(backend: MetadataBackend) -> &'static [VersionIdentity] {
     match backend {
         MetadataBackend::Postgres => &POSTGRES_SCHEMA_COMPONENTS,
-        MetadataBackend::RedbLocal => &[],
+        // The Redis layout and Lua library are versioned by the fail-closed
+        // `redis_engine::bootstrap::validate_layout_and_library` check (ADR 0020).
+        MetadataBackend::RedisCompatible | MetadataBackend::RedbLocal => &[],
     }
 }
 

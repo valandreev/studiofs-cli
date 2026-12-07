@@ -68,7 +68,7 @@ pub fn maintenance_activity_cmd(keys: [&str; 4]) -> Cmd {
 ///
 /// # Errors
 ///
-/// Returns the mapped refusal for `err`, or [`SharedMetadataError::Integrity`]
+/// Returns the mapped refusal for `err`, or [`SharedMetadataError::Integrity`](crate::shared_metadata::error::SharedMetadataError::Integrity)
 /// for a malformed reply or an unknown reason.
 pub fn decode_maintenance_activity_reply(
     value: redis::Value,

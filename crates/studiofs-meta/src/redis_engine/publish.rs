@@ -1,10 +1,10 @@
 //! Atomic event-batch publication for the Redis engine (SFS-1043).
 //!
-//! [`build_lua_publish_request`] projects a [`PublishEventBatchRequest`] onto the
+//! [`build_lua_publish_request`](crate::redis_engine::publish::build_lua_publish_request) projects a [`PublishEventBatchRequest`](crate::shared_metadata::types::PublishEventBatchRequest) onto the
 //! `sfs_publish_event_batch` `FCALL`: per batch, the events, the trash-authority
 //! operations, the ACL writes, and the object-reference replacements. One
-//! [`publish_event_batch_once`] call is one `FCALL` plus its durability proof.
-//! Recovery after an unknown outcome lives in [`super::reconcile`].
+//! [`publish_event_batch_once`](crate::redis_engine::publish::publish_event_batch_once) call is one `FCALL` plus its durability proof.
+//! Recovery after an unknown outcome lives in [`super::reconcile`](crate::redis_engine::reconcile).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

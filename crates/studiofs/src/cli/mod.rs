@@ -82,6 +82,11 @@ EXAMPLES:
     studiofs discover myvolume \\
       --meta postgres://studiofs:studiofs@127.0.0.1:5432
 
+  --meta URL schemes:
+    postgres:// or postgresql://   PostgreSQL metadata server (supported)
+    redis:// or rediss://          Redis-compatible metadata server (init, discover and
+                                   admin commands; mount, dump and load not yet supported)
+
   Mount on Windows (drive letter):
     studiofs mount myvolume Z:
 

@@ -239,7 +239,7 @@ fn ambiguous(detail: String) -> UnknownOutcomeResolution {
 
 /// Decides whether a publication whose reply was lost committed.
 ///
-/// Requires `expected_fingerprint` (from [`publication_request_fingerprint`])
+/// Requires `expected_fingerprint` (from [`publication_request_fingerprint`](crate::redis_engine::publish::publication_request_fingerprint))
 /// so crash recovery after a restart never confirms a different batch merely
 /// because the slot sequence matches. Re-proves `noeviction` first, then reads
 /// `client:ack` for `identity.client_slot` and, when `retained_digest` is set,

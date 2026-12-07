@@ -1795,6 +1795,9 @@ pub enum MetadataBackend {
     RedbLocal,
     /// Use PostgreSQL as the authoritative shared metadata backend.
     Postgres,
+    /// Use a Redis-compatible server (Redis OSS / Valkey) as the
+    /// authoritative shared metadata backend (ADR 0020).
+    RedisCompatible,
 }
 
 impl MetadataBackend {
@@ -1804,7 +1807,7 @@ impl MetadataBackend {
     pub const fn is_shared_remote(self) -> bool {
         match self {
             Self::RedbLocal => false,
-            Self::Postgres => true,
+            Self::Postgres | Self::RedisCompatible => true,
         }
     }
 }
@@ -1854,6 +1857,11 @@ pub struct MetadataConfig {
     #[serde(default)]
     /// Optional PostgreSQL authority configuration.
     pub postgres: Option<PostgresConfig>,
+    // Omitted when absent so PostgreSQL `FormatInfo` stays byte-identical for
+    // 0.2.5/0.2.6 readers (SFS-1003 rule).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional Redis-compatible authority configuration.
+    pub redis: Option<RedisConfig>,
 }
 
 impl MetadataConfig {
@@ -1863,6 +1871,20 @@ impl MetadataConfig {
     pub fn shared_volume_id(&self) -> Option<i64> {
         match self.backend {
             MetadataBackend::Postgres => self.postgres.as_ref().map(|pg| pg.volume_id),
+            MetadataBackend::RedisCompatible => self.redis.as_ref().map(|redis| redis.volume_id),
+            MetadataBackend::RedbLocal => None,
+        }
+    }
+
+    /// Returns the shared metadata connection URL (PostgreSQL DSN or Redis URL)
+    /// of the selected backend, or `None` for a local-only volume.
+    ///
+    /// The result may carry credentials and must not be printed.
+    #[must_use]
+    pub fn shared_metadata_url(&self) -> Option<&str> {
+        match self.backend {
+            MetadataBackend::Postgres => self.postgres.as_ref().map(|pg| pg.url.as_str()),
+            MetadataBackend::RedisCompatible => self.redis.as_ref().map(|redis| redis.url.as_str()),
             MetadataBackend::RedbLocal => None,
         }
     }
@@ -1886,6 +1908,73 @@ impl fmt::Debug for PostgresConfig {
             .field("volume_id", &self.volume_id)
             .finish()
     }
+}
+
+/// Connection details for the Redis-compatible metadata backend.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedisConfig {
+    /// `redis://` or `rediss://` endpoint URL; may carry credentials.
+    pub url: String,
+    /// Logical volume id in the shared Redis keyspace.
+    pub volume_id: i64,
+    /// Keyspace prefix the volume keys live under.
+    #[serde(default = "default_redis_key_prefix")]
+    pub key_prefix: String,
+}
+
+impl fmt::Debug for RedisConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedisConfig")
+            .field("url", &"***")
+            .field("volume_id", &self.volume_id)
+            .field("key_prefix", &self.key_prefix)
+            .finish()
+    }
+}
+
+// Mirrors `redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX`, which is feature-gated.
+const DEFAULT_REDIS_KEY_PREFIX: &str = "sfs:v1";
+
+fn default_redis_key_prefix() -> String {
+    DEFAULT_REDIS_KEY_PREFIX.to_string()
+}
+
+/// Builds the shared-metadata config for a `--meta` URL and its volume id.
+///
+/// `redis://` and `rediss://` (any case) select the Redis-compatible backend;
+/// every other value keeps the PostgreSQL config, so an unsupported scheme is
+/// still rejected by the PostgreSQL DSN resolver exactly as before.
+#[must_use]
+pub fn shared_metadata_config(meta_url: &str, volume_id: i64) -> MetadataConfig {
+    let scheme = meta_url.split_once("://").map_or("", |(scheme, _)| scheme);
+    if scheme.eq_ignore_ascii_case("redis") || scheme.eq_ignore_ascii_case("rediss") {
+        return MetadataConfig {
+            backend: MetadataBackend::RedisCompatible,
+            remote: None,
+            postgres: None,
+            redis: Some(RedisConfig {
+                url: meta_url.to_owned(),
+                volume_id,
+                key_prefix: default_redis_key_prefix(),
+            }),
+        };
+    }
+    MetadataConfig {
+        backend: MetadataBackend::Postgres,
+        remote: None,
+        postgres: Some(PostgresConfig {
+            url: meta_url.to_owned(),
+            volume_id,
+        }),
+        redis: None,
+    }
+}
+
+/// Returns `true` when `meta_url` selects the Redis-compatible backend.
+#[must_use]
+pub fn is_redis_meta_url(meta_url: &str) -> bool {
+    shared_metadata_config(meta_url, 1).backend == MetadataBackend::RedisCompatible
 }
 
 fn default_metadata_prefix() -> String {
@@ -2108,6 +2197,15 @@ pub struct RenameAtomicResult {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_default_prefix_matches_keyspace() {
+        assert_eq!(
+            super::DEFAULT_REDIS_KEY_PREFIX,
+            crate::redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -2699,5 +2797,75 @@ mod tests {
     fn metadata_backend_is_shared_remote_matches_variant_semantics() {
         assert!(!MetadataBackend::RedbLocal.is_shared_remote());
         assert!(MetadataBackend::Postgres.is_shared_remote());
+        assert!(MetadataBackend::RedisCompatible.is_shared_remote());
+    }
+
+    #[test]
+    fn shared_metadata_config_selects_postgres_for_postgres_schemes() {
+        for url in [
+            "postgres://u:p@db:5432",
+            "postgresql://u:p@db:5432",
+            "POSTGRES://u:p@db:5432",
+        ] {
+            let config = shared_metadata_config(url, 7);
+            assert_eq!(config.backend, MetadataBackend::Postgres, "{url}");
+            assert!(config.redis.is_none(), "{url}");
+            let shared_id = config.shared_volume_id();
+            let pg = config.postgres.expect("postgres binding");
+            assert_eq!((pg.url.as_str(), pg.volume_id), (url, 7));
+            assert_eq!(shared_id, Some(7));
+        }
+    }
+
+    #[test]
+    fn shared_metadata_config_selects_redis_for_redis_schemes() {
+        for url in [
+            "redis://:secret@cache:6379/0",
+            "rediss://cache:6380",
+            "REDIS://cache:6379",
+            "RedisS://cache:6380",
+        ] {
+            let config = shared_metadata_config(url, 9);
+            assert_eq!(config.backend, MetadataBackend::RedisCompatible, "{url}");
+            assert!(config.postgres.is_none(), "{url}");
+            let redis = config.redis.as_ref().expect("redis binding");
+            assert_eq!(redis.url, url);
+            assert_eq!(redis.volume_id, 9);
+            assert_eq!(redis.key_prefix, "sfs:v1");
+            assert_eq!(config.shared_volume_id(), Some(9));
+            assert!(is_redis_meta_url(url));
+        }
+    }
+
+    #[test]
+    fn shared_metadata_url_follows_the_selected_backend() {
+        let pg = shared_metadata_config("postgres://u:p@db:5432", 7);
+        assert_eq!(pg.shared_metadata_url(), Some("postgres://u:p@db:5432"));
+
+        let redis = shared_metadata_config("redis://:secret@cache:6379/0", 9);
+        assert_eq!(
+            redis.shared_metadata_url(),
+            Some("redis://:secret@cache:6379/0")
+        );
+
+        let local = MetadataConfig {
+            backend: MetadataBackend::RedbLocal,
+            postgres: Some(PostgresConfig {
+                url: "postgres://u:p@db:5432".to_owned(),
+                volume_id: 7,
+            }),
+            ..MetadataConfig::default()
+        };
+        assert_eq!(local.shared_metadata_url(), None);
+    }
+
+    #[test]
+    fn shared_metadata_config_keeps_unknown_schemes_on_postgres_path() {
+        for url in ["mysql://u@h/db", "not-a-url", "redisx://cache"] {
+            let config = shared_metadata_config(url, 3);
+            assert_eq!(config.backend, MetadataBackend::Postgres, "{url}");
+            assert!(config.redis.is_none(), "{url}");
+            assert!(!is_redis_meta_url(url), "{url}");
+        }
     }
 }

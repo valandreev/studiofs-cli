@@ -203,10 +203,20 @@ resumability:
    `P:{global}:vol:init_owner`,
    followed by `WAITAOF 1 0 <timeout_ms>`.
 
-*Implementation status (SFS-1045):* `sfs_begin_destroy` is not yet in
-`studiofs_meta_v1`. `unlink_volume_keys` (`redis_engine/bootstrap.rs`) currently
-issues one `UNLINK` over `all_volume_keys()`, which includes `meta`, without
-the fence in step 1. Conforming to steps 1–5 is outstanding.
+*Implementation status (SFS-1048):* `sfs_begin_destroy` is in
+`studiofs_meta_v1` and refuses while any session lease in `sess:exp` is live
+(there is no `--force` yet). The admin `delete_volume`
+(`redis_engine/metadata_admin.rs`) follows steps 1–5 with one deviation: step 4
+also keeps `format_info`, which is removed together with `meta` after the
+`{global}` identity release, so a retried delete can still verify the volume
+identity. `WAITAOF` is not issued. `studiofs init` uses the same delete to
+reclaim a registration whose init stopped before its head-0 checkpoint, after
+a 5-minute grace period by server time. With `meta`, `sfs_begin_destroy` in
+`reclaim` mode checks head `0`, an unpublished checkpoint, no live session,
+and the stage age (`settings.updated_at_ms`) in the same call that sets
+`destroying`; a seeded volume replies `seeded` with no writes. Without `meta`,
+the reservation age (`vol:init_owner` `at:<id>`) gates `recover_volume_init`,
+which fences any staging before it releases the reservation.
 
 ---
 
@@ -229,7 +239,7 @@ and `ino` values are always handled as opaque decimal strings inside Lua
 | `P:{global}:vol:names` | `HASH` | `<vol_name> -> "<vol_id>"` | Unique volume name constraint. |
 | `P:{global}:vol:uuids` | `HASH` | `<vol_uuid_str> -> "<vol_id>"` | Unique volume UUID constraint. |
 | `P:{global}:vols` | `SET` | Members: `"<vol_id>"` | Authoritative volume membership set. |
-| `P:{global}:vol:init_owner` | `HASH` | `<vol_id> -> "<init_token>"` | Owner of the identity reservation; `sfs_release_volume_identity` removes the reservation only for the matching token. |
+| `P:{global}:vol:init_owner` | `HASH` | `<vol_id> -> "<init_token>"`, `uuid:<vol_id> -> "<uuid>"`, `at:<vol_id> -> <server ms>` | Owner of the identity reservation; `sfs_release_volume_identity` removes the reservation (all three fields) only for the matching token. The UUID and reservation time let a later init reclaim a reservation that never staged. |
 | `P:{global}:layout:lock` | `STRING` | Install-lock UUID token | Prefix-wide installer lock taken with `SET NX PX 60000` and released by token. **Key expiry, not a fenced lease.** See §4.7 (ephemeral choice and open conflict with §1.2). |
 
 ### 3.2 Volume-scoped keys (`P:{v:<id>}:*`)
@@ -240,7 +250,7 @@ and `ino` values are always handled as opaque decimal strings inside Lua
 | --- | --- | --- | --- | --- |
 | `P:{v:<id>}:meta` | `HASH` | `volumes` + `metadata_state` | `volume_id`, `name`, `uuid`, `state` (`"active"` \| `"destroying"`), `metadata_format_version` (`7`), `write_requirement` (`1`), `publication_epoch` (u64, mirrors `proto.policy_epoch`, default `0`), `version` (u64 dense head, starts `0`), `checkpoint_version`, `checkpoint_generation`, `checkpoint_publication_state` (`"pending"` \| `"published"`), `checkpoint_sha256` (32B raw), `checkpoint_total_event_bytes`, `event_log_prune_floor`, `event_log_pruned_rows`, `total_event_payload_bytes`, `active_crypto_key_id`, `encryption_enabled` (`0`/`1`), `encryption_format_version`, `created_at_ms` | `checkpoint_version <= version`; `event_log_prune_floor <= checkpoint_version`; `version` advances densely by `+1` per batch; `event_log_prune_floor` never regresses. |
 | `P:{v:<id>}:format_info` | `STRING` | `metadata_state.format_info` | Raw UTF-8 JSON bytes of `FormatInfo` | Contains S3 credentials; **never logged or formatted in `Debug`**. |
-| `P:{v:<id>}:settings` | `HASH` | `metadata_state.volume_settings` | `revision` (u64, starts `0`), `payload` (raw UTF-8 JSON of `VolumeSettings`, zstd level 1..=19), `updated_at_ms` | Updated via CAS on `revision`; matches `SetVolumeSettings` tags 19–21 and `umeta` `trash_days`. |
+| `P:{v:<id>}:settings` | `HASH` | `metadata_state.volume_settings` | `revision` (u64, starts `0`), `payload` (raw UTF-8 JSON of `VolumeSettings`, zstd level 1..=19), `updated_at_ms`; while staged, `init_token`; after an abort, `fenced:<init_token>` = `1`, which refuses a delayed stage of that token (the slot may then hold only fence fields) | Updated via CAS on `revision`; matches `SetVolumeSettings` tags 19–21 and `umeta` `trash_days`. |
 | `P:{v:<id>}:crypto:keys` | `HASH` | `volume_crypto_keys` | `<key_id_dec> -> JSON {"algorithm", "key_material_b64", "state": "active"}` | Written only by `sfs_activate_volume`, in the same script that commits `meta` (SFS-1047 WU1). A stored field is never overwritten: an identical value is a no-op, a different one refuses with `VOLUME_CRYPTO_KEY_CONFLICT` (integrity) and writes nothing. `read_active_crypto_key` returns the record that `meta.active_crypto_key_id` selects, only when its `state` is `"active"`; `key_material` always redacted in `Debug`/CLI output. |
 | `P:{v:<id>}:meta:aof_barrier` | `STRING` | — (Redis-only) | 1-byte marker (`"1"`) | Fallback idempotent write target before `WAITAOF 1 0` on a `duplicate` reply when the caller has no live session. |
 

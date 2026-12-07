@@ -1,6 +1,6 @@
 //! Transport abstraction and deadline/error mapping for the Redis engine (SFS-1043).
 //!
-//! Wraps [`RedisPool`] behind an object-safe [`RedisCommandTransport`] trait so
+//! Wraps [`RedisPool`](crate::redis_transport::RedisPool) behind an object-safe [`RedisCommandTransport`] trait so
 //! production callers talk directly to the admitted pool while fault-injection
 //! tests can wrap a live pool to simulate stage-by-stage failures without
 //! mocking away server-side Lua execution or `WAITAOF`.

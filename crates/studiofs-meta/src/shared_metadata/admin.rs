@@ -379,6 +379,32 @@ pub struct SharedSchemaStatus {
     pub pending: Vec<String>,
 }
 
+/// Name check of `studiofs init`, after an interrupted earlier `init`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InitNameCheck {
+    /// An unfinished registration of the name was removed first.
+    pub reclaimed: bool,
+    /// The name is still registered after that.
+    pub exists: bool,
+}
+
+/// Reclaims an unfinished registration of `name`, then reports whether the name
+/// is still taken. `studiofs init` runs this before creating a volume, so a
+/// re-run after an interrupted init can reuse the name.
+///
+/// # Errors
+///
+/// Propagates the backend's refusal, for example while the earlier init may
+/// still be running.
+pub async fn check_init_name(
+    admin: &mut (dyn SharedMetadataAdminBackend + '_),
+    name: &str,
+) -> MetaResult<InitNameCheck> {
+    let reclaimed = admin.reclaim_abandoned_init(name).await?;
+    let exists = admin.volume_name_exists(name).await?;
+    Ok(InitNameCheck { reclaimed, exists })
+}
+
 /// A short-lived shared metadata session for one CLI admin step.
 ///
 /// Every method is bounded by the caller's deadline; [`Self::close`] stops the
@@ -393,6 +419,12 @@ pub trait SharedMetadataAdminBackend: Send {
 
     /// Reports whether a volume with `name` exists; `false` before the schema exists.
     fn volume_name_exists<'a>(&'a mut self, name: &'a str) -> AdminFuture<'a, MetaResult<bool>>;
+
+    /// Removes the unfinished registration of `name` that an interrupted `init`
+    /// left behind (registered but never seeded), and reports whether it removed
+    /// one. A finished or still-running initialization is never touched.
+    fn reclaim_abandoned_init<'a>(&'a mut self, name: &'a str)
+    -> AdminFuture<'a, MetaResult<bool>>;
 
     /// Atomically creates (or adopts by UUID) a volume row, its active
     /// encryption key, its seed counters and its baseline volume policy.

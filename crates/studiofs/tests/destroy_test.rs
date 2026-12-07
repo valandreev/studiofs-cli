@@ -304,6 +304,7 @@ fn create_local_metadata(
         region: env.s3_region.clone(),
         data_prefix: format!("{name}/objects/"),
         metadata: MetadataConfig {
+            redis: None,
             backend: MetadataBackend::Postgres,
             remote: None,
             postgres: Some(PostgresConfig {
@@ -342,6 +343,7 @@ fn create_local_metadata_with_bad_s3_secret(
         region: env.s3_region.clone(),
         data_prefix: format!("{name}/objects/"),
         metadata: MetadataConfig {
+            redis: None,
             backend: MetadataBackend::Postgres,
             remote: None,
             postgres: Some(PostgresConfig {
@@ -454,6 +456,97 @@ fn destroy_local_only_succeeds_without_remote_services() {
     assert!(
         !meta_dir.exists(),
         "--local destroy should remove local metadata while remote services are unavailable"
+    );
+}
+
+fn write_redis_volume(home: &Path, name: &str) -> std::path::PathBuf {
+    let meta_dir = home_meta_dir(home, name);
+    std::fs::create_dir_all(&meta_dir).expect("create metadata dir");
+    let db_path = meta_dir.join(format!("{name}.db"));
+    let meta = RedbMetaEngine::open(&db_path).expect("open redb");
+    meta.init_root(0, 0).expect("init root inode");
+    // Port 1 refuses connections: any Redis contact would fail the command.
+    let format_info = FormatInfo {
+        format_version: CURRENT_FORMAT_VERSION,
+        name: name.to_owned(),
+        uuid: Uuid::new_v4().to_string(),
+        endpoint: "http://127.0.0.1:1".to_string(),
+        bucket: "unreachable".to_string(),
+        access_key: "unused".to_string(),
+        secret_key: "unused".to_string(),
+        region: "us-east-1".to_string(),
+        data_prefix: format!("{name}/objects/"),
+        metadata: studiofs_meta::schema::shared_metadata_config("rediss://127.0.0.1:1/0", 1),
+        encryption: studiofs_meta::EncryptionConfig::new(
+            [0xA5; studiofs_meta::ENCRYPTION_KEY_LENGTH],
+        ),
+        block_size: DEFAULT_BLOCK_SIZE,
+    };
+    meta.set_format_info(&format_info).expect("set format info");
+    drop(meta);
+
+    meta_dir
+}
+
+#[test]
+fn destroy_local_only_succeeds_for_redis_volume_without_remote_services() {
+    let home = studiofs_test_support::workspace_target_tempdir("home-");
+    let name = random_name("destroy-local-redis");
+    let meta_dir = write_redis_volume(home.path(), &name);
+
+    let output = run_destroy_cmd(home.path(), &name, true, &name);
+    let text = output_text(&output);
+
+    assert!(
+        output.status.success(),
+        "--local destroy of a Redis volume must not contact Redis or S3, got: {text}"
+    );
+    assert!(
+        !text.contains("rediss://"),
+        "destroy output must not echo the Redis URL: {text}"
+    );
+    assert!(
+        !meta_dir.exists(),
+        "--local destroy should remove local metadata"
+    );
+}
+
+#[test]
+fn destroy_full_refuses_redis_volume_without_deleting_anything() {
+    let home = studiofs_test_support::workspace_target_tempdir("home-");
+    let name = random_name("destroy-full-redis");
+    let meta_dir = write_redis_volume(home.path(), &name);
+
+    let output = run_destroy_cmd(home.path(), &name, false, &name);
+    let text = output_text(&output);
+
+    assert!(
+        !output.status.success(),
+        "full destroy of a Redis volume must refuse: {text}"
+    );
+    assert!(
+        text.contains("not supported yet"),
+        "unexpected output: {text}"
+    );
+    assert!(
+        !text.contains("rediss://"),
+        "destroy output must not echo the Redis URL: {text}"
+    );
+    assert!(
+        meta_dir.exists(),
+        "refused destroy must keep local metadata"
+    );
+    let db_path = meta_dir.join(format!("{name}.db"));
+    assert!(
+        db_path.exists(),
+        "refused destroy must keep the local redb database"
+    );
+    let format = RedbMetaEngine::read_format_info_readonly(&db_path)
+        .expect("refused destroy must leave the Redis format header readable");
+    assert_eq!(
+        format.metadata.backend,
+        MetadataBackend::RedisCompatible,
+        "refused destroy must not change the volume's metadata backend"
     );
 }
 

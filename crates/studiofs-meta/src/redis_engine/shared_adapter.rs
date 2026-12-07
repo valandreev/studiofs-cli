@@ -1,11 +1,11 @@
 //! Backend-neutral shared metadata adapter for Redis OSS / Valkey (SFS-1043).
 //!
-//! [`RedisEventLogAdapter`] implements [`SharedEventLogPort`],
-//! [`SharedAllocatorPort`], [`SharedVolumeSettingsPort`], and
-//! [`SharedRetainedAuthorityPort`] over a [`RedisCommandTransport`] (typically
-//! an admitted [`RedisPool`]). An adapter built with
+//! [`RedisEventLogAdapter`] implements [`SharedEventLogPort`](crate::shared_metadata::ports::SharedEventLogPort),
+//! [`SharedAllocatorPort`](crate::shared_metadata::ports::SharedAllocatorPort), [`SharedVolumeSettingsPort`](crate::shared_metadata::ports::SharedVolumeSettingsPort), and
+//! [`SharedRetainedAuthorityPort`](crate::shared_metadata::ports::SharedRetainedAuthorityPort) over a [`RedisCommandTransport`] (typically
+//! an admitted [`RedisPool`](crate::redis_transport::RedisPool)). An adapter built with
 //! [`RedisEventLogAdapter::from_pool`] also implements
-//! [`SharedChangeNotificationPort`] over Pub/Sub (SFS-1046), in
+//! [`SharedChangeNotificationPort`](crate::shared_metadata::ports::SharedChangeNotificationPort) over Pub/Sub (SFS-1046), in
 //! `notifications.rs`. It also exposes Redis-specific slot-addressed
 //! publication, unknown-outcome reconciliation, `client:ack` release, and
 //! diagnostics snapshots.

@@ -2,7 +2,7 @@
 //!
 //! Bucket creation is automatic: if the target bucket does not exist the
 //! command will attempt to create it (AWS SigV4 signed CreateBucket).
-//! The command validates basic storage connectivity and PostgreSQL availability
+//! The command validates basic storage connectivity and metadata backend availability
 //! before writing local metadata state.
 
 use clap::Args;
@@ -13,17 +13,16 @@ use studiofs_data::{
 };
 use studiofs_meta::{
     CURRENT_FORMAT_VERSION, DEFAULT_BLOCK_SIZE, ENCRYPTION_KEY_LENGTH, EncryptionConfig,
-    FormatInfo, MetaFormat, MetaOpenOptions, MetadataBackend, MetadataConfig, PostgresConfig,
-    RedbMetaEngine, open_meta_engine_with_options,
+    FormatInfo, MetaFormat, MetaOpenOptions, RedbMetaEngine, open_meta_engine_with_options,
 };
 use tracing::info;
 use uuid::Uuid;
 
 #[cfg(test)]
 use studiofs_meta::shared_metadata::lifecycle::crypto::VolumeCryptoKeyRecord;
-use studiofs_meta::shared_metadata::lifecycle::crypto::{
-    VolumeCryptoProvisioningError, validate_volume_crypto_provisioning,
-};
+use studiofs_meta::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
+#[cfg(test)]
+use studiofs_meta::{MetadataBackend, MetadataConfig, PostgresConfig};
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -109,15 +108,17 @@ impl InitRunRequest {
 #[command(about = "Initialize a new filesystem volume")]
 #[command(long_about = "\
 Initialize a new filesystem volume by validating S3 object storage, creating \
-shared PostgreSQL metadata state, and bootstrapping the local metadata cache \
+shared metadata state, and bootstrapping the local metadata cache \
 for the current client.
 
 Path layout is fixed by disk name:
   • Data objects: <disk-name>/objects/...
 
-`--meta` is required and must point at the PostgreSQL server. StudioFS always \
-stores metadata in database `studiofs`; it will create that database during \
-`init` when the server allows it.
+`--meta` is required. A `postgres://` or `postgresql://` URL points at the \
+PostgreSQL server; StudioFS always stores metadata in database `studiofs`, and \
+creates that database during `init` when the server allows it. `redis://` and \
+`rediss://` URLs select the Redis-compatible backend, where `init` allocates \
+the volume ID and publishes the volume's initial metadata state.
 
 The target S3 bucket is created automatically if it does not exist and the \
 provided credentials allow it.")]
@@ -173,7 +174,7 @@ pub(crate) struct InitArgs {
     #[arg(long, hide = true)]
     metadata_endpoint: Option<String>,
 
-    /// PostgreSQL server DSN; StudioFS uses database `studiofs`
+    /// Metadata server URL: `postgres://` / `postgresql://`, or `redis://` / `rediss://` for the Redis-compatible backend.
     #[arg(long = "meta", required = true)]
     meta: String,
 
@@ -260,7 +261,7 @@ fn ensure_bucket_accessible(
     Ok(true)
 }
 
-fn check_postgres_accessible(rt: &tokio::runtime::Runtime, dsn: &str) -> anyhow::Result<()> {
+fn check_metadata_accessible(rt: &tokio::runtime::Runtime, dsn: &str) -> anyhow::Result<()> {
     rt.block_on(async {
         let mut admin = studiofs_meta::open_shared_metadata_admin(dsn).await?;
         let result = admin.check_reachable().await;
@@ -272,68 +273,25 @@ fn check_postgres_accessible(rt: &tokio::runtime::Runtime, dsn: &str) -> anyhow:
 fn volume_name_exists(rt: &tokio::runtime::Runtime, dsn: &str, name: &str) -> anyhow::Result<bool> {
     rt.block_on(async {
         let mut admin = studiofs_meta::open_shared_metadata_admin(dsn).await?;
-        let result = admin.volume_name_exists(name).await;
+        // An interrupted earlier `init` of this name may have left an unfinished
+        // registration; the backend removes it only when it is safe to.
+        let result =
+            studiofs_meta::shared_metadata::admin::check_init_name(admin.as_mut(), name).await;
         admin.abort().await;
-        result.map_err(super::utils::shared_admin_error)
+        let check = result.map_err(super::utils::shared_admin_error)?;
+        if check.reclaimed {
+            println!(
+                "✓ Removed an unfinished registration of '{name}' left by an interrupted init."
+            );
+        }
+        Ok(check.exists)
     })
 }
 
-fn provision_pg_schema(rt: &tokio::runtime::Runtime, dsn: &str) -> anyhow::Result<()> {
+fn provision_metadata_schema(rt: &tokio::runtime::Runtime, dsn: &str) -> anyhow::Result<()> {
     rt.block_on(async {
         let mut admin = studiofs_meta::open_shared_metadata_admin(dsn).await?;
         let result = admin.provision_schema().await;
-        admin.abort().await;
-        result.map_err(super::utils::shared_admin_error)
-    })
-}
-
-fn init_pg_schema_and_volume(
-    rt: &tokio::runtime::Runtime,
-    dsn: &str,
-    name: &str,
-    uuid: &str,
-    block_size: u32,
-    encryption: &EncryptionConfig,
-) -> anyhow::Result<i64> {
-    rt.block_on(async {
-        let provisioning = validate_volume_crypto_provisioning(block_size, encryption).map_err(
-            |error| match error {
-                VolumeCryptoProvisioningError::BlockSize(size) => {
-                    anyhow::anyhow!("block size {size} exceeds PostgreSQL INTEGER range")
-                }
-                VolumeCryptoProvisioningError::ActiveKeyId(id) => {
-                    anyhow::anyhow!(
-                        "active encryption key id {id} exceeds PostgreSQL INTEGER range"
-                    )
-                }
-                VolumeCryptoProvisioningError::FormatVersion(version) => {
-                    anyhow::anyhow!(
-                        "encryption format version {version} exceeds PostgreSQL SMALLINT range"
-                    )
-                }
-            },
-        )?;
-        let mut admin = studiofs_meta::open_shared_metadata_admin(dsn).await?;
-        let result = admin
-            .create_volume(name, uuid, encryption.enabled, &provisioning)
-            .await;
-        admin.abort().await;
-        result.map_err(super::utils::shared_admin_error)
-    })
-}
-
-fn seed_pg_metadata_state(
-    rt: &tokio::runtime::Runtime,
-    dsn: &str,
-    volume_id: i64,
-    checkpoint_bytes: &[u8],
-    format_info_bytes: &[u8],
-) -> anyhow::Result<()> {
-    rt.block_on(async {
-        let mut admin = studiofs_meta::open_shared_metadata_admin(dsn).await?;
-        let result = admin
-            .seed_initial_metadata_state(volume_id, checkpoint_bytes, format_info_bytes)
-            .await;
         admin.abort().await;
         result.map_err(super::utils::shared_admin_error)
     })
@@ -357,7 +315,7 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
 
     if deprecated_metadata.is_present() {
         return Err(anyhow::anyhow!(
-            "--metadata-* options are removed. StudioFS now uses PostgreSQL metadata backend only."
+            "--metadata-* options are removed. Metadata is selected only by --meta."
         ));
     }
 
@@ -367,16 +325,16 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
     ensure_bucket_accessible(&rt, "data", &object_store)?;
     println!();
 
-    println!("Checking PostgreSQL backend...");
-    check_postgres_accessible(&rt, &postgres_dsn)?;
-    println!("✓ PostgreSQL connectivity check passed.");
+    println!("Checking metadata backend...");
+    check_metadata_accessible(&rt, &postgres_dsn)?;
+    println!("✓ Metadata connectivity check passed.");
     println!();
 
-    provision_pg_schema(&rt, &postgres_dsn)?;
+    provision_metadata_schema(&rt, &postgres_dsn)?;
 
     if volume_name_exists(&rt, &postgres_dsn, &name)? {
         return Err(anyhow::anyhow!(
-            "Volume '{name}' already exists in PostgreSQL metadata. Run `studiofs destroy {name}` first, then retry `studiofs init {name}`."
+            "Volume '{name}' already exists in shared metadata. Run `studiofs destroy {name}` first, then retry `studiofs init {name}`."
         ));
     }
 
@@ -411,58 +369,53 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
 
     let data_prefix = format!("{name}/objects/");
     let encryption = EncryptionConfig::try_generate()?;
-    let postgres_volume_id = init_pg_schema_and_volume(
-        &rt,
-        &postgres_dsn,
-        &name,
-        &volume_uuid,
-        actual_block_size,
-        &encryption,
-    )?;
-
-    // ── 6. Persist format info ────────────────────────────────────────────────
-    let format_info = FormatInfo {
-        format_version: CURRENT_FORMAT_VERSION,
-        name: name.clone(),
-        uuid: volume_uuid,
-        endpoint: object_store.endpoint.clone(),
-        bucket: object_store.bucket.clone(),
-        access_key: object_store.access_key.clone(),
-        secret_key: object_store.secret_key.clone(),
-        region: object_store.region.clone(),
-        data_prefix,
-        metadata: MetadataConfig {
-            backend: MetadataBackend::Postgres,
-            remote: None,
-            postgres: Some(PostgresConfig {
-                url: postgres_dsn.to_string(),
-                volume_id: postgres_volume_id,
-            }),
-        },
-        encryption,
-        block_size: actual_block_size,
-    };
-    engine.set_format_info(&format_info)?;
-
-    // Initialize root inode owned by the current user
-    let (uid, gid) = get_current_ids();
-    engine.init_root(uid, gid)?;
-    let checkpoint_bytes = engine.export_serving_checkpoint_bytes()?;
-    let format_info_bytes = serde_json::to_vec(&format_info)?;
-    seed_pg_metadata_state(
-        &rt,
-        &postgres_dsn,
-        postgres_volume_id,
-        &checkpoint_bytes,
-        &format_info_bytes,
-    )?;
-    drop(engine);
     // Same ordered shared path as `studiofs compression` / `studiofs trash-days`;
     // new volumes default to `zstd:3` compression, and peers replay this event.
     let default_compression = studiofs_meta::trash::CompressionPolicy::zstd_default();
-    rt.block_on(async {
-        let mut admin = studiofs_meta::open_shared_metadata_admin(&postgres_dsn).await?;
-        let result = async {
+    let (uid, gid) = get_current_ids();
+
+    // One admin session spans create, seed, and settings: the Redis backend keeps the
+    // ID from `create_volume` pending until `seed_initial_metadata_state` on this session.
+    let mut admin = rt
+        .block_on(studiofs_meta::open_shared_metadata_admin(&postgres_dsn))
+        .map_err(super::utils::shared_admin_error)?;
+    let outcome = rt.block_on(async {
+        let provisioning = validate_volume_crypto_provisioning(actual_block_size, &encryption)?;
+        let postgres_volume_id = admin
+            .create_volume(&name, &volume_uuid, encryption.enabled, &provisioning)
+            .await
+            .map_err(super::utils::shared_admin_error)?;
+
+        // ── 6. Persist format info ────────────────────────────────────────────
+        let format_info = FormatInfo {
+            format_version: CURRENT_FORMAT_VERSION,
+            name: name.clone(),
+            uuid: volume_uuid,
+            endpoint: object_store.endpoint.clone(),
+            bucket: object_store.bucket.clone(),
+            access_key: object_store.access_key.clone(),
+            secret_key: object_store.secret_key.clone(),
+            region: object_store.region.clone(),
+            data_prefix,
+            metadata: studiofs_meta::schema::shared_metadata_config(
+                &postgres_dsn,
+                postgres_volume_id,
+            ),
+            encryption,
+            block_size: actual_block_size,
+        };
+        engine.set_format_info(&format_info)?;
+
+        // Initialize root inode owned by the current user
+        engine.init_root(uid, gid)?;
+        let checkpoint_bytes = engine.export_serving_checkpoint_bytes()?;
+        let format_info_bytes = serde_json::to_vec(&format_info)?;
+        admin
+            .seed_initial_metadata_state(postgres_volume_id, &checkpoint_bytes, &format_info_bytes)
+            .await
+            .map_err(super::utils::shared_admin_error)?;
+
+        let settings = async {
             let now_ms = i64::try_from(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?
@@ -482,32 +435,37 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
             Ok::<_, anyhow::Error>(())
         }
         .await;
-        admin.abort().await;
-        result
-    })
-    .map_err(|error| {
-        if trash_days > 0 {
-            anyhow::anyhow!(
-                "Volume was created with default settings; setting compression ({default_compression}) and trash days failed ({error}). Retry with `studiofs compression {name} {default_compression}` and `studiofs trash-days {name} {trash_days}`."
-            )
-        } else {
-            anyhow::anyhow!(
-                "Volume was created with compression disabled; setting compression ({default_compression}) failed ({error}). Retry with `studiofs compression {name} {default_compression}`."
-            )
-        }
-    })?;
+        settings.map_err(|error| {
+            if trash_days > 0 {
+                anyhow::anyhow!(
+                    "Volume was created with default settings; setting compression ({default_compression}) and trash days failed ({error}). Retry with `studiofs compression {name} {default_compression}` and `studiofs trash-days {name} {trash_days}`."
+                )
+            } else {
+                anyhow::anyhow!(
+                    "Volume was created with compression disabled; setting compression ({default_compression}) failed ({error}). Retry with `studiofs compression {name} {default_compression}`."
+                )
+            }
+        })?;
+        Ok::<_, anyhow::Error>(format_info)
+    });
+    rt.block_on(admin.abort());
+    drop(engine);
+    let format_info = outcome?;
     if trash_days > 0 {
         println!("✓ Trash keeps native Move to Trash entries for {trash_days} day(s).");
     }
 
-    let primed_engine = open_meta_engine_with_options(
-        &db_path,
-        MetaOpenOptions {
-            background_poll: false,
-            ..Default::default()
-        },
-    )?;
-    drop(primed_engine);
+    // Redis volumes cannot open the mounted engine yet (SFS-1168).
+    if format_info.metadata.backend != studiofs_meta::MetadataBackend::RedisCompatible {
+        let primed_engine = open_meta_engine_with_options(
+            &db_path,
+            MetaOpenOptions {
+                background_poll: false,
+                ..Default::default()
+            },
+        )?;
+        drop(primed_engine);
+    }
 
     // ── 7. Report success ─────────────────────────────────────────────────────
     info!("volume {name:?} initialized successfully");
@@ -534,6 +492,11 @@ fn write_success_summary(
     if let Some(pg) = &format_info.metadata.postgres {
         writeln!(output, "  Metadata backend: Postgres")?;
         writeln!(output, "  Volume ID: {}", pg.volume_id)?;
+    }
+    // The Redis URL may carry credentials, so only the backend and volume ID are shown.
+    if let Some(redis) = &format_info.metadata.redis {
+        writeln!(output, "  Metadata backend: Redis")?;
+        writeln!(output, "  Volume ID: {}", redis.volume_id)?;
     }
     writeln!(output, "  Metadata:   {:?}", db_path)?;
     writeln!(output)?;
@@ -569,6 +532,7 @@ mod tests {
                 region: "us-east-1".into(),
                 data_prefix: "summary-volume/objects/".into(),
                 metadata: MetadataConfig {
+                    redis: None,
                     backend: MetadataBackend::Postgres,
                     remote: None,
                     postgres: Some(PostgresConfig {
@@ -596,6 +560,35 @@ mod tests {
             ] {
                 assert!(!summary.contains(marker), "DSN leaked in summary");
             }
+        }
+    }
+
+    #[test]
+    fn init_success_summary_reports_redis_binding_without_url() {
+        const PASSWORD: &str = "SFS1048_SYNTHETIC_PASSWORD";
+        let url = format!("rediss://synthetic-user:{PASSWORD}@redis.example.invalid:6380/0");
+        let format_info = FormatInfo {
+            format_version: CURRENT_FORMAT_VERSION,
+            name: "summary-volume".into(),
+            uuid: "summary-uuid".into(),
+            endpoint: "https://s3.example.invalid".into(),
+            bucket: "summary-bucket".into(),
+            access_key: "synthetic-access-key".into(),
+            secret_key: "synthetic-secret-key".into(),
+            region: "us-east-1".into(),
+            data_prefix: "summary-volume/objects/".into(),
+            metadata: studiofs_meta::schema::shared_metadata_config(&url, 7),
+            encryption: EncryptionConfig::new([0; ENCRYPTION_KEY_LENGTH]),
+            block_size: DEFAULT_BLOCK_SIZE,
+        };
+        let mut output = Vec::new();
+        write_success_summary(&mut output, &format_info, Path::new("summary-volume.db"))
+            .expect("write init success summary");
+        let summary = String::from_utf8(output).unwrap();
+        assert!(summary.contains("Metadata backend: Redis"));
+        assert!(summary.contains("Volume ID: 7"));
+        for marker in [PASSWORD, "synthetic-user", "redis.example.invalid"] {
+            assert!(!summary.contains(marker), "Redis URL leaked in summary");
         }
     }
 
@@ -829,7 +822,7 @@ mod tests {
             conn_task.abort();
         });
 
-        let schema_result = provision_pg_schema(&rt, dsn);
+        let schema_result = provision_metadata_schema(&rt, dsn);
         let volume_result = volume_name_exists(&rt, dsn, &name);
         let lock_table_result = rt.block_on(async {
             let (client, connection) = studiofs_meta::connect_studiofs_postgres(dsn).await?;

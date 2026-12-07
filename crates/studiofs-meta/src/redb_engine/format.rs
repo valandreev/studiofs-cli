@@ -403,6 +403,12 @@ fn verify_shared_header(local: &FormatInfo, shared: &FormatInfo) -> MetaResult<(
     ) {
         local.url.clone_from(&shared.url);
     }
+    if let (Some(local), Some(shared)) = (
+        local.metadata.redis.as_mut(),
+        shared.metadata.redis.as_ref(),
+    ) {
+        local.url.clone_from(&shared.url);
+    }
     let as_json = |format: &FormatInfo| {
         serde_json::to_value(format).map_err(|error| crate::invalid_format_info_json(&error))
     };

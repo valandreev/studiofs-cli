@@ -6,18 +6,18 @@ use std::fmt::Display;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{JoinHandle, ThreadId};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::RuntimeFlavor;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::warn;
 
+pub(super) use crate::sync_bridge::RemoteRuntime;
+
 // Tokio reserves three bits in its permit counter; this mirrors its private
 // Semaphore::MAX_PERMITS limit in the pinned Tokio release.
 const TOKIO_MAX_SEMAPHORE_PERMITS: usize = usize::MAX >> 3;
 
-type RuntimeJob = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 pub(super) type PgClientFuture<'a, T, E = MetaError> =
     Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
@@ -38,16 +38,6 @@ impl Drop for WorkerRemoteCancellationScope {
     fn drop(&mut self) {
         WORKER_REMOTE_CANCELLATION.set(self.0);
     }
-}
-
-enum RuntimeMessage {
-    Run(RuntimeJob),
-}
-
-pub(super) struct PgRemoteRuntime {
-    tx: Mutex<Option<tokio::sync::mpsc::Sender<RuntimeMessage>>>,
-    handle: Mutex<Option<JoinHandle<()>>>,
-    runtime_thread_id: ThreadId,
 }
 
 struct IdlePgConnection {
@@ -324,107 +314,6 @@ struct _AssertPgConnectionPoolSendSync
 where
     PgConnectionPool: Send + Sync;
 
-impl PgRemoteRuntime {
-    pub(super) fn new(name: &'static str) -> MetaResult<Self> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<RuntimeMessage>(128);
-        let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel::<Result<ThreadId, String>>(1);
-        let handle = std::thread::Builder::new()
-            .name(name.to_string())
-            .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(error) => {
-                        let _ = startup_tx
-                            .send(Err(format!("failed to build postgres runtime: {error}")));
-                        return;
-                    }
-                };
-                let _ = startup_tx.send(Ok(std::thread::current().id()));
-                rt.block_on(async move {
-                    while let Some(message) = rx.recv().await {
-                        match message {
-                            RuntimeMessage::Run(job) => {
-                                tokio::spawn(job);
-                            }
-                        }
-                    }
-                });
-            })
-            .map_err(|e| MetaError::Storage(format!("failed to spawn postgres runtime: {e}")))?;
-        let runtime_thread_id = startup_rx
-            .recv()
-            .map_err(|e| {
-                MetaError::Storage(format!("failed to receive postgres runtime startup: {e}"))
-            })?
-            .map_err(MetaError::Storage)?;
-        Ok(Self {
-            tx: Mutex::new(Some(tx)),
-            handle: Mutex::new(Some(handle)),
-            runtime_thread_id,
-        })
-    }
-
-    fn block_on<T, F>(&self, fut: F) -> MetaResult<T>
-    where
-        T: Send + 'static,
-        F: Future<Output = MetaResult<T>> + Send + 'static,
-    {
-        // The runtime is single-threaded; recursive submission from its worker
-        // would wait forever because the worker cannot service its own queue.
-        if std::thread::current().id() == self.runtime_thread_id {
-            return Err(MetaError::Storage(
-                "recursive postgres runtime execution is not supported".to_string(),
-            ));
-        }
-        let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
-        let job = RuntimeMessage::Run(Box::pin(async move {
-            let _ = result_tx.send(fut.await);
-        }));
-        let tx = self
-            .tx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .ok_or_else(|| MetaError::Storage("postgres runtime is shut down".to_string()))?;
-        if tokio::runtime::Handle::try_current().is_ok() {
-            tx.try_send(job).map_err(|e| {
-                MetaError::Storage(format!("failed to submit postgres runtime job: {e}"))
-            })?;
-        } else {
-            tx.blocking_send(job).map_err(|e| {
-                MetaError::Storage(format!("failed to submit postgres runtime job: {e}"))
-            })?;
-        }
-        result_rx.recv().map_err(|e| {
-            MetaError::Storage(format!(
-                "failed to receive result from postgres runtime: {e}"
-            ))
-        })?
-    }
-}
-
-impl Drop for PgRemoteRuntime {
-    fn drop(&mut self) {
-        self.tx.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(handle) = self.handle.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn shared_once_runtime() -> MetaResult<&'static PgRemoteRuntime> {
-    static RUNTIME: OnceLock<Result<PgRemoteRuntime, String>> = OnceLock::new();
-    match RUNTIME.get_or_init(|| {
-        PgRemoteRuntime::new("studiofs-pg-once-runtime").map_err(|error| error.to_string())
-    }) {
-        Ok(runtime) => Ok(runtime),
-        Err(error) => Err(MetaError::Storage(error.clone())),
-    }
-}
-
 /// Finish a pooled transaction, returning a cleanly rolled-back rejection to the caller.
 pub(super) async fn finish_pooled_transaction<T>(
     tx: tokio_postgres::Transaction<'_>,
@@ -469,17 +358,7 @@ impl PgMetaEngine {
         T: Send + 'static,
         F: Future<Output = MetaResult<T>> + Send + 'static,
     {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            return match handle.runtime_flavor() {
-                RuntimeFlavor::MultiThread => {
-                    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut))
-                }
-                RuntimeFlavor::CurrentThread => shared_once_runtime()?.block_on(fut),
-                _ => shared_once_runtime()?.block_on(fut),
-            };
-        }
-
-        shared_once_runtime()?.block_on(fut)
+        crate::sync_bridge::run_async_once(fut)
     }
 
     pub(super) async fn with_postgres_client_timeout_once<T, F, Fut>(
@@ -603,7 +482,7 @@ impl PgMetaEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{PgConnectionPool, PgRemoteRuntime};
+    use super::{PgConnectionPool, RemoteRuntime};
     use crate::engine::MetaError;
     use crate::pg_engine::tests::temp_pg_engine_for_unit;
     use std::sync::Arc;
@@ -724,7 +603,7 @@ mod tests {
 
     #[test]
     fn remote_runtime_rejects_recursive_block_on() {
-        let runtime = Arc::new(PgRemoteRuntime::new("studiofs-pg-recursive-runtime-test").unwrap());
+        let runtime = Arc::new(RemoteRuntime::new("studiofs-pg-recursive-runtime-test").unwrap());
         let nested = runtime.clone();
 
         let error = runtime
@@ -741,7 +620,7 @@ mod tests {
 
     #[test]
     fn remote_runtime_survives_panicking_job() {
-        let runtime = PgRemoteRuntime::new("studiofs-pg-panic-runtime-test").unwrap();
+        let runtime = RemoteRuntime::new("studiofs-pg-panic-runtime-test").unwrap();
 
         let error = runtime
             .block_on(async {

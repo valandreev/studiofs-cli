@@ -4,11 +4,11 @@
 //! This module is the wire layer: it builds the `studiofs_meta_v1` snapshot
 //! `FCALL`s, decodes their replies strictly, and runs them through the shared
 //! transport. Every write is one Lua function that validates before it writes,
-//! with `WAITAOF` confirmation through [`execute_fcall`]. The job lease is the
+//! with `WAITAOF` confirmation through `execute_fcall`. The job lease is the
 //! generic fenced lease (`fenced_lease_grant` / `fenced_lease_is_held`) applied
 //! to a JSON job record, so no second lease algorithm exists.
 //!
-//! [`backend::RedisSnapshotBackend`] adapts these operations to the port traits
+//! [`backend::RedisSnapshotBackend`](crate::redis_engine::snapshots::backend::RedisSnapshotBackend) adapts these operations to the port traits
 //! and the detached `RemoteSnapshotBackend` handle. Cleanup and mount leases are
 //! in `snapshot_leases`, and automatic policies are in `snapshot_policy` (SFS-1047 WU6).
 
@@ -417,7 +417,7 @@ fn parse_int(text: &str, operation: &'static str) -> SharedMetadataResult<i64> {
 /// # Errors
 ///
 /// Returns the mapped refusal for an unrecognized `err`, or
-/// [`SharedMetadataError::Integrity`] for a malformed reply.
+/// [`SharedMetadataError::Integrity`](crate::shared_metadata::error::SharedMetadataError::Integrity) for a malformed reply.
 pub fn decode_capture_reply(value: Value) -> SharedMetadataResult<SnapOutcome<CaptureOutcome>> {
     Ok(match split_reply(value, OP_CAPTURE)? {
         Reply::Refused(code) => SnapOutcome::Refused(code),
@@ -447,7 +447,7 @@ pub fn decode_capture_reply(value: Value) -> SharedMetadataResult<SnapOutcome<Ca
 ///
 /// # Errors
 ///
-/// Returns the mapped refusal or [`SharedMetadataError::Integrity`].
+/// Returns the mapped refusal or [`SharedMetadataError::Integrity`](crate::shared_metadata::error::SharedMetadataError::Integrity).
 pub fn decode_claim_reply(value: Value) -> SharedMetadataResult<SnapOutcome<ClaimOutcome>> {
     Ok(match split_reply(value, OP_CLAIM)? {
         Reply::Refused(code) => SnapOutcome::Refused(code),
@@ -477,7 +477,7 @@ pub fn decode_claim_reply(value: Value) -> SharedMetadataResult<SnapOutcome<Clai
 ///
 /// # Errors
 ///
-/// Returns the mapped refusal or [`SharedMetadataError::Integrity`].
+/// Returns the mapped refusal or [`SharedMetadataError::Integrity`](crate::shared_metadata::error::SharedMetadataError::Integrity).
 pub fn decode_renew_reply(value: Value) -> SharedMetadataResult<SnapOutcome<i64>> {
     decode_single_int(value, OP_RENEW)
 }
@@ -501,7 +501,7 @@ fn decode_single_int(
 ///
 /// # Errors
 ///
-/// Returns the mapped refusal or [`SharedMetadataError::Integrity`].
+/// Returns the mapped refusal or [`SharedMetadataError::Integrity`](crate::shared_metadata::error::SharedMetadataError::Integrity).
 pub fn decode_ok_reply(
     value: Value,
     operation: &'static str,
@@ -537,7 +537,7 @@ fn rows_from_raw(
 ///
 /// # Errors
 ///
-/// Returns the mapped refusal or [`SharedMetadataError::Integrity`].
+/// Returns the mapped refusal or [`SharedMetadataError::Integrity`](crate::shared_metadata::error::SharedMetadataError::Integrity).
 pub fn decode_read_reply(value: Value) -> SharedMetadataResult<SnapOutcome<CatalogRows>> {
     Ok(match split_reply(value, OP_READ)? {
         Reply::Refused(code) => SnapOutcome::Refused(code),
@@ -557,7 +557,7 @@ pub fn decode_read_reply(value: Value) -> SharedMetadataResult<SnapOutcome<Catal
 ///
 /// # Errors
 ///
-/// Returns [`SharedMetadataError::Integrity`] for a malformed page.
+/// Returns [`SharedMetadataError::Integrity`](crate::shared_metadata::error::SharedMetadataError::Integrity) for a malformed page.
 pub fn decode_page_reply(
     value: Value,
 ) -> SharedMetadataResult<(String, Vec<(String, CatalogRows)>)> {
@@ -588,7 +588,7 @@ pub fn decode_page_reply(
 ///
 /// # Errors
 ///
-/// Returns [`SharedMetadataError::Integrity`] when the tag is unknown.
+/// Returns [`SharedMetadataError::Integrity`](crate::shared_metadata::error::SharedMetadataError::Integrity) when the tag is unknown.
 pub fn decode_proofs_reply(value: Value) -> SharedMetadataResult<SnapOutcome<u64>> {
     Ok(match split_reply(value, OP_PROOFS)? {
         Reply::Refused(code) => SnapOutcome::Refused(code),
@@ -868,7 +868,7 @@ pub async fn read_catalog_page(
 ///
 /// # Errors
 ///
-/// Transport errors and [`SharedMetadataError::Integrity`] for a malformed record.
+/// Transport errors and [`SharedMetadataError::Integrity`](crate::shared_metadata::error::SharedMetadataError::Integrity) for a malformed record.
 pub async fn read_source_record(
     transport: &dyn RedisCommandTransport,
     keys: &VolumeKeys,

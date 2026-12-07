@@ -8,12 +8,14 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 use studiofs_meta::RedbMetaEngine;
 use studiofs_meta::compat::ClientCapabilities;
-use studiofs_meta::schema::{FormatInfo, PostgresConfig};
+use studiofs_meta::schema::{FormatInfo, MetadataBackend};
 use studiofs_meta::volume_protocol::{
     CapabilityRole, CutoverDryRunReport, CutoverPhase, CutoverRequest, OfflineClientPolicy,
 };
 
 const BACKUP_GUIDANCE: &str = "Before upgrading: stop every mount and janitor of every volume in this PostgreSQL database, back up the database (for example with pg_dump), and run `studiofs dump` with the version that last opened each volume. Schema migrations are database-wide and never move back.";
+const REDIS_UPGRADE_GAP: &str = "The shared format upgrade is not available for Redis-backed volumes yet (SFS-1048 gap). Applied schema migrations stay applied; the local metadata and cache were not changed.";
+const REDIS_CUTOVER_GAP: &str = "Feature cutover is not available for Redis-backed volumes yet (SFS-1048 gap). Nothing was changed.";
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CliCutoverPhase {
@@ -130,12 +132,12 @@ impl UpgradeArgs {
         if self.dry_run {
             // Read-only: the exclusive open below creates missing tables and commits.
             let local = compatibility::read_local_facts(&path)?;
-            let pg = postgres_binding(&local.format, &self.name)?;
+            let binding = shared_binding(&local.format, &self.name)?;
             let report = runtime
                 .block_on(async {
                     tokio::time::timeout(
                         Duration::from_secs(45),
-                        dry_run_report(&local, pg, self.repair_schema),
+                        dry_run_report(&local, binding, self.repair_schema),
                     )
                     .await
                 })
@@ -149,7 +151,27 @@ impl UpgradeArgs {
         let local = RedbMetaEngine::open_for_format_upgrade(&path)
             .context("Cannot own local metadata; stop every process using this volume and retry")?;
         let format = local.format_info_for_upgrade()?;
-        let pg = postgres_binding(&format, &self.name)?;
+        let binding = shared_binding(&format, &self.name)?;
+        if format.metadata.backend == MetadataBackend::RedisCompatible {
+            // Only the schema step has a Redis implementation; refuse the format step.
+            let steps = runtime
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(45), async {
+                        let mut admin =
+                            studiofs_meta::open_shared_metadata_admin(binding.url).await?;
+                        let result = admin.migrate_schema(self.repair_schema).await;
+                        admin.abort().await;
+                        Ok::<_, anyhow::Error>(result?)
+                    })
+                    .await
+                })
+                .context("Schema step timed out; nothing else was changed")?
+                .context("Schema step failed; nothing else was changed")?;
+            for step in &steps {
+                println!("Applied schema migration {step}.");
+            }
+            bail!(REDIS_UPGRADE_GAP);
+        }
         let settings = super::settings::load_studiofs_config()?;
         let cache_dir =
             super::mount::resolve_cache_dir_for_mount(&settings, self.cache_dir.as_deref())
@@ -161,15 +183,15 @@ impl UpgradeArgs {
         let repair_schema = self.repair_schema;
         let shared = runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(45), async {
-                let mut admin = studiofs_meta::open_shared_metadata_admin(&pg.url).await?;
+                let mut admin = studiofs_meta::open_shared_metadata_admin(binding.url).await?;
                 let result = async {
                     for step in admin.migrate_schema(repair_schema).await? {
                         println!("Applied schema migration {step}.");
                     }
                     if format.format_version == 5 {
-                        admin.upgrade_shared_format5(pg.volume_id, uuid).await?;
+                        admin.upgrade_shared_format5(binding.volume_id, uuid).await?;
                     }
-                    Ok::<_, anyhow::Error>(admin.upgrade_shared_format6(pg.volume_id, uuid).await?)
+                    Ok::<_, anyhow::Error>(admin.upgrade_shared_format6(binding.volume_id, uuid).await?)
                 }
                 .await;
                 admin.abort().await;
@@ -193,7 +215,8 @@ impl UpgradeArgs {
     ) -> anyhow::Result<()> {
         let (format, local_state) = RedbMetaEngine::read_upgrade_and_cutover_state_readonly(path)
             .context("Cannot read local metadata. Nothing was changed")?;
-        let pg = postgres_binding(&format, &self.name)?;
+        let binding = shared_binding(&format, &self.name)?;
+        ensure_cutover_supported(&format)?;
         let roles: BTreeSet<CapabilityRole> = self.roles.into_iter().map(Into::into).collect();
         let request = CutoverRequest {
             feature,
@@ -212,9 +235,15 @@ impl UpgradeArgs {
             let report = runtime
                 .block_on(async {
                     tokio::time::timeout(Duration::from_secs(45), async {
-                        let mut admin = studiofs_meta::open_shared_metadata_admin(&pg.url).await?;
+                        let mut admin =
+                            studiofs_meta::open_shared_metadata_admin(binding.url).await?;
                         let result = admin
-                            .inspect_feature_cutover(pg.volume_id, &request, &actor, &local_state)
+                            .inspect_feature_cutover(
+                                binding.volume_id,
+                                &request,
+                                &actor,
+                                &local_state,
+                            )
                             .await;
                         admin.abort().await;
                         Ok::<_, anyhow::Error>(result?)
@@ -231,10 +260,10 @@ impl UpgradeArgs {
         let report = runtime
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(45), async {
-                    let mut admin = studiofs_meta::open_shared_metadata_admin(&pg.url).await?;
+                    let mut admin = studiofs_meta::open_shared_metadata_admin(binding.url).await?;
                     let result = admin
                         .execute_feature_cutover(
-                            pg.volume_id,
+                            binding.volume_id,
                             expected_epoch,
                             &request,
                             &actor,
@@ -334,30 +363,65 @@ fn finish_local_upgrade(
     Ok(())
 }
 
-pub(super) fn postgres_binding<'a>(
+/// Feature cutover has no Redis implementation yet; refuse before any shared call.
+fn ensure_cutover_supported(format: &FormatInfo) -> anyhow::Result<()> {
+    if format.metadata.backend == MetadataBackend::RedisCompatible {
+        bail!(REDIS_CUTOVER_GAP);
+    }
+    Ok(())
+}
+
+/// Shared-metadata connection of a local volume, backend-neutral. `url` may carry
+/// credentials and must not be printed.
+#[derive(Clone, Copy)]
+pub(super) struct SharedBinding<'a> {
+    pub(super) url: &'a str,
+    pub(super) volume_id: i64,
+}
+
+pub(super) fn shared_binding<'a>(
     format: &'a FormatInfo,
     name: &str,
-) -> anyhow::Result<&'a PostgresConfig> {
+) -> anyhow::Result<SharedBinding<'a>> {
     if format.name != name {
         bail!("Local volume name does not match its header; metadata was not changed.");
     }
-    format
-        .metadata
-        .postgres
-        .as_ref()
-        .context("This volume has no PostgreSQL authority binding")
+    let no_binding = "This volume has no PostgreSQL authority binding";
+    let url = format.metadata.shared_metadata_url().context(no_binding)?;
+    let volume_id = format.metadata.shared_volume_id().context(no_binding)?;
+    // ponytail: the URL-only admin entry opens Redis under the default prefix;
+    // add a binding-aware open when init/discover can write another prefix.
+    if let Some(redis) = &format.metadata.redis
+        && redis.key_prefix != studiofs_meta::redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX
+    {
+        bail!(
+            "This Redis volume uses a non-default key prefix, which this command does not support yet; metadata was not changed."
+        );
+    }
+    Ok(SharedBinding { url, volume_id })
 }
 
 async fn dry_run_report(
     local: &compatibility::LocalFacts,
-    pg: &PostgresConfig,
+    binding: SharedBinding<'_>,
     repair_schema: bool,
 ) -> anyhow::Result<String> {
-    let mut admin = studiofs_meta::open_shared_metadata_admin(&pg.url).await?;
-    let shared =
-        compatibility::read_shared_facts(admin.as_mut(), pg.volume_id, repair_schema).await;
+    let mut admin = studiofs_meta::open_shared_metadata_admin(binding.url).await?;
+    let shared = compatibility::read_shared_facts(
+        admin.as_mut(),
+        binding.volume_id,
+        repair_schema,
+        local.format.metadata.backend,
+    )
+    .await;
     admin.abort().await;
-    let shared = shared?;
+    Ok(render_dry_run(local, &shared?))
+}
+
+fn render_dry_run(
+    local: &compatibility::LocalFacts,
+    shared: &compatibility::SharedFacts,
+) -> String {
     let mut report = String::from("Dry run: nothing was changed.\nSchema components:\n");
     for row in &shared.recorded {
         report.push_str(&format!("  {} = {}\n", row.component, row.version));
@@ -372,21 +436,30 @@ async fn dry_run_report(
     if shared.pending.is_empty() {
         report.push_str("  none\n");
     }
-    report.push_str(&format!(
-        "Volume format: local {}, shared {}; upgrade writes {}.\n",
-        local.format.format_version,
-        shared
-            .shared_format
-            .map_or_else(|| "missing".to_owned(), |v| v.to_string()),
-        studiofs_meta::schema::CURRENT_FORMAT_VERSION
-    ));
+    let shared_format = shared
+        .shared_format
+        .map_or_else(|| "missing".to_owned(), |v| v.to_string());
+    if local.format.metadata.backend == MetadataBackend::RedisCompatible {
+        // Mirrors the apply path: schema migrations only, then the format refusal.
+        report.push_str(&format!(
+            "Volume format: local {}, shared {}; the format step is not available for Redis-backed volumes yet (SFS-1048 gap), so upgrade applies only the schema migrations above.\n",
+            local.format.format_version, shared_format
+        ));
+    } else {
+        report.push_str(&format!(
+            "Volume format: local {}, shared {}; upgrade writes {}.\n",
+            local.format.format_version,
+            shared_format,
+            studiofs_meta::schema::CURRENT_FORMAT_VERSION
+        ));
+    }
     report.push_str(&compatibility::format_report(
         &ClientCapabilities::for_backend(local.format.metadata.backend),
         env!("STUDIOFS_BUILD_VERSION"),
         local,
-        &shared,
+        shared,
     ));
-    Ok(report)
+    report
 }
 
 #[cfg(test)]
@@ -615,5 +688,90 @@ mod tests {
         let clean_report =
             evaluate_cutover_readiness(&current, &req, &actor, &[], &clean_local, &shared);
         assert!(clean_report.is_ready(), "{:?}", clean_report.blockers);
+    }
+
+    #[test]
+    fn redis_volume_binds_the_neutral_url_and_refuses_cutover_before_any_call() {
+        use super::{REDIS_CUTOVER_GAP, ensure_cutover_supported, shared_binding};
+        use studiofs_meta::schema::{FormatInfo, FormatInfoDataStore, shared_metadata_config};
+
+        let mut format = FormatInfo::new(
+            "redis-test".to_owned(),
+            uuid::Uuid::new_v4().to_string(),
+            FormatInfoDataStore {
+                endpoint: "http://127.0.0.1:9000".to_owned(),
+                bucket: "bucket".to_owned(),
+                access_key: "ak".to_owned(),
+                secret_key: "sk".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            1,
+        )
+        .expect("format info");
+        format.metadata = shared_metadata_config("redis://:SECRETPW@cache:6379/0", 9);
+
+        let binding = shared_binding(&format, "redis-test").expect("redis binding");
+        assert_eq!(binding.url, "redis://:SECRETPW@cache:6379/0");
+        assert_eq!(binding.volume_id, 9);
+        assert!(shared_binding(&format, "other-name").is_err());
+
+        let error = ensure_cutover_supported(&format).expect_err("cutover is a Redis gap");
+        assert_eq!(error.to_string(), REDIS_CUTOVER_GAP);
+        assert!(!error.to_string().contains("SECRETPW"));
+
+        format.metadata = shared_metadata_config("postgres://u:p@db:5432/x", 1);
+        ensure_cutover_supported(&format).expect("postgres cutover is not refused");
+    }
+
+    #[test]
+    fn dry_run_reports_schema_only_plan_and_refusal_for_redis_volume() {
+        use super::render_dry_run;
+        use crate::cli::compatibility::{LocalFacts, SharedFacts, SharedPolicy};
+        use studiofs_meta::schema::{FormatInfo, FormatInfoDataStore, shared_metadata_config};
+        use studiofs_meta::volume_protocol::CutoverLocalState;
+
+        let mut format = FormatInfo::new(
+            "redis-dry".to_owned(),
+            uuid::Uuid::new_v4().to_string(),
+            FormatInfoDataStore {
+                endpoint: "http://127.0.0.1:9000".to_owned(),
+                bucket: "bucket".to_owned(),
+                access_key: "ak".to_owned(),
+                secret_key: "sk".to_owned(),
+                region: "us-east-1".to_owned(),
+            },
+            1,
+        )
+        .expect("format info");
+        format.format_version = studiofs_meta::schema::CURRENT_FORMAT_VERSION;
+        format.metadata = shared_metadata_config("redis://:SECRETPW@cache:6379/0", 9);
+        let local = LocalFacts {
+            format,
+            state: CutoverLocalState::default(),
+            stores: std::collections::BTreeMap::new(),
+        };
+        let shared = SharedFacts {
+            recorded: Vec::new(),
+            pending: vec!["studiofs_meta_v1 layout".to_owned()],
+            schema_newer: None,
+            shared_format: Some(studiofs_meta::schema::CURRENT_FORMAT_VERSION),
+            remote_head: None,
+            policy: SharedPolicy::NotRead,
+            sessions: None,
+        };
+
+        let report = render_dry_run(&local, &shared);
+        assert!(
+            report.contains("Schema migrations to apply:\n  studiofs_meta_v1 layout\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("the format step is not available for Redis-backed volumes"),
+            "{report}"
+        );
+        assert!(!report.contains("stay applied"), "{report}");
+        assert!(!report.contains("upgrade writes"), "{report}");
+        assert!(!report.contains("compatible_rw"), "{report}");
+        assert!(!report.contains("SECRETPW"), "{report}");
     }
 }

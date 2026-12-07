@@ -13,6 +13,7 @@ use studiofs_cache::runtime::{
 };
 use studiofs_meta::compat::ClientCapabilities;
 use studiofs_meta::counters;
+use studiofs_meta::schema::{MetadataBackend, MetadataConfig};
 use studiofs_meta::{MetaEngine, MetaError, RedbMetaEngine};
 use studiofs_meta::{PgSyncDiagnostics, PgSyncPageDiagnostics};
 use studiofs_vfs::{VfsFuseAsyncWriteSnapshot, VfsWritePathObservabilitySnapshot};
@@ -774,6 +775,30 @@ const REMOTE_METADATA_SIZE_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// Callers must not hold a local redb handle across this call: a mount started
 /// meanwhile must be able to take exclusive ownership of the cache.
+/// Metadata-backend lines for `status`. Redis has no size query yet, so it
+/// reports the volume id and a typed gap; no URL is printed.
+fn format_meta_backend_lines(metadata: &MetadataConfig, remote_size: Option<u64>) -> Vec<String> {
+    if let Some(pg) = &metadata.postgres {
+        let size = remote_size.map_or_else(|| "unavailable".to_owned(), format_bytes);
+        return vec![
+            "\n  Meta backend: Postgres".to_owned(),
+            format!("  Postgres vol:  {}", pg.volume_id),
+            format!("  Postgres size: {size}"),
+        ];
+    }
+    if metadata.backend == MetadataBackend::RedisCompatible {
+        let volume = metadata
+            .shared_volume_id()
+            .map_or_else(|| "unknown".to_owned(), |id| id.to_string());
+        return vec![
+            "\n  Meta backend: Redis".to_owned(),
+            format!("  Redis vol:     {volume}"),
+            "  Redis size:    not available for Redis-backed volumes yet".to_owned(),
+        ];
+    }
+    vec![format!("\n  Meta backend: {:?}", metadata.backend)]
+}
+
 fn read_remote_metadata_size(pg: &studiofs_meta::schema::PostgresConfig) -> anyhow::Result<u64> {
     crate::runtime_bridge::block_on(async {
         tokio::time::timeout(REMOTE_METADATA_SIZE_TIMEOUT, async {
@@ -961,16 +986,8 @@ pub fn run(
         format_info.block_size / (1024 * 1024)
     );
 
-    if let Some(pg) = &format_info.metadata.postgres {
-        println!("\n  Meta backend: Postgres");
-        println!("  Postgres vol:  {}", pg.volume_id);
-        if let Some(remote_size) = remote_size {
-            println!("  Postgres size: {}", format_bytes(remote_size));
-        } else {
-            println!("  Postgres size: unavailable");
-        }
-    } else {
-        println!("\n  Meta backend: {:?}", format_info.metadata.backend);
+    for line in format_meta_backend_lines(&format_info.metadata, remote_size) {
+        println!("{line}");
     }
 
     println!("\n  Inodes:     {}", total_inodes);
@@ -1819,6 +1836,33 @@ mod tests {
             }
             other => panic!("expected Status, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn status_meta_backend_lines_cover_postgres_and_redis_without_urls() {
+        let pg = studiofs_meta::schema::shared_metadata_config("postgres://u:SECRETPW@db/x", 7);
+        let pg_lines = format_meta_backend_lines(&pg, None);
+        assert_eq!(pg_lines[0], "\n  Meta backend: Postgres");
+        assert!(
+            pg_lines.contains(&"  Postgres vol:  7".to_owned()),
+            "{pg_lines:?}"
+        );
+        assert!(
+            pg_lines.contains(&"  Postgres size: unavailable".to_owned()),
+            "{pg_lines:?}"
+        );
+
+        let redis = studiofs_meta::schema::shared_metadata_config("redis://:SECRETPW@cache/0", 9);
+        let redis_lines = format_meta_backend_lines(&redis, None);
+        assert_eq!(
+            redis_lines,
+            vec![
+                "\n  Meta backend: Redis".to_owned(),
+                "  Redis vol:     9".to_owned(),
+                "  Redis size:    not available for Redis-backed volumes yet".to_owned(),
+            ]
+        );
+        assert!(!redis_lines.join("\n").contains("SECRETPW"));
     }
 
     #[test]

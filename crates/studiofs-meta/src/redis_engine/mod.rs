@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+/// Connects a volume's `RedisConfig` binding to an admitted adapter (SFS-1048).
+pub mod binding;
 /// Deployment layout validation, explicit installation, sessions, and counters.
 pub mod bootstrap;
 /// Chunked lease-fenced serving checkpoints, reader pins, reaping, and pruning (SFS-1044).
@@ -27,6 +29,8 @@ pub mod keyspace;
 pub mod lua_library;
 /// Maintenance-activity probe gating feature cutover (SFS-1045 WU4).
 pub mod maintenance_probe;
+/// Redis `SharedMetadataAdminBackend` for the CLI admin commands (SFS-1048).
+pub mod metadata_admin;
 /// Redis Pub/Sub change notifications over `ch:meta` / `ch:lock` (SFS-1046).
 pub mod notifications;
 /// Atomic event-batch publication with SFS-1014 fencing and co-committed state.
@@ -53,6 +57,8 @@ pub mod snapshots;
 pub mod transport;
 /// Upload-fragment ledger and fenced payload deletion claims on `gc:uploads` (SFS-1047 WU3).
 pub mod upload_ledger;
+/// Redis `SharedVolumeAdminBackend` for the `quota`, `trash-days`, `compression` and `umeta` CLI commands (SFS-1048).
+pub mod volume_admin;
 /// Exact RESP2/RESP3 wire-size arithmetic and protocol size ceilings.
 pub mod wire_bytes;
 

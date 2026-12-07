@@ -1,9 +1,9 @@
 //! Deployment layout validation, explicit init/upgrade installation, session and
 //! allocator helpers, and volume creation/teardown over `studiofs_meta_v1` (SFS-1043).
 //!
-//! Mount, read, and write paths call only [`validate_layout_and_library`]. It
-//! never installs or replaces anything. [`install_layout_and_library`],
-//! [`initialize_volume`], [`recover_volume_init`], and [`unlink_volume_keys`]
+//! Mount, read, and write paths call only [`validate_layout_and_library`](crate::redis_engine::bootstrap::validate_layout_and_library). It
+//! never installs or replaces anything. [`install_layout_and_library`](crate::redis_engine::bootstrap::install_layout_and_library),
+//! [`initialize_volume`](crate::redis_engine::bootstrap::initialize_volume), [`recover_volume_init`](crate::redis_engine::bootstrap::recover_volume_init), and [`unlink_volume_keys`](crate::redis_engine::bootstrap::unlink_volume_keys)
 //! are explicit init, admin, or test operations.
 
 #![forbid(unsafe_code)]
@@ -502,8 +502,16 @@ pub async fn initialize_volume(
         Err(error) if is_unknown_init_outcome(&error) => {
             // A committed stage is fenced and rolled back in place; a stage that
             // may still land keeps the reservation for `recover_volume_init`.
-            match resolve_volume_init(transport, &keys, volume_id, format_info, &init_token, ctx)
-                .await
+            match resolve_volume_init(
+                transport,
+                &keys,
+                volume_id,
+                &format_info.name,
+                &format_info.uuid,
+                &init_token,
+                ctx,
+            )
+            .await
             {
                 Ok(InitResolution::Active) => return Ok(keys),
                 Ok(InitResolution::Aborted) => {
@@ -611,7 +619,8 @@ async fn resolve_volume_init(
     transport: &dyn RedisCommandTransport,
     keys: &VolumeKeys,
     volume_id: i64,
-    format_info: &FormatInfo,
+    name: &str,
+    uuid: &str,
     init_token: &str,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<InitResolution> {
@@ -620,8 +629,8 @@ async fn resolve_volume_init(
         &LuaAbortVolumeInit {
             init_token: init_token.to_owned(),
             volume_id,
-            name: format_info.name.clone(),
-            uuid: format_info.uuid.clone(),
+            name: name.to_owned(),
+            uuid: uuid.to_owned(),
         },
     );
     match execute_fcall(transport, &abort_cmd, OP_INIT_VOLUME, ctx)
@@ -708,6 +717,31 @@ pub async fn recover_volume_init(
     format_info: &FormatInfo,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<VolumeInitRecovery> {
+    recover_volume_init_by_identity(
+        transport,
+        prefix,
+        volume_id,
+        &format_info.name,
+        &format_info.uuid,
+        ctx,
+    )
+    .await
+}
+
+/// [`recover_volume_init`] by the reserved name and UUID, for a reservation
+/// whose `format_info` was never staged.
+///
+/// # Errors
+///
+/// As [`recover_volume_init`].
+pub async fn recover_volume_init_by_identity(
+    transport: &dyn RedisCommandTransport,
+    prefix: &RedisKeyPrefix,
+    volume_id: i64,
+    name: &str,
+    uuid: &str,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<VolumeInitRecovery> {
     let keys = VolumeKeys::new(prefix, volume_id)?;
     let globals = GlobalKeys::new(prefix);
     let hget_text = |key: &str, field: String| {
@@ -728,7 +762,7 @@ pub async fn recover_volume_init(
     let abort_token = staged
         .or_else(|| owner.clone())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    match resolve_volume_init(transport, &keys, volume_id, format_info, &abort_token, ctx).await? {
+    match resolve_volume_init(transport, &keys, volume_id, name, uuid, &abort_token, ctx).await? {
         InitResolution::Active => Ok(VolumeInitRecovery::Active(Box::new(keys))),
         InitResolution::Aborted | InitResolution::Unstaged => {
             // Release only the reservation read above: a delayed or repeated
@@ -739,8 +773,8 @@ pub async fn recover_volume_init(
             let release_cmd = release_volume_identity_cmd(
                 globals.volume_identity_keys(),
                 volume_id,
-                &format_info.name,
-                &format_info.uuid,
+                name,
+                uuid,
                 &owner,
             );
             decode_release_volume_identity_reply(

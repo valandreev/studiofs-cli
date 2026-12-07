@@ -5,7 +5,7 @@
 //! and becomes visible only through the atomic `chk:index` switch in
 //! `sfs_commit_checkpoint`. A crash at any point before that switch leaves the
 //! published checkpoint untouched; the next `sfs_begin_checkpoint` retires the
-//! orphaned generation to `chk:reap`, and [`reap_retired_checkpoints`] reclaims
+//! orphaned generation to `chk:reap`, and [`reap_retired_checkpoints`](crate::redis_engine::checkpoint::reap_retired_checkpoints) reclaims
 //! it in bounded `UNLINK` steps.
 //!
 //! Readers select and pin a generation atomically (`sfs_pin_checkpoint`), so a
@@ -880,7 +880,7 @@ async fn resolve_ambiguous_commit(
 /// Selection, the head version, and the prune floor are observed in one atomic
 /// script. The pinned generation cannot be reclaimed until the pin expires or is
 /// released, so the download never mixes generations. Digest and payload
-/// decoding are left to [`BootstrapCheckpointDescriptor::validate_and_decode`].
+/// decoding are left to `BootstrapCheckpointDescriptor::validate_and_decode`.
 ///
 /// # Errors
 ///

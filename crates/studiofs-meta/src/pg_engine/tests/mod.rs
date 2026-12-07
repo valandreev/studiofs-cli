@@ -3,7 +3,7 @@ use crate::allocator_state::{AllocatorRecord, AllocatorStateV1, COUNTER_LIMIT};
 use crate::events::encode_event;
 use crate::pg_dsn::ensure_studiofs_database;
 use crate::pg_engine::inode_allocator::AllocatorRuntime;
-use crate::pg_engine::runtime::{PgConnectionPool, PgRemoteRuntime};
+use crate::pg_engine::runtime::{PgConnectionPool, RemoteRuntime};
 use crate::schema::counters::{LOCAL_PG_FLUSHED_EVENT_SEQ, NEXT_EVENT_SEQ};
 use crate::shared_metadata::replication::coordinator::{
     drain_startup_catch_up_pages, rebootstrap_startup_target,
@@ -669,7 +669,7 @@ fn unit_pg_engine_from_local(local: Arc<RedbMetaEngine>) -> PgMetaEngine {
         pending_state: Mutex::new(PendingReplicationState::default()),
         pending_hidden_window: Mutex::new(None),
         pending_visible_window: Mutex::new(None),
-        remote_runtime: PgRemoteRuntime::new("studiofs-pg-remote-runtime-test")
+        remote_runtime: RemoteRuntime::new("studiofs-pg-remote-runtime-test")
             .expect("unit test remote runtime"),
         allocator_runtime: Mutex::new(AllocatorRuntime::default()),
         allocator_refill_lock: Mutex::new(()),
@@ -958,6 +958,7 @@ fn format_info(name: &str, uuid: &str, dsn: &str, volume_id: i64) -> FormatInfo 
         region: "us-east-1".to_string(),
         data_prefix: format!("{name}/objects/"),
         metadata: MetadataConfig {
+            redis: None,
             backend: MetadataBackend::Postgres,
             remote: None,
             postgres: Some(PostgresConfig {

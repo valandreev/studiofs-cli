@@ -148,6 +148,7 @@ fn create_local_volume_metadata(
         region: "us-east-1".to_string(),
         data_prefix: format!("{name}/objects/"),
         metadata: MetadataConfig {
+            redis: None,
             backend: MetadataBackend::Postgres,
             remote: None,
             postgres: Some(PostgresConfig {

@@ -184,14 +184,14 @@ impl BootstrapCheckpointDescriptor {
                 }
             }
         })?;
-        let Some(postgres) = format_info.metadata.postgres.as_ref() else {
+        let Some(volume_id) = format_info.metadata.shared_volume_id() else {
             return Err(MetaError::InvalidCheckpointDescriptor {
                 reason: CheckpointDescriptorFailure::FormatInfo,
             });
         };
         if format_info.uuid != self.volume_uuid
             || !format_info.metadata.backend.is_shared_remote()
-            || postgres.volume_id != self.volume_id
+            || volume_id != self.volume_id
         {
             return Err(MetaError::InvalidCheckpointDescriptor {
                 reason: CheckpointDescriptorFailure::FormatInfo,
@@ -325,6 +325,14 @@ pub enum MetaError {
     /// This build excludes the PostgreSQL metadata adapter.
     #[error("studiofs-meta was built without postgres support")]
     PostgresSupportDisabled,
+
+    /// This build excludes the Redis-compatible metadata adapter.
+    #[error("studiofs-meta was built without Redis-compatible metadata support")]
+    RedisSupportDisabled,
+
+    /// Mounting a Redis-compatible volume is not implemented in this build yet.
+    #[error("mounting a Redis-backed volume is not supported by this build yet")]
+    RedisMountUnsupported,
 
     /// Backend-specific storage or transport failure.
     #[error("storage error: {0}")]

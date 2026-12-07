@@ -61,6 +61,9 @@ pub mod shared_metadata;
 pub mod snapshot;
 /// Backend-agnostic Snapshot v2 application ports.
 pub mod snapshot_ports;
+/// One-shot sync-to-async bridge for PostgreSQL and Redis entry points (SFS-1048).
+#[cfg(any(feature = "postgres", feature = "redis"))]
+pub(crate) mod sync_bridge;
 /// Shared recoverable-trash retention policy.
 pub mod trash;
 /// Public metadata model types shared across engines and callers.
@@ -134,31 +137,49 @@ pub enum RemoteSnapshotAccessError {
 fn snapshot_postgres_binding(
     format_info: &schema::FormatInfo,
 ) -> Result<&schema::PostgresConfig, RemoteSnapshotAccessError> {
-    match format_info.metadata.backend {
-        schema::MetadataBackend::Postgres => format_info
-            .metadata
-            .postgres
-            .as_ref()
-            .ok_or(RemoteSnapshotAccessError::MissingBinding),
-        schema::MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
-    }
+    format_info
+        .metadata
+        .postgres
+        .as_ref()
+        .ok_or(RemoteSnapshotAccessError::MissingBinding)
+}
+
+#[cfg(feature = "redis")]
+fn snapshot_redis_binding(
+    format_info: &schema::FormatInfo,
+) -> Result<&schema::RedisConfig, RemoteSnapshotAccessError> {
+    format_info
+        .metadata
+        .redis
+        .as_ref()
+        .ok_or(RemoteSnapshotAccessError::MissingBinding)
 }
 
 /// Reads authoritative format metadata without opening a snapshot command pool.
 pub fn read_remote_snapshot_format_info(
     format_info: &schema::FormatInfo,
 ) -> Result<(i64, Option<schema::FormatInfo>), RemoteSnapshotAccessError> {
-    #[cfg(feature = "postgres")]
-    {
-        let pg = snapshot_postgres_binding(format_info)?;
-        let shared = pg_engine::read_shared_volume_format_info(&pg.url, pg.volume_id)?;
-        Ok((pg.volume_id, shared))
-    }
-    #[cfg(not(feature = "postgres"))]
-    {
-        match format_info.metadata.backend {
-            MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled.into()),
-            MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
+    match format_info.metadata.backend {
+        MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
+        MetadataBackend::Postgres => {
+            #[cfg(feature = "postgres")]
+            {
+                let pg = snapshot_postgres_binding(format_info)?;
+                let shared = pg_engine::read_shared_volume_format_info(&pg.url, pg.volume_id)?;
+                Ok((pg.volume_id, shared))
+            }
+            #[cfg(not(feature = "postgres"))]
+            Err(MetaError::PostgresSupportDisabled.into())
+        }
+        MetadataBackend::RedisCompatible => {
+            #[cfg(feature = "redis")]
+            {
+                let redis = snapshot_redis_binding(format_info)?;
+                let shared = redis_engine::binding::read_shared_format_info(redis)?;
+                Ok((redis.volume_id, shared))
+            }
+            #[cfg(not(feature = "redis"))]
+            Err(MetaError::RedisSupportDisabled.into())
         }
     }
 }
@@ -171,17 +192,33 @@ pub fn open_remote_snapshot_backend(
     Arc<dyn shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend>,
     RemoteSnapshotAccessError,
 > {
-    #[cfg(feature = "postgres")]
-    {
-        let pg = snapshot_postgres_binding(format_info)?;
-        let backend = PgSnapshotBackend::open(&pg.url, pg.volume_id)?;
-        Ok(backend)
-    }
-    #[cfg(not(feature = "postgres"))]
-    {
-        match format_info.metadata.backend {
-            MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled.into()),
-            MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
+    match format_info.metadata.backend {
+        MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
+        MetadataBackend::Postgres => {
+            #[cfg(feature = "postgres")]
+            {
+                let pg = snapshot_postgres_binding(format_info)?;
+                let backend = PgSnapshotBackend::open(&pg.url, pg.volume_id)?;
+                Ok(backend)
+            }
+            #[cfg(not(feature = "postgres"))]
+            Err(MetaError::PostgresSupportDisabled.into())
+        }
+        MetadataBackend::RedisCompatible => {
+            #[cfg(feature = "redis")]
+            {
+                let redis = snapshot_redis_binding(format_info)?;
+                let adapter = redis_engine::binding::connect_volume_adapter_blocking(redis)?;
+                let backend: Arc<
+                    dyn shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend,
+                > = Arc::new(redis_engine::snapshots::backend::RedisSnapshotBackend::new(
+                    adapter,
+                    redis.volume_id,
+                ));
+                Ok(backend)
+            }
+            #[cfg(not(feature = "redis"))]
+            Err(MetaError::RedisSupportDisabled.into())
         }
     }
 }
@@ -190,26 +227,60 @@ pub fn open_remote_snapshot_backend(
 pub async fn open_shared_volume_admin_backend(
     format_info: &schema::FormatInfo,
 ) -> MetaResult<Box<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
-    if format_info.metadata.backend != schema::MetadataBackend::Postgres {
-        return Err(MetaError::Storage(
+    match format_info.metadata.backend {
+        schema::MetadataBackend::RedbLocal => Err(MetaError::Storage(
             "volume settings require a PostgreSQL-backed volume".to_owned(),
-        ));
+        )),
+        schema::MetadataBackend::Postgres => {
+            #[cfg(feature = "postgres")]
+            {
+                let pg = format_info.metadata.postgres.as_ref().ok_or_else(|| {
+                    MetaError::Storage("This volume has no PostgreSQL authority binding".to_owned())
+                })?;
+                open_shared_volume_admin_backend_by_dsn(&pg.url).await
+            }
+            #[cfg(not(feature = "postgres"))]
+            Err(MetaError::PostgresSupportDisabled)
+        }
+        schema::MetadataBackend::RedisCompatible => {
+            #[cfg(feature = "redis")]
+            {
+                let binding = redis_engine::binding::volume_binding(format_info)?;
+                Ok(Box::new(
+                    redis_engine::volume_admin::RedisVolumeAdminBackend::connect(
+                        &binding.url,
+                        &binding.key_prefix,
+                    )
+                    .await?,
+                ))
+            }
+            #[cfg(not(feature = "redis"))]
+            Err(MetaError::RedisSupportDisabled)
+        }
     }
-    #[cfg(feature = "postgres")]
-    {
-        let pg = format_info.metadata.postgres.as_ref().ok_or_else(|| {
-            MetaError::Storage("This volume has no PostgreSQL authority binding".to_owned())
-        })?;
-        open_shared_volume_admin_backend_by_dsn(&pg.url).await
-    }
-    #[cfg(not(feature = "postgres"))]
-    Err(MetaError::PostgresSupportDisabled)
 }
 
 /// Connects a shared volume admin session using a resolved metadata DSN.
+///
+/// `redis://` and `rediss://` select the Redis backend under the default key
+/// prefix; any other DSN is a PostgreSQL metadata DSN.
 pub async fn open_shared_volume_admin_backend_by_dsn(
     metadata_dsn: &str,
 ) -> MetaResult<Box<dyn shared_metadata::lifecycle::volume_settings::SharedVolumeAdminBackend>> {
+    if is_redis_url(metadata_dsn) {
+        #[cfg(feature = "redis")]
+        {
+            return Ok(Box::new(
+                redis_engine::volume_admin::RedisVolumeAdminBackend::connect(
+                    metadata_dsn,
+                    redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX,
+                )
+                .await?,
+            ));
+        }
+        #[cfg(not(feature = "redis"))]
+        return Err(MetaError::RedisSupportDisabled);
+    }
     #[cfg(feature = "postgres")]
     {
         Ok(Box::new(
@@ -229,6 +300,9 @@ pub async fn open_shared_volume_admin_backend_by_dsn(
 /// PostgreSQL is the default and only production shared backend; the returned
 /// DSN may carry credentials and must not be printed.
 pub async fn prepare_shared_metadata_dsn(server_dsn: &str) -> MetaResult<String> {
+    if is_redis_url(server_dsn) {
+        return validate_redis_url(server_dsn).map(|()| server_dsn.to_owned());
+    }
     #[cfg(feature = "postgres")]
     {
         Ok(ensure_studiofs_database(server_dsn).await?.metadata_dsn)
@@ -240,11 +314,34 @@ pub async fn prepare_shared_metadata_dsn(server_dsn: &str) -> MetaResult<String>
     }
 }
 
+/// Whether `url` selects the Redis-compatible shared metadata backend (SFS-1048).
+fn is_redis_url(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("redis") || scheme.eq_ignore_ascii_case("rediss")
+    })
+}
+
+/// Validates a Redis metadata URL without connecting. Errors never echo the URL.
+#[cfg(feature = "redis")]
+fn validate_redis_url(url: &str) -> MetaResult<()> {
+    redis_transport::RedisEndpoint::parse(url)
+        .map(drop)
+        .map_err(|error| MetaError::Storage(error.to_string()))
+}
+
+#[cfg(not(feature = "redis"))]
+fn validate_redis_url(_url: &str) -> MetaResult<()> {
+    Err(MetaError::RedisSupportDisabled)
+}
+
 /// Resolves an operator-supplied shared metadata server DSN to the StudioFS
 /// metadata DSN without contacting the server or creating anything.
 ///
 /// The returned DSN may carry credentials and must not be printed.
 pub fn resolve_shared_metadata_dsn(server_dsn: &str) -> MetaResult<String> {
+    if is_redis_url(server_dsn) {
+        return validate_redis_url(server_dsn).map(|()| server_dsn.to_owned());
+    }
     #[cfg(feature = "postgres")]
     {
         Ok(resolve_studiofs_pg_dsns(server_dsn)?.metadata_dsn)
@@ -284,6 +381,9 @@ pub async fn connect_shared_metadata_admin(
 pub async fn open_shared_metadata_admin(
     metadata_dsn: &str,
 ) -> MetaResult<Box<dyn shared_metadata::admin::SharedMetadataAdminBackend>> {
+    if is_redis_url(metadata_dsn) {
+        return open_redis_metadata_admin(metadata_dsn).await;
+    }
     #[cfg(feature = "postgres")]
     {
         Ok(Box::new(
@@ -295,6 +395,26 @@ pub async fn open_shared_metadata_admin(
         let _ = metadata_dsn;
         Err(MetaError::PostgresSupportDisabled)
     }
+}
+
+#[cfg(feature = "redis")]
+async fn open_redis_metadata_admin(
+    url: &str,
+) -> MetaResult<Box<dyn shared_metadata::admin::SharedMetadataAdminBackend>> {
+    Ok(Box::new(
+        redis_engine::metadata_admin::RedisMetadataAdminBackend::connect(
+            url,
+            redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX,
+        )
+        .await?,
+    ))
+}
+
+#[cfg(not(feature = "redis"))]
+async fn open_redis_metadata_admin(
+    _url: &str,
+) -> MetaResult<Box<dyn shared_metadata::admin::SharedMetadataAdminBackend>> {
+    Err(MetaError::RedisSupportDisabled)
 }
 
 /// Checks the backend schema component revisions recorded in a metadata dump
@@ -330,21 +450,55 @@ pub(crate) fn open_janitor_remote_backend(
             // The endpoint and bucket stay local so `validate_protection` still fails closed
             // while the local copy and the shared storage binding disagree.
             let (url, volume_id) = (config.url.clone(), config.volume_id);
-            if let Ok(Some(shared)) = pg_engine::read_shared_volume_format_info(&url, volume_id)
-                && shared.uuid == format_info.uuid
-                && shared.name == format_info.name
-            {
-                format_info.access_key = shared.access_key;
-                format_info.secret_key = shared.secret_key;
-                format_info.region = shared.region;
-            }
+            adopt_rotated_credentials(
+                format_info,
+                pg_engine::read_shared_volume_format_info(&url, volume_id),
+            );
             Ok(Box::new(pg_engine::PgJanitorSession::new(url, volume_id)))
         }
         #[cfg(not(feature = "postgres"))]
         schema::MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled.into()),
+        schema::MetadataBackend::RedisCompatible => {
+            #[cfg(feature = "redis")]
+            {
+                let config = format_info.metadata.redis.clone().ok_or(
+                    JanitorMetadataError::UnsafeToDelete(
+                        "Redis metadata is required for destructive janitor work",
+                    ),
+                )?;
+                adopt_rotated_credentials(
+                    format_info,
+                    redis_engine::binding::read_shared_format_info(&config),
+                );
+                let adapter = redis_engine::binding::connect_volume_adapter_blocking(&config)
+                    .map_err(|error| JanitorMetadataError::BackendUnavailable(error.to_string()))?;
+                let backend = redis_engine::janitor_backend::RedisJanitorBackend::new(
+                    adapter,
+                    config.volume_id,
+                )?;
+                Ok(Box::new(backend))
+            }
+            #[cfg(not(feature = "redis"))]
+            Err(JanitorMetadataError::BackendUnavailable(
+                MetaError::RedisSupportDisabled.to_string(),
+            ))
+        }
         schema::MetadataBackend::RedbLocal => Err(JanitorMetadataError::UnsafeToDelete(
             "shared remote metadata is required for destructive janitor work",
         )),
+    }
+}
+
+/// Adopts rotated S3 credentials and region from a valid shared format whose
+/// identity matches the local volume. Read failures keep the local values.
+fn adopt_rotated_credentials(format_info: &mut FormatInfo, shared: MetaResult<Option<FormatInfo>>) {
+    if let Ok(Some(shared)) = shared
+        && shared.uuid == format_info.uuid
+        && shared.name == format_info.name
+    {
+        format_info.access_key = shared.access_key;
+        format_info.secret_key = shared.secret_key;
+        format_info.region = shared.region;
     }
 }
 
@@ -586,6 +740,7 @@ pub fn open_meta_engine_with_options(
             }
             #[cfg(not(feature = "postgres"))]
             MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled),
+            MetadataBackend::RedisCompatible => Err(MetaError::RedisMountUnsupported),
             MetadataBackend::RedbLocal => {
                 ensure_supported_format_version(&info)?;
                 let redb = RedbMetaEngine::open(path)?;
@@ -635,6 +790,9 @@ pub fn open_meta_engine_with_options(
                         #[cfg(not(feature = "postgres"))]
                         return Err(MetaError::PostgresSupportDisabled);
                     }
+                    MetadataBackend::RedisCompatible => {
+                        return Err(MetaError::RedisMountUnsupported);
+                    }
                     MetadataBackend::RedbLocal => {}
                 }
                 info
@@ -656,6 +814,7 @@ pub fn open_meta_engine_with_options(
                 }
                 #[cfg(not(feature = "postgres"))]
                 MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled),
+                MetadataBackend::RedisCompatible => Err(MetaError::RedisMountUnsupported),
                 MetadataBackend::RedbLocal => {
                     let redb = RedbMetaEngine::open(path)?;
                     Ok(Arc::new(redb))
@@ -910,6 +1069,58 @@ mod tests {
                 variant: "redis".to_string(),
             },
         );
+    }
+
+    /// 0.2.5/0.2.6 readers know only these backends; a Redis volume must reach
+    /// them as a typed `UpgradeRequired`, not a generic decode error.
+    #[test]
+    fn redis_format_info_is_upgrade_required_for_pre_redis_readers() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum PreRedisBackend {
+            RedbLocal,
+            Postgres,
+        }
+        #[derive(serde::Deserialize)]
+        struct PreRedisMetadata {
+            #[serde(rename = "backend")]
+            _backend: PreRedisBackend,
+        }
+
+        let mut info: FormatInfo = serde_json::from_value(baseline_format_info_json()).unwrap();
+        info.metadata = schema::MetadataConfig {
+            backend: MetadataBackend::RedisCompatible,
+            remote: None,
+            postgres: None,
+            redis: Some(schema::RedisConfig {
+                url: "rediss://app:hunter2@cache.local:6380/0".to_string(),
+                volume_id: 9,
+                key_prefix: "sfs:v1".to_string(),
+            }),
+        };
+        let bytes = serde_json::to_vec(&info).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let error = serde_json::from_value::<PreRedisMetadata>(json["metadata"].clone())
+            .err()
+            .expect("pre-Redis readers refuse the new backend");
+        assert!(matches!(
+            format_info_decode_error(error),
+            MetaError::UpgradeRequired {
+                reason: UpgradeRequiredReason::UnknownFormatInfoVariant { ref variant }
+            } if variant == "redis_compatible"
+        ));
+
+        let decoded = decode_format_info(&bytes).expect("current readers decode Redis volumes");
+        assert_eq!(decoded.metadata.shared_volume_id(), Some(9));
+        assert!(decoded.metadata.backend.is_shared_remote());
+        assert!(!format!("{:?}", decoded.metadata).contains("hunter2"));
+    }
+
+    #[test]
+    fn postgres_format_info_omits_redis_binding() {
+        let info: FormatInfo = serde_json::from_value(baseline_format_info_json()).unwrap();
+        let json = serde_json::to_value(&info).unwrap();
+        assert!(json["metadata"].get("redis").is_none());
     }
 
     #[test]
@@ -1310,5 +1521,22 @@ mod tests {
         assert!(!MetaError::Storage("Database repair aborted".to_string()).is_redb_repair_needed());
         assert!(!MetaError::RepairRequired("unrelated repair".to_owned()).is_redb_repair_needed());
         assert!(MetaError::RedbRepairRequired.is_redb_repair_needed());
+    }
+}
+
+#[cfg(test)]
+mod redis_url_dispatch_tests {
+    use super::is_redis_url;
+
+    #[test]
+    fn is_redis_url_matches_redis_schemes_case_insensitively_only() {
+        assert!(is_redis_url("redis://h:6379/0"));
+        assert!(is_redis_url("rediss://h"));
+        assert!(is_redis_url("REDIS://h"));
+        assert!(is_redis_url("RedisS://h"));
+        assert!(!is_redis_url("postgres://u:p@h/db"));
+        assert!(!is_redis_url("redis:h"));
+        assert!(!is_redis_url("host=h redis://x"));
+        assert!(!is_redis_url(""));
     }
 }

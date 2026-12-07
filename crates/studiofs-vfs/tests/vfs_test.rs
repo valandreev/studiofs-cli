@@ -1224,6 +1224,7 @@ fn pg_format_info(name: &str, uuid: &str, dsn: &str, volume_id: i64) -> FormatIn
         region: "us-east-1".to_string(),
         data_prefix: format!("{name}/objects/"),
         metadata: MetadataConfig {
+            redis: None,
             backend: MetadataBackend::Postgres,
             remote: None,
             postgres: Some(PostgresConfig {

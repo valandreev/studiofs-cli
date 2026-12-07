@@ -350,13 +350,14 @@ impl RedbMetaEngine {
         self.import_serving_checkpoint(&checkpoint)
     }
 
-    /// Initialize a local database from a validated PostgreSQL serving checkpoint.
+    /// Initialize a local database from a validated shared serving checkpoint
+    /// (PostgreSQL or Redis-compatible).
     ///
     /// The caller remains responsible for installing the completed database at
     /// its active path. This method records the replay positions and fresh
     /// client gate together with the imported serving view, then forces the
     /// local durability barrier before returning.
-    pub fn initialize_discovered_postgres_checkpoint(
+    pub fn initialize_discovered_checkpoint(
         &self,
         format_info: &FormatInfo,
         checkpoint_bytes: &[u8],
@@ -372,20 +373,33 @@ impl RedbMetaEngine {
                 reason: crate::CheckpointDescriptorFailure::FormatInfo,
             });
         }
-        let Some(postgres) = format_info.metadata.postgres.as_ref() else {
-            return Err(MetaError::InvalidCheckpointDescriptor {
-                reason: crate::CheckpointDescriptorFailure::FormatInfo,
-            });
+        let binding_url = match format_info.metadata.backend {
+            MetadataBackend::Postgres => format_info
+                .metadata
+                .postgres
+                .as_ref()
+                .map(|postgres| postgres.url.as_str()),
+            MetadataBackend::RedisCompatible => format_info
+                .metadata
+                .redis
+                .as_ref()
+                .map(|redis| redis.url.as_str()),
+            MetadataBackend::RedbLocal => None,
         };
-        if postgres.url.trim().is_empty() {
-            return Err(MetaError::InvalidCheckpointDescriptor {
-                reason: crate::CheckpointDescriptorFailure::FormatInfo,
-            });
+        let invalid_format = || MetaError::InvalidCheckpointDescriptor {
+            reason: crate::CheckpointDescriptorFailure::FormatInfo,
+        };
+        let volume_id = format_info
+            .metadata
+            .shared_volume_id()
+            .ok_or_else(invalid_format)?;
+        if binding_url.is_none_or(|url| url.trim().is_empty()) {
+            return Err(invalid_format());
         }
         let checkpoint = crate::snapshot::ServingCheckpoint::decode_published(
             checkpoint_bytes,
             None,
-            postgres.volume_id,
+            volume_id,
             checkpoint_version,
         )?;
         let checkpoint_version = u64::try_from(checkpoint_version).map_err(|_| {
@@ -424,6 +438,20 @@ impl RedbMetaEngine {
         txn.commit()
             .map_err(|e| MetaError::Storage(e.to_string()))?;
         self.sync_local_metadata()
+    }
+
+    /// Initialize a local database from a validated PostgreSQL serving checkpoint.
+    ///
+    /// Forwards to [`Self::initialize_discovered_checkpoint`]; see it for the
+    /// contract.
+    #[deprecated(note = "use initialize_discovered_checkpoint")]
+    pub fn initialize_discovered_postgres_checkpoint(
+        &self,
+        format_info: &FormatInfo,
+        checkpoint_bytes: &[u8],
+        checkpoint_version: i64,
+    ) -> MetaResult<()> {
+        self.initialize_discovered_checkpoint(format_info, checkpoint_bytes, checkpoint_version)
     }
 
     /// Replace the serving view while retaining the local event journal used
