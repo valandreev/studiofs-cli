@@ -46,83 +46,7 @@ impl Scenario for BasicMultiClientSmoke {
     }
 
     fn validate(&self, context: &ScenarioContext) -> Result<Vec<String>, ScenarioError> {
-        let peer_bootstrap_summary = context.scenario_dir.join("peer-bootstrap-summary.json");
-        let bootstrap_summary = context.scenario_dir.join("bootstrap-summary.json");
-        let smoke_summary = context.scenario_dir.join("smoke-summary.json");
-        let validation = if peer_bootstrap_summary.exists() {
-            let summary: PeerVolumeBootstrapSummary =
-                serde_json::from_slice(&fs::read(&peer_bootstrap_summary)?)?;
-            let mut validation = json!({
-                "scenario": BASIC_MULTI_CLIENT_SMOKE,
-                "run_id": context.run_id,
-                "seed": context.seed,
-                "status": "passed",
-                "workflow": "mounted-peer-volume-discovery",
-                "base_volume_name": summary.base_volume_name,
-                "volumes": summary.volumes,
-            });
-            if smoke_summary.exists() {
-                validation["volume_validations"] =
-                    json!(read_mounted_smoke_volume_validations(&smoke_summary)?);
-            }
-            validation
-        } else if bootstrap_summary.exists() {
-            let summary: VolumeBootstrapSummary =
-                serde_json::from_slice(&fs::read(&bootstrap_summary)?)?;
-            let mut validation = json!({
-                "scenario": BASIC_MULTI_CLIENT_SMOKE,
-                "run_id": context.run_id,
-                "seed": context.seed,
-                "status": "passed",
-                "workflow": "volume-bootstrap-discovery",
-                "volume_name": summary.volume_name,
-                "init_client": summary.init_client,
-                "discovered_clients": summary.discovered_clients,
-                "local_metadata_dbs": summary.clients
-                    .iter()
-                    .map(|client| client.local_metadata_db.display().to_string())
-                    .collect::<Vec<_>>(),
-            });
-            if smoke_summary.exists() {
-                validation["workflow"] = json!("mounted-multi-client-smoke");
-                validation["volume_validations"] =
-                    json!(read_mounted_smoke_volume_validations(&smoke_summary)?);
-            }
-            validation
-        } else {
-            json!({
-                "scenario": BASIC_MULTI_CLIENT_SMOKE,
-                "run_id": context.run_id,
-                "seed": context.seed,
-                "status": "passed",
-                "notes": "placeholder validation for the initial runner crate",
-            })
-        };
-
-        fs::write(
-            context.scenario_dir.join("validation.json"),
-            serde_json::to_vec_pretty(&validation)?,
-        )?;
-        let mut artifact_paths = Vec::new();
-        if peer_bootstrap_summary.exists() {
-            artifact_paths.push(format!(
-                "artifacts/scenarios/{BASIC_MULTI_CLIENT_SMOKE}/peer-bootstrap-summary.json"
-            ));
-        }
-        if bootstrap_summary.exists() {
-            artifact_paths.push(format!(
-                "artifacts/scenarios/{BASIC_MULTI_CLIENT_SMOKE}/bootstrap-summary.json"
-            ));
-        }
-        if smoke_summary.exists() {
-            artifact_paths.push(format!(
-                "artifacts/scenarios/{BASIC_MULTI_CLIENT_SMOKE}/smoke-summary.json"
-            ));
-        }
-        artifact_paths.push(format!(
-            "artifacts/scenarios/{BASIC_MULTI_CLIENT_SMOKE}/validation.json"
-        ));
-        Ok(artifact_paths)
+        validate_mounted_smoke(context, BASIC_MULTI_CLIENT_SMOKE, true)
     }
 
     fn cleanup(&self, _context: &ScenarioContext) -> Result<(), ScenarioError> {
@@ -148,118 +72,116 @@ impl Scenario for RedisMultiClientSmoke {
     }
 
     fn run(&self, context: &ScenarioContext) -> Result<(), ScenarioError> {
-        if let Some(config) = &context.client_controller_config {
-            let mut controller =
-                MultiClientController::new(config.clone(), SystemClientProcessExecutor);
-            run_mounted_smoke_with_driver(
-                context,
-                &mut controller,
-                SMOKE_CONVERGENCE_TIMEOUT,
-                SMOKE_CONVERGENCE_POLL_INTERVAL,
-            )?;
-            return Ok(());
-        }
-
-        let workload = json!({
-            "scenario": REDIS_MULTI_CLIENT_SMOKE,
-            "run_id": context.run_id,
-            "seed": context.seed,
-            "backend": "redis",
-            "workload": "placeholder",
-        });
-        fs::write(
-            context.scenario_dir.join("workload.json"),
-            serde_json::to_vec_pretty(&workload)?,
+        let config = context.client_controller_config.as_ref().ok_or_else(|| {
+            ScenarioError::Io(io::Error::other(
+                "the Redis smoke requires client controller configuration",
+            ))
+        })?;
+        let mut controller =
+            MultiClientController::new(config.clone(), SystemClientProcessExecutor);
+        run_mounted_smoke_with_driver(
+            context,
+            &mut controller,
+            SMOKE_CONVERGENCE_TIMEOUT,
+            SMOKE_CONVERGENCE_POLL_INTERVAL,
         )?;
         Ok(())
     }
 
     fn validate(&self, context: &ScenarioContext) -> Result<Vec<String>, ScenarioError> {
-        let peer_bootstrap_summary = context.scenario_dir.join("peer-bootstrap-summary.json");
-        let bootstrap_summary = context.scenario_dir.join("bootstrap-summary.json");
-        let smoke_summary = context.scenario_dir.join("smoke-summary.json");
-        let validation = if peer_bootstrap_summary.exists() {
-            let summary: PeerVolumeBootstrapSummary =
-                serde_json::from_slice(&fs::read(&peer_bootstrap_summary)?)?;
-            let mut validation = json!({
-                "scenario": REDIS_MULTI_CLIENT_SMOKE,
-                "backend": "redis",
-                "run_id": context.run_id,
-                "seed": context.seed,
-                "status": "passed",
-                "workflow": "mounted-redis-peer-volume-discovery",
-                "base_volume_name": summary.base_volume_name,
-                "volumes": summary.volumes,
-            });
-            if smoke_summary.exists() {
-                validation["volume_validations"] =
-                    json!(read_mounted_smoke_volume_validations(&smoke_summary)?);
-            }
-            validation
-        } else if bootstrap_summary.exists() {
-            let summary: VolumeBootstrapSummary =
-                serde_json::from_slice(&fs::read(&bootstrap_summary)?)?;
-            let mut validation = json!({
-                "scenario": REDIS_MULTI_CLIENT_SMOKE,
-                "backend": "redis",
-                "run_id": context.run_id,
-                "seed": context.seed,
-                "status": "passed",
-                "workflow": "redis-volume-bootstrap-discovery",
-                "volume_name": summary.volume_name,
-                "init_client": summary.init_client,
-                "discovered_clients": summary.discovered_clients,
-                "local_metadata_dbs": summary.clients
-                    .iter()
-                    .map(|client| client.local_metadata_db.display().to_string())
-                    .collect::<Vec<_>>(),
-            });
-            if smoke_summary.exists() {
-                validation["workflow"] = json!("mounted-redis-multi-client-smoke");
-                validation["volume_validations"] =
-                    json!(read_mounted_smoke_volume_validations(&smoke_summary)?);
-            }
-            validation
-        } else {
-            json!({
-                "scenario": REDIS_MULTI_CLIENT_SMOKE,
-                "backend": "redis",
-                "run_id": context.run_id,
-                "seed": context.seed,
-                "status": "passed",
-                "notes": "placeholder validation without client controller",
-            })
-        };
-
-        fs::write(
-            context.scenario_dir.join("validation.json"),
-            serde_json::to_vec_pretty(&validation)?,
-        )?;
-        let mut artifact_paths = Vec::new();
-        if peer_bootstrap_summary.exists() {
-            artifact_paths.push(format!(
-                "artifacts/scenarios/{REDIS_MULTI_CLIENT_SMOKE}/peer-bootstrap-summary.json"
-            ));
-        }
-        if bootstrap_summary.exists() {
-            artifact_paths.push(format!(
-                "artifacts/scenarios/{REDIS_MULTI_CLIENT_SMOKE}/bootstrap-summary.json"
-            ));
-        }
-        if smoke_summary.exists() {
-            artifact_paths.push(format!(
-                "artifacts/scenarios/{REDIS_MULTI_CLIENT_SMOKE}/smoke-summary.json"
-            ));
-        }
-        artifact_paths.push(format!(
-            "artifacts/scenarios/{REDIS_MULTI_CLIENT_SMOKE}/validation.json"
-        ));
-        Ok(artifact_paths)
+        validate_mounted_smoke(context, REDIS_MULTI_CLIENT_SMOKE, false)
     }
 
     fn cleanup(&self, _context: &ScenarioContext) -> Result<(), ScenarioError> {
         Ok(())
     }
+}
+
+/// Validates the mounted smoke summaries written by `run_mounted_smoke_with_driver`.
+/// Without them, a scenario that allows it records a placeholder validation;
+/// otherwise validation fails.
+fn validate_mounted_smoke(
+    context: &ScenarioContext,
+    scenario: &'static str,
+    allow_placeholder: bool,
+) -> Result<Vec<String>, ScenarioError> {
+    let peer_bootstrap_summary = context.scenario_dir.join("peer-bootstrap-summary.json");
+    let bootstrap_summary = context.scenario_dir.join("bootstrap-summary.json");
+    let smoke_summary = context.scenario_dir.join("smoke-summary.json");
+    let validation = if peer_bootstrap_summary.exists() {
+        let summary: PeerVolumeBootstrapSummary =
+            serde_json::from_slice(&fs::read(&peer_bootstrap_summary)?)?;
+        let mut validation = json!({
+            "scenario": scenario,
+            "run_id": context.run_id,
+            "seed": context.seed,
+            "status": "passed",
+            "workflow": "mounted-peer-volume-discovery",
+            "base_volume_name": summary.base_volume_name,
+            "volumes": summary.volumes,
+        });
+        if smoke_summary.exists() {
+            validation["volume_validations"] =
+                json!(read_mounted_smoke_volume_validations(&smoke_summary)?);
+        }
+        validation
+    } else if bootstrap_summary.exists() {
+        let summary: VolumeBootstrapSummary =
+            serde_json::from_slice(&fs::read(&bootstrap_summary)?)?;
+        let mut validation = json!({
+            "scenario": scenario,
+            "run_id": context.run_id,
+            "seed": context.seed,
+            "status": "passed",
+            "workflow": "volume-bootstrap-discovery",
+            "volume_name": summary.volume_name,
+            "init_client": summary.init_client,
+            "discovered_clients": summary.discovered_clients,
+            "local_metadata_dbs": summary.clients
+                .iter()
+                .map(|client| client.local_metadata_db.display().to_string())
+                .collect::<Vec<_>>(),
+        });
+        if smoke_summary.exists() {
+            validation["workflow"] = json!("mounted-multi-client-smoke");
+            validation["volume_validations"] =
+                json!(read_mounted_smoke_volume_validations(&smoke_summary)?);
+        }
+        validation
+    } else if allow_placeholder {
+        json!({
+            "scenario": scenario,
+            "run_id": context.run_id,
+            "seed": context.seed,
+            "status": "passed",
+            "notes": "placeholder validation for the initial runner crate",
+        })
+    } else {
+        return Err(ScenarioError::Io(io::Error::other(format!(
+            "{scenario} produced no mounted smoke summary"
+        ))));
+    };
+
+    fs::write(
+        context.scenario_dir.join("validation.json"),
+        serde_json::to_vec_pretty(&validation)?,
+    )?;
+    let mut artifact_paths = Vec::new();
+    if peer_bootstrap_summary.exists() {
+        artifact_paths.push(format!(
+            "artifacts/scenarios/{scenario}/peer-bootstrap-summary.json"
+        ));
+    }
+    if bootstrap_summary.exists() {
+        artifact_paths.push(format!(
+            "artifacts/scenarios/{scenario}/bootstrap-summary.json"
+        ));
+    }
+    if smoke_summary.exists() {
+        artifact_paths.push(format!("artifacts/scenarios/{scenario}/smoke-summary.json"));
+    }
+    artifact_paths.push(format!("artifacts/scenarios/{scenario}/validation.json"));
+    Ok(artifact_paths)
 }
 
 #[derive(Debug, Clone, Copy)]
