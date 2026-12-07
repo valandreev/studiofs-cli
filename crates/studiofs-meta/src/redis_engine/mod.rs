@@ -29,6 +29,8 @@ pub mod keyspace;
 pub mod lua_library;
 /// Maintenance-activity probe gating feature cutover (SFS-1045 WU4).
 pub mod maintenance_probe;
+/// Redis `SharedMetadataAdminBackend` for the CLI admin commands (SFS-1048).
+pub mod metadata_admin;
 /// Redis Pub/Sub change notifications over `ch:meta` / `ch:lock` (SFS-1046).
 pub mod notifications;
 /// Atomic event-batch publication with SFS-1014 fencing and co-committed state.
