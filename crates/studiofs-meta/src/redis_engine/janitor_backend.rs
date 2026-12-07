@@ -423,6 +423,8 @@ impl JanitorRemoteBackend for RedisJanitorBackend {
         settlements: &[JanitorDeletionSettlement],
         owner: &str,
     ) -> Result<HashSet<u64>, JanitorMetadataError> {
+        // Like PostgreSQL settle_object_deletions, settlement requires the held Janitor lock.
+        self.live_lease()?;
         let mut settled = HashSet::new();
         for chunk in settlements.chunks(MAX_JANITOR_ELIGIBILITY_BATCH) {
             let mut args = ArgList::default();

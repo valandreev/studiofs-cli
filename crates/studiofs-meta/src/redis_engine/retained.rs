@@ -1,11 +1,15 @@
-//! Redis retained trash authority: load seeding, the lifecycle sweep, and the
-//! bounded pruners (SFS-1047 WU2).
+//! Redis retained trash authority: load seeding and the lifecycle sweep
+//! (SFS-1047 WU2).
 //!
 //! `trash:auth` holds one record per retained receipt. Lua validates every
-//! write: a seed admits records only into an active volume and is idempotent,
-//! and each pruner runs the SFS-1016 maintenance fence before it deletes.
+//! write: a seed admits records only into an active volume and is idempotent.
 //! Expiry, settlement and orphan finalization stay local (redb), exactly as on
 //! PostgreSQL, so the sweep reads shared authority and never writes it.
+//!
+//! Receipt and trash-orphan pruning is deferred (not implemented). PostgreSQL
+//! never deletes `trash_entry_authority` or publication receipts in production,
+//! and an age-only orphan rule could drop authority a client's unsettled purge
+//! still needs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -26,41 +30,27 @@ use crate::shared_metadata::replication::retained::{
 use crate::shared_metadata::types::RemoteCallContext;
 use crate::snapshot::ServingCheckpoint;
 use crate::trash::{
-    MetaVolumeSettings, RETAINED_RECEIPT_XATTR, RetainedEntry, RetainedEntryState,
-    decode_retained_entry,
+    MetaVolumeSettings, RETAINED_RECEIPT_XATTR, RetainedEntry, decode_retained_entry,
 };
 
 use super::keyspace::VolumeKeys;
-use super::lua_library::{
-    LuaRetainedUpsert, decode_prune_receipts_reply, decode_prune_trash_orphans_reply,
-    decode_seed_trash_reply, prune_receipts_cmd, prune_trash_orphans_cmd, seed_trash_authority_cmd,
-};
-use super::settings::{execute_fcall, integrity, list_retained_authority, storage};
+use super::lua_library::{LuaRetainedUpsert, decode_seed_trash_reply, seed_trash_authority_cmd};
+use super::settings::{execute_fcall, integrity, list_retained_authority};
 use super::transport::RedisCommandTransport;
 
 const OP_SEED: &str = "seed_retained_authority";
-const OP_PRUNE_RECEIPTS: &str = "prune_retained_receipts";
-const OP_PRUNE_ORPHANS: &str = "prune_trash_orphans";
 
-/// Receipts removed per `sfs_prune_receipts` call (the script's own cap).
-pub const MAX_PRUNE_RECEIPTS: usize = 256;
-
-/// Finalized orphans removed per `sfs_prune_trash_orphans` call (`ORPHAN_FINALIZE_BATCH`).
-pub const MAX_PRUNE_TRASH_ORPHANS: usize = 1_024;
-
-/// Shortest age, in seconds, a finalized purge record must reach before it is
-/// pruned. It matches the session retention window, so a client that still
-/// holds an unsettled purge has retried or given up long before the record goes.
-pub const MIN_TRASH_ORPHAN_AGE_SECS: u64 = 86_400;
+/// Records per `sfs_seed_trash_authority` call (the script's own cap).
+pub const MAX_SEED_TRASH_RECORDS: usize = 4_096;
 
 /// Seeds the retained authority of a loaded volume (`studiofs load`).
 ///
 /// Checkpoint records are admitted as they stand. Each later batch (version
 /// above `checkpoint_version`) replays through the same transition rules that
 /// publication applies, with the expiry revision check disabled, as on
-/// PostgreSQL. The resulting records go to `sfs_seed_trash_authority` in one
-/// script. A record already present must be identical, so a rerun writes
-/// nothing.
+/// PostgreSQL. The resulting records go to `sfs_seed_trash_authority` in chunks
+/// of at most 4,096 per call. A record already present must be identical, so a
+/// rerun writes nothing.
 ///
 /// Returns the number of records newly written.
 ///
@@ -115,9 +105,30 @@ where
                 .map_err(|_| integrity(OP_SEED, "retained record cannot be encoded"))?,
         );
     }
-    let cmd = seed_trash_authority_cmd(keys.seed_trash_authority_keys(), &upserts);
-    let reply = execute_fcall(transport, &cmd, OP_SEED, ctx).await?;
-    decode_seed_trash_reply(reply)
+    send_seed_chunks(transport, keys, &upserts, ctx).await
+}
+
+/// Sends records in `FCALL`s of at most [`MAX_SEED_TRASH_RECORDS`] each. An empty
+/// authority still sends one call, so the volume state is checked. A rerun after a
+/// partial failure is safe because identical records are idempotent.
+async fn send_seed_chunks(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    upserts: &[LuaRetainedUpsert],
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<u64> {
+    let batches: Vec<&[LuaRetainedUpsert]> = if upserts.is_empty() {
+        vec![upserts]
+    } else {
+        upserts.chunks(MAX_SEED_TRASH_RECORDS).collect()
+    };
+    let mut written = 0;
+    for batch in batches {
+        let cmd = seed_trash_authority_cmd(keys.seed_trash_authority_keys(), batch);
+        let reply = execute_fcall(transport, &cmd, OP_SEED, ctx).await?;
+        written += decode_seed_trash_reply(reply)?;
+    }
+    Ok(written)
 }
 
 /// Decodes one stored retained record, failing closed without echoing its bytes.
@@ -221,86 +232,6 @@ where
     )
 }
 
-/// Prunes up to `max_receipts` (at most 256) publication receipts whose batches
-/// lie below the safe prune floor, as `sfs_prune_receipts` decides.
-///
-/// # Errors
-///
-/// - [`SharedMetadataError::Storage`] when `max_receipts` is zero or above 256.
-/// - Typed refusals (`MAINTENANCE_FENCED`, `VOLUME_NOT_ACTIVE`) and transport errors.
-pub async fn prune_retained_receipts(
-    transport: &dyn RedisCommandTransport,
-    keys: &VolumeKeys,
-    maintenance_epoch: u64,
-    capabilities: &[String],
-    max_receipts: usize,
-    ctx: &RemoteCallContext,
-) -> SharedMetadataResult<u64> {
-    if max_receipts == 0 || max_receipts > MAX_PRUNE_RECEIPTS {
-        return Err(storage(OP_PRUNE_RECEIPTS, "receipt batch out of range"));
-    }
-    let max_receipts = u32::try_from(max_receipts)
-        .map_err(|_| storage(OP_PRUNE_RECEIPTS, "receipt batch out of range"))?;
-    let cmd = prune_receipts_cmd(
-        keys.prune_receipts_keys(),
-        maintenance_epoch,
-        capabilities,
-        max_receipts,
-    );
-    let reply = execute_fcall(transport, &cmd, OP_PRUNE_RECEIPTS, ctx).await?;
-    decode_prune_receipts_reply(reply)
-}
-
-/// Lists the receipts a pruning pass may remove: finalized purges
-/// (`PurgeRequested`, user or expired), in the order given, capped at
-/// [`MAX_PRUNE_TRASH_ORPHANS`].
-#[must_use]
-pub fn finalized_orphan_candidates(entries: &[RetainedEntry]) -> Vec<Ino> {
-    entries
-        .iter()
-        .filter(|entry| matches!(entry.state, RetainedEntryState::PurgeRequested { .. }))
-        .map(|entry| entry.receipt)
-        .take(MAX_PRUNE_TRASH_ORPHANS)
-        .collect()
-}
-
-/// Deletes the given finalized orphan records from `trash:auth`.
-///
-/// The script re-checks each record: only a purge state whose
-/// `deleted_at_unix_secs` is at least `min_age_secs` old, against server time,
-/// is removed. Any other receipt stays in place.
-///
-/// # Errors
-///
-/// - [`SharedMetadataError::Storage`] when `receipts` exceeds 1,024 entries or
-///   `min_age_secs` is below [`MIN_TRASH_ORPHAN_AGE_SECS`].
-/// - Typed refusals (`MAINTENANCE_FENCED`, `VOLUME_NOT_ACTIVE`) and transport errors.
-pub async fn prune_trash_orphans(
-    transport: &dyn RedisCommandTransport,
-    keys: &VolumeKeys,
-    maintenance_epoch: u64,
-    capabilities: &[String],
-    min_age_secs: u64,
-    receipts: &[Ino],
-    ctx: &RemoteCallContext,
-) -> SharedMetadataResult<u64> {
-    if receipts.len() > MAX_PRUNE_TRASH_ORPHANS || min_age_secs < MIN_TRASH_ORPHAN_AGE_SECS {
-        return Err(storage(
-            OP_PRUNE_ORPHANS,
-            "orphan prune request out of range",
-        ));
-    }
-    let cmd = prune_trash_orphans_cmd(
-        keys.prune_trash_orphans_keys(),
-        maintenance_epoch,
-        capabilities,
-        min_age_secs,
-        receipts,
-    );
-    let reply = execute_fcall(transport, &cmd, OP_PRUNE_ORPHANS, ctx).await?;
-    decode_prune_trash_orphans_reply(reply)
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -309,11 +240,11 @@ mod tests {
 
     use super::*;
     use crate::redis_engine::keyspace::RedisKeyPrefix;
-    use crate::redis_engine::lua_library::{FN_PRUNE_RECEIPTS, FN_SEED_TRASH_AUTHORITY};
+    use crate::redis_engine::lua_library::FN_SEED_TRASH_AUTHORITY;
     use crate::redis_engine::publish::test_support::{
         ScriptedTransport, Step, array, bulk, command_args, durable,
     };
-    use crate::trash::RetainedPurgeReason;
+    use crate::trash::{RetainedEntryState, RetainedPurgeReason};
 
     const RECEIPT: Ino = 50;
 
@@ -419,73 +350,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_or_young_prune_requests_fail_before_any_command() {
-        let transport = ScriptedTransport::new(vec![]);
-        let error =
-            prune_retained_receipts(&transport, &keys(), 0, &[], MAX_PRUNE_RECEIPTS + 1, &ctx())
-                .await
-                .expect_err("oversized receipt batch refused");
-        assert!(matches!(error, SharedMetadataError::Storage { .. }));
-
-        let receipts: Vec<Ino> = (1..=MAX_PRUNE_TRASH_ORPHANS as u64 + 1).collect();
-        let error = prune_trash_orphans(
-            &transport,
-            &keys(),
-            0,
-            &[],
-            MIN_TRASH_ORPHAN_AGE_SECS,
-            &receipts,
-            &ctx(),
-        )
-        .await
-        .expect_err("oversized orphan batch refused");
-        assert!(matches!(error, SharedMetadataError::Storage { .. }));
-
-        let error = prune_trash_orphans(
-            &transport,
-            &keys(),
-            0,
-            &[],
-            MIN_TRASH_ORPHAN_AGE_SECS - 1,
-            &[RECEIPT],
-            &ctx(),
-        )
-        .await
-        .expect_err("too-young orphan prune refused");
-        assert!(matches!(error, SharedMetadataError::Storage { .. }));
-        assert_eq!(transport.remaining(), 0);
-    }
-
-    #[test]
-    fn finalized_candidates_skip_retained_and_restored_records() {
-        let entries = vec![
-            entry(RetainedEntryState::Retained, 0),
-            entry(purge_user(), 1),
-            entry(
-                RetainedEntryState::Restored {
-                    parent: 1,
-                    name: b"x".to_vec(),
-                },
-                1,
-            ),
-        ];
-        assert_eq!(finalized_orphan_candidates(&entries), vec![RECEIPT]);
+    async fn seed_chunks_records_into_calls_of_at_most_the_script_cap() {
+        let upserts: Vec<LuaRetainedUpsert> = (0..=MAX_SEED_TRASH_RECORDS as u64)
+            .map(|i| {
+                let record = RetainedEntry {
+                    receipt: 1_000 + i,
+                    ..entry(RetainedEntryState::Retained, 0)
+                };
+                LuaRetainedUpsert::from_entry(&record).expect("encodes")
+            })
+            .collect();
+        let transport = ScriptedTransport::new(vec![
+            fcall(FN_SEED_TRASH_AUTHORITY, ok_count(4_096)),
+            fcall(FN_SEED_TRASH_AUTHORITY, ok_count(1)),
+        ]);
+        let written = send_seed_chunks(&transport, &keys(), &upserts, &ctx())
+            .await
+            .expect("chunked seed succeeds");
+        assert_eq!(written, 4_097, "two calls, every record counted once");
+        assert_eq!(transport.remaining(), 0, "exactly two FCALLs");
     }
 
     #[tokio::test]
-    async fn stale_maintenance_epoch_maps_to_fenced_refusal() {
-        let refusal = array(vec![
-            bulk("err"),
-            bulk("MAINTENANCE_FENCED"),
-            bulk("policy_epoch_stale"),
-            bulk("3"),
-            bulk("4"),
-        ]);
-        let transport = ScriptedTransport::new(vec![fcall(FN_PRUNE_RECEIPTS, refusal)]);
-        let error = prune_retained_receipts(&transport, &keys(), 3, &[], 8, &ctx())
+    async fn empty_seed_still_sends_one_call() {
+        let transport = ScriptedTransport::new(vec![fcall(FN_SEED_TRASH_AUTHORITY, ok_count(0))]);
+        let written = send_seed_chunks(&transport, &keys(), &[], &ctx())
             .await
-            .expect_err("stale epoch refused");
-        assert!(matches!(error, SharedMetadataError::MaintenanceFenced(_)));
+            .expect("empty seed succeeds");
+        assert_eq!(written, 0);
         assert_eq!(transport.remaining(), 0);
     }
 

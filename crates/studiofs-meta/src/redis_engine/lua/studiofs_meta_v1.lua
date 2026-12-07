@@ -4614,14 +4614,10 @@ redis.register_function{
 -- Seed (load): writes the authority records of a loaded volume into trash:auth.
 -- A record already present must be identical (idempotent rerun); any other
 -- existing record refuses the whole call with zero writes.
--- Pruners: SFS-1016 maintenance fence first; they delete only receipts below the
--- safe floor, or finalized orphans older than the caller's age floor. Time uses
--- server TIME.
+-- Receipt and trash-orphan pruners are deferred (not implemented): PostgreSQL never
+-- deletes trash_entry_authority or publication receipts, so no Redis pruner is added.
 
 local MAX_SEED_TRASH_RECORDS = 4096
-local MAX_PRUNE_RECEIPTS = 256
-local MAX_PRUNE_ORPHANS = 1024
-local PURGE_STATES = { purge_user = true, purge_expired = true }
 
 local function seed_trash_validate(keys, args)
   need_keys(keys, 2)
@@ -4660,98 +4656,9 @@ local function seed_trash_validate(keys, args)
   end
 end
 
-local function prune_receipts_validate(keys, args)
-  need_keys(keys, 6)
-  local c = cursor(args)
-  local epoch = need_uint(take(c), 'maintenance_epoch')
-  local caller_caps = take_caps(c)
-  local max_receipts = need_uint(take(c), 'max_receipts')
-  finish(c)
-  if max_receipts < 1 or max_receipts > MAX_PRUNE_RECEIPTS then
-    bad('max_receipts')
-  end
-  local mv = meta_view(keys[1])
-  expect_type('proto', keys[2], 'hash')
-  expect_type('receipts', keys[3], 'hash')
-  expect_type('receipts:ver', keys[4], 'zset')
-  expect_type('snap:src_floor', keys[5], 'zset')
-  expect_type('snap:cuts', keys[6], 'zset')
-  maintenance_fence(mv, keys[2], epoch, caller_caps)
-  -- Receipts score on last_bv; only batches already pruned from the log go.
-  local ceiling = math.min(meta_count(mv, 'event_log_prune_floor', false),
-    prune_safe_ceiling(mv, keys[5], keys[6]))
-  local members = {}
-  if ceiling > 0 then
-    members = redis.call('ZRANGEBYSCORE', keys[4], '-inf', '(' .. num(ceiling),
-      'LIMIT', 0, max_receipts)
-  end
-  return nil, function()
-    for _, digest in ipairs(members) do
-      redis.call('HDEL', keys[3], digest)
-      redis.call('ZREM', keys[4], digest)
-    end
-    return { 'ok', #members }
-  end
-end
-
-local function prune_trash_orphans_validate(keys, args)
-  need_keys(keys, 3)
-  local c = cursor(args)
-  local epoch = need_uint(take(c), 'maintenance_epoch')
-  local caller_caps = take_caps(c)
-  local min_age = need_uint(take(c), 'min_age_secs')
-  local count = need_uint(take(c), 'receipt_count')
-  if count > MAX_PRUNE_ORPHANS then
-    bad('receipt_count')
-  end
-  local receipts = {}
-  for i = 1, count do
-    receipts[i] = need_id(take(c), 'orphan receipt')
-  end
-  finish(c)
-  local mv = meta_view(keys[1])
-  expect_type('proto', keys[2], 'hash')
-  expect_type('trash:auth', keys[3], 'hash')
-  maintenance_fence(mv, keys[2], epoch, caller_caps)
-  local cutoff = math.floor(now_ms() / 1000) - min_age
-  local doomed = {}
-  local seen = {}
-  for _, receipt in ipairs(receipts) do
-    local raw = redis.call('HGET', keys[3], receipt)
-    local meta_raw = redis.call('HGET', keys[3], 'm:' .. receipt) or ''
-    local state = string.match(meta_raw, '^([%w_]+):')
-    if raw ~= false and PURGE_STATES[state] and not seen[receipt] then
-      local entry = decode_doc(raw)
-      local deleted = entry and tonumber(entry.deleted_at_unix_secs)
-      if deleted == nil then
-        bad('corrupt retained record')
-      end
-      seen[receipt] = true
-      if deleted <= cutoff then
-        doomed[#doomed + 1] = receipt
-      end
-    end
-  end
-  return nil, function()
-    for _, receipt in ipairs(doomed) do
-      redis.call('HDEL', keys[3], receipt)
-      redis.call('HDEL', keys[3], 'm:' .. receipt)
-    end
-    return { 'ok', #doomed }
-  end
-end
-
 redis.register_function{
   function_name = 'sfs_seed_trash_authority',
   callback = guarded(seed_trash_validate),
-}
-redis.register_function{
-  function_name = 'sfs_prune_receipts',
-  callback = guarded(prune_receipts_validate),
-}
-redis.register_function{
-  function_name = 'sfs_prune_trash_orphans',
-  callback = guarded(prune_trash_orphans_validate),
 }
 
 -- SFS-1047 WU3 upload ledger and deletion claims.
@@ -5316,20 +5223,25 @@ local function snap_mark_deleting(cat, job, now)
   end
 end
 
--- sfs_snap_delete (5 KEYS: meta, snap:cat, snap:jobs, snap:jobs:q, snap:cleanup:q;
--- ARGV: snapshot_id). Enters deleting and cancels creation under a fencing bump, then
--- queues the snapshot for cleanup at the server request instant. The cut and source
--- rows stay until sfs_snap_cleanup_finalize removes them.
+-- sfs_snap_delete (6 KEYS: meta, snap:cat, snap:jobs, snap:jobs:q, snap:cleanup:q,
+-- proto; ARGV: snapshot_id, maintain_caps_count, caps...). The SFS-1016 maintenance
+-- fence runs first, as in PostgreSQL request_snapshot_delete_in_transaction; like the
+-- cleanup claim it reads the epoch in-script. Enters deleting and cancels creation
+-- under a fencing bump, then queues the snapshot for cleanup at the server request
+-- instant. The cut and source rows stay until sfs_snap_cleanup_finalize removes them.
 local function snap_delete_validate(keys, args)
-  need_keys(keys, 5)
+  need_keys(keys, 6)
   local c = cursor(args)
   local id = snap_id(take(c), 'snapshot id')
+  local caps = take_caps(c)
   finish(c)
-  meta_view(keys[1])
+  local mv = meta_view(keys[1])
   expect_type('snap:cat', keys[2], 'hash')
   expect_type('snap:jobs', keys[3], 'hash')
   expect_type('snap:jobs:q', keys[4], 'zset')
   expect_type('snap:cleanup:q', keys[5], 'zset')
+  expect_type('maintenance proto', keys[6], 'hash')
+  maintenance_fence(mv, keys[6], nil, caps)
   local cat = snap_cat_load(keys[2], id)
   if cat.lifecycle == 'deleting' or cat.lifecycle == 'deleted' then
     return { 'ok' }, nil
@@ -5469,6 +5381,10 @@ redis.register_function{
 local SNAP_MAX_LIVE_MOUNTS = 256
 local SNAP_MOUNT_PRUNE = 64
 local SNAP_CLEANUP_SCAN = 64
+-- Candidates examined per claim across pages (bounded; skipped ones are rescored).
+local SNAP_CLEANUP_MAX_SCAN = 256
+-- Minimum delay before a skipped (mounted or creating) candidate is retried.
+local SNAP_CLEANUP_RETRY_MS = 1000
 
 local function snap_mount_load(key, mid)
   local raw = redis.call('HGET', key, mid)
@@ -5491,19 +5407,23 @@ local function snap_mount_live_ids(exp_key, now)
   return ids
 end
 
--- True when a live mount lease names snapshot id. A live index member without its
--- record is corruption and refuses.
-local function snap_mounted(mounts_key, exp_key, id, now)
+-- Latest expiry (ms) of a live mount lease that names snapshot id, or nil when none
+-- does. A live index member without its record is corruption and refuses.
+local function snap_mount_until(mounts_key, exp_key, id, now)
+  local latest = nil
   for _, mid in ipairs(snap_mount_live_ids(exp_key, now)) do
     local rec = snap_mount_load(mounts_key, mid)
     if rec == nil then
       throw('SNAP_MOUNT_CORRUPT')
     end
     if rec.snapshot_id == id then
-      return true
+      local expires = need_uint(rec.expires_ms, 'mount expiry')
+      if latest == nil or expires > latest then
+        latest = expires
+      end
     end
   end
-  return false
+  return latest
 end
 
 -- A creation lease is live while the job's fenced lease has not expired.
@@ -5534,7 +5454,8 @@ end
 -- snap:mounts:exp; ARGV: owner, ttl_ms, maintain_caps_count, caps...).
 -- Replies {'ok', snapshot_id, token, expires_ms, epoch} or {'none'}. Expired Ready
 -- rows enter deleting in the same script. A candidate with a live mount or a live
--- creation lease is skipped, not dropped, so it is retried later.
+-- creation lease is skipped, not dropped: its queue score moves to the blocker's
+-- expiry (at least 1 s ahead), so the scan of later claims reaches other candidates.
 local function snap_cleanup_claim_validate(keys, args)
   need_keys(keys, 10)
   local c = cursor(args)
@@ -5566,22 +5487,43 @@ local function snap_cleanup_claim_validate(keys, args)
   end
   local converts = {}
   local drops = {}
+  local reschedule = {}
   local grant = nil
-  for _, id in ipairs(redis.call('ZRANGEBYSCORE', keys[4], '-inf', num(now), 'LIMIT', 0, SNAP_CLEANUP_SCAN)) do
-    local cat = snap_cat_load(keys[6], id)
-    local job = snap_job_load(keys[7], id)
-    local expired = cat.lifecycle == 'ready' and cat.expires_ms ~= nil
-        and need_uint(cat.expires_ms, 'snapshot expiry') <= now
-    if cat.lifecycle ~= 'deleting' and not expired then
-      drops[#drops + 1] = id
-    else
-      if expired then
-        snap_mark_deleting(cat, job, now)
-        converts[#converts + 1] = { id = id, cat = cat, job = job }
-      end
-      if not snap_mounted(keys[9], keys[10], id, now) and not snap_creation_live(job, now) then
-        grant = id
-        break
+  -- Pages by offset: nothing is written until the apply phase, so skipped members keep
+  -- their positions and the next page continues after them.
+  local offset = 0
+  while grant == nil and offset < SNAP_CLEANUP_MAX_SCAN do
+    local page = redis.call('ZRANGEBYSCORE', keys[4], '-inf', num(now), 'LIMIT', offset, SNAP_CLEANUP_SCAN)
+    if #page == 0 then
+      break
+    end
+    offset = offset + #page
+    for _, id in ipairs(page) do
+      local cat = snap_cat_load(keys[6], id)
+      local job = snap_job_load(keys[7], id)
+      local expired = cat.lifecycle == 'ready' and cat.expires_ms ~= nil
+          and need_uint(cat.expires_ms, 'snapshot expiry') <= now
+      if cat.lifecycle ~= 'deleting' and not expired then
+        drops[#drops + 1] = id
+      else
+        if expired then
+          snap_mark_deleting(cat, job, now)
+          converts[#converts + 1] = { id = id, cat = cat, job = job }
+        end
+        local mount_until = snap_mount_until(keys[9], keys[10], id, now)
+        local lease = snap_job_lease(job)
+        local creation_until = nil
+        if lease ~= nil and lease.expires > now then
+          creation_until = lease.expires
+        end
+        if mount_until == nil and creation_until == nil then
+          grant = id
+          break
+        end
+        -- Blocked: move it past now (at least SNAP_CLEANUP_RETRY_MS, or to the blocker's
+        -- expiry) so the head of the queue does not stall later claims. Apply phase only.
+        local at = math.max(now + SNAP_CLEANUP_RETRY_MS, mount_until or 0, creation_until or 0)
+        reschedule[#reschedule + 1] = { id = id, at = at }
       end
     end
   end
@@ -5593,6 +5535,9 @@ local function snap_cleanup_claim_validate(keys, args)
     end
     for _, id in ipairs(drops) do
       redis.call('ZREM', keys[4], id)
+    end
+    for _, r in ipairs(reschedule) do
+      redis.call('ZADD', keys[4], num(r.at), r.id)
     end
     if grant == nil then
       return { 'none' }
@@ -5703,7 +5648,7 @@ local function snap_cleanup_finalize_validate(keys, args)
   if cat.lifecycle ~= 'deleting' then
     throw('SNAPSHOT_STATE', cat.lifecycle)
   end
-  if snap_mounted(keys[8], keys[9], id, now) then
+  if snap_mount_until(keys[8], keys[9], id, now) ~= nil then
     throw('SNAP_MOUNTED')
   end
   local job = snap_job_load(keys[7], id)
@@ -5843,11 +5788,14 @@ local function snap_mount_renew_validate(keys, args)
   end
 end
 
--- sfs_snap_mount_release (2 KEYS: snap:mounts, snap:mounts:exp; ARGV: lease_id, owner,
--- cache_uuid, cache_sha256_hex, token). Releasing an expired lease is allowed; a
--- released or pruned one is not held.
+-- sfs_snap_mount_release (4 KEYS: snap:mounts, snap:mounts:exp, snap:cleanup:q,
+-- snap:cat; ARGV: lease_id, owner, cache_uuid, cache_sha256_hex, token). Releasing an
+-- expired lease is allowed; a released or pruned one is not held. A release of a
+-- deleting snapshot's last-blocking mount makes it claimable now: a skipped cleanup
+-- candidate was rescored past now by the claim, so this moves it back. A ready
+-- snapshot's retention score is left alone (it is not a deleting candidate).
 local function snap_mount_release_validate(keys, args)
-  need_keys(keys, 2)
+  need_keys(keys, 4)
   local c = cursor(args)
   local mid = take(c)
   need_uint(mid, 'lease id')
@@ -5858,10 +5806,17 @@ local function snap_mount_release_validate(keys, args)
   finish(c)
   expect_type('snap:mounts', keys[1], 'hash')
   expect_type('snap:mounts:exp', keys[2], 'zset')
-  snap_mount_held(keys[1], mid, owner, uuid, sha, token, now_ms(), false)
+  expect_type('snap:cleanup:q', keys[3], 'zset')
+  expect_type('snap:cat', keys[4], 'hash')
+  local now = now_ms()
+  local rec = snap_mount_held(keys[1], mid, owner, uuid, sha, token, now, false)
+  local cat = snap_cat_load(keys[4], rec.snapshot_id)
   return nil, function()
     redis.call('HDEL', keys[1], mid)
     redis.call('ZREM', keys[2], mid)
+    if cat.lifecycle == 'deleting' then
+      redis.call('ZADD', keys[3], 'XX', num(now), rec.snapshot_id)
+    end
     return { 'ok' }
   end
 end

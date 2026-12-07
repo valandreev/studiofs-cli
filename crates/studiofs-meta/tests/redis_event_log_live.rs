@@ -83,10 +83,6 @@ use studiofs_meta::redis_engine::maintenance_probe::{
 };
 use studiofs_meta::redis_engine::publish::publication_request_fingerprint;
 use studiofs_meta::redis_engine::reconcile::UnknownOutcomeResolution;
-use studiofs_meta::redis_engine::retained::{
-    MIN_TRASH_ORPHAN_AGE_SECS, finalized_orphan_candidates, prune_retained_receipts,
-    prune_trash_orphans,
-};
 use studiofs_meta::redis_engine::settings::read_active_crypto_key;
 use studiofs_meta::redis_engine::transport::{RedisCommandTransport, RedisTransportFuture};
 use studiofs_meta::redis_engine::wire_bytes::{
@@ -420,7 +416,6 @@ impl LiveVolume {
             VOLUME_ID,
             &format_info,
             settings,
-            false,
             &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
@@ -824,7 +819,6 @@ async fn crypto_key_record_persists_with_encrypted_init_and_refuses_conflicts() 
             VOLUME_ID,
             &format_info,
             &settings,
-            true,
             &identity,
             &ctx(),
         )
@@ -856,7 +850,6 @@ async fn crypto_key_record_persists_with_encrypted_init_and_refuses_conflicts() 
             VOLUME_ID,
             &format_info,
             &settings,
-            true,
             &identity,
             &ctx(),
         )
@@ -887,7 +880,6 @@ async fn crypto_key_record_persists_with_encrypted_init_and_refuses_conflicts() 
             VOLUME_ID,
             &format_info,
             &settings,
-            true,
             &other_identity,
             &ctx(),
         )
@@ -3290,7 +3282,6 @@ async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
             2,
             &dup_name_info,
             &VolumeSettings::default(),
-            false,
             &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
@@ -3495,7 +3486,6 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
             VOLUME_ID,
             &info_active,
             &VolumeSettings::default(),
-            false,
             &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
@@ -3558,7 +3548,6 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
             2,
             &info_delayed,
             &VolumeSettings::default(),
-            false,
             &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
@@ -3601,7 +3590,6 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
             2,
             &info_delayed,
             &VolumeSettings::default(),
-            false,
             &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
@@ -3667,7 +3655,6 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
-            false,
             &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
@@ -3693,7 +3680,6 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
-            false,
             &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
@@ -3739,7 +3725,6 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
-            false,
             &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
@@ -3842,7 +3827,6 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
-            false,
             &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
@@ -3877,7 +3861,6 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
-            false,
             &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
@@ -3922,7 +3905,6 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
             VOLUME_ID,
             &info,
             &VolumeSettings::default(),
-            false,
             &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
             &ctx(),
         )
@@ -6930,211 +6912,24 @@ async fn retained_authority_scenario(vol: Arc<LiveVolume>) {
         "three records plus three m: fields"
     );
 
-    // Orphan prune: a stale maintenance epoch refuses with zero writes.
-    let candidates = finalized_orphan_candidates(&listed(&adapter).await);
-    assert_eq!(
-        candidates,
-        vec![102, 103],
-        "purges are candidates, retained is not"
-    );
-    assert!(
-        prune_trash_orphans(
-            pool,
-            keys,
-            1,
-            &[],
-            MIN_TRASH_ORPHAN_AGE_SECS,
-            &candidates,
-            &ctx()
-        )
-        .await
-        .is_err(),
-        "stale maintenance epoch must refuse"
-    );
-    assert_eq!(
-        hlen(pool, &keys.trash_auth).await,
-        6,
-        "fence refusal wrote nothing"
-    );
-
-    // The capability fence applies too: a missing maintain capability refuses.
-    hset(
-        pool,
-        &keys.proto,
-        &[("requirements_json", r#"{"maintain":["janitor"]}"#)],
-    )
-    .await;
-    assert!(
-        prune_trash_orphans(
-            pool,
-            keys,
-            0,
-            &[],
-            MIN_TRASH_ORPHAN_AGE_SECS,
-            &candidates,
-            &ctx()
-        )
-        .await
-        .is_err(),
-        "missing maintain capability must refuse"
-    );
-    let janitor = vec!["janitor".to_owned()];
-
-    // Only the finalized purge past the age floor is removed; a rerun removes nothing.
-    assert_eq!(
-        prune_trash_orphans(
-            pool,
-            keys,
-            0,
-            &janitor,
-            MIN_TRASH_ORPHAN_AGE_SECS,
-            &candidates,
-            &ctx()
-        )
-        .await
-        .expect("orphan prune succeeds"),
-        1,
-        "only the old purge is past the age floor"
-    );
+    // Receipt and trash-orphan pruning is deferred: no pruner runs, so every seeded
+    // record stays (PostgreSQL never deletes trash authority).
     assert_eq!(
         listed(&adapter).await,
-        vec![retained.clone(), young_purge.clone()]
-    );
-    assert_eq!(
-        prune_trash_orphans(
-            pool,
-            keys,
-            0,
-            &janitor,
-            MIN_TRASH_ORPHAN_AGE_SECS,
-            &candidates,
-            &ctx()
-        )
-        .await
-        .expect("rerun succeeds"),
-        0,
-        "rerun removes nothing"
-    );
-    assert_eq!(
-        prune_trash_orphans(
-            pool,
-            keys,
-            0,
-            &janitor,
-            MIN_TRASH_ORPHAN_AGE_SECS,
-            &[101],
-            &ctx()
-        )
-        .await
-        .expect("retained receipt is named"),
-        0,
-        "a retained receipt is never pruned"
-    );
-    assert_eq!(listed(&adapter).await, vec![retained, young_purge]);
-}
-
-async fn retained_receipt_prune_scenario(vol: Arc<LiveVolume>) {
-    vol.create_volume(&VolumeSettings::default()).await;
-    let pool = vol.pool.as_ref();
-    let keys = &vol.keys;
-    // Published baseline at 10 and an event log floor of 5: receipts whose last
-    // batch is below 5 are eligible; receipt 7 is not.
-    hset(
-        pool,
-        &keys.meta,
-        &[
-            ("checkpoint_version", "10"),
-            ("checkpoint_publication_state", "published"),
-            ("event_log_prune_floor", "5"),
-        ],
-    )
-    .await;
-    hset(
-        pool,
-        &keys.proto,
-        &[("requirements_json", r#"{"maintain":["janitor"]}"#)],
-    )
-    .await;
-    for (digest, last_batch) in [
-        ("digest-1", 1),
-        ("digest-2", 2),
-        ("digest-3", 3),
-        ("digest-7", 7),
-    ] {
-        hset(pool, &keys.receipts, &[(digest, "1:1:1")]).await;
-        let mut zadd = redis::cmd("ZADD");
-        zadd.arg(&keys.receipts_ver).arg(last_batch).arg(digest);
-        let _: i64 = query(pool, &zadd).await;
-    }
-    let janitor = vec!["janitor".to_owned()];
-
-    assert!(
-        prune_retained_receipts(pool, keys, 0, &[], 256, &ctx())
-            .await
-            .is_err(),
-        "missing maintain capability must refuse"
-    );
-    assert!(
-        prune_retained_receipts(pool, keys, 1, &janitor, 256, &ctx())
-            .await
-            .is_err(),
-        "stale maintenance epoch must refuse"
-    );
-    assert_eq!(
-        hlen(pool, &keys.receipts).await,
-        4,
-        "refusals wrote nothing"
-    );
-
-    assert_eq!(
-        prune_retained_receipts(pool, keys, 0, &janitor, 2, &ctx())
-            .await
-            .expect("first bounded batch"),
-        2,
-        "the batch size bounds one call"
-    );
-    assert_eq!(
-        prune_retained_receipts(pool, keys, 0, &janitor, 2, &ctx())
-            .await
-            .expect("second batch"),
-        1,
-        "only receipt 3 remains below the floor"
-    );
-    assert_eq!(
-        prune_retained_receipts(pool, keys, 0, &janitor, 2, &ctx())
-            .await
-            .expect("rerun"),
-        0,
-        "rerun removes nothing"
-    );
-    assert_eq!(hlen(pool, &keys.receipts).await, 1, "receipt 7 survives");
-    assert_eq!(
-        zcard(pool, &keys.receipts_ver).await,
-        1,
-        "the index matches the hash"
+        seeded.to_vec(),
+        "authority is never pruned"
     );
 }
 
 #[tokio::test]
 #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
-async fn retained_authority_seed_and_orphan_prune_are_fenced_and_idempotent() {
-    let Some(server) = DisposableRedisServer::start(
-        "retained_authority_seed_and_orphan_prune_are_fenced_and_idempotent",
-    ) else {
-        return;
-    };
-    run_live(server.url(), retained_authority_scenario).await;
-}
-
-#[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
-async fn retained_receipt_prune_respects_floor_batch_and_fence() {
+async fn retained_authority_seed_is_idempotent_and_refuses_conflicts() {
     let Some(server) =
-        DisposableRedisServer::start("retained_receipt_prune_respects_floor_batch_and_fence")
+        DisposableRedisServer::start("retained_authority_seed_is_idempotent_and_refuses_conflicts")
     else {
         return;
     };
-    run_live(server.url(), retained_receipt_prune_scenario).await;
+    run_live(server.url(), retained_authority_scenario).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -7300,6 +7095,27 @@ async fn janitor_backend_protection_scenario(vol: Arc<LiveVolume>) {
         upload_state(pool, keys, stale).await.as_deref(),
         Some("published"),
         "a refused claim leaves the object untouched"
+    );
+
+    // Settlement needs the held Janitor lock too (PostgreSQL refuses the same way).
+    let refused_settle = blocking(|| {
+        backend.settle_object_deletions(
+            &[JanitorDeletionSettlement::Finished {
+                object_id: stale,
+                fencing_token: 1,
+                outcome: UploadedObjectDeletionOutcome::Deleted,
+            }],
+            JANITOR_OWNER,
+        )
+    });
+    assert!(
+        matches!(refused_settle, Err(JanitorMetadataError::UnsafeToDelete(_))),
+        "a settlement without the lock must be refused, got {refused_settle:?}"
+    );
+    assert_eq!(
+        upload_state(pool, keys, stale).await.as_deref(),
+        Some("published"),
+        "a refused settlement leaves the object untouched"
     );
 }
 
@@ -8327,6 +8143,123 @@ mod wu6 {
             return;
         };
         run_live(server.url(), lease_exp_scenario).await;
+    }
+
+    /// A caller without a required maintenance capability is refused by the SFS-1016
+    /// fence before the delete; nothing is written (no deleting, no cleanup queue row).
+    async fn delete_fenced_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let id = publish(&backend, &capture(&backend).await)
+            .await
+            .snapshot_id;
+        let before = SnapshotJobStore::load_catalog(&backend, &id)
+            .await
+            .expect("catalog reads");
+        hset(
+            vol.pool.as_ref(),
+            &vol.keys.proto,
+            &[("requirements_json", r#"{"maintain":["janitor"]}"#)],
+        )
+        .await;
+
+        let refused = SnapshotCleanupStore::request_delete(&backend, &id).await;
+        assert!(
+            matches!(refused, Err(SnapshotPortError::Retryable { .. })),
+            "delete is refused by the maintenance fence: {refused:?}"
+        );
+        let after = SnapshotJobStore::load_catalog(&backend, &id)
+            .await
+            .expect("catalog reads");
+        assert_eq!(after.lifecycle, before.lifecycle, "fence wrote nothing");
+        assert!(
+            zscore(&vol, &vol.keys.snap_cleanup_q, id.as_str())
+                .await
+                .is_none(),
+            "no cleanup queue row was added"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_delete_refused_by_maintenance_fence_writes_nothing() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_delete_refused_by_maintenance_fence_writes_nothing",
+        ) else {
+            return;
+        };
+        run_live(server.url(), delete_fenced_scenario).await;
+    }
+
+    /// 64 queued deletions ahead of one free deletion: the mounted head must not stall
+    /// the claim. Scores are pinned so the mounted candidates are scanned first.
+    async fn cleanup_skips_do_not_stall_queue_scenario(vol: Arc<LiveVolume>) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let mut blocked = Vec::new();
+        let mut mounts = Vec::new();
+        for i in 0..64 {
+            let id = publish(&backend, &capture(&backend).await)
+                .await
+                .snapshot_id;
+            let cache = format!("cache-{i}");
+            let mount = SnapshotMountStore::acquire(
+                &backend,
+                &id,
+                &format!("mount-{i}"),
+                &cache,
+                &cache_sha(cache.as_bytes()),
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("ready snapshot mounts");
+            mounts.push(mount);
+            blocked.push(id);
+        }
+        let target = publish(&backend, &capture(&backend).await)
+            .await
+            .snapshot_id;
+        for id in blocked.iter().chain(std::iter::once(&target)) {
+            SnapshotCleanupStore::request_delete(&backend, id)
+                .await
+                .expect("delete enters deleting");
+        }
+        for id in &blocked {
+            zset_add(&vol.pool, &vol.keys.snap_cleanup_q, 1, id.as_str()).await;
+        }
+        zset_add(&vol.pool, &vol.keys.snap_cleanup_q, 2, target.as_str()).await;
+
+        let claim = SnapshotCleanupStore::claim_next(
+            &backend,
+            &worker("cleaner-a"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim reads")
+        .expect("the 65th candidate is claimable past the mounted head");
+        assert_eq!(claim.catalog.snapshot_id, target);
+
+        // Each skipped candidate moved past now, to at least one second ahead or the
+        // blocker's expiry (60 s), so later claims do not rescan it at the head.
+        let now_ms = 1_000_000_000_000.0;
+        for id in &blocked {
+            let score = zscore(&vol, &vol.keys.snap_cleanup_q, id.as_str())
+                .await
+                .expect("blocked candidate stays queued");
+            assert!(score > now_ms, "blocked candidate was rescheduled: {score}");
+        }
+        drop(mounts);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    async fn snapshot_v2_redis_blocked_cleanup_head_does_not_stall_later_claims() {
+        let Some(server) = DisposableRedisServer::start(
+            "snapshot_v2_redis_blocked_cleanup_head_does_not_stall_later_claims",
+        ) else {
+            return;
+        };
+        run_live(server.url(), cleanup_skips_do_not_stall_queue_scenario).await;
     }
 
     async fn stale_epoch_scenario(vol: Arc<LiveVolume>) {

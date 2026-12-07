@@ -124,12 +124,6 @@ pub const FN_FINISH_UPLOADED_OBJECT_DELETION: &str = "sfs_finish_uploaded_object
 /// Seeds `trash:auth` for a loaded volume (SFS-1047 WU2, 2 keys).
 pub const FN_SEED_TRASH_AUTHORITY: &str = "sfs_seed_trash_authority";
 
-/// Prunes receipts below the safe floor (SFS-1047 WU2, 6 keys).
-pub const FN_PRUNE_RECEIPTS: &str = "sfs_prune_receipts";
-
-/// Prunes finalized trash orphans from `trash:auth` (SFS-1047 WU2, 3 keys).
-pub const FN_PRUNE_TRASH_ORPHANS: &str = "sfs_prune_trash_orphans";
-
 /// Read-only Janitor eligibility flags per object (SFS-1047 WU4).
 pub const FN_JANITOR_PROTECTION: &str = "sfs_janitor_protection";
 /// Read-only bounded page of GC candidates (SFS-1047 WU4).
@@ -169,8 +163,6 @@ const OP_ACTIVATE_VOL: &str = "activate_volume";
 const OP_ABORT_VOL_INIT: &str = "abort_volume_init";
 const OP_COMMIT_LAYOUT: &str = "commit_layout";
 const OP_SEED_TRASH: &str = "seed_retained_authority";
-const OP_PRUNE_RECEIPTS: &str = "prune_retained_receipts";
-const OP_PRUNE_TRASH_ORPHANS: &str = "prune_trash_orphans";
 
 /// Returns the SHA-256 checksum (16 hex characters) of the embedded source.
 ///
@@ -1014,46 +1006,6 @@ pub fn seed_trash_authority_cmd(keys: [&str; 2], upserts: &[LuaRetainedUpsert]) 
         encode_upsert(&mut args, upsert);
     }
     fcall(FN_SEED_TRASH_AUTHORITY, &keys, args)
-}
-
-/// Builds `FCALL sfs_prune_receipts` (6 keys), bounded by the script at 256.
-#[must_use]
-pub fn prune_receipts_cmd(
-    keys: [&str; 6],
-    maintenance_epoch: u64,
-    capabilities: &[String],
-    max_receipts: u32,
-) -> Cmd {
-    let mut args = ArgList::default();
-    push_maintenance(&mut args, maintenance_epoch, capabilities);
-    args.number(max_receipts);
-    fcall(FN_PRUNE_RECEIPTS, &keys, args)
-}
-
-/// Builds `FCALL sfs_prune_trash_orphans` (3 keys), bounded by the script at 1,024.
-#[must_use]
-pub fn prune_trash_orphans_cmd(
-    keys: [&str; 3],
-    maintenance_epoch: u64,
-    capabilities: &[String],
-    min_age_secs: u64,
-    receipts: &[Ino],
-) -> Cmd {
-    let mut args = ArgList::default();
-    push_maintenance(&mut args, maintenance_epoch, capabilities);
-    args.number(min_age_secs).number(receipts.len());
-    for receipt in receipts {
-        args.number(receipt);
-    }
-    fcall(FN_PRUNE_TRASH_ORPHANS, &keys, args)
-}
-
-/// Appends the SFS-1016 fence: policy epoch, then the maintain capability list.
-fn push_maintenance(args: &mut ArgList, maintenance_epoch: u64, capabilities: &[String]) {
-    args.number(maintenance_epoch).number(capabilities.len());
-    for capability in capabilities {
-        args.text(capability);
-    }
 }
 
 /// Builds `FCALL sfs_reserve_volume_identity` (4 `{global}` keys), recording
@@ -1993,24 +1945,6 @@ pub fn decode_seed_trash_reply(value: Value) -> Result<u64, SharedMetadataError>
     decode_count_reply(value, OP_SEED_TRASH)
 }
 
-/// Decodes `sfs_prune_receipts`: the number of receipts removed.
-///
-/// # Errors
-///
-/// Returns the mapped refusal or an integrity error.
-pub fn decode_prune_receipts_reply(value: Value) -> Result<u64, SharedMetadataError> {
-    decode_count_reply(value, OP_PRUNE_RECEIPTS)
-}
-
-/// Decodes `sfs_prune_trash_orphans`: the number of finalized orphans removed.
-///
-/// # Errors
-///
-/// Returns the mapped refusal or an integrity error.
-pub fn decode_prune_trash_orphans_reply(value: Value) -> Result<u64, SharedMetadataError> {
-    decode_count_reply(value, OP_PRUNE_TRASH_ORPHANS)
-}
-
 #[cfg(test)]
 mod tests {
     use redis::Arg;
@@ -2125,8 +2059,6 @@ mod tests {
             FN_JANITOR_LOCK_READ,
             FN_MAINTENANCE_ACTIVITY,
             FN_SEED_TRASH_AUTHORITY,
-            FN_PRUNE_RECEIPTS,
-            FN_PRUNE_TRASH_ORPHANS,
         ] {
             assert!(
                 STUDIOFS_META_V1_SOURCE.contains(&format!("function_name = '{name}'")),

@@ -185,7 +185,7 @@ pub struct VolumeKeys {
     pub client_ack: String,
     /// `receipts`, the publication idempotency receipts.
     pub receipts: String,
-    /// `receipts:ver`, the receipt pruning index.
+    /// `receipts:ver`, the receipt index by last batch (no pruner; see the protocol doc).
     pub receipts_ver: String,
     /// `trash:auth`, the trash entry authority records.
     pub trash_auth: String,
@@ -480,29 +480,6 @@ impl VolumeKeys {
     #[must_use]
     pub fn seed_trash_authority_keys(&self) -> [&str; 2] {
         [self.meta.as_str(), self.trash_auth.as_str()]
-    }
-
-    /// `KEYS` for `sfs_prune_receipts` (SFS-1047 WU2).
-    #[must_use]
-    pub fn prune_receipts_keys(&self) -> [&str; 6] {
-        [
-            self.meta.as_str(),
-            self.proto.as_str(),
-            self.receipts.as_str(),
-            self.receipts_ver.as_str(),
-            self.snap_src_floor.as_str(),
-            self.snap_cuts.as_str(),
-        ]
-    }
-
-    /// `KEYS` for `sfs_prune_trash_orphans` (SFS-1047 WU2).
-    #[must_use]
-    pub fn prune_trash_orphans_keys(&self) -> [&str; 3] {
-        [
-            self.meta.as_str(),
-            self.proto.as_str(),
-            self.trash_auth.as_str(),
-        ]
     }
 
     /// `KEYS` for `sfs_prune_event_log`.
@@ -895,15 +872,16 @@ impl VolumeKeys {
         self.snapshot_claim_keys()
     }
 
-    /// `KEYS` for `sfs_snap_delete` (5 keys: meta, catalog, jobs, jobs queue, cleanup queue).
+    /// `KEYS` for `sfs_snap_delete` (6 keys: meta, catalog, jobs, jobs queue, cleanup queue, proto).
     #[must_use]
-    pub fn snapshot_delete_keys(&self) -> [&str; 5] {
+    pub fn snapshot_delete_keys(&self) -> [&str; 6] {
         [
             self.meta.as_str(),
             self.snap_cat.as_str(),
             self.snap_jobs.as_str(),
             self.snap_jobs_q.as_str(),
             self.snap_cleanup_q.as_str(),
+            self.proto.as_str(),
         ]
     }
 
@@ -1010,10 +988,21 @@ impl VolumeKeys {
         ]
     }
 
-    /// `KEYS` for `sfs_snap_mount_release` and `sfs_snap_mount_active` (2 keys).
+    /// `KEYS` for `sfs_snap_mount_active` (2 keys).
     #[must_use]
     pub fn snapshot_mount_keys(&self) -> [&str; 2] {
         [self.snap_mounts.as_str(), self.snap_mounts_exp.as_str()]
+    }
+
+    /// `KEYS` for `sfs_snap_mount_release` (4 keys: mounts, mounts index, cleanup queue, catalog).
+    #[must_use]
+    pub fn snapshot_mount_release_keys(&self) -> [&str; 4] {
+        [
+            self.snap_mounts.as_str(),
+            self.snap_mounts_exp.as_str(),
+            self.snap_cleanup_q.as_str(),
+            self.snap_cat.as_str(),
+        ]
     }
 
     /// `KEYS` for the policy set, load, cancel and evaluator-lease scripts (2 keys).

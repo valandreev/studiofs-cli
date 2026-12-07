@@ -328,9 +328,9 @@ pub fn mount_renew_cmd(keys: [&str; 5], lease: &SnapshotMountLease, ttl_ms: u64)
     fcall(FN_MOUNT_RENEW, &keys, args)
 }
 
-/// Builds `FCALL sfs_snap_mount_release` (2 keys): lease identity and fence.
+/// Builds `FCALL sfs_snap_mount_release` (4 keys): lease identity and fence.
 #[must_use]
-pub fn mount_release_cmd(keys: [&str; 2], lease: &SnapshotMountLease) -> Cmd {
+pub fn mount_release_cmd(keys: [&str; 4], lease: &SnapshotMountLease) -> Cmd {
     let mut args = ArgList::default();
     args.number(lease.lease_id)
         .text(&lease.owner)
@@ -654,7 +654,7 @@ impl SnapshotMountStore for RedisSnapshotBackend {
         Box::pin(async move {
             let keys = self.keys().map_err(|e| port_error(OP_MOUNT_RELEASE, e))?;
             let ctx = call_context();
-            let cmd = mount_release_cmd(keys.snapshot_mount_keys(), lease);
+            let cmd = mount_release_cmd(keys.snapshot_mount_release_keys(), lease);
             match decode_ok_fields(
                 execute_fcall(self.transport(), &cmd, OP_MOUNT_RELEASE, &ctx)
                     .await
@@ -771,6 +771,14 @@ mod tests {
             lease_ttl_ms(Duration::from_secs(90_000), OP_CLEANUP_CLAIM).unwrap(),
             u64::try_from(MAX_SNAPSHOT_LEASE.as_millis()).unwrap()
         );
+    }
+
+    #[test]
+    fn delete_keys_end_with_the_maintenance_proto_for_the_fence() {
+        let keys = keys();
+        let owned = keys.snapshot_delete_keys();
+        assert_eq!(owned.len(), 6);
+        assert_eq!(owned.last(), Some(&keys.proto.as_str()));
     }
 
     #[test]

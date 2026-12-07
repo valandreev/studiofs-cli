@@ -217,6 +217,14 @@ fn evaluator_refused(operation: &'static str, code: &str) -> SnapshotPortError {
     }
 }
 
+/// An evaluate refusal that means the policy was cancelled or replaced between the
+/// load and evaluate scripts. PostgreSQL re-reads under FOR UPDATE and reports no
+/// policy, so this is `NoPolicy` (the next poll reloads), not a permanent error.
+fn vanished_policy(code: &str, poll: DateTime<Utc>) -> Option<SnapshotPolicyEvaluation> {
+    matches!(code, "SNAP_POLICY_NONE" | "SNAP_POLICY_STALE")
+        .then_some(SnapshotPolicyEvaluation::NoPolicy { next_wake_at: poll })
+}
+
 /// Checks the context names the volume this backend is bound to.
 fn check_volume(
     backend: &RedisSnapshotBackend,
@@ -489,7 +497,10 @@ impl SnapshotPolicyStore for RedisSnapshotBackend {
                         retention_secs: retention,
                     };
                     match evaluate_once(self, &keys, &ctx, &request).await? {
-                        SnapOutcome::Refused(code) => Err(evaluator_refused(OP_EVALUATE, &code)),
+                        SnapOutcome::Refused(code) => match vanished_policy(&code, poll) {
+                            Some(evaluation) => Ok(evaluation),
+                            None => Err(evaluator_refused(OP_EVALUATE, &code)),
+                        },
                         SnapOutcome::Done(EvaluateReply::Skipped) => {
                             Ok(SnapshotPolicyEvaluation::SkippedDstGap { next_wake_at })
                         }
@@ -540,6 +551,9 @@ impl SnapshotPolicyStore for RedisSnapshotBackend {
                         match evaluate_once(self, &keys, &ctx, &request).await? {
                             SnapOutcome::Refused(code) if code == "SNAPSHOT_ID_TAKEN" => continue,
                             SnapOutcome::Refused(code) => {
+                                if let Some(evaluation) = vanished_policy(&code, poll) {
+                                    return Ok(evaluation);
+                                }
                                 return Err(evaluator_refused(OP_EVALUATE, &code));
                             }
                             SnapOutcome::Done(EvaluateReply::Created) => {
@@ -692,6 +706,26 @@ mod tests {
                 "stale_policy_generation",
                 "snapshot policy generation is no longer current",
             )
+        );
+    }
+
+    #[test]
+    fn cancelled_or_replaced_policy_between_load_and_evaluate_is_no_policy() {
+        let poll = DateTime::parse_from_rfc3339("2026-12-07T10:00:00Z")
+            .expect("fixture time")
+            .with_timezone(&Utc);
+        for code in ["SNAP_POLICY_NONE", "SNAP_POLICY_STALE"] {
+            assert!(
+                matches!(
+                    vanished_policy(code, poll),
+                    Some(SnapshotPolicyEvaluation::NoPolicy { next_wake_at }) if next_wake_at == poll
+                ),
+                "{code} is NoPolicy"
+            );
+        }
+        assert!(
+            vanished_policy("FENCED_LEASE_NOT_HELD", poll).is_none(),
+            "a stale evaluator lease stays a permanent error"
         );
     }
 

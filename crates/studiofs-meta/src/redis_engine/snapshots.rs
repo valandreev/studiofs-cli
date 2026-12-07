@@ -343,11 +343,12 @@ pub fn put_proofs_cmd(
     fcall(FN_PROOFS, &keys, args)
 }
 
-/// Builds `FCALL sfs_snap_delete` (5 keys).
+/// Builds `FCALL sfs_snap_delete` (6 keys) with the maintenance capabilities.
 #[must_use]
-pub fn delete_cmd(keys: [&str; 5], snapshot_id: &str) -> Cmd {
+pub fn delete_cmd(keys: [&str; 6], snapshot_id: &str, caps: &[String]) -> Cmd {
     let mut args = ArgList::default();
     args.text(snapshot_id);
+    super::snapshot_leases::push_caps(&mut args, caps);
     fcall(FN_DELETE, &keys, args)
 }
 
@@ -817,7 +818,11 @@ pub async fn delete_snapshot(
     snapshot_id: &str,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<SnapOutcome<()>> {
-    let cmd = delete_cmd(keys.snapshot_delete_keys(), snapshot_id);
+    let cmd = delete_cmd(
+        keys.snapshot_delete_keys(),
+        snapshot_id,
+        &super::snapshot_leases::maintain_caps(),
+    );
     decode_ok_reply(
         execute_fcall(transport, &cmd, OP_DELETE, ctx).await?,
         OP_DELETE,
