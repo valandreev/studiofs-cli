@@ -184,14 +184,14 @@ impl BootstrapCheckpointDescriptor {
                 }
             }
         })?;
-        let Some(postgres) = format_info.metadata.postgres.as_ref() else {
+        let Some(volume_id) = format_info.metadata.shared_volume_id() else {
             return Err(MetaError::InvalidCheckpointDescriptor {
                 reason: CheckpointDescriptorFailure::FormatInfo,
             });
         };
         if format_info.uuid != self.volume_uuid
             || !format_info.metadata.backend.is_shared_remote()
-            || postgres.volume_id != self.volume_id
+            || volume_id != self.volume_id
         {
             return Err(MetaError::InvalidCheckpointDescriptor {
                 reason: CheckpointDescriptorFailure::FormatInfo,

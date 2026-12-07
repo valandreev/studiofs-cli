@@ -3,7 +3,7 @@
 //! Design rules enforced by this module:
 //! - Every trait is object-safe (`Send + Sync`) and returns [`SharedMetadataFuture`]
 //!   so background workers, bootstrap paths, and CLI commands can drive any
-//!   async adapter (PostgreSQL via `PgRemoteRuntime`, or a future Redis/Kvrocks
+//!   async adapter (PostgreSQL via `RemoteRuntime`, or a future Redis/Kvrocks
 //!   adapter) without extra crate dependencies.
 //! - Every remote-facing method accepts [`RemoteCallContext`] carrying a
 //!   monotonic deadline and cooperative [`tokio_util::sync::CancellationToken`].

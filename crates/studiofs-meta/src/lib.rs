@@ -61,6 +61,9 @@ pub mod shared_metadata;
 pub mod snapshot;
 /// Backend-agnostic Snapshot v2 application ports.
 pub mod snapshot_ports;
+/// One-shot sync-to-async bridge for PostgreSQL and Redis entry points (SFS-1048).
+#[cfg(any(feature = "postgres", feature = "redis"))]
+pub(crate) mod sync_bridge;
 /// Shared recoverable-trash retention policy.
 pub mod trash;
 /// Public metadata model types shared across engines and callers.
@@ -134,35 +137,49 @@ pub enum RemoteSnapshotAccessError {
 fn snapshot_postgres_binding(
     format_info: &schema::FormatInfo,
 ) -> Result<&schema::PostgresConfig, RemoteSnapshotAccessError> {
-    match format_info.metadata.backend {
-        schema::MetadataBackend::Postgres => format_info
-            .metadata
-            .postgres
-            .as_ref()
-            .ok_or(RemoteSnapshotAccessError::MissingBinding),
-        schema::MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
-        // SFS-1048 WU-B wires the Redis snapshot binding.
-        schema::MetadataBackend::RedisCompatible => Err(RemoteSnapshotAccessError::Backend(
-            MetaError::RedisSupportDisabled,
-        )),
-    }
+    format_info
+        .metadata
+        .postgres
+        .as_ref()
+        .ok_or(RemoteSnapshotAccessError::MissingBinding)
+}
+
+#[cfg(feature = "redis")]
+fn snapshot_redis_binding(
+    format_info: &schema::FormatInfo,
+) -> Result<&schema::RedisConfig, RemoteSnapshotAccessError> {
+    format_info
+        .metadata
+        .redis
+        .as_ref()
+        .ok_or(RemoteSnapshotAccessError::MissingBinding)
 }
 
 /// Reads authoritative format metadata without opening a snapshot command pool.
 pub fn read_remote_snapshot_format_info(
     format_info: &schema::FormatInfo,
 ) -> Result<(i64, Option<schema::FormatInfo>), RemoteSnapshotAccessError> {
-    #[cfg(feature = "postgres")]
-    {
-        let pg = snapshot_postgres_binding(format_info)?;
-        let shared = pg_engine::read_shared_volume_format_info(&pg.url, pg.volume_id)?;
-        Ok((pg.volume_id, shared))
-    }
-    #[cfg(not(feature = "postgres"))]
-    {
-        match format_info.metadata.backend {
-            MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled.into()),
-            MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
+    match format_info.metadata.backend {
+        MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
+        MetadataBackend::Postgres => {
+            #[cfg(feature = "postgres")]
+            {
+                let pg = snapshot_postgres_binding(format_info)?;
+                let shared = pg_engine::read_shared_volume_format_info(&pg.url, pg.volume_id)?;
+                Ok((pg.volume_id, shared))
+            }
+            #[cfg(not(feature = "postgres"))]
+            Err(MetaError::PostgresSupportDisabled.into())
+        }
+        MetadataBackend::RedisCompatible => {
+            #[cfg(feature = "redis")]
+            {
+                let redis = snapshot_redis_binding(format_info)?;
+                let shared = redis_engine::binding::read_shared_format_info(redis)?;
+                Ok((redis.volume_id, shared))
+            }
+            #[cfg(not(feature = "redis"))]
+            Err(MetaError::RedisSupportDisabled.into())
         }
     }
 }
@@ -175,17 +192,33 @@ pub fn open_remote_snapshot_backend(
     Arc<dyn shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend>,
     RemoteSnapshotAccessError,
 > {
-    #[cfg(feature = "postgres")]
-    {
-        let pg = snapshot_postgres_binding(format_info)?;
-        let backend = PgSnapshotBackend::open(&pg.url, pg.volume_id)?;
-        Ok(backend)
-    }
-    #[cfg(not(feature = "postgres"))]
-    {
-        match format_info.metadata.backend {
-            MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled.into()),
-            MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
+    match format_info.metadata.backend {
+        MetadataBackend::RedbLocal => Err(RemoteSnapshotAccessError::LocalOnly),
+        MetadataBackend::Postgres => {
+            #[cfg(feature = "postgres")]
+            {
+                let pg = snapshot_postgres_binding(format_info)?;
+                let backend = PgSnapshotBackend::open(&pg.url, pg.volume_id)?;
+                Ok(backend)
+            }
+            #[cfg(not(feature = "postgres"))]
+            Err(MetaError::PostgresSupportDisabled.into())
+        }
+        MetadataBackend::RedisCompatible => {
+            #[cfg(feature = "redis")]
+            {
+                let redis = snapshot_redis_binding(format_info)?;
+                let adapter = redis_engine::binding::connect_volume_adapter_blocking(redis)?;
+                let backend: Arc<
+                    dyn shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend,
+                > = Arc::new(redis_engine::snapshots::backend::RedisSnapshotBackend::new(
+                    adapter,
+                    redis.volume_id,
+                ));
+                Ok(backend)
+            }
+            #[cfg(not(feature = "redis"))]
+            Err(MetaError::RedisSupportDisabled.into())
         }
     }
 }
@@ -334,25 +367,55 @@ pub(crate) fn open_janitor_remote_backend(
             // The endpoint and bucket stay local so `validate_protection` still fails closed
             // while the local copy and the shared storage binding disagree.
             let (url, volume_id) = (config.url.clone(), config.volume_id);
-            if let Ok(Some(shared)) = pg_engine::read_shared_volume_format_info(&url, volume_id)
-                && shared.uuid == format_info.uuid
-                && shared.name == format_info.name
-            {
-                format_info.access_key = shared.access_key;
-                format_info.secret_key = shared.secret_key;
-                format_info.region = shared.region;
-            }
+            adopt_rotated_credentials(
+                format_info,
+                pg_engine::read_shared_volume_format_info(&url, volume_id),
+            );
             Ok(Box::new(pg_engine::PgJanitorSession::new(url, volume_id)))
         }
         #[cfg(not(feature = "postgres"))]
         schema::MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled.into()),
-        // SFS-1048 WU-B wires the Redis Janitor binding.
-        schema::MetadataBackend::RedisCompatible => Err(JanitorMetadataError::UnsafeToDelete(
-            "Redis-backed Janitor binding is not wired yet",
-        )),
+        schema::MetadataBackend::RedisCompatible => {
+            #[cfg(feature = "redis")]
+            {
+                let config = format_info.metadata.redis.clone().ok_or(
+                    JanitorMetadataError::UnsafeToDelete(
+                        "Redis metadata is required for destructive janitor work",
+                    ),
+                )?;
+                adopt_rotated_credentials(
+                    format_info,
+                    redis_engine::binding::read_shared_format_info(&config),
+                );
+                let adapter = redis_engine::binding::connect_volume_adapter_blocking(&config)
+                    .map_err(|error| JanitorMetadataError::BackendUnavailable(error.to_string()))?;
+                let backend = redis_engine::janitor_backend::RedisJanitorBackend::new(
+                    adapter,
+                    config.volume_id,
+                )?;
+                Ok(Box::new(backend))
+            }
+            #[cfg(not(feature = "redis"))]
+            Err(JanitorMetadataError::BackendUnavailable(
+                MetaError::RedisSupportDisabled.to_string(),
+            ))
+        }
         schema::MetadataBackend::RedbLocal => Err(JanitorMetadataError::UnsafeToDelete(
             "shared remote metadata is required for destructive janitor work",
         )),
+    }
+}
+
+/// Adopts rotated S3 credentials and region from a valid shared format whose
+/// identity matches the local volume. Read failures keep the local values.
+fn adopt_rotated_credentials(format_info: &mut FormatInfo, shared: MetaResult<Option<FormatInfo>>) {
+    if let Ok(Some(shared)) = shared
+        && shared.uuid == format_info.uuid
+        && shared.name == format_info.name
+    {
+        format_info.access_key = shared.access_key;
+        format_info.secret_key = shared.secret_key;
+        format_info.region = shared.region;
     }
 }
 
