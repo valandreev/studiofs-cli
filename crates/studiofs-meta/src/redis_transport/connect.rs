@@ -653,12 +653,8 @@ impl RedisSubscriber {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(RedisTransportError::Cancelled),
-                message = stream.next() => {
-                    return message.ok_or_else(|| RedisTransportError::Unavailable {
-                        endpoint: endpoint.to_string(),
-                        detail: RedactedBackendMessage::new("subscription stream closed"),
-                    });
-                }
+                // Keepalive branches come before the stream so steady or backlogged
+                // traffic cannot starve them on a half-open connection.
                 ping = async {
                     match pending_ping.as_mut() {
                         Some(ping) => ping.await,
@@ -672,6 +668,12 @@ impl RedisSubscriber {
                 _ = ticker.tick(), if pending_ping.is_none() => {
                     *pending_ping = Some(keepalive_ping(sink, endpoint, *response_timeout));
                 }
+                message = stream.next() => {
+                    return message.ok_or_else(|| RedisTransportError::Unavailable {
+                        endpoint: endpoint.to_string(),
+                        detail: RedactedBackendMessage::new("subscription stream closed"),
+                    });
+                }
             }
         }
     }
@@ -683,8 +685,10 @@ impl RedisSubscriber {
 fn keepalive_ping(sink: &PubSubSink, endpoint: &RedisEndpoint, limit: Duration) -> KeepalivePing {
     let endpoint = endpoint.clone();
     let mut sink = sink.clone();
+    // Computed now, not on first poll: the async block below is lazy.
+    let deadline = tokio::time::Instant::now() + limit;
     Box::pin(async move {
-        match tokio::time::timeout(limit, sink.ping::<String>()).await {
+        match tokio::time::timeout_at(deadline, sink.ping::<String>()).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(unavailable(
                 &endpoint,

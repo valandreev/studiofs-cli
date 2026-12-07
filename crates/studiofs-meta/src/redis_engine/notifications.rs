@@ -35,7 +35,8 @@ pub(super) fn metadata_hint_payload(version: i64) -> String {
 }
 
 /// File-lock hint payload on `ch:lock`: `{"i":<ino>,"g":<generation>}`. The
-/// generation is omitted when the script reply carries no record (a full release).
+/// generation is omitted after a full release, whose reply carries no live lease
+/// (the expired tombstone stays in `locks` until pruning).
 pub(super) fn lock_hint_payload(ino: Ino, generation: Option<u64>) -> String {
     match generation {
         Some(generation) => format!(r#"{{"i":{ino},"g":{generation}}}"#),

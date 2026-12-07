@@ -477,9 +477,6 @@ pub struct LuaPublishReply {
     pub checkpoint_total_event_bytes: i64,
     /// Checkpoint age in milliseconds, `None` when the script cannot know it.
     pub checkpoint_age_ms: Option<i64>,
-    /// `true` when the client's post-WAITAOF hint PUBLISH failed (commit still stands).
-    /// The script always replies 0; the client sets this.
-    pub notify_failed: bool,
     /// Exact RESP bytes of the stream entries published (zero for duplicates).
     pub total_wire_bytes: i64,
 }
@@ -491,8 +488,6 @@ pub enum LuaSettingsCasReply {
     Applied {
         /// Batch version of the `SetVolumeSettings` event.
         batch_version: i64,
-        /// `true` when the client's post-WAITAOF hint PUBLISH failed.
-        notify_failed: bool,
     },
     /// The stored revision differed; nothing was written.
     RevisionConflict {
@@ -510,8 +505,6 @@ pub enum LuaS3UpdateReply {
         batch_version: Option<i64>,
         /// New settings revision, when settings changed.
         settings_revision: Option<u64>,
-        /// `true` when the client's post-WAITAOF hint PUBLISH failed.
-        notify_failed: bool,
     },
     /// The stored `format_info` changed concurrently; nothing was written.
     FormatInfoConflict,
@@ -1380,7 +1373,7 @@ pub fn decode_publish_reply(value: Value) -> Result<LuaPublishReply, SharedMetad
                 total_event_payload_bytes: field_i64(&fields, 5, OP_PUBLISH)?,
                 checkpoint_total_event_bytes: field_i64(&fields, 6, OP_PUBLISH)?,
                 checkpoint_age_ms: (age >= 0).then_some(age),
-                notify_failed: field_flag(&fields, 8, OP_PUBLISH)?,
+                // Field 8 is a reserved notify slot (always 0); the client publishes hints.
                 total_wire_bytes: field_i64(&fields, 9, OP_PUBLISH)?,
             })
         }
@@ -1399,7 +1392,6 @@ pub fn decode_publish_reply(value: Value) -> Result<LuaPublishReply, SharedMetad
                 total_event_payload_bytes: field_i64(&fields, 5, OP_PUBLISH)?,
                 checkpoint_total_event_bytes: field_i64(&fields, 6, OP_PUBLISH)?,
                 checkpoint_age_ms: (age >= 0).then_some(age),
-                notify_failed: false,
                 total_wire_bytes: 0,
             })
         }
@@ -1627,7 +1619,7 @@ pub fn decode_cas_settings_reply(value: Value) -> Result<LuaSettingsCasReply, Sh
             exact(&fields, 2, OP_CAS)?;
             Ok(LuaSettingsCasReply::Applied {
                 batch_version: field_i64(&fields, 0, OP_CAS)?,
-                notify_failed: field_flag(&fields, 1, OP_CAS)?,
+                // Field 1 is a reserved notify slot (always 0).
             })
         }
         "err"
@@ -1679,7 +1671,7 @@ pub fn decode_update_s3_reply(value: Value) -> Result<LuaS3UpdateReply, SharedMe
             Ok(LuaS3UpdateReply::Applied {
                 batch_version: (batch_version > 0).then_some(batch_version),
                 settings_revision: (revision > 0).then_some(revision),
-                notify_failed: field_flag(&fields, 2, OP_S3)?,
+                // Field 2 is a reserved notify slot (always 0).
             })
         }
         "err" if fields.first().and_then(text_of).as_deref() == Some("FORMAT_INFO_CONFLICT") => {
@@ -2165,7 +2157,6 @@ mod tests {
         );
         assert_eq!(reply.batch_count, 2);
         assert_eq!(reply.checkpoint_age_ms, None);
-        assert!(reply.notify_failed);
         assert_eq!(reply.total_wire_bytes, 270);
 
         let dup = array(vec![
@@ -2184,7 +2175,6 @@ mod tests {
         assert!(reply.deduplicated);
         assert!(!reply.slot_seq_acked);
         assert_eq!(reply.checkpoint_age_ms, Some(42));
-        assert!(!reply.notify_failed);
         assert_eq!(reply.total_wire_bytes, 0);
     }
 
@@ -2406,7 +2396,6 @@ mod tests {
             LuaS3UpdateReply::Applied {
                 batch_version: None,
                 settings_revision: None,
-                notify_failed: false,
             }
         );
         assert_eq!(
