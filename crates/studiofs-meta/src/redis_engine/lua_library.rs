@@ -86,6 +86,8 @@ pub const FN_JANITOR_LOCK_VALIDATE: &str = "sfs_janitor_lock_validate";
 pub const FN_JANITOR_LOCK_READ: &str = "sfs_janitor_lock_read";
 /// Read-only maintenance-activity probe over the Janitor and expiry indexes (SFS-1045).
 pub const FN_MAINTENANCE_ACTIVITY: &str = "sfs_maintenance_activity";
+/// Atomic feature cutover: policy epoch CAS over a re-checked readiness read (SFS-1170).
+pub const FN_EXECUTE_FEATURE_CUTOVER: &str = "sfs_execute_feature_cutover";
 /// `FCALL` name of the atomic `{global}` volume identity reservation.
 pub const FN_RESERVE_VOLUME_IDENTITY: &str = "sfs_reserve_volume_identity";
 /// `FCALL` name of the atomic `{global}` volume identity release (init rollback).
@@ -1444,6 +1446,20 @@ fn mapped_refusal(
             },
         },
         "INVALID_ARGUMENT" => malformed(operation, &text(0)?),
+        "CUTOVER_EPOCH_CONFLICT" => SharedMetadataError::PolicyEpochConflict {
+            expected: uint(0)?,
+            found: uint(1)?,
+        },
+        "CUTOVER_STATE_CHANGED" => SharedMetadataError::Unavailable {
+            operation,
+            detail: RedactedBackendMessage::new(format!(
+                "volume {} changed while the cutover was evaluated; retry to re-evaluate readiness",
+                text(0)?
+            )),
+        },
+        "MAINTENANCE_IN_PROGRESS" => SharedMetadataError::ProtocolRejected(
+            crate::volume_protocol::ProtocolRejection::MaintenanceInProgress,
+        ),
         "MAINTENANCE_FENCED" => SharedMetadataError::MaintenanceFenced(match text(0)?.as_str() {
             "policy_epoch_stale" => MaintenanceFenceReason::PolicyEpochStale {
                 expected: uint(1)?,
@@ -2160,6 +2176,7 @@ mod tests {
             FN_JANITOR_LOCK_VALIDATE,
             FN_JANITOR_LOCK_READ,
             FN_MAINTENANCE_ACTIVITY,
+            FN_EXECUTE_FEATURE_CUTOVER,
             FN_SEED_TRASH_AUTHORITY,
         ] {
             assert!(

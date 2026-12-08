@@ -15,19 +15,33 @@
 #![cfg(feature = "redis")]
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
+
+use studiofs_meta::MetaError;
+use studiofs_meta::compat::ClientCapabilities;
 use studiofs_meta::engine::MetaFormat;
 use studiofs_meta::redb_engine::RedbMetaEngine;
+use studiofs_meta::redis_engine::cutover::{
+    LuaCutoverRequest, decode_execute_feature_cutover_reply, execute_feature_cutover_cmd,
+};
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::{
-    LuaStageVolumeInit, decode_stage_volume_init_reply, reserve_volume_identity_cmd,
-    stage_volume_init_cmd,
+    LuaStageVolumeInit, decode_stage_volume_init_reply, decode_validate_reply,
+    reserve_volume_identity_cmd, stage_volume_init_cmd, validate_publication_session_cmd,
 };
 use studiofs_meta::redis_engine::metadata_admin::RedisMetadataAdminBackend;
+use studiofs_meta::schema::MetadataBackend;
 use studiofs_meta::shared_metadata::admin::{
     DestroyTarget, SharedMetadataAdminBackend, VolumeDestroyStart, check_init_name,
 };
+use studiofs_meta::shared_metadata::error::{PublicationFenceReason, SharedMetadataError};
 use studiofs_meta::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
+use studiofs_meta::shared_metadata::types::PublicationFence;
 use studiofs_meta::trash::CompressionPolicy;
+use studiofs_meta::volume_protocol::{
+    CapabilityRole, CutoverBlocker, CutoverLocalState, CutoverPhase, CutoverRequest, FeatureState,
+    OfflineClientPolicy, ProtocolRejection,
+};
 use studiofs_meta::{
     CURRENT_FORMAT_VERSION, DEFAULT_BLOCK_SIZE, ENCRYPTION_KEY_LENGTH, EncryptionConfig, FormatInfo,
 };
@@ -46,7 +60,16 @@ fn check(condition: bool, message: &str) -> TestResult {
 }
 
 /// Provisions and exercises one volume under `prefix`. Errors never echo the URL.
-async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
+/// A volume seeded with its head-0 checkpoint the way `studiofs init` seeds it.
+struct SeededVolume {
+    admin: RedisMetadataAdminBackend,
+    volume_id: i64,
+    name: String,
+    volume_uuid: String,
+    checkpoint: Vec<u8>,
+}
+
+async fn seeded_volume(url: &str, prefix: &str) -> TestResult<SeededVolume> {
     let mut admin = RedisMetadataAdminBackend::connect(url, prefix)
         .await
         .map_err(|_| "cannot connect the admin backend to the test Redis server")?;
@@ -72,6 +95,23 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
     admin
         .seed_initial_metadata_state(volume_id, &checkpoint, &format_bytes)
         .await?;
+    Ok(SeededVolume {
+        admin,
+        volume_id,
+        name,
+        volume_uuid,
+        checkpoint,
+    })
+}
+
+async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
+    let SeededVolume {
+        mut admin,
+        volume_id,
+        name,
+        volume_uuid,
+        checkpoint,
+    } = seeded_volume(url, prefix).await?;
     // Head 0 with a published checkpoint is a finished seed: the atomic fence
     // must refuse it however old the stage is.
     backdate(
@@ -441,6 +481,316 @@ async fn run_reclaim_after_destroy_fence_flow(url: &str, prefix: &str) -> TestRe
     Ok(())
 }
 
+const CUTOVER_FEATURE: &str = "metadata.cutover.v1";
+
+fn cutover(phase: CutoverPhase, roles: &[CapabilityRole]) -> CutoverRequest {
+    CutoverRequest {
+        feature: CUTOVER_FEATURE.to_owned(),
+        phase,
+        roles: roles.iter().copied().collect::<BTreeSet<_>>(),
+        write_requirement: None,
+        offline_client_policy: OfflineClientPolicy::BlockUnknownWork,
+    }
+}
+
+/// Writes a live client session as `sfs_register_session` stores it.
+async fn put_session(
+    conn: &mut redis::aio::MultiplexedConnection,
+    keys: &VolumeKeys,
+    session_id: Uuid,
+    read: &[&str],
+    policy_epoch: u64,
+) -> TestResult {
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    let lease = now + 600_000;
+    let record = serde_json::json!({
+        "owner": "live-cutover-owner",
+        "build": "0.2.7",
+        "capabilities": {
+            "volume_format_min": CURRENT_FORMAT_VERSION,
+            "volume_format_max": CURRENT_FORMAT_VERSION,
+            "write_requirement_max": 1,
+            "read": read,
+            "write": ["event.codec.v1", "payload.stfs.v3", "payload.sfec.v1"],
+            "maintain": ["maintenance.payload_gc.v2"],
+        },
+        "policy_epoch": policy_epoch,
+        "fencing_token": 1,
+        "heartbeat_at_ms": now,
+        "lease_expires_at_ms": lease,
+        "active": true,
+    });
+    redis::cmd("HSET")
+        .arg(&keys.sess_data)
+        .arg(session_id.to_string())
+        .arg(record.to_string())
+        .query_async::<()>(&mut *conn)
+        .await?;
+    redis::cmd("ZADD")
+        .arg(&keys.sess_exp)
+        .arg(lease)
+        .arg(session_id.to_string())
+        .query_async::<()>(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// `meta.publication_epoch` and `proto.policy_epoch` (0 when `proto` is absent).
+async fn stored_epochs(
+    conn: &mut redis::aio::MultiplexedConnection,
+    keys: &VolumeKeys,
+) -> TestResult<(u64, u64)> {
+    let meta: Option<u64> = redis::cmd("HGET")
+        .arg(&keys.meta)
+        .arg("publication_epoch")
+        .query_async(&mut *conn)
+        .await?;
+    let proto: Option<u64> = redis::cmd("HGET")
+        .arg(&keys.proto)
+        .arg("policy_epoch")
+        .query_async(&mut *conn)
+        .await?;
+    Ok((
+        meta.ok_or("meta has no publication_epoch")?,
+        proto.unwrap_or(0),
+    ))
+}
+
+/// Expand, Migrate, Activate, Deactivate and Contract on a Redis volume
+/// (SFS-1170), with the PostgreSQL workflow's blockers, retry and fencing.
+async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
+    let SeededVolume {
+        mut admin,
+        volume_id,
+        ..
+    } = seeded_volume(url, prefix).await?;
+    let keys = VolumeKeys::new(&RedisKeyPrefix::new(prefix)?, volume_id)?;
+    let client = redis::Client::open(url).map_err(|_| "invalid test Redis URL")?;
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|_| "cannot connect to the test Redis server")?;
+    let mut actor = ClientCapabilities::for_backend(MetadataBackend::RedisCompatible);
+    actor.read.insert(CUTOVER_FEATURE);
+    let local = CutoverLocalState::default();
+    let expand = cutover(CutoverPhase::Expand, &[]);
+
+    let dry = admin
+        .inspect_feature_cutover(volume_id, &expand, &actor, &local)
+        .await?;
+    check(
+        dry.is_ready() && (dry.current_epoch, dry.next_epoch) == (0, 1),
+        "expand dry run is not ready at epoch 0 -> 1",
+    )?;
+    check(
+        stored_epochs(&mut conn, &keys).await? == (0, 0),
+        "the dry run changed the policy",
+    )?;
+
+    admin
+        .execute_feature_cutover(volume_id, Some(0), &expand, &actor, "live", &local)
+        .await?;
+    check(
+        stored_epochs(&mut conn, &keys).await? == (1, 1),
+        "expand did not advance meta and proto to epoch 1",
+    )?;
+    // A retry after an ambiguous reply reconciles instead of applying twice.
+    let retry = admin
+        .execute_feature_cutover(volume_id, None, &expand, &actor, "live", &local)
+        .await?;
+    check(
+        retry.next_epoch == 1 && stored_epochs(&mut conn, &keys).await? == (1, 1),
+        "an expand retry advanced the epoch again",
+    )?;
+    check(
+        matches!(
+            admin
+                .execute_feature_cutover(volume_id, Some(0), &expand, &actor, "live", &local)
+                .await,
+            Err(MetaError::VolumeProtocolRejected(
+                ProtocolRejection::EpochConflict {
+                    expected: 0,
+                    found: 1
+                }
+            ))
+        ),
+        "a stale expected epoch was not an epoch conflict",
+    )?;
+    admin
+        .execute_feature_cutover(
+            volume_id,
+            Some(1),
+            &cutover(CutoverPhase::Migrate, &[]),
+            &actor,
+            "live",
+            &local,
+        )
+        .await?;
+
+    // A live session without the feature blocks Activate.
+    let session = Uuid::new_v4();
+    let baseline_read = [
+        "event.codec.v1",
+        "payload.stfs.v2",
+        "payload.stfs.v3",
+        "payload.sfec.v1",
+    ];
+    put_session(&mut conn, &keys, session, &baseline_read, 2).await?;
+    // The init seed left an expired session without the feature; like the
+    // PostgreSQL test, the operator accepts fencing it on reconnect.
+    let activate = CutoverRequest {
+        offline_client_policy: OfflineClientPolicy::AcceptFence,
+        ..cutover(CutoverPhase::Activate, &[CapabilityRole::Read])
+    };
+    check(
+        admin
+            .inspect_feature_cutover(
+                volume_id,
+                &cutover(CutoverPhase::Activate, &[CapabilityRole::Read]),
+                &actor,
+                &local,
+            )
+            .await?
+            .blockers
+            .iter()
+            .any(|blocker| matches!(blocker, CutoverBlocker::ExpiredUnsupportedSession { .. })),
+        "an expired unsupported session alone did not block activation",
+    )?;
+    let blocked = admin
+        .inspect_feature_cutover(volume_id, &activate, &actor, &local)
+        .await?;
+    check(
+        blocked.blockers.iter().any(|blocker| matches!(
+            blocker,
+            CutoverBlocker::ActiveUnsupportedSession { session_id, .. } if *session_id == session
+        )),
+        "the unsupported live session is not an activation blocker",
+    )?;
+    check(
+        matches!(
+            admin
+                .execute_feature_cutover(volume_id, Some(2), &activate, &actor, "live", &local)
+                .await,
+            Err(MetaError::VolumeProtocolRejected(
+                ProtocolRejection::CutoverRefused(_)
+            ))
+        ),
+        "activation admitted an unsupported live session",
+    )?;
+
+    // A session the readiness read did not observe refuses the atomic script.
+    let head: Vec<u64> = redis::cmd("HMGET")
+        .arg(&keys.meta)
+        .arg("version")
+        .arg("checkpoint_version")
+        .query_async(&mut conn)
+        .await?;
+    let drifted = execute_feature_cutover_cmd(
+        &keys,
+        &LuaCutoverRequest {
+            expected_epoch: 2,
+            expected_head_version: head[0],
+            expected_checkpoint_version: head[1],
+            check_maintenance: true,
+            check_snapshot_jobs: true,
+            write_requirement: 1,
+            requirements_json: r#"{"maintain":[]}"#.to_owned(),
+            actor_id: "live".to_owned(),
+            live_sessions: Vec::new(),
+        },
+    )
+    .query_async::<redis::Value>(&mut conn)
+    .await?;
+    check(
+        matches!(
+            decode_execute_feature_cutover_reply(drifted),
+            Err(SharedMetadataError::Unavailable { .. })
+        ),
+        "the script committed over an unobserved live session",
+    )?;
+    check(
+        stored_epochs(&mut conn, &keys).await? == (2, 2),
+        "a refused cutover changed the epoch",
+    )?;
+
+    // Upgraded to the feature, the session no longer blocks. Activation then
+    // fences every writer still stamped with the old epoch.
+    let mut upgraded_read = baseline_read.to_vec();
+    upgraded_read.push(CUTOVER_FEATURE);
+    put_session(&mut conn, &keys, session, &upgraded_read, 2).await?;
+    let active = admin
+        .execute_feature_cutover(volume_id, Some(2), &activate, &actor, "live", &local)
+        .await?;
+    check(
+        active
+            .proposed
+            .as_ref()
+            .and_then(|p| p.requirements.features.get(CUTOVER_FEATURE))
+            == Some(&FeatureState::Required)
+            && stored_epochs(&mut conn, &keys).await? == (3, 3),
+        "activation did not require the feature at epoch 3",
+    )?;
+    let stale = validate_publication_session_cmd(
+        [&keys.meta, &keys.proto, &keys.sess_data],
+        &PublicationFence {
+            expected_format_version: CURRENT_FORMAT_VERSION,
+            write_requirement: 1,
+            policy_epoch: 2,
+            session_id: session,
+            session_owner: "live-cutover-owner".to_owned(),
+            session_fencing_token: 1,
+        },
+    )
+    .query_async::<redis::Value>(&mut conn)
+    .await?;
+    check(
+        matches!(
+            decode_validate_reply(stale),
+            Err(SharedMetadataError::PublicationFenced(
+                PublicationFenceReason::PolicyEpochStale {
+                    expected: 2,
+                    found: 3
+                }
+            ))
+        ),
+        "a writer from before activation can still publish",
+    )?;
+
+    // Roll back before Contract, then retire the feature explicitly.
+    let deactivate = cutover(CutoverPhase::Deactivate, &[]);
+    for (epoch, request) in [
+        (3, &deactivate),
+        (4, &deactivate),
+        (5, &cutover(CutoverPhase::Contract, &[])),
+    ] {
+        admin
+            .execute_feature_cutover(volume_id, Some(epoch), request, &actor, "live", &local)
+            .await?;
+    }
+    let retired = admin
+        .inspect_feature_cutover(volume_id, &deactivate, &actor, &local)
+        .await?;
+    check(
+        retired.current.requirements.features.get(CUTOVER_FEATURE) == Some(&FeatureState::Retired)
+            && !retired.is_ready(),
+        "a contracted feature can be deactivated again",
+    )?;
+    let history: usize = redis::cmd("HLEN")
+        .arg(&keys.proto_hist)
+        .query_async(&mut conn)
+        .await?;
+    check(
+        history == 6,
+        "proto:hist does not hold one record per cutover",
+    )?;
+    Box::new(admin).close().await?;
+    Ok(())
+}
+
 /// Counts the keys matching a SCAN `pattern`.
 async fn count_keys(url: &str, pattern: &str) -> TestResult<usize> {
     let client = redis::Client::open(url).map_err(|_| "invalid test Redis URL")?;
@@ -694,5 +1044,21 @@ async fn redis_reclaim_never_adopts_a_destroy_fence() {
     let cleanup = delete_prefix_keys(&url, &prefix).await;
 
     flow.expect("reclaim after destroy fence");
+    cleanup.expect("delete test keys");
+}
+
+#[tokio::test]
+#[ignore = "requires STUDIOFS_TEST_REDIS_URL pointing at a Redis-compatible server"]
+async fn redis_feature_cutover_matches_the_postgres_workflow() {
+    let Ok(url) = std::env::var(URL_ENV) else {
+        eprintln!("skipped: {URL_ENV} is not set; no Redis server was contacted");
+        return;
+    };
+    let prefix = format!("sfs:test:{}", Uuid::new_v4());
+
+    let flow = run_cutover_flow(&url, &prefix).await;
+    let cleanup = delete_prefix_keys(&url, &prefix).await;
+
+    flow.expect("Redis feature cutover");
     cleanup.expect("delete test keys");
 }

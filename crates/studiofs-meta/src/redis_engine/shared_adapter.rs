@@ -878,36 +878,37 @@ impl SharedVolumeBootstrapPort for RedisEventLogAdapter {
 
     fn inspect_cutover_dry_run<'a>(
         &'a self,
-        _volume_id: i64,
-        _request: &'a CutoverRequest,
-        _actor: &'a ClientCapabilities,
-        _local: &'a CutoverLocalState,
-        _ctx: &'a RemoteCallContext,
+        volume_id: i64,
+        request: &'a CutoverRequest,
+        actor: &'a ClientCapabilities,
+        local: &'a CutoverLocalState,
+        ctx: &'a RemoteCallContext,
     ) -> SharedMetadataFuture<'a, CutoverDryRunReport> {
-        Box::pin(async move {
-            Err(SharedMetadataError::UnsupportedCapability {
-                primitive: SharedBackendPrimitive::ServerSideMaintenanceFencing,
-                operation: "inspect_cutover_dry_run",
-            })
-        })
+        Box::pin(super::cutover::inspect_feature_cutover(
+            self, volume_id, request, actor, local, ctx,
+        ))
     }
 
     fn execute_feature_cutover<'a>(
         &'a self,
-        _volume_id: i64,
-        _expected_epoch: u64,
-        _request: &'a CutoverRequest,
-        _actor: &'a ClientCapabilities,
-        _actor_id: &'a str,
-        _local: &'a CutoverLocalState,
-        _ctx: &'a RemoteCallContext,
+        volume_id: i64,
+        expected_epoch: u64,
+        request: &'a CutoverRequest,
+        actor: &'a ClientCapabilities,
+        actor_id: &'a str,
+        local: &'a CutoverLocalState,
+        ctx: &'a RemoteCallContext,
     ) -> SharedMetadataFuture<'a, CutoverDryRunReport> {
-        Box::pin(async move {
-            Err(SharedMetadataError::UnsupportedCapability {
-                primitive: SharedBackendPrimitive::ServerSideMaintenanceFencing,
-                operation: "execute_feature_cutover",
-            })
-        })
+        Box::pin(super::cutover::execute_feature_cutover(
+            self,
+            volume_id,
+            Some(expected_epoch),
+            request,
+            actor,
+            actor_id,
+            local,
+            ctx,
+        ))
     }
 
     fn read_compatible_checkpoint<'a>(

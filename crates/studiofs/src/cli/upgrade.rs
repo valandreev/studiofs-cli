@@ -15,7 +15,6 @@ use studiofs_meta::volume_protocol::{
 
 const BACKUP_GUIDANCE: &str = "Before upgrading: stop every mount and janitor of every volume in this PostgreSQL database, back up the database (for example with pg_dump), and run `studiofs dump` with the version that last opened each volume. Schema migrations are database-wide and never move back.";
 const REDIS_UPGRADE_GAP: &str = "The shared format upgrade is not available for Redis-backed volumes yet (SFS-1048 gap). Applied schema migrations stay applied; the local metadata and cache were not changed.";
-const REDIS_CUTOVER_GAP: &str = "Feature cutover is not available for Redis-backed volumes yet (SFS-1048 gap). Nothing was changed.";
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CliCutoverPhase {
@@ -216,7 +215,6 @@ impl UpgradeArgs {
         let (format, local_state) = RedbMetaEngine::read_upgrade_and_cutover_state_readonly(path)
             .context("Cannot read local metadata. Nothing was changed")?;
         let binding = shared_binding(&format, &self.name)?;
-        ensure_cutover_supported(&format)?;
         let roles: BTreeSet<CapabilityRole> = self.roles.into_iter().map(Into::into).collect();
         let request = CutoverRequest {
             feature,
@@ -363,14 +361,6 @@ fn finish_local_upgrade(
     Ok(())
 }
 
-/// Feature cutover has no Redis implementation yet; refuse before any shared call.
-fn ensure_cutover_supported(format: &FormatInfo) -> anyhow::Result<()> {
-    if format.metadata.backend == MetadataBackend::RedisCompatible {
-        bail!(REDIS_CUTOVER_GAP);
-    }
-    Ok(())
-}
-
 /// Shared-metadata connection of a local volume, backend-neutral. `url` may carry
 /// credentials and must not be printed.
 #[derive(Clone, Copy)]
@@ -407,13 +397,8 @@ async fn dry_run_report(
     repair_schema: bool,
 ) -> anyhow::Result<String> {
     let mut admin = studiofs_meta::open_shared_metadata_admin(binding.url).await?;
-    let shared = compatibility::read_shared_facts(
-        admin.as_mut(),
-        binding.volume_id,
-        repair_schema,
-        local.format.metadata.backend,
-    )
-    .await;
+    let shared =
+        compatibility::read_shared_facts(admin.as_mut(), binding.volume_id, repair_schema).await;
     admin.abort().await;
     Ok(render_dry_run(local, &shared?))
 }
@@ -691,8 +676,8 @@ mod tests {
     }
 
     #[test]
-    fn redis_volume_binds_the_neutral_url_and_refuses_cutover_before_any_call() {
-        use super::{REDIS_CUTOVER_GAP, ensure_cutover_supported, shared_binding};
+    fn redis_volume_binds_the_neutral_url() {
+        use super::shared_binding;
         use studiofs_meta::schema::{FormatInfo, FormatInfoDataStore, shared_metadata_config};
 
         let mut format = FormatInfo::new(
@@ -714,13 +699,6 @@ mod tests {
         assert_eq!(binding.url, "redis://:SECRETPW@cache:6379/0");
         assert_eq!(binding.volume_id, 9);
         assert!(shared_binding(&format, "other-name").is_err());
-
-        let error = ensure_cutover_supported(&format).expect_err("cutover is a Redis gap");
-        assert_eq!(error.to_string(), REDIS_CUTOVER_GAP);
-        assert!(!error.to_string().contains("SECRETPW"));
-
-        format.metadata = shared_metadata_config("postgres://u:p@db:5432/x", 1);
-        ensure_cutover_supported(&format).expect("postgres cutover is not refused");
     }
 
     #[test]

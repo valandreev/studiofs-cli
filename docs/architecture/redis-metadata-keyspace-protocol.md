@@ -550,28 +550,49 @@ benchmark and verify this exact 19-key script.)*
    `ch:meta` after its `WAITAOF` confirms this batch, and reports a failed
    `PUBLISH` as `notify_failed`; the reply slot is always `false` (§5.2).
 
-### 4.3 `sfs_execute_feature_cutover` (SFS-1014 / SFS-1016)
+### 4.3 `sfs_execute_feature_cutover` (SFS-1014 / SFS-1016 / SFS-1170)
 
 **Declared `KEYS` (9):** `meta`, `proto`, `proto:hist`, `sess:data`, `sess:exp`,
-`gc:lock`, `snap:cleanup:lease_exp`, `gc:uploads:lease_exp`. (`snap:cleanup`
-is not read: the cleanup check goes through its probe index.)
+`gc:lock`, `snap:cleanup:lease_exp`, `gc:uploads:lease_exp`, `snap:jobs:q`.
+(`snap:cleanup` is not read: the cleanup check goes through its probe index.)
 
-*Implementation status (SFS-1045):* `sfs_execute_feature_cutover` is **not yet**
-in `studiofs_meta_v1`; SFS-1048 adds it. The maintenance check below is the
-`maintenance_activity` helper, which SFS-1045 provides (see §4.6 and §4.7).
+**Inputs:** `expected_policy_epoch`, `expected_head_version`,
+`expected_checkpoint_version`, `check_maintenance` (`0`/`1`),
+`check_snapshot_jobs` (`0`/`1`), the new `write_requirement` and
+`requirements_json`, `actor_id`, and the `(session_id, fencing_token)` pairs
+of every live session the readiness read observed (at most 256).
 
-**Phase 1:** Check `meta.state == "active"`, `meta.publication_epoch == expected_epoch`,
-`new_write_requirement >= old_write_requirement`. If maintenance capabilities
-change, call `maintenance_activity` inside this script and refuse with
-`MAINTENANCE_IN_PROGRESS` on any reason (`janitor_lease`,
-`snapshot_cleanup_lease`, `object_deletion_lease`; §4.7). Inspect live sessions
-via bounded `ZRANGEBYSCORE sess:exp (now_ms +inf LIMIT 0 257` (fail closed
-with retryable error if `> 256` active sessions are returned or any live
-session violates readiness).
+**Readiness (Rust).** The port reads the policy (an absent `proto` is the
+Redis baseline at epoch 0), `meta` head and checkpoint, the `chk:index`
+encodings, `sfs_maintenance_activity`, `ZCARD snap:jobs:q` and
+`sfs_list_sessions`, and runs the backend-neutral
+`evaluate_cutover_readiness`. Blockers refuse with `CutoverRefused` before
+any script runs; an unchanged policy is a no-op that keeps its epoch.
 
-**Phase 2:** If unchanged, return current epoch. Otherwise bump
-`new_epoch = expected_epoch + 1`, update `proto`, `proto:hist[new_epoch]`,
-`meta.publication_epoch`, `meta.write_requirement`. It does not publish.
+**Phase 1:** Check `meta.state == "active"` and
+`meta.publication_epoch == expected_epoch` (else `CUTOVER_EPOCH_CONFLICT`,
+mapped to `EpochConflict`), that `proto.policy_epoch` mirrors it, and that
+`meta.version` and `meta.checkpoint_version` still equal the read. Inspect
+live sessions via bounded `ZRANGEBYSCORE sess:exp (now_ms +inf LIMIT 0 257`;
+every live session must be one the read observed, with the same fencing
+token. Any drift, or more than 256 live sessions, refuses with the
+retryable `CUTOVER_STATE_CHANGED`, so a retry re-evaluates readiness; this
+replaces the PostgreSQL row locks. With `check_maintenance` (Activate,
+Contract, or changed maintain requirements) the script calls
+`maintenance_activity` and refuses with `MAINTENANCE_IN_PROGRESS` on any
+reason (`janitor_lease`, `snapshot_cleanup_lease`, `object_deletion_lease`;
+§4.7). With `check_snapshot_jobs` (Activate, Contract) a non-empty
+`snap:jobs:q` refuses the same way. The write requirement may fall: a
+Deactivate that removes a write role lowers it, as on PostgreSQL.
+
+**Phase 2:** Set `new_epoch = expected_epoch + 1`, write `proto`
+(`policy_epoch`, `write_requirement`, `requirements_json`, `updated_by`,
+`updated_at_ms`), `proto:hist[new_epoch]`, `meta.publication_epoch` and
+`meta.write_requirement`, and return `{"ok", new_epoch}`. It does not
+publish. Publication compares `meta.publication_epoch` exactly, so a writer
+admitted under the old epoch cannot publish after the commit. A retry after
+an ambiguous reply finds the change committed: without an expected epoch it
+is a no-op success, with the old one an epoch conflict.
 
 ### 4.4 `sfs_prune_event_log` (SFS-1016, SFS-1044)
 
@@ -698,7 +719,7 @@ Every port method in `crates/studiofs-meta/src/shared_metadata/ports.rs`,
 | --- | --- | --- |
 | `SharedVolumeBootstrapPort::resolve_volume`, `read_volume_protocol`, `inspect_cutover_dry_run` | Read-only commands (`HGETALL`/`HMGET` on `meta`, `format_info`, `proto`, `sess:exp`) | Read-only; verifies `meta.state == "active"` and `P:{global}:layout`. |
 | `SharedVolumeBootstrapPort::read_compatible_checkpoint` (currently `RedisEventLogAdapter::read_compatible_checkpoint`) | `sfs_pin_checkpoint`, chunk `GET`s, `sfs_unpin_checkpoint` (§4.5) | Selection, head, and prune floor observed in one script; the pinned generation cannot be reclaimed mid-download. |
-| `SharedVolumeBootstrapPort::execute_feature_cutover` | `sfs_execute_feature_cutover` (§4.3; not yet in the library, SFS-1048) | 9 fixed keys (§4.3); `state == "active"`, `expected_epoch` CAS, drained maintenance leases. |
+| `SharedVolumeBootstrapPort::execute_feature_cutover` | `sfs_execute_feature_cutover` (§4.3, SFS-1170) | 9 fixed keys (§4.3); `state == "active"`, `expected_epoch` CAS, unchanged head, checkpoint and live sessions, drained maintenance leases. |
 | `SharedEventLogPort::validate_publication_session` | `sfs_validate_publication_session` (read-only Lua) | 3 keys (`meta`, `proto`, `sess:data`); runs SFS-1014 checks #1–#5. |
 | `SharedEventLogPort::publish_event_batch` | `sfs_publish_event_batch` (§4.2) | 19 fixed keys; full SFS-1014 fence + prune-proof `client:ack` + `WAITAOF 1 0`. |
 | `SharedEventLogPort::read_head_state`, `read_event_page` | `HGETALL meta` + `HMGET events:idx` page planner + bounded `XRANGE` (§5.1) | Read-only; bounds total RESP wire size (`<= 8 MiB`) and event count (`<= 4,096`) before payload read; returns `RebootstrapRequired` if `after < event_log_prune_floor`, or `ReplayGap` on missing version above floor. |
@@ -711,7 +732,7 @@ Every port method in `crates/studiofs-meta/src/shared_metadata/ports.rs`,
 | `SharedVolumeSettingsPort::read_volume_settings`, `compare_and_set_volume_settings`, `update_shared_s3_settings` | `HGETALL settings`, `sfs_cas_volume_settings`, `sfs_update_s3_settings` | `cas`: 6 keys (`meta`, `proto`, `sess:data`, `settings`, `events`, `events:idx`), SFS-1014 fence + `expected_revision` CAS + `SetVolumeSettings` event. `s3`: checks `expected_uuid`, updates `format_info` (plus settings CAS if `trash_days` set). |
 | `SharedRetainedAuthorityPort::list_retained_authority`, `read_retained_authority_receipts` | `HGETALL trash:auth`, `HMGET trash:auth <receipts...>`, `sfs_seed_trash_authority` (load) (implemented in `redis_engine/retained.rs`, SFS-1047 WU2) | Read-only for queries. The seed requires `meta.state == "active"`, admits each record or accepts an identical one, and refuses any conflicting record with zero writes; the Rust side sends at most 4,096 records per call. The receipt and trash-orphan pruners (`sfs_prune_receipts`, `sfs_prune_trash_orphans`) are deferred (not implemented, SFS-1047 WU7): PostgreSQL never deletes these rows in production, and an age-only orphan rule can drop authority a client's unsettled purge still needs. The lifecycle sweep (`run_retained_lifecycle_once`) reads `trash:auth` and mutates local `redb` only, as on PostgreSQL; it issues no shared write. |
 | `SharedJanitorLockPort::try_acquire_janitor_lock`, `renew_janitor_lock`, `release_janitor_lock`; inherent `RedisEventLogAdapter::validate_janitor_lock` | `sfs_janitor_lock_acquire`, `sfs_janitor_lock_renew`, `sfs_janitor_lock_release`, `sfs_janitor_lock_validate` (read-only), `sfs_janitor_lock_read` (read-only, reconciliation) | 2 keys (`meta`, `gc:lock`); `state == "active"`; server `TIME`; takeover increments `fencing_token`; renew/release require `(owner, fencing_token)`. Acquire and renew return a token only after `ensure_aof_barrier` (`WAITAOF`) confirms the write. An unknown outcome is resolved by `sfs_janitor_lock_read` and never re-sent: acquire → `Some` iff the same owner holds a live lease; renew → `Some` iff live with the same token and an expiry past the caller's lease; release → `false` iff the record no longer carries the caller's owner and token. Only unknown transport outcomes (`Unavailable`, `NotDurable`, `Cancelled`) are reconciled, as for file locks; a refusal, server error, or malformed reply is returned unchanged, so an old live lease can never mask a refused renewal (§4.7.4). |
-| `maintenance_activity` probe (SFS-1045 WU4; read by SFS-1048 cutover): `RedisEventLogAdapter::maintenance_activity`, `require_no_maintenance` | `sfs_maintenance_activity` (read-only; `sfs_execute_feature_cutover` must call the same Lua helper inside its own script when maintain requirements change) | 4 keys (`meta`, `gc:lock`, `snap:cleanup:lease_exp`, `gc:uploads:lease_exp`); `state == "active"`. Returns the first live reason in order: `janitor_lease`, `snapshot_cleanup_lease`, `object_deletion_lease` (mirrors PostgreSQL `apply_locked_volume_protocol_update`). Each index is probed with one `ZRANGEBYSCORE (now +inf LIMIT 0 1`, O(log N); `snap:cleanup` and `gc:uploads` are never scanned. Any reason maps to `ProtocolRejection::MaintenanceInProgress`. |
+| `maintenance_activity` probe (SFS-1045 WU4; read by the SFS-1170 cutover): `RedisEventLogAdapter::maintenance_activity`, `require_no_maintenance` | `sfs_maintenance_activity` (read-only; `sfs_execute_feature_cutover` calls the same Lua helper inside its own script) | 4 keys (`meta`, `gc:lock`, `snap:cleanup:lease_exp`, `gc:uploads:lease_exp`); `state == "active"`. Returns the first live reason in order: `janitor_lease`, `snapshot_cleanup_lease`, `object_deletion_lease` (mirrors PostgreSQL `apply_locked_volume_protocol_update`). Each index is probed with one `ZRANGEBYSCORE (now +inf LIMIT 0 1`, O(log N); `snap:cleanup` and `gc:uploads` are never scanned. Any reason maps to `ProtocolRejection::MaintenanceInProgress`. |
 | `JanitorRemoteBackend` (`try_acquire`/`release_global_janitor_lock`, `lock_is_held`, `verify_payload_gc_schema`, `validate_protection`, `retire_abandoned_uploads`, `check_eligibility`, `claim_object_deletions`, `settle_object_deletions`, `gc_candidate_page`, `prune_object_deletion_fences`, `load`/`save_sweep_checkpoint`) | Delegates lock to `sfs_janitor_lock_*`; `verify_payload_gc_schema` validates `P:{global}:layout`; `sfs_claim_object_deletions`, `sfs_settle_object_deletions`, `sfs_prune_deletion_fences`, `ZRANGEBYSCORE gc:cand`, `HMGET snap:reach:open`/`hist`, `HGET`/`HSET gc:sweep` Keys by function (all hash-tagged): `sfs_claim_object_deletions` 10 (`meta`, `proto`, `gc:lock`, `gc:uploads`, `gc:uploads:lease_exp`, `gc:cand`, `snap:refcnt`, `snap:cuts`, `snap:reach:open`, `snap:reach:hist`); `sfs_settle_object_deletions` 5 (`meta`, `gc:uploads`, `gc:uploads:lease_exp`, `gc:cand`, `gc:fences`); `sfs_prune_deletion_fences` 8 (`meta`, `proto`, `gc:lock`, `gc:uploads`, `gc:frags`, `gc:fences`, `watermarks`, `snap:reach:hist`; a pruned object's closed history is dropped with its record); `sfs_janitor_protection` 7 and `sfs_gc_candidate_page` 2 (read-only); `sfs_retire_abandoned_uploads` 10; `sfs_save_sweep_checkpoint` 4 (`meta`, `proto`, `gc:lock`, `gc:sweep`). Claim, prune, retire (non-dry-run), and sweep-save enforce the SFS-1016 maintenance fence and the Janitor lock fence (`gc:lock`, `fenced_lease_require_live`); a dry-run retirement skips the maintenance fence, as PostgreSQL does. Settlement requires the held Janitor lock (checked client-side by `live_lease()` before the script runs, as PostgreSQL `settle_object_deletions` requires) for every settlement call; claimed `Finished` and `Released` settlements additionally need the claim's owner and fencing token, while `Deferred` carries only the object id and just reschedules its candidate; `sfs_settle_object_deletions` itself checks the claim owner and fence for `Finished`/`Released` only. Pin check: an object is pinned when `snap:refcnt` is present or when a `snap:cuts` score lies in its open interval (`snap:reach:open`) or a historical interval `[start, end)`; this is a superset of the PostgreSQL pin query, which also requires a live catalog lifecycle, because a cut stays in `snap:cuts` for as long as its snapshot is creating, ready, or deleting with a live mount (WU5/WU6 must keep that invariant). Claims are granted only for `published`, `deleted`, `delete_pending`, or untracked objects with no live lease, and an in-flight `uploading`/`uploaded`/`retry_wait` object is protected. A deferral sets `gc:cand` score to `now + 60000` ms (`ZADD XX`); `sfs_gc_candidate_page` returns at most `limit` members of `gc:cand` in `(score, member)` order after a `(score, oid)` cursor and never returns a score above `max_score_ms`. The cursor does not need its member to still exist: a binary search over the members tied at the cursor score (byte order) finds the first member after the cursor in O(log^2 N) single-member reads, and the page reads at most `limit` members; every read is bounded by the limit, so a page costs O(log² N + limit): two `ZCOUNT` calls (O(log N) each), O(log N) single-member `ZRANGE` rank lookups (O(log N) each) for the tie-range binary search, and one `ZRANGE` of at most `limit` members. Prune removes only fences below the namespace watermark whose record is terminal, at most 1,024 per script and 64 per call. |
 | `UploadedFragmentLedger` (`begin`/`confirm_fragment_upload*`, `claim`/`finish_uploaded_fragment_reconciliation`, `claim`/`finish_uploaded_object_deletion`, `report_quiescent_payload_upload_watermark`) | `sfs_frag_upload_*`, `sfs_frag_reconcile_*`, `sfs_claim_uploaded_object_deletion`, `sfs_finish_uploaded_object_deletion`, `sfs_advance_watermark` | Keys: `meta`, `proto`, `gc:lock`, `gc:uploads`, `gc:uploads:open`, `gc:frags`, `gc:reconcile_cur`, `watermarks`; begin refuses a counter below its namespace watermark (`PAYLOAD_PUBLICATION_FENCED`); SFS-1016 fence on deletion claims; `delete_pending` never revived. |
 | `SnapshotJobStore`, `SnapshotCleanupStore`, `SnapshotMountStore`, `SnapshotPolicyStore` | `sfs_snap_capture_cut`, `sfs_put_snapshot_proofs`, `sfs_snap_job_*`, `sfs_snap_cleanup_*`, `sfs_snap_mount_*`, `sfs_snap_policy_*` | `sfs_snap_capture_cut` atomically reads `meta.version` and writes `snap:cat`, `snap:cuts`, `snap:src`, `snap:src_floor` in one script. `sfs_put_snapshot_proofs` checks `meta.state == "active"` + `snap:cat` + live `snap:jobs` lease. Cleanup claim, renew, release and finalize (`sfs_snap_cleanup_claim` 10 keys, `_renew` 4, `_release` 2, `_finalize` 16 including `snap:proofs:<id>`) enforce the SFS-1016 fence, with the epoch recorded at claim, and refuse with `SNAP_MOUNTED` or `SNAP_CREATING` while a live mount or creation lease exists. Mounts: `sfs_snap_mount_acquire` 4 keys (`ready` only, else `SNAP_NOT_READY`), `_renew` 5, `_release` 2, `_active` 2 (read-only). Policies: `sfs_snap_policy_set`, `_load` and `_cancel` take 2 keys (generation CAS, `SNAP_POLICY_STALE`); `_claim`, `_renew` and `_release` take 2 keys (evaluator lease, `SNAP_LEASE_BUSY`); `sfs_snap_policy_evaluate` takes 11 keys and refuses (`FENCED_LEASE_NOT_HELD`, `SNAP_POLICY_STALE`) before any write. Port mapping: `SNAP_NOT_HELD` and `FENCED_LEASE_NOT_HELD` map to `stale_lease` (`stale_evaluator_lease` for the evaluator); `SNAP_POLICY_STALE` maps to `stale_policy_generation`; `SNAP_LEASE_BUSY` maps to `stale_evaluator_lease`; `SNAP_MOUNTED`, `SNAP_CREATING`, `SNAP_MOUNT_LIMIT` and `MAINTENANCE_FENCED` are retryable. |
@@ -746,7 +767,7 @@ The one ephemeral lease is the prefix install lock (row 11).
 | 9. Global Janitor lease | `gc:lock` (HASH: `owner`, `fencing_token`, `expires_at_ms`) | Single-flight per volume | Absent → 1; expired → +1 (busy at 2^53 − 1); same live owner extends and keeps the token; renew and release need a live `(owner, token)` | **Durable**, no `EXPIRE`. Release leaves an expired tombstone with its token. TTL ≤ 24 h, caller-supplied | Implemented: SFS-1045 WU2 (`SharedJanitorLockPort`) |
 | 10. Event-log prune | None | **No lease.** One atomic script, `sfs_prune_event_log` | Maintenance-epoch fence: `meta.publication_epoch` must equal the caller's epoch and the capability must cover `maintain`. No token | `meta.event_log_prune_floor` is written in the same script. No lease state | Implemented (SFS-1016, SFS-1044). Not a WU4 probe input |
 | 11. Volume init and load serialization | Identity reservation: `vol:names`, `vol:uuids`, `vols`, `vol:init_owner`. Init token in `settings` and `format_info`. Prefix install lock: `layout:lock` | Identity: unique by name, UUID, and ID. Install lock: one installer per prefix | Init token: activate and release require the matching token. Install lock: compare-and-delete on a UUID value (no counter) | Identity reservation: **durable**, no expiry. Install lock: **ephemeral**, `SET NX PX 60000` (key expiry). This conflicts with §1.2; see the note below | Identity: SFS-1043, implemented. Install lock: pre-existing in `redis_engine/bootstrap.rs` |
-| 12. Cutover mutual exclusion | `meta` (`publication_epoch`), `proto`, `proto:hist`, plus the probe keys (§4.3) | **No lease.** Epoch CAS plus the `maintenance_activity` check in one script | `publication_epoch` CAS on `expected_epoch` | **Durable** hash fields | Probe implemented (WU4). `sfs_execute_feature_cutover`: SFS-1048 |
+| 12. Cutover mutual exclusion | `meta` (`publication_epoch`), `proto`, `proto:hist`, plus the probe keys (§4.3) | **No lease.** Epoch CAS plus the `maintenance_activity` check in one script | `publication_epoch` CAS on `expected_epoch` | **Durable** hash fields | Probe implemented (WU4). `sfs_execute_feature_cutover`: SFS-1170 |
 
 *Note on row 11.* The install lock is a key-expiry lease with no fencing token.
 §1.2 forbids key expiry as a correctness or fencing mechanism. The lock is held
@@ -860,7 +881,7 @@ changed by this section.
    Janitor read and validate, and `sfs_maintenance_activity`, are sent as `FCALL`,
    not `FCALL_RO`. They are read-only by construction, not by Redis enforcement.
 2. **Cutover uses `maintenance_activity` atomically.** `sfs_execute_feature_cutover`
-   (SFS-1048) calls the `maintenance_activity` helper inside its own script
+   (SFS-1170) calls the `maintenance_activity` helper inside its own script
    whenever maintain requirements change. The check and the `proto` /
    `meta.publication_epoch` write are one atomic script. It refuses with
    `MAINTENANCE_IN_PROGRESS` for any reason. The probe checks `gc:lock` and the two
