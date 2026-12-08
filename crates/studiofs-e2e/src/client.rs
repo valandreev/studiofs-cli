@@ -16,7 +16,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::infra::ServicePort;
+use crate::infra::{MetaBackend, ServicePort, VALKEY_FIXTURE_USER, VALKEY_SERVICE_NAME};
 use crate::process_diagnostics::capture_process_diagnostics_best_effort;
 use crate::process_job::ChildJob;
 #[cfg(target_os = "macos")]
@@ -143,14 +143,48 @@ impl ClientControllerConfig {
         scenario_name: &str,
         ports: &[ServicePort],
     ) -> Result<Self, ClientControllerError> {
-        Self::from_compose_services_inner(
+        Self::from_compose_services_for_backend(
+            studiofs_bin,
+            sandbox,
+            run_id,
+            seed,
+            scenario_name,
+            MetaBackend::Postgres,
+            ports,
+        )
+    }
+
+    /// Build a controller configuration for one metadata backend of a Compose run.
+    pub fn from_compose_services_for_backend(
+        studiofs_bin: PathBuf,
+        sandbox: PathBuf,
+        run_id: &str,
+        seed: u64,
+        scenario_name: &str,
+        meta_backend: MetaBackend,
+        ports: &[ServicePort],
+    ) -> Result<Self, ClientControllerError> {
+        let mut config = Self::from_compose_services_inner(
             studiofs_bin,
             sandbox,
             run_id,
             seed,
             Some(scenario_name),
             ports,
-        )
+        )?;
+        if meta_backend == MetaBackend::Valkey {
+            let valkey = service_port(ports, VALKEY_SERVICE_NAME)?;
+            config.meta_dsn = format!(
+                "redis://{VALKEY_FIXTURE_USER}:{VALKEY_FIXTURE_USER}@{}:{}/0",
+                valkey.host, valkey.host_port
+            );
+        }
+        Ok(config)
+    }
+
+    /// The shared metadata server this configuration mounts against.
+    pub fn meta_backend(&self) -> MetaBackend {
+        MetaBackend::from_dsn(&self.meta_dsn)
     }
 
     /// Build a controller configuration from repository `.env` / process environment.
@@ -160,6 +194,31 @@ impl ClientControllerConfig {
         run_id: &str,
         seed: u64,
         scenario_name: &str,
+    ) -> Result<Self, ClientControllerError> {
+        let meta_backend = if scenario_name == crate::scenario::REDIS_MULTI_CLIENT_SMOKE {
+            MetaBackend::Valkey
+        } else {
+            MetaBackend::Postgres
+        };
+        Self::from_external_env_for_backend(
+            studiofs_bin,
+            sandbox,
+            run_id,
+            seed,
+            scenario_name,
+            meta_backend,
+        )
+    }
+
+    /// Build a controller configuration for one metadata backend from `.env` /
+    /// process environment: `STUDIOFS_TEST_PG_DSN` or `STUDIOFS_TEST_REDIS_URL`.
+    pub fn from_external_env_for_backend(
+        studiofs_bin: PathBuf,
+        sandbox: PathBuf,
+        run_id: &str,
+        seed: u64,
+        scenario_name: &str,
+        meta_backend: MetaBackend,
     ) -> Result<Self, ClientControllerError> {
         let env_file = load_dotenv_values()?;
         let mount_points = configured_mount_points(
@@ -173,11 +232,17 @@ impl ClientControllerConfig {
             &format!("{sanitized_run_id}-{seed}-{scenario}"),
             S3_BUCKET_NAME_MAX_CHARS,
         );
-        let meta_dsn = if scenario_name == crate::scenario::REDIS_MULTI_CLIENT_SMOKE {
-            required_external_env(&env_file, "STUDIOFS_TEST_REDIS_URL")?
-        } else {
-            required_external_env(&env_file, "STUDIOFS_TEST_PG_DSN")?
+        let (meta_env_var, meta_dsn) = match meta_backend {
+            MetaBackend::Valkey => (
+                "STUDIOFS_TEST_REDIS_URL",
+                required_external_env(&env_file, "STUDIOFS_TEST_REDIS_URL")?,
+            ),
+            MetaBackend::Postgres => (
+                "STUDIOFS_TEST_PG_DSN",
+                required_external_env(&env_file, "STUDIOFS_TEST_PG_DSN")?,
+            ),
         };
+        validate_external_meta_dsn(meta_env_var, meta_backend, &meta_dsn)?;
         Ok(Self {
             studiofs_bin,
             sandbox,
@@ -824,6 +889,14 @@ pub enum ClientControllerError {
         /// Environment variable key.
         String,
     ),
+    /// External metadata DSN scheme disagrees with the requested metadata backend.
+    #[error("external E2E env var {env_var} does not match selected metadata backend {expected}")]
+    ExternalMetaDsnBackendMismatch {
+        /// Environment variable key checked for the metadata DSN.
+        env_var: &'static str,
+        /// Metadata backend requested for the run.
+        expected: MetaBackend,
+    },
     /// Spawned command failed with non-zero status.
     #[error(
         "client command {action} for {client} failed with exit status {status}: stderr: {stderr}; stdout: {stdout}"
@@ -1997,6 +2070,34 @@ fn required_external_env(
 ) -> Result<String, ClientControllerError> {
     optional_external_env(values, key)
         .ok_or_else(|| ClientControllerError::MissingExternalEnvVar(key.to_string()))
+}
+
+fn validate_external_meta_dsn(
+    env_var: &'static str,
+    meta_backend: MetaBackend,
+    dsn: &str,
+) -> Result<(), ClientControllerError> {
+    let scheme = dsn.split_once("://").map(|(scheme, _)| scheme);
+    let matches = match meta_backend {
+        MetaBackend::Valkey => scheme.is_some_and(|scheme| {
+            scheme.eq_ignore_ascii_case("redis") || scheme.eq_ignore_ascii_case("rediss")
+        }),
+        MetaBackend::Postgres => match scheme {
+            Some(scheme) => {
+                scheme.eq_ignore_ascii_case("postgres") || scheme.eq_ignore_ascii_case("postgresql")
+            }
+            // Libpq key=value connection strings have no URL scheme.
+            None => !dsn.trim().is_empty(),
+        },
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(ClientControllerError::ExternalMetaDsnBackendMismatch {
+            env_var,
+            expected: meta_backend,
+        })
+    }
 }
 
 /// Returns the base artifact directory for a client.
@@ -4035,5 +4136,88 @@ macfuse on /Volumes/studiofs/client-a/projectfs (macfuse, local)\n";
         )
         .expect_err("active mount with failing unmount attempts must still fail");
         assert!(err.to_string().contains("failed to lazily unmount"));
+    }
+
+    #[test]
+    fn external_meta_dsn_must_match_selected_backend_without_leaking_credentials() {
+        assert!(
+            validate_external_meta_dsn(
+                "STUDIOFS_TEST_REDIS_URL",
+                MetaBackend::Valkey,
+                "redis://user:secret@127.0.0.1:6379/0",
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_external_meta_dsn(
+                "STUDIOFS_TEST_REDIS_URL",
+                MetaBackend::Valkey,
+                "REDISS://user:secret@127.0.0.1:6379/0",
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_external_meta_dsn(
+                "STUDIOFS_TEST_PG_DSN",
+                MetaBackend::Postgres,
+                "postgres://user:secret@127.0.0.1:5432/studiofs",
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_external_meta_dsn(
+                "STUDIOFS_TEST_PG_DSN",
+                MetaBackend::Postgres,
+                "postgresql://user:secret@127.0.0.1:5432/studiofs",
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_external_meta_dsn(
+                "STUDIOFS_TEST_PG_DSN",
+                MetaBackend::Postgres,
+                "host=127.0.0.1 dbname=studiofs",
+            )
+            .is_ok()
+        );
+
+        let valkey_err = validate_external_meta_dsn(
+            "STUDIOFS_TEST_REDIS_URL",
+            MetaBackend::Valkey,
+            "postgres://user:supersecret@127.0.0.1:5432/studiofs",
+        )
+        .expect_err("postgres DSN must not satisfy valkey backend");
+        assert!(matches!(
+            valkey_err,
+            ClientControllerError::ExternalMetaDsnBackendMismatch {
+                env_var: "STUDIOFS_TEST_REDIS_URL",
+                expected: MetaBackend::Valkey,
+            }
+        ));
+        assert!(!valkey_err.to_string().contains("supersecret"));
+
+        let pg_err = validate_external_meta_dsn(
+            "STUDIOFS_TEST_PG_DSN",
+            MetaBackend::Postgres,
+            "redis://user:supersecret@127.0.0.1:6379/0",
+        )
+        .expect_err("redis DSN must not satisfy postgres backend");
+        assert!(matches!(
+            pg_err,
+            ClientControllerError::ExternalMetaDsnBackendMismatch {
+                env_var: "STUDIOFS_TEST_PG_DSN",
+                expected: MetaBackend::Postgres,
+            }
+        ));
+        assert!(!pg_err.to_string().contains("supersecret"));
+
+        assert!(
+            validate_external_meta_dsn(
+                "STUDIOFS_TEST_PG_DSN",
+                MetaBackend::Postgres,
+                "http://127.0.0.1:5432",
+            )
+            .is_err()
+        );
     }
 }

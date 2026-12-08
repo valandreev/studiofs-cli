@@ -3670,8 +3670,10 @@ end
 -- watermarks). ARGS: object_count, then per object: oid, ns, counter,
 -- fragment_count, then per fragment: idx, len, sha256_hex, object_key.
 -- Registers new uploads as uploading and their fragment proofs. Re-begin of an
--- identical fragment is a no-op. A new upload below its namespace watermark, or
--- any object in delete_pending/deleted, is refused as a fenced payload object.
+-- identical fragment is a no-op, and so is an exact replay of every fragment of
+-- an uploaded or published object (crash replay, SFS-1050). A new upload below
+-- its namespace watermark, or any object in delete_pending/deleted, is refused
+-- as a fenced payload object.
 local function frag_upload_begin_validate(keys, args)
   need_keys(keys, 5)
   local K = { meta = keys[1], gcu = keys[2], frags = keys[3], open = keys[4], wm = keys[5] }
@@ -3739,8 +3741,10 @@ local function frag_upload_begin_validate(keys, args)
   local opened = {}
   local new_frags = 0
   for _, o in ipairs(objects) do
+    local doc = upload_doc_get(S, o.oid)
+    local replay = doc ~= nil and (doc.state == 'uploaded' or doc.state == 'published')
     local wm_raw = redis.call('HGET', K.wm, num(o.ns))
-    if wm_raw ~= false then
+    if wm_raw ~= false and not replay then
       local watermark = uint(wm_raw)
       if watermark == nil then
         bad('malformed watermark')
@@ -3749,7 +3753,6 @@ local function frag_upload_begin_validate(keys, args)
         throw('PAYLOAD_PUBLICATION_FENCED', o.oid)
       end
     end
-    local doc = upload_doc_get(S, o.oid)
     if doc == nil then
       doc = { state = 'uploading', fragments = '0', pending = '0',
         reconcile_owner = '', lease_expires_at_ms = '0', reconcile_fence = '0',
@@ -3757,10 +3760,28 @@ local function frag_upload_begin_validate(keys, args)
       opened[#opened + 1] = o.oid
     elseif doc.state == 'delete_pending' or doc.state == 'deleted' then
       throw('PAYLOAD_PUBLICATION_FENCED', o.oid)
+    elseif replay then
+      -- A client killed after its PUT was confirmed replays the dirty payload
+      -- and begins the same fragments again (SFS-1050). An exact replay of
+      -- every recorded fragment writes nothing, so it can neither reopen the
+      -- object nor bypass the watermark; any new or different fragment still
+      -- conflicts.
+      if #o.frags ~= upload_num(doc, 'fragments') then
+        throw('UPLOAD_STATE_CONFLICT', o.oid, doc.state)
+      end
+      for _, f in ipairs(o.frags) do
+        local existing = frag_get(S, o.oid, f.idx)
+        if existing == nil then
+          throw('UPLOAD_STATE_CONFLICT', o.oid, doc.state)
+        end
+        if existing.key ~= f.key or existing.len ~= f.len or existing.sha ~= f.sha then
+          throw('FRAGMENT_PROOF_MISMATCH', o.oid, num(f.idx))
+        end
+      end
     elseif doc.state ~= 'uploading' and doc.state ~= 'retry_wait' then
       throw('UPLOAD_STATE_CONFLICT', o.oid, doc.state)
     end
-    for _, f in ipairs(o.frags) do
+    for _, f in ipairs(replay and {} or o.frags) do
       local existing = frag_get(S, o.oid, f.idx)
       if existing ~= nil then
         if existing.key ~= f.key or existing.len ~= f.len or existing.sha ~= f.sha then
@@ -3773,7 +3794,9 @@ local function frag_upload_begin_validate(keys, args)
         new_frags = new_frags + 1
       end
     end
-    upload_doc_put(S, o.oid, doc)
+    if not replay then
+      upload_doc_put(S, o.oid, doc)
+    end
   end
 
   return nil, function()

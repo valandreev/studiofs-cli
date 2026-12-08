@@ -2116,6 +2116,40 @@ async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
         "confirm completes the object"
     );
 
+    // SFS-1050: a client killed after the PUT was confirmed replays its dirty
+    // payload on restart and begins the same fragment again. PostgreSQL keeps
+    // the object row (`ON CONFLICT DO NOTHING`); Redis must accept the
+    // identical replay as a no-op instead of refusing it forever.
+    blocking(|| ledger.begin_fragment_upload(&entry))
+        .expect("an identical begin replay of an uploaded object is accepted");
+    blocking(|| ledger.begin_fragment_uploads(std::slice::from_ref(&entry)))
+        .expect("an identical batch begin replay of an uploaded object is accepted");
+    assert_eq!(
+        upload_state(pool, keys, confirmed).await.as_deref(),
+        Some("uploaded"),
+        "a begin replay leaves the uploaded object uploaded"
+    );
+    blocking(|| ledger.confirm_fragment_uploaded(&entry))
+        .expect("a confirm replay of an uploaded object is a no-op");
+    let changed = UploadedFragmentLedgerEntry {
+        expected_sha256: [8; 32],
+        ..entry.clone()
+    };
+    assert!(
+        blocking(|| ledger.begin_fragment_upload(&changed)).is_err(),
+        "a begin with a different proof for an uploaded object is refused"
+    );
+    assert!(
+        blocking(|| ledger.begin_fragment_uploads(&[entry.clone(), upload_entry(confirmed, 1)]))
+            .is_err(),
+        "a begin that adds a fragment to an uploaded object is refused"
+    );
+    assert_eq!(
+        upload_state(pool, keys, confirmed).await.as_deref(),
+        Some("uploaded"),
+        "refused begins leave the uploaded object unchanged"
+    );
+
     // Reconcile: an uploading object is claimed once, under a live lease.
     let pending = object_id(9, 2);
     let pending_entry = upload_entry(pending, 0);
@@ -2372,6 +2406,20 @@ async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
     );
     blocking(|| ledger.begin_fragment_upload(&upload_entry(object_id(9, 150), 0)))
         .expect("an upload at or above the watermark begins");
+    // SFS-1050: an exact replay of an uploaded object below the watermark
+    // writes nothing, so the fence does not refuse it.
+    assert_eq!(
+        upload_state(pool, keys, confirmed).await.as_deref(),
+        Some("uploaded"),
+        "the confirmed object is still uploaded below the watermark"
+    );
+    blocking(|| ledger.begin_fragment_upload(&entry))
+        .expect("an exact replay below the watermark is a no-op");
+    assert_eq!(
+        upload_state(pool, keys, confirmed).await.as_deref(),
+        Some("uploaded"),
+        "the replay below the watermark leaves the object uploaded"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -11,6 +11,9 @@ use super::workloads::forward_compat_matrix::{
 use super::workloads::janitor_cli::{JanitorLiveBenchmark, JanitorPostgresRestart};
 use super::workloads::macos_mmap_exec::MacosMmapExec;
 use super::workloads::macos_recoverable_trash::{MACOS_RECOVERABLE_TRASH, MacosRecoverableTrash};
+use super::workloads::metadata_chaos::{
+    MOUNTED_METADATA_CHAOS_MULTI_CLIENT, MountedMetadataChaosMultiClient,
+};
 use super::workloads::published_volume_capture::PublishedVolumeFixtureCapture;
 use super::workloads::redis_smoke::{REDIS_MULTI_CLIENT_SMOKE, RedisMultiClientSmoke};
 use super::workloads::scratch_auto_promote::{SCRATCH_AUTO_PROMOTE, ScratchAutoPromote};
@@ -92,6 +95,7 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
             MountedForwardCompatMatrix.definition(),
             // Appended so the numbered scenario range stays stable.
             RedisMultiClientSmoke.definition(),
+            MountedMetadataChaosMultiClient.definition(),
         ]
     })
 }
@@ -109,6 +113,26 @@ const RELEASE_GATE_EXCLUDED: [&str; 4] = [
     MOUNTED_FORWARD_COMPAT_MATRIX,
     REDIS_MULTI_CLIENT_SMOKE,
 ];
+
+/// Selector that expands to every registered scenario that runs on all
+/// metadata backends (the shared PostgreSQL/Valkey matrix, SFS-1050).
+pub const BACKEND_MATRIX_SELECTOR: &str = "backend-matrix";
+
+/// Returns the registered scenarios that declare support for every metadata
+/// backend, in registry order.
+pub fn backend_matrix_scenarios() -> Vec<&'static str> {
+    available_scenarios()
+        .iter()
+        .map(|scenario| scenario.name)
+        .filter(|name| {
+            resolve_scenario(name).is_some_and(|scenario| {
+                crate::infra::MetaBackend::ALL
+                    .iter()
+                    .all(|backend| scenario.supported_meta_backends().contains(backend))
+            })
+        })
+        .collect()
+}
 
 /// Returns the registered scenario names the `release-gate` selector runs, in
 /// registry order.
@@ -161,6 +185,9 @@ pub(crate) fn resolve_scenario(name: &str) -> Option<Box<dyn Scenario>> {
         }
         BASIC_MULTI_CLIENT_SMOKE | "smoke" => Some(Box::new(BasicMultiClientSmoke)),
         REDIS_MULTI_CLIENT_SMOKE | "redis-smoke" => Some(Box::new(RedisMultiClientSmoke)),
+        MOUNTED_METADATA_CHAOS_MULTI_CLIENT | "metadata-chaos" => {
+            Some(Box::new(MountedMetadataChaosMultiClient))
+        }
         POSTGRES_OUTAGE_MULTI_CLIENT_RECOVERY | "postgres-outage" => {
             Some(Box::new(PostgresOutageMultiClientRecovery))
         }

@@ -32,6 +32,7 @@ impl Scenario for MountedSyncSafetyTwoClient {
             return Err(ScenarioError::MissingComposeInfrastructure);
         };
         let compose = compose_control_from_manifest(context)?;
+        let metadata_service = metadata_service_name(context);
         let mut controller =
             MultiClientController::new(config.clone(), SystemClientProcessExecutor);
         let mut services_paused = false;
@@ -45,7 +46,7 @@ impl Scenario for MountedSyncSafetyTwoClient {
             controller.mount_all()?;
             compose.stop_service(RUSTFS_SERVICE_NAME, &SystemCommandExecutor)?;
             services_paused = true;
-            compose.stop_service(POSTGRES_SERVICE_NAME, &SystemCommandExecutor)?;
+            compose.stop_service(metadata_service, &SystemCommandExecutor)?;
 
             let clients = controller.clients().to_vec();
             let writer = clients
@@ -93,7 +94,7 @@ impl Scenario for MountedSyncSafetyTwoClient {
                 is_metadata_wait,
                 "sync-safety left the upload-drained metadata wait before PostgreSQL resumed",
             )?;
-            compose.start_service(POSTGRES_SERVICE_NAME, &SystemCommandExecutor)?;
+            compose.start_service(metadata_service, &SystemCommandExecutor)?;
             services_paused = false;
 
             let mounts = clients
@@ -149,7 +150,7 @@ impl Scenario for MountedSyncSafetyTwoClient {
 
         let mut recovery_errors = Vec::new();
         if services_paused {
-            for service in [RUSTFS_SERVICE_NAME, POSTGRES_SERVICE_NAME] {
+            for service in [RUSTFS_SERVICE_NAME, metadata_service] {
                 if let Err(error) = compose.start_service(service, &SystemCommandExecutor) {
                     recovery_errors.push(format!("restart {service}: {error}"));
                 }
@@ -209,6 +210,9 @@ impl Scenario for MountedSyncSafetyTwoClient {
 
     fn cleanup(&self, _context: &ScenarioContext) -> Result<(), ScenarioError> {
         Ok(())
+    }
+    fn supported_meta_backends(&self) -> &'static [MetaBackend] {
+        ALL_META_BACKENDS
     }
 }
 
@@ -275,7 +279,7 @@ fn is_syncing_or_unknown(snapshot: &serde_json::Value) -> bool {
     snapshot["state"] == "syncing" || snapshot["state"] == "unknown"
 }
 
-fn is_metadata_wait(snapshot: &serde_json::Value) -> bool {
+pub(in crate::scenario) fn is_metadata_wait(snapshot: &serde_json::Value) -> bool {
     is_syncing_or_unknown(snapshot)
         && has_any_reason(snapshot, &["metadata_sync_pending", "publishing_metadata"])
         && !has_reason(snapshot, "uploading")

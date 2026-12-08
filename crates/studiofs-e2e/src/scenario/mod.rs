@@ -5,8 +5,12 @@ mod types;
 mod workloads;
 
 pub(crate) use registry::resolve_scenario;
-pub use registry::{RELEASE_GATE_SELECTOR, available_scenarios, release_gate_scenarios};
-pub use types::{Scenario, ScenarioContext, ScenarioDefinition, ScenarioError};
+pub use registry::{
+    BACKEND_MATRIX_SELECTOR, RELEASE_GATE_SELECTOR, available_scenarios, backend_matrix_scenarios,
+    release_gate_scenarios,
+};
+pub use types::{ALL_META_BACKENDS, Scenario, ScenarioContext, ScenarioDefinition, ScenarioError};
+pub use workloads::metadata_chaos::MOUNTED_METADATA_CHAOS_MULTI_CLIENT;
 pub use workloads::redis_smoke::REDIS_MULTI_CLIENT_SMOKE;
 pub use workloads::{
     BASIC_MULTI_CLIENT_SMOKE, COLLISION_MKDIR_RMDIR_VS_CREATE, COLLISION_OVERWRITE_VS_READ,

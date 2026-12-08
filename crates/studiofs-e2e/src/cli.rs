@@ -6,8 +6,9 @@ use anyhow::Result;
 use chrono::{SecondsFormat, Utc};
 use clap::{Args, Parser, Subcommand};
 
+use crate::backend_matrix::{self, BackendMatrixRequest};
 use crate::baseline_gate::{self, BaselineGateRequest};
-use crate::infra::InfraMode;
+use crate::infra::{InfraMode, MetaBackend};
 use crate::process_diagnostics;
 use crate::runner::{
     self, CleanRequest, PlatformSelection, RetentionPolicy, RunOneRequest, RunRequest,
@@ -50,6 +51,9 @@ pub enum Commands {
     ProcessDump(ProcessDumpArgs),
     /// Run the SFS-405 Local First baseline gate for mounted scenarios 1-8.
     LocalFirstBaselineGate(BaselineGateArgs),
+    /// Run one scenario selection once per metadata backend (PostgreSQL and
+    /// Valkey 9.2.1) and write `<prefix>-backend-matrix.json`.
+    BackendMatrix(BackendMatrixArgs),
     /// Remove runner-owned sandboxes from the run root.
     Clean(CleanArgs),
 }
@@ -104,6 +108,103 @@ pub struct RunArgs {
     /// External infrastructure mode for the run.
     #[arg(long, value_enum, default_value = "compose")]
     pub infra: InfraMode,
+
+    /// Shared metadata server: `postgres`, or `valkey` (pinned Valkey 9.2.1;
+    /// Compose starts it, `--infra env` reads `STUDIOFS_TEST_REDIS_URL`).
+    #[arg(long, value_enum, default_value = "postgres")]
+    pub meta_backend: MetaBackend,
+}
+
+#[derive(Args, Debug)]
+/// Options for the shared PostgreSQL/Valkey backend matrix.
+pub struct BackendMatrixArgs {
+    /// Scenario selector. Repeat to select more; defaults to `backend-matrix`,
+    /// every registered scenario that runs on all metadata backends.
+    #[arg(long = "scenario")]
+    pub scenarios: Vec<String>,
+
+    /// Scenario allowed to skip without failing the matrix verdict. Repeat to
+    /// mark more than one optional scenario.
+    #[arg(long = "optional-scenario")]
+    pub optional_scenarios: Vec<String>,
+
+    /// Backend to run. Repeat to select more; defaults to postgres and valkey.
+    #[arg(long = "backend", value_enum)]
+    pub backends: Vec<MetaBackend>,
+
+    /// Parent directory for per-backend run sandboxes.
+    #[arg(long, default_value = "target/e2e-runs")]
+    pub root: PathBuf,
+
+    /// Run id prefix; each backend runs as `<prefix>-<backend>`.
+    #[arg(long, default_value = "backend-matrix")]
+    pub run_id_prefix: String,
+
+    /// Deterministic seed shared by every backend run.
+    #[arg(long, default_value_t = 1050)]
+    pub seed: u64,
+
+    /// Path to the StudioFS product binary under test.
+    #[arg(long)]
+    pub studiofs_bin: PathBuf,
+
+    /// Mount backend selection.
+    #[arg(long, value_enum, default_value = "auto")]
+    pub platform: PlatformSelection,
+
+    /// Sandbox retention policy.
+    #[arg(long, value_enum, default_value = "on-failure")]
+    pub retain: RetentionPolicy,
+
+    /// Optional deterministic host port pool, for example 29000-29100.
+    #[arg(long)]
+    pub port_range: Option<String>,
+
+    /// Optional timeout for each supervised scenario child, such as `30m`.
+    #[arg(long)]
+    pub timeout: Option<String>,
+
+    /// External infrastructure mode.
+    #[arg(long, value_enum, default_value = "compose")]
+    pub infra: InfraMode,
+}
+
+impl BackendMatrixArgs {
+    /// Builds the matrix request, expanding selectors and defaults.
+    pub fn into_request(self) -> BackendMatrixRequest {
+        let mut scenarios: Vec<String> = self
+            .scenarios
+            .iter()
+            .flat_map(|selector| expand_scenario_selector(selector))
+            .collect();
+        if scenarios.is_empty() {
+            scenarios = expand_scenario_selector(scenario::BACKEND_MATRIX_SELECTOR);
+        }
+        let optional_scenarios: Vec<String> = self
+            .optional_scenarios
+            .iter()
+            .flat_map(|selector| expand_scenario_selector(selector))
+            .collect();
+        let backends = if self.backends.is_empty() {
+            MetaBackend::ALL.to_vec()
+        } else {
+            self.backends
+        };
+        BackendMatrixRequest {
+            root: self.root,
+            run_id_prefix: self.run_id_prefix,
+            backends,
+            scenarios,
+            optional_scenarios,
+            seed: self.seed,
+            studiofs_bin: self.studiofs_bin,
+            platform: self.platform,
+            retention: self.retain,
+            port_range: self.port_range,
+            timeout: self.timeout,
+            infra: self.infra,
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -367,6 +468,7 @@ impl RunArgs {
             port_range: self.port_range,
             timeout: self.timeout,
             infra: self.infra,
+            meta_backend: self.meta_backend,
         }
     }
 }
@@ -388,6 +490,12 @@ fn expand_scenario_selector_part(
     }
     if part == scenario::RELEASE_GATE_SELECTOR {
         return scenario::release_gate_scenarios()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    }
+    if part == scenario::BACKEND_MATRIX_SELECTOR {
+        return scenario::backend_matrix_scenarios()
             .into_iter()
             .map(str::to_string)
             .collect();
@@ -577,6 +685,31 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                 );
             }
             Ok(outcome.exit_code())
+        }
+        Commands::BackendMatrix(args) => {
+            let (report, path) = backend_matrix::run(args.into_request())?;
+            for entry in &report.backends {
+                println!(
+                    "timestamp={} backend={} run_id={} status={:?} executed={} report={}",
+                    timestamp(),
+                    entry.backend,
+                    entry.run_id,
+                    entry.status,
+                    entry.executed,
+                    entry.report.as_deref().unwrap_or("-")
+                );
+            }
+            for failure in &report.failures {
+                eprintln!("backend matrix failure: {failure}");
+            }
+            println!(
+                "timestamp={} backend_matrix={:?} parity_failures={} summary={}",
+                timestamp(),
+                report.status,
+                report.parity_failures.len(),
+                path.display()
+            );
+            Ok(report.exit_code())
         }
         Commands::Clean(args) => {
             let outcome = runner::clean(CleanRequest { root: args.root })?;

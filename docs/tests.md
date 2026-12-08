@@ -1445,6 +1445,95 @@ Managed services restrict admin commands. The reconnect test skips when
 `CLIENT ID` or `CLIENT KILL` is refused. It kills only its own connection, by
 client ID.
 
+### SFS-1050 Shared PostgreSQL/Valkey backend matrix
+
+`studiofs-e2e` runs mounted scenarios against either metadata backend.
+`--meta-backend valkey` starts `valkey/valkey:9.2.1` (pinned by digest) from
+`docker/compose.e2e.yml` through the `valkey` Compose profile, with the
+settings admission requires (`appendonly yes`, `appendfsync always`,
+`no-appendfsync-on-rewrite no`, `maxmemory-policy noeviction`, an ACL user,
+and the `default` user disabled). PostgreSQL runs are unchanged.
+
+One command runs the matrix:
+
+```bash
+cargo build -p studiofs -p studiofs-e2e
+target/debug/studiofs-e2e backend-matrix --studiofs-bin target/debug/studiofs \
+  --run-id-prefix <prefix> --infra compose --retain always
+```
+
+Without `--scenario` it runs the `backend-matrix` selector, which holds every
+registered scenario whose `supported_meta_backends` lists both backends.
+Scenarios that read or stop PostgreSQL directly (Snapshot v2 recovery, the
+large-history fixture, Recoverable Trash durability, the Janitor CLI
+scenarios, the forward-compat matrix) stay PostgreSQL-only, and so do the
+scenarios that have not been run on Valkey yet (compression, cache scrub,
+logical quota, Recoverable Trash, Scratch, POSIX ACL xattrs). On a Valkey run
+they are skipped with `skip_kind: unsupported_meta_backend`.
+`redis-multi-client-smoke` now runs only with `--meta-backend valkey`. Outage scenarios
+stop the run's metadata service (`postgres` or `valkey`), not always
+PostgreSQL. The matrix summary `<root>/<prefix>-backend-matrix.json` records
+each backend's run id, status, report path, per-scenario status, and the
+scenarios that passed on one backend only (`parity_failures`). Every selected
+scenario is required on every backend unless explicitly passed with
+`--optional-scenario`; a skipped or missing required scenario, or a backend
+that skipped every scenario, fails the matrix. With `--infra env`,
+`STUDIOFS_TEST_REDIS_URL` and `STUDIOFS_TEST_PG_DSN` are checked against the
+selected `--meta-backend` so a misconfigured URL cannot silently test the wrong
+backend. The Linux mounted E2E workflow runs the same command with
+`target: backend-matrix`.
+
+`mounted-metadata-chaos-multi-client` is the multi-client chaos scenario. Three
+clients mount one volume through a Toxiproxy listener (`studiofs-meta`) in
+front of the run's metadata server and run parallel creates, renames, deletes
+and directory creates in their own subtrees plus a shared directory. After the
+initial `base` batch converges and every writer reports `sync_safety=safe`, the
+harness unmounts all three writers (so nothing can republish), `SIGKILL`s and
+restarts the metadata server, and boots the cold observer alone to prove every
+acknowledged `base` file and directory survived on disk. The writers then
+remount and the harness `SIGKILL`s the metadata server before, during (using a
+Toxiproxy latency toxic and a wave-2 gate so `SIGKILL` lands only after a
+writer reports `inflight_metadata_ops > 0` while wave 2 resumes
+concurrently), and after a batch, restarting it each time; stalls every
+metadata connection with a Toxiproxy `timeout` toxic until every writer reports
+a metadata-publication wait and no peer sees a stalled file; and kills one
+mounted client right after an `fsync`ed write and remounts it. The three
+writers and the remounted observer must each show exactly the expected namespace
+model (`metadata-chaos-summary.json`), alongside explicit
+`durability_after_sigkill` and `kill_during_evidence` proofs.
+
+Note on pre-release Valkey stands: Redis/Valkey metadata support is unreleased
+in `0.2.7` (not present in `v0.2.6` or earlier releases). The Lua upload-ledger
+fix changes `studiofs_meta_v1`'s checksum, so any `0.2.7-dev` Valkey stand
+initialized by an earlier development build will fail closed with
+`RepairRequired`. Start a fresh isolated Valkey container/volume for the new
+development build rather than modifying or flushing an existing shared
+instance; Compose E2E creates fresh disposable volumes per run.
+
+Results on macOS/macFUSE, Docker 29.8 (2026-12-08):
+
+- PostgreSQL passed the chaos scenario 3 of 3 runs.
+- `backend-matrix` with `basic-multi-client-smoke`,
+  `postgres-outage-multi-client-recovery`,
+  `mounted-concurrent-mkdir-merge-convergence`, `collision-rename-vs-rename`,
+  `mounted-fault-chaos-convergence` and
+  `mounted-sync-safety-two-client-acceptance` passed 6 of 6 on both backends
+  with no parity failures.
+- Valkey exposed two product defects. A client killed after its PUT was
+  confirmed replayed `begin_fragment_uploads` for an object the Redis upload
+  ledger already held as `uploaded`; Lua refused it forever while PostgreSQL
+  keeps the row. `sfs_frag_upload_begin` now accepts an exact replay of every
+  recorded fragment of an `uploaded` or `published` object as a no-op
+  (`upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis`
+  covers it, red before the fix). The second defect, a client that stops
+  publishing after an unknown-outcome publication (`CasConflict` on
+  `client_ack`), is SFS-1172; the scenario fails on Valkey until it is fixed.
+
+Not covered yet: cross-backend Dump v6 migration (SFS-1165), Windows 11 WinFSP
+and Linux FUSE runs of the matrix (the workflow target exists but has not run
+in CI from this change), and mixed-release `(0.2.5, 0.2.7)` /
+`(0.2.6, 0.2.7)` runs on Valkey volumes.
+
 ### SFS-1039 PostgreSQL no-regression gate (macOS)
 
 The tested source was `f7b2e430955caeefcbc7cd597111cb97d934e48f`. The baseline
@@ -2844,8 +2933,9 @@ cargo test -p studiofs-e2e runner::tests::supervised_child_timeout_records_execu
 ```
 
 `run` uses Docker Compose infrastructure by default. The stack is defined in
-`docker/compose.e2e.yml` and includes PostgreSQL 18, RustFS, and a Toxiproxy
-placeholder. Use `--port-range <start-end>` to allocate deterministic
+`docker/compose.e2e.yml` and includes PostgreSQL 18, RustFS, Toxiproxy, and
+Valkey 9.2.1 behind the `valkey` profile (`--meta-backend valkey`; see the
+SFS-1050 section). Use `--port-range <start-end>` to allocate deterministic
 project-scoped ports for concurrent local runs, or `--infra disabled` only for
 runner self-tests that must not touch Docker. The basic mounted smoke scenario
 uses three isolated StudioFS clients, mounts each client separately, writes a

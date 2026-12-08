@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::client::{ClientControllerConfig, ClientControllerError};
-use crate::infra::InfraError;
+use crate::infra::{InfraError, MetaBackend};
 use crate::mounted_tree::{MountedTreeError, NamespaceInvariantViolation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,4 +290,14 @@ pub trait Scenario {
     fn unsupported_platform(&self) -> Option<&'static str> {
         None
     }
+    /// Metadata backends this scenario runs on. Scenarios that read or stop
+    /// PostgreSQL directly keep the PostgreSQL-only default; backend-neutral
+    /// scenarios opt in to Valkey. The runner records a skip before any hooks
+    /// when the run's backend is missing from this list.
+    fn supported_meta_backends(&self) -> &'static [MetaBackend] {
+        &[MetaBackend::Postgres]
+    }
 }
+
+/// Metadata backends of a scenario that runs unchanged on every backend.
+pub const ALL_META_BACKENDS: &[MetaBackend] = &MetaBackend::ALL;

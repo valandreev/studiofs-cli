@@ -77,6 +77,9 @@ impl Scenario for WorkerConcurrency {
     fn cleanup(&self, _context: &ScenarioContext) -> Result<(), ScenarioError> {
         Ok(())
     }
+    fn supported_meta_backends(&self) -> &'static [MetaBackend] {
+        ALL_META_BACKENDS
+    }
 }
 
 fn measure(

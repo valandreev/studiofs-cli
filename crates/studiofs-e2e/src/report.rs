@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::infra::{InfraMode, ServicePort};
+use crate::infra::{InfraMode, MetaBackend, ServicePort};
 use crate::runner::{RetentionPolicy, RunStatus, ScenarioStatus};
 
 /// Metadata describing a single E2E run manifest.
@@ -26,6 +26,10 @@ pub struct RunManifest {
     pub selected_platform: String,
     /// Infra mode used for this run.
     pub infra: InfraMode,
+    /// Shared metadata server of the run; manifests written before SFS-1050
+    /// carry no value and ran on PostgreSQL.
+    #[serde(default)]
+    pub meta_backend: MetaBackend,
     /// Optional docker-compose project name.
     pub compose_project: Option<String>,
     /// Ports reserved for the run services.
@@ -192,6 +196,8 @@ pub struct PreflightCheckReport {
 pub enum ScenarioSkipKind {
     /// The host platform cannot run this scenario.
     UnsupportedPlatform,
+    /// The run's metadata backend cannot run this scenario.
+    UnsupportedMetaBackend,
     /// An earlier mounted scenario left the runner in an unsafe state.
     ContaminatedRunner,
 }

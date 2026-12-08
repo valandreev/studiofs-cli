@@ -187,6 +187,9 @@ impl Scenario for NamespaceCollisionScenario {
     fn cleanup(&self, _context: &ScenarioContext) -> Result<(), ScenarioError> {
         Ok(())
     }
+    fn supported_meta_backends(&self) -> &'static [MetaBackend] {
+        ALL_META_BACKENDS
+    }
 }
 
 pub(in crate::scenario) trait NamespaceCollisionDriver {

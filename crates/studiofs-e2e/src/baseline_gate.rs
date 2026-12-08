@@ -118,6 +118,7 @@ pub fn run_with_executor(
                 port_range: request.port_range.clone(),
                 timeout: request.timeout.clone(),
                 infra: InfraMode::Compose,
+                meta_backend: crate::infra::MetaBackend::Postgres,
             },
             executor,
         )
