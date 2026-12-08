@@ -92,8 +92,9 @@ no-appendfsync-on-rewrite no
 maxmemory-policy noeviction
 protected-mode no
 user default off
-user {USER} on >{PASSWORD} ~* &* +@all
+user {USER} on #{hashlib.sha256(PASSWORD.encode()).hexdigest()} ~* &* +@all
 """
+# The ACL stores only the SHA-256 of the password (`#<hex>`), never the password itself.
 
 
 def compose_yaml() -> str:
