@@ -26,7 +26,7 @@ the setting to change. When the server cannot be probed, `Status` gives the
 category (unreachable, authentication refused, invalid endpoint) instead of the
 server's error text. The report never prints the endpoint, password or DSN.
 
-`studiofs status` stays local-only and never contacts the server. Its
+`studiofs status` never contacts the Redis server. Its
 `Metadata backend` line shows which backend a mounted process serves.
 
 ## Required persistence
