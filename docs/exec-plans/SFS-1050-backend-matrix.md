@@ -106,9 +106,9 @@ mounted client.
   is unreleased in `0.2.7` (absent in `v0.2.6` and earlier shipped releases),
   there are no shipped Valkey volumes to migrate; existing `0.2.7-dev` Valkey
   test stands initialized with an older Lua revision will fail closed with
-  `RepairRequired` and must be recreated (`FLUSHALL` + `FUNCTION FLUSH` or a
-  fresh container volume). Compose E2E creates fresh disposable volumes per
-  run.
+  `RepairRequired`. Start a fresh isolated Valkey container/volume for the new
+  development build without modifying or flushing an existing shared instance;
+  Compose E2E creates fresh disposable volumes per run.
 
 ## Outcomes & Retrospective
 

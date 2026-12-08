@@ -1555,7 +1555,7 @@ fn parse_port_range(range: &str, needed: usize) -> Result<Vec<u16>, InfraError> 
         .trim()
         .parse::<u16>()
         .map_err(|_| InfraError::InvalidPortRange(range.to_string()))?;
-    if start > end {
+    if start == 0 || start > end {
         return Err(InfraError::InvalidPortRange(range.to_string()));
     }
     let available = usize::from(end - start) + 1;

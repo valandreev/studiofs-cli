@@ -124,12 +124,15 @@ impl Scenario for MountedMetadataChaosMultiClient {
     fn validate(&self, context: &ScenarioContext) -> Result<Vec<String>, ScenarioError> {
         let summary: serde_json::Value =
             serde_json::from_slice(&fs::read(context.scenario_dir.join(SUMMARY_FILE))?)?;
+        let inflight_before_kill = summary["kill_during_evidence"]["inflight_metadata_ops"]
+            .as_u64()
+            .unwrap_or(0);
         if summary["passed"].as_bool() != Some(true)
             || summary["durability_after_sigkill"]["passed"].as_bool() != Some(true)
-            || !summary["kill_during_evidence"]["sync_safety"].is_object()
+            || inflight_before_kill == 0
         {
             return Err(io::Error::other(format!(
-                "metadata chaos did not satisfy durability, kill-during, and convergence assertions: mismatches={} durability={} kill_during={}",
+                "metadata chaos did not satisfy durability, in-flight kill-during, and convergence assertions: mismatches={} durability={} kill_during={}",
                 summary["mismatches"],
                 summary["durability_after_sigkill"],
                 summary["kill_during_evidence"]
@@ -595,9 +598,12 @@ fn run_chaos(
         .map(|writer| phase_ops("kill-during", &writer.name).len())
         .collect();
     let mut kill_during = |completed: &[usize], release: &dyn Fn()| {
-        let (observed_writer, snapshot) = wait_for_any_metadata_wait(controller, &writers)?;
+        let (observed_writer, inflight_ops, snapshot) =
+            wait_for_any_inflight_publication(controller, &writers)?;
         kill_during_evidence = json!({
             "writer": observed_writer,
+            "inflight_metadata_ops": inflight_ops,
+            "pending_metadata_ops": snapshot["synchronization"]["state"]["pending_metadata_ops"],
             "sync_safety": snapshot["sync_safety"],
             "completed_before_kill": completed,
             "total_ops_per_writer": total_ops_per_writer,
@@ -791,25 +797,35 @@ fn wait_for_sync_safe(
     }
 }
 
-/// Waits, bounded, until any writer reports active/pending metadata publication.
-fn wait_for_any_metadata_wait(
+/// Waits, bounded, until any writer has at least one metadata publication
+/// batch actively claimed and in flight (`inflight_metadata_ops > 0`), rather
+/// than merely queued locally.
+fn wait_for_any_inflight_publication(
     controller: &MultiClientController<SystemClientProcessExecutor>,
     writers: &[ClientSpec],
-) -> Result<(String, serde_json::Value), ScenarioError> {
+) -> Result<(String, u64, serde_json::Value), ScenarioError> {
     let deadline = Instant::now() + STALL_WAIT_TIMEOUT;
     let mut last_states = Vec::new();
     loop {
         last_states.clear();
         for writer in writers {
             let snapshot = controller.runtime_snapshot(&writer.name)?;
-            if super::sync_safety::is_metadata_wait(&snapshot["sync_safety"]) {
-                return Ok((writer.name.clone(), snapshot));
+            let state = &snapshot["synchronization"]["state"];
+            let inflight = state["inflight_metadata_ops"].as_u64().unwrap_or(0);
+            if inflight > 0 {
+                return Ok((writer.name.clone(), inflight, snapshot));
             }
-            last_states.push(format!("{}={}", writer.name, snapshot["sync_safety"]));
+            last_states.push(format!(
+                "{}(inflight={},pending={},sync_safety={})",
+                writer.name,
+                inflight,
+                state["pending_metadata_ops"].as_u64().unwrap_or(0),
+                snapshot["sync_safety"]
+            ));
         }
         if Instant::now() >= deadline {
             return Err(io::Error::other(format!(
-                "no writer reported active metadata publication during kill-during; last states: {}",
+                "no writer reported inflight_metadata_ops > 0 during kill-during; last states: {}",
                 last_states.join(", ")
             ))
             .into());

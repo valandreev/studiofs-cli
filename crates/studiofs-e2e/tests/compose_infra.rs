@@ -714,6 +714,18 @@ fn postgres_stack_does_not_enable_the_valkey_profile_or_probe_valkey_port() {
     ))
     .unwrap();
     assert_eq!(five_port_stack.ports().len(), 5);
+
+    // Port 0 is ephemeral rather than a fixed host port and must be rejected.
+    let zero_port_err = DockerComposeStack::new(ComposeConfig::for_run(
+        "compose-pg-zero-port",
+        &temp.path().join("compose-pg-zero-port"),
+        Some("0-4".to_string()),
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(zero_port_err, InfraError::InvalidPortRange(ref range) if range == "0-4"),
+        "expected InvalidPortRange for 0-4, got {zero_port_err:?}"
+    );
 }
 
 struct RejectPortExecutor {

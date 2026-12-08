@@ -1493,7 +1493,7 @@ restarts the metadata server, and boots the cold observer alone to prove every
 acknowledged `base` file and directory survived on disk. The writers then
 remount and the harness `SIGKILL`s the metadata server before, during (using a
 Toxiproxy latency toxic and a wave-2 gate so `SIGKILL` lands only after a
-writer observably enters metadata publication while wave 2 resumes
+writer reports `inflight_metadata_ops > 0` while wave 2 resumes
 concurrently), and after a batch, restarting it each time; stalls every
 metadata connection with a Toxiproxy `timeout` toxic until every writer reports
 a metadata-publication wait and no peer sees a stalled file; and kills one
@@ -1504,10 +1504,11 @@ model (`metadata-chaos-summary.json`), alongside explicit
 
 Note on pre-release Valkey stands: Redis/Valkey metadata support is unreleased
 in `0.2.7` (not present in `v0.2.6` or earlier releases). The Lua upload-ledger
-fix changes `studiofs_meta_v1`'s checksum, so any long-lived `0.2.7-dev` Valkey
-instance initialized by an earlier development build will fail closed with
-`RepairRequired` and must be recreated (`FLUSHALL` + `FUNCTION FLUSH` or a
-fresh container volume). Compose E2E creates fresh disposable volumes per run.
+fix changes `studiofs_meta_v1`'s checksum, so any `0.2.7-dev` Valkey stand
+initialized by an earlier development build will fail closed with
+`RepairRequired`. Start a fresh isolated Valkey container/volume for the new
+development build rather than modifying or flushing an existing shared
+instance; Compose E2E creates fresh disposable volumes per run.
 
 Results on macOS/macFUSE, Docker 29.8 (2026-12-08):
 
