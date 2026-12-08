@@ -1019,24 +1019,29 @@ version range before reading any stream payload**:
 **A different request after an unresolved unknown outcome (SFS-1172).** When
 reconciliation inside the publish call also fails (for example, the server is
 still down), the adapter keeps the attempt as pending, bound to its
-`(client_slot, slot_seq)` and request fingerprint. The next flush builds a new
-request from the local journal, with a new `client_timestamp_ms` and possibly
-more events, so its fingerprint differs. The adapter never lets that request
-take the pending sequence blindly. It first reconciles the pending attempt with
-the stored fingerprint and retained-publication digest:
+`(client_slot, slot_seq)`, its request fingerprint, and the request itself. The
+next flush builds a new request from the local journal, with a new
+`client_timestamp_ms` and possibly more events, so its fingerprint differs.
 
-- not committed (`last_acked_slot_seq == slot_seq - 1`, no matching receipt):
-  the pending state is cleared and the new request is published at the same
-  `slot_seq`;
-- committed: the acknowledged sequence is recorded, the pending state is
-  cleared, and the call returns `IdempotentDuplicate` without publishing. The
-  new request can repeat the committed events, so the replication coordinator
-  replays its own published batches, which advances the local journal cursor,
-  and builds the next request from the events that are still unpublished;
-- unreadable server: the original transport error is returned and the attempt
-  stays pending;
-- ambiguous proof or retired slot: fail closed (`RepairRequired` or
-  `LeaseLost`), as in the table above.
+A different request never takes the pending sequence, because the pending
+request may have committed, or a delayed copy of it may still commit after a
+reconciliation read. Instead the adapter republishes the pending request at its
+own `(client_slot, slot_seq)`, fenced with the caller's live session (the
+fingerprint does not bind the fence):
+
+- the server commits it, or deduplicates it because it (or a delayed copy)
+  already committed: the acknowledged sequence is recorded, the pending state
+  is cleared, and the call returns `IdempotentDuplicate`. The caller's request
+  was not published;
+- the outcome is still unknown, or the server refuses it: the attempt stays
+  pending and the error is returned.
+
+After any failed publication the replication coordinator replays the event log,
+which acknowledges this client's own committed batches and advances the local
+journal cursor. If that replay fails too, the next flush replays before it
+publishes and publishes nothing until replay succeeds. Events that a lost-reply
+publication committed are therefore never published again under a new
+identity, even when new local events have changed the next request's content.
 
 ### 6.2 Bounded garbage collection summary
 

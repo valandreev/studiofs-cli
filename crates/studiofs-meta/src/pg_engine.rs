@@ -171,6 +171,9 @@ pub struct PgMetaEngine {
     local_version: AtomicI64,
     namespace_version: AtomicI64,
     flushed_event_seq: AtomicU64,
+    /// Set when a failed publication could not be reconciled through replay;
+    /// the next flush replays before it publishes (SFS-1172).
+    replay_before_publish: AtomicBool,
     local_event_progress: Mutex<LocalEventProgress>,
     local_position_lock: Mutex<()>,
     replication_lock: Mutex<()>,
@@ -1575,6 +1578,7 @@ impl PgMetaEngine {
             local_version: AtomicI64::new(restored_local_version),
             namespace_version: AtomicI64::new(restored_namespace_version),
             flushed_event_seq: AtomicU64::new(restored_flushed_event_seq),
+            replay_before_publish: AtomicBool::new(false),
             local_event_progress: Mutex::new(LocalEventProgress::default()),
             local_position_lock: Mutex::new(()),
             replication_lock: Mutex::new(()),

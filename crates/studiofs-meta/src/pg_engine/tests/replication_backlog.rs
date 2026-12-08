@@ -4798,3 +4798,69 @@ fn oversized_child_purge_group_total_rejects_the_whole_group() {
     pg.sync_max_response_bytes_per_page = sizes.iter().sum::<i64>() - 1;
     assert_child_purge_group_rejected_whole(&pg, purge);
 }
+
+/// SFS-1172: a failed publication may have committed with its reply lost.
+/// When replay cannot settle it, the next flush must replay before it
+/// publishes, or committed events would go out again under a new identity.
+#[test]
+fn failed_publication_with_failed_replay_replays_before_next_publish() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    pg.create_dir(ROOT_INO, b"sfs1172-pending", 0, 0, 0o755)
+        .expect("create pending event");
+    let publishes = std::cell::Cell::new(0_u32);
+    let replays = std::cell::Cell::new(0_u32);
+    let journal = pg.local_journal();
+
+    // Publication outcome is unknown and replay is unavailable.
+    let claimed = journal.claim_pending_batch(true).expect("claim batch");
+    let result = journal.flush_pending_claimed_batch_with_restore(
+        claimed,
+        |_, _| {
+            publishes.set(publishes.get() + 1);
+            Err(MetaError::Storage("publication reply lost".into()))
+        },
+        |events, ranges| pg.losing_retained_terminal_records(events, ranges),
+        || {
+            replays.set(replays.get() + 1);
+            Err(MetaError::Storage("replay unavailable".into()))
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!((publishes.get(), replays.get()), (1, 1));
+
+    // Replay still fails: the next flush must not publish.
+    let claimed = journal.claim_pending_batch(true).expect("reclaim batch");
+    let result = journal.flush_pending_claimed_batch_with_restore(
+        claimed,
+        |_, _| panic!("must not publish before replay settles the lost reply"),
+        |events, ranges| pg.losing_retained_terminal_records(events, ranges),
+        || {
+            replays.set(replays.get() + 1);
+            Err(MetaError::Storage("replay unavailable".into()))
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(replays.get(), 2);
+    assert!(
+        pg.replication_backlog().pending_ops > 0,
+        "work stays pending"
+    );
+
+    // Replay finds the lost publication committed and acknowledges its events.
+    let claimed = journal.claim_pending_batch(true).expect("reclaim batch");
+    let result = journal.flush_pending_claimed_batch_with_restore(
+        claimed,
+        |_, _| panic!("acknowledged events must not be published again"),
+        |events, ranges| pg.losing_retained_terminal_records(events, ranges),
+        || {
+            replays.set(replays.get() + 1);
+            pg.flushed_event_seq
+                .store(claimed.event_end, Ordering::SeqCst);
+            Ok(true)
+        },
+    );
+    assert!(matches!(result, Ok(None)));
+    assert_eq!(replays.get(), 3);
+    let backlog = pg.replication_backlog();
+    assert_eq!((backlog.pending_ops, backlog.inflight_ops), (0, 0));
+}

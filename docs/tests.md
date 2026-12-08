@@ -1537,19 +1537,25 @@ in CI from this change), and mixed-release `(0.2.5, 0.2.7)` /
 ### SFS-1172 Redis publication after an unresolved unknown outcome
 
 A Redis publication whose reply is lost, and whose in-call reconciliation also
-fails, stays pending in `RedisEventLogAdapter`. A later, different request now
-reconciles the pending `(client_slot, slot_seq)` before it publishes: not
-committed means the new request takes the sequence; committed means the call
-returns `IdempotentDuplicate` and the coordinator replays its own batches
-before it builds the next request. Unit coverage (red before the fix):
+fails, stays pending in `RedisEventLogAdapter`. A later, different request does
+not take its slot sequence: the adapter republishes the pending request itself
+at that sequence. Once the server confirms it, the call returns
+`IdempotentDuplicate`. A failed publication followed by a failed replay makes
+the next flush replay before it publishes. Coverage (red before the fix):
 
 ```bash
 cargo test -p studiofs-meta --features redis --lib redis_engine::shared_adapter
+cargo test -p studiofs-meta --features redis --lib failed_publication_with_failed_replay
+cargo test -p studiofs-meta --features redis --test redis_event_log_live \
+  unresolved_unknown_outcome -- --ignored   # disposable Valkey 9.2.1 via Docker
 ```
 
-- `different_batch_after_unknown_outcome_republishes_when_pending_did_not_commit`
-- `different_batch_after_unknown_outcome_is_refused_once_when_pending_committed`
+- `different_batch_after_unknown_outcome_republishes_the_pending_request_first`
+- `different_batch_after_unknown_outcome_confirms_committed_pending_without_rewriting_it`
 - `different_batch_keeps_pending_while_server_cannot_resolve_it`
+- `failed_publication_with_failed_replay_replays_before_next_publish`
+- `unresolved_unknown_outcome_is_reconciled_before_different_batch_and_server_rejects_payload_mismatch`
+  (live)
 
 Mounted check on macOS/macFUSE with Compose Valkey 9.2.1:
 
@@ -1563,7 +1569,15 @@ Results on macOS/macFUSE, Docker 29.8 (2026-12-08): 13 of 13 runs passed
 client log. In run 6, `client-a` left a publication unresolved
 (`reconcile_unknown_outcome: I/O error`), the exact SFS-1172 trigger; its next
 flush published and the run converged. Before the fix the scenario failed 1 of
-3 runs.
+3 runs. That build replaced the pending request after a reconciliation read.
+
+After review, the adapter republishes the pending request instead, and the
+coordinator replays before it publishes after a failed replay. The rebuilt
+binary passed 8 of 8 runs (`sfs1172-valkey-chaos-14` to `-21`, 2026-12-09),
+again with no `client_ack` CAS conflict. In run 14, `client-b` hit the same
+trigger and converged. No client logged `IdempotentDuplicate`, so the mounted
+runs did not reach the committed-pending branch; the unit and live tests above
+cover it.
 
 ### SFS-1039 PostgreSQL no-regression gate (macOS)
 

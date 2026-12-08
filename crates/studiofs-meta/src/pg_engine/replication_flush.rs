@@ -11,6 +11,7 @@ impl PgMetaEngine {
             local_version: &self.local_version,
             namespace_version: &self.namespace_version,
             flushed_event_seq: &self.flushed_event_seq,
+            replay_before_publish: &self.replay_before_publish,
             local_event_progress: &self.local_event_progress,
             local_position_lock: &self.local_position_lock,
             pending_state: &self.pending_state,

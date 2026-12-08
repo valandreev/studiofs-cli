@@ -199,8 +199,22 @@ impl LocalJournal<'_> {
             &[MetaEvent],
             &[LocalEventRange],
         ) -> MetaResult<RetainedLosses>,
-        recover_through_replay: impl FnOnce() -> MetaResult<bool>,
+        recover_through_replay: impl Fn() -> MetaResult<bool>,
     ) -> MetaResult<Option<RecentFlush>> {
+        // A failed publication may have committed (lost reply). Until replay
+        // has acknowledged that publication's events, publishing again could
+        // repeat them under a new identity, so replay first.
+        if self.replay_before_publish.load(Ordering::SeqCst) {
+            if let Err(err) = recover_through_replay() {
+                self.restore_pending_batch(batch);
+                return Err(err);
+            }
+            self.replay_before_publish.store(false, Ordering::SeqCst);
+            if self.flushed_event_seq.load(Ordering::SeqCst) >= batch.event_end {
+                self.finish_claimed_batch(batch);
+                return Ok(None);
+            }
+        }
         match self.flush_pending_claimed_batch(batch, publish, classify_retained_losses) {
             Ok(recent_flush) => {
                 self.finish_claimed_batch(batch);
@@ -219,9 +233,13 @@ impl LocalJournal<'_> {
                 Err(err)
             }
             Err(err) => {
-                let recovered_from_remote = recover_through_replay()
-                    .map(|_| self.flushed_event_seq.load(Ordering::SeqCst) >= batch.event_end)
-                    .unwrap_or(false);
+                let recovered_from_remote = match recover_through_replay() {
+                    Ok(_) => self.flushed_event_seq.load(Ordering::SeqCst) >= batch.event_end,
+                    Err(_) => {
+                        self.replay_before_publish.store(true, Ordering::SeqCst);
+                        false
+                    }
+                };
                 if recovered_from_remote {
                     self.finish_claimed_batch(batch);
                     return Ok(None);

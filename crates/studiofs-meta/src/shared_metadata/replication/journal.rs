@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -70,6 +70,10 @@ pub(crate) struct LocalJournal<'a> {
     pub(crate) local_version: &'a AtomicI64,
     pub(crate) namespace_version: &'a AtomicI64,
     pub(crate) flushed_event_seq: &'a AtomicU64,
+    /// Set after a failed publication whose outcome replay could not settle.
+    /// The next publication replays first, so events a lost-reply publication
+    /// already committed are acknowledged instead of published again.
+    pub(crate) replay_before_publish: &'a AtomicBool,
     pub(crate) local_event_progress: &'a Mutex<LocalEventProgress>,
     pub(crate) local_position_lock: &'a Mutex<()>,
     pub(crate) pending_state: &'a Mutex<PendingReplicationState>,
