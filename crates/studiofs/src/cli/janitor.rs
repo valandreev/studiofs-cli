@@ -20,8 +20,8 @@ mod pipeline;
 #[cfg(test)]
 use pipeline::run_one_cycle;
 use pipeline::{
-    CycleOutcome, JanitorCycleContext, JanitorListing, JanitorObjectStore, RunBudget,
-    classify_error, run_one_cycle_resumable,
+    CycleOutcome, ForeignVolumeMarkerError, JanitorCycleContext, JanitorListing,
+    JanitorObjectStore, RunBudget, classify_error, run_one_cycle_resumable,
 };
 use studiofs_data::janitor::{
     JanitorDeleteError, JanitorEntry, JanitorFailureClass, JanitorLister,
@@ -770,6 +770,41 @@ fn inspect_local_cache_runtime(
     ))
 }
 
+async fn verify_janitor_volume_marker(
+    store: &studiofs_data::DataStore,
+    format_info: &studiofs_meta::FormatInfo,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    if dry_run {
+        match store.read_volume_marker().await? {
+            None => Ok(()),
+            Some(existing) if existing.uuid == format_info.uuid => Ok(()),
+            Some(existing) => Err(anyhow::Error::new(ForeignVolumeMarkerError {
+                bucket: format_info.bucket.clone(),
+                name: format_info.name.clone(),
+                owner_uuid: existing.uuid,
+                owner_backend: existing.backend.to_string(),
+                local_uuid: format_info.uuid.clone(),
+            })),
+        }
+    } else {
+        let backend = studiofs_data::VolumeMarkerBackend::from(format_info.metadata.backend);
+        match store.ensure_volume_marker(backend).await? {
+            studiofs_data::VolumeMarkerClaim::Claimed(_)
+            | studiofs_data::VolumeMarkerClaim::AlreadyOurs(_) => Ok(()),
+            studiofs_data::VolumeMarkerClaim::Foreign(existing) => {
+                Err(anyhow::Error::new(ForeignVolumeMarkerError {
+                    bucket: format_info.bucket.clone(),
+                    name: format_info.name.clone(),
+                    owner_uuid: existing.uuid,
+                    owner_backend: existing.backend.to_string(),
+                    local_uuid: format_info.uuid.clone(),
+                }))
+            }
+        }
+    }
+}
+
 fn run(request: JanitorRunRequest) -> anyhow::Result<()> {
     let JanitorRunRequest {
         name,
@@ -841,6 +876,8 @@ fn run(request: JanitorRunRequest) -> anyhow::Result<()> {
     };
 
     let rt = tokio::runtime::Runtime::new()?;
+    let marker_store =
+        studiofs_data::DataStore::new(&studiofs_data::DataStoreConfig::from(&format_info))?;
     let cancellation = CancellationToken::new();
     let signal_cancel = cancellation.clone();
     rt.spawn(async move {
@@ -872,6 +909,7 @@ fn run(request: JanitorRunRequest) -> anyhow::Result<()> {
     }
 
     let mut restart_pending = full_scan;
+    let mut marker_verified = false;
     let interval = Duration::from_secs(interval_minutes.max(1).saturating_mul(60));
     let mut breaker = LoopBreaker::default();
     let mut command_exit: Option<(u8, &'static str)> = None;
@@ -937,6 +975,15 @@ fn run(request: JanitorRunRequest) -> anyhow::Result<()> {
                 "janitor phase=protection completed duration_ms={}",
                 duration_ms(protection_elapsed)
             );
+            if !marker_verified {
+                progress.phase("volume_marker");
+                rt.block_on(verify_janitor_volume_marker(
+                    &marker_store,
+                    &format_info,
+                    dry_run,
+                ))?;
+                marker_verified = true;
+            }
             // The owning client proves its abandoned uploads; this cycle then deletes them.
             let abandoned_uploads =
                 JanitorMetadataSource::retire_abandoned_uploads(metadata, dry_run)?;
@@ -5461,5 +5508,99 @@ mod tests {
             );
             writer.delete(&foreign).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn janitor_marker_guard_handles_live_and_dry_run_modes() {
+        let raw = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let make_format = |uuid: &str| {
+            studiofs_meta::FormatInfo::new(
+                "vol".into(),
+                uuid.into(),
+                studiofs_meta::FormatInfoDataStore {
+                    endpoint: "https://storage.example".into(),
+                    bucket: "bucket-demo".into(),
+                    access_key: "ak".into(),
+                    secret_key: "sk".into(),
+                    region: "us-east-1".into(),
+                },
+                4,
+            )
+            .unwrap()
+        };
+
+        let vol_a = make_format("uuid-a");
+        let vol_b = make_format("uuid-b");
+        let store_a = studiofs_data::DataStore::with_operator_for_test(
+            &studiofs_data::DataStoreConfig::from(&vol_a),
+            raw.clone(),
+        )
+        .unwrap();
+        let store_b = studiofs_data::DataStore::with_operator_for_test(
+            &studiofs_data::DataStoreConfig::from(&vol_b),
+            raw.clone(),
+        )
+        .unwrap();
+
+        // Dry-run accepts missing marker without writing it.
+        verify_janitor_volume_marker(&store_a, &vol_a, true)
+            .await
+            .expect("dry-run janitor should accept missing marker");
+        assert_eq!(store_a.read_volume_marker().await.unwrap(), None);
+
+        // Live janitor claims missing marker automatically.
+        verify_janitor_volume_marker(&store_a, &vol_a, false)
+            .await
+            .expect("live janitor should claim missing marker");
+        assert_eq!(
+            store_a.read_volume_marker().await.unwrap().unwrap().uuid,
+            "uuid-a"
+        );
+
+        // Both modes accept own marker and refuse a foreign marker.
+        verify_janitor_volume_marker(&store_a, &vol_a, false)
+            .await
+            .expect("live janitor should accept own marker");
+        verify_janitor_volume_marker(&store_a, &vol_a, true)
+            .await
+            .expect("dry-run janitor should accept own marker");
+
+        let err_live = verify_janitor_volume_marker(&store_b, &vol_b, false)
+            .await
+            .expect_err("live janitor must refuse foreign marker");
+        assert!(err_live.to_string().contains("uuid-a"), "{err_live}");
+        assert_eq!(classify_error(&err_live), JanitorFailureClass::Terminal);
+        let mut breaker = LoopBreaker::default();
+        assert!(
+            breaker
+                .after_cycle(Err(err_live), true, Duration::from_secs(60))
+                .is_err(),
+            "foreign marker error must terminate --loop mode immediately"
+        );
+
+        let err_dry = verify_janitor_volume_marker(&store_b, &vol_b, true)
+            .await
+            .expect_err("dry-run janitor must refuse foreign marker");
+        assert!(err_dry.to_string().contains("uuid-a"), "{err_dry}");
+        assert_eq!(classify_error(&err_dry), JanitorFailureClass::Terminal);
+
+        // Malformed marker is also terminal.
+        raw.write("vol/.studiofs-volume", b"not-json".to_vec())
+            .await
+            .unwrap();
+        let err_malformed = verify_janitor_volume_marker(&store_a, &vol_a, true)
+            .await
+            .expect_err("malformed marker must be rejected");
+        assert_eq!(
+            classify_error(&err_malformed),
+            JanitorFailureClass::Terminal
+        );
+        let mut breaker = LoopBreaker::default();
+        assert!(
+            breaker
+                .after_cycle(Err(err_malformed), true, Duration::from_secs(60))
+                .is_err(),
+            "malformed marker error must terminate --loop mode immediately"
+        );
     }
 }

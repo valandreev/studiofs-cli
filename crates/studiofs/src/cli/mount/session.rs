@@ -12,6 +12,7 @@ use crate::diagnostics::{
 use anyhow::Context;
 use chrono::Utc;
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1394,6 +1395,15 @@ impl MountPlan {
             let runtime = Runtime::new()
                 .map_err(|error| anyhow::anyhow!("failed to create tokio runtime: {error}"))?;
             let _guard = runtime.enter();
+            let marker_store = studiofs_data::DataStore::new(&data_config).map_err(|error| {
+                anyhow::anyhow!("failed to init data store for volume marker check: {error}")
+            })?;
+            runtime.block_on(verify_mount_volume_marker(
+                &marker_store,
+                &format_info,
+                self.read_only_mount,
+                &self.command.meta_dir,
+            ))?;
             let backend = backend_factory();
             let diagnostics_runtime_fingerprint = LiveMountRuntimeFingerprint {
                 bridge: backend.name().to_string(),
@@ -2401,6 +2411,197 @@ where
     !disabled
 }
 
+const MOUNT_MARKER_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn storage_principal_fingerprint(access_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"studiofs-storage-principal-v1:");
+    hasher.update(access_key.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct MarkerVerifiedRecord {
+    uuid: String,
+    endpoint: String,
+    bucket: String,
+    principal_fingerprint: String,
+}
+
+impl MarkerVerifiedRecord {
+    fn for_format(format_info: &FormatInfo) -> Self {
+        Self {
+            uuid: format_info.uuid.clone(),
+            endpoint: format_info.endpoint.clone(),
+            bucket: format_info.bucket.clone(),
+            principal_fingerprint: storage_principal_fingerprint(&format_info.access_key),
+        }
+    }
+}
+
+fn marker_verified_record_path(meta_dir: &Path, volume_name: &str) -> PathBuf {
+    meta_dir.join(format!("{volume_name}.marker-verified.json"))
+}
+
+fn read_marker_verified_record(meta_dir: &Path, volume_name: &str) -> Option<MarkerVerifiedRecord> {
+    let path = marker_verified_record_path(meta_dir, volume_name);
+    let bytes = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(in crate::cli) fn write_marker_verified_record(meta_dir: &Path, format_info: &FormatInfo) {
+    let path = marker_verified_record_path(meta_dir, &format_info.name);
+    let record = MarkerVerifiedRecord::for_format(format_info);
+    if let Err(error) = utils::write_json_file_atomically(&path, &record) {
+        warn!(
+            volume = %format_info.name,
+            path = %path.display(),
+            error = %error,
+            "failed to persist local bucket ownership marker verification record"
+        );
+    }
+}
+
+enum MountMarkerProbeOutcome {
+    Verified,
+    MissingOnReadOnly,
+    Foreign(studiofs_data::VolumeMarker),
+    Invalid(String),
+    TimedOut,
+    ProbeError(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MountMarkerDecision {
+    ProceedAndRecord,
+    Proceed,
+    WarnAndProceed(String),
+    Refuse(String),
+}
+
+async fn probe_mount_volume_marker(
+    store: &studiofs_data::DataStore,
+    format_info: &FormatInfo,
+    read_only: bool,
+) -> MountMarkerProbeOutcome {
+    if read_only {
+        match store.read_volume_marker().await {
+            Ok(None) => MountMarkerProbeOutcome::MissingOnReadOnly,
+            Ok(Some(existing)) if existing.uuid == format_info.uuid => {
+                MountMarkerProbeOutcome::Verified
+            }
+            Ok(Some(existing)) => MountMarkerProbeOutcome::Foreign(existing),
+            Err(studiofs_data::store::DataError::InvalidVolumeMarker(reason)) => {
+                MountMarkerProbeOutcome::Invalid(reason)
+            }
+            Err(err) => MountMarkerProbeOutcome::ProbeError(err.to_string()),
+        }
+    } else {
+        let backend = studiofs_data::VolumeMarkerBackend::from(format_info.metadata.backend);
+        match store.ensure_volume_marker(backend).await {
+            Ok(
+                studiofs_data::VolumeMarkerClaim::Claimed(_)
+                | studiofs_data::VolumeMarkerClaim::AlreadyOurs(_),
+            ) => MountMarkerProbeOutcome::Verified,
+            Ok(studiofs_data::VolumeMarkerClaim::Foreign(existing)) => {
+                MountMarkerProbeOutcome::Foreign(existing)
+            }
+            Err(studiofs_data::store::DataError::InvalidVolumeMarker(reason)) => {
+                MountMarkerProbeOutcome::Invalid(reason)
+            }
+            Err(err) => MountMarkerProbeOutcome::ProbeError(err.to_string()),
+        }
+    }
+}
+
+fn decide_mount_volume_marker(
+    outcome: MountMarkerProbeOutcome,
+    format_info: &FormatInfo,
+    read_only: bool,
+    has_matching_record: bool,
+) -> MountMarkerDecision {
+    match outcome {
+        MountMarkerProbeOutcome::Verified => MountMarkerDecision::ProceedAndRecord,
+        MountMarkerProbeOutcome::MissingOnReadOnly => MountMarkerDecision::Proceed,
+        MountMarkerProbeOutcome::Foreign(existing) => {
+            let mode = if read_only { "read-only" } else { "writable" };
+            MountMarkerDecision::Refuse(format!(
+                "bucket '{}' has a volume ownership marker for '{}' owned by a different volume UUID {} (backend: {}); refusing {mode} mount for volume UUID {}",
+                format_info.bucket,
+                format_info.name,
+                existing.uuid,
+                existing.backend,
+                format_info.uuid,
+            ))
+        }
+        MountMarkerProbeOutcome::Invalid(reason) => MountMarkerDecision::Refuse(format!(
+            "bucket '{}' has a malformed volume ownership marker for '{}': {reason}",
+            format_info.bucket, format_info.name,
+        )),
+        MountMarkerProbeOutcome::TimedOut => {
+            if read_only || has_matching_record {
+                MountMarkerDecision::WarnAndProceed(
+                    "timed out verifying bucket ownership marker at mount startup; continuing local-first mount"
+                        .to_owned(),
+                )
+            } else {
+                MountMarkerDecision::Refuse(format!(
+                    "timed out verifying bucket ownership marker for '{}' and no prior local verification exists for this endpoint and bucket; retry once S3 is reachable",
+                    format_info.name,
+                ))
+            }
+        }
+        MountMarkerProbeOutcome::ProbeError(err) => {
+            if read_only || has_matching_record {
+                MountMarkerDecision::WarnAndProceed(format!(
+                    "could not verify bucket ownership marker at mount startup ({err}); continuing local-first mount"
+                ))
+            } else {
+                MountMarkerDecision::Refuse(format!(
+                    "bucket ownership for '{}' could not be verified yet ({err}) and no prior local verification exists for this endpoint and bucket; retry once S3 is reachable",
+                    format_info.name,
+                ))
+            }
+        }
+    }
+}
+
+async fn verify_mount_volume_marker(
+    store: &studiofs_data::DataStore,
+    format_info: &FormatInfo,
+    read_only: bool,
+    meta_dir: &Path,
+) -> anyhow::Result<()> {
+    let outcome = match tokio::time::timeout(
+        MOUNT_MARKER_VERIFY_TIMEOUT,
+        probe_mount_volume_marker(store, format_info, read_only),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => MountMarkerProbeOutcome::TimedOut,
+    };
+    let has_matching_record = read_marker_verified_record(meta_dir, &format_info.name)
+        .is_some_and(|record| record == MarkerVerifiedRecord::for_format(format_info));
+    match decide_mount_volume_marker(outcome, format_info, read_only, has_matching_record) {
+        MountMarkerDecision::ProceedAndRecord => {
+            write_marker_verified_record(meta_dir, format_info);
+            Ok(())
+        }
+        MountMarkerDecision::Proceed => Ok(()),
+        MountMarkerDecision::WarnAndProceed(message) => {
+            warn!(
+                volume = %format_info.name,
+                read_only,
+                "{message}"
+            );
+            Ok(())
+        }
+        MountMarkerDecision::Refuse(message) => anyhow::bail!("{message}"),
+    }
+}
+
 fn apply_mount_endpoint_override(
     mut format_info: FormatInfo,
     endpoint: Option<&str>,
@@ -2881,6 +3082,7 @@ mod tests {
             .set_format_info(&format_info)
             .expect("set format info");
         engine.init_root(0, 0).expect("init root");
+        write_marker_verified_record(&meta_dir, &format_info);
         (meta_dir, engine, format_info)
     }
 
@@ -4658,5 +4860,208 @@ mod tests {
             .launch()
             .expect("mount launch should survive diagnostics startup failure");
         assert_eq!(events.lock().expect("lock events").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mount_marker_guard_handles_writable_and_read_only_modes() {
+        let raw = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let make_format = |uuid: &str| {
+            FormatInfo::new(
+                "demo".into(),
+                uuid.into(),
+                studiofs_meta::FormatInfoDataStore {
+                    endpoint: "https://storage.example".into(),
+                    bucket: "bucket-demo".into(),
+                    access_key: "ak-principal-token-123".into(),
+                    secret_key: "sk-secret-token-456".into(),
+                    region: "us-east-1".into(),
+                },
+                4,
+            )
+            .unwrap()
+        };
+
+        let vol_a = make_format("uuid-a");
+        let vol_b = make_format("uuid-b");
+        let store_a = studiofs_data::DataStore::with_operator_for_test(
+            &DataStoreConfig::from(&vol_a),
+            raw.clone(),
+        )
+        .unwrap();
+        let store_b = studiofs_data::DataStore::with_operator_for_test(
+            &DataStoreConfig::from(&vol_b),
+            raw.clone(),
+        )
+        .unwrap();
+
+        let meta_dir = studiofs_test_support::workspace_target_tempdir("mount-marker-");
+
+        // Read-only mount on a legacy volume without marker succeeds and does not write a marker or local record.
+        verify_mount_volume_marker(&store_a, &vol_a, true, meta_dir.path())
+            .await
+            .expect("read-only mount must accept missing marker");
+        assert_eq!(store_a.read_volume_marker().await.unwrap(), None);
+        assert_eq!(
+            read_marker_verified_record(meta_dir.path(), &vol_a.name),
+            None
+        );
+
+        // Writable mount claims the missing marker automatically and writes the local verification record.
+        verify_mount_volume_marker(&store_a, &vol_a, false, meta_dir.path())
+            .await
+            .expect("writable mount should claim missing marker");
+        assert_eq!(
+            store_a.read_volume_marker().await.unwrap().unwrap().uuid,
+            "uuid-a"
+        );
+        assert_eq!(
+            read_marker_verified_record(meta_dir.path(), &vol_a.name),
+            Some(MarkerVerifiedRecord::for_format(&vol_a))
+        );
+        let raw_record =
+            std::fs::read_to_string(marker_verified_record_path(meta_dir.path(), &vol_a.name))
+                .expect("local verification record must exist");
+        assert!(!raw_record.contains("access_key"), "{raw_record}");
+        assert!(!raw_record.contains("secret_key"), "{raw_record}");
+        assert!(!raw_record.contains(&vol_a.access_key), "{raw_record}");
+        assert!(!raw_record.contains(&vol_a.secret_key), "{raw_record}");
+        assert!(raw_record.contains("principal_fingerprint"), "{raw_record}");
+
+        // Both writable and read-only mounts accept their own marker.
+        verify_mount_volume_marker(&store_a, &vol_a, false, meta_dir.path())
+            .await
+            .expect("writable mount should accept own marker");
+        verify_mount_volume_marker(&store_a, &vol_a, true, meta_dir.path())
+            .await
+            .expect("read-only mount should accept own marker");
+
+        // Both writable and read-only mounts refuse a foreign marker.
+        let err_rw = verify_mount_volume_marker(&store_b, &vol_b, false, meta_dir.path())
+            .await
+            .expect_err("writable mount must refuse foreign marker");
+        assert!(err_rw.to_string().contains("uuid-a"), "{err_rw}");
+        let err_ro = verify_mount_volume_marker(&store_b, &vol_b, true, meta_dir.path())
+            .await
+            .expect_err("read-only mount must refuse foreign marker");
+        assert!(err_ro.to_string().contains("uuid-a"), "{err_ro}");
+    }
+
+    #[test]
+    fn mount_volume_marker_decision_matrix_enforces_local_first_and_verification() {
+        let format = FormatInfo::new(
+            "demo".into(),
+            "uuid-1".into(),
+            studiofs_meta::schema::FormatInfoDataStore {
+                endpoint: "https://s3.example.test".into(),
+                bucket: "bucket-a".into(),
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                region: "us-east-1".into(),
+            },
+            4,
+        )
+        .unwrap();
+        let foreign = studiofs_data::VolumeMarker {
+            uuid: "uuid-other".into(),
+            name: "demo".into(),
+            backend: studiofs_data::VolumeMarkerBackend::Postgres,
+        };
+
+        // Verified always proceeds and records.
+        for read_only in [false, true] {
+            for has_record in [false, true] {
+                assert_eq!(
+                    decide_mount_volume_marker(
+                        MountMarkerProbeOutcome::Verified,
+                        &format,
+                        read_only,
+                        has_record,
+                    ),
+                    MountMarkerDecision::ProceedAndRecord
+                );
+            }
+        }
+
+        // Missing on read-only proceeds without writing a record.
+        assert_eq!(
+            decide_mount_volume_marker(
+                MountMarkerProbeOutcome::MissingOnReadOnly,
+                &format,
+                true,
+                false,
+            ),
+            MountMarkerDecision::Proceed
+        );
+
+        // Foreign and malformed markers always refuse, even on read-only or with a matching record.
+        for read_only in [false, true] {
+            for has_record in [false, true] {
+                assert!(matches!(
+                    decide_mount_volume_marker(
+                        MountMarkerProbeOutcome::Foreign(foreign.clone()),
+                        &format,
+                        read_only,
+                        has_record,
+                    ),
+                    MountMarkerDecision::Refuse(msg) if msg.contains("uuid-other")
+                ));
+                assert!(matches!(
+                    decide_mount_volume_marker(
+                        MountMarkerProbeOutcome::Invalid("bad json".into()),
+                        &format,
+                        read_only,
+                        has_record,
+                    ),
+                    MountMarkerDecision::Refuse(msg) if msg.contains("bad json")
+                ));
+            }
+        }
+
+        // Timeout and S3 errors (retryable or non-retryable like 403 PermissionDenied):
+        for outcome_fn in [
+            || MountMarkerProbeOutcome::TimedOut,
+            || MountMarkerProbeOutcome::ProbeError("transient network error".into()),
+            || MountMarkerProbeOutcome::ProbeError("PermissionDenied (403)".into()),
+        ] {
+            // Read-only mount always warns and continues regardless of record.
+            for has_record in [false, true] {
+                assert!(matches!(
+                    decide_mount_volume_marker(outcome_fn(), &format, true, has_record),
+                    MountMarkerDecision::WarnAndProceed(_)
+                ));
+            }
+            // Writable mount with matching local record warns and continues (local-first).
+            assert!(matches!(
+                decide_mount_volume_marker(outcome_fn(), &format, false, true),
+                MountMarkerDecision::WarnAndProceed(_)
+            ));
+            // Writable mount without matching local record refuses and asks operator to retry.
+            assert!(matches!(
+                decide_mount_volume_marker(outcome_fn(), &format, false, false),
+                MountMarkerDecision::Refuse(msg) if msg.contains("retry once S3 is reachable")
+            ));
+        }
+
+        // Record equality checks all four fields (uuid, endpoint, bucket, principal_fingerprint).
+        let base = MarkerVerifiedRecord::for_format(&format);
+        let mut same_principal = format.clone();
+        same_principal.secret_key = "sk-rotated-only".into();
+        assert_eq!(base, MarkerVerifiedRecord::for_format(&same_principal));
+
+        let mut diff_uuid = format.clone();
+        diff_uuid.uuid = "uuid-2".into();
+        assert_ne!(base, MarkerVerifiedRecord::for_format(&diff_uuid));
+
+        let mut diff_endpoint = format.clone();
+        diff_endpoint.endpoint = "https://other.example.test".into();
+        assert_ne!(base, MarkerVerifiedRecord::for_format(&diff_endpoint));
+
+        let mut diff_bucket = format.clone();
+        diff_bucket.bucket = "bucket-b".into();
+        assert_ne!(base, MarkerVerifiedRecord::for_format(&diff_bucket));
+
+        let mut diff_access_key = format.clone();
+        diff_access_key.access_key = "ak-other-tenant".into();
+        assert_ne!(base, MarkerVerifiedRecord::for_format(&diff_access_key));
     }
 }

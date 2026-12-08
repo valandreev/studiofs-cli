@@ -26,7 +26,7 @@ use crate::shared_metadata::error::{
 use crate::shared_metadata::lifecycle::crypto::{ACTIVE_CRYPTO_KEY_STATE, VolumeCryptoKeyRecord};
 use crate::shared_metadata::lifecycle::volume_settings::{
     VolumeSettingsCasEvaluation, VolumeSettingsChange, apply_shared_s3_settings_patch,
-    evaluate_volume_settings_cas,
+    evaluate_volume_settings_cas, verify_patched_s3_target,
 };
 use crate::shared_metadata::types::{
     RemoteCallContext, SharedS3SettingsUpdateRequest, VolumeSettingsCasOutcome,
@@ -423,6 +423,14 @@ pub async fn update_shared_s3_settings(
         let updated =
             apply_shared_s3_settings_patch(current_format, &request.expected_uuid, &request.patch)
                 .map_err(|error| map_meta_error(OP_S3, error))?;
+        verify_patched_s3_target(
+            &updated,
+            request
+                .expected_s3_target
+                .as_ref()
+                .map(|(endpoint, bucket)| (endpoint.as_str(), bucket.as_str())),
+        )
+        .map_err(|error| map_meta_error(OP_S3, error))?;
         let next_format_info = serde_json::to_vec(&updated)
             .map_err(|_| storage(OP_S3, "format info serialization failed"))?;
 
@@ -1149,6 +1157,7 @@ mod tests {
                 bucket: Some("new-bucket".to_owned()),
                 ..Default::default()
             },
+            expected_s3_target: None,
             client_id: "client".to_owned(),
             client_timestamp_ms: 10,
             fence: fence(),
@@ -1182,6 +1191,7 @@ mod tests {
                 bucket: Some("new-bucket".to_owned()),
                 ..Default::default()
             },
+            expected_s3_target: None,
             client_id: "client".to_owned(),
             client_timestamp_ms: 10,
             fence: fence(),
@@ -1214,6 +1224,7 @@ mod tests {
                 trash_days: Some(3),
                 ..Default::default()
             },
+            expected_s3_target: None,
             client_id: "client".to_owned(),
             client_timestamp_ms: 10,
             fence: fence(),
@@ -1261,6 +1272,7 @@ mod tests {
                 trash_days: Some(3),
                 ..Default::default()
             },
+            expected_s3_target: None,
             client_id: "client".to_owned(),
             client_timestamp_ms: 10,
             fence: fence(),
@@ -1287,6 +1299,7 @@ mod tests {
             volume_id: 7,
             expected_uuid: "uuid-1".to_owned(),
             patch: Default::default(),
+            expected_s3_target: None,
             client_id: "client".to_owned(),
             client_timestamp_ms: 10,
             fence: fence(),
@@ -1296,6 +1309,48 @@ mod tests {
             .unwrap_err();
         assert!(!format!("{error:?}").contains(SECRET));
         assert!(!format!("{error}").contains(SECRET));
+    }
+
+    #[tokio::test]
+    async fn s3_update_refuses_when_concurrent_change_alters_verified_target() {
+        let initial = format_info();
+        let mut concurrent = initial.clone();
+        concurrent.endpoint = "https://concurrent.example.test".to_owned();
+        let conflict = Value::Array(vec![bulk("err"), bulk("FORMAT_INFO_CONFLICT")]);
+        let transport = RecordingTransport::new(vec![
+            bulk(&serde_json::to_string(&initial).expect("initial json")),
+            conflict,
+            bulk(&serde_json::to_string(&concurrent).expect("concurrent json")),
+        ]);
+        let request = SharedS3SettingsUpdateRequest {
+            volume_id: 7,
+            expected_uuid: "uuid-1".to_owned(),
+            patch: crate::shared_metadata::types::SharedS3SettingsPatch {
+                bucket: Some("new-bucket".to_owned()),
+                ..Default::default()
+            },
+            expected_s3_target: Some((initial.endpoint.clone(), "new-bucket".to_owned())),
+            client_id: "client".to_owned(),
+            client_timestamp_ms: 10,
+            fence: fence(),
+        };
+        let error = update_shared_s3_settings(&transport, &keys(), &request, &ctx())
+            .await
+            .expect_err("concurrent endpoint change must be refused without writing");
+        assert!(
+            error.to_string().contains("changed concurrently"),
+            "{error:?}"
+        );
+        let fcalls: Vec<_> = transport
+            .commands()
+            .into_iter()
+            .filter(|args| args[0] == "FCALL")
+            .collect();
+        assert_eq!(
+            fcalls.len(),
+            1,
+            "rebase must refuse before issuing a second FCALL"
+        );
     }
 
     #[test]

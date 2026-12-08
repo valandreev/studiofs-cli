@@ -79,6 +79,10 @@ pub enum DataError {
     /// Payload transfer was stopped by mount shutdown.
     #[error("payload transfer cancelled by shutdown")]
     TransferCancelled,
+
+    /// The bucket volume ownership marker is malformed or incomplete.
+    #[error("invalid volume ownership marker: {0}")]
+    InvalidVolumeMarker(String),
 }
 
 impl DataError {
@@ -97,10 +101,88 @@ impl DataError {
             | Self::Object(_)
             | Self::InvalidObjectKey(_)
             | Self::InvalidRange { .. }
-            | Self::CryptoWorkerJoin(_) => false,
+            | Self::CryptoWorkerJoin(_)
+            | Self::InvalidVolumeMarker(_) => false,
             Self::TransferCancelled => false,
         }
     }
+}
+
+/// Filename of the per-name volume ownership marker (`<name>/.studiofs-volume`).
+pub const VOLUME_MARKER_FILENAME: &str = ".studiofs-volume";
+
+const MAX_VOLUME_MARKER_BYTES: u64 = 4096;
+const MAX_VOLUME_MARKER_UUID_BYTES: usize = 128;
+const MAX_VOLUME_MARKER_NAME_BYTES: usize = 255;
+
+fn is_valid_volume_marker_uuid(uuid: &str) -> bool {
+    !uuid.is_empty()
+        && uuid.len() <= MAX_VOLUME_MARKER_UUID_BYTES
+        && uuid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_valid_volume_marker_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_VOLUME_MARKER_NAME_BYTES
+        && !matches!(name, "." | "..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+}
+
+/// Metadata backend kind recorded in a bucket volume ownership marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VolumeMarkerBackend {
+    /// PostgreSQL-backed shared metadata.
+    Postgres,
+    /// Redis-compatible shared metadata.
+    Redis,
+}
+
+impl fmt::Display for VolumeMarkerBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Postgres => f.write_str("postgres"),
+            Self::Redis => f.write_str("redis"),
+        }
+    }
+}
+
+impl From<studiofs_meta::MetadataBackend> for VolumeMarkerBackend {
+    fn from(backend: studiofs_meta::MetadataBackend) -> Self {
+        match backend {
+            studiofs_meta::MetadataBackend::Postgres
+            | studiofs_meta::MetadataBackend::RedbLocal => Self::Postgres,
+            studiofs_meta::MetadataBackend::RedisCompatible => Self::Redis,
+        }
+    }
+}
+
+/// JSON ownership marker stored at `<name>/.studiofs-volume`.
+///
+/// Records only volume identity and backend kind; never credentials or DSNs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VolumeMarker {
+    /// Immutable volume UUID owning this `<name>/` namespace in the bucket.
+    pub uuid: String,
+    /// Volume name.
+    pub name: String,
+    /// Metadata backend managing this volume.
+    pub backend: VolumeMarkerBackend,
+}
+
+/// Result of claiming or verifying a volume's `<name>/.studiofs-volume` marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VolumeMarkerClaim {
+    /// Marker was absent and was atomically created for this volume.
+    Claimed(VolumeMarker),
+    /// Marker already existed and names this volume's UUID.
+    AlreadyOurs(VolumeMarker),
+    /// Marker already existed and names a different volume's UUID.
+    Foreign(VolumeMarker),
 }
 
 /// Result type for all datastore operations.
@@ -1580,12 +1662,173 @@ impl DataStore {
         self.op.exists(path).await.map_err(DataError::from)
     }
 
-    /// Delete all data associated with this volume.
+    /// Return the bucket key for this volume's ownership marker (`<name>/.studiofs-volume`).
+    pub fn volume_marker_key(&self) -> DataResult<String> {
+        let name = self.volume_name.as_str();
+        if name.is_empty()
+            || matches!(name, "." | "..")
+            || name.contains('/')
+            || name.contains('\\')
+        {
+            return Err(DataError::InvalidObjectKey(self.volume_name.clone()));
+        }
+        Ok(format!("{name}/{VOLUME_MARKER_FILENAME}"))
+    }
+
+    /// Read `<name>/.studiofs-volume`, returning `Ok(None)` when absent.
+    pub async fn read_volume_marker(&self) -> DataResult<Option<VolumeMarker>> {
+        let key = self.volume_marker_key()?;
+        // Stat first: S3 answers an over-long range with a short 206 body, which OpenDAL rejects.
+        let len = match self.op.stat(&key).await {
+            Ok(meta) => meta.content_length(),
+            Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(DataError::from(err)),
+        };
+        if len > MAX_VOLUME_MARKER_BYTES {
+            return Err(DataError::InvalidVolumeMarker(format!(
+                "{key}: exceeds maximum size of {MAX_VOLUME_MARKER_BYTES} bytes"
+            )));
+        }
+        let bytes = if len == 0 {
+            bytes::Bytes::new()
+        } else {
+            match self.op.read_with(&key).range(0..len).await {
+                Ok(buf) => buf.to_bytes(),
+                Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(DataError::from(err)),
+            }
+        };
+        if bytes.len() > MAX_VOLUME_MARKER_BYTES as usize {
+            return Err(DataError::InvalidVolumeMarker(format!(
+                "{key}: exceeds maximum size of {MAX_VOLUME_MARKER_BYTES} bytes"
+            )));
+        }
+        let marker: VolumeMarker = serde_json::from_slice(&bytes)
+            .map_err(|err| DataError::InvalidVolumeMarker(format!("{key}: {err}")))?;
+        if !is_valid_volume_marker_uuid(&marker.uuid) {
+            return Err(DataError::InvalidVolumeMarker(format!(
+                "{key}: invalid volume uuid"
+            )));
+        }
+        if !is_valid_volume_marker_name(&marker.name) {
+            return Err(DataError::InvalidVolumeMarker(format!(
+                "{key}: invalid volume name"
+            )));
+        }
+        Ok(Some(marker))
+    }
+
+    /// Atomically claim `<name>/.studiofs-volume` with a conditional create
+    /// (`if_not_exists(true)`).
     ///
-    /// WARNING: This deletes everything under `{volume_name}/`.
+    /// If the conditional create loses a race (condition failed), reads the
+    /// existing marker back and compares UUIDs to distinguish
+    /// [`VolumeMarkerClaim::AlreadyOurs`] from [`VolumeMarkerClaim::Foreign`].
+    pub async fn claim_volume_marker(
+        &self,
+        backend: VolumeMarkerBackend,
+    ) -> DataResult<VolumeMarkerClaim> {
+        let key = self.volume_marker_key()?;
+        if !is_valid_volume_marker_uuid(&self.config.volume_uuid) {
+            return Err(DataError::InvalidVolumeMarker(
+                "cannot claim volume marker with invalid uuid".to_owned(),
+            ));
+        }
+        if !is_valid_volume_marker_name(&self.volume_name) {
+            return Err(DataError::InvalidVolumeMarker(
+                "cannot claim volume marker with invalid volume name".to_owned(),
+            ));
+        }
+        let marker = VolumeMarker {
+            uuid: self.config.volume_uuid.clone(),
+            name: self.volume_name.clone(),
+            backend,
+        };
+        let payload = serde_json::to_vec(&marker)
+            .map_err(|err| DataError::InvalidVolumeMarker(format!("serialize marker: {err}")))?;
+
+        for attempt in 0..2 {
+            match self
+                .op
+                .write_with(&key, payload.clone())
+                .if_not_exists(true)
+                .await
+            {
+                Ok(_) => return Ok(VolumeMarkerClaim::Claimed(marker)),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        opendal::ErrorKind::ConditionNotMatch
+                            | opendal::ErrorKind::AlreadyExists
+                            | opendal::ErrorKind::Conflict
+                    ) =>
+                {
+                    match self.read_volume_marker().await? {
+                        Some(existing) if existing.uuid == self.config.volume_uuid => {
+                            return Ok(VolumeMarkerClaim::AlreadyOurs(existing));
+                        }
+                        Some(existing) => return Ok(VolumeMarkerClaim::Foreign(existing)),
+                        None if attempt == 0 => continue,
+                        None => {
+                            return Err(DataError::Storage(
+                                "volume ownership marker vanished during claim; retry".to_owned(),
+                            ));
+                        }
+                    }
+                }
+                Err(err) => return Err(DataError::from(err)),
+            }
+        }
+        Err(DataError::Storage(
+            "volume ownership marker claim did not settle; retry".to_owned(),
+        ))
+    }
+
+    /// Verify an existing `<name>/.studiofs-volume` marker or atomically claim
+    /// it when absent (used by writable mount, janitor, destroy, and `umeta`).
+    pub async fn ensure_volume_marker(
+        &self,
+        backend: VolumeMarkerBackend,
+    ) -> DataResult<VolumeMarkerClaim> {
+        if let Some(existing) = self.read_volume_marker().await? {
+            return if existing.uuid == self.config.volume_uuid {
+                Ok(VolumeMarkerClaim::AlreadyOurs(existing))
+            } else {
+                Ok(VolumeMarkerClaim::Foreign(existing))
+            };
+        }
+        self.claim_volume_marker(backend).await
+    }
+
+    /// Delete `<name>/.studiofs-volume` (called last during full destroy).
+    pub async fn delete_volume_marker(&self) -> DataResult<()> {
+        let key = self.volume_marker_key()?;
+        self.op.delete(&key).await?;
+        Ok(())
+    }
+
+    /// Delete this volume's payload and metadata artifacts under its configured
+    /// `data_prefix` (for PostgreSQL volumes, `<volume_name>/objects/`).
+    ///
+    /// Leaves `<volume_name>/.studiofs-volume` and any UUID-scoped sibling roots
+    /// (`<volume_name>/<uuid>/`) untouched. Refuses without deleting if
+    /// `data_prefix` is empty, root (`/`), contains traversal segments, or
+    /// equals `<volume_name>/`.
     pub async fn delete_volume_data(&self) -> DataResult<()> {
-        self.delete_all_under(&format!("{}/", self.volume_name))
-            .await
+        let prefix = &self.config.data_prefix;
+        let volume_root = format!("{}/", self.volume_name);
+        if prefix.is_empty()
+            || prefix == "/"
+            || prefix == &volume_root
+            || !prefix.ends_with('/')
+            || prefix.contains('\\')
+            || prefix
+                .split('/')
+                .any(|segment| matches!(segment, "." | ".."))
+        {
+            return Err(DataError::InvalidObjectKey(prefix.clone()));
+        }
+        self.delete_all_under(prefix).await
     }
 
     /// Deletes everything under this volume's UUID-scoped root
@@ -2018,6 +2261,7 @@ mod tests {
         InFlightRead(Arc<InFlightReads>),
         FailingList,
         PrefixStatFailure,
+        LoseConditionalWrite(opendal::ErrorKind),
     }
 
     impl Layer for TestLayer {
@@ -2100,6 +2344,14 @@ mod tests {
             path: &str,
             args: OpWrite,
         ) -> opendal::Result<Self::Writer> {
+            if let TestLayer::LoseConditionalWrite(kind) = self.mode
+                && args.if_not_exists()
+            {
+                return Err(opendal::Error::new(
+                    kind,
+                    "simulated conditional create race loss",
+                ));
+            }
             self.inner.write(ctx, path, args)
         }
 
@@ -3557,7 +3809,7 @@ mod tests {
         let raw = Operator::new(Memory::default()).unwrap();
         let owned = [
             "unit-volume/objects/aa/bb/payload",
-            "unit-volume/snapshots/marker",
+            "unit-volume/objects/metadata/snapshots/marker",
         ];
         let neighbors = [
             "unit-volume-other/objects/payload",
@@ -3582,6 +3834,280 @@ mod tests {
             );
         }
         store.delete_volume_data().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pg_delete_volume_data_preserves_redis_uuid_root_and_marker() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let pg_owned = [
+            "unit-volume/objects/aa/bb/payload",
+            "unit-volume/objects/metadata/snapshots/snap-1/metadata.redb",
+        ];
+        let protected = [
+            "unit-volume/11111111-2222-4333-8444-555555555555/objects/aa/bb/payload",
+            "unit-volume/11111111-2222-4333-8444-555555555555/objects/metadata/snapshots/marker",
+            "unit-volume/.studiofs-volume",
+        ];
+        for key in pg_owned.into_iter().chain(protected) {
+            raw.write(key, "payload").await.unwrap();
+        }
+        let store =
+            DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
+
+        store.delete_volume_data().await.unwrap();
+
+        for key in pg_owned {
+            assert!(!raw.exists(key).await.unwrap(), "PG key remains: {key}");
+        }
+        for key in protected {
+            assert!(
+                raw.exists(key).await.unwrap(),
+                "non-PG key deleted by PG destroy: {key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_volume_data_refuses_volume_root_or_bucket_root() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        raw.write("unit-volume/objects/aa/bb/payload", "payload")
+            .await
+            .unwrap();
+        for unsafe_prefix in ["unit-volume/", "/"] {
+            let mut config = encrypted_test_config();
+            config.data_prefix = unsafe_prefix.to_owned();
+            let store = DataStore::with_operator_for_test(&config, raw.clone()).unwrap();
+            let err = store.delete_volume_data().await.unwrap_err();
+            assert!(
+                matches!(err, DataError::InvalidObjectKey(_)),
+                "expected InvalidObjectKey for {unsafe_prefix:?}, got {err:?}"
+            );
+        }
+        assert!(
+            raw.exists("unit-volume/objects/aa/bb/payload")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn volume_marker_claim_and_ensure_outcomes() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let pg_cfg = encrypted_test_config();
+        let pg_store = DataStore::with_operator_for_test(&pg_cfg, raw.clone()).unwrap();
+
+        assert_eq!(pg_store.read_volume_marker().await.unwrap(), None);
+
+        let claimed = pg_store
+            .claim_volume_marker(VolumeMarkerBackend::Postgres)
+            .await
+            .unwrap();
+        let expected_marker = VolumeMarker {
+            uuid: pg_cfg.volume_uuid.clone(),
+            name: pg_cfg.volume_name.clone(),
+            backend: VolumeMarkerBackend::Postgres,
+        };
+        assert_eq!(claimed, VolumeMarkerClaim::Claimed(expected_marker.clone()));
+
+        // Persisted JSON has only {uuid, name, backend} and no credentials.
+        let bytes = raw
+            .read("unit-volume/.studiofs-volume")
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let obj = json.as_object().unwrap();
+        assert_eq!(obj.len(), 3);
+        assert_eq!(obj["uuid"], pg_cfg.volume_uuid);
+        assert_eq!(obj["name"], pg_cfg.volume_name);
+        assert_eq!(obj["backend"], "postgres");
+
+        // Re-claiming with the same UUID hits ConditionNotMatch -> reads back -> AlreadyOurs.
+        let ours = pg_store
+            .claim_volume_marker(VolumeMarkerBackend::Postgres)
+            .await
+            .unwrap();
+        assert_eq!(
+            ours,
+            VolumeMarkerClaim::AlreadyOurs(expected_marker.clone())
+        );
+        assert_eq!(
+            pg_store
+                .ensure_volume_marker(VolumeMarkerBackend::Postgres)
+                .await
+                .unwrap(),
+            VolumeMarkerClaim::AlreadyOurs(expected_marker.clone())
+        );
+
+        // A second volume with the same name (Redis) sees Foreign and leaves the PG marker intact.
+        let mut redis_cfg = encrypted_test_config();
+        redis_cfg.volume_uuid = "11111111-2222-4333-8444-555555555555".into();
+        redis_cfg.data_prefix = format!("unit-volume/{}/objects/", redis_cfg.volume_uuid);
+        let redis_store = DataStore::with_operator_for_test(&redis_cfg, raw.clone()).unwrap();
+        assert_eq!(
+            redis_store
+                .claim_volume_marker(VolumeMarkerBackend::Redis)
+                .await
+                .unwrap(),
+            VolumeMarkerClaim::Foreign(expected_marker.clone())
+        );
+        assert_eq!(
+            redis_store
+                .ensure_volume_marker(VolumeMarkerBackend::Redis)
+                .await
+                .unwrap(),
+            VolumeMarkerClaim::Foreign(expected_marker.clone())
+        );
+        assert_eq!(
+            pg_store.read_volume_marker().await.unwrap(),
+            Some(expected_marker)
+        );
+
+        // Deleting the marker removes only the marker, not payload objects.
+        raw.write("unit-volume/objects/aa/bb/payload", "payload")
+            .await
+            .unwrap();
+        pg_store.delete_volume_marker().await.unwrap();
+        assert_eq!(pg_store.read_volume_marker().await.unwrap(), None);
+        assert!(
+            raw.exists("unit-volume/objects/aa/bb/payload")
+                .await
+                .unwrap()
+        );
+
+        // Malformed marker fails closed as non-retryable InvalidVolumeMarker.
+        raw.write("unit-volume/.studiofs-volume", "{not-json")
+            .await
+            .unwrap();
+        let err = pg_store.read_volume_marker().await.unwrap_err();
+        assert!(matches!(err, DataError::InvalidVolumeMarker(_)));
+        assert!(!err.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn volume_marker_rejects_oversized_objects() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let pg_cfg = encrypted_test_config();
+        let pg_store = DataStore::with_operator_for_test(&pg_cfg, raw.clone()).unwrap();
+
+        let oversized = vec![b' '; (MAX_VOLUME_MARKER_BYTES as usize) + 1];
+        raw.write("unit-volume/.studiofs-volume", oversized)
+            .await
+            .unwrap();
+        let err = pg_store.read_volume_marker().await.unwrap_err();
+        assert!(
+            matches!(err, DataError::InvalidVolumeMarker(_)),
+            "expected InvalidVolumeMarker, got {err:?}"
+        );
+        assert!(err.to_string().contains("exceeds maximum size"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn volume_marker_rejects_control_characters_without_leaking_them() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let pg_cfg = encrypted_test_config();
+        let pg_store = DataStore::with_operator_for_test(&pg_cfg, raw.clone()).unwrap();
+
+        let bad_payloads = [
+            serde_json::json!({
+                "uuid": "uuid-\x1b[31mred\r\n",
+                "name": "unit-volume",
+                "backend": "postgres",
+            }),
+            serde_json::json!({
+                "uuid": "uuid-valid",
+                "name": "unit-\x1b[2J\r\nvolume",
+                "backend": "postgres",
+            }),
+            serde_json::json!({
+                "uuid": "uuid-valid",
+                "name": "../escape",
+                "backend": "postgres",
+            }),
+        ];
+
+        for payload in bad_payloads {
+            raw.write(
+                "unit-volume/.studiofs-volume",
+                serde_json::to_vec(&payload).unwrap(),
+            )
+            .await
+            .unwrap();
+            let err = pg_store.read_volume_marker().await.unwrap_err();
+            assert!(
+                matches!(err, DataError::InvalidVolumeMarker(_)),
+                "expected InvalidVolumeMarker, got {err:?}"
+            );
+            let rendered = err.to_string();
+            assert!(
+                !rendered.chars().any(char::is_control),
+                "error string must not contain control chars: {rendered:?}"
+            );
+        }
+
+        // claim_volume_marker also rejects control characters in volume_uuid.
+        let mut bad_cfg = pg_cfg.clone();
+        bad_cfg.volume_uuid = "uuid-\x1b[31m".into();
+        let bad_store = DataStore::with_operator_for_test(&bad_cfg, raw.clone()).unwrap();
+        let err = bad_store
+            .claim_volume_marker(VolumeMarkerBackend::Postgres)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DataError::InvalidVolumeMarker(_)));
+        assert!(!err.to_string().chars().any(char::is_control));
+    }
+
+    #[tokio::test]
+    async fn volume_marker_claim_lost_race_reads_winner_back() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let pg_cfg = encrypted_test_config();
+        let foreign = VolumeMarker {
+            uuid: "22222222-3333-4444-8555-666666666666".into(),
+            name: pg_cfg.volume_name.clone(),
+            backend: VolumeMarkerBackend::Redis,
+        };
+        for err_kind in [
+            opendal::ErrorKind::ConditionNotMatch,
+            opendal::ErrorKind::AlreadyExists,
+            opendal::ErrorKind::Conflict,
+        ] {
+            raw.write(
+                "unit-volume/.studiofs-volume",
+                serde_json::to_vec(&foreign).unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let racing_op = raw.clone().layer(TestLayer::LoseConditionalWrite(err_kind));
+            let pg_store = DataStore::with_operator_for_test(&pg_cfg, racing_op.clone()).unwrap();
+            assert_eq!(
+                pg_store
+                    .claim_volume_marker(VolumeMarkerBackend::Postgres)
+                    .await
+                    .unwrap(),
+                VolumeMarkerClaim::Foreign(foreign.clone())
+            );
+
+            // If the concurrent winner had our own UUID, losing the conditional write returns AlreadyOurs.
+            let ours = VolumeMarker {
+                uuid: pg_cfg.volume_uuid.clone(),
+                name: pg_cfg.volume_name.clone(),
+                backend: VolumeMarkerBackend::Postgres,
+            };
+            raw.write(
+                "unit-volume/.studiofs-volume",
+                serde_json::to_vec(&ours).unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                pg_store
+                    .claim_volume_marker(VolumeMarkerBackend::Postgres)
+                    .await
+                    .unwrap(),
+                VolumeMarkerClaim::AlreadyOurs(ours)
+            );
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::shared_metadata::lifecycle::volume_settings::{
     ResolvedSharedVolumeRef, SharedVolumeAdminBackend, SharedVolumeLookupError,
     SharedVolumeSettingsReadError, VolumeAdminFuture, VolumeSettingsCasEvaluation,
     VolumeSettingsChange, apply_shared_s3_settings_patch, evaluate_volume_settings_cas,
+    verify_patched_s3_target,
 };
 use crate::shared_metadata::{PublicationFence, SharedS3SettingsPatch, VolumeSettingsCasOutcome};
 use crate::trash::{MetaVolumeSettings, VolumeSettings};
@@ -25,6 +26,8 @@ pub struct S3VolumeSettingsUpdate<'a> {
     pub region: Option<&'a str>,
     /// Replacement trash retention in whole days.
     pub trash_days: Option<u32>,
+    /// Verified `(endpoint, bucket)` pair that the patched format must match before committing.
+    pub expected_s3_target: Option<(&'a str, &'a str)>,
 }
 
 impl crate::trash::MetaRetainedStore for PgMetaEngine {
@@ -670,6 +673,7 @@ pub(super) async fn update_shared_s3_settings_with_fence(
         trash_days: update.trash_days,
     };
     let format = apply_shared_s3_settings_patch(current_format, expected_uuid, &patch)?;
+    verify_patched_s3_target(&format, update.expected_s3_target)?;
     let format_bytes =
         serde_json::to_vec(&format).map_err(|error| MetaError::Serialization(error.to_string()))?;
     tx.execute(
@@ -757,6 +761,31 @@ impl SharedVolumeAdminBackend for PgVolumeAdminBackend {
         })
     }
 
+    fn read_verified_format_info<'a>(
+        &'a mut self,
+        volume_id: i64,
+        expected_uuid: &'a str,
+    ) -> VolumeAdminFuture<'a, Result<crate::FormatInfo, SharedVolumeLookupError>> {
+        Box::pin(async move {
+            let row = self
+                .client
+                .query_opt(
+                    "SELECT v.uuid, ms.format_info FROM volumes v JOIN metadata_state ms ON ms.vol=v.vol WHERE v.vol=$1",
+                    &[&volume_id],
+                )
+                .await
+                .map_err(|_| SharedVolumeLookupError::Query)?;
+            let row = row.ok_or(SharedVolumeLookupError::NotFound)?;
+            let volume_uuid: String = row.get(0);
+            let info = crate::decode_format_info(&row.get::<_, Vec<u8>>(1))
+                .map_err(|_| SharedVolumeLookupError::InvalidFormat)?;
+            if volume_uuid != expected_uuid || info.uuid != expected_uuid {
+                return Err(SharedVolumeLookupError::IdentityMismatch);
+            }
+            Ok(info)
+        })
+    }
+
     fn read_verified_volume_settings<'a>(
         &'a mut self,
         volume_id: i64,
@@ -805,6 +834,7 @@ impl SharedVolumeAdminBackend for PgVolumeAdminBackend {
         volume_id: i64,
         expected_uuid: &'a str,
         patch: &'a SharedS3SettingsPatch,
+        expected_s3_target: Option<(&'a str, &'a str)>,
         client_id: &'a str,
         now_ms: i64,
     ) -> VolumeAdminFuture<'a, MetaResult<crate::FormatInfo>> {
@@ -815,6 +845,7 @@ impl SharedVolumeAdminBackend for PgVolumeAdminBackend {
             secret_key: patch.secret_key.as_deref(),
             region: patch.region.as_deref(),
             trash_days: patch.trash_days,
+            expected_s3_target,
         };
         Box::pin(update_shared_s3_settings(
             &mut self.client,

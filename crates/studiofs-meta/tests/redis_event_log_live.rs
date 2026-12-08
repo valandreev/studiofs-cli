@@ -1854,6 +1854,7 @@ async fn settings_scenario(vol: &LiveVolume, adapter: &RedisEventLogAdapter, ses
         volume_id: VOLUME_ID,
         expected_uuid: uuid.to_owned(),
         patch,
+        expected_s3_target: None,
         client_id: "cocommit-client".to_owned(),
         client_timestamp_ms: TIMESTAMP_MS,
         fence: fence.clone(),

@@ -4,8 +4,12 @@ use anyhow::{Context, bail};
 use clap::{ArgGroup, Args};
 use std::fmt;
 use std::time::Duration;
-use studiofs_data::normalize_s3_endpoint_transport;
+use studiofs_data::{
+    DataStore, DataStoreConfig, VolumeMarkerBackend, VolumeMarkerClaim,
+    normalize_s3_endpoint_transport,
+};
 use studiofs_meta::shared_metadata::SharedS3SettingsPatch;
+use studiofs_meta::shared_metadata::lifecycle::volume_settings::apply_shared_s3_settings_patch;
 
 #[derive(Args)]
 #[command(
@@ -162,10 +166,42 @@ impl UmetaArgs {
                     let resolved = session.resolve_volume_by_name(lookup_name).await?;
                     (resolved.volume_id, resolved.volume_uuid)
                 };
-                session
-                    .update_s3_settings(volume, &uuid, &patch, &client_id, now_ms)
-                    .await
-                    .map_err(|_| anyhow::anyhow!("could not update shared volume settings"))?;
+                let verified_target = if patch.endpoint.is_some() || patch.bucket.is_some() {
+                    let current_format = session.read_verified_format_info(volume, &uuid).await?;
+                    let target_format =
+                        apply_shared_s3_settings_patch(current_format, &uuid, &patch)
+                            .map_err(|_| anyhow::anyhow!("shared volume identity mismatch"))?;
+                    let store = DataStore::new(&DataStoreConfig::from(&target_format))
+                        .map_err(|err| anyhow::anyhow!("cannot build target S3 client: {err}"))?;
+                    let newly_claimed =
+                        verify_or_claim_umeta_marker(&store, &target_format).await?;
+                    Some((
+                        (target_format.endpoint, target_format.bucket),
+                        newly_claimed,
+                    ))
+                } else {
+                    None
+                };
+                let expected_s3_target = verified_target
+                    .as_ref()
+                    .map(|((endpoint, bucket), _)| (endpoint.as_str(), bucket.as_str()));
+                let newly_claimed = verified_target
+                    .as_ref()
+                    .is_some_and(|(_, claimed)| *claimed);
+                run_umeta_update(lookup_name, &uuid, newly_claimed, || async {
+                    session
+                        .update_s3_settings(
+                            volume,
+                            &uuid,
+                            &patch,
+                            expected_s3_target,
+                            &client_id,
+                            now_ms,
+                        )
+                        .await
+                        .map(|_| ())
+                })
+                .await?;
                 Ok::<_, anyhow::Error>(())
             })
             .await;
@@ -185,6 +221,61 @@ impl UmetaArgs {
         );
         Ok(())
     }
+}
+
+/// Verifies or claims the target bucket ownership marker.
+///
+/// Returns `Ok(true)` when this call newly claimed the marker (`Claimed`), and
+/// `Ok(false)` when a matching marker already existed (`AlreadyOurs`).
+async fn verify_or_claim_umeta_marker(
+    store: &DataStore,
+    format_info: &studiofs_meta::FormatInfo,
+) -> anyhow::Result<bool> {
+    let backend = VolumeMarkerBackend::from(format_info.metadata.backend);
+    match store.ensure_volume_marker(backend).await? {
+        VolumeMarkerClaim::Claimed(_) => Ok(true),
+        VolumeMarkerClaim::AlreadyOurs(_) => Ok(false),
+        VolumeMarkerClaim::Foreign(existing) => bail!(
+            "target bucket '{}' already has a volume ownership marker for '{}' owned by volume UUID {} (backend: {}); refusing umeta for volume UUID {}",
+            format_info.bucket,
+            format_info.name,
+            existing.uuid,
+            existing.backend,
+            format_info.uuid,
+        ),
+    }
+}
+
+fn map_umeta_update_error(err: studiofs_meta::MetaError) -> anyhow::Error {
+    if let studiofs_meta::MetaError::Storage(message) = &err
+        && message.contains("changed concurrently")
+    {
+        return anyhow::anyhow!("{message}");
+    }
+    anyhow::anyhow!("could not update shared volume settings")
+}
+
+async fn run_umeta_update<F, Fut>(
+    volume_name: &str,
+    volume_uuid: &str,
+    newly_claimed: bool,
+    update: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), studiofs_meta::MetaError>>,
+{
+    if let Err(err) = update().await {
+        if newly_claimed {
+            tracing::warn!(
+                volume = %volume_name,
+                uuid = %volume_uuid,
+                "leaving newly claimed bucket ownership marker in place after umeta update failure to avoid racing concurrent updates or ambiguous commits; retrying umeta will reuse it"
+            );
+        }
+        return Err(map_umeta_update_error(err));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -306,5 +397,139 @@ mod tests {
                     .contains("must not be empty")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn umeta_marker_guard_refuses_foreign_accepts_own_and_claims_missing() {
+        use super::*;
+        use studiofs_meta::{FormatInfo, FormatInfoDataStore};
+
+        let make_format = |uuid: &str| {
+            FormatInfo::new(
+                "vol".into(),
+                uuid.into(),
+                FormatInfoDataStore {
+                    endpoint: "https://s3.example.invalid".into(),
+                    bucket: "target-bucket".into(),
+                    access_key: "ak".into(),
+                    secret_key: "sk".into(),
+                    region: "us-east-1".into(),
+                },
+                4,
+            )
+            .unwrap()
+        };
+
+        let raw = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let ours = make_format("uuid-ours");
+        let foreign = make_format("uuid-foreign");
+
+        let our_store =
+            DataStore::with_operator_for_test(&DataStoreConfig::from(&ours), raw.clone()).unwrap();
+        let foreign_store =
+            DataStore::with_operator_for_test(&DataStoreConfig::from(&foreign), raw.clone())
+                .unwrap();
+
+        // Missing marker at target location -> claimed automatically.
+        let claimed = verify_or_claim_umeta_marker(&our_store, &ours)
+            .await
+            .expect("missing marker should be claimed");
+        assert!(claimed, "missing marker should report newly claimed");
+        assert_eq!(
+            our_store.read_volume_marker().await.unwrap().unwrap().uuid,
+            "uuid-ours"
+        );
+
+        // Matching marker -> accepted without reporting newly claimed.
+        let claimed_again = verify_or_claim_umeta_marker(&our_store, &ours)
+            .await
+            .expect("matching marker should be accepted");
+        assert!(
+            !claimed_again,
+            "pre-existing marker must not report newly claimed"
+        );
+
+        // Foreign marker -> refused.
+        let err = verify_or_claim_umeta_marker(&foreign_store, &foreign)
+            .await
+            .expect_err("foreign marker must be refused");
+        assert!(err.to_string().contains("uuid-ours"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn umeta_update_failure_cleans_up_newly_claimed_marker_only() {
+        use super::*;
+        use studiofs_meta::{FormatInfo, FormatInfoDataStore, MetaError};
+
+        let format = FormatInfo::new(
+            "vol".into(),
+            "uuid-ours".into(),
+            FormatInfoDataStore {
+                endpoint: "https://s3.example.invalid".into(),
+                bucket: "target-bucket".into(),
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                region: "us-east-1".into(),
+            },
+            4,
+        )
+        .unwrap();
+
+        let raw = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let store = DataStore::with_operator_for_test(&DataStoreConfig::from(&format), raw.clone())
+            .unwrap();
+
+        // Newly claimed marker is preserved (NOT deleted) when update_s3_settings fails
+        // so concurrent updates or ambiguous commits never lose ownership protection.
+        let newly_claimed = verify_or_claim_umeta_marker(&store, &format).await.unwrap();
+        assert!(newly_claimed);
+        let err = run_umeta_update(&format.name, &format.uuid, newly_claimed, || async {
+            Err(MetaError::Storage(
+                "shared S3 settings changed concurrently before commit; retry the umeta command"
+                    .to_owned(),
+            ))
+        })
+        .await
+        .expect_err("failed update must return error");
+        assert!(err.to_string().contains("changed concurrently"), "{err}");
+        assert_eq!(
+            store.read_volume_marker().await.unwrap().unwrap().uuid,
+            "uuid-ours",
+            "newly claimed marker must be preserved on update failure"
+        );
+
+        // Retrying umeta sees AlreadyOurs (false) and preserves the marker on failure too.
+        let already_ours = verify_or_claim_umeta_marker(&store, &format).await.unwrap();
+        assert!(!already_ours);
+        let err = run_umeta_update(&format.name, &format.uuid, already_ours, || async {
+            Err(MetaError::Storage(
+                "postgres://secret@host failed".to_owned(),
+            ))
+        })
+        .await
+        .expect_err("failed update must return error");
+        assert!(
+            !err.to_string().contains("secret"),
+            "generic backend error must stay redacted: {err}"
+        );
+        assert_eq!(
+            store.read_volume_marker().await.unwrap().unwrap().uuid,
+            "uuid-ours",
+            "pre-existing marker must not be removed on update failure"
+        );
+
+        // Newly claimed marker is kept when update_s3_settings succeeds.
+        store.delete_volume_marker().await.unwrap();
+        let newly_claimed = verify_or_claim_umeta_marker(&store, &format).await.unwrap();
+        assert!(newly_claimed);
+        run_umeta_update(&format.name, &format.uuid, newly_claimed, || async {
+            Ok(())
+        })
+        .await
+        .expect("successful update must succeed");
+        assert_eq!(
+            store.read_volume_marker().await.unwrap().unwrap().uuid,
+            "uuid-ours"
+        );
     }
 }

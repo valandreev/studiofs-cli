@@ -17,5 +17,6 @@ pub mod store;
 
 pub use store::{
     DataStore, DataStoreConfig, DataStoreCryptoConfig, IoProfile, S3CredentialHolder,
+    VOLUME_MARKER_FILENAME, VolumeMarker, VolumeMarkerBackend, VolumeMarkerClaim,
     normalize_s3_endpoint_transport, validate_s3_endpoint_transport,
 };

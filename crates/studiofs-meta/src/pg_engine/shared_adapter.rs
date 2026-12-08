@@ -1870,6 +1870,10 @@ impl SharedVolumeSettingsPort for PgSharedMetadataAdapter {
                                 secret_key: request.patch.secret_key.as_deref(),
                                 region: request.patch.region.as_deref(),
                                 trash_days: request.patch.trash_days,
+                                expected_s3_target: request
+                                    .expected_s3_target
+                                    .as_ref()
+                                    .map(|(endpoint, bucket)| (endpoint.as_str(), bucket.as_str())),
                             };
                             update_shared_s3_settings_with_fence(
                                 client,

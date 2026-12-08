@@ -1953,6 +1953,7 @@ fn volume_settings_ports_reject_stale_session_token_without_writing() {
                         bucket: Some("stale-fence-bucket".into()),
                         ..Default::default()
                     },
+                    expected_s3_target: None,
                     client_id: "stale-settings-client".into(),
                     client_timestamp_ms: 1_000,
                     fence: stale_fence,
@@ -2000,6 +2001,7 @@ fn volume_settings_ports_reject_stale_session_token_without_writing() {
                         bucket: Some("valid-fence-bucket".into()),
                         ..Default::default()
                     },
+                    expected_s3_target: None,
                     client_id: "valid-settings-client".into(),
                     client_timestamp_ms: 2_000,
                     fence: valid_fence,
@@ -2202,6 +2204,7 @@ fn test_pg_umeta_updates_requested_fields_atomically_and_refreshes_existing_cach
                 secret_key: Some("rotated-secret"),
                 region: Some("eu-central-1"),
                 trash_days: Some(11),
+                expected_s3_target: Some(("https://rotated.example.test", "new-bucket")),
             },
             "test-umeta",
             1,
@@ -2235,11 +2238,12 @@ fn test_pg_umeta_updates_requested_fields_atomically_and_refreshes_existing_cach
 
     let mut expected_only_access_key = serde_json::to_value(&updated).expect("encode format");
     expected_only_access_key["access_key"] = serde_json::Value::String("only-access".into());
+    let access_key_expected_uuid = expected_uuid.clone();
     let access_key_only = run_async(with_pg_test_client(&dsn, |mut client| async move {
         crate::pg_engine::update_shared_s3_settings(
             &mut client,
             volume_id,
-            &expected_uuid,
+            &access_key_expected_uuid,
             crate::pg_engine::S3VolumeSettingsUpdate {
                 access_key: Some("only-access"),
                 ..Default::default()
@@ -2255,6 +2259,45 @@ fn test_pg_umeta_updates_requested_fields_atomically_and_refreshes_existing_cach
             == expected_only_access_key,
         "an access-key-only update must preserve every other format field"
     );
+
+    // Concurrent endpoint/bucket change: verified target mismatch refuses without writing.
+    let stale_expected_uuid = expected_uuid.clone();
+    let stale_target_err = run_async(with_pg_test_client(&dsn, |mut client| async move {
+        crate::pg_engine::update_shared_s3_settings(
+            &mut client,
+            volume_id,
+            &stale_expected_uuid,
+            crate::pg_engine::S3VolumeSettingsUpdate {
+                bucket: Some("concurrent-bucket"),
+                expected_s3_target: Some(("https://stale.example.test", "concurrent-bucket")),
+                ..Default::default()
+            },
+            "test-umeta-concurrent",
+            3,
+        )
+        .await
+    }))
+    .expect_err("stale verified target must be refused without writing");
+    assert!(
+        stale_target_err
+            .to_string()
+            .contains("changed concurrently"),
+        "{stale_target_err}"
+    );
+    let check_expected_uuid = expected_uuid.clone();
+    let after_refusal = run_async(with_pg_test_client(&dsn, |mut client| async move {
+        crate::pg_engine::update_shared_s3_settings(
+            &mut client,
+            volume_id,
+            &check_expected_uuid,
+            crate::pg_engine::S3VolumeSettingsUpdate::default(),
+            "test-umeta-check",
+            4,
+        )
+        .await
+    }))
+    .expect("read back format after refused update");
+    assert_eq!(after_refusal.bucket, "new-bucket");
 
     let local = PgMetaEngine::open_with_options(
         &local_path,

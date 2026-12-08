@@ -6,7 +6,9 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 use studiofs_cache::runtime::{LocalPayloadRuntimeDetection, detect_cache_backends};
-use studiofs_data::{DataStore, DataStoreConfig, store::DataError};
+use studiofs_data::{
+    DataStore, DataStoreConfig, VolumeMarkerBackend, VolumeMarkerClaim, store::DataError,
+};
 use studiofs_meta::engine::MetaError;
 use studiofs_meta::shared_metadata::admin::{
     DestroyTarget, SharedMetadataAdminBackend, VolumeDestroyStart,
@@ -53,6 +55,18 @@ pub enum DestroyError {
         "the Redis volume's S3 data prefix {prefix:?} is not scoped by its UUID; refusing a full destroy. Run `studiofs destroy --local` and remove its objects from the bucket manually"
     )]
     RedisPrefixNotUuidScoped { prefix: String },
+
+    /// The bucket ownership marker at `<name>/.studiofs-volume` belongs to a
+    /// different volume UUID, so full destroy refuses before deleting any object.
+    #[error(
+        "bucket ownership marker for volume '{name}' belongs to a different volume (UUID {owner_uuid}, backend: {owner_backend}; expected UUID {expected_uuid}); refusing full destroy to protect foreign data. Run `studiofs destroy {name} --local` to remove only local state"
+    )]
+    ForeignVolumeMarker {
+        name: String,
+        expected_uuid: String,
+        owner_uuid: String,
+        owner_backend: String,
+    },
 
     #[error("input/output error: {0}")]
     Io(#[from] io::Error),
@@ -229,7 +243,7 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
                 "  1. Nothing remote: the Redis volume is already gone (an earlier destroy finished)."
             ),
             RedisTarget::NotRedis => {
-                let prefix = format!("{}/", format_info.name);
+                let prefix = DataStoreConfig::from(format_info).data_prefix;
                 println!("  1. {}", describe_payload_scope(format_info, &prefix));
             }
         }
@@ -421,9 +435,9 @@ async fn read_redis_target(format_info: &studiofs_meta::FormatInfo) -> DestroyRe
             format_info.name
         ))));
     }
-    Ok(RedisTarget::Present(Box::new(prepare_redis_payload(
-        target,
-    )?)))
+    let payload = prepare_redis_payload(target)?;
+    check_foreign_marker_readonly(&payload.store, payload.target.format()).await?;
+    Ok(RedisTarget::Present(Box::new(payload)))
 }
 
 async fn close_redis_admin(admin: Box<dyn SharedMetadataAdminBackend>) -> DestroyResult<()> {
@@ -447,9 +461,62 @@ fn print_uuid_mismatch_advice(name: &str, local: &str, remote: &str) {
     );
 }
 
+async fn check_foreign_marker_readonly(
+    store: &DataStore,
+    format_info: &studiofs_meta::FormatInfo,
+) -> DestroyResult<()> {
+    if let Some(existing) = store.read_volume_marker().await?
+        && existing.uuid != format_info.uuid
+    {
+        return Err(DestroyError::ForeignVolumeMarker {
+            name: format_info.name.clone(),
+            expected_uuid: format_info.uuid.clone(),
+            owner_uuid: existing.uuid,
+            owner_backend: existing.backend.to_string(),
+        });
+    }
+    Ok(())
+}
+
+async fn verify_or_claim_destroy_marker(
+    store: &DataStore,
+    format_info: &studiofs_meta::FormatInfo,
+    backend: VolumeMarkerBackend,
+) -> DestroyResult<()> {
+    match store.ensure_volume_marker(backend).await? {
+        VolumeMarkerClaim::Claimed(_) | VolumeMarkerClaim::AlreadyOurs(_) => Ok(()),
+        VolumeMarkerClaim::Foreign(existing) => Err(DestroyError::ForeignVolumeMarker {
+            name: format_info.name.clone(),
+            expected_uuid: format_info.uuid.clone(),
+            owner_uuid: existing.uuid,
+            owner_backend: existing.backend.to_string(),
+        }),
+    }
+}
+
+async fn delete_pg_volume_payload_and_marker(
+    store: &DataStore,
+    format_info: &studiofs_meta::FormatInfo,
+) -> DestroyResult<()> {
+    verify_or_claim_destroy_marker(store, format_info, VolumeMarkerBackend::Postgres).await?;
+    store.delete_volume_data().await?;
+    store.delete_volume_marker().await?;
+    Ok(())
+}
+
+async fn delete_redis_volume_payload_and_marker(
+    store: &DataStore,
+    format_info: &studiofs_meta::FormatInfo,
+) -> DestroyResult<String> {
+    verify_or_claim_destroy_marker(store, format_info, VolumeMarkerBackend::Redis).await?;
+    let root = store.delete_uuid_scoped_volume_data().await?;
+    store.delete_volume_marker().await?;
+    Ok(root)
+}
+
 async fn delete_volume_data(format_info: &studiofs_meta::FormatInfo) -> DestroyResult<()> {
     let ds = DataStore::new(&DataStoreConfig::from(format_info))?;
-    ds.delete_volume_data().await?;
+    delete_pg_volume_payload_and_marker(&ds, format_info).await?;
     println!("✓ S3 data deleted.");
     Ok(())
 }
@@ -503,7 +570,9 @@ async fn delete_redis_volume(
             .map_err(DestroyError::Postgres)?;
         match start {
             VolumeDestroyStart::OwnsPayload => {
-                let root = payload.store.delete_uuid_scoped_volume_data().await?;
+                let root =
+                    delete_redis_volume_payload_and_marker(&payload.store, payload.target.format())
+                        .await?;
                 println!("✓ S3 data under '{root}' deleted.");
             }
             // The registry no longer names this volume: an earlier run released
@@ -748,5 +817,142 @@ mod tests {
             }
             other => panic!("expected Destroy, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn pg_destroy_refuses_foreign_marker_and_preserves_objects() {
+        let raw = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let mut pg_format = sample_format("shared-bucket", "https://s3.example");
+        pg_format.uuid = "pg-uuid".into();
+        pg_format.data_prefix = "vol/objects/".into();
+
+        let mut redis_format = sample_format("shared-bucket", "https://s3.example");
+        redis_format.uuid = "redis-uuid".into();
+        redis_format.data_prefix = "vol/redis-uuid/objects/".into();
+
+        let redis_store =
+            DataStore::with_operator_for_test(&DataStoreConfig::from(&redis_format), raw.clone())
+                .unwrap();
+        redis_store
+            .claim_volume_marker(VolumeMarkerBackend::Redis)
+            .await
+            .unwrap();
+        raw.write("vol/objects/aa/bb/pg-payload", "pg")
+            .await
+            .unwrap();
+        raw.write("vol/redis-uuid/objects/aa/bb/redis-payload", "redis")
+            .await
+            .unwrap();
+
+        let pg_store =
+            DataStore::with_operator_for_test(&DataStoreConfig::from(&pg_format), raw.clone())
+                .unwrap();
+        let err = delete_pg_volume_payload_and_marker(&pg_store, &pg_format)
+            .await
+            .expect_err("PG destroy must refuse foreign marker");
+        assert!(
+            matches!(err, DestroyError::ForeignVolumeMarker { .. }),
+            "{err}"
+        );
+        assert!(raw.exists("vol/objects/aa/bb/pg-payload").await.unwrap());
+        assert!(
+            raw.exists("vol/redis-uuid/objects/aa/bb/redis-payload")
+                .await
+                .unwrap()
+        );
+        assert!(raw.exists("vol/.studiofs-volume").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn pg_destroy_claims_legacy_deletes_payload_preserves_redis_root_and_removes_marker() {
+        let raw = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let mut pg_format = sample_format("shared-bucket", "https://s3.example");
+        pg_format.uuid = "pg-uuid".into();
+        pg_format.data_prefix = "vol/objects/".into();
+
+        raw.write("vol/objects/aa/bb/pg-payload", "pg")
+            .await
+            .unwrap();
+        raw.write("vol/redis-uuid/objects/aa/bb/redis-payload", "redis")
+            .await
+            .unwrap();
+
+        let pg_store =
+            DataStore::with_operator_for_test(&DataStoreConfig::from(&pg_format), raw.clone())
+                .unwrap();
+        delete_pg_volume_payload_and_marker(&pg_store, &pg_format)
+            .await
+            .expect(
+                "legacy PG destroy without marker should claim, delete payload, then delete marker",
+            );
+
+        assert!(!raw.exists("vol/objects/aa/bb/pg-payload").await.unwrap());
+        assert!(!raw.exists("vol/.studiofs-volume").await.unwrap());
+        assert!(
+            raw.exists("vol/redis-uuid/objects/aa/bb/redis-payload")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn redis_destroy_refuses_foreign_marker_and_deletes_scoped_root_then_marker() {
+        let raw = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let mut redis_format = sample_format("shared-bucket", "https://s3.example");
+        redis_format.uuid = "redis-uuid".into();
+        redis_format.data_prefix = "vol/redis-uuid/objects/".into();
+
+        let mut pg_format = sample_format("shared-bucket", "https://s3.example");
+        pg_format.uuid = "pg-uuid".into();
+        pg_format.data_prefix = "vol/objects/".into();
+
+        let pg_store =
+            DataStore::with_operator_for_test(&DataStoreConfig::from(&pg_format), raw.clone())
+                .unwrap();
+        pg_store
+            .claim_volume_marker(VolumeMarkerBackend::Postgres)
+            .await
+            .unwrap();
+        raw.write("vol/redis-uuid/objects/aa/bb/redis-payload", "redis")
+            .await
+            .unwrap();
+        raw.write("vol/objects/aa/bb/pg-payload", "pg")
+            .await
+            .unwrap();
+
+        let redis_store =
+            DataStore::with_operator_for_test(&DataStoreConfig::from(&redis_format), raw.clone())
+                .unwrap();
+        assert!(matches!(
+            check_foreign_marker_readonly(&redis_store, &redis_format).await,
+            Err(DestroyError::ForeignVolumeMarker { .. })
+        ));
+        assert!(matches!(
+            delete_redis_volume_payload_and_marker(&redis_store, &redis_format).await,
+            Err(DestroyError::ForeignVolumeMarker { .. })
+        ));
+        assert!(
+            raw.exists("vol/redis-uuid/objects/aa/bb/redis-payload")
+                .await
+                .unwrap()
+        );
+
+        // Once the marker belongs to Redis, destroy deletes only its UUID root and the marker.
+        pg_store.delete_volume_marker().await.unwrap();
+        redis_store
+            .claim_volume_marker(VolumeMarkerBackend::Redis)
+            .await
+            .unwrap();
+        let root = delete_redis_volume_payload_and_marker(&redis_store, &redis_format)
+            .await
+            .expect("owned Redis destroy should succeed");
+        assert_eq!(root, "vol/redis-uuid/");
+        assert!(
+            !raw.exists("vol/redis-uuid/objects/aa/bb/redis-payload")
+                .await
+                .unwrap()
+        );
+        assert!(!raw.exists("vol/.studiofs-volume").await.unwrap());
+        assert!(raw.exists("vol/objects/aa/bb/pg-payload").await.unwrap());
     }
 }

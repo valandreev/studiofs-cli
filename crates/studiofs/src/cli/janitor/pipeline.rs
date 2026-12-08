@@ -58,6 +58,18 @@ pub(super) struct OperationTimedOut(pub(super) &'static str);
 #[error("janitor cancellation requested")]
 pub(super) struct OperationCancelled;
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "bucket '{bucket}' has a volume ownership marker for '{name}' owned by a different volume UUID {owner_uuid} (backend: {owner_backend}); refusing janitor for volume UUID {local_uuid}"
+)]
+pub(super) struct ForeignVolumeMarkerError {
+    pub(super) bucket: String,
+    pub(super) name: String,
+    pub(super) owner_uuid: String,
+    pub(super) owner_backend: String,
+    pub(super) local_uuid: String,
+}
+
 pub(super) fn is_cancellation(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<OperationCancelled>())
 }
@@ -66,6 +78,14 @@ pub(super) fn is_cancellation(error: &anyhow::Error) -> bool {
 /// unordered listings, invalid checkpoints) are terminal so they never loop.
 pub(super) fn classify_error(error: &anyhow::Error) -> JanitorFailureClass {
     for cause in error.chain() {
+        if cause.is::<ForeignVolumeMarkerError>() {
+            return JanitorFailureClass::Terminal;
+        }
+        if let Some(studiofs_data::store::DataError::InvalidVolumeMarker(_)) =
+            cause.downcast_ref::<studiofs_data::store::DataError>()
+        {
+            return JanitorFailureClass::Terminal;
+        }
         if let Some(error) = cause.downcast_ref::<opendal::Error>() {
             return classify_object_error(error);
         }
