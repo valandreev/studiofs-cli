@@ -92,9 +92,9 @@ no-appendfsync-on-rewrite no
 maxmemory-policy noeviction
 protected-mode no
 user default off
-user {USER} on #{hashlib.sha256(PASSWORD.encode()).hexdigest()} ~* &* +@all
 """
-# The ACL stores only the SHA-256 of the password (`#<hex>`), never the password itself.
+# The test user (with its password) comes from the compose `command`, so the only file that
+# holds local-test credentials is docker-compose.yml.
 
 
 def compose_yaml() -> str:
@@ -141,7 +141,7 @@ services:
 
   valkey:
     image: {VALKEY_IMAGE}{user}
-    command: ["valkey-server", "/etc/valkey/valkey.conf"]
+    command: ["valkey-server", "/etc/valkey/valkey.conf", "--user", "{USER}", "on", ">{PASSWORD}", "~*", "&*", "+@all"]
     ports: ["127.0.0.1:{VALKEY_PORT}:6379", "127.0.0.1:{VALKEY_TLS_PORT}:6380"]
     volumes:
       - ./data/valkey:/data
