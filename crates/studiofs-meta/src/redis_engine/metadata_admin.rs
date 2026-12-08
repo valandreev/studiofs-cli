@@ -1899,14 +1899,7 @@ mod tests {
         // volume still holds meta and format_info, and replacement volume 2 now
         // owns the name and its `<name>/` prefix.
         let (mut backend, scripted) = scripted_backend_with_writes(
-            vec![
-                Value::BulkString(format_bytes),
-                Value::Nil,    // HGET vol:init_owner 1: released
-                bulk("2"),     // HGET vol:names: the replacement
-                Value::Nil,    // HGET vol:uuids: released
-                Value::Nil,    // HGET settings init_token
-                Value::Int(1), // EXISTS meta (state destroying)
-            ],
+            replaced_name_reads(format_bytes),
             vec![Value::Array(vec![bulk("ok")])], // idempotent fence
         );
 
@@ -1940,6 +1933,106 @@ mod tests {
         assert_eq!(scripted.commands.lock().unwrap().len(), 4);
     }
 
+    /// Retry reads after the identity was released and volume 2 took the name.
+    fn replaced_name_reads(format_bytes: Vec<u8>) -> Vec<Value> {
+        vec![
+            Value::BulkString(format_bytes),
+            Value::Nil,    // HGET vol:init_owner 1: released
+            bulk("2"),     // HGET vol:names: the replacement
+            Value::Nil,    // HGET vol:uuids: released
+            Value::Nil,    // HGET settings init_token
+            Value::Int(1), // EXISTS meta (state destroying)
+        ]
+    }
+
+    #[tokio::test]
+    async fn destroy_retry_after_name_reuse_skips_the_payload_and_finishes_the_unlink() {
+        let prefix = RedisKeyPrefix::default_v1();
+        let keys = VolumeKeys::new(&prefix, 1).expect("keys");
+        let format_bytes = serde_json::to_vec(&sample_format(1, "sk-delete-secret")).expect("json");
+        let mut reads = replaced_name_reads(format_bytes.clone());
+        reads.extend(replaced_name_reads(format_bytes));
+        reads.extend([Value::Nil, Value::Nil, Value::Nil, Value::Nil]); // dynamic key hashes
+        let (mut backend, scripted) = scripted_backend_with_writes(
+            reads,
+            vec![
+                Value::Array(vec![bulk("ok")]), // begin: idempotent fence
+                Value::Array(vec![bulk("ok")]), // delete: idempotent fence
+                Value::Int(0),                  // static UNLINK
+                Value::Int(2),                  // final UNLINK
+            ],
+        );
+
+        let owns_payload = SharedMetadataAdminBackend::begin_volume_destroy(&mut backend, 1, "u-1")
+            .await
+            .expect("fence");
+        SharedMetadataAdminBackend::delete_volume(&mut backend, 1)
+            .await
+            .expect("the retry finishes");
+
+        // The CLI deletes `<name>/` only when the fence reports ownership.
+        assert!(!owns_payload);
+        let commands = scripted.commands.lock().unwrap().clone();
+        assert!(
+            !commands.iter().any(|line| line.contains("release")),
+            "{commands:?}"
+        );
+        assert!(
+            !commands.iter().any(|line| line.contains("{v:2}")),
+            "{commands:?}"
+        );
+        assert_eq!(
+            commands.last().expect("final unlink"),
+            &format!("UNLINK {} {}", keys.meta, keys.format_info)
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_volume_retry_after_a_partial_bulk_unlink_releases_and_finishes() {
+        let prefix = RedisKeyPrefix::default_v1();
+        let keys = VolumeKeys::new(&prefix, 1).expect("keys");
+        let format_bytes = serde_json::to_vec(&sample_format(1, "sk-delete-secret")).expect("json");
+        // An earlier run unlinked some static keys (settings among them) and stopped
+        // before releasing the identity.
+        let (mut backend, scripted) = scripted_backend_with_writes(
+            vec![
+                Value::BulkString(format_bytes),
+                bulk("owner-token"),
+                bulk("1"),
+                bulk("1"),
+                Value::Nil,    // HGET settings init_token: settings already unlinked
+                Value::Int(1), // EXISTS meta (state destroying)
+                Value::Nil,
+                Value::Nil,
+                Value::Nil,
+                Value::Nil,
+            ],
+            vec![
+                Value::Array(vec![bulk("ok")]), // idempotent destroy fence
+                Value::Int(3),                  // static UNLINK of the remaining keys
+                Value::Array(vec![bulk("ok")]), // release FCALL
+                Value::Int(2),                  // final UNLINK
+            ],
+        );
+
+        SharedMetadataAdminBackend::delete_volume(&mut backend, 1)
+            .await
+            .expect("the retry finishes");
+
+        let commands = scripted.commands.lock().unwrap().clone();
+        let n = commands.len();
+        assert!(commands[n - 3].starts_with("UNLINK "), "{commands:?}");
+        assert!(
+            commands[n - 2].starts_with("FCALL sfs_release_volume_identity ")
+                && commands[n - 2].contains("owner-token"),
+            "{commands:?}"
+        );
+        assert_eq!(
+            commands[n - 1],
+            format!("UNLINK {} {}", keys.meta, keys.format_info)
+        );
+    }
+
     #[tokio::test]
     async fn begin_volume_destroy_reports_a_finished_remote_delete_as_not_formatted() {
         // The last UNLINK removed meta and format_info before local cleanup ran.
@@ -1971,7 +2064,10 @@ mod tests {
             .await
             .expect_err("an inconsistent registry must refuse");
 
-        assert!(matches!(&error, MetaError::Storage(message) if message.contains("no stored format")), "{error}");
+        assert!(
+            matches!(&error, MetaError::Storage(message) if message.contains("no stored format")),
+            "{error}"
+        );
     }
 
     #[tokio::test]
