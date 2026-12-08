@@ -687,7 +687,20 @@ mod tests {
                 "Debug output leaked {secret:?}: {rendered}"
             );
         }
-        assert!(rendered.contains("s3.example.test"), "{rendered}");
+        assert!(
+            rendered.contains("expected_s3_target: Some((\"<redacted>\", \"new-bucket\"))"),
+            "{rendered}"
+        );
         assert!(rendered.contains("new-bucket"), "{rendered}");
+
+        let clean = SharedS3SettingsUpdateRequest {
+            expected_s3_target: Some(("https://s3.example.test".into(), "new-bucket".into())),
+            ..request
+        };
+        let rendered_clean = format!("{clean:?}");
+        assert!(
+            rendered_clean.contains("https://s3.example.test"),
+            "{rendered_clean}"
+        );
     }
 }
