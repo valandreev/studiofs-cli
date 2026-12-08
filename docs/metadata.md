@@ -547,7 +547,8 @@ Persisted in `FormatInfo`:
 - `access_key`
 - `secret_key`
 - `region`
-- `data_prefix`
+- `data_prefix` (`<name>/objects/` for PostgreSQL volumes; `<name>/<uuid>/objects/`
+  for Redis-backed volumes, whose full destroy deletes only `<name>/<uuid>/`)
 - `block_size`
 - `metadata.postgres.url`
   - PostgreSQL server DSN; StudioFS normalizes it to database `studiofs`
