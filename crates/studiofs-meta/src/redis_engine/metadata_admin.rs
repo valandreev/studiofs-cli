@@ -488,12 +488,9 @@ async fn verify_and_fence(
 
     let mut get = redis::cmd("GET");
     get.arg(&keys.format_info);
-    let format_bytes =
-        bytes_of(&query(transport, &get, OP_DELETE, &ctx).await?).ok_or_else(|| {
-            MetaError::Storage(format!(
-                "volume {volume_id} has no stored format; its identity cannot be verified"
-            ))
-        })?;
+    let Some(format_bytes) = bytes_of(&query(transport, &get, OP_DELETE, &ctx).await?) else {
+        return Err(missing_format_error(adapter, &keys, volume_id, expected_uuid, &ctx).await?);
+    };
     // Never echo the format bytes: they carry S3 credentials.
     let format: FormatInfo = serde_json::from_slice(&format_bytes)
         .map_err(|_| MetaError::Storage("stored volume format is not valid JSON".to_owned()))?;
@@ -586,6 +583,38 @@ async fn verify_and_fence(
         format,
         release_owner,
     })
+}
+
+/// The error for a volume without `format_info`: [`MetaError::NotFormatted`] when
+/// a destroy of the expected UUID verifiably finished its last unlink (no `meta`,
+/// no init owner, no UUID entry naming this ID), so the caller can tell the user
+/// that only local cleanup is left. Anything else cannot be verified.
+async fn missing_format_error(
+    adapter: &RedisEventLogAdapter,
+    keys: &VolumeKeys,
+    volume_id: i64,
+    expected_uuid: Option<&str>,
+    ctx: &RemoteCallContext,
+) -> MetaResult<MetaError> {
+    let unverifiable = MetaError::Storage(format!(
+        "volume {volume_id} has no stored format; its identity cannot be verified"
+    ));
+    let Some(uuid) = expected_uuid else {
+        return Ok(unverifiable);
+    };
+    let mut exists = redis::cmd("EXISTS");
+    exists.arg(&keys.meta);
+    if query_typed::<i64>(adapter.transport(), &exists, OP_DELETE, ctx).await? != 0 {
+        return Ok(unverifiable);
+    }
+    let globals = adapter.global_keys();
+    let id_text = volume_id.to_string();
+    let owner = hget_text(adapter, &globals.vol_init_owner, &id_text, OP_DELETE, ctx).await?;
+    let uuid_id = hget_text(adapter, &globals.vol_uuids, uuid, OP_DELETE, ctx).await?;
+    if owner.is_some() || uuid_id.as_deref() == Some(id_text.as_str()) {
+        return Ok(unverifiable);
+    }
+    Ok(MetaError::NotFormatted)
 }
 
 /// How old, by server time, an unfinished init must be before a later `init`
@@ -1909,6 +1938,40 @@ mod tests {
 
         assert!(error.to_string().contains("does not match"), "{error}");
         assert_eq!(scripted.commands.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn begin_volume_destroy_reports_a_finished_remote_delete_as_not_formatted() {
+        // The last UNLINK removed meta and format_info before local cleanup ran.
+        let (mut backend, scripted) = scripted_backend(vec![
+            Value::Nil,    // GET format_info
+            Value::Int(0), // EXISTS meta
+            Value::Nil,    // HGET vol:init_owner 1
+            Value::Nil,    // HGET vol:uuids u-1
+        ]);
+
+        let error = SharedMetadataAdminBackend::begin_volume_destroy(&mut backend, 1, "u-1")
+            .await
+            .expect_err("nothing remote is left to destroy");
+
+        assert!(matches!(error, MetaError::NotFormatted), "{error}");
+        assert_eq!(scripted.commands.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn begin_volume_destroy_without_format_but_with_registry_entries_refuses() {
+        let (mut backend, _) = scripted_backend(vec![
+            Value::Nil,    // GET format_info
+            Value::Int(0), // EXISTS meta
+            Value::Nil,    // HGET vol:init_owner 1
+            bulk("1"),     // HGET vol:uuids u-1: still registered to this volume
+        ]);
+
+        let error = SharedMetadataAdminBackend::begin_volume_destroy(&mut backend, 1, "u-1")
+            .await
+            .expect_err("an inconsistent registry must refuse");
+
+        assert!(matches!(&error, MetaError::Storage(message) if message.contains("no stored format")), "{error}");
     }
 
     #[tokio::test]

@@ -466,7 +466,9 @@ pub trait SharedMetadataAdminBackend: Send {
     /// Prepares a full destroy before any payload object is deleted: verifies that
     /// `volume_id` is still the volume `uuid` (`MetaError::UuidMismatch` otherwise)
     /// and fences it so no new writer acquires authority. Refuses while a client
-    /// session is live. Repeatable, so a retry resumes an interrupted destroy.
+    /// session is live. Repeatable, so a retry resumes an interrupted destroy;
+    /// `MetaError::NotFormatted` means an earlier destroy already removed the
+    /// volume's shared metadata, so only local cleanup is left.
     ///
     /// Returns whether the volume still owns its name in the shared registry and
     /// therefore its `<name>/` payload prefix; `false` means an earlier destroy
