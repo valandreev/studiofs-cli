@@ -515,6 +515,19 @@ async fn probe_redis_server(url: &str) -> RedisServerProbe {
 /// Redis server health lines. Prints no endpoint, DSN or server error text:
 /// failures are reported by category with the action to take.
 pub(crate) fn format_redis_server(probe: &RedisServerProbe) -> Vec<String> {
+    // Server-supplied text (config values, reasons, ACL user) must not inject
+    // terminal control sequences into the report.
+    redis_server_lines(probe)
+        .into_iter()
+        .map(|line| {
+            line.chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect()
+        })
+        .collect()
+}
+
+fn redis_server_lines(probe: &RedisServerProbe) -> Vec<String> {
     let mut lines = vec!["Redis server".to_owned()];
     let (facts, admission) = match probe {
         Ok(probed) => probed,
@@ -1097,6 +1110,19 @@ Actions
              maxmemory-policy: noeviction\n  \
              Memory:           3.0MiB used / 512.0MiB max\n  \
              Admission:        read-write"
+        );
+    }
+
+    #[test]
+    fn redis_server_report_replaces_control_characters_from_the_server() {
+        let text = redis_lines(&evaluated(RedisServerFacts {
+            appendfsync: Some("always\u{1b}[2J\nAdmission: read-write".to_owned()),
+            ..redis_facts()
+        }));
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(
+            text.contains("appendfsync always?[2J?Admission: read-write"),
+            "{text}"
         );
     }
 
