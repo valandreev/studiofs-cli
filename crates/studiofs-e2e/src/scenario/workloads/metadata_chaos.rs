@@ -28,6 +28,10 @@ const WRITERS: [&str; 3] = ["client-a", "client-b", "client-c"];
 const OBSERVER: &str = "client-d";
 const PROXY: &str = "studiofs-meta";
 const STALL_TOXIC: &str = "metadata-stall";
+const LATENCY_TOXIC: &str = "metadata-kill-during-latency";
+/// Downstream latency applied during `kill-during` so in-flight metadata
+/// publication stays observable while `SIGKILL` strikes.
+const KILL_DURING_LATENCY_MS: u64 = 3_000;
 /// Operations every writer finishes before the in-flight server kill.
 const KILL_DURING_TRIGGER: usize = 3;
 const TRIGGER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -77,6 +81,7 @@ impl Scenario for MountedMetadataChaosMultiClient {
 
         let mut server_down = false;
         let mut stalled = false;
+        let mut latency_active = false;
         let result = run_chaos(
             context,
             &mut controller,
@@ -85,11 +90,15 @@ impl Scenario for MountedMetadataChaosMultiClient {
             service,
             &mut server_down,
             &mut stalled,
+            &mut latency_active,
         );
 
         let mut recovery = Vec::new();
         if stalled && let Err(error) = toxiproxy.remove_toxic(PROXY, STALL_TOXIC) {
             recovery.push(format!("remove stall: {error}"));
+        }
+        if latency_active && let Err(error) = toxiproxy.remove_toxic(PROXY, LATENCY_TOXIC) {
+            recovery.push(format!("remove latency: {error}"));
         }
         if server_down && let Err(error) = compose.start_service(service, &SystemCommandExecutor) {
             recovery.push(format!("restart {service}: {error}"));
@@ -115,10 +124,15 @@ impl Scenario for MountedMetadataChaosMultiClient {
     fn validate(&self, context: &ScenarioContext) -> Result<Vec<String>, ScenarioError> {
         let summary: serde_json::Value =
             serde_json::from_slice(&fs::read(context.scenario_dir.join(SUMMARY_FILE))?)?;
-        if summary["passed"].as_bool() != Some(true) {
+        if summary["passed"].as_bool() != Some(true)
+            || summary["durability_after_sigkill"]["passed"].as_bool() != Some(true)
+            || !summary["kill_during_evidence"]["sync_safety"].is_object()
+        {
             return Err(io::Error::other(format!(
-                "metadata chaos left clients off the expected namespace: {}",
-                summary["mismatches"]
+                "metadata chaos did not satisfy durability, kill-during, and convergence assertions: mismatches={} durability={} kill_during={}",
+                summary["mismatches"],
+                summary["durability_after_sigkill"],
+                summary["kill_during_evidence"]
             ))
             .into());
         }
@@ -332,12 +346,18 @@ fn phase_ops(phase: &str, client: &str) -> Vec<ChaosOp> {
     }
 }
 
-/// An action that runs once every writer finished the given number of operations.
-type PhaseTrigger<'a> = (usize, &'a mut dyn FnMut() -> Result<(), ScenarioError>);
+/// An action that runs once every writer finished the given number of
+/// operations and is paused at the wave-2 gate. Calling the provided callback
+/// unblocks the remaining operations concurrently with the fault action.
+type PhaseTrigger<'a> = (
+    usize,
+    &'a mut dyn FnMut(&[usize], &dyn Fn()) -> Result<(), ScenarioError>,
+);
 
-/// Runs one phase on every writer in parallel. `on_progress` runs on the
-/// calling thread once every writer finished `trigger` operations (or all of
-/// its operations, if it has fewer), while the other operations continue.
+/// Runs one phase on every writer in parallel. When `trigger` is supplied,
+/// every writer pauses after finishing `count` operations so the caller can
+/// observe an in-flight publication stage and release the remaining operations
+/// concurrently with the fault.
 fn run_parallel_phase(
     clients: &[ClientSpec],
     phase: &'static str,
@@ -348,6 +368,8 @@ fn run_parallel_phase(
         .iter()
         .map(|_| Arc::new(AtomicUsize::new(0)))
         .collect();
+    let gate_count = trigger.as_ref().map(|(count, _)| *count);
+    let release_rest = Arc::new(AtomicBool::new(gate_count.is_none()));
     let plans: Vec<Vec<ChaosOp>> = clients
         .iter()
         .map(|client| phase_ops(phase, &client.name))
@@ -357,9 +379,20 @@ fn run_parallel_phase(
         .zip(&plans)
         .zip(&progress)
         .map(|((client, plan), done)| {
-            let (mount, plan, done) = (client.mount_point.clone(), plan.clone(), done.clone());
+            let (mount, plan, done, release_rest) = (
+                client.mount_point.clone(),
+                plan.clone(),
+                done.clone(),
+                release_rest.clone(),
+            );
             thread::spawn(move || {
-                for op in &plan {
+                for (index, op) in plan.iter().enumerate() {
+                    if gate_count.is_some_and(|count| index == count) {
+                        let deadline = Instant::now() + TRIGGER_TIMEOUT;
+                        while !release_rest.load(Ordering::Acquire) && Instant::now() < deadline {
+                            thread::sleep(TRIGGER_POLL);
+                        }
+                    }
                     op.apply(&mount)?;
                     done.fetch_add(1, Ordering::Release);
                 }
@@ -380,9 +413,17 @@ fn run_parallel_phase(
         while !reached() && Instant::now() < deadline {
             thread::sleep(TRIGGER_POLL);
         }
+        let release = || release_rest.store(true, Ordering::Release);
         trigger_error = if reached() {
-            action().err()
+            let counts: Vec<usize> = progress
+                .iter()
+                .map(|done| done.load(Ordering::Acquire))
+                .collect();
+            let err = action(&counts, &release).err();
+            release();
+            err
         } else {
+            release();
             Some(
                 io::Error::other(format!("{phase}: writers did not reach {count} operations"))
                     .into(),
@@ -415,6 +456,7 @@ fn run_parallel_phase(
 }
 
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "the scenario reads best as one ordered fault schedule"
 )]
@@ -426,6 +468,7 @@ fn run_chaos(
     service: &'static str,
     server_down: &mut bool,
     stalled: &mut bool,
+    latency_active: &mut bool,
 ) -> Result<(), ScenarioError> {
     let executor = SystemCommandExecutor;
     let started = Instant::now();
@@ -466,7 +509,7 @@ fn run_chaos(
         CHAOS_CONVERGENCE_POLL,
     )?;
 
-    // Baseline, converged before any fault.
+    // Baseline, converged and durably acknowledged before any fault.
     let applied = run_parallel_phase(&writers, "base", &mut model, None)?;
     wait_for_convergence(
         &writer_mounts,
@@ -474,12 +517,55 @@ fn run_chaos(
         CHAOS_CONVERGENCE_TIMEOUT,
         CHAOS_CONVERGENCE_POLL,
     )?;
+    for writer in &writers {
+        wait_for_sync_safe(controller, &writer.name)?;
+    }
     phases.push(PhaseRecord {
         phase: "base",
         started_ms: since(phase_start),
         finished_ms: since(Instant::now()),
         operations: applied,
-        detail: "parallel creates on three clients, converged".into(),
+        detail: "parallel creates on three clients, converged and acknowledged safe".into(),
+    });
+
+    // Post-acknowledgment crash durability: unmount every writer so nothing can
+    // republish, SIGKILL and restart the metadata server, then boot the cold
+    // observer alone and confirm every acknowledged base entry survived.
+    let phase_start = Instant::now();
+    for writer in WRITERS {
+        controller.unmount(writer)?;
+    }
+    *server_down = true;
+    compose.kill_service(service, &executor)?;
+    compose.start_service(service, &executor)?;
+    *server_down = false;
+    controller.mount(OBSERVER)?;
+    let observer_spec = controller.client_by_name(OBSERVER)?.clone();
+    let observer_mount = ClientMount::new(
+        observer_spec.name.clone(),
+        observer_spec.mount_point.clone(),
+    );
+    let durability_elapsed_ms = wait_for_client_model(&observer_mount, &model)?;
+    let durability_after_sigkill = json!({
+        "observer": OBSERVER,
+        "writers_unmounted": true,
+        "expected_files": model.files.len(),
+        "expected_dirs": model.dirs.len(),
+        "elapsed_ms": durability_elapsed_ms,
+        "passed": true,
+    });
+    controller.unmount(OBSERVER)?;
+    for writer in WRITERS {
+        controller.remount(writer)?;
+    }
+    phases.push(PhaseRecord {
+        phase: "durability-after-sigkill",
+        started_ms: since(phase_start),
+        finished_ms: since(Instant::now()),
+        operations: 0,
+        detail: format!(
+            "unmounted writers, SIGKILL {service}, restarted, and verified acknowledged base state on cold observer {OBSERVER}"
+        ),
     });
 
     // SIGKILL before the batch: every operation runs against a dead server.
@@ -497,9 +583,27 @@ fn run_chaos(
         detail: format!("SIGKILL {service}, then parallel operations, then restart"),
     });
 
-    // SIGKILL during the batch, after every writer finished a few operations.
+    // SIGKILL during the batch: slow metadata RPCs through Toxiproxy, wait
+    // until wave 1 finishes and a writer observably enters metadata
+    // publication, then release wave 2 and SIGKILL the metadata server.
     let phase_start = Instant::now();
-    let mut kill_during = || {
+    *latency_active = true;
+    toxiproxy.add_latency(PROXY, LATENCY_TOXIC, KILL_DURING_LATENCY_MS)?;
+    let mut kill_during_evidence = serde_json::Value::Null;
+    let total_ops_per_writer: Vec<usize> = writers
+        .iter()
+        .map(|writer| phase_ops("kill-during", &writer.name).len())
+        .collect();
+    let mut kill_during = |completed: &[usize], release: &dyn Fn()| {
+        let (observed_writer, snapshot) = wait_for_any_metadata_wait(controller, &writers)?;
+        kill_during_evidence = json!({
+            "writer": observed_writer,
+            "sync_safety": snapshot["sync_safety"],
+            "completed_before_kill": completed,
+            "total_ops_per_writer": total_ops_per_writer,
+            "latency_ms": KILL_DURING_LATENCY_MS,
+        });
+        release();
         *server_down = true;
         compose
             .kill_service(service, &executor)
@@ -511,6 +615,8 @@ fn run_chaos(
         &mut model,
         Some((KILL_DURING_TRIGGER, &mut kill_during)),
     )?;
+    toxiproxy.remove_toxic(PROXY, LATENCY_TOXIC)?;
+    *latency_active = false;
     compose.start_service(service, &executor)?;
     *server_down = false;
     phases.push(PhaseRecord {
@@ -519,7 +625,7 @@ fn run_chaos(
         finished_ms: since(Instant::now()),
         operations: applied,
         detail: format!(
-            "SIGKILL {service} after every writer finished {KILL_DURING_TRIGGER} operations"
+            "added {KILL_DURING_LATENCY_MS}ms latency, observed active metadata publication after {KILL_DURING_TRIGGER} ops/writer, released wave 2 and SIGKILLed {service}"
         ),
     });
 
@@ -614,7 +720,7 @@ fn run_chaos(
         CHAOS_CONVERGENCE_TIMEOUT,
         CHAOS_CONVERGENCE_POLL,
     )?;
-    controller.mount(OBSERVER)?;
+    controller.remount(OBSERVER)?;
     let observer = controller.client_by_name(OBSERVER)?.clone();
     let mut all_mounts = writer_mounts.clone();
     all_mounts.push(ClientMount::new(
@@ -646,6 +752,8 @@ fn run_chaos(
             "writers": WRITERS,
             "observer": OBSERVER,
             "phases": phases,
+            "durability_after_sigkill": durability_after_sigkill,
+            "kill_during_evidence": kill_during_evidence,
             "stall_evidence": stall_evidence,
             "expected_files": model.files.len(),
             "expected_dirs": model.dirs.len(),
@@ -660,6 +768,87 @@ fn run_chaos(
 }
 
 type BTreeMapAlias = std::collections::BTreeMap<String, Vec<String>>;
+
+/// Waits, bounded, until `client` reports `sync_safety.state == "safe"`.
+fn wait_for_sync_safe(
+    controller: &MultiClientController<SystemClientProcessExecutor>,
+    client: &str,
+) -> Result<serde_json::Value, ScenarioError> {
+    let deadline = Instant::now() + STALL_WAIT_TIMEOUT;
+    loop {
+        let snapshot = controller.runtime_snapshot(client)?;
+        if snapshot["sync_safety"]["state"] == "safe" {
+            return Ok(snapshot);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "{client} never reached sync_safety=safe; last sync_safety={}",
+                snapshot["sync_safety"]
+            ))
+            .into());
+        }
+        thread::sleep(STALL_WAIT_POLL);
+    }
+}
+
+/// Waits, bounded, until any writer reports active/pending metadata publication.
+fn wait_for_any_metadata_wait(
+    controller: &MultiClientController<SystemClientProcessExecutor>,
+    writers: &[ClientSpec],
+) -> Result<(String, serde_json::Value), ScenarioError> {
+    let deadline = Instant::now() + STALL_WAIT_TIMEOUT;
+    let mut last_states = Vec::new();
+    loop {
+        last_states.clear();
+        for writer in writers {
+            let snapshot = controller.runtime_snapshot(&writer.name)?;
+            if super::sync_safety::is_metadata_wait(&snapshot["sync_safety"]) {
+                return Ok((writer.name.clone(), snapshot));
+            }
+            last_states.push(format!("{}={}", writer.name, snapshot["sync_safety"]));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "no writer reported active metadata publication during kill-during; last states: {}",
+                last_states.join(", ")
+            ))
+            .into());
+        }
+        thread::sleep(TRIGGER_POLL);
+    }
+}
+
+/// Waits, bounded, until one mounted client's tree matches `model` exactly.
+fn wait_for_client_model(
+    mount: &ClientMount,
+    model: &NamespaceModel,
+) -> Result<u128, ScenarioError> {
+    let started = Instant::now();
+    let deadline = started + CHAOS_CONVERGENCE_TIMEOUT;
+    loop {
+        let last_detail = match crate::mounted_tree::snapshot_client_tree(
+            mount.client.clone(),
+            &mount.mount_point,
+        ) {
+            Ok(snapshot) => {
+                let mismatches = model.mismatches(&snapshot);
+                if mismatches.is_empty() {
+                    return Ok(started.elapsed().as_millis());
+                }
+                mismatches.join("; ")
+            }
+            Err(error) => error.to_string(),
+        };
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "cold observer {} did not match acknowledged model after SIGKILL: {last_detail}",
+                mount.client
+            ))
+            .into());
+        }
+        thread::sleep(CHAOS_CONVERGENCE_POLL);
+    }
+}
 
 /// Waits, bounded, until `client` reports metadata publication as blocked.
 fn wait_for_metadata_wait(

@@ -3,8 +3,8 @@
 //! Runs one scenario selection once per metadata backend, each in its own
 //! sandbox and Compose project, and writes `backend-matrix.json` next to the
 //! per-backend run directories. The matrix passes only when every backend run
-//! passes and every backend ran at least one mounted scenario, so a backend
-//! that skipped everything cannot count as certified.
+//! passes, every backend ran at least one mounted scenario, and no required
+//! scenario was skipped or omitted on any backend.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -34,6 +34,8 @@ pub struct BackendMatrixRequest {
     pub backends: Vec<MetaBackend>,
     /// Scenario names, already expanded from selectors.
     pub scenarios: Vec<String>,
+    /// Scenarios allowed to be skipped without failing the matrix verdict.
+    pub optional_scenarios: Vec<String>,
     /// Deterministic seed shared by every backend run.
     pub seed: u64,
     /// StudioFS binary under test.
@@ -80,6 +82,9 @@ pub struct BackendMatrixReport {
     pub status: RunStatus,
     /// Scenario selection.
     pub scenarios: Vec<String>,
+    /// Scenarios explicitly marked optional for this matrix run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_scenarios: Vec<String>,
     /// One entry per backend.
     pub backends: Vec<BackendMatrixEntry>,
     /// Scenarios that passed on one backend and failed or timed out on another.
@@ -105,6 +110,7 @@ pub fn run_with_executor(
     request: BackendMatrixRequest,
     executor: &dyn CommandExecutor,
 ) -> Result<(BackendMatrixReport, PathBuf)> {
+    runner::validate_run_id(&request.run_id_prefix)?;
     if request.backends.is_empty() {
         bail!("the backend matrix needs at least one --backend");
     }
@@ -168,7 +174,12 @@ pub fn run_with_executor(
         });
     }
 
-    let report = summarize(&request.run_id_prefix, &request.scenarios, entries);
+    let report = summarize_with_optional(
+        &request.run_id_prefix,
+        &request.scenarios,
+        &request.optional_scenarios,
+        entries,
+    );
     let root = if request.root.is_absolute() {
         request.root.clone()
     } else {
@@ -191,10 +202,23 @@ fn count_executed(scenarios: &BTreeMap<String, ScenarioStatus>) -> usize {
         .count()
 }
 
-/// Builds the matrix verdict from per-backend entries.
+/// Builds the matrix verdict from per-backend entries, treating every
+/// selected scenario as required on every backend.
 pub fn summarize(
     run_id_prefix: &str,
     scenarios: &[String],
+    backends: Vec<BackendMatrixEntry>,
+) -> BackendMatrixReport {
+    summarize_with_optional(run_id_prefix, scenarios, &[], backends)
+}
+
+/// Builds the matrix verdict from per-backend entries, rejecting skipped or
+/// missing required scenarios while allowing explicitly listed optional
+/// scenarios to skip without failing the matrix.
+pub fn summarize_with_optional(
+    run_id_prefix: &str,
+    scenarios: &[String],
+    optional_scenarios: &[String],
     backends: Vec<BackendMatrixEntry>,
 ) -> BackendMatrixReport {
     let mut failures = Vec::new();
@@ -205,25 +229,45 @@ pub fn summarize(
             (Some(status), None) => failures.push(format!("{}: run {status:?}", entry.backend)),
             (None, None) => failures.push(format!("{}: no run status", entry.backend)),
         }
-        if entry.error.is_none() && entry.executed == 0 {
-            failures.push(format!(
-                "{}: no scenario ran; a backend that skipped every scenario is not evidence",
-                entry.backend
-            ));
+        if entry.error.is_none() {
+            if entry.executed == 0 {
+                failures.push(format!(
+                    "{}: no scenario ran; a backend that skipped every scenario is not evidence",
+                    entry.backend
+                ));
+            }
+            for scenario in scenarios {
+                if optional_scenarios.contains(scenario) {
+                    continue;
+                }
+                match entry.scenarios.get(scenario) {
+                    Some(ScenarioStatus::Passed) => {}
+                    Some(ScenarioStatus::Skipped) => failures.push(format!(
+                        "{}: required scenario {scenario} was skipped",
+                        entry.backend
+                    )),
+                    None => failures.push(format!(
+                        "{}: required scenario {scenario} is missing from report",
+                        entry.backend
+                    )),
+                    Some(ScenarioStatus::Failed | ScenarioStatus::TimedOut) => {}
+                }
+            }
         }
     }
     let mut parity_failures = Vec::new();
     for scenario in scenarios {
-        let statuses: Vec<_> = backends
+        let is_optional = optional_scenarios.contains(scenario);
+        let passed = backends
             .iter()
-            .filter_map(|entry| entry.scenarios.get(scenario))
-            .collect();
-        let passed = statuses
+            .any(|entry| entry.scenarios.get(scenario) == Some(&ScenarioStatus::Passed));
+        let broken = backends
             .iter()
-            .any(|status| **status == ScenarioStatus::Passed);
-        let broken = statuses
-            .iter()
-            .any(|status| matches!(status, ScenarioStatus::Failed | ScenarioStatus::TimedOut));
+            .any(|entry| match entry.scenarios.get(scenario) {
+                Some(ScenarioStatus::Failed | ScenarioStatus::TimedOut) => true,
+                Some(ScenarioStatus::Skipped) | None => !is_optional && entry.error.is_none(),
+                Some(ScenarioStatus::Passed) => false,
+            });
         if passed && broken && !parity_failures.contains(scenario) {
             parity_failures.push(scenario.clone());
         }
@@ -237,6 +281,7 @@ pub fn summarize(
             RunStatus::Failed
         },
         scenarios: scenarios.to_vec(),
+        optional_scenarios: optional_scenarios.to_vec(),
         backends,
         parity_failures,
         failures,
@@ -366,12 +411,143 @@ mod tests {
     }
 
     #[test]
+    fn matrix_rejects_a_skipped_or_missing_required_scenario_even_when_another_passes() {
+        let names = vec!["a".to_string(), "b".to_string()];
+        let skipped = summarize(
+            "m",
+            &names,
+            vec![
+                entry(
+                    MetaBackend::Postgres,
+                    RunStatus::Passed,
+                    &[("a", ScenarioStatus::Passed), ("b", ScenarioStatus::Passed)],
+                ),
+                entry(
+                    MetaBackend::Valkey,
+                    RunStatus::Passed,
+                    &[
+                        ("a", ScenarioStatus::Passed),
+                        ("b", ScenarioStatus::Skipped),
+                    ],
+                ),
+            ],
+        );
+        assert_eq!(skipped.status, RunStatus::Failed);
+        assert_eq!(skipped.parity_failures, vec!["b".to_string()]);
+        assert!(
+            skipped
+                .failures
+                .iter()
+                .any(|failure| failure.contains("required scenario b was skipped")),
+            "{:?}",
+            skipped.failures
+        );
+
+        let missing = summarize(
+            "m",
+            &names,
+            vec![
+                entry(
+                    MetaBackend::Postgres,
+                    RunStatus::Passed,
+                    &[("a", ScenarioStatus::Passed), ("b", ScenarioStatus::Passed)],
+                ),
+                entry(
+                    MetaBackend::Valkey,
+                    RunStatus::Passed,
+                    &[("a", ScenarioStatus::Passed)],
+                ),
+            ],
+        );
+        assert_eq!(missing.status, RunStatus::Failed);
+        assert_eq!(missing.parity_failures, vec!["b".to_string()]);
+        assert!(
+            missing
+                .failures
+                .iter()
+                .any(|failure| failure.contains("required scenario b is missing")),
+            "{:?}",
+            missing.failures
+        );
+    }
+
+    #[test]
+    fn matrix_allows_explicitly_optional_scenario_to_skip_while_requiring_others() {
+        let names = vec!["a".to_string(), "opt".to_string()];
+        let optional = vec!["opt".to_string()];
+        let report = summarize_with_optional(
+            "m",
+            &names,
+            &optional,
+            vec![
+                entry(
+                    MetaBackend::Postgres,
+                    RunStatus::Passed,
+                    &[
+                        ("a", ScenarioStatus::Passed),
+                        ("opt", ScenarioStatus::Passed),
+                    ],
+                ),
+                entry(
+                    MetaBackend::Valkey,
+                    RunStatus::Passed,
+                    &[
+                        ("a", ScenarioStatus::Passed),
+                        ("opt", ScenarioStatus::Skipped),
+                    ],
+                ),
+            ],
+        );
+        assert_eq!(report.status, RunStatus::Passed);
+        assert!(report.parity_failures.is_empty());
+        assert!(report.failures.is_empty());
+        assert_eq!(report.optional_scenarios, optional);
+    }
+
+    #[test]
+    fn matrix_refuses_unsafe_run_id_prefix_before_writing_outside_root() {
+        let temp = studiofs_test_support::workspace_target_tempdir("matrix-prefix-");
+        let root = temp.path().join("runs");
+        let outside = temp.path().join("escaped-backend-matrix.json");
+        for bad_prefix in [
+            "../escaped",
+            "/tmp/escaped",
+            ".hidden",
+            "..",
+            "",
+            "a/b",
+            "a\\b",
+        ] {
+            let request = BackendMatrixRequest {
+                root: root.clone(),
+                run_id_prefix: bad_prefix.to_string(),
+                backends: vec![MetaBackend::Postgres],
+                scenarios: vec!["basic-multi-client-smoke".to_string()],
+                optional_scenarios: Vec::new(),
+                seed: 0,
+                studiofs_bin: PathBuf::from("studiofs"),
+                platform: PlatformSelection::Auto,
+                retention: RetentionPolicy::OnFailure,
+                port_range: None,
+                timeout: None,
+                infra: InfraMode::Disabled,
+            };
+            assert!(
+                run(request).is_err(),
+                "expected unsafe prefix {bad_prefix:?} to be rejected"
+            );
+        }
+        assert!(!outside.exists(), "unsafe prefix wrote outside run root");
+    }
+
+    #[test]
     fn matrix_refuses_duplicate_or_empty_backends() {
         let request = BackendMatrixRequest {
             root: PathBuf::from("target/e2e-runs"),
             run_id_prefix: "m".to_string(),
             backends: vec![MetaBackend::Valkey, MetaBackend::Valkey],
             scenarios: vec!["a".to_string()],
+            optional_scenarios: Vec::new(),
             seed: 0,
             studiofs_bin: PathBuf::from("studiofs"),
             platform: PlatformSelection::Auto,

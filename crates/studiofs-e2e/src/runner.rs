@@ -2992,7 +2992,7 @@ fn canonicalize_cleanup_root(root: &Path) -> Result<PathBuf, RunnerError> {
     Ok(canonical)
 }
 
-fn validate_run_id(run_id: &str) -> Result<(), RunnerError> {
+pub(crate) fn validate_run_id(run_id: &str) -> Result<(), RunnerError> {
     let safe = !run_id.is_empty()
         && run_id != "."
         && run_id != ".."
@@ -3774,7 +3774,7 @@ plain child stderr\n",
                 .as_array()
                 .unwrap()
                 .len(),
-            6
+            5
         );
         let postgres_state = outcome
             .sandbox

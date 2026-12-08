@@ -677,7 +677,7 @@ impl DockerComposeStack {
             return Err(InfraError::MissingComposeFile(config.compose_file));
         }
         let compose_file = config.compose_file.canonicalize()?;
-        let ports = allocate_ports(config.port_range.as_deref())?;
+        let ports = allocate_ports(config.port_range.as_deref(), config.meta_backend)?;
         Ok(Self {
             project_name: compose_project_name(&config.run_id),
             run_id: config.run_id,
@@ -1374,6 +1374,25 @@ impl ToxiproxyApi {
         Ok(())
     }
 
+    /// Adds fixed downstream latency on the proxy so in-flight metadata RPCs
+    /// stay observable while a concurrent fault is injected.
+    pub fn add_latency(&self, proxy: &str, toxic: &str, latency_ms: u64) -> Result<(), InfraError> {
+        let body = serde_json::json!({
+            "name": toxic,
+            "type": "latency",
+            "stream": "downstream",
+            "toxicity": 1.0,
+            "attributes": { "latency": latency_ms, "jitter": 0 },
+        });
+        self.request(
+            "POST",
+            &format!("/proxies/{proxy}/toxics"),
+            Some(&body),
+            &[200, 201],
+        )?;
+        Ok(())
+    }
+
     /// Removes one toxic; an absent toxic is not an error.
     pub fn remove_toxic(&self, proxy: &str, toxic: &str) -> Result<(), InfraError> {
         self.request(
@@ -1499,19 +1518,28 @@ fn command_failure_detail(status: i32, stderr: &str) -> String {
     }
 }
 
-fn allocate_ports(range: Option<&str>) -> Result<Vec<ServicePort>, InfraError> {
-    let host_ports = if let Some(range) = range {
-        parse_port_range(range, SERVICE_PORTS.len())?
-    } else {
-        SERVICE_PORTS
-            .iter()
-            .map(|spec| spec.default_host_port)
-            .collect()
-    };
-    Ok(SERVICE_PORTS
+fn service_port_specs(meta_backend: MetaBackend) -> Vec<ServicePortSpec> {
+    SERVICE_PORTS
         .iter()
+        .copied()
+        .filter(|spec| meta_backend == MetaBackend::Valkey || spec.service != VALKEY_SERVICE_NAME)
+        .collect()
+}
+
+fn allocate_ports(
+    range: Option<&str>,
+    meta_backend: MetaBackend,
+) -> Result<Vec<ServicePort>, InfraError> {
+    let specs = service_port_specs(meta_backend);
+    let host_ports = if let Some(range) = range {
+        parse_port_range(range, specs.len())?
+    } else {
+        specs.iter().map(|spec| spec.default_host_port).collect()
+    };
+    Ok(specs
+        .into_iter()
         .zip(host_ports)
-        .map(|(spec, host_port)| service_port(*spec, host_port))
+        .map(|(spec, host_port)| service_port(spec, host_port))
         .collect())
 }
 

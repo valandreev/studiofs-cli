@@ -2,6 +2,18 @@
 
 use super::*;
 
+const SYMLINK_ATTRIBUTE_TARGET_V1: &str = "target-v1.txt";
+const SYMLINK_ATTRIBUTE_TARGET_V2: &str = "target-v2.txt";
+const SYMLINK_ATTRIBUTE_LINK: &str = "link-to-target";
+const SYMLINK_ATTRIBUTE_RENAMED_LINK: &str = "renamed-link";
+const SYMLINK_ATTRIBUTE_READONLY_FILE: &str = "readonly-attribute.txt";
+const SYMLINK_ATTRIBUTE_NEARBY_FILE: &str = "near-symlink-write.txt";
+const INVALIDATION_DROPOUT_FALLBACK_INTERVAL_MS: u64 = 10_000;
+const INVALIDATION_DROPOUT_STALE_WINDOW_MS: u64 = 500;
+const INVALIDATION_DROPOUT_BASELINE_FILE: &str = "baseline.txt";
+const INVALIDATION_DROPOUT_TARGET_FILE: &str = "fallback-target.txt";
+const INVALIDATION_DROPOUT_DELETE_TARGET: &str = "delete-target.txt";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::scenario) struct ScenarioIsolation {
     pub(in crate::scenario) root: String,

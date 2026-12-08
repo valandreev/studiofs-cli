@@ -102,7 +102,13 @@ mounted client.
 - Decision: fix the upload-ledger replay here, file SFS-1172 separately.
   Rationale: the ledger fix is a few Lua lines with a direct live test; the
   publication wedge changes the unknown-outcome protocol between adapter and
-  coordinator and needs its own design and tests.
+  coordinator and needs its own design and tests. Because Redis/Valkey support
+  is unreleased in `0.2.7` (absent in `v0.2.6` and earlier shipped releases),
+  there are no shipped Valkey volumes to migrate; existing `0.2.7-dev` Valkey
+  test stands initialized with an older Lua revision will fail closed with
+  `RepairRequired` and must be recreated (`FLUSHALL` + `FUNCTION FLUSH` or a
+  fresh container volume). Compose E2E creates fresh disposable volumes per
+  run.
 
 ## Outcomes & Retrospective
 

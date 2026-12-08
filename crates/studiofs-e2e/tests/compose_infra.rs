@@ -330,7 +330,6 @@ fn compose_stack_allocates_project_scoped_ports_and_builds_waiting_up_command() 
             ("rustfs-console", 31002),
             ("toxiproxy-api", 31003),
             ("toxiproxy-meta", 31004),
-            ("valkey", 31005),
         ]
     );
 
@@ -564,9 +563,31 @@ fn compose_stack_rejects_port_ranges_smaller_than_required_service_ports() {
             available, needed, ..
         } => {
             assert_eq!(available, 3);
-            assert_eq!(needed, 6);
+            assert_eq!(needed, 5);
         }
         other => panic!("expected small port range error, got {other:?}"),
+    }
+
+    let valkey_err = DockerComposeStack::new(
+        ComposeConfig {
+            run_id: "compose-small-valkey-range".to_string(),
+            sandbox: temp.path().join("compose-small-valkey-range"),
+            compose_file: repo_root().join("docker/compose.e2e.yml"),
+            port_range: Some("32000-32004".to_string()),
+            wait_timeout_secs: 120,
+            meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
+        }
+        .with_meta_backend(studiofs_e2e::infra::MetaBackend::Valkey),
+    )
+    .unwrap_err();
+    match valkey_err {
+        InfraError::PortRangeTooSmall {
+            available, needed, ..
+        } => {
+            assert_eq!(available, 5);
+            assert_eq!(needed, 6);
+        }
+        other => panic!("expected small valkey port range error, got {other:?}"),
     }
 }
 
@@ -654,12 +675,12 @@ fn valkey_stack_enables_its_compose_profile_and_requires_the_pinned_image() {
 }
 
 #[test]
-fn postgres_stack_does_not_enable_the_valkey_profile() {
+fn postgres_stack_does_not_enable_the_valkey_profile_or_probe_valkey_port() {
     let temp = studiofs_test_support::workspace_target_tempdir("test-");
     let stack = DockerComposeStack::new(ComposeConfig::for_run(
         "compose-pg-profile",
         &temp.path().join("compose-pg-profile"),
-        Some("32600-32610".to_string()),
+        None,
     ))
     .unwrap();
     assert!(
@@ -669,6 +690,55 @@ fn postgres_stack_does_not_enable_the_valkey_profile() {
             .iter()
             .all(|(name, _)| name != "COMPOSE_PROFILES")
     );
+    assert!(
+        stack
+            .ports()
+            .iter()
+            .all(|port| port.service != studiofs_e2e::infra::VALKEY_SERVICE_NAME)
+    );
+    // A PostgreSQL run must pass preflight even when Valkey's default host port
+    // (26379) is occupied, because the Valkey profile is disabled.
+    let executor = RejectPortExecutor {
+        blocked_port: 26_379,
+    };
+    let checks = stack.preflight(&executor);
+    assert!(
+        checks.iter().all(|check| check.passed),
+        "postgres preflight probed unused valkey port: {checks:?}"
+    );
+    // A 5-port custom range is sufficient for PostgreSQL runs.
+    let five_port_stack = DockerComposeStack::new(ComposeConfig::for_run(
+        "compose-pg-five-ports",
+        &temp.path().join("compose-pg-five-ports"),
+        Some("32600-32604".to_string()),
+    ))
+    .unwrap();
+    assert_eq!(five_port_stack.ports().len(), 5);
+}
+
+struct RejectPortExecutor {
+    blocked_port: u16,
+}
+
+impl CommandExecutor for RejectPortExecutor {
+    fn run(&self, _command: &studiofs_e2e::infra::CommandSpec) -> std::io::Result<CommandOutput> {
+        Ok(CommandOutput {
+            status: 0,
+            stdout: "ok\n".to_string(),
+            stderr: String::new(),
+        })
+    }
+
+    fn probe_port(&self, _host: &str, port: u16) -> std::io::Result<()> {
+        if port == self.blocked_port {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("port {port} occupied"),
+            ))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[derive(Default)]

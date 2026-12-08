@@ -123,6 +123,11 @@ pub struct BackendMatrixArgs {
     #[arg(long = "scenario")]
     pub scenarios: Vec<String>,
 
+    /// Scenario allowed to skip without failing the matrix verdict. Repeat to
+    /// mark more than one optional scenario.
+    #[arg(long = "optional-scenario")]
+    pub optional_scenarios: Vec<String>,
+
     /// Backend to run. Repeat to select more; defaults to postgres and valkey.
     #[arg(long = "backend", value_enum)]
     pub backends: Vec<MetaBackend>,
@@ -175,6 +180,11 @@ impl BackendMatrixArgs {
         if scenarios.is_empty() {
             scenarios = expand_scenario_selector(scenario::BACKEND_MATRIX_SELECTOR);
         }
+        let optional_scenarios: Vec<String> = self
+            .optional_scenarios
+            .iter()
+            .flat_map(|selector| expand_scenario_selector(selector))
+            .collect();
         let backends = if self.backends.is_empty() {
             MetaBackend::ALL.to_vec()
         } else {
@@ -185,6 +195,7 @@ impl BackendMatrixArgs {
             run_id_prefix: self.run_id_prefix,
             backends,
             scenarios,
+            optional_scenarios,
             seed: self.seed,
             studiofs_bin: self.studiofs_bin,
             platform: self.platform,

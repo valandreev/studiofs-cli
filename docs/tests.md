@@ -1474,23 +1474,40 @@ they are skipped with `skip_kind: unsupported_meta_backend`.
 stop the run's metadata service (`postgres` or `valkey`), not always
 PostgreSQL. The matrix summary `<root>/<prefix>-backend-matrix.json` records
 each backend's run id, status, report path, per-scenario status, and the
-scenarios that passed on one backend only (`parity_failures`). A backend that
-skipped every scenario fails the matrix. The Linux mounted E2E workflow runs
-the same command with `target: backend-matrix`.
+scenarios that passed on one backend only (`parity_failures`). Every selected
+scenario is required on every backend unless explicitly passed with
+`--optional-scenario`; a skipped or missing required scenario, or a backend
+that skipped every scenario, fails the matrix. With `--infra env`,
+`STUDIOFS_TEST_REDIS_URL` and `STUDIOFS_TEST_PG_DSN` are checked against the
+selected `--meta-backend` so a misconfigured URL cannot silently test the wrong
+backend. The Linux mounted E2E workflow runs the same command with
+`target: backend-matrix`.
 
 `mounted-metadata-chaos-multi-client` is the multi-client chaos scenario. Three
 clients mount one volume through a Toxiproxy listener (`studiofs-meta`) in
 front of the run's metadata server and run parallel creates, renames, deletes
-and directory creates in their own subtrees plus a shared directory. The
-harness kills the metadata server with `SIGKILL` before, during (after every
-writer finished three operations) and after a batch, restarting it each time;
-stalls every metadata connection with a Toxiproxy `timeout` toxic until every
-writer reports a metadata-publication wait and no peer sees a stalled file;
-and kills one mounted client right after an `fsync`ed write and remounts it.
-The three writers and a cold observer that mounts last must each show exactly
-the expected namespace model (`metadata-chaos-summary.json`): a lost
-acknowledged batch, a replayed rename, or a partial batch shows up as a
-missing, extra or changed file.
+and directory creates in their own subtrees plus a shared directory. After the
+initial `base` batch converges and every writer reports `sync_safety=safe`, the
+harness unmounts all three writers (so nothing can republish), `SIGKILL`s and
+restarts the metadata server, and boots the cold observer alone to prove every
+acknowledged `base` file and directory survived on disk. The writers then
+remount and the harness `SIGKILL`s the metadata server before, during (using a
+Toxiproxy latency toxic and a wave-2 gate so `SIGKILL` lands only after a
+writer observably enters metadata publication while wave 2 resumes
+concurrently), and after a batch, restarting it each time; stalls every
+metadata connection with a Toxiproxy `timeout` toxic until every writer reports
+a metadata-publication wait and no peer sees a stalled file; and kills one
+mounted client right after an `fsync`ed write and remounts it. The three
+writers and the remounted observer must each show exactly the expected namespace
+model (`metadata-chaos-summary.json`), alongside explicit
+`durability_after_sigkill` and `kill_during_evidence` proofs.
+
+Note on pre-release Valkey stands: Redis/Valkey metadata support is unreleased
+in `0.2.7` (not present in `v0.2.6` or earlier releases). The Lua upload-ledger
+fix changes `studiofs_meta_v1`'s checksum, so any long-lived `0.2.7-dev` Valkey
+instance initialized by an earlier development build will fail closed with
+`RepairRequired` and must be recreated (`FLUSHALL` + `FUNCTION FLUSH` or a
+fresh container volume). Compose E2E creates fresh disposable volumes per run.
 
 Results on macOS/macFUSE, Docker 29.8 (2026-12-08):
 
