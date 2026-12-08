@@ -405,15 +405,6 @@ pub async fn check_init_name(
     Ok(InitNameCheck { reclaimed, exists })
 }
 
-/// How long a destroy claim lives without renewal, by the server's clock.
-pub const DESTROY_CLAIM_TTL: Duration = Duration::from_secs(120);
-/// How often a destroy renews its claim while it deletes the payload.
-pub const DESTROY_CLAIM_RENEW_INTERVAL: Duration = Duration::from_secs(20);
-/// How long after its last confirmed renewal a destroy may still send a payload
-/// delete request. Well below [`DESTROY_CLAIM_TTL`], so that no request from a
-/// claimant whose claim lapsed is still in flight when another one can take over.
-pub const DESTROY_CLAIM_SEND_WINDOW: Duration = Duration::from_secs(60);
-
 /// The shared format a full destroy showed the operator, read before the
 /// confirmation prompt. The destroy fence refuses unless the stored format is
 /// still exactly these bytes, so the payload is deleted under this binding.
@@ -426,10 +417,17 @@ pub struct DestroyTarget {
 }
 
 impl DestroyTarget {
-    /// Wraps the stored `format_info` bytes and their decoded form.
-    #[must_use]
-    pub fn new(format: FormatInfo, stored: Vec<u8>) -> Self {
-        Self { format, stored }
+    /// Decodes the stored `format_info` bytes, so the binding shown and deleted
+    /// under can never differ from the bytes the fence compares.
+    ///
+    /// # Errors
+    ///
+    /// `MetaError::Storage` when the bytes are not a valid format. The message
+    /// never echoes them: they carry S3 credentials.
+    pub fn from_stored(stored: Vec<u8>) -> MetaResult<Self> {
+        let format = serde_json::from_slice(&stored)
+            .map_err(|_| MetaError::Storage("stored volume format is not valid JSON".to_owned()))?;
+        Ok(Self { format, stored })
     }
 
     /// The stored shared format: the S3 binding the payload is deleted under.
@@ -457,12 +455,13 @@ impl std::fmt::Debug for DestroyTarget {
 /// What `begin_volume_destroy` found once the volume was fenced.
 #[derive(Debug)]
 pub enum VolumeDestroyStart {
-    /// Fenced, claimed, and still registered: delete the `<name>/` payload under
-    /// the [`DestroyTarget`] format the fence accepted, renewing the claim.
+    /// Fenced and still registered after the fence: delete the volume's
+    /// UUID-scoped payload root under the [`DestroyTarget`] format the fence
+    /// accepted.
     OwnsPayload,
     /// Fenced, but the registry no longer names the volume: an earlier destroy
-    /// released it after deleting the payload, and the prefix may belong to a
-    /// replacement. Skip the payload and finish with `delete_volume`.
+    /// released it after deleting the payload. Skip the payload and finish with
+    /// `delete_volume`.
     PayloadNotOwned,
     /// Nothing remote is left: an earlier destroy finished, or this call rolled
     /// back a staged init that never activated and removed its keys. Skip the
@@ -539,13 +538,11 @@ pub trait SharedMetadataAdminBackend: Send {
         uuid: &'a str,
     ) -> AdminFuture<'a, MetaResult<Option<DestroyTarget>>>;
 
-    /// Prepares a full destroy before any payload object is deleted: takes this
-    /// session's exclusive destroy claim (refused while another destroy holds a
-    /// live one), verifies that `volume_id` still stores exactly the `target`
-    /// format (a changed S3 binding refuses), and fences it so no new writer
-    /// acquires authority. Refuses while a client session is live. Repeatable,
-    /// so a retry resumes an interrupted destroy; another process takes over an
-    /// abandoned claim once it expires ([`DESTROY_CLAIM_TTL`]).
+    /// Prepares a full destroy before any payload object is deleted: verifies
+    /// that `volume_id` still stores exactly the `target` format (a changed S3
+    /// binding refuses) and fences it so no new writer acquires authority.
+    /// Refuses while a client session is live. Repeatable, so a retry resumes an
+    /// interrupted destroy.
     ///
     /// Only Redis implements it. PostgreSQL destroy verifies the identity through
     /// the mounted engine and deletes its rows in one statement, so its backend
@@ -555,10 +552,6 @@ pub trait SharedMetadataAdminBackend: Send {
         volume_id: i64,
         target: &'a DestroyTarget,
     ) -> AdminFuture<'a, MetaResult<VolumeDestroyStart>>;
-
-    /// Extends the destroy claim taken by [`Self::begin_volume_destroy`]; fails
-    /// once it expired or another destroy took it over. Only Redis implements it.
-    fn renew_destroy_claim(&mut self, volume_id: i64) -> AdminFuture<'_, MetaResult<()>>;
 
     /// Deletes every shared row of a volume. Returns the number of volume rows removed.
     fn delete_volume(&mut self, volume_id: i64) -> AdminFuture<'_, MetaResult<u64>>;

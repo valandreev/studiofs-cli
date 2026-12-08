@@ -1576,21 +1576,6 @@ local function reserve_volume_identity_validate(keys, args)
   end
 end
 
--- A destroy claim (SFS-1169) lives in vol:init_owner as `destroy:<id>` (token)
--- and `destroy_exp:<id>` (server-time expiry, ms). Returns the live holder.
-local function live_destroy_claim(owner_key, id_str, now)
-  local token = redis.call('HGET', owner_key, 'destroy:' .. id_str)
-  local exp = uint(redis.call('HGET', owner_key, 'destroy_exp:' .. id_str) or nil)
-  if token == false or exp == nil or exp <= now then
-    return nil
-  end
-  return token
-end
-
--- `claim` is the releasing destroy's claim token, '' for an init rollback or
--- reclaim. A live claim must be exactly the caller's, so only the destroy that
--- finished deleting the payload releases the name, and nothing else releases
--- it while that destroy runs.
 local function release_volume_identity_validate(keys, args)
   need_keys(keys, 4)
   local c = cursor(args)
@@ -1598,7 +1583,6 @@ local function release_volume_identity_validate(keys, args)
   local name = take(c)
   local uuid = take(c)
   local owner = take(c)
-  local claim = take(c)
   finish(c)
   if vol_id < 1 or name == '' or uuid == '' or owner == '' then
     bad('volume identity arguments')
@@ -1615,56 +1599,11 @@ local function release_volume_identity_validate(keys, args)
       or redis.call('HGET', keys[2], uuid) ~= id_str then
     throw('VOLUME_INIT_ABORTED')
   end
-  local holder = live_destroy_claim(keys[4], id_str, now_ms())
-  if claim ~= '' and holder ~= claim then
-    throw('DESTROY_CLAIM_LOST')
-  end
-  if claim == '' and holder ~= nil then
-    throw('DESTROY_IN_PROGRESS')
-  end
   return nil, function()
     redis.call('HDEL', keys[1], name)
     redis.call('HDEL', keys[2], uuid)
     redis.call('SREM', keys[3], id_str)
-    redis.call('HDEL', keys[4], id_str, 'uuid:' .. id_str, 'at:' .. id_str,
-      'destroy:' .. id_str, 'destroy_exp:' .. id_str)
-    return { 'ok' }
-  end
-end
-
--- ---------------------------------------------------------------------------
--- Exclusive destroy claim (1 {global} KEY: vol:init_owner; SFS-1169)
---
--- Mode `claim` grants the claim when none is live or it is already `token`'s;
--- mode `renew` extends only a live claim held by `token`, so a destroyer whose
--- claim lapsed never regains it. Expiry is by server time. The identity release
--- removes the claim.
--- ---------------------------------------------------------------------------
-
-local function destroy_claim_validate(keys, args)
-  need_keys(keys, 1)
-  local c = cursor(args)
-  local vol_id = need_uint(take(c), 'volume_id')
-  local token = take(c)
-  local ttl_ms = need_uint(take(c), 'ttl_ms')
-  local mode = take(c)
-  finish(c)
-  if vol_id < 1 or token == '' or ttl_ms < 1 or (mode ~= 'claim' and mode ~= 'renew') then
-    bad('destroy claim arguments')
-  end
-  expect_type('vol:init_owner', keys[1], 'hash')
-  local id_str = num(vol_id)
-  local now = now_ms()
-  local holder = live_destroy_claim(keys[1], id_str, now)
-  if holder ~= nil and holder ~= token then
-    throw('DESTROY_IN_PROGRESS')
-  end
-  if holder == nil and mode == 'renew' then
-    throw('DESTROY_CLAIM_LOST')
-  end
-  return nil, function()
-    redis.call('HSET', keys[1], 'destroy:' .. id_str, token,
-      'destroy_exp:' .. id_str, num(now + ttl_ms))
+    redis.call('HDEL', keys[4], id_str, 'uuid:' .. id_str, 'at:' .. id_str)
     return { 'ok' }
   end
 end
@@ -1674,21 +1613,21 @@ end
 -- settings, format_info)
 --
 -- Verifies the (volume_id, name, uuid) identity and that no client session
--- lease is live, then sets `meta.state = "destroying"`. Every mutating function
--- requires `state == "active"`, so nothing recreates volume keys afterwards.
+-- lease is live, then sets `meta.state = "destroying"` and records the fencing
+-- mode as `meta.destroying_by`. Every mutating function requires
+-- `state == "active"`, so nothing recreates volume keys afterwards.
 --
 -- Mode `destroy` (`studiofs destroy`, SFS-1169) carries the exact stored
--- `format_info` the operator confirmed and the destroy claim token. A changed
--- `format_info` refuses, so the payload is deleted under the binding shown.
--- It records the token as `meta.destroy_claim` (a takeover after the claim
--- expired replaces it); the same token again replies `ok` with zero writes.
+-- `format_info` the operator confirmed. A changed `format_info` refuses, so the
+-- payload is deleted under the binding shown. On a fenced volume it replies
+-- `ok` (adopting a reclaim fence as a full destroy), so a retry resumes.
 --
 -- Mode `reclaim` fences only an init that stopped before its head-0 checkpoint:
--- head still 0, checkpoint not published, no full destroy recorded, and the
--- stage (`settings.updated_at_ms`, server time, unchanged until the first
--- settings event moves the head) at least `min_age_ms` old. These are checked
--- for an already fenced volume too, so a reclaim never adopts a full destroy's
--- fence. Anything else replies `seeded` with zero writes.
+-- head still 0, checkpoint not published, and the stage
+-- (`settings.updated_at_ms`, server time, unchanged until the first settings
+-- event moves the head) at least `min_age_ms` old. A volume a full destroy
+-- fenced (`destroying_by` other than `reclaim`) and a seeded volume reply
+-- `seeded` with zero writes, so a reclaim never adopts a full destroy's fence.
 -- ---------------------------------------------------------------------------
 
 local function begin_destroy_validate(keys, args)
@@ -1700,11 +1639,10 @@ local function begin_destroy_validate(keys, args)
   local mode = take(c)
   local min_age_ms = need_uint(take(c), 'min_age_ms')
   local expected_info = take(c)
-  local claim = take(c)
   finish(c)
   local destroy = mode == 'destroy'
   if vol_id < 1 or name == '' or uuid == '' or (not destroy and mode ~= 'reclaim')
-      or (claim ~= '') ~= destroy or (expected_info ~= '') ~= destroy then
+      or (expected_info ~= '') ~= destroy then
     bad('begin destroy arguments')
   end
   expect_type('meta', keys[1], 'hash')
@@ -1723,22 +1661,23 @@ local function begin_destroy_validate(keys, args)
   if state ~= 'active' and state ~= 'destroying' then
     throw('VOLUME_NOT_ACTIVE', state or '')
   end
+  local by = vget(mv, 'destroying_by')
   local now = now_ms()
   if destroy then
     if redis.call('GET', keys[4]) ~= expected_info then
       throw('STORAGE_BINDING_CHANGED')
     end
     if state == 'destroying' then
-      if vget(mv, 'destroy_claim') == claim then
+      if by == 'destroy' then
         return { 'ok' }, nil
       end
       return nil, function()
-        redis.call('HSET', keys[1], 'destroy_claim', claim)
+        redis.call('HSET', keys[1], 'destroying_by', 'destroy')
         return { 'ok' }
       end
     end
   else
-    if vget(mv, 'destroy_claim') ~= nil or vget(mv, 'version') ~= '0'
+    if (state == 'destroying' and by ~= 'reclaim') or vget(mv, 'version') ~= '0'
         or vget(mv, 'checkpoint_publication_state') == 'published' then
       return { 'seeded' }, nil
     end
@@ -1755,42 +1694,7 @@ local function begin_destroy_validate(keys, args)
     throw('VOLUME_SESSIONS_LIVE', live)
   end
   return nil, function()
-    redis.call('HSET', keys[1], 'state', 'destroying')
-    if destroy then
-      redis.call('HSET', keys[1], 'destroy_claim', claim)
-    end
-    return { 'ok' }
-  end
-end
-
--- ---------------------------------------------------------------------------
--- sfs_finish_destroy (protocol 2.3 last step; 2 {v:<id>} KEYS: meta, format_info)
---
--- Unlinks `meta` and `format_info` last. A volume a full destroy fenced is
--- finished only by the holder of `meta.destroy_claim` (SFS-1169); '' finishes
--- a volume no full destroy claimed (a reclaimed init). The claim's expiry lives
--- in the {global} slot, which a single-slot script cannot read; a takeover
--- replaces the token here, so a superseded destroyer is refused.
--- ---------------------------------------------------------------------------
-
-local function finish_destroy_validate(keys, args)
-  need_keys(keys, 2)
-  local c = cursor(args)
-  local claim = take(c)
-  finish(c)
-  expect_type('meta', keys[1], 'hash')
-  expect_type('format_info', keys[2], 'string')
-  if redis.call('EXISTS', keys[1]) == 1 then
-    local mv = view(keys[1])
-    if vget(mv, 'state') ~= 'destroying' then
-      throw('VOLUME_NOT_ACTIVE', vget(mv, 'state') or '')
-    end
-    if (vget(mv, 'destroy_claim') or '') ~= claim then
-      throw('DESTROY_CLAIM_LOST')
-    end
-  end
-  return nil, function()
-    redis.call('UNLINK', keys[1], keys[2])
+    redis.call('HSET', keys[1], 'state', 'destroying', 'destroying_by', mode)
     return { 'ok' }
   end
 end
@@ -4668,14 +4572,6 @@ redis.register_function{
 redis.register_function{
   function_name = 'sfs_begin_destroy',
   callback = guarded(begin_destroy_validate),
-}
-redis.register_function{
-  function_name = 'sfs_destroy_claim',
-  callback = guarded(destroy_claim_validate),
-}
-redis.register_function{
-  function_name = 'sfs_finish_destroy',
-  callback = guarded(finish_destroy_validate),
 }
 redis.register_function{
   function_name = 'sfs_commit_layout',

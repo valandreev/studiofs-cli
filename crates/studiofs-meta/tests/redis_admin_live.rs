@@ -158,7 +158,7 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
     // A binding changed after it was shown (`umeta`) refuses with nothing written.
     let mut moved = target.format().clone();
     moved.bucket = "moved-bucket".to_owned();
-    let moved = DestroyTarget::new(moved.clone(), serde_json::to_vec(&moved)?);
+    let moved = DestroyTarget::from_stored(serde_json::to_vec(&moved)?)?;
     check(
         admin
             .begin_volume_destroy(volume_id, &moved)
@@ -180,47 +180,27 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
         ),
         "repeated destroy fence did not resume the fenced volume",
     )?;
-    // A second destroy refuses while the claim is live, then takes over once it
-    // expired; the superseded destroy can neither renew nor finish.
+    // A concurrent second destroy of the same volume needs no claim: its
+    // fence is idempotent, it owns only this volume's UUID-scoped payload, and
+    // whichever finishes first releases the identity; the other then finishes
+    // its unlink without releasing anything.
     let mut rival = RedisMetadataAdminBackend::connect(url, prefix)
         .await
         .map_err(|_| "cannot connect the rival admin backend")?;
-    check(
-        rival
-            .begin_volume_destroy(volume_id, &target)
-            .await
-            .is_err_and(|error| error.to_string().contains("another destroy")),
-        "a second destroy ran while the first claim was live",
-    )?;
-    let globals = GlobalKeys::new(&RedisKeyPrefix::new(prefix)?);
-    backdate(
-        url,
-        &globals.vol_init_owner,
-        &format!("destroy_exp:{volume_id}"),
-    )
-    .await?;
     check(
         matches!(
             rival.begin_volume_destroy(volume_id, &target).await?,
             VolumeDestroyStart::OwnsPayload
         ),
-        "an expired claim was not taken over",
-    )?;
-    check(
-        admin.renew_destroy_claim(volume_id).await.is_err(),
-        "a superseded destroy renewed its claim",
-    )?;
-    check(
-        admin.delete_volume(volume_id).await.is_err(),
-        "a superseded destroy deleted the volume",
-    )?;
-    check(
-        admin.volume_name_exists(&name).await?,
-        "a superseded destroy released the name",
+        "a concurrent destroy of the same volume was refused",
     )?;
     check(
         rival.delete_volume(volume_id).await? == 1,
         "delete did not remove the volume identity",
+    )?;
+    check(
+        !admin.volume_name_exists(&name).await?,
+        "the finished destroy did not release the name",
     )?;
     Box::new(rival).close().await?;
     check(
@@ -376,7 +356,7 @@ async fn run_interrupted_init_flow(url: &str, prefix: &str) -> TestResult {
 }
 
 /// Kilo r4838372884: a reclaim of an unseeded init that a full destroy already
-/// claimed and fenced must write nothing and keep the name registered.
+/// fenced must write nothing and keep the name registered.
 async fn run_reclaim_after_destroy_fence_flow(url: &str, prefix: &str) -> TestResult {
     let mut admin = RedisMetadataAdminBackend::connect(url, prefix)
         .await
@@ -433,7 +413,7 @@ async fn run_reclaim_after_destroy_fence_flow(url: &str, prefix: &str) -> TestRe
             admin.begin_volume_destroy(volume_id, &target).await?,
             VolumeDestroyStart::OwnsPayload
         ),
-        "destroy did not claim and fence the unseeded volume",
+        "destroy did not fence the unseeded volume",
     )?;
     let volume_pattern = keys.meta.replace(":meta", ":*");
     let before = count_keys(url, &volume_pattern).await?;

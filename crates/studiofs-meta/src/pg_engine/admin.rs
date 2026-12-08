@@ -410,10 +410,6 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
         Box::pin(async { Err(redis_only_destroy_step()) })
     }
 
-    fn renew_destroy_claim(&mut self, _volume_id: i64) -> AdminFuture<'_, MetaResult<()>> {
-        Box::pin(async { Err(redis_only_destroy_step()) })
-    }
-
     fn delete_volume(&mut self, volume_id: i64) -> AdminFuture<'_, MetaResult<u64>> {
         Box::pin(async move {
             self.client

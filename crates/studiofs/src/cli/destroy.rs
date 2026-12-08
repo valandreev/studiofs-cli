@@ -4,17 +4,14 @@ use crate::cli::cache_layout::describe_cache_layout_state;
 use clap::Args;
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use studiofs_cache::runtime::{LocalPayloadRuntimeDetection, detect_cache_backends};
 use studiofs_data::{DataStore, DataStoreConfig, store::DataError};
 use studiofs_meta::engine::MetaError;
 use studiofs_meta::shared_metadata::admin::{
-    DESTROY_CLAIM_RENEW_INTERVAL, DESTROY_CLAIM_SEND_WINDOW, DestroyTarget,
-    SharedMetadataAdminBackend, VolumeDestroyStart,
+    DestroyTarget, SharedMetadataAdminBackend, VolumeDestroyStart,
 };
 use thiserror::Error;
-use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,6 +46,14 @@ pub enum DestroyError {
     #[error("object store operation failed: {0}")]
     ObjectStore(#[from] opendal::Error),
 
+    /// A Redis volume whose S3 data prefix is not scoped by its UUID could share
+    /// that prefix with a replacement volume of the same name, so a full destroy
+    /// refuses before writing anything.
+    #[error(
+        "the Redis volume's S3 data prefix {prefix:?} is not scoped by its UUID; refusing a full destroy. Run `studiofs destroy --local` and remove its objects from the bucket manually"
+    )]
+    RedisPrefixNotUuidScoped { prefix: String },
+
     #[error("input/output error: {0}")]
     Io(#[from] io::Error),
 }
@@ -62,11 +67,12 @@ Permanently destroy a volume, deleting all data objects from S3, removing the \
 shared metadata for that volume (PostgreSQL or Redis-compatible), and deleting \
 local metadata/cache for this client.
 
-A Redis-backed volume shows the S3 binding stored in Redis before confirmation, \
-then is claimed, fenced against new writers and verified against that binding \
-before any S3 object is deleted; a live client session or a concurrent destroy \
-refuses. Rerunning an interrupted destroy resumes it (once a crashed run's \
-claim has expired).
+A Redis-backed volume shows the S3 binding stored in Redis and its UUID-scoped \
+data prefix (<name>/<uuid>/) before confirmation, then is fenced against new \
+writers and verified against that binding before any S3 object is deleted; a \
+live client session refuses. Only that UUID-scoped prefix is deleted, so a \
+replacement volume with the same name is never touched. Rerunning an \
+interrupted destroy resumes it.
 
 WARNING: This action is irreversible.")]
 pub(crate) struct DestroyArgs {
@@ -213,14 +219,18 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
         println!("This will permanently delete:");
         match &redis_target {
             // The shared format, not the local copy: `studiofs umeta` changes it.
-            RedisTarget::Present(target) => {
-                println!("  1. {}", describe_payload_scope(target.format()));
+            RedisTarget::Present(payload) => {
+                println!(
+                    "  1. {}",
+                    describe_payload_scope(payload.target.format(), &payload.root)
+                );
             }
             RedisTarget::Gone => println!(
                 "  1. Nothing remote: the Redis volume is already gone (an earlier destroy finished)."
             ),
             RedisTarget::NotRedis => {
-                println!("  1. {}", describe_payload_scope(format_info));
+                let prefix = format!("{}/", format_info.name);
+                println!("  1. {}", describe_payload_scope(format_info, &prefix));
             }
         }
         println!("  2. Local metadata files at {:?}", meta_dir);
@@ -336,22 +346,49 @@ enum RedisTarget {
     /// Not a Redis volume (or `--local`): nothing was read remotely.
     NotRedis,
     /// The stored shared format; the payload is deleted under exactly this.
-    Present(Box<DestroyTarget>),
+    Present(Box<RedisPayload>),
     /// An earlier destroy already finished remotely; only local cleanup is left.
     Gone,
 }
 
+/// Everything a Redis full destroy needs to delete the payload, prepared from
+/// the confirmed format before the fence, so nothing that can still fail
+/// (S3 settings, the prefix check) runs after the volume is fenced.
+struct RedisPayload {
+    target: DestroyTarget,
+    store: DataStore,
+    /// The volume's UUID-scoped root, `<name>/<uuid>/`: the only prefix deleted.
+    root: String,
+}
+
+/// Validates the UUID-scoped data prefix and builds the data store from the
+/// confirmed format. Writes nothing anywhere.
+fn prepare_redis_payload(target: DestroyTarget) -> DestroyResult<RedisPayload> {
+    let config = DataStoreConfig::from(target.format());
+    let root = config
+        .uuid_scoped_root()
+        .ok_or_else(|| DestroyError::RedisPrefixNotUuidScoped {
+            prefix: config.data_prefix.clone(),
+        })?;
+    let store = DataStore::new(&config)?;
+    Ok(RedisPayload {
+        target,
+        store,
+        root,
+    })
+}
+
 /// What a full destroy deletes from S3. Never prints credentials; an endpoint
 /// carrying userinfo, a query or a fragment is hidden.
-fn describe_payload_scope(format: &studiofs_meta::FormatInfo) -> String {
+fn describe_payload_scope(format: &studiofs_meta::FormatInfo, prefix: &str) -> String {
     let endpoint = if format.endpoint.contains(['@', '?', '#']) {
         "<redacted>"
     } else {
         format.endpoint.as_str()
     };
     format!(
-        "All data in S3 bucket '{}' at endpoint '{endpoint}' with prefix '{}/'",
-        format.bucket, format.name
+        "All data in S3 bucket '{}' at endpoint '{endpoint}' with prefix '{prefix}'",
+        format.bucket
     )
 }
 
@@ -384,7 +421,9 @@ async fn read_redis_target(format_info: &studiofs_meta::FormatInfo) -> DestroyRe
             format_info.name
         ))));
     }
-    Ok(RedisTarget::Present(Box::new(target)))
+    Ok(RedisTarget::Present(Box::new(prepare_redis_payload(
+        target,
+    )?)))
 }
 
 async fn close_redis_admin(admin: Box<dyn SharedMetadataAdminBackend>) -> DestroyResult<()> {
@@ -421,7 +460,7 @@ async fn delete_remote_state(
 ) -> DestroyResult<()> {
     if let Some(redis) = &format_info.metadata.redis {
         return match redis_target {
-            RedisTarget::Present(target) => delete_redis_volume(target, redis).await,
+            RedisTarget::Present(payload) => delete_redis_volume(payload, redis).await,
             RedisTarget::Gone => {
                 println!("The remote Redis volume is already gone; nothing remote to delete.");
                 Ok(())
@@ -444,35 +483,33 @@ async fn delete_remote_state(
     Ok(())
 }
 
-/// Claims and fences the Redis volume (verifying that its stored format is still
-/// the confirmed `target` and refusing a live session) before any S3 object is
-/// deleted, deletes the payload under `target` while renewing the claim, then
-/// deletes its metadata keys. Every step repeats safely, so rerunning an
-/// interrupted destroy resumes it.
+/// Fences the Redis volume (verifying that its stored format is still the
+/// confirmed one and refusing a live session) before any S3 object is deleted,
+/// deletes only the volume's UUID-scoped payload root, then deletes its
+/// metadata keys. Every step repeats safely, so rerunning an interrupted
+/// destroy resumes it.
 async fn delete_redis_volume(
-    target: &DestroyTarget,
+    payload: &RedisPayload,
     redis: &studiofs_meta::schema::RedisConfig,
 ) -> DestroyResult<()> {
     let mut admin = studiofs_meta::open_redis_volume_admin(redis)
         .await
         .map_err(DestroyError::PostgresConnection)?;
     let result = async {
-        println!("Claiming and fencing Redis metadata against new writers...");
-        let claimed_at = Instant::now();
+        println!("Fencing Redis metadata against new writers...");
         let start = admin
-            .begin_volume_destroy(redis.volume_id, target)
+            .begin_volume_destroy(redis.volume_id, &payload.target)
             .await
             .map_err(DestroyError::Postgres)?;
         match start {
             VolumeDestroyStart::OwnsPayload => {
-                delete_payload_under_claim(admin.as_mut(), redis.volume_id, target, claimed_at)
-                    .await?;
+                let root = payload.store.delete_uuid_scoped_volume_data().await?;
+                println!("✓ S3 data under '{root}' deleted.");
             }
             // The registry no longer names this volume: an earlier run released
-            // it after deleting the S3 data, and the prefix may now belong to a
-            // replacement volume.
+            // it after deleting the S3 data.
             VolumeDestroyStart::PayloadNotOwned => {
-                println!("S3 prefix is not owned by this volume any more; skipped.");
+                println!("S3 data was already deleted by an earlier destroy; skipped.");
             }
             VolumeDestroyStart::RemoteGone => {
                 println!("The remote Redis volume is already gone; nothing remote to delete.");
@@ -490,88 +527,6 @@ async fn delete_redis_volume(
     .await;
     let closed = close_redis_admin(admin).await;
     result.and(closed)
-}
-
-/// Deletes the payload under the confirmed `target` while renewing the destroy
-/// claim every [`DESTROY_CLAIM_RENEW_INTERVAL`]. A batch is sent only within
-/// [`DESTROY_CLAIM_SEND_WINDOW`] of the last confirmed renewal (timed from when
-/// that request was sent) and must finish inside what is left of it, so no
-/// request is in flight once another destroy could take the claim over.
-async fn delete_payload_under_claim(
-    admin: &mut dyn SharedMetadataAdminBackend,
-    volume_id: i64,
-    target: &DestroyTarget,
-    claimed_at: Instant,
-) -> DestroyResult<()> {
-    let store = DataStore::new(&DataStoreConfig::from(target.format()))?;
-    let claim = Mutex::new(ClaimState::confirmed(claimed_at));
-    let done = CancellationToken::new();
-    let delete = async {
-        let deleted = store
-            .delete_volume_data_guarded(|| claim_send_window(&claim, Instant::now()))
-            .await;
-        done.cancel();
-        deleted
-    };
-    let renew = async {
-        loop {
-            tokio::select! {
-                () = done.cancelled() => return,
-                () = tokio::time::sleep(DESTROY_CLAIM_RENEW_INTERVAL) => {}
-            }
-            let sent = Instant::now();
-            let renewed = admin.renew_destroy_claim(volume_id).await;
-            let mut state = claim
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match renewed {
-                Ok(()) => *state = ClaimState::confirmed(sent),
-                Err(error) => {
-                    warn!(%error, "destroy claim renewal failed; stopping S3 deletion");
-                    state.renewal_failed = true;
-                    return;
-                }
-            }
-        }
-    };
-    let (deleted, ()) = tokio::join!(delete, renew);
-    deleted?;
-    println!("✓ S3 data deleted.");
-    Ok(())
-}
-
-/// The destroy claim as the payload deletion sees it.
-#[derive(Clone, Copy, Debug)]
-struct ClaimState {
-    /// When the last confirmed claim or renewal request was sent.
-    confirmed_at: Instant,
-    renewal_failed: bool,
-}
-
-impl ClaimState {
-    const fn confirmed(at: Instant) -> Self {
-        Self {
-            confirmed_at: at,
-            renewal_failed: false,
-        }
-    }
-}
-
-/// How long the next delete batch may take, or the refusal that stops the
-/// deletion: after a failed renewal, or once the send window is used up.
-fn claim_send_window(claim: &Mutex<ClaimState>, now: Instant) -> Result<Duration, DataError> {
-    let state = *claim
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    DESTROY_CLAIM_SEND_WINDOW
-        .checked_sub(now.saturating_duration_since(state.confirmed_at))
-        .filter(|left| !state.renewal_failed && !left.is_zero())
-        .ok_or_else(|| {
-            DataError::Storage(
-                "the destroy claim could not be renewed in time; stopped deleting S3 objects. Rerun destroy to resume."
-                    .to_owned(),
-            )
-        })
 }
 
 async fn delete_postgres_metadata(pg_url: &str, volume_id: i64) -> DestroyResult<()> {
@@ -724,20 +679,26 @@ mod tests {
         }
     }
 
-    #[test]
-    fn destroy_confirmation_shows_the_shared_binding_without_credentials() {
-        let local = sample_format("local-bucket", "https://local.example");
-        let shared = sample_format("shared-bucket", "https://shared.example");
-        let target = DestroyTarget::new(shared, b"stored".to_vec());
+    fn target_of(format: &studiofs_meta::FormatInfo) -> DestroyTarget {
+        DestroyTarget::from_stored(serde_json::to_vec(format).unwrap()).unwrap()
+    }
 
-        let shown = describe_payload_scope(target.format());
+    #[test]
+    fn destroy_confirmation_shows_the_shared_binding_and_uuid_root_without_credentials() {
+        let local = sample_format("local-bucket", "https://local.example");
+        let mut shared = sample_format("shared-bucket", "https://shared.example");
+        shared.data_prefix = "vol/uuid/objects/".to_owned();
+        let payload = prepare_redis_payload(target_of(&shared)).unwrap();
+
+        let shown = describe_payload_scope(payload.target.format(), &payload.root);
 
         assert_eq!(
             shown,
-            "All data in S3 bucket 'shared-bucket' at endpoint 'https://shared.example' with prefix 'vol/'"
+            "All data in S3 bucket 'shared-bucket' at endpoint 'https://shared.example' with prefix 'vol/uuid/'"
         );
         assert!(!shown.contains(&local.bucket), "{shown}");
-        let hidden = describe_payload_scope(&sample_format("b", "https://key:pw@s3.example"));
+        let hidden =
+            describe_payload_scope(&sample_format("b", "https://key:pw@s3.example"), "vol/");
         assert!(
             !hidden.contains("pw") && !hidden.contains("shown-"),
             "{hidden}"
@@ -745,23 +706,32 @@ mod tests {
     }
 
     #[test]
-    fn claim_send_window_stops_after_a_failed_renewal_or_a_stale_claim() {
-        let start = Instant::now();
-        let claim = Mutex::new(ClaimState::confirmed(start));
-        let left = claim_send_window(&claim, start + Duration::from_secs(20)).unwrap();
-        assert_eq!(left, DESTROY_CLAIM_SEND_WINDOW - Duration::from_secs(20));
+    fn redis_destroy_refuses_a_name_scoped_prefix_before_any_write() {
+        // Nothing here talks to Redis: the refusal comes before the fence.
+        for prefix in ["vol/objects/", "", "vol/other-uuid/objects/"] {
+            let mut format = sample_format("b", "https://s3.example");
+            format.data_prefix = prefix.to_owned();
+            let error = prepare_redis_payload(target_of(&format))
+                .err()
+                .expect("a non-UUID-scoped prefix must refuse");
+            assert!(
+                matches!(&error, DestroyError::RedisPrefixNotUuidScoped { .. }),
+                "{error}"
+            );
+            let rendered = error.to_string();
+            assert!(rendered.contains("--local"), "{rendered}");
+            assert!(!rendered.contains("shown-secret-key"), "{rendered}");
+        }
+    }
 
-        assert!(claim_send_window(&claim, start + DESTROY_CLAIM_SEND_WINDOW).is_err());
-
-        // A failed renewal stops the next batch at once.
-        claim.lock().unwrap().renewal_failed = true;
-        let error = claim_send_window(&claim, start).unwrap_err();
-        assert!(error.to_string().contains("Rerun destroy"), "{error}");
-        assert!(
-            DESTROY_CLAIM_SEND_WINDOW + DESTROY_CLAIM_RENEW_INTERVAL
-                < studiofs_meta::shared_metadata::admin::DESTROY_CLAIM_TTL,
-            "a lapsed claimant must stop well before its claim can be taken over"
-        );
+    #[test]
+    fn redis_destroy_refuses_invalid_s3_settings_before_the_fence() {
+        let mut format = sample_format("b", "not a valid endpoint://");
+        format.data_prefix = "vol/uuid/objects/".to_owned();
+        let error = prepare_redis_payload(target_of(&format))
+            .err()
+            .expect("invalid S3 settings must refuse before the fence");
+        assert!(matches!(error, DestroyError::DataStore(_)), "{error}");
     }
 
     #[test]
