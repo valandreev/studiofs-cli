@@ -642,6 +642,7 @@ fn unit_pg_engine_from_local(local: Arc<RedbMetaEngine>) -> PgMetaEngine {
         local_version: AtomicI64::new(local_version),
         namespace_version: AtomicI64::new(namespace_version),
         flushed_event_seq: AtomicU64::new(flushed_event_seq),
+        replay_before_publish: AtomicBool::new(false),
         local_event_progress: Mutex::new(LocalEventProgress::default()),
         local_position_lock: Mutex::new(()),
         replication_lock: Mutex::new(()),

@@ -3,6 +3,7 @@
 use super::{ClaimedPendingBatch, PgMetaEngine, RecentFlush};
 use crate::engine::{MetaError, MetaResult};
 use crate::shared_metadata::replication::journal::LocalJournal;
+use std::sync::atomic::Ordering;
 
 impl PgMetaEngine {
     pub(super) fn local_journal(&self) -> LocalJournal<'_> {
@@ -11,6 +12,7 @@ impl PgMetaEngine {
             local_version: &self.local_version,
             namespace_version: &self.namespace_version,
             flushed_event_seq: &self.flushed_event_seq,
+            replay_before_publish: &self.replay_before_publish,
             local_event_progress: &self.local_event_progress,
             local_position_lock: &self.local_position_lock,
             pending_state: &self.pending_state,
@@ -53,7 +55,31 @@ impl PgMetaEngine {
                 |events, oversized| self.push_projected_event_log_batch_locked(events, oversized),
                 |events, ranges| self.losing_retained_terminal_records(events, ranges),
                 || self.pull_foreign_events_locked(None),
+                || self.catch_up_to_remote_head_locked(),
             )
+    }
+
+    /// Replays to a freshly read remote head before a publication that
+    /// follows a failed one (SFS-1172). The caller holds `replication_lock`.
+    fn catch_up_to_remote_head_locked(&self) -> MetaResult<()> {
+        const MAX_PAGES_PER_FLUSH: usize = 64;
+        let target = self.read_remote_metadata_head_version_unrecorded()?;
+        for _ in 0..MAX_PAGES_PER_FLUSH {
+            let cursor = self.local_version.load(Ordering::SeqCst);
+            if cursor >= target {
+                return Ok(());
+            }
+            self.pull_foreign_events_locked_to_target(None, target, None)?;
+            if self.local_version.load(Ordering::SeqCst) == cursor {
+                break;
+            }
+        }
+        if self.local_version.load(Ordering::SeqCst) >= target {
+            return Ok(());
+        }
+        Err(MetaError::Storage(format!(
+            "publication waits for replay to reach remote head {target} after a failed publication"
+        )))
     }
 
     pub(super) fn flush_due_pending(&self) -> MetaResult<()> {

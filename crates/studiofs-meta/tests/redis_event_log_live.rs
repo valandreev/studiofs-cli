@@ -2855,9 +2855,10 @@ async fn fault_injection_at_each_write_stage_produces_no_false_ack_duplicate_or_
 
 #[tokio::test]
 #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
-async fn unresolved_unknown_outcome_blocks_different_batch_and_server_rejects_payload_mismatch() {
+async fn unresolved_unknown_outcome_is_reconciled_before_different_batch_and_server_rejects_payload_mismatch()
+ {
     let Some(server) = DisposableRedisServer::start(
-        "unresolved_unknown_outcome_blocks_different_batch_and_server_rejects_payload_mismatch",
+        "unresolved_unknown_outcome_is_reconciled_before_different_batch_and_server_rejects_payload_mismatch",
     ) else {
         return;
     };
@@ -2903,18 +2904,30 @@ async fn unresolved_unknown_outcome_blocks_different_batch_and_server_rejects_pa
         assert!(matches!(err, SharedMetadataError::Unavailable { .. }));
         assert_eq!(head(&adapter).await, 1, "req_a committed on server");
 
-        // 1) Client-side guard: sending a DIFFERENT batch req_b MUST fail closed with CasConflict.
+        // 1) Client-side guard: a DIFFERENT batch req_b never takes seq 1 blindly.
+        // The adapter first reconciles req_a from the server (SFS-1172); req_a
+        // committed, so req_b is refused without publishing and the caller must
+        // replay its own events before it builds the next request.
         let blocked = adapter
             .publish_event_batch(&req_b, &ctx())
             .await
-            .expect_err("different batch must be blocked until req_a is reconciled");
+            .expect_err("different batch must not publish in place of committed req_a");
         assert!(matches!(
             blocked,
-            SharedMetadataError::CasConflict {
-                resource: "client_ack",
-                ..
+            SharedMetadataError::IdempotentDuplicate {
+                operation: "publish_event_batch",
+                prior_version: 1,
             }
         ));
+        assert_eq!(adapter.pending_unknown_publication(VOLUME_ID), None);
+        assert_eq!(
+            adapter
+                .next_batch_identity(VOLUME_ID)
+                .expect("slot still bound")
+                .slot_seq,
+            2,
+            "committed req_a advances the local slot sequence"
+        );
 
         // 2) Server-side guard: even a direct slot call reusing (slot, 1) with req_b
         // MUST be rejected by Lua with CasConflict instead of falsely returning dup.

@@ -4798,3 +4798,74 @@ fn oversized_child_purge_group_total_rejects_the_whole_group() {
     pg.sync_max_response_bytes_per_page = sizes.iter().sum::<i64>() - 1;
     assert_child_purge_group_rejected_whole(&pg, purge);
 }
+
+/// SFS-1172: a failed publication may have committed with its reply lost.
+/// One bounded recovery page may not reach it, so the next flush must replay
+/// to the remote head before it publishes, or committed events would go out
+/// again under a new identity.
+#[test]
+fn failed_publication_replays_to_remote_head_before_next_publish() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    pg.create_dir(ROOT_INO, b"sfs1172-pending", 0, 0, 0o755)
+        .expect("create pending event");
+    let publishes = std::cell::Cell::new(0_u32);
+    let catch_ups = std::cell::Cell::new(0_u32);
+    let journal = pg.local_journal();
+
+    // Publication outcome is unknown; the single recovery page succeeds but
+    // does not reach the committed batch.
+    let claimed = journal.claim_pending_batch(true).expect("claim batch");
+    let result = journal.flush_pending_claimed_batch_with_restore(
+        claimed,
+        |_, _| {
+            publishes.set(publishes.get() + 1);
+            Err(MetaError::Storage("publication reply lost".into()))
+        },
+        |events, ranges| pg.losing_retained_terminal_records(events, ranges),
+        || Ok(false),
+        || panic!("no catch-up before the first publication"),
+    );
+    assert!(result.is_err());
+    assert_eq!(publishes.get(), 1);
+    assert!(pg.replay_before_publish.load(Ordering::SeqCst));
+
+    // Replay cannot reach the remote head yet: nothing is published.
+    let claimed = journal.claim_pending_batch(true).expect("reclaim batch");
+    let result = journal.flush_pending_claimed_batch_with_restore(
+        claimed,
+        |_, _| panic!("must not publish before replay reaches the remote head"),
+        |events, ranges| pg.losing_retained_terminal_records(events, ranges),
+        || panic!("the catch-up replaces the single recovery page"),
+        || {
+            catch_ups.set(catch_ups.get() + 1);
+            Err(MetaError::Storage("replay behind remote head".into()))
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(catch_ups.get(), 1);
+    assert!(pg.replay_before_publish.load(Ordering::SeqCst));
+    assert!(
+        pg.replication_backlog().pending_ops > 0,
+        "work stays pending"
+    );
+
+    // Replay reaches the head and acknowledges the committed events.
+    let claimed = journal.claim_pending_batch(true).expect("reclaim batch");
+    let result = journal.flush_pending_claimed_batch_with_restore(
+        claimed,
+        |_, _| panic!("acknowledged events must not be published again"),
+        |events, ranges| pg.losing_retained_terminal_records(events, ranges),
+        || panic!("the catch-up replaces the single recovery page"),
+        || {
+            catch_ups.set(catch_ups.get() + 1);
+            pg.flushed_event_seq
+                .store(claimed.event_end, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Ok(None)));
+    assert_eq!(catch_ups.get(), 2);
+    assert!(!pg.replay_before_publish.load(Ordering::SeqCst));
+    let backlog = pg.replication_backlog();
+    assert_eq!((backlog.pending_ops, backlog.inflight_ops), (0, 0));
+}
