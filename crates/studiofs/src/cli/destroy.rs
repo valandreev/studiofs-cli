@@ -359,7 +359,7 @@ async fn delete_redis_volume(
     format_info: &studiofs_meta::FormatInfo,
     redis: &studiofs_meta::schema::RedisConfig,
 ) -> DestroyResult<()> {
-    let mut admin = studiofs_meta::open_shared_metadata_admin(&redis.url)
+    let mut admin = studiofs_meta::open_redis_volume_admin(redis)
         .await
         .map_err(DestroyError::PostgresConnection)?;
     let result = async {

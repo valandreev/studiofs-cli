@@ -382,7 +382,7 @@ pub async fn open_shared_metadata_admin(
     metadata_dsn: &str,
 ) -> MetaResult<Box<dyn shared_metadata::admin::SharedMetadataAdminBackend>> {
     if is_redis_url(metadata_dsn) {
-        return open_redis_metadata_admin(metadata_dsn).await;
+        return open_redis_metadata_admin(metadata_dsn, None).await;
     }
     #[cfg(feature = "postgres")]
     {
@@ -397,14 +397,24 @@ pub async fn open_shared_metadata_admin(
     }
 }
 
+/// Opens a CLI admin session for a volume's stored Redis binding, under the
+/// binding's key prefix: a volume outside the default keyspace is invisible to
+/// an admin session opened by [`open_shared_metadata_admin`].
+pub async fn open_redis_volume_admin(
+    config: &schema::RedisConfig,
+) -> MetaResult<Box<dyn shared_metadata::admin::SharedMetadataAdminBackend>> {
+    open_redis_metadata_admin(&config.url, Some(&config.key_prefix)).await
+}
+
 #[cfg(feature = "redis")]
 async fn open_redis_metadata_admin(
     url: &str,
+    key_prefix: Option<&str>,
 ) -> MetaResult<Box<dyn shared_metadata::admin::SharedMetadataAdminBackend>> {
     Ok(Box::new(
         redis_engine::metadata_admin::RedisMetadataAdminBackend::connect(
             url,
-            redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX,
+            key_prefix.unwrap_or(redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX),
         )
         .await?,
     ))
@@ -413,6 +423,7 @@ async fn open_redis_metadata_admin(
 #[cfg(not(feature = "redis"))]
 async fn open_redis_metadata_admin(
     _url: &str,
+    _key_prefix: Option<&str>,
 ) -> MetaResult<Box<dyn shared_metadata::admin::SharedMetadataAdminBackend>> {
     Err(MetaError::RedisSupportDisabled)
 }
@@ -910,6 +921,28 @@ mod tests {
     use crate::shared_metadata::replication::local_state::{
         LOCAL_PG_NAMESPACE_VERSION_COUNTER, LOCAL_PG_VERSION_COUNTER,
     };
+
+    #[tokio::test]
+    #[cfg(feature = "redis")]
+    async fn redis_volume_admin_opens_under_the_binding_key_prefix() {
+        let config = schema::RedisConfig {
+            url: "redis://127.0.0.1:1/0".to_owned(),
+            volume_id: 1,
+            key_prefix: "not a valid prefix".to_owned(),
+        };
+
+        // The prefix is validated before any connection, so an error naming it
+        // proves the binding's prefix, not the default one, reaches the backend.
+        let error = open_redis_volume_admin(&config)
+            .await
+            .err()
+            .expect("an invalid binding prefix must refuse");
+
+        assert!(
+            error.to_string().contains("invalid redis key prefix"),
+            "{error}"
+        );
+    }
 
     #[test]
     #[cfg(not(feature = "postgres"))]
