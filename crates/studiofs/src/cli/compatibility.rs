@@ -1081,7 +1081,7 @@ Actions
     fn redis_facts() -> RedisServerFacts {
         RedisServerFacts {
             kind: RedisServerKind::Valkey,
-            version: Some((8, 1, 3)),
+            version: Some((9, 2, 1)),
             mode: Some("standalone".to_owned()),
             aof_enabled: Some(true),
             appendfsync: Some("always".to_owned()),
@@ -1105,7 +1105,7 @@ Actions
         assert_eq!(
             text,
             "Redis server\n  \
-             Server:           Valkey 8.1.3\n  \
+             Server:           Valkey 9.2.1\n  \
              AOF:              enabled, appendfsync always\n  \
              maxmemory-policy: noeviction\n  \
              Memory:           3.0MiB used / 512.0MiB max\n  \

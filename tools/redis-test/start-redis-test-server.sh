@@ -45,8 +45,8 @@ case "$CONTAINER_NAME" in
     *[!a-z0-9_-]*) echo "$NAME_HINT" >&2; exit 2 ;;
 esac
 
-# Same pinned image as the SFS-1040 harness (tools/redis-compat/servers.py).
-IMAGE="redis:8.0.3@sha256:be0a135f1955140436b9114da96dd22fbedb874469400b6ef458cc0d42155de0"
+# Same pinned Valkey 9.2.1 image as redis_event_log_live.rs and tools/local-backend.py.
+IMAGE="valkey/valkey:9.2.1@sha256:1b0f8bddc9e92cfb06880738844dcfab84133c7b6a4825f5379cfcd7b8d53c70"
 REDIS_USER="studiofs"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -103,7 +103,7 @@ wait_redis_ping() {
     while [ "$(date +%s)" -lt "$deadline" ]; do
         # REDISCLI_AUTH keeps the password off the command line: docker exec copies it from this env prefix.
         reply="$(REDISCLI_AUTH="$PASSWORD" docker exec -e REDISCLI_AUTH "$CONTAINER_NAME" \
-            redis-cli --user "$REDIS_USER" "$@" ping 2>/dev/null || true)"
+            valkey-cli --user "$REDIS_USER" "$@" ping 2>/dev/null || true)"
         if [ "$(printf '%s' "$reply" | tr -d '\r\n ')" = "PONG" ]; then
             return 0
         fi
@@ -189,7 +189,7 @@ docker run --detach --name "$CONTAINER_NAME" \
     --publish "127.0.0.1:${PLAIN_PORT}:6379" \
     --publish "127.0.0.1:${TLS_PORT}:6380" \
     --volume "${SERVER_DIR}:${CONF_DIR}:ro" \
-    "$IMAGE" redis-server "$CONF_DIR/redis.conf" >/dev/null
+    "$IMAGE" valkey-server "$CONF_DIR/redis.conf" >/dev/null
 
 wait_redis_ping plain -p 6379
 wait_redis_ping TLS --tls --cacert "$CONF_DIR/ca.crt" -h localhost -p 6380

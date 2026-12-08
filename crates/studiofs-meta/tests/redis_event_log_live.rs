@@ -1,4 +1,4 @@
-//! Live Redis OSS (>= 8.0.3) tests for the SFS-1043 event-log engine.
+//! Live Valkey 9.2.1 tests for the SFS-1043 event-log engine.
 //!
 //! Covers fail-closed layout and loaded-library checksum validation, concurrent
 //! multi-client publication, bounded paged replay with oversize rejection,
@@ -10,7 +10,7 @@
 //! Redis (`install_layout_and_library` uses non-replacing `FUNCTION LOAD`, and
 //! tamper tests deliberately load alternate library code). These tests
 //! therefore NEVER connect to `STUDIOFS_TEST_REDIS_URL` or any shared Redis
-//! server. Instead, every test spawns its own disposable `redis:8.0.3` Docker
+//! server. Instead, every test spawns its own disposable `valkey/valkey:9.2.1` Docker
 //! container on an ephemeral loopback port (`127.0.0.1:0:6379`) with AOF
 //! (`appendonly yes`, `appendfsync always`, `no-appendfsync-on-rewrite no`) and
 //! `maxmemory-policy noeviction`, and removes that container in `Drop`.
@@ -130,9 +130,9 @@ use studiofs_meta::types::{AccessLevel, Ino};
 use studiofs_meta::version::{SHARED_VOLUME_FORMAT, SHARED_WRITE_REQUIREMENT};
 use studiofs_meta::volume_protocol::ProtocolRejection;
 
-/// Same pinned Redis OSS 8.0.3 image used by `tools/redis-test/start-redis-test-server.ps1`.
+/// Same pinned Valkey 9.2.1 image used by `tools/redis-test/start-redis-test-server.ps1`.
 const DISPOSABLE_REDIS_IMAGE: &str =
-    "redis:8.0.3@sha256:be0a135f1955140436b9114da96dd22fbedb874469400b6ef458cc0d42155de0";
+    "valkey/valkey:9.2.1@sha256:1b0f8bddc9e92cfb06880738844dcfab84133c7b6a4825f5379cfcd7b8d53c70";
 const VOLUME_ID: i64 = 1;
 const TIMESTAMP_MS: i64 = 1_700_000_000_000;
 const FULL_PAGE_BYTES: usize = 64 * 1024;
@@ -222,7 +222,7 @@ struct DisposableRedisServer {
 }
 
 impl DisposableRedisServer {
-    /// Spawns a fresh, isolated Redis 8.0.3 container on an ephemeral loopback
+    /// Spawns a fresh, isolated Valkey 9.2.1 container on an ephemeral loopback
     /// port. Returns `None` (printing a skip note) if Docker is unavailable.
     fn start(test: &str) -> Option<Self> {
         let probe = run_docker_bounded(
@@ -233,7 +233,7 @@ impl DisposableRedisServer {
             Ok(out) if out.status.success() => {}
             _ => {
                 eprintln!(
-                    "{test}: skipped, Docker daemon is required for disposable Redis 8.0.3 tests"
+                    "{test}: skipped, Docker daemon is required for disposable Valkey 9.2.1 tests"
                 );
                 return None;
             }
@@ -252,7 +252,7 @@ impl DisposableRedisServer {
                 "-p",
                 "127.0.0.1:0:6379",
                 DISPOSABLE_REDIS_IMAGE,
-                "redis-server",
+                "valkey-server",
                 "--appendonly",
                 "yes",
                 "--appendfsync",
@@ -778,7 +778,7 @@ fn parse_stream(value: Value) -> Vec<StreamEntry> {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn crypto_key_record_persists_with_encrypted_init_and_refuses_conflicts() {
     let Some(server) = DisposableRedisServer::start(
         "crypto_key_record_persists_with_encrypted_init_and_refuses_conflicts",
@@ -895,7 +895,7 @@ async fn crypto_key_record_persists_with_encrypted_init_and_refuses_conflicts() 
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn layout_validation_fails_closed_before_install_and_passes_after() {
     let Some(server) = DisposableRedisServer::start(
         "layout_validation_fails_closed_before_install_and_passes_after",
@@ -921,7 +921,7 @@ async fn layout_validation_fails_closed_before_install_and_passes_after() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn validate_rejects_tampered_loaded_library_code() {
     let Some(server) =
         DisposableRedisServer::start("validate_rejects_tampered_loaded_library_code")
@@ -1087,7 +1087,7 @@ async fn concurrent_clients(vol: Arc<LiveVolume>, clients: usize, batches_per_cl
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn concurrent_two_and_three_clients_publish_without_collisions_or_gaps() {
     let Some(server) = DisposableRedisServer::start(
         "concurrent_two_and_three_clients_publish_without_collisions_or_gaps",
@@ -1275,7 +1275,7 @@ async fn backlog(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn large_backlog_replays_in_bounded_pages_and_rejects_oversized_batches() {
     let Some(server) = DisposableRedisServer::start(
         "large_backlog_replays_in_bounded_pages_and_rejects_oversized_batches",
@@ -1958,7 +1958,7 @@ async fn settings_replay_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn settings_event_replay_matches_index_wire_size() {
     let Some(server) =
         DisposableRedisServer::start("settings_event_replay_matches_index_wire_size")
@@ -2008,7 +2008,7 @@ async fn digest_dedup_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn digest_dedup_keeps_slot_sequence_in_sync() {
     let Some(server) = DisposableRedisServer::start("digest_dedup_keeps_slot_sequence_in_sync")
     else {
@@ -2354,7 +2354,7 @@ async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis() {
     let Some(server) = DisposableRedisServer::start(
         "upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis",
@@ -2377,7 +2377,7 @@ async fn cocommit(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn cocommit_sfs1014_fencing_trash_acl_reachability_gc_and_settings() {
     let Some(server) = DisposableRedisServer::start(
         "cocommit_sfs1014_fencing_trash_acl_reachability_gc_and_settings",
@@ -2483,7 +2483,7 @@ async fn prune_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn prune_floor_returns_rebootstrap_required_and_missing_entry_returns_replay_gap() {
     let Some(server) = DisposableRedisServer::start(
         "prune_floor_returns_rebootstrap_required_and_missing_entry_returns_replay_gap",
@@ -2767,7 +2767,7 @@ async fn fault_scenario(vol: Arc<LiveVolume>, fault: Fault) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn fault_injection_at_each_write_stage_produces_no_false_ack_duplicate_or_skip() {
     let Some(server) = DisposableRedisServer::start(
         "fault_injection_at_each_write_stage_produces_no_false_ack_duplicate_or_skip",
@@ -2785,7 +2785,7 @@ async fn fault_injection_at_each_write_stage_produces_no_false_ack_duplicate_or_
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn unresolved_unknown_outcome_blocks_different_batch_and_server_rejects_payload_mismatch() {
     let Some(server) = DisposableRedisServer::start(
         "unresolved_unknown_outcome_blocks_different_batch_and_server_rejects_payload_mismatch",
@@ -3031,7 +3031,7 @@ fn two_event_batch(index: usize) -> EncodedEventBatch {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn performance_and_size_diagnostics_recorded_for_19_key_publish_and_replay() {
     let Some(server) = DisposableRedisServer::start(
         "performance_and_size_diagnostics_recorded_for_19_key_publish_and_replay",
@@ -3046,7 +3046,7 @@ async fn performance_and_size_diagnostics_recorded_for_19_key_publish_and_replay
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn atomic_security_fences_and_cas_invariants_enforced_on_live_redis() {
     let Some(server) = DisposableRedisServer::start(
         "atomic_security_fences_and_cas_invariants_enforced_on_live_redis",
@@ -3489,7 +3489,7 @@ impl RedisCommandTransport for ActivateFaultTransport {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activation_on_live_redis()
  {
     let Some(server) = DisposableRedisServer::start(
@@ -3661,7 +3661,7 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
     let Some(server) = DisposableRedisServer::start(
         "recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis",
@@ -3833,7 +3833,7 @@ async fn assert_reserved(pool: &RedisPool, vol: &LiveVolume, name: &str, owner: 
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
     let Some(server) = DisposableRedisServer::start(
         "delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis",
@@ -4200,7 +4200,7 @@ async fn checkpoint_round_trip_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn checkpoint_round_trips_multi_chunk_payload_and_updates_head_state() {
     let Some(server) = DisposableRedisServer::start(
         "checkpoint_round_trips_multi_chunk_payload_and_updates_head_state",
@@ -4264,7 +4264,7 @@ async fn checkpoint_lease_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn checkpoint_lease_renews_takes_over_and_fences_stale_publisher() {
     let Some(server) = DisposableRedisServer::start(
         "checkpoint_lease_renews_takes_over_and_fences_stale_publisher",
@@ -4345,7 +4345,7 @@ async fn superseded_generation_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn checkpoint_requires_advancing_version_and_reaps_superseded_generation() {
     let Some(server) = DisposableRedisServer::start(
         "checkpoint_requires_advancing_version_and_reaps_superseded_generation",
@@ -4445,7 +4445,7 @@ async fn pinned_reader_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn pinned_reader_blocks_reaping_until_unpinned() {
     let Some(server) = DisposableRedisServer::start("pinned_reader_blocks_reaping_until_unpinned")
     else {
@@ -4554,7 +4554,7 @@ async fn crashed_upload_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn crash_during_checkpoint_upload_never_exposes_partial_generation() {
     let Some(server) = DisposableRedisServer::start(
         "crash_during_checkpoint_upload_never_exposes_partial_generation",
@@ -4634,7 +4634,7 @@ async fn prune_bounds_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn prune_respects_checkpoint_and_snapshot_floor_and_replay_rebootstraps() {
     let Some(server) = DisposableRedisServer::start(
         "prune_respects_checkpoint_and_snapshot_floor_and_replay_rebootstraps",
@@ -4739,7 +4739,7 @@ async fn concurrent_prune_and_replay_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn concurrent_prune_and_replay_never_return_holes() {
     let Some(server) =
         DisposableRedisServer::start("concurrent_prune_and_replay_never_return_holes")
@@ -4817,7 +4817,7 @@ async fn alternate_encoding_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn alternate_encoding_selection_prefers_newer_encoding_and_honors_exclusions() {
     let Some(server) = DisposableRedisServer::start(
         "alternate_encoding_selection_prefers_newer_encoding_and_honors_exclusions",
@@ -5002,7 +5002,7 @@ async fn staging_guards_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn checkpoint_staging_guards_refuse_conflicts_and_corruption() {
     let Some(server) =
         DisposableRedisServer::start("checkpoint_staging_guards_refuse_conflicts_and_corruption")
@@ -5178,7 +5178,7 @@ async fn partial_commit_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn interrupted_checkpoint_commit_is_never_acknowledged_and_is_repaired() {
     let Some(server) = DisposableRedisServer::start(
         "interrupted_checkpoint_commit_is_never_acknowledged_and_is_repaired",
@@ -5354,7 +5354,7 @@ async fn active_only_commit_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn active_only_interrupted_commit_is_retired_and_index_is_capped() {
     let Some(server) = DisposableRedisServer::start(
         "active_only_interrupted_commit_is_retired_and_index_is_capped",
@@ -5452,7 +5452,7 @@ async fn file_lock_adapter(vol: &LiveVolume) -> RedisEventLogAdapter {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn file_lock_exclusive_contention_blocks_second_client_until_release() {
     let Some(server) =
         DisposableRedisServer::start("file_lock_exclusive_contention_blocks_second_client")
@@ -5515,7 +5515,7 @@ async fn file_lock_exclusive_contention_blocks_second_client_until_release() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn file_lock_shared_readers_coexist_and_upgrade_is_blocked_by_other_reader() {
     let Some(server) =
         DisposableRedisServer::start("file_lock_shared_readers_coexist_and_upgrade_blocked")
@@ -5572,7 +5572,7 @@ async fn file_lock_shared_readers_coexist_and_upgrade_is_blocked_by_other_reader
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn file_lock_renew_extends_and_stale_generation_is_lost_after_takeover() {
     let Some(server) =
         DisposableRedisServer::start("file_lock_renew_extends_and_stale_generation_is_lost")
@@ -5649,7 +5649,7 @@ async fn file_lock_renew_extends_and_stale_generation_is_lost_after_takeover() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn file_lock_expired_lease_takeover_advances_generation_strictly() {
     let Some(server) =
         DisposableRedisServer::start("file_lock_expired_lease_takeover_advances_generation")
@@ -5700,7 +5700,7 @@ async fn file_lock_expired_lease_takeover_advances_generation_strictly() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn file_lock_release_by_non_owner_is_not_held_and_leaves_state_unchanged() {
     let Some(server) =
         DisposableRedisServer::start("file_lock_release_by_non_owner_leaves_state_unchanged")
@@ -5768,7 +5768,7 @@ async fn file_lock_release_by_non_owner_is_not_held_and_leaves_state_unchanged()
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn file_lock_prune_is_bounded_and_generation_stays_monotonic() {
     let Some(server) =
         DisposableRedisServer::start("file_lock_prune_is_bounded_and_generation_monotonic")
@@ -5988,7 +5988,7 @@ async fn janitor_lock_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn janitor_lock_contention_renewal_takeover_and_fencing_on_live_redis() {
     let Some(server) = DisposableRedisServer::start(
         "janitor_lock_contention_renewal_takeover_and_fencing_on_live_redis",
@@ -6020,7 +6020,7 @@ async fn janitor_lease_replay_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn janitor_lease_does_not_block_event_replay_on_live_redis() {
     let Some(server) =
         DisposableRedisServer::start("janitor_lease_does_not_block_event_replay_on_live_redis")
@@ -6115,7 +6115,7 @@ async fn maintenance_probe_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn maintenance_probe_reports_janitor_and_index_reasons_on_live_redis() {
     let Some(server) = DisposableRedisServer::start(
         "maintenance_probe_reports_janitor_and_index_reasons_on_live_redis",
@@ -6397,7 +6397,7 @@ async fn session_port_listing_refuses_tables_above_the_bound_scenario(vol: Arc<L
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn session_port_round_trip_fences_renew_and_close() {
     let Some(server) =
         DisposableRedisServer::start("session_port_round_trip_fences_renew_and_close")
@@ -6408,7 +6408,7 @@ async fn session_port_round_trip_fences_renew_and_close() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn session_port_expired_lease_reacquires_and_fences_stale_token() {
     let Some(server) = DisposableRedisServer::start(
         "session_port_expired_lease_reacquires_and_fences_stale_token",
@@ -6423,7 +6423,7 @@ async fn session_port_expired_lease_reacquires_and_fences_stale_token() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn session_port_prune_is_bounded_and_leaves_client_ack() {
     let Some(server) =
         DisposableRedisServer::start("session_port_prune_is_bounded_and_leaves_client_ack")
@@ -6438,7 +6438,7 @@ async fn session_port_prune_is_bounded_and_leaves_client_ack() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn session_port_listing_refuses_tables_above_the_bound() {
     let Some(server) =
         DisposableRedisServer::start("session_port_listing_refuses_tables_above_the_bound")
@@ -6507,7 +6507,7 @@ async fn session_port_renew_advances_policy_epoch_scenario(vol: Arc<LiveVolume>)
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn session_port_renew_advances_policy_epoch_after_cutover() {
     let Some(server) =
         DisposableRedisServer::start("session_port_renew_advances_policy_epoch_after_cutover")
@@ -6524,7 +6524,7 @@ async fn session_port_renew_advances_policy_epoch_after_cutover() {
 /// A malformed live record must fail closed. Normalizing it (a missing owner
 /// read as "no holder") would let a conflicting acquire overwrite it.
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn file_lock_malformed_live_record_fails_closed() {
     let Some(server) = DisposableRedisServer::start("file_lock_malformed_live_record_fails_closed")
     else {
@@ -6614,7 +6614,7 @@ async fn pubsub_client_count(pool: &RedisPool) -> usize {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn pubsub_metadata_publish_wakes_subscriber_with_committed_version() {
     let Some(server) = DisposableRedisServer::start(
         "pubsub_metadata_publish_wakes_subscriber_with_committed_version",
@@ -6655,7 +6655,7 @@ async fn pubsub_metadata_publish_wakes_subscriber_with_committed_version() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn pubsub_settings_cas_wakes_metadata_subscriber() {
     let Some(server) =
         DisposableRedisServer::start("pubsub_settings_cas_wakes_metadata_subscriber")
@@ -6687,7 +6687,7 @@ async fn pubsub_settings_cas_wakes_metadata_subscriber() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn pubsub_file_lock_acquire_release_wake_lock_subscriber() {
     let Some(server) =
         DisposableRedisServer::start("pubsub_file_lock_acquire_release_wake_lock_subscriber")
@@ -6745,7 +6745,7 @@ async fn pubsub_file_lock_acquire_release_wake_lock_subscriber() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn pubsub_dropped_connection_errors_and_resubscribe_converges() {
     let Some(server) =
         DisposableRedisServer::start("pubsub_dropped_connection_errors_and_resubscribe_converges")
@@ -6811,7 +6811,7 @@ async fn pubsub_dropped_connection_errors_and_resubscribe_converges() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn pubsub_dropping_subscription_leaves_no_pubsub_client() {
     let Some(server) =
         DisposableRedisServer::start("pubsub_dropping_subscription_leaves_no_pubsub_client")
@@ -6968,7 +6968,7 @@ async fn retained_authority_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn retained_authority_seed_is_idempotent_and_refuses_conflicts() {
     let Some(server) =
         DisposableRedisServer::start("retained_authority_seed_is_idempotent_and_refuses_conflicts")
@@ -7172,7 +7172,7 @@ async fn janitor_backend_protection_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn janitor_backend_protects_referenced_and_pinned_objects_and_fences_settlements() {
     let Some(server) = DisposableRedisServer::start(
         "janitor_backend_protects_referenced_and_pinned_objects_and_fences_settlements",
@@ -7336,7 +7336,7 @@ async fn janitor_backend_paging_and_prune_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn janitor_backend_candidate_paging_resumes_and_fence_prune_is_bounded() {
     let Some(server) = DisposableRedisServer::start(
         "janitor_backend_candidate_paging_resumes_and_fence_prune_is_bounded",
@@ -7401,7 +7401,7 @@ async fn janitor_backend_sweep_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn janitor_backend_sweep_checkpoint_round_trips_and_rejects_unsafe_keys() {
     let Some(server) = DisposableRedisServer::start(
         "janitor_backend_sweep_checkpoint_round_trips_and_rejects_unsafe_keys",
@@ -7517,7 +7517,7 @@ async fn snapshot_create_claim_publish_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn snapshot_v2_redis_create_claim_follow_and_publish_ready() {
     let Some(server) =
         DisposableRedisServer::start("snapshot_v2_redis_create_claim_follow_and_publish_ready")
@@ -7546,7 +7546,7 @@ async fn snapshot_delete_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn snapshot_v2_redis_delete_marks_deleting_and_is_idempotent() {
     let Some(server) =
         DisposableRedisServer::start("snapshot_v2_redis_delete_marks_deleting_and_is_idempotent")
@@ -7620,7 +7620,7 @@ async fn snapshot_takeover_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn snapshot_v2_redis_expired_lease_is_taken_over_and_fences_stale_holder() {
     let Some(server) = DisposableRedisServer::start(
         "snapshot_v2_redis_expired_lease_is_taken_over_and_fences_stale_holder",
@@ -7790,7 +7790,7 @@ async fn snapshot_reconstruct_scenario(vol: Arc<LiveVolume>, checkpointed: &[&st
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn snapshot_v2_redis_reconstruct_empty_volume_cut_excludes_later_events() {
     let Some(server) = DisposableRedisServer::start(
         "snapshot_v2_redis_reconstruct_empty_volume_cut_excludes_later_events",
@@ -7801,7 +7801,7 @@ async fn snapshot_v2_redis_reconstruct_empty_volume_cut_excludes_later_events() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn snapshot_v2_redis_reconstruct_populated_cut_excludes_later_events() {
     let Some(server) = DisposableRedisServer::start(
         "snapshot_v2_redis_reconstruct_populated_cut_excludes_later_events",
@@ -7896,7 +7896,7 @@ async fn snapshot_crash_resume_scenario(vol: Arc<LiveVolume>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
 async fn snapshot_v2_redis_crash_resume_publishes_ready_exactly_once() {
     let Some(server) =
         DisposableRedisServer::start("snapshot_v2_redis_crash_resume_publishes_ready_exactly_once")
@@ -8054,7 +8054,7 @@ mod wu6 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
     async fn snapshot_v2_redis_delete_waits_for_mount_release_and_pins_cut() {
         let Some(server) = DisposableRedisServer::start(
             "snapshot_v2_redis_delete_waits_for_mount_release_and_pins_cut",
@@ -8114,7 +8114,7 @@ mod wu6 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
     async fn snapshot_v2_redis_cut_stays_pinned_until_finalize() {
         let Some(server) =
             DisposableRedisServer::start("snapshot_v2_redis_cut_stays_pinned_until_finalize")
@@ -8188,7 +8188,7 @@ mod wu6 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
     async fn snapshot_v2_redis_cleanup_lease_exp_follows_the_live_lease_and_takeover() {
         let Some(server) = DisposableRedisServer::start(
             "snapshot_v2_redis_cleanup_lease_exp_follows_the_live_lease_and_takeover",
@@ -8234,7 +8234,7 @@ mod wu6 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
     async fn snapshot_v2_redis_delete_refused_by_maintenance_fence_writes_nothing() {
         let Some(server) = DisposableRedisServer::start(
             "snapshot_v2_redis_delete_refused_by_maintenance_fence_writes_nothing",
@@ -8305,7 +8305,7 @@ mod wu6 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
     async fn snapshot_v2_redis_blocked_cleanup_head_does_not_stall_later_claims() {
         let Some(server) = DisposableRedisServer::start(
             "snapshot_v2_redis_blocked_cleanup_head_does_not_stall_later_claims",
@@ -8376,7 +8376,7 @@ mod wu6 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
     async fn snapshot_v2_redis_stale_maintenance_epoch_finalizes_nothing() {
         let Some(server) = DisposableRedisServer::start(
             "snapshot_v2_redis_stale_maintenance_epoch_finalizes_nothing",
@@ -8414,7 +8414,7 @@ mod wu6 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
     async fn snapshot_v2_redis_mount_acquire_refuses_non_ready() {
         let Some(server) =
             DisposableRedisServer::start("snapshot_v2_redis_mount_acquire_refuses_non_ready")
@@ -8476,7 +8476,7 @@ mod wu6 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
     async fn snapshot_v2_redis_policy_generation_cas_conflicts() {
         let Some(server) =
             DisposableRedisServer::start("snapshot_v2_redis_policy_generation_cas_conflicts")
@@ -8562,7 +8562,7 @@ mod wu6 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
     async fn snapshot_v2_redis_source_floor_bounds_prune_until_member_removed() {
         let Some(server) = DisposableRedisServer::start(
             "snapshot_v2_redis_source_floor_bounds_prune_until_member_removed",
@@ -8609,7 +8609,7 @@ mod wu6 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
     async fn snapshot_v2_redis_capture_refuses_wrong_typed_source_key_without_writes() {
         let Some(server) = DisposableRedisServer::start(
             "snapshot_v2_redis_capture_refuses_wrong_typed_source_key_without_writes",
@@ -8690,7 +8690,7 @@ mod wu6 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
     async fn snapshot_v2_redis_policy_marker_follows_only_the_current_generation() {
         let Some(server) = DisposableRedisServer::start(
             "snapshot_v2_redis_policy_marker_follows_only_the_current_generation",
@@ -8764,7 +8764,7 @@ mod wu6 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
     async fn snapshot_v2_redis_cleanup_finalize_refuses_foreign_proof_key() {
         let Some(server) = DisposableRedisServer::start(
             "snapshot_v2_redis_cleanup_finalize_refuses_foreign_proof_key",
@@ -8824,7 +8824,7 @@ mod wu6 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires Docker daemon for disposable Redis OSS 8.0.3"]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
     async fn snapshot_v2_redis_evaluate_due_slot_is_idempotent() {
         let Some(server) =
             DisposableRedisServer::start("snapshot_v2_redis_evaluate_due_slot_is_idempotent")
