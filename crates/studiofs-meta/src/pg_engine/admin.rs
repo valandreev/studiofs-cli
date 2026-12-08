@@ -21,7 +21,7 @@ use crate::shared_metadata::admin::{
     AdminFuture, RestoreTargetStateKind, SchemaComponentRecord, SharedAdminError,
     SharedAdminOperationFailure, SharedCounterRecord, SharedEventRecord, SharedEventView,
     SharedMetadataAdminBackend, SharedMetadataStateRecord, SharedSchemaStatus, SharedVolumeExport,
-    SharedVolumeHead, SharedVolumeRecord, SharedVolumeRestore,
+    SharedVolumeHead, SharedVolumeRecord, SharedVolumeRestore, VolumeDestroyStart,
 };
 use crate::shared_metadata::lifecycle::crypto::VolumeIdentityProvisioning;
 use crate::trash::{CompressionPolicy, VolumeSettings};
@@ -382,6 +382,21 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
                 .await
                 .map_err(failed("commit discovery transaction"))?;
             Ok(descriptor)
+        })
+    }
+
+    /// PostgreSQL destroy checks identity through the mounted engine and deletes
+    /// its rows in one statement; there is no fence, so this refuses rather than
+    /// report a payload owner it never verified.
+    fn begin_volume_destroy<'a>(
+        &'a mut self,
+        _volume_id: i64,
+        _uuid: &'a str,
+    ) -> AdminFuture<'a, MetaResult<VolumeDestroyStart>> {
+        Box::pin(async {
+            Err(MetaError::Storage(
+                "the destroy fence is Redis-only; PostgreSQL destroy verifies identity through the mounted engine".to_owned(),
+            ))
         })
     }
 

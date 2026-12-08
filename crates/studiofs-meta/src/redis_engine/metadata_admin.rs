@@ -23,6 +23,7 @@ use crate::schema::FormatInfo;
 use crate::shared_metadata::admin::{
     AdminFuture, SchemaComponentRecord, SharedAdminError, SharedMetadataAdminBackend,
     SharedSchemaStatus, SharedVolumeExport, SharedVolumeHead, SharedVolumeRestore,
+    VolumeDestroyStart,
 };
 use crate::shared_metadata::error::{SharedMetadataError, SharedMetadataResult};
 use crate::shared_metadata::lifecycle::crypto::{
@@ -427,6 +428,16 @@ async fn unlink_in_batches(
 /// registry entries absent and finishes, even once a replacement volume took
 /// the name; a UUID entry naming another volume refuses.
 async fn delete_volume(adapter: &RedisEventLogAdapter, volume_id: i64) -> MetaResult<u64> {
+    let fenced = verify_and_fence(adapter, volume_id, None).await?;
+    unlink_fenced_volume(adapter, volume_id, fenced).await
+}
+
+/// The unlink tail of [`delete_volume`] for a volume [`verify_and_fence`] fenced.
+async fn unlink_fenced_volume(
+    adapter: &RedisEventLogAdapter,
+    volume_id: i64,
+    fenced: FencedVolume,
+) -> MetaResult<u64> {
     let ctx = admin_ctx();
     let transport = adapter.transport();
     let keys = adapter.volume_keys(volume_id)?;
@@ -434,7 +445,8 @@ async fn delete_volume(adapter: &RedisEventLogAdapter, volume_id: i64) -> MetaRe
     let FencedVolume {
         format,
         release_owner,
-    } = verify_and_fence(adapter, volume_id, None).await?;
+        ..
+    } = fenced;
 
     // Enumerated after the fence, so no new checkpoint or proof key can appear.
     let dynamic = dynamic_volume_keys(transport, &keys, &ctx).await?;
@@ -464,12 +476,39 @@ async fn delete_volume(adapter: &RedisEventLogAdapter, volume_id: i64) -> MetaRe
     Ok(1)
 }
 
+/// [`SharedMetadataAdminBackend::begin_volume_destroy`] for Redis.
+async fn begin_volume_destroy(
+    adapter: &RedisEventLogAdapter,
+    volume_id: i64,
+    uuid: &str,
+) -> MetaResult<VolumeDestroyStart> {
+    let fenced = match verify_and_fence(adapter, volume_id, Some(uuid)).await {
+        Err(MetaError::NotFormatted) => return Ok(VolumeDestroyStart::RemoteGone),
+        result => result?,
+    };
+    if !fenced.active {
+        // Never activated, so it never served a payload: no writer can act on it,
+        // and a rolled-back init already removed `format_info`, which a later
+        // `delete_volume` would need. Remove the leftovers now.
+        unlink_fenced_volume(adapter, volume_id, fenced).await?;
+        return Ok(VolumeDestroyStart::RemoteGone);
+    }
+    Ok(if fenced.release_owner.is_some() {
+        VolumeDestroyStart::OwnsPayload(Box::new(fenced.format))
+    } else {
+        VolumeDestroyStart::PayloadNotOwned
+    })
+}
+
 /// A volume whose identity was verified and that no writer can change any more.
 struct FencedVolume {
     format: FormatInfo,
     /// Init owner to present when releasing the global identity; `None` once the
     /// registry no longer names this volume (released, or rolled back).
     release_owner: Option<String>,
+    /// Whether the volume was activated (and is now fenced); `false` for an init
+    /// that never activated or was rolled back here.
+    active: bool,
 }
 
 /// Verifies the stored identity of `volume_id` against the global registry (and
@@ -582,6 +621,7 @@ async fn verify_and_fence(
     Ok(FencedVolume {
         format,
         release_owner,
+        active,
     })
 }
 
@@ -1110,11 +1150,8 @@ impl SharedMetadataAdminBackend for RedisMetadataAdminBackend {
         &'a mut self,
         volume_id: i64,
         uuid: &'a str,
-    ) -> AdminFuture<'a, MetaResult<bool>> {
-        Box::pin(async move {
-            let fenced = verify_and_fence(&self.adapter, volume_id, Some(uuid)).await?;
-            Ok(fenced.release_owner.is_some())
-        })
+    ) -> AdminFuture<'a, MetaResult<VolumeDestroyStart>> {
+        Box::pin(async move { begin_volume_destroy(&self.adapter, volume_id, uuid).await })
     }
 
     fn delete_volume(&mut self, volume_id: i64) -> AdminFuture<'_, MetaResult<u64>> {
@@ -1838,11 +1875,17 @@ mod tests {
             vec![Value::Array(vec![bulk("ok")])],
         );
 
-        let owns_payload = SharedMetadataAdminBackend::begin_volume_destroy(&mut backend, 1, "u-1")
+        let start = SharedMetadataAdminBackend::begin_volume_destroy(&mut backend, 1, "u-1")
             .await
             .expect("fence");
 
-        assert!(owns_payload);
+        // The stored shared format is returned, so S3 deletion uses its settings.
+        assert!(
+            matches!(&start, VolumeDestroyStart::OwnsPayload(format)
+                if format.uuid == "u-1" && format.secret_key == "sk-delete-secret"),
+            "{start:?}"
+        );
+        assert!(!format!("{start:?}").contains("sk-delete-secret"));
         let commands = scripted.commands.lock().unwrap().clone();
         assert_eq!(commands.len(), 7, "{commands:?}");
         assert!(commands[6].starts_with("FCALL sfs_begin_destroy "));
@@ -1903,13 +1946,13 @@ mod tests {
             vec![Value::Array(vec![bulk("ok")])], // idempotent fence
         );
 
-        let owns_payload = SharedMetadataAdminBackend::begin_volume_destroy(&mut backend, 1, "u-1")
+        let start = SharedMetadataAdminBackend::begin_volume_destroy(&mut backend, 1, "u-1")
             .await
             .expect("retry fence");
 
         assert!(
-            !owns_payload,
-            "a released name must not delete the S3 prefix"
+            matches!(start, VolumeDestroyStart::PayloadNotOwned),
+            "a released name must not delete the S3 prefix: {start:?}"
         );
         assert_eq!(scripted.commands.lock().unwrap().len(), 7);
     }
@@ -1963,7 +2006,7 @@ mod tests {
             ],
         );
 
-        let owns_payload = SharedMetadataAdminBackend::begin_volume_destroy(&mut backend, 1, "u-1")
+        let start = SharedMetadataAdminBackend::begin_volume_destroy(&mut backend, 1, "u-1")
             .await
             .expect("fence");
         SharedMetadataAdminBackend::delete_volume(&mut backend, 1)
@@ -1971,7 +2014,10 @@ mod tests {
             .expect("the retry finishes");
 
         // The CLI deletes `<name>/` only when the fence reports ownership.
-        assert!(!owns_payload);
+        assert!(
+            matches!(start, VolumeDestroyStart::PayloadNotOwned),
+            "{start:?}"
+        );
         let commands = scripted.commands.lock().unwrap().clone();
         assert!(
             !commands.iter().any(|line| line.contains("release")),
@@ -2034,7 +2080,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn begin_volume_destroy_reports_a_finished_remote_delete_as_not_formatted() {
+    async fn begin_volume_destroy_reports_a_finished_remote_delete_as_gone() {
         // The last UNLINK removed meta and format_info before local cleanup ran.
         let (mut backend, scripted) = scripted_backend(vec![
             Value::Nil,    // GET format_info
@@ -2043,12 +2089,58 @@ mod tests {
             Value::Nil,    // HGET vol:uuids u-1
         ]);
 
-        let error = SharedMetadataAdminBackend::begin_volume_destroy(&mut backend, 1, "u-1")
+        let start = SharedMetadataAdminBackend::begin_volume_destroy(&mut backend, 1, "u-1")
             .await
-            .expect_err("nothing remote is left to destroy");
+            .expect("nothing remote is left to destroy");
 
-        assert!(matches!(error, MetaError::NotFormatted), "{error}");
+        assert!(matches!(start, VolumeDestroyStart::RemoteGone), "{start:?}");
         assert_eq!(scripted.commands.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn begin_volume_destroy_rolls_back_a_staged_init_and_reports_it_gone() {
+        let prefix = RedisKeyPrefix::default_v1();
+        let keys = VolumeKeys::new(&prefix, 1).expect("keys");
+        let format_bytes = serde_json::to_vec(&sample_format(1, "sk-delete-secret")).expect("json");
+        // No meta yet, but a staged init token that could still activate.
+        let (mut backend, scripted) = scripted_backend_with_writes(
+            vec![
+                Value::BulkString(format_bytes),
+                bulk("tok"), // HGET vol:init_owner 1
+                bulk("1"),   // HGET vol:names
+                bulk("1"),   // HGET vol:uuids
+                bulk("tok"), // HGET settings init_token: staged
+                bulk("tok"), // recover: HGET vol:init_owner 1
+                bulk("tok"), // recover: HGET settings init_token
+                Value::Nil,  // dynamic key hashes
+                Value::Nil,
+                Value::Nil,
+                Value::Nil,
+            ],
+            vec![
+                Value::Array(vec![bulk("aborted")]), // abort removes format_info
+                Value::Array(vec![bulk("ok")]),      // recovery releases the reservation
+                Value::Int(1),                       // static UNLINK (settings fence field)
+                Value::Int(0),                       // final UNLINK
+            ],
+        );
+
+        let start = SharedMetadataAdminBackend::begin_volume_destroy(&mut backend, 1, "u-1")
+            .await
+            .expect("rollback");
+
+        // The CLI skips S3 and delete_volume, which would find no format_info.
+        assert!(matches!(start, VolumeDestroyStart::RemoteGone), "{start:?}");
+        let commands = scripted.commands.lock().unwrap().clone();
+        assert!(
+            !commands
+                .iter()
+                .any(|line| line.contains("sfs_begin_destroy"))
+        );
+        assert_eq!(
+            commands.last().expect("final unlink"),
+            &format!("UNLINK {} {}", keys.meta, keys.format_info)
+        );
     }
 
     #[tokio::test]

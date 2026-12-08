@@ -23,7 +23,9 @@ use studiofs_meta::redis_engine::lua_library::{
     stage_volume_init_cmd,
 };
 use studiofs_meta::redis_engine::metadata_admin::RedisMetadataAdminBackend;
-use studiofs_meta::shared_metadata::admin::{SharedMetadataAdminBackend, check_init_name};
+use studiofs_meta::shared_metadata::admin::{
+    SharedMetadataAdminBackend, VolumeDestroyStart, check_init_name,
+};
 use studiofs_meta::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
 use studiofs_meta::trash::CompressionPolicy;
 use studiofs_meta::{
@@ -150,11 +152,17 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
         "destroy fence accepted a stale local UUID",
     )?;
     check(
-        admin.begin_volume_destroy(volume_id, &volume_uuid).await?,
+        matches!(
+            admin.begin_volume_destroy(volume_id, &volume_uuid).await?,
+            VolumeDestroyStart::OwnsPayload(format) if format.uuid == volume_uuid
+        ),
         "fenced volume does not own its payload prefix",
     )?;
     check(
-        admin.begin_volume_destroy(volume_id, &volume_uuid).await?,
+        matches!(
+            admin.begin_volume_destroy(volume_id, &volume_uuid).await?,
+            VolumeDestroyStart::OwnsPayload(_)
+        ),
         "repeated destroy fence did not resume the fenced volume",
     )?;
     check(
@@ -162,11 +170,11 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
         "delete did not remove the volume identity",
     )?;
     check(
-        admin
-            .begin_volume_destroy(volume_id, &volume_uuid)
-            .await
-            .is_err(),
-        "destroy fence accepted a volume whose metadata is gone",
+        matches!(
+            admin.begin_volume_destroy(volume_id, &volume_uuid).await?,
+            VolumeDestroyStart::RemoteGone
+        ),
+        "destroy fence did not report a deleted volume as gone",
     )?;
     check(
         !admin.volume_name_exists(&name).await?,

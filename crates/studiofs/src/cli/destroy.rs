@@ -7,6 +7,7 @@ use std::path::Path;
 use studiofs_cache::runtime::{LocalPayloadRuntimeDetection, detect_cache_backends};
 use studiofs_data::{DataStore, DataStoreConfig, store::DataError};
 use studiofs_meta::engine::MetaError;
+use studiofs_meta::shared_metadata::admin::VolumeDestroyStart;
 use thiserror::Error;
 use tracing::warn;
 
@@ -44,11 +45,6 @@ pub enum DestroyError {
 
     #[error("input/output error: {0}")]
     Io(#[from] io::Error),
-
-    #[error(
-        "the remote Redis volume is already gone (an earlier destroy deleted it); nothing remote was deleted. Use `studiofs destroy {0} --local` to remove the local copy"
-    )]
-    RedisVolumeAlreadyGone(String),
 }
 
 type DestroyResult<T> = std::result::Result<T, DestroyError>;
@@ -282,9 +278,6 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
                 print_uuid_mismatch_advice(name, &local, &remote);
                 return Ok(());
             }
-            Err(DestroyError::Postgres(MetaError::NotFormatted)) if redis => {
-                return Err(DestroyError::RedisVolumeAlreadyGone(name.to_owned()));
-            }
             result => result?,
         }
         println!("✓ Remote metadata and data deleted.");
@@ -364,17 +357,32 @@ async fn delete_redis_volume(
         .map_err(DestroyError::PostgresConnection)?;
     let result = async {
         println!("Fencing Redis metadata against new writers...");
-        let owns_payload = admin
+        let start = admin
             .begin_volume_destroy(redis.volume_id, &format_info.uuid)
             .await
             .map_err(DestroyError::Postgres)?;
-        if owns_payload {
-            delete_volume_data(format_info).await?;
-        } else {
+        match start {
+            // `studiofs umeta` updates S3 settings only in the shared format, so
+            // the payload is deleted under the stored copy, never the local one.
+            VolumeDestroyStart::OwnsPayload(shared) => {
+                if shared.name != format_info.name {
+                    return Err(DestroyError::Postgres(MetaError::Storage(format!(
+                        "shared format names volume {:?}, not {:?}; refusing to delete",
+                        shared.name, format_info.name
+                    ))));
+                }
+                delete_volume_data(&shared).await?;
+            }
             // The registry no longer names this volume: an earlier run released
             // it after deleting the S3 data, and the prefix may now belong to a
             // replacement volume.
-            println!("S3 prefix is not owned by this volume any more; skipped.");
+            VolumeDestroyStart::PayloadNotOwned => {
+                println!("S3 prefix is not owned by this volume any more; skipped.");
+            }
+            VolumeDestroyStart::RemoteGone => {
+                println!("The remote Redis volume is already gone; nothing remote to delete.");
+                return Ok(());
+            }
         }
         println!("Deleting Redis metadata...");
         admin

@@ -405,6 +405,23 @@ pub async fn check_init_name(
     Ok(InitNameCheck { reclaimed, exists })
 }
 
+/// What `begin_volume_destroy` found once the volume was fenced.
+#[derive(Debug)]
+pub enum VolumeDestroyStart {
+    /// Fenced and still registered: delete the `<name>/` payload under this
+    /// stored shared format, which carries the current S3 settings (`studiofs
+    /// umeta` updates them there, not in each client's local copy).
+    OwnsPayload(Box<FormatInfo>),
+    /// Fenced, but the registry no longer names the volume: an earlier destroy
+    /// released it after deleting the payload, and the prefix may belong to a
+    /// replacement. Skip the payload and finish with `delete_volume`.
+    PayloadNotOwned,
+    /// Nothing remote is left: an earlier destroy finished, or this call rolled
+    /// back a staged init that never activated and removed its keys. Skip the
+    /// payload and `delete_volume`; only local cleanup is left.
+    RemoteGone,
+}
+
 /// A short-lived shared metadata session for one CLI admin step.
 ///
 /// Every method is bounded by the caller's deadline; [`Self::close`] stops the
@@ -466,24 +483,16 @@ pub trait SharedMetadataAdminBackend: Send {
     /// Prepares a full destroy before any payload object is deleted: verifies that
     /// `volume_id` is still the volume `uuid` (`MetaError::UuidMismatch` otherwise)
     /// and fences it so no new writer acquires authority. Refuses while a client
-    /// session is live. Repeatable, so a retry resumes an interrupted destroy;
-    /// `MetaError::NotFormatted` means an earlier destroy already removed the
-    /// volume's shared metadata, so only local cleanup is left.
+    /// session is live. Repeatable, so a retry resumes an interrupted destroy.
     ///
-    /// Returns whether the volume still owns its name in the shared registry and
-    /// therefore its `<name>/` payload prefix; `false` means an earlier destroy
-    /// already released the name, so the prefix may belong to a replacement
-    /// volume and must not be deleted.
-    ///
-    /// The default is for backends whose destroy verifies identity through the
-    /// mounted engine and deletes atomically (PostgreSQL): nothing to fence.
+    /// Only Redis implements it. PostgreSQL destroy verifies the identity through
+    /// the mounted engine and deletes its rows in one statement, so its backend
+    /// refuses this call instead of answering for a fence it does not run.
     fn begin_volume_destroy<'a>(
         &'a mut self,
-        _volume_id: i64,
-        _uuid: &'a str,
-    ) -> AdminFuture<'a, MetaResult<bool>> {
-        Box::pin(async { Ok(true) })
-    }
+        volume_id: i64,
+        uuid: &'a str,
+    ) -> AdminFuture<'a, MetaResult<VolumeDestroyStart>>;
 
     /// Deletes every shared row of a volume. Returns the number of volume rows removed.
     fn delete_volume(&mut self, volume_id: i64) -> AdminFuture<'_, MetaResult<u64>>;
