@@ -16,7 +16,7 @@ use studiofs_meta::{
     CURRENT_FORMAT_VERSION, DEFAULT_BLOCK_SIZE, ENCRYPTION_KEY_LENGTH, EncryptionConfig,
     FormatInfo, MetaFormat, MetaOpenOptions, RedbMetaEngine, open_meta_engine_with_options,
 };
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -481,8 +481,14 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
     let format_info = match init_result {
         Ok(info) => info,
         Err(err) => {
-            if !metadata_seeded {
-                let _ = rt.block_on(marker_store.delete_volume_marker());
+            if !metadata_seeded
+                && let Err(cleanup_err) = rt.block_on(marker_store.delete_volume_marker())
+            {
+                warn!(
+                    volume = %name,
+                    error = %cleanup_err,
+                    "failed to remove newly claimed bucket ownership marker after init failure"
+                );
             }
             return Err(err);
         }
