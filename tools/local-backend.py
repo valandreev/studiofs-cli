@@ -321,7 +321,12 @@ def write_env(values: dict[str, str], env_file: Path = ENV_FILE) -> bool:
     if new == old:
         return False
     if old:
-        shutil.copyfile(env_file, env_file.with_name(".env.bak"))
+        # .env may hold real credentials, so the backup is owner-only (copyfile keeps no mode).
+        # A fresh O_EXCL create applies 0600; an existing file would keep its old mode.
+        bak = env_file.with_name(".env.bak")
+        bak.unlink(missing_ok=True)
+        with os.fdopen(os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
+            out.write(old)
     env_file.write_text(new)
     return True
 
@@ -358,6 +363,12 @@ def self_test() -> None:
         assert not write_env(values, env), "unchanged .env must not be rewritten"
         assert bak.read_text() == "X=0\n", "an unchanged run must keep the original .env.bak"
         assert write_env({"A": "9"}, env) and bak.read_text() != "X=0\n"
+        if os.name == "posix":
+            # .env can hold real credentials: the backup must be owner-only even when an
+            # older, wider .env.bak already exists and the umask would allow more.
+            bak.chmod(0o644)
+            assert write_env({"A": "10"}, env)
+            assert bak.stat().st_mode & 0o777 == 0o600, oct(bak.stat().st_mode)
     url = env_values(Path("C:/a&b %/ca.crt"))["STUDIOFS_TEST_REDIS_TLS_URL"]
     assert url.endswith("/0?tls_ca_file=C:/a%26b%20%25/ca.crt"), url
 

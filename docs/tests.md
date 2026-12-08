@@ -2427,7 +2427,8 @@ the Compose volumes `studiofs-local_rustfs-data` and
 servers. In `.env` it
 rewrites only its own block between the `# >>> local-backend` markers and
 comments out other lines that set the same keys (prefix `# [local-backend]`).
-When this changes `.env`, the previous file is saved to `.env.bak`;
+When this changes `.env`, the previous file is saved to `.env.bak`, readable by
+the owner only (`0600` on Linux and macOS);
 if `.env` is already current, neither file is touched. The block sets the `STUDIOFS_S3_*`
 keys, `STUDIOFS_S3_HTTPS_ENDPOINT`, `STUDIOFS_TEST_PG_DSN`,
 `STUDIOFS_TEST_PG_TLS_DSN`, `STUDIOFS_TEST_REDIS_URL`,
