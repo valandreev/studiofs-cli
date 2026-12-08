@@ -1707,7 +1707,9 @@ impl DataStore {
                 Err(err)
                     if matches!(
                         err.kind(),
-                        opendal::ErrorKind::ConditionNotMatch | opendal::ErrorKind::AlreadyExists
+                        opendal::ErrorKind::ConditionNotMatch
+                            | opendal::ErrorKind::AlreadyExists
+                            | opendal::ErrorKind::Conflict
                     ) =>
                 {
                     match self.read_volume_marker().await? {
@@ -2208,7 +2210,7 @@ mod tests {
         InFlightRead(Arc<InFlightReads>),
         FailingList,
         PrefixStatFailure,
-        LoseConditionalWrite,
+        LoseConditionalWrite(opendal::ErrorKind),
     }
 
     impl Layer for TestLayer {
@@ -2291,9 +2293,11 @@ mod tests {
             path: &str,
             args: OpWrite,
         ) -> opendal::Result<Self::Writer> {
-            if matches!(self.mode, TestLayer::LoseConditionalWrite) && args.if_not_exists() {
+            if let TestLayer::LoseConditionalWrite(kind) = self.mode
+                && args.if_not_exists()
+            {
                 return Err(opendal::Error::new(
-                    opendal::ErrorKind::ConditionNotMatch,
+                    kind,
                     "simulated conditional create race loss",
                 ));
             }
@@ -3938,42 +3942,48 @@ mod tests {
             name: pg_cfg.volume_name.clone(),
             backend: VolumeMarkerBackend::Redis,
         };
-        raw.write(
-            "unit-volume/.studiofs-volume",
-            serde_json::to_vec(&foreign).unwrap(),
-        )
-        .await
-        .unwrap();
+        for err_kind in [
+            opendal::ErrorKind::ConditionNotMatch,
+            opendal::ErrorKind::AlreadyExists,
+            opendal::ErrorKind::Conflict,
+        ] {
+            raw.write(
+                "unit-volume/.studiofs-volume",
+                serde_json::to_vec(&foreign).unwrap(),
+            )
+            .await
+            .unwrap();
 
-        let racing_op = raw.clone().layer(TestLayer::LoseConditionalWrite);
-        let pg_store = DataStore::with_operator_for_test(&pg_cfg, racing_op.clone()).unwrap();
-        assert_eq!(
-            pg_store
-                .claim_volume_marker(VolumeMarkerBackend::Postgres)
-                .await
-                .unwrap(),
-            VolumeMarkerClaim::Foreign(foreign)
-        );
+            let racing_op = raw.clone().layer(TestLayer::LoseConditionalWrite(err_kind));
+            let pg_store = DataStore::with_operator_for_test(&pg_cfg, racing_op.clone()).unwrap();
+            assert_eq!(
+                pg_store
+                    .claim_volume_marker(VolumeMarkerBackend::Postgres)
+                    .await
+                    .unwrap(),
+                VolumeMarkerClaim::Foreign(foreign.clone())
+            );
 
-        // If the concurrent winner had our own UUID, losing the conditional write returns AlreadyOurs.
-        let ours = VolumeMarker {
-            uuid: pg_cfg.volume_uuid.clone(),
-            name: pg_cfg.volume_name.clone(),
-            backend: VolumeMarkerBackend::Postgres,
-        };
-        raw.write(
-            "unit-volume/.studiofs-volume",
-            serde_json::to_vec(&ours).unwrap(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            pg_store
-                .claim_volume_marker(VolumeMarkerBackend::Postgres)
-                .await
-                .unwrap(),
-            VolumeMarkerClaim::AlreadyOurs(ours)
-        );
+            // If the concurrent winner had our own UUID, losing the conditional write returns AlreadyOurs.
+            let ours = VolumeMarker {
+                uuid: pg_cfg.volume_uuid.clone(),
+                name: pg_cfg.volume_name.clone(),
+                backend: VolumeMarkerBackend::Postgres,
+            };
+            raw.write(
+                "unit-volume/.studiofs-volume",
+                serde_json::to_vec(&ours).unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                pg_store
+                    .claim_volume_marker(VolumeMarkerBackend::Postgres)
+                    .await
+                    .unwrap(),
+                VolumeMarkerClaim::AlreadyOurs(ours)
+            );
+        }
     }
 
     #[test]
