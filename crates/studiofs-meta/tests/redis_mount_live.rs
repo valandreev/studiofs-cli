@@ -136,7 +136,7 @@ impl LiveVolume {
     }
 
     /// Every key under this test's prefix, dynamic and `{global}` keys included.
-    fn prefix_keys(&self) -> Vec<String> {
+    fn prefix_keys(&self) -> Result<Vec<String>, String> {
         scan_prefix_keys(&self.rt, &self.pool, &self.key_prefix)
     }
 }
@@ -147,7 +147,7 @@ fn scan_prefix_keys(
     rt: &tokio::runtime::Runtime,
     pool: &RedisPool,
     key_prefix: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut keys = Vec::new();
     let mut cursor = "0".to_owned();
     loop {
@@ -159,10 +159,10 @@ fn scan_prefix_keys(
             .arg(1000);
         let (next, batch): (String, Vec<String>) = rt
             .block_on(pool.query(&scan, &CancellationToken::new()))
-            .expect("scan test keys");
+            .map_err(|error| error.to_string())?;
         keys.extend(batch);
         if next == "0" {
-            return keys;
+            return Ok(keys);
         }
         cursor = next;
     }
@@ -170,7 +170,11 @@ fn scan_prefix_keys(
 
 impl Drop for LiveVolume {
     fn drop(&mut self) {
-        let keys = self.prefix_keys();
+        // Best effort: a panic here during an earlier test panic would abort the
+        // process and hide the original failure.
+        let Ok(keys) = self.prefix_keys() else {
+            return;
+        };
         for batch in keys.chunks(500) {
             let mut unlink = redis::cmd("UNLINK");
             unlink.arg(batch);
@@ -464,7 +468,7 @@ fn redis_live_volume_drop_unlinks_every_prefix_key() {
     engine.flush_metadata().expect("publish");
     engine.prepare_for_close().expect("close");
     drop(engine);
-    let keys = live.prefix_keys();
+    let keys = live.prefix_keys().expect("scan test keys");
     assert!(
         keys.iter().any(|key| key.contains(":{global}:")),
         "expected global keys: {keys:?}"
@@ -487,7 +491,7 @@ fn redis_live_volume_drop_unlinks_every_prefix_key() {
         ))
         .expect("connect redis pool");
     drop(live);
-    let left = scan_prefix_keys(&rt, &pool, &key_prefix);
+    let left = scan_prefix_keys(&rt, &pool, &key_prefix).expect("scan test keys");
     assert!(left.is_empty(), "keys left after drop: {left:?}");
 }
 
