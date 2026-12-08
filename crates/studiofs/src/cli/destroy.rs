@@ -509,7 +509,7 @@ async fn delete_redis_volume(
             // The registry no longer names this volume: an earlier run released
             // it after deleting the S3 data.
             VolumeDestroyStart::PayloadNotOwned => {
-                println!("S3 data was already deleted by an earlier destroy; skipped.");
+                println!("S3 prefix is not owned by this volume any more; skipped.");
             }
             VolumeDestroyStart::RemoteGone => {
                 println!("The remote Redis volume is already gone; nothing remote to delete.");
@@ -517,11 +517,15 @@ async fn delete_redis_volume(
             }
         }
         println!("Deleting Redis metadata...");
-        admin
-            .delete_volume(redis.volume_id)
-            .await
-            .map_err(DestroyError::Postgres)?;
-        println!("✓ Redis metadata deleted.");
+        match admin.delete_volume(redis.volume_id).await {
+            Ok(_) => println!("✓ Redis metadata deleted."),
+            // A concurrent destroy of the same UUID finished the unlink first;
+            // NotFormatted is returned only once that is verified.
+            Err(MetaError::NotFormatted) => {
+                println!("✓ Redis metadata was already deleted by a concurrent destroy.");
+            }
+            Err(error) => return Err(DestroyError::Postgres(error)),
+        }
         Ok(())
     }
     .await;
