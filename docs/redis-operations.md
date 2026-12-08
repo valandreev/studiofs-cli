@@ -78,6 +78,12 @@ larger host before `used` approaches `max`.
 A backup is a Redis snapshot plus every S3 object that snapshot references.
 Back up one or the other format below; restore uses the matching procedure.
 
+The AOF and RDB files hold the whole Redis instance, not one volume. When one
+server serves several volumes, a backup covers all of them and a restore rolls
+all of them back to the snapshot. Every step below therefore applies to every
+volume on that server. If you need to restore volumes independently, give
+each volume its own Redis server.
+
 ### Protect the S3 objects
 
 The snapshot references objects that StudioFS deletes later. Three things send
@@ -87,9 +93,10 @@ S3 deletes: the janitor inside every mounted client, `studiofs janitor`, and
 - With bucket versioning or object retention that outlives the backup, deleted
   objects can be recovered, and nothing has to stop.
 - Without it, stop every deleter from the moment of the Redis snapshot until
-  the S3 copy is complete: unmount the volume on every client, and do not run
-  `studiofs janitor` or `studiofs destroy` for it. Stopping only the CLI
-  janitor is not enough, because mounted clients delete too.
+  the S3 copy is complete, for every volume on the server: unmount those
+  volumes on every client, and do not run `studiofs janitor` or
+  `studiofs destroy` for any of them. Stopping only the CLI janitor is not
+  enough, because mounted clients delete too.
 
 ### Back up the AOF
 
@@ -116,8 +123,9 @@ ends.
 
 ### Restore
 
-1. Unmount the volume on every client, and run no `studiofs janitor` or
-   `studiofs destroy` for it.
+1. Unmount every volume on the server on every client, and run no
+   `studiofs janitor` or `studiofs destroy` for any of them. A restore also
+   discards metadata those volumes wrote after the snapshot.
 2. Stop the server. With `appendonly yes`, Redis rebuilds the dataset from the
    AOF at startup and ignores `dump.rdb`, so a replaced `dump.rdb` alone is
    not restored.
@@ -131,8 +139,10 @@ ends.
      (`CONFIG REWRITE` or the config file). Do not restart with
      `appendonly yes` before that AOF exists, or Redis starts from an empty
      or old AOF.
-3. Restore the S3 objects the snapshot references, if any were deleted.
-4. Before a client mounts again, run `studiofs compatibility <name>` there. The
+3. Restore the S3 objects the snapshot references, for every volume on the
+   server, if any were deleted.
+4. Before a client mounts any of these volumes again, run
+   `studiofs compatibility <name>` there. The
    report must show `Admission: read-write`. It also prints the local version
    and the shared head. A local version ahead of the restored head means that
    cache saw changes the restore removed; do not mount it or clear it, and ask
