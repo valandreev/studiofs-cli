@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{
     collections::BTreeMap, collections::HashSet, collections::hash_map::DefaultHasher,
-    ffi::OsString, hash::Hasher,
+    ffi::OsString, fmt, hash::Hasher,
 };
 
 use serde::{Deserialize, Serialize};
@@ -55,7 +55,7 @@ const WINFSP_STREAM_INFO_TIMEOUT_ENV: &str = "STUDIOFS_WINFSP_STREAM_INFO_TIMEOU
 const WINFSP_EXTENDED_ATTRIBUTE_TIMEOUT_ENV: &str = "STUDIOFS_WINFSP_EXTENDED_ATTRIBUTE_TIMEOUT_MS";
 const E2E_WINFSP_METADATA_TIMEOUT_MS: &str = "1000";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 /// Shared configuration used to create and run a multi-client controller.
 pub struct ClientControllerConfig {
     /// Path to the `studiofs` binary used to run each client command.
@@ -64,7 +64,7 @@ pub struct ClientControllerConfig {
     pub sandbox: PathBuf,
     /// Name of the mounted volume shared by the controller.
     pub volume_name: String,
-    /// PostgreSQL DSN for local metadata service.
+    /// Shared metadata DSN (PostgreSQL DSN or Redis URL); may carry credentials.
     pub meta_dsn: String,
     /// S3-compatible storage credentials and endpoint.
     pub s3: S3Config,
@@ -82,6 +82,44 @@ pub struct ClientControllerConfig {
     pub mount_arg_overrides: BTreeMap<String, Vec<String>>,
     /// Per-client `studiofs` binary path overrides for multi-binary compatibility scenarios.
     pub client_bin_overrides: BTreeMap<String, PathBuf>,
+}
+
+// The metadata DSN, S3 keys and caller-supplied override values may carry
+// credentials, so they never reach `{:?}`: overrides show only variable names
+// and argument counts.
+impl fmt::Debug for ClientControllerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env_override_names = self
+            .client_env_overrides
+            .iter()
+            .map(|(client, vars)| {
+                let names = vars
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>();
+                (client.as_str(), names)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mount_arg_counts = self
+            .mount_arg_overrides
+            .iter()
+            .map(|(client, args)| (client.as_str(), args.len()))
+            .collect::<BTreeMap<_, _>>();
+        f.debug_struct("ClientControllerConfig")
+            .field("studiofs_bin", &self.studiofs_bin)
+            .field("sandbox", &self.sandbox)
+            .field("volume_name", &self.volume_name)
+            .field("meta_dsn", &"<redacted>")
+            .field("s3", &self.s3)
+            .field("mount_ready_timeout", &self.mount_ready_timeout)
+            .field("mount_exit_timeout", &self.mount_exit_timeout)
+            .field("poll_interval", &self.poll_interval)
+            .field("mount_points", &self.mount_points)
+            .field("client_env_override_names", &env_override_names)
+            .field("mount_arg_override_counts", &mount_arg_counts)
+            .field("client_bin_overrides", &self.client_bin_overrides)
+            .finish()
+    }
 }
 
 impl ClientControllerConfig {
@@ -135,11 +173,16 @@ impl ClientControllerConfig {
             &format!("{sanitized_run_id}-{seed}-{scenario}"),
             S3_BUCKET_NAME_MAX_CHARS,
         );
+        let meta_dsn = if scenario_name == crate::scenario::REDIS_MULTI_CLIENT_SMOKE {
+            required_external_env(&env_file, "STUDIOFS_TEST_REDIS_URL")?
+        } else {
+            required_external_env(&env_file, "STUDIOFS_TEST_PG_DSN")?
+        };
         Ok(Self {
             studiofs_bin,
             sandbox,
             volume_name: volume_stem,
-            meta_dsn: required_external_env(&env_file, "STUDIOFS_TEST_PG_DSN")?,
+            meta_dsn,
             s3: S3Config {
                 endpoint: required_external_env(&env_file, "STUDIOFS_S3_ENDPOINT")?,
                 bucket: required_external_env(&env_file, "STUDIOFS_S3_BUCKET")?,
@@ -223,7 +266,7 @@ fn default_compose_mount_exit_timeout() -> Duration {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 /// S3 connection parameters consumed by client bootstrap and mount commands.
 pub struct S3Config {
     /// S3 endpoint URL.
@@ -236,6 +279,18 @@ pub struct S3Config {
     pub secret_key: String,
     /// AWS region used by the S3 backend.
     pub region: String,
+}
+
+impl fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("access_key", &"<redacted>")
+            .field("secret_key", &"<redacted>")
+            .field("region", &self.region)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3159,6 +3214,49 @@ pub(crate) fn mount_point_is_active(path: &Path) -> io::Result<bool> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn controller_config_debug_redacts_meta_dsn_and_s3_keys() {
+        let config = ClientControllerConfig {
+            studiofs_bin: PathBuf::from("studiofs"),
+            sandbox: PathBuf::from("sandbox"),
+            volume_name: "projectfs".to_string(),
+            meta_dsn: "redis://user:dsn-pass-7731@127.0.0.1:6379/0".to_string(),
+            s3: S3Config {
+                endpoint: "http://127.0.0.1:1".to_string(),
+                bucket: "bucket".to_string(),
+                access_key: "access-key-5521".to_string(),
+                secret_key: "secret-key-9902".to_string(),
+                region: "us-east-1".to_string(),
+            },
+            mount_ready_timeout: Duration::ZERO,
+            mount_exit_timeout: Duration::ZERO,
+            poll_interval: Duration::ZERO,
+            mount_points: Vec::new(),
+            client_env_overrides: BTreeMap::from([(
+                "client-a".to_string(),
+                vec![("STUDIOFS_TOKEN".to_string(), "env-token-4417".to_string())],
+            )]),
+            mount_arg_overrides: BTreeMap::from([(
+                "client-a".to_string(),
+                vec!["--token=arg-token-6630".to_string()],
+            )]),
+            client_bin_overrides: BTreeMap::new(),
+        };
+        let rendered = format!("{config:?} {config:#?}");
+        for secret in [
+            "dsn-pass-7731",
+            "user:",
+            "access-key-5521",
+            "secret-key-9902",
+            "env-token-4417",
+            "arg-token-6630",
+        ] {
+            assert!(!rendered.contains(secret), "{secret} leaked into Debug");
+        }
+        assert!(rendered.contains("projectfs"));
+        assert!(rendered.contains("<redacted>"));
+        assert!(rendered.contains("STUDIOFS_TOKEN"));
+    }
     #[cfg(windows)]
     struct TestClientProcess {
         id: u32,

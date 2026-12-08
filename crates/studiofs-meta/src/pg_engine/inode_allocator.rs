@@ -52,38 +52,27 @@ impl PgMetaEngine {
         Ok(())
     }
 
-    pub(super) fn reserve_global_client_slot(
-        postgres_url: &str,
-        volume_id: i64,
-    ) -> MetaResult<u64> {
-        let postgres_url = postgres_url.to_string();
-        let connect_timeout = Self::default_connect_timeout();
-        let command_timeout = Self::default_command_timeout();
-        Self::run_async_once(async move {
-            Self::with_postgres_client_timeout_once(
-                postgres_url,
-                connect_timeout,
-                command_timeout,
-                "reserve client slot",
-                move |mut client| {
-                    Box::pin(async move {
-                        reserve_client_slot_with_client(&mut client, volume_id).await
-                    })
-                },
-            )
-            .await
-        })
-    }
-
-    pub(super) fn ensure_client_slot(
+    pub(super) fn ensure_client_slot_with_backend(
         local: &RedbMetaEngine,
-        postgres_url: &str,
+        backend: &super::shared_backend::SharedBackendHandle,
         volume_id: i64,
     ) -> MetaResult<u64> {
         if let Some(slot) = common_allocator::load_persisted_client_slot(local)? {
             return Ok(slot);
         }
-        let slot = Self::reserve_global_client_slot(postgres_url, volume_id)?;
+        let timeout = backend.port_deadline_budget();
+        let backend = backend.ports();
+        let slot = Self::run_async_once(async move {
+            use crate::shared_metadata::{RemoteCallContext, SharedMetadataError};
+            let ctx = RemoteCallContext::with_timeout(
+                timeout,
+                tokio_util::sync::CancellationToken::new(),
+            );
+            backend
+                .reserve_client_slot(volume_id, &ctx)
+                .await
+                .map_err(SharedMetadataError::into_meta_error)
+        })?;
         common_allocator::persist_client_slot(local, slot)?;
         Ok(slot)
     }
@@ -93,7 +82,16 @@ impl PgMetaEngine {
             .replication_lock
             .lock()
             .map_err(|_| MetaError::Storage("pg replication lock poisoned".to_string()))?;
-        let slot = Self::ensure_client_slot(&self.local, &self.postgres_url, self.volume_id)?;
+        let existed = common_allocator::load_persisted_client_slot(&self.local)?.is_some();
+        let slot =
+            Self::ensure_client_slot_with_backend(&self.local, &self.backend, self.volume_id)?;
+        let backend = self.backend.clone();
+        let volume_id = self.volume_id;
+        self.run_async(async move {
+            backend
+                .ensure_client_slot_bound(volume_id, slot, !existed)
+                .await
+        })?;
         self.cache_client_slot(slot)
     }
 

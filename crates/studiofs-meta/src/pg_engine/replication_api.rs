@@ -264,7 +264,9 @@ impl MetaReplication for PgMetaEngine {
     }
 
     fn remote_metadata_size(&self) -> MetaResult<Option<u64>> {
-        let command_pool = self.command_pool.clone();
+        let Some(command_pool) = self.backend.postgres_pool().cloned() else {
+            return Ok(None);
+        };
         let volume_id = self.volume_id;
         let command_timeout = self.command_timeout;
         let size = self.run_async(async move {

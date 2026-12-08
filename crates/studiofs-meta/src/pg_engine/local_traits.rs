@@ -599,6 +599,15 @@ impl MetaEngine for PgMetaEngine {
         Some(self)
     }
     fn snapshot_job_store(&self) -> Option<Arc<dyn crate::snapshot_ports::SnapshotJobStore>> {
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter() {
+            return Some(Arc::new(
+                crate::redis_engine::snapshots::backend::RedisSnapshotBackend::new(
+                    Arc::clone(adapter),
+                    self.volume_id,
+                ),
+            ));
+        }
         self.self_weak
             .get()
             .and_then(Weak::upgrade)
@@ -608,6 +617,15 @@ impl MetaEngine for PgMetaEngine {
     fn snapshot_source_reader(
         &self,
     ) -> Option<Arc<dyn crate::snapshot_ports::SnapshotSourceReader>> {
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter() {
+            return Some(Arc::new(
+                crate::redis_engine::snapshots::backend::RedisSnapshotBackend::new(
+                    Arc::clone(adapter),
+                    self.volume_id,
+                ),
+            ));
+        }
         self.self_weak
             .get()
             .and_then(Weak::upgrade)
@@ -615,6 +633,15 @@ impl MetaEngine for PgMetaEngine {
     }
 
     fn snapshot_mount_store(&self) -> Option<Arc<dyn crate::snapshot_ports::SnapshotMountStore>> {
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter() {
+            return Some(Arc::new(
+                crate::redis_engine::snapshots::backend::RedisSnapshotBackend::new(
+                    Arc::clone(adapter),
+                    self.volume_id,
+                ),
+            ));
+        }
         self.self_weak
             .get()
             .and_then(Weak::upgrade)
@@ -624,6 +651,15 @@ impl MetaEngine for PgMetaEngine {
     fn snapshot_cleanup_store(
         &self,
     ) -> Option<Arc<dyn crate::snapshot_ports::SnapshotCleanupStore>> {
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter() {
+            return Some(Arc::new(
+                crate::redis_engine::snapshots::backend::RedisSnapshotBackend::new(
+                    Arc::clone(adapter),
+                    self.volume_id,
+                ),
+            ));
+        }
         self.self_weak
             .get()
             .and_then(Weak::upgrade)
@@ -631,6 +667,15 @@ impl MetaEngine for PgMetaEngine {
     }
 
     fn snapshot_policy_store(&self) -> Option<Arc<dyn crate::snapshot_ports::SnapshotPolicyStore>> {
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter() {
+            return Some(Arc::new(
+                crate::redis_engine::snapshots::backend::RedisSnapshotBackend::new(
+                    Arc::clone(adapter),
+                    self.volume_id,
+                ),
+            ));
+        }
         self.self_weak
             .get()
             .and_then(Weak::upgrade)

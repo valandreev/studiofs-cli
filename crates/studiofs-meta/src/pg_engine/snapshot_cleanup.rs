@@ -6,7 +6,6 @@ use crate::snapshot::{
 use crate::snapshot_ports::{
     SnapshotCleanupStore, SnapshotPortError, SnapshotPortFuture, SnapshotWorkerId,
 };
-use std::sync::Arc;
 use std::time::Duration;
 
 const STALE_LEASE: &str = "snapshot cleanup lease fenced";
@@ -58,10 +57,13 @@ impl SnapshotCleanupStore for PgMetaEngine {
         snapshot_id: &'a SnapshotId,
     ) -> SnapshotPortFuture<'a, SnapshotCatalogEntry> {
         let snapshot_id = snapshot_id.clone();
-        let pool = Arc::clone(&self.command_pool);
+        let pool = self.require_pg_pool("snapshot cleanup");
         let timeout = self.command_timeout;
         let volume_id = self.volume_id;
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
@@ -102,10 +104,13 @@ impl SnapshotCleanupStore for PgMetaEngine {
         lease_for: Duration,
     ) -> SnapshotPortFuture<'a, Option<SnapshotCleanupClaim>> {
         let worker = worker.clone();
-        let pool = Arc::clone(&self.command_pool);
+        let pool = self.require_pg_pool("snapshot cleanup");
         let timeout = self.command_timeout;
         let volume_id = self.volume_id;
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let lease_ms = validate_snapshot_lease_duration_ms(lease_for)?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
@@ -221,10 +226,13 @@ impl SnapshotCleanupStore for PgMetaEngine {
         lease_for: Duration,
     ) -> SnapshotPortFuture<'a, SnapshotCleanupClaim> {
         let claim = claim.clone();
-        let pool = Arc::clone(&self.command_pool);
+        let pool = self.require_pg_pool("snapshot cleanup");
         let timeout = self.command_timeout;
         let volume_id = self.volume_id;
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let lease_ms = validate_snapshot_lease_duration_ms(lease_for)?;
             let snapshot_id = claim.catalog.snapshot_id.to_string();
             let result = PgMetaEngine::with_postgres_client_timeout(
@@ -269,10 +277,13 @@ impl SnapshotCleanupStore for PgMetaEngine {
 
     fn release_lease<'a>(&'a self, claim: &'a SnapshotCleanupClaim) -> SnapshotPortFuture<'a, ()> {
         let claim = claim.clone();
-        let pool = Arc::clone(&self.command_pool);
+        let pool = self.require_pg_pool("snapshot cleanup");
         let timeout = self.command_timeout;
         let volume_id = self.volume_id;
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let snapshot_id = claim.catalog.snapshot_id.to_string();
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
@@ -314,10 +325,13 @@ impl SnapshotCleanupStore for PgMetaEngine {
         claim: &'a SnapshotCleanupClaim,
     ) -> SnapshotPortFuture<'a, SnapshotCatalogEntry> {
         let claim = claim.clone();
-        let pool = Arc::clone(&self.command_pool);
+        let pool = self.require_pg_pool("snapshot cleanup");
         let timeout = self.command_timeout;
         let volume_id = self.volume_id;
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let snapshot_id = claim.catalog.snapshot_id.to_string();
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,

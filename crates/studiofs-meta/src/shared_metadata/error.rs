@@ -610,6 +610,10 @@ impl SharedMetadataError {
                     MetaError::Storage(format!("maintenance blocked by retention guard: {detail}"))
                 }
             },
+            Self::LeaseLost {
+                lease_kind: "janitor_lock",
+                ..
+            } => MetaError::JanitorLeaseLost,
             Self::LeaseLost { lease_kind, detail } => {
                 MetaError::Storage(format!("shared {lease_kind} lease lost: {detail}"))
             }

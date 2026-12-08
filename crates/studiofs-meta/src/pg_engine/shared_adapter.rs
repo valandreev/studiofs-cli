@@ -1014,7 +1014,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                     "read volume head state",
                     move |client| {
                         Box::pin(async move {
-                            let row = match client
+                            let Some(row) = match client
                                 .query_opt(
                                     sql::SELECT_METADATA_HEAD_STATE,
                                     &[
@@ -1048,56 +1048,71 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                                     e,
                                 )
                             })?
-                            .ok_or_else(|| MetaError::Storage(MISSING_REPLAY_STATE.to_owned()))?;
-                            let obs = checkpoint_freshness_observation_from_row(&row)?;
-                            let format_version =
-                                row.get::<_, Option<i16>>("metadata_format_version");
-                            let policy_epoch: Option<i64> = row.get("policy_epoch");
-                            let policy_requirements: Option<&str> = row.get("policy_requirements");
-                            // A missing volume_protocol row reports no policy, as
-                            // read_volume_protocol does; a partial row still fails.
-                            let policy = if policy_epoch.is_none() && policy_requirements.is_none()
-                            {
-                                crate::check_pg_volume_format(format_version)?;
-                                None
-                            } else {
-                                Some(super::volume_protocol::decode_volume_policy(
-                                    format_version,
-                                    policy_epoch,
-                                    row.get("write_requirement"),
-                                    policy_requirements,
-                                )?)
+                            else {
+                                return Ok(Err(MetaError::Storage(
+                                    MISSING_REPLAY_STATE.to_owned(),
+                                )));
                             };
-                            let event_log_prune_floor: i64 = row.get("event_log_prune_floor");
-                            let publication_state: String = row.get("checkpoint_publication_state");
-                            let checkpoint_version: i64 = row.get("compatible_checkpoint_version");
-                            let checkpoint_total_event_bytes = obs
-                                .total_event_payload_bytes
-                                .saturating_sub(obs.event_payload_bytes);
-                            Ok(VolumeHeadState {
-                                metadata_format_version: format_version
-                                    .and_then(|v| u16::try_from(v).ok())
-                                    .unwrap_or(crate::version::SHARED_VOLUME_FORMAT.current),
-                                head_version: i64::try_from(obs.head_version).unwrap_or(i64::MAX),
-                                checkpoint_version,
-                                checkpoint_published: publication_state == "published",
-                                event_log_prune_floor,
-                                total_event_payload_bytes: i64::try_from(
-                                    obs.total_event_payload_bytes,
-                                )
-                                .unwrap_or(i64::MAX),
-                                checkpoint_total_event_bytes: i64::try_from(
-                                    checkpoint_total_event_bytes,
-                                )
-                                .unwrap_or(i64::MAX),
-                                checkpoint_age_ms: i64::try_from(obs.checkpoint_age.as_millis())
+                            let decode = (|| -> MetaResult<VolumeHeadState> {
+                                let obs = checkpoint_freshness_observation_from_row(&row)?;
+                                let format_version =
+                                    row.get::<_, Option<i16>>("metadata_format_version");
+                                let policy_epoch: Option<i64> = row.get("policy_epoch");
+                                let policy_requirements: Option<&str> =
+                                    row.get("policy_requirements");
+                                // A missing volume_protocol row reports no policy, as
+                                // read_volume_protocol does; a partial row still fails.
+                                let policy =
+                                    if policy_epoch.is_none() && policy_requirements.is_none() {
+                                        crate::check_pg_volume_format(format_version)?;
+                                        None
+                                    } else {
+                                        Some(super::volume_protocol::decode_volume_policy(
+                                            format_version,
+                                            policy_epoch,
+                                            row.get("write_requirement"),
+                                            policy_requirements,
+                                        )?)
+                                    };
+                                let event_log_prune_floor: i64 = row.get("event_log_prune_floor");
+                                let publication_state: String =
+                                    row.get("checkpoint_publication_state");
+                                let checkpoint_version: i64 =
+                                    row.get("compatible_checkpoint_version");
+                                let checkpoint_total_event_bytes = obs
+                                    .total_event_payload_bytes
+                                    .saturating_sub(obs.event_payload_bytes);
+                                Ok(VolumeHeadState {
+                                    metadata_format_version: format_version
+                                        .and_then(|v| u16::try_from(v).ok())
+                                        .unwrap_or(crate::version::SHARED_VOLUME_FORMAT.current),
+                                    head_version: i64::try_from(obs.head_version)
+                                        .unwrap_or(i64::MAX),
+                                    checkpoint_version,
+                                    checkpoint_published: publication_state == "published",
+                                    format_info_present: obs.format_info_present,
+                                    event_log_prune_floor,
+                                    total_event_payload_bytes: i64::try_from(
+                                        obs.total_event_payload_bytes,
+                                    )
                                     .unwrap_or(i64::MAX),
-                                policy,
-                            })
+                                    checkpoint_total_event_bytes: i64::try_from(
+                                        checkpoint_total_event_bytes,
+                                    )
+                                    .unwrap_or(i64::MAX),
+                                    checkpoint_age_ms: i64::try_from(
+                                        obs.checkpoint_age.as_millis(),
+                                    )
+                                    .unwrap_or(i64::MAX),
+                                    policy,
+                                })
+                            })();
+                            Ok(decode)
                         })
                     },
                 )
                 .await
+                .and_then(|inner| inner)
                 .map_err(|error| meta_error_to_shared("read_head_state", error))
             })
             .await

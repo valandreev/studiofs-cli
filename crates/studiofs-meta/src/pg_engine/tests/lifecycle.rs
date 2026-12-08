@@ -1889,8 +1889,7 @@ fn volume_settings_port_deadline_bounds_pool_checkout() {
 fn volume_settings_ports_reject_stale_session_token_without_writing() {
     use crate::shared_metadata::{
         PublicationFenceReason, RemoteCallContext, SharedMetadataError, SharedS3SettingsPatch,
-        SharedS3SettingsUpdateRequest, SharedVolumeBootstrapPort, SharedVolumeSettingsPort,
-        VolumeSettingsCasRequest,
+        SharedS3SettingsUpdateRequest, VolumeSettingsCasRequest,
     };
 
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
@@ -2019,8 +2018,7 @@ fn volume_settings_ports_reject_stale_session_token_without_writing() {
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
 fn volume_settings_port_cas_conflict_releases_row_lock_before_returning() {
     use crate::shared_metadata::{
-        RemoteCallContext, SharedVolumeSettingsPort, VolumeSettingsCasOutcome,
-        VolumeSettingsCasRequest,
+        RemoteCallContext, VolumeSettingsCasOutcome, VolumeSettingsCasRequest,
     };
     use crate::trash::VolumeSettings;
 
@@ -5890,14 +5888,18 @@ fn regular_consistency_check_retries_after_startup_remote_transport_failure() {
         .remote_transport_unavailable
         .store(true, std::sync::atomic::Ordering::Release);
     engine.command_timeout = Duration::from_millis(1);
-    engine.command_pool = Arc::new(
-        PgConnectionPool::new(
-            "postgres://127.0.0.1:1/studiofs".to_string(),
-            Duration::from_millis(1),
-            Duration::from_millis(1),
-            1,
-        )
-        .expect("non-zero command pool size"),
+    engine.backend = super::shared_backend::SharedBackendHandle::postgres(
+        Arc::new(
+            PgConnectionPool::new(
+                "postgres://127.0.0.1:1/studiofs".to_string(),
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                1,
+            )
+            .expect("non-zero command pool size"),
+        ),
+        Duration::from_millis(1),
+        Duration::from_millis(1),
     );
 
     let error = engine
@@ -6235,7 +6237,7 @@ fn deferred_mount_startup_uses_trusted_local_state_without_remote_probe() {
     )
     .expect("trusted local metadata should open without PostgreSQL");
 
-    assert_eq!(opened.command_pool.stats().checkouts, 0);
+    assert_eq!(opened.command_pool_stats().checkouts, 0);
     assert!(!opened.remote_format_validated.load(Ordering::Acquire));
     assert_eq!(
         opened.metadata_remote_head_version.load(Ordering::Acquire),
@@ -7480,6 +7482,117 @@ fn valid_bootstrap_checkpoint_descriptor() -> crate::BootstrapCheckpointDescript
     }
 }
 
+/// Serves one corrupt alternative encoding until it is excluded, then the
+/// valid baseline slot.
+struct CorruptAlternativePort {
+    queries: std::sync::Mutex<Vec<crate::shared_metadata::CompatibleCheckpointQuery>>,
+}
+
+impl crate::shared_metadata::SharedVolumeBootstrapPort for CorruptAlternativePort {
+    fn backend_profile(&self) -> crate::shared_metadata::capabilities::SharedBackendProfile {
+        unreachable!("selection reads checkpoints only")
+    }
+
+    fn resolve_volume<'a>(
+        &'a self,
+        _volume_id: i64,
+        _ctx: &'a crate::shared_metadata::RemoteCallContext,
+    ) -> crate::shared_metadata::SharedMetadataFuture<
+        'a,
+        crate::shared_metadata::SharedVolumeIdentity,
+    > {
+        unreachable!("selection reads checkpoints only")
+    }
+
+    fn read_volume_protocol<'a>(
+        &'a self,
+        _volume_id: i64,
+        _ctx: &'a crate::shared_metadata::RemoteCallContext,
+    ) -> crate::shared_metadata::SharedMetadataFuture<
+        'a,
+        Option<crate::volume_protocol::VolumeProtocol>,
+    > {
+        unreachable!("selection reads checkpoints only")
+    }
+
+    fn inspect_cutover_dry_run<'a>(
+        &'a self,
+        _volume_id: i64,
+        _request: &'a crate::volume_protocol::CutoverRequest,
+        _actor: &'a crate::compat::ClientCapabilities,
+        _local: &'a crate::volume_protocol::CutoverLocalState,
+        _ctx: &'a crate::shared_metadata::RemoteCallContext,
+    ) -> crate::shared_metadata::SharedMetadataFuture<'a, crate::volume_protocol::CutoverDryRunReport>
+    {
+        unreachable!("selection reads checkpoints only")
+    }
+
+    fn execute_feature_cutover<'a>(
+        &'a self,
+        _volume_id: i64,
+        _expected_epoch: u64,
+        _request: &'a crate::volume_protocol::CutoverRequest,
+        _actor: &'a crate::compat::ClientCapabilities,
+        _actor_id: &'a str,
+        _local: &'a crate::volume_protocol::CutoverLocalState,
+        _ctx: &'a crate::shared_metadata::RemoteCallContext,
+    ) -> crate::shared_metadata::SharedMetadataFuture<'a, crate::volume_protocol::CutoverDryRunReport>
+    {
+        unreachable!("selection reads checkpoints only")
+    }
+
+    fn read_compatible_checkpoint<'a>(
+        &'a self,
+        _volume_id: i64,
+        query: &'a crate::shared_metadata::CompatibleCheckpointQuery,
+        _ctx: &'a crate::shared_metadata::RemoteCallContext,
+    ) -> crate::shared_metadata::SharedMetadataFuture<
+        'a,
+        crate::shared_metadata::CompatibleCheckpointResult,
+    > {
+        self.queries.lock().unwrap().push(query.clone());
+        let mut descriptor = valid_bootstrap_checkpoint_descriptor();
+        if query.min_format <= query.max_format && query.excluded.is_empty() {
+            descriptor.checkpoint_encoding = Some(crate::CheckpointEncoding {
+                format: 5,
+                schema: 1,
+            });
+            descriptor.checkpoint_sha256 = vec![0; 32];
+        }
+        Box::pin(std::future::ready(Ok(
+            crate::shared_metadata::CompatibleCheckpointResult {
+                descriptor,
+                event_log_prune_floor: 0,
+            },
+        )))
+    }
+}
+
+#[test]
+fn port_checkpoint_selection_excludes_a_corrupt_alternative_and_falls_back() {
+    let port = CorruptAlternativePort {
+        queries: std::sync::Mutex::new(Vec::new()),
+    };
+    let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
+        Duration::from_secs(5),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let (descriptor, _checkpoint) = futures::executor::block_on(
+        crate::shared_metadata::checkpoints::selection::read_serving_checkpoint_via_port(
+            &port, 7, &ctx,
+        ),
+    )
+    .expect("fall back past the corrupt alternative");
+    assert_eq!(descriptor.checkpoint_encoding, None);
+    let queries = port.queries.into_inner().unwrap();
+    assert_eq!(
+        queries.len(),
+        2,
+        "one retry excluding the corrupt alternative"
+    );
+    assert_eq!(queries[1].excluded, vec![(5, 1, 3)]);
+}
+
 fn assert_descriptor_failure(
     descriptor: crate::BootstrapCheckpointDescriptor,
     expected: CheckpointDescriptorFailure,
@@ -7791,7 +7904,7 @@ fn pg_checkpoint_encodings_keep_baseline_and_successor_replayable() {
     let writer_path = dir.path().join("writer.redb");
     seed_local(&writer_path, &info);
     let writer = retained_test_engine(&writer_path);
-    let backend = writer.snapshot_backend();
+    let backend = writer.snapshot_backend().unwrap();
 
     writer.create_dir(ROOT_INO, b"first", 0, 0, 0o700).unwrap();
     writer.flush_metadata().unwrap();
@@ -8479,7 +8592,10 @@ fn invalid_bootstrap_descriptor_does_not_discard_healthy_pool_connection() {
     .expect("mark checkpoint publication pending");
 
     let before = engine.command_pool_stats();
-    let error = engine.snapshot_backend().read_bootstrap_checkpoint();
+    let error = engine
+        .snapshot_backend()
+        .unwrap()
+        .read_bootstrap_checkpoint();
 
     assert!(matches!(
         error,
@@ -10244,7 +10360,7 @@ fn command_pool_capacity_is_bounded_by_configured_pool_size() {
     .expect("open pg engine with one command-pool slot");
 
     let before = engine.command_pool_stats();
-    let pool = engine.command_pool.clone();
+    let pool = engine.require_pg_pool("test").unwrap();
     let command_timeout = Duration::from_secs(5);
     let (first_result, second_result, observed_wait) = engine
         .run_async(async move {
@@ -10393,7 +10509,7 @@ fn command_pool_discards_client_after_cancellation_and_reuses_success() {
     )
     .unwrap();
 
-    let pool = engine.command_pool.clone();
+    let pool = engine.require_pg_pool("test").unwrap();
     let before = pool.stats();
     let timeout = Duration::from_secs(10);
     engine
@@ -10466,7 +10582,7 @@ fn command_pool_discards_client_after_application_error() {
     .expect("open pg engine");
 
     let before = engine.command_pool_stats();
-    let command_pool = engine.command_pool.clone();
+    let command_pool = engine.require_pg_pool("test").unwrap();
     let command_timeout = engine.command_timeout;
     let bad_query = engine.run_async(async move {
         PgMetaEngine::with_postgres_client_timeout(
@@ -11798,7 +11914,11 @@ fn retained_losing_restore_post_restore_write_survives_winner_apply(
         a.flush_metadata().unwrap();
     }
     if let Some(source) = winner_epoch_source {
-        let descriptor = a.snapshot_backend().read_bootstrap_checkpoint().unwrap();
+        let descriptor = a
+            .snapshot_backend()
+            .unwrap()
+            .read_bootstrap_checkpoint()
+            .unwrap();
         match source {
             RetainedWinnerEpochSource::EventTail => {
                 assert!(descriptor.checkpoint_version < descriptor.remote_head_version);

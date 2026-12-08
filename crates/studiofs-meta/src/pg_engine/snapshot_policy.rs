@@ -10,7 +10,6 @@ use crate::snapshot_ports::{
 use chrono::{DateTime, Utc};
 #[cfg(test)]
 use chrono::{NaiveDate, NaiveTime};
-use std::sync::Arc;
 use std::time::Duration;
 
 const STALE_POLICY: &str = "snapshot policy generation fenced";
@@ -61,10 +60,13 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
         expected_generation: Option<i64>,
     ) -> SnapshotPortFuture<'a, SnapshotPolicyRecord> {
         let policy = policy.clone();
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let retention_seconds = validate_snapshot_policy_retention_secs(&policy)?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
@@ -132,10 +134,13 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
     }
 
     fn load_policy<'a>(&'a self) -> SnapshotPortFuture<'a, Option<SnapshotPolicyRecord>> {
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
@@ -167,10 +172,13 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
     }
 
     fn cancel_policy<'a>(&'a self, expected_generation: i64) -> SnapshotPortFuture<'a, ()> {
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
@@ -207,12 +215,14 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
         owner: &'a SnapshotPolicyEvaluatorId,
         lease_for: Duration,
     ) -> SnapshotPortFuture<'a, SnapshotPolicyEvaluatorLease> {
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         let owner = owner.as_str().to_string();
         let context_volume_id = context.volume_id;
         Box::pin(async move {
+            let pool =
+                pool.map_err(|error| map_error("claim snapshot policy evaluator lease", error))?;
             if context_volume_id != volume_id {
                 return Err(SnapshotPortError::permanent(
                     "volume_mismatch",
@@ -255,11 +265,12 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
         lease: &'a SnapshotPolicyEvaluatorLease,
         lease_for: Duration,
     ) -> SnapshotPortFuture<'a, SnapshotPolicyEvaluatorLease> {
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         let lease = lease.clone();
         Box::pin(async move {
+            let pool = pool.map_err(|error| map_error("snapshot policy evaluator lease", error))?;
             let lease_ms = validate_snapshot_lease_duration_ms(lease_for)?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
@@ -297,12 +308,13 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
         lease: &'a SnapshotPolicyEvaluatorLease,
         now: DateTime<Utc>,
     ) -> SnapshotPortFuture<'a, SnapshotPolicyEvaluation> {
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         let lease = lease.clone();
         let context_volume_id = context.volume_id;
         Box::pin(async move {
+            let pool = pool.map_err(|error| map_error("evaluate snapshot policy slot", error))?;
             if context_volume_id != volume_id {
                 return Err(SnapshotPortError::permanent(
                     "volume_mismatch",
@@ -444,11 +456,12 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
         &'a self,
         lease: &'a SnapshotPolicyEvaluatorLease,
     ) -> SnapshotPortFuture<'a, ()> {
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         let lease = lease.clone();
         Box::pin(async move {
+            let pool = pool.map_err(|error| map_error("snapshot policy evaluator lease", error))?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,

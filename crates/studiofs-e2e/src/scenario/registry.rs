@@ -12,6 +12,7 @@ use super::workloads::janitor_cli::{JanitorLiveBenchmark, JanitorPostgresRestart
 use super::workloads::macos_mmap_exec::MacosMmapExec;
 use super::workloads::macos_recoverable_trash::{MACOS_RECOVERABLE_TRASH, MacosRecoverableTrash};
 use super::workloads::published_volume_capture::PublishedVolumeFixtureCapture;
+use super::workloads::redis_smoke::{REDIS_MULTI_CLIENT_SMOKE, RedisMultiClientSmoke};
 use super::workloads::scratch_auto_promote::{SCRATCH_AUTO_PROMOTE, ScratchAutoPromote};
 use super::workloads::scratch_demote::{SCRATCH_DEMOTE, ScratchDemote};
 use super::workloads::scratch_e2e::{
@@ -89,6 +90,8 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
             PublishedVolumeFixtureCapture.definition(),
             MacosRecoverableTrash.definition(),
             MountedForwardCompatMatrix.definition(),
+            // Appended so the numbered scenario range stays stable.
+            RedisMultiClientSmoke.definition(),
         ]
     })
 }
@@ -100,10 +103,11 @@ pub const RELEASE_GATE_SELECTOR: &str = "release-gate";
 /// capture and the Janitor benchmark are opt-in tools. The forward-compat matrix
 /// migrates the shared PostgreSQL irreversibly, so `tools/release/e2e_gate.py`
 /// runs it in its own sandbox.
-const RELEASE_GATE_EXCLUDED: [&str; 3] = [
+const RELEASE_GATE_EXCLUDED: [&str; 4] = [
     "published-volume-fixture-capture",
     "janitor-live-benchmark",
     MOUNTED_FORWARD_COMPAT_MATRIX,
+    REDIS_MULTI_CLIENT_SMOKE,
 ];
 
 /// Returns the registered scenario names the `release-gate` selector runs, in
@@ -156,6 +160,7 @@ pub(crate) fn resolve_scenario(name: &str) -> Option<Box<dyn Scenario>> {
             Some(Box::new(ConcurrentMkdirMerge))
         }
         BASIC_MULTI_CLIENT_SMOKE | "smoke" => Some(Box::new(BasicMultiClientSmoke)),
+        REDIS_MULTI_CLIENT_SMOKE | "redis-smoke" => Some(Box::new(RedisMultiClientSmoke)),
         POSTGRES_OUTAGE_MULTI_CLIENT_RECOVERY | "postgres-outage" => {
             Some(Box::new(PostgresOutageMultiClientRecovery))
         }

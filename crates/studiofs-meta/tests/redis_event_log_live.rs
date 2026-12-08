@@ -2200,8 +2200,13 @@ async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
     )
     .await;
     let v1 = first.last_batch_version;
+    // Deletion claims are fenced by the live janitor lease (SFS-1168).
+    let janitor = acquire_janitor(&adapter, "upload-ledger-janitor", JANITOR_TTL)
+        .await
+        .expect("janitor lease");
     let claim_deletion = |object: u64, owner: &str| {
-        blocking(|| ledger.claim_uploaded_object_deletion(object, owner)).expect("deletion claim")
+        blocking(|| ledger.claim_uploaded_object_deletion_under(&janitor, object, owner))
+            .expect("deletion claim")
     };
     assert_eq!(
         claim_deletion(live, "gc-1"),
@@ -2221,6 +2226,29 @@ async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
     )
     .await;
     let _v2 = removed.last_batch_version;
+
+    // A stale or foreign janitor lease is refused before any record changes.
+    let state_before = upload_state(pool, keys, live).await;
+    for stale in [
+        LeaseToken {
+            fencing_token: janitor.fencing_token + 1,
+            ..janitor.clone()
+        },
+        LeaseToken {
+            owner: "foreign-janitor".to_owned(),
+            ..janitor.clone()
+        },
+    ] {
+        let error = blocking(|| ledger.claim_uploaded_object_deletion_under(&stale, live, "gc-0"))
+            .expect_err("a stale janitor lease is refused");
+        assert!(error.is_janitor_lease_lost(), "unexpected: {error}");
+    }
+    assert_eq!(
+        upload_state(pool, keys, live).await,
+        state_before,
+        "a refused claim writes no record"
+    );
+    assert!(!lease_indexed(pool, keys, live).await);
 
     // A snapshot cut inside the closed interval pins the object.
     zset_add(pool, &keys.snap_cuts, v1, "pin-1").await;

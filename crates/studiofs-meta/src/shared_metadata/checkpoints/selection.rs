@@ -18,6 +18,11 @@ use crate::engine::{
     BootstrapCheckpointDescriptor, CheckpointDescriptorFailure, CheckpointEncoding, MetaError,
     MetaResult,
 };
+use crate::shared_metadata::{
+    CompatibleCheckpointQuery, RemoteCallContext, SharedMetadataError, SharedVolumeBootstrapPort,
+};
+use crate::snapshot::ServingCheckpoint;
+use crate::version::{SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA};
 
 /// Alternatives tried before falling back to the baseline slot.
 pub(crate) const MAX_ALTERNATIVE_CHECKPOINT_RETRIES: usize = 8;
@@ -122,6 +127,47 @@ where
             result => return result.map(|checkpoint| (descriptor, checkpoint)),
         }
     }
+}
+
+/// Selects and decodes the serving checkpoint through a shared bootstrap
+/// port, with the alternative-exclusion retry and baseline fallback of
+/// [`select_and_decode_checkpoint`]. Each candidate is one port read.
+pub(crate) async fn read_serving_checkpoint_via_port(
+    port: &dyn SharedVolumeBootstrapPort,
+    volume_id: i64,
+    ctx: &RemoteCallContext,
+) -> MetaResult<(BootstrapCheckpointDescriptor, ServingCheckpoint)> {
+    select_and_decode_checkpoint(
+        true,
+        |selection| async move {
+            let query = match selection {
+                CheckpointSelection::Compatible { excluded } => CompatibleCheckpointQuery {
+                    min_format: SERVING_CHECKPOINT_FORMAT.min_supported as i16,
+                    max_format: ServingCheckpoint::FORMAT_VERSION,
+                    min_schema: SERVING_CHECKPOINT_SCHEMA.min_supported as i16,
+                    max_schema: ServingCheckpoint::SCHEMA_VERSION,
+                    excluded: excluded
+                        .iter()
+                        .map(|item| (item.encoding.format, item.encoding.schema, item.version))
+                        .collect(),
+                },
+                // An empty encoding range admits only the baseline slot.
+                CheckpointSelection::BaselineOnly => CompatibleCheckpointQuery {
+                    min_format: 1,
+                    max_format: 0,
+                    min_schema: 1,
+                    max_schema: 0,
+                    excluded: Vec::new(),
+                },
+            };
+            port.read_compatible_checkpoint(volume_id, &query, ctx)
+                .await
+                .map(|result| result.descriptor)
+                .map_err(SharedMetadataError::into_meta_error)
+        },
+        BootstrapCheckpointDescriptor::validate_and_decode,
+    )
+    .await
 }
 
 #[cfg(test)]

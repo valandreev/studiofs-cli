@@ -641,6 +641,12 @@ const SHUTDOWN_ADMISSION_TIMEOUT_MESSAGE: &str =
     "timed out waiting for admitted VFS mutations before shutdown";
 
 impl VfsError {
+    /// Returns whether the global janitor lease was lost, so a GC pass must stop
+    /// instead of claiming further objects (PostgreSQL and Redis alike).
+    pub fn is_janitor_lease_lost(&self) -> bool {
+        matches!(self, Self::Meta(error) if error.is_janitor_lease_lost())
+    }
+
     /// Returns whether shutdown may be retried after admitted mutations finish.
     pub fn is_retryable_shutdown_admission_timeout(&self) -> bool {
         matches!(self, Self::Other(message) if message == SHUTDOWN_ADMISSION_TIMEOUT_MESSAGE)

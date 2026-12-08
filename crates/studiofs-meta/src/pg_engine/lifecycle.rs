@@ -109,7 +109,18 @@ impl PgMetaEngine {
                             "local redb event-log pruning did not complete"
                         );
                     }
-                    let _ = engine.flush_due_pending();
+                    if let Err(error) = engine.flush_due_pending()
+                        && !matches!(
+                            &error,
+                            MetaError::CatchUpCancelled | MetaError::WorkerShutdownCancelled
+                        )
+                    {
+                        warn!(
+                            error = %error,
+                            volume_id = engine.volume_id,
+                            "background metadata flush did not complete"
+                        );
+                    }
                     let local_version_before = engine.local_version.load(Ordering::Acquire);
                     let sync_result = if matches!(
                         engine.current_pg_sync_lifecycle(),

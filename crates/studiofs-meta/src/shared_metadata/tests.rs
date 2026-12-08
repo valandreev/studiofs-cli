@@ -459,6 +459,7 @@ impl SharedEventLogPort for InMemorySharedMetadataAdapter {
                 head_version: guard.head_version,
                 checkpoint_version: guard.checkpoint_version,
                 checkpoint_published: guard.checkpoint_generation > 0,
+                format_info_present: true,
                 event_log_prune_floor: guard.prune_floor,
                 total_event_payload_bytes: 0,
                 checkpoint_total_event_bytes: 0,

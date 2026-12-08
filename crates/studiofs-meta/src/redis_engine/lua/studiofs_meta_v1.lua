@@ -3845,17 +3845,22 @@ function J.object_unpinned(refcnt_key, open_key, hist_key, cuts_key, oid)
   return not J.snapshot_pinned(open_key, hist_key, cuts_key, oid)
 end
 
--- sfs_claim_uploaded_object_deletion (9 KEYS: meta, proto, gc:uploads,
+-- sfs_claim_uploaded_object_deletion (10 KEYS: meta, proto, gc:uploads,
 -- gc:uploads:lease_exp, snap:cuts, snap:refcnt, snap:reach:open, snap:reach:hist,
--- gc:cand). ARGS: owner, ttl_ms, oid, maintain_capability_count, capabilities...
+-- gc:cand, gc:lock). ARGS: janitor_owner, janitor_token, owner, ttl_ms, oid,
+-- maintain_capability_count, capabilities...
 -- Replies {"claimed", fence} or {"protected"}. Protected refusals write nothing.
 -- An object is claimable only when it is untracked, published, or delete_pending
 -- with no live lease. It must have no current reference (snap:refcnt) and no
--- snapshot pin (object_unpinned). The SFS-1016 capability fence applies first.
+-- snapshot pin (object_unpinned). The SFS-1016 capability fence applies first,
+-- then the caller must hold the live janitor lease (FENCED_LEASE_NOT_HELD).
 -- A claim enqueues the object in gc:cand (WU4 backfill semantics) if absent.
 local function claim_upload_deletion_validate(keys, args)
-  need_keys(keys, 9)
+  need_keys(keys, 10)
   local c = cursor(args)
+  local jowner = take(c)
+  fenced_lease_check_owner(jowner)
+  local jtoken = need_uint(take(c), 'janitor fencing_token')
   local owner = take(c)
   fenced_lease_check_owner(owner)
   local ttl = need_uint(take(c), 'lease ttl_ms')
@@ -3873,8 +3878,10 @@ local function claim_upload_deletion_validate(keys, args)
   expect_type('snap:reach:open', keys[7], 'hash')
   expect_type('snap:reach:hist', keys[8], 'hash')
   expect_type('gc:cand', keys[9], 'zset')
+  expect_type('gc:lock', keys[10], 'hash')
   maintenance_fence(mv, keys[2], nil, caps)
   local now = now_ms()
+  fenced_lease_require_live(keys[10], jowner, jtoken, now)
 
   local S = upload_stage(keys[3], nil)
   local doc = upload_doc_get(S, oid)

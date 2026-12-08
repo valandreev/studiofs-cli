@@ -170,6 +170,43 @@ fn settlement_reply_is_a_zero_or_one_count() {
     );
 }
 
+fn janitor_lease() -> LeaseToken {
+    LeaseToken {
+        owner: "client-a".to_owned(),
+        fencing_token: 9,
+        expires_at: chrono::Utc::now(),
+    }
+}
+
+#[test]
+fn deletion_claim_command_is_fenced_by_the_janitor_lease() {
+    let keys = keys();
+    let cmd = claim_uploaded_object_deletion_cmd(
+        keys.claim_uploaded_object_deletion_keys(),
+        &janitor_lease(),
+        "background-gc-1",
+        30_000,
+        OBJECT,
+        &[],
+    );
+    let args = command_args(&cmd);
+    assert_eq!(args[1], FN_CLAIM_UPLOADED_OBJECT_DELETION);
+    assert_eq!(args[2], "10", "ten KEYS");
+    assert_eq!(args[12], keys.gc_lock, "gc:lock is the last key");
+    let object = OBJECT.to_string();
+    assert_eq!(
+        &args[13..],
+        [
+            "client-a",
+            "9",
+            "background-gc-1",
+            "30000",
+            object.as_str(),
+            "0"
+        ]
+    );
+}
+
 #[test]
 fn bound_ledger_claims_through_the_scripted_transport() {
     let (adapter, transport) = ledger_adapter(vec![Step::Fcall {
@@ -179,10 +216,33 @@ fn bound_ledger_claims_through_the_scripted_transport() {
     let ledger = adapter.upload_ledger(VOLUME);
     assert_eq!(
         ledger
-            .claim_uploaded_object_deletion(OBJECT, "janitor-a")
+            .claim_uploaded_object_deletion_under(&janitor_lease(), OBJECT, "janitor-a")
             .expect("claim"),
         UploadedObjectDeletionClaim::Claimed { fencing_token: 4 }
     );
+    assert_eq!(transport.remaining(), 0);
+}
+
+#[test]
+fn deletion_claim_without_the_janitor_lease_is_refused_as_lease_lost() {
+    let (adapter, transport) = ledger_adapter(Vec::new());
+    assert!(matches!(
+        adapter
+            .upload_ledger(VOLUME)
+            .claim_uploaded_object_deletion(OBJECT, "janitor-a"),
+        Err(MetaError::JanitorLeaseLost)
+    ));
+    assert_eq!(transport.remaining(), 0, "no command is sent");
+
+    let (adapter, transport) = ledger_adapter(vec![Step::Fcall {
+        function: FN_CLAIM_UPLOADED_OBJECT_DELETION,
+        reply: Ok((refusal_value("FENCED_LEASE_NOT_HELD", &[]), durable(1))),
+    }]);
+    let error = adapter
+        .upload_ledger(VOLUME)
+        .claim_uploaded_object_deletion_under(&janitor_lease(), OBJECT, "janitor-a")
+        .expect_err("a stale janitor lease is refused");
+    assert!(error.is_janitor_lease_lost(), "unexpected: {error}");
     assert_eq!(transport.remaining(), 0);
 }
 
@@ -205,7 +265,7 @@ fn transport_failure_surfaces_without_a_retry() {
     let ledger = adapter.upload_ledger(VOLUME);
     assert!(
         ledger
-            .claim_uploaded_object_deletion(OBJECT, "janitor-a")
+            .claim_uploaded_object_deletion_under(&janitor_lease(), OBJECT, "janitor-a")
             .is_err()
     );
     assert_eq!(transport.remaining(), 0, "the claim is not re-sent");

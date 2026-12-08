@@ -148,6 +148,8 @@ pub struct VolumeHeadState {
     pub checkpoint_version: i64,
     /// Whether the baseline checkpoint slot is in the `published` state.
     pub checkpoint_published: bool,
+    /// Whether the shared `format_info` blob has been published on the volume.
+    pub format_info_present: bool,
     /// Inclusive upper bound of durably pruned event-log batches.
     pub event_log_prune_floor: i64,
     /// Cumulative encoded event payload bytes published on the volume.

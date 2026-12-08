@@ -115,21 +115,10 @@ impl PgMetaEngine {
                 let Some(initial) = engine.upgrade() else {
                     return;
                 };
-                // Private single-connection pool: connections opened here are driven by this
-                // thread's runtime, so they must never be returned to the shared command pool.
-                let pool = match super::runtime::PgConnectionPool::new(
-                    initial.command_pool.postgres_url().to_owned(),
-                    initial.connect_timeout,
-                    initial.command_timeout,
-                    1,
-                ) {
-                    Ok(pool) => Arc::new(pool),
+                let adapter = match initial.backend.lock_notify_adapter() {
+                    Ok(adapter) => adapter,
                     Err(_) => return,
                 };
-                let adapter = Arc::new(super::shared_adapter::PgSharedMetadataAdapter::new(
-                    pool,
-                    initial.command_timeout,
-                ));
                 let cache = Arc::clone(&initial.file_lock_coordinator);
                 let config = FileLockNotificationLoopConfig {
                     volume_id: initial.volume_id,

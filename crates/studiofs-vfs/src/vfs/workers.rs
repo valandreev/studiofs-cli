@@ -24,6 +24,8 @@ enum JanitorObjectDeletionResult {
     Protected,
     NotStarted,
     Retryable,
+    /// The janitor lease is gone: the cycle must not start another deletion.
+    LeaseLost,
 }
 
 /// Per-object phase durations; the queue sums them across overlapping tasks,
@@ -193,6 +195,7 @@ struct JanitorDeletionQueue<Fut> {
     in_flight: futures::stream::FuturesUnordered<Fut>,
     successful_deletes: u64,
     retryable_failures: u64,
+    lease_lost: bool,
     timings: JanitorObjectDeletionTimings,
     max_deletes: u64,
     max_concurrency: usize,
@@ -207,14 +210,16 @@ where
             in_flight: futures::stream::FuturesUnordered::new(),
             successful_deletes: 0,
             retryable_failures: 0,
+            lease_lost: false,
             timings: JanitorObjectDeletionTimings::default(),
             max_deletes,
             max_concurrency,
         }
     }
 
+    /// True once the success cap is reached or the janitor lease was lost.
     fn reached_cap(&self) -> bool {
-        self.successful_deletes >= self.max_deletes
+        self.lease_lost || self.successful_deletes >= self.max_deletes
     }
 
     fn has_in_flight(&self) -> bool {
@@ -253,6 +258,10 @@ where
             }
             JanitorObjectDeletionResult::Retryable => {
                 self.retryable_failures = self.retryable_failures.saturating_add(1);
+            }
+            JanitorObjectDeletionResult::LeaseLost => {
+                self.retryable_failures = self.retryable_failures.saturating_add(1);
+                self.lease_lost = true;
             }
             JanitorObjectDeletionResult::Protected | JanitorObjectDeletionResult::NotStarted => {}
         }
@@ -2883,6 +2892,10 @@ impl StudioVfs {
                         .await
                         {
                             Ok(claim) => claim,
+                            Err(error) if error.is_janitor_lease_lost() => {
+                                warn!(object_id, error = %error, "GC pass stopped: janitor lease lost");
+                                break;
+                            }
                             Err(error) => {
                                 warn!(object_id, error = %error, "GC: failed to claim object deletion");
                                 continue;
@@ -3020,8 +3033,13 @@ impl StudioVfs {
             Ok(claim) => claim,
             Err(error) => {
                 warn!(cycle, object_id, error = %error, "janitor: failed to claim object deletion");
+                let result = if error.is_janitor_lease_lost() {
+                    JanitorObjectDeletionResult::LeaseLost
+                } else {
+                    JanitorObjectDeletionResult::Retryable
+                };
                 return (
-                    JanitorObjectDeletionResult::Retryable,
+                    result,
                     JanitorObjectDeletionTimings {
                         claim: claim_started.elapsed(),
                         ..JanitorObjectDeletionTimings::default()
@@ -4371,6 +4389,57 @@ mod tests {
             mpsc::error::TryRecvError::Disconnected
         );
         assert_eq!(max_active.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn janitor_deletion_queue_stops_claiming_after_lease_loss() {
+        use tokio::sync::{mpsc, oneshot};
+
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(async move {
+            let mut queue = JanitorDeletionQueue::new(u64::MAX, 2);
+            for object_id in 1..=10 {
+                queue.wait_for_slot().await;
+                if queue.reached_cap() {
+                    break;
+                }
+                let started = started_tx.clone();
+                queue.push(async move {
+                    let (complete, result) = oneshot::channel();
+                    let _ = started.send((object_id, complete));
+                    let result = result
+                        .await
+                        .unwrap_or(JanitorObjectDeletionResult::Retryable);
+                    (result, JanitorObjectDeletionTimings::default())
+                });
+            }
+            queue.drain().await;
+            (queue.lease_lost, queue.successful_deletes)
+        });
+
+        let (first, lost) = started_rx.recv().await.expect("first claim");
+        let (second, in_flight) = started_rx.recv().await.expect("second claim");
+        assert_eq!((first, second), (1, 2));
+        lost.send(JanitorObjectDeletionResult::LeaseLost)
+            .expect("lose the lease");
+        in_flight
+            .send(JanitorObjectDeletionResult::Deleted)
+            .expect("finish in-flight work");
+        assert_eq!(worker.await.expect("queue worker"), (true, 1));
+        assert_eq!(
+            started_rx.try_recv().unwrap_err(),
+            mpsc::error::TryRecvError::Disconnected,
+            "no claim starts after the lease is lost"
+        );
+    }
+
+    #[test]
+    fn janitor_lease_loss_is_a_typed_vfs_predicate() {
+        assert!(VfsError::Meta(studiofs_meta::MetaError::JanitorLeaseLost).is_janitor_lease_lost());
+        assert!(
+            !VfsError::Meta(studiofs_meta::MetaError::Storage("lease lost".to_owned()))
+                .is_janitor_lease_lost()
+        );
     }
 
     #[tokio::test]

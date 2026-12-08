@@ -82,6 +82,9 @@ impl<T: super::SnapshotBackendAccess + Send + Sync> SnapshotMountStore for T {
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let lease_ms = lease_millis(lease_for)?;
             if owner.trim().is_empty() || cache_volume_uuid.trim().is_empty() {
                 return Err(SnapshotPortError::permanent(
@@ -191,6 +194,9 @@ impl<T: super::SnapshotBackendAccess + Send + Sync> SnapshotMountStore for T {
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let lease_ms = lease_millis(lease_for)?;
             let cache_sha256 = *lease.cache_sha256.as_bytes();
             let result = super::PgMetaEngine::with_postgres_client_timeout(
@@ -298,6 +304,9 @@ impl<T: super::SnapshotBackendAccess + Send + Sync> SnapshotMountStore for T {
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let cache_sha256 = *lease.cache_sha256.as_bytes();
             let result = super::PgMetaEngine::with_postgres_client_timeout(
                 pool,
@@ -360,6 +369,9 @@ impl<T: super::SnapshotBackendAccess + Send + Sync> SnapshotMountStore for T {
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let result = super::PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,

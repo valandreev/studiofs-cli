@@ -85,7 +85,8 @@ fn try_descriptor_from_row(row: &tokio_postgres::Row) -> MetaResult<BootstrapChe
 }
 
 use crate::shared_metadata::checkpoints::selection::{
-    CheckpointSelection, check_bootstrap_descriptor_compatibility, select_and_decode_checkpoint,
+    CheckpointSelection, check_bootstrap_descriptor_compatibility,
+    read_serving_checkpoint_via_port, select_and_decode_checkpoint,
 };
 
 pub(super) async fn read_bootstrap_checkpoint_and_decode_with_pool(
@@ -311,7 +312,7 @@ impl PgSnapshotBackend {
     /// Reads and validates the one-row PostgreSQL bootstrap checkpoint record.
     pub fn read_bootstrap_checkpoint(&self) -> MetaResult<BootstrapCheckpointDescriptor> {
         PgMetaEngine::run_async_once(read_bootstrap_checkpoint_with_pool(
-            self.snapshot_command_pool(),
+            self.snapshot_command_pool()?,
             self.snapshot_volume_id(),
             self.snapshot_command_timeout(),
         ))
@@ -669,11 +670,47 @@ impl PgMetaEngine {
     pub(super) fn read_remote_checkpoint_freshness(
         &self,
     ) -> MetaResult<CheckpointFreshnessObservation> {
-        self.run_async(read_checkpoint_freshness_with_pool(
-            self.command_pool.clone(),
-            self.volume_id,
-            self.command_timeout,
-        ))
+        if let Some(pool) = self.backend.postgres_pool() {
+            return self.run_async(read_checkpoint_freshness_with_pool(
+                Arc::clone(pool),
+                self.volume_id,
+                self.command_timeout,
+            ));
+        }
+        let state = self.read_head_state_via_port()?;
+        let total = u64::try_from(state.total_event_payload_bytes.max(0)).unwrap_or_default();
+        let checkpoint_bytes =
+            u64::try_from(state.checkpoint_total_event_bytes.max(0)).unwrap_or_default();
+        Ok(CheckpointFreshnessObservation {
+            head_version: u64::try_from(state.head_version.max(0)).unwrap_or_default(),
+            checkpoint_version: u64::try_from(state.checkpoint_version.max(0)).unwrap_or_default(),
+            total_event_payload_bytes: total,
+            format_info_present: state.format_info_present,
+            event_payload_bytes: total.saturating_sub(checkpoint_bytes),
+            checkpoint_age: std::time::Duration::from_millis(
+                u64::try_from(state.checkpoint_age_ms.max(0)).unwrap_or_default(),
+            ),
+        })
+    }
+
+    /// Head state of a non-PostgreSQL backend. PostgreSQL keeps its narrower
+    /// head and freshness queries, whose missing-row and baseline-checkpoint
+    /// semantics the callers rely on.
+    fn read_head_state_via_port(&self) -> MetaResult<crate::shared_metadata::VolumeHeadState> {
+        let adapter = self.shared_adapter();
+        let volume_id = self.volume_id;
+        let deadline_budget = self.port_deadline_budget();
+        self.run_async(async move {
+            use crate::shared_metadata::{RemoteCallContext, SharedMetadataError};
+            let ctx = RemoteCallContext::with_timeout(
+                deadline_budget,
+                tokio_util::sync::CancellationToken::new(),
+            );
+            adapter
+                .read_head_state(volume_id, &ctx)
+                .await
+                .map_err(SharedMetadataError::into_meta_error)
+        })
     }
 
     pub(super) fn validate_foreign_event_page_limits(
@@ -706,12 +743,18 @@ impl PgMetaEngine {
         if !should_download_startup_checkpoint(local_version, head)? {
             return Ok(false);
         }
-        let (descriptor, checkpoint) =
-            self.run_async(read_bootstrap_checkpoint_and_decode_with_pool(
-                self.command_pool.clone(),
-                self.volume_id,
-                self.command_timeout,
-            ))?;
+        let (descriptor, checkpoint) = {
+            let adapter = self.shared_adapter();
+            let volume_id = self.volume_id;
+            let deadline_budget = self.port_deadline_budget();
+            self.run_async(async move {
+                let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
+                    deadline_budget,
+                    tokio_util::sync::CancellationToken::new(),
+                );
+                read_serving_checkpoint_via_port(adapter.as_ref(), volume_id, &ctx).await
+            })?
+        };
         let Some(replay_start_version) = downloaded_checkpoint_replay_start(
             local_version,
             descriptor.remote_head_version,
@@ -797,21 +840,32 @@ impl PgMetaEngine {
     }
 
     pub(super) fn read_remote_metadata_head_version_unrecorded(&self) -> MetaResult<i64> {
-        self.run_async(read_remote_metadata_head_version_with_pool(
-            self.command_pool.clone(),
-            self.volume_id,
-            self.command_timeout,
-        ))
+        if let Some(pool) = self.backend.postgres_pool() {
+            return self.run_async(read_remote_metadata_head_version_with_pool(
+                Arc::clone(pool),
+                self.volume_id,
+                self.command_timeout,
+            ));
+        }
+        Ok(self.read_head_state_via_port()?.head_version)
     }
 
     fn read_remote_metadata_head_and_checkpoint_version_unrecorded(
         &self,
     ) -> MetaResult<RemoteHeadCheckpointState> {
-        self.run_async(read_remote_metadata_head_and_checkpoint_version_with_pool(
-            self.command_pool.clone(),
-            self.volume_id,
-            self.command_timeout,
-        ))
+        if let Some(pool) = self.backend.postgres_pool() {
+            return self.run_async(read_remote_metadata_head_and_checkpoint_version_with_pool(
+                Arc::clone(pool),
+                self.volume_id,
+                self.command_timeout,
+            ));
+        }
+        let state = self.read_head_state_via_port()?;
+        Ok(RemoteHeadCheckpointState {
+            remote_head_version: state.head_version,
+            checkpoint_version: state.checkpoint_version,
+            replay_floor: state.event_log_prune_floor,
+        })
     }
 
     pub(super) fn remote_metadata_head_version(&self) -> MetaResult<i64> {
@@ -837,6 +891,7 @@ impl PgMetaEngine {
         }
 
         self.ensure_remote_format_validated()?;
+        self.ensure_client_slot_bound_for_publication()?;
 
         let client_id = self.current_client_id()?;
         let adapter = self.shared_adapter();

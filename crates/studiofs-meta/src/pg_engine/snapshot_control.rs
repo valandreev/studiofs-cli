@@ -161,7 +161,7 @@ impl PgSnapshotBackend {
         hint.validate()
             .map_err(|_| MetaError::Storage("invalid local snapshot volume identity".into()))?;
         let hint = hint.clone();
-        let command_pool = self.snapshot_command_pool().clone();
+        let command_pool = self.snapshot_command_pool()?;
         let command_timeout = self.snapshot_command_timeout();
         PgMetaEngine::run_async_once(async move {
             PgMetaEngine::with_postgres_client_timeout(
@@ -245,7 +245,7 @@ impl PgSnapshotBackend {
         origin: SnapshotOrigin,
         retention: SnapshotRetention,
     ) -> MetaResult<SnapshotCatalogEntry> {
-        let postgres_url = self.snapshot_postgres_url().to_string();
+        let postgres_url = self.snapshot_postgres_url()?.to_string();
         let request = SnapshotCaptureRequest {
             volume_id: self.snapshot_volume_id(),
             origin,
@@ -283,7 +283,7 @@ impl PgSnapshotBackend {
     /// intentionally idempotent and returns the current Deleting or Deleted
     /// catalog projection.
     pub fn delete_snapshot_v2(&self, snapshot_id: &SnapshotId) -> MetaResult<SnapshotCatalogEntry> {
-        let postgres_url = self.snapshot_postgres_url().to_string();
+        let postgres_url = self.snapshot_postgres_url()?.to_string();
         let snapshot_id = snapshot_id.clone();
         let volume_id = self.snapshot_volume_id();
 
@@ -509,7 +509,7 @@ impl PgMetaEngine {
         &self,
         hint: &SnapshotVolumeIdentityHint,
     ) -> MetaResult<SnapshotVolumeContext> {
-        self.snapshot_backend()
+        self.snapshot_backend()?
             .validate_snapshot_volume_context(hint)
     }
 
@@ -519,13 +519,13 @@ impl PgMetaEngine {
         origin: SnapshotOrigin,
         retention: SnapshotRetention,
     ) -> MetaResult<SnapshotCatalogEntry> {
-        self.snapshot_backend()
+        self.snapshot_backend()?
             .create_snapshot_v2(origin, retention)
     }
 
     /// Requests deletion of one Snapshot v2 catalog entry.
     pub fn delete_snapshot_v2(&self, snapshot_id: &SnapshotId) -> MetaResult<SnapshotCatalogEntry> {
-        self.snapshot_backend().delete_snapshot_v2(snapshot_id)
+        self.snapshot_backend()?.delete_snapshot_v2(snapshot_id)
     }
 }
 
@@ -708,6 +708,13 @@ fn validate_reconstruct_source_descriptor(
     .map_err(|error| SnapshotSourceError::permanent(error).into_port_error())
 }
 
+fn unsupported_snapshot_backend() -> SnapshotPortError {
+    SnapshotPortError::permanent(
+        "unsupported_backend",
+        "snapshot source requires a PostgreSQL-backed volume",
+    )
+}
+
 impl<T: SnapshotBackendAccess + Send + Sync> SnapshotSourceReader for T {
     fn load_descriptor<'a>(
         &'a self,
@@ -715,7 +722,9 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotSourceReader for T {
     ) -> SnapshotPortFuture<'a, SnapshotSourceDescriptor> {
         Box::pin(async move {
             let loaded = PgSnapshotBackend::load_snapshot_source(
-                self.snapshot_postgres_url().to_string(),
+                self.snapshot_postgres_url()
+                    .map_err(|_| unsupported_snapshot_backend())?
+                    .to_string(),
                 self.snapshot_volume_id(),
                 self.snapshot_command_timeout(),
                 snapshot_id.to_string(),
@@ -744,7 +753,9 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotSourceReader for T {
                 )
             })?;
             let loaded = PgSnapshotBackend::load_snapshot_source(
-                self.snapshot_postgres_url().to_string(),
+                self.snapshot_postgres_url()
+                    .map_err(|_| unsupported_snapshot_backend())?
+                    .to_string(),
                 self.snapshot_volume_id(),
                 self.snapshot_command_timeout(),
                 snapshot_id.to_string(),

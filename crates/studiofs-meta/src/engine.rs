@@ -478,6 +478,11 @@ pub enum MetaError {
     #[error("operation timed out: {0}")]
     Timeout(String),
 
+    /// The global janitor lease was lost or is not held, so destructive
+    /// cleanup must stop until it is reacquired.
+    #[error("global janitor lease is not held")]
+    JanitorLeaseLost,
+
     /// A local replay page was cancelled before its transaction was committed.
     #[error("postgres metadata catch-up cancelled")]
     CatchUpCancelled,
@@ -648,6 +653,12 @@ impl MetaError {
     /// `Database::open()` which auto-recovers.
     pub fn is_redb_repair_needed(&self) -> bool {
         matches!(self, Self::RedbRepairRequired)
+    }
+
+    /// Returns `true` when the global janitor lease was lost or is not held.
+    #[must_use]
+    pub fn is_janitor_lease_lost(&self) -> bool {
+        matches!(self, Self::JanitorLeaseLost)
     }
 
     /// Returns `true` when the remote metadata source could not be reached or

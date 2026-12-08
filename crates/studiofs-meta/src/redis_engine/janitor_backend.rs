@@ -37,7 +37,9 @@ use crate::janitor::{
 use crate::shared_metadata::coordination::leases::{
     DEFAULT_JANITOR_LOCK_RENEW_INTERVAL, DEFAULT_JANITOR_LOCK_TTL,
 };
-use crate::shared_metadata::error::{SharedMetadataError, SharedMetadataResult};
+use crate::shared_metadata::error::{
+    RedactedBackendMessage, SharedMetadataError, SharedMetadataResult,
+};
 use crate::shared_metadata::lifecycle::janitor_policy::{
     JANITOR_DELETION_FENCE_PRUNE_BATCH_ROWS, JANITOR_DELETION_FENCE_PRUNE_MAX_BATCHES,
     JanitorRemoteProtection, canonical_sweep_object_id, safe_sweep_key,
@@ -333,20 +335,7 @@ impl JanitorRemoteBackend for RedisJanitorBackend {
         let caps = maintain_caps();
         let mut retired = 0_u64;
         for chunk in marked.chunks(MAX_JANITOR_ELIGIBILITY_BATCH) {
-            let mut args = ArgList::default();
-            args.text(&lease.owner)
-                .number(lease.fencing_token)
-                .number(u8::from(dry_run));
-            push_caps(&mut args, &caps);
-            args.number(chunk.len());
-            for (object_id, deleted_at_secs) in chunk {
-                args.number(object_id).number((*deleted_at_secs).max(0));
-            }
-            let cmd = fcall(
-                FN_RETIRE_ABANDONED_UPLOADS,
-                &self.keys.retire_abandoned_uploads_keys(),
-                args,
-            );
+            let cmd = retire_abandoned_uploads_cmd(&self.keys, &lease, dry_run, &caps, chunk);
             // A dry run writes nothing, so it does not need the replicated write path.
             let reply = if dry_run {
                 self.read(cmd, OP_RETIRE)?
@@ -623,6 +612,94 @@ fn push_caps(args: &mut ArgList, caps: &[String]) {
     args.number(caps.len());
     for cap in caps {
         args.text(cap);
+    }
+}
+
+/// Builds `FCALL sfs_retire_abandoned_uploads` for one batch of
+/// `(object_id, deleted_at_secs)` pairs under the janitor `lease`.
+fn retire_abandoned_uploads_cmd(
+    keys: &VolumeKeys,
+    lease: &LeaseToken,
+    dry_run: bool,
+    caps: &[String],
+    marked: &[(u64, i64)],
+) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(&lease.owner)
+        .number(lease.fencing_token)
+        .number(u8::from(dry_run));
+    push_caps(&mut args, caps);
+    args.number(marked.len());
+    for (object_id, deleted_at_secs) in marked {
+        args.number(object_id).number((*deleted_at_secs).max(0));
+    }
+    fcall(
+        FN_RETIRE_ABANDONED_UPLOADS,
+        &keys.retire_abandoned_uploads_keys(),
+        args,
+    )
+}
+
+/// Deletion time the mount sends for a retired upload: `u32::MAX` seconds (2106)
+/// makes the script enqueue it at the server's own clock, as PostgreSQL's NULL does.
+const MOUNT_RETIRE_DELETED_AT_SECS: i64 = u32::MAX as i64;
+
+impl RedisEventLogAdapter {
+    /// Mounted counterpart of the CLI Janitor's abandoned upload retirement.
+    ///
+    /// Like the PostgreSQL mount, it retires only `uploaded` objects: an
+    /// `uploading` object may still have a PUT in flight in this process, and
+    /// `sfs_frag_upload_begin` refuses an `uploaded` object, so one read as
+    /// `uploaded` here can never be `uploading` when the script runs. The script
+    /// re-checks the janitor `lease`, references, pins and upload leases.
+    ///
+    /// # Errors
+    ///
+    /// Returns the mapped refusal (for example a lost janitor lease or a
+    /// maintenance fence), a transport error, or `Integrity` for a malformed record.
+    pub async fn retire_mounted_abandoned_uploads(
+        &self,
+        volume_id: i64,
+        lease: &LeaseToken,
+        object_ids: &[u64],
+        ctx: &RemoteCallContext,
+    ) -> SharedMetadataResult<u64> {
+        let keys = self.volume_keys(volume_id)?;
+        let caps = maintain_caps();
+        let mut retired = 0_u64;
+        for chunk in object_ids.chunks(MAX_JANITOR_ELIGIBILITY_BATCH) {
+            let mut states = redis::cmd("HMGET");
+            states.arg(&keys.gc_uploads).arg(chunk);
+            let Value::Array(docs) = query(self.transport(), &states, OP_RETIRE, ctx).await? else {
+                return Err(SharedMetadataError::Integrity {
+                    operation: OP_RETIRE,
+                    detail: RedactedBackendMessage::new("HMGET gc:uploads reply is not an array"),
+                });
+            };
+            let mut uploaded = Vec::with_capacity(chunk.len());
+            for (object_id, doc) in chunk.iter().zip(docs) {
+                let Some(raw) = bytes_of(&doc) else {
+                    continue;
+                };
+                let state = serde_json::from_slice::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|doc| doc.get("state")?.as_str().map(str::to_owned))
+                    .ok_or_else(|| SharedMetadataError::Integrity {
+                        operation: OP_RETIRE,
+                        detail: RedactedBackendMessage::new("gc:uploads record is malformed"),
+                    })?;
+                if state == "uploaded" {
+                    uploaded.push((*object_id, MOUNT_RETIRE_DELETED_AT_SECS));
+                }
+            }
+            if uploaded.is_empty() {
+                continue;
+            }
+            let cmd = retire_abandoned_uploads_cmd(&keys, lease, false, &caps, &uploaded);
+            let reply = execute_fcall(self.transport(), &cmd, OP_RETIRE, ctx).await?;
+            retired += decode_count_reply(reply, OP_RETIRE)?;
+        }
+        Ok(retired)
     }
 }
 

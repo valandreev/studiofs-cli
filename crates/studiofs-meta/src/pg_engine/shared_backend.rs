@@ -1,0 +1,350 @@
+//! Backend-neutral handle uniting PostgreSQL and Redis-compatible shared
+//! metadata adapters behind the SFS-1034 port traits (SFS-1168).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::engine::{MetaError, MetaResult};
+use crate::schema::MetadataBackend;
+#[cfg(feature = "redis")]
+use crate::shared_metadata::error::SharedMetadataError;
+use crate::shared_metadata::ports::{
+    SharedAllocatorPort, SharedChangeNotificationPort, SharedCheckpointPort, SharedEventLogPort,
+    SharedFileLockPort, SharedRetainedAuthorityPort, SharedSessionPort, SharedVolumeBootstrapPort,
+    SharedVolumeSettingsPort,
+};
+use crate::shared_metadata::types::RemoteCallContext;
+
+use super::janitor::PgJanitorLock;
+use super::runtime::PgConnectionPool;
+use super::shared_adapter::PgSharedMetadataAdapter;
+use super::{PgMetaEngine, StartupSchemaValidation};
+
+/// Refuses a PostgreSQL-only operation on another shared backend.
+pub(super) fn postgres_only(operation: &'static str) -> MetaError {
+    MetaError::Storage(format!(
+        "{operation} is only supported on PostgreSQL-backed volumes"
+    ))
+}
+
+/// Held per-volume global janitor exclusion lock for either shared backend.
+pub(super) enum SharedJanitorLock {
+    Postgres(PgJanitorLock),
+    #[cfg(feature = "redis")]
+    Redis(super::janitor::HeldJanitorLease),
+}
+
+/// Every SFS-1034 port `PgMetaEngine`'s mount, replication, checkpoint,
+/// session, file-lock, and notification paths use, on one adapter.
+pub(super) trait MountPorts:
+    SharedVolumeBootstrapPort
+    + SharedEventLogPort
+    + SharedCheckpointPort
+    + SharedSessionPort
+    + SharedAllocatorPort
+    + SharedFileLockPort
+    + SharedChangeNotificationPort
+    + SharedRetainedAuthorityPort
+    + SharedVolumeSettingsPort
+{
+}
+
+impl<T> MountPorts for T where
+    T: SharedVolumeBootstrapPort
+        + SharedEventLogPort
+        + SharedCheckpointPort
+        + SharedSessionPort
+        + SharedAllocatorPort
+        + SharedFileLockPort
+        + SharedChangeNotificationPort
+        + SharedRetainedAuthorityPort
+        + SharedVolumeSettingsPort
+{
+}
+
+/// Unified handle to the active shared metadata backend adapter.
+///
+/// Serves the shared ports through [`Self::ports`] and keeps the few
+/// backend-specific operations (startup schema, remote UUID, slot binding,
+/// lock-notify adapter, PostgreSQL pool) as methods.
+#[derive(Clone)]
+pub(super) enum SharedBackendHandle {
+    Postgres {
+        adapter: PgSharedMetadataAdapter,
+        command_pool: Arc<PgConnectionPool>,
+        connect_timeout: Duration,
+        command_timeout: Duration,
+    },
+    #[cfg(feature = "redis")]
+    Redis {
+        adapter: Arc<crate::redis_engine::RedisEventLogAdapter>,
+        command_timeout: Duration,
+    },
+}
+
+impl SharedBackendHandle {
+    pub(super) fn postgres(
+        command_pool: Arc<PgConnectionPool>,
+        connect_timeout: Duration,
+        command_timeout: Duration,
+    ) -> Self {
+        let adapter = PgSharedMetadataAdapter::new(Arc::clone(&command_pool), command_timeout);
+        Self::Postgres {
+            adapter,
+            command_pool,
+            connect_timeout,
+            command_timeout,
+        }
+    }
+
+    #[cfg(feature = "redis")]
+    pub(super) fn redis(
+        adapter: Arc<crate::redis_engine::RedisEventLogAdapter>,
+        command_timeout: Duration,
+    ) -> Self {
+        Self::Redis {
+            adapter,
+            command_timeout,
+        }
+    }
+
+    /// The active adapter behind every shared port.
+    pub(super) fn ports(&self) -> Arc<dyn MountPorts> {
+        match self {
+            Self::Postgres { adapter, .. } => Arc::new(adapter.clone()),
+            #[cfg(feature = "redis")]
+            Self::Redis { adapter, .. } => adapter.clone(),
+        }
+    }
+
+    pub(super) fn backend_kind(&self) -> MetadataBackend {
+        match self {
+            Self::Postgres { .. } => MetadataBackend::Postgres,
+            #[cfg(feature = "redis")]
+            Self::Redis { .. } => MetadataBackend::RedisCompatible,
+        }
+    }
+
+    pub(super) fn port_deadline_budget(&self) -> Duration {
+        match self {
+            Self::Postgres {
+                command_pool,
+                command_timeout,
+                ..
+            } => command_pool.port_deadline_budget(*command_timeout),
+            #[cfg(feature = "redis")]
+            Self::Redis {
+                command_timeout, ..
+            } => *command_timeout,
+        }
+    }
+
+    pub(super) fn postgres_pool(&self) -> Option<&Arc<PgConnectionPool>> {
+        match self {
+            Self::Postgres { command_pool, .. } => Some(command_pool),
+            #[cfg(feature = "redis")]
+            Self::Redis { .. } => None,
+        }
+    }
+
+    /// The PostgreSQL DSN; a typed refusal on other backends.
+    pub(super) fn postgres_url(&self, operation: &'static str) -> MetaResult<&str> {
+        self.postgres_pool()
+            .map(|pool| pool.postgres_url())
+            .ok_or_else(|| postgres_only(operation))
+    }
+
+    #[cfg(feature = "redis")]
+    pub(super) fn redis_adapter(&self) -> Option<&Arc<crate::redis_engine::RedisEventLogAdapter>> {
+        match self {
+            Self::Postgres { .. } => None,
+            Self::Redis { adapter, .. } => Some(adapter),
+        }
+    }
+
+    /// Builds the adapter used by the dedicated file-lock notification thread.
+    ///
+    /// PostgreSQL requires a private single-connection pool bound to that
+    /// thread's Tokio runtime. Redis shares the engine adapter: its pooled
+    /// connections live on the process-wide Redis connection runtime, not on
+    /// the runtime that opened them (`redis_transport::connect`).
+    pub(super) fn lock_notify_adapter(&self) -> MetaResult<Arc<dyn MountPorts>> {
+        match self {
+            Self::Postgres {
+                command_pool,
+                connect_timeout,
+                command_timeout,
+                ..
+            } => {
+                let pool = Arc::new(PgConnectionPool::new(
+                    command_pool.postgres_url().to_owned(),
+                    *connect_timeout,
+                    *command_timeout,
+                    1,
+                )?);
+                Ok(Self::postgres(pool, *connect_timeout, *command_timeout).ports())
+            }
+            #[cfg(feature = "redis")]
+            Self::Redis { .. } => Ok(self.ports()),
+        }
+    }
+
+    /// Validates remote schema/layout at mount time without installing anything.
+    pub(super) fn validate_startup_schema(
+        &self,
+        volume_id: i64,
+    ) -> MetaResult<StartupSchemaValidation> {
+        match self {
+            Self::Postgres {
+                command_pool,
+                connect_timeout,
+                command_timeout,
+                ..
+            } => PgMetaEngine::validate_postgres_schema(
+                command_pool.postgres_url(),
+                volume_id,
+                *connect_timeout,
+                *command_timeout,
+            ),
+            #[cfg(feature = "redis")]
+            Self::Redis {
+                adapter,
+                command_timeout,
+            } => {
+                let adapter = Arc::clone(adapter);
+                let timeout = *command_timeout;
+                PgMetaEngine::run_async_once(async move {
+                    let ctx = RemoteCallContext::with_timeout(
+                        timeout,
+                        tokio_util::sync::CancellationToken::new(),
+                    );
+                    match adapter.validate_layout_and_library(&ctx).await {
+                        Ok(()) => Ok(StartupSchemaValidation::Available),
+                        Err(error) => {
+                            let meta_error = error.into_meta_error();
+                            if meta_error.is_reachability_error() {
+                                Ok(StartupSchemaValidation::Fallback(meta_error))
+                            } else {
+                                Err(meta_error)
+                            }
+                        }
+                    }
+                })
+            }
+        }
+    }
+
+    /// Fail-closed check that the Redis layout and Lua library match this
+    /// binary, run whenever remote format validation is (re)established.
+    /// PostgreSQL keeps its existing startup-only schema check.
+    pub(super) async fn revalidate_remote_layout(&self, ctx: &RemoteCallContext) -> MetaResult<()> {
+        match self {
+            Self::Postgres { .. } => {
+                let _ = ctx;
+                Ok(())
+            }
+            #[cfg(feature = "redis")]
+            Self::Redis { adapter, .. } => adapter
+                .validate_layout_and_library(ctx)
+                .await
+                .map_err(SharedMetadataError::into_meta_error),
+        }
+    }
+
+    /// Reads the authoritative remote volume UUID even before a checkpoint has
+    /// populated shared `format_info`.
+    pub(super) async fn fetch_remote_uuid(&self, volume_id: i64) -> MetaResult<String> {
+        match self {
+            Self::Postgres {
+                command_pool,
+                command_timeout,
+                ..
+            } => {
+                PgMetaEngine::with_postgres_client_timeout(
+                    Arc::clone(command_pool),
+                    *command_timeout,
+                    "fetch volume uuid",
+                    move |client| {
+                        Box::pin(async move {
+                            let row = client
+                                .query_opt("SELECT uuid FROM volumes WHERE vol = $1", &[&volume_id])
+                                .await
+                                .map_err(|e| {
+                                    PgMetaEngine::classify_pg_error(
+                                        "postgres volume uuid query failed",
+                                        e,
+                                    )
+                                })?;
+                            let row = row.ok_or_else(|| {
+                                MetaError::Storage(format!(
+                                    "volume id {} not found in postgres",
+                                    volume_id
+                                ))
+                            })?;
+                            Ok(row.get::<_, String>(0))
+                        })
+                    },
+                )
+                .await
+            }
+            #[cfg(feature = "redis")]
+            Self::Redis {
+                adapter,
+                command_timeout,
+            } => {
+                let ctx = RemoteCallContext::with_timeout(
+                    *command_timeout,
+                    tokio_util::sync::CancellationToken::new(),
+                );
+                adapter
+                    .fetch_volume_uuid(volume_id, &ctx)
+                    .await
+                    .map_err(SharedMetadataError::into_meta_error)
+            }
+        }
+    }
+
+    /// Ensures the Redis adapter has `(client_slot, last_acked_slot_seq)` bound
+    /// for `volume_id`. No-op on PostgreSQL.
+    pub(super) async fn ensure_client_slot_bound(
+        &self,
+        volume_id: i64,
+        client_slot: u64,
+        freshly_reserved: bool,
+    ) -> MetaResult<()> {
+        match self {
+            Self::Postgres { .. } => {
+                let _ = (volume_id, client_slot, freshly_reserved);
+                Ok(())
+            }
+            #[cfg(feature = "redis")]
+            Self::Redis {
+                adapter,
+                command_timeout,
+            } => {
+                if !freshly_reserved
+                    && adapter
+                        .next_batch_identity(volume_id)
+                        .is_some_and(|identity| identity.client_slot == client_slot)
+                {
+                    return Ok(());
+                }
+                let last_acked_slot_seq = if freshly_reserved {
+                    0
+                } else {
+                    let ctx = RemoteCallContext::with_timeout(
+                        *command_timeout,
+                        tokio_util::sync::CancellationToken::new(),
+                    );
+                    adapter
+                        .read_client_ack_seq(volume_id, client_slot, &ctx)
+                        .await
+                        .map_err(SharedMetadataError::into_meta_error)?
+                };
+                adapter
+                    .bind_client_slot(volume_id, client_slot, last_acked_slot_seq)
+                    .map_err(SharedMetadataError::into_meta_error)
+            }
+        }
+    }
+}

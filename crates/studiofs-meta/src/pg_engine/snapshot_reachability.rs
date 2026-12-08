@@ -548,13 +548,21 @@ impl PgMetaEngine {
             pending
                 .into_iter()
                 .filter(|(object_id, _)| !referenced.contains(object_id))
-                .map(|(object_id, _)| checked_i64(object_id, "object id"))
-                .collect::<MetaResult<Vec<_>>>()?
+                .map(|(object_id, _)| object_id)
+                .collect::<Vec<u64>>()
         };
         if object_ids.is_empty() {
             return Ok(());
         }
-        let command_pool = self.command_pool.clone();
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter().cloned() {
+            return self.retire_redis_abandoned_uploads(adapter, object_ids);
+        }
+        let object_ids = object_ids
+            .into_iter()
+            .map(|object_id| checked_i64(object_id, "object id"))
+            .collect::<MetaResult<Vec<_>>>()?;
+        let command_pool = self.require_pg_pool("retire abandoned payload uploads")?;
         let volume_id = self.volume_id;
         let command_timeout = self.command_timeout;
         self.run_async(async move {
@@ -667,7 +675,23 @@ impl PgMetaEngine {
     }
 
     pub(super) fn load_pg_current_reference_object_ids(&self) -> MetaResult<HashSet<u64>> {
-        let command_pool = self.command_pool.clone();
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter().cloned() {
+            let volume_id = self.volume_id;
+            let timeout = self.port_deadline_budget();
+            return self.run_async(async move {
+                use crate::shared_metadata::{RemoteCallContext, SharedMetadataError};
+                let ctx = RemoteCallContext::with_timeout(
+                    timeout,
+                    tokio_util::sync::CancellationToken::new(),
+                );
+                adapter
+                    .read_current_reference_object_ids(volume_id, &ctx)
+                    .await
+                    .map_err(SharedMetadataError::into_meta_error)
+            });
+        }
+        let command_pool = self.require_pg_pool("janitor current-reference query")?;
         let volume_id = self.volume_id;
         let command_timeout = self.command_timeout;
         let rows = self.run_async(async move {
@@ -754,8 +778,10 @@ impl PgMetaEngine {
     }
 
     fn backfill_current_reference_ledger_once(&self) -> MetaResult<ReachabilityBootstrapOutcome> {
+        let Some(command_pool) = self.backend.postgres_pool().cloned() else {
+            return Ok(ReachabilityBootstrapOutcome::AlreadyInitialized);
+        };
         let local = self.local.clone();
-        let command_pool = self.command_pool.clone();
         let volume_id = self.volume_id;
         let command_timeout = self.command_timeout;
 
@@ -1038,8 +1064,15 @@ impl PgMetaEngine {
         &self,
         owner: &str,
     ) -> MetaResult<Vec<UploadedFragmentReconciliationClaim>> {
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter() {
+            use crate::snapshot_ports::UploadedFragmentLedger;
+            return adapter
+                .upload_ledger(self.volume_id)
+                .claim_uploaded_fragment_reconciliation(owner);
+        }
         let owner = owner.to_owned();
-        let command_pool = self.command_pool.clone();
+        let command_pool = self.require_pg_pool("claim snapshot upload reconciliation")?;
         let volume_id = self.volume_id;
         let command_timeout = self.command_timeout;
 
@@ -1229,13 +1262,20 @@ impl PgMetaEngine {
         claim: &UploadedFragmentReconciliationClaim,
         outcome: UploadedFragmentReconciliationOutcome,
     ) -> MetaResult<()> {
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter() {
+            use crate::snapshot_ports::UploadedFragmentLedger;
+            return adapter
+                .upload_ledger(self.volume_id)
+                .finish_uploaded_fragment_reconciliation(owner, claim, outcome);
+        }
         let object_id = checked_i64(claim.entry.object_id, "object id")?;
         let fragment_index = i32::try_from(claim.entry.fragment_index)
             .map_err(|_| MetaError::Storage("snapshot fragment index is invalid".to_owned()))?;
         let expected_byte_length =
             checked_i64(claim.entry.expected_byte_length, "fragment length")?;
         let expected_sha256 = claim.entry.expected_sha256.to_vec();
-        let command_pool = self.command_pool.clone();
+        let command_pool = self.require_pg_pool("finish snapshot upload reconciliation")?;
         let volume_id = self.volume_id;
         let command_timeout = self.command_timeout;
         let owner = owner.to_owned();
@@ -1388,13 +1428,20 @@ impl PgMetaEngine {
         &self,
         entries: &[UploadedFragmentLedgerEntry],
     ) -> MetaResult<()> {
-        let (object_ids, fragment_indices, object_keys, expected_byte_lengths, expected_sha256) =
-            self.fragment_upload_columns(entries)?;
         if entries.is_empty() {
             return Ok(());
         }
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter() {
+            use crate::snapshot_ports::UploadedFragmentLedger;
+            return adapter
+                .upload_ledger(self.volume_id)
+                .begin_fragment_uploads(entries);
+        }
+        let (object_ids, fragment_indices, object_keys, expected_byte_lengths, expected_sha256) =
+            self.fragment_upload_columns(entries)?;
         let object_ids_for_objects = object_ids.clone();
-        let command_pool = self.command_pool.clone();
+        let command_pool = self.require_pg_pool("begin snapshot fragment upload batch")?;
         let volume_id = self.volume_id;
         let command_timeout = self.command_timeout;
 
@@ -1475,14 +1522,21 @@ impl PgMetaEngine {
         &self,
         entries: &[UploadedFragmentLedgerEntry],
     ) -> MetaResult<()> {
-        let (object_ids, fragment_indices, _object_keys, expected_byte_lengths, expected_sha256) =
-            self.fragment_upload_columns(entries)?;
         if entries.is_empty() {
             return Ok(());
         }
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter() {
+            use crate::snapshot_ports::UploadedFragmentLedger;
+            return adapter
+                .upload_ledger(self.volume_id)
+                .confirm_fragment_uploads(entries);
+        }
+        let (object_ids, fragment_indices, _object_keys, expected_byte_lengths, expected_sha256) =
+            self.fragment_upload_columns(entries)?;
         let expected_row_count = u64::try_from(entries.len())
             .map_err(|_| MetaError::Storage("too many upload fragments".to_owned()))?;
-        let command_pool = self.command_pool.clone();
+        let command_pool = self.require_pg_pool("confirm snapshot fragment upload batch")?;
         let volume_id = self.volume_id;
         let command_timeout = self.command_timeout;
 
@@ -1554,8 +1608,19 @@ impl PgMetaEngine {
         object_id: u64,
         owner: &str,
     ) -> MetaResult<UploadedObjectDeletionClaim> {
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter() {
+            // Lua re-checks this lease atomically with the claim.
+            let lease = self
+                .validated_redis_janitor_lease()?
+                .ok_or(MetaError::JanitorLeaseLost)?;
+            return adapter
+                .upload_ledger(self.volume_id)
+                .claim_uploaded_object_deletion_under(&lease, object_id, owner);
+        }
+        self.check_pg_janitor_lock_alive()?;
         let object_id = checked_i64(object_id, "object id")?;
-        let command_pool = self.command_pool.clone();
+        let command_pool = self.require_pg_pool("claim snapshot upload object deletion")?;
         let volume_id = self.volume_id;
         let command_timeout = self.command_timeout;
         let owner = owner.to_owned();
@@ -1607,8 +1672,15 @@ impl PgMetaEngine {
         fencing_token: i64,
         outcome: UploadedObjectDeletionOutcome,
     ) -> MetaResult<()> {
+        #[cfg(feature = "redis")]
+        if let Some(adapter) = self.backend.redis_adapter() {
+            use crate::snapshot_ports::UploadedFragmentLedger;
+            return adapter
+                .upload_ledger(self.volume_id)
+                .finish_uploaded_object_deletion(object_id, owner, fencing_token, outcome);
+        }
         let object_id = checked_i64(object_id, "object id")?;
-        let command_pool = self.command_pool.clone();
+        let command_pool = self.require_pg_pool("finish snapshot upload object deletion")?;
         let volume_id = self.volume_id;
         let command_timeout = self.command_timeout;
         let owner = owner.to_owned();

@@ -252,6 +252,9 @@ impl MetaEngineCore for PgMetaEngine {
     }
 
     fn try_acquire_global_janitor_lock(&self) -> MetaResult<bool> {
+        // The publication/replay gate (layout, library checksum, volume identity):
+        // a deferred start must not clean up a volume that sync refuses.
+        self.ensure_remote_format_validated()?;
         {
             let _replication = self
                 .replication_lock
@@ -259,7 +262,17 @@ impl MetaEngineCore for PgMetaEngine {
                 .map_err(|_| MetaError::Storage("pg replication lock poisoned".to_owned()))?;
             self.retire_abandoned_uploads_or_warn();
         }
-        self.try_acquire_pg_janitor_lock()
+        let acquired = self.try_acquire_pg_janitor_lock()?;
+        #[cfg(feature = "redis")]
+        if acquired && self.backend.redis_adapter().is_some() {
+            // Redis retirement is fenced by the janitor lease acquired just above.
+            let _replication = self
+                .replication_lock
+                .lock()
+                .map_err(|_| MetaError::Storage("pg replication lock poisoned".to_owned()))?;
+            self.retire_abandoned_uploads_or_warn();
+        }
+        Ok(acquired)
     }
 
     fn release_global_janitor_lock(&self) -> MetaResult<()> {

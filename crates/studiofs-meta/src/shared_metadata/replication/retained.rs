@@ -6,23 +6,19 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::engine::{
-    CheckpointDescriptorFailure, DeferredDeleteRecord, MetaError, MetaRecovery, MetaResult,
-};
+use crate::engine::{DeferredDeleteRecord, MetaError, MetaRecovery, MetaResult};
 use crate::events::MetaEvent;
 use crate::redb_engine::{RedbMetaEngine, RetainedSettlement, UnackedChildPurges};
+use crate::shared_metadata::checkpoints::selection::read_serving_checkpoint_via_port;
 use crate::shared_metadata::{
-    CompatibleCheckpointQuery, RemoteCallContext, ReplayPageRequest, SharedEventLogPort,
-    SharedMetadataError, SharedRetainedAuthorityPort, SharedVolumeBootstrapPort,
-    SharedVolumeSettingsPort,
+    RemoteCallContext, ReplayPageRequest, SharedEventLogPort, SharedMetadataError,
+    SharedRetainedAuthorityPort, SharedVolumeBootstrapPort, SharedVolumeSettingsPort,
 };
-use crate::snapshot::ServingCheckpoint;
 use crate::trash::{
     MetaVolumeSettings, RETAINED_RECEIPT_XATTR, RetainedEntry, RetainedEntryState,
     RetainedPurgeReason, decode_retained_entry,
 };
 use crate::types::{FileType, Ino, InodeAttr};
-use crate::version::{SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA};
 
 use super::local_state::LocalEventRange;
 use super::remote_apply::RemoteApplyCoordinator;
@@ -218,76 +214,8 @@ pub(crate) async fn shared_retained_content_epochs_via_ports(
         })
         .collect();
 
-    const MAX_ALTERNATIVE_CHECKPOINT_RETRIES: usize = 8;
-
-    let (descriptor, checkpoint) = {
-        let mut excluded: Vec<(i16, i16, i64)> = Vec::new();
-        loop {
-            let query = if excluded.len() < MAX_ALTERNATIVE_CHECKPOINT_RETRIES {
-                CompatibleCheckpointQuery {
-                    min_format: SERVING_CHECKPOINT_FORMAT.min_supported as i16,
-                    max_format: ServingCheckpoint::FORMAT_VERSION,
-                    min_schema: SERVING_CHECKPOINT_SCHEMA.min_supported as i16,
-                    max_schema: ServingCheckpoint::SCHEMA_VERSION,
-                    excluded: excluded.clone(),
-                }
-            } else {
-                // Force baseline-only selection when alternative retry budget is exhausted.
-                CompatibleCheckpointQuery {
-                    min_format: 1,
-                    max_format: 0,
-                    min_schema: 1,
-                    max_schema: 0,
-                    excluded: Vec::new(),
-                }
-            };
-            let compatible = bootstrap_port
-                .read_compatible_checkpoint(volume_id, &query, ctx)
-                .await
-                .map_err(SharedMetadataError::into_meta_error)?;
-            let descriptor = compatible.descriptor;
-            match descriptor.validate_and_decode() {
-                Err(
-                    MetaError::InvalidCheckpointDescriptor {
-                        reason:
-                            CheckpointDescriptorFailure::Checksum
-                            | CheckpointDescriptorFailure::CheckpointBytes
-                            | CheckpointDescriptorFailure::EnvelopeIdentity,
-                    }
-                    | MetaError::UnsupportedCheckpointEncoding { .. },
-                ) if descriptor.checkpoint_encoding.is_some() => {
-                    if let Some(encoding) = descriptor.checkpoint_encoding {
-                        let rejected = (
-                            encoding.format,
-                            encoding.schema,
-                            descriptor.checkpoint_version,
-                        );
-                        if !excluded.contains(&rejected)
-                            && excluded.len() < MAX_ALTERNATIVE_CHECKPOINT_RETRIES
-                        {
-                            excluded.push(rejected);
-                            continue;
-                        }
-                    }
-                    let baseline_query = CompatibleCheckpointQuery {
-                        min_format: 1,
-                        max_format: 0,
-                        min_schema: 1,
-                        max_schema: 0,
-                        excluded: Vec::new(),
-                    };
-                    let baseline = bootstrap_port
-                        .read_compatible_checkpoint(volume_id, &baseline_query, ctx)
-                        .await
-                        .map_err(SharedMetadataError::into_meta_error)?
-                        .descriptor;
-                    let checkpoint = baseline.validate_and_decode()?;
-                    break (baseline, checkpoint);
-                }
-                result => break (descriptor, result?),
-            }
-        }
-    };
+    let (descriptor, checkpoint) =
+        read_serving_checkpoint_via_port(bootstrap_port, volume_id, ctx).await?;
 
     let mut epochs = HashMap::<Ino, u64>::new();
     for (ino, bytes) in checkpoint.inodes {

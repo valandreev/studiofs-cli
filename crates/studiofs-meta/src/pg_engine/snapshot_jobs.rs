@@ -9,7 +9,6 @@ use crate::snapshot_ports::{
     SnapshotPayloadProof, SnapshotPortError, SnapshotPortFuture, SnapshotRetry, SnapshotWorkerId,
 };
 use chrono::{DateTime, Utc};
-use std::sync::Arc;
 use std::time::Duration;
 use tokio_postgres::{GenericClient, Row};
 
@@ -235,10 +234,13 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotJobStore for T {
         lease_for: Duration,
     ) -> SnapshotPortFuture<'a, Option<SnapshotJobClaim>> {
         let worker = worker.clone();
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let lease_ms = lease_millis(lease_for)?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
@@ -307,10 +309,13 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotJobStore for T {
     ) -> SnapshotPortFuture<'a, SnapshotClaimOrFollow> {
         let snapshot_id = snapshot_id.clone();
         let worker = worker.clone();
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let lease_ms = lease_millis(lease_for)?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
@@ -374,10 +379,13 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotJobStore for T {
         lease_for: Duration,
     ) -> SnapshotPortFuture<'a, SnapshotCreationLease> {
         let claim = claim.clone();
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let lease_ms = lease_millis(lease_for)?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
@@ -415,10 +423,13 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotJobStore for T {
 
     fn release_lease<'a>(&'a self, claim: &'a SnapshotJobClaim) -> SnapshotPortFuture<'a, ()> {
         let claim = claim.clone();
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
@@ -482,10 +493,13 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotJobStore for T {
         let message = retry.message.as_str().to_string();
         let retry_count = retry.retry_count;
         let next_retry_at = retry.next_retry_at;
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let retry_count = i32::try_from(retry_count).map_err(|_| {
                 SnapshotPortError::permanent("invalid_retry", "retry count is too large")
             })?;
@@ -561,10 +575,13 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotJobStore for T {
             .as_str()
             .to_string();
         let message = failure.message.as_str().to_string();
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
@@ -632,10 +649,13 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotJobStore for T {
         let claim = claim.clone();
         let descriptor = descriptor.clone();
         let payload_proofs = payload_proofs.to_vec();
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
@@ -782,10 +802,13 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotJobStore for T {
         snapshot_id: &'a SnapshotId,
     ) -> SnapshotPortFuture<'a, SnapshotCatalogEntry> {
         let snapshot_id = snapshot_id.clone();
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
@@ -812,10 +835,13 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotJobStore for T {
     }
 
     fn list_catalog<'a>(&'a self) -> SnapshotPortFuture<'a, Vec<SnapshotCatalogEntry>> {
-        let pool = Arc::clone(&self.snapshot_command_pool());
+        let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
         let volume_id = self.snapshot_volume_id();
         Box::pin(async move {
+            let pool = pool.map_err(|error| {
+                SnapshotPortError::permanent("unsupported_backend", &error.to_string())
+            })?;
             let result = PgMetaEngine::with_postgres_client_timeout(
                 pool,
                 timeout,
