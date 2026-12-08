@@ -590,7 +590,10 @@ script refuses, as malformed, a repeated observed session id and any
 `{"read":[..],"write":[..],"maintain":[..],"checkpoint":{"format":N,"schema":N},"features":{..}}`,
 with string arrays, `u16` integers in JSON integer syntax, and feature states
 `available`, `compatible`, `required` or `retired`. The raw text is matched
-because `cjson` loses the kind of an empty container and integer-vs-float.
+because `cjson` loses the kind of an empty container and integer-vs-float;
+container boundaries are found with a scan that skips string literals, so a
+feature name containing brackets or escaped quotes, which PostgreSQL
+accepts, is accepted here too.
 `write_requirement` must be in `1..=32767`. Semantic
 consistency stays with the Rust `advance_policy_epoch` that built the policy. With `check_maintenance` (Activate,
 Contract, or changed maintain requirements) the script calls

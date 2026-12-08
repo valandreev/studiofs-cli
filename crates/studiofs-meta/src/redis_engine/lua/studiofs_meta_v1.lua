@@ -2931,20 +2931,78 @@ end
 -- cjson.decode loses the container kind of an empty [] or {} and whether a
 -- number was an integer, so the raw text must have the exact compact shape
 -- serde_json emits for ProtocolRequirements (field order, [] sets, {} map,
--- integer checkpoint). Each segment's content is then checked decoded. Any
+-- integer checkpoint). Container boundaries respect string literals; each
+-- segment's content is then checked decoded. Any
 -- other spelling is refused: the script never commits a policy that
 -- VolumeProtocol::decode rejects.
-local function valid_requirements(raw)
-  local read, write, maintain, format, schema, features = string.match(raw,
-    '^{"read":(%b[]),"write":(%b[]),"maintain":(%b[]),' ..
-    '"checkpoint":{"format":(%d+),"schema":(%d+)},"features":(%b{})}$')
-  if read == nil or not u16_text(format) or not u16_text(schema) then
-    return false
+-- Index of the bracket closing the JSON array or object opening at i, or nil.
+-- Brackets inside string literals (escapes included) do not count, so a
+-- feature name such as "a}[" cannot shift the boundary.
+local function json_container_end(s, i)
+  local first = string.sub(s, i, i)
+  if first ~= '[' and first ~= '{' then
+    return nil
   end
-  for _, set in ipairs({ read, write, maintain }) do
-    if not string_set(decode_doc(set)) then
+  local depth = 0
+  local in_string = false
+  local n = #s
+  while i <= n do
+    local ch = string.sub(s, i, i)
+    if in_string then
+      if ch == '\\' then
+        i = i + 1
+      elseif ch == '"' then
+        in_string = false
+      end
+    elseif ch == '"' then
+      in_string = true
+    elseif ch == '[' or ch == '{' then
+      depth = depth + 1
+    elseif ch == ']' or ch == '}' then
+      depth = depth - 1
+      if depth == 0 then
+        return i
+      end
+    end
+    i = i + 1
+  end
+  return nil
+end
+
+-- Consumes `lead` then a container opening with `open` at pos; returns the
+-- container text and the position after it, or nil.
+local function take_container(raw, pos, lead, open)
+  if string.sub(raw, pos, pos + #lead - 1) ~= lead then
+    return nil
+  end
+  pos = pos + #lead
+  if string.sub(raw, pos, pos) ~= open then
+    return nil
+  end
+  local last = json_container_end(raw, pos)
+  if last == nil then
+    return nil
+  end
+  return string.sub(raw, pos, last), last + 1
+end
+
+local function valid_requirements(raw)
+  local pos = 1
+  for _, lead in ipairs({ '{"read":', ',"write":', ',"maintain":' }) do
+    local set
+    set, pos = take_container(raw, pos, lead, '[')
+    if set == nil or not string_set(decode_doc(set)) then
       return false
     end
+  end
+  local _, chk_last, format, schema = string.find(raw,
+    '^,"checkpoint":{"format":(%d+),"schema":(%d+)}', pos)
+  if chk_last == nil or not u16_text(format) or not u16_text(schema) then
+    return false
+  end
+  local features, after = take_container(raw, chk_last + 1, ',"features":', '{')
+  if features == nil or after ~= #raw or string.sub(raw, after, after) ~= '}' then
+    return false
   end
   local map = decode_doc(features)
   if map == nil then

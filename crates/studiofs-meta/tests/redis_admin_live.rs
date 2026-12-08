@@ -943,6 +943,30 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
         history == 6,
         "proto:hist does not hold one record per cutover",
     )?;
+
+    // Brackets and quotes inside a feature name are string content, not JSON
+    // structure: a name PostgreSQL accepts must not be refused here.
+    let odd = "odd}[name\"x";
+    actor.read.insert(odd);
+    let expand_odd = CutoverRequest {
+        feature: odd.to_owned(),
+        ..cutover(CutoverPhase::Expand, &[])
+    };
+    admin
+        .execute_feature_cutover(
+            volume_id,
+            &volume_uuid,
+            Some(6),
+            &expand_odd,
+            &actor,
+            "live",
+            &local,
+        )
+        .await?;
+    check(
+        stored_epochs(&mut conn, &keys).await? == (7, 7),
+        "expanding a feature with brackets in its name did not commit",
+    )?;
     Box::new(admin).close().await?;
     Ok(())
 }
