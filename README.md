@@ -326,7 +326,19 @@ in the CI log. Linux mounts use the `studiofs-linux-fuse` libfuse3 low-level
 bridge. Mounted E2E targets run manually on Ubuntu via
 [`linux-e2e.yml`](.github/workflows/linux-e2e.yml); the Rocky lane runs workspace tests.
 
-Infra-heavy ignored suite:
+Infra-heavy ignored suite. The ignored tests need PostgreSQL, Valkey and
+RustFS, plain and TLS. Run them on the local test backend: it needs Docker
+Compose and Python 3 and works on Windows, Linux and macOS. The script starts
+the services from scratch and writes their endpoints into `.env`; `down` stops
+them and keeps the data. See
+[Local test backend](docs/tests.md#local-test-backend):
+
+```bash
+python tools/local-backend.py        # wipe old data, start the services, update .env
+python tools/local-backend.py down   # stop the containers, keep the data
+```
+
+Then run the suite:
 
 ```bash
 cargo test --workspace --all-targets -- --ignored --nocapture --test-threads=1

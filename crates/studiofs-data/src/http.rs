@@ -16,22 +16,47 @@ use reqsign_core::ProvideCredentialChain;
 use rustls::{ClientConfig, RootCertStore};
 use serde::Deserialize;
 
-/// Use the same WebPKI roots and ring provider as the previous S3 clients.
-pub fn client_tls_config() -> ClientConfig {
-    let roots = RootCertStore {
+/// Use the same WebPKI roots and ring provider as the previous S3 clients, plus
+/// the PEM CAs named by `STUDIOFS_TLS_CA_FILE` (a private or local test CA).
+pub fn client_tls_config() -> std::io::Result<ClientConfig> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let mut roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-        .with_safe_default_protocol_versions()
-        .expect("ring supports the default TLS protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth()
+    if let Some(path) = std::env::var_os("STUDIOFS_TLS_CA_FILE").filter(|p| !p.is_empty()) {
+        let invalid = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "STUDIOFS_TLS_CA_FILE is unreadable or holds no valid PEM certificate",
+            )
+        };
+        let mut added = 0usize;
+        for cert in CertificateDer::pem_file_iter(path).map_err(|_| invalid())? {
+            roots
+                .add(cert.map_err(|_| invalid())?)
+                .map_err(|_| invalid())?;
+            added += 1;
+        }
+        if added == 0 {
+            return Err(invalid());
+        }
+    }
+    Ok(
+        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
 }
 
 pub(crate) fn s3_transport() -> opendal::Result<HttpTransporter> {
     let default_redirect = reqwest::redirect::Policy::default();
+    let tls = client_tls_config().map_err(|error| {
+        Error::new(ErrorKind::ConfigInvalid, "could not load S3 TLS roots").set_source(error)
+    })?;
     let client = reqwest::Client::builder()
-        .tls_backend_preconfigured(client_tls_config())
+        .tls_backend_preconfigured(tls)
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if is_https_downgrade(attempt.previous().last(), attempt.url()) {
                 return attempt.error("S3 redirect would downgrade HTTPS to HTTP");

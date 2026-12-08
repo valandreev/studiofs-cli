@@ -2393,6 +2393,49 @@ StudioFS will use PostgreSQL database `studiofs` automatically.
 Local development and infra validation should target RustFS on the
 S3-compatible side unless a test explicitly checks another provider.
 
+### Local test backend
+
+`tools/local-backend.py` (Python 3.9+, Docker with Compose; no `openssl` on the
+host) runs every ignored-test service on the developer machine, on Windows,
+Linux and macOS:
+
+```text
+python tools/local-backend.py        # wipe .backend/, pull, start, write .env
+python tools/local-backend.py down   # stop the containers, keep all data
+```
+
+Each start (`up`, the default) stops the old stack and deletes the old data and
+certificates under the gitignored `.backend/` directory. `down` deletes
+nothing. It then pulls `postgres:18`,
+`valkey/valkey:9` and `rustfs/rustfs:latest`, checks the PostgreSQL and Valkey
+major versions, and creates a local CA and a server certificate for
+`localhost`/`127.0.0.1`. It starts the services on loopback ports only:
+
+| Service | Port |
+|---|---|
+| PostgreSQL (plain and TLS on one port) | 15432 |
+| Valkey plain / TLS | 16379 / 16380 |
+| RustFS HTTP / HTTPS | 19000 / 19443 |
+
+On Linux all data stays under `.backend/data/`. On Windows and macOS, Docker
+Desktop shares host folders over 9p/virtiofs. That share is case-insensitive
+(`A` and `a` collide as object keys), and RustFS multipart renames fail on it
+(RustFS logs "Unsupported filesystem type"). There RustFS keeps its objects in
+the Compose volumes `studiofs-local_rustfs-data` and
+`studiofs-local_rustfs-tls-data` on the Docker VM disk. `up` deletes them,
+`down` keeps them. The script creates `studiofs-test` on both RustFS
+servers. In `.env` it
+rewrites only its own block between the `# >>> local-backend` markers and
+comments out other lines that set the same keys (prefix `# [local-backend]`).
+When this changes `.env`, the previous file is saved to `.env.bak`, readable by
+the owner only (`0600` on Linux and macOS);
+if `.env` is already current, neither file is touched. The block sets the `STUDIOFS_S3_*`
+keys, `STUDIOFS_S3_HTTPS_ENDPOINT`, `STUDIOFS_TEST_PG_DSN`,
+`STUDIOFS_TEST_PG_TLS_DSN`, `STUDIOFS_TEST_REDIS_URL`,
+`STUDIOFS_TEST_REDIS_TLS_URL` and `STUDIOFS_TLS_CA_FILE`, which makes the S3
+and PostgreSQL clients trust the local CA. The mounted `studiofs-e2e` scenario
+runner keeps its own `docker/compose.e2e.yml` stack.
+
 ### SFS-451 Transport TLS Fixtures
 
 SFS-451 adds focused transport validation without replacing the loopback
