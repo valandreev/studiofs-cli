@@ -10,7 +10,8 @@ volumes studiofs-local_rustfs-data and studiofs-local_rustfs-tls-data, because
 RustFS does not work on shared host folders there.
 Each `up` stops the old stack, deletes the old data and certificates, pulls the
 images, checks their major versions, starts the services, creates the test
-bucket, and rewrites only the managed block of `.env` (old copy in `.env.bak`).
+bucket, and rewrites only the managed block of `.env`. When that changes the
+file, the old copy goes to `.env.bak`; an unchanged `.env` and `.env.bak` stay as they are.
 All ports bind to 127.0.0.1. Credentials are fixed local-test values.
 """
 
@@ -25,6 +26,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -301,11 +303,16 @@ def render_env(old: str, values: dict[str, str]) -> str:
     return "\n".join([*kept, "", *block]).lstrip("\n") + "\n"
 
 
-def write_env(values: dict[str, str]) -> None:
-    old = ENV_FILE.read_text() if ENV_FILE.exists() else ""
+def write_env(values: dict[str, str], env_file: Path = ENV_FILE) -> bool:
+    """Rewrites `.env` only when its content changes; only then saves the old copy to `.env.bak`."""
+    old = env_file.read_text() if env_file.exists() else ""
+    new = render_env(old, values)
+    if new == old:
+        return False
     if old:
-        shutil.copyfile(ENV_FILE, ENV_FILE.with_name(".env.bak"))
-    ENV_FILE.write_text(render_env(old, values))
+        shutil.copyfile(env_file, env_file.with_name(".env.bak"))
+    env_file.write_text(new)
+    return True
 
 
 def up() -> None:
@@ -322,8 +329,10 @@ def up() -> None:
     check_valkey_tls(ca)
     create_bucket(f"http://127.0.0.1:{S3_PORT}")
     create_bucket(f"https://localhost:{S3_TLS_PORT}", ssl.create_default_context(cafile=str(ca)))
-    write_env(env_values(ca))
-    print(f"Local backend is up; wrote the managed block to {ENV_FILE} (previous copy: .env.bak).")
+    if write_env(env_values(ca)):
+        print(f"Local backend is up; updated {ENV_FILE} (previous copy: .env.bak).")
+    else:
+        print(f"Local backend is up; {ENV_FILE} is already current (.env.bak untouched).")
 
 
 def self_test() -> None:
@@ -331,6 +340,13 @@ def self_test() -> None:
     once = render_env("X=0\nA=old\n# A=comment\n", values)
     assert once == f'X=0\n{DISABLED}A=old\n# A=comment\n\n{BEGIN}\nA="1"\nB="2"\n{END}\n', once
     assert render_env(once, values) == once, "re-render must be stable"
+    with tempfile.TemporaryDirectory() as tmp:
+        env, bak = Path(tmp) / ".env", Path(tmp) / ".env.bak"
+        env.write_text("X=0\n")
+        assert write_env(values, env) and bak.read_text() == "X=0\n"
+        assert not write_env(values, env), "unchanged .env must not be rewritten"
+        assert bak.read_text() == "X=0\n", "an unchanged run must keep the original .env.bak"
+        assert write_env({"A": "9"}, env) and bak.read_text() != "X=0\n"
 
 
 if __name__ == "__main__":
