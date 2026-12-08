@@ -137,6 +137,23 @@ pub fn apply_shared_s3_settings_patch(
     Ok(current)
 }
 
+/// Ensures the patched `(endpoint, bucket)` still matches the target verified
+/// before the update transaction began.
+pub fn verify_patched_s3_target(
+    format: &FormatInfo,
+    expected_s3_target: Option<(&str, &str)>,
+) -> MetaResult<()> {
+    if let Some((expected_endpoint, expected_bucket)) = expected_s3_target
+        && (format.endpoint != expected_endpoint || format.bucket != expected_bucket)
+    {
+        return Err(MetaError::Storage(
+            "shared S3 settings changed concurrently before commit; retry the umeta command"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolved shared volume identity returned by [`SharedVolumeAdminBackend::resolve_volume_by_name`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedSharedVolumeRef {
@@ -216,11 +233,15 @@ pub trait SharedVolumeAdminBackend: Send {
     ) -> VolumeAdminFuture<'a, MetaResult<Option<VolumeSettings>>>;
 
     /// Atomically updates mutable S3 settings and optional trash retention days.
+    ///
+    /// When `expected_s3_target` is `Some((endpoint, bucket))`, the update must
+    /// refuse without writing if the patched format's endpoint or bucket differs.
     fn update_s3_settings<'a>(
         &'a mut self,
         volume_id: i64,
         expected_uuid: &'a str,
         patch: &'a SharedS3SettingsPatch,
+        expected_s3_target: Option<(&'a str, &'a str)>,
         client_id: &'a str,
         now_ms: i64,
     ) -> VolumeAdminFuture<'a, MetaResult<FormatInfo>>;
@@ -335,5 +356,17 @@ mod tests {
         assert_eq!(updated.access_key, "new-ak");
         assert_eq!(updated.secret_key, "new-sk");
         assert_eq!(updated.region, "eu-west-1");
+
+        verify_patched_s3_target(&updated, None).unwrap();
+        verify_patched_s3_target(&updated, Some(("https://new.example.com", "new-bucket")))
+            .unwrap();
+        let err =
+            verify_patched_s3_target(&updated, Some(("https://other.example.com", "new-bucket")))
+                .expect_err("endpoint mismatch must be refused");
+        assert!(err.to_string().contains("changed concurrently"), "{err}");
+        let err =
+            verify_patched_s3_target(&updated, Some(("https://new.example.com", "other-bucket")))
+                .expect_err("bucket mismatch must be refused");
+        assert!(err.to_string().contains("changed concurrently"), "{err}");
     }
 }

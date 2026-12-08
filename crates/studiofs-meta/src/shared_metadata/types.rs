@@ -603,6 +603,9 @@ pub struct SharedS3SettingsUpdateRequest {
     pub expected_uuid: String,
     /// Fields to update (credentials redacted in `Debug`).
     pub patch: SharedS3SettingsPatch,
+    /// When `--endpoint` or `--bucket` is updated, the verified `(endpoint, bucket)`
+    /// pair that the patched format must match before committing.
+    pub expected_s3_target: Option<(String, String)>,
     /// Client identity recorded when `patch.trash_days` emits `MetaEvent::SetVolumeSettings`.
     pub client_id: String,
     /// Client-observed Unix timestamp in milliseconds.

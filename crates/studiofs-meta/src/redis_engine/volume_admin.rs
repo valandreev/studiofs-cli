@@ -23,7 +23,8 @@ use crate::shared_metadata::error::{SharedMetadataError, SharedMetadataResult};
 use crate::shared_metadata::lifecycle::volume_settings::{
     ResolvedSharedVolumeRef, SharedVolumeAdminBackend, SharedVolumeLookupError,
     SharedVolumeSettingsReadError, VolumeAdminFuture, VolumeSettingsCasEvaluation,
-    VolumeSettingsChange, evaluate_volume_settings_cas,
+    VolumeSettingsChange, apply_shared_s3_settings_patch, evaluate_volume_settings_cas,
+    verify_patched_s3_target,
 };
 use crate::shared_metadata::ports::{SharedSessionPort, SharedVolumeSettingsPort};
 use crate::shared_metadata::replication::sessions::current_session_capabilities;
@@ -189,6 +190,7 @@ impl RedisVolumeAdminBackend {
         volume_id: i64,
         expected_uuid: &str,
         patch: &SharedS3SettingsPatch,
+        expected_s3_target: Option<(&str, &str)>,
         client_id: &str,
         now_ms: i64,
     ) -> MetaResult<FormatInfo> {
@@ -197,11 +199,8 @@ impl RedisVolumeAdminBackend {
             .stored_format_info(volume_id, &ctx)
             .await
             .map_err(SharedMetadataError::into_meta_error)?;
-        if stored.uuid != expected_uuid {
-            return Err(MetaError::Storage(
-                "shared format identity mismatch".to_owned(),
-            ));
-        }
+        let preview = apply_shared_s3_settings_patch(stored, expected_uuid, patch)?;
+        verify_patched_s3_target(&preview, expected_s3_target)?;
         let session = self.open_session(volume_id, &ctx).await?;
         let outcome = self
             .adapter
@@ -210,6 +209,8 @@ impl RedisVolumeAdminBackend {
                     volume_id,
                     expected_uuid: expected_uuid.to_owned(),
                     patch: patch.clone(),
+                    expected_s3_target: expected_s3_target
+                        .map(|(endpoint, bucket)| (endpoint.to_owned(), bucket.to_owned())),
                     client_id: client_id.to_owned(),
                     client_timestamp_ms: now_ms,
                     fence: session.fence.clone(),
@@ -368,12 +369,20 @@ impl SharedVolumeAdminBackend for RedisVolumeAdminBackend {
         volume_id: i64,
         expected_uuid: &'a str,
         patch: &'a SharedS3SettingsPatch,
+        expected_s3_target: Option<(&'a str, &'a str)>,
         client_id: &'a str,
         now_ms: i64,
     ) -> VolumeAdminFuture<'a, MetaResult<FormatInfo>> {
         Box::pin(async move {
-            self.apply_s3(volume_id, expected_uuid, patch, client_id, now_ms)
-                .await
+            self.apply_s3(
+                volume_id,
+                expected_uuid,
+                patch,
+                expected_s3_target,
+                client_id,
+                now_ms,
+            )
+            .await
         })
     }
 
@@ -539,12 +548,45 @@ mod tests {
         };
 
         let error = backend
-            .update_s3_settings(7, "00000000-not-the-volume", &patch, "client", 1)
+            .update_s3_settings(7, "00000000-not-the-volume", &patch, None, "client", 1)
             .await
             .expect_err("mismatched UUID must be refused");
 
         assert!(
             matches!(&error, MetaError::Storage(message) if message == "shared format identity mismatch"),
+            "{error:?}"
+        );
+        assert_eq!(
+            transport.commands().len(),
+            1,
+            "no session or write is issued"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_s3_settings_refuses_concurrent_target_change_without_registering_a_session() {
+        let mut info = fixture_format_info();
+        info.endpoint = "https://changed-concurrently.example.test".to_owned();
+        let (mut backend, transport) = backend(vec![format_reply(&info)]);
+        let patch = SharedS3SettingsPatch {
+            bucket: Some("rotated".to_owned()),
+            ..SharedS3SettingsPatch::default()
+        };
+
+        let error = backend
+            .update_s3_settings(
+                7,
+                &info.uuid,
+                &patch,
+                Some(("https://verified-before.example.test", "rotated")),
+                "client",
+                1,
+            )
+            .await
+            .expect_err("concurrent endpoint change must be refused");
+
+        assert!(
+            error.to_string().contains("changed concurrently"),
             "{error:?}"
         );
         assert_eq!(
