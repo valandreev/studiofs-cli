@@ -84,9 +84,27 @@ pub struct ClientControllerConfig {
     pub client_bin_overrides: BTreeMap<String, PathBuf>,
 }
 
-// The metadata DSN and S3 keys may carry credentials, so they never reach `{:?}`.
+// The metadata DSN, S3 keys and caller-supplied override values may carry
+// credentials, so they never reach `{:?}`: overrides show only variable names
+// and argument counts.
 impl fmt::Debug for ClientControllerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env_override_names = self
+            .client_env_overrides
+            .iter()
+            .map(|(client, vars)| {
+                let names = vars
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>();
+                (client.as_str(), names)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mount_arg_counts = self
+            .mount_arg_overrides
+            .iter()
+            .map(|(client, args)| (client.as_str(), args.len()))
+            .collect::<BTreeMap<_, _>>();
         f.debug_struct("ClientControllerConfig")
             .field("studiofs_bin", &self.studiofs_bin)
             .field("sandbox", &self.sandbox)
@@ -97,8 +115,8 @@ impl fmt::Debug for ClientControllerConfig {
             .field("mount_exit_timeout", &self.mount_exit_timeout)
             .field("poll_interval", &self.poll_interval)
             .field("mount_points", &self.mount_points)
-            .field("client_env_overrides", &self.client_env_overrides)
-            .field("mount_arg_overrides", &self.mount_arg_overrides)
+            .field("client_env_override_names", &env_override_names)
+            .field("mount_arg_override_counts", &mount_arg_counts)
             .field("client_bin_overrides", &self.client_bin_overrides)
             .finish()
     }
@@ -3214,8 +3232,14 @@ mod tests {
             mount_exit_timeout: Duration::ZERO,
             poll_interval: Duration::ZERO,
             mount_points: Vec::new(),
-            client_env_overrides: BTreeMap::new(),
-            mount_arg_overrides: BTreeMap::new(),
+            client_env_overrides: BTreeMap::from([(
+                "client-a".to_string(),
+                vec![("STUDIOFS_TOKEN".to_string(), "env-token-4417".to_string())],
+            )]),
+            mount_arg_overrides: BTreeMap::from([(
+                "client-a".to_string(),
+                vec!["--token=arg-token-6630".to_string()],
+            )]),
             client_bin_overrides: BTreeMap::new(),
         };
         let rendered = format!("{config:?} {config:#?}");
@@ -3224,11 +3248,14 @@ mod tests {
             "user:",
             "access-key-5521",
             "secret-key-9902",
+            "env-token-4417",
+            "arg-token-6630",
         ] {
             assert!(!rendered.contains(secret), "{secret} leaked into Debug");
         }
         assert!(rendered.contains("projectfs"));
         assert!(rendered.contains("<redacted>"));
+        assert!(rendered.contains("STUDIOFS_TOKEN"));
     }
     #[cfg(windows)]
     struct TestClientProcess {
