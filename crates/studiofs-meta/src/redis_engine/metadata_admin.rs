@@ -625,6 +625,15 @@ async fn reclaim_abandoned_init(adapter: &RedisEventLogAdapter, name: &str) -> M
     if stored_name != name.as_bytes() {
         return Ok(false);
     }
+    // A full destroy in progress: `sfs_begin_destroy` replies `ok` for any fenced
+    // volume, so only an unseeded one is an abandoned init. Nothing changes
+    // `version` once fenced, so this read cannot race.
+    if field("state") == Some(b"destroying".as_slice())
+        && (field("version") != Some(b"0".as_slice())
+            || field("checkpoint_publication_state") == Some(b"published".as_slice()))
+    {
+        return Ok(false);
+    }
     let uuid = String::from_utf8_lossy(uuid).into_owned();
     let fence = begin_destroy_cmd(
         [
@@ -1894,6 +1903,35 @@ mod tests {
 
         assert!(error.to_string().contains("does not match"), "{error}");
         assert_eq!(scripted.commands.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn reclaim_leaves_a_destroy_fenced_seeded_volume_alone() {
+        // A full destroy fenced volume 1 and is still deleting its S3 prefix.
+        let (mut backend, scripted) = scripted_backend(vec![
+            bulk("1"), // HGET vol:names v
+            Value::Array(vec![
+                bulk("name"),
+                bulk("v"),
+                bulk("uuid"),
+                bulk("u-1"),
+                bulk("state"),
+                bulk("destroying"),
+                bulk("version"),
+                bulk("7"),
+                bulk("checkpoint_publication_state"),
+                bulk("published"),
+            ]),
+        ]);
+
+        let reclaimed = SharedMetadataAdminBackend::reclaim_abandoned_init(&mut backend, "v")
+            .await
+            .expect("reclaim");
+
+        assert!(!reclaimed, "a destroy in progress must keep the name");
+        let commands = scripted.commands.lock().unwrap().clone();
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        assert!(!commands.iter().any(|line| line.starts_with("UNLINK")));
     }
 
     #[test]
