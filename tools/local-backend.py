@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -70,9 +71,11 @@ openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 
 mkdir rustfs
 cp server.crt rustfs/rustfs_cert.pem
 cp server.key rustfs/rustfs_key.pem
-rm server.csr ca.srl
-# Throwaway local keys; every service image runs as a different uid.
-chmod 644 *.key rustfs/*.pem
+# The CA key is never needed again (each `up` makes a new CA); keeping it in the
+# mounted directory would let any service mint certificates the clients trust.
+rm server.csr ca.srl ca.key
+# Throwaway local server keys; every service image runs as a different uid.
+chmod 644 server.key rustfs/rustfs_key.pem
 """
 
 VALKEY_CONF = f"""\
@@ -227,9 +230,15 @@ def check_versions() -> None:
     print(pg.strip(), "|", valkey.strip())
 
 
+def tls_context(ca: Path) -> ssl.SSLContext:
+    context = ssl.create_default_context(cafile=str(ca))
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
 def check_valkey_tls(ca: Path) -> None:
     # Proves the CA and SAN work for a verifying client before the tests depend on them.
-    context = ssl.create_default_context(cafile=str(ca))
+    context = tls_context(ca)
     with socket.create_connection(("localhost", VALKEY_TLS_PORT), timeout=10) as raw:
         with context.wrap_socket(raw, server_hostname="localhost") as tls:
             tls.sendall(f"AUTH {USER} {PASSWORD}\r\nPING\r\n".encode())
@@ -280,7 +289,9 @@ def env_values(ca: Path) -> dict[str, str]:
         "STUDIOFS_TEST_PG_DSN": f"host=127.0.0.1 {pg} sslmode=disable",
         "STUDIOFS_TEST_PG_TLS_DSN": f"host=localhost {pg} sslmode=require",
         "STUDIOFS_TEST_REDIS_URL": f"redis://{USER}:{PASSWORD}@127.0.0.1:{VALKEY_PORT}/0",
-        "STUDIOFS_TEST_REDIS_TLS_URL": f"rediss://{USER}:{PASSWORD}@localhost:{VALKEY_TLS_PORT}/0?tls_ca_file={ca_path}",
+        # RedisEndpoint splits the query on `&` and percent-decodes the value.
+        "STUDIOFS_TEST_REDIS_TLS_URL": f"rediss://{USER}:{PASSWORD}@localhost:{VALKEY_TLS_PORT}/0"
+        f"?tls_ca_file={urllib.parse.quote(ca_path, safe='/:')}",
         "STUDIOFS_TLS_CA_FILE": ca_path,
     }
 
@@ -328,7 +339,7 @@ def up() -> None:
     ca = CERTS / "ca.crt"
     check_valkey_tls(ca)
     create_bucket(f"http://127.0.0.1:{S3_PORT}")
-    create_bucket(f"https://localhost:{S3_TLS_PORT}", ssl.create_default_context(cafile=str(ca)))
+    create_bucket(f"https://localhost:{S3_TLS_PORT}", tls_context(ca))
     if write_env(env_values(ca)):
         print(f"Local backend is up; updated {ENV_FILE} (previous copy: .env.bak).")
     else:
@@ -347,6 +358,8 @@ def self_test() -> None:
         assert not write_env(values, env), "unchanged .env must not be rewritten"
         assert bak.read_text() == "X=0\n", "an unchanged run must keep the original .env.bak"
         assert write_env({"A": "9"}, env) and bak.read_text() != "X=0\n"
+    url = env_values(Path("C:/a&b %/ca.crt"))["STUDIOFS_TEST_REDIS_TLS_URL"]
+    assert url.endswith("/0?tls_ca_file=C:/a%26b%20%25/ca.crt"), url
 
 
 if __name__ == "__main__":
