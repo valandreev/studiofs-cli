@@ -356,6 +356,9 @@ pub enum IoProfile {
     Write,
 }
 
+/// Objects per guarded volume delete batch: the S3 `DeleteObjects` maximum.
+const VOLUME_DELETE_BATCH: usize = 1000;
+
 impl From<&FormatInfo> for DataStoreConfig {
     fn from(info: &FormatInfo) -> Self {
         Self {
@@ -1566,14 +1569,42 @@ impl DataStore {
     ///
     /// WARNING: This deletes everything under `{volume_name}/`.
     pub async fn delete_volume_data(&self) -> DataResult<()> {
+        self.delete_volume_data_guarded(|| Ok(Duration::MAX)).await
+    }
+
+    /// [`Self::delete_volume_data`], asking `before_batch` before each delete
+    /// batch is sent. It returns how long that batch may take (the batch fails
+    /// once it is exceeded, cancelling its requests), or an error that stops the
+    /// deletion before the batch. A full destroy uses it to stop deleting once its
+    /// exclusive claim can no longer be proven live.
+    pub async fn delete_volume_data_guarded(
+        &self,
+        mut before_batch: impl FnMut() -> DataResult<Duration>,
+    ) -> DataResult<()> {
         let prefix = format!("{}/", self.volume_name);
         info!("deleting all objects with prefix: {}", prefix);
 
         // S3 prefixes need not be objects; remove_all's preliminary stat is unnecessary.
-        let objects = self.op.lister_with(&prefix).recursive(true).await?;
-        self.op.delete_try_stream(objects).await?;
-
-        Ok(())
+        let mut objects = self.op.lister_with(&prefix).recursive(true).await?;
+        let mut batch = Vec::with_capacity(VOLUME_DELETE_BATCH);
+        loop {
+            let next = objects.next().await.transpose()?;
+            let listed_all = next.is_none();
+            batch.extend(next);
+            if batch.len() >= VOLUME_DELETE_BATCH || (listed_all && !batch.is_empty()) {
+                let limit = before_batch()?;
+                tokio::time::timeout(limit, self.op.delete_iter(batch.drain(..)))
+                    .await
+                    .map_err(|_| {
+                        DataError::Storage(format!(
+                            "a volume delete batch did not finish within {limit:?}; it was cancelled"
+                        ))
+                    })??;
+            }
+            if listed_all {
+                return Ok(());
+            }
+        }
     }
 
     fn validate_volume_key(&self, key: &str) -> DataResult<()> {
@@ -3548,6 +3579,50 @@ mod tests {
             );
         }
         store.delete_volume_data().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn guarded_volume_delete_stops_before_a_refused_batch() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let owned = [
+            "unit-volume/objects/aa/bb/payload",
+            "unit-volume/snapshots/marker",
+        ];
+        for key in owned {
+            raw.write(key, "payload").await.unwrap();
+        }
+        let store =
+            DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
+
+        let mut asked = 0;
+        let refused = store
+            .delete_volume_data_guarded(|| {
+                asked += 1;
+                Err(DataError::Storage("claim lapsed".to_owned()))
+            })
+            .await;
+
+        assert!(matches!(refused, Err(DataError::Storage(_))), "{refused:?}");
+        assert_eq!(asked, 1);
+        for key in owned {
+            assert!(
+                raw.exists(key).await.unwrap(),
+                "deleted after refusal: {key}"
+            );
+        }
+
+        let mut asked = 0;
+        store
+            .delete_volume_data_guarded(|| {
+                asked += 1;
+                Ok(Duration::from_secs(30))
+            })
+            .await
+            .unwrap();
+        assert_eq!(asked, 1, "one guard check per delete batch");
+        for key in owned {
+            assert!(!raw.exists(key).await.unwrap(), "volume key remains: {key}");
+        }
     }
 
     #[tokio::test]
