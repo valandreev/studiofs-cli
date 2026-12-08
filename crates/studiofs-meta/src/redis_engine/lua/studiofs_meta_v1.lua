@@ -2888,10 +2888,12 @@ end
 -- ===== SFS-1170: feature cutover =====
 -- sfs_execute_feature_cutover (9 KEYS: meta, proto, proto:hist, sess:data,
 -- sess:exp, gc:lock, snap:cleanup:lease_exp, gc:uploads:lease_exp, snap:jobs:q).
--- ARGV: expected_policy_epoch, expected_head_version, expected_checkpoint_version,
+-- ARGV: volume_uuid, expected_policy_epoch, expected_head_version, expected_checkpoint_version,
 -- check_maintenance (0|1), check_snapshot_jobs (0|1), write_requirement,
 -- requirements_json, actor_id, live_session_count, then (session_id,
 -- fencing_token) per live session.
+-- A volume whose meta.uuid is not volume_uuid refuses with VOLUME_UUID_MISMATCH
+-- (a stale binding must never change another volume's policy).
 -- Rust evaluates readiness on a read of this state; the script commits only
 -- while that read still holds: same epoch, head and checkpoint, and exactly the
 -- observed live sessions with their fencing tokens. Any drift refuses with
@@ -2903,6 +2905,7 @@ local CUTOVER_SESSION_LIMIT = 256
 local function execute_feature_cutover_validate(keys, args)
   need_keys(keys, 9)
   local c = cursor(args)
+  local volume_uuid = take(c)
   local expected_epoch = need_uint(take(c), 'expected_policy_epoch')
   local expected_head = need_uint(take(c), 'expected_head_version')
   local expected_chk = need_uint(take(c), 'expected_checkpoint_version')
@@ -2925,10 +2928,13 @@ local function execute_feature_cutover_validate(keys, args)
     bad('cutover flags')
   end
   local req_doc = decode_doc(requirements)
-  if req_doc == nil or type(req_doc.maintain) ~= 'table' or actor == '' then
+  if req_doc == nil or type(req_doc.maintain) ~= 'table' or actor == '' or volume_uuid == '' then
     bad('cutover policy')
   end
   local mv = meta_view(keys[1])
+  if vget(mv, 'uuid') ~= volume_uuid then
+    throw('VOLUME_UUID_MISMATCH')
+  end
   expect_type('proto', keys[2], 'hash')
   expect_type('proto:hist', keys[3], 'hash')
   expect_type('sess:data', keys[4], 'hash')

@@ -556,7 +556,7 @@ benchmark and verify this exact 19-key script.)*
 `gc:lock`, `snap:cleanup:lease_exp`, `gc:uploads:lease_exp`, `snap:jobs:q`.
 (`snap:cleanup` is not read: the cleanup check goes through its probe index.)
 
-**Inputs:** `expected_policy_epoch`, `expected_head_version`,
+**Inputs:** `volume_uuid` (from the local format), `expected_policy_epoch`, `expected_head_version`,
 `expected_checkpoint_version`, `check_maintenance` (`0`/`1`),
 `check_snapshot_jobs` (`0`/`1`), the new `write_requirement` and
 `requirements_json`, `actor_id`, and the `(session_id, fencing_token)` pairs
@@ -567,9 +567,13 @@ Redis baseline at epoch 0), `meta` head and checkpoint, the `chk:index`
 encodings, `sfs_maintenance_activity`, `ZCARD snap:jobs:q` and
 `sfs_list_sessions`, and runs the backend-neutral
 `evaluate_cutover_readiness`. Blockers refuse with `CutoverRefused` before
-any script runs; an unchanged policy is a no-op that keeps its epoch.
+any script runs; an unchanged policy is a no-op that keeps its epoch. The
+admin backend (`--dry-run` included) first refuses with `UuidMismatch` when
+`meta.uuid` is not the local volume UUID, so a stale binding whose id now
+names another volume never evaluates or changes that volume's policy.
 
-**Phase 1:** Check `meta.state == "active"` and
+**Phase 1:** Check `meta.uuid == volume_uuid` (else `VOLUME_UUID_MISMATCH`,
+before any other guard), `meta.state == "active"` and
 `meta.publication_epoch == expected_epoch` (else `CUTOVER_EPOCH_CONFLICT`,
 mapped to `EpochConflict`), that `proto.policy_epoch` mirrors it, and that
 `meta.version` and `meta.checkpoint_version` still equal the read. Inspect
@@ -592,7 +596,10 @@ Deactivate that removes a write role lowers it, as on PostgreSQL.
 publish. Publication compares `meta.publication_epoch` exactly, so a writer
 admitted under the old epoch cannot publish after the commit. A retry after
 an ambiguous reply finds the change committed: without an expected epoch it
-is a no-op success, with the old one an epoch conflict.
+is a no-op, with the old one an epoch conflict. The no-op reports success
+only after a `sfs_touch_aof_barrier` write is confirmed by `WAITAOF`: AOF
+order then proves the earlier, unconfirmed cutover write durable. Without
+that confirmation the retry fails as unconfirmed, like the first attempt.
 
 ### 4.4 `sfs_prune_event_log` (SFS-1016, SFS-1044)
 

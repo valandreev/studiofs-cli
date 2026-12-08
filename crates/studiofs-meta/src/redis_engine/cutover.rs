@@ -28,8 +28,8 @@ use crate::volume_protocol::{
 
 use super::keyspace::VolumeKeys;
 use super::lua_library::{
-    ArgList, FN_EXECUTE_FEATURE_CUTOVER, exact, fcall, field_u64, malformed, refusal, split,
-    text_of,
+    ArgList, FN_EXECUTE_FEATURE_CUTOVER, decode_touch_reply, exact, fcall, field_u64, malformed,
+    refusal, split, text_of, touch_aof_barrier_cmd,
 };
 use super::maintenance_probe::read_maintenance_activity;
 use super::replay::read_head_state;
@@ -42,6 +42,8 @@ const OP_EXECUTE: &str = "execute_feature_cutover";
 /// Arguments of one `sfs_execute_feature_cutover` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaCutoverRequest {
+    /// UUID the volume must still have (`meta.uuid`).
+    pub volume_uuid: String,
     /// `meta.publication_epoch` the readiness read observed.
     pub expected_epoch: u64,
     /// `meta.version` the readiness read observed.
@@ -67,7 +69,8 @@ pub struct LuaCutoverRequest {
 pub fn execute_feature_cutover_cmd(keys: &VolumeKeys, request: &LuaCutoverRequest) -> Cmd {
     let flag = |value: bool| if value { "1" } else { "0" };
     let mut args = ArgList::default();
-    args.number(request.expected_epoch)
+    args.text(&request.volume_uuid)
+        .number(request.expected_epoch)
         .number(request.expected_head_version)
         .number(request.expected_checkpoint_version)
         .text(flag(request.check_maintenance))
@@ -207,9 +210,11 @@ pub async fn inspect_feature_cutover(
 
 /// Validates readiness and applies the cutover with one atomic script.
 ///
+/// The script refuses without writing when `meta.uuid` is not `volume_uuid`.
 /// A retry after an ambiguous reply finds the change committed: without
-/// `expected_epoch` it is a no-op success, with the old `expected_epoch` it is
-/// an epoch conflict, as on PostgreSQL.
+/// `expected_epoch` it succeeds only after a `WAITAOF` barrier proves the
+/// policy durable; with the old `expected_epoch` it is an epoch conflict, as
+/// on PostgreSQL.
 ///
 /// # Errors
 ///
@@ -224,6 +229,7 @@ pub async fn inspect_feature_cutover(
 pub async fn execute_feature_cutover(
     adapter: &RedisEventLogAdapter,
     volume_id: i64,
+    volume_uuid: &str,
     expected_epoch: Option<u64>,
     request: &CutoverRequest,
     actor: &ClientCapabilities,
@@ -243,17 +249,23 @@ pub async fn execute_feature_cutover(
     let sessions = adapter.list_sessions(volume_id, ctx).await?;
     let report = evaluate_cutover_readiness(&current, request, actor, &sessions, local, &shared);
     require_cutover_ready(&report, request).map_err(SharedMetadataError::ProtocolRejected)?;
+    let keys = adapter.volume_keys(volume_id)?;
     let Some(proposed) = report
         .proposed
         .as_ref()
         .filter(|_| report.next_epoch != report.current_epoch)
     else {
+        // Nothing to write, but an earlier attempt may have committed this
+        // policy without its WAITAOF reply: AOF order makes a confirmed
+        // barrier write prove it durable before success is reported.
+        let touch = touch_aof_barrier_cmd(keys.touch_aof_barrier_keys());
+        decode_touch_reply(execute_fcall(adapter.transport(), &touch, OP_EXECUTE, ctx).await?)?;
         return Ok(report);
     };
     let next =
         advance_policy_epoch(&current, proposed).map_err(|e| map_meta_error(OP_EXECUTE, e))?;
-    let cas = cutover_cas(&current, &next, &shared, &sessions, request.phase, actor_id)?;
-    let keys = adapter.volume_keys(volume_id)?;
+    let mut cas = cutover_cas(&current, &next, &shared, &sessions, request.phase, actor_id)?;
+    cas.volume_uuid = volume_uuid.to_owned();
     let cmd = execute_feature_cutover_cmd(&keys, &cas);
     let reply = execute_fcall(adapter.transport(), &cmd, OP_EXECUTE, ctx).await?;
     let new_epoch = conflict_without_expected_epoch_is_retryable(
@@ -301,6 +313,7 @@ fn cutover_cas(
     let negative = |_| malformed(OP_EXECUTE, "negative head, checkpoint or fencing token");
     let gates_maintenance = matches!(phase, CutoverPhase::Activate | CutoverPhase::Contract);
     Ok(LuaCutoverRequest {
+        volume_uuid: String::new(),
         expected_epoch: current.epoch,
         expected_head_version: u64::try_from(shared.remote_head_version).map_err(negative)?,
         expected_checkpoint_version: u64::try_from(shared.checkpoint_version).map_err(negative)?,
@@ -431,6 +444,7 @@ mod tests {
         let cmd = execute_feature_cutover_cmd(
             &keys,
             &LuaCutoverRequest {
+                volume_uuid: "u-1".to_owned(),
                 expected_epoch: 2,
                 expected_head_version: 10,
                 expected_checkpoint_version: 8,
@@ -448,7 +462,9 @@ mod tests {
         assert_eq!(args[11], keys.snap_jobs_q);
         assert_eq!(
             args[12..],
-            ["2", "10", "8", "1", "0", "1", "{}", "op", "1", "s1", "3"]
+            [
+                "u-1", "2", "10", "8", "1", "0", "1", "{}", "op", "1", "s1", "3"
+            ]
         );
     }
 

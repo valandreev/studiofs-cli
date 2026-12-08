@@ -1127,6 +1127,26 @@ async fn read_volume_head(
     }
 }
 
+/// Refuses when `volume_id` holds no volume or a volume other than `expected`,
+/// for example after a stale local binding.
+async fn verify_volume_uuid(
+    adapter: &RedisEventLogAdapter,
+    volume_id: i64,
+    expected: &str,
+) -> MetaResult<()> {
+    let remote = match adapter.fetch_volume_uuid(volume_id, &admin_ctx()).await {
+        Err(SharedMetadataError::NotFound { .. }) => String::new(),
+        other => other?,
+    };
+    if remote != expected {
+        return Err(MetaError::UuidMismatch {
+            local: expected.to_owned(),
+            remote,
+        });
+    }
+    Ok(())
+}
+
 async fn read_client_sessions(
     adapter: &RedisEventLogAdapter,
     volume_id: i64,
@@ -1357,11 +1377,13 @@ impl SharedMetadataAdminBackend for RedisMetadataAdminBackend {
     fn inspect_feature_cutover<'a>(
         &'a mut self,
         volume_id: i64,
+        volume_uuid: &'a str,
         request: &'a CutoverRequest,
         actor: &'a ClientCapabilities,
         local: &'a CutoverLocalState,
     ) -> AdminFuture<'a, MetaResult<CutoverDryRunReport>> {
         Box::pin(async move {
+            verify_volume_uuid(&self.adapter, volume_id, volume_uuid).await?;
             Ok(super::cutover::inspect_feature_cutover(
                 &self.adapter,
                 volume_id,
@@ -1377,6 +1399,7 @@ impl SharedMetadataAdminBackend for RedisMetadataAdminBackend {
     fn execute_feature_cutover<'a>(
         &'a mut self,
         volume_id: i64,
+        volume_uuid: &'a str,
         expected_epoch: Option<u64>,
         request: &'a CutoverRequest,
         actor: &'a ClientCapabilities,
@@ -1384,9 +1407,12 @@ impl SharedMetadataAdminBackend for RedisMetadataAdminBackend {
         local: &'a CutoverLocalState,
     ) -> AdminFuture<'a, MetaResult<CutoverDryRunReport>> {
         Box::pin(async move {
+            // The script re-checks the UUID before it writes.
+            verify_volume_uuid(&self.adapter, volume_id, volume_uuid).await?;
             Ok(super::cutover::execute_feature_cutover(
                 &self.adapter,
                 volume_id,
+                volume_uuid,
                 expected_epoch,
                 request,
                 actor,

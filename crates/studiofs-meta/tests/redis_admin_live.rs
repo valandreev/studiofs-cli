@@ -566,6 +566,7 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
     let SeededVolume {
         mut admin,
         volume_id,
+        volume_uuid,
         ..
     } = seeded_volume(url, prefix).await?;
     let keys = VolumeKeys::new(&RedisKeyPrefix::new(prefix)?, volume_id)?;
@@ -579,8 +580,26 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
     let local = CutoverLocalState::default();
     let expand = cutover(CutoverPhase::Expand, &[]);
 
+    // A stale binding whose id now names another volume is refused, read and write.
+    let stranger = Uuid::new_v4().to_string();
+    check(
+        matches!(
+            admin
+                .inspect_feature_cutover(volume_id, &stranger, &expand, &actor, &local)
+                .await,
+            Err(MetaError::UuidMismatch { .. })
+        ) && matches!(
+            admin
+                .execute_feature_cutover(
+                    volume_id, &stranger, None, &expand, &actor, "live", &local
+                )
+                .await,
+            Err(MetaError::UuidMismatch { .. })
+        ),
+        "a cutover accepted a volume with another UUID",
+    )?;
     let dry = admin
-        .inspect_feature_cutover(volume_id, &expand, &actor, &local)
+        .inspect_feature_cutover(volume_id, &volume_uuid, &expand, &actor, &local)
         .await?;
     check(
         dry.is_ready() && (dry.current_epoch, dry.next_epoch) == (0, 1),
@@ -592,7 +611,15 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
     )?;
 
     admin
-        .execute_feature_cutover(volume_id, Some(0), &expand, &actor, "live", &local)
+        .execute_feature_cutover(
+            volume_id,
+            &volume_uuid,
+            Some(0),
+            &expand,
+            &actor,
+            "live",
+            &local,
+        )
         .await?;
     check(
         stored_epochs(&mut conn, &keys).await? == (1, 1),
@@ -600,7 +627,15 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
     )?;
     // A retry after an ambiguous reply reconciles instead of applying twice.
     let retry = admin
-        .execute_feature_cutover(volume_id, None, &expand, &actor, "live", &local)
+        .execute_feature_cutover(
+            volume_id,
+            &volume_uuid,
+            None,
+            &expand,
+            &actor,
+            "live",
+            &local,
+        )
         .await?;
     check(
         retry.next_epoch == 1 && stored_epochs(&mut conn, &keys).await? == (1, 1),
@@ -609,7 +644,15 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
     check(
         matches!(
             admin
-                .execute_feature_cutover(volume_id, Some(0), &expand, &actor, "live", &local)
+                .execute_feature_cutover(
+                    volume_id,
+                    &volume_uuid,
+                    Some(0),
+                    &expand,
+                    &actor,
+                    "live",
+                    &local
+                )
                 .await,
             Err(MetaError::VolumeProtocolRejected(
                 ProtocolRejection::EpochConflict {
@@ -623,6 +666,7 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
     admin
         .execute_feature_cutover(
             volume_id,
+            &volume_uuid,
             Some(1),
             &cutover(CutoverPhase::Migrate, &[]),
             &actor,
@@ -650,6 +694,7 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
         admin
             .inspect_feature_cutover(
                 volume_id,
+                &volume_uuid,
                 &cutover(CutoverPhase::Activate, &[CapabilityRole::Read]),
                 &actor,
                 &local,
@@ -661,7 +706,7 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
         "an expired unsupported session alone did not block activation",
     )?;
     let blocked = admin
-        .inspect_feature_cutover(volume_id, &activate, &actor, &local)
+        .inspect_feature_cutover(volume_id, &volume_uuid, &activate, &actor, &local)
         .await?;
     check(
         blocked.blockers.iter().any(|blocker| matches!(
@@ -673,7 +718,15 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
     check(
         matches!(
             admin
-                .execute_feature_cutover(volume_id, Some(2), &activate, &actor, "live", &local)
+                .execute_feature_cutover(
+                    volume_id,
+                    &volume_uuid,
+                    Some(2),
+                    &activate,
+                    &actor,
+                    "live",
+                    &local
+                )
                 .await,
             Err(MetaError::VolumeProtocolRejected(
                 ProtocolRejection::CutoverRefused(_)
@@ -689,22 +742,32 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
         .arg("checkpoint_version")
         .query_async(&mut conn)
         .await?;
-    let drifted = execute_feature_cutover_cmd(
-        &keys,
-        &LuaCutoverRequest {
-            expected_epoch: 2,
-            expected_head_version: head[0],
-            expected_checkpoint_version: head[1],
-            check_maintenance: true,
-            check_snapshot_jobs: true,
-            write_requirement: 1,
-            requirements_json: r#"{"maintain":[]}"#.to_owned(),
-            actor_id: "live".to_owned(),
-            live_sessions: Vec::new(),
-        },
-    )
-    .query_async::<redis::Value>(&mut conn)
-    .await?;
+    let drift = |volume_uuid: &str| LuaCutoverRequest {
+        volume_uuid: volume_uuid.to_owned(),
+        expected_epoch: 2,
+        expected_head_version: head[0],
+        expected_checkpoint_version: head[1],
+        check_maintenance: true,
+        check_snapshot_jobs: true,
+        write_requirement: 1,
+        requirements_json: r#"{"maintain":[]}"#.to_owned(),
+        actor_id: "live".to_owned(),
+        live_sessions: Vec::new(),
+    };
+    // The script re-checks the UUID itself, before any other guard.
+    let foreign = execute_feature_cutover_cmd(&keys, &drift(&stranger))
+        .query_async::<redis::Value>(&mut conn)
+        .await?;
+    check(
+        matches!(
+            decode_execute_feature_cutover_reply(foreign),
+            Err(SharedMetadataError::Integrity { .. })
+        ),
+        "the script accepted a volume with another UUID",
+    )?;
+    let drifted = execute_feature_cutover_cmd(&keys, &drift(&volume_uuid))
+        .query_async::<redis::Value>(&mut conn)
+        .await?;
     check(
         matches!(
             decode_execute_feature_cutover_reply(drifted),
@@ -723,7 +786,15 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
     upgraded_read.push(CUTOVER_FEATURE);
     put_session(&mut conn, &keys, session, &upgraded_read, 2).await?;
     let active = admin
-        .execute_feature_cutover(volume_id, Some(2), &activate, &actor, "live", &local)
+        .execute_feature_cutover(
+            volume_id,
+            &volume_uuid,
+            Some(2),
+            &activate,
+            &actor,
+            "live",
+            &local,
+        )
         .await?;
     check(
         active
@@ -768,11 +839,19 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
         (5, &cutover(CutoverPhase::Contract, &[])),
     ] {
         admin
-            .execute_feature_cutover(volume_id, Some(epoch), request, &actor, "live", &local)
+            .execute_feature_cutover(
+                volume_id,
+                &volume_uuid,
+                Some(epoch),
+                request,
+                &actor,
+                "live",
+                &local,
+            )
             .await?;
     }
     let retired = admin
-        .inspect_feature_cutover(volume_id, &deactivate, &actor, &local)
+        .inspect_feature_cutover(volume_id, &volume_uuid, &deactivate, &actor, &local)
         .await?;
     check(
         retired.current.requirements.features.get(CUTOVER_FEATURE) == Some(&FeatureState::Retired)

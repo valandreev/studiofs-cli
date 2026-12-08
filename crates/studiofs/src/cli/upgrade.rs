@@ -236,6 +236,7 @@ impl UpgradeArgs {
                         let result = admin
                             .inspect_feature_cutover(
                                 binding.volume_id,
+                                &format.uuid,
                                 &request,
                                 &actor,
                                 &local_state,
@@ -260,6 +261,7 @@ impl UpgradeArgs {
                     let result = admin
                         .execute_feature_cutover(
                             binding.volume_id,
+                            &format.uuid,
                             expected_epoch,
                             &request,
                             &actor,
@@ -273,7 +275,9 @@ impl UpgradeArgs {
                 .await
             })
             .context("Feature cutover timed out")?
-            .context("Feature cutover was not applied")?;
+            .context(
+                "Feature cutover was not confirmed durable; rerun the same command to reconcile",
+            )?;
         print!("{}", format_cutover_report(&report, false));
         Ok(())
     }

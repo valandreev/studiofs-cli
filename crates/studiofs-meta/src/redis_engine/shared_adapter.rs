@@ -899,16 +899,22 @@ impl SharedVolumeBootstrapPort for RedisEventLogAdapter {
         local: &'a CutoverLocalState,
         ctx: &'a RemoteCallContext,
     ) -> SharedMetadataFuture<'a, CutoverDryRunReport> {
-        Box::pin(super::cutover::execute_feature_cutover(
-            self,
-            volume_id,
-            Some(expected_epoch),
-            request,
-            actor,
-            actor_id,
-            local,
-            ctx,
-        ))
+        Box::pin(async move {
+            // A mount-bound adapter resolved and checked this identity at bootstrap.
+            let volume_uuid = self.fetch_volume_uuid(volume_id, ctx).await?;
+            super::cutover::execute_feature_cutover(
+                self,
+                volume_id,
+                &volume_uuid,
+                Some(expected_epoch),
+                request,
+                actor,
+                actor_id,
+                local,
+                ctx,
+            )
+            .await
+        })
     }
 
     fn read_compatible_checkpoint<'a>(

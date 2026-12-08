@@ -158,6 +158,26 @@ fn redis_only_destroy_step() -> MetaError {
     )
 }
 
+/// Refuses when `volume` is absent or holds a volume other than `expected`.
+async fn verify_volume_uuid(
+    client: &tokio_postgres::Client,
+    volume: i64,
+    expected: &str,
+) -> MetaResult<()> {
+    let row = client
+        .query_opt("SELECT uuid FROM volumes WHERE vol = $1", &[&volume])
+        .await
+        .map_err(|error| super::PgMetaEngine::classify_pg_error("verify volume uuid", error))?;
+    let remote: String = row.map(|row| row.get(0)).unwrap_or_default();
+    if remote != expected {
+        return Err(MetaError::UuidMismatch {
+            local: expected.to_owned(),
+            remote,
+        });
+    }
+    Ok(())
+}
+
 impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
     fn check_reachable(&mut self) -> AdminFuture<'_, MetaResult<()>> {
         Box::pin(async move {
@@ -532,37 +552,42 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
     fn inspect_feature_cutover<'a>(
         &'a mut self,
         volume_id: i64,
+        volume_uuid: &'a str,
         request: &'a CutoverRequest,
         actor: &'a ClientCapabilities,
         local: &'a CutoverLocalState,
     ) -> AdminFuture<'a, MetaResult<CutoverDryRunReport>> {
-        Box::pin(super::inspect_cutover_dry_run(
-            &self.client,
-            volume_id,
-            request,
-            actor,
-            local,
-        ))
+        Box::pin(async move {
+            verify_volume_uuid(&self.client, volume_id, volume_uuid).await?;
+            super::inspect_cutover_dry_run(&self.client, volume_id, request, actor, local).await
+        })
     }
 
     fn execute_feature_cutover<'a>(
         &'a mut self,
         volume_id: i64,
+        volume_uuid: &'a str,
         expected_epoch: Option<u64>,
         request: &'a CutoverRequest,
         actor: &'a ClientCapabilities,
         actor_id: &'a str,
         local: &'a CutoverLocalState,
     ) -> AdminFuture<'a, MetaResult<CutoverDryRunReport>> {
-        Box::pin(super::execute_feature_cutover(
-            &mut self.client,
-            volume_id,
-            expected_epoch,
-            request,
-            actor,
-            actor_id,
-            local,
-        ))
+        Box::pin(async move {
+            // A volume id never changes its UUID or comes back after deletion
+            // (BIGSERIAL), so checking before the cutover transaction is exact.
+            verify_volume_uuid(&self.client, volume_id, volume_uuid).await?;
+            super::execute_feature_cutover(
+                &mut self.client,
+                volume_id,
+                expected_epoch,
+                request,
+                actor,
+                actor_id,
+                local,
+            )
+            .await
+        })
     }
 
     fn remote_metadata_size(&mut self, volume_id: i64) -> AdminFuture<'_, MetaResult<u64>> {
