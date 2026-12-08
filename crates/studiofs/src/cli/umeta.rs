@@ -177,7 +177,7 @@ impl UmetaArgs {
                         verify_or_claim_umeta_marker(&store, &target_format).await?;
                     Some((
                         (target_format.endpoint, target_format.bucket),
-                        newly_claimed.then_some(store),
+                        newly_claimed,
                     ))
                 } else {
                     None
@@ -185,10 +185,10 @@ impl UmetaArgs {
                 let expected_s3_target = verified_target
                     .as_ref()
                     .map(|((endpoint, bucket), _)| (endpoint.as_str(), bucket.as_str()));
-                let newly_claimed_store = verified_target
+                let newly_claimed = verified_target
                     .as_ref()
-                    .and_then(|(_, store)| store.as_ref());
-                run_umeta_update_with_marker_cleanup(lookup_name, newly_claimed_store, || async {
+                    .is_some_and(|(_, claimed)| *claimed);
+                run_umeta_update(lookup_name, &uuid, newly_claimed, || async {
                     session
                         .update_s3_settings(
                             volume,
@@ -255,9 +255,10 @@ fn map_umeta_update_error(err: studiofs_meta::MetaError) -> anyhow::Error {
     anyhow::anyhow!("could not update shared volume settings")
 }
 
-async fn run_umeta_update_with_marker_cleanup<F, Fut>(
+async fn run_umeta_update<F, Fut>(
     volume_name: &str,
-    newly_claimed_store: Option<&DataStore>,
+    volume_uuid: &str,
+    newly_claimed: bool,
     update: F,
 ) -> anyhow::Result<()>
 where
@@ -265,13 +266,11 @@ where
     Fut: std::future::Future<Output = Result<(), studiofs_meta::MetaError>>,
 {
     if let Err(err) = update().await {
-        if let Some(store) = newly_claimed_store
-            && let Err(cleanup_err) = store.delete_volume_marker().await
-        {
+        if newly_claimed {
             tracing::warn!(
                 volume = %volume_name,
-                error = %cleanup_err,
-                "failed to remove newly claimed bucket ownership marker after umeta update failure"
+                uuid = %volume_uuid,
+                "leaving newly claimed bucket ownership marker in place after umeta update failure to avoid racing concurrent updates or ambiguous commits; retrying umeta will reuse it"
             );
         }
         return Err(map_umeta_update_error(err));
@@ -480,41 +479,33 @@ mod tests {
         let store = DataStore::with_operator_for_test(&DataStoreConfig::from(&format), raw.clone())
             .unwrap();
 
-        // Newly claimed marker is deleted when update_s3_settings fails.
+        // Newly claimed marker is preserved (NOT deleted) when update_s3_settings fails
+        // so concurrent updates or ambiguous commits never lose ownership protection.
         let newly_claimed = verify_or_claim_umeta_marker(&store, &format).await.unwrap();
         assert!(newly_claimed);
-        let err = run_umeta_update_with_marker_cleanup(
-            &format.name,
-            newly_claimed.then_some(&store),
-            || async {
-                Err(MetaError::Storage(
-                    "shared S3 settings changed concurrently before commit; retry the umeta command"
-                        .to_owned(),
-                ))
-            },
-        )
+        let err = run_umeta_update(&format.name, &format.uuid, newly_claimed, || async {
+            Err(MetaError::Storage(
+                "shared S3 settings changed concurrently before commit; retry the umeta command"
+                    .to_owned(),
+            ))
+        })
         .await
         .expect_err("failed update must return error");
         assert!(err.to_string().contains("changed concurrently"), "{err}");
         assert_eq!(
-            store.read_volume_marker().await.unwrap(),
-            None,
-            "newly claimed marker must be deleted on update failure"
+            store.read_volume_marker().await.unwrap().unwrap().uuid,
+            "uuid-ours",
+            "newly claimed marker must be preserved on update failure"
         );
 
-        // Pre-existing marker (AlreadyOurs) is preserved when update_s3_settings fails.
-        assert!(verify_or_claim_umeta_marker(&store, &format).await.unwrap());
+        // Retrying umeta sees AlreadyOurs (false) and preserves the marker on failure too.
         let already_ours = verify_or_claim_umeta_marker(&store, &format).await.unwrap();
         assert!(!already_ours);
-        let err = run_umeta_update_with_marker_cleanup(
-            &format.name,
-            already_ours.then_some(&store),
-            || async {
-                Err(MetaError::Storage(
-                    "postgres://secret@host failed".to_owned(),
-                ))
-            },
-        )
+        let err = run_umeta_update(&format.name, &format.uuid, already_ours, || async {
+            Err(MetaError::Storage(
+                "postgres://secret@host failed".to_owned(),
+            ))
+        })
         .await
         .expect_err("failed update must return error");
         assert!(
@@ -531,11 +522,9 @@ mod tests {
         store.delete_volume_marker().await.unwrap();
         let newly_claimed = verify_or_claim_umeta_marker(&store, &format).await.unwrap();
         assert!(newly_claimed);
-        run_umeta_update_with_marker_cleanup(
-            &format.name,
-            newly_claimed.then_some(&store),
-            || async { Ok(()) },
-        )
+        run_umeta_update(&format.name, &format.uuid, newly_claimed, || async {
+            Ok(())
+        })
         .await
         .expect("successful update must succeed");
         assert_eq!(

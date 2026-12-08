@@ -40,14 +40,17 @@ replace SFEC and SFEC does not replace TLS.
   missing marker automatically for legacy volumes); read-only mounts only read
   the marker and never refuse when it is missing. A foreign UUID or malformed
   marker always refuses the operation.
-- After a mount successfully verifies or claims the marker, it atomically writes
-  a local `<volume>.marker-verified.json` record (`{"uuid","endpoint","bucket"}`,
-  never credentials) in the volume's local metadata directory. On a later mount,
+- After `studiofs init` or a mount successfully verifies or claims the marker, it
+  atomically writes a local `<volume>.marker-verified.json` record
+  (`{"uuid","endpoint","bucket","principal_fingerprint"}`, where
+  `principal_fingerprint` is a SHA-256 hash of the storage access key, never raw
+  credentials) in the volume's local metadata directory. On a later mount,
   if the startup marker probe times out or fails with an S3 error (such as
   offline storage or a 403 from stale pre-rotation credentials), read-only
   mounts and writable mounts whose local record matches the current
-  `uuid`+`endpoint`+`bucket` warn and continue local-first; writable mounts
-  without a matching local record refuse until S3 is reachable.
+  `uuid`+`endpoint`+`bucket`+`principal_fingerprint` warn and continue
+  local-first; writable mounts without a matching local record refuse until S3
+  is reachable.
 - Full `studiofs destroy` deletes the volume's payload prefix first
   (`<volume>/objects/` for PostgreSQL, `<volume>/<uuid>/` for Redis) and
   removes `<volume>/.studiofs-volume` last.

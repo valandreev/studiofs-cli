@@ -111,6 +111,27 @@ impl DataError {
 /// Filename of the per-name volume ownership marker (`<name>/.studiofs-volume`).
 pub const VOLUME_MARKER_FILENAME: &str = ".studiofs-volume";
 
+const MAX_VOLUME_MARKER_BYTES: u64 = 4096;
+const MAX_VOLUME_MARKER_UUID_BYTES: usize = 128;
+const MAX_VOLUME_MARKER_NAME_BYTES: usize = 255;
+
+fn is_valid_volume_marker_uuid(uuid: &str) -> bool {
+    !uuid.is_empty()
+        && uuid.len() <= MAX_VOLUME_MARKER_UUID_BYTES
+        && uuid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_valid_volume_marker_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_VOLUME_MARKER_NAME_BYTES
+        && !matches!(name, "." | "..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+}
+
 /// Metadata backend kind recorded in a bucket volume ownership marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1657,16 +1678,58 @@ impl DataStore {
     /// Read `<name>/.studiofs-volume`, returning `Ok(None)` when absent.
     pub async fn read_volume_marker(&self) -> DataResult<Option<VolumeMarker>> {
         let key = self.volume_marker_key()?;
-        let bytes = match self.op.read(&key).await {
+        let bytes = match self
+            .op
+            .read_with(&key)
+            .range(0..=MAX_VOLUME_MARKER_BYTES)
+            .await
+        {
             Ok(buf) => buf.to_bytes(),
             Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == opendal::ErrorKind::RangeNotSatisfied => {
+                // Backends such as OpenDAL's in-memory service (and S3 for 0-byte objects)
+                // return RangeNotSatisfied when the bounded range exceeds content_length.
+                let len = match self.op.stat(&key).await {
+                    Ok(meta) => meta.content_length(),
+                    Err(stat_err) if stat_err.kind() == opendal::ErrorKind::NotFound => {
+                        return Ok(None);
+                    }
+                    Err(stat_err) => return Err(DataError::from(stat_err)),
+                };
+                if len > MAX_VOLUME_MARKER_BYTES {
+                    return Err(DataError::InvalidVolumeMarker(format!(
+                        "{key}: exceeds maximum size of {MAX_VOLUME_MARKER_BYTES} bytes"
+                    )));
+                }
+                if len == 0 {
+                    bytes::Bytes::new()
+                } else {
+                    match self.op.read_with(&key).range(0..len).await {
+                        Ok(buf) => buf.to_bytes(),
+                        Err(read_err) if read_err.kind() == opendal::ErrorKind::NotFound => {
+                            return Ok(None);
+                        }
+                        Err(read_err) => return Err(DataError::from(read_err)),
+                    }
+                }
+            }
             Err(err) => return Err(DataError::from(err)),
         };
+        if bytes.len() > MAX_VOLUME_MARKER_BYTES as usize {
+            return Err(DataError::InvalidVolumeMarker(format!(
+                "{key}: exceeds maximum size of {MAX_VOLUME_MARKER_BYTES} bytes"
+            )));
+        }
         let marker: VolumeMarker = serde_json::from_slice(&bytes)
             .map_err(|err| DataError::InvalidVolumeMarker(format!("{key}: {err}")))?;
-        if marker.uuid.trim().is_empty() || marker.name.trim().is_empty() {
+        if !is_valid_volume_marker_uuid(&marker.uuid) {
             return Err(DataError::InvalidVolumeMarker(format!(
-                "{key}: missing uuid or name"
+                "{key}: invalid volume uuid"
+            )));
+        }
+        if !is_valid_volume_marker_name(&marker.name) {
+            return Err(DataError::InvalidVolumeMarker(format!(
+                "{key}: invalid volume name"
             )));
         }
         Ok(Some(marker))
@@ -1683,9 +1746,14 @@ impl DataStore {
         backend: VolumeMarkerBackend,
     ) -> DataResult<VolumeMarkerClaim> {
         let key = self.volume_marker_key()?;
-        if self.config.volume_uuid.trim().is_empty() {
+        if !is_valid_volume_marker_uuid(&self.config.volume_uuid) {
             return Err(DataError::InvalidVolumeMarker(
-                "cannot claim volume marker with empty uuid".to_owned(),
+                "cannot claim volume marker with invalid uuid".to_owned(),
+            ));
+        }
+        if !is_valid_volume_marker_name(&self.volume_name) {
+            return Err(DataError::InvalidVolumeMarker(
+                "cannot claim volume marker with invalid volume name".to_owned(),
             ));
         }
         let marker = VolumeMarker {
@@ -3931,6 +3999,79 @@ mod tests {
         let err = pg_store.read_volume_marker().await.unwrap_err();
         assert!(matches!(err, DataError::InvalidVolumeMarker(_)));
         assert!(!err.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn volume_marker_rejects_oversized_objects() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let pg_cfg = encrypted_test_config();
+        let pg_store = DataStore::with_operator_for_test(&pg_cfg, raw.clone()).unwrap();
+
+        let oversized = vec![b' '; (MAX_VOLUME_MARKER_BYTES as usize) + 1];
+        raw.write("unit-volume/.studiofs-volume", oversized)
+            .await
+            .unwrap();
+        let err = pg_store.read_volume_marker().await.unwrap_err();
+        assert!(
+            matches!(err, DataError::InvalidVolumeMarker(_)),
+            "expected InvalidVolumeMarker, got {err:?}"
+        );
+        assert!(err.to_string().contains("exceeds maximum size"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn volume_marker_rejects_control_characters_without_leaking_them() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let pg_cfg = encrypted_test_config();
+        let pg_store = DataStore::with_operator_for_test(&pg_cfg, raw.clone()).unwrap();
+
+        let bad_payloads = [
+            serde_json::json!({
+                "uuid": "uuid-\x1b[31mred\r\n",
+                "name": "unit-volume",
+                "backend": "postgres",
+            }),
+            serde_json::json!({
+                "uuid": "uuid-valid",
+                "name": "unit-\x1b[2J\r\nvolume",
+                "backend": "postgres",
+            }),
+            serde_json::json!({
+                "uuid": "uuid-valid",
+                "name": "../escape",
+                "backend": "postgres",
+            }),
+        ];
+
+        for payload in bad_payloads {
+            raw.write(
+                "unit-volume/.studiofs-volume",
+                serde_json::to_vec(&payload).unwrap(),
+            )
+            .await
+            .unwrap();
+            let err = pg_store.read_volume_marker().await.unwrap_err();
+            assert!(
+                matches!(err, DataError::InvalidVolumeMarker(_)),
+                "expected InvalidVolumeMarker, got {err:?}"
+            );
+            let rendered = err.to_string();
+            assert!(
+                !rendered.chars().any(char::is_control),
+                "error string must not contain control chars: {rendered:?}"
+            );
+        }
+
+        // claim_volume_marker also rejects control characters in volume_uuid.
+        let mut bad_cfg = pg_cfg.clone();
+        bad_cfg.volume_uuid = "uuid-\x1b[31m".into();
+        let bad_store = DataStore::with_operator_for_test(&bad_cfg, raw.clone()).unwrap();
+        let err = bad_store
+            .claim_volume_marker(VolumeMarkerBackend::Postgres)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DataError::InvalidVolumeMarker(_)));
+        assert!(!err.to_string().chars().any(char::is_control));
     }
 
     #[tokio::test]

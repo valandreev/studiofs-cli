@@ -2413,11 +2413,20 @@ where
 
 const MOUNT_MARKER_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn storage_principal_fingerprint(access_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"studiofs-storage-principal-v1:");
+    hasher.update(access_key.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct MarkerVerifiedRecord {
     uuid: String,
     endpoint: String,
     bucket: String,
+    principal_fingerprint: String,
 }
 
 impl MarkerVerifiedRecord {
@@ -2426,6 +2435,7 @@ impl MarkerVerifiedRecord {
             uuid: format_info.uuid.clone(),
             endpoint: format_info.endpoint.clone(),
             bucket: format_info.bucket.clone(),
+            principal_fingerprint: storage_principal_fingerprint(&format_info.access_key),
         }
     }
 }
@@ -2440,7 +2450,7 @@ fn read_marker_verified_record(meta_dir: &Path, volume_name: &str) -> Option<Mar
     serde_json::from_slice(&bytes).ok()
 }
 
-fn write_marker_verified_record(meta_dir: &Path, format_info: &FormatInfo) {
+pub(in crate::cli) fn write_marker_verified_record(meta_dir: &Path, format_info: &FormatInfo) {
     let path = marker_verified_record_path(meta_dir, &format_info.name);
     let record = MarkerVerifiedRecord::for_format(format_info);
     if let Err(error) = utils::write_json_file_atomically(&path, &record) {
@@ -3072,6 +3082,7 @@ mod tests {
             .set_format_info(&format_info)
             .expect("set format info");
         engine.init_root(0, 0).expect("init root");
+        write_marker_verified_record(&meta_dir, &format_info);
         (meta_dir, engine, format_info)
     }
 
@@ -4861,8 +4872,8 @@ mod tests {
                 studiofs_meta::FormatInfoDataStore {
                     endpoint: "https://storage.example".into(),
                     bucket: "bucket-demo".into(),
-                    access_key: "ak".into(),
-                    secret_key: "sk".into(),
+                    access_key: "ak-principal-token-123".into(),
+                    secret_key: "sk-secret-token-456".into(),
                     region: "us-east-1".into(),
                 },
                 4,
@@ -4912,6 +4923,9 @@ mod tests {
                 .expect("local verification record must exist");
         assert!(!raw_record.contains("access_key"), "{raw_record}");
         assert!(!raw_record.contains("secret_key"), "{raw_record}");
+        assert!(!raw_record.contains(&vol_a.access_key), "{raw_record}");
+        assert!(!raw_record.contains(&vol_a.secret_key), "{raw_record}");
+        assert!(raw_record.contains("principal_fingerprint"), "{raw_record}");
 
         // Both writable and read-only mounts accept their own marker.
         verify_mount_volume_marker(&store_a, &vol_a, false, meta_dir.path())
@@ -5028,8 +5042,12 @@ mod tests {
             ));
         }
 
-        // Record equality checks all three fields (uuid, endpoint, bucket).
+        // Record equality checks all four fields (uuid, endpoint, bucket, principal_fingerprint).
         let base = MarkerVerifiedRecord::for_format(&format);
+        let mut same_principal = format.clone();
+        same_principal.secret_key = "sk-rotated-only".into();
+        assert_eq!(base, MarkerVerifiedRecord::for_format(&same_principal));
+
         let mut diff_uuid = format.clone();
         diff_uuid.uuid = "uuid-2".into();
         assert_ne!(base, MarkerVerifiedRecord::for_format(&diff_uuid));
@@ -5041,5 +5059,9 @@ mod tests {
         let mut diff_bucket = format.clone();
         diff_bucket.bucket = "bucket-b".into();
         assert_ne!(base, MarkerVerifiedRecord::for_format(&diff_bucket));
+
+        let mut diff_access_key = format.clone();
+        diff_access_key.access_key = "ak-other-tenant".into();
+        assert_ne!(base, MarkerVerifiedRecord::for_format(&diff_access_key));
     }
 }

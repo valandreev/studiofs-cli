@@ -595,7 +595,7 @@ impl std::fmt::Debug for SharedS3SettingsPatch {
 }
 
 /// Request to atomically update mutable shared S3 settings (and optionally trash days) for `umeta`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SharedS3SettingsUpdateRequest {
     /// Target volume identifier.
     pub volume_id: i64,
@@ -612,4 +612,82 @@ pub struct SharedS3SettingsUpdateRequest {
     pub client_timestamp_ms: i64,
     /// Server-enforced publication fence.
     pub fence: PublicationFence,
+}
+
+impl std::fmt::Debug for SharedS3SettingsUpdateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_target = self
+            .expected_s3_target
+            .as_ref()
+            .map(|(endpoint, bucket)| (crate::schema::redact_endpoint_for_debug(endpoint), bucket));
+        f.debug_struct("SharedS3SettingsUpdateRequest")
+            .field("volume_id", &self.volume_id)
+            .field("expected_uuid", &self.expected_uuid)
+            .field("patch", &self.patch)
+            .field("expected_s3_target", &redacted_target)
+            .field("client_id", &self.client_id)
+            .field("client_timestamp_ms", &self.client_timestamp_ms)
+            .field("fence", &self.fence)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_s3_settings_update_request_debug_redacts_expected_s3_target_endpoint() {
+        let request = SharedS3SettingsUpdateRequest {
+            volume_id: 7,
+            expected_uuid: "uuid-1".into(),
+            patch: SharedS3SettingsPatch {
+                endpoint: Some(
+                    "https://patch-user:patch-pass@s3.example.test/p?token=patch-tok#patch-frag"
+                        .into(),
+                ),
+                bucket: Some("new-bucket".into()),
+                access_key: Some("ak-secret".into()),
+                secret_key: Some("sk-secret".into()),
+                region: None,
+                trash_days: None,
+            },
+            expected_s3_target: Some((
+                "https://target-user:target-pass@s3.example.test/p?token=target-tok#target-frag"
+                    .into(),
+                "new-bucket".into(),
+            )),
+            client_id: "cli-umeta".into(),
+            client_timestamp_ms: 1_700_000_000_000,
+            fence: PublicationFence {
+                expected_format_version: 3,
+                write_requirement: 1,
+                policy_epoch: 1,
+                session_id: Uuid::nil(),
+                session_owner: "cli-umeta".into(),
+                session_fencing_token: 1,
+            },
+        };
+
+        let rendered = format!("{request:?}");
+        for secret in [
+            "patch-user",
+            "patch-pass",
+            "patch-tok",
+            "patch-frag",
+            "target-user",
+            "target-pass",
+            "target-tok",
+            "target-frag",
+            "ak-secret",
+            "sk-secret",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "Debug output leaked {secret:?}: {rendered}"
+            );
+        }
+        assert!(rendered.contains("s3.example.test"), "{rendered}");
+        assert!(rendered.contains("new-bucket"), "{rendered}");
+    }
 }

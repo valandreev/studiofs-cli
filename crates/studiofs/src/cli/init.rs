@@ -380,7 +380,7 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
     ))?;
 
     // ── 4. Create metadata directory and initialize local DB ─────────────────
-    let mut metadata_seeded = false;
+    let mut cleanup_stage = InitMarkerCleanupStage::BeforeRemoteMetadata;
     let init_result = (|| -> anyhow::Result<FormatInfo> {
         std::fs::create_dir_all(&meta_dir)?;
 
@@ -402,10 +402,19 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
             .map_err(super::utils::shared_admin_error)?;
         let outcome = rt.block_on(async {
             let provisioning = validate_volume_crypto_provisioning(actual_block_size, &encryption)?;
-            let postgres_volume_id = admin
+            cleanup_stage = InitMarkerCleanupStage::RemoteMetadataAttempted;
+            let postgres_volume_id = match admin
                 .create_volume(&name, &volume_uuid, encryption.enabled, &provisioning)
                 .await
-                .map_err(super::utils::shared_admin_error)?;
+            {
+                Ok(id) => id,
+                Err(err) => {
+                    if is_confirmed_create_volume_precommit_rejection(&err) {
+                        cleanup_stage = InitMarkerCleanupStage::CreateVolumeRejectedPreCommit;
+                    }
+                    return Err(super::utils::shared_admin_error(err));
+                }
+            };
 
             // ── 6. Persist format info ────────────────────────────────────────
             let format_info = FormatInfo {
@@ -439,7 +448,6 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
                 )
                 .await
                 .map_err(super::utils::shared_admin_error)?;
-            metadata_seeded = true;
 
             let settings = async {
                 let now_ms = i64::try_from(
@@ -481,18 +489,25 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
     let format_info = match init_result {
         Ok(info) => info,
         Err(err) => {
-            if !metadata_seeded
-                && let Err(cleanup_err) = rt.block_on(marker_store.delete_volume_marker())
-            {
+            if should_delete_claimed_marker_on_init_failure(cleanup_stage) {
+                if let Err(cleanup_err) = rt.block_on(marker_store.delete_volume_marker()) {
+                    warn!(
+                        volume = %name,
+                        error = %cleanup_err,
+                        "failed to remove newly claimed bucket ownership marker after init failure"
+                    );
+                }
+            } else {
                 warn!(
                     volume = %name,
-                    error = %cleanup_err,
-                    "failed to remove newly claimed bucket ownership marker after init failure"
+                    uuid = %volume_uuid,
+                    "leaving newly claimed bucket ownership marker in place after init failure because remote metadata creation may have committed"
                 );
             }
             return Err(err);
         }
     };
+    super::mount::write_marker_verified_record(&meta_dir, &format_info);
     let db_path = meta_dir.join(format!("{name}.db"));
     if trash_days > 0 {
         println!("✓ Trash keeps native Move to Trash entries for {trash_days} day(s).");
@@ -547,6 +562,37 @@ fn write_success_summary(
         output,
         "Run `studiofs mount {} <mount-point>` to mount.",
         name
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitMarkerCleanupStage {
+    /// Failed locally or during preflight before any remote metadata write was attempted.
+    BeforeRemoteMetadata,
+    /// `admin.create_volume` failed with a definitive pre-commit rejection (e.g. already exists).
+    CreateVolumeRejectedPreCommit,
+    /// Remote metadata creation or seeding was attempted and may have committed.
+    RemoteMetadataAttempted,
+}
+
+fn is_confirmed_create_volume_precommit_rejection(err: &studiofs_meta::MetaError) -> bool {
+    match err {
+        studiofs_meta::MetaError::EntryExists { .. } => true,
+        studiofs_meta::MetaError::Storage(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("already exists")
+                || lower.contains("duplicate key")
+                || lower.contains("unique constraint")
+        }
+        _ => false,
+    }
+}
+
+fn should_delete_claimed_marker_on_init_failure(stage: InitMarkerCleanupStage) -> bool {
+    matches!(
+        stage,
+        InitMarkerCleanupStage::BeforeRemoteMetadata
+            | InitMarkerCleanupStage::CreateVolumeRejectedPreCommit
     )
 }
 
@@ -1032,5 +1078,39 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("redis-uuid-2"), "{msg}");
         assert!(msg.contains("redis"), "{msg}");
+    }
+
+    #[test]
+    fn init_marker_cleanup_only_deletes_when_non_commit_is_confirmed() {
+        assert!(should_delete_claimed_marker_on_init_failure(
+            InitMarkerCleanupStage::BeforeRemoteMetadata
+        ));
+        assert!(should_delete_claimed_marker_on_init_failure(
+            InitMarkerCleanupStage::CreateVolumeRejectedPreCommit
+        ));
+        assert!(!should_delete_claimed_marker_on_init_failure(
+            InitMarkerCleanupStage::RemoteMetadataAttempted
+        ));
+
+        assert!(is_confirmed_create_volume_precommit_rejection(
+            &studiofs_meta::MetaError::EntryExists {
+                parent: 1,
+                name: "proj".into(),
+            }
+        ));
+        assert!(is_confirmed_create_volume_precommit_rejection(
+            &studiofs_meta::MetaError::Storage(
+                "duplicate key value violates unique constraint \"volumes_name_key\"".into()
+            )
+        ));
+        assert!(is_confirmed_create_volume_precommit_rejection(
+            &studiofs_meta::MetaError::Storage("volume 'proj' already exists".into())
+        ));
+        assert!(!is_confirmed_create_volume_precommit_rejection(
+            &studiofs_meta::MetaError::Storage("connection reset by peer".into())
+        ));
+        assert!(!is_confirmed_create_volume_precommit_rejection(
+            &studiofs_meta::MetaError::Storage("WAIT timeout after commit".into())
+        ));
     }
 }
