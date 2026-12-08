@@ -200,7 +200,7 @@ To prevent accidental data corruption or inconsistent states when a volume is de
   local root independently of remote replay. UUID verification remains a
   separate safety/authority check; a mismatch blocks remote use and
   write-capable operation without turning replay into an unbounded mount wait.
-- **Destroy**: Before performing a remote destruction of S3 data and PostgreSQL tables, the UUID is verified. If a mismatch is detected, the command will fail and suggest using `--local` to only clean up the stale local metadata.
+- **Destroy**: Before performing a remote destruction of S3 data and shared metadata, the UUID is verified. PostgreSQL volumes check it through the metadata engine before confirmation. Redis volumes check it when they read the shared format shown for confirmation, and again in the destroy fence before any deletion. If a mismatch is detected, the command deletes nothing and suggests using `--local` to only clean up the stale local metadata.
 
 ### Offline Behavior
 
@@ -547,7 +547,8 @@ Persisted in `FormatInfo`:
 - `access_key`
 - `secret_key`
 - `region`
-- `data_prefix`
+- `data_prefix` (`<name>/objects/` for PostgreSQL volumes; `<name>/<uuid>/objects/`
+  for Redis-backed volumes, whose full destroy deletes only `<name>/<uuid>/`)
 - `block_size`
 - `metadata.postgres.url`
   - PostgreSQL server DSN; StudioFS normalizes it to database `studiofs`

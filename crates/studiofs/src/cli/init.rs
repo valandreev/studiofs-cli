@@ -111,8 +111,9 @@ Initialize a new filesystem volume by validating S3 object storage, creating \
 shared metadata state, and bootstrapping the local metadata cache \
 for the current client.
 
-Path layout is fixed by disk name:
-  • Data objects: <disk-name>/objects/...
+Path layout is fixed by disk name (and UUID for a Redis-backed volume):
+  • Data objects: <disk-name>/objects/... (PostgreSQL)
+  • Data objects: <disk-name>/<volume-uuid>/objects/... (Redis)
 
 `--meta` is required. A `postgres://` or `postgresql://` URL points at the \
 PostgreSQL server; StudioFS always stores metadata in database `studiofs`, and \
@@ -367,7 +368,7 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
     let actual_block_size = DEFAULT_BLOCK_SIZE;
     let volume_uuid = Uuid::new_v4().to_string();
 
-    let data_prefix = format!("{name}/objects/");
+    let data_prefix = volume_data_prefix(&name, &volume_uuid, &postgres_dsn);
     let encryption = EncryptionConfig::try_generate()?;
     // Same ordered shared path as `studiofs compression` / `studiofs trash-days`;
     // new volumes default to `zstd:3` compression, and peers replay this event.
@@ -507,10 +508,40 @@ fn write_success_summary(
     )
 }
 
+/// The S3 data prefix recorded for a new volume. A Redis-backed volume's prefix
+/// is scoped by its UUID, so its full destroy deletes only its own objects even
+/// after the name is reused (SFS-1169).
+fn volume_data_prefix(name: &str, uuid: &str, meta_url: &str) -> String {
+    if studiofs_meta::schema::is_redis_meta_url(meta_url) {
+        format!("{name}/{uuid}/objects/")
+    } else {
+        format!("{name}/objects/")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
+
+    #[test]
+    fn init_scopes_only_a_redis_volume_data_prefix_by_uuid() {
+        let uuid = "1a4c0fe2-8550-4892-952c-5ec26c0e0d8d";
+        assert_eq!(
+            volume_data_prefix("vol", uuid, "redis://127.0.0.1:6379/0"),
+            format!("vol/{uuid}/objects/")
+        );
+        assert_eq!(
+            volume_data_prefix("vol", uuid, "rediss://cache.example:6380/0"),
+            format!("vol/{uuid}/objects/")
+        );
+        for pg in [
+            "postgres://db.example/studiofs",
+            "host=db.example dbname=studiofs",
+        ] {
+            assert_eq!(volume_data_prefix("vol", uuid, pg), "vol/objects/");
+        }
+    }
 
     #[test]
     fn init_success_summary_omits_postgres_credentials() {

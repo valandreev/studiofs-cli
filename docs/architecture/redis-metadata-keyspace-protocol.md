@@ -218,6 +218,22 @@ and the stage age (`settings.updated_at_ms`) in the same call that sets
 the reservation age (`vol:init_owner` `at:<id>`) gates `recover_volume_init`,
 which fences any staging before it releases the reservation.
 
+*SFS-1169 full destroy:* a Redis volume's S3 data prefix is UUID-scoped
+(`<name>/<uuid>/objects/`, recorded by `studiofs init`), and `studiofs destroy`
+deletes only the root `<name>/<uuid>/`, refusing before any write when the
+stored prefix is not UUID-scoped. The destroy-mode `sfs_begin_destroy` (4 keys,
+adding `format_info`) refuses unless `format_info` equals the bytes the
+operator confirmed, and records the fencing mode as `meta.destroying_by`
+(`destroy` or `reclaim`; a destroy adopts a reclaim fence). Reclaim mode
+replies `seeded` for a `destroying` volume whose `destroying_by` is not
+`reclaim`, so it never acts on a full destroy's fence. Payload ownership is
+decided on registry entries read after the fence. There is no destroy claim or
+lease: concurrent destroys of one volume delete only that volume's own objects,
+and a late S3 delete request cannot reach a replacement volume, whose UUID and
+therefore prefix differ; `sfs_release_volume_identity` keeps its atomic owner,
+name and UUID checks. Step 5's `UNLINK` of `meta` + `format_info` runs only after
+the identity checks and the abort of any staged init token.
+
 ---
 
 ## 3. Complete Keyspace Registry and Encodings (0.2.3–0.2.6 Baseline)

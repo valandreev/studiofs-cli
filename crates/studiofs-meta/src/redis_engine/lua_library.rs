@@ -1027,7 +1027,8 @@ pub fn reserve_volume_identity_cmd(
 }
 
 /// Builds `FCALL sfs_release_volume_identity` (4 `{global}` keys); the script
-/// refuses with zero writes unless `owner` still owns the reservation.
+/// refuses with zero writes unless `owner` still owns the reservation and a live
+/// destroy claim, if any, is `claim` (`""` for an init rollback or reclaim).
 #[must_use]
 pub fn release_volume_identity_cmd(
     keys: [&str; 4],
@@ -1082,10 +1083,14 @@ pub fn abort_volume_init_cmd(keys: [&str; 3], request: &LuaAbortVolumeInit) -> C
 }
 
 /// What `sfs_begin_destroy` fences.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DestroyFence {
-    /// Any active volume without a live session lease (`studiofs destroy`).
-    Destroy,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DestroyFence<'a> {
+    /// Any active volume without a live session lease (`studiofs destroy`),
+    /// only while its stored `format_info` is exactly `expected_format`.
+    Destroy {
+        /// The stored `format_info` bytes the operator confirmed.
+        expected_format: &'a [u8],
+    },
     /// Only an init that stopped before its head-0 checkpoint and whose stage is
     /// at least `min_age_ms` old by server time.
     Reclaim {
@@ -1103,25 +1108,40 @@ pub enum BeginDestroyReply {
     Seeded,
 }
 
-/// Builds `FCALL sfs_begin_destroy` (3 keys: `meta`, `sess:exp`, `settings`).
+// `format_info` carries S3 credentials, so the fence is never printed.
+impl std::fmt::Debug for DestroyFence<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Destroy { .. } => formatter.write_str("Destroy { .. }"),
+            Self::Reclaim { min_age_ms } => formatter
+                .debug_struct("Reclaim")
+                .field("min_age_ms", min_age_ms)
+                .finish(),
+        }
+    }
+}
+
+/// Builds `FCALL sfs_begin_destroy` (4 keys: `meta`, `sess:exp`, `settings`,
+/// `format_info`).
 #[must_use]
 pub fn begin_destroy_cmd(
-    keys: [&str; 3],
+    keys: [&str; 4],
     volume_id: i64,
     name: &str,
     uuid: &str,
-    fence: DestroyFence,
+    fence: DestroyFence<'_>,
 ) -> Cmd {
-    let (mode, min_age_ms) = match fence {
-        DestroyFence::Destroy => ("destroy", 0),
-        DestroyFence::Reclaim { min_age_ms } => ("reclaim", min_age_ms),
+    let (mode, min_age_ms, expected_format): (_, _, &[u8]) = match fence {
+        DestroyFence::Destroy { expected_format } => ("destroy", 0, expected_format),
+        DestroyFence::Reclaim { min_age_ms } => ("reclaim", min_age_ms, b""),
     };
     let mut args = ArgList::default();
     args.number(volume_id)
         .text(name)
         .text(uuid)
         .text(mode)
-        .number(min_age_ms);
+        .number(min_age_ms)
+        .bytes(expected_format);
     fcall(FN_BEGIN_DESTROY, &keys, args)
 }
 
@@ -1392,6 +1412,12 @@ fn mapped_refusal(
             operation,
             detail: RedactedBackendMessage::new(
                 "volume initialization token was aborted or superseded",
+            ),
+        },
+        "STORAGE_BINDING_CHANGED" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(
+                "the volume's stored S3 binding changed after it was shown; nothing was deleted, rerun destroy",
             ),
         },
         "LAYOUT_LOCK_LOST" => SharedMetadataError::LeaseLost {
@@ -2682,6 +2708,90 @@ mod tests {
         decode_validate_reply(array(vec![bulk("ok")])).unwrap();
         decode_reserve_volume_identity_reply(array(vec![bulk("ok")])).unwrap();
         decode_release_volume_identity_reply(array(vec![bulk("ok")])).unwrap();
+    }
+
+    #[test]
+    fn destroy_fence_and_release_commands_carry_no_claim() {
+        let release = args_of(&release_volume_identity_cmd(
+            ["n", "u", "v", "o"],
+            7,
+            "vol",
+            "uuid",
+            "owner",
+        ));
+        assert_eq!(&release[7..], ["7", "vol", "uuid", "owner"]);
+        let destroy = DestroyFence::Destroy {
+            expected_format: b"stored-format-secret",
+        };
+        let fence = args_of(&begin_destroy_cmd(
+            ["m", "s", "st", "f"],
+            7,
+            "vol",
+            "uuid",
+            destroy,
+        ));
+        assert_eq!(fence[2], "4");
+        assert_eq!(&fence[10..], ["destroy", "0", "stored-format-secret"]);
+        assert!(!format!("{destroy:?}").contains("secret"));
+        let reclaim = args_of(&begin_destroy_cmd(
+            ["m", "s", "st", "f"],
+            7,
+            "vol",
+            "uuid",
+            DestroyFence::Reclaim { min_age_ms: 5 },
+        ));
+        assert_eq!(&reclaim[10..], ["reclaim", "5", ""]);
+    }
+
+    #[test]
+    fn destroy_fence_refusals_are_typed() {
+        let refusal = |code: &str| array(vec![bulk("err"), bulk(code)]);
+        let changed = decode_begin_destroy_reply(refusal("STORAGE_BINDING_CHANGED")).unwrap_err();
+        assert!(
+            changed.to_string().contains("S3 binding changed"),
+            "{changed}"
+        );
+    }
+
+    #[test]
+    fn reclaim_fence_never_adopts_a_full_destroy_fence() {
+        // The fence records its mode; reclaim acts only on its own fence, so a
+        // volume a full destroy fenced (or one with no recorded mode) is `seeded`.
+        let source = STUDIOFS_META_V1_SOURCE;
+        let body = &source[source
+            .find("local function begin_destroy_validate")
+            .unwrap()..];
+        let body = &body[..body
+            .find(
+                "
+end
+",
+            )
+            .unwrap()];
+        assert!(
+            body.contains("(state == 'destroying' and by ~= 'reclaim')"),
+            "{body}"
+        );
+        assert!(body.contains("'state', 'destroying', 'destroying_by', mode"));
+        assert!(!source.contains("sfs_destroy_claim") && !source.contains("sfs_finish_destroy"));
+    }
+
+    #[test]
+    fn s3_settings_update_requires_an_active_volume() {
+        // `umeta` on a destroy-fenced volume must refuse: `meta_view` throws
+        // VOLUME_NOT_ACTIVE for `state = destroying`.
+        let source = STUDIOFS_META_V1_SOURCE;
+        let body = &source[source.find("local function update_s3_validate").unwrap()..];
+        let body = &body[..body
+            .find(
+                "
+end
+",
+            )
+            .unwrap()];
+        assert!(body.contains("local mv = meta_view(K.meta)"), "{body}");
+        let meta_view = &source[source.find("local function meta_view").unwrap()..];
+        assert!(meta_view.contains("if state ~= 'active' then"));
     }
 
     #[test]

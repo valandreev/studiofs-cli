@@ -405,6 +405,70 @@ pub async fn check_init_name(
     Ok(InitNameCheck { reclaimed, exists })
 }
 
+/// The shared format a full destroy showed the operator, read before the
+/// confirmation prompt. The destroy fence refuses unless the stored format is
+/// still exactly these bytes, so the payload is deleted under this binding.
+///
+/// `Debug` shows only the redacted format: the bytes carry S3 credentials.
+#[derive(Clone)]
+pub struct DestroyTarget {
+    format: FormatInfo,
+    stored: Vec<u8>,
+}
+
+impl DestroyTarget {
+    /// Decodes the stored `format_info` bytes, so the binding shown and deleted
+    /// under can never differ from the bytes the fence compares.
+    ///
+    /// # Errors
+    ///
+    /// `MetaError::Storage` when the bytes are not a valid format. The message
+    /// never echoes them: they carry S3 credentials.
+    pub fn from_stored(stored: Vec<u8>) -> MetaResult<Self> {
+        let format = serde_json::from_slice(&stored)
+            .map_err(|_| MetaError::Storage("stored volume format is not valid JSON".to_owned()))?;
+        Ok(Self { format, stored })
+    }
+
+    /// The stored shared format: the S3 binding the payload is deleted under.
+    #[must_use]
+    pub fn format(&self) -> &FormatInfo {
+        &self.format
+    }
+
+    /// The exact stored bytes the fence compares.
+    #[must_use]
+    pub fn stored_bytes(&self) -> &[u8] {
+        &self.stored
+    }
+}
+
+impl std::fmt::Debug for DestroyTarget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DestroyTarget")
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What `begin_volume_destroy` found once the volume was fenced.
+#[derive(Debug)]
+pub enum VolumeDestroyStart {
+    /// Fenced and still registered after the fence: delete the volume's
+    /// UUID-scoped payload root under the [`DestroyTarget`] format the fence
+    /// accepted.
+    OwnsPayload,
+    /// Fenced, but the registry no longer names the volume: an earlier destroy
+    /// released it after deleting the payload. Skip the payload and finish with
+    /// `delete_volume`.
+    PayloadNotOwned,
+    /// Nothing remote is left: an earlier destroy finished, or this call rolled
+    /// back a staged init that never activated and removed its keys. Skip the
+    /// payload and `delete_volume`; only local cleanup is left.
+    RemoteGone,
+}
+
 /// A short-lived shared metadata session for one CLI admin step.
 ///
 /// Every method is bounded by the caller's deadline; [`Self::close`] stops the
@@ -462,6 +526,32 @@ pub trait SharedMetadataAdminBackend: Send {
         &'a mut self,
         name: &'a str,
     ) -> AdminFuture<'a, Result<BootstrapCheckpointDescriptor, SharedAdminError>>;
+
+    /// Reads, without writing, the stored shared format of `volume_id` for the
+    /// destroy confirmation: `MetaError::UuidMismatch` when it is not the volume
+    /// `uuid`, `Ok(None)` when a destroy of `uuid` already finished remotely.
+    ///
+    /// Only Redis implements it; the PostgreSQL backend refuses.
+    fn read_volume_destroy_target<'a>(
+        &'a mut self,
+        volume_id: i64,
+        uuid: &'a str,
+    ) -> AdminFuture<'a, MetaResult<Option<DestroyTarget>>>;
+
+    /// Prepares a full destroy before any payload object is deleted: verifies
+    /// that `volume_id` still stores exactly the `target` format (a changed S3
+    /// binding refuses) and fences it so no new writer acquires authority.
+    /// Refuses while a client session is live. Repeatable, so a retry resumes an
+    /// interrupted destroy.
+    ///
+    /// Only Redis implements it. PostgreSQL destroy verifies the identity through
+    /// the mounted engine and deletes its rows in one statement, so its backend
+    /// refuses this call instead of answering for a fence it does not run.
+    fn begin_volume_destroy<'a>(
+        &'a mut self,
+        volume_id: i64,
+        target: &'a DestroyTarget,
+    ) -> AdminFuture<'a, MetaResult<VolumeDestroyStart>>;
 
     /// Deletes every shared row of a volume. Returns the number of volume rows removed.
     fn delete_volume(&mut self, volume_id: i64) -> AdminFuture<'_, MetaResult<u64>>;

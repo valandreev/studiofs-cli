@@ -23,7 +23,9 @@ use studiofs_meta::redis_engine::lua_library::{
     stage_volume_init_cmd,
 };
 use studiofs_meta::redis_engine::metadata_admin::RedisMetadataAdminBackend;
-use studiofs_meta::shared_metadata::admin::{SharedMetadataAdminBackend, check_init_name};
+use studiofs_meta::shared_metadata::admin::{
+    DestroyTarget, SharedMetadataAdminBackend, VolumeDestroyStart, check_init_name,
+};
 use studiofs_meta::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
 use studiofs_meta::trash::CompressionPolicy;
 use studiofs_meta::{
@@ -138,9 +140,86 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
         !admin.reclaim_abandoned_init(&name).await?,
         "reclaim touched a fully seeded volume",
     )?;
+    // Full destroy (SFS-1169): a stale local UUID refuses before the fence; the
+    // fence repeats, so a retried destroy resumes on the fenced volume.
     check(
-        admin.delete_volume(volume_id).await? == 1,
+        matches!(
+            admin
+                .read_volume_destroy_target(volume_id, "stale-local-uuid")
+                .await,
+            Err(studiofs_meta::engine::MetaError::UuidMismatch { .. })
+        ),
+        "destroy read accepted a stale local UUID",
+    )?;
+    let target = admin
+        .read_volume_destroy_target(volume_id, &volume_uuid)
+        .await?
+        .ok_or("destroy target missing")?;
+    // A binding changed after it was shown (`umeta`) refuses with nothing written.
+    let mut moved = target.format().clone();
+    moved.bucket = "moved-bucket".to_owned();
+    let moved = DestroyTarget::from_stored(serde_json::to_vec(&moved)?)?;
+    check(
+        admin
+            .begin_volume_destroy(volume_id, &moved)
+            .await
+            .is_err_and(|error| error.to_string().contains("S3 binding changed")),
+        "destroy fence accepted a changed storage binding",
+    )?;
+    check(
+        matches!(
+            admin.begin_volume_destroy(volume_id, &target).await?,
+            VolumeDestroyStart::OwnsPayload
+        ),
+        "fenced volume does not own its payload prefix",
+    )?;
+    check(
+        matches!(
+            admin.begin_volume_destroy(volume_id, &target).await?,
+            VolumeDestroyStart::OwnsPayload
+        ),
+        "repeated destroy fence did not resume the fenced volume",
+    )?;
+    // A concurrent second destroy of the same volume needs no claim: its
+    // fence is idempotent, it owns only this volume's UUID-scoped payload, and
+    // whichever finishes first releases the identity; the other then finishes
+    // its unlink without releasing anything.
+    let mut rival = RedisMetadataAdminBackend::connect(url, prefix)
+        .await
+        .map_err(|_| "cannot connect the rival admin backend")?;
+    check(
+        matches!(
+            rival.begin_volume_destroy(volume_id, &target).await?,
+            VolumeDestroyStart::OwnsPayload
+        ),
+        "a concurrent destroy of the same volume was refused",
+    )?;
+    check(
+        rival.delete_volume(volume_id).await? == 1,
         "delete did not remove the volume identity",
+    )?;
+    check(
+        !admin.volume_name_exists(&name).await?,
+        "the finished destroy did not release the name",
+    )?;
+    Box::new(rival).close().await?;
+    check(
+        admin
+            .read_volume_destroy_target(volume_id, &volume_uuid)
+            .await?
+            .is_none(),
+        "destroy read did not report a deleted volume as gone",
+    )?;
+    check(
+        matches!(
+            admin.begin_volume_destroy(volume_id, &target).await?,
+            VolumeDestroyStart::RemoteGone
+        ),
+        "destroy fence did not report a deleted volume as gone",
+    )?;
+    check(
+        !admin.volume_name_exists(&name).await?,
+        "destroyed volume name is still registered",
     )?;
     Box::new(admin).close().await?;
     Ok(())
@@ -273,6 +352,92 @@ async fn run_interrupted_init_flow(url: &str, prefix: &str) -> TestResult {
         .await?;
     check(again != volume_id, "a reclaimed volume ID was reused")?;
     Box::new(retry).close().await?;
+    Ok(())
+}
+
+/// Kilo r4838372884: a reclaim of an unseeded init that a full destroy already
+/// fenced must write nothing and keep the name registered.
+async fn run_reclaim_after_destroy_fence_flow(url: &str, prefix: &str) -> TestResult {
+    let mut admin = RedisMetadataAdminBackend::connect(url, prefix)
+        .await
+        .map_err(|_| "cannot connect the admin backend to the test Redis server")?;
+    admin.provision_schema().await?;
+    let name = format!("fenced-{}", Uuid::new_v4().simple());
+    let volume_uuid = Uuid::new_v4().to_string();
+    let encryption = EncryptionConfig::new([0x4e; ENCRYPTION_KEY_LENGTH]);
+    let identity = validate_volume_crypto_provisioning(DEFAULT_BLOCK_SIZE, &encryption)?;
+    let volume_id = admin
+        .create_volume(&name, &volume_uuid, encryption.enabled, &identity)
+        .await?;
+    let format_bytes = serde_json::to_vec(&live_format(
+        url,
+        prefix,
+        volume_id,
+        &name,
+        &volume_uuid,
+        encryption,
+    ))?;
+    let keys = VolumeKeys::new(&RedisKeyPrefix::new(prefix)?, volume_id)?;
+    let client = redis::Client::open(url).map_err(|_| "invalid test Redis URL")?;
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|_| "cannot connect to the test Redis server")?;
+    // A foreign checkpoint lease leaves the volume active at head 0, unpublished.
+    redis::cmd("HSET")
+        .arg(&keys.chk_lease)
+        .arg("owner")
+        .arg("crash-blocker")
+        .arg("fencing_token")
+        .arg(1)
+        .arg("expires_at_ms")
+        .arg(i64::MAX / 2)
+        .query_async::<()>(&mut conn)
+        .await?;
+    let seeded = admin
+        .seed_initial_metadata_state(volume_id, b"unpublished", &format_bytes)
+        .await;
+    check(seeded.is_err(), "seed published despite the foreign lease")?;
+    redis::cmd("UNLINK")
+        .arg(&keys.chk_lease)
+        .query_async::<()>(&mut conn)
+        .await?;
+    backdate(url, &keys.settings, "updated_at_ms").await?;
+
+    let target = admin
+        .read_volume_destroy_target(volume_id, &volume_uuid)
+        .await?
+        .ok_or("destroy target missing")?;
+    check(
+        matches!(
+            admin.begin_volume_destroy(volume_id, &target).await?,
+            VolumeDestroyStart::OwnsPayload
+        ),
+        "destroy did not fence the unseeded volume",
+    )?;
+    let volume_pattern = keys.meta.replace(":meta", ":*");
+    let before = count_keys(url, &volume_pattern).await?;
+    let mut reclaimer = RedisMetadataAdminBackend::connect(url, prefix)
+        .await
+        .map_err(|_| "cannot connect the reclaiming admin backend")?;
+    check(
+        !reclaimer.reclaim_abandoned_init(&name).await?,
+        "reclaim took over a destroy-fenced volume",
+    )?;
+    check(
+        reclaimer.volume_name_exists(&name).await?,
+        "reclaim released the name during a destroy",
+    )?;
+    check(
+        count_keys(url, &volume_pattern).await? == before,
+        "reclaim deleted keys of a destroy-fenced volume",
+    )?;
+    Box::new(reclaimer).close().await?;
+    check(
+        admin.delete_volume(volume_id).await? == 1,
+        "the destroy did not finish",
+    )?;
+    Box::new(admin).close().await?;
     Ok(())
 }
 
@@ -513,5 +678,21 @@ async fn redis_init_stopped_after_reservation_is_reclaimed() {
     let cleanup = delete_prefix_keys(&url, &prefix).await;
 
     flow.expect("reserved-only reclaim");
+    cleanup.expect("delete test keys");
+}
+
+#[tokio::test]
+#[ignore = "requires STUDIOFS_TEST_REDIS_URL pointing at a Redis-compatible server"]
+async fn redis_reclaim_never_adopts_a_destroy_fence() {
+    let Ok(url) = std::env::var(URL_ENV) else {
+        eprintln!("skipped: {URL_ENV} is not set; no Redis server was contacted");
+        return;
+    };
+    let prefix = format!("sfs:test:{}", Uuid::new_v4());
+
+    let flow = run_reclaim_after_destroy_fence_flow(&url, &prefix).await;
+    let cleanup = delete_prefix_keys(&url, &prefix).await;
+
+    flow.expect("reclaim after destroy fence");
     cleanup.expect("delete test keys");
 }

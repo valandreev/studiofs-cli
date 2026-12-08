@@ -476,7 +476,10 @@ fn write_redis_volume(home: &Path, name: &str) -> std::path::PathBuf {
         secret_key: "unused".to_string(),
         region: "us-east-1".to_string(),
         data_prefix: format!("{name}/objects/"),
-        metadata: studiofs_meta::schema::shared_metadata_config("rediss://127.0.0.1:1/0", 1),
+        metadata: studiofs_meta::schema::shared_metadata_config(
+            "rediss://sfs:sfs-redis-secret@127.0.0.1:1/0",
+            1,
+        ),
         encryption: studiofs_meta::EncryptionConfig::new(
             [0xA5; studiofs_meta::ENCRYPTION_KEY_LENGTH],
         ),
@@ -502,8 +505,8 @@ fn destroy_local_only_succeeds_for_redis_volume_without_remote_services() {
         "--local destroy of a Redis volume must not contact Redis or S3, got: {text}"
     );
     assert!(
-        !text.contains("rediss://"),
-        "destroy output must not echo the Redis URL: {text}"
+        !text.contains("sfs-redis-secret"),
+        "destroy output must not echo the Redis password: {text}"
     );
     assert!(
         !meta_dir.exists(),
@@ -512,7 +515,7 @@ fn destroy_local_only_succeeds_for_redis_volume_without_remote_services() {
 }
 
 #[test]
-fn destroy_full_refuses_redis_volume_without_deleting_anything() {
+fn destroy_full_refuses_unreachable_redis_before_touching_s3() {
     let home = studiofs_test_support::workspace_target_tempdir("home-");
     let name = random_name("destroy-full-redis");
     let meta_dir = write_redis_volume(home.path(), &name);
@@ -522,15 +525,26 @@ fn destroy_full_refuses_redis_volume_without_deleting_anything() {
 
     assert!(
         !output.status.success(),
-        "full destroy of a Redis volume must refuse: {text}"
+        "full destroy with an unreachable Redis must refuse: {text}"
+    );
+    // S3 is unreachable too: reaching it would fail with a data store error, so
+    // its absence proves the Redis fence runs (and refuses) before S3 deletion.
+    assert!(
+        !text.contains("S3 data deleted") && !text.contains("data store operation failed"),
+        "Redis refusal must precede any S3 deletion: {text}"
     );
     assert!(
-        text.contains("not supported yet"),
-        "unexpected output: {text}"
+        text.contains("temporarily unavailable"),
+        "unexpected refusal: {text}"
+    );
+    // The shared S3 binding must be read before the operator confirms anything.
+    assert!(
+        !text.contains("Do you want to proceed"),
+        "an unreadable shared format must refuse before the confirmation prompt: {text}"
     );
     assert!(
-        !text.contains("rediss://"),
-        "destroy output must not echo the Redis URL: {text}"
+        !text.contains("sfs-redis-secret"),
+        "destroy output must not echo the Redis password: {text}"
     );
     assert!(
         meta_dir.exists(),

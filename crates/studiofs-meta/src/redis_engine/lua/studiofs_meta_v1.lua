@@ -1609,34 +1609,46 @@ local function release_volume_identity_validate(keys, args)
 end
 
 -- ---------------------------------------------------------------------------
--- Destroy fence (protocol 2.3 step 1; 3 {v:<id>} KEYS: meta, sess:exp, settings)
+-- Destroy fence (protocol 2.3 step 1; 4 {v:<id>} KEYS: meta, sess:exp,
+-- settings, format_info)
 --
 -- Verifies the (volume_id, name, uuid) identity and that no client session
--- lease is live, then sets `meta.state = "destroying"`. Every mutating function
--- requires `state == "active"`, so nothing recreates volume keys afterwards.
--- Idempotent: a volume already destroying replies `ok` with zero writes.
+-- lease is live, then sets `meta.state = "destroying"` and records the fencing
+-- mode as `meta.destroying_by`. Every mutating function requires
+-- `state == "active"`, so nothing recreates volume keys afterwards.
+--
+-- Mode `destroy` (`studiofs destroy`, SFS-1169) carries the exact stored
+-- `format_info` the operator confirmed. A changed `format_info` refuses, so the
+-- payload is deleted under the binding shown. On a fenced volume it replies
+-- `ok` (adopting a reclaim fence as a full destroy), so a retry resumes.
 --
 -- Mode `reclaim` fences only an init that stopped before its head-0 checkpoint:
--- head still 0, checkpoint not published, and the stage (`settings.updated_at_ms`,
--- server time, unchanged until the first settings event moves the head) at
--- least `min_age_ms` old. A seeded volume replies `seeded` with zero writes.
+-- head still 0, checkpoint not published, and the stage
+-- (`settings.updated_at_ms`, server time, unchanged until the first settings
+-- event moves the head) at least `min_age_ms` old. A volume a full destroy
+-- fenced (`destroying_by` other than `reclaim`) and a seeded volume reply
+-- `seeded` with zero writes, so a reclaim never adopts a full destroy's fence.
 -- ---------------------------------------------------------------------------
 
 local function begin_destroy_validate(keys, args)
-  need_keys(keys, 3)
+  need_keys(keys, 4)
   local c = cursor(args)
   local vol_id = need_uint(take(c), 'volume_id')
   local name = take(c)
   local uuid = take(c)
   local mode = take(c)
   local min_age_ms = need_uint(take(c), 'min_age_ms')
+  local expected_info = take(c)
   finish(c)
-  if vol_id < 1 or name == '' or uuid == '' or (mode ~= 'destroy' and mode ~= 'reclaim') then
+  local destroy = mode == 'destroy'
+  if vol_id < 1 or name == '' or uuid == '' or (not destroy and mode ~= 'reclaim')
+      or (expected_info ~= '') ~= destroy then
     bad('begin destroy arguments')
   end
   expect_type('meta', keys[1], 'hash')
   expect_type('sess:exp', keys[2], 'zset')
   expect_type('settings', keys[3], 'hash')
+  expect_type('format_info', keys[4], 'string')
   if redis.call('EXISTS', keys[1]) == 0 then
     throw('VOLUME_NOT_FOUND')
   end
@@ -1646,15 +1658,26 @@ local function begin_destroy_validate(keys, args)
     throw('VOLUME_ALREADY_EXISTS', 'meta')
   end
   local state = vget(mv, 'state')
-  if state == 'destroying' then
-    return { 'ok' }, nil
-  end
-  if state ~= 'active' then
+  if state ~= 'active' and state ~= 'destroying' then
     throw('VOLUME_NOT_ACTIVE', state or '')
   end
+  local by = vget(mv, 'destroying_by')
   local now = now_ms()
-  if mode == 'reclaim' then
-    if vget(mv, 'version') ~= '0'
+  if destroy then
+    if redis.call('GET', keys[4]) ~= expected_info then
+      throw('STORAGE_BINDING_CHANGED')
+    end
+    if state == 'destroying' then
+      if by == 'destroy' then
+        return { 'ok' }, nil
+      end
+      return nil, function()
+        redis.call('HSET', keys[1], 'destroying_by', 'destroy')
+        return { 'ok' }
+      end
+    end
+  else
+    if (state == 'destroying' and by ~= 'reclaim') or vget(mv, 'version') ~= '0'
         or vget(mv, 'checkpoint_publication_state') == 'published' then
       return { 'seeded' }, nil
     end
@@ -1662,13 +1685,16 @@ local function begin_destroy_validate(keys, args)
     if staged_at == nil or now - staged_at < min_age_ms then
       throw('VOLUME_INIT_RECENT')
     end
+    if state == 'destroying' then
+      return { 'ok' }, nil
+    end
   end
   local live = redis.call('ZCOUNT', keys[2], '(' .. num(now), '+inf')
   if live > 0 then
     throw('VOLUME_SESSIONS_LIVE', live)
   end
   return nil, function()
-    redis.call('HSET', keys[1], 'state', 'destroying')
+    redis.call('HSET', keys[1], 'state', 'destroying', 'destroying_by', mode)
     return { 'ok' }
   end
 end
