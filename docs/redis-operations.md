@@ -90,10 +90,12 @@ The snapshot references objects that StudioFS deletes later. Three things send
 S3 deletes: the janitor inside every mounted client, `studiofs janitor`, and
 `studiofs destroy`.
 
-- With bucket versioning or object retention that outlives the backup, deleted
-  objects can be recovered, and nothing has to stop.
-- Without it, stop every deleter from the moment of the Redis snapshot until
-  the S3 copy is complete, for every volume on the server: unmount those
+- With object retention, or bucket versioning whose lifecycle rules keep
+  noncurrent versions, for at least as long as the backup is kept, deleted
+  objects can be recovered, and nothing has to stop. Versioning with a shorter
+  noncurrent-version expiry does not count.
+- Without it, stop every deleter before you take the Redis snapshot, and keep
+  it stopped until the S3 copy is complete, for every volume on the server: unmount those
   volumes on every client, and do not run `studiofs janitor` or
   `studiofs destroy` for any of them. Stopping only the CLI janitor is not
   enough, because mounted clients delete too.
@@ -116,9 +118,11 @@ ends.
 
 ### Back up an RDB snapshot
 
-1. Note `LASTSAVE`, run `BGSAVE`, and wait until `LASTSAVE` changes and
-   `INFO persistence` shows `rdb_bgsave_in_progress:0` and
-   `rdb_last_bgsave_status:ok`.
+1. Run `BGSAVE` and check that it replies `Background saving started`; if a
+   save is already running, wait for it to finish and run `BGSAVE` again.
+   Then wait until `INFO persistence` shows `rdb_bgsave_in_progress:0` and
+   `rdb_last_bgsave_status:ok`. Do not rely on `LASTSAVE` changing: it has
+   one-second resolution.
 2. Copy the `dump.rdb` file (`dir` and `dbfilename`).
 
 ### Restore
