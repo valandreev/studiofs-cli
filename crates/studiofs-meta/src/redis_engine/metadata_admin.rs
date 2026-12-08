@@ -424,7 +424,8 @@ async fn unlink_in_batches(
 /// Every step is safe to repeat. The global identity is released only after the
 /// bulk unlink succeeded, and `format_info` outlives the release, so a retry can
 /// always verify what it deletes. A retry after a lost release reply finds the
-/// registry entries absent and finishes; an entry naming another volume refuses.
+/// registry entries absent and finishes, even once a replacement volume took
+/// the name; a UUID entry naming another volume refuses.
 async fn delete_volume(adapter: &RedisEventLogAdapter, volume_id: i64) -> MetaResult<u64> {
     let ctx = admin_ctx();
     let transport = adapter.transport();
@@ -516,6 +517,10 @@ async fn verify_and_fence(
     let name_id = hget_text(adapter, &globals.vol_names, &format.name, OP_DELETE, &ctx).await?;
     let uuid_id = hget_text(adapter, &globals.vol_uuids, &format.uuid, OP_DELETE, &ctx).await?;
     let id_text = volume_id.to_string();
+    // Volume keys are per ID and IDs are never reused: once our owner and UUID
+    // entries are released, a name entry for another ID is a replacement volume
+    // our unlink cannot touch, so the destroy finishes without releasing it.
+    let name_id = name_id.filter(|id| *id == id_text || owner.is_some() || uuid_id.is_some());
     let names_elsewhere = [name_id.as_deref(), uuid_id.as_deref()]
         .into_iter()
         .flatten()
@@ -1861,16 +1866,17 @@ mod tests {
     #[tokio::test]
     async fn begin_volume_destroy_retry_after_release_keeps_the_payload_prefix() {
         let format_bytes = serde_json::to_vec(&sample_format(1, "sk-delete-secret")).expect("json");
-        // An earlier run deleted S3 data and released the name; the fenced volume
-        // still holds meta and format_info. A replacement may own `<name>/` now.
+        // An earlier run deleted S3 data and released the identity; the fenced
+        // volume still holds meta and format_info, and replacement volume 2 now
+        // owns the name and its `<name>/` prefix.
         let (mut backend, scripted) = scripted_backend_with_writes(
             vec![
                 Value::BulkString(format_bytes),
-                Value::Nil,
-                Value::Nil,
-                Value::Nil,
-                Value::Nil,
-                Value::Int(1),
+                Value::Nil,    // HGET vol:init_owner 1: released
+                bulk("2"),     // HGET vol:names: the replacement
+                Value::Nil,    // HGET vol:uuids: released
+                Value::Nil,    // HGET settings init_token
+                Value::Int(1), // EXISTS meta (state destroying)
             ],
             vec![Value::Array(vec![bulk("ok")])], // idempotent fence
         );
@@ -1887,19 +1893,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn begin_volume_destroy_refuses_a_name_registered_to_another_volume() {
+    async fn begin_volume_destroy_refuses_a_uuid_registered_to_another_volume() {
         let format_bytes = serde_json::to_vec(&sample_format(1, "sk-delete-secret")).expect("json");
-        // Replies: format_info GET, owner HGET (absent), name HGET (replacement 2), uuid HGET.
+        // Replies: format_info GET, owner HGET, name HGET, uuid HGET (volume 2).
         let (mut backend, scripted) = scripted_backend(vec![
             Value::BulkString(format_bytes),
             Value::Nil,
-            bulk("2"),
             Value::Nil,
+            bulk("2"),
         ]);
 
         let error = SharedMetadataAdminBackend::begin_volume_destroy(&mut backend, 1, "u-1")
             .await
-            .expect_err("a name owned by a replacement volume must refuse");
+            .expect_err("a UUID registered to another volume must refuse");
 
         assert!(error.to_string().contains("does not match"), "{error}");
         assert_eq!(scripted.commands.lock().unwrap().len(), 4);
