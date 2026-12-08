@@ -1608,10 +1608,10 @@ impl PgMetaEngine {
         object_id: u64,
         owner: &str,
     ) -> MetaResult<UploadedObjectDeletionClaim> {
-        self.renew_held_janitor_lease()?;
         #[cfg(feature = "redis")]
         if let Some(adapter) = self.backend.redis_adapter() {
             use crate::snapshot_ports::UploadedFragmentLedger;
+            self.validated_redis_janitor_lease()?;
             return adapter
                 .upload_ledger(self.volume_id)
                 .claim_uploaded_object_deletion(object_id, owner);

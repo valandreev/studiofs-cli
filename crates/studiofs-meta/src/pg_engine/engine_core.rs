@@ -252,6 +252,9 @@ impl MetaEngineCore for PgMetaEngine {
     }
 
     fn try_acquire_global_janitor_lock(&self) -> MetaResult<bool> {
+        // The publication/replay gate (layout, library checksum, volume identity):
+        // a deferred start must not clean up a volume that sync refuses.
+        self.ensure_remote_format_validated()?;
         {
             let _replication = self
                 .replication_lock

@@ -1532,44 +1532,42 @@ impl PgMetaEngine {
     /// mounted GC pass keeps exclusion the way the PostgreSQL advisory lock
     /// does for as long as its connection lives. A lost lease is dropped and
     /// refuses further deletion claims. No-op without a held Redis lease.
-    pub(super) fn renew_held_janitor_lease(&self) -> MetaResult<()> {
-        #[cfg(feature = "redis")]
-        {
-            let mut state = self
-                .janitor_lock
-                .lock()
-                .map_err(|_| MetaError::Storage("pg janitor lock state poisoned".to_string()))?;
-            let Some(super::shared_backend::SharedJanitorLock::Redis(held)) = state.as_ref() else {
-                return Ok(());
-            };
-            let now = std::time::Instant::now();
-            if now < held.renew_after {
-                return Ok(());
-            }
-            let renewed = match self.backend.redis_adapter().cloned() {
-                Some(adapter) if now < held.held_until => {
-                    let volume_id = self.volume_id;
-                    let lease = held.lease.clone();
-                    let ctx = self.janitor_lock_port_ctx();
-                    self.run_async(async move {
-                        adapter
-                            .renew_janitor_lock(volume_id, &lease, JANITOR_LEASE_TTL, &ctx)
-                            .await
-                            .map_err(SharedMetadataError::into_meta_error)
-                    })?
-                }
-                _ => None,
-            };
-            let Some(lease) = renewed else {
-                *state = None;
-                return Err(MetaError::Storage(
-                    "shared janitor lock lease was lost".to_string(),
-                ));
-            };
-            *state = Some(super::shared_backend::SharedJanitorLock::Redis(
-                HeldJanitorLease::new(lease, now),
-            ));
+    #[cfg(feature = "redis")]
+    fn renew_held_janitor_lease(&self) -> MetaResult<()> {
+        let mut state = self
+            .janitor_lock
+            .lock()
+            .map_err(|_| MetaError::Storage("pg janitor lock state poisoned".to_string()))?;
+        let Some(super::shared_backend::SharedJanitorLock::Redis(held)) = state.as_ref() else {
+            return Ok(());
+        };
+        let now = std::time::Instant::now();
+        if now < held.renew_after {
+            return Ok(());
         }
+        let renewed = match self.backend.redis_adapter().cloned() {
+            Some(adapter) if now < held.held_until => {
+                let volume_id = self.volume_id;
+                let lease = held.lease.clone();
+                let ctx = self.janitor_lock_port_ctx();
+                self.run_async(async move {
+                    adapter
+                        .renew_janitor_lock(volume_id, &lease, JANITOR_LEASE_TTL, &ctx)
+                        .await
+                        .map_err(SharedMetadataError::into_meta_error)
+                })?
+            }
+            _ => None,
+        };
+        let Some(lease) = renewed else {
+            *state = None;
+            return Err(MetaError::Storage(
+                "shared janitor lock lease was lost".to_string(),
+            ));
+        };
+        *state = Some(super::shared_backend::SharedJanitorLock::Redis(
+            HeldJanitorLease::new(lease, now),
+        ));
         Ok(())
     }
 
@@ -1582,16 +1580,8 @@ impl PgMetaEngine {
         adapter: std::sync::Arc<crate::redis_engine::RedisEventLogAdapter>,
         object_ids: Vec<u64>,
     ) -> MetaResult<()> {
-        self.renew_held_janitor_lease()?;
-        let lease = {
-            let state = self
-                .janitor_lock
-                .lock()
-                .map_err(|_| MetaError::Storage("pg janitor lock state poisoned".to_string()))?;
-            match state.as_ref() {
-                Some(super::shared_backend::SharedJanitorLock::Redis(held)) => held.lease.clone(),
-                _ => return Ok(()),
-            }
+        let Some(lease) = self.validated_redis_janitor_lease()? else {
+            return Ok(());
         };
         let volume_id = self.volume_id;
         let ctx = self.janitor_lock_port_ctx();
@@ -1601,6 +1591,25 @@ impl PgMetaEngine {
                 .await
                 .map(drop)
                 .map_err(SharedMetadataError::into_meta_error)
+        })
+    }
+
+    /// The held Redis janitor lease, renewed when due, after the same layout,
+    /// library and volume identity validation that publication and replay run.
+    /// `None` when this mount holds no lease.
+    #[cfg(feature = "redis")]
+    pub(super) fn validated_redis_janitor_lease(
+        &self,
+    ) -> MetaResult<Option<crate::shared_metadata::LeaseToken>> {
+        self.ensure_remote_format_validated()?;
+        self.renew_held_janitor_lease()?;
+        let state = self
+            .janitor_lock
+            .lock()
+            .map_err(|_| MetaError::Storage("pg janitor lock state poisoned".to_string()))?;
+        Ok(match state.as_ref() {
+            Some(super::shared_backend::SharedJanitorLock::Redis(held)) => Some(held.lease.clone()),
+            _ => None,
         })
     }
 

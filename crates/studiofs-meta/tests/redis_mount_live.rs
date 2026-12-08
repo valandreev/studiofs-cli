@@ -452,6 +452,53 @@ fn redis_deferred_open_revalidates_layout_before_remote_use() {
     engine.prepare_for_close().expect("close engine");
 }
 
+/// Mounted cleanup after a deferred start runs the same layout check as sync:
+/// with a mismatched layout neither the janitor lease nor a deletion claim
+/// touches the remote GC records.
+#[test]
+#[ignore = "requires live Redis OSS >= 8.0.3 or Valkey >= 8.1.3 via STUDIOFS_TEST_REDIS_URL"]
+fn redis_deferred_janitor_refuses_a_mismatched_layout() {
+    const OBJECT: u64 = (4000 << 39) | 21;
+    let live = LiveVolume::new("g");
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("meta.redb");
+    seed_local(&db, &live.format);
+    let engine =
+        open_meta_engine_with_options(&db, deferred_open_options()).expect("deferred open");
+
+    let mut tamper = redis::cmd("HSET");
+    tamper
+        .arg(&live.globals.layout)
+        .arg("sfs-1168-foreign-component")
+        .arg("1");
+    live.rt
+        .block_on(live.pool.query::<i64>(&tamper, &CancellationToken::new()))
+        .expect("tamper layout");
+
+    let error = engine
+        .try_acquire_global_janitor_lock()
+        .expect_err("the janitor lease must wait for a matching layout");
+    assert!(error.to_string().contains("layout"), "unexpected: {error}");
+    engine
+        .claim_uploaded_object_deletion(OBJECT, "background-gc-1")
+        .expect_err("a deletion claim must wait for a matching layout");
+    let mut lock = redis::cmd("EXISTS");
+    lock.arg(&live.keys.gc_lock);
+    let lock_exists: i64 = live
+        .rt
+        .block_on(live.pool.query(&lock, &CancellationToken::new()))
+        .expect("read gc:lock");
+    assert_eq!(lock_exists, 0, "no janitor lease is written");
+    assert_eq!(
+        live.upload_state(OBJECT),
+        None,
+        "no deletion claim is written"
+    );
+    assert!(!live.is_gc_candidate(OBJECT));
+
+    engine.prepare_for_close().expect("close engine");
+}
+
 /// Dropping a live volume, as a failing test does while unwinding, unlinks the
 /// dynamic volume keys and the prefix's `{global}` keys.
 #[test]
