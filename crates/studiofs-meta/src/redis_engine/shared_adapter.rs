@@ -79,6 +79,9 @@ const REQUIRED_PUBLISH_PRIMITIVES: [SharedBackendPrimitive; 3] = [
 struct PendingSlotPublication {
     slot_seq: u64,
     fingerprint: String,
+    /// Retained-publication digest of the pending request, so a later
+    /// reconciliation can match its receipt.
+    retained_digest: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone)]
@@ -493,6 +496,116 @@ impl RedisEventLogAdapter {
         .await
     }
 
+    /// Resolves the unknown-outcome publication `pending` from the server
+    /// before the different request `request` may use its slot sequence.
+    ///
+    /// The caller holds the slot gate. Returns the slot state to publish
+    /// `request` with when `pending` provably did not commit. When `pending`
+    /// committed, records the acknowledged sequence and returns
+    /// [`SharedMetadataError::IdempotentDuplicate`]: `request` can repeat the
+    /// committed events, so the caller must replay its own published events and
+    /// build a new request rather than publish this one.
+    ///
+    /// # Errors
+    ///
+    /// - [`SharedMetadataError::IdempotentDuplicate`] when `pending` committed.
+    /// - The reconciliation error while the server cannot be read; `pending`
+    ///   stays unresolved.
+    /// - [`SharedMetadataError::LeaseLost`] when the client slot was retired.
+    /// - [`SharedMetadataError::RepairRequired`] when the durable state is
+    ///   ambiguous.
+    async fn resolve_superseded_pending(
+        &self,
+        slot_entry: &PerVolumeSlotSlot,
+        keys: &VolumeKeys,
+        state: &VolumeSlotState,
+        pending: &PendingSlotPublication,
+        request: &PublishEventBatchRequest,
+        ctx: &RemoteCallContext,
+    ) -> SharedMetadataResult<VolumeSlotState> {
+        let identity = RedisBatchIdentity {
+            client_slot: state.client_slot,
+            slot_seq: pending.slot_seq,
+        };
+        // The current request's fence is the live session that renews the AOF
+        // barrier lease; the pending request's fence may be stale.
+        let resolution = reconcile_unknown_outcome(
+            self.transport.as_ref(),
+            keys,
+            identity,
+            &pending.fingerprint,
+            pending.retained_digest,
+            Some(&request.fence),
+            &self.diagnostics,
+            ctx,
+        )
+        .await?;
+        let (next_slot_seq, committed_version) = match resolution {
+            UnknownOutcomeResolution::NotCommittedSafeToRepublish {
+                last_acked_slot_seq,
+            } if last_acked_slot_seq.checked_add(1) == Some(pending.slot_seq) => {
+                self.diagnostics.record_reconcile_republished();
+                (pending.slot_seq, None)
+            }
+            UnknownOutcomeResolution::NotCommittedSafeToRepublish {
+                last_acked_slot_seq,
+            } => {
+                return Err(SharedMetadataError::RepairRequired {
+                    detail: RedactedBackendMessage::new(format!(
+                        "client slot {} acknowledged sequence {last_acked_slot_seq} but pending publication sequence is {}",
+                        identity.client_slot, pending.slot_seq
+                    )),
+                });
+            }
+            UnknownOutcomeResolution::CommittedAndDurable {
+                last_batch_version,
+                slot_seq_acked,
+                ..
+            } => {
+                let next_slot_seq = if slot_seq_acked {
+                    pending.slot_seq.checked_add(1).ok_or_else(|| {
+                        SharedMetadataError::Integrity {
+                            operation: "publish_event_batch",
+                            detail: RedactedBackendMessage::new("slot sequence counter overflow"),
+                        }
+                    })?
+                } else {
+                    pending.slot_seq
+                };
+                (next_slot_seq, Some(last_batch_version))
+            }
+            UnknownOutcomeResolution::SlotRetiredQuarantineRequired { client_slot } => {
+                return Err(SharedMetadataError::LeaseLost {
+                    lease_kind: "client_slot",
+                    detail: RedactedBackendMessage::new(format!(
+                        "client slot {client_slot} retired; quarantine and rebootstrap required"
+                    )),
+                });
+            }
+            UnknownOutcomeResolution::AmbiguousFailClosed { detail } => {
+                return Err(SharedMetadataError::RepairRequired {
+                    detail: RedactedBackendMessage::new(detail),
+                });
+            }
+        };
+        let resolved = VolumeSlotState {
+            client_slot: state.client_slot,
+            next_slot_seq,
+            pending_unknown: None,
+        };
+        *slot_entry
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(resolved.clone());
+        match committed_version {
+            Some(prior_version) => Err(SharedMetadataError::IdempotentDuplicate {
+                operation: "publish_event_batch",
+                prior_version,
+            }),
+            None => Ok(resolved),
+        }
+    }
+
     /// Returns the command transport shared by every adapter operation.
     pub(super) fn transport(&self) -> &dyn RedisCommandTransport {
         self.transport.as_ref()
@@ -552,18 +665,19 @@ impl SharedEventLogPort for RedisEventLogAdapter {
             };
 
             let fingerprint = publication_request_fingerprint(request);
-            let was_already_pending = if let Some(pending) = &state.pending_unknown {
-                if pending.fingerprint != fingerprint {
-                    return Err(SharedMetadataError::CasConflict {
-                        resource: "client_ack",
-                        expected: pending.slot_seq,
-                        found: state.next_slot_seq,
-                    });
-                }
-                true
-            } else {
-                false
-            };
+            let mut state = state;
+            if let Some(pending) = state.pending_unknown.clone()
+                && pending.fingerprint != fingerprint
+            {
+                // A different request must not take the slot sequence of a
+                // publication that may have committed. Resolve it from the
+                // server first; the caller rebuilds its next request from the
+                // local journal, so it never repeats the pending one exactly.
+                state = self
+                    .resolve_superseded_pending(&slot_entry, &keys, &state, &pending, request, ctx)
+                    .await?;
+            }
+            let was_already_pending = state.pending_unknown.is_some();
 
             let identity = RedisBatchIdentity {
                 client_slot: state.client_slot,
@@ -585,6 +699,7 @@ impl SharedEventLogPort for RedisEventLogAdapter {
                     slot_state.pending_unknown = Some(PendingSlotPublication {
                         slot_seq: identity.slot_seq,
                         fingerprint: fingerprint.clone(),
+                        retained_digest: request.retained_publication_digest,
                     });
                 }
             }
@@ -1380,33 +1495,174 @@ mod tests {
         ])
     }
 
+    fn renew_session_ok() -> Step {
+        Step::Fcall(
+            FN_RENEW_SESSION,
+            Ok((
+                Value::Array(vec![
+                    bulk("ok"),
+                    Value::Int(1),
+                    Value::Int(0),
+                    Value::Int(100),
+                    Value::Int(60_100),
+                ]),
+                durable(),
+            )),
+        )
+    }
+
+    /// Leaves `req` as an unresolved unknown outcome at slot sequence 1: the
+    /// FCALL reply is lost and the in-call reconciliation fails too, as when
+    /// the server is killed mid-publication (SFS-1172).
+    async fn leave_unknown_outcome(adapter: &RedisEventLogAdapter, req: &PublishEventBatchRequest) {
+        let err = adapter.publish_event_batch(req, &ctx()).await.unwrap_err();
+        assert!(matches!(err, SharedMetadataError::Unavailable { .. }));
+        assert_eq!(
+            adapter.pending_unknown_publication(1),
+            Some((1, publication_request_fingerprint(req)))
+        );
+    }
+
+    fn unknown_outcome_steps() -> Vec<Step> {
+        vec![
+            Step::Fcall(FN_PUBLISH_EVENT_BATCH, Err(unavailable())),
+            Step::Reprove(RedisAdmission::ReadWrite),
+            Step::Query("HGET", Err(unavailable())),
+        ]
+    }
+
+    fn adapter_with(transport: &Arc<Scripted>) -> RedisEventLogAdapter {
+        let adapter = RedisEventLogAdapter::new(
+            Arc::clone(transport) as Arc<dyn RedisCommandTransport>,
+            RedisKeyPrefix::default_v1(),
+        )
+        .with_max_reconcile_attempts(1);
+        adapter.bind_client_slot(1, 5, 0).unwrap();
+        adapter
+    }
+
     #[tokio::test]
-    async fn unknown_outcome_blocks_different_batch_until_reconciled_then_allows_next() {
+    async fn different_batch_after_unknown_outcome_republishes_when_pending_did_not_commit() {
+        let req_a = sample_request(101);
+        let req_b = sample_request(202);
+        let mut steps = unknown_outcome_steps();
+        steps.extend([
+            // The next, different request first resolves seq 1 from the server.
+            Step::Reprove(RedisAdmission::ReadWrite),
+            Step::Query("HGET", Ok(bulk("0:0:0:0"))),
+            // Not committed: req_b safely takes seq 1.
+            Step::Fcall(FN_PUBLISH_EVENT_BATCH, Ok((publish_ok(1), durable()))),
+            Step::Hint(r#"{"v":1}"#),
+        ]);
+        let transport = Scripted::new(steps);
+        let adapter = adapter_with(&transport);
+        leave_unknown_outcome(&adapter, &req_a).await;
+
+        let resp = adapter.publish_event_batch(&req_b, &ctx()).await.unwrap();
+        assert_eq!(resp.last_batch_version, 1);
+        assert!(!resp.deduplicated);
+        assert_eq!(adapter.pending_unknown_publication(1), None);
+        assert_eq!(adapter.next_batch_identity(1).unwrap().slot_seq, 2);
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn different_batch_after_unknown_outcome_is_refused_once_when_pending_committed() {
+        let req_a = sample_request(101);
+        let req_b = sample_request(202);
+        let fp_a = publication_request_fingerprint(&req_a);
+        let mut steps = unknown_outcome_steps();
+        steps.extend([
+            // The server proves req_a committed at seq 1.
+            Step::Reprove(RedisAdmission::ReadWrite),
+            Step::Query("HGET", Ok(bulk(&format!("1:1:1:1:{fp_a}")))),
+            renew_session_ok(),
+            Step::Query("HGETALL", Ok(head_meta(1))),
+            Step::Query("HGETALL", Ok(Value::Array(Vec::new()))),
+            Step::Hint(r#"{"v":1}"#),
+            // After the caller replays its own events, the next request takes seq 2.
+            Step::Fcall(FN_PUBLISH_EVENT_BATCH, Ok((publish_ok(2), durable()))),
+            Step::Hint(r#"{"v":2}"#),
+        ]);
+        let transport = Scripted::new(steps);
+        let adapter = adapter_with(&transport);
+        leave_unknown_outcome(&adapter, &req_a).await;
+
+        // req_b may repeat req_a's events, so it must not be published in
+        // req_a's place; the caller is told req_a is already applied.
+        let err = adapter
+            .publish_event_batch(&req_b, &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SharedMetadataError::IdempotentDuplicate {
+                operation: "publish_event_batch",
+                prior_version: 1,
+            }
+        ));
+        assert_eq!(adapter.pending_unknown_publication(1), None);
+        assert_eq!(adapter.next_batch_identity(1).unwrap().slot_seq, 2);
+
+        let resp = adapter.publish_event_batch(&req_b, &ctx()).await.unwrap();
+        assert_eq!(resp.last_batch_version, 2);
+        assert_eq!(adapter.next_batch_identity(1).unwrap().slot_seq, 3);
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn different_batch_keeps_pending_while_server_cannot_resolve_it() {
+        let req_a = sample_request(101);
+        let req_b = sample_request(202);
+        let fp_a = publication_request_fingerprint(&req_a);
+        let fp_b = publication_request_fingerprint(&req_b);
+        let mut steps = unknown_outcome_steps();
+        steps.extend([
+            // Server still down: the pending outcome stays unknown.
+            Step::Reprove(RedisAdmission::ReadWrite),
+            Step::Query("HGET", Err(unavailable())),
+            // Server ack names a different request at seq 1: fail closed.
+            Step::Reprove(RedisAdmission::ReadWrite),
+            Step::Query("HGET", Ok(bulk(&format!("1:1:1:1:{fp_b}")))),
+        ]);
+        let transport = Scripted::new(steps);
+        let adapter = adapter_with(&transport);
+        leave_unknown_outcome(&adapter, &req_a).await;
+
+        let err = adapter
+            .publish_event_batch(&req_b, &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::Unavailable { .. }));
+        assert_eq!(
+            adapter.pending_unknown_publication(1),
+            Some((1, fp_a.clone()))
+        );
+
+        let err = adapter
+            .publish_event_batch(&req_b, &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SharedMetadataError::RepairRequired { .. }));
+        assert_eq!(adapter.pending_unknown_publication(1), Some((1, fp_a)));
+        assert_eq!(adapter.next_batch_identity(1).unwrap().slot_seq, 1);
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn explicit_reconcile_resolves_pending_then_allows_next_batch() {
         let req_a = sample_request(101);
         let req_b = sample_request(202);
         let fp_a = publication_request_fingerprint(&req_a);
 
         // 1) req_a fails with Unavailable (max_reconcile_attempts = 0 -> unresolved!).
-        // 2) req_b is blocked immediately with zero RPCs.
-        // 3) reconcile_unknown_outcome confirms req_a committed -> clears pending, advances seq to 2.
-        // 4) req_b then publishes at seq 2 -> bv 2.
+        // 2) reconcile_unknown_outcome confirms req_a committed -> clears pending, advances seq to 2.
+        // 3) req_b then publishes at seq 2 -> bv 2.
         let transport = Scripted::new(vec![
             Step::Fcall(FN_PUBLISH_EVENT_BATCH, Err(unavailable())),
             Step::Reprove(RedisAdmission::ReadWrite),
             Step::Query("HGET", Ok(bulk(&format!("1:1:1:1:{fp_a}")))),
-            Step::Fcall(
-                FN_RENEW_SESSION,
-                Ok((
-                    Value::Array(vec![
-                        bulk("ok"),
-                        Value::Int(1),
-                        Value::Int(0),
-                        Value::Int(100),
-                        Value::Int(60_100),
-                    ]),
-                    durable(),
-                )),
-            ),
+            renew_session_ok(),
             Step::Query("HGETALL", Ok(head_meta(1))),
             Step::Query("HGETALL", Ok(Value::Array(Vec::new()))),
             Step::Hint(r#"{"v":1}"#),
@@ -1429,20 +1685,6 @@ mod tests {
             adapter.pending_unknown_publication(1),
             Some((1, fp_a.clone()))
         );
-
-        // A different batch MUST be blocked before touching Redis.
-        let blocked = adapter
-            .publish_event_batch(&req_b, &ctx())
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            blocked,
-            SharedMetadataError::CasConflict {
-                resource: "client_ack",
-                expected: 1,
-                found: 1,
-            }
-        ));
 
         // Reconciling resolves req_a and advances next_slot_seq to 2.
         let identity = adapter.next_batch_identity(1).unwrap();

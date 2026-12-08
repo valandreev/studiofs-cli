@@ -1016,6 +1016,28 @@ version range before reading any stream payload**:
 | Publisher crashes mid-checkpoint chunk upload | Partial `chk:blob:<gen>:*` keys exist; `chk:index`, `chk:active`, and `meta.checkpoint_*` unchanged | The next `sfs_begin_checkpoint` (by any lease holder) atomically moves the orphaned `<gen>` from `chk:staging` to `chk:reap`; the post-commit reclamation pass then unlinks `<= 64` chunks/step. | Readers never see an incomplete checkpoint; orphaned chunks are retired by the next publication and never leak. |
 | Disconnect or error after `sfs_commit_checkpoint` was sent | Switch applied fully, partially (a write-order prefix), or not at all; possibly in memory only | Run `sfs_checkpoint_commit_status`. `committed`: confirm durability with a newer `WAITAOF 1 0` write, then acknowledge. `partial`: return `RepairRequired`, and the next `sfs_begin_checkpoint` repairs the prefix. `absent`: return the original error, and the next publication retires the staged generation. | No acknowledgement of a partial or un-fsynced switch; no chunk referenced by `chk:index` is ever reclaimed. |
 
+**A different request after an unresolved unknown outcome (SFS-1172).** When
+reconciliation inside the publish call also fails (for example, the server is
+still down), the adapter keeps the attempt as pending, bound to its
+`(client_slot, slot_seq)` and request fingerprint. The next flush builds a new
+request from the local journal, with a new `client_timestamp_ms` and possibly
+more events, so its fingerprint differs. The adapter never lets that request
+take the pending sequence blindly. It first reconciles the pending attempt with
+the stored fingerprint and retained-publication digest:
+
+- not committed (`last_acked_slot_seq == slot_seq - 1`, no matching receipt):
+  the pending state is cleared and the new request is published at the same
+  `slot_seq`;
+- committed: the acknowledged sequence is recorded, the pending state is
+  cleared, and the call returns `IdempotentDuplicate` without publishing. The
+  new request can repeat the committed events, so the replication coordinator
+  replays its own published batches, which advances the local journal cursor,
+  and builds the next request from the events that are still unpublished;
+- unreadable server: the original transport error is returned and the attempt
+  stays pending;
+- ambiguous proof or retired slot: fail closed (`RepairRequired` or
+  `LeaseLost`), as in the table above.
+
 ### 6.2 Bounded garbage collection summary
 
 Every growing key family has a bounded pruner (no `KEYS *`, no full scans):

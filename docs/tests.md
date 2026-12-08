@@ -1527,12 +1527,43 @@ Results on macOS/macFUSE, Docker 29.8 (2026-12-08):
   (`upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis`
   covers it, red before the fix). The second defect, a client that stops
   publishing after an unknown-outcome publication (`CasConflict` on
-  `client_ack`), is SFS-1172; the scenario fails on Valkey until it is fixed.
+  `client_ack`), is SFS-1172; see below.
 
 Not covered yet: cross-backend Dump v6 migration (SFS-1165), Windows 11 WinFSP
 and Linux FUSE runs of the matrix (the workflow target exists but has not run
 in CI from this change), and mixed-release `(0.2.5, 0.2.7)` /
 `(0.2.6, 0.2.7)` runs on Valkey volumes.
+
+### SFS-1172 Redis publication after an unresolved unknown outcome
+
+A Redis publication whose reply is lost, and whose in-call reconciliation also
+fails, stays pending in `RedisEventLogAdapter`. A later, different request now
+reconciles the pending `(client_slot, slot_seq)` before it publishes: not
+committed means the new request takes the sequence; committed means the call
+returns `IdempotentDuplicate` and the coordinator replays its own batches
+before it builds the next request. Unit coverage (red before the fix):
+
+```bash
+cargo test -p studiofs-meta --features redis --lib redis_engine::shared_adapter
+```
+
+- `different_batch_after_unknown_outcome_republishes_when_pending_did_not_commit`
+- `different_batch_after_unknown_outcome_is_refused_once_when_pending_committed`
+- `different_batch_keeps_pending_while_server_cannot_resolve_it`
+
+Mounted check on macOS/macFUSE with Compose Valkey 9.2.1:
+
+```bash
+target/debug/studiofs-e2e run mounted-metadata-chaos-multi-client \
+  --meta-backend valkey --infra compose --studiofs-bin target/debug/studiofs
+```
+
+Results on macOS/macFUSE, Docker 29.8 (2026-12-08): 13 of 13 runs passed
+(`sfs1172-valkey-chaos-1` to `-13`), with no `client_ack` CAS conflict in any
+client log. In run 6, `client-a` left a publication unresolved
+(`reconcile_unknown_outcome: I/O error`), the exact SFS-1172 trigger; its next
+flush published and the run converged. Before the fix the scenario failed 1 of
+3 runs.
 
 ### SFS-1039 PostgreSQL no-regression gate (macOS)
 
