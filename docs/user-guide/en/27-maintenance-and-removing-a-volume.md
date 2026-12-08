@@ -365,6 +365,8 @@ After confirmation, full deletion also acquires exclusive access to the local da
 
 Remote cleanup and deletion of the local directory are sequential steps, rather than one indivisible operation. If the command fails partway through, some data may already have been deleted. Save the error message and check the actual state; do not assume everything was automatically rolled back.
 
+Do not run two concurrent full `destroy` commands for the same volume: if a new volume with the same name is initialized between them, the second destroy can remove the new volume's ownership marker (and, on PostgreSQL, its `<name>/objects/` prefix). This path is deliberately not fenced, consistent with SFS-1169.
+
 ## What remains on the local disk?
 
 Both `destroy` modes remove the volume's entire metadata directory, including the default cache inside it. **A custom `cache_dir` is not automatically detected or removed.** The command reminds you of this and, if it could read the local metadata, displays the volume UUID.
