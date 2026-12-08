@@ -40,7 +40,7 @@ COMPOSE = BACKEND / "docker-compose.yml"
 ENV_FILE = ROOT / ".env"
 
 PG_IMAGE, PG_MAJOR = "postgres:18", "18"
-VALKEY_IMAGE, VALKEY_MAJOR = "valkey/valkey:9", "9"
+VALKEY_IMAGE, VALKEY_VERSION = "valkey/valkey:9.2.1@sha256:1b0f8bddc9e92cfb06880738844dcfab84133c7b6a4825f5379cfcd7b8d53c70", "9.2.1"
 RUSTFS_IMAGE = "rustfs/rustfs:latest"
 SERVICES = ("postgres", "valkey", "rustfs", "rustfs-tls")
 
@@ -226,8 +226,8 @@ def check_versions() -> None:
     valkey = compose("exec", "-T", "valkey", "valkey-server", "--version", capture=True)
     if f"PostgreSQL) {PG_MAJOR}." not in pg:
         sys.exit(f"expected PostgreSQL {PG_MAJOR}, got: {pg.strip()}")
-    if f"v={VALKEY_MAJOR}." not in valkey:
-        sys.exit(f"expected Valkey {VALKEY_MAJOR}, got: {valkey.strip()}")
+    if f"v={VALKEY_VERSION} " not in valkey:
+        sys.exit(f"expected Valkey {VALKEY_VERSION}, got: {valkey.strip()}")
     print(pg.strip(), "|", valkey.strip())
 
 

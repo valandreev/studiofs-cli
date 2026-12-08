@@ -1,8 +1,9 @@
 # Operating a Redis-compatible metadata server
 
 This page is for the person who deploys the Redis OSS or Valkey server that
-holds shared metadata for Redis-backed volumes. The evidence behind each rule
-is in
+holds shared metadata for Redis-backed volumes. StudioFS is tested on Valkey
+9.2.1. Redis OSS (8.0.3 or later) speaks the same protocol and is admitted
+too, but it is not tested separately. The evidence behind each rule is in
 [redis-compatible-backend-feasibility.md](./architecture/redis-compatible-backend-feasibility.md#5-supported-configurations-and-what-can-be-promised).
 
 ## Check a server
@@ -13,7 +14,7 @@ section:
 
 ```text
 Redis server
-  Server:           Valkey 8.1.3
+  Server:           Valkey 9.2.1
   AOF:              enabled, appendfsync always
   maxmemory-policy: noeviction
   Memory:           3.0MiB used / 512.0MiB max

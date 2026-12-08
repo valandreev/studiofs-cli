@@ -33,8 +33,8 @@ if ($ContainerName -cnotmatch '^[a-z0-9][a-z0-9_-]*$' -or
     throw "invalid container name: use lowercase letters, digits, '_' and '-', starting with a letter or digit"
 }
 
-# Same pinned image as the SFS-1040 harness (tools/redis-compat/servers.py).
-$Image = "redis:8.0.3@sha256:be0a135f1955140436b9114da96dd22fbedb874469400b6ef458cc0d42155de0"
+# Same pinned Valkey 9.2.1 image as redis_event_log_live.rs and tools/local-backend.py.
+$Image = "valkey/valkey:9.2.1@sha256:1b0f8bddc9e92cfb06880738844dcfab84133c7b6a4825f5379cfcd7b8d53c70"
 $User = "studiofs"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 $BaseDir = Join-Path $RepoRoot "target/redis-test"
@@ -90,7 +90,7 @@ function Wait-RedisPing {
     $env:REDISCLI_AUTH = $Password
     try {
         while ([DateTime]::UtcNow -lt $deadline) {
-            $reply = docker exec -e REDISCLI_AUTH $ContainerName redis-cli --user $User @CliArgs ping 2>$null
+            $reply = docker exec -e REDISCLI_AUTH $ContainerName valkey-cli --user $User @CliArgs ping 2>$null
             if ($LASTEXITCODE -eq 0 -and "$reply".Trim() -eq "PONG") { return }
             Start-Sleep -Milliseconds 500
         }
@@ -171,7 +171,7 @@ Invoke-Checked docker @("run", "--detach", "--name", $ContainerName,
     "--publish", "127.0.0.1:${TlsPort}:6380",
     "--label", "studiofs.test-server=redis-sfs1042",
     "--volume", "${ServerDir}:${ConfDir}:ro",
-    $Image, "redis-server", "$ConfDir/redis.conf") | Out-Null
+    $Image, "valkey-server", "$ConfDir/redis.conf") | Out-Null
 
 Wait-RedisPing -Password $Password -CliArgs @("-p", "6379") -Label "plain"
 Wait-RedisPing -Password $Password -Label "TLS" -CliArgs @(

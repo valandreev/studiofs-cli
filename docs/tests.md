@@ -1379,9 +1379,9 @@ Each script does the following:
   `studiofs.test-server=redis-sfs1042`. A container with the same name but
   without the label is left alone and the script stops with an error; remove
   it yourself or pick another name.
-- It starts `studiofs-test-redis` from the same pinned `redis:8.0.3` image as
-  the SFS-1040 harness. The server listens on `127.0.0.1:6379` (plain) and
-  `localhost:6380` (TLS), and `-PlainPort` / `-TlsPort` change the ports.
+- It starts `studiofs-test-redis` from the pinned `valkey/valkey:9.2.1` image
+  that every Redis-compatible test uses. The server listens on
+  `127.0.0.1:6379` (plain) and `localhost:6380` (TLS), and `-PlainPort` / `-TlsPort` change the ports.
   The config satisfies admission: `appendonly yes`, `appendfsync always`,
   `no-appendfsync-on-rewrite no`, `maxmemory-policy noeviction`, and an ACL
   user with the `default` user disabled.
@@ -1420,8 +1420,9 @@ certificate checks.
 
 #### Variables and server requirements
 
-- `STUDIOFS_TEST_REDIS_URL`: Redis 8.0.3 or later (`redis://` or
-  `rediss://`).
+- `STUDIOFS_TEST_REDIS_URL`: Valkey 9.2.1, the tested server (`redis://` or
+  `rediss://`). Redis OSS 8.0.3 or later and Valkey 8.1.3 or later are
+  admitted too, but tests run on Valkey 9.2.1.
 - `STUDIOFS_TEST_REDIS_TLS_URL` (optional): the same database over
   `rediss://...?tls_ca_file=<pem>`.
 
@@ -2407,8 +2408,8 @@ python tools/local-backend.py down   # stop the containers, keep all data
 Each start (`up`, the default) stops the old stack and deletes the old data and
 certificates under the gitignored `.backend/` directory. `down` deletes
 nothing. It then pulls `postgres:18`,
-`valkey/valkey:9` and `rustfs/rustfs:latest`, checks the PostgreSQL and Valkey
-major versions, and creates a local CA and a server certificate for
+`valkey/valkey:9.2.1` (pinned by digest) and `rustfs/rustfs:latest`, checks the
+PostgreSQL major version and the exact Valkey version, and creates a local CA and a server certificate for
 `localhost`/`127.0.0.1`. It starts the services on loopback ports only:
 
 | Service | Port |
