@@ -1303,6 +1303,11 @@ fn default_compose_file() -> PathBuf {
             }
         }
     }
+    // A CARGO_TARGET_DIR outside the checkout puts the binary where no ancestor has the file.
+    let from_workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(COMPOSE_FILE);
+    if from_workspace.exists() {
+        return from_workspace;
+    }
     PathBuf::from(COMPOSE_FILE)
 }
 
