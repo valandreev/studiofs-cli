@@ -44,6 +44,11 @@ pub enum DestroyError {
 
     #[error("input/output error: {0}")]
     Io(#[from] io::Error),
+
+    #[error(
+        "the remote Redis volume is already gone (an earlier destroy deleted it); nothing remote was deleted. Use `studiofs destroy {0} --local` to remove the local copy"
+    )]
+    RedisVolumeAlreadyGone(String),
 }
 
 type DestroyResult<T> = std::result::Result<T, DestroyError>;
@@ -270,10 +275,15 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
     if mode.should_remove_remote() {
         let format_info = format_info.as_ref().ok_or(MetaError::NotFormatted)?;
         println!("Deleting data from S3 and metadata backends...");
+        let redis = format_info.metadata.redis.is_some();
         match crate::runtime_bridge::block_on(delete_remote_state(format_info)) {
-            Err(DestroyError::Postgres(MetaError::UuidMismatch { local, remote })) => {
+            // Only the Redis fence verifies identity before deleting S3 data.
+            Err(DestroyError::Postgres(MetaError::UuidMismatch { local, remote })) if redis => {
                 print_uuid_mismatch_advice(name, &local, &remote);
                 return Ok(());
+            }
+            Err(DestroyError::Postgres(MetaError::NotFormatted)) if redis => {
+                return Err(DestroyError::RedisVolumeAlreadyGone(name.to_owned()));
             }
             result => result?,
         }
@@ -361,9 +371,10 @@ async fn delete_redis_volume(
         if owns_payload {
             delete_volume_data(format_info).await?;
         } else {
-            // An earlier run released the name only after deleting the S3 data;
-            // the prefix may now belong to a replacement volume.
-            println!("S3 data was already deleted by an earlier destroy; skipped.");
+            // The registry no longer names this volume: an earlier run released
+            // it after deleting the S3 data, and the prefix may now belong to a
+            // replacement volume.
+            println!("S3 prefix is not owned by this volume any more; skipped.");
         }
         println!("Deleting Redis metadata...");
         admin
