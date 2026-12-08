@@ -1052,10 +1052,13 @@ at its own `(client_slot, slot_seq)`, fenced with the caller's live session
   returns `IdempotentDuplicate` directly. An ambiguous proof or a retired slot
   fails closed (`RepairRequired` or `LeaseLost`).
 
-After any failed publication the replication coordinator replays one bounded
-event page, which acknowledges this client's own committed batches. If that
-page does not cover the claimed events, the next flush first reads the remote
-head and replays until the local cursor reaches it, at most 64 pages per flush.
+After a failed publication, other than a local oversized-event rejection
+(`EventTooLarge`, which never reaches the server), the replication coordinator
+replays one bounded event page, which acknowledges this client's own committed
+batches. If that page does not cover the claimed events, the next flush first
+reads the remote head and replays until the local cursor reaches it, at most 64
+pages per flush. The same gate is set when the engine opens, because it lives
+in memory while the local journal survives a restart.
 It publishes nothing until the cursor reaches the head. Every batch committed
 before the head was read, including a lost-reply publication, is then
 acknowledged locally, so its events are never published again under a new

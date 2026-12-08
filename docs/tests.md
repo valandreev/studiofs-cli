@@ -1590,6 +1590,13 @@ the committed batch. The final build fixes both and passed 8 of 8 Valkey runs
 (`sfs1172-pg-chaos-1` to `-3`) on 2026-12-09, with no `client_ack` CAS
 conflict. One Valkey run hit the unresolved-reconcile trigger and converged.
 
+The replay gate is also set when the engine opens, because the flag is not
+persisted while the local journal survives a restart. With that build,
+`mounted-metadata-chaos-multi-client` passed 4 of 4 on Valkey
+(`sfs1172-valkey-chaos-30` to `-33`) and 2 of 2 on PostgreSQL
+(`sfs1172-pg-chaos-4`, `-5`). The scenario kills and remounts a client.
+`basic-multi-client-smoke` passed on both backends.
+
 ### SFS-1039 PostgreSQL no-regression gate (macOS)
 
 The tested source was `f7b2e430955caeefcbc7cd597111cb97d934e48f`. The baseline
