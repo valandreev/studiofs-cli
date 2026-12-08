@@ -3789,6 +3789,7 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
             "t1043-stage-unknown",
             &vol.uuid,
             &stale_owner,
+            "",
         );
         let (reply, _) = pool
             .execute_fcall_waitaof(&stale_release, &CancellationToken::new())

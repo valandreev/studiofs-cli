@@ -391,6 +391,7 @@ async fn release_global_identity(
         &format_info.name,
         &format_info.uuid,
         owner,
+        "",
     );
     if let Ok(reply) = execute_fcall(transport, &release_cmd, OP_INIT_VOLUME, ctx).await {
         let _ = decode_release_volume_identity_reply(reply);
@@ -776,6 +777,7 @@ pub async fn recover_volume_init_by_identity(
                 name,
                 uuid,
                 &owner,
+                "",
             );
             decode_release_volume_identity_reply(
                 execute_fcall(transport, &release_cmd, OP_INIT_VOLUME, ctx).await?,
@@ -1795,7 +1797,9 @@ mod tests {
             Some(&commands[2][6]),
             "reservation owner is the attempt's init token"
         );
-        assert_eq!(commands[4].last(), Some(&commands[2][6]));
+        // The release names the owner, then an empty destroy claim.
+        assert_eq!(commands[4].iter().rev().nth(1), Some(&commands[2][6]));
+        assert_eq!(commands[4].last().map(String::as_str), Some(""));
     }
 
     #[tokio::test]
@@ -1846,7 +1850,7 @@ mod tests {
         );
         assert_eq!(commands[3][1], "sfs_release_volume_identity");
         assert_eq!(
-            commands[3].last().map(String::as_str),
+            commands[3].iter().rev().nth(1).map(String::as_str),
             Some("owner-attempt"),
             "release is conditional on the owner read from {{global}}"
         );
@@ -1866,7 +1870,7 @@ mod tests {
         let commands = transport.commands();
         assert_eq!(commands[2][6], "owner-attempt");
         assert_eq!(
-            commands[4].last().map(String::as_str),
+            commands[4].iter().rev().nth(1).map(String::as_str),
             Some("owner-attempt")
         );
     }

@@ -18,7 +18,7 @@ use crate::engine::{BootstrapCheckpointDescriptor, MetaError, MetaResult};
 use crate::pg_transport::classify_postgres_admin_error;
 use crate::schema::{CURRENT_FORMAT_VERSION, FormatInfo};
 use crate::shared_metadata::admin::{
-    AdminFuture, RestoreTargetStateKind, SchemaComponentRecord, SharedAdminError,
+    AdminFuture, DestroyTarget, RestoreTargetStateKind, SchemaComponentRecord, SharedAdminError,
     SharedAdminOperationFailure, SharedCounterRecord, SharedEventRecord, SharedEventView,
     SharedMetadataAdminBackend, SharedMetadataStateRecord, SharedSchemaStatus, SharedVolumeExport,
     SharedVolumeHead, SharedVolumeRecord, SharedVolumeRestore, VolumeDestroyStart,
@@ -150,6 +150,12 @@ impl Drop for AdminConnectionTask {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+fn redis_only_destroy_step() -> MetaError {
+    MetaError::Storage(
+        "the destroy fence is Redis-only; PostgreSQL destroy verifies identity through the mounted engine".to_owned(),
+    )
 }
 
 impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
@@ -388,16 +394,24 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
     /// PostgreSQL destroy checks identity through the mounted engine and deletes
     /// its rows in one statement; there is no fence, so this refuses rather than
     /// report a payload owner it never verified.
-    fn begin_volume_destroy<'a>(
+    fn read_volume_destroy_target<'a>(
         &'a mut self,
         _volume_id: i64,
         _uuid: &'a str,
+    ) -> AdminFuture<'a, MetaResult<Option<DestroyTarget>>> {
+        Box::pin(async { Err(redis_only_destroy_step()) })
+    }
+
+    fn begin_volume_destroy<'a>(
+        &'a mut self,
+        _volume_id: i64,
+        _target: &'a DestroyTarget,
     ) -> AdminFuture<'a, MetaResult<VolumeDestroyStart>> {
-        Box::pin(async {
-            Err(MetaError::Storage(
-                "the destroy fence is Redis-only; PostgreSQL destroy verifies identity through the mounted engine".to_owned(),
-            ))
-        })
+        Box::pin(async { Err(redis_only_destroy_step()) })
+    }
+
+    fn renew_destroy_claim(&mut self, _volume_id: i64) -> AdminFuture<'_, MetaResult<()>> {
+        Box::pin(async { Err(redis_only_destroy_step()) })
     }
 
     fn delete_volume(&mut self, volume_id: i64) -> AdminFuture<'_, MetaResult<u64>> {

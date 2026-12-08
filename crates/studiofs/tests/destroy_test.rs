@@ -537,6 +537,11 @@ fn destroy_full_refuses_unreachable_redis_before_touching_s3() {
         text.contains("temporarily unavailable"),
         "unexpected refusal: {text}"
     );
+    // The shared S3 binding must be read before the operator confirms anything.
+    assert!(
+        !text.contains("Do you want to proceed"),
+        "an unreadable shared format must refuse before the confirmation prompt: {text}"
+    );
     assert!(
         !text.contains("sfs-redis-secret"),
         "destroy output must not echo the Redis password: {text}"
