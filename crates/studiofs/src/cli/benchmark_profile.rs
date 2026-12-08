@@ -327,7 +327,7 @@ fn send_profile(
     raw_profile: &[u8],
 ) -> Result<()> {
     let client = reqwest::blocking::Client::builder()
-        .tls_backend_preconfigured(studiofs_data::http::client_tls_config())
+        .tls_backend_preconfigured(studiofs_data::http::client_tls_config()?)
         .build()
         .context("failed to build reqwest client")?;
     let labels = vec![

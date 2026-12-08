@@ -89,7 +89,7 @@ pub async fn probe_server(
     };
     let server = parse_info(&server_text);
     let (kind, version) = identify(&server);
-    let mode = server.get("redis_mode").map(|mode| (*mode).to_owned());
+    let mode = server_mode(&server);
 
     // Unknown is refused by `evaluate_admission`; skip the optional probes.
     if kind == RedisServerKind::Unknown {
@@ -284,6 +284,13 @@ fn evaluate_admission_for(
 }
 
 /// Parses an `INFO` reply into `key -> value`, skipping blank and `# Section` lines.
+/// Valkey 9 reports `server_mode`; Redis and older Valkey report `redis_mode`.
+fn server_mode(info: &HashMap<&str, &str>) -> Option<String> {
+    info.get("redis_mode")
+        .or_else(|| info.get("server_mode"))
+        .map(|mode| (*mode).to_owned())
+}
+
 fn parse_info(text: &str) -> HashMap<&str, &str> {
     text.lines()
         .map(|line| line.trim_end_matches('\r').trim())
@@ -425,6 +432,22 @@ mod tests {
         assert_eq!(info.get("redis_mode"), Some(&"standalone"));
         assert!(!info.contains_key("# Server"));
         assert_eq!(info.len(), 4);
+    }
+
+    #[test]
+    fn server_mode_reads_redis_and_valkey_9_fields() {
+        // Valkey 9 renamed `redis_mode` to `server_mode`.
+        const VALKEY_9_2_1: &str = "# Server\r\nredis_version:7.2.4\r\nserver_name:valkey\r\n\
+            valkey_version:9.2.1\r\nserver_mode:standalone\r\n";
+        assert_eq!(
+            server_mode(&parse_info(REDIS_8_0_3)).as_deref(),
+            Some("standalone")
+        );
+        assert_eq!(
+            server_mode(&parse_info(VALKEY_9_2_1)).as_deref(),
+            Some("standalone")
+        );
+        assert_eq!(server_mode(&parse_info("# Server\r\nos:Linux\r\n")), None);
     }
 
     #[test]

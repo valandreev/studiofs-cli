@@ -61,9 +61,10 @@ fn shared_client_config() -> MetaResult<Arc<rustls::ClientConfig>> {
 
     CLIENT_CONFIG
         .get_or_init(|| {
-            let root_store = rustls::RootCertStore {
+            let mut root_store = rustls::RootCertStore {
                 roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
             };
+            add_extra_ca_roots(&mut root_store)?;
             let provider = rustls::crypto::ring::default_provider();
             let config = rustls::ClientConfig::builder_with_provider(provider.into())
                 .with_safe_default_protocol_versions()
@@ -76,6 +77,28 @@ fn shared_client_config() -> MetaResult<Arc<rustls::ClientConfig>> {
         .as_ref()
         .map(Arc::clone)
         .map_err(|error| MetaError::Storage(error.clone()))
+}
+
+/// Adds the PEM CAs named by `STUDIOFS_TLS_CA_FILE` (a private or local test CA)
+/// to the WebPKI roots. Mirrors `studiofs_data::http::client_tls_config`.
+fn add_extra_ca_roots(roots: &mut rustls::RootCertStore) -> Result<(), String> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let Some(path) = std::env::var_os("STUDIOFS_TLS_CA_FILE").filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    let invalid =
+        || "STUDIOFS_TLS_CA_FILE is unreadable or holds no valid PEM certificate".to_owned();
+    let mut added = 0usize;
+    for cert in CertificateDer::pem_file_iter(path).map_err(|_| invalid())? {
+        roots
+            .add(cert.map_err(|_| invalid())?)
+            .map_err(|_| invalid())?;
+        added += 1;
+    }
+    if added == 0 {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 impl MakeTlsConnect<tokio_postgres::Socket> for StudioPgTls {

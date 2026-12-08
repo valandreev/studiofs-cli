@@ -176,7 +176,7 @@ pub(crate) async fn bucket_create(
 
     let url = format!("{endpoint}{path}");
     let client = reqwest::Client::builder()
-        .tls_backend_preconfigured(studiofs_data::http::client_tls_config())
+        .tls_backend_preconfigured(studiofs_data::http::client_tls_config()?)
         .build()
         .context("could not construct S3 HTTP client")?;
     let mut rb = client.put(&url).body(body);

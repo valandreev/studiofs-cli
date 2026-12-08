@@ -35,3 +35,6 @@ deslop*.txt
 /docs/user-guide/.build/
 /site/docs/
 __pycache__/
+
+.backend/
+.env.bak

@@ -150,6 +150,12 @@ Non-loopback private networks are not implicit local exceptions. Addresses such
 as `10.0.0.5`, `172.16.0.5`, `192.168.1.50`, and non-loopback IPv6 addresses
 require an explicit `http://` or `https://` scheme.
 
+S3 HTTPS and PostgreSQL TLS clients trust the bundled WebPKI roots. Set
+`STUDIOFS_TLS_CA_FILE` to a PEM bundle to also trust a private or local test
+CA. A set but unreadable or empty file is a configuration error, never a
+silent fallback. Redis-compatible endpoints take their CA from the URL
+(`?tls_ca_file=`) instead.
+
 ## Follow-Up Boundary
 
 SFS-449 implements the PostgreSQL connection layer and replaces production
