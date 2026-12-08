@@ -75,33 +75,80 @@ larger host before `used` approaches `max`.
 
 ## Backup and restore
 
-A backup is a Redis snapshot plus the S3 objects that snapshot references.
+A backup is a Redis snapshot plus every S3 object that snapshot references.
+Back up one or the other format below; restore uses the matching procedure.
 
-1. Take the Redis snapshot: copy the AOF directory (`appenddirname`) while no
-   rewrite runs (set `auto-aof-rewrite-percentage 0` for the copy and check
-   `aof_rewrite_in_progress:0`), or `BGSAVE` and copy the RDB file.
-2. Keep the S3 side consistent with it. The snapshot can reference objects that
-   payload GC or the Janitor delete later, so keep deleted objects at least as
-   long as the backup (for example with bucket versioning or retention), or do
-   not run destructive Janitor work between the snapshot and its S3 backup.
+### Protect the S3 objects
 
-To restore:
+The snapshot references objects that StudioFS deletes later. Three things send
+S3 deletes: the janitor inside every mounted client, `studiofs janitor`, and
+`studiofs destroy`.
 
-1. Unmount the volume on every client.
-2. Stop the server and restore the snapshot. With `appendonly yes`, Redis
-   rebuilds the dataset from the AOF at startup and ignores `dump.rdb`, so:
-   - For an AOF backup, replace the AOF directory (`appenddirname`) with the
-     backup and start the server.
-   - For an RDB backup, put `dump.rdb` in place and start the server once with
-     `appendonly no` so it loads the RDB. Then run `CONFIG SET appendonly yes`,
-     wait until `INFO persistence` shows `aof_rewrite_in_progress:0` and
-     `aof_last_bgrewrite_status:ok`, and persist the setting (`CONFIG REWRITE`
-     or the config file). Do not restart with `appendonly yes` before the AOF
-     exists: Redis would start from an empty AOF.
+- With bucket versioning or object retention that outlives the backup, deleted
+  objects can be recovered, and nothing has to stop.
+- Without it, stop every deleter from the moment of the Redis snapshot until
+  the S3 copy is complete: unmount the volume on every client, and do not run
+  `studiofs janitor` or `studiofs destroy` for it. Stopping only the CLI
+  janitor is not enough, because mounted clients delete too.
 
-   Restore the S3 objects the snapshot references if any were deleted. Let no
-   client mount until the server runs with the required persistence again.
-3. Before a client mounts again, run `studiofs compatibility <name>` there. It
-   prints the local version and the shared head. A local version ahead of the
-   restored head means that cache saw changes the restore removed; do not
-   mount it or clear it, and ask for support.
+### Back up the AOF
+
+`appendonly yes` is required, so the AOF is the primary copy.
+
+1. Record `CONFIG GET auto-aof-rewrite-percentage`, then run
+   `CONFIG SET auto-aof-rewrite-percentage 0` to stop automatic rewrites.
+2. Do not run `BGREWRITEAOF` until step 5.
+3. Wait until `INFO persistence` shows `aof_rewrite_in_progress:0`.
+4. Copy the whole AOF directory (`appenddirname`, base, incremental and
+   manifest files together).
+5. Restore the recorded `auto-aof-rewrite-percentage`.
+
+A rewrite that starts during the copy replaces files in the directory, so the
+copy can mix two generations; that is why rewrites stay off until the copy
+ends.
+
+### Back up an RDB snapshot
+
+1. Note `LASTSAVE`, run `BGSAVE`, and wait until `LASTSAVE` changes and
+   `INFO persistence` shows `rdb_bgsave_in_progress:0` and
+   `rdb_last_bgsave_status:ok`.
+2. Copy the `dump.rdb` file (`dir` and `dbfilename`).
+
+### Restore
+
+1. Unmount the volume on every client, and run no `studiofs janitor` or
+   `studiofs destroy` for it.
+2. Stop the server. With `appendonly yes`, Redis rebuilds the dataset from the
+   AOF at startup and ignores `dump.rdb`, so a replaced `dump.rdb` alone is
+   not restored.
+   - **AOF backup:** replace the whole `appenddirname` directory with the
+     backup, then start the server with its normal configuration.
+   - **RDB backup:** move the current `appenddirname` directory aside, put
+     `dump.rdb` in place, and start the server once with `appendonly no` so it
+     loads the RDB. Run `CONFIG SET appendonly yes` and wait until
+     `INFO persistence` shows `aof_rewrite_in_progress:0` and
+     `aof_last_bgrewrite_status:ok`. Then persist the setting
+     (`CONFIG REWRITE` or the config file). Do not restart with
+     `appendonly yes` before that AOF exists, or Redis starts from an empty
+     or old AOF.
+3. Restore the S3 objects the snapshot references, if any were deleted.
+4. Before a client mounts again, run `studiofs compatibility <name>` there. The
+   report must show `Admission: read-write`. It also prints the local version
+   and the shared head. A local version ahead of the restored head means that
+   cache saw changes the restore removed; do not mount it or clear it, and ask
+   for support.
+
+### Verify a backup
+
+Test a backup before you need it, in an isolated environment that cannot reach
+the production Redis server or bucket. The restored metadata still names the
+production S3 endpoint and bucket, and a client connected to it could publish
+into, or delete from, the live volume.
+
+1. Restore the Redis backup on a test server, and copy the matching S3 objects
+   into a test S3 service that answers for the same endpoint and bucket inside
+   the isolated network.
+2. Connect a client with its own client root to the test server, and run
+   `studiofs compatibility <name>`; it must show `Admission: read-write`.
+3. Mount with `--read-only` and read a sample of files to confirm that their
+   payloads exist.
