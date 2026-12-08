@@ -16,7 +16,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use super::probe::{classify_redis_error, evaluate_admission, probe_server};
+use super::probe::{RedisServerFacts, classify_redis_error, evaluate_admission, probe_server};
 use super::{
     RedisAdmission, RedisEndpoint, RedisTlsMode, RedisTransportError, RedisTransportResult,
 };
@@ -401,6 +401,24 @@ impl RedisPool {
             .await?;
             Ok(conn)
         })
+        .await
+    }
+
+    /// Reads [`RedisServerFacts`] on one fresh connection for an operator
+    /// report. Unlike [`Self::connect`] it neither admits the server nor
+    /// retries, so a misconfigured server still yields its facts.
+    pub async fn probe_facts(
+        &self,
+        cancel: &CancellationToken,
+    ) -> RedisTransportResult<RedisServerFacts> {
+        let mut conn = self.open_multiplexed(cancel).await?;
+        bounded(
+            &self.endpoint,
+            self.config.response_timeout,
+            "server probe",
+            cancel,
+            probe_server(&mut conn, &self.endpoint),
+        )
         .await
     }
 
@@ -1071,9 +1089,10 @@ mod tests {
                                 bulk("# Server\r\nredis_version:8.0.3\r\nredis_mode:standalone\r\n")
                             }
                             ["INFO", "PERSISTENCE"] => bulk("# Persistence\r\naof_enabled:1\r\n"),
-                            ["INFO", "MEMORY"] => {
-                                bulk(&format!("maxmemory_policy:{}\r\n", lock(&policy)))
-                            }
+                            ["INFO", "MEMORY"] => bulk(&format!(
+                                "used_memory:1048576\r\nmaxmemory:0\r\nmaxmemory_policy:{}\r\n",
+                                lock(&policy)
+                            )),
                             ["CONFIG", "GET", _] => {
                                 let value = match args[2].as_str() {
                                     "appendfsync" => "always".to_owned(),
@@ -1129,6 +1148,23 @@ mod tests {
             matches!(&fresh, Err(RedisTransportError::Unsupported { reason, .. }) if reason.contains("noeviction")),
             "fresh connect must refuse allkeys-lru"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_facts_reports_a_refused_server_without_admitting_it() {
+        let policy = Arc::new(Mutex::new("allkeys-lru".to_owned()));
+        let (port, server) = fake_redis(policy).await;
+        let endpoint = RedisEndpoint::parse(&format!("redis://127.0.0.1:{port}/0")).expect("parse");
+        let pool = RedisPool::lazy(endpoint, fast_config(1)).expect("lazy pool");
+        let facts = pool
+            .probe_facts(&CancellationToken::new())
+            .await
+            .expect("probe reads facts from a server admission would refuse");
+        assert_eq!(facts.maxmemory_policy.as_deref(), Some("allkeys-lru"));
+        assert_eq!(facts.used_memory, Some(1_048_576));
+        assert_eq!(facts.maxmemory, Some(0));
+        assert!(matches!(pool.admission(), RedisAdmission::ReadOnly { .. }));
         server.abort();
     }
 

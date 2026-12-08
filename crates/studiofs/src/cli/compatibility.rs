@@ -14,6 +14,10 @@ use studiofs_meta::compat::{
     CheckpointDescriptor, ClientCapabilities, Compatibility, CompatibilityDecision, Operation,
     ReasonCode, VolumeRequirements,
 };
+use studiofs_meta::redis_transport::{
+    RedisAdmission, RedisEndpoint, RedisPool, RedisPoolConfig, RedisServerFacts, RedisServerKind,
+    RedisTransportError, RedisTransportResult, evaluate_admission,
+};
 use studiofs_meta::schema::{CURRENT_FORMAT_VERSION, FormatInfo, MetadataBackend};
 use studiofs_meta::shared_metadata::admin::{SchemaComponentRecord, SharedMetadataAdminBackend};
 use studiofs_meta::version::{LOCAL_METADATA_LAYOUT, SHARED_WRITE_REQUIREMENT};
@@ -21,6 +25,7 @@ use studiofs_meta::volume_protocol::{
     CutoverLocalState, ProtocolRejection, VolumeProtocol, missing_capabilities_for_session,
 };
 use studiofs_meta::{MetaError, RedbMetaEngine};
+use tokio_util::sync::CancellationToken;
 
 const SESSION_ACTION: &str = "upgrade or unmount that client";
 const UNPUBLISHED_ACTION: &str = "do not reinitialize or clear this cache; mount it with a compatible release so it publishes, or keep it until upgraded";
@@ -493,6 +498,130 @@ pub(crate) fn format_local_status(
     ]
 }
 
+/// Probed server facts plus the mount admission verdict derived from them.
+pub(crate) type RedisServerProbe =
+    RedisTransportResult<(RedisServerFacts, RedisTransportResult<RedisAdmission>)>;
+
+/// One bounded, non-admitting probe of the volume's Redis server. Never
+/// called from `studiofs status` or the mounted I/O path.
+async fn probe_redis_server(url: &str) -> RedisServerProbe {
+    let endpoint = RedisEndpoint::parse(url)?;
+    let pool = RedisPool::lazy(endpoint.clone(), RedisPoolConfig::default())?;
+    let facts = pool.probe_facts(&CancellationToken::new()).await?;
+    let admission = evaluate_admission(&facts, &endpoint);
+    Ok((facts, admission))
+}
+
+/// Redis server health lines. Prints no endpoint, DSN or server error text:
+/// failures are reported by category with the action to take.
+pub(crate) fn format_redis_server(probe: &RedisServerProbe) -> Vec<String> {
+    // Server-supplied text (config values, reasons, ACL user) must not inject
+    // terminal control sequences into the report.
+    redis_server_lines(probe)
+        .into_iter()
+        .map(|line| {
+            line.chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect()
+        })
+        .collect()
+}
+
+fn redis_server_lines(probe: &RedisServerProbe) -> Vec<String> {
+    let mut lines = vec!["Redis server".to_owned()];
+    let (facts, admission) = match probe {
+        Ok(probed) => probed,
+        Err(error) => {
+            // The server answered but refused a required probe (for example INFO).
+            let (status, admission) = match error {
+                RedisTransportError::Unsupported { .. } => (
+                    "reachable".to_owned(),
+                    format!("refused; {}", redis_failure(error)),
+                ),
+                _ => (redis_failure(error), "not evaluated".to_owned()),
+            };
+            lines.push(format!("  Status:           {status}"));
+            lines.push(format!("  Admission:        {admission}"));
+            return lines;
+        }
+    };
+    let server = match (facts.kind, facts.version) {
+        (RedisServerKind::Unknown, _) => "unknown (not Redis OSS or Valkey)".to_owned(),
+        (kind, version) => {
+            let name = if kind == RedisServerKind::Valkey {
+                "Valkey"
+            } else {
+                "Redis OSS"
+            };
+            let version = version.map_or_else(
+                || "version unknown".to_owned(),
+                |(major, minor, patch)| format!("{major}.{minor}.{patch}"),
+            );
+            format!("{name} {version}")
+        }
+    };
+    lines.push(format!("  Server:           {server}"));
+    if facts.kind == RedisServerKind::Unknown {
+        // The probe skips the optional INFO/CONFIG reads for an unknown server.
+        lines.push("  AOF:              not probed".to_owned());
+        lines.push("  maxmemory-policy: not probed".to_owned());
+        lines.push("  Memory:           not probed".to_owned());
+    } else {
+        let aof = match facts.aof_enabled {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "unknown (not readable)",
+        };
+        let fsync = facts.appendfsync.as_deref().unwrap_or("unknown");
+        lines.push(format!("  AOF:              {aof}, appendfsync {fsync}"));
+        lines.push(format!(
+            "  maxmemory-policy: {}",
+            facts.maxmemory_policy.as_deref().unwrap_or("unknown")
+        ));
+        let used = facts
+            .used_memory
+            .map_or_else(|| "unknown".to_owned(), super::utils::format_bytes);
+        let max = match facts.maxmemory {
+            Some(0) => "no limit".to_owned(),
+            Some(max) => super::utils::format_bytes(max),
+            None => "unknown".to_owned(),
+        };
+        lines.push(format!("  Memory:           {used} used / {max} max"));
+    }
+    lines.push(match admission {
+        Ok(RedisAdmission::ReadWrite) => "  Admission:        read-write".to_owned(),
+        Ok(RedisAdmission::ReadOnly { reason }) => {
+            format!("  Admission:        read-only; {reason}")
+        }
+        Err(error) => format!("  Admission:        refused; {}", redis_failure(error)),
+    });
+    lines
+}
+
+/// Categorized, secret-free text for a failed probe.
+fn redis_failure(error: &RedisTransportError) -> String {
+    match error {
+        // Every InvalidEndpoint message is a fixed string with no URL, host or password.
+        RedisTransportError::InvalidEndpoint(reason) => {
+            format!("invalid Redis endpoint in this volume's binding: {reason}")
+        }
+        // LOADING, BUSY and TRYAGAIN replies are classed as Unavailable too.
+        RedisTransportError::Unavailable { .. } | RedisTransportError::Cancelled => {
+            "unavailable or still loading; check that the server is running and reachable \
+             from this computer, then retry"
+                .to_owned()
+        }
+        RedisTransportError::Authentication { user, .. } => format!(
+            "authentication refused for ACL user {user}; check the credentials in the volume binding"
+        ),
+        RedisTransportError::Unsupported { reason, .. } => reason.clone(),
+        RedisTransportError::NotDispatched(inner) => redis_failure(inner),
+        RedisTransportError::Server { .. } | RedisTransportError::NotDurable { .. } => {
+            "the server returned an error to the health probe".to_owned()
+        }
+    }
+}
+
 impl CompatibilityArgs {
     pub(crate) fn dispatch(self) -> anyhow::Result<()> {
         let path =
@@ -509,6 +638,12 @@ impl CompatibilityArgs {
         let binding = super::upgrade::shared_binding(&local.format, &self.name)?;
         let local = &local;
         let runtime = tokio::runtime::Runtime::new()?;
+        // Printed first so a refused or unreachable server is explained even
+        // when the shared report below cannot connect.
+        if let Some(redis) = &local.format.metadata.redis {
+            let probe = runtime.block_on(probe_redis_server(&redis.url));
+            println!("{}\n", format_redis_server(&probe).join("\n"));
+        }
         let report = runtime
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(45), async {
@@ -933,6 +1068,158 @@ Actions
         }
         assert!(super::super::parse_for_test(&["compatibility"]).is_err());
         assert!(super::super::parse_for_test(&["compatibility", "one", "two"]).is_err());
+    }
+
+    fn redis_lines(probe: &RedisServerProbe) -> String {
+        let text = format_redis_server(probe).join("\n");
+        for secret in ["REDISPASSWORD", "redis://", "rediss://", "10.0.0.7"] {
+            assert!(!text.contains(secret), "{secret} leaked:\n{text}");
+        }
+        text
+    }
+
+    fn redis_facts() -> RedisServerFacts {
+        RedisServerFacts {
+            kind: RedisServerKind::Valkey,
+            version: Some((8, 1, 3)),
+            mode: Some("standalone".to_owned()),
+            aof_enabled: Some(true),
+            appendfsync: Some("always".to_owned()),
+            no_appendfsync_on_rewrite: Some("no".to_owned()),
+            maxmemory_policy: Some("noeviction".to_owned()),
+            used_memory: Some(3 * 1024 * 1024),
+            maxmemory: Some(512 * 1024 * 1024),
+        }
+    }
+
+    fn evaluated(facts: RedisServerFacts) -> RedisServerProbe {
+        let endpoint = RedisEndpoint::parse("redis://studiofs:REDISPASSWORD@10.0.0.7:6379/0")
+            .expect("test endpoint parses");
+        let admission = evaluate_admission(&facts, &endpoint);
+        Ok((facts, admission))
+    }
+
+    #[test]
+    fn redis_server_report_shows_a_healthy_server() {
+        let text = redis_lines(&evaluated(redis_facts()));
+        assert_eq!(
+            text,
+            "Redis server\n  \
+             Server:           Valkey 8.1.3\n  \
+             AOF:              enabled, appendfsync always\n  \
+             maxmemory-policy: noeviction\n  \
+             Memory:           3.0MiB used / 512.0MiB max\n  \
+             Admission:        read-write"
+        );
+    }
+
+    #[test]
+    fn redis_server_report_replaces_control_characters_from_the_server() {
+        let text = redis_lines(&evaluated(RedisServerFacts {
+            appendfsync: Some("always\u{1b}[2J\nAdmission: read-write".to_owned()),
+            ..redis_facts()
+        }));
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(
+            text.contains("appendfsync always?[2J?Admission: read-write"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn redis_server_report_explains_a_misconfigured_server() {
+        let text = redis_lines(&evaluated(RedisServerFacts {
+            aof_enabled: Some(false),
+            maxmemory_policy: Some("allkeys-lru".to_owned()),
+            maxmemory: Some(0),
+            ..redis_facts()
+        }));
+        assert!(text.contains("AOF:              disabled"), "{text}");
+        assert!(text.contains("maxmemory-policy: allkeys-lru"), "{text}");
+        assert!(text.contains("/ no limit max"), "{text}");
+        assert!(
+            text.contains("Admission:        refused; AOF is disabled; set appendonly yes"),
+            "{text}"
+        );
+
+        let text = redis_lines(&evaluated(RedisServerFacts {
+            maxmemory_policy: Some("allkeys-lru".to_owned()),
+            ..redis_facts()
+        }));
+        assert!(
+            text.contains(
+                "refused; maxmemory-policy is allkeys-lru; set maxmemory-policy noeviction"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn redis_server_report_categorizes_an_unreachable_server() {
+        let unreachable: RedisServerProbe = Err(RedisTransportError::NotDispatched(Box::new(
+            RedisTransportError::Unavailable {
+                endpoint: "redis://studiofs@10.0.0.7:6379/0".to_owned(),
+                detail: studiofs_meta::shared_metadata::error::RedactedBackendMessage::new(
+                    "connection refused by 10.0.0.7",
+                ),
+            },
+        )));
+        let text = redis_lines(&unreachable);
+        assert_eq!(
+            text,
+            "Redis server\n  \
+             Status:           unavailable or still loading; check that the server is running and reachable from this computer, then retry\n  \
+             Admission:        not evaluated"
+        );
+
+        let ca_file: RedisServerProbe = Err(RedisTransportError::InvalidEndpoint(
+            "tls_ca_file is missing, unreadable, or holds no valid PEM certificate".to_owned(),
+        ));
+        assert!(
+            redis_lines(&ca_file).contains("binding: tls_ca_file is missing"),
+            "{}",
+            redis_lines(&ca_file)
+        );
+
+        let auth: RedisServerProbe = Err(RedisTransportError::Authentication {
+            endpoint: "redis://studiofs@10.0.0.7:6379/0".to_owned(),
+            user: "studiofs".to_owned(),
+        });
+        assert!(redis_lines(&auth).contains("authentication refused for ACL user studiofs"));
+    }
+
+    #[test]
+    fn redis_server_report_refuses_admission_when_info_is_blocked() {
+        let blocked: RedisServerProbe = Err(RedisTransportError::Unsupported {
+            endpoint: "redis://studiofs@10.0.0.7:6379/0".to_owned(),
+            reason: "cannot identify server: grant INFO to the ACL user".to_owned(),
+        });
+        assert_eq!(
+            redis_lines(&blocked),
+            "Redis server\n  \
+             Status:           reachable\n  \
+             Admission:        refused; cannot identify server: grant INFO to the ACL user"
+        );
+    }
+
+    #[test]
+    fn redis_server_report_marks_unknown_server_facts_not_probed() {
+        let text = redis_lines(&evaluated(RedisServerFacts {
+            kind: RedisServerKind::Unknown,
+            version: None,
+            aof_enabled: None,
+            appendfsync: None,
+            maxmemory_policy: None,
+            used_memory: None,
+            maxmemory: None,
+            ..redis_facts()
+        }));
+        assert!(text.contains("AOF:              not probed"), "{text}");
+        assert!(text.contains("maxmemory-policy: not probed"), "{text}");
+        assert!(
+            text.contains("Admission:        refused; cannot identify"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -452,6 +452,10 @@ studiofs umount <mount-point>
 studiofs status <name>
 ```
 
+`status` makes no Redis network calls. For a Redis-backed volume, `studiofs compatibility <name>`
+also probes the Redis server (persistence, eviction policy, memory, admission);
+see [Operating a Redis-compatible metadata server](./redis-operations.md).
+
 ### `perf`
 
 ```bash

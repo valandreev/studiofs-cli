@@ -243,6 +243,7 @@ impl MetaReplication for PgMetaEngine {
             (last_successful_sync_unix_ms > 0).then_some(last_successful_sync_unix_ms);
 
         PgSyncDiagnostics {
+            backend: Some(self.backend.backend_kind()),
             local_applied_version,
             startup_target_version,
             remote_head_version,

@@ -1333,6 +1333,10 @@ impl std::fmt::Display for PgSyncWriteAuthorityReason {
 /// Structured, low-cost PostgreSQL synchronization diagnostics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PgSyncDiagnostics {
+    /// Shared metadata backend serving this mount. `None` when the diagnostics
+    /// came from a peer that predates the field.
+    #[serde(default)]
+    pub backend: Option<crate::schema::MetadataBackend>,
     /// Current PostgreSQL synchronization lifecycle.
     pub lifecycle: PgSyncLifecycle,
     /// Highest metadata version applied to the local serving view.
@@ -3069,6 +3073,25 @@ mod tests {
             serde_json::to_string(&PgSyncFailure::Cancelled).expect("cancelled failure serializes"),
             "\"cancelled\""
         );
+    }
+
+    #[test]
+    fn pg_sync_diagnostics_without_backend_field_deserializes() {
+        let mut payload = serde_json::to_value(PgSyncDiagnostics {
+            backend: Some(crate::schema::MetadataBackend::RedisCompatible),
+            ..PgSyncDiagnostics::default()
+        })
+        .expect("diagnostics serialize");
+        assert_eq!(payload["backend"], "redis_compatible");
+        payload
+            .as_object_mut()
+            .expect("diagnostics serialize as an object")
+            .remove("backend");
+
+        let decoded: PgSyncDiagnostics =
+            serde_json::from_value(payload).expect("pre-backend payload deserializes");
+        assert_eq!(decoded.backend, None);
+        assert_eq!(decoded, PgSyncDiagnostics::default());
     }
 
     #[test]
