@@ -502,7 +502,7 @@ impl CompatibilityArgs {
         let report = runtime
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(45), async {
-                    let mut admin = studiofs_meta::open_shared_metadata_admin(binding.url).await?;
+                    let mut admin = binding.open_admin().await?;
                     let shared = read_shared_facts(admin.as_mut(), binding.volume_id, false).await;
                     admin.abort().await;
                     Ok::<_, anyhow::Error>(format_report(

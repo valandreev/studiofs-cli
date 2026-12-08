@@ -156,8 +156,7 @@ impl UpgradeArgs {
             let steps = runtime
                 .block_on(async {
                     tokio::time::timeout(Duration::from_secs(45), async {
-                        let mut admin =
-                            studiofs_meta::open_shared_metadata_admin(binding.url).await?;
+                        let mut admin = binding.open_admin().await?;
                         let result = admin.migrate_schema(self.repair_schema).await;
                         admin.abort().await;
                         Ok::<_, anyhow::Error>(result?)
@@ -182,7 +181,7 @@ impl UpgradeArgs {
         let repair_schema = self.repair_schema;
         let shared = runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(45), async {
-                let mut admin = studiofs_meta::open_shared_metadata_admin(binding.url).await?;
+                let mut admin = binding.open_admin().await?;
                 let result = async {
                     for step in admin.migrate_schema(repair_schema).await? {
                         println!("Applied schema migration {step}.");
@@ -233,8 +232,7 @@ impl UpgradeArgs {
             let report = runtime
                 .block_on(async {
                     tokio::time::timeout(Duration::from_secs(45), async {
-                        let mut admin =
-                            studiofs_meta::open_shared_metadata_admin(binding.url).await?;
+                        let mut admin = binding.open_admin().await?;
                         let result = admin
                             .inspect_feature_cutover(
                                 binding.volume_id,
@@ -258,7 +256,7 @@ impl UpgradeArgs {
         let report = runtime
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(45), async {
-                    let mut admin = studiofs_meta::open_shared_metadata_admin(binding.url).await?;
+                    let mut admin = binding.open_admin().await?;
                     let result = admin
                         .execute_feature_cutover(
                             binding.volume_id,
@@ -367,6 +365,22 @@ fn finish_local_upgrade(
 pub(super) struct SharedBinding<'a> {
     pub(super) url: &'a str,
     pub(super) volume_id: i64,
+    /// The Redis binding, whose key prefix scopes the admin session.
+    redis: Option<&'a studiofs_meta::schema::RedisConfig>,
+}
+
+impl SharedBinding<'_> {
+    /// Opens an admin session in the volume's own namespace (its Redis key prefix).
+    pub(super) async fn open_admin(
+        self,
+    ) -> studiofs_meta::MetaResult<
+        Box<dyn studiofs_meta::shared_metadata::admin::SharedMetadataAdminBackend>,
+    > {
+        match self.redis {
+            Some(redis) => studiofs_meta::open_redis_volume_admin(redis).await,
+            None => studiofs_meta::open_shared_metadata_admin(self.url).await,
+        }
+    }
 }
 
 pub(super) fn shared_binding<'a>(
@@ -379,16 +393,11 @@ pub(super) fn shared_binding<'a>(
     let no_binding = "This volume has no PostgreSQL authority binding";
     let url = format.metadata.shared_metadata_url().context(no_binding)?;
     let volume_id = format.metadata.shared_volume_id().context(no_binding)?;
-    // ponytail: the URL-only admin entry opens Redis under the default prefix;
-    // add a binding-aware open when init/discover can write another prefix.
-    if let Some(redis) = &format.metadata.redis
-        && redis.key_prefix != studiofs_meta::redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX
-    {
-        bail!(
-            "This Redis volume uses a non-default key prefix, which this command does not support yet; metadata was not changed."
-        );
-    }
-    Ok(SharedBinding { url, volume_id })
+    Ok(SharedBinding {
+        url,
+        volume_id,
+        redis: format.metadata.redis.as_ref(),
+    })
 }
 
 async fn dry_run_report(
@@ -396,7 +405,7 @@ async fn dry_run_report(
     binding: SharedBinding<'_>,
     repair_schema: bool,
 ) -> anyhow::Result<String> {
-    let mut admin = studiofs_meta::open_shared_metadata_admin(binding.url).await?;
+    let mut admin = binding.open_admin().await?;
     let shared =
         compatibility::read_shared_facts(admin.as_mut(), binding.volume_id, repair_schema).await;
     admin.abort().await;
@@ -699,6 +708,16 @@ mod tests {
         assert_eq!(binding.url, "redis://:SECRETPW@cache:6379/0");
         assert_eq!(binding.volume_id, 9);
         assert!(shared_binding(&format, "other-name").is_err());
+
+        // A volume outside the default keyspace keeps its own prefix.
+        if let Some(redis) = format.metadata.redis.as_mut() {
+            redis.key_prefix = "sfs:tenant-a".to_owned();
+        }
+        let binding = shared_binding(&format, "redis-test").expect("custom-prefix binding");
+        assert_eq!(
+            binding.redis.map(|redis| redis.key_prefix.as_str()),
+            Some("sfs:tenant-a")
+        );
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //! read of the policy, head, checkpoints, maintenance and live sessions. The
 //! script then commits only while that read still holds (same epoch, head,
 //! checkpoint and live sessions with their fencing tokens, drained
-//! maintenance), which stands in for the PostgreSQL row locks.
+//! maintenance). Checkpoint encodings are not re-checked: `chk:index` only
+//! gains encodings, which can only remove a missing-checkpoint blocker.
 
 use redis::{Cmd, Value};
 
@@ -15,7 +16,9 @@ use crate::schema::MetadataBackend;
 use crate::shared_metadata::checkpoints::volume_policy::{
     advance_policy_epoch, maintenance_requirements_changed, require_cutover_ready,
 };
-use crate::shared_metadata::error::{SharedMetadataError, SharedMetadataResult};
+use crate::shared_metadata::error::{
+    RedactedBackendMessage, SharedMetadataError, SharedMetadataResult,
+};
 use crate::shared_metadata::ports::SharedSessionPort;
 use crate::shared_metadata::types::RemoteCallContext;
 use crate::volume_protocol::{
@@ -26,6 +29,7 @@ use crate::volume_protocol::{
 use super::keyspace::VolumeKeys;
 use super::lua_library::{
     ArgList, FN_EXECUTE_FEATURE_CUTOVER, exact, fcall, field_u64, malformed, refusal, split,
+    text_of,
 };
 use super::maintenance_probe::read_maintenance_activity;
 use super::replay::read_head_state;
@@ -140,7 +144,7 @@ pub async fn collect_cutover_shared_state(
         ));
     };
     for encoding in &encodings {
-        let descriptor = super::lua_library::text_of(encoding)
+        let descriptor = text_of(encoding)
             .and_then(|text| {
                 let (format, schema) = text.split_once(':')?;
                 Some(CheckpointDescriptor {
@@ -156,7 +160,9 @@ pub async fn collect_cutover_shared_state(
     let mut zcard = redis::cmd("ZCARD");
     zcard.arg(&keys.snap_jobs_q);
     let snapshot_jobs: u64 = match query(transport, &zcard, OP_COLLECT, ctx).await? {
-        Value::Int(count) => u64::try_from(count).unwrap_or(0),
+        Value::Int(count) => {
+            u64::try_from(count).map_err(|_| malformed(OP_COLLECT, "ZCARD reply is negative"))?
+        }
         _ => return Err(malformed(OP_COLLECT, "ZCARD reply is not an integer")),
     };
     let active_maintenance_detail = if snapshot_jobs > 0 {
@@ -249,8 +255,10 @@ pub async fn execute_feature_cutover(
     let cas = cutover_cas(&current, &next, &shared, &sessions, request.phase, actor_id)?;
     let keys = adapter.volume_keys(volume_id)?;
     let cmd = execute_feature_cutover_cmd(&keys, &cas);
-    let new_epoch = decode_execute_feature_cutover_reply(
-        execute_fcall(adapter.transport(), &cmd, OP_EXECUTE, ctx).await?,
+    let reply = execute_fcall(adapter.transport(), &cmd, OP_EXECUTE, ctx).await?;
+    let new_epoch = conflict_without_expected_epoch_is_retryable(
+        decode_execute_feature_cutover_reply(reply),
+        expected_epoch,
     )?;
     if new_epoch != next.epoch {
         return Err(malformed(
@@ -259,6 +267,26 @@ pub async fn execute_feature_cutover(
         ));
     }
     Ok(report)
+}
+
+/// PostgreSQL locks before reading, so a caller that named no epoch never sees
+/// a conflict there. Here a concurrent cutover between the read and the script
+/// does; report it as retryable instead of an epoch the caller never gave.
+fn conflict_without_expected_epoch_is_retryable(
+    result: SharedMetadataResult<u64>,
+    expected_epoch: Option<u64>,
+) -> SharedMetadataResult<u64> {
+    match result {
+        Err(SharedMetadataError::PolicyEpochConflict { .. }) if expected_epoch.is_none() => {
+            Err(SharedMetadataError::Unavailable {
+                operation: OP_EXECUTE,
+                detail: RedactedBackendMessage::new(
+                    "another cutover changed the volume policy; retry to re-evaluate readiness",
+                ),
+            })
+        }
+        other => other,
+    }
 }
 
 /// The script arguments for committing `next` over the observed read.
@@ -421,6 +449,28 @@ mod tests {
         assert_eq!(
             args[12..],
             ["2", "10", "8", "1", "0", "1", "{}", "op", "1", "s1", "3"]
+        );
+    }
+
+    #[test]
+    fn a_concurrent_cutover_is_retryable_only_without_an_expected_epoch() {
+        let conflict = || {
+            Err(SharedMetadataError::PolicyEpochConflict {
+                expected: 2,
+                found: 3,
+            })
+        };
+        assert!(matches!(
+            conflict_without_expected_epoch_is_retryable(conflict(), None),
+            Err(SharedMetadataError::Unavailable { .. })
+        ));
+        assert!(matches!(
+            conflict_without_expected_epoch_is_retryable(conflict(), Some(2)),
+            Err(SharedMetadataError::PolicyEpochConflict { .. })
+        ));
+        assert_eq!(
+            conflict_without_expected_epoch_is_retryable(Ok(3), None).expect("ok"),
+            3
         );
     }
 
