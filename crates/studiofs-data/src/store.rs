@@ -356,9 +356,6 @@ pub enum IoProfile {
     Write,
 }
 
-/// Objects per guarded volume delete batch: the S3 `DeleteObjects` maximum.
-const VOLUME_DELETE_BATCH: usize = 1000;
-
 impl From<&FormatInfo> for DataStoreConfig {
     fn from(info: &FormatInfo) -> Self {
         Self {
@@ -373,6 +370,24 @@ impl From<&FormatInfo> for DataStoreConfig {
             crypto: DataStoreCryptoConfig::from(&info.encryption),
             rotating_credentials: None,
         }
+    }
+}
+
+impl DataStoreConfig {
+    /// The `<volume_name>/<volume_uuid>/` root that the data prefix lives under,
+    /// or `None` when the prefix is not UUID-scoped. Such a root belongs to this
+    /// volume alone: a replacement volume with the same name has another UUID.
+    #[must_use]
+    pub fn uuid_scoped_root(&self) -> Option<String> {
+        let segment =
+            |s: &str| !s.is_empty() && !matches!(s, "." | "..") && !s.contains(['/', '\\']);
+        if !segment(&self.volume_name) || !segment(&self.volume_uuid) {
+            return None;
+        }
+        let root = format!("{}/{}/", self.volume_name, self.volume_uuid);
+        normalize_data_prefix(&self.volume_name, &self.data_prefix)
+            .starts_with(&root)
+            .then_some(root)
     }
 }
 
@@ -1569,42 +1584,30 @@ impl DataStore {
     ///
     /// WARNING: This deletes everything under `{volume_name}/`.
     pub async fn delete_volume_data(&self) -> DataResult<()> {
-        self.delete_volume_data_guarded(|| Ok(Duration::MAX)).await
+        self.delete_all_under(&format!("{}/", self.volume_name))
+            .await
     }
 
-    /// [`Self::delete_volume_data`], asking `before_batch` before each delete
-    /// batch is sent. It returns how long that batch may take (the batch fails
-    /// once it is exceeded, cancelling its requests), or an error that stops the
-    /// deletion before the batch. A full destroy uses it to stop deleting once its
-    /// exclusive claim can no longer be proven live.
-    pub async fn delete_volume_data_guarded(
-        &self,
-        mut before_batch: impl FnMut() -> DataResult<Duration>,
-    ) -> DataResult<()> {
-        let prefix = format!("{}/", self.volume_name);
+    /// Deletes everything under this volume's UUID-scoped root
+    /// ([`DataStoreConfig::uuid_scoped_root`]) and returns that root. Refuses,
+    /// deleting nothing, when the configured data prefix is not UUID-scoped.
+    pub async fn delete_uuid_scoped_volume_data(&self) -> DataResult<String> {
+        let root = self
+            .config
+            .uuid_scoped_root()
+            .ok_or_else(|| DataError::InvalidObjectKey(self.config.data_prefix.clone()))?;
+        self.delete_all_under(&root).await?;
+        Ok(root)
+    }
+
+    async fn delete_all_under(&self, prefix: &str) -> DataResult<()> {
         info!("deleting all objects with prefix: {}", prefix);
 
         // S3 prefixes need not be objects; remove_all's preliminary stat is unnecessary.
-        let mut objects = self.op.lister_with(&prefix).recursive(true).await?;
-        let mut batch = Vec::with_capacity(VOLUME_DELETE_BATCH);
-        loop {
-            let next = objects.next().await.transpose()?;
-            let listed_all = next.is_none();
-            batch.extend(next);
-            if batch.len() >= VOLUME_DELETE_BATCH || (listed_all && !batch.is_empty()) {
-                let limit = before_batch()?;
-                tokio::time::timeout(limit, self.op.delete_iter(batch.drain(..)))
-                    .await
-                    .map_err(|_| {
-                        DataError::Storage(format!(
-                            "a volume delete batch did not finish within {limit:?}; it was cancelled"
-                        ))
-                    })??;
-            }
-            if listed_all {
-                return Ok(());
-            }
-        }
+        let objects = self.op.lister_with(prefix).recursive(true).await?;
+        self.op.delete_try_stream(objects).await?;
+
+        Ok(())
     }
 
     fn validate_volume_key(&self, key: &str) -> DataResult<()> {
@@ -3581,48 +3584,79 @@ mod tests {
         store.delete_volume_data().await.unwrap();
     }
 
+    #[test]
+    fn uuid_scoped_root_requires_the_volume_uuid_segment() {
+        let mut config = encrypted_test_config();
+        config.data_prefix = format!("unit-volume/{}/objects/", config.volume_uuid);
+        assert_eq!(
+            config.uuid_scoped_root(),
+            Some(format!("unit-volume/{}/", config.volume_uuid))
+        );
+        for prefix in [
+            "unit-volume/objects/",
+            "",
+            "tenant/unit-volume/objects/",
+            "/",
+        ] {
+            config.data_prefix = prefix.to_owned();
+            assert_eq!(config.uuid_scoped_root(), None, "{prefix:?}");
+        }
+        config.data_prefix = "unit-volume/../objects/".to_owned();
+        config.volume_uuid = "..".to_owned();
+        assert_eq!(config.uuid_scoped_root(), None);
+    }
+
     #[tokio::test]
-    async fn guarded_volume_delete_stops_before_a_refused_batch() {
+    async fn uuid_scoped_delete_keeps_a_sibling_volume_with_the_same_name() {
         let raw = Operator::new(Memory::default()).unwrap();
+        let mut config = encrypted_test_config();
+        let uuid = config.volume_uuid.clone();
+        config.data_prefix = format!("unit-volume/{uuid}/objects/");
         let owned = [
-            "unit-volume/objects/aa/bb/payload",
-            "unit-volume/snapshots/marker",
+            format!("unit-volume/{uuid}/objects/aa/bb/payload"),
+            format!("unit-volume/{uuid}/objects/metadata/snapshots/marker"),
         ];
-        for key in owned {
+        let siblings = [
+            "unit-volume/11111111-2222-4333-8444-555555555555/objects/aa/bb/payload".to_owned(),
+            "unit-volume/objects/aa/bb/legacy".to_owned(),
+            format!("unit-volume/{uuid}-other/objects/payload"),
+        ];
+        for key in owned.iter().chain(&siblings) {
             raw.write(key, "payload").await.unwrap();
         }
+        let store = DataStore::with_operator_for_test(&config, raw.clone()).unwrap();
+
+        let root = store.delete_uuid_scoped_volume_data().await.unwrap();
+
+        assert_eq!(root, format!("unit-volume/{uuid}/"));
+        for key in &owned {
+            assert!(!raw.exists(key).await.unwrap(), "volume key remains: {key}");
+        }
+        for key in &siblings {
+            assert!(raw.exists(key).await.unwrap(), "sibling deleted: {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn uuid_scoped_delete_refuses_a_name_scoped_prefix_without_deleting() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        raw.write("unit-volume/objects/aa/bb/payload", "payload")
+            .await
+            .unwrap();
         let store =
             DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
 
-        let mut asked = 0;
-        let refused = store
-            .delete_volume_data_guarded(|| {
-                asked += 1;
-                Err(DataError::Storage("claim lapsed".to_owned()))
-            })
-            .await;
+        let refused = store.delete_uuid_scoped_volume_data().await;
 
-        assert!(matches!(refused, Err(DataError::Storage(_))), "{refused:?}");
-        assert_eq!(asked, 1);
-        for key in owned {
-            assert!(
-                raw.exists(key).await.unwrap(),
-                "deleted after refusal: {key}"
-            );
-        }
-
-        let mut asked = 0;
-        store
-            .delete_volume_data_guarded(|| {
-                asked += 1;
-                Ok(Duration::from_secs(30))
-            })
-            .await
-            .unwrap();
-        assert_eq!(asked, 1, "one guard check per delete batch");
-        for key in owned {
-            assert!(!raw.exists(key).await.unwrap(), "volume key remains: {key}");
-        }
+        assert!(
+            matches!(refused, Err(DataError::InvalidObjectKey(_))),
+            "{refused:?}"
+        );
+        assert!(
+            raw.exists("unit-volume/objects/aa/bb/payload")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
