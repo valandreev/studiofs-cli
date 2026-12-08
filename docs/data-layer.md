@@ -25,6 +25,25 @@ replace SFEC and SFEC does not replace TLS.
 
 ## S3 Key Layout
 
+### Volume Ownership Marker
+```
+<volume>/.studiofs-volume
+```
+- One small JSON object per volume name in a bucket, shared across all metadata
+  backends: `{"uuid":"<volume-uuid>","name":"<volume>","backend":"postgres"|"redis"}`.
+  It never contains credentials or DSNs.
+- `studiofs init` atomically claims this key with a conditional create
+  (`If-None-Match: *`) before writing metadata and refuses on any backend if a
+  marker already exists.
+- Writable `studiofs mount`, live `studiofs janitor`, `studiofs destroy`, and
+  `studiofs umeta --endpoint/--bucket` verify the marker at startup (or claim a
+  missing marker automatically for legacy volumes); read-only mounts only read
+  the marker and never refuse when it is missing. A foreign UUID refuses the
+  operation.
+- Full `studiofs destroy` deletes the volume's payload prefix first
+  (`<volume>/objects/` for PostgreSQL, `<volume>/<uuid>/` for Redis) and
+  removes `<volume>/.studiofs-volume` last.
+
 Files in StudioFS are split into fixed-size chunks (default 16 MiB). Each chunk is assigned a globally unique, sequential 64-bit object ID.
 
 Remote storage uses a 4x4 hybrid scheme:

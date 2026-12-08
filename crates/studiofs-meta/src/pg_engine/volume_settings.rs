@@ -757,6 +757,31 @@ impl SharedVolumeAdminBackend for PgVolumeAdminBackend {
         })
     }
 
+    fn read_verified_format_info<'a>(
+        &'a mut self,
+        volume_id: i64,
+        expected_uuid: &'a str,
+    ) -> VolumeAdminFuture<'a, Result<crate::FormatInfo, SharedVolumeLookupError>> {
+        Box::pin(async move {
+            let row = self
+                .client
+                .query_opt(
+                    "SELECT v.uuid, ms.format_info FROM volumes v JOIN metadata_state ms ON ms.vol=v.vol WHERE v.vol=$1",
+                    &[&volume_id],
+                )
+                .await
+                .map_err(|_| SharedVolumeLookupError::Query)?;
+            let row = row.ok_or(SharedVolumeLookupError::NotFound)?;
+            let volume_uuid: String = row.get(0);
+            let info = crate::decode_format_info(&row.get::<_, Vec<u8>>(1))
+                .map_err(|_| SharedVolumeLookupError::InvalidFormat)?;
+            if volume_uuid != expected_uuid || info.uuid != expected_uuid {
+                return Err(SharedVolumeLookupError::IdentityMismatch);
+            }
+            Ok(info)
+        })
+    }
+
     fn read_verified_volume_settings<'a>(
         &'a mut self,
         volume_id: i64,

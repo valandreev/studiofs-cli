@@ -4,8 +4,12 @@ use anyhow::{Context, bail};
 use clap::{ArgGroup, Args};
 use std::fmt;
 use std::time::Duration;
-use studiofs_data::normalize_s3_endpoint_transport;
+use studiofs_data::{
+    DataStore, DataStoreConfig, VolumeMarkerBackend, VolumeMarkerClaim,
+    normalize_s3_endpoint_transport,
+};
 use studiofs_meta::shared_metadata::SharedS3SettingsPatch;
+use studiofs_meta::shared_metadata::lifecycle::volume_settings::apply_shared_s3_settings_patch;
 
 #[derive(Args)]
 #[command(
@@ -162,6 +166,15 @@ impl UmetaArgs {
                     let resolved = session.resolve_volume_by_name(lookup_name).await?;
                     (resolved.volume_id, resolved.volume_uuid)
                 };
+                if patch.endpoint.is_some() || patch.bucket.is_some() {
+                    let current_format = session.read_verified_format_info(volume, &uuid).await?;
+                    let target_format =
+                        apply_shared_s3_settings_patch(current_format, &uuid, &patch)
+                            .map_err(|_| anyhow::anyhow!("shared volume identity mismatch"))?;
+                    let store = DataStore::new(&DataStoreConfig::from(&target_format))
+                        .map_err(|err| anyhow::anyhow!("cannot build target S3 client: {err}"))?;
+                    verify_or_claim_umeta_marker(&store, &target_format).await?;
+                }
                 session
                     .update_s3_settings(volume, &uuid, &patch, &client_id, now_ms)
                     .await
@@ -184,6 +197,24 @@ impl UmetaArgs {
             "Upgraded running mounts pick up access/secret key changes after their next successful metadata poll; endpoint, bucket, and region changes need a remount."
         );
         Ok(())
+    }
+}
+
+async fn verify_or_claim_umeta_marker(
+    store: &DataStore,
+    format_info: &studiofs_meta::FormatInfo,
+) -> anyhow::Result<()> {
+    let backend = VolumeMarkerBackend::from(format_info.metadata.backend);
+    match store.ensure_volume_marker(backend).await? {
+        VolumeMarkerClaim::Claimed(_) | VolumeMarkerClaim::AlreadyOurs(_) => Ok(()),
+        VolumeMarkerClaim::Foreign(existing) => bail!(
+            "target bucket '{}' already has a volume ownership marker for '{}' owned by volume UUID {} (backend: {}); refusing umeta for volume UUID {}",
+            format_info.bucket,
+            format_info.name,
+            existing.uuid,
+            existing.backend,
+            format_info.uuid,
+        ),
     }
 }
 
@@ -306,5 +337,57 @@ mod tests {
                     .contains("must not be empty")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn umeta_marker_guard_refuses_foreign_accepts_own_and_claims_missing() {
+        use super::*;
+        use studiofs_meta::{FormatInfo, FormatInfoDataStore};
+
+        let make_format = |uuid: &str| {
+            FormatInfo::new(
+                "vol".into(),
+                uuid.into(),
+                FormatInfoDataStore {
+                    endpoint: "https://s3.example.invalid".into(),
+                    bucket: "target-bucket".into(),
+                    access_key: "ak".into(),
+                    secret_key: "sk".into(),
+                    region: "us-east-1".into(),
+                },
+                4,
+            )
+            .unwrap()
+        };
+
+        let raw = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let ours = make_format("uuid-ours");
+        let foreign = make_format("uuid-foreign");
+
+        let our_store =
+            DataStore::with_operator_for_test(&DataStoreConfig::from(&ours), raw.clone()).unwrap();
+        let foreign_store =
+            DataStore::with_operator_for_test(&DataStoreConfig::from(&foreign), raw.clone())
+                .unwrap();
+
+        // Missing marker at target location -> claimed automatically.
+        verify_or_claim_umeta_marker(&our_store, &ours)
+            .await
+            .expect("missing marker should be claimed");
+        assert_eq!(
+            our_store.read_volume_marker().await.unwrap().unwrap().uuid,
+            "uuid-ours"
+        );
+
+        // Matching marker -> accepted.
+        verify_or_claim_umeta_marker(&our_store, &ours)
+            .await
+            .expect("matching marker should be accepted");
+
+        // Foreign marker -> refused.
+        let err = verify_or_claim_umeta_marker(&foreign_store, &foreign)
+            .await
+            .expect_err("foreign marker must be refused");
+        assert!(err.to_string().contains("uuid-ours"), "{err}");
     }
 }

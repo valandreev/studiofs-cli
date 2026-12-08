@@ -85,6 +85,7 @@ tray-icon = { version = "0.26.1", default-features = false, features = ["ksni"] 
 [dev-dependencies]
 # PostgreSQL fixtures only: production CLI code reaches shared metadata through
 # `studiofs_meta::shared_metadata::admin` (SFS-1039).
+studiofs-data = { workspace = true, features = ["test-utils"] }
 tokio-postgres.workspace = true
 dotenvy.workspace = true
 proc-macro2 = { version = "1", features = ["span-locations"] }

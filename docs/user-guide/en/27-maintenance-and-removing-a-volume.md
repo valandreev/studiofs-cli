@@ -56,7 +56,10 @@ completed a successful poll. A mount that cannot reach PostgreSQL continues
 using the old pair until connectivity returns and a poll succeeds.
 
 Changing the endpoint, bucket, or region takes effect after remounting because
-those values configure the S3 client itself. The credential rotation applies
+those values configure the S3 client itself. When `--endpoint` or `--bucket` is
+specified, `umeta` checks `<name>/.studiofs-volume` at the target location
+before saving: it refuses if the marker names another volume UUID, accepts a
+matching UUID, and claims a missing marker automatically. The credential rotation applies
 to live and snapshot mounts running the upgraded binary; standalone janitor and
 snapshot commands load their S3 settings when they start. After an endpoint or
 bucket change, `janitor` refuses to delete anything until this computer's local

@@ -9,7 +9,8 @@ use clap::Args;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use studiofs_data::{
-    DataStore, DataStoreConfig, DataStoreCryptoConfig, normalize_s3_endpoint_transport,
+    DataStore, DataStoreConfig, DataStoreCryptoConfig, VolumeMarkerBackend, VolumeMarkerClaim,
+    normalize_s3_endpoint_transport,
 };
 use studiofs_meta::{
     CURRENT_FORMAT_VERSION, DEFAULT_BLOCK_SIZE, ENCRYPTION_KEY_LENGTH, EncryptionConfig,
@@ -357,101 +358,136 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
         }
     }
 
-    // ── 3. Create metadata directory and initialize local DB ─────────────────
-    std::fs::create_dir_all(&meta_dir)?;
-
-    let db_path = meta_dir.join(format!("{name}.db"));
-    info!("initializing volume {name:?} at {db_path:?}");
-
-    let engine = RedbMetaEngine::open(&db_path)?;
-
+    // ── 3. Claim bucket ownership marker before writing any metadata ─────────
     let actual_block_size = DEFAULT_BLOCK_SIZE;
     let volume_uuid = Uuid::new_v4().to_string();
-
     let data_prefix = volume_data_prefix(&name, &volume_uuid, &postgres_dsn);
-    let encryption = EncryptionConfig::try_generate()?;
-    // Same ordered shared path as `studiofs compression` / `studiofs trash-days`;
-    // new volumes default to `zstd:3` compression, and peers replay this event.
-    let default_compression = studiofs_meta::trash::CompressionPolicy::zstd_default();
-    let (uid, gid) = get_current_ids();
+    let marker_backend = if studiofs_meta::schema::is_redis_meta_url(&postgres_dsn) {
+        VolumeMarkerBackend::Redis
+    } else {
+        VolumeMarkerBackend::Postgres
+    };
+    let mut marker_store_config = object_store.clone();
+    marker_store_config.volume_name = name.clone();
+    marker_store_config.data_prefix = data_prefix.clone();
+    marker_store_config.volume_uuid = volume_uuid.clone();
+    let marker_store = DataStore::new(&marker_store_config)?;
+    rt.block_on(claim_init_volume_marker(
+        &marker_store,
+        &object_store.bucket,
+        &name,
+        marker_backend,
+    ))?;
 
-    // One admin session spans create, seed, and settings: the Redis backend keeps the
-    // ID from `create_volume` pending until `seed_initial_metadata_state` on this session.
-    let mut admin = rt
-        .block_on(studiofs_meta::open_shared_metadata_admin(&postgres_dsn))
-        .map_err(super::utils::shared_admin_error)?;
-    let outcome = rt.block_on(async {
-        let provisioning = validate_volume_crypto_provisioning(actual_block_size, &encryption)?;
-        let postgres_volume_id = admin
-            .create_volume(&name, &volume_uuid, encryption.enabled, &provisioning)
-            .await
+    // ── 4. Create metadata directory and initialize local DB ─────────────────
+    let mut metadata_seeded = false;
+    let init_result = (|| -> anyhow::Result<FormatInfo> {
+        std::fs::create_dir_all(&meta_dir)?;
+
+        let db_path = meta_dir.join(format!("{name}.db"));
+        info!("initializing volume {name:?} at {db_path:?}");
+
+        let engine = RedbMetaEngine::open(&db_path)?;
+
+        let encryption = EncryptionConfig::try_generate()?;
+        // Same ordered shared path as `studiofs compression` / `studiofs trash-days`;
+        // new volumes default to `zstd:3` compression, and peers replay this event.
+        let default_compression = studiofs_meta::trash::CompressionPolicy::zstd_default();
+        let (uid, gid) = get_current_ids();
+
+        // One admin session spans create, seed, and settings: the Redis backend keeps the
+        // ID from `create_volume` pending until `seed_initial_metadata_state` on this session.
+        let mut admin = rt
+            .block_on(studiofs_meta::open_shared_metadata_admin(&postgres_dsn))
             .map_err(super::utils::shared_admin_error)?;
+        let outcome = rt.block_on(async {
+            let provisioning = validate_volume_crypto_provisioning(actual_block_size, &encryption)?;
+            let postgres_volume_id = admin
+                .create_volume(&name, &volume_uuid, encryption.enabled, &provisioning)
+                .await
+                .map_err(super::utils::shared_admin_error)?;
 
-        // ── 6. Persist format info ────────────────────────────────────────────
-        let format_info = FormatInfo {
-            format_version: CURRENT_FORMAT_VERSION,
-            name: name.clone(),
-            uuid: volume_uuid,
-            endpoint: object_store.endpoint.clone(),
-            bucket: object_store.bucket.clone(),
-            access_key: object_store.access_key.clone(),
-            secret_key: object_store.secret_key.clone(),
-            region: object_store.region.clone(),
-            data_prefix,
-            metadata: studiofs_meta::schema::shared_metadata_config(
-                &postgres_dsn,
-                postgres_volume_id,
-            ),
-            encryption,
-            block_size: actual_block_size,
-        };
-        engine.set_format_info(&format_info)?;
-
-        // Initialize root inode owned by the current user
-        engine.init_root(uid, gid)?;
-        let checkpoint_bytes = engine.export_serving_checkpoint_bytes()?;
-        let format_info_bytes = serde_json::to_vec(&format_info)?;
-        admin
-            .seed_initial_metadata_state(postgres_volume_id, &checkpoint_bytes, &format_info_bytes)
-            .await
-            .map_err(super::utils::shared_admin_error)?;
-
-        let settings = async {
-            let now_ms = i64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_millis(),
-            )?;
-            let client_id = format!("cli-init-{}", Uuid::new_v4());
-            admin
-                .set_initial_volume_settings(
+            // ── 6. Persist format info ────────────────────────────────────────
+            let format_info = FormatInfo {
+                format_version: CURRENT_FORMAT_VERSION,
+                name: name.clone(),
+                uuid: volume_uuid.clone(),
+                endpoint: object_store.endpoint.clone(),
+                bucket: object_store.bucket.clone(),
+                access_key: object_store.access_key.clone(),
+                secret_key: object_store.secret_key.clone(),
+                region: object_store.region.clone(),
+                data_prefix: data_prefix.clone(),
+                metadata: studiofs_meta::schema::shared_metadata_config(
+                    &postgres_dsn,
                     postgres_volume_id,
-                    default_compression,
-                    trash_days,
-                    &client_id,
-                    now_ms,
+                ),
+                encryption,
+                block_size: actual_block_size,
+            };
+            engine.set_format_info(&format_info)?;
+
+            // Initialize root inode owned by the current user
+            engine.init_root(uid, gid)?;
+            let checkpoint_bytes = engine.export_serving_checkpoint_bytes()?;
+            let format_info_bytes = serde_json::to_vec(&format_info)?;
+            admin
+                .seed_initial_metadata_state(
+                    postgres_volume_id,
+                    &checkpoint_bytes,
+                    &format_info_bytes,
                 )
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("new volume settings changed concurrently"))?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        settings.map_err(|error| {
-            if trash_days > 0 {
-                anyhow::anyhow!(
-                    "Volume was created with default settings; setting compression ({default_compression}) and trash days failed ({error}). Retry with `studiofs compression {name} {default_compression}` and `studiofs trash-days {name} {trash_days}`."
-                )
-            } else {
-                anyhow::anyhow!(
-                    "Volume was created with compression disabled; setting compression ({default_compression}) failed ({error}). Retry with `studiofs compression {name} {default_compression}`."
-                )
+                .await
+                .map_err(super::utils::shared_admin_error)?;
+            metadata_seeded = true;
+
+            let settings = async {
+                let now_ms = i64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_millis(),
+                )?;
+                let client_id = format!("cli-init-{}", Uuid::new_v4());
+                admin
+                    .set_initial_volume_settings(
+                        postgres_volume_id,
+                        default_compression,
+                        trash_days,
+                        &client_id,
+                        now_ms,
+                    )
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("new volume settings changed concurrently"))?;
+                Ok::<_, anyhow::Error>(())
             }
-        })?;
-        Ok::<_, anyhow::Error>(format_info)
-    });
-    rt.block_on(admin.abort());
-    drop(engine);
-    let format_info = outcome?;
+            .await;
+            settings.map_err(|error| {
+                if trash_days > 0 {
+                    anyhow::anyhow!(
+                        "Volume was created with default settings; setting compression ({default_compression}) and trash days failed ({error}). Retry with `studiofs compression {name} {default_compression}` and `studiofs trash-days {name} {trash_days}`."
+                    )
+                } else {
+                    anyhow::anyhow!(
+                        "Volume was created with compression disabled; setting compression ({default_compression}) failed ({error}). Retry with `studiofs compression {name} {default_compression}`."
+                    )
+                }
+            })?;
+            Ok::<_, anyhow::Error>(format_info)
+        });
+        rt.block_on(admin.abort());
+        drop(engine);
+        outcome
+    })();
+    let format_info = match init_result {
+        Ok(info) => info,
+        Err(err) => {
+            if !metadata_seeded {
+                let _ = rt.block_on(marker_store.delete_volume_marker());
+            }
+            return Err(err);
+        }
+    };
+    let db_path = meta_dir.join(format!("{name}.db"));
     if trash_days > 0 {
         println!("✓ Trash keeps native Move to Trash entries for {trash_days} day(s).");
     }
@@ -506,6 +542,25 @@ fn write_success_summary(
         "Run `studiofs mount {} <mount-point>` to mount.",
         name
     )
+}
+
+async fn claim_init_volume_marker(
+    store: &DataStore,
+    bucket: &str,
+    name: &str,
+    backend: VolumeMarkerBackend,
+) -> anyhow::Result<()> {
+    match store.claim_volume_marker(backend).await? {
+        VolumeMarkerClaim::Claimed(_) => Ok(()),
+        VolumeMarkerClaim::Foreign(existing) | VolumeMarkerClaim::AlreadyOurs(existing) => {
+            Err(anyhow::anyhow!(
+                "Bucket '{bucket}' already has a volume ownership marker for '{name}' \
+                 owned by volume UUID {} (backend: {}). Refusing init to protect existing data.",
+                existing.uuid,
+                existing.backend
+            ))
+        }
+    }
 }
 
 /// The S3 data prefix recorded for a new volume. A Redis-backed volume's prefix
@@ -887,5 +942,89 @@ mod tests {
             [0xC7; studiofs_meta::ENCRYPTION_KEY_LENGTH]
         );
         assert_eq!(row.state, "active");
+    }
+
+    #[tokio::test]
+    async fn init_marker_claim_refuses_existing_pg_or_redis_marker() {
+        let raw = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let make_store = |uuid: &str, data_prefix: &str| {
+            DataStore::with_operator_for_test(
+                &DataStoreConfig {
+                    endpoint: "https://s3.example.invalid".into(),
+                    bucket: "shared-bucket".into(),
+                    access_key: "ak".into(),
+                    secret_key: "sk".into(),
+                    region: "us-east-1".into(),
+                    volume_name: "proj".into(),
+                    data_prefix: data_prefix.into(),
+                    volume_uuid: uuid.into(),
+                    crypto: DataStoreCryptoConfig::from(EncryptionConfig::new(
+                        [0x11; ENCRYPTION_KEY_LENGTH],
+                    )),
+                    rotating_credentials: None,
+                },
+                raw.clone(),
+            )
+            .unwrap()
+        };
+
+        // Postgres init claims the marker first.
+        let pg_store = make_store("pg-uuid-1", "proj/objects/");
+        claim_init_volume_marker(
+            &pg_store,
+            "shared-bucket",
+            "proj",
+            VolumeMarkerBackend::Postgres,
+        )
+        .await
+        .expect("first PG init should claim marker");
+
+        // Second init on Redis with the same name refuses and preserves the PG marker.
+        let redis_store = make_store("redis-uuid-2", "proj/redis-uuid-2/objects/");
+        let err = claim_init_volume_marker(
+            &redis_store,
+            "shared-bucket",
+            "proj",
+            VolumeMarkerBackend::Redis,
+        )
+        .await
+        .expect_err("Redis init must refuse when PG marker exists");
+        let msg = err.to_string();
+        assert!(msg.contains("pg-uuid-1"), "{msg}");
+        assert!(msg.contains("postgres"), "{msg}");
+
+        // Second init on Postgres with a new UUID also refuses.
+        let pg_store_2 = make_store("pg-uuid-3", "proj/objects/");
+        let err = claim_init_volume_marker(
+            &pg_store_2,
+            "shared-bucket",
+            "proj",
+            VolumeMarkerBackend::Postgres,
+        )
+        .await
+        .expect_err("second PG init must refuse when PG marker exists");
+        assert!(err.to_string().contains("pg-uuid-1"));
+
+        // Reverse direction: after clearing the marker, Redis claims first and PG refuses.
+        pg_store.delete_volume_marker().await.unwrap();
+        claim_init_volume_marker(
+            &redis_store,
+            "shared-bucket",
+            "proj",
+            VolumeMarkerBackend::Redis,
+        )
+        .await
+        .expect("Redis init should claim empty marker");
+        let err = claim_init_volume_marker(
+            &pg_store_2,
+            "shared-bucket",
+            "proj",
+            VolumeMarkerBackend::Postgres,
+        )
+        .await
+        .expect_err("PG init must refuse when Redis marker exists");
+        let msg = err.to_string();
+        assert!(msg.contains("redis-uuid-2"), "{msg}");
+        assert!(msg.contains("redis"), "{msg}");
     }
 }

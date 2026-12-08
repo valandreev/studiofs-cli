@@ -191,6 +191,13 @@ pub trait SharedVolumeAdminBackend: Send {
         name: &'a str,
     ) -> VolumeAdminFuture<'a, Result<ResolvedSharedVolumeRef, SharedVolumeLookupError>>;
 
+    /// Reads the stored shared [`FormatInfo`] after verifying the volume UUID.
+    fn read_verified_format_info<'a>(
+        &'a mut self,
+        volume_id: i64,
+        expected_uuid: &'a str,
+    ) -> VolumeAdminFuture<'a, Result<FormatInfo, SharedVolumeLookupError>>;
+
     /// Reads shared settings after verifying the volume UUID.
     fn read_verified_volume_settings<'a>(
         &'a mut self,

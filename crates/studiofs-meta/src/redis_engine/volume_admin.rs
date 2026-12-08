@@ -317,6 +317,30 @@ impl SharedVolumeAdminBackend for RedisVolumeAdminBackend {
         Box::pin(async move { self.resolve_by_name(name).await })
     }
 
+    fn read_verified_format_info<'a>(
+        &'a mut self,
+        volume_id: i64,
+        expected_uuid: &'a str,
+    ) -> VolumeAdminFuture<'a, Result<FormatInfo, SharedVolumeLookupError>> {
+        Box::pin(async move {
+            let ctx = admin_context();
+            let info =
+                self.stored_format_info(volume_id, &ctx)
+                    .await
+                    .map_err(|error| match error {
+                        SharedMetadataError::NotFound { .. } => SharedVolumeLookupError::NotFound,
+                        SharedMetadataError::Integrity { .. } => {
+                            SharedVolumeLookupError::InvalidFormat
+                        }
+                        _ => SharedVolumeLookupError::Query,
+                    })?;
+            if info.uuid != expected_uuid {
+                return Err(SharedVolumeLookupError::IdentityMismatch);
+            }
+            Ok(info)
+        })
+    }
+
     fn read_verified_volume_settings<'a>(
         &'a mut self,
         volume_id: i64,

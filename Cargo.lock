@@ -5113,6 +5113,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "studiofs-meta",
  "thiserror 2.0.21",

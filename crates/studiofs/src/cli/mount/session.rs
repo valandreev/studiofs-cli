@@ -1394,6 +1394,22 @@ impl MountPlan {
             let runtime = Runtime::new()
                 .map_err(|error| anyhow::anyhow!("failed to create tokio runtime: {error}"))?;
             let _guard = runtime.enter();
+            let marker_store = studiofs_data::DataStore::new(&data_config).map_err(|error| {
+                anyhow::anyhow!("failed to init data store for volume marker check: {error}")
+            })?;
+            match runtime.block_on(tokio::time::timeout(
+                Duration::from_secs(5),
+                verify_mount_volume_marker(&marker_store, &format_info, self.read_only_mount),
+            )) {
+                Ok(result) => result?,
+                Err(_) => {
+                    warn!(
+                        volume = %format_info.name,
+                        read_only = self.read_only_mount,
+                        "timed out verifying bucket ownership marker at mount startup; continuing local-first mount"
+                    );
+                }
+            }
             let backend = backend_factory();
             let diagnostics_runtime_fingerprint = LiveMountRuntimeFingerprint {
                 bridge: backend.name().to_string(),
@@ -2399,6 +2415,67 @@ where
         );
     }
     !disabled
+}
+
+async fn verify_mount_volume_marker(
+    store: &studiofs_data::DataStore,
+    format_info: &FormatInfo,
+    read_only: bool,
+) -> anyhow::Result<()> {
+    if read_only {
+        match store.read_volume_marker().await {
+            Ok(None) => Ok(()),
+            Ok(Some(existing)) if existing.uuid == format_info.uuid => Ok(()),
+            Ok(Some(existing)) => anyhow::bail!(
+                "bucket '{}' has a volume ownership marker for '{}' owned by a different volume UUID {} (backend: {}); refusing read-only mount for volume UUID {}",
+                format_info.bucket,
+                format_info.name,
+                existing.uuid,
+                existing.backend,
+                format_info.uuid,
+            ),
+            Err(err) if err.is_retryable() => {
+                warn!(
+                    volume = %format_info.name,
+                    error = %err,
+                    "could not verify bucket ownership marker at read-only mount startup; continuing local-first mount"
+                );
+                Ok(())
+            }
+            Err(err) => Err(anyhow::anyhow!(
+                "failed to verify bucket ownership marker for '{}': {err}",
+                format_info.name
+            )),
+        }
+    } else {
+        let backend = studiofs_data::VolumeMarkerBackend::from(format_info.metadata.backend);
+        match store.ensure_volume_marker(backend).await {
+            Ok(
+                studiofs_data::VolumeMarkerClaim::Claimed(_)
+                | studiofs_data::VolumeMarkerClaim::AlreadyOurs(_),
+            ) => Ok(()),
+            Ok(studiofs_data::VolumeMarkerClaim::Foreign(existing)) => anyhow::bail!(
+                "bucket '{}' has a volume ownership marker for '{}' owned by a different volume UUID {} (backend: {}); refusing writable mount for volume UUID {}",
+                format_info.bucket,
+                format_info.name,
+                existing.uuid,
+                existing.backend,
+                format_info.uuid,
+            ),
+            Err(err) if err.is_retryable() => {
+                warn!(
+                    volume = %format_info.name,
+                    error = %err,
+                    "could not verify or claim bucket ownership marker at mount startup; continuing local-first mount"
+                );
+                Ok(())
+            }
+            Err(err) => Err(anyhow::anyhow!(
+                "failed to verify or claim bucket ownership marker for '{}': {err}",
+                format_info.name
+            )),
+        }
+    }
 }
 
 fn apply_mount_endpoint_override(
@@ -4658,5 +4735,71 @@ mod tests {
             .launch()
             .expect("mount launch should survive diagnostics startup failure");
         assert_eq!(events.lock().expect("lock events").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mount_marker_guard_handles_writable_and_read_only_modes() {
+        let raw = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let make_format = |uuid: &str| {
+            FormatInfo::new(
+                "demo".into(),
+                uuid.into(),
+                studiofs_meta::FormatInfoDataStore {
+                    endpoint: "https://storage.example".into(),
+                    bucket: "bucket-demo".into(),
+                    access_key: "ak".into(),
+                    secret_key: "sk".into(),
+                    region: "us-east-1".into(),
+                },
+                4,
+            )
+            .unwrap()
+        };
+
+        let vol_a = make_format("uuid-a");
+        let vol_b = make_format("uuid-b");
+        let store_a = studiofs_data::DataStore::with_operator_for_test(
+            &DataStoreConfig::from(&vol_a),
+            raw.clone(),
+        )
+        .unwrap();
+        let store_b = studiofs_data::DataStore::with_operator_for_test(
+            &DataStoreConfig::from(&vol_b),
+            raw.clone(),
+        )
+        .unwrap();
+
+        // Read-only mount on a legacy volume without marker succeeds and does not write a marker.
+        verify_mount_volume_marker(&store_a, &vol_a, true)
+            .await
+            .expect("read-only mount must accept missing marker");
+        assert_eq!(store_a.read_volume_marker().await.unwrap(), None);
+
+        // Writable mount claims the missing marker automatically.
+        verify_mount_volume_marker(&store_a, &vol_a, false)
+            .await
+            .expect("writable mount should claim missing marker");
+        assert_eq!(
+            store_a.read_volume_marker().await.unwrap().unwrap().uuid,
+            "uuid-a"
+        );
+
+        // Both writable and read-only mounts accept their own marker.
+        verify_mount_volume_marker(&store_a, &vol_a, false)
+            .await
+            .expect("writable mount should accept own marker");
+        verify_mount_volume_marker(&store_a, &vol_a, true)
+            .await
+            .expect("read-only mount should accept own marker");
+
+        // Both writable and read-only mounts refuse a foreign marker.
+        let err_rw = verify_mount_volume_marker(&store_b, &vol_b, false)
+            .await
+            .expect_err("writable mount must refuse foreign marker");
+        assert!(err_rw.to_string().contains("uuid-a"), "{err_rw}");
+        let err_ro = verify_mount_volume_marker(&store_b, &vol_b, true)
+            .await
+            .expect_err("read-only mount must refuse foreign marker");
+        assert!(err_ro.to_string().contains("uuid-a"), "{err_ro}");
     }
 }
