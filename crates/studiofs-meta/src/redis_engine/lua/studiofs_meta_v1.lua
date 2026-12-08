@@ -2901,6 +2901,69 @@ end
 -- meta.publication_epoch, so a writer admitted under the old epoch cannot
 -- publish once this commits. Returns {'ok', new_epoch}.
 local CUTOVER_SESSION_LIMIT = 256
+local FEATURE_STATES = { available = true, compatible = true, required = true, retired = true }
+
+-- True when t holds exactly the keys in allowed (deny_unknown_fields).
+local function only_keys(t, allowed)
+  local n = 0
+  for k in pairs(t) do
+    if allowed[k] == nil then
+      return false
+    end
+    n = n + 1
+  end
+  local want = 0
+  for _ in pairs(allowed) do
+    want = want + 1
+  end
+  return n == want
+end
+
+local function u16_value(v)
+  return type(v) == 'number' and v >= 0 and v <= 65535 and v == math.floor(v)
+end
+
+-- A JSON array of strings (BTreeSet<String>); an empty array decodes as {}.
+local function string_set(t)
+  if type(t) ~= 'table' then
+    return false
+  end
+  local n = 0
+  for k, v in pairs(t) do
+    if type(k) ~= 'number' or type(v) ~= 'string' then
+      return false
+    end
+    n = n + 1
+  end
+  for i = 1, n do
+    if t[i] == nil then
+      return false
+    end
+  end
+  return true
+end
+
+-- Mirrors the serde shape of ProtocolRequirements, so the script never
+-- commits a policy VolumeProtocol::decode rejects as undecodable.
+local function valid_requirements(doc)
+  if type(doc) ~= 'table'
+      or not only_keys(doc, { read = 1, write = 1, maintain = 1, checkpoint = 1, features = 1 })
+      or not string_set(doc.read) or not string_set(doc.write) or not string_set(doc.maintain)
+      or type(doc.checkpoint) ~= 'table' or type(doc.features) ~= 'table' then
+    return false
+  end
+  local chk = doc.checkpoint
+  if not only_keys(chk, { format = 1, schema = 1 }) or not u16_value(chk.format)
+      or not u16_value(chk.schema) then
+    return false
+  end
+  for name, state in pairs(doc.features) do
+    if type(name) ~= 'string' or FEATURE_STATES[state] == nil then
+      return false
+    end
+  end
+  return true
+end
 
 local function execute_feature_cutover_validate(keys, args)
   need_keys(keys, 9)
@@ -2921,6 +2984,9 @@ local function execute_feature_cutover_validate(keys, args)
   local observed = {}
   for _ = 1, session_count do
     local sid = take(c)
+    if observed[sid] ~= nil then
+      bad('duplicate session id')
+    end
     observed[sid] = need_uint(take(c), 'session_fencing_token')
   end
   finish(c)
@@ -2929,13 +2995,9 @@ local function execute_feature_cutover_validate(keys, args)
   end
   local req_doc = decode_doc(requirements)
   -- Mirror VolumeProtocol::decode: never commit a policy Rust readers reject.
-  if req_doc == nil or actor == '' or volume_uuid == '' or write_req < 1 or write_req > 32767 then
+  if not valid_requirements(req_doc) or actor == '' or volume_uuid == ''
+      or write_req < 1 or write_req > 32767 then
     bad('cutover policy')
-  end
-  for _, field in ipairs({ 'read', 'write', 'maintain', 'checkpoint', 'features' }) do
-    if type(req_doc[field]) ~= 'table' then
-      bad('cutover policy')
-    end
   end
   local mv = meta_view(keys[1])
   if vget(mv, 'uuid') ~= volume_uuid then

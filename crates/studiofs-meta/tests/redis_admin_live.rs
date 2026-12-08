@@ -792,6 +792,35 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
         ),
         "the script accepted an incomplete policy",
     )?;
+    let mut nested: serde_json::Value = serde_json::from_str(&policy)?;
+    nested["read"] = serde_json::json!([1]);
+    check(
+        matches!(
+            refused(
+                drift(&volume_uuid, &nested.to_string(), Vec::new()),
+                &mut conn
+            )
+            .await?,
+            SharedMetadataError::Integrity { .. }
+        ),
+        "the script accepted a policy with a malformed requirement set",
+    )?;
+    // A repeated id must not stand in for a session the CAS omits.
+    check(
+        matches!(
+            refused(
+                drift(
+                    &volume_uuid,
+                    &policy,
+                    vec![(session.to_string(), 1), (session.to_string(), 1)]
+                ),
+                &mut conn
+            )
+            .await?,
+            SharedMetadataError::Integrity { .. }
+        ),
+        "the script accepted a duplicate session id",
+    )?;
     check(
         matches!(
             refused(drift(&volume_uuid, &policy, Vec::new()), &mut conn).await?,

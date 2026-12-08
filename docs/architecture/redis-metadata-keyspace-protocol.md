@@ -584,9 +584,12 @@ observed set: `HLEN` equals the observed count and every observed session is
 present with the same fencing token (close and takeover bump it). Any drift
 refuses with the retryable `CUTOVER_STATE_CHANGED`, so a retry re-evaluates
 readiness; this replaces the PostgreSQL row locks. Before any of this the
-script refuses a policy `VolumeProtocol::decode` would reject: the
-requirements must carry `read`, `write`, `maintain`, `checkpoint` and
-`features`, and `write_requirement` must be in `1..=32767`. With `check_maintenance` (Activate,
+script refuses, as malformed, a repeated observed session id and a policy
+whose serde shape `VolumeProtocol::decode` would reject: exactly the fields
+`read`, `write`, `maintain` (string arrays), `checkpoint` (exactly `format`
+and `schema`, both `u16`) and `features` (name to `available`, `compatible`,
+`required` or `retired`), with `write_requirement` in `1..=32767`. Semantic
+consistency stays with the Rust `advance_policy_epoch` that built the policy. With `check_maintenance` (Activate,
 Contract, or changed maintain requirements) the script calls
 `maintenance_activity` and refuses with `MAINTENANCE_IN_PROGRESS` on any
 reason (`janitor_lease`, `snapshot_cleanup_lease`, `object_deletion_lease`;
