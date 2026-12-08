@@ -218,6 +218,17 @@ and the stage age (`settings.updated_at_ms`) in the same call that sets
 the reservation age (`vol:init_owner` `at:<id>`) gates `recover_volume_init`,
 which fences any staging before it releases the reservation.
 
+*SFS-1169 full destroy:* `studiofs destroy` first takes an exclusive claim with
+`sfs_destroy_claim` (`{global}:vol:init_owner` fields `destroy:<id>` and
+`destroy_exp:<id>`, 120 s server-time TTL, renewed while S3 is deleted). The
+destroy-mode `sfs_begin_destroy` (4 keys, adding `format_info`) refuses unless
+`format_info` equals the bytes the operator confirmed and records the claim
+token as `meta.destroy_claim`. `sfs_release_volume_identity` refuses unless a
+live claim, if any, is the caller's, and removes it. Step 5's `UNLINK` of
+`meta` + `format_info` is `sfs_finish_destroy`, which requires
+`meta.destroy_claim` to match. Reclaim mode replies `seeded` for any volume
+that carries `destroy_claim`.
+
 ---
 
 ## 3. Complete Keyspace Registry and Encodings (0.2.3–0.2.6 Baseline)
