@@ -410,12 +410,12 @@ async fn release_global_identity(
 ///    ever stages under it.
 /// 3. Atomically stages `format_info` + `settings` with a unique per-attempt
 ///    `init_token` via `sfs_stage_volume_init`. On a definite Phase-1 refusal
-///    (zero writes), `{global}` is released. On an unknown outcome (`Unavailable`,
-///    `Cancelled`, `DeadlineExceeded`) the attempt's token is fenced with `sfs_abort_volume_init`,
-///    which rolls back a committed stage and also fences an empty slot, so a
-///    delayed stage of that token is refused; `{global}` is then released.
-///    Only when the abort does not confirm does `{global}` stay reserved until
-///    [`recover_volume_init`].
+///    (zero writes), the `{global}` release is attempted. On an unknown outcome
+///    (`Unavailable`, `Cancelled`, `DeadlineExceeded`) the attempt's token is
+///    fenced with `sfs_abort_volume_init`, which rolls back a committed stage and
+///    also fences an empty slot, so a delayed stage of that token is refused;
+///    the `{global}` release is then attempted. When the abort does not confirm,
+///    `{global}` stays reserved until [`recover_volume_init`].
 /// 4. Atomically activates `meta=active` and clears `init_token` via
 ///    `sfs_activate_volume`, which requires `settings.init_token == init_token`
 ///    and `meta` absent.
@@ -426,10 +426,15 @@ async fn release_global_identity(
 ///      via [`ensure_aof_barrier`] and returns `Ok(keys)` with `{global}` intact.
 ///    - `Aborted`: the server atomically deleted `format_info` and `settings`
 ///      (destroying `init_token`), permanently preventing any delayed in-flight
-///      `sfs_activate_volume(init_token)` from activating the volume; `{global}`
-///      is then safely released and the original error is returned.
+///      `sfs_activate_volume(init_token)` from activating the volume; the
+///      `{global}` release is then attempted and the original error is returned.
 ///    - `Err(_)`: the server-side abort did not confirm; fails closed while
 ///      preserving `{global}` until [`recover_volume_init`].
+///
+/// Every `{global}` release above is a separate, best-effort request: its
+/// transport and reply errors are ignored, so a connection lost between the
+/// fence and the release can leave the identity reserved even though
+/// activation is already impossible. [`recover_volume_init`] releases it.
 ///
 /// # Errors
 ///
