@@ -144,6 +144,8 @@ const FULL_E2E_OPT_IN_SCENARIOS: &[&str] = &[
     "janitor-live-benchmark",
     "published-volume-fixture-capture",
     "mounted-forward-compat-matrix",
+    // The Linux E2E workflow provisions no Redis-compatible server.
+    "redis-multi-client-smoke",
 ];
 
 #[test]

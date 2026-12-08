@@ -29,7 +29,6 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
     SCENARIOS.get_or_init(|| {
         vec![
             BasicMultiClientSmoke.definition(),
-            RedisMultiClientSmoke.definition(),
             PostgresOutageMultiClientRecovery.definition(),
             RustfsOutageMultiClientRecovery.definition(),
             MountedClientCrashRestartRecovery.definition(),
@@ -91,6 +90,8 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
             PublishedVolumeFixtureCapture.definition(),
             MacosRecoverableTrash.definition(),
             MountedForwardCompatMatrix.definition(),
+            // Appended so the numbered scenario range stays stable.
+            RedisMultiClientSmoke.definition(),
         ]
     })
 }
