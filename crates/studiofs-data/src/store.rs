@@ -1678,42 +1678,25 @@ impl DataStore {
     /// Read `<name>/.studiofs-volume`, returning `Ok(None)` when absent.
     pub async fn read_volume_marker(&self) -> DataResult<Option<VolumeMarker>> {
         let key = self.volume_marker_key()?;
-        let bytes = match self
-            .op
-            .read_with(&key)
-            .range(0..=MAX_VOLUME_MARKER_BYTES)
-            .await
-        {
-            Ok(buf) => buf.to_bytes(),
+        // Stat first: S3 answers an over-long range with a short 206 body, which OpenDAL rejects.
+        let len = match self.op.stat(&key).await {
+            Ok(meta) => meta.content_length(),
             Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(None),
-            Err(err) if err.kind() == opendal::ErrorKind::RangeNotSatisfied => {
-                // Backends such as OpenDAL's in-memory service (and S3 for 0-byte objects)
-                // return RangeNotSatisfied when the bounded range exceeds content_length.
-                let len = match self.op.stat(&key).await {
-                    Ok(meta) => meta.content_length(),
-                    Err(stat_err) if stat_err.kind() == opendal::ErrorKind::NotFound => {
-                        return Ok(None);
-                    }
-                    Err(stat_err) => return Err(DataError::from(stat_err)),
-                };
-                if len > MAX_VOLUME_MARKER_BYTES {
-                    return Err(DataError::InvalidVolumeMarker(format!(
-                        "{key}: exceeds maximum size of {MAX_VOLUME_MARKER_BYTES} bytes"
-                    )));
-                }
-                if len == 0 {
-                    bytes::Bytes::new()
-                } else {
-                    match self.op.read_with(&key).range(0..len).await {
-                        Ok(buf) => buf.to_bytes(),
-                        Err(read_err) if read_err.kind() == opendal::ErrorKind::NotFound => {
-                            return Ok(None);
-                        }
-                        Err(read_err) => return Err(DataError::from(read_err)),
-                    }
-                }
-            }
             Err(err) => return Err(DataError::from(err)),
+        };
+        if len > MAX_VOLUME_MARKER_BYTES {
+            return Err(DataError::InvalidVolumeMarker(format!(
+                "{key}: exceeds maximum size of {MAX_VOLUME_MARKER_BYTES} bytes"
+            )));
+        }
+        let bytes = if len == 0 {
+            bytes::Bytes::new()
+        } else {
+            match self.op.read_with(&key).range(0..len).await {
+                Ok(buf) => buf.to_bytes(),
+                Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(DataError::from(err)),
+            }
         };
         if bytes.len() > MAX_VOLUME_MARKER_BYTES as usize {
             return Err(DataError::InvalidVolumeMarker(format!(
