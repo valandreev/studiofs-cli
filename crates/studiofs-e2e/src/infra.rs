@@ -23,6 +23,11 @@ const DEFAULT_POSTGRES_PORT: u16 = 25_432;
 const DEFAULT_RUSTFS_PORT: u16 = 29_000;
 const DEFAULT_RUSTFS_CONSOLE_PORT: u16 = 29_001;
 const DEFAULT_TOXIPROXY_API_PORT: u16 = 28_474;
+const DEFAULT_VALKEY_PORT: u16 = 26_379;
+const DEFAULT_TOXIPROXY_META_PORT: u16 = 28_475;
+/// Container port Toxiproxy listens on for the proxied metadata server.
+pub const TOXIPROXY_META_LISTEN_PORT: u16 = 26_380;
+const TOXIPROXY_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPOSE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPOSE_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(30);
 const PRIMARY_EXIT_OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(500);
@@ -41,7 +46,19 @@ pub const POSTGRES_SERVICE_NAME: &str = "postgres";
 /// Default service name for RustFS in compose-based tests.
 pub const RUSTFS_SERVICE_NAME: &str = "rustfs";
 const RUSTFS_CONSOLE_SERVICE_NAME: &str = "rustfs-console";
-const TOXIPROXY_API_SERVICE_NAME: &str = "toxiproxy-api";
+/// Host binding of the Toxiproxy HTTP API.
+pub const TOXIPROXY_API_SERVICE_NAME: &str = "toxiproxy-api";
+/// Host binding of the Toxiproxy listener that fronts the metadata server.
+pub const TOXIPROXY_META_SERVICE_NAME: &str = "toxiproxy-meta";
+/// Compose service name for the Valkey metadata server.
+pub const VALKEY_SERVICE_NAME: &str = "valkey";
+/// Pinned Valkey 9.2.1 image, the Redis-compatible server certified for StudioFS.
+pub const VALKEY_IMAGE: &str =
+    "valkey/valkey:9.2.1@sha256:1b0f8bddc9e92cfb06880738844dcfab84133c7b6a4825f5379cfcd7b8d53c70";
+/// Compose profile that enables the Valkey service.
+const VALKEY_COMPOSE_PROFILE: &str = "valkey";
+/// ACL user and password of the disposable Compose Valkey fixture.
+pub const VALKEY_FIXTURE_USER: &str = "studiofs";
 
 const SERVICE_PORTS: &[ServicePortSpec] = &[
     ServicePortSpec {
@@ -68,6 +85,18 @@ const SERVICE_PORTS: &[ServicePortSpec] = &[
         container_port: 8474,
         env_var: "STUDIOFS_E2E_TOXIPROXY_API_PORT",
     },
+    ServicePortSpec {
+        service: TOXIPROXY_META_SERVICE_NAME,
+        default_host_port: DEFAULT_TOXIPROXY_META_PORT,
+        container_port: TOXIPROXY_META_LISTEN_PORT,
+        env_var: "STUDIOFS_E2E_TOXIPROXY_META_PORT",
+    },
+    ServicePortSpec {
+        service: VALKEY_SERVICE_NAME,
+        default_host_port: DEFAULT_VALKEY_PORT,
+        container_port: 6379,
+        env_var: "STUDIOFS_E2E_VALKEY_PORT",
+    },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +119,73 @@ pub enum InfraMode {
     Env,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+/// Shared metadata server a run mounts its volumes against.
+pub enum MetaBackend {
+    /// PostgreSQL, the baseline backend.
+    #[default]
+    Postgres,
+    /// Valkey 9.2.1, the certified Redis-compatible backend.
+    Valkey,
+}
+
+impl MetaBackend {
+    /// Every backend, in matrix order.
+    pub const ALL: [Self; 2] = [Self::Postgres, Self::Valkey];
+
+    /// Stable label used in CLI values, run ids, and reports.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Valkey => "valkey",
+        }
+    }
+
+    /// Compose service that hosts this backend's metadata server.
+    pub fn service_name(self) -> &'static str {
+        match self {
+            Self::Postgres => POSTGRES_SERVICE_NAME,
+            Self::Valkey => VALKEY_SERVICE_NAME,
+        }
+    }
+
+    /// Port the metadata server listens on inside the Compose network.
+    pub fn container_port(self) -> u16 {
+        match self {
+            Self::Postgres => 5432,
+            Self::Valkey => 6379,
+        }
+    }
+
+    /// Backend that serves a metadata DSN, judged by its URL scheme.
+    pub fn from_dsn(dsn: &str) -> Self {
+        let scheme = dsn.split_once("://").map_or("", |(scheme, _)| scheme);
+        if scheme.eq_ignore_ascii_case("redis") || scheme.eq_ignore_ascii_case("rediss") {
+            Self::Valkey
+        } else {
+            Self::Postgres
+        }
+    }
+
+    /// Environment that activates this backend's Compose profile, if any.
+    pub fn compose_environment(self) -> Option<(String, String)> {
+        match self {
+            Self::Postgres => None,
+            Self::Valkey => Some((
+                "COMPOSE_PROFILES".to_string(),
+                VALKEY_COMPOSE_PROFILE.to_string(),
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for MetaBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Static configuration for compose stack creation.
 pub struct ComposeConfig {
@@ -103,10 +199,12 @@ pub struct ComposeConfig {
     pub port_range: Option<String>,
     /// Timeout in seconds for compose wait operations.
     pub wait_timeout_secs: u64,
+    /// Shared metadata server the run uses; Valkey enables its Compose profile.
+    pub meta_backend: MetaBackend,
 }
 
 impl ComposeConfig {
-    /// Builds a config from a run identifier and sandbox path.
+    /// Builds a PostgreSQL config from a run identifier and sandbox path.
     pub fn for_run(run_id: &str, sandbox: &Path, port_range: Option<String>) -> Self {
         Self {
             run_id: run_id.to_string(),
@@ -114,7 +212,15 @@ impl ComposeConfig {
             compose_file: default_compose_file(),
             port_range,
             wait_timeout_secs: DEFAULT_WAIT_TIMEOUT_SECS,
+            meta_backend: MetaBackend::Postgres,
         }
+    }
+
+    /// Selects the shared metadata server for this stack.
+    #[must_use]
+    pub fn with_meta_backend(mut self, meta_backend: MetaBackend) -> Self {
+        self.meta_backend = meta_backend;
+        self
     }
 }
 
@@ -561,6 +667,7 @@ pub struct DockerComposeStack {
     compose_file: PathBuf,
     ports: Vec<ServicePort>,
     wait_timeout_secs: u64,
+    meta_backend: MetaBackend,
 }
 
 impl DockerComposeStack {
@@ -578,7 +685,13 @@ impl DockerComposeStack {
             compose_file,
             ports,
             wait_timeout_secs: config.wait_timeout_secs,
+            meta_backend: config.meta_backend,
         })
+    }
+
+    /// Returns the shared metadata server this stack serves.
+    pub fn meta_backend(&self) -> MetaBackend {
+        self.meta_backend
     }
 
     /// Returns the docker-compose project name.
@@ -674,12 +787,19 @@ impl DockerComposeStack {
         {
             errors.push("RustFS image must use rustfs/rustfs:latest");
         }
+        if self.meta_backend == MetaBackend::Valkey
+            && !images
+                .iter()
+                .any(|image| image.service == VALKEY_SERVICE_NAME && image.image == VALKEY_IMAGE)
+        {
+            errors.push("Valkey image must stay pinned to valkey/valkey:9.2.1 by digest");
+        }
 
         InfraCheck {
             name: "compose baseline contract".to_string(),
             passed: errors.is_empty(),
             detail: if errors.is_empty() {
-                "PostgreSQL and RustFS images match the Local First baseline".to_string()
+                "metadata and RustFS images match the Local First baseline".to_string()
             } else {
                 errors.join("; ")
             },
@@ -803,6 +923,27 @@ impl DockerComposeStack {
             "rustfs-object-listing.status.json",
         )? {
             collected.push("rustfs object listing".to_string());
+        }
+        if self.meta_backend == MetaBackend::Valkey
+            && self.collect_optional_command(
+                executor,
+                "valkey persistence info",
+                &[
+                    "exec",
+                    "-T",
+                    VALKEY_SERVICE_NAME,
+                    "sh",
+                    "-c",
+                    "valkey-cli --user \"$STUDIOFS_VALKEY_USER\" --pass \"$STUDIOFS_VALKEY_PASSWORD\" \
+                     --no-auth-warning INFO persistence && valkey-cli --user \"$STUDIOFS_VALKEY_USER\" \
+                     --pass \"$STUDIOFS_VALKEY_PASSWORD\" --no-auth-warning DBSIZE",
+                ],
+                "valkey-persistence.txt",
+                "valkey-persistence.stderr.log",
+                "valkey-persistence.status.json",
+            )?
+        {
+            collected.push("valkey persistence info".to_string());
         }
         Ok(collected)
     }
@@ -980,13 +1121,7 @@ LEFT JOIN LATERAL (
     }
 
     fn compose_environment(&self) -> Vec<(String, String)> {
-        let mut env = vec![("STUDIOFS_E2E_RUN_ID".to_string(), self.run_id.clone())];
-        env.extend(
-            self.ports
-                .iter()
-                .map(|port| (port.env_var.clone(), port.host_port.to_string())),
-        );
-        env
+        compose_environment(&self.run_id, &self.ports, self.meta_backend)
     }
 
     fn command_check(
@@ -1132,6 +1267,27 @@ impl ComposeServiceControl {
         Ok(())
     }
 
+    /// Sends `SIGKILL` to a compose service: a crash without a clean shutdown.
+    pub fn kill_service(
+        &self,
+        service: &str,
+        executor: &dyn CommandExecutor,
+    ) -> Result<(), InfraError> {
+        let mut command = self.compose_command();
+        command.args.extend([
+            "kill".to_string(),
+            "--signal".to_string(),
+            "SIGKILL".to_string(),
+            service.to_string(),
+        ]);
+        run_success(
+            executor,
+            &format!("docker compose kill --signal SIGKILL {service}"),
+            command,
+        )?;
+        Ok(())
+    }
+
     /// Tears down this compose project and cleans up resources.
     pub fn teardown(&self, executor: &dyn CommandExecutor) -> Result<(), InfraError> {
         let mut command = self.compose_command();
@@ -1162,6 +1318,114 @@ impl ComposeServiceControl {
             env: self.env.clone(),
             cwd: self.compose_file.parent().map(Path::to_path_buf),
             timeout: None,
+        }
+    }
+}
+
+/// Minimal HTTP client for the Toxiproxy API of one Compose run.
+///
+/// Requests are plain HTTP/1.1 over loopback with `Connection: close`; only the
+/// status line decides success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToxiproxyApi {
+    host: String,
+    port: u16,
+}
+
+impl ToxiproxyApi {
+    /// Targets the API at `host:port`.
+    pub fn new(host: impl Into<String>, port: u16) -> Self {
+        Self {
+            host: host.into(),
+            port,
+        }
+    }
+
+    /// Creates (or replaces) a proxy that listens inside the Toxiproxy container.
+    pub fn create_proxy(&self, name: &str, listen: &str, upstream: &str) -> Result<(), InfraError> {
+        let _absent = self.request("DELETE", &format!("/proxies/{name}"), None, &[204, 404])?;
+        let body = serde_json::json!({
+            "name": name,
+            "listen": listen,
+            "upstream": upstream,
+            "enabled": true,
+        });
+        self.request("POST", "/proxies", Some(&body), &[200, 201])?;
+        Ok(())
+    }
+
+    /// Holds all data on the proxy until the toxic is removed (a connection
+    /// stall). Toxiproxy's `timeout` toxic with `timeout: 0` never closes the
+    /// connection and never forwards data.
+    pub fn add_stall(&self, proxy: &str, toxic: &str) -> Result<(), InfraError> {
+        let body = serde_json::json!({
+            "name": toxic,
+            "type": "timeout",
+            "stream": "downstream",
+            "toxicity": 1.0,
+            "attributes": { "timeout": 0 },
+        });
+        self.request(
+            "POST",
+            &format!("/proxies/{proxy}/toxics"),
+            Some(&body),
+            &[200, 201],
+        )?;
+        Ok(())
+    }
+
+    /// Removes one toxic; an absent toxic is not an error.
+    pub fn remove_toxic(&self, proxy: &str, toxic: &str) -> Result<(), InfraError> {
+        self.request(
+            "DELETE",
+            &format!("/proxies/{proxy}/toxics/{toxic}"),
+            None,
+            &[204, 404],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes one proxy; an absent proxy is not an error.
+    pub fn delete_proxy(&self, proxy: &str) -> Result<(), InfraError> {
+        self.request("DELETE", &format!("/proxies/{proxy}"), None, &[204, 404])?;
+        Ok(())
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        accepted: &[u16],
+    ) -> Result<u16, InfraError> {
+        use std::io::Read as _;
+        let payload = body.map(serde_json::Value::to_string).unwrap_or_default();
+        let address = format!("{}:{}", self.host, self.port);
+        let mut stream = std::net::TcpStream::connect(&address)?;
+        stream.set_read_timeout(Some(TOXIPROXY_HTTP_TIMEOUT))?;
+        stream.set_write_timeout(Some(TOXIPROXY_HTTP_TIMEOUT))?;
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        let status = response
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        if accepted.contains(&status) {
+            Ok(status)
+        } else {
+            let detail = response.lines().next().unwrap_or_default().to_string();
+            Err(InfraError::CommandFailed {
+                action: format!("toxiproxy {method} {path}"),
+                status: i32::from(status),
+                diagnostics: detail,
+            })
         }
     }
 }
@@ -1207,6 +1471,23 @@ fn port_check(port: &ServicePort, executor: &dyn CommandExecutor) -> InfraCheck 
             detail: err.to_string(),
         },
     }
+}
+
+/// Environment for every `docker compose` command of one run: the run id, the
+/// allocated host ports, and the profile of the selected metadata backend.
+pub fn compose_environment(
+    run_id: &str,
+    ports: &[ServicePort],
+    meta_backend: MetaBackend,
+) -> Vec<(String, String)> {
+    let mut env = vec![("STUDIOFS_E2E_RUN_ID".to_string(), run_id.to_string())];
+    env.extend(
+        ports
+            .iter()
+            .map(|port| (port.env_var.clone(), port.host_port.to_string())),
+    );
+    env.extend(meta_backend.compose_environment());
+    env
 }
 
 fn command_failure_detail(status: i32, stderr: &str) -> String {

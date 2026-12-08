@@ -66,10 +66,21 @@ Required initial run flags and environment:
 | `--infra compose|disabled` | External infrastructure mode. `compose` starts `docker/compose.e2e.yml`, waits for healthy required services, collects Docker logs, and tears the stack down. `disabled` is reserved for runner self-tests and skeleton-only validation. |
 | `--retain always|on-failure|never` | Sandbox retention policy. Default is `on-failure`. |
 | `--report <path>` | Optional copy target for the final `report.json`. The canonical report remains in the run sandbox while the sandbox is retained. |
-| `--port-range <start-end>` | Optional deterministic host port pool for Docker services. The compose runner allocates PostgreSQL, RustFS S3, RustFS console, and Toxiproxy API ports in that order. |
+| `--port-range <start-end>` | Optional deterministic host port pool for Docker services. The compose runner allocates PostgreSQL, RustFS S3, RustFS console, Toxiproxy API, the Toxiproxy metadata listener, and Valkey ports in that order, so a range needs six ports. |
+| `--meta-backend postgres|valkey` | Shared metadata server of every mounted scenario in the run; `run.json` records it as `meta_backend`. Defaults to `postgres`. `valkey` starts the pinned `valkey/valkey:9.2.1` service through the `valkey` Compose profile (or reads `STUDIOFS_TEST_REDIS_URL` with `--infra env`). A scenario that does not declare support for the run's backend is skipped with `skip_kind` `unsupported_meta_backend` before any hook runs. |
 | `STUDIOFS_E2E_COMPOSE_FILE` | Optional environment override for the compose file path. Defaults to `docker/compose.e2e.yml` discovered from the current directory or executable location. |
 | `STUDIOFS_E2E_MOUNT_ROOT` | macOS mounted runs only. Canonical host setting from the repository `.env`; each client mount is created below `<root>/<client>/<volume>`. The value must be an absolute path on an internal volume. A process environment value overrides `.env` for one run. |
 | `--timeout <duration>` | Timeout for each supervised scenario child process, such as `30m`. Defaults to five minutes. |
+
+`backend-matrix` runs one scenario selection once per metadata backend
+(SFS-1050). Each backend runs as its own run, `<prefix>-postgres` and
+`<prefix>-valkey`, with its own sandbox and Compose project, and the command
+writes `<root>/<prefix>-backend-matrix.json`. Without `--scenario` it runs the
+`backend-matrix` selector: every registered scenario that declares support for
+all metadata backends. The matrix fails when any backend run fails, when a
+backend aborts before its report, or when a backend ran no scenario at all; it
+lists scenarios that passed on one backend and failed on another as
+`parity_failures`.
 
 The initial runner implements `list`, `run`, and `clean`. Future subcommands
 may add dedicated `preflight` or artifact commands, but those must reuse the
@@ -733,8 +744,9 @@ Required checks:
 - Docker: `docker version` succeeds, Docker compose is available, and the
   daemon can start required PostgreSQL and S3-compatible services.
 - Compose stack: `docker/compose.e2e.yml` defines PostgreSQL 18
-  (`postgres:18-alpine`), a floating RustFS tag (`rustfs/rustfs:latest`), and
-  a Toxiproxy placeholder. Published ports bind to `127.0.0.1` only. The runner invokes
+  (`postgres:18-alpine`), a floating RustFS tag (`rustfs/rustfs:latest`),
+  Toxiproxy 2.12.0, and, for `--meta-backend valkey`, Valkey 9.2.1 pinned by
+  digest under the `valkey` profile. Published ports bind to `127.0.0.1` only. The runner invokes
   `docker compose up --detach --wait` with a project-scoped name and records the
   copied compose file plus logs under `artifacts/docker/`.
 - Mount support:

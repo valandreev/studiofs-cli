@@ -16,7 +16,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::infra::ServicePort;
+use crate::infra::{MetaBackend, ServicePort, VALKEY_FIXTURE_USER, VALKEY_SERVICE_NAME};
 use crate::process_diagnostics::capture_process_diagnostics_best_effort;
 use crate::process_job::ChildJob;
 #[cfg(target_os = "macos")]
@@ -143,14 +143,48 @@ impl ClientControllerConfig {
         scenario_name: &str,
         ports: &[ServicePort],
     ) -> Result<Self, ClientControllerError> {
-        Self::from_compose_services_inner(
+        Self::from_compose_services_for_backend(
+            studiofs_bin,
+            sandbox,
+            run_id,
+            seed,
+            scenario_name,
+            MetaBackend::Postgres,
+            ports,
+        )
+    }
+
+    /// Build a controller configuration for one metadata backend of a Compose run.
+    pub fn from_compose_services_for_backend(
+        studiofs_bin: PathBuf,
+        sandbox: PathBuf,
+        run_id: &str,
+        seed: u64,
+        scenario_name: &str,
+        meta_backend: MetaBackend,
+        ports: &[ServicePort],
+    ) -> Result<Self, ClientControllerError> {
+        let mut config = Self::from_compose_services_inner(
             studiofs_bin,
             sandbox,
             run_id,
             seed,
             Some(scenario_name),
             ports,
-        )
+        )?;
+        if meta_backend == MetaBackend::Valkey {
+            let valkey = service_port(ports, VALKEY_SERVICE_NAME)?;
+            config.meta_dsn = format!(
+                "redis://{VALKEY_FIXTURE_USER}:{VALKEY_FIXTURE_USER}@{}:{}/0",
+                valkey.host, valkey.host_port
+            );
+        }
+        Ok(config)
+    }
+
+    /// The shared metadata server this configuration mounts against.
+    pub fn meta_backend(&self) -> MetaBackend {
+        MetaBackend::from_dsn(&self.meta_dsn)
     }
 
     /// Build a controller configuration from repository `.env` / process environment.
@@ -160,6 +194,31 @@ impl ClientControllerConfig {
         run_id: &str,
         seed: u64,
         scenario_name: &str,
+    ) -> Result<Self, ClientControllerError> {
+        let meta_backend = if scenario_name == crate::scenario::REDIS_MULTI_CLIENT_SMOKE {
+            MetaBackend::Valkey
+        } else {
+            MetaBackend::Postgres
+        };
+        Self::from_external_env_for_backend(
+            studiofs_bin,
+            sandbox,
+            run_id,
+            seed,
+            scenario_name,
+            meta_backend,
+        )
+    }
+
+    /// Build a controller configuration for one metadata backend from `.env` /
+    /// process environment: `STUDIOFS_TEST_PG_DSN` or `STUDIOFS_TEST_REDIS_URL`.
+    pub fn from_external_env_for_backend(
+        studiofs_bin: PathBuf,
+        sandbox: PathBuf,
+        run_id: &str,
+        seed: u64,
+        scenario_name: &str,
+        meta_backend: MetaBackend,
     ) -> Result<Self, ClientControllerError> {
         let env_file = load_dotenv_values()?;
         let mount_points = configured_mount_points(
@@ -173,10 +232,9 @@ impl ClientControllerConfig {
             &format!("{sanitized_run_id}-{seed}-{scenario}"),
             S3_BUCKET_NAME_MAX_CHARS,
         );
-        let meta_dsn = if scenario_name == crate::scenario::REDIS_MULTI_CLIENT_SMOKE {
-            required_external_env(&env_file, "STUDIOFS_TEST_REDIS_URL")?
-        } else {
-            required_external_env(&env_file, "STUDIOFS_TEST_PG_DSN")?
+        let meta_dsn = match meta_backend {
+            MetaBackend::Valkey => required_external_env(&env_file, "STUDIOFS_TEST_REDIS_URL")?,
+            MetaBackend::Postgres => required_external_env(&env_file, "STUDIOFS_TEST_PG_DSN")?,
         };
         Ok(Self {
             studiofs_bin,

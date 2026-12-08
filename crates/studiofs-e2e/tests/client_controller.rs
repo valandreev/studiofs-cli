@@ -589,6 +589,61 @@ fn compose_service_config_can_scope_volume_to_scenario() {
 }
 
 #[test]
+fn compose_service_config_points_valkey_runs_at_the_valkey_service() {
+    let temp = studiofs_test_support::workspace_target_tempdir("test-");
+    let ports = [
+        service_port("postgres", 35432),
+        service_port("rustfs", 39000),
+        service_port("valkey", 36379),
+    ];
+    let config = ClientControllerConfig::from_compose_services_for_backend(
+        Path::new("studiofs-test-bin").to_path_buf(),
+        temp.path().join("run-1"),
+        "Run_1.20260502",
+        321,
+        "basic-multi-client-smoke",
+        studiofs_e2e::infra::MetaBackend::Valkey,
+        &ports,
+    )
+    .unwrap();
+    assert_eq!(
+        config.meta_dsn,
+        "redis://studiofs:studiofs@127.0.0.1:36379/0"
+    );
+    assert_eq!(
+        config.meta_backend(),
+        studiofs_e2e::infra::MetaBackend::Valkey
+    );
+    assert!(!format!("{config:?}").contains("studiofs:studiofs@"));
+
+    let postgres = ClientControllerConfig::from_compose_services_for_backend(
+        Path::new("studiofs-test-bin").to_path_buf(),
+        temp.path().join("run-1"),
+        "Run_1.20260502",
+        321,
+        "basic-multi-client-smoke",
+        studiofs_e2e::infra::MetaBackend::Postgres,
+        &ports,
+    )
+    .unwrap();
+    assert_eq!(
+        postgres.meta_backend(),
+        studiofs_e2e::infra::MetaBackend::Postgres
+    );
+
+    let missing = ClientControllerConfig::from_compose_services_for_backend(
+        Path::new("studiofs-test-bin").to_path_buf(),
+        temp.path().join("run-1"),
+        "Run_1.20260502",
+        321,
+        "basic-multi-client-smoke",
+        studiofs_e2e::infra::MetaBackend::Valkey,
+        &ports[..2],
+    );
+    assert!(missing.is_err());
+}
+
+#[test]
 fn compose_service_config_keeps_bucket_name_within_s3_length_limit() {
     let temp = studiofs_test_support::workspace_target_tempdir("test-");
     let config = ClientControllerConfig::from_compose_services(

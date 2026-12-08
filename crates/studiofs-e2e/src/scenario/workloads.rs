@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
-use super::types::{Scenario, ScenarioContext, ScenarioDefinition, ScenarioError};
+use super::types::{
+    ALL_META_BACKENDS, Scenario, ScenarioContext, ScenarioDefinition, ScenarioError,
+};
 #[cfg(test)]
 use crate::client::ClientControllerConfig;
 use crate::client::{
@@ -28,8 +30,8 @@ use crate::client::{
 #[cfg(all(windows, not(test)))]
 use crate::client::{run_taskkill_with_timeout, windows_taskkill_status_is_success};
 use crate::infra::{
-    CommandExecutor, ComposeServiceControl, POSTGRES_SERVICE_NAME, RUSTFS_SERVICE_NAME,
-    SystemCommandExecutor,
+    CommandExecutor, ComposeServiceControl, MetaBackend, POSTGRES_SERVICE_NAME,
+    RUSTFS_SERVICE_NAME, SystemCommandExecutor,
 };
 use crate::mounted_tree::{
     ClientMount, ConvergenceOutcome, MountedTreeError, MountedTreeSnapshotOptions,
@@ -251,6 +253,7 @@ pub(super) mod janitor_cli;
 mod logical_quota;
 pub(super) mod macos_mmap_exec;
 pub(super) mod macos_recoverable_trash;
+pub(super) mod metadata_chaos;
 mod namespace_collision;
 mod posix_acl_xattr;
 pub(super) mod published_volume_capture;

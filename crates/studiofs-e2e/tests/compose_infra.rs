@@ -69,6 +69,7 @@ fn compose_preflight_reports_baseline_image_contract() {
         compose_file: repo_root().join("docker/compose.e2e.yml"),
         port_range: Some("31100-31110".to_string()),
         wait_timeout_secs: 90,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     })
     .unwrap();
 
@@ -82,6 +83,7 @@ fn compose_preflight_reports_baseline_image_contract() {
             ("postgres", "postgres:18-alpine"),
             ("rustfs", "rustfs/rustfs:latest"),
             ("toxiproxy", "ghcr.io/shopify/toxiproxy:2.12.0"),
+            ("valkey", studiofs_e2e::infra::VALKEY_IMAGE),
         ]
     );
 
@@ -116,6 +118,7 @@ services:
         compose_file,
         port_range: Some("31200-31210".to_string()),
         wait_timeout_secs: 90,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     })
     .unwrap();
 
@@ -153,6 +156,7 @@ services:
         compose_file,
         port_range: Some("31300-31310".to_string()),
         wait_timeout_secs: 90,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     })
     .unwrap();
 
@@ -180,6 +184,7 @@ fn compose_images_accepts_flow_style_mappings() {
         compose_file,
         port_range: Some("31500-31510".to_string()),
         wait_timeout_secs: 90,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     })
     .unwrap();
 
@@ -217,6 +222,7 @@ services:
         compose_file,
         port_range: Some("31400-31410".to_string()),
         wait_timeout_secs: 90,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     })
     .unwrap();
 
@@ -240,6 +246,7 @@ fn compose_images_reports_invalid_yaml() {
         compose_file,
         port_range: None,
         wait_timeout_secs: 90,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     })
     .unwrap();
 
@@ -266,6 +273,7 @@ fn compose_preflight_reports_missing_baseline_images() {
         compose_file,
         port_range: None,
         wait_timeout_secs: 90,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     })
     .unwrap();
 
@@ -289,6 +297,7 @@ fn compose_stack_reports_missing_file() {
         compose_file: compose_file.clone(),
         port_range: None,
         wait_timeout_secs: 90,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     })
     .unwrap_err();
 
@@ -304,6 +313,7 @@ fn compose_stack_allocates_project_scoped_ports_and_builds_waiting_up_command() 
         compose_file: repo_root().join("docker/compose.e2e.yml"),
         port_range: Some("31000-31010".to_string()),
         wait_timeout_secs: 90,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     })
     .unwrap();
 
@@ -319,6 +329,8 @@ fn compose_stack_allocates_project_scoped_ports_and_builds_waiting_up_command() 
             ("rustfs", 31001),
             ("rustfs-console", 31002),
             ("toxiproxy-api", 31003),
+            ("toxiproxy-meta", 31004),
+            ("valkey", 31005),
         ]
     );
 
@@ -355,6 +367,7 @@ fn compose_stack_lifecycle_collects_logs_and_tears_down_volumes() {
         compose_file: repo_root().join("docker/compose.e2e.yml"),
         port_range: Some("32000-32010".to_string()),
         wait_timeout_secs: 120,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     })
     .unwrap();
     let executor = RecordingExecutor::default();
@@ -482,6 +495,7 @@ fn optional_diagnostics_preserve_stdout_when_command_fails() {
         compose_file: repo_root().join("docker/compose.e2e.yml"),
         port_range: Some("32200-32210".to_string()),
         wait_timeout_secs: 120,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     })
     .unwrap();
     let executor = FailingDiagnosticsExecutor;
@@ -515,6 +529,7 @@ fn compose_service_start_preserves_both_command_output_streams_on_failure() {
         compose_file: repo_root().join("docker/compose.e2e.yml"),
         port_range: Some("32300-32310".to_string()),
         wait_timeout_secs: 120,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     })
     .unwrap();
 
@@ -540,6 +555,7 @@ fn compose_stack_rejects_port_ranges_smaller_than_required_service_ports() {
         compose_file: repo_root().join("docker/compose.e2e.yml"),
         port_range: Some("32000-32002".to_string()),
         wait_timeout_secs: 120,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     })
     .unwrap_err();
 
@@ -548,7 +564,7 @@ fn compose_stack_rejects_port_ranges_smaller_than_required_service_ports() {
             available, needed, ..
         } => {
             assert_eq!(available, 3);
-            assert_eq!(needed, 4);
+            assert_eq!(needed, 6);
         }
         other => panic!("expected small port range error, got {other:?}"),
     }
@@ -563,11 +579,96 @@ fn compose_stack_accepts_whitespace_around_port_range_bounds() {
         compose_file: repo_root().join("docker/compose.e2e.yml"),
         port_range: Some(" 32100 - 32110 ".to_string()),
         wait_timeout_secs: 120,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     })
     .unwrap();
 
     assert_eq!(stack.ports()[0].host_port, 32100);
     assert_eq!(stack.ports()[3].host_port, 32103);
+}
+
+#[test]
+fn valkey_stack_enables_its_compose_profile_and_requires_the_pinned_image() {
+    let temp = studiofs_test_support::workspace_target_tempdir("test-");
+    let stack = DockerComposeStack::new(
+        ComposeConfig {
+            run_id: "compose-valkey".to_string(),
+            sandbox: temp.path().join("compose-valkey"),
+            compose_file: repo_root().join("docker/compose.e2e.yml"),
+            port_range: Some("32400-32410".to_string()),
+            wait_timeout_secs: 90,
+            meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
+        }
+        .with_meta_backend(studiofs_e2e::infra::MetaBackend::Valkey),
+    )
+    .unwrap();
+
+    let command = stack.up_command();
+    assert!(
+        command
+            .env
+            .contains(&("COMPOSE_PROFILES".to_string(), "valkey".to_string())),
+        "{:?}",
+        command.env
+    );
+    assert!(
+        command
+            .env
+            .contains(&("STUDIOFS_E2E_VALKEY_PORT".to_string(), "32405".to_string()))
+    );
+    let checks = stack.preflight(&RecordingExecutor::default());
+    let baseline = checks
+        .iter()
+        .find(|check| check.name == "compose baseline contract")
+        .expect("baseline contract check");
+    assert!(baseline.passed, "{baseline:?}");
+
+    // A compose file without the pinned Valkey image fails the Valkey contract
+    // but still satisfies the PostgreSQL baseline.
+    let compose_file = temp.path().join("compose.no-valkey.yml");
+    std::fs::write(
+        &compose_file,
+        "services: {postgres: {image: postgres:18-alpine}, rustfs: {image: rustfs/rustfs:latest}, valkey: {image: valkey/valkey:9.2.1}}\n",
+    )
+    .unwrap();
+    for (backend, passes) in [
+        (studiofs_e2e::infra::MetaBackend::Postgres, true),
+        (studiofs_e2e::infra::MetaBackend::Valkey, false),
+    ] {
+        let stack = DockerComposeStack::new(ComposeConfig {
+            run_id: "compose-unpinned-valkey".to_string(),
+            sandbox: temp.path().join("compose-unpinned-valkey"),
+            compose_file: compose_file.clone(),
+            port_range: Some("32500-32510".to_string()),
+            wait_timeout_secs: 90,
+            meta_backend: backend,
+        })
+        .unwrap();
+        let checks = stack.preflight(&RecordingExecutor::default());
+        let baseline = checks
+            .iter()
+            .find(|check| check.name == "compose baseline contract")
+            .expect("baseline contract check");
+        assert_eq!(baseline.passed, passes, "{backend}: {baseline:?}");
+    }
+}
+
+#[test]
+fn postgres_stack_does_not_enable_the_valkey_profile() {
+    let temp = studiofs_test_support::workspace_target_tempdir("test-");
+    let stack = DockerComposeStack::new(ComposeConfig::for_run(
+        "compose-pg-profile",
+        &temp.path().join("compose-pg-profile"),
+        Some("32600-32610".to_string()),
+    ))
+    .unwrap();
+    assert!(
+        stack
+            .up_command()
+            .env
+            .iter()
+            .all(|(name, _)| name != "COMPOSE_PROFILES")
+    );
 }
 
 #[derive(Default)]

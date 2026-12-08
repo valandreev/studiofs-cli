@@ -17,35 +17,36 @@ pub(in crate::scenario) fn run_fault_chaos_operations(
         ADVANCED_MOUNTED_CONVERGENCE_POLL_INTERVAL,
     )?;
     let compose = compose_control_from_manifest(context)?;
+    let metadata_service = metadata_service_name(context);
     let executor = SystemCommandExecutor;
     operations.push(required_op(
         started,
         operations.len() + 1,
         &clients[0],
-        "stop_postgres",
-        "compose/postgres",
+        "stop_metadata_server",
+        "compose/metadata",
         compose
-            .stop_service(POSTGRES_SERVICE_NAME, &executor)
+            .stop_service(metadata_service, &executor)
             .map_err(ScenarioError::from),
     )?);
-    let postgres_outage_path = isolation.path("postgres-outage.txt");
-    let postgres_outage_payload = isolation.payload(
-        "postgres_outage",
-        &postgres_outage_path,
-        "accepted while postgres is down\n",
+    let metadata_outage_path = isolation.path("metadata-outage.txt");
+    let metadata_outage_payload = isolation.payload(
+        "metadata_outage",
+        &metadata_outage_path,
+        "accepted while the metadata server is down\n",
     );
     operations.push(required_record(fs_op(
         started,
         operations.len() + 1,
         &clients[0],
-        "local_write_during_pg_outage",
-        &postgres_outage_path,
+        "local_write_during_metadata_outage",
+        &metadata_outage_path,
         || {
-            let path = clients[0].mount_point.join(&postgres_outage_path);
+            let path = clients[0].mount_point.join(&metadata_outage_path);
             run_bounded_mounted_io(
-                format!("fault chaos postgres outage write {}", path.display()),
+                format!("fault chaos metadata outage write {}", path.display()),
                 MOUNTED_WRITE_READBACK_TIMEOUT,
-                move || write_parented(path, &postgres_outage_payload),
+                move || write_parented(path, &metadata_outage_payload),
             )
             .map_err(scenario_error_to_io)
         },
@@ -54,10 +55,10 @@ pub(in crate::scenario) fn run_fault_chaos_operations(
         started,
         operations.len() + 1,
         &clients[0],
-        "start_postgres",
-        "compose/postgres",
+        "start_metadata_server",
+        "compose/metadata",
         compose
-            .start_service(POSTGRES_SERVICE_NAME, &executor)
+            .start_service(metadata_service, &executor)
             .map_err(ScenarioError::from),
     )?);
     operations.push(required_op(

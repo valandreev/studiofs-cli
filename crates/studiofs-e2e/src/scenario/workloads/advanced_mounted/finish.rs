@@ -256,11 +256,11 @@ pub(in crate::scenario) fn planned_advanced_mounted_operations(
             ("client-c", "readdir", "hotspot"),
         ],
         AdvancedMountedKind::FaultChaos => &[
-            ("client-a", "stop_postgres", "compose/postgres"),
+            ("client-a", "stop_metadata_server", "compose/metadata"),
             (
                 "client-a",
-                "local_write_during_pg_outage",
-                "fault-chaos/postgres-outage.txt",
+                "local_write_during_metadata_outage",
+                "fault-chaos/metadata-outage.txt",
             ),
             ("client-b", "stop_rustfs", "compose/rustfs"),
             ("client-d", "cold_observer_readdir", "fault-chaos"),

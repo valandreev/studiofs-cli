@@ -30,9 +30,10 @@ impl Scenario for ConcurrentMkdirMerge {
         let mut controller =
             MultiClientController::new(config.clone(), SystemClientProcessExecutor);
         let result = run_concurrent_mkdir(context, &mut controller, &compose_control);
-        // A failure inside the outage must not leave PostgreSQL stopped for later scenarios.
+        // A failure inside the outage must not leave the metadata server stopped
+        // for later scenarios.
         let restart = compose_control
-            .start_service(POSTGRES_SERVICE_NAME, &SystemCommandExecutor)
+            .start_service(metadata_service_name(context), &SystemCommandExecutor)
             .map_err(ScenarioError::from);
         let cleanup = restart.and(controller.unmount_all().map_err(ScenarioError::from));
         match (result, cleanup) {
@@ -61,6 +62,9 @@ impl Scenario for ConcurrentMkdirMerge {
 
     fn cleanup(&self, _context: &ScenarioContext) -> Result<(), ScenarioError> {
         Ok(())
+    }
+    fn supported_meta_backends(&self) -> &'static [MetaBackend] {
+        ALL_META_BACKENDS
     }
 }
 
@@ -94,8 +98,9 @@ fn run_concurrent_mkdir(
         })
         .collect::<Vec<_>>();
 
-    // With PostgreSQL down neither creator can see the other's directory.
-    compose_control.stop_service(POSTGRES_SERVICE_NAME, &SystemCommandExecutor)?;
+    // With the metadata server down neither creator can see the other's directory.
+    let metadata_service = metadata_service_name(context);
+    compose_control.stop_service(metadata_service, &SystemCommandExecutor)?;
     for (client, path, payload) in &files {
         write_mounted_file_with_readback(
             client.mount_point.join(path),
@@ -104,7 +109,7 @@ fn run_concurrent_mkdir(
             true,
         )?;
     }
-    compose_control.start_service(POSTGRES_SERVICE_NAME, &SystemCommandExecutor)?;
+    compose_control.start_service(metadata_service, &SystemCommandExecutor)?;
 
     wait_for_convergence(
         &mounts,

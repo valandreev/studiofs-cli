@@ -434,6 +434,14 @@ impl Scenario for AdvancedMountedScenario {
     fn cleanup(&self, _context: &ScenarioContext) -> Result<(), ScenarioError> {
         Ok(())
     }
+    fn supported_meta_backends(&self) -> &'static [MetaBackend] {
+        // The large-history fixture seeds PostgreSQL rows directly.
+        if self.kind == AdvancedMountedKind::LargeHistoryColdBootstrap {
+            &[MetaBackend::Postgres]
+        } else {
+            ALL_META_BACKENDS
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

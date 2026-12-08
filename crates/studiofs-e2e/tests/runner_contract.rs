@@ -184,6 +184,90 @@ fn full_e2e_selects_every_registered_scenario() {
 }
 
 #[test]
+fn linux_workflow_runs_the_backend_matrix_with_one_command() {
+    let workflow = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/linux-e2e.yml"),
+    )
+    .unwrap();
+    assert!(workflow.contains("options: [smoke, full, backend-matrix]"));
+    let branch = workflow
+        .split_once(r#"if [[ "${E2E_TARGET}" == "backend-matrix" ]]; then"#)
+        .expect("backend-matrix target branch must exist")
+        .1;
+    let branch = branch.split_once("\n          fi\n").expect("branch end").0;
+    let tokens = branch
+        .split_whitespace()
+        .filter(|token| *token != "\\")
+        .collect::<Vec<_>>();
+    let start = tokens
+        .iter()
+        .position(|token| *token == "--")
+        .expect("cargo run separator");
+    let mut argv = vec!["studiofs-e2e"];
+    argv.extend(
+        tokens[start + 1..]
+            .iter()
+            .take_while(|token| **token != "STATUS=$?"),
+    );
+    let argv = argv
+        .into_iter()
+        .map(|token| token.trim_matches('"'))
+        .collect::<Vec<_>>();
+    let cli = Cli::try_parse_from(argv).unwrap();
+    let Commands::BackendMatrix(args) = cli.command else {
+        panic!("expected backend-matrix command");
+    };
+    let request = args.into_request();
+    assert_eq!(
+        request.backends,
+        studiofs_e2e::infra::MetaBackend::ALL.to_vec()
+    );
+    assert_eq!(
+        request.scenarios,
+        studiofs_e2e::scenario::backend_matrix_scenarios()
+    );
+    assert!(
+        request
+            .scenarios
+            .contains(&"mounted-metadata-chaos-multi-client".to_string())
+    );
+    assert!(
+        request
+            .scenarios
+            .iter()
+            .filter(|name| name.starts_with("mounted-") || name.contains("client"))
+            .count()
+            >= 3
+    );
+}
+
+#[test]
+fn backend_matrix_selection_excludes_postgres_only_scenarios() {
+    let shared = studiofs_e2e::scenario::backend_matrix_scenarios();
+    for postgres_only in [
+        "mounted-large-history-cold-bootstrap-convergence",
+        "snapshot-manual-recovery",
+        "redis-multi-client-smoke",
+        "mounted-forward-compat-matrix",
+    ] {
+        assert!(
+            !shared.contains(&postgres_only),
+            "{postgres_only} must not run on every backend"
+        );
+    }
+    for neutral in [
+        "basic-multi-client-smoke",
+        "postgres-outage-multi-client-recovery",
+        "mounted-metadata-chaos-multi-client",
+    ] {
+        assert!(
+            shared.contains(&neutral),
+            "{neutral} must run on every backend"
+        );
+    }
+}
+
+#[test]
 fn compression_scenario_is_registered_and_selected_by_name() {
     assert!(
         studiofs_e2e::scenario::available_scenarios()
@@ -553,6 +637,7 @@ fn symlink_attribute_disabled_run_writes_reproducible_artifacts() {
         port_range: None,
         timeout: None,
         infra: InfraMode::Disabled,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     };
 
     let outcome = studiofs_e2e::runner::run(request).unwrap();
@@ -632,6 +717,7 @@ fn invalidation_dropout_disabled_run_writes_reproducible_artifacts() {
         port_range: None,
         timeout: None,
         infra: InfraMode::Disabled,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     };
 
     let outcome = studiofs_e2e::runner::run(request).unwrap();
@@ -713,6 +799,7 @@ fn stale_remount_cold_discover_disabled_run_writes_reproducible_artifacts() {
         port_range: None,
         timeout: None,
         infra: InfraMode::Disabled,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     };
 
     let outcome = studiofs_e2e::runner::run(request).unwrap();
@@ -791,6 +878,7 @@ fn cold_observer_long_history_disabled_run_writes_reproducible_artifacts() {
         port_range: None,
         timeout: None,
         infra: InfraMode::Disabled,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     };
 
     let outcome = studiofs_e2e::runner::run(request).unwrap();
@@ -871,6 +959,7 @@ fn large_history_cold_bootstrap_disabled_run_writes_reproducible_artifacts() {
         port_range: None,
         timeout: None,
         infra: InfraMode::Disabled,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     };
 
     let outcome = studiofs_e2e::runner::run(request).unwrap();
@@ -927,6 +1016,7 @@ fn sparse_range_scenario_disabled_run_writes_reproducible_artifacts() {
         port_range: None,
         timeout: None,
         infra: InfraMode::Disabled,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     };
 
     let outcome = studiofs_e2e::runner::run(request).unwrap();
@@ -1010,6 +1100,7 @@ fn namespace_collision_scenario_disabled_run_writes_reproducible_artifacts() {
         port_range: None,
         timeout: None,
         infra: InfraMode::Disabled,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     };
 
     let outcome = studiofs_e2e::runner::run(request).unwrap();
@@ -1067,6 +1158,7 @@ fn run_creates_per_run_sandbox_manifest_report_and_validation_artifact() {
         port_range: None,
         timeout: None,
         infra: InfraMode::Disabled,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     };
 
     let outcome = studiofs_e2e::runner::run(request).unwrap();
@@ -1177,6 +1269,7 @@ fn report_links_runner_scenario_and_client_diagnostic_artifacts() {
         port_range: None,
         timeout: None,
         infra: InfraMode::Disabled,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     };
 
     let outcome = studiofs_e2e::runner::run(request).unwrap();
@@ -1223,6 +1316,7 @@ fn explicit_report_path_receives_copy_while_canonical_report_stays_in_sandbox() 
         port_range: None,
         timeout: None,
         infra: InfraMode::Disabled,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     };
 
     studiofs_e2e::runner::run(request).unwrap();
@@ -1253,6 +1347,7 @@ fn clean_removes_only_runner_owned_sandboxes() {
         port_range: None,
         timeout: None,
         infra: InfraMode::Disabled,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     };
     studiofs_e2e::runner::run(request).unwrap();
 
@@ -1340,6 +1435,7 @@ fn run_rejects_run_id_path_traversal_before_creating_sandbox() {
         port_range: None,
         timeout: None,
         infra: InfraMode::Disabled,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     };
 
     let err = studiofs_e2e::runner::run(request).unwrap_err();
@@ -1364,6 +1460,7 @@ fn run_rejects_unknown_scenario_before_creating_sandbox() {
         port_range: None,
         timeout: None,
         infra: InfraMode::Disabled,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     };
 
     let err = studiofs_e2e::runner::run(request).unwrap_err();
@@ -1394,6 +1491,7 @@ fn clean_continues_after_malformed_owned_candidate() {
         port_range: None,
         timeout: None,
         infra: InfraMode::Disabled,
+        meta_backend: studiofs_e2e::infra::MetaBackend::Postgres,
     };
     studiofs_e2e::runner::run(valid).unwrap();
 

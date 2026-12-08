@@ -55,6 +55,9 @@ impl Scenario for BasicMultiClientSmoke {
     fn cleanup(&self, _context: &ScenarioContext) -> Result<(), ScenarioError> {
         Ok(())
     }
+    fn supported_meta_backends(&self) -> &'static [MetaBackend] {
+        ALL_META_BACKENDS
+    }
 }
 
 /// Validates the mounted smoke summaries written by `run_mounted_smoke_with_driver`.
@@ -169,6 +172,7 @@ impl Scenario for PostgresOutageMultiClientRecovery {
         let mut driver = RealPostgresOutageDriver {
             controller: MultiClientController::new(config.clone(), SystemClientProcessExecutor),
             compose_control,
+            metadata_service: metadata_service_name(context),
             executor: SystemCommandExecutor,
         };
         run_postgres_outage_with_driver(
@@ -223,6 +227,9 @@ impl Scenario for PostgresOutageMultiClientRecovery {
 
     fn cleanup(&self, _context: &ScenarioContext) -> Result<(), ScenarioError> {
         Ok(())
+    }
+    fn supported_meta_backends(&self) -> &'static [MetaBackend] {
+        ALL_META_BACKENDS
     }
 }
 
@@ -305,6 +312,9 @@ impl Scenario for RustfsOutageMultiClientRecovery {
     fn cleanup(&self, _context: &ScenarioContext) -> Result<(), ScenarioError> {
         Ok(())
     }
+    fn supported_meta_backends(&self) -> &'static [MetaBackend] {
+        ALL_META_BACKENDS
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -382,6 +392,9 @@ impl Scenario for MountedClientCrashRestartRecovery {
     fn cleanup(&self, _context: &ScenarioContext) -> Result<(), ScenarioError> {
         Ok(())
     }
+    fn supported_meta_backends(&self) -> &'static [MetaBackend] {
+        ALL_META_BACKENDS
+    }
 }
 
 pub(in crate::scenario) fn compose_control_from_manifest(
@@ -397,17 +410,25 @@ pub(in crate::scenario) fn compose_control_from_manifest(
     let Some(project) = manifest.compose_project.as_deref() else {
         return Err(ScenarioError::MissingComposeInfrastructure);
     };
-    let mut env = vec![("STUDIOFS_E2E_RUN_ID".to_string(), manifest.run_id)];
-    env.extend(
-        manifest
-            .allocated_ports
-            .into_iter()
-            .map(|port| (port.env_var, port.host_port.to_string())),
+    let env = crate::infra::compose_environment(
+        &manifest.run_id,
+        &manifest.allocated_ports,
+        manifest.meta_backend,
     );
     Ok(ComposeServiceControl::for_project_with_environment(
         project.to_string(),
         env,
     )?)
+}
+
+/// Compose service of the metadata server this scenario mounts against.
+pub(in crate::scenario) fn metadata_service_name(context: &ScenarioContext) -> &'static str {
+    context
+        .client_controller_config
+        .as_ref()
+        .map_or(POSTGRES_SERVICE_NAME, |config| {
+            config.meta_backend().service_name()
+        })
 }
 
 pub(in crate::scenario) fn write_bootstrap_summary(
@@ -671,6 +692,8 @@ pub(in crate::scenario) trait PostgresOutageDriver {
 pub(in crate::scenario) struct RealPostgresOutageDriver<E> {
     pub(in crate::scenario) controller: MultiClientController<SystemClientProcessExecutor>,
     pub(in crate::scenario) compose_control: ComposeServiceControl,
+    /// Compose service of the run's metadata server (PostgreSQL or Valkey).
+    pub(in crate::scenario) metadata_service: &'static str,
     pub(in crate::scenario) executor: E,
 }
 
@@ -701,13 +724,13 @@ impl<E: CommandExecutor> PostgresOutageDriver for RealPostgresOutageDriver<E> {
     fn stop_postgres(&mut self) -> Result<(), ScenarioError> {
         Ok(self
             .compose_control
-            .stop_service(POSTGRES_SERVICE_NAME, &self.executor)?)
+            .stop_service(self.metadata_service, &self.executor)?)
     }
 
     fn start_postgres(&mut self) -> Result<(), ScenarioError> {
         Ok(self
             .compose_control
-            .start_service(POSTGRES_SERVICE_NAME, &self.executor)?)
+            .start_service(self.metadata_service, &self.executor)?)
     }
 
     fn force_kill(&mut self, client: &str) -> Result<(), ScenarioError> {

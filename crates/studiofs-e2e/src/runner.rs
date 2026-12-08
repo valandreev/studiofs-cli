@@ -22,7 +22,7 @@ use crate::client::{
 };
 use crate::infra::{
     COMPOSE_PROJECT_PREFIX, CommandExecutor, CommandSpec, ComposeConfig, ComposeServiceControl,
-    DockerComposeStack, InfraCheck, InfraError, InfraMode, SystemCommandExecutor,
+    DockerComposeStack, InfraCheck, InfraError, InfraMode, MetaBackend, SystemCommandExecutor,
 };
 #[cfg(windows)]
 use crate::process_diagnostics::capture_process_diagnostics_best_effort;
@@ -153,6 +153,8 @@ pub struct RunRequest {
     pub timeout: Option<String>,
     /// Infrastructure mode to execute with.
     pub infra: InfraMode,
+    /// Shared metadata server every mounted scenario of the run uses.
+    pub meta_backend: MetaBackend,
 }
 
 /// Parameters for running a single scenario independently.
@@ -390,12 +392,12 @@ pub fn run_with_executor(
     let sandbox = root.join(&run_id);
     let selected_platform = request.platform.resolved().to_string();
     let infra_mode = request.infra;
+    let meta_backend = request.meta_backend;
     let compose_stack = if has_runnable && infra_mode == InfraMode::Compose {
-        Some(DockerComposeStack::new(ComposeConfig::for_run(
-            &run_id,
-            &sandbox,
-            request.port_range.clone(),
-        ))?)
+        Some(DockerComposeStack::new(
+            ComposeConfig::for_run(&run_id, &sandbox, request.port_range.clone())
+                .with_meta_backend(meta_backend),
+        )?)
     } else {
         None
     };
@@ -417,6 +419,7 @@ pub fn run_with_executor(
         retention: request.retention,
         selected_platform: &selected_platform,
         infra: infra_mode,
+        meta_backend,
         compose_project: compose_project.as_deref(),
         allocated_ports: allocated_ports.clone(),
         studiofs_bin,
@@ -589,22 +592,24 @@ pub fn run_with_executor(
                 .join(definition.name),
             client_controller_config: match (infra_mode, studiofs_bin.filter(|_| supported)) {
                 (InfraMode::Compose, Some(studiofs_bin)) => {
-                    Some(ClientControllerConfig::from_compose_services_for_scenario(
+                    Some(ClientControllerConfig::from_compose_services_for_backend(
                         studiofs_bin.to_path_buf(),
                         sandbox.clone(),
                         &run_id,
                         request.seed,
                         definition.name,
+                        meta_backend,
                         &allocated_ports,
                     )?)
                 }
                 (InfraMode::Env, Some(studiofs_bin)) => {
-                    Some(ClientControllerConfig::from_external_env_for_scenario(
+                    Some(ClientControllerConfig::from_external_env_for_backend(
                         studiofs_bin.to_path_buf(),
                         sandbox.clone(),
                         &run_id,
                         request.seed,
                         definition.name,
+                        meta_backend,
                     )?)
                 }
                 _ => None,
@@ -655,6 +660,7 @@ pub fn run_with_executor(
             mounted_cleanup_block = Some(detail);
         }
         if let Some(stack) = compose_stack.as_ref()
+            && stack.meta_backend() == MetaBackend::Postgres
             && lifecycle.report.status != ScenarioStatus::Skipped
         {
             collect_post_scenario_postgres_state_artifact(
@@ -845,22 +851,24 @@ pub fn run_one(request: RunOneRequest) -> Result<RunOneOutcome, RunnerError> {
                 .filter(|_| scenario.unsupported_platform().is_none()),
         ) {
             (InfraMode::Compose, Some(studiofs_bin)) => {
-                Some(ClientControllerConfig::from_compose_services_for_scenario(
+                Some(ClientControllerConfig::from_compose_services_for_backend(
                     PathBuf::from(studiofs_bin),
                     sandbox.clone(),
                     &request.run_id,
                     manifest.seed,
                     definition.name,
+                    manifest.meta_backend,
                     &manifest.allocated_ports,
                 )?)
             }
             (InfraMode::Env, Some(studiofs_bin)) => {
-                Some(ClientControllerConfig::from_external_env_for_scenario(
+                Some(ClientControllerConfig::from_external_env_for_backend(
                     PathBuf::from(studiofs_bin),
                     sandbox.clone(),
                     &request.run_id,
                     manifest.seed,
                     definition.name,
+                    manifest.meta_backend,
                 )?)
             }
             _ => None,
@@ -2211,6 +2219,7 @@ struct ManifestInput<'a> {
     retention: RetentionPolicy,
     selected_platform: &'a str,
     infra: InfraMode,
+    meta_backend: MetaBackend,
     compose_project: Option<&'a str>,
     allocated_ports: Vec<crate::infra::ServicePort>,
     studiofs_bin: Option<&'a Path>,
@@ -2237,6 +2246,7 @@ fn build_manifest(input: ManifestInput<'_>) -> RunManifest {
         retention: input.retention,
         selected_platform: input.selected_platform.to_string(),
         infra: input.infra,
+        meta_backend: input.meta_backend,
         compose_project: input.compose_project.map(str::to_string),
         allocated_ports: input.allocated_ports,
         studiofs_bin: input.studiofs_bin.map(|path| path.display().to_string()),
@@ -2262,6 +2272,51 @@ fn run_scenario_lifecycle(
     let operation_artifact = scenario_artifact_path(definition.name, "operations.ndjson");
 
     fs::create_dir_all(&context.scenario_dir)?;
+    if let Some(config) = context.client_controller_config.as_ref()
+        && let backend = config.meta_backend()
+        && !scenario.supported_meta_backends().contains(&backend)
+    {
+        let reason = format!(
+            "the {backend} metadata backend cannot run this scenario; supported: {}",
+            scenario
+                .supported_meta_backends()
+                .iter()
+                .map(|backend| backend.label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for path in [events_path, &operation_log] {
+            record_event_with_detail(
+                path,
+                run_id,
+                Some(definition.name),
+                "meta_backend",
+                "skipped",
+                reason.clone(),
+            )?;
+        }
+        emit_progress(
+            run_id,
+            definition.name,
+            Some(progress),
+            "meta_backend_skip",
+            ProgressStatus::Skipped,
+        );
+        return Ok(ScenarioLifecycleOutcome::new(
+            ScenarioReport {
+                name: definition.name.to_string(),
+                seed: context.seed,
+                status: ScenarioStatus::Skipped,
+                skip_kind: Some(ScenarioSkipKind::UnsupportedMetaBackend),
+                started_at,
+                finished_at: timestamp(),
+                duration_ms: duration_millis(started_instant),
+                artifacts: vec![operation_artifact],
+                error: Some(reason),
+            },
+            None,
+        ));
+    }
     if let Some(reason) = scenario.unsupported_platform() {
         for path in [events_path, &operation_log] {
             record_event_with_detail(
@@ -3129,6 +3184,60 @@ mod tests {
     }
 
     #[test]
+    fn scenario_lifecycle_skips_a_postgres_only_scenario_on_valkey_without_hooks() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let events_path = temp.path().join("events.ndjson");
+        let port = |service: &str, host_port| crate::infra::ServicePort {
+            service: service.to_string(),
+            host: "127.0.0.1".to_string(),
+            host_port,
+            container_port: 1,
+            env_var: String::new(),
+        };
+        let config = ClientControllerConfig::from_compose_services_for_backend(
+            PathBuf::from("studiofs"),
+            temp.path().to_path_buf(),
+            "run-1",
+            1,
+            "failing-validate",
+            MetaBackend::Valkey,
+            &[port("postgres", 1), port("rustfs", 2), port("valkey", 3)],
+        )
+        .unwrap();
+        let context = ScenarioContext {
+            run_id: "run-1".to_string(),
+            seed: 1,
+            sandbox: temp.path().to_path_buf(),
+            scenario_dir: temp.path().join("scenario"),
+            client_controller_config: Some(config),
+        };
+        let scenario = FailingValidateScenario::new();
+
+        let outcome = run_scenario_lifecycle(
+            &events_path,
+            "run-1",
+            &scenario,
+            &context,
+            ScenarioProgress { index: 1, total: 1 },
+        )
+        .unwrap();
+
+        assert_eq!(outcome.report.status, ScenarioStatus::Skipped);
+        assert_eq!(
+            outcome.report.skip_kind,
+            Some(ScenarioSkipKind::UnsupportedMetaBackend)
+        );
+        let reason = outcome.report.error.unwrap();
+        assert!(reason.contains("valkey"), "{reason}");
+        assert!(reason.contains("supported: postgres"), "{reason}");
+        assert!(scenario.calls.borrow().is_empty());
+        let events = fs::read_to_string(&events_path).unwrap();
+        let event: EventRecord = serde_json::from_str(events.trim()).unwrap();
+        assert_eq!(event.hook, "meta_backend");
+        assert_eq!(event.phase, "skipped");
+    }
+
+    #[test]
     fn run_with_only_platform_skips_passes_and_run_one_exits_zero() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let root = temp.path().join("e2e-runs");
@@ -3152,6 +3261,7 @@ mod tests {
                 port_range: None,
                 timeout: None,
                 infra: InfraMode::Compose,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -3202,6 +3312,7 @@ mod tests {
             port_range: None,
             timeout: None,
             infra: InfraMode::Compose,
+            meta_backend: MetaBackend::Postgres,
         };
         let result = run_with_executor(request.clone(), &executor);
         assert!(matches!(
@@ -3479,6 +3590,7 @@ plain child stderr\n",
             port_range: None,
             timeout: None,
             infra: InfraMode::Disabled,
+            meta_backend: MetaBackend::Postgres,
         })
         .unwrap();
 
@@ -3514,6 +3626,7 @@ plain child stderr\n",
             port_range: None,
             timeout: None,
             infra: InfraMode::Disabled,
+            meta_backend: MetaBackend::Postgres,
         })
         .unwrap();
 
@@ -3554,6 +3667,7 @@ plain child stderr\n",
                 port_range: Some("33200-33210".to_string()),
                 timeout: None,
                 infra: InfraMode::Compose,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -3582,6 +3696,7 @@ plain child stderr\n",
                 port_range: Some("33200-33210".to_string()),
                 timeout: None,
                 infra: InfraMode::Compose,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -3609,6 +3724,7 @@ plain child stderr\n",
                 port_range: Some("33000-33010".to_string()),
                 timeout: None,
                 infra: InfraMode::Compose,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -3658,7 +3774,7 @@ plain child stderr\n",
                 .as_array()
                 .unwrap()
                 .len(),
-            4
+            6
         );
         let postgres_state = outcome
             .sandbox
@@ -3722,6 +3838,7 @@ plain child stderr\n",
                 port_range: None,
                 timeout: Some("30s".to_string()),
                 infra: InfraMode::Disabled,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -3782,6 +3899,7 @@ plain child stderr\n",
                 port_range: None,
                 timeout: None,
                 infra: InfraMode::Disabled,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -3932,6 +4050,7 @@ plain child stderr\n",
                 port_range: None,
                 timeout: Some("30s".to_string()),
                 infra: InfraMode::Disabled,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -3985,6 +4104,7 @@ plain child stderr\n",
                 port_range: None,
                 timeout: None,
                 infra: InfraMode::Disabled,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -4021,6 +4141,7 @@ plain child stderr\n",
                 port_range: None,
                 timeout: Some("30s".to_string()),
                 infra: InfraMode::Disabled,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -4079,6 +4200,7 @@ plain child stderr\n",
                 port_range: None,
                 timeout: Some("30s".to_string()),
                 infra: InfraMode::Disabled,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -4128,6 +4250,7 @@ plain child stderr\n",
                 port_range: None,
                 timeout: Some("30s".to_string()),
                 infra: InfraMode::Disabled,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -4248,6 +4371,7 @@ plain child stderr\n",
                 port_range: None,
                 timeout: None,
                 infra: InfraMode::Disabled,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -4319,7 +4443,7 @@ plain child stderr\n",
                     }
                 ],
                 "studiofs_bin": null,
-                "port_range": "33600-33603",
+                "port_range": "33600-33605",
                 "timeout": null,
                 "explicit_client_roots": [],
                 "cleanup_allowlist": [stale_sandbox.display().to_string()],
@@ -4361,9 +4485,10 @@ plain child stderr\n",
                 platform: PlatformSelection::WindowsWinfsp,
                 retention: RetentionPolicy::Always,
                 report: None,
-                port_range: Some("33600-33603".to_string()),
+                port_range: Some("33600-33605".to_string()),
                 timeout: None,
                 infra: InfraMode::Compose,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -4437,7 +4562,7 @@ plain child stderr\n",
                     }
                 ],
                 "studiofs_bin": null,
-                "port_range": "33700-33703",
+                "port_range": "33700-33705",
                 "timeout": null,
                 "explicit_client_roots": [],
                 "cleanup_allowlist": [active_sandbox.display().to_string()],
@@ -4480,9 +4605,10 @@ plain child stderr\n",
                 platform: PlatformSelection::WindowsWinfsp,
                 retention: RetentionPolicy::Always,
                 report: None,
-                port_range: Some("33700-33703".to_string()),
+                port_range: Some("33700-33705".to_string()),
                 timeout: None,
                 infra: InfraMode::Compose,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -4564,6 +4690,7 @@ plain child stderr\n",
                 port_range: Some("33100-33110".to_string()),
                 timeout: None,
                 infra: InfraMode::Compose,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -4606,6 +4733,7 @@ plain child stderr\n",
                 port_range: Some("33300-33310".to_string()),
                 timeout: None,
                 infra: InfraMode::Compose,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )?;
@@ -4686,6 +4814,7 @@ plain child stderr\n",
                 port_range: Some("33800-33810".to_string()),
                 timeout: None,
                 infra: InfraMode::Compose,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )?;
@@ -4762,6 +4891,7 @@ plain child stderr\n",
                 port_range: Some("33820-33830".to_string()),
                 timeout: None,
                 infra: InfraMode::Compose,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )?;
@@ -4809,6 +4939,7 @@ plain child stderr\n",
                 port_range: None,
                 timeout: None,
                 infra: InfraMode::Disabled,
+                meta_backend: MetaBackend::Postgres,
             },
             &RecordingExecutor::default(),
         )?;
@@ -4846,6 +4977,7 @@ plain child stderr\n",
                 port_range: Some("33400-33410".to_string()),
                 timeout: None,
                 infra: InfraMode::Compose,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )
@@ -4918,6 +5050,7 @@ plain child stderr\n",
                 port_range: Some("33500-33510".to_string()),
                 timeout: None,
                 infra: InfraMode::Compose,
+                meta_backend: MetaBackend::Postgres,
             },
             &executor,
         )

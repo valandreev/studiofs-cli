@@ -47,4 +47,7 @@ impl Scenario for RedisMultiClientSmoke {
     fn cleanup(&self, _context: &ScenarioContext) -> Result<(), ScenarioError> {
         Ok(())
     }
+    fn supported_meta_backends(&self) -> &'static [MetaBackend] {
+        &[MetaBackend::Valkey]
+    }
 }
