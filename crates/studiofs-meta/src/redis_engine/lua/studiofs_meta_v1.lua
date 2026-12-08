@@ -2903,27 +2903,12 @@ end
 local CUTOVER_SESSION_LIMIT = 256
 local FEATURE_STATES = { available = true, compatible = true, required = true, retired = true }
 
--- True when t holds exactly the keys in allowed (deny_unknown_fields).
-local function only_keys(t, allowed)
-  local n = 0
-  for k in pairs(t) do
-    if allowed[k] == nil then
-      return false
-    end
-    n = n + 1
-  end
-  local want = 0
-  for _ in pairs(allowed) do
-    want = want + 1
-  end
-  return n == want
+-- A u16 in serde_json integer syntax: digits only, no leading zero, no float.
+local function u16_text(text)
+  return (text == '0' or string.sub(text, 1, 1) ~= '0') and tonumber(text) <= 65535
 end
 
-local function u16_value(v)
-  return type(v) == 'number' and v >= 0 and v <= 65535 and v == math.floor(v)
-end
-
--- A JSON array of strings (BTreeSet<String>); an empty array decodes as {}.
+-- A decoded JSON array of strings (BTreeSet<String>).
 local function string_set(t)
   if type(t) ~= 'table' then
     return false
@@ -2943,21 +2928,29 @@ local function string_set(t)
   return true
 end
 
--- Mirrors the serde shape of ProtocolRequirements, so the script never
--- commits a policy VolumeProtocol::decode rejects as undecodable.
-local function valid_requirements(doc)
-  if type(doc) ~= 'table'
-      or not only_keys(doc, { read = 1, write = 1, maintain = 1, checkpoint = 1, features = 1 })
-      or not string_set(doc.read) or not string_set(doc.write) or not string_set(doc.maintain)
-      or type(doc.checkpoint) ~= 'table' or type(doc.features) ~= 'table' then
+-- cjson.decode loses the container kind of an empty [] or {} and whether a
+-- number was an integer, so the raw text must have the exact compact shape
+-- serde_json emits for ProtocolRequirements (field order, [] sets, {} map,
+-- integer checkpoint). Each segment's content is then checked decoded. Any
+-- other spelling is refused: the script never commits a policy that
+-- VolumeProtocol::decode rejects.
+local function valid_requirements(raw)
+  local read, write, maintain, format, schema, features = string.match(raw,
+    '^{"read":(%b[]),"write":(%b[]),"maintain":(%b[]),' ..
+    '"checkpoint":{"format":(%d+),"schema":(%d+)},"features":(%b{})}$')
+  if read == nil or not u16_text(format) or not u16_text(schema) then
     return false
   end
-  local chk = doc.checkpoint
-  if not only_keys(chk, { format = 1, schema = 1 }) or not u16_value(chk.format)
-      or not u16_value(chk.schema) then
+  for _, set in ipairs({ read, write, maintain }) do
+    if not string_set(decode_doc(set)) then
+      return false
+    end
+  end
+  local map = decode_doc(features)
+  if map == nil then
     return false
   end
-  for name, state in pairs(doc.features) do
+  for name, state in pairs(map) do
     if type(name) ~= 'string' or FEATURE_STATES[state] == nil then
       return false
     end
@@ -2993,9 +2986,7 @@ local function execute_feature_cutover_validate(keys, args)
   if (check_maint ~= '0' and check_maint ~= '1') or (check_jobs ~= '0' and check_jobs ~= '1') then
     bad('cutover flags')
   end
-  local req_doc = decode_doc(requirements)
-  -- Mirror VolumeProtocol::decode: never commit a policy Rust readers reject.
-  if not valid_requirements(req_doc) or actor == '' or volume_uuid == ''
+  if not valid_requirements(requirements) or actor == '' or volume_uuid == ''
       or write_req < 1 or write_req > 32767 then
     bad('cutover policy')
   end

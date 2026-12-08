@@ -792,19 +792,30 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
         ),
         "the script accepted an incomplete policy",
     )?;
-    let mut nested: serde_json::Value = serde_json::from_str(&policy)?;
-    nested["read"] = serde_json::json!([1]);
-    check(
-        matches!(
-            refused(
-                drift(&volume_uuid, &nested.to_string(), Vec::new()),
-                &mut conn
-            )
-            .await?,
-            SharedMetadataError::Integrity { .. }
-        ),
-        "the script accepted a policy with a malformed requirement set",
-    )?;
+    // cjson loses empty-container kinds and float-vs-integer, so build each
+    // malformed variant from the canonical text (re-serializing would reorder).
+    let (_, after_read) = policy
+        .split_once(",\"write\":")
+        .ok_or("stored policy has no write set")?;
+    let (before_features, _) = policy
+        .split_once(",\"features\":")
+        .ok_or("stored policy has no feature map")?;
+    let malformed = [
+        format!("{{\"read\":[1],\"write\":{after_read}"),
+        format!("{{\"read\":{{}},\"write\":{after_read}"),
+        format!("{before_features},\"features\":[]}}"),
+        policy.replacen(",\"schema\":", ".0,\"schema\":", 1),
+        policy.replacen("\"read\":", " \"read\":", 1),
+    ];
+    for bad_policy in &malformed {
+        check(
+            matches!(
+                refused(drift(&volume_uuid, bad_policy, Vec::new()), &mut conn).await?,
+                SharedMetadataError::Integrity { .. }
+            ),
+            "the script accepted a policy with a malformed requirement shape",
+        )?;
+    }
     // A repeated id must not stand in for a session the CAS omits.
     check(
         matches!(
