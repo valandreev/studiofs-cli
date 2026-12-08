@@ -1538,14 +1538,15 @@ in CI from this change), and mixed-release `(0.2.5, 0.2.7)` /
 
 A Redis publication whose reply is lost, and whose in-call reconciliation also
 fails, stays pending in `RedisEventLogAdapter`. A later, different request does
-not take its slot sequence: the adapter republishes the pending request itself
-at that sequence. Once the server confirms it, the call returns
-`IdempotentDuplicate`. A failed publication followed by a failed replay makes
-the next flush replay before it publishes. Coverage (red before the fix):
+not take its slot sequence: the adapter republishes the pending request itself.
+If the server definitively refuses it, the rebuilt request takes the sequence
+only after reconciliation proves the pending one did not commit. After a failed
+publication the next flush replays to a fresh remote head before it publishes.
+Coverage:
 
 ```bash
 cargo test -p studiofs-meta --features redis --lib redis_engine::shared_adapter
-cargo test -p studiofs-meta --features redis --lib failed_publication_with_failed_replay
+cargo test -p studiofs-meta --features redis --lib failed_publication_replays_to_remote_head
 cargo test -p studiofs-meta --features redis --test redis_event_log_live \
   unresolved_unknown_outcome -- --ignored   # disposable Valkey 9.2.1 via Docker
 ```
@@ -1553,7 +1554,10 @@ cargo test -p studiofs-meta --features redis --test redis_event_log_live \
 - `different_batch_after_unknown_outcome_republishes_the_pending_request_first`
 - `different_batch_after_unknown_outcome_confirms_committed_pending_without_rewriting_it`
 - `different_batch_keeps_pending_while_server_cannot_resolve_it`
-- `failed_publication_with_failed_replay_replays_before_next_publish`
+- `definitely_refused_pending_gives_its_sequence_to_the_rebuilt_request_once_proven_absent`
+- `delayed_copy_of_refused_pending_that_wins_the_sequence_is_confirmed`
+- `receipt_confirmed_pending_keeps_the_unacknowledged_sequence`
+- `failed_publication_replays_to_remote_head_before_next_publish`
 - `unresolved_unknown_outcome_is_reconciled_before_different_batch_and_server_rejects_payload_mismatch`
   (live)
 
@@ -1578,6 +1582,13 @@ again with no `client_ack` CAS conflict. In run 14, `client-b` hit the same
 trigger and converged. No client logged `IdempotentDuplicate`, so the mounted
 runs did not reach the committed-pending branch; the unit and live tests above
 cover it.
+
+The second review found two more gaps. A definitively refused pending request
+kept blocking every rebuilt request. A single bounded recovery page could miss
+the committed batch. The final build fixes both and passed 8 of 8 Valkey runs
+(`sfs1172-valkey-chaos-22` to `-29`) and 3 of 3 PostgreSQL runs
+(`sfs1172-pg-chaos-1` to `-3`) on 2026-12-09, with no `client_ack` CAS
+conflict. One Valkey run hit the unresolved-reconcile trigger and converged.
 
 ### SFS-1039 PostgreSQL no-regression gate (macOS)
 

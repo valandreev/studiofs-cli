@@ -1023,25 +1023,43 @@ still down), the adapter keeps the attempt as pending, bound to its
 next flush builds a new request from the local journal, with a new
 `client_timestamp_ms` and possibly more events, so its fingerprint differs.
 
-A different request never takes the pending sequence, because the pending
-request may have committed, or a delayed copy of it may still commit after a
-reconciliation read. Instead the adapter republishes the pending request at its
-own `(client_slot, slot_seq)`, fenced with the caller's live session (the
-fingerprint does not bind the fence):
+A different request never takes the pending sequence blindly, because the
+pending request may have committed, or a delayed copy of it may still commit
+after a reconciliation read. The adapter first republishes the pending request
+at its own `(client_slot, slot_seq)`, fenced with the caller's live session
+(the fingerprint does not bind the fence):
 
-- the server commits it, or deduplicates it because it (or a delayed copy)
-  already committed: the acknowledged sequence is recorded, the pending state
-  is cleared, and the call returns `IdempotentDuplicate`. The caller's request
-  was not published;
-- the outcome is still unknown, or the server refuses it: the attempt stays
-  pending and the error is returned.
+- **Committed now, or deduplicated because it (or a delayed copy) already
+  committed.** The pending state is cleared and the call returns
+  `IdempotentDuplicate`; the caller's request was not published. The local
+  sequence advances only when `client:ack` reached `slot_seq`. A dedup by
+  retained-publication receipt alone leaves `client:ack` at `slot_seq - 1`, so
+  the sequence stays free for the next request.
+- **Unknown outcome again.** The republish's own reconciliation runs. If it
+  cannot read the server, that reconciliation's transport error is returned
+  and the attempt stays pending.
+- **Definite refusal.** Example: a retained purge that a concurrent trash
+  policy change made stale (`RETAINED_STALE_EXPIRY`). Such a refusal can repeat
+  forever. The adapter reconciles the pending request with its fingerprint and
+  receipt digest. Lua checks `client:ack` only after the session fence, so the
+  refusal alone proves nothing. Only `client:ack == slot_seq - 1` with no
+  matching receipt (not committed) lets the caller's rebuilt request take the
+  sequence in the same call. The refused request stays recorded for that
+  sequence. If a delayed copy of it commits there first, the rebuilt request
+  gets a `client_ack` CAS refusal. The adapter then reconciles the recorded
+  request, and on a proven commit advances the sequence and returns
+  `IdempotentDuplicate`. A proven commit during the first reconciliation
+  returns `IdempotentDuplicate` directly. An ambiguous proof or a retired slot
+  fails closed (`RepairRequired` or `LeaseLost`).
 
-After any failed publication the replication coordinator replays the event log,
-which acknowledges this client's own committed batches and advances the local
-journal cursor. If that replay fails too, the next flush replays before it
-publishes and publishes nothing until replay succeeds. Events that a lost-reply
-publication committed are therefore never published again under a new
-identity, even when new local events have changed the next request's content.
+After any failed publication the replication coordinator replays one bounded
+event page, which acknowledges this client's own committed batches. If that
+page does not cover the claimed events, the next flush first reads the remote
+head and replays until the local cursor reaches it, at most 64 pages per flush.
+It publishes nothing until the cursor reaches the head. Every batch committed
+before the head was read, including a lost-reply publication, is then
+acknowledged locally, so its events are never published again under a new
+identity, even when new local events changed the next request's content.
 
 ### 6.2 Bounded garbage collection summary
 
