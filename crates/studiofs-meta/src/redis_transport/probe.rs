@@ -41,6 +41,10 @@ pub struct RedisServerFacts {
     pub no_appendfsync_on_rewrite: Option<String>,
     /// `CONFIG GET maxmemory-policy`, else `maxmemory_policy` from `INFO memory`.
     pub maxmemory_policy: Option<String>,
+    /// `used_memory` bytes from `INFO memory`; reported, never used for admission.
+    pub used_memory: Option<u64>,
+    /// `maxmemory` bytes from `INFO memory`; `Some(0)` means no limit.
+    pub maxmemory: Option<u64>,
 }
 
 /// Admission decision for a server that passed the hard checks.
@@ -97,6 +101,8 @@ pub async fn probe_server(
             appendfsync: None,
             no_appendfsync_on_rewrite: None,
             maxmemory_policy: None,
+            used_memory: None,
+            maxmemory: None,
         });
     }
 
@@ -113,11 +119,9 @@ pub async fn probe_server(
 
     let memory: Option<String> =
         optional_reply(conn, endpoint, redis::cmd("INFO").arg("memory")).await?;
-    let info_policy = memory.as_deref().and_then(|text| {
-        parse_info(text)
-            .get("maxmemory_policy")
-            .map(|v| (*v).to_owned())
-    });
+    let memory_info = memory.as_deref().map(parse_info).unwrap_or_default();
+    let info_policy = memory_info.get("maxmemory_policy").map(|v| (*v).to_owned());
+    let memory_bytes = |key: &str| memory_info.get(key).and_then(|v| v.parse().ok());
 
     let appendfsync_reply: Option<Value> = optional_reply(
         conn,
@@ -151,6 +155,8 @@ pub async fn probe_server(
         maxmemory_policy: policy_reply
             .and_then(|reply| config_value(&reply, "maxmemory-policy"))
             .or(info_policy),
+        used_memory: memory_bytes("used_memory"),
+        maxmemory: memory_bytes("maxmemory"),
     })
 }
 
@@ -392,6 +398,8 @@ mod tests {
             appendfsync: Some("always".to_owned()),
             no_appendfsync_on_rewrite: Some("no".to_owned()),
             maxmemory_policy: Some("noeviction".to_owned()),
+            used_memory: None,
+            maxmemory: None,
         }
     }
 

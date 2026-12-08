@@ -366,6 +366,16 @@ fn format_last_successful_sync(timestamp: Option<i64>, now_ms: u64) -> String {
     }
 }
 
+fn format_sync_backend(backend: Option<MetadataBackend>) -> &'static str {
+    match backend {
+        Some(MetadataBackend::Postgres) => "PostgreSQL",
+        Some(MetadataBackend::RedisCompatible) => "Redis-compatible",
+        Some(MetadataBackend::RedbLocal) => "local redb only",
+        // Diagnostics served by a mounted process that predates the field.
+        None => "unknown",
+    }
+}
+
 fn print_pg_sync_diagnostics(diagnostics: &PgSyncDiagnostics) {
     println!("\nPostgreSQL Sync");
     println!("────────────────");
@@ -437,6 +447,10 @@ fn print_pg_sync_diagnostics(diagnostics: &PgSyncDiagnostics) {
     if let Some(reason) = diagnostics.write_authority_reason {
         println!("  Authority reason:       {reason}");
     }
+    println!(
+        "  Metadata backend:       {}",
+        format_sync_backend(diagnostics.backend)
+    );
     println!(
         "  Source connected:       {}",
         if diagnostics.source_connected {

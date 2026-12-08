@@ -3462,6 +3462,13 @@ impl MetaReplication for RedbMetaEngine {
         MetadataAuthorityStatus::writable()
     }
 
+    fn pg_sync_diagnostics(&self) -> PgSyncDiagnostics {
+        PgSyncDiagnostics {
+            backend: Some(crate::schema::MetadataBackend::RedbLocal),
+            ..PgSyncDiagnostics::from_status(self.pg_sync_status())
+        }
+    }
+
     fn remote_metadata_size(&self) -> MetaResult<Option<u64>> {
         Ok(None)
     }
