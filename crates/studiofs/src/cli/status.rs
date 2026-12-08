@@ -1415,6 +1415,23 @@ mod tests {
     use studiofs_cache::open_local_payload_backend;
 
     #[test]
+    fn sync_backend_names_each_metadata_backend() {
+        assert_eq!(
+            format_sync_backend(Some(MetadataBackend::Postgres)),
+            "PostgreSQL"
+        );
+        assert_eq!(
+            format_sync_backend(Some(MetadataBackend::RedisCompatible)),
+            "Redis-compatible"
+        );
+        assert_eq!(
+            format_sync_backend(Some(MetadataBackend::RedbLocal)),
+            "local redb only"
+        );
+        assert_eq!(format_sync_backend(None), "unknown");
+    }
+
+    #[test]
     fn sfs1140_status_reports_locked_cache_index() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let volume_uuid = Uuid::new_v4();
