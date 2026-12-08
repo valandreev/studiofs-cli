@@ -33,7 +33,7 @@ pub enum DestroyError {
     #[error("data store operation failed: {0}")]
     DataStore(#[from] DataError),
 
-    #[error("postgres operation failed: {}", super::utils::shared_admin_detail(.0))]
+    #[error("shared metadata operation failed: {}", super::utils::shared_admin_detail(.0))]
     Postgres(MetaError),
 
     #[error(transparent)]
@@ -44,11 +44,6 @@ pub enum DestroyError {
 
     #[error("input/output error: {0}")]
     Io(#[from] io::Error),
-
-    #[error(
-        "full destroy of a Redis-backed volume is not supported yet; nothing was deleted. Use `studiofs destroy {0} --local` to remove the local copy"
-    )]
-    RedisFullDestroyUnsupported(String),
 }
 
 type DestroyResult<T> = std::result::Result<T, DestroyError>;
@@ -57,8 +52,12 @@ type DestroyResult<T> = std::result::Result<T, DestroyError>;
 #[command(about = "Permanently destroy a volume")]
 #[command(long_about = "\
 Permanently destroy a volume, deleting all data objects from S3, removing the \
-shared PostgreSQL metadata for that volume, and deleting local metadata/cache \
-for this client.
+shared metadata for that volume (PostgreSQL or Redis-compatible), and deleting \
+local metadata/cache for this client.
+
+A Redis-backed volume is fenced against new writers and verified by UUID before \
+any S3 object is deleted; a live client session refuses the destroy. Rerunning \
+an interrupted destroy resumes it.
 
 WARNING: This action is irreversible.")]
 pub(crate) struct DestroyArgs {
@@ -131,44 +130,41 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
             }
         }
         DestroyMode::Full => {
-            // Full destroy deletes S3 data and only PostgreSQL metadata, so a
-            // Redis volume must not reach it until SFS-1168 wires its engine.
+            // A Redis volume is not opened as a mounted engine here: its writer
+            // session lease would block the fence, and a retry must work on a
+            // volume an interrupted destroy already fenced. Its identity is verified
+            // by the destroy fence, after confirmation and before any deletion.
             if let Ok(info) = studiofs_meta::RedbMetaEngine::read_format_info_readonly(&db_path)
                 && info.metadata.backend == studiofs_meta::MetadataBackend::RedisCompatible
             {
-                return Err(DestroyError::RedisFullDestroyUnsupported(name.to_owned()));
-            }
-            let options = studiofs_meta::MetaOpenOptions {
-                background_poll: false,
-                ..Default::default()
-            };
-            let live_meta = studiofs_meta::open_meta_engine_with_options(&db_path, options)?;
-            if let Err(e) = live_meta.check_consistency() {
-                let cleanup = super::utils::format_cleanup_command(name);
-                match e {
-                    studiofs_meta::engine::MetaError::UuidMismatch { local, remote } => {
-                        println!(
-                            "Warning: Local disk UUID does not match the remote database. You might be trying to destroy a recreated disk that you haven't discovered yet."
-                        );
-                        println!("Remote UUID: {remote}");
-                        println!("Local UUID:  {local}");
-                        println!("\nDo you want to only remove the local stale configuration?");
-                        println!("Suggested command: {cleanup}");
-                        return Ok(());
-                    }
-                    _ => {
-                        println!(
-                            "Warning: Could not verify disk identity (remote database is unreachable)."
-                        );
-                        println!(
-                            "If you want to remove the local configuration and metadata only, use the --local flag."
-                        );
-                        println!("Suggested command: {cleanup}");
-                        return Ok(());
+                Some(info)
+            } else {
+                let options = studiofs_meta::MetaOpenOptions {
+                    background_poll: false,
+                    ..Default::default()
+                };
+                let live_meta = studiofs_meta::open_meta_engine_with_options(&db_path, options)?;
+                if let Err(e) = live_meta.check_consistency() {
+                    let cleanup = super::utils::format_cleanup_command(name);
+                    match e {
+                        studiofs_meta::engine::MetaError::UuidMismatch { local, remote } => {
+                            print_uuid_mismatch_advice(name, &local, &remote);
+                            return Ok(());
+                        }
+                        _ => {
+                            println!(
+                                "Warning: Could not verify disk identity (remote database is unreachable)."
+                            );
+                            println!(
+                                "If you want to remove the local configuration and metadata only, use the --local flag."
+                            );
+                            println!("Suggested command: {cleanup}");
+                            return Ok(());
+                        }
                     }
                 }
+                Some(live_meta.get_format_info()?)
             }
-            Some(live_meta.get_format_info()?)
         }
     };
     let default_cache_root = format_info
@@ -274,7 +270,13 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
     if mode.should_remove_remote() {
         let format_info = format_info.as_ref().ok_or(MetaError::NotFormatted)?;
         println!("Deleting data from S3 and metadata backends...");
-        crate::runtime_bridge::block_on(delete_remote_state(format_info))?;
+        match crate::runtime_bridge::block_on(delete_remote_state(format_info)) {
+            Err(DestroyError::Postgres(MetaError::UuidMismatch { local, remote })) => {
+                print_uuid_mismatch_advice(name, &local, &remote);
+                return Ok(());
+            }
+            result => result?,
+        }
         println!("✓ Remote metadata and data deleted.");
     }
 
@@ -301,11 +303,31 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
     Ok(())
 }
 
-async fn delete_remote_state(format_info: &studiofs_meta::FormatInfo) -> DestroyResult<()> {
-    let data_config = DataStoreConfig::from(format_info);
-    let ds = DataStore::new(&data_config)?;
+fn print_uuid_mismatch_advice(name: &str, local: &str, remote: &str) {
+    println!(
+        "Warning: Local disk UUID does not match the remote database. You might be trying to destroy a recreated disk that you haven't discovered yet."
+    );
+    println!("Remote UUID: {remote}");
+    println!("Local UUID:  {local}");
+    println!("\nDo you want to only remove the local stale configuration?");
+    println!(
+        "Suggested command: {}",
+        super::utils::format_cleanup_command(name)
+    );
+}
+
+async fn delete_volume_data(format_info: &studiofs_meta::FormatInfo) -> DestroyResult<()> {
+    let ds = DataStore::new(&DataStoreConfig::from(format_info))?;
     ds.delete_volume_data().await?;
     println!("✓ S3 data deleted.");
+    Ok(())
+}
+
+async fn delete_remote_state(format_info: &studiofs_meta::FormatInfo) -> DestroyResult<()> {
+    if let Some(redis) = &format_info.metadata.redis {
+        return delete_redis_volume(format_info, redis).await;
+    }
+    delete_volume_data(format_info).await?;
 
     if let Some(pg) = &format_info.metadata.postgres {
         println!("Deleting PostgreSQL metadata...");
@@ -318,6 +340,46 @@ async fn delete_remote_state(format_info: &studiofs_meta::FormatInfo) -> Destroy
     }
 
     Ok(())
+}
+
+/// Fences the Redis volume (verifying its UUID and refusing a live session)
+/// before any S3 object is deleted, then deletes its metadata keys. Every step
+/// repeats safely, so rerunning an interrupted destroy resumes it.
+async fn delete_redis_volume(
+    format_info: &studiofs_meta::FormatInfo,
+    redis: &studiofs_meta::schema::RedisConfig,
+) -> DestroyResult<()> {
+    let mut admin = studiofs_meta::open_shared_metadata_admin(&redis.url)
+        .await
+        .map_err(DestroyError::PostgresConnection)?;
+    let result = async {
+        println!("Fencing Redis metadata against new writers...");
+        let owns_payload = admin
+            .begin_volume_destroy(redis.volume_id, &format_info.uuid)
+            .await
+            .map_err(DestroyError::Postgres)?;
+        if owns_payload {
+            delete_volume_data(format_info).await?;
+        } else {
+            // An earlier run released the name only after deleting the S3 data;
+            // the prefix may now belong to a replacement volume.
+            println!("S3 data was already deleted by an earlier destroy; skipped.");
+        }
+        println!("Deleting Redis metadata...");
+        admin
+            .delete_volume(redis.volume_id)
+            .await
+            .map_err(DestroyError::Postgres)?;
+        println!("✓ Redis metadata deleted.");
+        Ok(())
+    }
+    .await;
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(30), admin.close())
+        .await
+        .map_err(|_| MetaError::Timeout("close redis connection timed out after 30s".to_owned()))
+        .and_then(|result| result)
+        .map_err(DestroyError::Postgres);
+    result.and(closed)
 }
 
 async fn delete_postgres_metadata(pg_url: &str, volume_id: i64) -> DestroyResult<()> {

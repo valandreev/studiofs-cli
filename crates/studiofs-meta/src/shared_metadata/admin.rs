@@ -463,6 +463,26 @@ pub trait SharedMetadataAdminBackend: Send {
         name: &'a str,
     ) -> AdminFuture<'a, Result<BootstrapCheckpointDescriptor, SharedAdminError>>;
 
+    /// Prepares a full destroy before any payload object is deleted: verifies that
+    /// `volume_id` is still the volume `uuid` (`MetaError::UuidMismatch` otherwise)
+    /// and fences it so no new writer acquires authority. Refuses while a client
+    /// session is live. Repeatable, so a retry resumes an interrupted destroy.
+    ///
+    /// Returns whether the volume still owns its name in the shared registry and
+    /// therefore its `<name>/` payload prefix; `false` means an earlier destroy
+    /// already released the name, so the prefix may belong to a replacement
+    /// volume and must not be deleted.
+    ///
+    /// The default is for backends whose destroy verifies identity through the
+    /// mounted engine and deletes atomically (PostgreSQL): nothing to fence.
+    fn begin_volume_destroy<'a>(
+        &'a mut self,
+        _volume_id: i64,
+        _uuid: &'a str,
+    ) -> AdminFuture<'a, MetaResult<bool>> {
+        Box::pin(async { Ok(true) })
+    }
+
     /// Deletes every shared row of a volume. Returns the number of volume rows removed.
     fn delete_volume(&mut self, volume_id: i64) -> AdminFuture<'_, MetaResult<u64>>;
 

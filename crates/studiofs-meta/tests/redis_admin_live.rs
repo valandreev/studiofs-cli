@@ -138,9 +138,39 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
         !admin.reclaim_abandoned_init(&name).await?,
         "reclaim touched a fully seeded volume",
     )?;
+    // Full destroy (SFS-1169): a stale local UUID refuses before the fence; the
+    // fence repeats, so a retried destroy resumes on the fenced volume.
+    check(
+        matches!(
+            admin
+                .begin_volume_destroy(volume_id, "stale-local-uuid")
+                .await,
+            Err(studiofs_meta::engine::MetaError::UuidMismatch { .. })
+        ),
+        "destroy fence accepted a stale local UUID",
+    )?;
+    check(
+        admin.begin_volume_destroy(volume_id, &volume_uuid).await?,
+        "fenced volume does not own its payload prefix",
+    )?;
+    check(
+        admin.begin_volume_destroy(volume_id, &volume_uuid).await?,
+        "repeated destroy fence did not resume the fenced volume",
+    )?;
     check(
         admin.delete_volume(volume_id).await? == 1,
         "delete did not remove the volume identity",
+    )?;
+    check(
+        admin
+            .begin_volume_destroy(volume_id, &volume_uuid)
+            .await
+            .is_err(),
+        "destroy fence accepted a volume whose metadata is gone",
+    )?;
+    check(
+        !admin.volume_name_exists(&name).await?,
+        "destroyed volume name is still registered",
     )?;
     Box::new(admin).close().await?;
     Ok(())
