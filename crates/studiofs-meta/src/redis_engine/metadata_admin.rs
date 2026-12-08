@@ -1121,10 +1121,31 @@ async fn read_volume_head(
         Ok(state) => Ok(Some(SharedVolumeHead {
             format: Some(state.metadata_format_version),
             head_version: state.head_version,
+            uuid: adapter.fetch_volume_uuid(volume_id, &ctx).await?,
         })),
         Err(SharedMetadataError::NotFound { .. }) => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Refuses when `volume_id` holds no volume or a volume other than `expected`,
+/// for example after a stale local binding.
+async fn verify_volume_uuid(
+    adapter: &RedisEventLogAdapter,
+    volume_id: i64,
+    expected: &str,
+) -> MetaResult<()> {
+    let remote = match adapter.fetch_volume_uuid(volume_id, &admin_ctx()).await {
+        Err(SharedMetadataError::NotFound { .. }) => String::new(),
+        other => other?,
+    };
+    if remote != expected {
+        return Err(MetaError::UuidMismatch {
+            local: expected.to_owned(),
+            remote,
+        });
+    }
+    Ok(())
 }
 
 async fn read_client_sessions(
@@ -1315,13 +1336,20 @@ impl SharedMetadataAdminBackend for RedisMetadataAdminBackend {
         Box::pin(async move { read_volume_head(&self.adapter, volume_id).await })
     }
 
-    /// Unsupported: cutover shared-state collection needs a checkpoint-encoding
-    /// listing and maintenance wiring that Redis does not expose yet.
     fn collect_cutover_shared_state(
         &mut self,
-        _volume_id: i64,
+        volume_id: i64,
     ) -> AdminFuture<'_, MetaResult<(VolumeProtocol, CutoverSharedState)>> {
-        Box::pin(async move { Err(gap("collecting cutover shared state")) })
+        Box::pin(async move {
+            Ok(
+                super::cutover::collect_cutover_shared_state(
+                    &self.adapter,
+                    volume_id,
+                    &admin_ctx(),
+                )
+                .await?,
+            )
+        })
     }
 
     fn read_client_sessions(
@@ -1349,24 +1377,52 @@ impl SharedMetadataAdminBackend for RedisMetadataAdminBackend {
 
     fn inspect_feature_cutover<'a>(
         &'a mut self,
-        _volume_id: i64,
-        _request: &'a CutoverRequest,
-        _actor: &'a ClientCapabilities,
-        _local: &'a CutoverLocalState,
+        volume_id: i64,
+        volume_uuid: &'a str,
+        request: &'a CutoverRequest,
+        actor: &'a ClientCapabilities,
+        local: &'a CutoverLocalState,
     ) -> AdminFuture<'a, MetaResult<CutoverDryRunReport>> {
-        Box::pin(async move { Err(gap("a feature cutover dry run")) })
+        Box::pin(async move {
+            verify_volume_uuid(&self.adapter, volume_id, volume_uuid).await?;
+            Ok(super::cutover::inspect_feature_cutover(
+                &self.adapter,
+                volume_id,
+                request,
+                actor,
+                local,
+                &admin_ctx(),
+            )
+            .await?)
+        })
     }
 
     fn execute_feature_cutover<'a>(
         &'a mut self,
-        _volume_id: i64,
-        _expected_epoch: Option<u64>,
-        _request: &'a CutoverRequest,
-        _actor: &'a ClientCapabilities,
-        _actor_id: &'a str,
-        _local: &'a CutoverLocalState,
+        volume_id: i64,
+        volume_uuid: &'a str,
+        expected_epoch: Option<u64>,
+        request: &'a CutoverRequest,
+        actor: &'a ClientCapabilities,
+        actor_id: &'a str,
+        local: &'a CutoverLocalState,
     ) -> AdminFuture<'a, MetaResult<CutoverDryRunReport>> {
-        Box::pin(async move { Err(gap("a feature cutover")) })
+        Box::pin(async move {
+            // The script re-checks the UUID before it writes.
+            verify_volume_uuid(&self.adapter, volume_id, volume_uuid).await?;
+            Ok(super::cutover::execute_feature_cutover(
+                &self.adapter,
+                volume_id,
+                volume_uuid,
+                expected_epoch,
+                request,
+                actor,
+                actor_id,
+                local,
+                &admin_ctx(),
+            )
+            .await?)
+        })
     }
 
     fn remote_metadata_size(&mut self, _volume_id: i64) -> AdminFuture<'_, MetaResult<u64>> {

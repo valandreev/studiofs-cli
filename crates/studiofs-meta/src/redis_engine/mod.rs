@@ -15,6 +15,8 @@ pub mod binding;
 pub mod bootstrap;
 /// Chunked lease-fenced serving checkpoints, reader pins, reaping, and pruning (SFS-1044).
 pub mod checkpoint;
+/// Feature cutover readiness read and atomic epoch CAS (SFS-1170).
+pub mod cutover;
 /// Thread-safe performance and size diagnostics recorder.
 pub mod diagnostics;
 /// Fenced file-lock leases: `FCALL` builders, decoders, and `SharedFileLockPort` (SFS-1045).

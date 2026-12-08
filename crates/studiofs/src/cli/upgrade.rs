@@ -15,7 +15,6 @@ use studiofs_meta::volume_protocol::{
 
 const BACKUP_GUIDANCE: &str = "Before upgrading: stop every mount and janitor of every volume in this PostgreSQL database, back up the database (for example with pg_dump), and run `studiofs dump` with the version that last opened each volume. Schema migrations are database-wide and never move back.";
 const REDIS_UPGRADE_GAP: &str = "The shared format upgrade is not available for Redis-backed volumes yet (SFS-1048 gap). Applied schema migrations stay applied; the local metadata and cache were not changed.";
-const REDIS_CUTOVER_GAP: &str = "Feature cutover is not available for Redis-backed volumes yet (SFS-1048 gap). Nothing was changed.";
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CliCutoverPhase {
@@ -157,8 +156,7 @@ impl UpgradeArgs {
             let steps = runtime
                 .block_on(async {
                     tokio::time::timeout(Duration::from_secs(45), async {
-                        let mut admin =
-                            studiofs_meta::open_shared_metadata_admin(binding.url).await?;
+                        let mut admin = binding.open_admin().await?;
                         let result = admin.migrate_schema(self.repair_schema).await;
                         admin.abort().await;
                         Ok::<_, anyhow::Error>(result?)
@@ -183,7 +181,7 @@ impl UpgradeArgs {
         let repair_schema = self.repair_schema;
         let shared = runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(45), async {
-                let mut admin = studiofs_meta::open_shared_metadata_admin(binding.url).await?;
+                let mut admin = binding.open_admin().await?;
                 let result = async {
                     for step in admin.migrate_schema(repair_schema).await? {
                         println!("Applied schema migration {step}.");
@@ -216,7 +214,6 @@ impl UpgradeArgs {
         let (format, local_state) = RedbMetaEngine::read_upgrade_and_cutover_state_readonly(path)
             .context("Cannot read local metadata. Nothing was changed")?;
         let binding = shared_binding(&format, &self.name)?;
-        ensure_cutover_supported(&format)?;
         let roles: BTreeSet<CapabilityRole> = self.roles.into_iter().map(Into::into).collect();
         let request = CutoverRequest {
             feature,
@@ -235,11 +232,11 @@ impl UpgradeArgs {
             let report = runtime
                 .block_on(async {
                     tokio::time::timeout(Duration::from_secs(45), async {
-                        let mut admin =
-                            studiofs_meta::open_shared_metadata_admin(binding.url).await?;
+                        let mut admin = binding.open_admin().await?;
                         let result = admin
                             .inspect_feature_cutover(
                                 binding.volume_id,
+                                &format.uuid,
                                 &request,
                                 &actor,
                                 &local_state,
@@ -260,10 +257,11 @@ impl UpgradeArgs {
         let report = runtime
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(45), async {
-                    let mut admin = studiofs_meta::open_shared_metadata_admin(binding.url).await?;
+                    let mut admin = binding.open_admin().await?;
                     let result = admin
                         .execute_feature_cutover(
                             binding.volume_id,
+                            &format.uuid,
                             expected_epoch,
                             &request,
                             &actor,
@@ -277,7 +275,9 @@ impl UpgradeArgs {
                 .await
             })
             .context("Feature cutover timed out")?
-            .context("Feature cutover was not applied")?;
+            .context(
+                "Feature cutover outcome is unknown; run it with --dry-run to read the current epoch and state before retrying",
+            )?;
         print!("{}", format_cutover_report(&report, false));
         Ok(())
     }
@@ -363,20 +363,28 @@ fn finish_local_upgrade(
     Ok(())
 }
 
-/// Feature cutover has no Redis implementation yet; refuse before any shared call.
-fn ensure_cutover_supported(format: &FormatInfo) -> anyhow::Result<()> {
-    if format.metadata.backend == MetadataBackend::RedisCompatible {
-        bail!(REDIS_CUTOVER_GAP);
-    }
-    Ok(())
-}
-
 /// Shared-metadata connection of a local volume, backend-neutral. `url` may carry
 /// credentials and must not be printed.
 #[derive(Clone, Copy)]
 pub(super) struct SharedBinding<'a> {
     pub(super) url: &'a str,
     pub(super) volume_id: i64,
+    /// The Redis binding, whose key prefix scopes the admin session.
+    redis: Option<&'a studiofs_meta::schema::RedisConfig>,
+}
+
+impl SharedBinding<'_> {
+    /// Opens an admin session in the volume's own namespace (its Redis key prefix).
+    pub(super) async fn open_admin(
+        self,
+    ) -> studiofs_meta::MetaResult<
+        Box<dyn studiofs_meta::shared_metadata::admin::SharedMetadataAdminBackend>,
+    > {
+        match self.redis {
+            Some(redis) => studiofs_meta::open_redis_volume_admin(redis).await,
+            None => studiofs_meta::open_shared_metadata_admin(self.url).await,
+        }
+    }
 }
 
 pub(super) fn shared_binding<'a>(
@@ -389,16 +397,11 @@ pub(super) fn shared_binding<'a>(
     let no_binding = "This volume has no PostgreSQL authority binding";
     let url = format.metadata.shared_metadata_url().context(no_binding)?;
     let volume_id = format.metadata.shared_volume_id().context(no_binding)?;
-    // ponytail: the URL-only admin entry opens Redis under the default prefix;
-    // add a binding-aware open when init/discover can write another prefix.
-    if let Some(redis) = &format.metadata.redis
-        && redis.key_prefix != studiofs_meta::redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX
-    {
-        bail!(
-            "This Redis volume uses a non-default key prefix, which this command does not support yet; metadata was not changed."
-        );
-    }
-    Ok(SharedBinding { url, volume_id })
+    Ok(SharedBinding {
+        url,
+        volume_id,
+        redis: format.metadata.redis.as_ref(),
+    })
 }
 
 async fn dry_run_report(
@@ -406,12 +409,12 @@ async fn dry_run_report(
     binding: SharedBinding<'_>,
     repair_schema: bool,
 ) -> anyhow::Result<String> {
-    let mut admin = studiofs_meta::open_shared_metadata_admin(binding.url).await?;
+    let mut admin = binding.open_admin().await?;
     let shared = compatibility::read_shared_facts(
         admin.as_mut(),
         binding.volume_id,
+        &local.format.uuid,
         repair_schema,
-        local.format.metadata.backend,
     )
     .await;
     admin.abort().await;
@@ -691,8 +694,8 @@ mod tests {
     }
 
     #[test]
-    fn redis_volume_binds_the_neutral_url_and_refuses_cutover_before_any_call() {
-        use super::{REDIS_CUTOVER_GAP, ensure_cutover_supported, shared_binding};
+    fn redis_volume_binds_the_neutral_url() {
+        use super::shared_binding;
         use studiofs_meta::schema::{FormatInfo, FormatInfoDataStore, shared_metadata_config};
 
         let mut format = FormatInfo::new(
@@ -715,12 +718,15 @@ mod tests {
         assert_eq!(binding.volume_id, 9);
         assert!(shared_binding(&format, "other-name").is_err());
 
-        let error = ensure_cutover_supported(&format).expect_err("cutover is a Redis gap");
-        assert_eq!(error.to_string(), REDIS_CUTOVER_GAP);
-        assert!(!error.to_string().contains("SECRETPW"));
-
-        format.metadata = shared_metadata_config("postgres://u:p@db:5432/x", 1);
-        ensure_cutover_supported(&format).expect("postgres cutover is not refused");
+        // A volume outside the default keyspace keeps its own prefix.
+        if let Some(redis) = format.metadata.redis.as_mut() {
+            redis.key_prefix = "sfs:tenant-a".to_owned();
+        }
+        let binding = shared_binding(&format, "redis-test").expect("custom-prefix binding");
+        assert_eq!(
+            binding.redis.map(|redis| redis.key_prefix.as_str()),
+            Some("sfs:tenant-a")
+        );
     }
 
     #[test]

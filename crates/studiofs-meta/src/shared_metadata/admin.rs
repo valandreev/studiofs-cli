@@ -353,12 +353,14 @@ impl std::fmt::Debug for SharedVolumeRestore<'_> {
 }
 
 /// Shared head of one volume.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedVolumeHead {
     /// Stored volume format, or `None` when absent or out of range.
     pub format: Option<u16>,
     /// Shared head version.
     pub head_version: i64,
+    /// UUID of the volume this id names; empty when no volume record exists.
+    pub uuid: String,
 }
 
 /// One recorded backend schema component.
@@ -611,19 +613,29 @@ pub trait SharedMetadataAdminBackend: Send {
         expected_uuid: &'a str,
     ) -> AdminFuture<'a, MetaResult<FormatInfo>>;
 
-    /// Evaluates a feature cutover without changing anything.
+    /// Evaluates a feature cutover without changing anything. Refuses with
+    /// `UuidMismatch` when `volume_id` holds a volume other than `volume_uuid`.
     fn inspect_feature_cutover<'a>(
         &'a mut self,
         volume_id: i64,
+        volume_uuid: &'a str,
         request: &'a CutoverRequest,
         actor: &'a ClientCapabilities,
         local: &'a CutoverLocalState,
     ) -> AdminFuture<'a, MetaResult<CutoverDryRunReport>>;
 
-    /// Applies a feature cutover with a policy epoch compare-and-set.
+    /// Applies a feature cutover with a policy epoch compare-and-set. Refuses,
+    /// without writing, when `volume_id` holds a volume other than `volume_uuid`.
+    /// A success, including a retry that finds the change committed, means the
+    /// resulting policy is durable.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the volume identity, epoch CAS, request, and actor are independent inputs"
+    )]
     fn execute_feature_cutover<'a>(
         &'a mut self,
         volume_id: i64,
+        volume_uuid: &'a str,
         expected_epoch: Option<u64>,
         request: &'a CutoverRequest,
         actor: &'a ClientCapabilities,

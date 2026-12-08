@@ -2849,9 +2849,9 @@ end
 -- with a reconcile owner) in the same script as the record. A released lease
 -- is removed from its index in that script too.
 --
--- SFS-1048 contract: sfs_execute_feature_cutover must call maintenance_activity
--- inside its own script whenever the maintain requirements change, and refuse
--- with MAINTENANCE_IN_PROGRESS when it returns a reason.
+-- sfs_execute_feature_cutover calls maintenance_activity inside its own script
+-- whenever the maintain requirements change (and for Activate and Contract),
+-- and refuses with MAINTENANCE_IN_PROGRESS when it returns a reason.
 local function maintenance_index_live(index_key, now)
   expect_type('maintenance index', index_key, 'zset')
   local members = redis.call('ZRANGEBYSCORE', index_key, '(' .. num(now), '+inf', 'LIMIT', 0, 1)
@@ -2883,6 +2883,237 @@ local function maintenance_activity_validate(keys, args)
     return { 'idle' }, nil
   end
   return { 'active', reason }, nil
+end
+
+-- ===== SFS-1170: feature cutover =====
+-- sfs_execute_feature_cutover (9 KEYS: meta, proto, proto:hist, sess:data,
+-- sess:exp, gc:lock, snap:cleanup:lease_exp, gc:uploads:lease_exp, snap:jobs:q).
+-- ARGV: volume_uuid, expected_policy_epoch, expected_head_version, expected_checkpoint_version,
+-- check_maintenance (0|1), check_snapshot_jobs (0|1), write_requirement,
+-- requirements_json, actor_id, session_count, then (session_id,
+-- fencing_token) per stored session, closed and expired ones included.
+-- A volume whose meta.uuid is not volume_uuid refuses with VOLUME_UUID_MISMATCH
+-- (a stale binding must never change another volume's policy).
+-- Rust evaluates readiness on a read of this state; the script commits only
+-- while that read still holds: same epoch, head and checkpoint, and exactly the
+-- observed sessions with their fencing tokens. Any drift refuses with
+-- CUTOVER_STATE_CHANGED, so a retry re-evaluates readiness. Publication checks
+-- meta.publication_epoch, so a writer admitted under the old epoch cannot
+-- publish once this commits. Returns {'ok', new_epoch}.
+local CUTOVER_SESSION_LIMIT = 256
+local FEATURE_STATES = { available = true, compatible = true, required = true, retired = true }
+
+-- A u16 in serde_json integer syntax: digits only, no leading zero, no float.
+local function u16_text(text)
+  return (text == '0' or string.sub(text, 1, 1) ~= '0') and tonumber(text) <= 65535
+end
+
+-- A decoded JSON array of strings (BTreeSet<String>).
+local function string_set(t)
+  if type(t) ~= 'table' then
+    return false
+  end
+  local n = 0
+  for k, v in pairs(t) do
+    if type(k) ~= 'number' or type(v) ~= 'string' then
+      return false
+    end
+    n = n + 1
+  end
+  for i = 1, n do
+    if t[i] == nil then
+      return false
+    end
+  end
+  return true
+end
+
+-- cjson.decode loses the container kind of an empty [] or {} and whether a
+-- number was an integer, so the raw text must have the exact compact shape
+-- serde_json emits for ProtocolRequirements (field order, [] sets, {} map,
+-- integer checkpoint). Container boundaries respect string literals; each
+-- segment's content is then checked decoded. Any
+-- other spelling is refused: the script never commits a policy that
+-- VolumeProtocol::decode rejects.
+-- Index of the bracket closing the JSON array or object opening at i, or nil.
+-- Brackets inside string literals (escapes included) do not count, so a
+-- feature name such as "a}[" cannot shift the boundary.
+local function json_container_end(s, i)
+  local first = string.sub(s, i, i)
+  if first ~= '[' and first ~= '{' then
+    return nil
+  end
+  local depth = 0
+  local in_string = false
+  local n = #s
+  while i <= n do
+    local ch = string.sub(s, i, i)
+    if in_string then
+      if ch == '\\' then
+        i = i + 1
+      elseif ch == '"' then
+        in_string = false
+      end
+    elseif ch == '"' then
+      in_string = true
+    elseif ch == '[' or ch == '{' then
+      depth = depth + 1
+    elseif ch == ']' or ch == '}' then
+      depth = depth - 1
+      if depth == 0 then
+        return i
+      end
+    end
+    i = i + 1
+  end
+  return nil
+end
+
+-- Consumes `lead` then a container opening with `open` at pos; returns the
+-- container text and the position after it, or nil.
+local function take_container(raw, pos, lead, open)
+  if string.sub(raw, pos, pos + #lead - 1) ~= lead then
+    return nil
+  end
+  pos = pos + #lead
+  if string.sub(raw, pos, pos) ~= open then
+    return nil
+  end
+  local last = json_container_end(raw, pos)
+  if last == nil then
+    return nil
+  end
+  return string.sub(raw, pos, last), last + 1
+end
+
+local function valid_requirements(raw)
+  local pos = 1
+  for _, lead in ipairs({ '{"read":', ',"write":', ',"maintain":' }) do
+    local set
+    set, pos = take_container(raw, pos, lead, '[')
+    if set == nil or not string_set(decode_doc(set)) then
+      return false
+    end
+  end
+  local _, chk_last, format, schema = string.find(raw,
+    '^,"checkpoint":{"format":(%d+),"schema":(%d+)}', pos)
+  if chk_last == nil or not u16_text(format) or not u16_text(schema) then
+    return false
+  end
+  local features, after = take_container(raw, chk_last + 1, ',"features":', '{')
+  if features == nil or after ~= #raw or string.sub(raw, after, after) ~= '}' then
+    return false
+  end
+  local map = decode_doc(features)
+  if map == nil then
+    return false
+  end
+  for name, state in pairs(map) do
+    if type(name) ~= 'string' or FEATURE_STATES[state] == nil then
+      return false
+    end
+  end
+  return true
+end
+
+local function execute_feature_cutover_validate(keys, args)
+  need_keys(keys, 9)
+  local c = cursor(args)
+  local volume_uuid = take(c)
+  local expected_epoch = need_uint(take(c), 'expected_policy_epoch')
+  local expected_head = need_uint(take(c), 'expected_head_version')
+  local expected_chk = need_uint(take(c), 'expected_checkpoint_version')
+  local check_maint = take(c)
+  local check_jobs = take(c)
+  local write_req = need_uint(take(c), 'write_requirement')
+  local requirements = take(c)
+  local actor = take(c)
+  local session_count = need_uint(take(c), 'session_count')
+  if session_count > CUTOVER_SESSION_LIMIT then
+    bad('session_count')
+  end
+  local observed = {}
+  for _ = 1, session_count do
+    local sid = take(c)
+    if observed[sid] ~= nil then
+      bad('duplicate session id')
+    end
+    observed[sid] = need_uint(take(c), 'session_fencing_token')
+  end
+  finish(c)
+  if (check_maint ~= '0' and check_maint ~= '1') or (check_jobs ~= '0' and check_jobs ~= '1') then
+    bad('cutover flags')
+  end
+  if not valid_requirements(requirements) or actor == '' or volume_uuid == ''
+      or write_req < 1 or write_req > 32767 then
+    bad('cutover policy')
+  end
+  local mv = meta_view(keys[1])
+  if vget(mv, 'uuid') ~= volume_uuid then
+    throw('VOLUME_UUID_MISMATCH')
+  end
+  expect_type('proto', keys[2], 'hash')
+  expect_type('proto:hist', keys[3], 'hash')
+  expect_type('sess:data', keys[4], 'hash')
+  expect_type('sess:exp', keys[5], 'zset')
+  expect_type('snap:jobs:q', keys[9], 'zset')
+  local epoch = meta_count(mv, 'publication_epoch', true)
+  if epoch ~= expected_epoch then
+    throw('CUTOVER_EPOCH_CONFLICT', expected_epoch, epoch)
+  end
+  local proto_epoch = redis.call('HGET', keys[2], 'policy_epoch')
+  if (proto_epoch == false and epoch > 0) or (proto_epoch ~= false and uint(proto_epoch) ~= epoch) then
+    bad('proto policy_epoch does not mirror meta')
+  end
+  if meta_count(mv, 'version', true) ~= expected_head then
+    throw('CUTOVER_STATE_CHANGED', 'head')
+  end
+  if meta_count(mv, 'checkpoint_version', true) ~= expected_chk then
+    throw('CUTOVER_STATE_CHANGED', 'checkpoint')
+  end
+  -- Readiness judged every session, closed and expired ones included, so the
+  -- stored set must be exactly the observed one: same count, every observed
+  -- id present with its fencing token (close and takeover bump the token).
+  if redis.call('HLEN', keys[4]) ~= session_count then
+    throw('CUTOVER_STATE_CHANGED', 'sessions')
+  end
+  for sid, token in pairs(observed) do
+    local s = decode_doc(redis.call('HGET', keys[4], sid) or nil)
+    if s == nil or tonumber(s.fencing_token) ~= token then
+      throw('CUTOVER_STATE_CHANGED', 'sessions')
+    end
+  end
+  local now = now_ms()
+  if check_maint == '1' then
+    local reason = maintenance_activity(keys[6], keys[7], keys[8], now)
+    if reason ~= nil then
+      throw('MAINTENANCE_IN_PROGRESS', reason)
+    end
+  end
+  if check_jobs == '1' and redis.call('ZCARD', keys[9]) > 0 then
+    throw('MAINTENANCE_IN_PROGRESS', 'snapshot_creation_job')
+  end
+  local new_epoch = epoch + 1
+  if new_epoch >= COUNTER_LIMIT then
+    throw('COUNTER_OVERFLOW', 'policy_epoch')
+  end
+  local hist = '{"write_requirement":' .. num(write_req)
+    .. ',"requirements":' .. requirements
+    .. ',"changed_by":' .. cjson.encode(actor)
+    .. ',"changed_at_ms":' .. num(now) .. '}'
+  return nil, function()
+    redis.call(
+      'HSET', keys[2],
+      'policy_epoch', num(new_epoch),
+      'write_requirement', num(write_req),
+      'requirements_json', requirements,
+      'updated_by', actor,
+      'updated_at_ms', num(now)
+    )
+    redis.call('HSET', keys[3], num(new_epoch), hist)
+    redis.call('HSET', keys[1], 'publication_epoch', num(new_epoch), 'write_requirement', num(write_req))
+    return { 'ok', num(new_epoch) }
+  end
 end
 
 -- ===== SFS-1045 WU1: file-lock leases =====
@@ -4662,6 +4893,10 @@ redis.register_function{
   function_name = 'sfs_maintenance_activity',
   callback = guarded(maintenance_activity_validate),
   flags = { 'no-writes' },
+}
+redis.register_function{
+  function_name = 'sfs_execute_feature_cutover',
+  callback = guarded(execute_feature_cutover_validate),
 }
 
 -- ===== SFS-1045 WU3: session port =====
