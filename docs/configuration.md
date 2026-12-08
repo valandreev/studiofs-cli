@@ -452,6 +452,10 @@ studiofs umount <mount-point>
 studiofs status <name>
 ```
 
+`status` is local-only. For a Redis-backed volume, `studiofs compatibility <name>`
+also probes the Redis server (persistence, eviction policy, memory, admission);
+see [Operating a Redis-compatible metadata server](./redis-operations.md).
+
 ### `perf`
 
 ```bash

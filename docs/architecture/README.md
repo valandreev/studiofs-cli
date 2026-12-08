@@ -19,3 +19,4 @@ This directory holds focused architecture inventories and characterization maps 
 | [backend-adapter-guide.md](./backend-adapter-guide.md) | SFS-1039 layering diagram, the traits and files a new shared metadata backend must implement, boundary gates, and parity measurements. |
 | [redis-compatible-backend-feasibility.md](./redis-compatible-backend-feasibility.md) | SFS-1040 Redis OSS, Valkey, and Kvrocks transaction, durability, Pub/Sub, and memory feasibility evidence. |
 | [redis-metadata-keyspace-protocol.md](./redis-metadata-keyspace-protocol.md) | SFS-1041 Redis-compatible durable metadata keyspace, encodings, atomic Lua protocol, crash recovery, and workload budgets. |
+| [../redis-operations.md](../redis-operations.md) | SFS-1049 operator guide: required persistence, `noeviction`, 1 GiB VPS sizing, backup/restore, and the `studiofs compatibility` server report. |
