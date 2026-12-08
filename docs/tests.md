@@ -1379,9 +1379,12 @@ Each script does the following:
   `studiofs.test-server=redis-sfs1042`. A container with the same name but
   without the label is left alone and the script stops with an error; remove
   it yourself or pick another name.
-- It starts `studiofs-test-redis` from the pinned `valkey/valkey:9.2.1` image
-  that every Redis-compatible test uses. The server listens on
-  `127.0.0.1:6379` (plain) and `localhost:6380` (TLS), and `-PlainPort` / `-TlsPort` change the ports.
+- It starts `studiofs-test-redis` from the pinned `valkey/valkey:9.2.1` image,
+  the same one the disposable live tests and the local test backend use. The
+  historical SFS-1040 harness (`tools/redis-compat`) still runs Redis OSS
+  8.0.3 and Valkey 8.1.3; its results describe those versions. The server
+  listens on `127.0.0.1:6379` (plain) and `localhost:6380` (TLS), and
+  `-PlainPort` / `-TlsPort` change the ports.
   The config satisfies admission: `appendonly yes`, `appendfsync always`,
   `no-appendfsync-on-rewrite no`, `maxmemory-policy noeviction`, and an ACL
   user with the `default` user disabled.
