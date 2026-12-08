@@ -659,6 +659,7 @@ Notes:
 - `destroy` removes StudioFS local metadata files for the volume.
 - After confirmation, both modes acquire exclusive ownership of this client's local metadata database. If a local mount holds it (already active, or acquired during confirmation), destroy fails before deleting remote objects or shared metadata. Full destroy retains ownership throughout remote cleanup and releases it immediately before removing the local metadata directory.
 - This excludes mounts using the same local database; it does not stop remote peers. Unmount other clients before full destroy.
+- Redis-backed volumes: after confirmation, full destroy first fences the volume in Redis (`sfs_begin_destroy`), which verifies the local volume UUID against the stored identity and refuses while any client session lease is live. Only then does it delete the `<name>/` S3 prefix, followed by the volume's Redis keys and registry entries; it never flushes the Redis database or deletes bucket-wide. If the run is interrupted, rerun `studiofs destroy <name>` to resume on the same fenced volume. Once an earlier run has released the volume name, the retry skips the S3 prefix, which may already belong to a replacement volume.
 - Custom local data cache directories are not auto-detected; remove them manually after destroy (the command prints the volume UUID for this).
 
 ### `dump`
