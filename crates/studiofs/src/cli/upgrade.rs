@@ -276,7 +276,7 @@ impl UpgradeArgs {
             })
             .context("Feature cutover timed out")?
             .context(
-                "Feature cutover was not confirmed durable; rerun the same command to reconcile",
+                "Feature cutover outcome is unknown; run it with --dry-run to read the current epoch and state before retrying",
             )?;
         print!("{}", format_cutover_report(&report, false));
         Ok(())
@@ -410,8 +410,13 @@ async fn dry_run_report(
     repair_schema: bool,
 ) -> anyhow::Result<String> {
     let mut admin = binding.open_admin().await?;
-    let shared =
-        compatibility::read_shared_facts(admin.as_mut(), binding.volume_id, repair_schema).await;
+    let shared = compatibility::read_shared_facts(
+        admin.as_mut(),
+        binding.volume_id,
+        &local.format.uuid,
+        repair_schema,
+    )
+    .await;
     admin.abort().await;
     Ok(render_dry_run(local, &shared?))
 }

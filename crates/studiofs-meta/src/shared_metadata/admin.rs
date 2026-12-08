@@ -353,12 +353,14 @@ impl std::fmt::Debug for SharedVolumeRestore<'_> {
 }
 
 /// Shared head of one volume.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedVolumeHead {
     /// Stored volume format, or `None` when absent or out of range.
     pub format: Option<u16>,
     /// Shared head version.
     pub head_version: i64,
+    /// UUID of the volume this id names; empty when no volume record exists.
+    pub uuid: String,
 }
 
 /// One recorded backend schema component.

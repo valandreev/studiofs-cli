@@ -492,7 +492,7 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
             let row = self
                 .client
                 .query_opt(
-                    "SELECT metadata_format_version, version FROM metadata_state WHERE vol=$1",
+                    "SELECT m.metadata_format_version, m.version, COALESCE(v.uuid, '')                      FROM metadata_state m LEFT JOIN volumes v ON v.vol = m.vol WHERE m.vol=$1",
                     &[&volume_id],
                 )
                 .await
@@ -505,6 +505,7 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
                         .map_err(failed)?
                         .and_then(|format| u16::try_from(format).ok()),
                     head_version: row.try_get(1).map_err(failed)?,
+                    uuid: row.try_get(2).map_err(failed)?,
                 })
             })
             .transpose()

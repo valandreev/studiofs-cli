@@ -1,10 +1,11 @@
 //! Redis feature cutover (SFS-1170): the readiness read and the atomic
 //! `sfs_execute_feature_cutover` epoch compare-and-set.
 //!
-//! Readiness is the backend-neutral [`evaluate_cutover_readiness`] over one
-//! read of the policy, head, checkpoints, maintenance and live sessions. The
-//! script then commits only while that read still holds (same epoch, head,
-//! checkpoint and live sessions with their fencing tokens, drained
+//! Readiness is the backend-neutral
+//! [`evaluate_cutover_readiness`](crate::volume_protocol::evaluate_cutover_readiness)
+//! over one read of the policy, head, checkpoints, maintenance and sessions.
+//! The script then commits only while that read still holds (same epoch, head,
+//! checkpoint and exactly the observed sessions with their fencing tokens, drained
 //! maintenance). Checkpoint encodings are not re-checked: `chk:index` only
 //! gains encodings, which can only remove a missing-checkpoint blocker.
 
@@ -60,8 +61,9 @@ pub struct LuaCutoverRequest {
     pub requirements_json: String,
     /// Audit actor recorded in `proto` and `proto:hist`.
     pub actor_id: String,
-    /// `(session id, fencing token)` of every live session the read observed.
-    pub live_sessions: Vec<(String, u64)>,
+    /// `(session id, fencing token)` of every stored session the read observed,
+    /// closed and expired ones included: readiness judged all of them.
+    pub sessions: Vec<(String, u64)>,
 }
 
 /// Builds `FCALL sfs_execute_feature_cutover` (9 keys).
@@ -78,8 +80,8 @@ pub fn execute_feature_cutover_cmd(keys: &VolumeKeys, request: &LuaCutoverReques
         .number(request.write_requirement)
         .text(&request.requirements_json)
         .text(&request.actor_id)
-        .number(request.live_sessions.len());
-    for (session_id, token) in &request.live_sessions {
+        .number(request.sessions.len());
+    for (session_id, token) in &request.sessions {
         args.text(session_id).number(token);
     }
     let keys = [
@@ -211,10 +213,13 @@ pub async fn inspect_feature_cutover(
 /// Validates readiness and applies the cutover with one atomic script.
 ///
 /// The script refuses without writing when `meta.uuid` is not `volume_uuid`.
-/// A retry after an ambiguous reply finds the change committed: without
-/// `expected_epoch` it succeeds only after a `WAITAOF` barrier proves the
-/// policy durable; with the old `expected_epoch` it is an epoch conflict, as
-/// on PostgreSQL.
+/// A request whose policy is already current succeeds only after a `WAITAOF`
+/// barrier proves it durable, so a retry of an idempotent phase (Expand,
+/// Migrate, Activate) after an ambiguous reply reconciles. Deactivate steps
+/// one state per call and Contract refuses a retired feature, so their
+/// retries must first re-read the epoch, as on PostgreSQL.
+///
+/// Refuses before any read when `meta.uuid` is not `volume_uuid`.
 ///
 /// # Errors
 ///
@@ -237,6 +242,10 @@ pub async fn execute_feature_cutover(
     local: &CutoverLocalState,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<CutoverDryRunReport> {
+    // Covers the no-op path; the script re-checks the UUID before it writes.
+    if adapter.fetch_volume_uuid(volume_id, ctx).await? != volume_uuid {
+        return Err(malformed(OP_EXECUTE, "volume uuid does not match"));
+    }
     let (current, shared) = collect_cutover_shared_state(adapter, volume_id, ctx).await?;
     if let Some(expected) = expected_epoch
         && current.epoch != expected
@@ -324,9 +333,8 @@ fn cutover_cas(
             .encode_requirements()
             .map_err(|e| map_meta_error(OP_EXECUTE, e))?,
         actor_id: actor_id.to_owned(),
-        live_sessions: sessions
+        sessions: sessions
             .iter()
-            .filter(|session| session.active)
             .map(|session| {
                 u64::try_from(session.fencing_token)
                     .map(|token| (session.session_id.to_string(), token))
@@ -383,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn cas_pins_the_read_and_only_the_live_sessions() {
+    fn cas_pins_the_read_and_every_stored_session() {
         let current = VolumeProtocol {
             epoch: 0,
             ..VolumeProtocol::baseline_for(MetadataBackend::RedisCompatible)
@@ -395,7 +403,7 @@ mod tests {
             &current,
             &next,
             &shared(7),
-            &[live.clone(), lapsed],
+            &[live.clone(), lapsed.clone()],
             CutoverPhase::Expand,
             "actor",
         )
@@ -408,7 +416,14 @@ mod tests {
             ),
             (0, 7, 3)
         );
-        assert_eq!(cas.live_sessions, vec![(live.session_id.to_string(), 4)]);
+        // A closed or expired session still blocks under BlockUnknownWork.
+        assert_eq!(
+            cas.sessions,
+            vec![
+                (live.session_id.to_string(), 4),
+                (lapsed.session_id.to_string(), 9)
+            ]
+        );
         assert!(!cas.check_maintenance && !cas.check_snapshot_jobs);
 
         let activate = cutover_cas(
@@ -453,7 +468,7 @@ mod tests {
                 write_requirement: 1,
                 requirements_json: "{}".to_owned(),
                 actor_id: "op".to_owned(),
-                live_sessions: vec![("s1".to_owned(), 3)],
+                sessions: vec![("s1".to_owned(), 3)],
             },
         );
         let args = args_of(&cmd);

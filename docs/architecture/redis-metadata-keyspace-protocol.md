@@ -560,7 +560,8 @@ benchmark and verify this exact 19-key script.)*
 `expected_checkpoint_version`, `check_maintenance` (`0`/`1`),
 `check_snapshot_jobs` (`0`/`1`), the new `write_requirement` and
 `requirements_json`, `actor_id`, and the `(session_id, fencing_token)` pairs
-of every live session the readiness read observed (at most 256).
+of every stored session the readiness read observed, closed and expired ones
+included (at most 256, the `sfs_list_sessions` bound).
 
 **Readiness (Rust).** The port reads the policy (an absent `proto` is the
 Redis baseline at epoch 0), `meta` head and checkpoint, the `chk:index`
@@ -576,12 +577,16 @@ names another volume never evaluates or changes that volume's policy.
 before any other guard), `meta.state == "active"` and
 `meta.publication_epoch == expected_epoch` (else `CUTOVER_EPOCH_CONFLICT`,
 mapped to `EpochConflict`), that `proto.policy_epoch` mirrors it, and that
-`meta.version` and `meta.checkpoint_version` still equal the read. Inspect
-live sessions via bounded `ZRANGEBYSCORE sess:exp (now_ms +inf LIMIT 0 257`;
-every live session must be one the read observed, with the same fencing
-token. Any drift, or more than 256 live sessions, refuses with the
-retryable `CUTOVER_STATE_CHANGED`, so a retry re-evaluates readiness; this
-replaces the PostgreSQL row locks. With `check_maintenance` (Activate,
+`meta.version` and `meta.checkpoint_version` still equal the read. Readiness
+judged every session (an expired or closed unsupported session blocks
+Activate under `BlockUnknownWork`), so `sess:data` must hold exactly the
+observed set: `HLEN` equals the observed count and every observed session is
+present with the same fencing token (close and takeover bump it). Any drift
+refuses with the retryable `CUTOVER_STATE_CHANGED`, so a retry re-evaluates
+readiness; this replaces the PostgreSQL row locks. Before any of this the
+script refuses a policy `VolumeProtocol::decode` would reject: the
+requirements must carry `read`, `write`, `maintain`, `checkpoint` and
+`features`, and `write_requirement` must be in `1..=32767`. With `check_maintenance` (Activate,
 Contract, or changed maintain requirements) the script calls
 `maintenance_activity` and refuses with `MAINTENANCE_IN_PROGRESS` on any
 reason (`janitor_lease`, `snapshot_cleanup_lease`, `object_deletion_lease`;
@@ -594,12 +599,15 @@ Deactivate that removes a write role lowers it, as on PostgreSQL.
 `updated_at_ms`), `proto:hist[new_epoch]`, `meta.publication_epoch` and
 `meta.write_requirement`, and return `{"ok", new_epoch}`. It does not
 publish. Publication compares `meta.publication_epoch` exactly, so a writer
-admitted under the old epoch cannot publish after the commit. A retry after
-an ambiguous reply finds the change committed: without an expected epoch it
-is a no-op, with the old one an epoch conflict. The no-op reports success
-only after a `sfs_touch_aof_barrier` write is confirmed by `WAITAOF`: AOF
-order then proves the earlier, unconfirmed cutover write durable. Without
-that confirmation the retry fails as unconfirmed, like the first attempt.
+admitted under the old epoch cannot publish after the commit. A request whose
+policy is already current is a no-op that reports success only after the UUID
+check and a `sfs_touch_aof_barrier` write confirmed by `WAITAOF`: AOF order
+then proves an earlier, unconfirmed cutover write durable. Without that
+confirmation it fails as unconfirmed. This reconciles an ambiguous Expand,
+Migrate or Activate retried without an expected epoch. Deactivate steps one
+state per call and Contract refuses a retired feature, so after an ambiguous
+reply the operator re-reads the epoch with `--dry-run` first; with the old
+expected epoch any retry is an epoch conflict, as on PostgreSQL.
 
 ### 4.4 `sfs_prune_event_log` (SFS-1016, SFS-1044)
 

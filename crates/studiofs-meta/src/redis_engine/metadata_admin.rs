@@ -1121,6 +1121,7 @@ async fn read_volume_head(
         Ok(state) => Ok(Some(SharedVolumeHead {
             format: Some(state.metadata_format_version),
             head_version: state.head_version,
+            uuid: adapter.fetch_volume_uuid(volume_id, &ctx).await?,
         })),
         Err(SharedMetadataError::NotFound { .. }) => Ok(None),
         Err(error) => Err(error.into()),

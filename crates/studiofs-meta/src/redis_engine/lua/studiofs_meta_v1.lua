@@ -2890,13 +2890,13 @@ end
 -- sess:exp, gc:lock, snap:cleanup:lease_exp, gc:uploads:lease_exp, snap:jobs:q).
 -- ARGV: volume_uuid, expected_policy_epoch, expected_head_version, expected_checkpoint_version,
 -- check_maintenance (0|1), check_snapshot_jobs (0|1), write_requirement,
--- requirements_json, actor_id, live_session_count, then (session_id,
--- fencing_token) per live session.
+-- requirements_json, actor_id, session_count, then (session_id,
+-- fencing_token) per stored session, closed and expired ones included.
 -- A volume whose meta.uuid is not volume_uuid refuses with VOLUME_UUID_MISMATCH
 -- (a stale binding must never change another volume's policy).
 -- Rust evaluates readiness on a read of this state; the script commits only
 -- while that read still holds: same epoch, head and checkpoint, and exactly the
--- observed live sessions with their fencing tokens. Any drift refuses with
+-- observed sessions with their fencing tokens. Any drift refuses with
 -- CUTOVER_STATE_CHANGED, so a retry re-evaluates readiness. Publication checks
 -- meta.publication_epoch, so a writer admitted under the old epoch cannot
 -- publish once this commits. Returns {'ok', new_epoch}.
@@ -2914,12 +2914,12 @@ local function execute_feature_cutover_validate(keys, args)
   local write_req = need_uint(take(c), 'write_requirement')
   local requirements = take(c)
   local actor = take(c)
-  local live_count = need_uint(take(c), 'live_session_count')
-  if live_count > CUTOVER_SESSION_LIMIT then
-    bad('live_session_count')
+  local session_count = need_uint(take(c), 'session_count')
+  if session_count > CUTOVER_SESSION_LIMIT then
+    bad('session_count')
   end
   local observed = {}
-  for _ = 1, live_count do
+  for _ = 1, session_count do
     local sid = take(c)
     observed[sid] = need_uint(take(c), 'session_fencing_token')
   end
@@ -2928,8 +2928,14 @@ local function execute_feature_cutover_validate(keys, args)
     bad('cutover flags')
   end
   local req_doc = decode_doc(requirements)
-  if req_doc == nil or type(req_doc.maintain) ~= 'table' or actor == '' or volume_uuid == '' then
+  -- Mirror VolumeProtocol::decode: never commit a policy Rust readers reject.
+  if req_doc == nil or actor == '' or volume_uuid == '' or write_req < 1 or write_req > 32767 then
     bad('cutover policy')
+  end
+  for _, field in ipairs({ 'read', 'write', 'maintain', 'checkpoint', 'features' }) do
+    if type(req_doc[field]) ~= 'table' then
+      bad('cutover policy')
+    end
   end
   local mv = meta_view(keys[1])
   if vget(mv, 'uuid') ~= volume_uuid then
@@ -2954,19 +2960,19 @@ local function execute_feature_cutover_validate(keys, args)
   if meta_count(mv, 'checkpoint_version', true) ~= expected_chk then
     throw('CUTOVER_STATE_CHANGED', 'checkpoint')
   end
-  local now = now_ms()
-  local live = redis.call(
-    'ZRANGEBYSCORE', keys[5], '(' .. num(now), '+inf', 'LIMIT', 0, CUTOVER_SESSION_LIMIT + 1)
-  if #live > CUTOVER_SESSION_LIMIT then
-    throw('CUTOVER_STATE_CHANGED', 'session_limit')
+  -- Readiness judged every session, closed and expired ones included, so the
+  -- stored set must be exactly the observed one: same count, every observed
+  -- id present with its fencing token (close and takeover bump the token).
+  if redis.call('HLEN', keys[4]) ~= session_count then
+    throw('CUTOVER_STATE_CHANGED', 'sessions')
   end
-  for _, sid in ipairs(live) do
+  for sid, token in pairs(observed) do
     local s = decode_doc(redis.call('HGET', keys[4], sid) or nil)
-    if s ~= nil and s.active == true and (tonumber(s.lease_expires_at_ms) or 0) > now
-        and (observed[sid] == nil or tonumber(s.fencing_token) ~= observed[sid]) then
+    if s == nil or tonumber(s.fencing_token) ~= token then
       throw('CUTOVER_STATE_CHANGED', 'sessions')
     end
   end
+  local now = now_ms()
   if check_maint == '1' then
     local reason = maintenance_activity(keys[6], keys[7], keys[8], now)
     if reason ~= nil then

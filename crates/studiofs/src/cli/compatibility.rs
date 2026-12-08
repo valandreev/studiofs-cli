@@ -94,9 +94,11 @@ pub(crate) fn read_local_facts(path: &Path) -> anyhow::Result<LocalFacts> {
 }
 
 /// Reads the shared side of the report. `repair_schema` matches `upgrade --repair-schema`.
+/// Refuses when `volume` now names a volume other than `volume_uuid`.
 pub(crate) async fn read_shared_facts(
     admin: &mut dyn SharedMetadataAdminBackend,
     volume: i64,
+    volume_uuid: &str,
     repair_schema: bool,
 ) -> anyhow::Result<SharedFacts> {
     let (recorded, pending, schema_newer) = match admin.schema_status(repair_schema).await {
@@ -111,6 +113,14 @@ pub(crate) async fn read_shared_facts(
         .read_volume_head(volume)
         .await
         .map_err(|_| anyhow!("reading the shared volume format failed"))?;
+    if let Some(head) = &head
+        && head.uuid != volume_uuid
+    {
+        bail!(
+            "volume id {volume} now names another volume (shared UUID {}, local {volume_uuid}); this cache is stale",
+            head.uuid
+        );
+    }
     let (shared_format, remote_head) = match head {
         Some(head) => (head.format, Some(head.head_version)),
         None => (None, None),
@@ -503,7 +513,13 @@ impl CompatibilityArgs {
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(45), async {
                     let mut admin = binding.open_admin().await?;
-                    let shared = read_shared_facts(admin.as_mut(), binding.volume_id, false).await;
+                    let shared = read_shared_facts(
+                        admin.as_mut(),
+                        binding.volume_id,
+                        &local.format.uuid,
+                        false,
+                    )
+                    .await;
                     admin.abort().await;
                     Ok::<_, anyhow::Error>(format_report(
                         &ClientCapabilities::for_backend(local.format.metadata.backend),

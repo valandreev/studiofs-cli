@@ -742,38 +742,75 @@ async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
         .arg("checkpoint_version")
         .query_async(&mut conn)
         .await?;
-    let drift = |volume_uuid: &str| LuaCutoverRequest {
-        volume_uuid: volume_uuid.to_owned(),
-        expected_epoch: 2,
-        expected_head_version: head[0],
-        expected_checkpoint_version: head[1],
-        check_maintenance: true,
-        check_snapshot_jobs: true,
-        write_requirement: 1,
-        requirements_json: r#"{"maintain":[]}"#.to_owned(),
-        actor_id: "live".to_owned(),
-        live_sessions: Vec::new(),
+    // The stored policy is complete; resubmitting it isolates the guard under test.
+    let policy: String = redis::cmd("HGET")
+        .arg(&keys.proto)
+        .arg("requirements_json")
+        .query_async(&mut conn)
+        .await?;
+    let drift = |volume_uuid: &str, requirements_json: &str, sessions: Vec<(String, u64)>| {
+        LuaCutoverRequest {
+            volume_uuid: volume_uuid.to_owned(),
+            expected_epoch: 2,
+            expected_head_version: head[0],
+            expected_checkpoint_version: head[1],
+            check_maintenance: true,
+            check_snapshot_jobs: true,
+            write_requirement: 1,
+            requirements_json: requirements_json.to_owned(),
+            actor_id: "live".to_owned(),
+            sessions,
+        }
+    };
+    let refused = async |request: LuaCutoverRequest,
+                         conn: &mut redis::aio::MultiplexedConnection|
+           -> TestResult<SharedMetadataError> {
+        let reply = execute_feature_cutover_cmd(&keys, &request)
+            .query_async::<redis::Value>(conn)
+            .await?;
+        decode_execute_feature_cutover_reply(reply)
+            .err()
+            .ok_or_else(|| "the script committed a refused cutover".into())
     };
     // The script re-checks the UUID itself, before any other guard.
-    let foreign = execute_feature_cutover_cmd(&keys, &drift(&stranger))
-        .query_async::<redis::Value>(&mut conn)
-        .await?;
     check(
         matches!(
-            decode_execute_feature_cutover_reply(foreign),
-            Err(SharedMetadataError::Integrity { .. })
+            refused(drift(&stranger, &policy, Vec::new()), &mut conn).await?,
+            SharedMetadataError::Integrity { .. }
         ),
         "the script accepted a volume with another UUID",
     )?;
-    let drifted = execute_feature_cutover_cmd(&keys, &drift(&volume_uuid))
-        .query_async::<redis::Value>(&mut conn)
-        .await?;
+    // A policy Rust readers would reject is never committed.
     check(
         matches!(
-            decode_execute_feature_cutover_reply(drifted),
-            Err(SharedMetadataError::Unavailable { .. })
+            refused(
+                drift(&volume_uuid, r#"{"maintain":[]}"#, Vec::new()),
+                &mut conn
+            )
+            .await?,
+            SharedMetadataError::Integrity { .. }
+        ),
+        "the script accepted an incomplete policy",
+    )?;
+    check(
+        matches!(
+            refused(drift(&volume_uuid, &policy, Vec::new()), &mut conn).await?,
+            SharedMetadataError::Unavailable { .. }
         ),
         "the script committed over an unobserved live session",
+    )?;
+    // Observing only the live session is not enough: the expired init-seed
+    // session, which readiness also judged, must be pinned too.
+    check(
+        matches!(
+            refused(
+                drift(&volume_uuid, &policy, vec![(session.to_string(), 1)]),
+                &mut conn
+            )
+            .await?,
+            SharedMetadataError::Unavailable { .. }
+        ),
+        "the script ignored an unobserved inactive session",
     )?;
     check(
         stored_epochs(&mut conn, &keys).await? == (2, 2),
