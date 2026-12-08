@@ -411,9 +411,11 @@ async fn release_global_identity(
 /// 3. Atomically stages `format_info` + `settings` with a unique per-attempt
 ///    `init_token` via `sfs_stage_volume_init`. On a definite Phase-1 refusal
 ///    (zero writes), `{global}` is released. On an unknown outcome (`Unavailable`,
-///    `Cancelled`, `DeadlineExceeded`) the attempt's token is fenced with `sfs_abort_volume_init`:
-///    a committed stage is rolled back and `{global}` released; otherwise
-///    `{global}` stays reserved until [`recover_volume_init`].
+///    `Cancelled`, `DeadlineExceeded`) the attempt's token is fenced with `sfs_abort_volume_init`,
+///    which rolls back a committed stage and also fences an empty slot, so a
+///    delayed stage of that token is refused; `{global}` is then released.
+///    Only when the abort does not confirm does `{global}` stay reserved until
+///    [`recover_volume_init`].
 /// 4. Atomically activates `meta=active` and clears `init_token` via
 ///    `sfs_activate_volume`, which requires `settings.init_token == init_token`
 ///    and `meta` absent.

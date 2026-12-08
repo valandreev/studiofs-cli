@@ -73,10 +73,11 @@ use studiofs_meta::redis_engine::file_locks::FILE_LOCK_PRUNE_BATCH;
 use studiofs_meta::redis_engine::janitor_backend::RedisJanitorBackend;
 use studiofs_meta::redis_engine::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::redis_engine::lua_library::{
-    FN_ACTIVATE_VOLUME, FN_PUBLISH_EVENT_BATCH, FN_STAGE_VOLUME_INIT, LuaRetainedUpsert,
-    LuaS3UpdateReply, LuaS3UpdateRequest, decode_activate_volume_reply, decode_publish_reply,
-    decode_release_volume_identity_reply, decode_seed_trash_reply, decode_update_s3_reply,
-    release_volume_identity_cmd, seed_trash_authority_cmd, update_s3_settings_cmd,
+    FN_ABORT_VOLUME_INIT, FN_ACTIVATE_VOLUME, FN_PUBLISH_EVENT_BATCH, FN_STAGE_VOLUME_INIT,
+    LuaRetainedUpsert, LuaS3UpdateReply, LuaS3UpdateRequest, decode_activate_volume_reply,
+    decode_publish_reply, decode_release_volume_identity_reply, decode_seed_trash_reply,
+    decode_stage_volume_init_reply, decode_update_s3_reply, release_volume_identity_cmd,
+    seed_trash_authority_cmd, update_s3_settings_cmd,
 };
 use studiofs_meta::redis_engine::maintenance_probe::{
     RedisMaintenanceActivity, require_no_maintenance,
@@ -547,6 +548,26 @@ async fn hexists(pool: &RedisPool, key: &str, field: &str) -> bool {
     let mut cmd = redis::cmd("HEXISTS");
     cmd.arg(key).arg(field);
     query(pool, &cmd).await
+}
+
+/// Asserts that no volume init state exists beyond the `fenced:<token>`
+/// fields `sfs_abort_volume_init` leaves in `settings` (SFS-1048): no `meta`,
+/// no `format_info`, and no staged `settings` payload or token.
+async fn assert_no_init_state_beyond_fences(pool: &RedisPool, keys: &VolumeKeys, why: &str) {
+    let mut exists = redis::cmd("EXISTS");
+    exists.arg(&keys.meta).arg(&keys.format_info);
+    assert_eq!(
+        query::<i64>(pool, &exists).await,
+        0,
+        "{why}: meta/format_info"
+    );
+    let mut fields = redis::cmd("HKEYS");
+    fields.arg(&keys.settings);
+    let fields: Vec<String> = query(pool, &fields).await;
+    assert!(
+        fields.iter().all(|field| field.starts_with("fenced:")),
+        "{why}: settings holds only abort fences, got {fields:?}"
+    );
 }
 
 async fn hset(pool: &RedisPool, key: &str, fields: &[(&str, &str)]) {
@@ -3409,6 +3430,10 @@ struct ActivateFaultTransport {
     commit_before_drop: bool,
     injected: AtomicUsize,
     delayed_activate_cmd: Mutex<Option<redis::Cmd>>,
+    /// Also drops (never sends) the first `FCALL` of this function, so the
+    /// fence that would resolve the dropped call stays unknown as well.
+    drop_followup: Option<&'static str>,
+    followup_dropped: AtomicUsize,
 }
 
 impl ActivateFaultTransport {
@@ -3438,9 +3463,22 @@ impl RedisCommandTransport for ActivateFaultTransport {
         cmd: &'a redis::Cmd,
         ctx: &'a RemoteCallContext,
     ) -> RedisTransportFuture<'a, (Value, DurableWriteOutcome)> {
-        let mut iter = cmd.args_iter();
-        let is_activate = matches!(iter.next(), Some(redis::Arg::Simple(b"FCALL")))
-            && matches!(iter.next(), Some(redis::Arg::Simple(name)) if name == self.function.as_bytes());
+        let is_fcall_of = |function: &str| {
+            let mut iter = cmd.args_iter();
+            matches!(iter.next(), Some(redis::Arg::Simple(b"FCALL")))
+                && matches!(iter.next(), Some(redis::Arg::Simple(name)) if name == function.as_bytes())
+        };
+        if self.drop_followup.is_some_and(is_fcall_of)
+            && self.followup_dropped.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            return Box::pin(async {
+                Err(RedisTransportError::Unavailable {
+                    endpoint: "redis://fault-injected".to_owned(),
+                    detail: RedactedBackendMessage::new("simulated drop of the init fence"),
+                })
+            });
+        }
+        let is_activate = is_fcall_of(self.function);
         if is_activate && self.injected.fetch_add(1, Ordering::SeqCst) == 0 {
             if !self.commit_before_drop {
                 *self.delayed_activate_cmd.lock().expect("delayed lock") = Some(cmd.clone());
@@ -3525,6 +3563,8 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
             commit_before_drop: true,
             injected: AtomicUsize::new(0),
             delayed_activate_cmd: Mutex::new(None),
+            drop_followup: None,
+            followup_dropped: AtomicUsize::new(0),
         };
         let keys = initialize_volume(
             &after_commit_fault,
@@ -3587,6 +3627,8 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
             commit_before_drop: false,
             injected: AtomicUsize::new(0),
             delayed_activate_cmd: Mutex::new(None),
+            drop_followup: None,
+            followup_dropped: AtomicUsize::new(0),
         };
         let err = initialize_volume(
             &delayed_fault,
@@ -3617,16 +3659,12 @@ async fn initialize_volume_meta_fault_reconciles_active_and_fences_delayed_activ
             matches!(delayed_err, SharedMetadataError::Storage { .. }),
             "delayed sfs_activate_volume must be rejected with VOLUME_INIT_ABORTED, got {delayed_err:?}"
         );
-        let mut exists_init = redis::cmd("EXISTS");
-        exists_init
-            .arg(&vol2_keys.meta)
-            .arg(&vol2_keys.format_info)
-            .arg(&vol2_keys.settings);
-        assert_eq!(
-            query::<i64>(pool, &exists_init).await,
-            0,
-            "delayed activation MUST write nothing: no meta, format_info, or settings"
-        );
+        assert_no_init_state_beyond_fences(
+            pool,
+            &vol2_keys,
+            "delayed activation MUST write nothing",
+        )
+        .await;
 
         // 3) Retry with fresh `init_token` succeeds cleanly, and even replaying the
         //    stale `T1` activation command afterwards is still rejected without effect!
@@ -3687,13 +3725,16 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
         )
         .expect("format info");
 
-        // Stage request times out while still in flight: the identity stays reserved.
+        // Stage request times out while still in flight, and the abort that
+        // would fence its token is lost too: the identity stays reserved.
         let stage_fault = ActivateFaultTransport {
             inner: Arc::clone(&vol.pool),
             function: FN_STAGE_VOLUME_INIT,
             commit_before_drop: false,
             injected: AtomicUsize::new(0),
             delayed_activate_cmd: Mutex::new(None),
+            drop_followup: Some(FN_ABORT_VOLUME_INIT),
+            followup_dropped: AtomicUsize::new(0),
         };
         let err = initialize_volume(
             &stage_fault,
@@ -3757,12 +3798,8 @@ async fn recover_volume_init_unwedges_unknown_staging_outcome_on_live_redis() {
             .expect("recovery resolves the wedged attempt");
         assert!(matches!(recovery, VolumeInitRecovery::RolledBack));
         assert!(!hexists(pool, &vol.global.vol_names, "t1043-stage-unknown").await);
-        let mut exists = redis::cmd("EXISTS");
-        exists
-            .arg(&vol.keys.meta)
-            .arg(&vol.keys.format_info)
-            .arg(&vol.keys.settings);
-        assert_eq!(query::<i64>(pool, &exists).await, 0);
+        assert_no_init_state_beyond_fences(pool, &vol.keys, "recovery removes the staging")
+            .await;
 
         // Retry now succeeds; recovery on the active volume reports it unchanged.
         initialize_volume(
@@ -3859,13 +3896,16 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
             4,
         )
         .expect("format info");
-        // Stage still in flight: the slot is empty, the reservation is kept.
+        // 1) Stage still in flight and its fence lost: the slot is empty, the
+        //    reservation is kept until explicit recovery.
         let stage_fault = ActivateFaultTransport {
             inner: Arc::clone(&vol.pool),
             function: FN_STAGE_VOLUME_INIT,
             commit_before_drop: false,
             injected: AtomicUsize::new(0),
             delayed_activate_cmd: Mutex::new(None),
+            drop_followup: Some(FN_ABORT_VOLUME_INIT),
+            followup_dropped: AtomicUsize::new(0),
         };
         let err = initialize_volume(
             &stage_fault,
@@ -3882,69 +3922,30 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
             matches!(err, SharedMetadataError::RepairRequired { .. }),
             "{err:?}"
         );
+        assert_reserved(pool, &vol, name, None).await;
 
-        // Empty-slot recovery releases the reservation...
+        // Empty-slot recovery fences the token and releases the reservation...
         let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
             .await
             .expect("empty-slot recovery");
         assert!(matches!(recovery, VolumeInitRecovery::RolledBack));
         assert!(!hexists(pool, &vol.global.vol_names, name).await);
+        assert!(!hexists(pool, &vol.global.vol_init_owner, &VOLUME_ID.to_string()).await);
 
-        // ...and only then does the delayed stage land, leaving orphan staging.
+        // ...so the delayed stage that lands afterwards is refused with zero writes.
         let delayed_stage = stage_fault.take_delayed_cmd().expect("captured stage");
-        pool.execute_fcall_waitaof(&delayed_stage, &CancellationToken::new())
+        let (reply, _) = pool
+            .execute_fcall_waitaof(&delayed_stage, &CancellationToken::new())
             .await
             .expect("delayed stage executes");
-        let orphan_token = hget(pool, &vol.keys.settings, "init_token")
-            .await
-            .expect("delayed stage wrote its token");
-
-        // A plain retry reserves, is refused by the orphan staging, and releases
-        // its own reservation without activating anything.
-        let retry = initialize_volume(
-            pool,
-            &vol.prefix,
-            VOLUME_ID,
-            &info,
-            &VolumeSettings::default(),
-            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
-            &ctx(),
-        )
-        .await
-        .unwrap_err();
+        let refused = decode_stage_volume_init_reply(reply).unwrap_err();
         assert!(
-            matches!(retry, SharedMetadataError::Storage { .. }),
-            "{retry:?}"
+            matches!(refused, SharedMetadataError::Storage { .. }),
+            "delayed stage must be refused as VOLUME_INIT_ABORTED, got {refused:?}"
         );
-        let mut staging = redis::cmd("EXISTS");
-        staging.arg(&vol.keys.format_info).arg(&vol.keys.settings);
-        assert_eq!(
-            query::<i64>(pool, &staging).await,
-            2,
-            "the failed retry must leave the orphan staging in place"
-        );
-        assert_eq!(
-            hget(pool, &vol.keys.settings, "init_token").await,
-            Some(orphan_token.clone()),
-            "the orphan staging still carries the delayed attempt's token"
-        );
-        assert!(!hexists(pool, &vol.global.vol_names, name).await);
-        assert!(!hexists(pool, &vol.global.vol_init_owner, &VOLUME_ID.to_string()).await);
-        let mut exists_meta = redis::cmd("EXISTS");
-        exists_meta.arg(&vol.keys.meta);
-        assert_eq!(query::<i64>(pool, &exists_meta).await, 0);
+        assert_no_init_state_beyond_fences(pool, &vol.keys, "fenced delayed stage").await;
 
-        // A second recovery fences the orphan staging (no reservation is owned);
-        // initialization then completes.
-        let recovery = recover_volume_init(pool, &vol.prefix, VOLUME_ID, &info, &ctx())
-            .await
-            .expect("orphan staging recovery");
-        assert!(matches!(recovery, VolumeInitRecovery::NotReserved));
-        assert_eq!(
-            query::<i64>(pool, &staging).await,
-            0,
-            "orphan staging fenced"
-        );
+        // A plain retry with a fresh token then completes.
         initialize_volume(
             pool,
             &vol.prefix,
@@ -3955,12 +3956,62 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
             &ctx(),
         )
         .await
-        .expect("initialization completes after the orphan is fenced");
+        .expect("initialization completes after the late stage is fenced");
         assert_eq!(
             hget(pool, &vol.keys.meta, "state").await.as_deref(),
             Some("active")
         );
         assert_reserved(pool, &vol, name, None).await;
+
+        // 2) Stage still in flight but its fence delivered: `initialize_volume`
+        //    fences the empty slot itself, releases the reservation at once, and
+        //    the delayed stage is refused without any recovery call.
+        let vol2_keys = VolumeKeys::new(&vol.prefix, 2).expect("vol 2 keys");
+        let vol2_name = "t1043-late-stage-direct";
+        let vol2_uuid = Uuid::new_v4().to_string();
+        let mut info2 = info.clone();
+        info2.name = vol2_name.to_owned();
+        info2.uuid = vol2_uuid.clone();
+        let stage_fault = ActivateFaultTransport {
+            inner: Arc::clone(&vol.pool),
+            function: FN_STAGE_VOLUME_INIT,
+            commit_before_drop: false,
+            injected: AtomicUsize::new(0),
+            delayed_activate_cmd: Mutex::new(None),
+            drop_followup: None,
+            followup_dropped: AtomicUsize::new(0),
+        };
+        let err = initialize_volume(
+            &stage_fault,
+            &vol.prefix,
+            2,
+            &info2,
+            &VolumeSettings::default(),
+            &validate_volume_crypto_provisioning(4096, &encryption_fixture()).expect("identity"),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, SharedMetadataError::Unavailable { .. }),
+            "{err:?}"
+        );
+        assert!(!hexists(pool, &vol.global.vol_names, vol2_name).await);
+        assert!(!hexists(pool, &vol.global.vol_uuids, &vol2_uuid).await);
+        assert!(!hexists(pool, &vol.global.vol_init_owner, "2").await);
+        let delayed_stage = stage_fault.take_delayed_cmd().expect("captured stage");
+        let (reply, _) = pool
+            .execute_fcall_waitaof(&delayed_stage, &CancellationToken::new())
+            .await
+            .expect("delayed stage executes");
+        assert!(
+            decode_stage_volume_init_reply(reply).is_err(),
+            "delayed stage after an in-place fence must be refused"
+        );
+        assert_no_init_state_beyond_fences(pool, &vol2_keys, "fenced delayed stage (direct)").await;
+        unlink_volume_keys(pool, &vol2_keys, &ctx())
+            .await
+            .expect("vol2 cleanup");
     })
     .await;
 }
