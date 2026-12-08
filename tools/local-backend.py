@@ -5,6 +5,9 @@
     python tools/local-backend.py down     # stop and remove the containers (data is kept)
 
 Everything lives in `.backend/` (gitignored): docker-compose.yml, certs/, data/.
+Exception: on Docker Desktop (Windows/macOS) RustFS objects live in the Compose
+volumes studiofs-local_rustfs-data and studiofs-local_rustfs-tls-data, because
+RustFS does not work on shared host folders there.
 Each `up` stops the old stack, deletes the old data and certificates, pulls the
 images, checks their major versions, starts the services, creates the test
 bucket, and rewrites only the managed block of `.env` (old copy in `.env.bak`).
@@ -36,6 +39,7 @@ ENV_FILE = ROOT / ".env"
 PG_IMAGE, PG_MAJOR = "postgres:18", "18"
 VALKEY_IMAGE, VALKEY_MAJOR = "valkey/valkey:9", "9"
 RUSTFS_IMAGE = "rustfs/rustfs:latest"
+SERVICES = ("postgres", "valkey", "rustfs", "rustfs-tls")
 
 PG_PORT, VALKEY_PORT, VALKEY_TLS_PORT, S3_PORT, S3_TLS_PORT = 15432, 16379, 16380, 19000, 19443
 # The password must differ from the user name: secret-leak tests search error text for it.
@@ -92,8 +96,9 @@ def compose_yaml() -> str:
     # Docker Desktop (Windows/macOS) maps ownership itself, so the image default user is kept.
     linux = sys.platform.startswith("linux")
     user = f'\n    user: "{os.getuid()}:{os.getgid()}"' if linux else ""
-    # Docker Desktop bind mounts are case-insensitive (`A` and `a` collide), which breaks
-    # S3 semantics, so RustFS keeps its objects in VM volumes there; `down --volumes` wipes them.
+    # Docker Desktop shares host folders over 9p/virtiofs: case-insensitive, and RustFS's
+    # renames fail there (it logs "Unsupported filesystem"). So RustFS keeps its objects in
+    # Compose volumes on the VM's ext4; `up` deletes them, `down` keeps them.
     s3_data, s3_tls_data = ("./data/rustfs", "./data/rustfs-tls") if linux else ("rustfs-data", "rustfs-tls-data")
     named_volumes = "" if linux else "\nvolumes:\n  rustfs-data:\n  rustfs-tls-data:\n"
     # The postgres key must be 0600 and owned by the server user; bind mounts cannot promise that.
@@ -187,17 +192,20 @@ def check_tools() -> None:
         sys.exit("docker compose is missing or the Docker daemon is not running")
 
 
-def stop() -> None:
+def stop(delete_volumes: bool = False) -> None:
+    """`down` keeps all data; only `up` passes delete_volumes to start from scratch."""
     if COMPOSE.exists():
-        compose("down", "--remove-orphans", "--volumes")
+        compose("down", "--remove-orphans", *(["--volumes"] if delete_volumes else []))
 
 
 def wipe() -> None:
-    for path in (DATA, CERTS):
-        if path.exists():
-            shutil.rmtree(path)
-    for name in ("postgres", "valkey", "rustfs", "rustfs-tls"):
+    """Deletes old data and certificates under .backend."""
+    for name in SERVICES:
+        if (DATA / name).exists():
+            shutil.rmtree(DATA / name)
         (DATA / name).mkdir(parents=True)
+    if CERTS.exists():
+        shutil.rmtree(CERTS)
     CERTS.mkdir(parents=True)
 
 
@@ -302,7 +310,7 @@ def write_env(values: dict[str, str]) -> None:
 
 def up() -> None:
     check_tools()
-    stop()
+    stop(delete_volumes=True)
     wipe()
     COMPOSE.write_text(compose_yaml())
     (BACKEND / "valkey.conf").write_text(VALKEY_CONF)

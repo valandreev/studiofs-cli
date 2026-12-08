@@ -2401,11 +2401,12 @@ Linux and macOS:
 
 ```text
 python tools/local-backend.py        # wipe .backend/, pull, start, write .env
-python tools/local-backend.py down   # stop the containers
+python tools/local-backend.py down   # stop the containers, keep all data
 ```
 
-Each run stops the old stack and deletes the old data and certificates under
-the gitignored `.backend/` directory. It then pulls `postgres:18`,
+Each start (`up`, the default) stops the old stack and deletes the old data and
+certificates under the gitignored `.backend/` directory. `down` deletes
+nothing. It then pulls `postgres:18`,
 `valkey/valkey:9` and `rustfs/rustfs:latest`, checks the PostgreSQL and Valkey
 major versions, and creates a local CA and a server certificate for
 `localhost`/`127.0.0.1`. It starts the services on loopback ports only:
@@ -2416,11 +2417,13 @@ major versions, and creates a local CA and a server certificate for
 | Valkey plain / TLS | 16379 / 16380 |
 | RustFS HTTP / HTTPS | 19000 / 19443 |
 
-On Windows and macOS, Docker Desktop bind mounts are case-insensitive, so
-`A` and `a` would collide as object keys. There RustFS keeps its objects in
+On Linux all data stays under `.backend/data/`. On Windows and macOS, Docker
+Desktop shares host folders over 9p/virtiofs. That share is case-insensitive
+(`A` and `a` collide as object keys), and RustFS multipart renames fail on it
+(RustFS logs "Unsupported filesystem type"). There RustFS keeps its objects in
 the Compose volumes `studiofs-local_rustfs-data` and
-`studiofs-local_rustfs-tls-data`, which each run also deletes. Linux keeps them
-under `.backend/data/`. The script creates `studiofs-test` on both RustFS
+`studiofs-local_rustfs-tls-data` on the Docker VM disk. `up` deletes them,
+`down` keeps them. The script creates `studiofs-test` on both RustFS
 servers. In `.env` it
 rewrites only its own block between the `# >>> local-backend` markers and
 comments out other lines that set the same keys (prefix `# [local-backend]`).
