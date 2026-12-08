@@ -29,7 +29,7 @@ use crate::MetaError;
 use crate::MetaResult;
 use crate::compat::ClientCapabilities;
 use crate::shared_metadata::error::SharedMetadataResult;
-use crate::shared_metadata::types::RemoteCallContext;
+use crate::shared_metadata::types::{LeaseToken, RemoteCallContext};
 use crate::snapshot_ports::{
     UploadedFragmentLedger, UploadedFragmentLedgerEntry, UploadedFragmentReconciliationClaim,
     UploadedFragmentReconciliationOutcome, UploadedObjectDeletionClaim,
@@ -160,19 +160,23 @@ pub fn frag_reconcile_finish_cmd(
     fcall(FN_FRAG_RECONCILE_FINISH, &keys, args)
 }
 
-/// Builds `FCALL sfs_claim_uploaded_object_deletion` (9 keys). `capabilities`
+/// Builds `FCALL sfs_claim_uploaded_object_deletion` (10 keys). `capabilities`
 /// are the maintenance capabilities of this binary, checked against the volume
-/// protocol inside the script (SFS-1016).
+/// protocol inside the script (SFS-1016). The script refuses unless `janitor`
+/// is the live janitor lease.
 #[must_use]
 pub fn claim_uploaded_object_deletion_cmd(
-    keys: [&str; 9],
+    keys: [&str; 10],
+    janitor: &LeaseToken,
     owner: &str,
     ttl_ms: u64,
     object_id: u64,
     capabilities: &[String],
 ) -> Cmd {
     let mut args = ArgList::default();
-    args.text(owner)
+    args.text(&janitor.owner)
+        .number(janitor.fencing_token)
+        .text(owner)
         .number(ttl_ms)
         .number(object_id)
         .number(capabilities.len());
@@ -450,6 +454,43 @@ impl RedisUploadLedger<'_> {
         self.adapter.volume_keys(self.volume_id)
     }
 
+    /// [`UploadedFragmentLedger::claim_uploaded_object_deletion`] fenced by the
+    /// held janitor lease `janitor`. A stale or foreign lease is refused by the
+    /// script as [`MetaError::JanitorLeaseLost`] with no write.
+    ///
+    /// # Errors
+    ///
+    /// Returns the mapped script refusal or transport error.
+    pub fn claim_uploaded_object_deletion_under(
+        &self,
+        janitor: &LeaseToken,
+        object_id: u64,
+        owner: &str,
+    ) -> MetaResult<UploadedObjectDeletionClaim> {
+        let keys = self.keys()?;
+        let transport = self.adapter.transport();
+        let owner = owner.to_owned();
+        run_sync(async move {
+            let ttl_ms = lease_ttl_ms()?;
+            // The binary's own maintenance capabilities, as the PostgreSQL fence uses.
+            let capabilities: Vec<String> = ClientCapabilities::current()
+                .maintain
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let cmd = claim_uploaded_object_deletion_cmd(
+                keys.claim_uploaded_object_deletion_keys(),
+                janitor,
+                &owner,
+                ttl_ms,
+                object_id,
+                &capabilities,
+            );
+            let reply = execute_fcall(transport, &cmd, OP_DELETION_CLAIM, &ledger_ctx()).await?;
+            decode_deletion_claim_reply(reply)
+        })
+    }
+
     fn check_volume(&self, entries: &[UploadedFragmentLedgerEntry]) -> MetaResult<()> {
         if entries
             .iter()
@@ -535,32 +576,14 @@ impl UploadedFragmentLedger for RedisUploadLedger<'_> {
         })
     }
 
+    /// Claims are fenced by the janitor lease, which this binding does not hold;
+    /// use [`RedisUploadLedger::claim_uploaded_object_deletion_under`].
     fn claim_uploaded_object_deletion(
         &self,
-        object_id: u64,
-        owner: &str,
+        _object_id: u64,
+        _owner: &str,
     ) -> MetaResult<UploadedObjectDeletionClaim> {
-        let keys = self.keys()?;
-        let transport = self.adapter.transport();
-        let owner = owner.to_owned();
-        run_sync(async move {
-            let ttl_ms = lease_ttl_ms()?;
-            // The binary's own maintenance capabilities, as the PostgreSQL fence uses.
-            let capabilities: Vec<String> = ClientCapabilities::current()
-                .maintain
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            let cmd = claim_uploaded_object_deletion_cmd(
-                keys.claim_uploaded_object_deletion_keys(),
-                &owner,
-                ttl_ms,
-                object_id,
-                &capabilities,
-            );
-            let reply = execute_fcall(transport, &cmd, OP_DELETION_CLAIM, &ledger_ctx()).await?;
-            decode_deletion_claim_reply(reply)
-        })
+        Err(MetaError::JanitorLeaseLost)
     }
 
     fn finish_uploaded_object_deletion(

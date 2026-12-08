@@ -499,6 +499,77 @@ fn redis_deferred_janitor_refuses_a_mismatched_layout() {
     engine.prepare_for_close().expect("close engine");
 }
 
+/// A mounted deletion claim is fenced by the janitor lease in Lua: once another
+/// owner holds `gc:lock` the claim fails as lease lost with no write, and a
+/// claim without a held lease never succeeds.
+#[test]
+#[ignore = "requires live Redis OSS >= 8.0.3 or Valkey >= 8.1.3 via STUDIOFS_TEST_REDIS_URL"]
+fn redis_mounted_deletion_claim_requires_the_live_janitor_lease() {
+    use studiofs_meta::shared_metadata::SharedJanitorLockPort;
+
+    const OBJECT: u64 = (4000 << 39) | 31;
+    let live = LiveVolume::new("k");
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("meta.redb");
+    seed_local(&db, &live.format);
+    let engine = open_meta_engine_with_options(&db, eager_open_options(false)).expect("open");
+    engine.flush_metadata().expect("reserve slot and settle");
+
+    let error = engine
+        .claim_uploaded_object_deletion(OBJECT, "background-gc-1")
+        .expect_err("no claim without a held janitor lease");
+    assert!(error.is_janitor_lease_lost(), "unexpected: {error}");
+
+    assert!(
+        engine
+            .try_acquire_global_janitor_lock()
+            .expect("acquire janitor lock")
+    );
+    // Another janitor takes over gc:lock behind this mount's back.
+    let redis = live.format.metadata.redis.as_ref().expect("redis config");
+    let adapter = live
+        .rt
+        .block_on(studiofs_meta::redis_engine::binding::connect_redis_adapter(
+            &redis.url,
+            &redis.key_prefix,
+        ))
+        .expect("connect adapter");
+    let mut steal = redis::cmd("DEL");
+    steal.arg(&live.keys.gc_lock);
+    live.rt
+        .block_on(live.pool.query::<i64>(&steal, &CancellationToken::new()))
+        .expect("drop gc:lock");
+    live.rt
+        .block_on(adapter.try_acquire_janitor_lock(
+            redis.volume_id,
+            "foreign-janitor",
+            Duration::from_secs(60),
+            &live.ctx,
+        ))
+        .expect("foreign acquire")
+        .expect("foreign janitor holds gc:lock");
+
+    let error = engine
+        .claim_uploaded_object_deletion(OBJECT, "background-gc-1")
+        .expect_err("Lua refuses a claim under a foreign janitor lease");
+    assert!(error.is_janitor_lease_lost(), "unexpected: {error}");
+    assert_eq!(
+        live.upload_state(OBJECT),
+        None,
+        "no deletion claim is written"
+    );
+    assert!(!live.is_gc_candidate(OBJECT));
+
+    engine
+        .release_global_janitor_lock()
+        .expect("releasing a lost lease is a no-op");
+    let error = engine
+        .claim_uploaded_object_deletion(OBJECT, "background-gc-1")
+        .expect_err("no claim after the lease is released");
+    assert!(error.is_janitor_lease_lost(), "unexpected: {error}");
+    engine.prepare_for_close().expect("close");
+}
+
 /// Dropping a live volume, as a failing test does while unwinding, unlinks the
 /// dynamic volume keys and the prefix's `{global}` keys.
 #[test]

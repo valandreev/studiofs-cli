@@ -1610,12 +1610,15 @@ impl PgMetaEngine {
     ) -> MetaResult<UploadedObjectDeletionClaim> {
         #[cfg(feature = "redis")]
         if let Some(adapter) = self.backend.redis_adapter() {
-            use crate::snapshot_ports::UploadedFragmentLedger;
-            self.validated_redis_janitor_lease()?;
+            // Lua re-checks this lease atomically with the claim.
+            let lease = self
+                .validated_redis_janitor_lease()?
+                .ok_or(MetaError::JanitorLeaseLost)?;
             return adapter
                 .upload_ledger(self.volume_id)
-                .claim_uploaded_object_deletion(object_id, owner);
+                .claim_uploaded_object_deletion_under(&lease, object_id, owner);
         }
+        self.check_pg_janitor_lock_alive()?;
         let object_id = checked_i64(object_id, "object id")?;
         let command_pool = self.require_pg_pool("claim snapshot upload object deletion")?;
         let volume_id = self.volume_id;

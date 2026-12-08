@@ -1498,6 +1498,23 @@ impl PgMetaEngine {
         Ok(true)
     }
 
+    /// The PostgreSQL advisory lock lives as long as its session: once the lock
+    /// connection has ended, claims fail as lease lost until it is released.
+    pub(super) fn check_pg_janitor_lock_alive(&self) -> MetaResult<()> {
+        let state = self
+            .janitor_lock
+            .lock()
+            .map_err(|_| MetaError::Storage("pg janitor lock state poisoned".to_string()))?;
+        match state.as_ref() {
+            Some(super::shared_backend::SharedJanitorLock::Postgres(lock))
+                if lock.connection_task.is_finished() =>
+            {
+                Err(MetaError::JanitorLeaseLost)
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn release_pg_janitor_lock(&self) -> MetaResult<()> {
         let mut state = self
             .janitor_lock
@@ -1561,9 +1578,7 @@ impl PgMetaEngine {
         };
         let Some(lease) = renewed else {
             *state = None;
-            return Err(MetaError::Storage(
-                "shared janitor lock lease was lost".to_string(),
-            ));
+            return Err(MetaError::JanitorLeaseLost);
         };
         *state = Some(super::shared_backend::SharedJanitorLock::Redis(
             HeldJanitorLease::new(lease, now),

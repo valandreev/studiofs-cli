@@ -556,9 +556,10 @@ impl VolumeKeys {
     }
 
     /// `KEYS` for `sfs_claim_uploaded_object_deletion`: the maintenance fence,
-    /// the object record and lease index, the pin inputs, and the candidate queue.
+    /// the object record and lease index, the pin inputs, the candidate queue,
+    /// and the janitor lease the claim is fenced by.
     #[must_use]
-    pub fn claim_uploaded_object_deletion_keys(&self) -> [&str; 9] {
+    pub fn claim_uploaded_object_deletion_keys(&self) -> [&str; 10] {
         [
             self.meta.as_str(),
             self.proto.as_str(),
@@ -569,6 +570,7 @@ impl VolumeKeys {
             self.snap_reach_open.as_str(),
             self.snap_reach_hist.as_str(),
             self.gc_cand.as_str(),
+            self.gc_lock.as_str(),
         ]
     }
 
