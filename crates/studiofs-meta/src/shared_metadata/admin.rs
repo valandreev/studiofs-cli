@@ -502,7 +502,7 @@ impl std::fmt::Debug for DestroyTarget {
 #[derive(Debug)]
 pub enum VolumeDestroyStart {
     /// Fenced and still registered after the fence: delete the volume's
-    /// UUID-scoped payload root under the [`DestroyTarget`] format the fence
+    /// `<name>/objects/` payload under the [`DestroyTarget`] format the fence
     /// accepted.
     OwnsPayload,
     /// Fenced, but the registry no longer names the volume: an earlier destroy

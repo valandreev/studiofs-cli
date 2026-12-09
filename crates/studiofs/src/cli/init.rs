@@ -112,9 +112,9 @@ Initialize a new filesystem volume by validating S3 object storage, creating \
 shared metadata state, and bootstrapping the local metadata cache \
 for the current client.
 
-Path layout is fixed by disk name (and UUID for a Redis-backed volume):
-  • Data objects: <disk-name>/objects/... (PostgreSQL)
-  • Data objects: <disk-name>/<volume-uuid>/objects/... (Redis)
+Path layout is fixed by disk name, the same for every metadata backend:
+  • Data objects: <disk-name>/objects/...
+  • Bucket ownership marker: <disk-name>/.studiofs-volume (one volume per name per bucket; init refuses when another volume already holds it)
 
 `--meta` is required. A `postgres://` or `postgresql://` URL points at the \
 PostgreSQL server; StudioFS always stores metadata in database `studiofs`, and \
@@ -361,7 +361,7 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
     // ── 3. Claim bucket ownership marker before writing any metadata ─────────
     let actual_block_size = DEFAULT_BLOCK_SIZE;
     let volume_uuid = Uuid::new_v4().to_string();
-    let data_prefix = volume_data_prefix(&name, &volume_uuid, &postgres_dsn);
+    let data_prefix = studiofs_data::canonical_data_prefix(&name);
     let marker_backend = if studiofs_meta::schema::is_redis_meta_url(&postgres_dsn) {
         VolumeMarkerBackend::Redis
     } else {
@@ -615,40 +615,10 @@ async fn claim_init_volume_marker(
     }
 }
 
-/// The S3 data prefix recorded for a new volume. A Redis-backed volume's prefix
-/// is scoped by its UUID, so its full destroy deletes only its own objects even
-/// after the name is reused (SFS-1169).
-fn volume_data_prefix(name: &str, uuid: &str, meta_url: &str) -> String {
-    if studiofs_meta::schema::is_redis_meta_url(meta_url) {
-        format!("{name}/{uuid}/objects/")
-    } else {
-        format!("{name}/objects/")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
-
-    #[test]
-    fn init_scopes_only_a_redis_volume_data_prefix_by_uuid() {
-        let uuid = "1a4c0fe2-8550-4892-952c-5ec26c0e0d8d";
-        assert_eq!(
-            volume_data_prefix("vol", uuid, "redis://127.0.0.1:6379/0"),
-            format!("vol/{uuid}/objects/")
-        );
-        assert_eq!(
-            volume_data_prefix("vol", uuid, "rediss://cache.example:6380/0"),
-            format!("vol/{uuid}/objects/")
-        );
-        for pg in [
-            "postgres://db.example/studiofs",
-            "host=db.example dbname=studiofs",
-        ] {
-            assert_eq!(volume_data_prefix("vol", uuid, pg), "vol/objects/");
-        }
-    }
 
     #[test]
     fn init_success_summary_omits_postgres_credentials() {
@@ -997,9 +967,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn init_marker_claim_refuses_existing_pg_or_redis_marker() {
+    async fn init_marker_claim_refuses_a_same_name_volume_on_either_backend() {
         let raw = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
-        let make_store = |uuid: &str, data_prefix: &str| {
+        // Both backends write `proj/objects/`; the marker keeps them from sharing it.
+        let make_store = |uuid: &str| {
             DataStore::with_operator_for_test(
                 &DataStoreConfig {
                     endpoint: "https://s3.example.invalid".into(),
@@ -1008,7 +979,7 @@ mod tests {
                     secret_key: "sk".into(),
                     region: "us-east-1".into(),
                     volume_name: "proj".into(),
-                    data_prefix: data_prefix.into(),
+                    data_prefix: studiofs_data::canonical_data_prefix("proj"),
                     volume_uuid: uuid.into(),
                     crypto: DataStoreCryptoConfig::from(EncryptionConfig::new(
                         [0x11; ENCRYPTION_KEY_LENGTH],
@@ -1021,7 +992,7 @@ mod tests {
         };
 
         // Postgres init claims the marker first.
-        let pg_store = make_store("pg-uuid-1", "proj/objects/");
+        let pg_store = make_store("pg-uuid-1");
         claim_init_volume_marker(
             &pg_store,
             "shared-bucket",
@@ -1032,7 +1003,7 @@ mod tests {
         .expect("first PG init should claim marker");
 
         // Second init on Redis with the same name refuses and preserves the PG marker.
-        let redis_store = make_store("redis-uuid-2", "proj/redis-uuid-2/objects/");
+        let redis_store = make_store("redis-uuid-2");
         let err = claim_init_volume_marker(
             &redis_store,
             "shared-bucket",
@@ -1046,7 +1017,7 @@ mod tests {
         assert!(msg.contains("postgres"), "{msg}");
 
         // Second init on Postgres with a new UUID also refuses.
-        let pg_store_2 = make_store("pg-uuid-3", "proj/objects/");
+        let pg_store_2 = make_store("pg-uuid-3");
         let err = claim_init_volume_marker(
             &pg_store_2,
             "shared-bucket",
@@ -1078,6 +1049,17 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("redis-uuid-2"), "{msg}");
         assert!(msg.contains("redis"), "{msg}");
+
+        // A second Redis init with the same name refuses too.
+        let err = claim_init_volume_marker(
+            &make_store("redis-uuid-4"),
+            "shared-bucket",
+            "proj",
+            VolumeMarkerBackend::Redis,
+        )
+        .await
+        .expect_err("second Redis init must refuse when Redis marker exists");
+        assert!(err.to_string().contains("redis-uuid-2"), "{err}");
     }
 
     #[test]

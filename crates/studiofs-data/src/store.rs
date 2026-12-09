@@ -455,22 +455,12 @@ impl From<&FormatInfo> for DataStoreConfig {
     }
 }
 
-impl DataStoreConfig {
-    /// The `<volume_name>/<volume_uuid>/` root that the data prefix lives under,
-    /// or `None` when the prefix is not UUID-scoped. Such a root belongs to this
-    /// volume alone: a replacement volume with the same name has another UUID.
-    #[must_use]
-    pub fn uuid_scoped_root(&self) -> Option<String> {
-        let segment =
-            |s: &str| !s.is_empty() && !matches!(s, "." | "..") && !s.contains(['/', '\\']);
-        if !segment(&self.volume_name) || !segment(&self.volume_uuid) {
-            return None;
-        }
-        let root = format!("{}/{}/", self.volume_name, self.volume_uuid);
-        normalize_data_prefix(&self.volume_name, &self.data_prefix)
-            .starts_with(&root)
-            .then_some(root)
-    }
+/// The S3 data prefix of volume `volume_name`, `<volume_name>/objects/`, used
+/// by every metadata backend. Its trailing slash keeps `<name>/objects2/` and
+/// `<name>x/` outside it.
+#[must_use]
+pub fn canonical_data_prefix(volume_name: &str) -> String {
+    format!("{volume_name}/objects/")
 }
 
 fn normalize_data_prefix(volume_name: &str, data_prefix: &str) -> String {
@@ -479,7 +469,7 @@ fn normalize_data_prefix(volume_name: &str, data_prefix: &str) -> String {
     }
     let configured_prefix = data_prefix.trim_end_matches('/');
     if configured_prefix.is_empty() {
-        format!("{volume_name}/objects/")
+        canonical_data_prefix(volume_name)
     } else {
         format!("{configured_prefix}/")
     }
@@ -1808,10 +1798,9 @@ impl DataStore {
     }
 
     /// Delete this volume's payload and metadata artifacts under its configured
-    /// `data_prefix` (for PostgreSQL volumes, `<volume_name>/objects/`).
+    /// `data_prefix` (normally [`canonical_data_prefix`]).
     ///
-    /// Leaves `<volume_name>/.studiofs-volume` and any UUID-scoped sibling roots
-    /// (`<volume_name>/<uuid>/`) untouched. Refuses without deleting if
+    /// Leaves `<volume_name>/.studiofs-volume` and sibling prefixes untouched. Refuses without deleting if
     /// `data_prefix` is empty, root (`/`), contains traversal segments, or
     /// equals `<volume_name>/`.
     pub async fn delete_volume_data(&self) -> DataResult<()> {
@@ -1829,18 +1818,6 @@ impl DataStore {
             return Err(DataError::InvalidObjectKey(prefix.clone()));
         }
         self.delete_all_under(prefix).await
-    }
-
-    /// Deletes everything under this volume's UUID-scoped root
-    /// ([`DataStoreConfig::uuid_scoped_root`]) and returns that root. Refuses,
-    /// deleting nothing, when the configured data prefix is not UUID-scoped.
-    pub async fn delete_uuid_scoped_volume_data(&self) -> DataResult<String> {
-        let root = self
-            .config
-            .uuid_scoped_root()
-            .ok_or_else(|| DataError::InvalidObjectKey(self.config.data_prefix.clone()))?;
-        self.delete_all_under(&root).await?;
-        Ok(root)
     }
 
     async fn delete_all_under(&self, prefix: &str) -> DataResult<()> {
@@ -3837,18 +3814,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pg_delete_volume_data_preserves_redis_uuid_root_and_marker() {
+    async fn delete_volume_data_preserves_marker_and_sibling_prefixes() {
         let raw = Operator::new(Memory::default()).unwrap();
-        let pg_owned = [
+        let owned = [
             "unit-volume/objects/aa/bb/payload",
             "unit-volume/objects/metadata/snapshots/snap-1/metadata.redb",
         ];
         let protected = [
-            "unit-volume/11111111-2222-4333-8444-555555555555/objects/aa/bb/payload",
-            "unit-volume/11111111-2222-4333-8444-555555555555/objects/metadata/snapshots/marker",
+            "unit-volume/objects2/z",
+            "unit-volumex/objects/y",
             "unit-volume/.studiofs-volume",
+            "unit-volumex/.studiofs-volume",
         ];
-        for key in pg_owned.into_iter().chain(protected) {
+        for key in owned.into_iter().chain(protected) {
             raw.write(key, "payload").await.unwrap();
         }
         let store =
@@ -3856,14 +3834,11 @@ mod tests {
 
         store.delete_volume_data().await.unwrap();
 
-        for key in pg_owned {
-            assert!(!raw.exists(key).await.unwrap(), "PG key remains: {key}");
+        for key in owned {
+            assert!(!raw.exists(key).await.unwrap(), "volume key remains: {key}");
         }
         for key in protected {
-            assert!(
-                raw.exists(key).await.unwrap(),
-                "non-PG key deleted by PG destroy: {key}"
-            );
+            assert!(raw.exists(key).await.unwrap(), "sibling key deleted: {key}");
         }
     }
 
@@ -4108,81 +4083,6 @@ mod tests {
                 VolumeMarkerClaim::AlreadyOurs(ours)
             );
         }
-    }
-
-    #[test]
-    fn uuid_scoped_root_requires_the_volume_uuid_segment() {
-        let mut config = encrypted_test_config();
-        config.data_prefix = format!("unit-volume/{}/objects/", config.volume_uuid);
-        assert_eq!(
-            config.uuid_scoped_root(),
-            Some(format!("unit-volume/{}/", config.volume_uuid))
-        );
-        for prefix in [
-            "unit-volume/objects/",
-            "",
-            "tenant/unit-volume/objects/",
-            "/",
-        ] {
-            config.data_prefix = prefix.to_owned();
-            assert_eq!(config.uuid_scoped_root(), None, "{prefix:?}");
-        }
-        config.data_prefix = "unit-volume/../objects/".to_owned();
-        config.volume_uuid = "..".to_owned();
-        assert_eq!(config.uuid_scoped_root(), None);
-    }
-
-    #[tokio::test]
-    async fn uuid_scoped_delete_keeps_a_sibling_volume_with_the_same_name() {
-        let raw = Operator::new(Memory::default()).unwrap();
-        let mut config = encrypted_test_config();
-        let uuid = config.volume_uuid.clone();
-        config.data_prefix = format!("unit-volume/{uuid}/objects/");
-        let owned = [
-            format!("unit-volume/{uuid}/objects/aa/bb/payload"),
-            format!("unit-volume/{uuid}/objects/metadata/snapshots/marker"),
-        ];
-        let siblings = [
-            "unit-volume/11111111-2222-4333-8444-555555555555/objects/aa/bb/payload".to_owned(),
-            "unit-volume/objects/aa/bb/legacy".to_owned(),
-            format!("unit-volume/{uuid}-other/objects/payload"),
-        ];
-        for key in owned.iter().chain(&siblings) {
-            raw.write(key, "payload").await.unwrap();
-        }
-        let store = DataStore::with_operator_for_test(&config, raw.clone()).unwrap();
-
-        let root = store.delete_uuid_scoped_volume_data().await.unwrap();
-
-        assert_eq!(root, format!("unit-volume/{uuid}/"));
-        for key in &owned {
-            assert!(!raw.exists(key).await.unwrap(), "volume key remains: {key}");
-        }
-        for key in &siblings {
-            assert!(raw.exists(key).await.unwrap(), "sibling deleted: {key}");
-        }
-    }
-
-    #[tokio::test]
-    async fn uuid_scoped_delete_refuses_a_name_scoped_prefix_without_deleting() {
-        let raw = Operator::new(Memory::default()).unwrap();
-        raw.write("unit-volume/objects/aa/bb/payload", "payload")
-            .await
-            .unwrap();
-        let store =
-            DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
-
-        let refused = store.delete_uuid_scoped_volume_data().await;
-
-        assert!(
-            matches!(refused, Err(DataError::InvalidObjectKey(_))),
-            "{refused:?}"
-        );
-        assert!(
-            raw.exists("unit-volume/objects/aa/bb/payload")
-                .await
-                .unwrap()
-        );
     }
 
     #[tokio::test]

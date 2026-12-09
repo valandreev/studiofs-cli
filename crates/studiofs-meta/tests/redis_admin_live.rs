@@ -221,7 +221,7 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
         "repeated destroy fence did not resume the fenced volume",
     )?;
     // A concurrent second destroy of the same volume needs no claim: its
-    // fence is idempotent, it owns only this volume's UUID-scoped payload, and
+    // fence is idempotent, it owns this volume's payload, and
     // whichever finishes first releases the identity; the other then finishes
     // its unlink without releasing anything.
     let mut rival = RedisMetadataAdminBackend::connect(url, prefix)

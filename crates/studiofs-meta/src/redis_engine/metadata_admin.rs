@@ -3313,7 +3313,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_destroys_of_one_volume_both_fence_without_a_claim() {
         // Two sessions destroy volume 1 at once: the second fence is idempotent,
-        // both own the volume's UUID-scoped payload, and neither refuses.
+        // both own the volume's payload, and neither refuses.
         let format_bytes = serde_json::to_vec(&sample_format(1, "sk")).expect("json");
         let target = target(&format_bytes);
         for _ in 0..2 {

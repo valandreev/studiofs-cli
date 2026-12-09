@@ -599,7 +599,7 @@ impl JanitorArgs {
 
 fn normalize_prefix(format_info: &studiofs_meta::FormatInfo) -> String {
     let raw = if format_info.data_prefix.trim().is_empty() {
-        format!("{}/objects/", format_info.name)
+        studiofs_data::canonical_data_prefix(&format_info.name)
     } else {
         format_info.data_prefix.clone()
     };

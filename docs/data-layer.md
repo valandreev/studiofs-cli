@@ -52,12 +52,12 @@ replace SFEC and SFEC does not replace TLS.
   local-first; writable mounts without a matching local record refuse until S3
   is reachable.
 - Full `studiofs destroy` deletes the volume's payload prefix first
-  (`<volume>/objects/` for PostgreSQL, `<volume>/<uuid>/` for Redis) and
+  (`<volume>/objects/`, the same for every metadata backend) and
   removes `<volume>/.studiofs-volume` last.
 
 Known limit: two concurrent full destroys of the same volume, with a new
 same-name volume initialized between them, can remove the new volume's marker
-(and, on PostgreSQL, its `<volume>/objects/`). Do not run concurrent destroys of
+and its `<volume>/objects/` on either backend. Do not run concurrent destroys of
 one volume; this path is deliberately not fenced, consistent with SFS-1169.
 
 Files in StudioFS are split into fixed-size chunks (default 16 MiB). Each chunk is assigned a globally unique, sequential 64-bit object ID.
