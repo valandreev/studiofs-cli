@@ -11,9 +11,9 @@
 //! allocates the ID and keeps the pending init here, then
 //! `seed_initial_metadata_state` initializes the volume under that ID.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -23,7 +23,7 @@ use crate::compat::ClientCapabilities;
 use crate::engine::{BootstrapCheckpointDescriptor, CheckpointEncoding, MetaError, MetaResult};
 use crate::events::decode_event_with_type;
 use crate::schema::FormatInfo;
-use crate::schema::MetadataBackend;
+use crate::schema::{MetadataBackend, PayloadRefState, RegularFileBaseState};
 use crate::shared_metadata::admin::{
     AdminFuture, DestroyTarget, RestoreTargetStateKind, SchemaComponentRecord, SharedAdminError,
     SharedCounterRecord, SharedEventRecord, SharedMetadataAdminBackend, SharedMetadataStateRecord,
@@ -66,9 +66,11 @@ use super::keyspace::{GlobalKeys, LayoutComponentRecord, VolumeKeys};
 use super::lua_library::{
     BeginDestroyReply, DestroyFence, LuaRestoreBegin, LuaRestoredEvent, begin_destroy_cmd,
     decode_begin_destroy_reply, decode_release_volume_identity_reply, decode_restore_begin_reply,
-    decode_restore_event_page_reply, release_volume_identity_cmd, restore_event_page_cmd,
+    decode_restore_event_page_reply, decode_restore_reachability_reply,
+    release_volume_identity_cmd, restore_event_page_cmd, restore_reachability_cmd,
     restore_volume_begin_cmd,
 };
+use super::publish::fold_inode_objects;
 use super::replay::{read_event_page, read_head_state};
 use super::retained::seed_retained_authority;
 use super::settings::{
@@ -1190,13 +1192,29 @@ fn admin_meta(error: SharedMetadataError) -> SharedAdminError {
     SharedAdminError::Meta(error.into())
 }
 
+/// Snapshot v2 catalog entries that are not `deleted`, as PostgreSQL counts
+/// `snapshot_catalog` rows: a `deleting` entry may still pin payload.
+fn live_catalog_entries(catalog: HashFields) -> SharedMetadataResult<u64> {
+    let mut live = 0;
+    for entry in catalog.values() {
+        let lifecycle = serde_json::from_slice::<serde_json::Value>(entry)
+            .ok()
+            .and_then(|entry| entry.get("lifecycle")?.as_str().map(str::to_owned))
+            .ok_or_else(|| integrity(OP_EXPORT, "snapshot catalog entry is malformed"))?;
+        if lifecycle != "deleted" {
+            live += 1;
+        }
+    }
+    Ok(live)
+}
+
 /// Reads a dump of one Redis volume (`studiofs dump`).
 ///
 /// Redis has no multi-key read snapshot, so the export pins and downloads the
 /// published baseline checkpoint, pages the tail up to the head that pin saw,
-/// and finally re-reads the head: a writer that moved it, or a newer
-/// checkpoint, fails the export instead of producing a torn dump. `dump`
-/// refuses live client sessions before it calls this.
+/// and finally re-reads the head: a writer that moved it, a newer checkpoint,
+/// or a policy change fails the export instead of producing a torn dump.
+/// `dump` refuses live client sessions before and after it calls this.
 async fn export_volume(
     adapter: &RedisEventLogAdapter,
     volume_id: i64,
@@ -1280,11 +1298,12 @@ async fn export_volume(
             value: last_issued.saturating_add(1),
         });
     }
-    let mut zcard = redis::cmd("ZCARD");
-    zcard.arg(&keys.snap_cuts);
-    let snapshot_entries: u64 = query_typed(transport, &zcard, OP_EXPORT, &ctx)
-        .await
-        .map_err(admin_meta)?;
+    let snapshot_entries = live_catalog_entries(
+        read_hash(transport, &keys.snap_cat, OP_EXPORT, &ctx)
+            .await
+            .map_err(admin_meta)?,
+    )
+    .map_err(admin_meta)?;
     let schema_revisions = recorded_components(adapter, &adapter.global_keys(), &ctx)
         .await
         .map_err(admin_meta)?
@@ -1295,7 +1314,10 @@ async fn export_volume(
     let after = read_head_state(transport, &keys, &ctx)
         .await
         .map_err(admin_meta)?;
-    if after.head_version != target || after.checkpoint_version != descriptor.checkpoint_version {
+    if after.head_version != target
+        || after.checkpoint_version != descriptor.checkpoint_version
+        || after.policy != head.policy
+    {
         return Err(SharedAdminError::Meta(MetaError::Storage(format!(
             "volume {volume_id} changed while it was dumped; stop every client and retry"
         ))));
@@ -1412,20 +1434,68 @@ async fn refuse_registered_target(
     ))))
 }
 
-/// Volume settings at the dump's head: the checkpoint's, superseded by later
-/// settings events, as PostgreSQL's `seed_retained_authority` derives them.
-fn restored_settings(restore: &SharedVolumeRestore<'_>) -> MetaResult<VolumeSettings> {
+/// Most object references one `sfs_restore_reachability` call seeds (Lua `MAX_EVENTS`).
+const RESTORE_REACHABILITY_PAGE: usize = MAX_EVENTS_PER_PUBLISHED_BATCH;
+
+/// What a load derives from the dump's checkpoint and tail at its head.
+struct RestoredState {
+    /// The checkpoint's settings, superseded by later settings events, as
+    /// PostgreSQL's `seed_retained_authority` derives them.
+    settings: VolumeSettings,
+    /// Published object IDs per inode, folded with the publication rule, in
+    /// `sfs_restore_reachability` pages.
+    reachability_pages: Vec<Vec<(u64, Vec<u64>)>>,
+}
+
+fn restored_state(restore: &SharedVolumeRestore<'_>) -> MetaResult<RestoredState> {
     let checkpoint = ServingCheckpoint::decode(restore.state.checkpoint).map_err(|error| {
         MetaError::Serialization(format!("serving checkpoint decode failed: {error}"))
     })?;
+    let mut references: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for (inode, bytes) in &checkpoint.regular_file_base {
+        let base: RegularFileBaseState = postcard::from_bytes(bytes).map_err(|error| {
+            MetaError::Serialization(format!("checkpoint file graph decode failed: {error}"))
+        })?;
+        let objects = base
+            .chunks
+            .values()
+            .flat_map(|chunk| chunk.slices.values())
+            .filter(|slice| slice.payload_state == PayloadRefState::Published)
+            .filter_map(|slice| slice.payload.as_ref().map(|payload| payload.object_id))
+            .collect();
+        references.insert(*inode, objects);
+    }
     let mut settings = checkpoint.volume_settings;
     for event in restore.rows.events() {
         if event.batch_version > restore.state.checkpoint_version {
             let event = decode_event_with_type(event.event_type, event.event_payload)?;
             advance_volume_settings_from_event(&mut settings, &event)?;
+            fold_inode_objects(&mut references, &event);
         }
     }
-    Ok(settings)
+    let mut reachability_pages: Vec<Vec<(u64, Vec<u64>)>> = Vec::new();
+    let mut room = 0;
+    for (inode, objects) in references {
+        let objects: Vec<u64> = objects.into_iter().collect();
+        // A large file's list continues on the next page; the script appends.
+        let mut rest = objects.as_slice();
+        while !rest.is_empty() {
+            if room == 0 {
+                reachability_pages.push(Vec::new());
+                room = RESTORE_REACHABILITY_PAGE;
+            }
+            let (head, tail) = rest.split_at(rest.len().min(room));
+            room -= head.len();
+            if let Some(page) = reachability_pages.last_mut() {
+                page.push((inode, head.to_vec()));
+            }
+            rest = tail;
+        }
+    }
+    Ok(RestoredState {
+        settings,
+        reachability_pages,
+    })
 }
 
 /// The tail after the checkpoint as script arguments, cut into pages of whole
@@ -1456,9 +1526,11 @@ fn restore_pages<'a>(
         if event.batch_version <= restore.state.checkpoint_version {
             continue;
         }
+        let batch_version = u64::try_from(event.batch_version)
+            .map_err(|_| MetaError::Storage("negative event batch version".to_owned()))?;
         if batch
             .last()
-            .is_some_and(|last| last.batch_version != event.batch_version as u64)
+            .is_some_and(|last| last.batch_version != batch_version)
         {
             flush(&mut batch, batch_bytes);
             batch_bytes = 0;
@@ -1467,8 +1539,7 @@ fn restore_pages<'a>(
             u16::from(decode_event_with_type(event.event_type, event.event_payload)?.wire_tag());
         batch_bytes += event.event_payload.len();
         batch.push(LuaRestoredEvent {
-            batch_version: u64::try_from(event.batch_version)
-                .map_err(|_| MetaError::Storage("negative event batch version".to_owned()))?,
+            batch_version,
             event_type,
             payload: event.event_payload,
             client_id: event.client_id.unwrap_or_default(),
@@ -1509,15 +1580,21 @@ async fn restore_volume(
     }
     // Validates the rebound binding before any write; the ID is set later.
     rebind_shared_volume_id(state.format_info, 0, Some(prefix))?;
-    let settings = restored_settings(&restore)?;
+    let RestoredState {
+        settings,
+        reachability_pages,
+    } = restored_state(&restore)?;
     let pages = restore_pages(&restore)?;
     let protocol = restore.volume_protocol;
-    let counter = |name: &str| {
-        restore
-            .rows
-            .counters()
-            .find(|counter| counter.name == name)
-            .map_or(0, |counter| u64::try_from(counter.value).unwrap_or(0))
+    // The dump holds the next value to issue; Redis stores the last issued.
+    let last_issued = |name: &str| -> MetaResult<u64> {
+        let Some(counter) = restore.rows.counters().find(|counter| counter.name == name) else {
+            return Ok(0);
+        };
+        let next = u64::try_from(counter.value).map_err(|_| {
+            MetaError::Storage(format!("the dump's allocator counter {name} is negative"))
+        })?;
+        Ok(next.saturating_sub(1))
     };
     let begin = LuaRestoreBegin {
         volume_uuid: restore.uuid.to_owned(),
@@ -1527,10 +1604,8 @@ async fn restore_volume(
         write_requirement: protocol.write_requirement,
         requirements_json: protocol.encode_requirements()?,
         actor: RESTORE_ACTOR.to_owned(),
-        // Keeping the next value to issue as the last issued skips one value,
-        // which never collides.
-        next_client_slot: counter(ALLOCATOR_COUNTERS[0]),
-        next_allocator_namespace: counter(ALLOCATOR_COUNTERS[1]),
+        last_client_slot: last_issued(ALLOCATOR_COUNTERS[0])?,
+        last_allocator_namespace: last_issued(ALLOCATOR_COUNTERS[1])?,
     };
 
     install_layout_and_library(transport, &adapter.global_keys(), &ctx)
@@ -1567,50 +1642,128 @@ async fn restore_volume(
         transport,
         &restore_volume_begin_cmd(keys.restore_volume_begin_keys(), &begin),
         OP_RESTORE,
-        &ctx,
+        &admin_ctx(),
     )
     .await
     .map_err(admin_meta)?;
     decode_restore_begin_reply(reply).map_err(admin_meta)?;
-    let mut head = begin.checkpoint_version;
-    for page in &pages {
-        let cmd = restore_event_page_cmd(keys.restore_event_page_keys(), restore.uuid, head, page);
-        let reply = execute_fcall(transport, &cmd, OP_RESTORE, &ctx)
-            .await
-            .map_err(admin_meta)?;
-        head = decode_restore_event_page_reply(reply).map_err(admin_meta)?;
+
+    // From here a live admin session keeps the reclaim fence of a concurrent
+    // `load` or `init` of the same name off this volume. It opens after
+    // `sfs_restore_volume_begin`, which needs an empty session table and sets
+    // the policy epoch the session registers at.
+    let backend = RedisVolumeAdminBackend::over(Arc::clone(adapter));
+    let mut session = backend.open_session(volume_id, &admin_ctx()).await?;
+    let restored = RestoreWrites {
+        adapter,
+        backend: &backend,
+        keys: &keys,
+        restore: &restore,
+        renew_interval: restore.lease_renew_interval,
     }
-    if i64::try_from(head).ok() != Some(state.head_version) {
-        return Err(SharedAdminError::Meta(MetaError::Storage(format!(
-            "the restored tail ends at version {head}, not at the dumped head {}",
-            state.head_version
-        ))));
+    .run(
+        &mut session,
+        &pages,
+        &reachability_pages,
+        begin.checkpoint_version,
+        &format_bytes,
+    )
+    .await;
+    backend.close_session(&session, &admin_ctx()).await;
+    restored?;
+    Ok(volume_id)
+}
+
+/// The restore writes that run under the load's admin session.
+struct RestoreWrites<'a> {
+    adapter: &'a Arc<RedisEventLogAdapter>,
+    backend: &'a RedisVolumeAdminBackend,
+    keys: &'a VolumeKeys,
+    restore: &'a SharedVolumeRestore<'a>,
+    renew_interval: Duration,
+}
+
+impl RestoreWrites<'_> {
+    /// Appends the tail, seeds trash authority and reachability, then
+    /// publishes the checkpoint, renewing the session between calls.
+    async fn run(
+        &self,
+        session: &mut AdminSession,
+        pages: &[Vec<LuaRestoredEvent<'_>>],
+        reachability_pages: &[Vec<(u64, Vec<u64>)>],
+        checkpoint_version: u64,
+        format_bytes: &[u8],
+    ) -> Result<(), SharedAdminError> {
+        let transport = self.adapter.transport();
+        let state = self.restore.state;
+        let uuid = self.restore.uuid;
+        let mut renewed_at = Instant::now();
+        let mut head = checkpoint_version;
+        for page in pages {
+            self.renew_if_due(session, &mut renewed_at).await?;
+            let cmd = restore_event_page_cmd(self.keys.restore_event_page_keys(), uuid, head, page);
+            let reply = execute_fcall(transport, &cmd, OP_RESTORE, &admin_ctx())
+                .await
+                .map_err(admin_meta)?;
+            head = decode_restore_event_page_reply(reply).map_err(admin_meta)?;
+        }
+        if i64::try_from(head).ok() != Some(state.head_version) {
+            return Err(SharedAdminError::Meta(MetaError::Storage(format!(
+                "the restored tail ends at version {head}, not at the dumped head {}",
+                state.head_version
+            ))));
+        }
+
+        self.renew_if_due(session, &mut renewed_at).await?;
+        let events = self
+            .restore
+            .rows
+            .events()
+            .map(|event| (event.batch_version, event.event_type, event.event_payload));
+        seed_retained_authority(
+            transport,
+            self.keys,
+            state.checkpoint,
+            state.checkpoint_version,
+            events,
+            &admin_ctx(),
+        )
+        .await
+        .map_err(admin_meta)?;
+        for page in reachability_pages {
+            self.renew_if_due(session, &mut renewed_at).await?;
+            let cmd = restore_reachability_cmd(self.keys.restore_reachability_keys(), uuid, page);
+            let reply = execute_fcall(transport, &cmd, OP_RESTORE, &admin_ctx())
+                .await
+                .map_err(admin_meta)?;
+            decode_restore_reachability_reply(reply).map_err(admin_meta)?;
+        }
+
+        // Publishing needs a fresh lease: it fences on the session token.
+        self.backend.renew_session(session, &admin_ctx()).await?;
+        let seed = SeedCheckpoint {
+            volume_id: session.volume_id,
+            head_version: state.head_version,
+            checkpoint_version: state.checkpoint_version,
+            encoding: BASELINE_CHECKPOINT_ENCODING,
+            checkpoint: state.checkpoint,
+            format_info: format_bytes,
+        };
+        publish_under_session(self.adapter, self.keys, session, &seed, &admin_ctx()).await?;
+        Ok(())
     }
 
-    let events = restore
-        .rows
-        .events()
-        .map(|event| (event.batch_version, event.event_type, event.event_payload));
-    seed_retained_authority(
-        transport,
-        &keys,
-        state.checkpoint,
-        state.checkpoint_version,
-        events,
-        &ctx,
-    )
-    .await
-    .map_err(admin_meta)?;
-    let seed = SeedCheckpoint {
-        volume_id,
-        head_version: state.head_version,
-        checkpoint_version: state.checkpoint_version,
-        encoding: BASELINE_CHECKPOINT_ENCODING,
-        checkpoint: state.checkpoint,
-        format_info: &format_bytes,
-    };
-    publish_seed_checkpoint(adapter, &keys, &seed, &ctx).await?;
-    Ok(volume_id)
+    async fn renew_if_due(
+        &self,
+        session: &mut AdminSession,
+        renewed_at: &mut Instant,
+    ) -> MetaResult<()> {
+        if renewed_at.elapsed() >= self.renew_interval {
+            self.backend.renew_session(session, &admin_ctx()).await?;
+            *renewed_at = Instant::now();
+        }
+        Ok(())
+    }
 }
 
 impl SharedMetadataAdminBackend for RedisMetadataAdminBackend {
@@ -2130,6 +2283,98 @@ mod tests {
             .collect();
         assert_eq!(shape, vec![(3_000, vec![2]), (2_000, vec![3])]);
         assert!(pages[0][0].event_type > 0);
+    }
+
+    /// The Janitor protects only objects in `snap:refcnt`, so a load must seed
+    /// every object the restored head references: the checkpoint's published
+    /// objects, folded with the tail exactly as publication folds it.
+    #[test]
+    fn restored_reachability_is_the_heads_published_objects() {
+        use crate::schema::{
+            ChunkId, PayloadRef, RegularFileChunkState, SliceId, SliceOrder, SliceRange,
+            SliceRecord,
+        };
+
+        let slice = |object_id: u64, payload_state| SliceRecord {
+            slice_id: SliceId(object_id),
+            order: SliceOrder(1),
+            range: SliceRange { start: 0, end: 4 },
+            payload: Some(PayloadRef::new_full(object_id, 4)),
+            payload_state,
+        };
+        let base = |slices: Vec<SliceRecord>| {
+            let chunk = RegularFileChunkState {
+                slices: slices
+                    .into_iter()
+                    .map(|slice| (slice.slice_id, slice))
+                    .collect(),
+                ..RegularFileChunkState::default()
+            };
+            let mut state = RegularFileBaseState::default();
+            state.chunks.insert(ChunkId(1), chunk);
+            postcard::to_stdvec(&state).unwrap()
+        };
+        // Inode 5 keeps its published object (its replacement at version 1 is
+        // inside the checkpoint), the tail removes 6, and 7 is a large file
+        // whose list spans two reachability pages.
+        let large: Vec<u64> = (1_000..1_000 + RESTORE_REACHABILITY_PAGE as u64).collect();
+        let checkpoint = ServingCheckpoint {
+            regular_file_base: vec![
+                (
+                    5,
+                    base(vec![
+                        slice(50, PayloadRefState::Published),
+                        slice(51, PayloadRefState::Uploaded),
+                    ]),
+                ),
+                (6, base(vec![slice(60, PayloadRefState::Published)])),
+                (
+                    7,
+                    base(
+                        large
+                            .iter()
+                            .map(|object| slice(*object, PayloadRefState::Published))
+                            .collect(),
+                    ),
+                ),
+            ],
+            ..ServingCheckpoint::default()
+        };
+        let checkpoint = postcard::to_stdvec(&checkpoint).unwrap();
+        let replace = crate::events::MetaEvent::PublishRegularFileBaseSlices {
+            ino: 5,
+            chunk_slices: vec![(ChunkId(1), vec![slice(52, PayloadRefState::Published)])],
+        };
+        let remove = crate::events::MetaEvent::RemoveAttr { ino: 6 };
+        let mut rows = Vec::new();
+        for (version, event) in [(1, &replace), (2, &remove)] {
+            rows.push((
+                version,
+                event.kind(),
+                crate::events::encode_event(event).unwrap(),
+            ));
+        }
+        let rows = EventRows(rows);
+        let protocol = VolumeProtocol::baseline();
+        let restore = restore_of(&protocol, &rows, 1);
+        let restore = SharedVolumeRestore {
+            state: SharedMetadataStateView {
+                checkpoint: &checkpoint,
+                ..restore.state
+            },
+            ..restore
+        };
+
+        let pages = restored_state(&restore).unwrap().reachability_pages;
+
+        let split = RESTORE_REACHABILITY_PAGE - 1;
+        assert_eq!(
+            pages,
+            vec![
+                vec![(5, vec![50]), (7, large[..split].to_vec())],
+                vec![(7, large[split..].to_vec())],
+            ]
+        );
     }
 
     #[tokio::test]

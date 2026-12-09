@@ -5071,10 +5071,11 @@ redis.register_function{
 
 -- sfs_restore_volume_begin (6 KEYS: meta, proto, proto:hist, counters, events,
 -- sess:data). ARGS: uuid, checkpoint_version, policy_epoch, write_requirement,
--- requirements_json, actor, next_client_slot, next_allocator_namespace.
+-- requirements_json, actor, last_client_slot, last_allocator_namespace.
 -- Requires a fresh volume (head 0, no policy, no events, no session). Writes the
--- dumped policy at its own epoch, raises both allocator counters to at least the
--- dumped values, and moves head, checkpoint version and prune floor to
+-- dumped policy at its own epoch, raises both allocator counters (which store
+-- the last issued value) to at least the dumped last issued values, and moves
+-- head, checkpoint version and prune floor to
 -- checkpoint_version, so the tail continues densely from there.
 -- Registered inline: the main chunk is at Lua 5.1's 200-local limit.
 redis.register_function{
@@ -5088,11 +5089,11 @@ redis.register_function{
     local write_req = need_uint(take(c), 'write_requirement')
     local requirements = take(c)
     local actor = take(c)
-    local next_slot = need_uint(take(c), 'next_client_slot')
-    local next_ns = need_uint(take(c), 'next_allocator_namespace')
+    local last_slot = need_uint(take(c), 'last_client_slot')
+    local last_ns = need_uint(take(c), 'last_allocator_namespace')
     finish(c)
     if uuid == '' or actor == '' or epoch < 1 or write_req < 1 or write_req > 32767
-        or next_ns > MAX_NAMESPACE or not valid_requirements(requirements) then
+        or last_ns > MAX_NAMESPACE or not valid_requirements(requirements) then
       bad('restore arguments')
     end
     local mv = meta_view(keys[1])
@@ -5112,8 +5113,8 @@ redis.register_function{
         or redis.call('HLEN', keys[6]) > 0 then
       throw('RESTORE_TARGET_NOT_EMPTY')
     end
-    local slot = math.max(read_counter(keys[4], 'next_client_slot'), next_slot)
-    local ns = math.max(read_counter(keys[4], 'next_allocator_namespace'), next_ns)
+    local slot = math.max(read_counter(keys[4], 'next_client_slot'), last_slot)
+    local ns = math.max(read_counter(keys[4], 'next_allocator_namespace'), last_ns)
     local now = now_ms()
     local hist = '{"write_requirement":' .. num(write_req)
       .. ',"requirements":' .. requirements
@@ -5234,6 +5235,80 @@ redis.register_function{
       end
       redis.call('HSET', keys[1], 'version', num(last), 'total_event_payload_bytes', num(total))
       return { 'ok', last }
+    end
+  end),
+}
+
+-- sfs_restore_reachability (4 KEYS: meta, snap:iref, snap:refcnt,
+-- snap:reach:open). ARGS: uuid, inode_count, then per inode: ino, n, oid x n.
+-- Seeds the current references of the restored head, which publication would
+-- have built had the volume grown from head 0: without them the Janitor would
+-- see live migrated objects as untracked and unreferenced. Runs after the tail
+-- (refcounts accumulate across pages, and an inode's list may span pages) and
+-- opens each object's reachability interval at the restored head. At most
+-- MAX_EVENTS objects per call; an object repeated for one inode is refused.
+redis.register_function{
+  function_name = 'sfs_restore_reachability',
+  callback = guarded(function(keys, args)
+    need_keys(keys, 4)
+    local c = cursor(args)
+    local uuid = take(c)
+    local inode_count = need_uint(take(c), 'inode_count')
+    local refs = {}
+    local total = 0
+    for i = 1, inode_count do
+      local ino = need_id(take(c), 'inode id')
+      local n = need_uint(take(c), 'object count')
+      if n < 1 then
+        bad('object count')
+      end
+      local oids = {}
+      for j = 1, n do
+        oids[j] = need_id(take(c), 'object id')
+      end
+      total = total + n
+      refs[i] = { ino = ino, oids = oids }
+    end
+    finish(c)
+    if uuid == '' or inode_count < 1 or total > MAX_EVENTS then
+      bad('restore reachability arguments')
+    end
+    local mv = meta_view(keys[1])
+    if vget(mv, 'uuid') ~= uuid then
+      throw('VOLUME_UUID_MISMATCH')
+    end
+    if vget(mv, 'checkpoint_publication_state') ~= 'pending' then
+      throw('RESTORE_TARGET_PUBLISHED')
+    end
+    expect_type('snap:iref', keys[2], 'hash')
+    expect_type('snap:refcnt', keys[3], 'hash')
+    expect_type('snap:reach:open', keys[4], 'hash')
+    local head = num(meta_count(mv, 'version', true))
+    local seen = {}
+    for _, r in ipairs(refs) do
+      for _, oid in ipairs(r.oids) do
+        local field = r.ino .. ':' .. oid
+        if seen[field] or redis.call('HEXISTS', keys[2], field) == 1 then
+          throw('RESTORE_TARGET_NOT_EMPTY')
+        end
+        seen[field] = true
+      end
+    end
+    return nil, function()
+      for _, r in ipairs(refs) do
+        local list = redis.call('HGET', keys[2], 'i:' .. r.ino)
+        local joined = table.concat(r.oids, ',')
+        if list then
+          joined = list .. ',' .. joined
+        end
+        redis.call('HSET', keys[2], 'i:' .. r.ino, joined)
+        for _, oid in ipairs(r.oids) do
+          redis.call('HSET', keys[2], r.ino .. ':' .. oid, '1')
+          redis.call('HINCRBY', keys[3], oid, 1)
+          redis.call('HSETNX', keys[4], oid, head)
+        end
+      end
+      return { 'ok', total }
     end
   end),
 }

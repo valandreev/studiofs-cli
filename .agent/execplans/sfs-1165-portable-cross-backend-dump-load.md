@@ -15,7 +15,8 @@ An operator can move a StudioFS volume's shared metadata from PostgreSQL to a Re
 - [x] (2026-12-09) Redis `export_volume` and `restore_volume`, plus the `sfs_restore_volume_begin` / `sfs_restore_event_page` Lua functions and the relaxed reclaim fence.
 - [x] (2026-12-09) `dump` gates: live sessions, Snapshot v2 entries (`--allow-snapshots`).
 - [x] (2026-12-09) Unit tests, ignored live tests (PG→Redis→PG, v5 fixture→Redis), docs, validation.
-- [ ] PR.
+- [x] (2026-12-09) PR #1149 opened.
+- [x] (2026-12-09) Review fixes: Redis load seeds current references (`sfs_restore_reachability`) and holds a renewed admin session; Redis export re-reads the policy and counts non-deleted catalog entries; `dump` re-checks live sessions after the export; PostgreSQL load writes the crypto key row and active key; negative counters are refused.
 
 ## Surprises & Discoveries
 
@@ -33,7 +34,9 @@ An operator can move a StudioFS volume's shared metadata from PostgreSQL to a Re
 - Decision: the CLI rebinds `FormatInfo.metadata` to the target backend (`rebind_metadata_backend`, keeping `remote`), and each backend's `restore_volume` sets the allocated volume ID (and, on Redis, its own key prefix) through the generalized `rebind_shared_volume_id`. Rationale: only the CLI knows the target URL; only the backend knows the target ID and prefix. Date: 2026-12-09.
 - Decision: the Redis checkpoint is published last, after the tail, counters, policy and trash authority. Rationale: discovery requires a published checkpoint, so an interrupted restore is never mountable and is reclaimable by the relaxed fence. Date: 2026-12-09.
 - Decision: Redis export reads the published baseline checkpoint through `read_compatible_checkpoint`, pages the tail with `read_event_page`, then re-reads the head and fails if it moved. Rationale: Redis has no multi-key read snapshot; the dump gate already requires no live sessions, and the head re-check turns a concurrent writer into a refusal instead of a torn dump. Date: 2026-12-09.
-- Decision: the Redis ACL projection (`acl`) and snapshot reachability are not rebuilt on load, as on PostgreSQL load today. ACLs live in the checkpoint and events; the Janitor protects live payload through each client's local reference set, and old-backend snapshots are blocked by the dump gate. Date: 2026-12-09.
+- Decision: the Redis ACL projection (`acl`) is not rebuilt on load, as on PostgreSQL load today; ACLs live in the checkpoint and events. Old-backend snapshots are blocked by the dump gate. Date: 2026-12-09.
+- Decision (review, supersedes the reachability half of the previous entry): a Redis load seeds `snap:iref`, `snap:refcnt` and `snap:reach:open` for the dumped head with `sfs_restore_reachability`. Rationale: the Redis Janitor protects only objects in `snap:refcnt` or the Janitor's local reference set, which may lag the head, and grants claims for untracked objects; a loaded volume has no upload records, so without the seed a live migrated object referenced after the Janitor's local version is deletable. PostgreSQL needs no change: its Janitor refuses until a caught-up client writes `snapshot_reachability_bootstrap`, which a load leaves empty. Date: 2026-12-09.
+- Decision (review): the Redis load opens its admin session right after `sfs_restore_volume_begin` (which needs an empty session table and sets the epoch the session registers at) and renews it every `lease_renew_interval`, so the reclaim fence of a concurrent rerun sees a live session. Date: 2026-12-09.
 
 ## Outcomes & Retrospective
 

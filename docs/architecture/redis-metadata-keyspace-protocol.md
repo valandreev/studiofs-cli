@@ -213,7 +213,7 @@ identity. `WAITAOF` is not issued. `studiofs init` uses the same delete to
 reclaim a registration whose init or `load` stopped before its checkpoint, after
 a 5-minute grace period by server time. With `meta`, `sfs_begin_destroy` in
 `reclaim` mode checks an unpublished checkpoint (any head: an interrupted load
-leaves the restored tail), no live session,
+leaves the restored tail), no live session (a running load holds one),
 and the stage age (`settings.updated_at_ms`) in the same call that sets
 `destroying`; a seeded volume replies `seeded` with no writes. Without `meta`,
 the reservation age (`vol:init_owner` `at:<id>`) gates `recover_volume_init`,
@@ -1174,12 +1174,14 @@ them against `RedisLayoutComponent`.
 **Export** (`metadata_admin::export_volume`) reads `meta`, the published
 baseline `4:1` checkpoint from `chk:blob:*`, the `events` tail after it (paged
 like replay), `proto` (or the backend baseline), `counters` and the layout
-records, then re-reads `meta` and fails if the head or checkpoint moved. An
-empty `cid` and a `cts` of 0 export as absent. `next_client_slot` and
-`next_allocator_namespace` are stored as the last value issued and exported
-as the next value to issue (+1), the PostgreSQL meaning. `ZCARD snap:cuts` is
-reported so the CLI can refuse a volume with Snapshot v2 entries; live
-`sess:data` sessions are refused before the export.
+records, then re-reads `meta` and `proto` and fails if the head, checkpoint
+or policy moved. An empty `cid` and a `cts` of 0 export as absent.
+`next_client_slot` and `next_allocator_namespace` are stored as the last value
+issued and exported as the next value to issue (+1), the PostgreSQL meaning.
+The `snap:cat` entries whose `lifecycle` is not `deleted` are counted, as
+PostgreSQL counts `snapshot_catalog`, so the CLI can refuse a volume with
+Snapshot v2 entries; live `sess:data` sessions are refused before and after
+the export.
 
 **Restore** (`metadata_admin::restore_volume`) checks everything offline first
 (baseline checkpoint encoding, rebindable format, decodable tail events), then:
@@ -1194,24 +1196,41 @@ reported so the CLI can refuse a volume with Snapshot v2 entries; live
 4. `sfs_restore_volume_begin` (KEYS `meta`, `proto`, `proto:hist`, `counters`,
    `events`, `sess:data`) requires a pending volume at head 0 with no policy,
    events or sessions, writes the dumped policy at its own epoch, raises both
-   allocator counters to at least the dumped values (a next-to-issue stored as
-   last-issued skips one value), and moves `version`, `checkpoint_version` and
-   `event_log_prune_floor` to the checkpoint version;
+   allocator counters to at least the dumped last issued values (the dump's
+   next value to issue minus one), and moves `version`, `checkpoint_version`
+   and `event_log_prune_floor` to the checkpoint version;
+   from here the load holds an admin session, registered at that policy epoch
+   and renewed between calls, until step 8;
 5. `sfs_restore_event_page` (KEYS `meta`, `events`, `events:idx`) appends
    whole batches that continue densely from an expected head (a CAS on
    `version`), at most 4,096 events and 4 MiB payload per call, under the
    publication wire caps; the stream ID is the batch version and the batch ID
    `restore:<version>`;
 6. seeds `trash:auth` and settings with `seed_retained_authority`;
-7. publishes the checkpoint at the dumped head under a session and lease.
+7. `sfs_restore_reachability` (KEYS `meta`, `snap:iref`, `snap:refcnt`,
+   `snap:reach:open`) seeds the current references of the dumped head: the
+   checkpoint's published objects per inode, folded with the tail by the
+   publication rule (`fold_inode_objects`), at most 4,096 objects per call (a
+   large file's list continues in the next call). Each object gets a refcount
+   and an open interval at the restored head, as if publication had built
+   them from head 0. Without them the Janitor would grant deletion claims for
+   live migrated objects, which have no `gc:uploads` record and no
+   `snap:refcnt` entry, whenever its local reference set lacked them;
+8. publishes the checkpoint at the dumped head under that session and a
+   checkpoint lease, then closes the session.
 
-Both functions refuse unless the checkpoint is still `pending`, so a published
-volume is never modified. A load that fails before step 7 leaves a volume no
-client can discover; the reclaim fence of `sfs_begin_destroy` no longer
-requires head 0 for this reason (only an unpublished checkpoint, no live
-session and the five-minute stage age), so a rerun reclaims it.
+The restore functions refuse unless the checkpoint is still `pending`, so a
+published volume is never modified. A pending volume is never mountable: it
+has no `chk:index` baseline, so `sfs_pin_checkpoint` gives a client nothing to
+bootstrap from, and without a bootstrap no client registers the session that
+publication requires. A load that fails before step 8 leaves such a volume;
+the reclaim fence of `sfs_begin_destroy` no longer requires head 0 for this
+reason (only an unpublished checkpoint, no live session and the five-minute
+stage age), so a rerun reclaims it once the failed load's session expired. A
+load that is still running keeps its session live, so a concurrent rerun
+cannot fence it.
 
-Not carried, as with PostgreSQL: Snapshot v2 state, reachability accounting,
+Not carried, as with PostgreSQL: Snapshot v2 state, reachability history,
 the upload/deletion ledger, `client:ack` and watermarks. The CLI refuses a
 volume with Snapshot v2 entries unless `--allow-snapshots` is given.
 

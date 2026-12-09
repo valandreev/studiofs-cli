@@ -131,6 +131,8 @@ pub const FN_SEED_TRASH_AUTHORITY: &str = "sfs_seed_trash_authority";
 pub const FN_RESTORE_VOLUME_BEGIN: &str = "sfs_restore_volume_begin";
 /// Appends one page of a loaded volume's event tail (SFS-1165, 3 keys).
 pub const FN_RESTORE_EVENT_PAGE: &str = "sfs_restore_event_page";
+/// Seeds a loaded volume's current object references (SFS-1165, 4 keys).
+pub const FN_RESTORE_REACHABILITY: &str = "sfs_restore_reachability";
 
 /// Read-only Janitor eligibility flags per object (SFS-1047 WU4).
 pub const FN_JANITOR_PROTECTION: &str = "sfs_janitor_protection";
@@ -174,6 +176,7 @@ const OP_COMMIT_LAYOUT: &str = "commit_layout";
 const OP_SEED_TRASH: &str = "seed_retained_authority";
 const OP_RESTORE_BEGIN: &str = "restore_volume_begin";
 const OP_RESTORE_EVENTS: &str = "restore_event_page";
+const OP_RESTORE_REACHABILITY: &str = "restore_reachability";
 
 /// Returns the SHA-256 checksum (16 hex characters) of the embedded source.
 ///
@@ -1034,10 +1037,12 @@ pub struct LuaRestoreBegin {
     pub requirements_json: String,
     /// Audit actor recorded in `proto` and `proto:hist`.
     pub actor: String,
-    /// Lowest `counters.next_client_slot` (the last issued slot) to keep.
-    pub next_client_slot: u64,
-    /// Lowest `counters.next_allocator_namespace` (the last issued namespace) to keep.
-    pub next_allocator_namespace: u64,
+    /// Last issued client slot; `counters.next_client_slot`, which stores the
+    /// last issued value, is raised to at least this.
+    pub last_client_slot: u64,
+    /// Last issued allocator namespace; `counters.next_allocator_namespace`,
+    /// which stores the last issued value, is raised to at least this.
+    pub last_allocator_namespace: u64,
 }
 
 /// Builds `FCALL sfs_restore_volume_begin` (6 keys).
@@ -1050,8 +1055,8 @@ pub fn restore_volume_begin_cmd(keys: [&str; 6], request: &LuaRestoreBegin) -> C
         .number(request.write_requirement)
         .text(&request.requirements_json)
         .text(&request.actor)
-        .number(request.next_client_slot)
-        .number(request.next_allocator_namespace);
+        .number(request.last_client_slot)
+        .number(request.last_allocator_namespace);
     fcall(FN_RESTORE_VOLUME_BEGIN, &keys, args)
 }
 
@@ -1100,6 +1105,25 @@ pub fn restore_event_page_cmd(
             .number(event.client_timestamp_ms);
     }
     fcall(FN_RESTORE_EVENT_PAGE, &keys, args)
+}
+
+/// Builds `FCALL sfs_restore_reachability` (4 keys): the object IDs each inode
+/// references at the restored head, as `(inode, objects)` pairs.
+#[must_use]
+pub fn restore_reachability_cmd(
+    keys: [&str; 4],
+    volume_uuid: &str,
+    references: &[(u64, Vec<u64>)],
+) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(volume_uuid).number(references.len());
+    for (inode, objects) in references {
+        args.number(*inode).number(objects.len());
+        for object in objects {
+            args.number(*object);
+        }
+    }
+    fcall(FN_RESTORE_REACHABILITY, &keys, args)
 }
 
 /// Builds `FCALL sfs_reserve_volume_identity` (4 `{global}` keys), recording
@@ -2173,6 +2197,15 @@ pub fn decode_restore_event_page_reply(value: Value) -> Result<u64, SharedMetada
     decode_count_reply(value, OP_RESTORE_EVENTS)
 }
 
+/// Decodes `sfs_restore_reachability`: the number of references written.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_restore_reachability_reply(value: Value) -> Result<u64, SharedMetadataError> {
+    decode_count_reply(value, OP_RESTORE_REACHABILITY)
+}
+
 /// Decodes `sfs_seed_trash_authority`: the number of records newly written.
 ///
 /// # Errors
@@ -2298,6 +2331,9 @@ mod tests {
             FN_MAINTENANCE_ACTIVITY,
             FN_EXECUTE_FEATURE_CUTOVER,
             FN_SEED_TRASH_AUTHORITY,
+            FN_RESTORE_VOLUME_BEGIN,
+            FN_RESTORE_EVENT_PAGE,
+            FN_RESTORE_REACHABILITY,
         ] {
             assert!(
                 STUDIOFS_META_V1_SOURCE.contains(&format!("function_name = '{name}'")),

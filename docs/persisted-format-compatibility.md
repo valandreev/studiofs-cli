@@ -802,9 +802,14 @@ before it writes anything:
   committed schema migration can remain after a failed load.
 - Redis: load refuses a target that already has a volume with the dumped name
   or UUID. It creates a new volume, installs the policy, allocator counters,
-  head and tail, seeds trash authority, and publishes the checkpoint last. A
-  failed load leaves an unpublished volume that no client can discover; a rerun
-  reclaims it once it is five minutes old.
+  head and tail, seeds trash authority and the current object references the
+  Janitor protects, and publishes the checkpoint last. It holds a renewed admin
+  session throughout. A failed load leaves an unpublished volume that no client
+  can discover; a rerun reclaims it once it is five minutes old and its session
+  has expired.
+- PostgreSQL: the restored volume has no `snapshot_reachability_bootstrap` row,
+  so its Janitor refuses to run until a client that caught up to the head has
+  seeded the current references, as for any volume.
 - Object data stays in place.
 
 Snapshot mounts check their artifact format and schema independently of the

@@ -354,6 +354,26 @@ fn load_remote_dump(
     })
 }
 
+/// Refuses a dump while any client session of `volume_id` is live.
+async fn refuse_live_sessions(
+    admin: &mut dyn SharedMetadataAdminBackend,
+    volume_id: i64,
+) -> DumpLoadResult<()> {
+    let live = admin
+        .read_client_sessions(volume_id)
+        .await?
+        .iter()
+        .filter(|session| session.active)
+        .count();
+    if live > 0 {
+        return Err(DumpLoadError::LiveClientSessions {
+            volume: volume_id,
+            count: live,
+        });
+    }
+    Ok(())
+}
+
 /// Reads one volume through `admin` into a dump, after the safety gates.
 async fn export_dump(
     mut admin: Box<dyn SharedMetadataAdminBackend>,
@@ -363,19 +383,11 @@ async fn export_dump(
     allow_snapshots: bool,
 ) -> DumpLoadResult<MetadataDump> {
     let export = async {
-        let live = admin
-            .read_client_sessions(volume_id)
-            .await?
-            .iter()
-            .filter(|session| session.active)
-            .count();
-        if live > 0 {
-            return Err(DumpLoadError::LiveClientSessions {
-                volume: volume_id,
-                count: live,
-            });
-        }
+        refuse_live_sessions(admin.as_mut(), volume_id).await?;
         let export = admin.export_volume(volume_id).await?;
+        // A client that mounted during the export could already have taken a
+        // slot or namespace the exported counters do not cover.
+        refuse_live_sessions(admin.as_mut(), volume_id).await?;
         if export.snapshot_entries > 0 && !allow_snapshots {
             return Err(DumpLoadError::SnapshotsPresent {
                 volume: volume_id,
@@ -1507,6 +1519,26 @@ mod tests {
         for (restored, captured) in restored.event_log.iter().zip(&captured.event_log) {
             assert_eq!(restored.event_payload, captured.event_payload);
         }
+        assert_pg_crypto_key(&rt, target.dsn(), 2, format_info.encryption.active_key_id);
+    }
+
+    /// The load writes the crypto key row and active key that `init` writes.
+    fn assert_pg_crypto_key(rt: &tokio::runtime::Runtime, dsn: &str, vol: i64, key_id: u32) {
+        let (active, rows) = rt.block_on(async {
+            let (client, connection) = connect_studiofs_postgres(dsn).await.unwrap();
+            let task = tokio::spawn(connection);
+            let row = client
+                .query_one(
+                    "SELECT v.active_crypto_key_id,                      (SELECT count(*) FROM volume_crypto_keys k                       WHERE k.vol = v.vol AND k.key_id = v.active_crypto_key_id)                      FROM volumes v WHERE v.vol = $1",
+                    &[&vol],
+                )
+                .await
+                .unwrap();
+            drop(client);
+            task.await.unwrap().unwrap();
+            (row.get::<_, Option<i32>>(0), row.get::<_, i64>(1))
+        });
+        assert_eq!((active, rows), (Some(i32::try_from(key_id).unwrap()), 1));
     }
 
     #[test]
@@ -2381,6 +2413,19 @@ mod tests {
     }
 
     /// Deletes every key under `<prefix>:`, so no test key outlives the run.
+    async fn redis_hash_keys(url: &str, key: &str) -> std::collections::BTreeSet<String> {
+        let client = redis::Client::open(url).expect("test Redis URL");
+        let mut conn = client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("connect to the test Redis server");
+        redis::cmd("HKEYS")
+            .arg(key)
+            .query_async(&mut conn)
+            .await
+            .expect("read test hash keys")
+    }
+
     async fn delete_redis_prefix(url: &str, prefix: &str) {
         let client = redis::Client::open(url).expect("test Redis URL");
         let mut conn = client
@@ -2518,8 +2563,20 @@ mod tests {
 
         let prefix = format!("sfs:test:{}", uuid::Uuid::new_v4().simple());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (_, from_redis) = redis_round_trip(&rt, &url, &prefix, &from_file);
+            let (redis_vol, from_redis) = redis_round_trip(&rt, &url, &prefix, &from_file);
             assert_eq!(portable_content(&from_redis), portable_content(&from_pg));
+            // The Janitor protects only objects in `snap:refcnt`; every object
+            // the loaded head references must be there, with an open interval.
+            let keys = studiofs_meta::redis_engine::keyspace::VolumeKeys::new(
+                &studiofs_meta::redis_engine::keyspace::RedisKeyPrefix::new(prefix.clone())
+                    .unwrap(),
+                redis_vol,
+            )
+            .unwrap();
+            let refcnt = rt.block_on(redis_hash_keys(&url, &keys.snap_refcnt));
+            let open = rt.block_on(redis_hash_keys(&url, &keys.snap_reach_open));
+            assert!(!refcnt.is_empty(), "the loaded objects must be referenced");
+            assert_eq!(refcnt, open);
             // The volume now exists in the target; a second load must not touch it.
             let mut again = from_file.clone();
             rebind_dump_target(&mut again, &url).unwrap();
@@ -2541,6 +2598,7 @@ mod tests {
             let format = decode_format_info(&restored.metadata_state_format_info).unwrap();
             assert_eq!(format.metadata.postgres.unwrap().volume_id, pg_vol);
             assert!(format.metadata.redis.is_none());
+            assert_pg_crypto_key(&rt, target.dsn(), pg_vol, format.encryption.active_key_id);
         }));
         rt.block_on(delete_redis_prefix(&url, &prefix));
         if let Err(panic) = outcome {

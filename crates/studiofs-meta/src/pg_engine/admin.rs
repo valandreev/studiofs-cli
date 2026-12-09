@@ -24,7 +24,9 @@ use crate::shared_metadata::admin::{
     SharedVolumeHead, SharedVolumeRecord, SharedVolumeRestore, VolumeDestroyStart,
     rebind_shared_volume_id,
 };
-use crate::shared_metadata::lifecycle::crypto::VolumeIdentityProvisioning;
+use crate::shared_metadata::lifecycle::crypto::{
+    VolumeIdentityProvisioning, validate_volume_crypto_provisioning,
+};
 use crate::trash::{CompressionPolicy, VolumeSettings};
 use crate::volume_protocol::{
     CutoverDryRunReport, CutoverLocalState, CutoverRequest, CutoverSharedState, VolumeProtocol,
@@ -752,7 +754,8 @@ async fn export_volume(
         schema_revisions,
         counters,
         events,
-        snapshot_entries: u64::try_from(snapshot_entries).unwrap_or(0),
+        snapshot_entries: u64::try_from(snapshot_entries)
+            .map_err(|_| MetaError::Storage("snapshot_catalog count is negative".to_owned()))?,
     })
 }
 
@@ -778,23 +781,44 @@ async fn restore_volume(
         .await
         .map_err(|source| operation_failure("acquire load advisory lock", &source))?;
 
+    // The crypto key row and the volume's active key, as `init` writes them.
+    let format = crate::decode_format_info(restore.state.format_info)?;
+    let identity = validate_volume_crypto_provisioning(format.block_size, &format.encryption)
+        .map_err(|error| MetaError::Storage(error.to_string()))?;
+    let active_key = &identity.active_key;
+    let active_key_id = i32::try_from(active_key.key_id)
+        .map_err(|_| MetaError::Storage("active encryption key id is out of range".to_owned()))?;
+    let encryption_format_version = i16::try_from(identity.encryption_format_version)
+        .map_err(|_| MetaError::Storage("encryption format version is out of range".to_owned()))?;
     let row = tx
         .query_one(
-            r#"
-            INSERT INTO volumes (name, uuid, block_size)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (uuid) DO UPDATE
-            SET name = EXCLUDED.name,
-                block_size = EXCLUDED.block_size
-            RETURNING vol
-            "#,
-            &[&restore.name, &restore.uuid, &restore.block_size],
+            init_pg_volume_upsert_sql(),
+            &[
+                &restore.name,
+                &restore.uuid,
+                &restore.block_size,
+                &identity.encryption_enabled,
+                &encryption_format_version,
+                &active_key_id,
+            ],
         )
         .await
         .map_err(|source| operation_failure("upsert volume", &source))?;
     let target_vol: i64 = row
         .try_get(0)
         .map_err(|source| operation_failure("decode upserted volume row", &source))?;
+    tx.execute(
+        init_pg_crypto_key_insert_sql(),
+        &[
+            &target_vol,
+            &active_key_id,
+            &active_key.algorithm,
+            &active_key.key_material,
+            &active_key.state,
+        ],
+    )
+    .await
+    .map_err(|source| operation_failure("insert volume crypto key", &source))?;
     // Fence new FK-backed accounting rows until the replacement commits.
     tx.query_one(
         "SELECT vol FROM volumes WHERE vol = $1 FOR UPDATE",

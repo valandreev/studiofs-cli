@@ -499,6 +499,17 @@ impl VolumeKeys {
         ]
     }
 
+    /// `KEYS` for `sfs_restore_reachability` (SFS-1165).
+    #[must_use]
+    pub fn restore_reachability_keys(&self) -> [&str; 4] {
+        [
+            self.meta.as_str(),
+            self.snap_iref.as_str(),
+            self.snap_refcnt.as_str(),
+            self.snap_reach_open.as_str(),
+        ]
+    }
+
     /// `KEYS` for `sfs_seed_trash_authority` (SFS-1047 WU2).
     #[must_use]
     pub fn seed_trash_authority_keys(&self) -> [&str; 2] {
