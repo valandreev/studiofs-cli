@@ -39,6 +39,9 @@ After this change, a user running `retained_restore_pg_winner_base_apply_preserv
 - Observation: In `retained_losing_restore_pristine_promoted_reapplies_winner_after_replay_before_flush` (`direct_file=true`), single-file `restore_retained_entry` emits hidden stage creation -> visible `AddEntry(ROOT_INO, b"outside", file.ino)` -> hidden `RemoveAttr(stage)`, so draining the surviving journal to `pending_ops == 0` takes up to two flush cycles (matching the bounded flush loop in `vfs_test.rs:5674`).
   Evidence: Running Test 1 after Step 2 and Step 2b; with a bounded drain loop (`for _ in 0..4`), all 4 (`direct_file` x `sync_first`) variants passed (`1 passed; 0 failed`).
 
+- Observation: Cross-peer convergence of a sparse file is limited by a replay rule outside this change. `RemoteApplyCoordinator::batch_publish_payload_covers_range` ignores tombstones, so any publication with a hole inside its committed extent is classified as partial, and a peer merges it while keeping its own data in those ranges. In the sparse variant B reads correctly, but after B publishes, A still reads `[92001, 92002, 95001, 94001]`. The test therefore compares cross-peer bytes only for dense files.
+  Evidence: the sparse variant of `retained_losing_restore_later_generation_write_survives_replay_before_flush` with a cross-peer byte assertion, and the coverage code in `crates/studiofs-meta/src/shared_metadata/replication/remote_apply.rs`.
+
 ## Decision Log
 
 - Decision: Fix losing-restore reconciliation inside `RedbMetaEngine::reconcile_losing_retained_restore` and `classify_losing_retained_terminal_records_via_ports`, rather than silently retiring losing restores inside `apply_decoded_batches_in_txn`.
@@ -58,9 +61,6 @@ After this change, a user running `retained_restore_pg_winner_base_apply_preserv
 - Decision: Rebase a later-generation write (`content_epoch > restore_epoch`) instead of skipping it, layering its pending overlay above B's latest unpublished local publication.
   Rationale: A write after a local publication holds only the ranges it rewrote in overlay; the rest of the accepted file lives in B's published graph, which foreign replay may already have replaced in REGULAR_FILE_BASE_TABLE. Overlay mutation appends slices in list order with rising slice order, so passing the published slices first and the overlay slices last reproduces what B's reads saw before reconciliation.
   Date/Author: 2026-12-10 / Review CRITICAL on PR #1153
-
-- Observation: Cross-peer convergence of a sparse file is limited by a replay rule outside this change. `RemoteApplyCoordinator::batch_publish_payload_covers_range` ignores tombstones, so any publication with a hole inside its committed extent is classified as partial, and a peer merges it while keeping its own data in those ranges. In the sparse variant B reads correctly, but after B publishes, A still reads `[92001, 92002, 95001, 94001]`. The test therefore compares cross-peer bytes only for dense files.
-  Evidence: the sparse variant of `retained_losing_restore_later_generation_write_survives_replay_before_flush` with a cross-peer byte assertion, and the coverage code in `crates/studiofs-meta/src/shared_metadata/replication/remote_apply.rs`.
 
 ## Outcomes & Retrospective
 
