@@ -197,8 +197,9 @@ fn exercise(
         clean_existing_local_metadata: true,
     })?;
     let a = writer.client_at(0)?.clone();
-    let format = studiofs_meta::open_meta_engine(&a.local_metadata_db)
-        .and_then(|meta| meta.get_format_info())
+    // The local copy holds the volume identity and storage settings; no remote
+    // connection is needed.
+    let format = studiofs_meta::RedbMetaEngine::read_format_info_readonly(&a.local_metadata_db)
         .map_err(io::Error::other)?;
     policy(writer, &a.volume_name, "zstd:3")?;
     writer.mount("client-a")?;
