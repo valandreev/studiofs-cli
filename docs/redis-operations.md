@@ -82,29 +82,47 @@ certificate whose `subjectAltName` matches the host name or address in the
 URL. Client certificates are not used: set `tls-auth-clients no` and rely on
 the ACL password.
 
+The official image runs `valkey-server` as UID 999 (`valkey`). Make the server
+key and the ACL file readable by that user only (`chown 999:999`,
+`chmod 600`); the certificates can stay world-readable. With root ownership and
+mode 600, Valkey refuses to start (`Error loading ACLs ... Permission denied`).
+
 ### ACL user
 
 Disable the `default` user and give StudioFS clients a dedicated user. This
-grant was tested with `init`, `compatibility`, mount, publication, Pub/Sub,
-snapshots, a Janitor dry run, `dump` and `load` on Valkey 9.2.1 (2026-12-09,
-SFS-1053):
+grant was tested with `init`, `compatibility`, two mounts, publication,
+Pub/Sub, snapshots, `trash-days`, a Janitor dry run, `dump`, full `destroy`
+and `load` on Valkey 9.2.1 (2026-12-09, SFS-1053):
 
 ```text
 user default off
 user admin on >ADMIN-PASSWORD ~* &* +@all
-user studiofs on >CLIENT-PASSWORD resetkeys ~sfs:v1:* ~studiofs:durability-anchor resetchannels &sfs:v1:* -@all +@read +@write +@scripting +@pubsub +@connection +@fast +info +config|get +waitaof +time -function|flush -function|delete -function|restore
+user studiofs on >CLIENT-PASSWORD resetkeys ~sfs:v1:* ~studiofs:durability-anchor resetchannels &sfs:v1:* -@all +@read +@write +@scripting +@pubsub +@connection +@fast -@dangerous +info +config|get +waitaof +time -function|flush -function|delete -function|restore -script|flush
 ```
 
 - `~sfs:v1:*` covers every volume key and the global registry;
   `~studiofs:durability-anchor` is the key the connection writes before each
   `WAITAOF` durability proof; `&sfs:v1:*` covers the change-notification
   channels.
-- `+info` is required. Without it admission cannot identify the server and
+- Key patterns do not limit commands that act on a whole database. `@write`
+  includes `FLUSHALL`, `FLUSHDB` and `SWAPDB`, and the other granted
+  categories include `KEYS`, `MIGRATE`, `RESTORE`, `SORT` and `CLIENT KILL`.
+  `-@dangerous` removes all of them, following the
+  [Valkey ACL documentation](https://valkey.io/topics/acl/). `-script|flush` and the `-function|...` rules remove the
+  remaining cache and library wipes.
+- `+info` and `+config|get` come after `-@dangerous`, which also removes them.
+  `+info` is required: without it admission cannot identify the server and
   refuses (`grant INFO to the ACL user`). `+config|get` lets admission read
-  `appendfsync` and `maxmemory-policy` directly.
+  `appendfsync` and `maxmemory-policy` directly. `CONFIG SET` stays denied.
 - `+@scripting` lets the first client install the `studiofs_meta_v1` function
-  library with `FUNCTION LOAD`. The grant removes `FUNCTION FLUSH`, `DELETE`
-  and `RESTORE`.
+  library with `FUNCTION LOAD`.
+- The client must still write and delete `sfs:v1:*` keys. The password is
+  therefore write access to every StudioFS volume on the server; keep it as
+  secret as the S3 keys.
+- Check the grant without running anything: as the admin user,
+  `ACL DRYRUN studiofs FLUSHALL` (and `FLUSHDB`, `SWAPDB 0 1`, `KEYS *`) must
+  answer `User studiofs has no permissions to run ...`. On 2026-12-09 these
+  were denied, and the functional run above passed under this grant.
 - The function library is global to the server, so every user that may load
   functions can replace it. Key patterns separate keys, not the library: give
   parties that must not affect each other separate servers.

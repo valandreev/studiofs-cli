@@ -64,10 +64,13 @@ printf "subjectAltName=DNS:valkey.example.internal,IP:100.64.0.10\nextendedKeyUs
 openssl x509 -req -in valkey.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
   -days 825 -extfile ext.cnf -out valkey.crt
 
-chmod 644 valkey.key ca.crt valkey.crt
+chmod 600 ca.key
+chmod 644 ca.crt valkey.crt
+sudo chown 999:999 valkey.key
+sudo chmod 600 valkey.key
 ```
 
-Replace `valkey.example.internal` and `100.64.0.10` with your server's private name and address. Keep `ca.key` off the network. Every StudioFS computer will need a copy of `ca.crt`, and nothing else from this directory.
+Replace `valkey.example.internal` and `100.64.0.10` with your server's private name and address. The server key `valkey.key` is a secret: UID 999 is the `valkey` user inside the official image, so after these commands only Valkey and root can read it. Keep `ca.key` off the network. Every StudioFS computer will need a copy of `ca.crt`, and nothing else from this directory.
 
 ## Step 2. Write the Valkey configuration
 
@@ -107,12 +110,25 @@ Create `~/studiofs-valkey/users.acl` with two users: `admin` for you, and `studi
 ```text
 user default off
 user admin on >ADMIN-PASSWORD ~* &* +@all
-user studiofs on >CLIENT-PASSWORD resetkeys ~sfs:v1:* ~studiofs:durability-anchor resetchannels &sfs:v1:* -@all +@read +@write +@scripting +@pubsub +@connection +@fast +info +config|get +waitaof +time -function|flush -function|delete -function|restore
+user studiofs on >CLIENT-PASSWORD resetkeys ~sfs:v1:* ~studiofs:durability-anchor resetchannels &sfs:v1:* -@all +@read +@write +@scripting +@pubsub +@connection +@fast -@dangerous +info +config|get +waitaof +time -function|flush -function|delete -function|restore -script|flush
 ```
 
-Replace both passwords with long random strings, for example from `openssl rand -hex 24`. The `studiofs` user can touch only StudioFS keys, cannot flush the server, and can read the settings StudioFS must check (`INFO` and `CONFIG GET`). Without `INFO`, StudioFS refuses to connect, because it cannot verify the server.
+Replace both passwords with long random strings, for example from `openssl rand -hex 24`. The `studiofs` user:
 
-Protect the file: `chmod 600 ~/studiofs-valkey/users.acl`.
+- can touch only StudioFS keys and notification channels;
+- cannot run server-wide or administrative commands: `-@dangerous` removes `FLUSHALL`, `FLUSHDB`, `SWAPDB`, `KEYS`, `MIGRATE`, `RESTORE`, `CLIENT KILL`, `CONFIG SET` and the rest of that category, and the last rules remove `FUNCTION FLUSH`, `DELETE`, `RESTORE` and `SCRIPT FLUSH`;
+- can read the settings StudioFS must check (`INFO` and `CONFIG GET`), which are added back after `-@dangerous`. Without `INFO`, StudioFS refuses to connect, because it cannot verify the server.
+
+The `studiofs` user still has to change and delete StudioFS keys for normal work. Anyone with its password can damage every volume on this server, so keep the password as secret as the S3 keys.
+
+Valkey reads this file as UID 999, and it holds passwords. Protect it:
+
+```bash
+sudo chown 999:999 ~/studiofs-valkey/users.acl
+sudo chmod 600 ~/studiofs-valkey/users.acl
+```
+
+Edit it later with `sudo`.
 
 ## Step 4. Start Valkey
 
@@ -150,6 +166,15 @@ docker compose logs valkey | tail -3
 ```
 
 The last line should end with `Ready to accept connections tls`.
+
+Check that the `studiofs` user cannot wipe the server. `ACL DRYRUN` only checks the permission; it does not run the command. Type the admin password when asked:
+
+```bash
+docker exec -it studiofs-valkey valkey-cli --tls -p 6380 --cacert /tls/ca.crt \
+  --user admin --askpass ACL DRYRUN studiofs FLUSHALL
+```
+
+The answer must be `User studiofs has no permissions to run the 'flushall' command`. Repeat with `FLUSHDB`.
 
 ## Step 5. Close the firewall
 
