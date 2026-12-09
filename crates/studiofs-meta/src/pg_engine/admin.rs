@@ -819,6 +819,33 @@ async fn restore_volume(
     )
     .await
     .map_err(|source| operation_failure("insert volume crypto key", &source))?;
+    // The insert keeps an existing row, so the volume must not end up pointing
+    // at a same-ID key that differs from the dump's (for example a retired one).
+    let stored = tx
+        .query_one(
+            "SELECT algorithm, key_material, state FROM volume_crypto_keys
+             WHERE vol = $1 AND key_id = $2",
+            &[&target_vol, &active_key_id],
+        )
+        .await
+        .map_err(|source| operation_failure("read volume crypto key", &source))?;
+    let stored_algorithm: &str = stored
+        .try_get(0)
+        .map_err(|source| operation_failure("decode volume crypto key", &source))?;
+    let stored_material: &[u8] = stored
+        .try_get(1)
+        .map_err(|source| operation_failure("decode volume crypto key", &source))?;
+    let stored_state: &str = stored
+        .try_get(2)
+        .map_err(|source| operation_failure("decode volume crypto key", &source))?;
+    if stored_algorithm != active_key.algorithm
+        || stored_material != active_key.key_material
+        || stored_state != active_key.state
+    {
+        return Err(SharedAdminError::RestoreCryptoKeyConflict {
+            key_id: active_key.key_id,
+        });
+    }
     // Fence new FK-backed accounting rows until the replacement commits.
     tx.query_one(
         "SELECT vol FROM volumes WHERE vol = $1 FOR UPDATE",

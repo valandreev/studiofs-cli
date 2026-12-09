@@ -2343,6 +2343,28 @@ mod tests {
     }
 
     #[test]
+    fn restore_reachability_validates_refcounts_before_writing() {
+        let start = STUDIOFS_META_V1_SOURCE
+            .find(&format!("function_name = '{FN_RESTORE_REACHABILITY}'"))
+            .expect("restore reachability is registered");
+        let body = &STUDIOFS_META_V1_SOURCE[start..];
+        // The registration table closes with `}` at column 0.
+        let body = &body[..body.find("\n}").expect("registration closes")];
+        // A failing HINCRBY would leave the earlier commit writes in place.
+        assert!(
+            !body.contains("'HINCRBY'"),
+            "refcounts must be set, not incremented"
+        );
+        let (validate, commit) = body
+            .split_once("return nil, function()")
+            .expect("validate-then-commit closure");
+        assert!(validate.contains("'refcount is malformed'"));
+        assert!(validate.contains("'refcount overflow'"));
+        assert!(!validate.contains("'HSET'"), "validation writes nothing");
+        assert!(commit.contains("num(counts[oid])"));
+    }
+
+    #[test]
     fn source_stays_lua_51_and_mirrors_wire_limits() {
         for forbidden in [
             "goto ",

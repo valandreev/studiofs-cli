@@ -1208,7 +1208,8 @@ the export.
    `version`), at most 4,096 events and 4 MiB payload per call, under the
    publication wire caps; the stream ID is the batch version and the batch ID
    `restore:<version>`;
-6. seeds `trash:auth` and settings with `seed_retained_authority`;
+6. seeds `trash:auth` and settings through `sfs_seed_trash_authority`, at most
+   4,096 records per call, renewing the session between calls;
 7. `sfs_restore_reachability` (KEYS `meta`, `snap:iref`, `snap:refcnt`,
    `snap:reach:open`) seeds the current references of the dumped head: the
    checkpoint's published objects per inode, folded with the tail by the

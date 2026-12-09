@@ -96,6 +96,15 @@ pub enum SharedAdminError {
     /// The stored policy of an existing target differs from the dump's.
     #[error("restore policy conflicts with the destination volume; use an empty metadata database")]
     RestorePolicyConflict,
+    /// The target already holds the dump's active key ID with a different
+    /// algorithm, key material or state.
+    #[error(
+        "restore target already holds encryption key {key_id} with different contents; use an empty metadata database"
+    )]
+    RestoreCryptoKeyConflict {
+        /// The dump's active key ID.
+        key_id: u32,
+    },
     /// The dumped format carries no shared metadata binding to rebind.
     #[error("dump format has no shared metadata binding")]
     UnboundFormat,

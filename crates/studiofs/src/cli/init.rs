@@ -522,6 +522,10 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
                 ..Default::default()
             },
         )?;
+        // Opening registered a client session; release it so a `dump` right
+        // after `init` is not refused while that lease would still be live.
+        // A failed release only leaves the lease to expire.
+        let _ = primed_engine.prepare_for_close();
         drop(primed_engine);
     }
 

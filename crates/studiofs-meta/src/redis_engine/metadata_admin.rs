@@ -72,7 +72,7 @@ use super::lua_library::{
 };
 use super::publish::fold_inode_objects;
 use super::replay::{read_event_page, read_head_state};
-use super::retained::seed_retained_authority;
+use super::retained::{retained_authority_upserts, seed_chunks, send_seed_chunk};
 use super::settings::{
     HashFields, bytes_of, execute_durable, execute_fcall, integrity, query, read_hash,
 };
@@ -1212,8 +1212,8 @@ fn live_catalog_entries(catalog: HashFields) -> SharedMetadataResult<u64> {
 ///
 /// Redis has no multi-key read snapshot, so the export pins and downloads the
 /// published baseline checkpoint, pages the tail up to the head that pin saw,
-/// and finally re-reads the head: a writer that moved it, a newer checkpoint,
-/// or a policy change fails the export instead of producing a torn dump. The
+/// and finally re-reads the head and allocator counters: a writer that moved
+/// either, a newer checkpoint, or a policy change fails the export instead of producing a torn dump. The
 /// snapshot catalog is counted after that re-read, because a snapshot capture
 /// does not move the head.
 /// `dump` refuses live client sessions before and after it calls this.
@@ -1310,16 +1310,29 @@ async fn export_volume(
     let after = read_head_state(transport, &keys, &ctx)
         .await
         .map_err(admin_meta)?;
+    // `sfs_reserve_counter` moves the allocator counters without moving the
+    // head, so they are compared on their own.
+    let counters_after: HashFields = read_hash(transport, &keys.counters, OP_EXPORT, &ctx)
+        .await
+        .map_err(admin_meta)?;
     if after.head_version != target
         || after.checkpoint_version != descriptor.checkpoint_version
         || after.policy != head.policy
+        || ALLOCATOR_COUNTERS
+            .iter()
+            .any(|name| stored.get(name.as_bytes()) != counters_after.get(name.as_bytes()))
     {
         return Err(SharedAdminError::Meta(MetaError::Storage(format!(
             "volume {volume_id} changed while it was dumped; stop every client and retry"
         ))));
     }
     // Read last: a snapshot capture adds catalog entries without moving the
-    // head, so one taken during the export must still be counted.
+    // head, so one taken during the export must still be counted. Capture
+    // needs no client session (`studiofs snapshot create` runs without a
+    // mount), so the session gate cannot fence it. One taken after this read
+    // cuts at or after the exported head and pins only objects that head
+    // references, exactly like a capture right after the dump returns: no
+    // dump-time check could see either, and the dump stays a consistent copy.
     let snapshot_entries = live_catalog_entries(
         read_hash(transport, &keys.snap_cat, OP_EXPORT, &ctx)
             .await
@@ -1732,22 +1745,20 @@ impl RestoreWrites<'_> {
             ))));
         }
 
-        self.renew_if_due(session, &mut renewed_at).await?;
         let events = self
             .restore
             .rows
             .events()
             .map(|event| (event.batch_version, event.event_type, event.event_payload));
-        seed_retained_authority(
-            transport,
-            self.keys,
-            state.checkpoint,
-            state.checkpoint_version,
-            events,
-            &admin_ctx(),
-        )
-        .await
-        .map_err(admin_meta)?;
+        let upserts =
+            retained_authority_upserts(state.checkpoint, state.checkpoint_version, events)
+                .map_err(admin_meta)?;
+        for chunk in seed_chunks(&upserts) {
+            self.renew_if_due(session, &mut renewed_at).await?;
+            send_seed_chunk(transport, self.keys, chunk, &admin_ctx())
+                .await
+                .map_err(admin_meta)?;
+        }
         for page in reachability_pages {
             self.renew_if_due(session, &mut renewed_at).await?;
             let cmd = restore_reachability_cmd(self.keys.restore_reachability_keys(), uuid, page);

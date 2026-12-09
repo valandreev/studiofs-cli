@@ -349,7 +349,9 @@ async fn seed_remote_file(home: &Path, disk_name: &str, payload: &[u8]) -> u64 {
 
     meta.flush_metadata().expect("flush metadata");
     // The next step shells out to `studiofs dump`, which re-opens this same
-    // redb file. Ensure the local probe handle is dropped before that.
+    // redb file and refuses a live client session: release ours and drop
+    // the local probe handle first.
+    meta.prepare_for_close().expect("release client session");
     drop(meta);
     object_id
 }
@@ -754,6 +756,8 @@ impl LoadGuardFixture {
         )
         .expect("open initialized volume");
         let format = meta.get_format_info().expect("read initialized format");
+        // A later `dump` refuses a live client session.
+        meta.prepare_for_close().expect("release client session");
         drop(meta);
         let store = DataStore::new(&DataStoreConfig::from(&format)).expect("open payload store");
         self.payload_stores
@@ -1255,5 +1259,50 @@ fn dump_load_rejects_accounting_row_committed_while_load_waits() {
             )),
             "load should name the raced table; output: {output}"
         );
+    });
+}
+
+#[test]
+#[ignore = "requires RustFS/S3 + PostgreSQL test env (STUDIOFS_S3_*, STUDIOFS_TEST_PG_DSN)"]
+fn dump_load_rejects_target_holding_a_different_active_key() {
+    let target = random_name("dump-load-guard-target");
+    run_load_guard_test(vec![target.clone()], async |fixture| {
+        fixture.init_volume(&target);
+        fixture
+            .seed_and_dump(&target, b"payload under the dumped active key")
+            .await;
+        let target_volume = fixture.volume_id(&target).await;
+        fixture.clear_accounting(target_volume).await;
+        // The same-UUID target keeps the dumped key ID, but retired.
+        let retired = fixture
+            .client
+            .execute(
+                "UPDATE volume_crypto_keys SET state = 'retired' WHERE vol = $1",
+                &[&target_volume],
+            )
+            .await
+            .expect("retire target key");
+        assert_eq!(retired, 1, "target holds one key row");
+
+        let load = fixture.load();
+        let output = combined_output(&load);
+        assert!(
+            !load.status.success(),
+            "load must reject a retired same-ID key; output: {output}"
+        );
+        assert!(
+            output.contains("already holds encryption key"),
+            "load should name the key conflict; output: {output}"
+        );
+        let state: String = fixture
+            .client
+            .query_one(
+                "SELECT state FROM volume_crypto_keys WHERE vol = $1",
+                &[&target_volume],
+            )
+            .await
+            .expect("read target key")
+            .get(0);
+        assert_eq!(state, "retired", "rejected load must keep the target key");
     });
 }

@@ -5285,6 +5285,9 @@ redis.register_function{
     expect_type('snap:reach:open', keys[4], 'hash')
     local head = num(meta_count(mv, 'version', true))
     local seen = {}
+    -- Final refcounts, validated here: Redis keeps the writes a failing
+    -- HINCRBY would leave behind, so the commit only sets checked values.
+    local counts = {}
     for _, r in ipairs(refs) do
       for _, oid in ipairs(r.oids) do
         local field = r.ino .. ':' .. oid
@@ -5292,6 +5295,20 @@ redis.register_function{
           throw('RESTORE_TARGET_NOT_EMPTY')
         end
         seen[field] = true
+        if counts[oid] == nil then
+          local stored = redis.call('HGET', keys[3], oid)
+          counts[oid] = 0
+          if stored then
+            counts[oid] = uint(stored)
+            if counts[oid] == nil then
+              throw('REACHABILITY_INVARIANT', 'refcount is malformed')
+            end
+          end
+        end
+        counts[oid] = counts[oid] + 1
+        if counts[oid] >= COUNTER_LIMIT then
+          throw('REACHABILITY_INVARIANT', 'refcount overflow')
+        end
       end
     end
     return nil, function()
@@ -5304,7 +5321,7 @@ redis.register_function{
         redis.call('HSET', keys[2], 'i:' .. r.ino, joined)
         for _, oid in ipairs(r.oids) do
           redis.call('HSET', keys[2], r.ino .. ':' .. oid, '1')
-          redis.call('HINCRBY', keys[3], oid, 1)
+          redis.call('HSET', keys[3], oid, num(counts[oid]))
           redis.call('HSETNX', keys[4], oid, head)
         end
       end
