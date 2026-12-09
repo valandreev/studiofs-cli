@@ -127,6 +127,10 @@ pub const FN_FINISH_UPLOADED_OBJECT_DELETION: &str = "sfs_finish_uploaded_object
 
 /// Seeds `trash:auth` for a loaded volume (SFS-1047 WU2, 2 keys).
 pub const FN_SEED_TRASH_AUTHORITY: &str = "sfs_seed_trash_authority";
+/// Installs a loaded volume's policy, counters and head (SFS-1165, 6 keys).
+pub const FN_RESTORE_VOLUME_BEGIN: &str = "sfs_restore_volume_begin";
+/// Appends one page of a loaded volume's event tail (SFS-1165, 3 keys).
+pub const FN_RESTORE_EVENT_PAGE: &str = "sfs_restore_event_page";
 
 /// Read-only Janitor eligibility flags per object (SFS-1047 WU4).
 pub const FN_JANITOR_PROTECTION: &str = "sfs_janitor_protection";
@@ -168,6 +172,8 @@ const OP_ABORT_VOL_INIT: &str = "abort_volume_init";
 const OP_BEGIN_DESTROY: &str = "begin_destroy";
 const OP_COMMIT_LAYOUT: &str = "commit_layout";
 const OP_SEED_TRASH: &str = "seed_retained_authority";
+const OP_RESTORE_BEGIN: &str = "restore_volume_begin";
+const OP_RESTORE_EVENTS: &str = "restore_event_page";
 
 /// Returns the SHA-256 checksum (16 hex characters) of the embedded source.
 ///
@@ -1013,6 +1019,89 @@ pub fn seed_trash_authority_cmd(keys: [&str; 2], upserts: &[LuaRetainedUpsert]) 
     fcall(FN_SEED_TRASH_AUTHORITY, &keys, args)
 }
 
+/// Arguments of `sfs_restore_volume_begin`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaRestoreBegin {
+    /// UUID the fresh target volume must have.
+    pub volume_uuid: String,
+    /// Dumped checkpoint version; head and prune floor move there.
+    pub checkpoint_version: u64,
+    /// Dumped policy epoch.
+    pub policy_epoch: u64,
+    /// Dumped write requirement.
+    pub write_requirement: u16,
+    /// Dumped policy requirements, encoded as `proto.requirements_json`.
+    pub requirements_json: String,
+    /// Audit actor recorded in `proto` and `proto:hist`.
+    pub actor: String,
+    /// Lowest `counters.next_client_slot` (the last issued slot) to keep.
+    pub next_client_slot: u64,
+    /// Lowest `counters.next_allocator_namespace` (the last issued namespace) to keep.
+    pub next_allocator_namespace: u64,
+}
+
+/// Builds `FCALL sfs_restore_volume_begin` (6 keys).
+#[must_use]
+pub fn restore_volume_begin_cmd(keys: [&str; 6], request: &LuaRestoreBegin) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(&request.volume_uuid)
+        .number(request.checkpoint_version)
+        .number(request.policy_epoch)
+        .number(request.write_requirement)
+        .text(&request.requirements_json)
+        .text(&request.actor)
+        .number(request.next_client_slot)
+        .number(request.next_allocator_namespace);
+    fcall(FN_RESTORE_VOLUME_BEGIN, &keys, args)
+}
+
+/// One restored event for `sfs_restore_event_page`. `Debug` omits the payload.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LuaRestoredEvent<'a> {
+    /// Dense batch version.
+    pub batch_version: u64,
+    /// Wire event type tag.
+    pub event_type: u16,
+    /// Encoded event payload.
+    pub payload: &'a [u8],
+    /// Publishing client, empty when unknown.
+    pub client_id: &'a str,
+    /// Publishing client's timestamp in ms, 0 when unknown.
+    pub client_timestamp_ms: u64,
+}
+
+impl std::fmt::Debug for LuaRestoredEvent<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LuaRestoredEvent")
+            .field("batch_version", &self.batch_version)
+            .field("event_type", &self.event_type)
+            .field("payload_len", &self.payload.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Builds `FCALL sfs_restore_event_page` (3 keys) appending `events` after `expected_head`.
+#[must_use]
+pub fn restore_event_page_cmd(
+    keys: [&str; 3],
+    volume_uuid: &str,
+    expected_head: u64,
+    events: &[LuaRestoredEvent<'_>],
+) -> Cmd {
+    let mut args = ArgList::default();
+    args.text(volume_uuid)
+        .number(expected_head)
+        .number(events.len());
+    for event in events {
+        args.number(event.batch_version)
+            .number(event.event_type)
+            .bytes(event.payload)
+            .text(event.client_id)
+            .number(event.client_timestamp_ms);
+    }
+    fcall(FN_RESTORE_EVENT_PAGE, &keys, args)
+}
+
 /// Builds `FCALL sfs_reserve_volume_identity` (4 `{global}` keys), recording
 /// `owner` (the attempt's init token) as the reservation owner.
 #[must_use]
@@ -1288,6 +1377,7 @@ fn static_resource(name: &str) -> Option<&'static str> {
         "client_ack" => Some("client_ack"),
         "client_slot" => Some("client_slot"),
         "volume_settings" => Some("volume_settings"),
+        "restore_head" => Some("restore_head"),
         _ => None,
     }
 }
@@ -1396,6 +1486,18 @@ fn mapped_refusal(
         "VOLUME_ALREADY_EXISTS" => SharedMetadataError::Storage {
             operation,
             detail: RedactedBackendMessage::new(format!("volume {} already registered", text(0)?)),
+        },
+        "RESTORE_TARGET_PUBLISHED" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(
+                "the load target already published a checkpoint; it is no longer a fresh load target",
+            ),
+        },
+        "RESTORE_TARGET_NOT_EMPTY" => SharedMetadataError::Storage {
+            operation,
+            detail: RedactedBackendMessage::new(
+                "the load target already holds events, a policy or a client session",
+            ),
         },
         "VOLUME_SESSIONS_LIVE" => SharedMetadataError::Storage {
             operation,
@@ -2051,6 +2153,24 @@ fn decode_count_reply(value: Value, operation: &'static str) -> Result<u64, Shar
         "err" => Err(refusal(operation, &fields)),
         _ => Err(malformed(operation, "unknown reply tag")),
     }
+}
+
+/// Decodes `sfs_restore_volume_begin`.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_restore_begin_reply(value: Value) -> Result<(), SharedMetadataError> {
+    decode_ok_reply(value, OP_RESTORE_BEGIN)
+}
+
+/// Decodes `sfs_restore_event_page`: the new head version.
+///
+/// # Errors
+///
+/// Returns the mapped refusal or an integrity error.
+pub fn decode_restore_event_page_reply(value: Value) -> Result<u64, SharedMetadataError> {
+    decode_count_reply(value, OP_RESTORE_EVENTS)
 }
 
 /// Decodes `sfs_seed_trash_authority`: the number of records newly written.

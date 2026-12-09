@@ -245,18 +245,24 @@ studiofs mount myvolume Y:
 | `test` | Collect a mounted write-path test report |
 | `destroy` | Permanently remove local metadata and remote data/metadata; `--local` keeps remote state |
 
-`dump` and `load` move a volume's metadata to a new PostgreSQL metadata server;
-the S3 payloads stay where they are:
+`dump` and `load` move a volume's metadata to a new metadata server, including
+between PostgreSQL and Redis/Valkey in either direction; the S3 payloads stay
+where they are:
 
-1. Unmount the volume on every client.
+1. Unmount the volume on every client, so no session is live and every local
+   change is published.
 2. Run `studiofs dump <volume> --path-to-dump <file>`.
 3. Stop the old metadata server and keep it stopped. Two metadata servers for
    the same volume would both garbage-collect the same S3 payloads.
-4. Run `studiofs load --path-to-dump <file> --postgresql-address <new server>`.
-5. Run `studiofs discover <volume> --meta <new server>` on each client.
+4. Run `studiofs load --path-to-dump <file> --meta <new server>`. The URL
+   scheme (`postgres://`, `redis://`, `rediss://`) selects the backend.
+5. On each client, run `studiofs destroy <volume> --local` to drop the local
+   copy bound to the old server, then `studiofs discover <volume> --meta <new server>`.
 
 The dump does not carry Snapshot v2 state, object reachability accounting, or
-the payload upload/deletion ledger. `load` therefore refuses a target that
+the payload upload/deletion ledger. `dump` refuses a volume with Snapshot v2
+entries unless `--allow-snapshots` is given; then keep the new server's Janitor
+stopped while the old server's snapshots still pin S3 objects. `load` therefore refuses a target that
 already has any of these rows for the dumped volume UUID, including completed
 upload rows, and names the blocking tables. Load into a new, empty metadata
 database. `destroy` permanently deletes the volume, including its S3 payloads,

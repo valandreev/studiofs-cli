@@ -210,9 +210,10 @@ resumability:
 also keeps `format_info`, which is removed together with `meta` after the
 `{global}` identity release, so a retried delete can still verify the volume
 identity. `WAITAOF` is not issued. `studiofs init` uses the same delete to
-reclaim a registration whose init stopped before its head-0 checkpoint, after
+reclaim a registration whose init or `load` stopped before its checkpoint, after
 a 5-minute grace period by server time. With `meta`, `sfs_begin_destroy` in
-`reclaim` mode checks head `0`, an unpublished checkpoint, no live session,
+`reclaim` mode checks an unpublished checkpoint (any head: an interrupted load
+leaves the restored tail), no live session,
 and the stage age (`settings.updated_at_ms`) in the same call that sets
 `destroying`; a seeded volume replies `seeded` with no writes. Without `meta`,
 the reservation age (`vol:init_owner` `at:<id>`) gates `recover_volume_init`,
@@ -1161,40 +1162,58 @@ maxmemory <= cgroup_limit - process_overhead (~120 MiB) - headroom (~30 MiB)
 
 ---
 
-## 8. Cross-Backend Dump v6 / Load Alignment (SFS-1165)
+## 8. Cross-Backend Dump v6 / Load (SFS-1165)
 
-Current `studiofs` CLI implements Dump v5 (`DUMP_VERSION = 5` in
-`crates/studiofs/src/cli/dump_load.rs:56`, where `DumpManifest` uses
-`#[serde(deny_unknown_fields)]` and refuses `dump_version < DUMP_VERSION`).
-SFS-1165 bumps `DUMP_VERSION` to `6` with:
+`studiofs dump` and `studiofs load` move a volume between PostgreSQL and this
+keyspace in either direction. The file format is Dump v6
+([persisted-format-compatibility.md §11](../persisted-format-compatibility.md#11-dump-and-load)):
+v5 plus `manifest.source_backend`, with byte fields as base64. A Redis
+dump's `schema_revisions` are the `P:{global}:layout` components; load checks
+them against `RedisLayoutComponent`.
 
-1. **Explicit Dump v5 legacy read path:** `studiofs load` accepts
-   `dump_version == 5` (produced by 0.2.5/0.2.6 PostgreSQL binaries) by
-   deserializing into a v5 manifest adapter that defaults
-   `source_backend = "postgres"`, while 0.2.5/0.2.6 binaries fail closed on
-   Dump v6.
-2. **Dump v6 manifest & streaming binary layout:** Adds
-   `source_backend` (`"postgres"` \| `"redis_compatible"`) to `DumpManifest`
-   so `schema_revisions` validates against `P:{global}:layout` when
-   `source_backend == "redis_compatible"`. Streams checkpoint chunks directly
-   from `chk:blob:<gen>:<idx>` and event tails from `events` without
-   `serde_json` `Vec<u8>` integer-array expansion.
-3. **Field-level entity mapping:** Maps `meta` + `format_info` (rebound to
-   target backend URI), `proto` + `proto:hist`, `crypto:keys` (redacted in
-   inspection), `settings`, `counters` (`next_client_slot`,
-   `next_allocator_namespace`), `watermarks`, `client:ack` (copied for live slots;
-   an omitted slot reads as retired and its client re-reserves after offline cutover), `trash:auth` + `receipts`,
-   `acl`, active baseline `4:1` checkpoint, and `events` tail
-   (`checkpoint_version + 1..=version`).
-4. **Pre-migration safety gates:**
-   - Refuse/warn on live `sess:data` sessions, live `locks`, active
-     `chk:staging` uploads, active `gc:lock`, or `gc:uploads` in
-     `uploading`/`retry_wait`/`delete_pending`.
-   - Refuse migration dump while active `snap:cat` / `snap:cuts` Snapshot v2
-     entries exist unless retired or explicitly overridden.
-   - Enforce empty-target destination guards on `load` (`vol:names`,
-     `vol:uuids`, and absence of pre-existing `meta`, `snap:cat`,
-     `trash:auth` keys).
+**Export** (`metadata_admin::export_volume`) reads `meta`, the published
+baseline `4:1` checkpoint from `chk:blob:*`, the `events` tail after it (paged
+like replay), `proto` (or the backend baseline), `counters` and the layout
+records, then re-reads `meta` and fails if the head or checkpoint moved. An
+empty `cid` and a `cts` of 0 export as absent. `next_client_slot` and
+`next_allocator_namespace` are stored as the last value issued and exported
+as the next value to issue (+1), the PostgreSQL meaning. `ZCARD snap:cuts` is
+reported so the CLI can refuse a volume with Snapshot v2 entries; live
+`sess:data` sessions are refused before the export.
+
+**Restore** (`metadata_admin::restore_volume`) checks everything offline first
+(baseline checkpoint encoding, rebindable format, decodable tail events), then:
+
+1. installs the layout and library and reclaims an abandoned init of the name;
+2. refuses an existing volume with the dumped name or UUID (`vol:names`,
+   `vol:uuids`), naming `snap:*`, `gc:*` or `trash:auth` state as PostgreSQL
+   does;
+3. allocates a new volume ID (IDs are never reused), rebinds the format to it
+   and the adapter's key prefix, and initializes the volume with the dumped
+   crypto key and the settings at the dump's head;
+4. `sfs_restore_volume_begin` (KEYS `meta`, `proto`, `proto:hist`, `counters`,
+   `events`, `sess:data`) requires a pending volume at head 0 with no policy,
+   events or sessions, writes the dumped policy at its own epoch, raises both
+   allocator counters to at least the dumped values (a next-to-issue stored as
+   last-issued skips one value), and moves `version`, `checkpoint_version` and
+   `event_log_prune_floor` to the checkpoint version;
+5. `sfs_restore_event_page` (KEYS `meta`, `events`, `events:idx`) appends
+   whole batches that continue densely from an expected head (a CAS on
+   `version`), at most 4,096 events and 4 MiB payload per call, under the
+   publication wire caps; the stream ID is the batch version and the batch ID
+   `restore:<version>`;
+6. seeds `trash:auth` and settings with `seed_retained_authority`;
+7. publishes the checkpoint at the dumped head under a session and lease.
+
+Both functions refuse unless the checkpoint is still `pending`, so a published
+volume is never modified. A load that fails before step 7 leaves a volume no
+client can discover; the reclaim fence of `sfs_begin_destroy` no longer
+requires head 0 for this reason (only an unpublished checkpoint, no live
+session and the five-minute stage age), so a rerun reclaims it.
+
+Not carried, as with PostgreSQL: Snapshot v2 state, reachability accounting,
+the upload/deletion ledger, `client:ack` and watermarks. The CLI refuses a
+volume with Snapshot v2 entries unless `--allow-snapshots` is given.
 
 ---
 

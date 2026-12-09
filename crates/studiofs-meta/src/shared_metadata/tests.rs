@@ -414,6 +414,7 @@ impl SharedEventLogPort for InMemorySharedMetadataAdapter {
                         event_type: event.kind().to_owned(),
                         event_payload: payload.clone(),
                         client_id: request.client_id.clone(),
+                        client_timestamp: None,
                     });
                 }
             }

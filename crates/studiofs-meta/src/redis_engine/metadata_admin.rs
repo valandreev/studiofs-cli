@@ -2,8 +2,10 @@
 //! [`SharedMetadataAdminBackend`](crate::shared_metadata::admin::SharedMetadataAdminBackend) (SFS-1048).
 //!
 //! Each method delegates to an existing Redis engine helper. Operations with no
-//! helper yet, such as dump/load, fail closed with a typed [`MetaError::Storage`](crate::engine::MetaError::Storage)
-//! that names the gap instead of inventing protocol.
+//! helper yet fail closed with a typed [`MetaError::Storage`](crate::engine::MetaError::Storage)
+//! that names the gap instead of inventing protocol. Dump and load (SFS-1165)
+//! read and write the backend-neutral dump content; see [`export_volume`] and
+//! [`restore_volume`].
 //!
 //! Volume creation spans three trait calls on one session: `create_volume`
 //! allocates the ID and keeps the pending init here, then
@@ -19,16 +21,20 @@ use tokio_util::sync::CancellationToken;
 use crate::client_sessions::ClientSession;
 use crate::compat::ClientCapabilities;
 use crate::engine::{BootstrapCheckpointDescriptor, CheckpointEncoding, MetaError, MetaResult};
+use crate::events::decode_event_with_type;
 use crate::schema::FormatInfo;
+use crate::schema::MetadataBackend;
 use crate::shared_metadata::admin::{
-    AdminFuture, DestroyTarget, SchemaComponentRecord, SharedAdminError,
-    SharedMetadataAdminBackend, SharedSchemaStatus, SharedVolumeExport, SharedVolumeHead,
-    SharedVolumeRestore, VolumeDestroyStart,
+    AdminFuture, DestroyTarget, RestoreTargetStateKind, SchemaComponentRecord, SharedAdminError,
+    SharedCounterRecord, SharedEventRecord, SharedMetadataAdminBackend, SharedMetadataStateRecord,
+    SharedSchemaStatus, SharedVolumeExport, SharedVolumeHead, SharedVolumeRecord,
+    SharedVolumeRestore, VolumeDestroyStart, rebind_shared_volume_id,
 };
 use crate::shared_metadata::error::{SharedMetadataError, SharedMetadataResult};
 use crate::shared_metadata::lifecycle::crypto::{
-    VolumeCryptoKeyRecord, VolumeIdentityProvisioning,
+    VolumeCryptoKeyRecord, VolumeIdentityProvisioning, validate_volume_crypto_provisioning,
 };
+use crate::shared_metadata::lifecycle::trash_authority::advance_volume_settings_from_event;
 use crate::shared_metadata::lifecycle::volume_settings::VolumeSettingsChange;
 use crate::shared_metadata::ports::SharedSessionPort;
 use crate::shared_metadata::replication::remote_apply::RemoteApplyCoordinator;
@@ -58,16 +64,20 @@ use super::checkpoint::{
 use super::diagnostics::RedisDiagnosticsRecorder;
 use super::keyspace::{GlobalKeys, LayoutComponentRecord, VolumeKeys};
 use super::lua_library::{
-    BeginDestroyReply, DestroyFence, begin_destroy_cmd, decode_begin_destroy_reply,
-    decode_release_volume_identity_reply, release_volume_identity_cmd,
+    BeginDestroyReply, DestroyFence, LuaRestoreBegin, LuaRestoredEvent, begin_destroy_cmd,
+    decode_begin_destroy_reply, decode_release_volume_identity_reply, decode_restore_begin_reply,
+    decode_restore_event_page_reply, release_volume_identity_cmd, restore_event_page_cmd,
+    restore_volume_begin_cmd,
 };
 use super::replay::{read_event_page, read_head_state};
+use super::retained::seed_retained_authority;
 use super::settings::{
     HashFields, bytes_of, execute_durable, execute_fcall, integrity, query, read_hash,
 };
 use super::shared_adapter::RedisEventLogAdapter;
 use super::transport::{RedisCommandTransport, query_typed};
 use super::volume_admin::{AdminSession, RedisVolumeAdminBackend};
+use super::wire_bytes::{MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES};
 
 /// Bound on one admin round trip; the CLI enforces its own overall deadline.
 const ADMIN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -173,12 +183,6 @@ fn gap(operation: &str) -> MetaError {
     MetaError::Storage(format!(
         "{operation} is not supported for Redis-backed volumes yet (SFS-1048 gap)"
     ))
-}
-
-fn dump_gap() -> MetaError {
-    MetaError::Storage(
-        "metadata dump/load for Redis-backed volumes is not supported yet (SFS-1165)".to_owned(),
-    )
 }
 
 /// Reads one `HGET` field as text, `None` when absent.
@@ -770,9 +774,10 @@ const RECLAIM_MIN_AGE: Duration = Duration::from_secs(300);
 /// Every decision that a concurrent init could invalidate is made atomically by
 /// the server:
 /// - With `meta`, the reclaim-mode `sfs_begin_destroy` fences the volume only if
-///   its head is still 0, its checkpoint is unpublished, no session lease is
-///   live, and its stage is at least [`RECLAIM_MIN_AGE`] old. A volume seeded in
-///   the meantime is reported as `false` with nothing written.
+///   its checkpoint is unpublished, no session lease is live, and its stage is
+///   at least [`RECLAIM_MIN_AGE`] old; the head may have moved, as an
+///   interrupted `load` leaves it at the restored tail. A volume seeded in the
+///   meantime is reported as `false` with nothing written.
 /// - Without `meta`, the reservation must be [`RECLAIM_MIN_AGE`] old; then
 ///   [`recover_volume_init_by_identity`] fences any staging (so a delayed activation fails)
 ///   and releases the reservation only for its recorded owner, name, and UUID.
@@ -931,9 +936,17 @@ async fn seed_initial_state(
         }
         keys
     } else {
-        activate_pending_volume(adapter, pending, &format, &ctx).await?
+        activate_pending_volume(adapter, pending, &format, &VolumeSettings::default(), &ctx).await?
     };
-    publish_head_zero_checkpoint(adapter, &keys, volume_id, format_info_bytes, checkpoint, &ctx)
+    let seed = SeedCheckpoint {
+        volume_id,
+        head_version: 0,
+        checkpoint_version: 0,
+        encoding: BASELINE_CHECKPOINT_ENCODING,
+        checkpoint,
+        format_info: format_info_bytes,
+    };
+    publish_seed_checkpoint(adapter, &keys, &seed, &ctx)
         .await
         .map_err(|error| {
             MetaError::Storage(format!(
@@ -989,6 +1002,7 @@ async fn activate_pending_volume(
     adapter: &RedisEventLogAdapter,
     pending: &PendingVolumeInit,
     format: &FormatInfo,
+    settings: &VolumeSettings,
     ctx: &RemoteCallContext,
 ) -> MetaResult<VolumeKeys> {
     let identity = VolumeIdentityProvisioning {
@@ -1008,7 +1022,7 @@ async fn activate_pending_volume(
         adapter.prefix(),
         volume_id,
         format,
-        &VolumeSettings::default(),
+        settings,
         &identity,
         ctx,
     )
@@ -1044,28 +1058,34 @@ async fn activate_pending_volume(
     }
 }
 
-/// Publishes the head-0 checkpoint under a registered publication session and
-/// a checkpoint lease, the same fences the mounted publisher uses.
-async fn publish_head_zero_checkpoint(
+/// The baseline `4:1` serving checkpoint encoding, the slot `meta` mirrors.
+const BASELINE_CHECKPOINT_ENCODING: CheckpointEncoding = CheckpointEncoding {
+    format: BASELINE_SERVING_CHECKPOINT_FORMAT as i16,
+    schema: BASELINE_SERVING_CHECKPOINT_SCHEMA as i16,
+};
+
+/// A checkpoint an admin step publishes: the head-0 checkpoint of `init`, or
+/// the restored checkpoint of `load`.
+struct SeedCheckpoint<'a> {
+    volume_id: i64,
+    head_version: i64,
+    checkpoint_version: i64,
+    encoding: CheckpointEncoding,
+    checkpoint: &'a [u8],
+    format_info: &'a [u8],
+}
+
+/// Publishes `seed` under a registered publication session and a checkpoint
+/// lease, the same fences the mounted publisher uses.
+async fn publish_seed_checkpoint(
     adapter: &Arc<RedisEventLogAdapter>,
     keys: &VolumeKeys,
-    volume_id: i64,
-    format_info_bytes: &[u8],
-    checkpoint: &[u8],
+    seed: &SeedCheckpoint<'_>,
     ctx: &RemoteCallContext,
 ) -> MetaResult<()> {
     let backend = RedisVolumeAdminBackend::over(Arc::clone(adapter));
-    let session = backend.open_session(volume_id, ctx).await?;
-    let published = publish_under_session(
-        adapter,
-        keys,
-        volume_id,
-        &session,
-        format_info_bytes,
-        checkpoint,
-        ctx,
-    )
-    .await;
+    let session = backend.open_session(seed.volume_id, ctx).await?;
+    let published = publish_under_session(adapter, keys, &session, seed, ctx).await;
     backend.close_session(&session, ctx).await;
     published
 }
@@ -1073,34 +1093,36 @@ async fn publish_head_zero_checkpoint(
 async fn publish_under_session(
     adapter: &Arc<RedisEventLogAdapter>,
     keys: &VolumeKeys,
-    volume_id: i64,
     session: &AdminSession,
-    format_info_bytes: &[u8],
-    checkpoint: &[u8],
+    seed: &SeedCheckpoint<'_>,
     ctx: &RemoteCallContext,
 ) -> MetaResult<()> {
     let transport = adapter.transport();
-    let lease: LeaseToken = claim_checkpoint_lease(transport, keys, &session.owner, SEED_CHECKPOINT_LEASE_TTL, ctx)
-        .await?
-        .ok_or_else(|| {
-            MetaError::Storage(
-                "the checkpoint lease is held by another publisher; the head-0 checkpoint was not published"
-                    .to_owned(),
-            )
-        })?;
+    let lease: LeaseToken = claim_checkpoint_lease(
+        transport,
+        keys,
+        &session.owner,
+        SEED_CHECKPOINT_LEASE_TTL,
+        ctx,
+    )
+    .await?
+    .ok_or_else(|| {
+        MetaError::Storage(
+            "the checkpoint lease is held by another publisher; the checkpoint was not published"
+                .to_owned(),
+        )
+    })?;
     let request = CheckpointPublishRequest {
-        volume_id,
+        volume_id: seed.volume_id,
         metadata_format_version: SHARED_VOLUME_FORMAT.current,
-        head_version: 0,
-        checkpoint_version: 0,
+        head_version: seed.head_version,
+        checkpoint_version: seed.checkpoint_version,
+        // A restored tail's bytes all count as after the checkpoint.
         total_event_payload_bytes: 0,
-        checkpoint_bytes: Arc::new(checkpoint.to_vec()),
-        checkpoint_sha256: Sha256::digest(checkpoint).into(),
-        format_info_bytes: format_info_bytes.to_vec(),
-        encoding: CheckpointEncoding {
-            format: i16::try_from(BASELINE_SERVING_CHECKPOINT_FORMAT).unwrap_or(i16::MAX),
-            schema: i16::try_from(BASELINE_SERVING_CHECKPOINT_SCHEMA).unwrap_or(i16::MAX),
-        },
+        checkpoint_bytes: Arc::new(seed.checkpoint.to_vec()),
+        checkpoint_sha256: Sha256::digest(seed.checkpoint).into(),
+        format_info_bytes: seed.format_info.to_vec(),
+        encoding: seed.encoding,
         fence: session.fence.clone(),
         lease: lease.clone(),
     };
@@ -1154,6 +1176,441 @@ async fn read_client_sessions(
 ) -> MetaResult<Vec<ClientSession>> {
     let ctx = admin_ctx();
     Ok(SharedSessionPort::list_sessions(adapter, volume_id, &ctx).await?)
+}
+
+const OP_EXPORT: &str = "export volume";
+const OP_RESTORE: &str = "restore volume";
+/// Audit actor of the policy a load installs.
+const RESTORE_ACTOR: &str = "studiofs load";
+/// Allocator counters a dump carries. A dump stores the next value to issue
+/// (the PostgreSQL meaning); Redis stores the last value issued.
+const ALLOCATOR_COUNTERS: [&str; 2] = ["next_client_slot", "next_allocator_namespace"];
+
+fn admin_meta(error: SharedMetadataError) -> SharedAdminError {
+    SharedAdminError::Meta(error.into())
+}
+
+/// Reads a dump of one Redis volume (`studiofs dump`).
+///
+/// Redis has no multi-key read snapshot, so the export pins and downloads the
+/// published baseline checkpoint, pages the tail up to the head that pin saw,
+/// and finally re-reads the head: a writer that moved it, or a newer
+/// checkpoint, fails the export instead of producing a torn dump. `dump`
+/// refuses live client sessions before it calls this.
+async fn export_volume(
+    adapter: &RedisEventLogAdapter,
+    volume_id: i64,
+) -> Result<SharedVolumeExport, SharedAdminError> {
+    let ctx = admin_ctx();
+    let transport = adapter.transport();
+    let keys = adapter.volume_keys(volume_id).map_err(admin_meta)?;
+    let head = match read_head_state(transport, &keys, &ctx).await {
+        Err(SharedMetadataError::NotFound { .. }) => {
+            return Err(SharedAdminError::VolumeNotFound { volume: volume_id });
+        }
+        other => other.map_err(admin_meta)?,
+    };
+    if !head.checkpoint_published {
+        return Err(SharedAdminError::CheckpointNotPublished {
+            volume: volume_id,
+            state: "pending".to_owned(),
+        });
+    }
+    let baseline = CompatibleCheckpointQuery {
+        min_format: BASELINE_CHECKPOINT_ENCODING.format,
+        max_format: BASELINE_CHECKPOINT_ENCODING.format,
+        min_schema: BASELINE_CHECKPOINT_ENCODING.schema,
+        max_schema: BASELINE_CHECKPOINT_ENCODING.schema,
+        excluded: Vec::new(),
+    };
+    let descriptor = read_compatible_checkpoint(transport, &keys, &baseline, &ctx)
+        .await
+        .map_err(admin_meta)?
+        .descriptor;
+
+    let diagnostics = RedisDiagnosticsRecorder::default();
+    let target = descriptor.remote_head_version;
+    let mut events = Vec::new();
+    let mut cursor = descriptor.checkpoint_version;
+    while cursor < target {
+        let request = ReplayPageRequest {
+            volume_id,
+            after_version: cursor,
+            target_version: target,
+            max_batches: REPLAY_PAGE_BATCHES,
+            max_response_bytes: REPLAY_PAGE_BYTES,
+        };
+        let page = read_event_page(transport, &keys, &request, &diagnostics, &ctx)
+            .await
+            .map_err(admin_meta)?;
+        let Some(last) = page.last_batch_version else {
+            return Err(SharedAdminError::Meta(MetaError::ReplayGap {
+                local_version: cursor,
+                first_available_version: cursor,
+                target_version: target,
+            }));
+        };
+        events.extend(page.rows.into_iter().map(|row| SharedEventRecord {
+            batch_version: row.batch_version,
+            event_type: row.event_type,
+            event_payload: row.event_payload,
+            client_id: (!row.client_id.is_empty()).then_some(row.client_id),
+            // A load from a dump without timestamps writes 0.
+            client_timestamp: row.client_timestamp.filter(|timestamp| *timestamp != 0),
+        }));
+        cursor = last;
+    }
+
+    let stored: HashFields = read_hash(transport, &keys.counters, OP_EXPORT, &ctx)
+        .await
+        .map_err(admin_meta)?;
+    let mut counters = Vec::with_capacity(ALLOCATOR_COUNTERS.len());
+    for name in ALLOCATOR_COUNTERS {
+        let last_issued = match stored.get(name.as_bytes()) {
+            None => 0,
+            Some(raw) => std::str::from_utf8(raw)
+                .ok()
+                .and_then(|text| text.parse::<i64>().ok())
+                .ok_or_else(|| {
+                    admin_meta(integrity(OP_EXPORT, "allocator counter is malformed"))
+                })?,
+        };
+        counters.push(SharedCounterRecord {
+            name: name.to_owned(),
+            value: last_issued.saturating_add(1),
+        });
+    }
+    let mut zcard = redis::cmd("ZCARD");
+    zcard.arg(&keys.snap_cuts);
+    let snapshot_entries: u64 = query_typed(transport, &zcard, OP_EXPORT, &ctx)
+        .await
+        .map_err(admin_meta)?;
+    let schema_revisions = recorded_components(adapter, &adapter.global_keys(), &ctx)
+        .await
+        .map_err(admin_meta)?
+        .into_iter()
+        .map(|record| (record.component, record.version))
+        .collect();
+
+    let after = read_head_state(transport, &keys, &ctx)
+        .await
+        .map_err(admin_meta)?;
+    if after.head_version != target || after.checkpoint_version != descriptor.checkpoint_version {
+        return Err(SharedAdminError::Meta(MetaError::Storage(format!(
+            "volume {volume_id} changed while it was dumped; stop every client and retry"
+        ))));
+    }
+    let format = crate::decode_format_info(&descriptor.format_info_bytes)?;
+    let block_size = i32::try_from(format.block_size)
+        .map_err(|_| MetaError::Storage("stored block size is out of range".to_owned()))?;
+    Ok(SharedVolumeExport {
+        volume: SharedVolumeRecord {
+            volume_id,
+            name: format.name,
+            uuid: format.uuid,
+            block_size,
+        },
+        state: SharedMetadataStateRecord {
+            format_version: i16::try_from(descriptor.metadata_format_version).map_err(|_| {
+                MetaError::Storage("stored volume format is out of range".to_owned())
+            })?,
+            head_version: target,
+            checkpoint_version: descriptor.checkpoint_version,
+            checkpoint: descriptor.checkpoint_bytes,
+            checkpoint_sha256: descriptor.checkpoint_sha256,
+            format_info: descriptor.format_info_bytes,
+            publication_state: descriptor.publication_state,
+            generation: descriptor.publication_generation,
+        },
+        volume_protocol: head
+            .policy
+            .unwrap_or_else(|| VolumeProtocol::baseline_for(MetadataBackend::RedisCompatible)),
+        schema_revisions,
+        counters,
+        events,
+        snapshot_entries,
+    })
+}
+
+/// Key families of an existing volume that a load cannot reproduce, in the
+/// order and with the kinds PostgreSQL reports.
+fn restore_guard_families(keys: &VolumeKeys) -> [(RestoreTargetStateKind, &'static str, &str); 6] {
+    [
+        (
+            RestoreTargetStateKind::SnapshotV2,
+            "snap:cat",
+            &keys.snap_cat,
+        ),
+        (
+            RestoreTargetStateKind::SnapshotV2,
+            "snap:policy",
+            &keys.snap_policy,
+        ),
+        (
+            RestoreTargetStateKind::Accounting,
+            "snap:reach:batches",
+            &keys.snap_reach_batches,
+        ),
+        (
+            RestoreTargetStateKind::Accounting,
+            "gc:uploads",
+            &keys.gc_uploads,
+        ),
+        (RestoreTargetStateKind::Accounting, "gc:cand", &keys.gc_cand),
+        (
+            RestoreTargetStateKind::TrashAuthority,
+            "trash:auth",
+            &keys.trash_auth,
+        ),
+    ]
+}
+
+/// Refuses a load whose name or UUID is already registered in the target.
+///
+/// A load always creates a new volume (Redis volume IDs are never reused), so
+/// the only conflict is an existing volume. One that holds state a dump cannot
+/// reproduce is reported with the same kinds as PostgreSQL; any other one must
+/// be destroyed first.
+async fn refuse_registered_target(
+    adapter: &RedisEventLogAdapter,
+    name: &str,
+    uuid: &str,
+    ctx: &RemoteCallContext,
+) -> Result<(), SharedAdminError> {
+    let globals = adapter.global_keys();
+    let by_uuid = hget_text(adapter, &globals.vol_uuids, uuid, OP_RESTORE, ctx)
+        .await
+        .map_err(admin_meta)?;
+    let by_name = hget_text(adapter, &globals.vol_names, name, OP_RESTORE, ctx)
+        .await
+        .map_err(admin_meta)?;
+    let Some(existing) = by_uuid.or(by_name) else {
+        return Ok(());
+    };
+    if let Ok(volume_id) = existing.parse::<i64>() {
+        let keys = adapter.volume_keys(volume_id).map_err(admin_meta)?;
+        let mut blocking: Option<(RestoreTargetStateKind, Vec<&'static str>)> = None;
+        for (kind, family, key) in restore_guard_families(&keys) {
+            let mut exists = redis::cmd("EXISTS");
+            exists.arg(key);
+            let present: i64 = query_typed(adapter.transport(), &exists, OP_RESTORE, ctx)
+                .await
+                .map_err(admin_meta)?;
+            match &mut blocking {
+                _ if present == 0 => {}
+                Some((first, tables)) if *first == kind => tables.push(family),
+                Some(_) => {}
+                None => blocking = Some((kind, vec![family])),
+            }
+        }
+        if let Some((kind, tables)) = blocking {
+            return Err(SharedAdminError::RestoreTargetHasState { kind, tables });
+        }
+    }
+    Err(SharedAdminError::Meta(MetaError::Storage(format!(
+        "the target already has a volume named {name} or with its UUID; destroy it or load into another keyspace"
+    ))))
+}
+
+/// Volume settings at the dump's head: the checkpoint's, superseded by later
+/// settings events, as PostgreSQL's `seed_retained_authority` derives them.
+fn restored_settings(restore: &SharedVolumeRestore<'_>) -> MetaResult<VolumeSettings> {
+    let checkpoint = ServingCheckpoint::decode(restore.state.checkpoint).map_err(|error| {
+        MetaError::Serialization(format!("serving checkpoint decode failed: {error}"))
+    })?;
+    let mut settings = checkpoint.volume_settings;
+    for event in restore.rows.events() {
+        if event.batch_version > restore.state.checkpoint_version {
+            let event = decode_event_with_type(event.event_type, event.event_payload)?;
+            advance_volume_settings_from_event(&mut settings, &event)?;
+        }
+    }
+    Ok(settings)
+}
+
+/// The tail after the checkpoint as script arguments, cut into pages of whole
+/// batches within the publication caps. A batch above a cap gets a page of its
+/// own, which the script refuses as too large.
+fn restore_pages<'a>(
+    restore: &SharedVolumeRestore<'a>,
+) -> MetaResult<Vec<Vec<LuaRestoredEvent<'a>>>> {
+    let mut pages: Vec<Vec<LuaRestoredEvent<'a>>> = Vec::new();
+    let mut batch: Vec<LuaRestoredEvent<'a>> = Vec::new();
+    let mut batch_bytes = 0;
+    let (mut page_events, mut page_bytes) = (0, 0);
+    let mut flush = |batch: &mut Vec<LuaRestoredEvent<'a>>, batch_bytes: usize| {
+        let full = page_events + batch.len() > MAX_EVENTS_PER_PUBLISHED_BATCH
+            || page_bytes + batch_bytes > MAX_PUBLISH_BATCH_BYTES;
+        if pages.is_empty() || full {
+            pages.push(Vec::new());
+            (page_events, page_bytes) = (0, 0);
+        }
+        page_events += batch.len();
+        page_bytes += batch_bytes;
+        pages
+            .last_mut()
+            .into_iter()
+            .for_each(|page| page.append(batch));
+    };
+    for event in restore.rows.events() {
+        if event.batch_version <= restore.state.checkpoint_version {
+            continue;
+        }
+        if batch
+            .last()
+            .is_some_and(|last| last.batch_version != event.batch_version as u64)
+        {
+            flush(&mut batch, batch_bytes);
+            batch_bytes = 0;
+        }
+        let event_type =
+            u16::from(decode_event_with_type(event.event_type, event.event_payload)?.wire_tag());
+        batch_bytes += event.event_payload.len();
+        batch.push(LuaRestoredEvent {
+            batch_version: u64::try_from(event.batch_version)
+                .map_err(|_| MetaError::Storage("negative event batch version".to_owned()))?,
+            event_type,
+            payload: event.event_payload,
+            client_id: event.client_id.unwrap_or_default(),
+            client_timestamp_ms: event
+                .client_timestamp
+                .and_then(|timestamp| u64::try_from(timestamp).ok())
+                .unwrap_or(0),
+        });
+    }
+    if !batch.is_empty() {
+        flush(&mut batch, batch_bytes);
+    }
+    Ok(pages)
+}
+
+/// Loads a dump into a new Redis volume (`studiofs load`).
+///
+/// Everything that can be checked offline is checked before the first write.
+/// The writes then run in an order that keeps the volume undiscoverable until
+/// the last step: initialize it with the dumped identity, crypto key and
+/// settings; install policy, allocator counters and head
+/// (`sfs_restore_volume_begin`); append the tail (`sfs_restore_event_page`);
+/// seed trash authority; publish the checkpoint. A failure before the publish
+/// leaves an unpublished volume that a rerun reclaims after five minutes, the
+/// same way `studiofs init` reclaims an interrupted init.
+async fn restore_volume(
+    adapter: &Arc<RedisEventLogAdapter>,
+    restore: SharedVolumeRestore<'_>,
+) -> Result<i64, SharedAdminError> {
+    let ctx = admin_ctx();
+    let transport = adapter.transport();
+    let state = restore.state;
+    let prefix = adapter.prefix().as_str();
+    if ServingCheckpoint::published_encoding(state.checkpoint)? != BASELINE_CHECKPOINT_ENCODING {
+        return Err(SharedAdminError::Meta(MetaError::Storage(
+            "a Redis load needs the dump's checkpoint in the baseline encoding".to_owned(),
+        )));
+    }
+    // Validates the rebound binding before any write; the ID is set later.
+    rebind_shared_volume_id(state.format_info, 0, Some(prefix))?;
+    let settings = restored_settings(&restore)?;
+    let pages = restore_pages(&restore)?;
+    let protocol = restore.volume_protocol;
+    let counter = |name: &str| {
+        restore
+            .rows
+            .counters()
+            .find(|counter| counter.name == name)
+            .map_or(0, |counter| u64::try_from(counter.value).unwrap_or(0))
+    };
+    let begin = LuaRestoreBegin {
+        volume_uuid: restore.uuid.to_owned(),
+        checkpoint_version: u64::try_from(state.checkpoint_version)
+            .map_err(|_| MetaError::Storage("negative checkpoint version".to_owned()))?,
+        policy_epoch: protocol.epoch,
+        write_requirement: protocol.write_requirement,
+        requirements_json: protocol.encode_requirements()?,
+        actor: RESTORE_ACTOR.to_owned(),
+        // Keeping the next value to issue as the last issued skips one value,
+        // which never collides.
+        next_client_slot: counter(ALLOCATOR_COUNTERS[0]),
+        next_allocator_namespace: counter(ALLOCATOR_COUNTERS[1]),
+    };
+
+    install_layout_and_library(transport, &adapter.global_keys(), &ctx)
+        .await
+        .map_err(admin_meta)?;
+    reclaim_abandoned_init(adapter, restore.name).await?;
+    refuse_registered_target(adapter, restore.name, restore.uuid, &ctx).await?;
+
+    let volume_id = allocate_volume_id(adapter).await?;
+    let format_bytes = rebind_shared_volume_id(state.format_info, volume_id, Some(prefix))?;
+    let format = crate::decode_format_info(&format_bytes)?;
+    if format.name != restore.name || format.uuid != restore.uuid {
+        return Err(SharedAdminError::Meta(MetaError::Storage(
+            "the dump's format names another volume than its volume record".to_owned(),
+        )));
+    }
+    let identity = validate_volume_crypto_provisioning(format.block_size, &format.encryption)
+        .map_err(|error| MetaError::Storage(error.to_string()))?;
+    let pending = PendingVolumeInit {
+        volume_id,
+        name: format.name.clone(),
+        uuid: format.uuid.clone(),
+        block_size: identity.block_size,
+        encryption_enabled: identity.encryption_enabled,
+        encryption_format_version: identity.encryption_format_version,
+        key_id: identity.active_key.key_id,
+        key_algorithm: identity.active_key.algorithm,
+        key_material: identity.active_key.key_material.to_vec(),
+        key_state: identity.active_key.state,
+    };
+    let keys = activate_pending_volume(adapter, &pending, &format, &settings, &ctx).await?;
+
+    let reply = execute_fcall(
+        transport,
+        &restore_volume_begin_cmd(keys.restore_volume_begin_keys(), &begin),
+        OP_RESTORE,
+        &ctx,
+    )
+    .await
+    .map_err(admin_meta)?;
+    decode_restore_begin_reply(reply).map_err(admin_meta)?;
+    let mut head = begin.checkpoint_version;
+    for page in &pages {
+        let cmd = restore_event_page_cmd(keys.restore_event_page_keys(), restore.uuid, head, page);
+        let reply = execute_fcall(transport, &cmd, OP_RESTORE, &ctx)
+            .await
+            .map_err(admin_meta)?;
+        head = decode_restore_event_page_reply(reply).map_err(admin_meta)?;
+    }
+    if i64::try_from(head).ok() != Some(state.head_version) {
+        return Err(SharedAdminError::Meta(MetaError::Storage(format!(
+            "the restored tail ends at version {head}, not at the dumped head {}",
+            state.head_version
+        ))));
+    }
+
+    let events = restore
+        .rows
+        .events()
+        .map(|event| (event.batch_version, event.event_type, event.event_payload));
+    seed_retained_authority(
+        transport,
+        &keys,
+        state.checkpoint,
+        state.checkpoint_version,
+        events,
+        &ctx,
+    )
+    .await
+    .map_err(admin_meta)?;
+    let seed = SeedCheckpoint {
+        volume_id,
+        head_version: state.head_version,
+        checkpoint_version: state.checkpoint_version,
+        encoding: BASELINE_CHECKPOINT_ENCODING,
+        checkpoint: state.checkpoint,
+        format_info: &format_bytes,
+    };
+    publish_seed_checkpoint(adapter, &keys, &seed, &ctx).await?;
+    Ok(volume_id)
 }
 
 impl SharedMetadataAdminBackend for RedisMetadataAdminBackend {
@@ -1301,16 +1758,16 @@ impl SharedMetadataAdminBackend for RedisMetadataAdminBackend {
 
     fn export_volume(
         &mut self,
-        _volume_id: i64,
+        volume_id: i64,
     ) -> AdminFuture<'_, Result<SharedVolumeExport, SharedAdminError>> {
-        Box::pin(async move { Err(SharedAdminError::Meta(dump_gap())) })
+        Box::pin(async move { export_volume(&self.adapter, volume_id).await })
     }
 
     fn restore_volume<'a>(
         &'a mut self,
-        _restore: SharedVolumeRestore<'a>,
+        restore: SharedVolumeRestore<'a>,
     ) -> AdminFuture<'a, Result<i64, SharedAdminError>> {
-        Box::pin(async move { Err(SharedAdminError::Meta(dump_gap())) })
+        Box::pin(async move { restore_volume(&self.adapter, restore).await })
     }
 
     /// `repair_baseline` has no separate Redis meaning: the explicit install is
@@ -1586,42 +2043,93 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn export_and_restore_fail_closed_without_redis_io() {
-        let (mut backend, scripted) = scripted_backend(Vec::new());
+    /// Events as `(batch_version, kind, payload)`.
+    struct EventRows(Vec<(i64, &'static str, Vec<u8>)>);
 
-        let export = SharedMetadataAdminBackend::export_volume(&mut backend, 1).await;
-        let Err(SharedAdminError::Meta(MetaError::Storage(message))) = export else {
-            panic!("export must fail closed with a storage gap error");
-        };
-        assert!(message.contains("SFS-1165"), "{message}");
+    impl SharedVolumeRestoreRows for EventRows {
+        fn counters(&self) -> Box<dyn ExactSizeIterator<Item = SharedCounterView<'_>> + Send + '_> {
+            Box::new(std::iter::empty())
+        }
 
-        let protocol = VolumeProtocol::baseline();
-        let restore = SharedVolumeRestore {
+        fn events(&self) -> Box<dyn ExactSizeIterator<Item = SharedEventView<'_>> + Send + '_> {
+            Box::new(
+                self.0
+                    .iter()
+                    .map(|(batch_version, kind, payload)| SharedEventView {
+                        batch_version: *batch_version,
+                        event_type: kind,
+                        event_payload: payload,
+                        client_id: None,
+                        client_timestamp: None,
+                    }),
+            )
+        }
+    }
+
+    fn restore_of<'a>(
+        protocol: &'a VolumeProtocol,
+        rows: &'a dyn SharedVolumeRestoreRows,
+        checkpoint_version: i64,
+    ) -> SharedVolumeRestore<'a> {
+        SharedVolumeRestore {
             name: "v",
             uuid: "u-1",
             block_size: 4096,
             state: SharedMetadataStateView {
                 format_version: 6,
                 head_version: 0,
-                checkpoint_version: 0,
+                checkpoint_version,
                 checkpoint: &[],
                 checkpoint_sha256: &[],
                 format_info: &[],
                 publication_state: "published",
                 generation: 1,
             },
-            volume_protocol: &protocol,
-            rows: &NoRows,
+            volume_protocol: protocol,
+            rows,
             lease_renew_interval: Duration::ZERO,
-        };
-        let restored = SharedMetadataAdminBackend::restore_volume(&mut backend, restore).await;
-        let Err(SharedAdminError::Meta(MetaError::Storage(message))) = restored else {
-            panic!("restore must fail closed with a storage gap error");
-        };
-        assert!(message.contains("SFS-1165"), "{message}");
+        }
+    }
 
+    #[tokio::test]
+    async fn restore_refuses_an_undecodable_dump_before_redis_io() {
+        let (mut backend, scripted) = scripted_backend(Vec::new());
+        let protocol = VolumeProtocol::baseline();
+        let restored = SharedMetadataAdminBackend::restore_volume(
+            &mut backend,
+            restore_of(&protocol, &NoRows, 0),
+        )
+        .await;
+        assert!(restored.is_err(), "an empty checkpoint must be refused");
         assert!(scripted.commands.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_pages_skip_the_checkpoint_and_keep_batches_whole() {
+        let event = crate::events::MetaEvent::SetVolumeSettings {
+            settings: VolumeSettings::default(),
+        };
+        let payload = crate::events::encode_event(&event).unwrap();
+        let kind = event.kind();
+        let mut rows = vec![(1, kind, payload.clone())];
+        rows.extend((0..3_000).map(|_| (2, kind, payload.clone())));
+        rows.extend((0..2_000).map(|_| (3, kind, payload.clone())));
+        let rows = EventRows(rows);
+        let protocol = VolumeProtocol::baseline();
+
+        let pages = restore_pages(&restore_of(&protocol, &rows, 1)).unwrap();
+
+        // 3000 + 2000 exceeds one page's 4096 events, and no batch is split.
+        let shape: Vec<_> = pages
+            .iter()
+            .map(|page| {
+                let versions: std::collections::BTreeSet<_> =
+                    page.iter().map(|event| event.batch_version).collect();
+                (page.len(), versions.into_iter().collect::<Vec<_>>())
+            })
+            .collect();
+        assert_eq!(shape, vec![(3_000, vec![2]), (2_000, vec![3])]);
+        assert!(pages[0][0].event_type > 0);
     }
 
     #[tokio::test]

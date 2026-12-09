@@ -224,10 +224,10 @@ matrix.
 These parts stay PostgreSQL-specific by design or wait for a backend that
 needs them:
 
-- The metadata dump format (`studiofs dump`/`load`, dump version 5) stores
-  PostgreSQL schema component revisions and `metadata_state` columns. It is a
-  persisted format, so a second backend needs its own export mapping or a new
-  dump version.
+- The metadata dump format (`studiofs dump`/`load`) keeps the
+  `metadata_state` column names. Dump version 6 records `source_backend` and
+  validates `schema_revisions` against that backend's registry, so a new
+  backend adds its registry and its `export_volume`/`restore_volume` mapping.
 - `PgMetaEngine` is the replicated engine wrapper. Its replay, flush,
   checkpoint, and worker policies live in `shared_metadata`, but a new backend
   currently needs its own engine wrapper around `RedbMetaEngine` and the

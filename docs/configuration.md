@@ -674,19 +674,28 @@ Notes:
 
 ### `dump`
 
-Creates a diagnostic dump from PostgreSQL metadata for a volume.
+Dumps a volume's shared metadata, from PostgreSQL or a Redis-compatible
+server, to a portable file (dump version 6).
 
 ```bash
-studiofs dump <name> --path-to-dump <dump.json>
+studiofs dump <name> --path-to-dump <dump.json> [--allow-snapshots]
 ```
 
 What it does:
-- opens local metadata for the volume,
-- forces metadata flush/sync (`flush_metadata` + `sync_metadata`),
-- exports the dump from PostgreSQL (`volumes`, `metadata_state`, `counters`, `event_log`).
+- for a PostgreSQL volume, opens local metadata and flushes it
+  (`flush_metadata` + `sync_metadata`); for a Redis volume, unmounting every
+  client is the flush,
+- connects through the volume's stored binding (the Redis key prefix included),
+- refuses while any client session is live, and while the volume has Snapshot
+  v2 catalog entries unless `--allow-snapshots` is given,
+- exports the published baseline checkpoint, the event tail, the volume policy
+  and the allocator counters.
 
 Note:
-- PostgreSQL is treated as source of truth for dump export.
+- The shared metadata server is the source of truth for the dump.
+- A dump never carries snapshots. With `--allow-snapshots`, keep the
+  destination Janitor stopped while the old backend's snapshots still pin S3
+  objects: it cannot see them and would delete those objects.
 - The output is written to a temporary file beside the destination, flushed and
   synced, then atomically replaces the previous backup. A write or replacement
   error preserves the previous file and removes the temporary file.
@@ -696,19 +705,35 @@ Note:
 
 ### `load`
 
-Loads a dump into PostgreSQL.
+Loads a dump into PostgreSQL or a Redis-compatible server. A dump from either
+backend loads into either; the `--meta` scheme selects the target.
 
 ```bash
-studiofs load --path-to-dump <dump.json> --postgresql-address <postgres-server-dsn>
+studiofs load --path-to-dump <dump.json> --meta <postgres://...|redis://...|rediss://...>
 ```
 
-Alias:
-- Legacy alias: `--postgresql-adress`.
+Aliases:
+- `--postgresql-address` and the legacy `--postgresql-adress`.
 
 What it does:
-- restores/updates target volume record in `volumes` (matched by UUID from dump),
-- replaces target rows in `metadata_state`, `counters`, and `event_log`;
-- preserves the separate bounded `metadata_state.format_info` bootstrap record.
+- validates the whole dump (versions 5 and 6) before any write,
+- rebinds the dumped format to the target backend, URL and volume ID (Redis:
+  default key prefix), keeping name, UUID, block size, data prefix, object
+  store and encryption,
+- PostgreSQL: restores the volume record (matched by UUID) and replaces
+  `metadata_state`, `counters`, and `event_log` in one transaction,
+- Redis: creates a new volume, refusing a target that already has the dumped
+  name or UUID, and publishes its checkpoint last.
+
+To move a volume between metadata servers or backends:
+
+1. Unmount the volume on every client.
+2. `studiofs dump <name> --path-to-dump <file>`.
+3. Stop the old metadata server, or keep its Janitor stopped. Two metadata
+   servers for one volume would both garbage-collect the same S3 payloads.
+4. `studiofs load --path-to-dump <file> --meta <new server>`.
+5. On each client: `studiofs destroy <name> --local`, then
+   `studiofs discover <name> --meta <new server>`.
 
 ### Snapshot v2 metadata source
 

@@ -476,6 +476,29 @@ impl VolumeKeys {
         ]
     }
 
+    /// `KEYS` for `sfs_restore_volume_begin` (SFS-1165).
+    #[must_use]
+    pub fn restore_volume_begin_keys(&self) -> [&str; 6] {
+        [
+            self.meta.as_str(),
+            self.proto.as_str(),
+            self.proto_hist.as_str(),
+            self.counters.as_str(),
+            self.events.as_str(),
+            self.sess_data.as_str(),
+        ]
+    }
+
+    /// `KEYS` for `sfs_restore_event_page` (SFS-1165).
+    #[must_use]
+    pub fn restore_event_page_keys(&self) -> [&str; 3] {
+        [
+            self.meta.as_str(),
+            self.events.as_str(),
+            self.events_idx.as_str(),
+        ]
+    }
+
     /// `KEYS` for `sfs_seed_trash_authority` (SFS-1047 WU2).
     #[must_use]
     pub fn seed_trash_authority_keys(&self) -> [&str; 2] {

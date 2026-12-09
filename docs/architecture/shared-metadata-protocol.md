@@ -280,8 +280,8 @@ backward compatible.
    SFS-1039 implemented this port as `SharedMetadataAdminBackend`
    (`shared_metadata/admin.rs`): `export_volume` and `restore_volume` carry
    typed records, and `crates/studiofs/src/cli/dump_load.rs` no longer contains
-   SQL. The dump file itself (dump version 5) still records PostgreSQL schema
-   component revisions and is unchanged.
+   SQL. Dump version 6 (SFS-1165) names the source backend and records that
+   backend's schema revisions, so a dump moves between PostgreSQL and Redis.
 
 4. **Encryption key table (`volume_crypto_keys`):**
    `SharedMetadataAdminPort::init_volume` (implemented in SFS-1039 as

@@ -22,6 +22,7 @@ use crate::shared_metadata::admin::{
     SharedAdminOperationFailure, SharedCounterRecord, SharedEventRecord, SharedEventView,
     SharedMetadataAdminBackend, SharedMetadataStateRecord, SharedSchemaStatus, SharedVolumeExport,
     SharedVolumeHead, SharedVolumeRecord, SharedVolumeRestore, VolumeDestroyStart,
+    rebind_shared_volume_id,
 };
 use crate::shared_metadata::lifecycle::crypto::VolumeIdentityProvisioning;
 use crate::trash::{CompressionPolicy, VolumeSettings};
@@ -721,6 +722,14 @@ async fn export_volume(
         })
         .collect::<Result<Vec<_>, tokio_postgres::Error>>()
         .map_err(|source| operation_failure("decode event_log rows", &source))?;
+    let snapshot_entries: i64 = transaction
+        .query_one(
+            "SELECT count(*) FROM snapshot_catalog WHERE vol = $1 AND lifecycle <> 'deleted'",
+            &[&volume.volume_id],
+        )
+        .await
+        .and_then(|row| row.try_get(0))
+        .map_err(|source| operation_failure("count snapshot_catalog entries", &source))?;
 
     let state = SharedMetadataStateRecord {
         format_version: row.try_get(3).map_err(decode_state_row)?,
@@ -743,22 +752,8 @@ async fn export_volume(
         schema_revisions,
         counters,
         events,
+        snapshot_entries: u64::try_from(snapshot_entries).unwrap_or(0),
     })
-}
-
-/// Rewrites the shared volume ID inside serialized [`FormatInfo`] for a restore target.
-fn rebind_shared_volume_id(
-    format_info: &[u8],
-    volume_id: i64,
-) -> Result<Vec<u8>, SharedAdminError> {
-    let mut format = crate::decode_format_info(format_info)?;
-    let binding = format
-        .metadata
-        .postgres
-        .as_mut()
-        .ok_or(SharedAdminError::UnboundFormat)?;
-    binding.volume_id = volume_id;
-    serde_json::to_vec(&format).map_err(|error| MetaError::Serialization(error.to_string()).into())
 }
 
 async fn restore_volume(
@@ -828,7 +823,7 @@ async fn restore_volume(
         }
     }
     let state = restore.state;
-    let format_info_bytes = rebind_shared_volume_id(state.format_info, target_vol)?;
+    let format_info_bytes = rebind_shared_volume_id(state.format_info, target_vol, None)?;
 
     for (kind, tables) in [
         (RestoreTargetStateKind::SnapshotV2, &SNAPSHOT_V2_TABLES[..]),
@@ -1019,7 +1014,7 @@ mod tests {
         });
         let bytes = serde_json::to_vec(&format_info).unwrap();
 
-        let rebound = rebind_shared_volume_id(&bytes, 42).unwrap();
+        let rebound = rebind_shared_volume_id(&bytes, 42, None).unwrap();
         let rebound = crate::decode_format_info(&rebound).unwrap();
 
         assert_eq!(rebound.metadata.postgres.unwrap().volume_id, 42);
