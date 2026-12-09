@@ -7,7 +7,6 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 use studiofs_data::janitor::{JanitorKeyStat, JanitorObjectStore};
 use studiofs_data::object::canonical_object_delete_keys;
-use tokio_postgres::NoTls;
 
 use super::recoverable_trash::{checked_command, expect_payload, wait_absent};
 use super::snapshot_v2::{parse_snapshot_id, redact_diagnostics, snapshot_create_args};
@@ -533,24 +532,26 @@ where
         .enable_all()
         .build()?;
     let operation = async {
-        let (client, conn) =
-            tokio::time::timeout(DB_TIMEOUT, tokio_postgres::connect(&config.meta_dsn, NoTls))
-                .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("{op_name}: PG connect timeout"),
-                    )
-                })?
-                .map_err(|err| {
-                    io::Error::new(
-                        pg_observation_error_kind(&err),
-                        format!(
-                            "{op_name}: PG connect failed: {}",
-                            redact_diagnostics(config, &err.to_string())
-                        ),
-                    )
-                })?;
+        let (client, conn) = tokio::time::timeout(
+            DB_TIMEOUT,
+            tokio_postgres::connect(&config.meta_dsn, config.postgres_tls()?),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{op_name}: PG connect timeout"),
+            )
+        })?
+        .map_err(|err| {
+            io::Error::new(
+                pg_observation_error_kind(&err),
+                format!(
+                    "{op_name}: PG connect failed: {}",
+                    redact_diagnostics(config, &err.to_string())
+                ),
+            )
+        })?;
         let conn_task = tokio::spawn(async move {
             let _ = conn.await;
         });

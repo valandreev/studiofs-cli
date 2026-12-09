@@ -80,6 +80,7 @@ pub(super) fn _test_config(root: &Path) -> ClientControllerConfig {
         client_env_overrides: std::collections::BTreeMap::new(),
         mount_arg_overrides: std::collections::BTreeMap::new(),
         client_bin_overrides: std::collections::BTreeMap::new(),
+        tls_ca_file: None,
     }
 }
 

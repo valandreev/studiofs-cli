@@ -394,10 +394,17 @@ pub fn run_with_executor(
     let infra_mode = request.infra;
     let meta_backend = request.meta_backend;
     let compose_stack = if has_runnable && infra_mode == InfraMode::Compose {
-        Some(DockerComposeStack::new(
-            ComposeConfig::for_run(&run_id, &sandbox, request.port_range.clone())
-                .with_meta_backend(meta_backend),
-        )?)
+        Some(
+            DockerComposeStack::new(
+                ComposeConfig::for_run(&run_id, &sandbox, request.port_range.clone())
+                    .with_meta_backend(meta_backend),
+            )?
+            .with_postgres_cleartext(
+                scenarios
+                    .iter()
+                    .any(|resolved| scenario::uses_cleartext_postgres(resolved.definition.name)),
+            ),
+        )
     } else {
         None
     };
@@ -1586,11 +1593,25 @@ fn prepare_preflight(
     }
 
     match stack.start(executor) {
-        Ok(()) => checks.push(PreflightCheckReport {
-            name: "docker compose up --wait".to_string(),
-            status: RunStatus::Passed,
-            detail: "required services are running or healthy".to_string(),
-        }),
+        Ok(()) => {
+            checks.push(PreflightCheckReport {
+                name: "docker compose up --wait".to_string(),
+                status: RunStatus::Passed,
+                detail: "required services are running or healthy".to_string(),
+            });
+            let tls = preflight_check_report(stack.postgres_tls_check(executor));
+            let failed = tls.status != RunStatus::Passed;
+            checks.push(tls);
+            if failed {
+                return Ok(PreparedPreflight {
+                    report: PreflightReport {
+                        status: RunStatus::PreflightFailed,
+                        checks,
+                    },
+                    compose_start_attempted: true,
+                });
+            }
+        }
         Err(err) => {
             checks.push(PreflightCheckReport {
                 name: "docker compose up --wait".to_string(),
@@ -5093,6 +5114,13 @@ plain child stderr\n",
     impl CommandExecutor for RecordingExecutor {
         fn probe_port(&self, _host: &str, _port: u16) -> std::io::Result<()> {
             Ok(())
+        }
+
+        fn probe_postgres_tls(
+            &self,
+            _probe: &crate::infra::PostgresTlsProbe,
+        ) -> Result<String, String> {
+            Ok("recorded".to_string())
         }
 
         fn run(&self, command: &crate::infra::CommandSpec) -> std::io::Result<CommandOutput> {

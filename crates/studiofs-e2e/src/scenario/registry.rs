@@ -119,6 +119,21 @@ const RELEASE_GATE_EXCLUDED: [&str; 5] = [
     REDIS_TRANSPORT_FAILURE_HANDLING,
 ];
 
+/// Scenarios that run released `studiofs` binaries. Those predate PostgreSQL
+/// `STUDIOFS_TLS_CA_FILE` support (SFS-1172), so they cannot trust the per-run
+/// CA: their DSN uses `sslmode=disable` and their run's PostgreSQL also accepts
+/// cleartext TCP (SFS-1174).
+const CLEARTEXT_POSTGRES_SCENARIOS: [&str; 3] = [
+    MOUNTED_FORWARD_COMPAT_MATRIX,
+    FORWARD_COMPAT_MATRIX_ALIAS,
+    "published-volume-fixture-capture",
+];
+
+/// Whether `scenario` must reach the Compose PostgreSQL over cleartext.
+pub fn uses_cleartext_postgres(scenario: &str) -> bool {
+    CLEARTEXT_POSTGRES_SCENARIOS.contains(&scenario)
+}
+
 /// Selector that expands to every registered scenario that runs on all
 /// metadata backends (the shared PostgreSQL/Valkey matrix, SFS-1050).
 pub const BACKEND_MATRIX_SELECTOR: &str = "backend-matrix";

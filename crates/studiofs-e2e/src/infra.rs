@@ -62,10 +62,20 @@ const VALKEY_COMPOSE_PROFILE: &str = "valkey";
 pub const VALKEY_FIXTURE_USER: &str = "studiofs";
 /// Host binding of the Compose Valkey TLS listener.
 pub const VALKEY_TLS_SERVICE_NAME: &str = "valkey-tls";
-/// Sandbox subdirectory with the run's Valkey TLS CA (`ca.pem`) and server
+/// Sandbox subdirectory with the run's TLS CA (`ca.pem`) and server
 /// certificate, mounted read-only into the Valkey container.
 pub const VALKEY_TLS_DIR: &str = "valkey-tls";
 const VALKEY_TLS_DIR_ENV: &str = "STUDIOFS_E2E_VALKEY_TLS_DIR";
+/// Sandbox subdirectory with the run's TLS CA (`ca.pem`), server certificate
+/// and `pg_hba.conf`, mounted read-only into the PostgreSQL container.
+pub const POSTGRES_TLS_DIR: &str = "postgres-tls";
+const POSTGRES_TLS_DIR_ENV: &str = "STUDIOFS_E2E_POSTGRES_TLS_DIR";
+/// `pg_hba.conf` of a run whose clients all speak TLS: TCP connections without
+/// TLS match no line and are refused.
+const POSTGRES_HBA_TLS_ONLY: &str = "local all all trust\nhostssl all all all scram-sha-256\n";
+/// `pg_hba.conf` of a run with released binaries that cannot trust the run CA.
+const POSTGRES_HBA_ALLOW_CLEARTEXT: &str =
+    "local all all trust\nhostssl all all all scram-sha-256\nhostnossl all all all scram-sha-256\n";
 
 const SERVICE_PORTS: &[ServicePortSpec] = &[
     ServicePortSpec {
@@ -295,6 +305,11 @@ pub trait CommandExecutor {
     /// Checks whether the host can bind a service port.
     fn probe_port(&self, host: &str, port: u16) -> std::io::Result<()> {
         TcpListener::bind((host, port)).map(drop)
+    }
+
+    /// Connects to the started Compose PostgreSQL with and without the run CA.
+    fn probe_postgres_tls(&self, probe: &PostgresTlsProbe) -> Result<String, String> {
+        probe.run()
     }
 }
 
@@ -669,8 +684,8 @@ pub enum InfraError {
     /// YAML encoding/decoding failure.
     #[error("infra YAML failed: {0}")]
     Yaml(#[from] serde_saphyr::Error),
-    /// Generating the Valkey TLS certificates failed.
-    #[error("Valkey TLS certificate generation failed: {0}")]
+    /// Generating the run's TLS certificates failed.
+    #[error("TLS certificate generation failed: {0}")]
     Certificate(#[from] rcgen::Error),
 }
 
@@ -684,6 +699,7 @@ pub struct DockerComposeStack {
     ports: Vec<ServicePort>,
     wait_timeout_secs: u64,
     meta_backend: MetaBackend,
+    postgres_allows_cleartext: bool,
 }
 
 impl DockerComposeStack {
@@ -702,7 +718,17 @@ impl DockerComposeStack {
             ports,
             wait_timeout_secs: config.wait_timeout_secs,
             meta_backend: config.meta_backend,
+            postgres_allows_cleartext: false,
         })
+    }
+
+    /// Lets the Compose PostgreSQL also accept cleartext TCP clients, for runs
+    /// with released binaries that cannot trust the per-run CA. TLS clients
+    /// still verify the server certificate.
+    #[must_use]
+    pub fn with_postgres_cleartext(mut self, allow: bool) -> Self {
+        self.postgres_allows_cleartext = allow;
+        self
     }
 
     /// Returns the shared metadata server this stack serves.
@@ -735,10 +761,58 @@ impl DockerComposeStack {
             self.sandbox.join("ports.json"),
             serde_json::to_vec_pretty(&serde_json::json!({ "ports": self.ports }))?,
         )?;
+        let postgres_tls = self.sandbox.join(POSTGRES_TLS_DIR);
+        let mut tls_dirs = vec![postgres_tls.clone()];
         if self.meta_backend == MetaBackend::Valkey {
-            write_valkey_tls_material(&self.sandbox.join(VALKEY_TLS_DIR))?;
+            tls_dirs.push(self.sandbox.join(VALKEY_TLS_DIR));
         }
+        write_tls_material(&tls_dirs)?;
+        fs::write(
+            postgres_tls.join("pg_hba.conf"),
+            if self.postgres_allows_cleartext {
+                POSTGRES_HBA_ALLOW_CLEARTEXT
+            } else {
+                POSTGRES_HBA_TLS_ONLY
+            },
+        )?;
         Ok(())
+    }
+
+    /// Proves the started PostgreSQL serves TLS with the run's certificate: a
+    /// connection that trusts the run CA uses TLS, one that trusts only the
+    /// WebPKI roots or another fresh CA fails certificate validation, and (unless
+    /// the run allows cleartext) a cleartext connection is refused.
+    pub fn postgres_tls_check(&self, executor: &dyn CommandExecutor) -> InfraCheck {
+        let name = "postgres TLS with the per-run CA".to_string();
+        let Some(port) = self
+            .ports
+            .iter()
+            .find(|port| port.service == POSTGRES_SERVICE_NAME)
+        else {
+            return InfraCheck {
+                name,
+                passed: false,
+                detail: "no PostgreSQL port was allocated".to_string(),
+            };
+        };
+        let probe = PostgresTlsProbe {
+            host: port.host.clone(),
+            port: port.host_port,
+            tls_dir: self.sandbox.join(POSTGRES_TLS_DIR),
+            cleartext_allowed: self.postgres_allows_cleartext,
+        };
+        match executor.probe_postgres_tls(&probe) {
+            Ok(detail) => InfraCheck {
+                name,
+                passed: true,
+                detail,
+            },
+            Err(detail) => InfraCheck {
+                name,
+                passed: false,
+                detail,
+            },
+        }
     }
 
     /// Runs preflight checks for compose and required network resources.
@@ -1512,9 +1586,9 @@ fn port_check(port: &ServicePort, executor: &dyn CommandExecutor) -> InfraCheck 
 }
 
 /// Environment for every `docker compose` command of one run: the run id, the
-/// allocated host ports, and the profile of the selected metadata backend. A
-/// Valkey run also names its TLS material directory below `sandbox`, so a later
-/// `up` of one service keeps the same bind mount.
+/// allocated host ports, the profile of the selected metadata backend, and the
+/// TLS material directories below `sandbox`, so a later `up` of one service keeps
+/// the same bind mounts.
 pub fn compose_environment(
     run_id: &str,
     ports: &[ServicePort],
@@ -1528,19 +1602,28 @@ pub fn compose_environment(
             .map(|port| (port.env_var.clone(), port.host_port.to_string())),
     );
     env.extend(meta_backend.compose_environment());
+    // Compose resolves relative bind sources against the compose file, not the cwd.
+    let tls_dir_env = |var: &str, dir: &str| {
+        let dir = std::path::absolute(sandbox.join(dir)).unwrap_or_else(|_| sandbox.join(dir));
+        (var.to_string(), dir.display().to_string())
+    };
+    env.push(tls_dir_env(POSTGRES_TLS_DIR_ENV, POSTGRES_TLS_DIR));
     if meta_backend == MetaBackend::Valkey {
-        // Compose resolves relative bind sources against the compose file, not the cwd.
-        let dir = std::path::absolute(sandbox.join(VALKEY_TLS_DIR))
-            .unwrap_or_else(|_| sandbox.join(VALKEY_TLS_DIR));
-        env.push((VALKEY_TLS_DIR_ENV.to_string(), dir.display().to_string()));
+        env.push(tls_dir_env(VALKEY_TLS_DIR_ENV, VALKEY_TLS_DIR));
     }
     env
 }
 
-/// Writes a throwaway CA (`ca.pem`) and a `localhost`/`127.0.0.1` server
-/// certificate (`server.pem`, `server.key`) for the Compose Valkey TLS
-/// listener. Every run gets a fresh CA, so no key is ever reused or committed.
-pub fn write_valkey_tls_material(dir: &Path) -> Result<(), InfraError> {
+/// The run CA every StudioFS client and harness connection trusts.
+pub fn run_ca_file(sandbox: &Path) -> PathBuf {
+    sandbox.join(POSTGRES_TLS_DIR).join("ca.pem")
+}
+
+/// Writes one throwaway CA (`ca.pem`) and one `localhost`/`127.0.0.1` server
+/// certificate (`server.pem`, `server.key`) into each of `dirs`. Every run gets
+/// a fresh CA, so no key is ever reused or committed; the PostgreSQL and Valkey
+/// listeners share it so one `STUDIOFS_TLS_CA_FILE` trusts both.
+pub fn write_tls_material(dirs: &[PathBuf]) -> Result<(), InfraError> {
     use rcgen::{
         BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair,
         KeyUsagePurpose,
@@ -1550,7 +1633,7 @@ pub fn write_valkey_tls_material(dir: &Path) -> Result<(), InfraError> {
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     ca_params
         .distinguished_name
-        .push(DnType::CommonName, "studiofs-e2e Valkey CA");
+        .push(DnType::CommonName, "studiofs-e2e run CA");
     let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate()?)?;
     let server_key = KeyPair::generate()?;
     let mut server_params =
@@ -1559,11 +1642,132 @@ pub fn write_valkey_tls_material(dir: &Path) -> Result<(), InfraError> {
         .distinguished_name
         .push(DnType::CommonName, "localhost");
     let server = server_params.signed_by(&server_key, &ca)?;
-    fs::create_dir_all(dir)?;
-    fs::write(dir.join("ca.pem"), ca.pem())?;
-    fs::write(dir.join("server.pem"), server.pem())?;
-    fs::write(dir.join("server.key"), server_key.serialize_pem())?;
+    for dir in dirs {
+        fs::create_dir_all(dir)?;
+        fs::write(dir.join("ca.pem"), ca.pem())?;
+        fs::write(dir.join("server.pem"), server.pem())?;
+        fs::write(dir.join("server.key"), server_key.serialize_pem())?;
+    }
     Ok(())
+}
+
+/// What the PostgreSQL TLS preflight connects to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostgresTlsProbe {
+    /// Loopback host of the published PostgreSQL port.
+    pub host: String,
+    /// Published PostgreSQL host port.
+    pub port: u16,
+    /// Run TLS directory with `ca.pem`; the wrong-CA probe writes below it.
+    pub tls_dir: PathBuf,
+    /// Whether the run's `pg_hba.conf` accepts cleartext TCP clients.
+    pub cleartext_allowed: bool,
+}
+
+impl PostgresTlsProbe {
+    /// Runs the positive and negative TLS connections; `Err` names the first
+    /// expectation that failed. Errors never carry the DSN or its password.
+    pub fn run(&self) -> Result<String, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("probe runtime failed: {error}"))?;
+        runtime.block_on(self.run_async())
+    }
+
+    async fn run_async(&self) -> Result<String, String> {
+        use studiofs_meta::pg_transport::StudioPgTls;
+        const TIMEOUT: Duration = Duration::from_secs(15);
+        let dsn = |sslmode: &str| {
+            format!(
+                "postgres://studiofs:studiofs@{}:{}/studiofs?sslmode={sslmode}",
+                self.host, self.port
+            )
+        };
+        let tls = |ca: Option<&Path>| {
+            StudioPgTls::with_ca_file(ca).map_err(|error| format!("TLS connector failed: {error}"))
+        };
+        let connect = |sslmode: &'static str, tls: StudioPgTls| {
+            let dsn = dsn(sslmode);
+            async move {
+                match tokio::time::timeout(TIMEOUT, tokio_postgres::connect(&dsn, tls)).await {
+                    Ok(Ok((client, connection))) => {
+                        let task = tokio::spawn(connection);
+                        let ssl = client
+                            .query_one(
+                                "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+                                &[],
+                            )
+                            .await
+                            .map(|row| row.get::<_, bool>(0));
+                        drop(client);
+                        let _ = task.await;
+                        ssl.map(Ok).map_err(|error| error_chain(&error))
+                    }
+                    Ok(Err(error)) => Ok(Err(error_chain(&error))),
+                    Err(_) => Err(format!("sslmode={sslmode} connection timed out")),
+                }
+            }
+        };
+
+        let ca = self.tls_dir.join("ca.pem");
+        match connect("require", tls(Some(&ca))?).await? {
+            Ok(true) => {}
+            Ok(false) => return Err("run-CA connection is not encrypted".to_string()),
+            Err(error) => return Err(format!("run-CA TLS connection failed: {error}")),
+        }
+        let other_ca_dir = self.tls_dir.join("wrong-ca-probe");
+        write_tls_material(std::slice::from_ref(&other_ca_dir))
+            .map_err(|error| format!("wrong-CA material failed: {error}"))?;
+        for (label, ca) in [
+            ("WebPKI roots only", None),
+            ("another fresh CA", Some(other_ca_dir.join("ca.pem"))),
+        ] {
+            match connect("require", tls(ca.as_deref())?).await? {
+                Err(error) if error.contains("certificate") => {}
+                Err(error) => {
+                    return Err(format!(
+                        "{label}: connection failed without a certificate error: {error}"
+                    ));
+                }
+                Ok(ssl) => {
+                    return Err(format!(
+                        "{label}: connection without the run CA succeeded (ssl={ssl})"
+                    ));
+                }
+            }
+        }
+        let cleartext = connect("disable", tls(None)?).await?;
+        let cleartext_detail = match (self.cleartext_allowed, cleartext) {
+            (false, Err(error)) if error.contains("no encryption") => {
+                "cleartext TCP refused by pg_hba.conf"
+            }
+            (false, outcome) => {
+                return Err(format!(
+                    "cleartext TCP was not refused by pg_hba.conf: {outcome:?}"
+                ));
+            }
+            (true, Ok(false)) => "cleartext TCP allowed for released binaries in this run",
+            (true, outcome) => {
+                return Err(format!("cleartext TCP probe failed: {outcome:?}"));
+            }
+        };
+        Ok(format!(
+            "run CA verified over TLS; WebPKI-only and wrong-CA clients fail certificate validation; {cleartext_detail}"
+        ))
+    }
+}
+
+/// Display of an error and its sources, which hold the TLS or server reason.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }
 
 fn command_failure_detail(status: i32, stderr: &str) -> String {

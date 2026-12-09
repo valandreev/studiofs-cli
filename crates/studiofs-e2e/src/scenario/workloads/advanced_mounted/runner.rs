@@ -1082,7 +1082,7 @@ pub(in crate::scenario) fn run_large_history_cold_bootstrap_body(
             .discover(LARGE_HISTORY_COLD_CLIENT)
             .map_err(ScenarioError::from),
     )?);
-    let mut replay_gate = Some(LargeHistoryReplayGate::acquire(&config.meta_dsn)?);
+    let mut replay_gate = Some(LargeHistoryReplayGate::acquire(config)?);
     operations.push(required_op(
         started,
         operations.len() + 1,

@@ -133,7 +133,7 @@ fn authority_head(config: &crate::client::ClientControllerConfig) -> Result<i64,
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let (client, connection) = tokio::time::timeout(Duration::from_secs(15), tokio_postgres::connect(&config.meta_dsn, tokio_postgres::NoTls))
+        let (client, connection) = tokio::time::timeout(Duration::from_secs(15), tokio_postgres::connect(&config.meta_dsn, config.postgres_tls()?))
             .await.map_err(|_| io::Error::other("authority connection timed out"))?
             .map_err(|_| io::Error::other("authority connection failed"))?;
         let connection = tokio::spawn(async move { let _ = connection.await; });
@@ -156,7 +156,7 @@ fn shared_xattr_event_count(
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let (client, connection) = tokio::time::timeout(Duration::from_secs(15), tokio_postgres::connect(&config.meta_dsn, tokio_postgres::NoTls))
+        let (client, connection) = tokio::time::timeout(Duration::from_secs(15), tokio_postgres::connect(&config.meta_dsn, config.postgres_tls()?))
             .await.map_err(|_| io::Error::other("receipt authority connection timed out"))?
             .map_err(|_| io::Error::other("receipt authority connection failed"))?;
         let connection = tokio::spawn(async move { let _ = connection.await; });

@@ -13,7 +13,7 @@ use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Sha256;
-use tokio_postgres::NoTls;
+use studiofs_meta::pg_transport::StudioPgTls;
 use url::Url;
 
 use super::*;
@@ -876,6 +876,7 @@ where
     command.env("STUDIOFS_CLIENT_ROOT", &client.client_root);
     command.env("STUDIOFS_DAEMON_LOG_DIR", client.client_root.join("logs"));
     command.env("STUDIOFS_DAEMON_LOG_STEM", "studiofs-snapshot");
+    command.envs(config.tls_env());
     if let Some(overrides) = config.client_env_overrides.get(&client.name) {
         for (key, value) in overrides {
             command.env(key, value);
@@ -976,6 +977,7 @@ where
     let snapshot_id = snapshot_id.to_string();
     runtime.block_on(wait_for_snapshot_state_async(
         &dsn,
+        &config.postgres_tls()?,
         &volume,
         &snapshot_id,
         predicate,
@@ -994,13 +996,19 @@ impl Drop for SnapshotStateConnection {
     }
 }
 
-async fn connect_snapshot_state(dsn: &str) -> Result<SnapshotStateConnection, ScenarioError> {
-    let (client, connection) = tokio_postgres::connect(dsn, NoTls).await.map_err(|error| {
-        ScenarioError::Io(io::Error::other(format!(
-            "snapshot state connection failed: {}",
-            redact_pg_diagnostics(dsn, &error.to_string())
-        )))
-    })?;
+async fn connect_snapshot_state(
+    dsn: &str,
+    tls: &StudioPgTls,
+) -> Result<SnapshotStateConnection, ScenarioError> {
+    let (client, connection) =
+        tokio_postgres::connect(dsn, tls.clone())
+            .await
+            .map_err(|error| {
+                ScenarioError::Io(io::Error::other(format!(
+                    "snapshot state connection failed: {}",
+                    redact_pg_diagnostics(dsn, &error.to_string())
+                )))
+            })?;
     let connection_task = tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -1012,6 +1020,7 @@ async fn connect_snapshot_state(dsn: &str) -> Result<SnapshotStateConnection, Sc
 
 async fn wait_for_snapshot_state_async<F>(
     dsn: &str,
+    tls: &StudioPgTls,
     volume: &str,
     snapshot_id: &str,
     predicate: F,
@@ -1024,7 +1033,7 @@ where
     let mut connection = None;
     loop {
         if connection.is_none() {
-            match connect_snapshot_state(dsn).await {
+            match connect_snapshot_state(dsn, tls).await {
                 Ok(new_connection) => connection = Some(new_connection),
                 Err(error) => {
                     let observed = error.to_string();

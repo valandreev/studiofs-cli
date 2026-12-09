@@ -58,6 +58,23 @@ fn compose_file_defines_required_services_healthchecks_and_project_ports() {
         "baseline E2E infra must use the latest RustFS image"
     );
     assert!(!compose.contains("rustfs/rustfs:1.0.0-alpha.94"));
+    // SFS-1174: PostgreSQL serves TLS from the runner's per-run material, with a
+    // private copy of the key and the runner's pg_hba.conf.
+    for required in [
+        "source: ${STUDIOFS_E2E_POSTGRES_TLS_DIR:-./postgres-tls}",
+        "install -o postgres -g postgres -m 0600 /tls/server.key /run/studiofs-tls/server.key",
+        "exec docker-entrypoint.sh postgres",
+        "-c ssl=on",
+        "-c ssl_cert_file=/tls/server.pem",
+        "-c ssl_key_file=/run/studiofs-tls/server.key",
+        "-c ssl_ca_file=/tls/ca.pem",
+        "-c hba_file=/tls/pg_hba.conf",
+    ] {
+        assert!(
+            compose.contains(required),
+            "postgres TLS wiring lacks {required}"
+        );
+    }
 }
 
 #[test]
@@ -648,9 +665,16 @@ fn valkey_stack_enables_its_compose_profile_and_requires_the_pinned_image() {
         tls_dir.display().to_string()
     )));
     stack.prepare_artifacts().unwrap();
+    // PostgreSQL and Valkey share one run CA, so one STUDIOFS_TLS_CA_FILE trusts both.
+    let postgres_tls_dir = temp.path().join("compose-valkey").join("postgres-tls");
     for file in ["ca.pem", "server.pem", "server.key"] {
         let pem = std::fs::read_to_string(tls_dir.join(file)).unwrap();
         assert!(pem.starts_with("-----BEGIN "), "{file}");
+        assert_eq!(
+            pem,
+            std::fs::read_to_string(postgres_tls_dir.join(file)).unwrap(),
+            "{file}"
+        );
     }
     let checks = stack.preflight(&RecordingExecutor::default());
     let baseline = checks
@@ -687,6 +711,69 @@ fn valkey_stack_enables_its_compose_profile_and_requires_the_pinned_image() {
             .expect("baseline contract check");
         assert_eq!(baseline.passed, passes, "{backend}: {baseline:?}");
     }
+}
+
+#[test]
+fn postgres_stack_mounts_fresh_tls_material_and_a_tls_only_hba() {
+    let temp = studiofs_test_support::workspace_target_tempdir("test-");
+    let sandbox = temp.path().join("compose-pg-tls");
+    let stack =
+        DockerComposeStack::new(ComposeConfig::for_run("compose-pg-tls", &sandbox, None)).unwrap();
+    let tls_dir = sandbox.join("postgres-tls");
+    assert!(stack.up_command().env.contains(&(
+        "STUDIOFS_E2E_POSTGRES_TLS_DIR".to_string(),
+        tls_dir.display().to_string()
+    )));
+
+    stack.prepare_artifacts().unwrap();
+    let first_ca = std::fs::read_to_string(tls_dir.join("ca.pem")).unwrap();
+    assert!(first_ca.starts_with("-----BEGIN CERTIFICATE-----"));
+    assert!(
+        std::fs::read_to_string(tls_dir.join("server.key"))
+            .unwrap()
+            .starts_with("-----BEGIN PRIVATE KEY-----")
+    );
+    // TCP clients match only `hostssl`: a cleartext client is refused.
+    assert_eq!(
+        std::fs::read_to_string(tls_dir.join("pg_hba.conf")).unwrap(),
+        "local all all trust
+hostssl all all all scram-sha-256
+"
+    );
+    // Each preparation generates a new CA; nothing is reused between runs.
+    stack.prepare_artifacts().unwrap();
+    assert_ne!(
+        first_ca,
+        std::fs::read_to_string(tls_dir.join("ca.pem")).unwrap()
+    );
+
+    // A run with released binaries also accepts cleartext TCP clients.
+    let legacy_sandbox = temp.path().join("compose-pg-legacy");
+    DockerComposeStack::new(ComposeConfig::for_run(
+        "compose-pg-legacy",
+        &legacy_sandbox,
+        None,
+    ))
+    .unwrap()
+    .with_postgres_cleartext(true)
+    .prepare_artifacts()
+    .unwrap();
+    let hba =
+        std::fs::read_to_string(legacy_sandbox.join("postgres-tls").join("pg_hba.conf")).unwrap();
+    assert!(
+        hba.contains(
+            "hostssl all all all scram-sha-256
+"
+        ),
+        "{hba}"
+    );
+    assert!(
+        hba.contains(
+            "hostnossl all all all scram-sha-256
+"
+        ),
+        "{hba}"
+    );
 }
 
 #[test]
