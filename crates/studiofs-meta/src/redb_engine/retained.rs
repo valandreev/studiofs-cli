@@ -75,6 +75,22 @@ fn apply_base_content_identity(attr: &mut InodeAttr, base_attr: &InodeAttr) -> b
     changed
 }
 
+/// Combines a locally published graph with the pending overlay above it into one
+/// slice list per chunk. Overlay writes append slices in list order with rising
+/// slice order, and the later order wins, so the published slices go first and
+/// the overlay slices (including tombstones) last, preserving what reads saw.
+fn layer_overlay_over_published(
+    published: Vec<(crate::schema::ChunkId, Vec<crate::schema::SliceRecord>)>,
+    overlay: Vec<(crate::schema::ChunkId, Vec<crate::schema::SliceRecord>)>,
+) -> Vec<(crate::schema::ChunkId, Vec<crate::schema::SliceRecord>)> {
+    let mut layered = BTreeMap::<crate::schema::ChunkId, Vec<_>>::new();
+    for (chunk_id, mut slices) in published.into_iter().chain(overlay) {
+        slices.sort_by_key(|slice| slice.order);
+        layered.entry(chunk_id).or_default().extend(slices);
+    }
+    layered.into_iter().collect()
+}
+
 struct RetainedSubtreeEntry {
     parent: Ino,
     name: Vec<u8>,
@@ -877,12 +893,12 @@ impl RedbMetaEngine {
                     }
                 }
                 if later_content_write {
-                    if current.content_epoch > restore_epoch {
-                        continue;
-                    }
-                    // A local publication is only a private base until shared ack, and foreign
-                    // replay may have already replaced REGULAR_FILE_BASE_TABLE with the winner's
-                    // graph. Recover B's accepted graph from its unpublished publish event first.
+                    // A write after a local publication starts a newer generation
+                    // (`content_epoch > restore_epoch`); it is rebased like any other accepted
+                    // write. A local publication is only a private base until shared ack, and
+                    // foreign replay may have already replaced REGULAR_FILE_BASE_TABLE with the
+                    // winner's graph. Recover B's accepted graph from its unpublished publish
+                    // event first, with any pending overlay layered above it.
                     let latest_published_chunks = || {
                         rows[end + 1..]
                             .iter()
@@ -918,11 +934,17 @@ impl RedbMetaEngine {
                             )?
                         }
                     } else {
-                        Self::regular_file_chunk_rows_for_inode_in_write_txn(
+                        let overlay = Self::regular_file_chunk_rows_for_inode_in_write_txn(
                             &txn,
                             REGULAR_FILE_OVERLAY_TABLE,
                             ino,
-                        )?
+                        )?;
+                        // The pending overlay of a later generation covers only what it
+                        // rewrote; the rest of the accepted file is the published graph.
+                        match latest_published_chunks() {
+                            Some(published) => layer_overlay_over_published(published, overlay),
+                            None => overlay,
+                        }
                     };
                     let base_epoch = txn
                         .open_table(BASE_INODES_TABLE)

@@ -12729,6 +12729,217 @@ fn retained_losing_restore_published_post_restore_write_survives_replay_before_f
 }
 
 #[test]
+#[ignore = "requires PostgreSQL; a later-generation write after a locally published losing restore must survive replay before flush"]
+fn retained_losing_restore_later_generation_write_survives_replay_before_flush() {
+    use crate::engine::MetaEngine;
+    use crate::trash::{MetaRetainedStore, MetaVolumeSettings};
+
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    for promote_later_write in [false, true] {
+        let volume = PgTestVolume::new(
+            &dsn,
+            if promote_later_write {
+                "retained-later-gen-write-promoted"
+            } else {
+                "retained-later-gen-write-overlay"
+            },
+        );
+        let dir = studiofs_test_support::workspace_target_tempdir("retained-later-gen-write-");
+        let a_path = dir.path().join("a");
+        let b_path = dir.path().join("b");
+        seed_local(&a_path, &volume.format_info());
+        seed_local(&b_path, &volume.format_info());
+
+        let a = retained_test_engine(&a_path);
+        a.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+        let winner_parent = a
+            .create_dir(ROOT_INO, b"winner-parent", 0, 0, 0o755)
+            .unwrap();
+        let loser_parent = a
+            .create_dir(ROOT_INO, b"loser-parent", 0, 0, 0o755)
+            .unwrap();
+        let source = a.create_dir(ROOT_INO, b"source", 0, 0, 0o755).unwrap();
+        let graph_size = u64::from(crate::schema::DEFAULT_CHUNK_SIZE) + 64;
+        let stage_graph = |engine: &PgMetaEngine, ino, object| {
+            set_file_state(engine, ino, graph_size, 1);
+            let chunks = [(0, crate::schema::DEFAULT_CHUNK_SIZE), (1, 64)].map(|(chunk, size)| {
+                (
+                    crate::schema::ChunkId(chunk),
+                    vec![crate::schema::SliceRecord::new(
+                        crate::schema::SliceId(0),
+                        crate::schema::SliceOrder(0),
+                        crate::schema::SliceRange::new(0, size).unwrap(),
+                        PayloadRef::new_partial(object + chunk, size),
+                    )],
+                )
+            });
+            engine
+                .flush_regular_file_overlay_slices(ino, &chunks)
+                .unwrap();
+        };
+        let file = a.create_file(source.ino, b"file", 0, 0, 0o644).unwrap();
+        stage_graph(&a, file.ino, 91_001);
+        mark_overlay_objects_uploaded(&a, file.ino, 1, &[91_001, 91_002]);
+        assert!(
+            a.publish_regular_file_overlay_to_base_if_matches(file.ino, 1)
+                .unwrap()
+        );
+        a.link(file.ino, ROOT_INO, b"outside").unwrap();
+        let store = a.create_dir(ROOT_INO, b"private", 0, 0, 0o700).unwrap();
+        let receipt = a.next_inode().unwrap();
+        a.retain_namespace_entry(ROOT_INO, b"source", store.ino, receipt)
+            .unwrap();
+        publish_and_pull(&a);
+
+        let b = retained_test_engine(&b_path);
+        sync_all_pages(&b);
+
+        // A wins the receipt and writes object 95_001 at epoch 3.
+        let a_stage = a.create_dir(receipt, b"stage", 0, 0, 0o755).unwrap();
+        let a_stage_file = a.create_file(a_stage.ino, b"file", 0, 0, 0o644).unwrap();
+        stage_graph(&a, a_stage_file.ino, 92_001);
+        let a_restored = a
+            .restore_retained_entry(
+                receipt,
+                winner_parent.ino,
+                b"winner",
+                b"stage",
+                &retained_test_source_fences(&a, receipt),
+            )
+            .unwrap();
+        let a_restore_epoch = a_restored.upload_epochs[&file.ino];
+        mark_overlay_objects_uploaded(&a, file.ino, a_restore_epoch, &[92_001, 92_002]);
+        assert!(
+            a.publish_regular_file_overlay_to_base_if_matches(file.ino, a_restore_epoch)
+                .unwrap()
+        );
+        let mut a_attr = a.get_attr(file.ino).unwrap();
+        a_attr.content_epoch += 1;
+        a_attr.upload_state = UploadState::Updating;
+        let a_patch = crate::schema::SliceRecord::new(
+            crate::schema::SliceId(0),
+            crate::schema::SliceOrder(0),
+            crate::schema::SliceRange::new(24, 40).unwrap(),
+            PayloadRef::new_partial(95_001, 16),
+        );
+        a.flush_regular_file_overlay_slices_with_attr(
+            file.ino,
+            &[(crate::schema::ChunkId(0), vec![a_patch])],
+            Some(&a_attr),
+        )
+        .unwrap();
+        mark_overlay_objects_uploaded(&a, file.ino, a_attr.content_epoch, &[95_001]);
+        assert!(
+            a.publish_regular_file_overlay_to_base_if_matches(file.ino, a_attr.content_epoch)
+                .unwrap()
+        );
+        publish_and_pull(&a);
+
+        // B restores offline and publishes the restored generation locally; only then does a
+        // normal write start a newer pending generation above the restore epoch.
+        let b_stage = b.create_dir(receipt, b"stage", 0, 0, 0o755).unwrap();
+        let b_stage_file = b.create_file(b_stage.ino, b"file", 0, 0, 0o644).unwrap();
+        stage_graph(&b, b_stage_file.ino, 93_001);
+        let b_restored = b
+            .restore_retained_entry(
+                receipt,
+                loser_parent.ino,
+                b"loser",
+                b"stage",
+                &retained_test_source_fences(&b, receipt),
+            )
+            .unwrap();
+        let b_restore_epoch = b_restored.upload_epochs[&file.ino];
+        mark_overlay_objects_uploaded(&b, file.ino, b_restore_epoch, &[93_001, 93_002]);
+        assert!(
+            b.publish_regular_file_overlay_to_base_if_matches(file.ino, b_restore_epoch)
+                .unwrap()
+        );
+        let later_object = 94_001;
+        let mut b_attr = b.get_attr(file.ino).unwrap();
+        b_attr.content_epoch += 1;
+        b_attr.upload_state = UploadState::Updating;
+        let b_later_epoch = b_attr.content_epoch;
+        let b_patch = crate::schema::SliceRecord::new(
+            crate::schema::SliceId(0),
+            crate::schema::SliceOrder(0),
+            crate::schema::SliceRange::new(24, 40).unwrap(),
+            PayloadRef::new_partial(later_object, 16),
+        );
+        b.flush_regular_file_overlay_slices_with_attr(
+            file.ino,
+            &[(crate::schema::ChunkId(0), vec![b_patch])],
+            Some(&b_attr),
+        )
+        .unwrap();
+        assert!(b.get_attr(file.ino).unwrap().content_epoch > b_restore_epoch);
+        if promote_later_write {
+            mark_overlay_objects_uploaded(&b, file.ino, b_later_epoch, &[later_object]);
+            assert!(
+                b.publish_regular_file_overlay_to_base_if_matches(file.ino, b_later_epoch)
+                    .unwrap()
+            );
+        }
+
+        // Flush through the real path where replay_before_publish replays A before B's publish fails.
+        b.request_eager_flush();
+        let err = b
+            .flush_metadata()
+            .expect_err("B's distinct restore must lose shared publication");
+        assert!(err.to_string().contains("retained"), "{err}");
+
+        let expected_objects = vec![93_001, later_object, 93_001, 93_002];
+        assert_eq!(
+            lookup_object_ids(&b, file.ino, graph_size).unwrap(),
+            expected_objects,
+            "promote={promote_later_write}: B must retain its later-generation write over its restored graph"
+        );
+        let pending = b.get_attr(file.ino).unwrap();
+        assert!(
+            pending.content_epoch > a.get_attr(file.ino).unwrap().content_epoch,
+            "accepted B content must rebase above winner epoch"
+        );
+        assert_ne!(pending.upload_state, UploadState::Ready);
+        assert_eq!(pending.committed_content_epoch, 0);
+
+        // The rebased generation uploads its accepted objects like any pending write.
+        mark_overlay_objects_uploaded(
+            &b,
+            file.ino,
+            pending.content_epoch,
+            &[93_001, 93_002, later_object],
+        );
+        assert!(
+            b.publish_regular_file_overlay_to_base_if_matches(file.ino, pending.content_epoch)
+                .unwrap()
+        );
+        publish_and_pull(&b);
+        sync_all_pages(&a);
+
+        drop(a);
+        drop(b);
+        let a = retained_test_engine(&a_path);
+        let b = retained_test_engine(&b_path);
+        for (name, engine) in [("a", &a), ("b", &b)] {
+            assert_eq!(
+                engine.lookup(winner_parent.ino, b"winner").unwrap().ino,
+                source.ino,
+                "{name} winner"
+            );
+            assert!(
+                engine.lookup(loser_parent.ino, b"loser").is_err(),
+                "{name} loser"
+            );
+            assert_eq!(
+                lookup_object_ids(engine, file.ino, graph_size).unwrap(),
+                expected_objects,
+                "{name} converged bytes"
+            );
+            assert_eq!(engine.replication_backlog().pending_ops, 0, "{name}");
+        }
+    }
+}
+#[test]
 #[ignore = "requires PostgreSQL; durable child purge versus peer restore in both orders"]
 fn test_pg_retained_child_purge_versus_peer_restore_never_deletes_live_child() {
     use crate::trash::{
