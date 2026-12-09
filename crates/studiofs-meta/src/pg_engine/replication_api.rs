@@ -78,7 +78,8 @@ impl MetaReplication for PgMetaEngine {
             warn!(
                 error = %error,
                 volume_id = self.volume_id,
-                "postgres snapshot reachability bootstrap did not complete"
+                backend = ?self.backend.backend_kind(),
+                "shared metadata snapshot reachability bootstrap did not complete"
             );
         }
         self.local.sync_local_metadata()
