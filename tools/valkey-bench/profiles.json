@@ -1,0 +1,27 @@
+{
+  "comment": "SFS-1051 Valkey 9.2.1 sizing profiles. cgroup_mib is the container memory limit (swap disabled: --memory-swap equals --memory). maxmemory uses noeviction. Values are the selected presets; only vps1g-700 has pilot evidence so far, and no tier is certified (see docs/perf/sfs-1051-valkey-vps-sizing.md). A 2 GiB host gets 1536 MiB, not 2048: the 300-512 MiB OS/Docker reserve applies to every tier.",
+  "image": "valkey/valkey:9.2.1@sha256:1b0f8bddc9e92cfb06880738844dcfab84133c7b6a4825f5379cfcd7b8d53c70",
+  "profiles": {
+    "vps1g-512": {
+      "host_ram_mib": 1024,
+      "cgroup_mib": 512,
+      "maxmemory_mib": 300,
+      "auto_aof_rewrite_percentage": 100,
+      "auto_aof_rewrite_min_size_mib": 64
+    },
+    "vps1g-700": {
+      "host_ram_mib": 1024,
+      "cgroup_mib": 700,
+      "maxmemory_mib": 450,
+      "auto_aof_rewrite_percentage": 100,
+      "auto_aof_rewrite_min_size_mib": 64
+    },
+    "vps2g-1536": {
+      "host_ram_mib": 2048,
+      "cgroup_mib": 1536,
+      "maxmemory_mib": 1000,
+      "auto_aof_rewrite_percentage": 100,
+      "auto_aof_rewrite_min_size_mib": 128
+    }
+  }
+}

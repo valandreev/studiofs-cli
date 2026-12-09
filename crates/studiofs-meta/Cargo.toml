@@ -51,3 +51,7 @@ dotenvy.workspace = true
 uuid.workspace = true
 studiofs-test-support.workspace = true
 sysinfo.workspace = true
+
+[[example]]
+name = "valkey_metadata_bench"
+required-features = ["redis"]
