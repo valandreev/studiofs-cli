@@ -210,27 +210,30 @@ resumability:
 also keeps `format_info`, which is removed together with `meta` after the
 `{global}` identity release, so a retried delete can still verify the volume
 identity. `WAITAOF` is not issued. `studiofs init` uses the same delete to
-reclaim a registration whose init stopped before its head-0 checkpoint, after
+reclaim a registration whose init or `load` stopped before its checkpoint, after
 a 5-minute grace period by server time. With `meta`, `sfs_begin_destroy` in
-`reclaim` mode checks head `0`, an unpublished checkpoint, no live session,
+`reclaim` mode checks an unpublished checkpoint (any head: an interrupted load
+leaves the restored tail), no live session (a running load holds one),
 and the stage age (`settings.updated_at_ms`) in the same call that sets
 `destroying`; a seeded volume replies `seeded` with no writes. Without `meta`,
 the reservation age (`vol:init_owner` `at:<id>`) gates `recover_volume_init`,
 which fences any staging before it releases the reservation.
 
-*SFS-1169 full destroy:* a Redis volume's S3 data prefix is UUID-scoped
-(`<name>/<uuid>/objects/`, recorded by `studiofs init`), and `studiofs destroy`
-deletes only the root `<name>/<uuid>/`, refusing before any write when the
-stored prefix is not UUID-scoped. The destroy-mode `sfs_begin_destroy` (4 keys,
+*SFS-1169 full destroy:* a Redis volume uses the same S3 layout as a
+PostgreSQL one: data prefix `<name>/objects/` (recorded by `studiofs init`)
+and ownership marker `<name>/.studiofs-volume`. `studiofs destroy` deletes only
+that prefix and then the marker, refusing before any write when the stored
+prefix is not the canonical `<name>/objects/`. The destroy-mode `sfs_begin_destroy` (4 keys,
 adding `format_info`) refuses unless `format_info` equals the bytes the
 operator confirmed, and records the fencing mode as `meta.destroying_by`
 (`destroy` or `reclaim`; a destroy adopts a reclaim fence). Reclaim mode
 replies `seeded` for a `destroying` volume whose `destroying_by` is not
 `reclaim`, so it never acts on a full destroy's fence. Payload ownership is
 decided on registry entries read after the fence. There is no destroy claim or
-lease: concurrent destroys of one volume delete only that volume's own objects,
-and a late S3 delete request cannot reach a replacement volume, whose UUID and
-therefore prefix differ; `sfs_release_volume_identity` keeps its atomic owner,
+lease: the marker is removed only after the payload deletes return, but two
+concurrent destroys of one volume with a same-name replacement initialized
+between them can reach the replacement's `<name>/objects/` (the known limit
+shared with PostgreSQL, documented in the user guide); `sfs_release_volume_identity` keeps its atomic owner,
 name and UUID checks. Step 5's `UNLINK` of `meta` + `format_info` runs only after
 the identity checks and the abort of any staged init token.
 
@@ -1161,40 +1164,78 @@ maxmemory <= cgroup_limit - process_overhead (~120 MiB) - headroom (~30 MiB)
 
 ---
 
-## 8. Cross-Backend Dump v6 / Load Alignment (SFS-1165)
+## 8. Cross-Backend Dump v6 / Load (SFS-1165)
 
-Current `studiofs` CLI implements Dump v5 (`DUMP_VERSION = 5` in
-`crates/studiofs/src/cli/dump_load.rs:56`, where `DumpManifest` uses
-`#[serde(deny_unknown_fields)]` and refuses `dump_version < DUMP_VERSION`).
-SFS-1165 bumps `DUMP_VERSION` to `6` with:
+`studiofs dump` and `studiofs load` move a volume between PostgreSQL and this
+keyspace in either direction. The file format is Dump v6
+([persisted-format-compatibility.md §11](../persisted-format-compatibility.md#11-dump-and-load)):
+v5 plus `manifest.source_backend`, with byte fields as base64. A Redis
+dump's `schema_revisions` are the `P:{global}:layout` components; load checks
+them against `RedisLayoutComponent`.
 
-1. **Explicit Dump v5 legacy read path:** `studiofs load` accepts
-   `dump_version == 5` (produced by 0.2.5/0.2.6 PostgreSQL binaries) by
-   deserializing into a v5 manifest adapter that defaults
-   `source_backend = "postgres"`, while 0.2.5/0.2.6 binaries fail closed on
-   Dump v6.
-2. **Dump v6 manifest & streaming binary layout:** Adds
-   `source_backend` (`"postgres"` \| `"redis_compatible"`) to `DumpManifest`
-   so `schema_revisions` validates against `P:{global}:layout` when
-   `source_backend == "redis_compatible"`. Streams checkpoint chunks directly
-   from `chk:blob:<gen>:<idx>` and event tails from `events` without
-   `serde_json` `Vec<u8>` integer-array expansion.
-3. **Field-level entity mapping:** Maps `meta` + `format_info` (rebound to
-   target backend URI), `proto` + `proto:hist`, `crypto:keys` (redacted in
-   inspection), `settings`, `counters` (`next_client_slot`,
-   `next_allocator_namespace`), `watermarks`, `client:ack` (copied for live slots;
-   an omitted slot reads as retired and its client re-reserves after offline cutover), `trash:auth` + `receipts`,
-   `acl`, active baseline `4:1` checkpoint, and `events` tail
-   (`checkpoint_version + 1..=version`).
-4. **Pre-migration safety gates:**
-   - Refuse/warn on live `sess:data` sessions, live `locks`, active
-     `chk:staging` uploads, active `gc:lock`, or `gc:uploads` in
-     `uploading`/`retry_wait`/`delete_pending`.
-   - Refuse migration dump while active `snap:cat` / `snap:cuts` Snapshot v2
-     entries exist unless retired or explicitly overridden.
-   - Enforce empty-target destination guards on `load` (`vol:names`,
-     `vol:uuids`, and absence of pre-existing `meta`, `snap:cat`,
-     `trash:auth` keys).
+**Export** (`metadata_admin::export_volume`) reads `meta`, the published
+baseline `4:1` checkpoint from `chk:blob:*`, the `events` tail after it (paged
+like replay), `proto` (or the backend baseline), `counters` and the layout
+records, then re-reads `meta` and `proto` and fails if the head, checkpoint
+or policy moved. An empty `cid` and a `cts` of 0 export as absent.
+`next_client_slot` and `next_allocator_namespace` are stored as the last value
+issued and exported as the next value to issue (+1), the PostgreSQL meaning.
+The `snap:cat` entries whose `lifecycle` is not `deleted` are counted, as
+PostgreSQL counts `snapshot_catalog`, so the CLI can refuse a volume with
+Snapshot v2 entries; live `sess:data` sessions are refused before and after
+the export.
+
+**Restore** (`metadata_admin::restore_volume`) checks everything offline first
+(baseline checkpoint encoding, rebindable format, decodable tail events), then:
+
+1. installs the layout and library and reclaims an abandoned init of the name;
+2. refuses an existing volume with the dumped name or UUID (`vol:names`,
+   `vol:uuids`), naming `snap:*`, `gc:*` or `trash:auth` state as PostgreSQL
+   does;
+3. allocates a new volume ID (IDs are never reused), rebinds the format to it
+   and the adapter's key prefix, and initializes the volume with the dumped
+   crypto key and the settings at the dump's head;
+4. `sfs_restore_volume_begin` (KEYS `meta`, `proto`, `proto:hist`, `counters`,
+   `events`, `sess:data`) requires a pending volume at head 0 with no policy,
+   events or sessions, writes the dumped policy at its own epoch, raises both
+   allocator counters to at least the dumped last issued values (the dump's
+   next value to issue minus one), and moves `version`, `checkpoint_version`
+   and `event_log_prune_floor` to the checkpoint version;
+   from here the load holds an admin session, registered at that policy epoch
+   and renewed between calls, until step 8;
+5. `sfs_restore_event_page` (KEYS `meta`, `events`, `events:idx`) appends
+   whole batches that continue densely from an expected head (a CAS on
+   `version`), at most 4,096 events and 4 MiB payload per call, under the
+   publication wire caps; the stream ID is the batch version and the batch ID
+   `restore:<version>`;
+6. seeds `trash:auth` and settings through `sfs_seed_trash_authority`, at most
+   4,096 records per call, renewing the session between calls;
+7. `sfs_restore_reachability` (KEYS `meta`, `snap:iref`, `snap:refcnt`,
+   `snap:reach:open`) seeds the current references of the dumped head: the
+   checkpoint's published objects per inode, folded with the tail by the
+   publication rule (`fold_inode_objects`), at most 4,096 objects per call (a
+   large file's list continues in the next call). Each object gets a refcount
+   and an open interval at the restored head, as if publication had built
+   them from head 0. Without them the Janitor would grant deletion claims for
+   live migrated objects, which have no `gc:uploads` record and no
+   `snap:refcnt` entry, whenever its local reference set lacked them;
+8. publishes the checkpoint at the dumped head under that session and a
+   checkpoint lease, then closes the session.
+
+The restore functions refuse unless the checkpoint is still `pending`, so a
+published volume is never modified. A pending volume is never mountable: it
+has no `chk:index` baseline, so `sfs_pin_checkpoint` gives a client nothing to
+bootstrap from, and without a bootstrap no client registers the session that
+publication requires. A load that fails before step 8 leaves such a volume;
+the reclaim fence of `sfs_begin_destroy` no longer requires head 0 for this
+reason (only an unpublished checkpoint, no live session and the five-minute
+stage age), so a rerun reclaims it once the failed load's session expired. A
+load that is still running keeps its session live, so a concurrent rerun
+cannot fence it.
+
+Not carried, as with PostgreSQL: Snapshot v2 state, reachability history,
+the upload/deletion ledger, `client:ack` and watermarks. The CLI refuses a
+volume with Snapshot v2 entries unless `--allow-snapshots` is given.
 
 ---
 

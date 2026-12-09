@@ -22,8 +22,11 @@ use crate::shared_metadata::admin::{
     SharedAdminOperationFailure, SharedCounterRecord, SharedEventRecord, SharedEventView,
     SharedMetadataAdminBackend, SharedMetadataStateRecord, SharedSchemaStatus, SharedVolumeExport,
     SharedVolumeHead, SharedVolumeRecord, SharedVolumeRestore, VolumeDestroyStart,
+    rebind_shared_volume_id,
 };
-use crate::shared_metadata::lifecycle::crypto::VolumeIdentityProvisioning;
+use crate::shared_metadata::lifecycle::crypto::{
+    VolumeIdentityProvisioning, validate_volume_crypto_provisioning,
+};
 use crate::trash::{CompressionPolicy, VolumeSettings};
 use crate::volume_protocol::{
     CutoverDryRunReport, CutoverLocalState, CutoverRequest, CutoverSharedState, VolumeProtocol,
@@ -721,6 +724,14 @@ async fn export_volume(
         })
         .collect::<Result<Vec<_>, tokio_postgres::Error>>()
         .map_err(|source| operation_failure("decode event_log rows", &source))?;
+    let snapshot_entries: i64 = transaction
+        .query_one(
+            "SELECT count(*) FROM snapshot_catalog WHERE vol = $1 AND lifecycle <> 'deleted'",
+            &[&volume.volume_id],
+        )
+        .await
+        .and_then(|row| row.try_get(0))
+        .map_err(|source| operation_failure("count snapshot_catalog entries", &source))?;
 
     let state = SharedMetadataStateRecord {
         format_version: row.try_get(3).map_err(decode_state_row)?,
@@ -743,22 +754,9 @@ async fn export_volume(
         schema_revisions,
         counters,
         events,
+        snapshot_entries: u64::try_from(snapshot_entries)
+            .map_err(|_| MetaError::Storage("snapshot_catalog count is negative".to_owned()))?,
     })
-}
-
-/// Rewrites the shared volume ID inside serialized [`FormatInfo`] for a restore target.
-fn rebind_shared_volume_id(
-    format_info: &[u8],
-    volume_id: i64,
-) -> Result<Vec<u8>, SharedAdminError> {
-    let mut format = crate::decode_format_info(format_info)?;
-    let binding = format
-        .metadata
-        .postgres
-        .as_mut()
-        .ok_or(SharedAdminError::UnboundFormat)?;
-    binding.volume_id = volume_id;
-    serde_json::to_vec(&format).map_err(|error| MetaError::Serialization(error.to_string()).into())
 }
 
 async fn restore_volume(
@@ -783,23 +781,71 @@ async fn restore_volume(
         .await
         .map_err(|source| operation_failure("acquire load advisory lock", &source))?;
 
+    // The crypto key row and the volume's active key, as `init` writes them.
+    let format = crate::decode_format_info(restore.state.format_info)?;
+    let identity = validate_volume_crypto_provisioning(format.block_size, &format.encryption)
+        .map_err(|error| MetaError::Storage(error.to_string()))?;
+    let active_key = &identity.active_key;
+    let active_key_id = i32::try_from(active_key.key_id)
+        .map_err(|_| MetaError::Storage("active encryption key id is out of range".to_owned()))?;
+    let encryption_format_version = i16::try_from(identity.encryption_format_version)
+        .map_err(|_| MetaError::Storage("encryption format version is out of range".to_owned()))?;
     let row = tx
         .query_one(
-            r#"
-            INSERT INTO volumes (name, uuid, block_size)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (uuid) DO UPDATE
-            SET name = EXCLUDED.name,
-                block_size = EXCLUDED.block_size
-            RETURNING vol
-            "#,
-            &[&restore.name, &restore.uuid, &restore.block_size],
+            init_pg_volume_upsert_sql(),
+            &[
+                &restore.name,
+                &restore.uuid,
+                &restore.block_size,
+                &identity.encryption_enabled,
+                &encryption_format_version,
+                &active_key_id,
+            ],
         )
         .await
         .map_err(|source| operation_failure("upsert volume", &source))?;
     let target_vol: i64 = row
         .try_get(0)
         .map_err(|source| operation_failure("decode upserted volume row", &source))?;
+    tx.execute(
+        init_pg_crypto_key_insert_sql(),
+        &[
+            &target_vol,
+            &active_key_id,
+            &active_key.algorithm,
+            &active_key.key_material,
+            &active_key.state,
+        ],
+    )
+    .await
+    .map_err(|source| operation_failure("insert volume crypto key", &source))?;
+    // The insert keeps an existing row, so the volume must not end up pointing
+    // at a same-ID key that differs from the dump's (for example a retired one).
+    let stored = tx
+        .query_one(
+            "SELECT algorithm, key_material, state FROM volume_crypto_keys
+             WHERE vol = $1 AND key_id = $2",
+            &[&target_vol, &active_key_id],
+        )
+        .await
+        .map_err(|source| operation_failure("read volume crypto key", &source))?;
+    let stored_algorithm: &str = stored
+        .try_get(0)
+        .map_err(|source| operation_failure("decode volume crypto key", &source))?;
+    let stored_material: &[u8] = stored
+        .try_get(1)
+        .map_err(|source| operation_failure("decode volume crypto key", &source))?;
+    let stored_state: &str = stored
+        .try_get(2)
+        .map_err(|source| operation_failure("decode volume crypto key", &source))?;
+    if stored_algorithm != active_key.algorithm
+        || stored_material != active_key.key_material
+        || stored_state != active_key.state
+    {
+        return Err(SharedAdminError::RestoreCryptoKeyConflict {
+            key_id: active_key.key_id,
+        });
+    }
     // Fence new FK-backed accounting rows until the replacement commits.
     tx.query_one(
         "SELECT vol FROM volumes WHERE vol = $1 FOR UPDATE",
@@ -828,7 +874,7 @@ async fn restore_volume(
         }
     }
     let state = restore.state;
-    let format_info_bytes = rebind_shared_volume_id(state.format_info, target_vol)?;
+    let format_info_bytes = rebind_shared_volume_id(state.format_info, target_vol, None)?;
 
     for (kind, tables) in [
         (RestoreTargetStateKind::SnapshotV2, &SNAPSHOT_V2_TABLES[..]),
@@ -1019,7 +1065,7 @@ mod tests {
         });
         let bytes = serde_json::to_vec(&format_info).unwrap();
 
-        let rebound = rebind_shared_volume_id(&bytes, 42).unwrap();
+        let rebound = rebind_shared_volume_id(&bytes, 42, None).unwrap();
         let rebound = crate::decode_format_info(&rebound).unwrap();
 
         assert_eq!(rebound.metadata.postgres.unwrap().volume_id, 42);

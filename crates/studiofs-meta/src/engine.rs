@@ -243,11 +243,12 @@ pub enum UpgradeRequiredReason {
         /// Name of the unknown variant.
         variant: String,
     },
-    /// The shared PostgreSQL schema records a component version this binary
-    /// does not know; `known` is 0 for a component it has never heard of.
-    #[error("PostgreSQL schema component `{component}` is at version {found}, newer than {known}")]
+    /// The shared metadata (PostgreSQL schema components or Redis layout
+    /// revisions) records a component version this binary does not know;
+    /// `known` is 0 for a component it has never heard of.
+    #[error("schema component `{component}` is at version {found}, newer than {known}")]
     SchemaComponentNewer {
-        /// Component name in `studiofs_schema_components`.
+        /// Component name in `studiofs_schema_components` or the Redis layout.
         component: String,
         /// Recorded version.
         found: i32,

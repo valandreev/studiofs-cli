@@ -96,6 +96,15 @@ pub enum SharedAdminError {
     /// The stored policy of an existing target differs from the dump's.
     #[error("restore policy conflicts with the destination volume; use an empty metadata database")]
     RestorePolicyConflict,
+    /// The target already holds the dump's active key ID with a different
+    /// algorithm, key material or state.
+    #[error(
+        "restore target already holds encryption key {key_id} with different contents; use an empty metadata database"
+    )]
+    RestoreCryptoKeyConflict {
+        /// The dump's active key ID.
+        key_id: u32,
+    },
     /// The dumped format carries no shared metadata binding to rebind.
     #[error("dump format has no shared metadata binding")]
     UnboundFormat,
@@ -291,6 +300,9 @@ pub struct SharedVolumeExport {
     pub counters: Vec<SharedCounterRecord>,
     /// Event-log rows after the baseline checkpoint, in publication order.
     pub events: Vec<SharedEventRecord>,
+    /// Snapshot v2 catalog entries that are not yet `deleted`; they may pin S3
+    /// payload that a Janitor on another backend would not know about.
+    pub snapshot_entries: u64,
 }
 
 impl std::fmt::Debug for SharedVolumeExport {
@@ -303,6 +315,7 @@ impl std::fmt::Debug for SharedVolumeExport {
             .field("schema_revisions", &self.schema_revisions)
             .field("counters", &self.counters.len())
             .field("events", &self.events.len())
+            .field("snapshot_entries", &self.snapshot_entries)
             .finish()
     }
 }
@@ -350,6 +363,46 @@ impl std::fmt::Debug for SharedVolumeRestore<'_> {
             .field("lease_renew_interval", &self.lease_renew_interval)
             .finish()
     }
+}
+
+/// Sets the restore target's shared volume ID in serialized [`FormatInfo`].
+///
+/// `redis_key_prefix` is the target's keyspace prefix: `Some` for a Redis
+/// target, which also stores it, and `None` for PostgreSQL. The format must
+/// already be bound to that backend (`studiofs load` rebinds it first).
+///
+/// # Errors
+///
+/// [`SharedAdminError::UnboundFormat`] when the format names another backend
+/// or lacks its binding; a decode or encode failure as [`MetaError`].
+pub fn rebind_shared_volume_id(
+    format_info: &[u8],
+    volume_id: i64,
+    redis_key_prefix: Option<&str>,
+) -> Result<Vec<u8>, SharedAdminError> {
+    use crate::schema::MetadataBackend;
+
+    let mut format = crate::decode_format_info(format_info)?;
+    let metadata = &mut format.metadata;
+    match (metadata.backend, redis_key_prefix) {
+        (MetadataBackend::Postgres, None) => {
+            metadata
+                .postgres
+                .as_mut()
+                .ok_or(SharedAdminError::UnboundFormat)?
+                .volume_id = volume_id;
+        }
+        (MetadataBackend::RedisCompatible, Some(prefix)) => {
+            let redis = metadata
+                .redis
+                .as_mut()
+                .ok_or(SharedAdminError::UnboundFormat)?;
+            redis.volume_id = volume_id;
+            prefix.clone_into(&mut redis.key_prefix);
+        }
+        _ => return Err(SharedAdminError::UnboundFormat),
+    }
+    serde_json::to_vec(&format).map_err(|error| MetaError::Serialization(error.to_string()).into())
 }
 
 /// Shared head of one volume.
@@ -458,7 +511,7 @@ impl std::fmt::Debug for DestroyTarget {
 #[derive(Debug)]
 pub enum VolumeDestroyStart {
     /// Fenced and still registered after the fence: delete the volume's
-    /// UUID-scoped payload root under the [`DestroyTarget`] format the fence
+    /// `<name>/objects/` payload under the [`DestroyTarget`] format the fence
     /// accepted.
     OwnsPayload,
     /// Fenced, but the registry no longer names the volume: an earlier destroy
@@ -706,6 +759,7 @@ mod tests {
             schema_revisions: BTreeMap::new(),
             counters: Vec::new(),
             events: vec![event.clone()],
+            snapshot_entries: 0,
         };
         let views = [SharedEventView {
             batch_version: 3,

@@ -746,36 +746,71 @@ that declares support for 0.2.5 (the compiled test successor of
 
 Dump and load cover only volumes and dumps created by StudioFS 0.2.5 and later.
 
-Back up first. Take a dump before you upgrade PostgreSQL metadata or restore a
+Back up first. Take a dump before you upgrade shared metadata or restore a
 volume. Stop all clients and janitors before you replace an existing volume.
-Keep a copy of the original PostgreSQL database and the referenced object-store
+Keep a copy of the original metadata server and the referenced object-store
 data until you have verified the restored volume. Keep the dump private: it
 contains volume connection and storage settings.
 
-`studiofs dump` writes version 5 JSON from one PostgreSQL read snapshot. The
-dump carries exactly one checkpoint: the published baseline slot in
-`metadata_state`, plus the event tail after it. Alternate encodings in
-`serving_checkpoint_encodings` are per-format caches that the checkpoint
-coordinator republishes, so the dump leaves them out. The manifest records the
-PostgreSQL migration-ledger revisions, the volume protocol policy, the format
-and schema of that checkpoint, the event encodings in the tail, and the source
-redb layout revision. If the baseline slot is not published yet, `dump` refuses
-and asks you to mount the volume read-write until the coordinator publishes a
-checkpoint.
+A dump is portable between the PostgreSQL and the Redis-compatible backend
+(SFS-1165). `studiofs dump` writes version 6 JSON:
 
-`studiofs load` validates the whole manifest and its payload before it opens a
-PostgreSQL transaction:
+| Field | Version 5 (0.2.5, 0.2.6) | Version 6 |
+|---|---|---|
+| `dump_version` | `5` | `6` |
+| `manifest.source_backend` | absent; always PostgreSQL | `"postgres"` or `"redis_compatible"` |
+| `manifest.schema_revisions` | PostgreSQL migration ledger | registry of `source_backend`: the PostgreSQL migration ledger, or the Redis layout components (`P:{global}:layout`) |
+| `metadata_state_snapshot`, `metadata_state_checkpoint_sha256`, `metadata_state_format_info`, `event_log[].event_payload` | JSON integer arrays | standard base64 strings |
+
+Every other field keeps its version 5 meaning. Counters carry the next value to
+issue (the PostgreSQL meaning); a Redis dump converts its last-issued counters.
+The dump carries exactly one checkpoint: the published baseline (`4:1`)
+checkpoint, plus the event tail after it. Alternate checkpoint encodings are
+per-format caches that the checkpoint coordinator republishes, so the dump
+leaves them out. The manifest also records the volume protocol policy, the
+format and schema of that checkpoint, the event encodings in the tail, and the
+source redb layout revision. If the baseline checkpoint is not published yet,
+`dump` refuses and asks you to mount the volume read-write until the
+coordinator publishes one.
+
+PostgreSQL reads the dump from one read snapshot. Redis has no multi-key read
+snapshot: the dump pins the head and the checkpoint, pages the tail, then
+re-reads the head and fails if a writer moved it. `dump` refuses before it
+reads anything while the volume has a live client session, and while it has
+Snapshot v2 catalog entries unless `--allow-snapshots` is given. A dump never
+carries snapshots; with `--allow-snapshots`, keep the destination Janitor
+stopped while the old backend's snapshots still pin S3 objects.
+
+`studiofs load --meta <url>` validates the whole manifest and its payload
+before it writes anything:
 
 - A dump older than version 5 comes from StudioFS 0.2.4 or earlier and is
   refused. Load it with the 0.2.4 binary, run `studiofs upgrade`, then dump
   again with StudioFS 0.2.5 or later.
+- A version 5 dump is read as a PostgreSQL dump with integer-array byte fields.
+  StudioFS 0.2.5 and 0.2.6 refuse a version 6 dump as newer.
 - If any recorded version is newer than this binary supports, load refuses,
   names the component, and asks you to upgrade studiofs.
-- An older supported dump is loaded. The SFS-1005 migration registry prepares
-  the target schema. The volume, policy, checkpoint, and replay tail are then
-  published in one transaction, so a failed load publishes nothing and can be
-  retried. A committed schema migration can remain after a failed load. Object
-  data stays in place.
+- The scheme of `--meta` selects the target backend (`postgres://`,
+  `redis://`, `rediss://`). Load rebinds the dumped format to it: backend,
+  target URL, target volume ID and, for Redis, the default key prefix. The
+  other backend's binding is cleared. Volume name, UUID, block size, data
+  prefix, object-store settings and encryption key stay as dumped.
+- PostgreSQL: the SFS-1005 migration registry prepares the target schema. The
+  volume, policy, checkpoint, and replay tail are then published in one
+  transaction, so a failed load publishes nothing and can be retried. A
+  committed schema migration can remain after a failed load.
+- Redis: load refuses a target that already has a volume with the dumped name
+  or UUID. It creates a new volume, installs the policy, allocator counters,
+  head and tail, seeds trash authority and the current object references the
+  Janitor protects, and publishes the checkpoint last. It holds a renewed admin
+  session throughout. A failed load leaves an unpublished volume that no client
+  can discover; a rerun reclaims it once it is five minutes old and its session
+  has expired.
+- PostgreSQL: the restored volume has no `snapshot_reachability_bootstrap` row,
+  so its Janitor refuses to run until a client that caught up to the head has
+  seeded the current references, as for any volume.
+- Object data stays in place.
 
 Snapshot mounts check their artifact format and schema independently of the
 serving checkpoint used for live mounts.

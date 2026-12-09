@@ -43,31 +43,23 @@ const OP_SEED: &str = "seed_retained_authority";
 /// Records per `sfs_seed_trash_authority` call (the script's own cap).
 pub const MAX_SEED_TRASH_RECORDS: usize = 4_096;
 
-/// Seeds the retained authority of a loaded volume (`studiofs load`).
+/// Derives the retained authority records of a loaded volume (`studiofs load`).
 ///
 /// Checkpoint records are admitted as they stand. Each later batch (version
 /// above `checkpoint_version`) replays through the same transition rules that
 /// publication applies, with the expiry revision check disabled, as on
-/// PostgreSQL. The resulting records go to `sfs_seed_trash_authority` in chunks
-/// of at most 4,096 per call. A record already present must be identical, so a
-/// rerun writes nothing.
-///
-/// Returns the number of records newly written.
+/// PostgreSQL. The caller sends the records with [`send_seed_chunk`], one
+/// [`seed_chunks`] item per call, so it can renew its lease between calls.
 ///
 /// # Errors
 ///
-/// - [`SharedMetadataError::Integrity`] for an undecodable checkpoint, event, or
-///   record, a removal of an admitted receipt, or a conflicting existing record.
-/// - Typed refusals (`VOLUME_NOT_ACTIVE`, `RETAINED_CONFLICTING_TRANSITION`) and
-///   transport errors.
-pub async fn seed_retained_authority<'a, I>(
-    transport: &dyn RedisCommandTransport,
-    keys: &VolumeKeys,
+/// [`SharedMetadataError::Integrity`] for an undecodable checkpoint, event, or
+/// record, or a removal of an admitted receipt.
+pub fn retained_authority_upserts<'a, I>(
     checkpoint: &[u8],
     checkpoint_version: i64,
     events: I,
-    ctx: &RemoteCallContext,
-) -> SharedMetadataResult<u64>
+) -> SharedMetadataResult<Vec<LuaRetainedUpsert>>
 where
     I: IntoIterator<Item = (i64, &'a str, &'a [u8])>,
 {
@@ -105,30 +97,36 @@ where
                 .map_err(|_| integrity(OP_SEED, "retained record cannot be encoded"))?,
         );
     }
-    send_seed_chunks(transport, keys, &upserts, ctx).await
+    Ok(upserts)
 }
 
-/// Sends records in `FCALL`s of at most [`MAX_SEED_TRASH_RECORDS`] each. An empty
-/// authority still sends one call, so the volume state is checked. A rerun after a
-/// partial failure is safe because identical records are idempotent.
-async fn send_seed_chunks(
-    transport: &dyn RedisCommandTransport,
-    keys: &VolumeKeys,
-    upserts: &[LuaRetainedUpsert],
-    ctx: &RemoteCallContext,
-) -> SharedMetadataResult<u64> {
-    let batches: Vec<&[LuaRetainedUpsert]> = if upserts.is_empty() {
+/// Splits records into `FCALL`s of at most [`MAX_SEED_TRASH_RECORDS`] each. An
+/// empty authority still yields one call, so the volume state is checked.
+pub fn seed_chunks(upserts: &[LuaRetainedUpsert]) -> Vec<&[LuaRetainedUpsert]> {
+    if upserts.is_empty() {
         vec![upserts]
     } else {
         upserts.chunks(MAX_SEED_TRASH_RECORDS).collect()
-    };
-    let mut written = 0;
-    for batch in batches {
-        let cmd = seed_trash_authority_cmd(keys.seed_trash_authority_keys(), batch);
-        let reply = execute_fcall(transport, &cmd, OP_SEED, ctx).await?;
-        written += decode_seed_trash_reply(reply)?;
     }
-    Ok(written)
+}
+
+/// Sends one [`seed_chunks`] item to `sfs_seed_trash_authority` and returns the
+/// number of records newly written. A record already present must be identical,
+/// so a rerun after a partial failure writes nothing.
+///
+/// # Errors
+///
+/// Typed refusals (`VOLUME_NOT_ACTIVE`, `RETAINED_CONFLICTING_TRANSITION`), an
+/// integrity error for a conflicting existing record, and transport errors.
+pub async fn send_seed_chunk(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    chunk: &[LuaRetainedUpsert],
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<u64> {
+    let cmd = seed_trash_authority_cmd(keys.seed_trash_authority_keys(), chunk);
+    let reply = execute_fcall(transport, &cmd, OP_SEED, ctx).await?;
+    decode_seed_trash_reply(reply)
 }
 
 /// Decodes one stored retained record, failing closed without echoing its bytes.
@@ -364,9 +362,14 @@ mod tests {
             fcall(FN_SEED_TRASH_AUTHORITY, ok_count(4_096)),
             fcall(FN_SEED_TRASH_AUTHORITY, ok_count(1)),
         ]);
-        let written = send_seed_chunks(&transport, &keys(), &upserts, &ctx())
-            .await
-            .expect("chunked seed succeeds");
+        let chunks = seed_chunks(&upserts);
+        assert_eq!(chunks.len(), 2, "one call per script cap");
+        let mut written = 0;
+        for chunk in chunks {
+            written += send_seed_chunk(&transport, &keys(), chunk, &ctx())
+                .await
+                .expect("chunked seed succeeds");
+        }
         assert_eq!(written, 4_097, "two calls, every record counted once");
         assert_eq!(transport.remaining(), 0, "exactly two FCALLs");
     }
@@ -374,7 +377,9 @@ mod tests {
     #[tokio::test]
     async fn empty_seed_still_sends_one_call() {
         let transport = ScriptedTransport::new(vec![fcall(FN_SEED_TRASH_AUTHORITY, ok_count(0))]);
-        let written = send_seed_chunks(&transport, &keys(), &[], &ctx())
+        let chunks = seed_chunks(&[]);
+        assert_eq!(chunks.len(), 1, "an empty seed still checks the volume");
+        let written = send_seed_chunk(&transport, &keys(), chunks[0], &ctx())
             .await
             .expect("empty seed succeeds");
         assert_eq!(written, 0);

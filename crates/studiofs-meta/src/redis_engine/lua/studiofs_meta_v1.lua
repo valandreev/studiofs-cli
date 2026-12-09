@@ -1677,7 +1677,9 @@ local function begin_destroy_validate(keys, args)
       end
     end
   else
-    if (state == 'destroying' and by ~= 'reclaim') or vget(mv, 'version') ~= '0'
+    -- An unpublished checkpoint means no client ever discovered the volume; an
+    -- interrupted `studiofs load` leaves its restored head above 0.
+    if (state == 'destroying' and by ~= 'reclaim')
         or vget(mv, 'checkpoint_publication_state') == 'published' then
       return { 'seeded' }, nil
     end
@@ -5059,6 +5061,275 @@ redis.register_function{
   function_name = 'sfs_seed_trash_authority',
   callback = guarded(seed_trash_validate),
 }
+
+-- ===== SFS-1165: cross-backend load (`studiofs load`) =====
+-- A load allocates a new volume, initializes it, then installs the dumped
+-- policy, allocator counters, head and event tail with these two functions,
+-- seeds trash authority, and publishes the checkpoint last. Both refuse unless
+-- the checkpoint is still `pending`: such a volume was never discoverable, so
+-- no client can depend on it, and the reclaim fence removes an interrupted load.
+
+-- sfs_restore_volume_begin (6 KEYS: meta, proto, proto:hist, counters, events,
+-- sess:data). ARGS: uuid, checkpoint_version, policy_epoch, write_requirement,
+-- requirements_json, actor, last_client_slot, last_allocator_namespace.
+-- Requires a fresh volume (head 0, no policy, no events, no session). Writes the
+-- dumped policy at its own epoch, raises both allocator counters (which store
+-- the last issued value) to at least the dumped last issued values, and moves
+-- head, checkpoint version and prune floor to
+-- checkpoint_version, so the tail continues densely from there.
+-- Registered inline: the main chunk is at Lua 5.1's 200-local limit.
+redis.register_function{
+  function_name = 'sfs_restore_volume_begin',
+  callback = guarded(function(keys, args)
+    need_keys(keys, 6)
+    local c = cursor(args)
+    local uuid = take(c)
+    local base = need_uint(take(c), 'checkpoint_version')
+    local epoch = need_uint(take(c), 'policy_epoch')
+    local write_req = need_uint(take(c), 'write_requirement')
+    local requirements = take(c)
+    local actor = take(c)
+    local last_slot = need_uint(take(c), 'last_client_slot')
+    local last_ns = need_uint(take(c), 'last_allocator_namespace')
+    finish(c)
+    if uuid == '' or actor == '' or epoch < 1 or write_req < 1 or write_req > 32767
+        or last_ns > MAX_NAMESPACE or not valid_requirements(requirements) then
+      bad('restore arguments')
+    end
+    local mv = meta_view(keys[1])
+    if vget(mv, 'uuid') ~= uuid then
+      throw('VOLUME_UUID_MISMATCH')
+    end
+    if vget(mv, 'checkpoint_publication_state') ~= 'pending' then
+      throw('RESTORE_TARGET_PUBLISHED')
+    end
+    expect_type('proto', keys[2], 'hash')
+    expect_type('proto:hist', keys[3], 'hash')
+    expect_type('counters', keys[4], 'hash')
+    expect_type('events', keys[5], 'stream')
+    expect_type('sess:data', keys[6], 'hash')
+    if meta_count(mv, 'version', true) ~= 0 or meta_count(mv, 'event_log_prune_floor', false) ~= 0
+        or redis.call('EXISTS', keys[2]) == 1 or redis.call('EXISTS', keys[5]) == 1
+        or redis.call('HLEN', keys[6]) > 0 then
+      throw('RESTORE_TARGET_NOT_EMPTY')
+    end
+    local slot = math.max(read_counter(keys[4], 'next_client_slot'), last_slot)
+    local ns = math.max(read_counter(keys[4], 'next_allocator_namespace'), last_ns)
+    local now = now_ms()
+    local hist = '{"write_requirement":' .. num(write_req)
+      .. ',"requirements":' .. requirements
+      .. ',"changed_by":' .. cjson.encode(actor)
+      .. ',"changed_at_ms":' .. num(now) .. '}'
+    return nil, function()
+      redis.call(
+        'HSET', keys[2],
+        'policy_epoch', num(epoch),
+        'write_requirement', num(write_req),
+        'requirements_json', requirements,
+        'updated_by', actor,
+        'updated_at_ms', num(now)
+      )
+      redis.call('HSET', keys[3], num(epoch), hist)
+      redis.call('HSET', keys[4], 'next_client_slot', num(slot), 'next_allocator_namespace', num(ns))
+      redis.call(
+        'HSET', keys[1],
+        'publication_epoch', num(epoch),
+        'write_requirement', num(write_req),
+        'version', num(base),
+        'checkpoint_version', num(base),
+        'event_log_prune_floor', num(base)
+      )
+      return { 'ok' }
+    end
+  end),
+}
+
+-- sfs_restore_event_page (3 KEYS: meta, events, events:idx). ARGS: uuid,
+-- expected_head, event_count, then per event: bv, et, ep, cid, cts. Appends
+-- whole batches that continue densely from expected_head (a compare-and-set on
+-- the head, so a concurrent or repeated page refuses), under the same per-call
+-- event, payload and replay wire-size caps as publication.
+redis.register_function{
+  function_name = 'sfs_restore_event_page',
+  callback = guarded(function(keys, args)
+    need_keys(keys, 3)
+    local c = cursor(args)
+    local uuid = take(c)
+    local expected = need_uint(take(c), 'expected_head')
+    local count = need_uint(take(c), 'event_count')
+    if count < 1 or count > MAX_EVENTS then
+      bad('event_count')
+    end
+    local events = {}
+    local total_ep = 0
+    for i = 1, count do
+      local bv = need_uint(take(c), 'batch_version')
+      local et = need_uint(take(c), 'event_type')
+      local ep = take(c)
+      local cid = take(c)
+      local cts = need_uint(take(c), 'client_timestamp')
+      if et > MAX_EVENT_TYPE then
+        bad('event_type')
+      end
+      if #cid > MAX_CLIENT_ID_BYTES then
+        throw('EVENT_TOO_LARGE', #cid, MAX_CLIENT_ID_BYTES)
+      end
+      local prev = (i == 1) and expected or events[i - 1].bv
+      if bv ~= prev + 1 and not (i > 1 and bv == prev) then
+        bad('restored batches are not dense')
+      end
+      total_ep = total_ep + #ep
+      events[i] = { bv = bv, et = et, ep = ep, cid = cid, cts = cts }
+    end
+    finish(c)
+    if total_ep > MAX_EVENT_PAYLOAD_BYTES then
+      throw('EVENT_TOO_LARGE', total_ep, MAX_EVENT_PAYLOAD_BYTES)
+    end
+    local mv = meta_view(keys[1])
+    if vget(mv, 'uuid') ~= uuid then
+      throw('VOLUME_UUID_MISMATCH')
+    end
+    if vget(mv, 'checkpoint_publication_state') ~= 'pending' then
+      throw('RESTORE_TARGET_PUBLISHED')
+    end
+    expect_type('events:idx', keys[3], 'hash')
+    local head = meta_count(mv, 'version', true)
+    if head ~= expected then
+      throw('CAS_CONFLICT', 'restore_head', expected, head)
+    end
+    stream_top_check(keys[2], head, meta_count(mv, 'event_log_prune_floor', false))
+    local last = events[count].bv
+    local total = meta_count(mv, 'total_event_payload_bytes', false) + total_ep
+    if last >= COUNTER_LIMIT or total >= COUNTER_LIMIT then
+      throw('COUNTER_OVERFLOW', 'version')
+    end
+    local batches = {}
+    local wire_total = 0
+    local seq = 0
+    for _, ev in ipairs(events) do
+      local b = batches[#batches]
+      if b == nil or b.bv ~= ev.bv then
+        b = { bv = ev.bv, count = 0, wire = 0 }
+        batches[#batches + 1] = b
+        seq = 0
+      end
+      seq = seq + 1
+      ev.id = num(ev.bv) .. '-' .. num(seq)
+      ev.bid = 'restore:' .. num(ev.bv)
+      local w = entry_wire(ev.bv, seq, ev.bid, ev.et, #ev.ep, #ev.cid, ev.cts)
+      b.count = b.count + 1
+      b.wire = b.wire + w
+      wire_total = wire_total + w
+    end
+    local total_wire = wire_total + 1 + digits(count) + 2
+    if total_wire > MAX_WIRE_BYTES then
+      throw('EVENT_TOO_LARGE', total_wire, MAX_WIRE_BYTES)
+    end
+    return nil, function()
+      for _, ev in ipairs(events) do
+        redis.call('XADD', keys[2], ev.id, 'bv', num(ev.bv), 'bid', ev.bid, 'et', num(ev.et),
+          'ep', ev.ep, 'cid', ev.cid, 'cts', num(ev.cts), 'len', num(#ev.ep))
+      end
+      for _, b in ipairs(batches) do
+        redis.call('HSET', keys[3], num(b.bv), num(b.count) .. ':' .. num(b.wire))
+      end
+      redis.call('HSET', keys[1], 'version', num(last), 'total_event_payload_bytes', num(total))
+      return { 'ok', last }
+    end
+  end),
+}
+
+-- sfs_restore_reachability (4 KEYS: meta, snap:iref, snap:refcnt,
+-- snap:reach:open). ARGS: uuid, inode_count, then per inode: ino, n, oid x n.
+-- Seeds the current references of the restored head, which publication would
+-- have built had the volume grown from head 0: without them the Janitor would
+-- see live migrated objects as untracked and unreferenced. Runs after the tail
+-- (refcounts accumulate across pages, and an inode's list may span pages) and
+-- opens each object's reachability interval at the restored head. At most
+-- MAX_EVENTS objects per call; an object repeated for one inode is refused.
+redis.register_function{
+  function_name = 'sfs_restore_reachability',
+  callback = guarded(function(keys, args)
+    need_keys(keys, 4)
+    local c = cursor(args)
+    local uuid = take(c)
+    local inode_count = need_uint(take(c), 'inode_count')
+    local refs = {}
+    local total = 0
+    for i = 1, inode_count do
+      local ino = need_id(take(c), 'inode id')
+      local n = need_uint(take(c), 'object count')
+      if n < 1 then
+        bad('object count')
+      end
+      local oids = {}
+      for j = 1, n do
+        oids[j] = need_id(take(c), 'object id')
+      end
+      total = total + n
+      refs[i] = { ino = ino, oids = oids }
+    end
+    finish(c)
+    if uuid == '' or inode_count < 1 or total > MAX_EVENTS then
+      bad('restore reachability arguments')
+    end
+    local mv = meta_view(keys[1])
+    if vget(mv, 'uuid') ~= uuid then
+      throw('VOLUME_UUID_MISMATCH')
+    end
+    if vget(mv, 'checkpoint_publication_state') ~= 'pending' then
+      throw('RESTORE_TARGET_PUBLISHED')
+    end
+    expect_type('snap:iref', keys[2], 'hash')
+    expect_type('snap:refcnt', keys[3], 'hash')
+    expect_type('snap:reach:open', keys[4], 'hash')
+    local head = num(meta_count(mv, 'version', true))
+    local seen = {}
+    -- Final refcounts, validated here: Redis keeps the writes a failing
+    -- HINCRBY would leave behind, so the commit only sets checked values.
+    local counts = {}
+    for _, r in ipairs(refs) do
+      for _, oid in ipairs(r.oids) do
+        local field = r.ino .. ':' .. oid
+        if seen[field] or redis.call('HEXISTS', keys[2], field) == 1 then
+          throw('RESTORE_TARGET_NOT_EMPTY')
+        end
+        seen[field] = true
+        if counts[oid] == nil then
+          local stored = redis.call('HGET', keys[3], oid)
+          counts[oid] = 0
+          if stored then
+            counts[oid] = uint(stored)
+            if counts[oid] == nil then
+              throw('REACHABILITY_INVARIANT', 'refcount is malformed')
+            end
+          end
+        end
+        counts[oid] = counts[oid] + 1
+        if counts[oid] >= COUNTER_LIMIT then
+          throw('REACHABILITY_INVARIANT', 'refcount overflow')
+        end
+      end
+    end
+    return nil, function()
+      for _, r in ipairs(refs) do
+        local list = redis.call('HGET', keys[2], 'i:' .. r.ino)
+        local joined = table.concat(r.oids, ',')
+        if list then
+          joined = list .. ',' .. joined
+        end
+        redis.call('HSET', keys[2], 'i:' .. r.ino, joined)
+        for _, oid in ipairs(r.oids) do
+          redis.call('HSET', keys[2], r.ino .. ':' .. oid, '1')
+          redis.call('HSET', keys[3], oid, num(counts[oid]))
+          redis.call('HSETNX', keys[4], oid, head)
+        end
+      end
+      return { 'ok', total }
+    end
+  end),
+}
+
 
 -- SFS-1047 WU3 upload ledger and deletion claims.
 redis.register_function{

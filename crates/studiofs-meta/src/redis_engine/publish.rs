@@ -130,6 +130,27 @@ fn published_object_ids(chunk_slices: &[(ChunkId, Vec<SliceRecord>)]) -> BTreeSe
         .collect()
 }
 
+/// Applies one event to the per-inode published object sets: a later event for
+/// the same inode overrides an earlier one, and removal events clear the set.
+/// `load` folds a restored tail with the same rule (SFS-1165).
+pub(super) fn fold_inode_objects(after: &mut BTreeMap<u64, BTreeSet<u64>>, event: &MetaEvent) {
+    match event {
+        MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } => {
+            after.insert(*ino, published_object_ids(chunk_slices));
+        }
+        MetaEvent::RemoveRegularFileGraph { ino } | MetaEvent::RemoveAttr { ino } => {
+            after.insert(*ino, BTreeSet::new());
+        }
+        MetaEvent::RenameEntry {
+            displaced_remove_attr_ino: Some(ino),
+            ..
+        } => {
+            after.insert(*ino, BTreeSet::new());
+        }
+        _ => {}
+    }
+}
+
 /// Full object-reference replacement per inode, folded in event order within one batch.
 ///
 /// Mirrors `pg_engine` `fold_published_events`: a later event for the same inode
@@ -137,21 +158,7 @@ fn published_object_ids(chunk_slices: &[(ChunkId, Vec<SliceRecord>)]) -> BTreeSe
 fn fold_inode_replacements(events: &[EncodedEvent]) -> Vec<LuaInodeObjectReplace> {
     let mut after: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     for encoded in events {
-        match &encoded.event {
-            MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } => {
-                after.insert(*ino, published_object_ids(chunk_slices));
-            }
-            MetaEvent::RemoveRegularFileGraph { ino } | MetaEvent::RemoveAttr { ino } => {
-                after.insert(*ino, BTreeSet::new());
-            }
-            MetaEvent::RenameEntry {
-                displaced_remove_attr_ino: Some(ino),
-                ..
-            } => {
-                after.insert(*ino, BTreeSet::new());
-            }
-            _ => {}
-        }
+        fold_inode_objects(&mut after, &encoded.event);
     }
     after
         .into_iter()

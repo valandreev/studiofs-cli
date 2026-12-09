@@ -1971,6 +1971,16 @@ pub fn shared_metadata_config(meta_url: &str, volume_id: i64) -> MetadataConfig 
     }
 }
 
+/// Rebinds a shared volume's metadata to the backend `meta_url` selects, for
+/// `studiofs load` into another server or backend. The other backend's binding
+/// is cleared and `remote` is kept; the volume ID is a placeholder that the
+/// restore replaces with the target's ID.
+pub fn rebind_metadata_backend(metadata: &mut MetadataConfig, meta_url: &str) {
+    let remote = metadata.remote.take();
+    *metadata = shared_metadata_config(meta_url, 0);
+    metadata.remote = remote;
+}
+
 /// Returns `true` when `meta_url` selects the Redis-compatible backend.
 #[must_use]
 pub fn is_redis_meta_url(meta_url: &str) -> bool {

@@ -562,6 +562,7 @@ fn parse_stream_entry(value: &redis::Value) -> SharedMetadataResult<ParsedStream
             event_type,
             event_payload: payload.to_vec(),
             client_id,
+            client_timestamp: Some(client_timestamp_ms),
         },
         wire_bytes,
     })
@@ -1134,6 +1135,7 @@ mod tests {
             event_type: "test".to_owned(),
             event_payload: Vec::new(),
             client_id: CLIENT.to_owned(),
+            client_timestamp: None,
         }
     }
 

@@ -5121,6 +5121,7 @@ name = "studiofs"
 version = "0.2.7"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "clap",
@@ -5142,6 +5143,7 @@ dependencies = [
  "proc-macro2",
  "prost",
  "pyroscope",
+ "redis",
  "reqwest",
  "serde",
  "serde_json",

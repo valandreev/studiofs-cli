@@ -384,6 +384,7 @@ pub(super) fn pg_rows_to_replayed_rows(
             event_type,
             event_payload,
             client_id: row_client.unwrap_or_default(),
+            client_timestamp: None,
         });
     }
     Ok(out)

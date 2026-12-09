@@ -668,25 +668,34 @@ Notes:
 - This excludes mounts using the same local database; it does not stop remote peers. Unmount other clients before full destroy.
 - Known limit: a partitioned peer whose session lease already expired is not seen as live, so it can still upload objects after full destroy has listed the S3 prefix. Those objects leak. PostgreSQL-backed destroy has the same limit.
 - Ownership marker guard (both backends): before deleting any S3 object, full destroy verifies or claims `<name>/.studiofs-volume` (refusing if it names a different volume UUID). It deletes the volume's payload first and removes `<name>/.studiofs-volume` last.
-- PostgreSQL-backed volumes: full destroy deletes only the volume's configured `data_prefix` (`<name>/objects/`, including payload objects and snapshot artifacts under it), never `<name>/` recursively, so sibling `<name>/<uuid>/` roots and `<name>/.studiofs-volume` are untouched during payload deletion.
-- Redis-backed volumes: `studiofs init` records the S3 data prefix `<name>/<uuid>/objects/` (PostgreSQL volumes keep `<name>/objects/`), so every object a Redis volume writes, payload and snapshot artifacts alike, lives under its own UUID-scoped root `<name>/<uuid>/`. Before the confirmation prompt, full destroy reads the volume's shared format from Redis (read-only), refuses on a UUID or name mismatch or a foreign `<name>/.studiofs-volume` marker, and shows the S3 endpoint, bucket and the exact `<name>/<uuid>/` prefix stored there (which `studiofs umeta` updates), never this client's local copy and never credentials. A Redis volume whose stored data prefix is not UUID-scoped is refused before anything is written: it could share its prefix with a replacement volume of the same name, so run `studiofs destroy <name> --local` and remove its objects from the bucket manually. After confirmation, destroy fences the volume (`sfs_begin_destroy`), which refuses unless the stored format is still exactly the one shown ("stored S3 binding changed ... rerun destroy") and while any client session lease is live; a fenced volume also refuses `umeta`. Only then does it verify/claim `<name>/.studiofs-volume`, delete the `<name>/<uuid>/` S3 prefix under the shown settings, remove `<name>/.studiofs-volume` last, and then delete the volume's Redis keys and registry entries; it never deletes `<name>/` as a whole, flushes the Redis database or deletes bucket-wide. Because the deleted prefix contains the volume UUID, no destroy request, however late S3 executes it and whether or not another `destroy` of the same volume runs concurrently, can reach the objects of a replacement volume with the same name. If the run is interrupted, rerun `studiofs destroy <name>` to resume on the same fenced volume. Once an earlier run has released the volume identity, the retry skips the S3 prefix; it still finishes deleting the old volume's Redis keys even if a replacement has taken the name, because those keys are per volume ID and IDs are never reused. If a rerun finds the remote volume already gone (an earlier run finished the Redis deletion before local cleanup, or the volume was an unfinished init that the fence rolled back), it skips the S3 and Redis steps and removes the local copy. The admin session uses the volume's stored `key_prefix`.
+- One S3 layout for every metadata backend: `studiofs init` records the data prefix `<name>/objects/` for PostgreSQL and Redis volumes alike, and `<name>/.studiofs-volume` allows one volume per name per bucket, so a second `init` of the same name in the same bucket refuses on either backend. A `load` between backends keeps the prefix, so its objects are never copied. Full destroy deletes only the volume's configured `data_prefix` (including payload objects and snapshot artifacts under it), never `<name>/` recursively, so sibling prefixes such as `<name>/objects2/` or `<name>x/` and `<name>/.studiofs-volume` are untouched during payload deletion. An absent marker is claimed on both backends (volumes from before the marker have none); a marker with the volume's UUID is accepted whichever backend wrote it, so a volume loaded from PostgreSQL into Redis keeps its PostgreSQL-era marker.
+- Redis-backed volumes: before the confirmation prompt, full destroy reads the volume's shared format from Redis (read-only), refuses on a UUID or name mismatch or a foreign `<name>/.studiofs-volume` marker, and shows the S3 endpoint, bucket and the exact `<name>/objects/` prefix stored there (which `studiofs umeta` updates), never this client's local copy and never credentials. A Redis volume whose stored data prefix is not its canonical `<name>/objects/` (a custom, shared or bucket-root prefix) is refused before anything is written, because the ownership marker guards only `<name>/`; run `studiofs destroy <name> --local` and remove its objects from the bucket manually. After confirmation, destroy fences the volume (`sfs_begin_destroy`), which refuses unless the stored format is still exactly the one shown ("stored S3 binding changed ... rerun destroy") and while any client session lease is live; a fenced volume also refuses `umeta`. Only then does it verify/claim `<name>/.studiofs-volume`, delete the `<name>/objects/` S3 prefix under the shown settings, remove `<name>/.studiofs-volume` last, and then delete the volume's Redis keys and registry entries; it never deletes `<name>/` as a whole, flushes the Redis database or deletes bucket-wide. The marker is removed only after every payload delete has returned, so a replacement volume with the same name can claim the name only afterwards. As on PostgreSQL, do not run two concurrent full destroys of one volume: with a same-name volume initialized between them, the slower one can delete the new volume's `<name>/objects/` and marker. If the run is interrupted, rerun `studiofs destroy <name>` to resume on the same fenced volume. Once an earlier run has released the volume identity, the retry skips the S3 prefix; it still finishes deleting the old volume's Redis keys even if a replacement has taken the name, because those keys are per volume ID and IDs are never reused. If a rerun finds the remote volume already gone (an earlier run finished the Redis deletion before local cleanup, or the volume was an unfinished init that the fence rolled back), it skips the S3 and Redis steps and removes the local copy. The admin session uses the volume's stored `key_prefix`.
 - Custom local data cache directories are not auto-detected; remove them manually after destroy (the command prints the volume UUID for this).
 
 ### `dump`
 
-Creates a diagnostic dump from PostgreSQL metadata for a volume.
+Dumps a volume's shared metadata, from PostgreSQL or a Redis-compatible
+server, to a portable file (dump version 6).
 
 ```bash
-studiofs dump <name> --path-to-dump <dump.json>
+studiofs dump <name> --path-to-dump <dump.json> [--allow-snapshots]
 ```
 
 What it does:
-- opens local metadata for the volume,
-- forces metadata flush/sync (`flush_metadata` + `sync_metadata`),
-- exports the dump from PostgreSQL (`volumes`, `metadata_state`, `counters`, `event_log`).
+- for a PostgreSQL volume, opens local metadata and flushes it
+  (`flush_metadata` + `sync_metadata`); for a Redis volume, unmounting every
+  client is the flush,
+- connects through the volume's stored binding (the Redis key prefix included),
+- refuses while any client session is live, and while the volume has Snapshot
+  v2 catalog entries unless `--allow-snapshots` is given,
+- exports the published baseline checkpoint, the event tail, the volume policy
+  and the allocator counters.
 
 Note:
-- PostgreSQL is treated as source of truth for dump export.
+- The shared metadata server is the source of truth for the dump.
+- A dump never carries snapshots. With `--allow-snapshots`, keep the
+  destination Janitor stopped while the old backend's snapshots still pin S3
+  objects: it cannot see them and would delete those objects.
 - The output is written to a temporary file beside the destination, flushed and
   synced, then atomically replaces the previous backup. A write or replacement
   error preserves the previous file and removes the temporary file.
@@ -696,19 +705,45 @@ Note:
 
 ### `load`
 
-Loads a dump into PostgreSQL.
+Loads a dump into PostgreSQL or a Redis-compatible server. A dump from either
+backend loads into either; the `--meta` scheme selects the target.
 
 ```bash
-studiofs load --path-to-dump <dump.json> --postgresql-address <postgres-server-dsn>
+studiofs load --path-to-dump <dump.json> --meta <postgres://...|redis://...|rediss://...>
 ```
 
-Alias:
-- Legacy alias: `--postgresql-adress`.
+Aliases:
+- `--postgresql-address` and the legacy `--postgresql-adress`.
 
 What it does:
-- restores/updates target volume record in `volumes` (matched by UUID from dump),
-- replaces target rows in `metadata_state`, `counters`, and `event_log`;
-- preserves the separate bounded `metadata_state.format_info` bootstrap record.
+- validates the whole dump (versions 5 and 6) before any write,
+- rebinds the dumped format to the target backend, URL and volume ID (Redis:
+  default key prefix), keeping name, UUID, block size, data prefix, object
+  store and encryption,
+- PostgreSQL: restores the volume record (matched by UUID) and replaces
+  `metadata_state`, `counters`, and `event_log` in one transaction,
+- Redis: creates a new volume, refusing a target that already has the dumped
+  name or UUID, and publishes its checkpoint last.
+
+To move a volume between metadata servers or backends:
+
+1. Unmount the volume on every client and stop its Janitor and scheduled jobs.
+   Only the operator running the export keeps access to the old metadata
+   server.
+2. `studiofs dump <name> --path-to-dump <file>`.
+3. Close the old volume to everyone, the operator included (stop or firewall
+   the old metadata server, revoke its credentials), and keep it closed.
+   Stopping only the old Janitor is not enough: a change after the dump would
+   be missing from the new volume, and both backends reference the same S3
+   objects, so any write or admin command on the old volume can corrupt or
+   delete the new one's data.
+4. `studiofs load --path-to-dump <file> --meta <new server>`.
+5. On each client: `studiofs destroy <name> --local`, then
+   `studiofs discover <name> --meta <new server>`.
+
+Never retire the old volume with a full `studiofs destroy`: it deletes the
+shared `<name>/objects/` payloads the new volume uses. `destroy --local` is
+only for re-binding clients.
 
 ### Snapshot v2 metadata source
 

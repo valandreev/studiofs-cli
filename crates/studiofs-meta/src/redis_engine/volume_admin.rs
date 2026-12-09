@@ -29,8 +29,9 @@ use crate::shared_metadata::lifecycle::volume_settings::{
 use crate::shared_metadata::ports::{SharedSessionPort, SharedVolumeSettingsPort};
 use crate::shared_metadata::replication::sessions::current_session_capabilities;
 use crate::shared_metadata::types::{
-    PublicationFence, RemoteCallContext, SessionRegistrationRequest, SharedS3SettingsPatch,
-    SharedS3SettingsUpdateRequest, VolumeSettingsCasOutcome, VolumeSettingsCasRequest,
+    PublicationFence, RemoteCallContext, SessionLease, SessionRegistrationRequest,
+    SharedS3SettingsPatch, SharedS3SettingsUpdateRequest, VolumeSettingsCasOutcome,
+    VolumeSettingsCasRequest,
 };
 use crate::trash::VolumeSettings;
 use crate::version::{CLIENT_RELEASE, SHARED_VOLUME_FORMAT, SHARED_WRITE_REQUIREMENT};
@@ -268,7 +269,40 @@ impl RedisVolumeAdminBackend {
             session_id,
             owner,
             fence,
+            lease,
         })
+    }
+
+    /// Renews the admin session lease in place.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the renewal is refused, or when the lease had lapsed and the
+    /// server reissued it with a new fencing token: anything that relied on the
+    /// session being live, such as the reclaim fence, may already have acted.
+    pub(super) async fn renew_session(
+        &self,
+        session: &mut AdminSession,
+        ctx: &RemoteCallContext,
+    ) -> MetaResult<()> {
+        let renewed = self
+            .adapter
+            .renew_session(
+                session.volume_id,
+                &session.lease,
+                session.lease.policy_epoch,
+                ADMIN_SESSION_TTL,
+                ctx,
+            )
+            .await
+            .map_err(SharedMetadataError::into_meta_error)?;
+        if renewed.fencing_token != session.lease.fencing_token {
+            return Err(MetaError::Storage(
+                "the admin session lease lapsed before it was renewed".to_owned(),
+            ));
+        }
+        session.lease = renewed;
+        Ok(())
     }
 
     /// Releases the admin session. A failed close is not reported: the write
@@ -287,6 +321,7 @@ pub(super) struct AdminSession {
     pub(super) session_id: Uuid,
     pub(super) owner: String,
     pub(super) fence: PublicationFence,
+    lease: SessionLease,
 }
 
 fn admin_context() -> RemoteCallContext {

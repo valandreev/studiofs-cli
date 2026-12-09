@@ -306,7 +306,9 @@ impl VolumeProtocol {
         )
     }
 
-    pub(crate) fn check_operations_with_client(
+    /// [`Self::check_operations`] for `client`, such as a binary of another
+    /// metadata backend whose schema components differ.
+    pub fn check_operations_with_client(
         &self,
         client: &ClientCapabilities,
         volume: VolumeRequirements,

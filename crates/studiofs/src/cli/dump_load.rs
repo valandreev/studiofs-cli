@@ -1,22 +1,25 @@
-//! `studiofs dump` / `studiofs load` — PostgreSQL metadata manifest backup/restore.
+//! `studiofs dump` / `studiofs load` — portable shared-metadata backup and
+//! restore between PostgreSQL and Redis-compatible servers (SFS-1165).
 
 use clap::Args;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use studiofs_meta::compat::{CheckpointDescriptor, Operation, VolumeRequirements};
+use studiofs_meta::compat::{
+    CheckpointDescriptor, ClientCapabilities, Operation, VolumeRequirements,
+};
 use studiofs_meta::shared_metadata::admin::{
     RestoreTargetStateKind, SharedAdminError, SharedCounterView, SharedEventView,
-    SharedMetadataStateView, SharedVolumeRestore, SharedVolumeRestoreRows,
-    validate_event_batch_client,
+    SharedMetadataAdminBackend, SharedMetadataStateView, SharedVolumeRestore,
+    SharedVolumeRestoreRows, validate_event_batch_client,
 };
 use studiofs_meta::version::{
     EVENT_CODEC_WIRE, LOCAL_METADATA_LAYOUT, SERVING_CHECKPOINT_FORMAT, SERVING_CHECKPOINT_SCHEMA,
 };
 use studiofs_meta::volume_protocol::VolumeProtocol;
 use studiofs_meta::{
-    BootstrapCheckpointDescriptor, CheckpointEncoding, MetaError, RedbMetaEngine,
+    BootstrapCheckpointDescriptor, CheckpointEncoding, MetaError, MetadataBackend, RedbMetaEngine,
     check_pg_volume_format, decode_format_info, open_meta_engine, validate_checkpoint_descriptor,
     validate_restore_schema_revisions,
 };
@@ -47,13 +50,57 @@ struct DumpCounter {
 struct DumpEvent {
     batch_version: i64,
     event_type: String,
+    #[serde(with = "dump_bytes")]
     event_payload: Vec<u8>,
     client_id: Option<String>,
     client_timestamp: Option<i64>,
 }
 
-/// First dump version written by StudioFS 0.2.5; older dumps are refused.
-const DUMP_VERSION: u16 = 5;
+/// Oldest loadable dump version, written by StudioFS 0.2.5: PostgreSQL only,
+/// byte fields as integer arrays. Older dumps are refused.
+const DUMP_V5: u16 = 5;
+/// Dump version this binary writes: adds `manifest.source_backend` and writes
+/// byte fields as base64 strings (SFS-1165).
+const DUMP_VERSION: u16 = 6;
+
+/// Byte fields of a dump. Version 6 writes standard base64 strings; version 5
+/// wrote JSON integer arrays, which a load still reads.
+mod dump_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::de::{Error, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+        impl<'de> Visitor<'de> for Bytes {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a base64 string or a byte array")
+            }
+
+            fn visit_str<E: Error>(self, text: &str) -> Result<Vec<u8>, E> {
+                STANDARD.decode(text).map_err(E::custom)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+                let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 20));
+                while let Some(byte) = seq.next_element()? {
+                    bytes.push(byte);
+                }
+                Ok(bytes)
+            }
+        }
+        deserializer.deserialize_any(Bytes)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +111,10 @@ struct DumpManifest {
     checkpoint: CheckpointEncoding,
     event_codec_revisions: BTreeSet<u8>,
     source_local_redb_revision: u16,
+    /// Backend the dump was read from; absent in version 5, which only
+    /// PostgreSQL wrote. `schema_revisions` belong to this backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_backend: Option<MetadataBackend>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,8 +126,11 @@ struct MetadataDump {
     metadata_state_format_version: i16,
     metadata_state_version: i64,
     metadata_state_checkpoint_version: i64,
+    #[serde(with = "dump_bytes")]
     metadata_state_snapshot: Vec<u8>,
+    #[serde(with = "dump_bytes")]
     metadata_state_checkpoint_sha256: Vec<u8>,
+    #[serde(with = "dump_bytes")]
     metadata_state_format_info: Vec<u8>,
     metadata_state_publication_state: String,
     metadata_state_generation: i64,
@@ -189,6 +243,14 @@ pub enum DumpLoadError {
         "volume {volume} has no published checkpoint yet (state: {state}); mount the volume read-write until the checkpoint coordinator publishes a baseline checkpoint, then retry the dump"
     )]
     CheckpointNotPublished { volume: i64, state: String },
+    #[error(
+        "volume {volume} has {count} live client session(s); unmount every client, or wait until their leases expire, then retry the dump"
+    )]
+    LiveClientSessions { volume: i64, count: usize },
+    #[error(
+        "volume {volume} has {count} Snapshot v2 catalog entries, which a dump does not carry; delete them first, or pass --allow-snapshots and keep the destination Janitor stopped while the old backend's snapshots still pin S3 objects"
+    )]
+    SnapshotsPresent { volume: i64, count: u64 },
     #[error("{0}")]
     Message(String),
 }
@@ -207,10 +269,10 @@ impl From<SharedAdminError> for DumpLoadError {
             },
             SharedAdminError::Meta(error) => Self::Meta(error),
             SharedAdminError::UnboundFormat => {
-                Self::Message("dump format is not postgres-backed".to_owned())
+                Self::Message("dump format is not bound to the target metadata backend".to_owned())
             }
             SharedAdminError::VolumeNotFound { volume } => {
-                Self::Message(format!("volume {volume} not found in postgres"))
+                Self::Message(format!("volume {volume} not found in the shared metadata"))
             }
             SharedAdminError::CheckpointNotPublished { volume, state } => {
                 Self::CheckpointNotPublished { volume, state }
@@ -228,7 +290,7 @@ impl From<SharedAdminError> for DumpLoadError {
 }
 
 #[derive(Debug, Args)]
-#[command(about = "Dump metadata manifest from PostgreSQL (source of truth)")]
+#[command(about = "Dump a volume's shared metadata (PostgreSQL or Redis) to a portable file")]
 pub(crate) struct DumpArgs {
     /// Disk/volume name
     name: String,
@@ -236,48 +298,113 @@ pub(crate) struct DumpArgs {
     /// Output dump path (JSON)
     #[arg(long = "path-to-dump")]
     path_to_dump: PathBuf,
+
+    /// Dump although the volume has Snapshot v2 entries, which the dump does not
+    /// carry. Keep the destination Janitor stopped while the old backend's
+    /// snapshots still pin S3 objects: it cannot see them and would delete them.
+    #[arg(long = "allow-snapshots")]
+    allow_snapshots: bool,
 }
 
 impl DumpArgs {
     pub(crate) fn dispatch(self) -> anyhow::Result<()> {
         let meta_dir = super::utils::get_default_meta_dir(&self.name)?;
-        dump(&self.name, &meta_dir, &self.path_to_dump)?;
+        dump(
+            &self.name,
+            &meta_dir,
+            &self.path_to_dump,
+            self.allow_snapshots,
+        )?;
         Ok(())
     }
 }
 
 #[derive(Debug, Args)]
-#[command(about = "Load metadata manifest into PostgreSQL")]
+#[command(about = "Load a metadata dump into PostgreSQL or a Redis-compatible server")]
 pub(crate) struct LoadArgs {
     /// Input dump path (JSON)
     #[arg(long = "path-to-dump")]
     path_to_dump: PathBuf,
 
-    /// PostgreSQL address/DSN
-    #[arg(long = "postgresql-address", alias = "postgresql-adress")]
-    postgresql_address: String,
+    /// Target metadata URL: postgres://, redis:// or rediss://. The scheme
+    /// selects the backend; a dump from either backend loads into either.
+    #[arg(long = "meta", aliases = ["postgresql-address", "postgresql-adress"])]
+    meta: String,
 }
 
 impl LoadArgs {
     pub(crate) fn dispatch(self) -> anyhow::Result<()> {
-        load(&self.path_to_dump, &self.postgresql_address)?;
+        load(&self.path_to_dump, &self.meta)?;
         Ok(())
     }
 }
 
+#[cfg(test)]
 fn load_remote_dump(
     meta_dsn: &str,
     volume_id: i64,
     local_revision: u16,
 ) -> DumpLoadResult<MetadataDump> {
-    let export = crate::runtime_bridge::block_on(async move {
-        let mut admin = studiofs_meta::connect_shared_metadata_admin(meta_dsn)
+    crate::runtime_bridge::block_on(async move {
+        let admin = studiofs_meta::connect_shared_metadata_admin(meta_dsn)
             .await?
             .backend;
-        let export = admin.export_volume(volume_id).await;
-        admin.abort().await;
-        Ok::<_, DumpLoadError>(export?)
-    })?;
+        let source = studiofs_meta::schema::shared_metadata_config(meta_dsn, volume_id).backend;
+        export_dump(admin, source, volume_id, local_revision, false).await
+    })
+}
+
+/// Refuses a dump while any client session of `volume_id` is live.
+async fn refuse_live_sessions(
+    admin: &mut dyn SharedMetadataAdminBackend,
+    volume_id: i64,
+) -> DumpLoadResult<()> {
+    let live = admin
+        .read_client_sessions(volume_id)
+        .await?
+        .iter()
+        .filter(|session| session.active)
+        .count();
+    if live > 0 {
+        return Err(DumpLoadError::LiveClientSessions {
+            volume: volume_id,
+            count: live,
+        });
+    }
+    Ok(())
+}
+
+/// Reads one volume through `admin` into a dump, after the safety gates.
+async fn export_dump(
+    mut admin: Box<dyn SharedMetadataAdminBackend>,
+    source_backend: MetadataBackend,
+    volume_id: i64,
+    local_revision: u16,
+    allow_snapshots: bool,
+) -> DumpLoadResult<MetadataDump> {
+    let export = async {
+        refuse_live_sessions(admin.as_mut(), volume_id).await?;
+        let export = admin.export_volume(volume_id).await?;
+        // A client that mounted during the export could already have taken a
+        // slot or namespace the exported counters do not cover. The export
+        // reads one consistent head (a PostgreSQL MVCC snapshot, a Redis final
+        // head re-check), so a later publish lands past the dump, and a client
+        // still registered then is refused here. A client that registers,
+        // publishes and deregisters entirely in between only writes past the
+        // dump, which stopping every client first (the documented procedure)
+        // excludes.
+        refuse_live_sessions(admin.as_mut(), volume_id).await?;
+        if export.snapshot_entries > 0 && !allow_snapshots {
+            return Err(DumpLoadError::SnapshotsPresent {
+                volume: volume_id,
+                count: export.snapshot_entries,
+            });
+        }
+        Ok(export)
+    }
+    .await;
+    admin.abort().await;
+    let export = export?;
     let event_log = export
         .events
         .into_iter()
@@ -302,6 +429,7 @@ fn load_remote_dump(
             },
             event_codec_revisions: dump_event_revisions(&event_log)?,
             source_local_redb_revision: local_revision,
+            source_backend: Some(source_backend),
         },
         volume: DumpVolume {
             vol: export.volume.volume_id,
@@ -331,11 +459,12 @@ fn load_remote_dump(
     Ok(dump)
 }
 
-/// Dump and load only speak PostgreSQL; Redis volumes and URLs are refused (SFS-1165).
-const REDIS_DUMP_LOAD_UNSUPPORTED: &str =
-    "dump/load does not support redis-backed metadata yet, see SFS-1165";
-
-pub fn dump(name: &str, meta_dir: &Path, output: &Path) -> DumpLoadResult<()> {
+pub fn dump(
+    name: &str,
+    meta_dir: &Path,
+    output: &Path,
+    allow_snapshots: bool,
+) -> DumpLoadResult<()> {
     let db_path = meta_dir.join(format!("{name}.db"));
     if !db_path.exists() {
         return Err(DumpLoadError::Message(format!(
@@ -343,37 +472,60 @@ pub fn dump(name: &str, meta_dir: &Path, output: &Path) -> DumpLoadResult<()> {
             db_path.display()
         )));
     }
-    // Checked before opening the engine, which would otherwise refuse with a generic error.
-    if let Ok(info) = RedbMetaEngine::read_format_info_readonly(&db_path)
-        && info.metadata.backend == studiofs_meta::MetadataBackend::RedisCompatible
-    {
-        return Err(DumpLoadError::Message(
-            REDIS_DUMP_LOAD_UNSUPPORTED.to_string(),
-        ));
-    }
-
-    // Ensure local pending mutations are flushed to PG before dumping from PG.
-    let meta = open_meta_engine(&db_path)?;
-    meta.flush_metadata()?;
-    meta.sync_metadata()?;
-
-    let format_info = meta.get_format_info()?;
-    let pg = format_info
-        .metadata
-        .postgres
-        .as_ref()
-        .ok_or_else(|| DumpLoadError::Message("volume is not postgres-backed".to_string()))?;
-
-    meta.prepare_for_close()?;
-    drop(meta);
+    let metadata = RedbMetaEngine::read_format_info_readonly(&db_path)?.metadata;
+    let source = match metadata.backend {
+        MetadataBackend::Postgres => {
+            // Flush local pending mutations to PostgreSQL before dumping from it.
+            let meta = open_meta_engine(&db_path)?;
+            meta.flush_metadata()?;
+            meta.sync_metadata()?;
+            meta.prepare_for_close()?;
+            drop(meta);
+            "PostgreSQL"
+        }
+        // A Redis volume is dumped through its stored binding, key prefix
+        // included; unmounting every client is the flush.
+        MetadataBackend::RedisCompatible => "Redis",
+        MetadataBackend::RedbLocal => {
+            return Err(DumpLoadError::Message(
+                "volume has no shared metadata backend to dump".to_owned(),
+            ));
+        }
+    };
     let local_revision = RedbMetaEngine::read_local_revision(&db_path)?;
-    let dump = load_remote_dump(&pg.url, pg.volume_id, local_revision)?;
+    let dump = crate::runtime_bridge::block_on(async move {
+        let (admin, volume_id) = match (&metadata.postgres, &metadata.redis) {
+            (Some(pg), _) if metadata.backend == MetadataBackend::Postgres => (
+                studiofs_meta::connect_shared_metadata_admin(&pg.url)
+                    .await?
+                    .backend,
+                pg.volume_id,
+            ),
+            (_, Some(redis)) if metadata.backend == MetadataBackend::RedisCompatible => (
+                studiofs_meta::open_redis_volume_admin(redis).await?,
+                redis.volume_id,
+            ),
+            _ => {
+                return Err(DumpLoadError::Message(
+                    "volume format has no binding for its metadata backend".to_owned(),
+                ));
+            }
+        };
+        export_dump(
+            admin,
+            metadata.backend,
+            volume_id,
+            local_revision,
+            allow_snapshots,
+        )
+        .await
+    })?;
     validate_dump(&dump)?;
     validate_manifest(&dump, false)?;
 
     write_dump_output(output, &dump)?;
 
-    println!("✓ Dump created from PostgreSQL");
+    println!("✓ Dump created from {source}");
     println!("  Volume: {}", dump.volume.name);
     println!("  Output: {}", output.display());
     Ok(())
@@ -435,16 +587,49 @@ impl MetadataDump {
     }
 }
 
-fn apply_dump(postgres_address: &str, dump: &MetadataDump) -> DumpLoadResult<i64> {
-    let restore = dump.restore_view();
+fn apply_dump(meta_url: &str, dump: &MetadataDump) -> DumpLoadResult<i64> {
     crate::runtime_bridge::block_on(async move {
-        let mut admin = studiofs_meta::connect_shared_metadata_admin(postgres_address)
+        let admin = studiofs_meta::connect_shared_metadata_admin(meta_url)
             .await?
             .backend;
-        let result = admin.restore_volume(restore).await;
-        admin.abort().await;
-        Ok::<_, DumpLoadError>(result?)
+        restore_dump(admin, dump).await
     })
+}
+
+/// Restores a validated, rebound dump through `admin`.
+async fn restore_dump(
+    mut admin: Box<dyn SharedMetadataAdminBackend>,
+    dump: &MetadataDump,
+) -> DumpLoadResult<i64> {
+    let result = admin.restore_volume(dump.restore_view()).await;
+    admin.abort().await;
+    Ok(result?)
+}
+
+/// Points the dumped format at the target backend `meta_url` selects, so a
+/// dump from either backend loads into either. Identity, data store, block
+/// size and encryption are kept; the restore sets the target volume ID.
+fn rebind_dump_target(dump: &mut MetadataDump, meta_url: &str) -> DumpLoadResult<()> {
+    let mut format = decode_format_info(&dump.metadata_state_format_info)?;
+    studiofs_meta::schema::rebind_metadata_backend(&mut format.metadata, meta_url);
+    dump.metadata_state_format_info = serde_json::to_vec(&format)?;
+    Ok(())
+}
+
+impl MetadataDump {
+    /// Backend the dump was read from; version 5 only came from PostgreSQL.
+    fn source_backend(&self) -> DumpLoadResult<MetadataBackend> {
+        match (self.dump_version, self.manifest.source_backend) {
+            (DUMP_V5, None) => Ok(MetadataBackend::Postgres),
+            (
+                DUMP_VERSION,
+                Some(backend @ (MetadataBackend::Postgres | MetadataBackend::RedisCompatible)),
+            ) => Ok(backend),
+            _ => Err(DumpLoadError::Message(
+                "dump manifest names no supported source backend".to_owned(),
+            )),
+        }
+    }
 }
 
 fn dump_event_revisions(events: &[DumpEvent]) -> DumpLoadResult<BTreeSet<u8>> {
@@ -497,9 +682,10 @@ fn check_manifest_version(
 /// Checks every version the manifest records, then that the payload matches it.
 fn validate_manifest(dump: &MetadataDump, for_restore: bool) -> DumpLoadResult<()> {
     let manifest = &dump.manifest;
+    let source = dump.source_backend()?;
     // Declared versions come first so a newer dump names the component that
     // needs an upgrade instead of failing later while decoding its payload.
-    validate_restore_schema_revisions(&manifest.schema_revisions)?;
+    validate_restore_schema_revisions(source, &manifest.schema_revisions)?;
     // A negative PostgreSQL smallint is corrupt; report it as unsupported.
     let checkpoint = CheckpointDescriptor {
         format: u16::try_from(manifest.checkpoint.format).unwrap_or(0),
@@ -520,13 +706,15 @@ fn validate_manifest(dump: &MetadataDump, for_restore: bool) -> DumpLoadResult<(
             "invalid volume protocol epoch in dump".into(),
         ));
     }
-    let mut requirements = VolumeRequirements::baseline();
+    let mut requirements = VolumeRequirements::baseline_for(source);
     requirements.format = dump.metadata_state_format_version as u16;
-    let payload_gc = studiofs_meta::version::POSTGRES_PAYLOAD_GC_SCHEMA;
-    requirements.schema_components.insert(
-        payload_gc.name.to_owned(),
-        manifest.schema_revisions["payload_gc"] as u16,
-    );
+    if source == MetadataBackend::Postgres {
+        let payload_gc = studiofs_meta::version::POSTGRES_PAYLOAD_GC_SCHEMA;
+        requirements.schema_components.insert(
+            payload_gc.name.to_owned(),
+            manifest.schema_revisions["payload_gc"] as u16,
+        );
+    }
     let mut operations = vec![Operation::Bootstrap, Operation::Replay];
     if for_restore {
         operations.push(Operation::Publication);
@@ -538,7 +726,8 @@ fn validate_manifest(dump: &MetadataDump, for_restore: bool) -> DumpLoadResult<(
         LOCAL_METADATA_LAYOUT.name.to_owned(),
         manifest.source_local_redb_revision,
     )]);
-    manifest.volume_protocol.check_operations(
+    manifest.volume_protocol.check_operations_with_client(
+        &ClientCapabilities::for_backend(source),
         requirements,
         Some(checkpoint),
         &local_revisions,
@@ -643,26 +832,26 @@ fn validate_dump(dump: &MetadataDump) -> DumpLoadResult<()> {
     Ok(())
 }
 
-pub fn load(input: &Path, postgres_address: &str) -> DumpLoadResult<()> {
-    if studiofs_meta::schema::is_redis_meta_url(postgres_address) {
-        return Err(DumpLoadError::Message(
-            REDIS_DUMP_LOAD_UNSUPPORTED.to_string(),
-        ));
-    }
+pub fn load(input: &Path, meta_url: &str) -> DumpLoadResult<()> {
     let bytes = std::fs::read(input).map_err(|e| {
         DumpLoadError::Message(format!("failed to read dump {}: {e}", input.display()))
     })?;
-    let dump = parse_dump(input, &bytes)?;
-    let volume_name = dump.volume.name.as_str();
+    let mut dump = parse_dump(input, &bytes)?;
 
-    // Validate the whole dump before any PostgreSQL transaction opens.
+    // Validate the whole dump before any metadata write.
     validate_manifest(&dump, true)?;
     validate_dump(&dump)?;
+    rebind_dump_target(&mut dump, meta_url)?;
 
-    apply_dump(postgres_address, &dump)?;
+    let volume_id = apply_dump(meta_url, &dump)?;
 
-    println!("✓ Dump loaded into PostgreSQL");
-    println!("  Volume: {}", volume_name);
+    let target = if studiofs_meta::schema::is_redis_meta_url(meta_url) {
+        "Redis"
+    } else {
+        "PostgreSQL"
+    };
+    println!("✓ Dump loaded into {target}");
+    println!("  Volume: {} (id {volume_id})", dump.volume.name);
     println!("  Source: {}", input.display());
     Ok(())
 }
@@ -672,7 +861,7 @@ fn parse_dump(input: &Path, bytes: &[u8]) -> DumpLoadResult<MetadataDump> {
         DumpLoadError::Message(format!("failed to parse dump {}: {e}", input.display()))
     })?;
 
-    if header.dump_version < DUMP_VERSION {
+    if header.dump_version < DUMP_V5 {
         return Err(DumpLoadError::LegacyDump {
             found: header.dump_version,
         });
@@ -731,49 +920,58 @@ mod tests {
                 .unwrap();
 
         match cli.command {
-            crate::cli::Commands::Dump(DumpArgs { name, path_to_dump }) => {
+            crate::cli::Commands::Dump(DumpArgs {
+                name,
+                path_to_dump,
+                allow_snapshots,
+            }) => {
                 assert_eq!(name, "vol");
                 assert_eq!(path_to_dump, PathBuf::from("reports/metadata.json"));
+                assert!(!allow_snapshots);
             }
             other => panic!("expected Dump, got {other:?}"),
         }
     }
 
     #[test]
-    fn load_parses_canonical_and_legacy_postgres_flags() {
-        let canonical = crate::cli::parse_for_test(&[
-            "load",
-            "--path-to-dump",
-            "reports/metadata.json",
-            "--postgresql-address",
-            "postgres://user:pass@127.0.0.1:5432",
-        ])
-        .unwrap();
-        match canonical.command {
-            crate::cli::Commands::Load(LoadArgs {
-                path_to_dump,
-                postgresql_address,
-            }) => {
-                assert_eq!(path_to_dump, PathBuf::from("reports/metadata.json"));
-                assert_eq!(postgresql_address, "postgres://user:pass@127.0.0.1:5432");
+    fn load_parses_meta_and_legacy_postgres_flags() {
+        for flag in ["--meta", "--postgresql-address", "--postgresql-adress"] {
+            for url in [
+                "postgres://user:pass@127.0.0.1:5432",
+                "rediss://cache:6380/0",
+            ] {
+                let cli = crate::cli::parse_for_test(&[
+                    "load",
+                    "--path-to-dump",
+                    "reports/metadata.json",
+                    flag,
+                    url,
+                ])
+                .unwrap();
+                match cli.command {
+                    crate::cli::Commands::Load(LoadArgs { path_to_dump, meta }) => {
+                        assert_eq!(path_to_dump, PathBuf::from("reports/metadata.json"));
+                        assert_eq!(meta, url);
+                    }
+                    other => panic!("expected Load, got {other:?}"),
+                }
             }
-            other => panic!("expected Load, got {other:?}"),
         }
-
-        let legacy = crate::cli::parse_for_test(&[
-            "load",
+        let cli = crate::cli::parse_for_test(&[
+            "dump",
+            "vol",
             "--path-to-dump",
-            "reports/metadata.json",
-            "--postgresql-adress",
-            "postgres://user:pass@127.0.0.1:5432",
+            "out.json",
+            "--allow-snapshots",
         ])
         .unwrap();
-        match legacy.command {
-            crate::cli::Commands::Load(LoadArgs {
-                postgresql_address, ..
-            }) => assert_eq!(postgresql_address, "postgres://user:pass@127.0.0.1:5432"),
-            other => panic!("expected Load, got {other:?}"),
-        }
+        assert!(matches!(
+            cli.command,
+            crate::cli::Commands::Dump(DumpArgs {
+                allow_snapshots: true,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -786,11 +984,11 @@ mod tests {
                 Err(DumpLoadError::LegacyDump { found: actual }) if actual == found
             ));
         }
-        std::fs::write(input.path(), r#"{"dump_version":6}"#).unwrap();
+        std::fs::write(input.path(), r#"{"dump_version":7}"#).unwrap();
         let error = load(input.path(), "postgres://unused").unwrap_err();
         assert!(matches!(
             error,
-            DumpLoadError::ComponentNewer { found: 6, .. }
+            DumpLoadError::ComponentNewer { found: 7, .. }
         ));
         assert!(error.to_string().contains("upgrade studiofs"), "{error}");
     }
@@ -844,6 +1042,7 @@ mod tests {
                 },
                 event_codec_revisions: BTreeSet::new(),
                 source_local_redb_revision: LOCAL_METADATA_LAYOUT.min_supported,
+                source_backend: Some(MetadataBackend::Postgres),
             },
             volume: DumpVolume {
                 vol: 1,
@@ -1326,6 +1525,26 @@ mod tests {
         for (restored, captured) in restored.event_log.iter().zip(&captured.event_log) {
             assert_eq!(restored.event_payload, captured.event_payload);
         }
+        assert_pg_crypto_key(&rt, target.dsn(), 2, format_info.encryption.active_key_id);
+    }
+
+    /// The load writes the crypto key row and active key that `init` writes.
+    fn assert_pg_crypto_key(rt: &tokio::runtime::Runtime, dsn: &str, vol: i64, key_id: u32) {
+        let (active, rows) = rt.block_on(async {
+            let (client, connection) = connect_studiofs_postgres(dsn).await.unwrap();
+            let task = tokio::spawn(connection);
+            let row = client
+                .query_one(
+                    "SELECT v.active_crypto_key_id,                      (SELECT count(*) FROM volume_crypto_keys k                       WHERE k.vol = v.vol AND k.key_id = v.active_crypto_key_id)                      FROM volumes v WHERE v.vol = $1",
+                    &[&vol],
+                )
+                .await
+                .unwrap();
+            drop(client);
+            task.await.unwrap().unwrap();
+            (row.get::<_, Option<i32>>(0), row.get::<_, i64>(1))
+        });
+        assert_eq!((active, rows), (Some(i32::try_from(key_id).unwrap()), 1));
     }
 
     #[test]
@@ -2036,44 +2255,380 @@ mod tests {
     }
 
     #[test]
-    fn dump_and_load_refuse_redis_metadata_before_io() {
+    fn dump_v6_writes_base64_and_names_its_source_backend() {
+        let dump = test_dump();
+        let json: serde_json::Value = serde_json::to_value(&dump).unwrap();
+        assert_eq!(json["dump_version"], 6);
+        assert_eq!(json["manifest"]["source_backend"], "postgres");
+        let encoded = json["metadata_state_snapshot"]
+            .as_str()
+            .expect("base64 string");
+        assert_eq!(encoded, "AAAAAAAA");
+
+        let bytes = serde_json::to_vec(&dump).unwrap();
+        let parsed = parse_dump(Path::new("dump.json"), &bytes).unwrap();
+        assert_eq!(parsed.metadata_state_snapshot, dump.metadata_state_snapshot);
+        assert_eq!(
+            parsed.metadata_state_format_info,
+            dump.metadata_state_format_info
+        );
+        validate_manifest(&parsed, true).unwrap();
+    }
+
+    #[test]
+    fn dump_v5_with_byte_arrays_loads_as_a_postgres_dump() {
+        let fixture = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dump-v5-0.2.5.json"),
+        )
+        .unwrap();
+        let dump = parse_dump(Path::new("dump-v5.json"), &fixture).unwrap();
+        assert_eq!(dump.dump_version, DUMP_V5);
+        assert_eq!(dump.manifest.source_backend, None);
+        assert_eq!(dump.source_backend().unwrap(), MetadataBackend::Postgres);
+        validate_manifest(&dump, true).unwrap();
+        validate_dump(&dump).unwrap();
+    }
+
+    #[test]
+    fn manifest_source_backend_must_match_the_dump_version() {
+        let mut dump = test_dump();
+        for (version, backend) in [
+            (DUMP_VERSION, None),
+            (DUMP_VERSION, Some(MetadataBackend::RedbLocal)),
+            (DUMP_V5, Some(MetadataBackend::Postgres)),
+        ] {
+            dump.dump_version = version;
+            dump.manifest.source_backend = backend;
+            assert!(
+                dump.source_backend().is_err(),
+                "{version} {backend:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn redis_dump_validates_against_the_redis_layout_registry() {
+        let mut dump = test_dump();
+        dump.manifest.source_backend = Some(MetadataBackend::RedisCompatible);
+        // PostgreSQL migration names are not Redis layout components.
+        assert!(validate_manifest(&dump, true).is_err());
+        dump.manifest.schema_revisions =
+            studiofs_meta::redis_engine::keyspace::RedisLayoutComponent::ALL
+                .iter()
+                .map(|component| {
+                    (
+                        component.as_str().to_owned(),
+                        i32::try_from(component.expected_version()).unwrap(),
+                    )
+                })
+                .collect();
+        validate_manifest(&dump, true).unwrap();
+    }
+
+    #[test]
+    fn load_rebinds_the_format_to_the_target_backend_in_both_directions() {
+        let mut dump = test_dump();
+        let original = decode_format_info(&dump.metadata_state_format_info).unwrap();
+
+        rebind_dump_target(&mut dump, "rediss://cache:6380/0").unwrap();
+        let redis = decode_format_info(&dump.metadata_state_format_info).unwrap();
+        assert_eq!(redis.metadata.backend, MetadataBackend::RedisCompatible);
+        assert!(redis.metadata.postgres.is_none());
+        let binding = redis.metadata.redis.as_ref().unwrap();
+        assert_eq!(binding.url, "rediss://cache:6380/0");
+        assert_eq!(
+            binding.key_prefix,
+            studiofs_meta::redis_engine::keyspace::DEFAULT_REDIS_KEY_PREFIX
+        );
+
+        rebind_dump_target(&mut dump, "postgres://db/x").unwrap();
+        let pg = decode_format_info(&dump.metadata_state_format_info).unwrap();
+        assert_eq!(pg.metadata.backend, MetadataBackend::Postgres);
+        assert!(pg.metadata.redis.is_none());
+        assert_eq!(
+            pg.metadata.postgres.as_ref().unwrap().url,
+            "postgres://db/x"
+        );
+
+        for format in [&redis, &pg] {
+            assert_eq!(format.uuid, original.uuid);
+            assert_eq!(format.name, original.name);
+            assert_eq!(format.block_size, original.block_size);
+            assert_eq!(format.data_prefix, original.data_prefix);
+            assert_eq!(format.bucket, original.bucket);
+            assert_eq!(format.encryption, original.encryption);
+        }
+    }
+
+    #[test]
+    fn dump_refusals_explain_the_way_out() {
+        let sessions = DumpLoadError::LiveClientSessions {
+            volume: 3,
+            count: 2,
+        }
+        .to_string();
+        assert!(sessions.contains("unmount every client"), "{sessions}");
+        let snapshots = DumpLoadError::SnapshotsPresent {
+            volume: 3,
+            count: 1,
+        }
+        .to_string();
+        assert!(snapshots.contains("--allow-snapshots"), "{snapshots}");
+        assert!(snapshots.contains("Janitor"), "{snapshots}");
+    }
+
+    #[test]
+    fn dump_of_a_local_only_volume_is_refused_before_io() {
         use studiofs_meta::MetaFormat as _;
 
-        let load_error = load(
-            Path::new("does-not-exist.json"),
-            "rediss://app:hunter2@127.0.0.1:6380/0",
-        )
-        .expect_err("load must refuse a redis:// address before reading the dump");
-        let message = load_error.to_string();
-        assert!(message.contains("SFS-1165"), "{message}");
-        assert!(!message.contains("hunter2"), "{message}");
-
         let dir = tempfile::tempdir().expect("create temp dir");
-        let meta = RedbMetaEngine::open(dir.path().join("redis-vol.db")).expect("open redb");
+        let meta = RedbMetaEngine::open(dir.path().join("local-vol.db")).expect("open redb");
         meta.init_root(0, 0).expect("init root inode");
-        let format_info = studiofs_meta::FormatInfo {
-            format_version: studiofs_meta::CURRENT_FORMAT_VERSION,
-            name: "redis-vol".to_string(),
-            uuid: "redis-vol-uuid".to_string(),
-            endpoint: "http://127.0.0.1:1".to_string(),
-            bucket: "unused".to_string(),
-            access_key: "unused".to_string(),
-            secret_key: "unused".to_string(),
-            region: "us-east-1".to_string(),
-            data_prefix: "redis-vol/objects/".to_string(),
-            metadata: studiofs_meta::schema::shared_metadata_config("rediss://127.0.0.1:1/0", 1),
-            encryption: studiofs_meta::EncryptionConfig::new(
-                [0xA5; studiofs_meta::ENCRYPTION_KEY_LENGTH],
-            ),
-            block_size: studiofs_meta::DEFAULT_BLOCK_SIZE,
-        };
+        let mut format_info = decode_format_info(&test_dump().metadata_state_format_info).unwrap();
+        format_info.name = "local-vol".to_owned();
+        format_info.metadata = studiofs_meta::schema::MetadataConfig::default();
         meta.set_format_info(&format_info).expect("set format info");
         drop(meta);
 
-        let dump_error = dump("redis-vol", dir.path(), &dir.path().join("out.json"))
-            .expect_err("dump must refuse a redis-backed volume");
-        let message = dump_error.to_string();
-        assert!(message.contains("SFS-1165"), "{message}");
+        let error = dump("local-vol", dir.path(), &dir.path().join("out.json"), false)
+            .expect_err("dump must refuse a volume without shared metadata");
+        assert!(error.to_string().contains("no shared metadata"), "{error}");
         assert!(!dir.path().join("out.json").exists());
+    }
+
+    fn test_env(key: &str) -> Option<String> {
+        if let Ok(value) = std::env::var(key)
+            && !value.trim().is_empty()
+        {
+            return Some(value);
+        }
+        dotenvy::from_path_iter(studiofs_test_support::workspace_root().join(".env"))
+            .ok()?
+            .filter_map(Result::ok)
+            .find_map(|(name, value)| (name == key).then_some(value))
+    }
+
+    async fn redis_admin(url: &str, prefix: &str) -> Box<dyn SharedMetadataAdminBackend> {
+        Box::new(
+            studiofs_meta::redis_engine::metadata_admin::RedisMetadataAdminBackend::connect(
+                url, prefix,
+            )
+            .await
+            .expect("connect the admin backend to the test Redis server"),
+        )
+    }
+
+    /// Deletes every key under `<prefix>:`, so no test key outlives the run.
+    async fn redis_hash_keys(url: &str, key: &str) -> std::collections::BTreeSet<String> {
+        let client = redis::Client::open(url).expect("test Redis URL");
+        let mut conn = client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("connect to the test Redis server");
+        redis::cmd("HKEYS")
+            .arg(key)
+            .query_async(&mut conn)
+            .await
+            .expect("read test hash keys")
+    }
+
+    async fn delete_redis_prefix(url: &str, prefix: &str) {
+        let client = redis::Client::open(url).expect("test Redis URL");
+        let mut conn = client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("connect to the test Redis server for cleanup");
+        let mut cursor: u64 = 0;
+        loop {
+            let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(format!("{prefix}:*"))
+                .arg("COUNT")
+                .arg(500)
+                .query_async(&mut conn)
+                .await
+                .expect("scan test keys");
+            if !keys.is_empty() {
+                let _: usize = redis::cmd("UNLINK")
+                    .arg(&keys)
+                    .query_async(&mut conn)
+                    .await
+                    .expect("unlink test keys");
+            }
+            if next == 0 {
+                return;
+            }
+            cursor = next;
+        }
+    }
+
+    /// Dump content that must survive a move between backends.
+    fn portable_content(dump: &MetadataDump) -> impl PartialEq + std::fmt::Debug {
+        (
+            (&dump.volume.name, &dump.volume.uuid, dump.volume.block_size),
+            (
+                dump.metadata_state_version,
+                dump.metadata_state_checkpoint_version,
+            ),
+            &dump.metadata_state_snapshot,
+            &dump.manifest.volume_protocol,
+            dump.event_log
+                .iter()
+                .map(|event| {
+                    (
+                        event.batch_version,
+                        event.event_type.clone(),
+                        event.event_payload.clone(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Loads `dump` the way `load` does, into a private Redis prefix, and
+    /// dumps it back.
+    fn redis_round_trip(
+        rt: &tokio::runtime::Runtime,
+        url: &str,
+        prefix: &str,
+        dump: &MetadataDump,
+    ) -> (i64, MetadataDump) {
+        let mut target = dump.clone();
+        validate_manifest(&target, true).unwrap();
+        validate_dump(&target).unwrap();
+        rebind_dump_target(&mut target, url).unwrap();
+        let volume = rt
+            .block_on(async { restore_dump(redis_admin(url, prefix).await, &target).await })
+            .unwrap();
+        let exported = rt
+            .block_on(async {
+                export_dump(
+                    redis_admin(url, prefix).await,
+                    MetadataBackend::RedisCompatible,
+                    volume,
+                    LOCAL_METADATA_LAYOUT.current,
+                    false,
+                )
+                .await
+            })
+            .unwrap();
+        validate_dump(&exported).unwrap();
+        validate_manifest(&exported, true).unwrap();
+        assert_eq!(
+            exported.manifest.source_backend,
+            Some(MetadataBackend::RedisCompatible)
+        );
+        let format = decode_format_info(&exported.metadata_state_format_info).unwrap();
+        let binding = format.metadata.redis.expect("redis binding");
+        assert_eq!(
+            (binding.volume_id, binding.key_prefix.as_str()),
+            (volume, prefix)
+        );
+        assert!(format.metadata.postgres.is_none());
+        (volume, exported)
+    }
+
+    #[test]
+    #[ignore = "requires the PostgreSQL and Redis test services"]
+    fn dump_moves_a_volume_from_postgres_to_redis_and_back() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dsn = test_pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+        let url = test_env("STUDIOFS_TEST_REDIS_URL").expect("STUDIOFS_TEST_REDIS_URL is required");
+        let dsn = rt
+            .block_on(ensure_studiofs_database(&dsn))
+            .unwrap()
+            .metadata_dsn;
+        let source = crate::cli::pg_test_schema::PgTestSchema::new(&dsn).unwrap();
+        let mut seed = test_dump();
+        seed.metadata_state_snapshot = meta_baseline_fixture("serving-checkpoint.bin");
+        seed.metadata_state_checkpoint_sha256 =
+            Sha256::digest(&seed.metadata_state_snapshot).to_vec();
+        seed.metadata_state_version = 3;
+        seed.event_log = vec![test_event(2), test_event(3)];
+        // Redis keeps the block size only in the format; real volumes agree.
+        seed.volume.block_size = i32::try_from(
+            decode_format_info(&seed.metadata_state_format_info)
+                .unwrap()
+                .block_size,
+        )
+        .unwrap();
+        refresh_manifest(&mut seed);
+        let source_vol = apply_dump(source.dsn(), &seed).unwrap();
+        let from_pg =
+            load_remote_dump(source.dsn(), source_vol, LOCAL_METADATA_LAYOUT.current).unwrap();
+        assert_eq!(
+            from_pg.manifest.source_backend,
+            Some(MetadataBackend::Postgres)
+        );
+        // Through the file format, as an operator would move it.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dump.json");
+        write_dump_output(&file, &from_pg).unwrap();
+        let from_file = parse_dump(&file, &std::fs::read(&file).unwrap()).unwrap();
+
+        let prefix = format!("sfs:test:{}", uuid::Uuid::new_v4().simple());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (redis_vol, from_redis) = redis_round_trip(&rt, &url, &prefix, &from_file);
+            assert_eq!(portable_content(&from_redis), portable_content(&from_pg));
+            // The Janitor protects only objects in `snap:refcnt`; every object
+            // the loaded head references must be there, with an open interval.
+            let keys = studiofs_meta::redis_engine::keyspace::VolumeKeys::new(
+                &studiofs_meta::redis_engine::keyspace::RedisKeyPrefix::new(prefix.clone())
+                    .unwrap(),
+                redis_vol,
+            )
+            .unwrap();
+            let refcnt = rt.block_on(redis_hash_keys(&url, &keys.snap_refcnt));
+            let open = rt.block_on(redis_hash_keys(&url, &keys.snap_reach_open));
+            assert!(!refcnt.is_empty(), "the loaded objects must be referenced");
+            assert_eq!(refcnt, open);
+            // The volume now exists in the target; a second load must not touch it.
+            let mut again = from_file.clone();
+            rebind_dump_target(&mut again, &url).unwrap();
+            let refused =
+                rt.block_on(async { restore_dump(redis_admin(&url, &prefix).await, &again).await });
+            assert!(
+                refused.is_err(),
+                "a load over an existing volume must be refused"
+            );
+
+            let target = crate::cli::pg_test_schema::PgTestSchema::new(&dsn).unwrap();
+            let mut back = from_redis.clone();
+            validate_manifest(&back, true).unwrap();
+            rebind_dump_target(&mut back, target.dsn()).unwrap();
+            let pg_vol = apply_dump(target.dsn(), &back).unwrap();
+            let restored =
+                load_remote_dump(target.dsn(), pg_vol, LOCAL_METADATA_LAYOUT.current).unwrap();
+            assert_eq!(portable_content(&restored), portable_content(&from_pg));
+            let format = decode_format_info(&restored.metadata_state_format_info).unwrap();
+            assert_eq!(format.metadata.postgres.unwrap().volume_id, pg_vol);
+            assert!(format.metadata.redis.is_none());
+            assert_pg_crypto_key(&rt, target.dsn(), pg_vol, format.encryption.active_key_id);
+        }));
+        rt.block_on(delete_redis_prefix(&url, &prefix));
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the Redis test service"]
+    fn dump_v5_fixture_loads_into_redis() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let url = test_env("STUDIOFS_TEST_REDIS_URL").expect("STUDIOFS_TEST_REDIS_URL is required");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dump-v5-0.2.5.json");
+        let v5 = parse_dump(&path, &std::fs::read(&path).unwrap()).unwrap();
+
+        let prefix = format!("sfs:test:{}", uuid::Uuid::new_v4().simple());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_, from_redis) = redis_round_trip(&rt, &url, &prefix, &v5);
+            assert_eq!(from_redis.dump_version, DUMP_VERSION);
+            assert_eq!(portable_content(&from_redis), portable_content(&v5));
+        }));
+        rt.block_on(delete_redis_prefix(&url, &prefix));
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
     }
 }

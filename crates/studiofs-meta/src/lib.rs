@@ -430,18 +430,71 @@ async fn open_redis_metadata_admin(
 
 /// Checks the backend schema component revisions recorded in a metadata dump
 /// against what this build can restore, before any connection is opened.
+///
+/// `source` is the backend the dump was read from: PostgreSQL revisions are
+/// migration ledger versions, Redis revisions are layout registry versions.
 pub fn validate_restore_schema_revisions(
+    source: schema::MetadataBackend,
     revisions: &std::collections::BTreeMap<String, i32>,
 ) -> MetaResult<()> {
-    #[cfg(feature = "postgres")]
-    {
-        pg_engine::migrations::validate_restore_revisions(revisions)
+    match source {
+        schema::MetadataBackend::RedisCompatible => validate_redis_layout_revisions(revisions),
+        _ => {
+            #[cfg(feature = "postgres")]
+            {
+                pg_engine::migrations::validate_restore_revisions(revisions)
+            }
+            #[cfg(not(feature = "postgres"))]
+            {
+                let _ = revisions;
+                Err(MetaError::PostgresSupportDisabled)
+            }
+        }
     }
-    #[cfg(not(feature = "postgres"))]
-    {
-        let _ = revisions;
-        Err(MetaError::PostgresSupportDisabled)
+}
+
+#[cfg(feature = "redis")]
+fn validate_redis_layout_revisions(
+    revisions: &std::collections::BTreeMap<String, i32>,
+) -> MetaResult<()> {
+    use redis_engine::keyspace::RedisLayoutComponent;
+
+    for (component, &found) in revisions {
+        // A component this build does not know was added by a newer release.
+        let known = RedisLayoutComponent::from_name(component).map_or(0, |known| {
+            i32::try_from(known.expected_version()).unwrap_or(i32::MAX)
+        });
+        if found > known {
+            return Err(MetaError::UpgradeRequired {
+                reason: UpgradeRequiredReason::SchemaComponentNewer {
+                    component: component.clone(),
+                    found,
+                    known,
+                },
+            });
+        }
+        if found <= 0 {
+            return Err(MetaError::Serialization(format!(
+                "invalid Redis layout revision for {component}"
+            )));
+        }
     }
+    for component in RedisLayoutComponent::ALL {
+        if !revisions.contains_key(component.as_str()) {
+            return Err(MetaError::Serialization(format!(
+                "dump misses Redis layout revision for {}",
+                component.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "redis"))]
+fn validate_redis_layout_revisions(
+    _revisions: &std::collections::BTreeMap<String, i32>,
+) -> MetaResult<()> {
+    Err(MetaError::RedisSupportDisabled)
 }
 
 /// Opens the shared-metadata side of a destructive Janitor session for a
@@ -921,6 +974,23 @@ mod tests {
     use crate::shared_metadata::replication::local_state::{
         LOCAL_PG_NAMESPACE_VERSION_COUNTER, LOCAL_PG_VERSION_COUNTER,
     };
+
+    #[test]
+    #[cfg(feature = "redis")]
+    fn a_newer_redis_dump_does_not_name_postgresql() {
+        let revisions = [("future-component".to_owned(), 1)].into();
+
+        let error =
+            validate_restore_schema_revisions(schema::MetadataBackend::RedisCompatible, &revisions)
+                .unwrap_err()
+                .to_string();
+
+        assert!(
+            error.contains("schema component `future-component` is at version 1, newer than 0"),
+            "{error}"
+        );
+        assert!(!error.contains("PostgreSQL"), "{error}");
+    }
 
     #[tokio::test]
     #[cfg(feature = "redis")]

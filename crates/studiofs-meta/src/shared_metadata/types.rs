@@ -302,6 +302,8 @@ pub struct ReplayedEventRow {
     pub event_payload: Vec<u8>,
     /// Single client identity that published this batch.
     pub client_id: String,
+    /// Publishing client's timestamp in ms, when the backend returns it.
+    pub client_timestamp: Option<i64>,
 }
 
 /// One bounded page of complete event batches plus retention bounds.

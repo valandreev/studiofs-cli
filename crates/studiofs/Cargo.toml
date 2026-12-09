@@ -37,6 +37,7 @@ opendal.workspace = true
 thiserror.workspace = true
 directories = "6"
 serde_json.workspace = true
+base64 = { workspace = true }
 serde.workspace = true
 toml = "1.0.7"
 uuid.workspace = true
@@ -88,6 +89,8 @@ tray-icon = { version = "0.26.1", default-features = false, features = ["ksni"] 
 studiofs-data = { workspace = true, features = ["test-utils"] }
 tokio-postgres.workspace = true
 dotenvy.workspace = true
+# Deletes the private key prefix of the Redis live dump/load tests.
+redis.workspace = true
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full"] }
 studiofs-test-support.workspace = true
