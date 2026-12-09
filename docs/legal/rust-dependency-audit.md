@@ -26,7 +26,8 @@ lock entries: `rcgen`, `pem 4.0.0`, `yasna 0.6.0`, `bit-vec 0.9.1`,
 `data-encoding 2.11.1`, and, through the optional `x509-parser` feature (not
 compiled), `x509-parser 0.18.1`, `der-parser 10.0.0`, `asn1-rs 0.7.2`,
 `asn1-rs-derive 0.6.0`, `asn1-rs-impl 0.2.0`, `oid-registry 0.8.1`, and
-`rusticata-macros 4.1.0`. All are `MIT OR Apache-2.0` (or the `/` form), and
+`rusticata-macros 4.1.0`. `pem` and `data-encoding` are `MIT`; the others
+are `MIT OR Apache-2.0` (or the `/` form). Both are allowed by `deny.toml`, and
 `cargo deny check licenses bans` passes.
 
 The published `asn1-rs-impl 0.2.0` crate has no license file. The verbatim
