@@ -64,9 +64,9 @@ use super::checkpoint::{
 use super::diagnostics::RedisDiagnosticsRecorder;
 use super::keyspace::{GlobalKeys, LayoutComponentRecord, VolumeKeys};
 use super::lua_library::{
-    BeginDestroyReply, DestroyFence, LuaRestoreBegin, LuaRestoredEvent, begin_destroy_cmd,
-    decode_begin_destroy_reply, decode_release_volume_identity_reply, decode_restore_begin_reply,
-    decode_restore_event_page_reply, decode_restore_reachability_reply,
+    BeginDestroyReply, DestroyFence, LuaRestoreBegin, LuaRestoredEvent, LuaRetainedUpsert,
+    begin_destroy_cmd, decode_begin_destroy_reply, decode_release_volume_identity_reply,
+    decode_restore_begin_reply, decode_restore_event_page_reply, decode_restore_reachability_reply,
     release_volume_identity_cmd, restore_event_page_cmd, restore_reachability_cmd,
     restore_volume_begin_cmd,
 };
@@ -1623,6 +1623,14 @@ async fn restore_volume(
         reachability_pages,
     } = restored_state(&restore)?;
     let pages = restore_pages(&restore)?;
+    // Projected before any write: the whole checkpoint and tail are folded
+    // here, outside the admin-session lease the writes below must renew.
+    let events = restore
+        .rows
+        .events()
+        .map(|event| (event.batch_version, event.event_type, event.event_payload));
+    let upserts = retained_authority_upserts(state.checkpoint, state.checkpoint_version, events)
+        .map_err(admin_meta)?;
     let protocol = restore.volume_protocol;
     let begin = LuaRestoreBegin {
         volume_uuid: restore.uuid.to_owned(),
@@ -1695,6 +1703,7 @@ async fn restore_volume(
     .run(
         &mut session,
         &pages,
+        &upserts,
         &reachability_pages,
         begin.checkpoint_version,
         &format_bytes,
@@ -1721,6 +1730,7 @@ impl RestoreWrites<'_> {
         &self,
         session: &mut AdminSession,
         pages: &[Vec<LuaRestoredEvent<'_>>],
+        upserts: &[LuaRetainedUpsert],
         reachability_pages: &[Vec<(u64, Vec<u64>)>],
         checkpoint_version: u64,
         format_bytes: &[u8],
@@ -1745,15 +1755,7 @@ impl RestoreWrites<'_> {
             ))));
         }
 
-        let events = self
-            .restore
-            .rows
-            .events()
-            .map(|event| (event.batch_version, event.event_type, event.event_payload));
-        let upserts =
-            retained_authority_upserts(state.checkpoint, state.checkpoint_version, events)
-                .map_err(admin_meta)?;
-        for chunk in seed_chunks(&upserts) {
+        for chunk in seed_chunks(upserts) {
             self.renew_if_due(session, &mut renewed_at).await?;
             send_seed_chunk(transport, self.keys, chunk, &admin_ctx())
                 .await
