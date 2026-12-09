@@ -2295,7 +2295,16 @@ fn build_ready_banner_lines(banner: ReadyBanner<'_>) -> Vec<String> {
             "  Storage:      {} / {}",
             banner.format_info.endpoint, banner.format_info.bucket
         ),
-        "  Invalidation: PostgreSQL sync".to_string(),
+        format!(
+            "  Invalidation: {}",
+            match banner.format_info.metadata.backend {
+                studiofs_meta::schema::MetadataBackend::Postgres => "PostgreSQL sync",
+                studiofs_meta::schema::MetadataBackend::RedisCompatible => {
+                    "Redis Pub/Sub + polling"
+                }
+                studiofs_meta::schema::MetadataBackend::RedbLocal => "local only",
+            }
+        ),
         format!(
             "  Uploads:      {} {}",
             banner.vfs_config.upload_worker_count,
@@ -3274,7 +3283,7 @@ mod tests {
 
     #[test]
     fn ready_banner_summarizes_startup_settings_once() {
-        let format_info = FormatInfo::new(
+        let mut format_info = FormatInfo::new(
             "test".to_string(),
             "test-uuid".to_string(),
             studiofs_meta::FormatInfoDataStore {
@@ -3287,6 +3296,7 @@ mod tests {
             4,
         )
         .expect("generate format info");
+        format_info.metadata.backend = studiofs_meta::schema::MetadataBackend::Postgres;
         let vfs_config = VfsConfigRaw {
             janitor_interval_secs: Some(1800),
             janitor_skip_newer_secs: Some(900),
@@ -3321,6 +3331,21 @@ mod tests {
                 "  Maintenance:  cleanup every 30m (grace 15m, max deletes 500)".to_string(),
             ]
         );
+
+        let mut redis_format_info = format_info.clone();
+        redis_format_info.metadata.backend =
+            studiofs_meta::schema::MetadataBackend::RedisCompatible;
+        let redis_lines = build_ready_banner_lines(ReadyBanner {
+            requested_name: "test",
+            actual_mount_path: "Z:",
+            cache_size: "200GB",
+            cache_path: r"E:\cache\test-uuid",
+            backend_name: "WinFSP",
+            vfs_config: &vfs_config,
+            format_info: &redis_format_info,
+            snapshot_id: None,
+        });
+        assert_eq!(redis_lines[5], "  Invalidation: Redis Pub/Sub + polling");
     }
 
     #[test]

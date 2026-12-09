@@ -276,16 +276,29 @@ pub fn run(name: &str, meta_dsn: &str, meta_dir: &Path) -> DiscoveryResult<()> {
     let volume_id = discovered.volume_id;
     let backend = discovered.format_info.metadata.backend;
     let db_path = create_local_snapshot(name, meta_dir, discovered)?;
-    println!("✓ Volume '{}' discovered", name);
-    println!("  Local metadata: {}", db_path.display());
-    if backend == MetadataBackend::RedisCompatible {
-        println!("  Redis volume_id: {}", volume_id);
-        println!("Mounting Redis-backed volumes is not supported yet.");
-    } else {
-        println!("  Postgres volume_id: {}", volume_id);
-        println!("Run `studiofs mount {} <mount-point>` to mount.", name);
+    for line in discover_summary_lines(name, &db_path, backend, volume_id) {
+        println!("{line}");
     }
     Ok(())
+}
+
+fn discover_summary_lines(
+    name: &str,
+    db_path: &Path,
+    backend: MetadataBackend,
+    volume_id: i64,
+) -> [String; 4] {
+    let backend_label = if backend == MetadataBackend::RedisCompatible {
+        "Redis"
+    } else {
+        "Postgres"
+    };
+    [
+        format!("✓ Volume '{name}' discovered"),
+        format!("  Local metadata: {}", db_path.display()),
+        format!("  {backend_label} volume_id: {volume_id}"),
+        format!("Run `studiofs mount {name} <mount-point>` to mount."),
+    ]
 }
 
 #[cfg(test)]
@@ -311,6 +324,25 @@ mod tests {
                 assert_eq!(meta, "postgres://studiofs:studiofs@127.0.0.1:5432");
             }
             other => panic!("expected Discover, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn discover_summary_offers_mount_hint_for_both_shared_backends() {
+        let db_path = Path::new("meta").join("vol.db");
+        for (backend, id_line) in [
+            (MetadataBackend::Postgres, "  Postgres volume_id: 7"),
+            (MetadataBackend::RedisCompatible, "  Redis volume_id: 7"),
+        ] {
+            assert_eq!(
+                discover_summary_lines("vol", &db_path, backend, 7),
+                [
+                    "✓ Volume 'vol' discovered".to_string(),
+                    format!("  Local metadata: {}", db_path.display()),
+                    id_line.to_string(),
+                    "Run `studiofs mount vol <mount-point>` to mount.".to_string(),
+                ]
+            );
         }
     }
 

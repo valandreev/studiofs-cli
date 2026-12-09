@@ -152,7 +152,7 @@
 | `crates/studiofs/src/cli/pg_test_schema.rs` | Tests only | `pg_test_schema.rs:12,27,53,69` | Per-test schema isolation helper (`CREATE SCHEMA` / `DROP SCHEMA CASCADE`). |
 | `crates/studiofs/src/cli/smount.rs` | None | — | No direct `tokio_postgres` or `pg_engine` calls; delegates to `MountSession::prepare_snapshot`. |
 | `crates/studiofs/src/cli/fsck.rs` | None | `fsck.rs:863-866` | No direct `tokio_postgres` calls; checks `MetadataBackend::Postgres` and calls `meta.sync_metadata()`. |
-| `crates/studiofs/src/cli/mount/session.rs` | Prod via metadata traits + tests | `session.rs:1343,2288,2360,2693` (prod), `2797,3567` (tests) | Opens metadata via `open_meta_engine(_with_options)`, registers the `SharedS3CredentialsObserver` for the foreground S3 credential holder, and displays `"Invalidation: PostgreSQL sync"`. |
+| `crates/studiofs/src/cli/mount/session.rs` | Prod via metadata traits + tests | `session.rs:1343,2288,2360,2693` (prod), `2797,3567` (tests) | Opens metadata via `open_meta_engine(_with_options)`, registers the `SharedS3CredentialsObserver` for the foreground S3 credential holder, and displays the backend's invalidation path (`"PostgreSQL sync"` or `"Redis Pub/Sub + polling"`). |
 
 Non-CLI test/harness crates with direct `tokio_postgres` setup: `crates/studiofs-test-support/src/lib.rs:69,102,359`, `crates/studiofs-e2e/src/scenario/workloads/{advanced_mounted/large_history_fixture,forward_compat_matrix,janitor_cli/benchmark,published_volume_capture,recoverable_trash_durability,recoverable_trash_janitor,scratch_e2e,snapshot_v2}.rs`, `crates/studiofs-vfs/tests/vfs_test.rs:1104,1288,5437,5518`, `crates/studiofs/tests/{destroy_test,dump_load_test,snapshot_cli_test}.rs`.
 

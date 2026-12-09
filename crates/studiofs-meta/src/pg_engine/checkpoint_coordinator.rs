@@ -203,7 +203,8 @@ impl PgMetaEngine {
                             warn!(
                                 error = %error,
                                 volume_id = engine.volume_id,
-                                "postgres background checkpoint coordination did not complete"
+                                backend = ?engine.backend.backend_kind(),
+                                "shared metadata background checkpoint coordination did not complete"
                             );
                             engine.checkpoint_coordinator_state.request();
                             retry_pending = true;
@@ -410,7 +411,7 @@ impl PgMetaEngine {
         }
         if Instant::now() >= deadline {
             return Err(MetaError::Timeout(
-                "postgres local checkpoint step exceeded command timeout".to_string(),
+                "local checkpoint step exceeded command timeout".to_string(),
             ));
         }
         Ok(())
