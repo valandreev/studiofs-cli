@@ -2552,6 +2552,7 @@ fn classify_losing_retained_terminal_records_via_in_memory_ports() {
         .block_on(classify_losing_retained_terminal_records_via_ports(
             &local,
             0,
+            0,
             adapter.volume_id,
             &events,
             &ranges,

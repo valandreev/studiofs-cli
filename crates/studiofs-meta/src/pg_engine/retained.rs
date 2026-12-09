@@ -343,6 +343,7 @@ impl PgMetaEngine {
         let adapter = self.shared_adapter();
         let local = Arc::clone(&self.local);
         let flushed_event_seq = self.flushed_event_seq.load(Ordering::SeqCst);
+        let local_version = self.local_version.load(Ordering::SeqCst);
         let volume_id = self.volume_id;
         let command_timeout = self.port_deadline_budget();
         let max_batches = usize::try_from(self.sync_max_batches_per_page).unwrap_or(64);
@@ -358,6 +359,7 @@ impl PgMetaEngine {
             common_retained::classify_losing_retained_terminal_records_via_ports(
                 &local,
                 flushed_event_seq,
+                local_version,
                 volume_id,
                 &events,
                 &ranges,

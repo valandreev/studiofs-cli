@@ -20,6 +20,61 @@ pub(crate) enum RetainedSettlement {
     Busy,
 }
 
+/// Content identity fields shared between `BASE_INODES_TABLE` and serving attrs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SharedRetainedBaseIdentity {
+    pub(crate) content_epoch: u64,
+    pub(crate) size: u64,
+    pub(crate) committed_content_epoch: u64,
+    pub(crate) committed_size: u64,
+}
+
+impl SharedRetainedBaseIdentity {
+    pub(crate) fn from_attr(attr: &InodeAttr) -> Self {
+        Self {
+            content_epoch: attr.content_epoch,
+            size: attr.size,
+            committed_content_epoch: attr.committed_content_epoch,
+            committed_size: attr.committed_size,
+        }
+    }
+}
+
+/// Shared regular-file base slice graph reconstructed for pristine reset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SharedRetainedBaseGraph {
+    pub(crate) required_base_content_identity: Option<SharedRetainedBaseIdentity>,
+    pub(crate) chunks: Vec<(crate::schema::ChunkId, Vec<crate::schema::SliceRecord>)>,
+}
+
+impl SharedRetainedBaseGraph {
+    fn matches_base_attr(&self, base_attr: &InodeAttr) -> bool {
+        self.required_base_content_identity
+            .is_none_or(|required| required == SharedRetainedBaseIdentity::from_attr(base_attr))
+    }
+}
+
+/// Shared per-inode metadata collected at checkpoint/head for retained conflict reconciliation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SharedRetainedFileState {
+    pub(crate) content_epoch: u64,
+    pub(crate) base_graph: Option<SharedRetainedBaseGraph>,
+}
+
+fn apply_base_content_identity(attr: &mut InodeAttr, base_attr: &InodeAttr) -> bool {
+    let changed = attr.size != base_attr.size
+        || attr.committed_size != base_attr.committed_size
+        || attr.content_epoch != base_attr.content_epoch
+        || attr.committed_content_epoch != base_attr.committed_content_epoch
+        || attr.upload_state != base_attr.upload_state;
+    attr.size = base_attr.size;
+    attr.committed_size = base_attr.committed_size;
+    attr.content_epoch = base_attr.content_epoch;
+    attr.committed_content_epoch = base_attr.committed_content_epoch;
+    attr.upload_state = base_attr.upload_state;
+    changed
+}
+
 struct RetainedSubtreeEntry {
     parent: Ino,
     name: Vec<u8>,
@@ -640,7 +695,7 @@ impl RedbMetaEngine {
         loser: &RetainedEntry,
         winner: &RetainedEntry,
         unpublished_start: u64,
-        shared_content_epochs: &HashMap<Ino, u64>,
+        shared_file_states: &HashMap<Ino, SharedRetainedFileState>,
     ) -> MetaResult<()> {
         let (
             RetainedEntryState::Restored { parent, name },
@@ -701,20 +756,17 @@ impl RedbMetaEngine {
                 _ => None,
             })
             .collect();
-        let noop = crate::events::encode_event(&crate::MetaEvent::RemoveLocalEntry {
+        let noop = crate::MetaEvent::RemoveLocalEntry {
             parent: *parent,
             name: name.clone(),
-        })?;
-        let mut replacements = Vec::new();
+        };
+        let mut replacements: BTreeMap<u64, crate::MetaEvent> = BTreeMap::new();
         for (seq, event) in &rows[start..=end] {
             let replacement = match event {
                 crate::MetaEvent::SetXattr { ino, name: key, .. }
                     if *ino == loser.receipt && key == RECEIPT_XATTR =>
                 {
-                    Some(crate::MetaEvent::RemoveLocalEntry {
-                        parent: *parent,
-                        name: name.clone(),
-                    })
+                    Some(noop.clone())
                 }
                 crate::MetaEvent::RenameEntry {
                     parent: from,
@@ -729,20 +781,14 @@ impl RedbMetaEngine {
                     && new_name == name
                     && entry.ino == loser.inode =>
                 {
-                    Some(crate::MetaEvent::RemoveLocalEntry {
-                        parent: *parent,
-                        name: name.clone(),
-                    })
+                    Some(noop.clone())
                 }
                 crate::MetaEvent::AddEntry {
                     parent: to,
                     name: to_name,
                     entry,
                 } if to == parent && to_name == name && entry.ino == loser.inode => {
-                    Some(crate::MetaEvent::RemoveLocalEntry {
-                        parent: *parent,
-                        name: name.clone(),
-                    })
+                    Some(noop.clone())
                 }
                 crate::MetaEvent::SetAttr { attr }
                     if attr.ino == loser.inode && attr.kind == FileType::Directory =>
@@ -757,19 +803,16 @@ impl RedbMetaEngine {
                     None
                 }
                 crate::MetaEvent::SetAttr { attr } if losing_file_forks.contains_key(&attr.ino) => {
-                    Some(crate::MetaEvent::RemoveLocalEntry {
-                        parent: *parent,
-                        name: name.clone(),
-                    })
+                    Some(noop.clone())
                 }
                 _ => None,
             };
             if matches!(event, crate::MetaEvent::SetRegularFileOverlaySlices { ino, .. }
                 if losing_file_forks.contains_key(ino))
             {
-                replacements.push((*seq, noop.clone()));
+                replacements.insert(*seq, noop.clone());
             } else if let Some(event) = replacement {
-                replacements.push((*seq, crate::events::encode_event(&event)?));
+                replacements.insert(*seq, event);
             }
         }
         if !losing_file_forks.is_empty() {
@@ -833,23 +876,70 @@ impl RedbMetaEngine {
                         break;
                     }
                 }
-                if current.content_epoch > restore_epoch {
-                    continue;
-                }
                 if later_content_write {
-                    // A local publication is only a private base until shared ack.
-                    // Keep the complete accepted graph as an overlay while the winner replaces base.
-                    let table = if Self::is_fully_published_regular_file(&current) {
-                        REGULAR_FILE_BASE_TABLE
-                    } else {
-                        REGULAR_FILE_OVERLAY_TABLE
+                    if current.content_epoch > restore_epoch {
+                        continue;
+                    }
+                    // A local publication is only a private base until shared ack, and foreign
+                    // replay may have already replaced REGULAR_FILE_BASE_TABLE with the winner's
+                    // graph. Recover B's accepted graph from its unpublished publish event first.
+                    let latest_published_chunks = || {
+                        rows[end + 1..]
+                            .iter()
+                            .rev()
+                            .find_map(|(_, event)| match event {
+                                crate::MetaEvent::PublishRegularFileBaseSlices {
+                                    ino: event_ino,
+                                    chunk_slices,
+                                } if *event_ino == ino => {
+                                    let mut chunks = chunk_slices.clone();
+                                    for (_, slices) in &mut chunks {
+                                        slices.sort_by_key(|slice| slice.order);
+                                    }
+                                    Some(chunks)
+                                }
+                                _ => None,
+                            })
                     };
-                    let chunks =
-                        Self::regular_file_chunk_rows_for_inode_in_write_txn(&txn, table, ino)?;
+                    let chunks = if Self::is_fully_published_regular_file(&current)
+                        || (!Self::has_regular_file_chunk_rows_in_write_txn(
+                            &txn,
+                            REGULAR_FILE_OVERLAY_TABLE,
+                            ino,
+                        )? && current.size > 0)
+                    {
+                        if let Some(chunks) = latest_published_chunks() {
+                            chunks
+                        } else {
+                            Self::regular_file_chunk_rows_for_inode_in_write_txn(
+                                &txn,
+                                REGULAR_FILE_BASE_TABLE,
+                                ino,
+                            )?
+                        }
+                    } else {
+                        Self::regular_file_chunk_rows_for_inode_in_write_txn(
+                            &txn,
+                            REGULAR_FILE_OVERLAY_TABLE,
+                            ino,
+                        )?
+                    };
+                    let base_epoch = txn
+                        .open_table(BASE_INODES_TABLE)
+                        .map_err(|e| MetaError::Storage(e.to_string()))?
+                        .get(ino)
+                        .map_err(|e| MetaError::Storage(e.to_string()))?
+                        .map(|g| decode::<InodeAttr>(g.value()))
+                        .transpose()?
+                        .map_or(0, |attr| attr.content_epoch);
+                    let shared_epoch = shared_file_states
+                        .get(&ino)
+                        .map_or(0, |state| state.content_epoch);
                     let mut rebased = current;
                     rebased.content_epoch = rebased
                         .content_epoch
-                        .max(shared_content_epochs.get(&ino).copied().unwrap_or_default())
+                        .max(shared_epoch)
+                        .max(base_epoch)
                         .checked_add(1)
                         .ok_or_else(|| MetaError::Storage("content epoch overflow".into()))?;
                     rebased.committed_content_epoch = 0;
@@ -862,7 +952,7 @@ impl RedbMetaEngine {
                                 if *event_ino == ino)
                             || matches!(event, crate::MetaEvent::SetAttr { attr } if attr.ino == ino)
                         {
-                            replacements.push((*seq, noop.clone()));
+                            replacements.insert(*seq, noop.clone());
                         }
                     }
                     let (_, applied) = self.apply_regular_file_overlay_mutation_in_txn(
@@ -874,12 +964,13 @@ impl RedbMetaEngine {
                     if !applied {
                         return Err(MetaError::TargetChanged);
                     }
+                    Self::invalidate_replica_inode(&txn, ino, true)?;
                     continue;
                 }
                 for (seq, event) in &rows[end + 1..] {
                     if matches!(event, crate::MetaEvent::SetRegularFileOverlaySlices { ino: event_ino, .. } if *event_ino == ino)
                     {
-                        replacements.push((*seq, noop.clone()));
+                        replacements.insert(*seq, noop.clone());
                     }
                 }
                 let mut idx = end + 1;
@@ -899,14 +990,17 @@ impl RedbMetaEngine {
                         && attr.content_epoch == restore_epoch
                         && attr.committed_content_epoch == attr.content_epoch
                     {
-                        replacements.push((*pub_seq, noop.clone()));
-                        replacements.push((*attr_seq, noop.clone()));
+                        replacements.insert(*pub_seq, noop.clone());
+                        replacements.insert(*attr_seq, noop.clone());
                         idx += 2;
                         continue;
                     }
                     idx += 1;
                 }
-                if current.content_epoch == restore_epoch && current.committed_content_epoch == 0 {
+                if current.content_epoch == restore_epoch
+                    && (current.committed_content_epoch == 0
+                        || current.committed_content_epoch == restore_epoch)
+                {
                     Self::clear_regular_file_chunk_rows_in_txn(
                         &txn,
                         REGULAR_FILE_OVERLAY_TABLE,
@@ -920,14 +1014,55 @@ impl RedbMetaEngine {
                         .map(|g| decode::<InodeAttr>(g.value()))
                         .transpose()?;
                     if let Some(base_attr) = base_attr {
+                        if let Some(base_graph) = shared_file_states
+                            .get(&ino)
+                            .and_then(|state| state.base_graph.as_ref())
+                            .filter(|graph| graph.matches_base_attr(&base_attr))
+                        {
+                            Self::clear_regular_file_chunk_rows_in_txn(
+                                &txn,
+                                REGULAR_FILE_BASE_TABLE,
+                                ino,
+                            )?;
+                            for (chunk_id, slices) in &base_graph.chunks {
+                                Self::set_regular_file_chunk_state_in_txn(
+                                    &txn,
+                                    REGULAR_FILE_BASE_TABLE,
+                                    false,
+                                    ino,
+                                    *chunk_id,
+                                    slices,
+                                )?;
+                            }
+                        }
                         let mut reset = current;
-                        reset.size = base_attr.size;
-                        reset.committed_size = base_attr.committed_size;
-                        reset.content_epoch = base_attr.content_epoch;
-                        reset.committed_content_epoch = base_attr.committed_content_epoch;
-                        reset.upload_state = base_attr.upload_state;
+                        apply_base_content_identity(&mut reset, &base_attr);
                         Self::set_inode_in_txn(&txn, &reset)?;
                         Self::sync_inode_lifecycle_in_txn(&txn, ino)?;
+                        Self::invalidate_replica_inode(&txn, ino, true)?;
+                        for (seq, event) in &rows[end + 1..] {
+                            let mut adjusted = replacements
+                                .get(seq)
+                                .cloned()
+                                .unwrap_or_else(|| event.clone());
+                            let changed = match &mut adjusted {
+                                crate::MetaEvent::SetAttr { attr } if attr.ino == ino => {
+                                    apply_base_content_identity(attr, &base_attr)
+                                }
+                                crate::MetaEvent::RenameEntry {
+                                    displaced_set_attr, ..
+                                } => match displaced_set_attr.as_mut() {
+                                    Some(attr) if attr.ino == ino => {
+                                        apply_base_content_identity(attr, &base_attr)
+                                    }
+                                    _ => false,
+                                },
+                                _ => false,
+                            };
+                            if changed {
+                                replacements.insert(*seq, adjusted);
+                            }
+                        }
                     }
                 }
             }
@@ -967,6 +1102,7 @@ impl RedbMetaEngine {
             if Self::lookup_merged_in_write_txn(&txn, *parent, name)?
                 .is_some_and(|entry| entry.ino == loser.inode)
             {
+                Self::invalidate_serving_binding_in_txn(&txn, *parent, name, Some(loser.inode))?;
                 Self::remove_dentry_overlay_in_txn(&txn, *parent, name)?;
                 if loser_is_dir {
                     let mut parent_attr = Self::get_attr_merged_in_write_txn(&txn, *parent)?;
@@ -991,7 +1127,10 @@ impl RedbMetaEngine {
                     }
                 };
                 for (seq, event) in &rows[end + 1..] {
-                    let mut adjusted = event.clone();
+                    let mut adjusted = replacements
+                        .get(seq)
+                        .cloned()
+                        .unwrap_or_else(|| event.clone());
                     let changed = match &mut adjusted {
                         crate::MetaEvent::SetAttr { attr } => adjust_parent_attr(attr),
                         crate::MetaEvent::RenameEntry {
@@ -1019,7 +1158,7 @@ impl RedbMetaEngine {
                         _ => false,
                     };
                     if changed {
-                        replacements.push((*seq, crate::events::encode_event(&adjusted)?));
+                        replacements.insert(*seq, adjusted);
                     }
                 }
             }
@@ -1034,7 +1173,8 @@ impl RedbMetaEngine {
             let mut table = txn
                 .open_table(EVENT_LOG_TABLE)
                 .map_err(|e| MetaError::Storage(e.to_string()))?;
-            for (seq, bytes) in replacements {
+            for (seq, event) in replacements {
+                let bytes = crate::events::encode_event(&event)?;
                 table.insert(seq, bytes.as_slice())?;
             }
         }
@@ -3613,5 +3753,393 @@ mod tests {
             "the restored child still references its accepted overlay"
         );
         assert_eq!(child_purge_span_count(&engine, receipt), 0);
+    }
+
+    #[test]
+    fn reconcile_losing_retained_restore_after_foreign_apply_resets_pristine_and_recovers_published_write()
+     {
+        use crate::coherence::InvalidationIntent;
+        use crate::schema::{
+            ChunkId, PayloadRef, PayloadRefState, SliceId, SliceOrder, SliceRange, SliceRecord,
+        };
+
+        let temp = studiofs_test_support::workspace_target_tempdir("reconcile-foreign-apply-");
+        let engine = engine(&temp.path().join("db"));
+        engine.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+        let store = engine
+            .create_dir(ROOT_INO, b"private", 0, 0, 0o700)
+            .unwrap();
+        let winner_parent = engine
+            .create_dir(ROOT_INO, b"winner-p", 0, 0, 0o755)
+            .unwrap();
+        let loser_parent = engine
+            .create_dir(ROOT_INO, b"loser-p", 0, 0, 0o755)
+            .unwrap();
+
+        let make_published_source = |dir_name: &[u8], file_name: &[u8], base_obj: u64| {
+            let source = engine.create_dir(ROOT_INO, dir_name, 0, 0, 0o755).unwrap();
+            let file = engine
+                .create_file(source.ino, file_name, 0, 0, 0o644)
+                .unwrap();
+            let mut attr = engine.get_attr(file.ino).unwrap();
+            attr.size = 64;
+            attr.content_epoch = 1;
+            let mut base_slice = SliceRecord::new(
+                SliceId(0),
+                SliceOrder(0),
+                SliceRange::new(0, 64).unwrap(),
+                PayloadRef::new_partial(base_obj, 64),
+            );
+            base_slice.payload_state = PayloadRefState::LocalOnly;
+            engine
+                .flush_regular_file_overlay_slices_with_attr(
+                    file.ino,
+                    &[(ChunkId(0), vec![base_slice])],
+                    Some(&attr),
+                )
+                .unwrap();
+            assert!(
+                engine
+                    .mark_regular_file_overlay_object_uploaded_if_matches(file.ino, 1, base_obj)
+                    .unwrap()
+            );
+            assert!(
+                engine
+                    .publish_regular_file_overlay_to_base_if_matches(file.ino, 1)
+                    .unwrap()
+            );
+            (source, engine.get_attr(file.ino).unwrap())
+        };
+
+        let stage_restore_slice = |stage_ino: Ino, object_id: u64| {
+            let mut attr = engine.get_attr(stage_ino).unwrap();
+            attr.size = 64;
+            attr.content_epoch = 1;
+            let mut slice = SliceRecord::new(
+                SliceId(0),
+                SliceOrder(0),
+                SliceRange::new(0, 64).unwrap(),
+                PayloadRef::new_partial(object_id, 64),
+            );
+            slice.payload_state = PayloadRefState::LocalOnly;
+            engine
+                .flush_regular_file_overlay_slices_with_attr(
+                    stage_ino,
+                    &[(ChunkId(0), vec![slice])],
+                    Some(&attr),
+                )
+                .unwrap();
+        };
+
+        // Case 1: pristine locally promoted restore resets attr, installs matching base_graph,
+        // rewrites surviving post-restore chmod SetAttr, and emits invalidation intents.
+        let (src1, file1) = make_published_source(b"src1", b"f1", 91_001);
+        let receipt1 = engine.next_inode().unwrap();
+        let retained1 = engine
+            .retain_namespace_entry(ROOT_INO, b"src1", store.ino, receipt1)
+            .unwrap();
+        acknowledge(&engine);
+        let unpub1 = engine.read_events_range(0, u64::MAX).unwrap().len() as u64 + 1;
+
+        let stage1 = engine.create_dir(receipt1, b"stage1", 0, 0, 0o755).unwrap();
+        let stage1_file = engine.create_file(stage1.ino, b"f1", 0, 0, 0o644).unwrap();
+        stage_restore_slice(stage1_file.ino, 93_001);
+        let loser1 = engine
+            .restore_test_entry(receipt1, loser_parent.ino, b"loser1", b"stage1", &[])
+            .unwrap();
+        let ep1 = engine.get_attr(file1.ino).unwrap().content_epoch;
+        assert!(
+            engine
+                .mark_regular_file_overlay_object_uploaded_if_matches(file1.ino, ep1, 93_001)
+                .unwrap()
+        );
+        assert!(
+            engine
+                .publish_regular_file_overlay_to_base_if_matches(file1.ino, ep1)
+                .unwrap()
+        );
+        let mut chmod_attr = engine.get_attr(file1.ino).unwrap();
+        chmod_attr.mode = 0o600;
+        engine.set_attr(&chmod_attr).unwrap();
+
+        let mut winner1_attr = engine.get_attr(file1.ino).unwrap();
+        winner1_attr.content_epoch = ep1 + 2;
+        winner1_attr.committed_content_epoch = ep1 + 2;
+        winner1_attr.size = 31;
+        winner1_attr.committed_size = 31;
+        winner1_attr.upload_state = UploadState::Ready;
+        engine
+            .apply_replica_events_to_base(&[crate::MetaEvent::SetAttr {
+                attr: winner1_attr.clone(),
+            }])
+            .unwrap();
+        let mut stale_slice_91 = SliceRecord::new(
+            SliceId(0),
+            SliceOrder(0),
+            SliceRange::new(0, 64).unwrap(),
+            PayloadRef::new_partial(91_001, 64),
+        );
+        stale_slice_91.payload_state = PayloadRefState::Published;
+        engine
+            .apply_replica_events_to_base(&[crate::MetaEvent::PublishRegularFileBaseSlices {
+                ino: file1.ino,
+                chunk_slices: vec![(ChunkId(0), vec![stale_slice_91])],
+            }])
+            .unwrap();
+
+        let mut winner1_slice = SliceRecord::new(
+            SliceId(0),
+            SliceOrder(0),
+            SliceRange::new(0, 31).unwrap(),
+            PayloadRef::new_partial(95_002, 31),
+        );
+        winner1_slice.payload_state = PayloadRefState::Published;
+        let winner1 = RetainedEntry {
+            state: RetainedEntryState::Restored {
+                parent: winner_parent.ino,
+                name: b"winner1".to_vec(),
+            },
+            revision: 1,
+            ..retained1
+        };
+        let shared1 = HashMap::from([(
+            file1.ino,
+            SharedRetainedFileState {
+                content_epoch: winner1_attr.content_epoch,
+                base_graph: Some(SharedRetainedBaseGraph {
+                    required_base_content_identity: Some(SharedRetainedBaseIdentity::from_attr(
+                        &winner1_attr,
+                    )),
+                    chunks: vec![(ChunkId(0), vec![winner1_slice])],
+                }),
+            },
+        )]);
+
+        engine.take_invalidation_batches();
+        engine
+            .reconcile_losing_retained_restore(&loser1, &winner1, unpub1, &shared1)
+            .unwrap();
+
+        assert!(engine.lookup(loser_parent.ino, b"loser1").is_err());
+        let reset1 = engine.get_attr(file1.ino).unwrap();
+        assert_eq!(reset1.content_epoch, winner1_attr.content_epoch);
+        assert_eq!(reset1.committed_content_epoch, winner1_attr.content_epoch);
+        assert_eq!(reset1.size, 31);
+        assert_eq!(reset1.committed_size, 31);
+        assert_eq!(reset1.upload_state, UploadState::Ready);
+        assert_eq!(reset1.mode, 0o600);
+        let obj_ids1: Vec<_> = engine
+            .lookup_regular_file_slices(file1.ino, 0, 31)
+            .unwrap()
+            .into_iter()
+            .filter_map(|span| span.payload.map(|p| p.object_id))
+            .collect();
+        assert_eq!(obj_ids1, vec![95_002]);
+        let surviving1 = engine.read_events_range(unpub1, u64::MAX).unwrap();
+        assert!(
+            surviving1.iter().any(|ev| matches!(
+                ev,
+                crate::MetaEvent::SetAttr { attr }
+                    if attr.ino == file1.ino
+                        && attr.content_epoch == winner1_attr.content_epoch
+                        && attr.size == 31
+                        && attr.mode == 0o600
+            )),
+            "surviving chmod SetAttr must carry winner base identity: {surviving1:?}"
+        );
+        assert!(
+            !surviving1.iter().any(|ev| matches!(
+                ev,
+                crate::MetaEvent::SetAttr { attr }
+                    if attr.ino == file1.ino && attr.content_epoch == ep1
+            )),
+            "no stale losing-epoch SetAttr for file1 may remain: {surviving1:?}"
+        );
+        let intents: HashSet<_> = engine
+            .take_invalidation_batches()
+            .into_iter()
+            .flat_map(|batch| batch.intents)
+            .collect();
+        assert!(intents.contains(&InvalidationIntent::Attributes { ino: file1.ino }));
+        assert!(intents.contains(&InvalidationIntent::Content { ino: file1.ino }));
+        assert!(intents.iter().any(|intent| matches!(
+            intent,
+            InvalidationIntent::Entry { parent, name, .. }
+                if *parent == loser_parent.ino && name == b"loser1"
+        )));
+        assert!(intents.contains(&InvalidationIntent::Directory {
+            ino: loser_parent.ino
+        }));
+        let _ = src1;
+
+        // Case 2: mismatched required_base_content_identity leaves REGULAR_FILE_BASE_TABLE untouched.
+        let (_src2, file2) = make_published_source(b"src2", b"f2", 91_002);
+        let receipt2 = engine.next_inode().unwrap();
+        let retained2 = engine
+            .retain_namespace_entry(ROOT_INO, b"src2", store.ino, receipt2)
+            .unwrap();
+        acknowledge(&engine);
+        let unpub2 = engine.read_events_range(0, u64::MAX).unwrap().len() as u64 + 1;
+        let stage2 = engine.create_dir(receipt2, b"stage2", 0, 0, 0o755).unwrap();
+        let stage2_file = engine.create_file(stage2.ino, b"f2", 0, 0, 0o644).unwrap();
+        stage_restore_slice(stage2_file.ino, 93_002);
+        let loser2 = engine
+            .restore_test_entry(receipt2, loser_parent.ino, b"loser2", b"stage2", &[])
+            .unwrap();
+        let ep2 = engine.get_attr(file2.ino).unwrap().content_epoch;
+        let mut winner2_attr = engine.get_attr(file2.ino).unwrap();
+        winner2_attr.content_epoch = ep2 + 2;
+        winner2_attr.committed_content_epoch = ep2 + 2;
+        winner2_attr.size = 31;
+        winner2_attr.committed_size = 31;
+        winner2_attr.upload_state = UploadState::Ready;
+        engine
+            .apply_replica_events_to_base(&[crate::MetaEvent::SetAttr {
+                attr: winner2_attr.clone(),
+            }])
+            .unwrap();
+        let mut bogus_slice = SliceRecord::new(
+            SliceId(0),
+            SliceOrder(0),
+            SliceRange::new(0, 31).unwrap(),
+            PayloadRef::new_partial(99_999, 31),
+        );
+        bogus_slice.payload_state = PayloadRefState::Published;
+        let shared2 = HashMap::from([(
+            file2.ino,
+            SharedRetainedFileState {
+                content_epoch: winner2_attr.content_epoch,
+                base_graph: Some(SharedRetainedBaseGraph {
+                    required_base_content_identity: Some(SharedRetainedBaseIdentity {
+                        content_epoch: 99,
+                        size: 31,
+                        committed_content_epoch: 99,
+                        committed_size: 31,
+                    }),
+                    chunks: vec![(ChunkId(0), vec![bogus_slice])],
+                }),
+            },
+        )]);
+        let winner2 = RetainedEntry {
+            state: RetainedEntryState::Restored {
+                parent: winner_parent.ino,
+                name: b"winner2".to_vec(),
+            },
+            revision: 1,
+            ..retained2
+        };
+        engine
+            .reconcile_losing_retained_restore(&loser2, &winner2, unpub2, &shared2)
+            .unwrap();
+        assert_eq!(
+            engine.get_attr(file2.ino).unwrap().content_epoch,
+            winner2_attr.content_epoch
+        );
+        let obj_ids2: Vec<_> = engine
+            .lookup_regular_file_slices(file2.ino, 0, 31)
+            .unwrap()
+            .into_iter()
+            .filter_map(|span| span.payload.map(|p| p.object_id))
+            .collect();
+        assert_eq!(obj_ids2, vec![91_002]);
+
+        // Case 3: non-pristine locally promoted write recovers accepted slices from
+        // PublishRegularFileBaseSlices after foreign base overwrite and rebases above
+        // max(shared_epoch, base_epoch).
+        let (_src3, file3) = make_published_source(b"src3", b"f3", 91_003);
+        let receipt3 = engine.next_inode().unwrap();
+        let retained3 = engine
+            .retain_namespace_entry(ROOT_INO, b"src3", store.ino, receipt3)
+            .unwrap();
+        acknowledge(&engine);
+        let unpub3 = engine.read_events_range(0, u64::MAX).unwrap().len() as u64 + 1;
+        let stage3 = engine.create_dir(receipt3, b"stage3", 0, 0, 0o755).unwrap();
+        let stage3_file = engine.create_file(stage3.ino, b"f3", 0, 0, 0o644).unwrap();
+        stage_restore_slice(stage3_file.ino, 93_003);
+        let loser3 = engine
+            .restore_test_entry(receipt3, loser_parent.ino, b"loser3", b"stage3", &[])
+            .unwrap();
+        let ep3 = engine.get_attr(file3.ino).unwrap().content_epoch;
+        let mut patch = SliceRecord::new(
+            SliceId(0),
+            SliceOrder(0),
+            SliceRange::new(16, 32).unwrap(),
+            PayloadRef::new_partial(94_001, 16),
+        );
+        patch.payload_state = PayloadRefState::LocalOnly;
+        engine
+            .flush_regular_file_overlay_slices(file3.ino, &[(ChunkId(0), vec![patch])])
+            .unwrap();
+        for obj in [93_003, 94_001] {
+            assert!(
+                engine
+                    .mark_regular_file_overlay_object_uploaded_if_matches(file3.ino, ep3, obj)
+                    .unwrap()
+            );
+        }
+        assert!(
+            engine
+                .publish_regular_file_overlay_to_base_if_matches(file3.ino, ep3)
+                .unwrap()
+        );
+
+        let mut foreign_base3 = engine.get_attr(file3.ino).unwrap();
+        foreign_base3.content_epoch = ep3 + 1;
+        foreign_base3.committed_content_epoch = ep3 + 1;
+        foreign_base3.upload_state = UploadState::Ready;
+        let mut winner3_slice = SliceRecord::new(
+            SliceId(0),
+            SliceOrder(0),
+            SliceRange::new(0, 64).unwrap(),
+            PayloadRef::new_partial(92_003, 64),
+        );
+        winner3_slice.payload_state = PayloadRefState::Published;
+        engine
+            .apply_replica_events_to_base(&[
+                crate::MetaEvent::PublishRegularFileBaseSlices {
+                    ino: file3.ino,
+                    chunk_slices: vec![(ChunkId(0), vec![winner3_slice])],
+                },
+                crate::MetaEvent::SetAttr {
+                    attr: foreign_base3.clone(),
+                },
+            ])
+            .unwrap();
+
+        let shared3 = HashMap::from([(
+            file3.ino,
+            SharedRetainedFileState {
+                content_epoch: ep3 + 2,
+                base_graph: None,
+            },
+        )]);
+        let winner3 = RetainedEntry {
+            state: RetainedEntryState::Restored {
+                parent: winner_parent.ino,
+                name: b"winner3".to_vec(),
+            },
+            revision: 1,
+            ..retained3
+        };
+        engine
+            .reconcile_losing_retained_restore(&loser3, &winner3, unpub3, &shared3)
+            .unwrap();
+
+        let rebased3 = engine.get_attr(file3.ino).unwrap();
+        assert_eq!(rebased3.content_epoch, ep3 + 3);
+        assert_eq!(rebased3.committed_content_epoch, 0);
+        assert_eq!(rebased3.upload_state, UploadState::Updating);
+        let obj_ids3: Vec<_> = engine
+            .lookup_regular_file_slices(file3.ino, 0, 64)
+            .unwrap()
+            .into_iter()
+            .filter_map(|span| span.payload.map(|p| p.object_id))
+            .collect();
+        assert_eq!(obj_ids3, vec![93_003, 94_001, 93_003]);
+        assert!(
+            engine
+                .publish_regular_file_overlay_to_base_if_matches(file3.ino, rebased3.content_epoch)
+                .unwrap()
+        );
     }
 }

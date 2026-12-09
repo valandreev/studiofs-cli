@@ -1,14 +1,18 @@
 //! Backend-neutral retained trash lifecycle sweeps, deferred orphan finalization,
 //! and terminal conflict classification (SFS-1035).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::engine::{DeferredDeleteRecord, MetaError, MetaRecovery, MetaResult};
 use crate::events::MetaEvent;
-use crate::redb_engine::{RedbMetaEngine, RetainedSettlement, UnackedChildPurges};
+use crate::redb_engine::{
+    RedbMetaEngine, RetainedSettlement, SharedRetainedBaseGraph, SharedRetainedBaseIdentity,
+    SharedRetainedFileState, UnackedChildPurges,
+};
+use crate::schema::{ChunkId, RegularFileBaseState, SliceRecord};
 use crate::shared_metadata::checkpoints::selection::read_serving_checkpoint_via_port;
 use crate::shared_metadata::{
     RemoteCallContext, ReplayPageRequest, SharedEventLogPort, SharedMetadataError,
@@ -195,17 +199,23 @@ where
     Ok(sweep)
 }
 
-/// Reads shared regular-file `content_epoch` bounds at one validated checkpoint/head
-/// cut through [`SharedVolumeBootstrapPort`] and [`SharedEventLogPort`].
-pub(crate) async fn shared_retained_content_epochs_via_ports(
+/// Reads shared regular-file `content_epoch` bounds and optional base slice
+/// graphs at one validated checkpoint/head cut through [`SharedVolumeBootstrapPort`]
+/// and [`SharedEventLogPort`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "backend-neutral retained state reader coordinates bootstrap and event-log ports"
+)]
+pub(crate) async fn shared_retained_file_states_via_ports(
     bootstrap_port: &dyn SharedVolumeBootstrapPort,
     event_log_port: &dyn SharedEventLogPort,
     volume_id: i64,
+    local_version: i64,
     events: &[MetaEvent],
     max_batches: usize,
     max_response_bytes: usize,
     ctx: &RemoteCallContext,
-) -> MetaResult<HashMap<Ino, u64>> {
+) -> MetaResult<HashMap<Ino, SharedRetainedFileState>> {
     let inodes: HashSet<_> = events
         .iter()
         .filter_map(|event| match event {
@@ -218,11 +228,34 @@ pub(crate) async fn shared_retained_content_epochs_via_ports(
         read_serving_checkpoint_via_port(bootstrap_port, volume_id, ctx).await?;
 
     let mut epochs = HashMap::<Ino, u64>::new();
+    let mut base_identities = HashMap::<Ino, SharedRetainedBaseIdentity>::new();
+    let mut base_graphs = HashMap::<Ino, BTreeMap<ChunkId, Vec<SliceRecord>>>::new();
     for (ino, bytes) in checkpoint.inodes {
         if inodes.contains(&ino) {
             let attr: InodeAttr = postcard::from_bytes(&bytes)
                 .map_err(|error| MetaError::Serialization(error.to_string()))?;
             epochs.insert(ino, attr.content_epoch);
+            base_identities.insert(ino, SharedRetainedBaseIdentity::from_attr(&attr));
+            if attr.kind == FileType::RegularFile {
+                base_graphs.entry(ino).or_default();
+            }
+        }
+    }
+    if !inodes.is_empty() {
+        for (ino, bytes) in checkpoint.regular_file_base {
+            if !inodes.contains(&ino) {
+                continue;
+            }
+            let base_state: RegularFileBaseState = postcard::from_bytes(&bytes)
+                .map_err(|error| MetaError::Serialization(error.to_string()))?;
+            let chunks = base_graphs.entry(ino).or_default();
+            for (chunk_id, chunk_state) in base_state.chunks {
+                let mut slices: Vec<SliceRecord> = chunk_state.slices.into_values().collect();
+                slices.sort_by_key(|slice| slice.order);
+                if !slices.is_empty() {
+                    chunks.insert(chunk_id, slices);
+                }
+            }
         }
     }
 
@@ -251,18 +284,135 @@ pub(crate) async fn shared_retained_content_epochs_via_ports(
         RemoteApplyCoordinator::validate_decoded_batch_continuity(cursor, &batches, head)?;
         for batch in batches {
             cursor = batch.batch_version;
+            let track_base_graph =
+                descriptor.checkpoint_version <= local_version && cursor <= local_version;
             for event in batch.events {
-                if let MetaEvent::SetAttr { attr } = event
+                if let MetaEvent::SetAttr { ref attr } = event
                     && inodes.contains(&attr.ino)
                 {
                     let epoch = epochs.entry(attr.ino).or_default();
                     *epoch = (*epoch).max(attr.content_epoch);
                 }
+                if !track_base_graph || inodes.is_empty() {
+                    continue;
+                }
+                match event {
+                    MetaEvent::SetAttr { attr } if inodes.contains(&attr.ino) => {
+                        base_identities
+                            .insert(attr.ino, SharedRetainedBaseIdentity::from_attr(&attr));
+                        if attr.kind == FileType::RegularFile {
+                            base_graphs.entry(attr.ino).or_default();
+                        }
+                    }
+                    MetaEvent::RenameEntry {
+                        displaced_set_attr,
+                        displaced_remove_attr_ino,
+                        ..
+                    } => {
+                        if let Some(attr) = displaced_set_attr.as_ref()
+                            && inodes.contains(&attr.ino)
+                        {
+                            base_identities
+                                .insert(attr.ino, SharedRetainedBaseIdentity::from_attr(attr));
+                            if attr.kind == FileType::RegularFile {
+                                base_graphs.entry(attr.ino).or_default();
+                            }
+                        }
+                        if let Some(ino) = displaced_remove_attr_ino
+                            && inodes.contains(&ino)
+                        {
+                            base_graphs.remove(&ino);
+                            base_identities.remove(&ino);
+                        }
+                    }
+                    MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
+                        if inodes.contains(&ino) =>
+                    {
+                        let mut chunks = BTreeMap::new();
+                        for (chunk_id, mut slices) in chunk_slices {
+                            slices.sort_by_key(|slice| slice.order);
+                            if !slices.is_empty() {
+                                chunks.insert(chunk_id, slices);
+                            }
+                        }
+                        base_graphs.insert(ino, chunks);
+                    }
+                    MetaEvent::SetRegularFileOverlaySlices { ino, chunk_slices }
+                        if inodes.contains(&ino) =>
+                    {
+                        let chunks = base_graphs.entry(ino).or_default();
+                        for (chunk_id, mut slices) in chunk_slices {
+                            slices.sort_by_key(|slice| slice.order);
+                            if slices.is_empty() {
+                                chunks.remove(&chunk_id);
+                            } else {
+                                chunks.insert(chunk_id, slices);
+                            }
+                        }
+                    }
+                    MetaEvent::RemoveRegularFileGraph { ino } if inodes.contains(&ino) => {
+                        base_graphs.insert(ino, BTreeMap::new());
+                    }
+                    MetaEvent::RemoveAttr { ino } if inodes.contains(&ino) => {
+                        base_graphs.remove(&ino);
+                        base_identities.remove(&ino);
+                    }
+                    _ => {}
+                }
             }
         }
     }
 
-    Ok(epochs)
+    let mut states = HashMap::new();
+    for ino in inodes {
+        let epoch_entry = epochs.get(&ino).copied();
+        let base_graph = base_graphs
+            .remove(&ino)
+            .map(|chunks| SharedRetainedBaseGraph {
+                required_base_content_identity: base_identities.get(&ino).copied(),
+                chunks: chunks.into_iter().collect(),
+            });
+        if epoch_entry.is_some() || base_graph.is_some() {
+            states.insert(
+                ino,
+                SharedRetainedFileState {
+                    content_epoch: epoch_entry.unwrap_or_default(),
+                    base_graph,
+                },
+            );
+        }
+    }
+
+    Ok(states)
+}
+
+/// Reads shared regular-file `content_epoch` bounds at one validated checkpoint/head
+/// cut through [`SharedVolumeBootstrapPort`] and [`SharedEventLogPort`].
+#[cfg(test)]
+pub(crate) async fn shared_retained_content_epochs_via_ports(
+    bootstrap_port: &dyn SharedVolumeBootstrapPort,
+    event_log_port: &dyn SharedEventLogPort,
+    volume_id: i64,
+    events: &[MetaEvent],
+    max_batches: usize,
+    max_response_bytes: usize,
+    ctx: &RemoteCallContext,
+) -> MetaResult<HashMap<Ino, u64>> {
+    let states = shared_retained_file_states_via_ports(
+        bootstrap_port,
+        event_log_port,
+        volume_id,
+        0,
+        events,
+        max_batches,
+        max_response_bytes,
+        ctx,
+    )
+    .await?;
+    Ok(states
+        .into_iter()
+        .map(|(ino, state)| (ino, state.content_epoch))
+        .collect())
 }
 
 /// Maps a position in a selected-events slice back to its local journal sequence.
@@ -288,6 +438,7 @@ pub(crate) fn selected_local_event_seq(ranges: &[LocalEventRange], index: usize)
 pub(crate) async fn classify_losing_retained_terminal_records_via_ports(
     local: &RedbMetaEngine,
     flushed_event_seq: u64,
+    local_version: i64,
     volume_id: i64,
     events: &[MetaEvent],
     ranges: &[LocalEventRange],
@@ -385,7 +536,7 @@ pub(crate) async fn classify_losing_retained_terminal_records_via_ports(
     }
 
     let mut reconciled_child_purge_receipts = HashSet::new();
-    let needs_content_epochs = candidates.iter().any(|candidate| {
+    let needs_shared_file_states = candidates.iter().any(|candidate| {
         matches!(candidate, Candidate::Terminal { .. })
             && shared
                 .get(&candidate.entry().receipt)
@@ -394,11 +545,12 @@ pub(crate) async fn classify_losing_retained_terminal_records_via_ports(
                         && matches!(current.state, RetainedEntryState::Restored { .. })
                 })
     });
-    let shared_content_epochs = if needs_content_epochs {
-        shared_retained_content_epochs_via_ports(
+    let shared_file_states = if needs_shared_file_states {
+        shared_retained_file_states_via_ports(
             bootstrap_port,
             event_log_port,
             volume_id,
+            local_version,
             events,
             max_batches,
             max_response_bytes,
@@ -421,7 +573,7 @@ pub(crate) async fn classify_losing_retained_terminal_records_via_ports(
                             &entry,
                             current,
                             flushed_event_seq,
-                            &shared_content_epochs,
+                            &shared_file_states,
                         )?;
                         losing_set.insert(index);
                     }
