@@ -155,6 +155,12 @@ If an upgrade does not finish, do not reinitialize the volume and do not delete 
 - Restore a consistent pre-cutover PostgreSQL, local redb and payload backup with the matching release only as a disaster-recovery step. Expect to lose changes made after that backup. See the [exact rollback boundaries](../../persisted-format-compatibility.md#rollback-limits).
 - StudioFS 0.3.0 upgrades only from 0.2.5 or later. Upgrade to 0.2.5 first.
 
+## StudioFS 0.2.7 and Valkey volumes
+
+0.2.7 adds Valkey as a second metadata backend ([chapter 33](33-valkey-a-metadata-server-without-postgresql.md)). It changes nothing for PostgreSQL volumes: 0.2.5, 0.2.6 and 0.2.7 computers can share them, and the checklist above applies.
+
+A Valkey volume works only with 0.2.7 or later. Older releases reject `redis://` and `rediss://` URLs, so they cannot discover or mount it. Before you create a Valkey volume, or move a PostgreSQL volume to Valkey, upgrade every computer that will use it. To go back to PostgreSQL, or to an older release, move the volume back with `dump` and `load` while every computer is stopped; there is no in-place downgrade.
+
 ## Status is local only
 
 When the volume is not mounted, `studiofs status myvolume` includes a short compatibility section before *Local Cache*. These lines come only from this computer's local metadata and add no PostgreSQL or object-store call:

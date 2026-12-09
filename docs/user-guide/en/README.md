@@ -18,6 +18,7 @@
 - [07. PostgreSQL: The Brain Behind the Files](07-postgresql-the-brain-behind-the-files.md)
 - [08. Tailscale: A Private Path to PostgreSQL](08-tailscale-netbird-a-private-path-to-postgresql.md)
 - [09. Check Your Infrastructure](09-check-your-infrastructure.md)
+- [33. Valkey: A Metadata Server Without PostgreSQL](33-valkey-a-metadata-server-without-postgresql.md)
 
 ## Installing StudioFS
 
@@ -49,6 +50,7 @@
 - [25. Migrating StudioFS Metadata to a New PostgreSQL Server](25-migrating-studiofs-metadata-to-new-postgresql-server.md)
 - [26. Credentials, Encryption and Access](26-credentials-encryption-and-access.md)
 - [27. Maintenance and Removing a Volume](27-maintenance-and-removing-a-volume.md)
+- [32. Upgrades and Version Compatibility](32-upgrades-and-version-compatibility.md)
 
 ## Help and Reference
 

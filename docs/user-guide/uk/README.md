@@ -18,6 +18,7 @@
 - [07. PostgreSQL — мозок, який пам’ятає, де лежать файли](07-postgresql-the-brain-behind-the-files.md)
 - [08. Tailscale — приватний шлях до PostgreSQL](08-tailscale-netbird-a-private-path-to-postgresql.md)
 - [09. Перевіряємо інфраструктуру](09-check-your-infrastructure.md)
+- [33. Valkey: сервер метаданих без PostgreSQL](33-valkey-a-metadata-server-without-postgresql.md)
 
 ## Встановлення StudioFS
 

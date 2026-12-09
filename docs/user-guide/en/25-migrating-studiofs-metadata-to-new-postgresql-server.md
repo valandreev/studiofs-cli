@@ -5,6 +5,8 @@ This chapter describes moving StudioFS metadata to a new PostgreSQL server while
 
 `dump` and `load` move only part of StudioFS metadata. They do not copy files from S3 and are not a full PostgreSQL backup. If you need a complete copy of the database, or the volume contains data these commands do not move, use PostgreSQL's standard migration mechanism.
 
+To move a volume between PostgreSQL and Valkey, in either direction, follow [chapter 33](33-valkey-a-metadata-server-without-postgresql.md#moving-a-volume-between-postgresql-and-valkey) instead.
+
 ## Before you begin
 
 1. Agree on a short maintenance window and ask all users to save their work and close applications that use StudioFS.

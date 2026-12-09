@@ -142,7 +142,7 @@ StudioFS workspace
 
 Key points:
 
-- PostgreSQL is the shared metadata backend.
+- PostgreSQL is the default shared metadata backend. From 0.2.7 a volume can use a self-hosted Valkey 9.2.1 server instead; the backend is fixed per volume.
 - Local metadata lives in `redb`; PostgreSQL is used for bootstrap, checkpoints, and ordered delta replication.
 - Writes become readable locally before remote upload/metadata publish fully completes.
 - Multi-client mounts converge through PostgreSQL sync.
@@ -223,13 +223,13 @@ studiofs mount myvolume Y:
 
 | Command | Description |
 |---|---|
-| `init` | Create a new volume and register it in PostgreSQL |
+| `init` | Create a new volume and register it in PostgreSQL or Redis/Valkey |
 | `upgrade` | Upgrade the local metadata format of a stopped, discovered volume |
-| `discover` | Bootstrap a new client from an existing PostgreSQL-backed volume |
+| `discover` | Bootstrap a new client from an existing PostgreSQL- or Redis/Valkey-backed volume |
 | `mount` | Mount a volume as a local filesystem |
 | `smount` | Mount a Ready snapshot as a read-only filesystem |
 | `umount` | Unmount an active mountpoint |
-| `status` | Show volume status, PostgreSQL binding, and local/runtime counters |
+| `status` | Show volume status, metadata backend binding, and local/runtime counters |
 | `settings` | Show or update persistent client settings and runtime tuning |
 | `trash-days` | Show or change the shared trash retention period in whole days |
 | `quota` | Show or change the shared logical byte quota (`unlimited` removes it) |
@@ -237,8 +237,8 @@ studiofs mount myvolume Y:
 | `snapshot` | Create, list, inspect, delete, and schedule whole-volume snapshots |
 | `janitor` | Delete unreferenced remote objects in bounded, resumable cycles; `--dry-run` only reports candidates |
 | `fsck` | Check and optionally repair dangling entries, orphan inodes, link counts, and pending/deferred state |
-| `dump` | Sync local metadata to PostgreSQL, then export a metadata dump |
-| `load` | Import a metadata dump into PostgreSQL |
+| `dump` | Export a volume's shared metadata (PostgreSQL or Redis/Valkey) to a portable dump |
+| `load` | Import a metadata dump into PostgreSQL or Redis/Valkey |
 | `perf` | Watch live runtime stats from a mounted StudioFS volume |
 | `bench` | Run the fixed public mounted filesystem benchmark |
 | `devbench` | Run a configurable developer mounted filesystem benchmark |
@@ -415,6 +415,7 @@ Useful test/runtime variables include:
 The practical user manual lives separately in [docs/user-guide/](docs/user-guide/README.md):
 [Українська](docs/user-guide/uk/README.md) · [English](docs/user-guide/en/README.md).
 Quick start: [Українська](docs/user-guide/uk/quick-start.md) · [English](docs/user-guide/en/quick-start.md).
+Valkey instead of PostgreSQL: [Українська](docs/user-guide/uk/33-valkey-a-metadata-server-without-postgresql.md) · [English](docs/user-guide/en/33-valkey-a-metadata-server-without-postgresql.md); operators: [docs/redis-operations.md](docs/redis-operations.md).
 
 ### Technical contracts and developer reference
 

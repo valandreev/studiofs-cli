@@ -48,6 +48,92 @@ below. Admission checks them on every new connection:
 | `maxmemory-policy` unreadable (ACL hides `INFO memory` and `CONFIG`) | Read-only |
 | Server type, version or mode unreadable | Refused |
 
+## Connect a server
+
+A step-by-step Docker deployment for end users is in
+[user guide chapter 33](user-guide/en/33-valkey-a-metadata-server-without-postgresql.md).
+This section lists the rules it follows.
+
+### Connection URL
+
+```text
+redis://[user[:password]@]host[:port][/db]
+rediss://[user[:password]@]host[:port][/db][?tls_ca_file=<path>]
+```
+
+- Only standalone `redis://` and `rediss://` endpoints are accepted. The
+  default port is 6379, the default database 0.
+- `rediss://` validates the server certificate against the bundled WebPKI
+  roots plus the PEM bundle named by `tls_ca_file`. `tls_ca_file` is the only
+  query parameter and is accepted only on `rediss://`. `STUDIOFS_TLS_CA_FILE`
+  does not apply to Redis endpoints.
+- Percent-encode reserved characters in the user name and password, and
+  spaces in the CA path.
+- StudioFS does not refuse a plain `redis://` URL to a remote host. The link
+  carries the volume's metadata and key material, so use `rediss://` for
+  anything that leaves the host, even inside a private network.
+- `init` stores the URL in the volume format with the default key prefix
+  `sfs:v1`. `discover` and `load` use the same prefix.
+
+### TLS
+
+Run the server with TLS only (`port 0`, `tls-port 6380`) and a server
+certificate whose `subjectAltName` matches the host name or address in the
+URL. Client certificates are not used: set `tls-auth-clients no` and rely on
+the ACL password.
+
+The official image runs `valkey-server` as UID 999 (`valkey`). Make the server
+key and the ACL file readable by that user only (`chown 999:999`,
+`chmod 600`); the certificates can stay world-readable. With root ownership and
+mode 600, Valkey refuses to start (`Error loading ACLs ... Permission denied`).
+
+### ACL user
+
+Disable the `default` user and give StudioFS clients a dedicated user. This
+grant was tested with `init`, `compatibility`, two mounts, publication,
+Pub/Sub, snapshots, `trash-days`, a Janitor dry run, `dump`, full `destroy`
+and `load` on Valkey 9.2.1 (2026-12-09, SFS-1053):
+
+```text
+user default off
+user admin on >ADMIN-PASSWORD ~* &* +@all
+user studiofs on >CLIENT-PASSWORD resetkeys ~sfs:v1:* ~studiofs:durability-anchor resetchannels &sfs:v1:* -@all +@read +@write +@scripting +@pubsub +@connection +@fast -@dangerous +info +config|get +waitaof +time -function|flush -function|delete -function|restore -script|flush
+```
+
+- `~sfs:v1:*` covers every volume key and the global registry;
+  `~studiofs:durability-anchor` is the key the connection writes before each
+  `WAITAOF` durability proof; `&sfs:v1:*` covers the change-notification
+  channels.
+- Key patterns do not limit commands that act on a whole database. `@write`
+  includes `FLUSHALL`, `FLUSHDB` and `SWAPDB`, and the other granted
+  categories include `KEYS`, `MIGRATE`, `RESTORE`, `SORT` and `CLIENT KILL`.
+  `-@dangerous` removes all of them, following the
+  [Valkey ACL documentation](https://valkey.io/topics/acl/). `-script|flush` and the `-function|...` rules remove the
+  remaining cache and library wipes.
+- `+info` and `+config|get` come after `-@dangerous`, which also removes them.
+  `+info` is required: without it admission cannot identify the server and
+  refuses (`grant INFO to the ACL user`). `+config|get` lets admission read
+  `appendfsync` and `maxmemory-policy` directly. `CONFIG SET` stays denied.
+- `+@scripting` lets the first client install the `studiofs_meta_v1` function
+  library with `FUNCTION LOAD`.
+- The client must still write and delete `sfs:v1:*` keys. The password is
+  therefore write access to every StudioFS volume on the server; keep it as
+  secret as the S3 keys.
+- Check the grant without running anything: as the admin user,
+  `ACL DRYRUN studiofs FLUSHALL` (and `FLUSHDB`, `SWAPDB 0 1`, `KEYS *`) must
+  answer `User studiofs has no permissions to run ...`. On 2026-12-09 these
+  were denied, and the functional run above passed under this grant.
+- The function library is global to the server, so every user that may load
+  functions can replace it. Key patterns separate keys, not the library: give
+  parties that must not affect each other separate servers.
+
+### Firewall
+
+Publish the port only on a private address (Tailscale, NetBird, a VPC) and
+block it elsewhere. Docker's published ports can bypass host firewalls such as
+`ufw`, so bind the port to the private address in the Compose file instead of
+`0.0.0.0`.
+
 ## Check a server
 
 Run `studiofs compatibility <name>` on a computer where the volume has a
@@ -125,6 +211,16 @@ The pilot measured about 2.8 KiB of `used_memory` per file, with 3.9 payload
 objects per file. Your mix will differ. Watch `Memory` in
 `studiofs compatibility` as the volume grows, and move to a larger host before
 `used` approaches `max`.
+
+### Disk
+
+The data directory holds the AOF (base, incremental and manifest files). An
+AOF rewrite writes the new base next to the old files, so the directory
+briefly needs about twice its usual size: in the pilot it peaked at 248 MiB
+with a 169 MiB AOF. Keep free space of at least three times the current data
+directory, which covers a rewrite plus one backup copy on the same disk, and
+alert well before it runs out. Use SSD storage: with `appendfsync always`,
+every publication waits for an fsync.
 
 ## Managed services
 
@@ -238,3 +334,58 @@ into, or delete from, the live volume.
    `studiofs compatibility <name>`; it must show `Admission: read-write`.
 3. Mount with `--read-only` and read a sample of files to confirm that their
    payloads exist.
+
+## Move a volume between backends
+
+A volume's metadata backend is fixed when it is created. The only supported way
+to move a volume between PostgreSQL and a Redis-compatible server, in either
+direction, is the offline `dump`/`load` procedure in
+[configuration.md](configuration.md#load). It keeps the S3 payloads in place
+and the volume name, UUID, data prefix and encryption.
+
+- Close the old server to every client, Janitor and admin command before
+  `load`, and keep it closed: both volumes reference the same S3 objects.
+- A dump never carries Snapshot v2 state. `dump` refuses a volume with
+  snapshots unless `--allow-snapshots` is given; then keep the destination
+  Janitor stopped while the old server's snapshots still pin S3 objects.
+- `load` into Redis refuses a server that already holds the dumped name, UUID
+  or any Snapshot v2 state. Load into an empty server.
+- Every client then runs `studiofs destroy <name> --local` and
+  `studiofs discover <name> --meta <new URL>`. Never retire the old volume with
+  a full `destroy`: it deletes the shared payloads.
+- A PostgreSQL volume written by 0.2.5 or 0.2.6 moves to Redis with a dump
+  made by that release (dump version 5) and a 0.2.7 `load`.
+
+Releases before 0.2.7 reject `redis://` and `rediss://` URLs, so every client
+of a Redis-backed volume must run 0.2.7 or later. PostgreSQL volumes keep the
+0.2.5 support window.
+
+## Troubleshooting and support
+
+| Symptom | Cause | Action |
+| --- | --- | --- |
+| `Admission: refused; appendfsync is everysec` | Acknowledged writes can be lost on a crash | `appendfsync always` |
+| `Admission: refused; maxmemory-policy is <policy>` | Eviction can delete metadata | `maxmemory-policy noeviction` |
+| `Admission: refused; cannot identify server: grant INFO to the ACL user` | ACL denies `INFO` | Add `+info` and `+config\|get` |
+| `Admission: read-only; ...` | `maxmemory-policy` cannot be read | Grant `+config\|get` or `INFO memory` |
+| `durability anchor write failed: grant the pool user write access to the anchor key` | ACL denies `studiofs:durability-anchor` | Add `~studiofs:durability-anchor` |
+| `shared redis_layout_install lease lost: another redis layout installation or upgrade is already in progress` | Another client is installing the layout, or an interrupted attempt still holds the lease (about one minute) | Wait for the lease to expire and rerun the command |
+| `RepairRequired` for the function library | The server holds a `studiofs_meta_v1` library from a different build, typically a pre-release stand | Use a fresh server for release builds; do not flush a shared server |
+| `OOM command not allowed when used memory > 'maxmemory'` in logs; publications fail | `noeviction` limit reached | Raise `maxmemory` with container headroom, or move to a larger host; nothing was evicted |
+| Container exits with code 137 | Kernel OOM killer: too little headroom above `maxmemory` | Raise the container limit or lower `maxmemory` |
+| Server unreachable | Network, TLS or server down | Mounts keep serving local metadata and publish once the server returns. Check `studiofs compatibility` for the category |
+| `unsupported metadata URL scheme` | Client older than 0.2.7 | Upgrade the client |
+
+For a support request, collect, with secrets removed:
+
+1. `studiofs --version` and `studiofs compatibility <name>` from an affected
+   computer with the volume unmounted. The report never prints the URL,
+   password or DSN.
+2. `studiofs status <name>`, and the mount log from the client root.
+3. From the server, as the admin user: `INFO server`, `INFO persistence`,
+   `INFO memory`, `CONFIG GET appendfsync`, `CONFIG GET maxmemory*`, the
+   container memory limit and `docker inspect --format '{{.State.OOMKilled}}'`.
+4. Free space on the data directory's disk.
+
+Do not send dumps, `users.acl`, AOF/RDB files or the URL: they carry
+credentials or volume keys.
