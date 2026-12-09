@@ -12735,14 +12735,21 @@ fn retained_losing_restore_later_generation_write_survives_replay_before_flush()
     use crate::trash::{MetaRetainedStore, MetaVolumeSettings};
 
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
-    for promote_later_write in [false, true] {
+    for (promote_later_write, sparse_restore) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let label = format!("promote={promote_later_write} sparse={sparse_restore}");
         let volume = PgTestVolume::new(
             &dsn,
-            if promote_later_write {
-                "retained-later-gen-write-promoted"
-            } else {
-                "retained-later-gen-write-overlay"
-            },
+            &format!(
+                "retained-later-gen-{}-{}",
+                if promote_later_write {
+                    "promoted"
+                } else {
+                    "overlay"
+                },
+                if sparse_restore { "sparse" } else { "dense" },
+            ),
         );
         let dir = studiofs_test_support::workspace_target_tempdir("retained-later-gen-write-");
         let a_path = dir.path().join("a");
@@ -12816,15 +12823,23 @@ fn retained_losing_restore_later_generation_write_survives_replay_before_flush()
         let mut a_attr = a.get_attr(file.ino).unwrap();
         a_attr.content_epoch += 1;
         a_attr.upload_state = UploadState::Updating;
+        // In the sparse case A extends chunk 1 with data at 64..128, which B's file
+        // later leaves as a hole.
+        let (a_chunk, a_range) = if sparse_restore {
+            a_attr.size = graph_size + 64;
+            (1, (64, 128))
+        } else {
+            (0, (24, 40))
+        };
         let a_patch = crate::schema::SliceRecord::new(
             crate::schema::SliceId(0),
             crate::schema::SliceOrder(0),
-            crate::schema::SliceRange::new(24, 40).unwrap(),
-            PayloadRef::new_partial(95_001, 16),
+            crate::schema::SliceRange::new(a_range.0, a_range.1).unwrap(),
+            PayloadRef::new_partial(95_001, a_range.1 - a_range.0),
         );
         a.flush_regular_file_overlay_slices_with_attr(
             file.ino,
-            &[(crate::schema::ChunkId(0), vec![a_patch])],
+            &[(crate::schema::ChunkId(a_chunk), vec![a_patch])],
             Some(&a_attr),
         )
         .unwrap();
@@ -12860,18 +12875,26 @@ fn retained_losing_restore_later_generation_write_survives_replay_before_flush()
         b_attr.content_epoch += 1;
         b_attr.upload_state = UploadState::Updating;
         let b_later_epoch = b_attr.content_epoch;
+        // In the sparse case B writes past its EOF, leaving 64..128 of chunk 1 as a hole.
+        let (b_chunk, b_range) = if sparse_restore {
+            b_attr.size = graph_size + 80;
+            (1, (128, 144))
+        } else {
+            (0, (24, 40))
+        };
         let b_patch = crate::schema::SliceRecord::new(
             crate::schema::SliceId(0),
             crate::schema::SliceOrder(0),
-            crate::schema::SliceRange::new(24, 40).unwrap(),
-            PayloadRef::new_partial(later_object, 16),
+            crate::schema::SliceRange::new(b_range.0, b_range.1).unwrap(),
+            PayloadRef::new_partial(later_object, b_range.1 - b_range.0),
         );
         b.flush_regular_file_overlay_slices_with_attr(
             file.ino,
-            &[(crate::schema::ChunkId(0), vec![b_patch])],
+            &[(crate::schema::ChunkId(b_chunk), vec![b_patch])],
             Some(&b_attr),
         )
         .unwrap();
+        let b_len = b_attr.size;
         assert!(b.get_attr(file.ino).unwrap().content_epoch > b_restore_epoch);
         if promote_later_write {
             mark_overlay_objects_uploaded(&b, file.ino, b_later_epoch, &[later_object]);
@@ -12882,17 +12905,33 @@ fn retained_losing_restore_later_generation_write_survives_replay_before_flush()
         }
 
         // Flush through the real path where replay_before_publish replays A before B's publish fails.
+        // Rebase only moves references to bytes B already accepted.
+        let used_space_before = b
+            .local
+            .get_counter(crate::schema::counters::USED_SPACE)
+            .unwrap();
         b.request_eager_flush();
         let err = b
             .flush_metadata()
             .expect_err("B's distinct restore must lose shared publication");
         assert!(err.to_string().contains("retained"), "{err}");
 
-        let expected_objects = vec![93_001, later_object, 93_001, 93_002];
         assert_eq!(
-            lookup_object_ids(&b, file.ino, graph_size).unwrap(),
+            b.local
+                .get_counter(crate::schema::counters::USED_SPACE)
+                .unwrap(),
+            used_space_before,
+            "{label}: rebasing accepted content must not charge its bytes again"
+        );
+        let expected_objects = if sparse_restore {
+            vec![93_001, 93_002, later_object]
+        } else {
+            vec![93_001, later_object, 93_001, 93_002]
+        };
+        assert_eq!(
+            lookup_object_ids(&b, file.ino, b_len).unwrap(),
             expected_objects,
-            "promote={promote_later_write}: B must retain its later-generation write over its restored graph"
+            "{label}: B must retain its later-generation write over its restored graph, with holes read as holes"
         );
         let pending = b.get_attr(file.ino).unwrap();
         assert!(
@@ -12930,15 +12969,21 @@ fn retained_losing_restore_later_generation_write_survives_replay_before_flush()
                 engine.lookup(loser_parent.ino, b"loser").is_err(),
                 "{name} loser"
             );
-            assert_eq!(
-                lookup_object_ids(engine, file.ino, graph_size).unwrap(),
-                expected_objects,
-                "{name} converged bytes"
-            );
+            // A peer merges a publication whose payload leaves a hole inside the
+            // committed extent as a partial update (tombstones do not count as
+            // coverage), so cross-peer bytes are compared only for dense files.
+            if !sparse_restore || name == "b" {
+                assert_eq!(
+                    lookup_object_ids(engine, file.ino, b_len).unwrap(),
+                    expected_objects,
+                    "{label}: {name} converged bytes"
+                );
+            }
             assert_eq!(engine.replication_backlog().pending_ops, 0, "{name}");
         }
     }
 }
+
 #[test]
 #[ignore = "requires PostgreSQL; durable child purge versus peer restore in both orders"]
 fn test_pg_retained_child_purge_versus_peer_restore_never_deletes_live_child() {

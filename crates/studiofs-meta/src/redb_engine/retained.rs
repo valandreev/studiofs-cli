@@ -91,6 +91,40 @@ fn layer_overlay_over_published(
     layered.into_iter().collect()
 }
 
+/// Puts a whole-chunk tombstone, clipped to `size`, below the accepted slices of
+/// every chunk the foreign base holds. Overlay beats base and a tombstone removes
+/// lower-precedence coverage, so ranges the accepted graph leaves uncovered read
+/// as holes instead of falling through to the winner's payload. Chunks the base
+/// does not hold already read as holes and stay unmasked.
+fn mask_foreign_base_chunks(
+    chunks: Vec<(crate::schema::ChunkId, Vec<crate::schema::SliceRecord>)>,
+    foreign_base_chunks: impl IntoIterator<Item = crate::schema::ChunkId>,
+    size: u64,
+) -> MetaResult<Vec<(crate::schema::ChunkId, Vec<crate::schema::SliceRecord>)>> {
+    use crate::schema::{
+        DEFAULT_CHUNK_SIZE, SliceId, SliceOrder, SliceRange, SliceRecord, chunk_start_offset,
+    };
+    let mut masked = BTreeMap::<crate::schema::ChunkId, Vec<SliceRecord>>::new();
+    for chunk_id in foreign_base_chunks {
+        let start = chunk_start_offset(chunk_id, DEFAULT_CHUNK_SIZE);
+        if start >= size {
+            continue;
+        }
+        let end = u32::try_from((size - start).min(u64::from(DEFAULT_CHUNK_SIZE)))
+            .map_err(|_| MetaError::Storage("hole mask range overflow".to_string()))?;
+        let range = SliceRange::new(0, end)
+            .ok_or_else(|| MetaError::Storage("invalid hole mask range".to_string()))?;
+        masked
+            .entry(chunk_id)
+            .or_default()
+            .push(SliceRecord::tombstone(SliceId(0), SliceOrder(0), range));
+    }
+    for (chunk_id, slices) in chunks {
+        masked.entry(chunk_id).or_default().extend(slices);
+    }
+    Ok(masked.into_iter().collect())
+}
+
 struct RetainedSubtreeEntry {
     parent: Ino,
     name: Vec<u8>,
@@ -977,6 +1011,20 @@ impl RedbMetaEngine {
                             replacements.insert(*seq, noop.clone());
                         }
                     }
+                    // Foreign replay may have replaced the base below this file; mask the
+                    // base chunks it now holds so holes in B's file still read as holes.
+                    let foreign_base_chunks = Self::regular_file_chunk_rows_for_inode_in_write_txn(
+                        &txn,
+                        REGULAR_FILE_BASE_TABLE,
+                        ino,
+                    )?
+                    .into_iter()
+                    .map(|(chunk_id, _)| chunk_id);
+                    let chunks =
+                        mask_foreign_base_chunks(chunks, foreign_base_chunks, rebased.size)?;
+                    // The rebase only moves references to bytes B already accepted and
+                    // charged; overlay mutation would charge every re-added payload again.
+                    let used_space = Self::update_counter_in_txn(&txn, counters::USED_SPACE, Ok)?;
                     let (_, applied) = self.apply_regular_file_overlay_mutation_in_txn(
                         &txn,
                         ino,
@@ -986,6 +1034,7 @@ impl RedbMetaEngine {
                     if !applied {
                         return Err(MetaError::TargetChanged);
                     }
+                    Self::update_counter_in_txn(&txn, counters::USED_SPACE, |_| Ok(used_space))?;
                     Self::invalidate_replica_inode(&txn, ino, true)?;
                     continue;
                 }
