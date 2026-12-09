@@ -30,8 +30,11 @@ const PROXY: &str = "studiofs-meta";
 const STALL_TOXIC: &str = "metadata-stall";
 const LATENCY_TOXIC: &str = "metadata-kill-during-latency";
 /// Downstream latency applied during `kill-during` so in-flight metadata
-/// publication stays observable while `SIGKILL` strikes.
-const KILL_DURING_LATENCY_MS: u64 = 3_000;
+/// publication stays observable while `SIGKILL` strikes. The `kill-before`
+/// restart leaves writers reconnecting, and a TLS PostgreSQL connect takes
+/// about five server round trips (SSLRequest, TLS handshake, three SCRAM
+/// steps), so 5 x latency must stay under the clients' 5 s connect timeout.
+const KILL_DURING_LATENCY_MS: u64 = 600;
 /// Operations every writer finishes before the in-flight server kill.
 const KILL_DURING_TRIGGER: usize = 3;
 const TRIGGER_TIMEOUT: Duration = Duration::from_secs(60);
