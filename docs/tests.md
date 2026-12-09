@@ -1536,7 +1536,10 @@ Results on macOS/macFUSE, Docker 29.8 (2026-12-08):
 Not covered yet: cross-backend Dump v6 migration (SFS-1165), Windows 11 WinFSP
 and Linux FUSE runs of the matrix (the workflow target exists but has not run
 in CI from this change), and mixed-release `(0.2.5, 0.2.7)` /
-`(0.2.6, 0.2.7)` runs on Valkey volumes.
+`(0.2.6, 0.2.7)` runs on Valkey volumes. SFS-1053 checked the cross-backend
+migration, a 0.2.6 version-5 dump loaded into Valkey, and the refusal of 0.2.6
+on a Valkey URL by hand on macOS (2026-12-09); see the pre-release evidence in
+[the 0.2.7 release notes](release-notes/v0.2.7.md#pre-release-evidence).
 
 ### SFS-1167 Redis transport failure handling (Compose Valkey)
 

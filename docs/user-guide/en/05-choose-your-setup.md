@@ -31,6 +31,8 @@ This is a convenient choice if you do not have your own infrastructure or do not
 
 For remote PostgreSQL access, we recommend a private network such as **Tailscale or NetBird**. Do not expose port 5432 to the public internet.
 
+From 0.2.7 you can use **Valkey** instead of PostgreSQL for a new volume. It is lighter to run, but it keeps all metadata in RAM, and computers older than 0.2.7 cannot use such a volume. PostgreSQL stays the default. See [chapter 33](33-valkey-a-metadata-server-without-postgresql.md).
+
 ## Which should you choose?
 
 **Do you have your own servers and storage, and can you maintain them?** Consider self-hosted S3.
