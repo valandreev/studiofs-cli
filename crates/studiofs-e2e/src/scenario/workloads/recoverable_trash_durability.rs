@@ -261,7 +261,8 @@ fn probe(
         .arg("45s")
         .arg(&config.studiofs_bin)
         .args(["trash-days", &a.volume_name, "7"])
-        .env("STUDIOFS_CLIENT_ROOT", &a.client_root);
+        .env("STUDIOFS_CLIENT_ROOT", &a.client_root)
+        .envs(config.tls_env());
     checked_command(retention, "enable retention")?;
     warm.mount_all()?;
     let uid = std::process::Command::new("id").arg("-u").output()?;

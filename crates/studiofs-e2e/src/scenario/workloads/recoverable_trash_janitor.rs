@@ -341,6 +341,7 @@ where
         .env("STUDIOFS_CLIENT_ROOT", client_root)
         .env("STUDIOFS_DAEMON_LOG_DIR", client_root.join("logs"))
         .env("STUDIOFS_DAEMON_LOG_STEM", "studiofs-cli-tool")
+        .envs(config.tls_env())
         .stdin(Stdio::null());
     let output = cmd.output()?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();

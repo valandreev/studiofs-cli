@@ -96,10 +96,18 @@ fn probe(
     let quota = CommandSpec {
         program: binary.to_string_lossy().into_owned(),
         args: vec!["quota".into(), a.volume_name.clone(), "64M".into()],
-        env: vec![(
+        env: [(
             "STUDIOFS_CLIENT_ROOT".into(),
             a.client_root.to_string_lossy().into_owned(),
-        )],
+        )]
+        .into_iter()
+        .chain(
+            context
+                .client_controller_config
+                .as_ref()
+                .and_then(crate::client::ClientControllerConfig::tls_env),
+        )
+        .collect(),
         cwd: None,
         timeout: Some(LIMIT),
     };

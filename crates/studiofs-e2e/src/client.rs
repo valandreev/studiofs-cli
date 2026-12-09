@@ -194,10 +194,13 @@ impl ClientControllerConfig {
     }
 
     /// `STUDIOFS_TLS_CA_FILE` for a `studiofs` process, when the run has a CA.
-    pub fn tls_env(&self) -> Option<(&'static str, &Path)> {
-        self.tls_ca_file
-            .as_deref()
-            .map(|path| ("STUDIOFS_TLS_CA_FILE", path))
+    pub fn tls_env(&self) -> Option<(String, String)> {
+        self.tls_ca_file.as_deref().map(|path| {
+            (
+                "STUDIOFS_TLS_CA_FILE".to_string(),
+                path.display().to_string(),
+            )
+        })
     }
 
     /// TLS connector for harness PostgreSQL connections: the StudioFS rustls
@@ -1870,9 +1873,7 @@ impl<E: ClientProcessExecutor> MultiClientController<E> {
             args,
             env: client_env_with_overrides(
                 client,
-                self.config
-                    .tls_env()
-                    .map(|(key, path)| (key.to_string(), path.display().to_string())),
+                self.config.tls_env(),
                 self.config
                     .client_env_overrides
                     .get(client.name.as_str())

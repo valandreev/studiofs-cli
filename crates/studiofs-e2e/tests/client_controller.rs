@@ -594,7 +594,7 @@ fn compose_service_config_derives_unique_volume_and_docker_endpoints() {
     assert_eq!(config.tls_ca_file.as_deref(), Some(ca.as_path()));
     assert_eq!(
         config.tls_env(),
-        Some(("STUDIOFS_TLS_CA_FILE", ca.as_path()))
+        Some(("STUDIOFS_TLS_CA_FILE".to_string(), ca.display().to_string()))
     );
     let debug = format!("{config:?}");
     assert!(

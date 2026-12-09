@@ -39,8 +39,9 @@ impl Scenario for MacosRecoverableTrash {
             .clone()
             .ok_or(ScenarioError::MissingComposeInfrastructure)?;
         let binary = config.studiofs_bin.clone();
+        let tls_env = config.tls_env();
         let mut controller = MultiClientController::new(config, SystemClientProcessExecutor);
-        let result = probe(&binary, &mut controller);
+        let result = probe(&binary, tls_env, &mut controller);
         let cleanup = if matches!(
             result,
             Err(ScenarioError::MountedIoTimeout { .. } | ScenarioError::MountedIoWorkerLimit { .. })
@@ -151,6 +152,7 @@ fn expect_trash_payload(path: &Path, expected: &[u8]) -> Result<(), ScenarioErro
 
 fn probe(
     binary: &Path,
+    tls_env: Option<(String, String)>,
     controller: &mut MultiClientController<SystemClientProcessExecutor>,
 ) -> Result<serde_json::Value, ScenarioError> {
     controller.bootstrap_volume(VolumeBootstrapOptions {
@@ -171,7 +173,10 @@ fn probe(
                 "STUDIOFS_DAEMON_LOG_DIR".into(),
                 a.client_root.join("logs").to_string_lossy().into_owned(),
             ),
-        ],
+        ]
+        .into_iter()
+        .chain(tls_env)
+        .collect(),
         cwd: None,
         timeout: Some(IO_LIMIT),
     };
