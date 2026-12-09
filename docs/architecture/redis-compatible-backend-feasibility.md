@@ -242,6 +242,12 @@ The following design rules come from the evidence. SFS-1041 must adopt them.
 
 ### 5.1 Self-hosted Redis OSS ≥ 8.0.3 and Valkey ≥ 8.1.3: supported
 
+SFS-1052 certifies Valkey 9.2.1 (`valkey/valkey:9.2.1`, pinned by digest).
+Every Redis test gate runs on that image (section 8). Redis OSS ≥ 8.0.3 and
+other Valkey releases ≥ 8.1.3 pass the same admission checks and stay
+admitted as compatible, but the 0.2.7 tests do not run against them. The
+operator-facing matrix is in `docs/redis-operations.md`.
+
 Required configuration:
 
 - `appendonly yes` and `appendfsync always`. With `always` and no rewrite
@@ -507,3 +513,39 @@ stalls, expiry lags (R4.4), the `WAITAOF` wait and cost, and used_memory. They
 are measurements on a shared Docker VM, not limits. To reproduce:
 
     python3 tools/redis-compat/harness.py run
+
+### 8.1 Valkey 9.2.1 certification run (SFS-1052)
+
+`tools/redis-compat/servers.py` now pins Valkey to the image that the E2E
+matrix and the live contract tests use:
+`valkey/valkey:9.2.1@sha256:1b0f8bddc9e92cfb06880738844dcfab84133c7b6a4825f5379cfcd7b8d53c70`.
+Run `20261209T113432Z-82e9ff` covered every module for Valkey only. It
+produced 108 records: 71 PASS, 24 INFO, 11 LIMIT, 2 FAIL, 0 ERROR. The host
+was Docker 29.10.1 on linux/amd64 (Docker Desktop on Windows, WSL2). The table
+is committed as
+`docs/architecture/redis-compat-evidence/2026-12-09-valkey-9.2.1-full-run-summary.md`.
+
+Compared with the 8.1.3 records of the reference run, every verdict-bearing
+status is unchanged except these:
+
+- **R7.5 (slow-subscriber bound): FAIL in this run.** Over four runs of
+  `pubsub_streams` on this host it gave 2 PASS and 2 FAIL. In both FAIL runs,
+  `PUBLISH` still counted the subscriber after 20 MiB had been published and
+  for the 30 s wait that followed. The subscriber then read 132–160 messages
+  and the server closed its connection. The cause was not isolated. The Docker
+  Desktop network path may have buffered the backlog outside the server, so
+  the server would never have seen it. StudioFS does not depend on R7.5 for
+  correctness: Pub/Sub only wakes a client, and replay reads the stream (R7.3).
+  What R7.5 protects is server memory when a subscriber stalls. Re-check it on
+  a Linux host before relying on the default
+  `client-output-buffer-limit pubsub` to cap that memory.
+- **R2.3 (kill during a long script): LIMIT, inconclusive.** No kill landed
+  while the script was in flight. All three trials stayed atomic. Crash
+  atomicity is still shown by R1.5e-crash and R3.2, whose kills did land
+  mid-script, with no partial state after restart.
+- R2.1 `volatile` FAIL (no AOF, everything lost) is expected. It is why
+  admission refuses `appendonly no`. R2.1 passed on `aof-always` with 0 of
+  1,000 acknowledged batches lost. R2.2 showed one `fdatasync` per
+  acknowledged write.
+- Valkey 9 reports `server_mode` instead of `redis_mode`. The transport reads
+  both (`redis_transport/probe.rs`).

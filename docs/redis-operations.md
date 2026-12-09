@@ -1,10 +1,47 @@
 # Operating a Redis-compatible metadata server
 
 This page is for the person who deploys the Redis OSS or Valkey server that
-holds shared metadata for Redis-backed volumes. StudioFS is tested on Valkey
-9.2.1. Redis OSS (8.0.3 or later) speaks the same protocol and is admitted
-too, but it is not tested separately. The evidence behind each rule is in
+holds shared metadata for Redis-backed volumes. StudioFS is certified on
+Valkey 9.2.1. Redis OSS (8.0.3 or later) speaks the same protocol and is
+admitted too, but it is not tested separately. The evidence behind each rule is in
 [redis-compatible-backend-feasibility.md](./architecture/redis-compatible-backend-feasibility.md#5-supported-configurations-and-what-can-be-promised).
+
+## Supported servers
+
+| Server and mode | Status |
+| --- | --- |
+| Valkey 9.2.1, standalone | **Supported.** Every Redis test gate runs on it. |
+| Valkey 8.1.3 or later other than 9.2.1, standalone | Compatible, not tested. Admitted by the same checks. |
+| Redis OSS 8.0.3 or later, standalone | Compatible, not tested. Admitted by the same checks. |
+| Redis Cloud and other managed services, Flex included | Not certified. See [Managed services](#managed-services). |
+| Sentinel, Cluster, or any replica-promotion HA setup | Refused. |
+| Kvrocks, Garnet, EloqKV, EloqData Lavik, or any server that does not identify as Redis OSS or Valkey | Refused. |
+
+**Supported** means that these tests run against
+`valkey/valkey:9.2.1@sha256:1b0f8bddc9e92cfb06880738844dcfab84133c7b6a4825f5379cfcd7b8d53c70`:
+the live contract tests (`redis_event_log_live.rs`), the mounted E2E backend
+matrix, the metadata-server SIGKILL chaos scenario, and the
+`tools/redis-compat` harness. Together they cover durable publication, script
+atomicity, fencing, `TIME` and TTL leases, Pub/Sub, restricted ACLs and the
+memory limit. **Compatible** means admission accepts the server, but the
+0.2.7 tests never run against it.
+
+The only failover tested is a restart of the same standalone server from its
+AOF. Promoting a replica can lose acknowledged writes, so endpoints that need
+Sentinel or Cluster are refused. A server that reports `cluster` or `sentinel`
+mode is refused too.
+
+Each server, supported or compatible, must also meet the configuration rules
+below. Admission checks them on every new connection:
+
+| Setting | Read-write mount |
+| --- | --- |
+| `appendonly no` | Refused |
+| `appendfsync everysec` or `no` | Refused |
+| `no-appendfsync-on-rewrite yes` | Refused |
+| `maxmemory-policy` other than `noeviction` | Refused |
+| `maxmemory-policy` unreadable (ACL hides `INFO memory` and `CONFIG`) | Read-only |
+| Server type, version or mode unreadable | Refused |
 
 ## Check a server
 
@@ -62,17 +99,41 @@ Memory limits are set on the server by the deployer. StudioFS has no
 client-side memory setting for the Redis server; it only reports what the
 server says.
 
-### Sizing a 1 GiB VPS
+### Sizing a self-hosted server
 
-A starting point, not a guaranteed benchmark:
+A self-hosted Valkey keeps the whole metadata dataset in RAM, so RAM caps the
+volume size. These profiles are starting points, not certified limits. The
+[SFS-1051 pilot](./perf/sfs-1051-valkey-vps-sizing.md) did not run either one
+to its ceiling.
 
-- Redis/Valkey container or cgroup limit: 512–700 MiB.
-- Reserve 300–512 MiB for the OS, Docker and other processes.
-- `maxmemory` below the cgroup limit with the headroom above. The evidence run
-  used `maxmemory 450mb noeviction` in a 700 MiB cgroup.
+| Host RAM | Valkey container or cgroup limit | OS, Docker and other processes | `maxmemory` |
+| --- | --- | --- | --- |
+| 1 GiB (minimum) | 512–700 MiB | 300–512 MiB | Below the cgroup limit with the headroom above. The pilot used `450mb` in a 700 MiB cgroup. |
+| 2 GiB | about 1.5–2 GiB | the rest | The harness used `1500mb` in a 2 GiB cgroup. |
 
-Watch `Memory` in `studiofs compatibility` as the volume grows, and move to a
-larger host before `used` approaches `max`.
+The pilot measured about 2.8 KiB of `used_memory` per file, with 3.9 payload
+objects per file. Your mix will differ. Watch `Memory` in
+`studiofs compatibility` as the volume grows, and move to a larger host before
+`used` approaches `max`.
+
+## Managed services
+
+Redis Cloud, Redis Cloud Flex and other managed services are not certified.
+Admission treats them like any other server: it admits what it can prove and
+refuses what it cannot.
+
+- **Visibility.** Managed plans often hide `CONFIG` and parts of `INFO`. If
+  `maxmemory-policy` cannot be read, mounts stay read-only. If the service
+  rejects `WAITAOF`, or reports that no local fsync happened, every
+  publication fails.
+- **AOF `everysec`.** Many managed plans default to AOF `everysec`. StudioFS
+  does not treat it as a zero-loss acknowledgement. Admission refuses
+  `everysec` when it can read the setting. When it cannot, the deployment is
+  outside what StudioFS has tested.
+- **RAM.** The self-hosted sizing above does not apply. Flex keeps part of the
+  dataset on flash, so the in-RAM figures from the pilot and the memory-limit
+  tests do not carry over. Size a managed plan from the provider's dataset
+  limit, and check `Memory` in `studiofs compatibility` against it.
 
 ## Backup and restore
 
