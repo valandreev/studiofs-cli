@@ -16,6 +16,9 @@ use super::workloads::metadata_chaos::{
 };
 use super::workloads::published_volume_capture::PublishedVolumeFixtureCapture;
 use super::workloads::redis_smoke::{REDIS_MULTI_CLIENT_SMOKE, RedisMultiClientSmoke};
+use super::workloads::redis_transport::{
+    REDIS_TRANSPORT_FAILURE_HANDLING, RedisTransportFailureHandling,
+};
 use super::workloads::scratch_auto_promote::{SCRATCH_AUTO_PROMOTE, ScratchAutoPromote};
 use super::workloads::scratch_demote::{SCRATCH_DEMOTE, ScratchDemote};
 use super::workloads::scratch_e2e::{
@@ -96,6 +99,7 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
             // Appended so the numbered scenario range stays stable.
             RedisMultiClientSmoke.definition(),
             MountedMetadataChaosMultiClient.definition(),
+            RedisTransportFailureHandling.definition(),
         ]
     })
 }
@@ -107,11 +111,12 @@ pub const RELEASE_GATE_SELECTOR: &str = "release-gate";
 /// capture and the Janitor benchmark are opt-in tools. The forward-compat matrix
 /// migrates the shared PostgreSQL irreversibly, so `tools/release/e2e_gate.py`
 /// runs it in its own sandbox.
-const RELEASE_GATE_EXCLUDED: [&str; 4] = [
+const RELEASE_GATE_EXCLUDED: [&str; 5] = [
     "published-volume-fixture-capture",
     "janitor-live-benchmark",
     MOUNTED_FORWARD_COMPAT_MATRIX,
     REDIS_MULTI_CLIENT_SMOKE,
+    REDIS_TRANSPORT_FAILURE_HANDLING,
 ];
 
 /// Selector that expands to every registered scenario that runs on all
@@ -185,6 +190,9 @@ pub(crate) fn resolve_scenario(name: &str) -> Option<Box<dyn Scenario>> {
         }
         BASIC_MULTI_CLIENT_SMOKE | "smoke" => Some(Box::new(BasicMultiClientSmoke)),
         REDIS_MULTI_CLIENT_SMOKE | "redis-smoke" => Some(Box::new(RedisMultiClientSmoke)),
+        REDIS_TRANSPORT_FAILURE_HANDLING | "redis-transport" => {
+            Some(Box::new(RedisTransportFailureHandling))
+        }
         MOUNTED_METADATA_CHAOS_MULTI_CLIENT | "metadata-chaos" => {
             Some(Box::new(MountedMetadataChaosMultiClient))
         }

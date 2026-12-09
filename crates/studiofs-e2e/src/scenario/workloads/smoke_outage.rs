@@ -414,6 +414,7 @@ pub(in crate::scenario) fn compose_control_from_manifest(
         &manifest.run_id,
         &manifest.allocated_ports,
         manifest.meta_backend,
+        &context.sandbox,
     );
     Ok(ComposeServiceControl::for_project_with_environment(
         project.to_string(),

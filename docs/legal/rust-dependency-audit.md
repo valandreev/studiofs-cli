@@ -16,6 +16,31 @@ notice generator does the same and reports zero unresolved entries. The
 LF-normalized lockfile SHA-256 is
 `97305b1a340129ab4905d14594c3462063850d9c07249c76b3945b6598590aec`.
 
+## rcgen 0.14.12 for the E2E Valkey TLS fixture (SFS-1167), 2026-12-09
+
+`studiofs-e2e` (test harness, not shipped) adds `rcgen 0.14.12` to create a
+per-run CA and server certificate for the Compose Valkey TLS listener. It also
+enables the existing `redis` feature of `studiofs-meta` and adds direct
+`redis` and `tokio-util` edges. Both were already locked and reviewed. New
+lock entries: `rcgen`, `pem 4.0.0`, `yasna 0.6.0`, `bit-vec 0.9.1`,
+`data-encoding 2.11.1`, and, through the optional `x509-parser` feature (not
+compiled), `x509-parser 0.18.1`, `der-parser 10.0.0`, `asn1-rs 0.7.2`,
+`asn1-rs-derive 0.6.0`, `asn1-rs-impl 0.2.0`, `oid-registry 0.8.1`, and
+`rusticata-macros 4.1.0`. `pem` and `data-encoding` are `MIT`; the others
+are `MIT OR Apache-2.0` (or the `/` form). Both are allowed by `deny.toml`, and
+`cargo deny check licenses bans` passes.
+
+The published `asn1-rs-impl 0.2.0` crate has no license file. The verbatim
+upstream `LICENSE-MIT` and `LICENSE-APACHE` come from commit `a20e5f73`, the
+one named in its `.cargo_vcs_info.json`, and are stored in
+`supplemental-licenses/asn1-rs-impl-0.2.0/`. The inventory was regenerated from
+a clean LF clone in a `rust:1.95.0` container
+(`cargo metadata --locked --all-features --format-version 1`, then
+`generate-rust-dependency-inventory.py --metadata <file>`). It covers 688
+lock entries, 676 registry and 12 workspace packages. The regeneration also
+refreshes stale workspace manifest hashes. The strict notice generator
+(`--release`) reports zero unresolved entries.
+
 ## serde_json 1.0.157 security refresh (SFS-1047), 2026-12-07
 
 `cargo audit` reports RUSTSEC-2026-0649 and RUSTSEC-2026-0650 against

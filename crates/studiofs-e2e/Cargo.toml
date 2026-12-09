@@ -25,7 +25,7 @@ serde_json.workspace = true
 serde-saphyr.workspace = true
 sha2.workspace = true
 studiofs-data.workspace = true
-studiofs-meta.workspace = true
+studiofs-meta = { workspace = true, features = ["redis"] }
 studiofs-vfs.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -36,6 +36,10 @@ chrono.workspace = true
 ctrlc = { version = "3", features = ["termination"] }
 
 fs2 = "0.4"
+# Per-run CA and server certificate for the Compose Valkey TLS listener (SFS-1167).
+rcgen = "0.14"
+redis.workspace = true
+tokio-util.workspace = true
 
 [dev-dependencies]
 syn = { version = "2", features = ["full"] }

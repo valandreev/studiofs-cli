@@ -146,6 +146,7 @@ const FULL_E2E_OPT_IN_SCENARIOS: &[&str] = &[
     "mounted-forward-compat-matrix",
     // The Linux E2E workflow provisions no Redis-compatible server.
     "redis-multi-client-smoke",
+    "redis-transport-failure-handling",
 ];
 
 #[test]
