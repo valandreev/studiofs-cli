@@ -14,7 +14,8 @@ admitted too, but it is not tested separately. The evidence behind each rule is 
 | Valkey 8.1.3 or later other than 9.2.1, standalone | Compatible, not tested. Admitted by the same checks. |
 | Redis OSS 8.0.3 or later, standalone | Compatible, not tested. Admitted by the same checks. |
 | Redis Cloud and other managed services, Flex included | Not certified. See [Managed services](#managed-services). |
-| Sentinel, Cluster, or any replica-promotion HA setup | Refused. |
+| Sentinel or Cluster | Refused. |
+| Other HA that promotes a replica behind a plain endpoint (proxy, virtual IP, DNS failover) | Not supported. Admission cannot always detect it. |
 | Kvrocks, Garnet, EloqKV, EloqData Lavik, or any server that does not identify as Redis OSS or Valkey | Refused. |
 
 **Supported** means that these tests run against
@@ -27,9 +28,13 @@ memory limit. **Compatible** means admission accepts the server, but the
 0.2.7 tests never run against it.
 
 The only failover tested is a restart of the same standalone server from its
-AOF. Promoting a replica can lose acknowledged writes, so endpoints that need
-Sentinel or Cluster are refused. A server that reports `cluster` or `sentinel`
-mode is refused too.
+AOF. Promoting a replica can lose acknowledged writes, because `WAITAOF`
+confirms only the local fsync, not replication. Admission refuses Sentinel and
+Cluster endpoints, and any server that reports `cluster` or `sentinel` mode.
+It cannot see failover that happens outside the server. A proxy, virtual IP or
+DNS name that switches to a promoted replica still looks like a standalone
+server, so admission accepts it. Do not put such a setup in front of
+StudioFS: a passing admission check does not make it safe.
 
 Each server, supported or compatible, must also meet the configuration rules
 below. Admission checks them on every new connection:
@@ -102,14 +107,19 @@ server says.
 ### Sizing a self-hosted server
 
 A self-hosted Valkey keeps the whole metadata dataset in RAM, so RAM caps the
-volume size. These profiles are starting points, not certified limits. The
-[SFS-1051 pilot](./perf/sfs-1051-valkey-vps-sizing.md) did not run either one
-to its ceiling.
+volume size. These are example starting points, not a certified minimum or
+limit. The [SFS-1051 pilot](./perf/sfs-1051-valkey-vps-sizing.md) did not run
+either one to its ceiling, or on a host with that much RAM.
 
-| Host RAM | Valkey container or cgroup limit | OS, Docker and other processes | `maxmemory` |
+| Host RAM (example) | Valkey container or cgroup limit | OS, Docker and other processes | `maxmemory` |
 | --- | --- | --- | --- |
-| 1 GiB (minimum) | 512–700 MiB | 300–512 MiB | Below the cgroup limit with the headroom above. The pilot used `450mb` in a 700 MiB cgroup. |
-| 2 GiB | about 1.5–2 GiB | the rest | The harness used `1500mb` in a 2 GiB cgroup. |
+| 1 GiB | 512–700 MiB | 300–512 MiB | Below the cgroup limit, with the headroom above. The pilot used `450mb` in a 700 MiB cgroup. |
+| 2 GiB | about 1.5 GiB | about 512 MiB | Below the cgroup limit, with the headroom above. |
+
+The harness's 2 GiB tests (`maxmemory 1500mb` in a 2 GiB cgroup) ran on a
+larger host. They show how
+the container behaves at that limit. They are not advice to give a whole
+2 GiB VPS to Valkey.
 
 The pilot measured about 2.8 KiB of `used_memory` per file, with 3.9 payload
 objects per file. Your mix will differ. Watch `Memory` in
