@@ -1,0 +1,4 @@
+Crate: asn1-rs-impl 0.2.0
+Repository: https://github.com/rusticata/asn1-rs
+Upstream license files: LICENSE-MIT, LICENSE-APACHE (repository root, verbatim, from commit a20e5f7319c896737ad0f2557037817b91ad854f, the commit recorded in the crate's .cargo_vcs_info.json with path_in_vcs "impl"; the impl/ directory has no license files of its own)
+License expression (Cargo.toml): MIT/Apache-2.0
