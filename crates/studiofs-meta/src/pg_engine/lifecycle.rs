@@ -166,7 +166,8 @@ impl PgMetaEngine {
                             warn!(
                                 error = %error,
                                 volume_id = engine.volume_id,
-                                "postgres snapshot reachability bootstrap did not complete"
+                                backend = ?engine.backend.backend_kind(),
+                                "shared metadata snapshot reachability bootstrap did not complete"
                             );
                         }
                         let local_version_after = engine.local_version.load(Ordering::Acquire);
@@ -181,7 +182,8 @@ impl PgMetaEngine {
                             warn!(
                                 error = %error,
                                 volume_id = engine.volume_id,
-                                "postgres background event-log pruning did not complete"
+                                backend = ?engine.backend.backend_kind(),
+                                "shared metadata background event-log pruning did not complete"
                             );
                         }
                         // Expiry and purge settlement need write authority; read-only
@@ -213,7 +215,8 @@ impl PgMetaEngine {
                         warn!(
                             error = %error,
                             volume_id = engine.volume_id,
-                            "postgres background metadata synchronization did not complete"
+                            backend = ?engine.backend.backend_kind(),
+                            "shared metadata background synchronization did not complete"
                         );
                     }
                     poll_deadline = Instant::now() + interval;

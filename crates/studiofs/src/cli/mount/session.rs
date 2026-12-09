@@ -2295,7 +2295,12 @@ fn build_ready_banner_lines(banner: ReadyBanner<'_>) -> Vec<String> {
             "  Storage:      {} / {}",
             banner.format_info.endpoint, banner.format_info.bucket
         ),
-        "  Invalidation: PostgreSQL sync".to_string(),
+        match banner.format_info.metadata.backend {
+            studiofs_meta::schema::MetadataBackend::RedisCompatible => {
+                "  Invalidation: Redis Pub/Sub + polling".to_string()
+            }
+            _ => "  Invalidation: PostgreSQL sync".to_string(),
+        },
         format!(
             "  Uploads:      {} {}",
             banner.vfs_config.upload_worker_count,
@@ -3321,6 +3326,21 @@ mod tests {
                 "  Maintenance:  cleanup every 30m (grace 15m, max deletes 500)".to_string(),
             ]
         );
+
+        let mut redis_format_info = format_info.clone();
+        redis_format_info.metadata.backend =
+            studiofs_meta::schema::MetadataBackend::RedisCompatible;
+        let redis_lines = build_ready_banner_lines(ReadyBanner {
+            requested_name: "test",
+            actual_mount_path: "Z:",
+            cache_size: "200GB",
+            cache_path: r"E:\cache\test-uuid",
+            backend_name: "WinFSP",
+            vfs_config: &vfs_config,
+            format_info: &redis_format_info,
+            snapshot_id: None,
+        });
+        assert_eq!(redis_lines[5], "  Invalidation: Redis Pub/Sub + polling");
     }
 
     #[test]
