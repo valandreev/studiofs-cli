@@ -18,7 +18,10 @@ release generator:
 `sizing` starts Valkey with the profile's container cap (swap disabled) and
 `maxmemory`, then repeats rounds of concurrent real Redis-backed clients
 (`crates/studiofs-meta/examples/valkey_metadata_bench.rs`) until a write is
-refused under `noeviction` or `--max-rounds` is reached. Every
+refused under `noeviction`, `populate` fails with any other error, the server
+dies, or `--max-rounds` is reached. Only a stop with `refused_oom: true` is a
+ceiling measurement; `stopped_on_error` with `refused_oom: false` is an
+incomplete run. Every
 `--rewrite-every` rounds it forces `BGREWRITEAOF` during the writes, every
 `--snapshot-every` rounds it registers a snapshot cut, and every
 `--footprint-every` rounds it records `MEMORY USAGE` per key family. After the

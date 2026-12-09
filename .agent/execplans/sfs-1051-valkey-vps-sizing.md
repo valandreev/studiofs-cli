@@ -55,7 +55,7 @@ The generator writes files the way the VFS publishes an uploaded write: `create_
 
 ## Plan of Work
 
-Build the example, run a short smoke on a 512 MiB cap, then run the long sizing runs. Each `sizing` run starts Valkey 9.2.1 with the profile's cap and `maxmemory`, initializes a volume, then repeats rounds of three concurrent clients each creating `--files` files with the default mix (70 % one block, 25 % 2–8 blocks, 5 % 16–64 blocks; 10 % setattr, 6 % rename, 4 % trash, 6 % delete per operation). Every fourth round forces `BGREWRITEAOF` during the writes; every tenth registers a snapshot cut; every fifth records the per-key-family memory. The run stops at the first refused write (`OOM` under `noeviction`) or a server death, then checks a cold client join, restarts the container to time the AOF load, joins again, and forces a final rewrite.
+Build the example, run a short smoke on a 512 MiB cap, then run the long sizing runs. Each `sizing` run starts Valkey 9.2.1 with the profile's cap and `maxmemory`, initializes a volume, then repeats rounds of three concurrent clients each creating `--files` files with the default mix (70 % one block, 25 % 2–8 blocks, 5 % 16–64 blocks; 10 % setattr, 6 % rename, 4 % trash, 6 % delete per operation). Every fourth round forces `BGREWRITEAOF` during the writes; every tenth registers a snapshot cut; every fifth records the per-key-family memory. The run stops at the first refused write (`OOM` under `noeviction`), any other populate error (an incomplete run, not a ceiling), or a server death, then checks a cold client join, restarts the container to time the AOF load, joins again, and forces a final rewrite.
 
 ## Concrete Steps
 

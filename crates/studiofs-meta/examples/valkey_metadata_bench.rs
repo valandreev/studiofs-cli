@@ -532,19 +532,21 @@ struct WorkloadMix {
     delete_pct: u32,
 }
 
+#[expect(clippy::too_many_arguments, reason = "benchmark driver plumbing")]
 fn run_client(
     engine: &dyn MetaEngine,
     volume: &str,
     client: usize,
     run_tag: &str,
     mix: &WorkloadMix,
+    store: u64,
     seed: u64,
     stop: &AtomicBool,
 ) -> ClientStats {
     let mut stats = ClientStats::default();
-    if let Err(error) =
-        run_client_inner(engine, volume, client, run_tag, mix, seed, stop, &mut stats)
-    {
+    if let Err(error) = run_client_inner(
+        engine, volume, client, run_tag, mix, store, seed, stop, &mut stats,
+    ) {
         stats.refused_oom = error.contains("OOM") || error.contains("maxmemory");
         stats.first_error = Some(error);
     }
@@ -558,6 +560,7 @@ fn run_client_inner(
     client: usize,
     run_tag: &str,
     mix: &WorkloadMix,
+    store: u64,
     seed: u64,
     stop: &AtomicBool,
     stats: &mut ClientStats,
@@ -576,15 +579,6 @@ fn run_client_inner(
             .map_err(|e| format!("create dir: {e}"))?;
         dirs.push(dir.ino);
     }
-    let store = match engine.lookup(ROOT_INO, RETAINED_STORE_NAME) {
-        Ok(entry) => entry.ino,
-        Err(_) => {
-            engine
-                .create_dir(ROOT_INO, RETAINED_STORE_NAME, 0, 0, 0o700)
-                .map_err(|e| format!("create retained store: {e}"))?
-                .ino
-        }
-    };
     let mut live: Vec<LiveFile> = Vec::new();
     let mut ops = 0_u64;
     let mut serial = 0_u64;
@@ -663,9 +657,10 @@ fn run_client_inner(
                 engine
                     .unlink(file.parent, &file.name)
                     .map_err(|e| format!("unlink: {e}"))?;
-                // The VFS removes the graph after the last link; ignore an
-                // engine that already removed it inside unlink.
-                let _ = engine.remove_regular_file_graph(file.ino, None);
+                // The VFS removes the graph after the last link.
+                engine
+                    .remove_regular_file_graph(file.ino, None)
+                    .map_err(|e| format!("remove_regular_file_graph: {e}"))?;
                 stats.deleted += 1;
             }
         }
@@ -705,9 +700,23 @@ fn flush(engine: &dyn MetaEngine) -> BenchResult<u64> {
 // populate
 // ---------------------------------------------------------------------------
 
+fn ensure_retained_store(engine: &dyn MetaEngine) -> BenchResult<u64> {
+    let ino = match engine.lookup(ROOT_INO, RETAINED_STORE_NAME) {
+        Ok(entry) => entry.ino,
+        Err(MetaError::EntryNotFound { .. }) => {
+            engine
+                .create_dir(ROOT_INO, RETAINED_STORE_NAME, 0, 0, 0o700)
+                .map_err(|e| format!("create retained store: {e}"))?
+                .ino
+        }
+        Err(error) => return Err(format!("lookup retained store: {error}")),
+    };
+    flush(engine)?;
+    Ok(ino)
+}
+
 fn populate(flags: &Flags) -> BenchResult<serde_json::Value> {
     let dir = flags.state_dir()?;
-    let state = VolumeState::load(&dir)?;
     let clients: usize = flags.num("clients", 3)?;
     let tag = flags.str("tag").unwrap_or("p").to_owned();
     let mix = WorkloadMix {
@@ -719,6 +728,11 @@ fn populate(flags: &Flags) -> BenchResult<serde_json::Value> {
         trash_pct: flags.num("trash-pct", 4)?,
         delete_pct: flags.num("delete-pct", 6)?,
     };
+    // Every iteration must keep a create probability, or `files` is never reached.
+    if mix.setattr_pct + mix.rename_pct + mix.trash_pct + mix.delete_pct >= 100 {
+        return Err("setattr/rename/trash/delete percentages must sum to less than 100".to_owned());
+    }
+    let state = VolumeState::load(&dir)?;
     let seed: u64 = flags.num("seed", 1051)?;
     let open_started = Instant::now();
     let engines = (0..clients)
@@ -731,6 +745,14 @@ fn populate(flags: &Flags) -> BenchResult<serde_json::Value> {
             .sync_metadata()
             .map_err(|e| format!("initial sync: {e}"))?;
     }
+    // One client owns the shared retained store, so concurrent writers never
+    // create divergent copies of it; peers pick it up by syncing.
+    let store = ensure_retained_store(engines[0].as_ref())?;
+    for engine in &engines[1..] {
+        engine
+            .sync_metadata()
+            .map_err(|e| format!("retained store sync: {e}"))?;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     let stats: Vec<ClientStats> = std::thread::scope(|scope| {
@@ -740,7 +762,8 @@ fn populate(flags: &Flags) -> BenchResult<serde_json::Value> {
             .map(|(client, engine)| {
                 let (stop, mix, tag, volume) = (&stop, &mix, &tag, &state.name);
                 scope.spawn(move || {
-                    let stats = run_client(engine.as_ref(), volume, client, tag, mix, seed, stop);
+                    let stats =
+                        run_client(engine.as_ref(), volume, client, tag, mix, store, seed, stop);
                     if stats.first_error.is_some() {
                         stop.store(true, Ordering::Relaxed);
                     }

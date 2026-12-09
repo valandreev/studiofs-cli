@@ -64,6 +64,7 @@ class Server:
     password: str
     data_dir: Path
     container_id: str = ""
+    cgroup: Path = Path("/nonexistent")
 
     @property
     def url(self) -> str:
@@ -73,7 +74,21 @@ class Server:
         return resp.Conn("127.0.0.1", self.port, timeout=timeout, password=self.password)
 
     def cgroup_dir(self) -> Path:
-        return Path(f"/sys/fs/cgroup/system.slice/docker-{self.container_id}.scope")
+        return self.cgroup
+
+
+def container_cgroup(container: str) -> Path:
+    """The container's cgroup-v2 directory, whichever cgroup driver Docker uses."""
+    pid = run(["docker", "inspect", "--format", "{{.State.Pid}}", container]).stdout.strip()
+    try:
+        for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+            if line.startswith("0::"):
+                path = Path("/sys/fs/cgroup") / line[3:].lstrip("/")
+                if (path / "memory.current").exists():
+                    return path
+    except OSError:
+        pass
+    raise RuntimeError(f"no cgroup-v2 memory controller found for container {container} (pid {pid})")
 
 
 def write_config(path: Path, profile: dict[str, Any], password: str, appendfsync: str) -> None:
@@ -95,8 +110,10 @@ def write_config(path: Path, profile: dict[str, Any], password: str, appendfsync
         # Records aof-fsync-always / fork stalls above 50 ms for LATENCY LATEST.
         "latency-monitor-threshold 50",
     ]
-    path.write_text("\n".join(lines) + "\n")
-    path.chmod(0o644)
+    # Owner-only: the container runs as this user, and the file holds the run's password.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
 
 
 def start_server(run_dir: Path, run_id: str, image: str, profile_name: str,
@@ -104,7 +121,7 @@ def start_server(run_dir: Path, run_id: str, image: str, profile_name: str,
     name = f"sfs1051-{run_id[-12:].lower()}-{profile_name}-{appendfsync}"
     data_dir = run_dir / f"data-{profile_name}-{appendfsync}"
     data_dir.mkdir(parents=True)
-    data_dir.chmod(0o777)  # the valkey user inside the container must write here
+    data_dir.chmod(0o700)  # the container runs as this user (--user below)
     conf = run_dir / f"valkey-{profile_name}-{appendfsync}.conf"
     password = secrets.token_hex(16)
     write_config(conf, profile, password, appendfsync)
@@ -121,9 +138,15 @@ def start_server(run_dir: Path, run_id: str, image: str, profile_name: str,
     if res.returncode != 0:
         raise RuntimeError(f"docker run failed: {res.stderr.strip()}")
     cid = res.stdout.strip()
-    server = Server(name=name, port=published_port(cid), password=password, data_dir=data_dir,
-                    container_id=cid)
-    wait_ready(server, 60)
+    try:
+        server = Server(name=name, port=published_port(cid), password=password, data_dir=data_dir,
+                        container_id=cid, cgroup=container_cgroup(cid))
+        wait_ready(server, 60)
+    except Exception:
+        run(["docker", "rm", "-f", name])
+        conf.unlink(missing_ok=True)
+        shutil.rmtree(data_dir, ignore_errors=True)
+        raise
     return server
 
 
@@ -368,6 +391,11 @@ class Generator:
             self.sampler.generator_pid = proc.pid
             try:
                 out, _ = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                # Never leave a writer running against a server the caller tears down.
+                proc.kill()
+                proc.wait()
+                raise
             finally:
                 self.sampler.generator_pid = None
         lines = [l for l in out.splitlines() if l.startswith("{")]
@@ -393,6 +421,23 @@ def load_s3_env(path: str | None) -> dict[str, str]:
 
 
 def server_snapshot(server: Server) -> dict[str, Any]:
+    try:
+        snap = redis_snapshot(server)
+    except (resp.ConnectionClosed, resp.RespError, OSError) as error:
+        # A dead (e.g. OOM-killed) server still gets its cgroup and container state recorded.
+        snap = {"used_memory": None, "cg_current": None, "aof_current_size": None,
+                "redis_error": str(error)}
+    snap["cg_current"] = read_int(server.cgroup_dir() / "memory.current")
+    snap["cg_peak"] = read_int(server.cgroup_dir() / "memory.peak")
+    snap["cg_events"] = cgroup_events(server)
+    snap["data_dir_bytes"] = dir_bytes(server.data_dir)
+    st = container_state(server)
+    snap["container"] = {"status": st.get("Status"), "oom_killed": st.get("OOMKilled"),
+                         "restarting": st.get("Restarting")}
+    return snap
+
+
+def redis_snapshot(server: Server) -> dict[str, Any]:
     with server.conn(timeout=60) as c:
         i = info(c)
     keep = ("used_memory", "used_memory_rss", "used_memory_peak", "used_memory_dataset",
@@ -410,13 +455,6 @@ def server_snapshot(server: Server) -> dict[str, Any]:
                                        if any(x in k for x in ("fcall", "waitaof", "publish", "xrange"))}
         snap["latency_events"] = [[e.decode() if isinstance(e, bytes) else e for e in ev]
                                   for ev in c.call("LATENCY", "LATEST")]
-    snap["cg_current"] = read_int(server.cgroup_dir() / "memory.current")
-    snap["cg_peak"] = read_int(server.cgroup_dir() / "memory.peak")
-    snap["cg_events"] = cgroup_events(server)
-    snap["data_dir_bytes"] = dir_bytes(server.data_dir)
-    st = container_state(server)
-    snap["container"] = {"status": st.get("Status"), "oom_killed": st.get("OOMKilled"),
-                         "restarting": st.get("Restarting")}
     return snap
 
 
@@ -488,6 +526,10 @@ def cmd_sizing(args: argparse.Namespace) -> int:
                 rewriter.join(timeout=900)
             snap = server_snapshot(server)
             entry = {"round": rnd, "populate": pop, "server": snap, "forced_rewrite": rewrite or None}
+            if snap["container"]["status"] != "running":
+                results["rounds"].append(entry)
+                results["server_died"] = snap["container"]
+                break
             if args.snapshot_every and rnd % args.snapshot_every == args.snapshot_every - 1 \
                     and not pop.get("errors"):
                 sampler.phase = f"snapshot-{rnd}"
@@ -501,9 +543,6 @@ def cmd_sizing(args: argparse.Namespace) -> int:
                   f"used={int(snap['used_memory'] or 0) >> 20}MiB cg={int(snap['cg_current'] or 0) >> 20}MiB "
                   f"aof={int(snap['aof_current_size'] or 0) >> 20}MiB errors={len(pop.get('errors') or [])}",
                   flush=True)
-            if snap["container"]["status"] != "running":
-                results["server_died"] = snap["container"]
-                break
             if pop.get("error"):
                 pop["errors"] = [pop["error"]]
             if pop.get("errors"):
@@ -511,6 +550,9 @@ def cmd_sizing(args: argparse.Namespace) -> int:
                 results["stopped_on_error"] = {"round": rnd, "errors": pop.get("errors"),
                                                "refused_oom": refused}
                 break
+        if results.get("server_died"):
+            results["refused_oom"] = refused
+            return 1
         sampler.phase = "post-fill"
         results["post_fill"] = {"server": server_snapshot(server), "footprint": key_footprint(server)}
         # Reads must still work at the ceiling; a cold join also registers a session (a write).
@@ -576,6 +618,8 @@ def cmd_fsync_compare(args: argparse.Namespace) -> int:
             sampler.join(timeout=5)
             stop_server(server)
             shutil.rmtree(server.data_dir, ignore_errors=True)
+            # Client redb state holds the S3 credentials from --s3-env.
+            shutil.rmtree(run_dir / f"state-{mode}", ignore_errors=True)
     remove_configs(run_dir)
     results["completed_at"] = now_iso()
     (run_dir / "results.json").write_text(json.dumps(results, indent=2))
