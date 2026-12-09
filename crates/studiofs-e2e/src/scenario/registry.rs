@@ -111,8 +111,10 @@ pub const RELEASE_GATE_SELECTOR: &str = "release-gate";
 /// capture and the Janitor benchmark are opt-in tools. The forward-compat matrix
 /// migrates the shared PostgreSQL irreversibly, so `tools/release/e2e_gate.py`
 /// runs it in its own sandbox.
+const PUBLISHED_VOLUME_FIXTURE_CAPTURE: &str = "published-volume-fixture-capture";
+
 const RELEASE_GATE_EXCLUDED: [&str; 5] = [
-    "published-volume-fixture-capture",
+    PUBLISHED_VOLUME_FIXTURE_CAPTURE,
     "janitor-live-benchmark",
     MOUNTED_FORWARD_COMPAT_MATRIX,
     REDIS_MULTI_CLIENT_SMOKE,
@@ -126,7 +128,7 @@ const RELEASE_GATE_EXCLUDED: [&str; 5] = [
 const CLEARTEXT_POSTGRES_SCENARIOS: [&str; 3] = [
     MOUNTED_FORWARD_COMPAT_MATRIX,
     FORWARD_COMPAT_MATRIX_ALIAS,
-    "published-volume-fixture-capture",
+    PUBLISHED_VOLUME_FIXTURE_CAPTURE,
 ];
 
 /// Whether `scenario` must reach the Compose PostgreSQL over cleartext.
@@ -173,7 +175,7 @@ pub(crate) fn resolve_scenario(name: &str) -> Option<Box<dyn Scenario>> {
         }
         "janitor-postgres-restart-recovery" => Some(Box::new(JanitorPostgresRestart)),
         "janitor-live-benchmark" => Some(Box::new(JanitorLiveBenchmark)),
-        "published-volume-fixture-capture" => Some(Box::new(PublishedVolumeFixtureCapture)),
+        PUBLISHED_VOLUME_FIXTURE_CAPTURE => Some(Box::new(PublishedVolumeFixtureCapture)),
         "mounted-recoverable-trash-two-client" => Some(Box::new(RecoverableTrash)),
         "mounted-logical-quota" => Some(Box::new(LogicalQuota)),
         "mounted-cache-scrub" => Some(Box::new(MountedCacheScrub)),

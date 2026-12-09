@@ -1617,10 +1617,16 @@ runs.
 After `compose up --wait`, the preflight check `postgres TLS with the per-run
 CA` connects to the published port. It fails the run unless the run-CA
 connection succeeds with `pg_stat_ssl.ssl = true`, connections that trust only
-the WebPKI roots or another fresh CA fail with a certificate error instead of
-falling back to cleartext, and a `sslmode=disable` connection is refused by
+the WebPKI roots or another fresh CA, and a `sslmode=prefer` connection without
+the run CA, fail with a certificate error instead of falling back to
+cleartext, and a `sslmode=disable` connection is refused by
 `pg_hba.conf` (or, in a run with released binaries, connects without TLS). The
 result is in `preflight.checks` of the run report; it never includes the DSN.
+
+Teardown deletes `server.key` from both TLS directories after `compose down`,
+and the Linux E2E workflow excludes the TLS directories and the clients'
+local metadata databases (`client-root/meta/`) from the uploaded artifact, so
+a run that died before teardown leaks no key or DSN either.
 
 ### SFS-1172 Redis publication after an unresolved unknown outcome
 

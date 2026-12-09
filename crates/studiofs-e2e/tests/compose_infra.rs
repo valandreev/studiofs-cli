@@ -683,6 +683,13 @@ fn valkey_stack_enables_its_compose_profile_and_requires_the_pinned_image() {
         .expect("baseline contract check");
     assert!(baseline.passed, "{baseline:?}");
 
+    // Teardown deletes both private keys, so the uploaded run root holds none.
+    stack.teardown(&RecordingExecutor::default()).unwrap();
+    for dir in [&tls_dir, &postgres_tls_dir] {
+        assert!(!dir.join("server.key").exists(), "{}", dir.display());
+        assert!(dir.join("ca.pem").exists(), "{}", dir.display());
+    }
+
     // A compose file without the pinned Valkey image fails the Valkey contract
     // but still satisfies the PostgreSQL baseline.
     let compose_file = temp.path().join("compose.no-valkey.yml");

@@ -319,10 +319,14 @@ fn run_measured(
 
 /// Concurrent foreground load: young S3 objects plus PostgreSQL reference inserts, paced
 /// at one operation pair per `interval`; returns per-operation latencies in milliseconds.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "spawned benchmark task owns its DSN, run-CA connector and load parameters"
+)]
 async fn foreground_load(
     writer: Operator,
-    // The DSN and the run-CA connector it needs.
-    (postgres_url, tls): (String, studiofs_meta::pg_transport::StudioPgTls),
+    postgres_url: String,
+    tls: studiofs_meta::pg_transport::StudioPgTls,
     prefix: String,
     volume_id: i64,
     first_id: u64,
@@ -490,7 +494,8 @@ fn bench(context: &ScenarioContext, config: ClientControllerConfig) -> anyhow::R
     let foreground = (foreground_ms > 0).then(|| {
         runtime.spawn(foreground_load(
             writer.clone(),
-            (config.meta_dsn.clone(), pg_tls),
+            config.meta_dsn.clone(),
+            pg_tls,
             prefix.clone(),
             volume_id,
             base + objects + 1_000,

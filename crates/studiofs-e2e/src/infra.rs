@@ -1162,7 +1162,9 @@ LEFT JOIN LATERAL (
         Ok(artifact)
     }
 
-    /// Runs compose down and removes volumes/orphans with cleanup timeout.
+    /// Runs compose down and removes volumes/orphans with cleanup timeout, then
+    /// deletes the run's private TLS keys so they never reach uploaded run
+    /// artifacts; the public `ca.pem`/`server.pem` stay for diagnostics.
     pub fn teardown(&self, executor: &dyn CommandExecutor) -> Result<(), InfraError> {
         let mut command = self.compose_command();
         command.timeout = Some(COMPOSE_CLEANUP_TIMEOUT);
@@ -1171,11 +1173,20 @@ LEFT JOIN LATERAL (
             "--volumes".to_string(),
             "--remove-orphans".to_string(),
         ]);
-        run_success(
+        let down = run_success(
             executor,
             "docker compose down --volumes --remove-orphans",
             command,
-        )?;
+        );
+        for dir in [POSTGRES_TLS_DIR, VALKEY_TLS_DIR] {
+            match fs::remove_file(self.sandbox.join(dir).join("server.key")) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+        }
+        down?;
         Ok(())
     }
 
@@ -1624,17 +1635,8 @@ pub fn run_ca_file(sandbox: &Path) -> PathBuf {
 /// a fresh CA, so no key is ever reused or committed; the PostgreSQL and Valkey
 /// listeners share it so one `STUDIOFS_TLS_CA_FILE` trusts both.
 pub fn write_tls_material(dirs: &[PathBuf]) -> Result<(), InfraError> {
-    use rcgen::{
-        BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair,
-        KeyUsagePurpose,
-    };
-    let mut ca_params = CertificateParams::new(Vec::new())?;
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, "studiofs-e2e run CA");
-    let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate()?)?;
+    use rcgen::{CertificateParams, DnType, KeyPair};
+    let ca = fresh_ca()?;
     let server_key = KeyPair::generate()?;
     let mut server_params =
         CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])?;
@@ -1649,6 +1651,23 @@ pub fn write_tls_material(dirs: &[PathBuf]) -> Result<(), InfraError> {
         fs::write(dir.join("server.key"), server_key.serialize_pem())?;
     }
     Ok(())
+}
+
+fn fresh_ca() -> Result<rcgen::CertifiedIssuer<'static, rcgen::KeyPair>, InfraError> {
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair,
+        KeyUsagePurpose,
+    };
+    let mut ca_params = CertificateParams::new(Vec::new())?;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "studiofs-e2e run CA");
+    Ok(CertifiedIssuer::self_signed(
+        ca_params,
+        KeyPair::generate()?,
+    )?)
 }
 
 /// What the PostgreSQL TLS preflight connects to.
@@ -1716,14 +1735,18 @@ impl PostgresTlsProbe {
             Ok(false) => return Err("run-CA connection is not encrypted".to_string()),
             Err(error) => return Err(format!("run-CA TLS connection failed: {error}")),
         }
-        let other_ca_dir = self.tls_dir.join("wrong-ca-probe");
-        write_tls_material(std::slice::from_ref(&other_ca_dir))
+        // Only the public certificate of the second CA is written; its key stays in memory.
+        let other_ca = self.tls_dir.join("wrong-ca.pem");
+        fresh_ca()
+            .and_then(|ca| Ok(fs::write(&other_ca, ca.pem())?))
             .map_err(|error| format!("wrong-CA material failed: {error}"))?;
-        for (label, ca) in [
-            ("WebPKI roots only", None),
-            ("another fresh CA", Some(other_ca_dir.join("ca.pem"))),
+        // `prefer` proves a failed handshake is not retried in cleartext.
+        for (label, sslmode, ca) in [
+            ("WebPKI roots only", "require", None),
+            ("another fresh CA", "require", Some(other_ca.as_path())),
+            ("sslmode=prefer without the run CA", "prefer", None),
         ] {
-            match connect("require", tls(ca.as_deref())?).await? {
+            match connect(sslmode, tls(ca)?).await? {
                 Err(error) if error.contains("certificate") => {}
                 Err(error) => {
                     return Err(format!(
@@ -1753,7 +1776,7 @@ impl PostgresTlsProbe {
             }
         };
         Ok(format!(
-            "run CA verified over TLS; WebPKI-only and wrong-CA clients fail certificate validation; {cleartext_detail}"
+            "run CA verified over TLS; WebPKI-only, wrong-CA and sslmode=prefer clients fail certificate validation; {cleartext_detail}"
         ))
     }
 }

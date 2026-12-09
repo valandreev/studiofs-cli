@@ -185,6 +185,21 @@ fn full_e2e_selects_every_registered_scenario() {
 }
 
 #[test]
+fn linux_workflow_keeps_tls_keys_and_client_metadata_out_of_uploaded_artifacts() {
+    let workflow = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/linux-e2e.yml"),
+    )
+    .unwrap();
+    for exclusion in [
+        "!target/e2e-runs/**/postgres-tls/**",
+        "!target/e2e-runs/**/valkey-tls/**",
+        "!target/e2e-runs/**/client-root/meta/**",
+    ] {
+        assert!(workflow.contains(exclusion), "{exclusion}");
+    }
+}
+
+#[test]
 fn linux_workflow_runs_the_backend_matrix_with_one_command() {
     let workflow = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/linux-e2e.yml"),
