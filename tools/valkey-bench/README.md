@@ -4,7 +4,7 @@ Measures how much StudioFS metadata a memory-capped Valkey 9.2.1 holds, what
 AOF rewrites, restarts and cold client joins cost, and how `appendfsync always`
 compares with `everysec`. Results: `docs/perf/sfs-1051-valkey-vps-sizing.md`.
 
-Requirements: Docker with cgroup v2, Python 3.11+ (stdlib only), and the
+Requirements: rootful Docker with cgroup v2 (rootless or userns-remapped Docker is refused), Python 3.11+ (stdlib only), and the
 release generator:
 
     cargo build --release -p studiofs-meta --features redis --example valkey_metadata_bench

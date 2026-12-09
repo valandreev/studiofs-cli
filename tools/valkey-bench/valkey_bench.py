@@ -116,8 +116,17 @@ def write_config(path: Path, profile: dict[str, Any], password: str, appendfsync
         fh.write("\n".join(lines) + "\n")
 
 
+def require_rootful_docker() -> None:
+    """Owner-only bind mounts and host cgroup reads need container UIDs to be host UIDs."""
+    opts = run(["docker", "info", "--format", "{{json .SecurityOptions}}"]).stdout
+    if "rootless" in opts or "userns" in opts:
+        raise RuntimeError("rootless or user-namespace-remapped Docker is not supported; "
+                           "use rootful Docker so --user maps to the host UID")
+
+
 def start_server(run_dir: Path, run_id: str, image: str, profile_name: str,
                  profile: dict[str, Any], appendfsync: str) -> Server:
+    require_rootful_docker()
     name = f"sfs1051-{run_id[-12:].lower()}-{profile_name}-{appendfsync}"
     data_dir = run_dir / f"data-{profile_name}-{appendfsync}"
     data_dir.mkdir(parents=True)
@@ -142,7 +151,7 @@ def start_server(run_dir: Path, run_id: str, image: str, profile_name: str,
         server = Server(name=name, port=published_port(cid), password=password, data_dir=data_dir,
                         container_id=cid, cgroup=container_cgroup(cid))
         wait_ready(server, 60)
-    except Exception:
+    except BaseException:  # includes Ctrl+C during startup
         run(["docker", "rm", "-f", name])
         conf.unlink(missing_ok=True)
         shutil.rmtree(data_dir, ignore_errors=True)
@@ -552,6 +561,7 @@ def cmd_sizing(args: argparse.Namespace) -> int:
                 break
         if results.get("server_died"):
             results["refused_oom"] = refused
+            print(f"server died; report: {run_dir / 'results.json'}")
             return 1
         sampler.phase = "post-fill"
         results["post_fill"] = {"server": server_snapshot(server), "footprint": key_footprint(server)}

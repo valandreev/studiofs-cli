@@ -718,6 +718,9 @@ fn ensure_retained_store(engine: &dyn MetaEngine) -> BenchResult<u64> {
 fn populate(flags: &Flags) -> BenchResult<serde_json::Value> {
     let dir = flags.state_dir()?;
     let clients: usize = flags.num("clients", 3)?;
+    if clients == 0 {
+        return Err("--clients must be at least 1".to_owned());
+    }
     let tag = flags.str("tag").unwrap_or("p").to_owned();
     let mix = WorkloadMix {
         files: flags.num("files", 1000)?,
@@ -729,7 +732,16 @@ fn populate(flags: &Flags) -> BenchResult<serde_json::Value> {
         delete_pct: flags.num("delete-pct", 6)?,
     };
     // Every iteration must keep a create probability, or `files` is never reached.
-    if mix.setattr_pct + mix.rename_pct + mix.trash_pct + mix.delete_pct >= 100 {
+    let non_create: u64 = [
+        mix.setattr_pct,
+        mix.rename_pct,
+        mix.trash_pct,
+        mix.delete_pct,
+    ]
+    .iter()
+    .map(|&pct| u64::from(pct))
+    .sum();
+    if non_create >= 100 {
         return Err("setattr/rename/trash/delete percentages must sum to less than 100".to_owned());
     }
     let state = VolumeState::load(&dir)?;
