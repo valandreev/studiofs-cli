@@ -1178,16 +1178,28 @@ LEFT JOIN LATERAL (
             "docker compose down --volumes --remove-orphans",
             command,
         );
-        for dir in [POSTGRES_TLS_DIR, VALKEY_TLS_DIR] {
-            match fs::remove_file(self.sandbox.join(dir).join("server.key")) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(error.into());
+        // Try every key even when `down` or another removal failed, and report all failures.
+        let key_errors = [POSTGRES_TLS_DIR, VALKEY_TLS_DIR]
+            .iter()
+            .filter_map(|dir| {
+                let key = self.sandbox.join(dir).join("server.key");
+                match fs::remove_file(&key) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        Some(format!("{}: {error}", key.display()))
+                    }
+                    _ => None,
                 }
-                _ => {}
-            }
+            })
+            .collect::<Vec<_>>();
+        if key_errors.is_empty() {
+            return down.map(drop);
         }
-        down?;
-        Ok(())
+        let key_errors = format!("TLS key cleanup failed: {}", key_errors.join("; "));
+        Err(std::io::Error::other(match down {
+            Ok(_) => key_errors,
+            Err(error) => format!("{error}; {key_errors}"),
+        })
+        .into())
     }
 
     fn collect_optional_command(

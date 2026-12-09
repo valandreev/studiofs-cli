@@ -689,6 +689,20 @@ fn valkey_stack_enables_its_compose_profile_and_requires_the_pinned_image() {
         assert!(!dir.join("server.key").exists(), "{}", dir.display());
         assert!(dir.join("ca.pem").exists(), "{}", dir.display());
     }
+    // A key that cannot be removed does not stop the other removal; both are reported.
+    for dir in [&tls_dir, &postgres_tls_dir] {
+        std::fs::create_dir(dir.join("server.key")).unwrap();
+    }
+    let error = stack
+        .teardown(&RecordingExecutor::default())
+        .unwrap_err()
+        .to_string();
+    for dir in [&tls_dir, &postgres_tls_dir] {
+        assert!(
+            error.contains(&dir.join("server.key").display().to_string()),
+            "{error}"
+        );
+    }
 
     // A compose file without the pinned Valkey image fails the Valkey contract
     // but still satisfies the PostgreSQL baseline.

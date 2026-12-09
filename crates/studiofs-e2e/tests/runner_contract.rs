@@ -190,13 +190,29 @@ fn linux_workflow_keeps_tls_keys_and_client_metadata_out_of_uploaded_artifacts()
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/linux-e2e.yml"),
     )
     .unwrap();
-    for exclusion in [
-        "!target/e2e-runs/**/postgres-tls/**",
-        "!target/e2e-runs/**/valkey-tls/**",
-        "!target/e2e-runs/**/client-root/meta/**",
-    ] {
-        assert!(workflow.contains(exclusion), "{exclusion}");
-    }
+    // Only the `path` block of the upload step counts, not the whole workflow.
+    let upload = workflow
+        .split_once("uses: actions/upload-artifact@")
+        .expect("upload-artifact step")
+        .1;
+    let paths = upload
+        .split_once("path: |")
+        .expect("multi-line upload path")
+        .1
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .take_while(|line| line.starts_with("target/") || line.starts_with('!'))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [
+            "target/e2e-runs/",
+            "!target/e2e-runs/**/postgres-tls/**",
+            "!target/e2e-runs/**/valkey-tls/**",
+            "!target/e2e-runs/**/client-root/meta/**",
+        ]
+    );
 }
 
 #[test]
