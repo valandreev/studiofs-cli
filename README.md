@@ -250,15 +250,16 @@ between PostgreSQL and Redis/Valkey in either direction; the S3 payloads stay
 where they are:
 
 1. Unmount the volume on every client, so no session is live and every local
-   change is published.
+   change is published, then stop its Janitor and scheduled jobs. Only the
+   operator running the export keeps access to the old metadata server.
 2. Run `studiofs dump <volume> --path-to-dump <file>`.
-3. Run `studiofs load --path-to-dump <file> --meta <new server>`. The URL
+3. Close the old volume to everyone, the operator included (stop or firewall
+   the old metadata server, revoke its credentials), and keep it closed. Any
+   change after the dump would be missing from the new volume, and both
+   backends reference the same S3 objects, so any write, Janitor run or admin
+   command on the old volume can corrupt or delete the new one's data.
+4. Run `studiofs load --path-to-dump <file> --meta <new server>`. The URL
    scheme (`postgres://`, `redis://`, `rediss://`) selects the backend.
-4. Before anyone opens the new volume, close the old volume to every client and
-   admin task (stop or firewall the old metadata server, revoke its
-   credentials, disable its Janitor and scheduled jobs), and keep it closed.
-   Both backends reference the same S3 objects, so any write, Janitor run or
-   admin command on the old volume can corrupt or delete the new one's data.
 5. On each client, run `studiofs destroy <volume> --local` to drop the local
    copy bound to the old server, then `studiofs discover <volume> --meta <new server>`.
 

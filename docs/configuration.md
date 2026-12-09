@@ -727,15 +727,17 @@ What it does:
 
 To move a volume between metadata servers or backends:
 
-1. Unmount the volume on every client.
+1. Unmount the volume on every client and stop its Janitor and scheduled jobs.
+   Only the operator running the export keeps access to the old metadata
+   server.
 2. `studiofs dump <name> --path-to-dump <file>`.
-3. `studiofs load --path-to-dump <file> --meta <new server>`.
-4. Before anyone opens the new volume, close the old volume to every client and
-   admin task (stop or firewall the old metadata server, revoke its
-   credentials, disable its Janitor and scheduled jobs), and keep it closed.
-   Stopping only the old Janitor is not enough: both backends reference the
-   same S3 objects, so any write or admin command on the old volume can corrupt
-   or delete the new one's data.
+3. Close the old volume to everyone, the operator included (stop or firewall
+   the old metadata server, revoke its credentials), and keep it closed.
+   Stopping only the old Janitor is not enough: a change after the dump would
+   be missing from the new volume, and both backends reference the same S3
+   objects, so any write or admin command on the old volume can corrupt or
+   delete the new one's data.
+4. `studiofs load --path-to-dump <file> --meta <new server>`.
 5. On each client: `studiofs destroy <name> --local`, then
    `studiofs discover <name> --meta <new server>`.
 
