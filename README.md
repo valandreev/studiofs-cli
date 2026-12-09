@@ -252,12 +252,19 @@ where they are:
 1. Unmount the volume on every client, so no session is live and every local
    change is published.
 2. Run `studiofs dump <volume> --path-to-dump <file>`.
-3. Stop the old metadata server and keep it stopped. Two metadata servers for
-   the same volume would both garbage-collect the same S3 payloads.
-4. Run `studiofs load --path-to-dump <file> --meta <new server>`. The URL
+3. Run `studiofs load --path-to-dump <file> --meta <new server>`. The URL
    scheme (`postgres://`, `redis://`, `rediss://`) selects the backend.
+4. Before anyone opens the new volume, close the old volume to every client and
+   admin task (stop or firewall the old metadata server, revoke its
+   credentials, disable its Janitor and scheduled jobs), and keep it closed.
+   Both backends reference the same S3 objects, so any write, Janitor run or
+   admin command on the old volume can corrupt or delete the new one's data.
 5. On each client, run `studiofs destroy <volume> --local` to drop the local
    copy bound to the old server, then `studiofs discover <volume> --meta <new server>`.
+
+Never retire the old volume with a full `studiofs destroy`: it deletes the
+shared `<volume>/objects/` payloads the new volume uses. `destroy --local` is
+only for re-binding clients.
 
 The dump does not carry Snapshot v2 state, object reachability accounting, or
 the payload upload/deletion ledger. `dump` refuses a volume with Snapshot v2

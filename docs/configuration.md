@@ -729,11 +729,19 @@ To move a volume between metadata servers or backends:
 
 1. Unmount the volume on every client.
 2. `studiofs dump <name> --path-to-dump <file>`.
-3. Stop the old metadata server, or keep its Janitor stopped. Two metadata
-   servers for one volume would both garbage-collect the same S3 payloads.
-4. `studiofs load --path-to-dump <file> --meta <new server>`.
+3. `studiofs load --path-to-dump <file> --meta <new server>`.
+4. Before anyone opens the new volume, close the old volume to every client and
+   admin task (stop or firewall the old metadata server, revoke its
+   credentials, disable its Janitor and scheduled jobs), and keep it closed.
+   Stopping only the old Janitor is not enough: both backends reference the
+   same S3 objects, so any write or admin command on the old volume can corrupt
+   or delete the new one's data.
 5. On each client: `studiofs destroy <name> --local`, then
    `studiofs discover <name> --meta <new server>`.
+
+Never retire the old volume with a full `studiofs destroy`: it deletes the
+shared `<name>/objects/` payloads the new volume uses. `destroy --local` is
+only for re-binding clients.
 
 ### Snapshot v2 metadata source
 
