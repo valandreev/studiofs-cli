@@ -444,7 +444,7 @@ async fn fetch_planned_rows(
         let Some(last) = rows.last() else {
             break;
         };
-        start = format!("({}-{})", last.batch_version, last.seq_id);
+        start = format!("({}-{}", last.batch_version, last.seq_id);
     }
     Ok((rows, entry_bytes, chunks))
 }
@@ -956,12 +956,15 @@ mod tests {
     /// Returns scripted replies in order; each command consumes one reply.
     struct ScriptedTransport {
         replies: Mutex<VecDeque<redis::Value>>,
+        /// Packed RESP of every command received, in order.
+        commands: Mutex<Vec<Vec<u8>>>,
     }
 
     impl ScriptedTransport {
         fn new(replies: Vec<redis::Value>) -> Self {
             Self {
                 replies: Mutex::new(replies.into()),
+                commands: Mutex::new(Vec::new()),
             }
         }
 
@@ -977,9 +980,13 @@ mod tests {
 
         fn query_value<'a>(
             &'a self,
-            _cmd: &'a redis::Cmd,
+            cmd: &'a redis::Cmd,
             _ctx: &'a RemoteCallContext,
         ) -> RedisTransportFuture<'a, redis::Value> {
+            self.commands
+                .lock()
+                .expect("commands lock")
+                .push(cmd.get_packed_command());
             let reply = self
                 .replies
                 .lock()
@@ -1622,6 +1629,41 @@ mod tests {
             }
         ));
         assert_eq!(diagnostics.snapshot().rebootstrap_required, 1);
+    }
+
+    /// A batch larger than one `XRANGE` chunk continues from an exclusive
+    /// start `(<bv>-<seq>`; a trailing `)` is not a valid stream ID.
+    #[tokio::test]
+    async fn chunked_xrange_continues_from_valid_exclusive_id() {
+        let events = MAX_XRANGE_COUNT + 1;
+        let payload: &[u8] = b"e";
+        let payloads = vec![payload; events];
+        let first_chunk = (1..=MAX_XRANGE_COUNT)
+            .map(|seq| stream_entry(1, seq as i64, payload))
+            .collect();
+        let transport = ScriptedTransport::new(vec![
+            meta_reply(1, 0),
+            redis::Value::Array(vec![bulk(&index_text(1, &payloads))]),
+            redis::Value::Array(first_chunk),
+            redis::Value::Array(vec![stream_entry(1, events as i64, payload)]),
+        ]);
+        let page = read_event_page(
+            &transport,
+            &keys(),
+            &page_request(0, 1, 64),
+            &RedisDiagnosticsRecorder::default(),
+            &ctx(),
+        )
+        .await
+        .expect("a two-chunk batch replays");
+        assert_eq!(page.rows.len(), events);
+        let commands = transport.commands.lock().expect("commands lock");
+        let continuation = String::from_utf8_lossy(commands.last().expect("second XRANGE"));
+        let start = format!("({}-{}\r\n", 1, MAX_XRANGE_COUNT);
+        assert!(
+            continuation.contains(&start),
+            "second XRANGE must start at {start:?}: {continuation:?}"
+        );
     }
 
     #[tokio::test]
