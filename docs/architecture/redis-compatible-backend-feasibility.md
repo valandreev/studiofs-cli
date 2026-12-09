@@ -240,7 +240,7 @@ The following design rules come from the evidence. SFS-1041 must adopt them.
 
 ## 5. Supported configurations and what can be promised
 
-### 5.1 Self-hosted Redis OSS ≥ 8.0.3 and Valkey ≥ 8.1.3: supported
+### 5.1 Self-hosted Valkey 9.2.1: certified; Redis OSS ≥ 8.0.3 and Valkey ≥ 8.1.3: compatible
 
 SFS-1052 certifies Valkey 9.2.1 (`valkey/valkey:9.2.1`, pinned by digest).
 Every Redis test gate runs on that image (section 8). Redis OSS ≥ 8.0.3 and
