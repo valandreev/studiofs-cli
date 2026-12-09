@@ -195,14 +195,18 @@ fn linux_workflow_keeps_tls_keys_and_client_metadata_out_of_uploaded_artifacts()
         .split_once("uses: actions/upload-artifact@")
         .expect("upload-artifact step")
         .1;
-    let paths = upload
-        .split_once("path: |")
-        .expect("multi-line upload path")
-        .1
-        .lines()
-        .skip(1)
+    // The block scalar is every following line indented deeper than `path:`.
+    let mut lines = upload.lines().skip_while(|line| line.trim() != "path: |");
+    let key_indent = lines
+        .next()
+        .map(|line| line.len() - line.trim_start().len())
+        .expect("multi-line upload path");
+    let paths = lines
+        .take_while(|line| {
+            line.trim().is_empty() || line.len() - line.trim_start().len() > key_indent
+        })
         .map(str::trim)
-        .take_while(|line| line.starts_with("target/") || line.starts_with('!'))
+        .filter(|line| !line.is_empty())
         .collect::<Vec<_>>();
     assert_eq!(
         paths,
