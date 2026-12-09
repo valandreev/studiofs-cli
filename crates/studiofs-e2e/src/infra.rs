@@ -1708,9 +1708,11 @@ impl PostgresTlsProbe {
         };
         let connect = |sslmode: &'static str, tls: StudioPgTls| {
             let dsn = dsn(sslmode);
-            async move {
-                match tokio::time::timeout(TIMEOUT, tokio_postgres::connect(&dsn, tls)).await {
-                    Ok(Ok((client, connection))) => {
+            // One deadline covers connect, query and connection shutdown, so a
+            // server that accepts TLS and then stalls still fails the check.
+            let exchange = async move {
+                match tokio_postgres::connect(&dsn, tls).await {
+                    Ok((client, connection)) => {
                         let task = tokio::spawn(connection);
                         let ssl = client
                             .query_one(
@@ -1723,9 +1725,13 @@ impl PostgresTlsProbe {
                         let _ = task.await;
                         ssl.map(Ok).map_err(|error| error_chain(&error))
                     }
-                    Ok(Err(error)) => Ok(Err(error_chain(&error))),
-                    Err(_) => Err(format!("sslmode={sslmode} connection timed out")),
+                    Err(error) => Ok(Err(error_chain(&error))),
                 }
+            };
+            async move {
+                tokio::time::timeout(TIMEOUT, exchange)
+                    .await
+                    .unwrap_or_else(|_| Err(format!("sslmode={sslmode} probe timed out")))
             }
         };
 
