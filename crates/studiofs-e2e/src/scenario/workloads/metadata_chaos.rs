@@ -888,7 +888,7 @@ fn wait_for_metadata_wait(
     }
 }
 
-fn read_manifest(context: &ScenarioContext) -> Result<RunManifest, ScenarioError> {
+pub(super) fn read_manifest(context: &ScenarioContext) -> Result<RunManifest, ScenarioError> {
     let path = context.sandbox.join("run.json");
     if !path.exists() {
         return Err(ScenarioError::MissingRunManifest { path });
@@ -896,7 +896,7 @@ fn read_manifest(context: &ScenarioContext) -> Result<RunManifest, ScenarioError
     Ok(serde_json::from_slice(&fs::read(&path)?)?)
 }
 
-fn manifest_port(manifest: &RunManifest, service: &str) -> Result<u16, ScenarioError> {
+pub(super) fn manifest_port(manifest: &RunManifest, service: &str) -> Result<u16, ScenarioError> {
     manifest
         .allocated_ports
         .iter()

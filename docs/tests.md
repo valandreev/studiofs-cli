@@ -1534,6 +1534,50 @@ and Linux FUSE runs of the matrix (the workflow target exists but has not run
 in CI from this change), and mixed-release `(0.2.5, 0.2.7)` /
 `(0.2.6, 0.2.7)` runs on Valkey volumes.
 
+### SFS-1167 Redis transport failure handling (Compose Valkey)
+
+`redis-transport-failure-handling` checks how the Redis transport reacts to
+backend failures. A managed database cannot do this: it has no AOF, restricts
+`CLIENT`/`CONFIG`, and cannot be crashed. The scenario mounts nothing and needs
+no `studiofs` binary. It runs only with `--meta-backend valkey --infra compose`
+and drives `studiofs_meta::redis_transport` against the run's own Valkey:
+
+```bash
+cargo build -p studiofs-e2e
+target/debug/studiofs-e2e run redis-transport-failure-handling \
+  --meta-backend valkey --infra compose
+```
+
+- `durable-write`: `execute_durable_write` returns `numlocal >= 1` over plain
+  TCP and over the TLS listener.
+- `aof-off`: with `appendonly no`, the durable write is refused (`Unsupported`
+  or `NotDurable`), the re-proof and a fresh connect return `Unsupported`, and
+  admission is read-only. After `appendonly yes`, read-write comes back.
+- `reconnect`: after `CLIENT KILL ID` of the only pooled connection, the next
+  command fails with `Unavailable` or succeeds, and the command after that runs
+  on a new connection.
+- `eviction-policy`: under `allkeys-lru` the re-proof returns `Unsupported`
+  naming `noeviction`, and durable writes fail. After `noeviction`, the next
+  re-proof restores read-write.
+- `subscriber-disconnect`: after one message arrives, the subscribed connection
+  is killed by ID, and `next_message` returns `Unavailable`.
+- `restore-server-config`: sets `appendonly yes` and `noeviction` again and
+  waits for a durable write, so later scenarios in the run get a safe server.
+
+Server config is changed through a raw admin connection. Each wait is bounded
+(30 s, 100 ms polls). `redis-transport-summary.json` holds the check names and
+redacted transport errors only, never a URL or password.
+
+For the TLS listener, the runner writes a new CA and a `localhost`/`127.0.0.1`
+server certificate to `<sandbox>/valkey-tls/` (`rcgen`) before `compose up`.
+Compose mounts that directory read-only through `STUDIOFS_E2E_VALKEY_TLS_DIR`.
+Valkey listens with TLS on container port 6380 (host
+`STUDIOFS_E2E_VALKEY_TLS_PORT`, default 26380). The client validates the
+certificate with `tls_ca_file`. No key is committed or reused between runs.
+
+Results on Windows 11, Docker 29.10 (2026-12-09): 3 of 3 runs passed
+(`sfs1167-transport-1` to `-3`).
+
 ### SFS-1172 Redis publication after an unresolved unknown outcome
 
 A Redis publication whose reply is lost, and whose in-call reconciliation also

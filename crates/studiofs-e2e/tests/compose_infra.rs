@@ -585,7 +585,7 @@ fn compose_stack_rejects_port_ranges_smaller_than_required_service_ports() {
             available, needed, ..
         } => {
             assert_eq!(available, 5);
-            assert_eq!(needed, 6);
+            assert_eq!(needed, 7);
         }
         other => panic!("expected small valkey port range error, got {other:?}"),
     }
@@ -637,6 +637,21 @@ fn valkey_stack_enables_its_compose_profile_and_requires_the_pinned_image() {
             .env
             .contains(&("STUDIOFS_E2E_VALKEY_PORT".to_string(), "32405".to_string()))
     );
+    assert!(command.env.contains(&(
+        "STUDIOFS_E2E_VALKEY_TLS_PORT".to_string(),
+        "32406".to_string()
+    )));
+    // The TLS listener mounts a fresh per-run CA and server certificate.
+    let tls_dir = temp.path().join("compose-valkey").join("valkey-tls");
+    assert!(command.env.contains(&(
+        "STUDIOFS_E2E_VALKEY_TLS_DIR".to_string(),
+        tls_dir.display().to_string()
+    )));
+    stack.prepare_artifacts().unwrap();
+    for file in ["ca.pem", "server.pem", "server.key"] {
+        let pem = std::fs::read_to_string(tls_dir.join(file)).unwrap();
+        assert!(pem.starts_with("-----BEGIN "), "{file}");
+    }
     let checks = stack.preflight(&RecordingExecutor::default());
     let baseline = checks
         .iter()

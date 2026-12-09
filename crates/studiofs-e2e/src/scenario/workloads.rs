@@ -252,6 +252,7 @@ mod recoverable_trash_durability;
 mod recoverable_trash_gvfs;
 mod recoverable_trash_janitor;
 pub(super) mod redis_smoke;
+pub(super) mod redis_transport;
 pub(super) mod scratch_auto_promote;
 pub(super) mod scratch_demote;
 pub(super) mod scratch_e2e;

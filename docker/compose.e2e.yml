@@ -52,6 +52,9 @@ services:
   # `--meta-backend valkey` runs through COMPOSE_PROFILES=valkey. The settings
   # are the ones StudioFS admission requires: AOF with `appendfsync always`,
   # `noeviction`, and an ACL user while the `default` user is disabled.
+  # Port 6380 is a TLS listener (SFS-1167). Before `up`, the runner writes a
+  # per-run CA and server certificate to the directory named by
+  # STUDIOFS_E2E_VALKEY_TLS_DIR; a manual `up` must provide that directory.
   valkey:
     image: valkey/valkey:9.2.1@sha256:1b0f8bddc9e92cfb06880738844dcfab84133c7b6a4825f5379cfcd7b8d53c70
     profiles: ["valkey"]
@@ -79,11 +82,22 @@ services:
       - "~*"
       - "&*"
       - "+@all"
+      - --tls-port
+      - "6380"
+      - --tls-cert-file
+      - /tls/server.pem
+      - --tls-key-file
+      - /tls/server.key
+      - --tls-ca-cert-file
+      - /tls/ca.pem
+      - --tls-auth-clients
+      - "no"
     environment:
       STUDIOFS_VALKEY_USER: studiofs
       STUDIOFS_VALKEY_PASSWORD: studiofs
     ports:
       - "127.0.0.1:${STUDIOFS_E2E_VALKEY_PORT:-26379}:6379"
+      - "127.0.0.1:${STUDIOFS_E2E_VALKEY_TLS_PORT:-26380}:6380"
     healthcheck:
       test: ["CMD-SHELL", "valkey-cli --user studiofs --pass studiofs --no-auth-warning ping | grep -qx PONG"]
       interval: 2s
@@ -95,6 +109,10 @@ services:
       studiofs.e2e.service: "valkey"
     volumes:
       - valkey-data:/data
+      - type: bind
+        source: ${STUDIOFS_E2E_VALKEY_TLS_DIR:-./valkey-tls}
+        target: /tls
+        read_only: true
 
   toxiproxy:
     image: ghcr.io/shopify/toxiproxy:2.12.0

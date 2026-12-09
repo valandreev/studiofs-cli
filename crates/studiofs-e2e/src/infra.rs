@@ -24,6 +24,7 @@ const DEFAULT_RUSTFS_PORT: u16 = 29_000;
 const DEFAULT_RUSTFS_CONSOLE_PORT: u16 = 29_001;
 const DEFAULT_TOXIPROXY_API_PORT: u16 = 28_474;
 const DEFAULT_VALKEY_PORT: u16 = 26_379;
+const DEFAULT_VALKEY_TLS_PORT: u16 = 26_380;
 const DEFAULT_TOXIPROXY_META_PORT: u16 = 28_475;
 /// Container port Toxiproxy listens on for the proxied metadata server.
 pub const TOXIPROXY_META_LISTEN_PORT: u16 = 26_380;
@@ -59,6 +60,12 @@ pub const VALKEY_IMAGE: &str =
 const VALKEY_COMPOSE_PROFILE: &str = "valkey";
 /// ACL user and password of the disposable Compose Valkey fixture.
 pub const VALKEY_FIXTURE_USER: &str = "studiofs";
+/// Host binding of the Compose Valkey TLS listener.
+pub const VALKEY_TLS_SERVICE_NAME: &str = "valkey-tls";
+/// Sandbox subdirectory with the run's Valkey TLS CA (`ca.pem`) and server
+/// certificate, mounted read-only into the Valkey container.
+pub const VALKEY_TLS_DIR: &str = "valkey-tls";
+const VALKEY_TLS_DIR_ENV: &str = "STUDIOFS_E2E_VALKEY_TLS_DIR";
 
 const SERVICE_PORTS: &[ServicePortSpec] = &[
     ServicePortSpec {
@@ -96,6 +103,12 @@ const SERVICE_PORTS: &[ServicePortSpec] = &[
         default_host_port: DEFAULT_VALKEY_PORT,
         container_port: 6379,
         env_var: "STUDIOFS_E2E_VALKEY_PORT",
+    },
+    ServicePortSpec {
+        service: VALKEY_TLS_SERVICE_NAME,
+        default_host_port: DEFAULT_VALKEY_TLS_PORT,
+        container_port: 6380,
+        env_var: "STUDIOFS_E2E_VALKEY_TLS_PORT",
     },
 ];
 
@@ -656,6 +669,9 @@ pub enum InfraError {
     /// YAML encoding/decoding failure.
     #[error("infra YAML failed: {0}")]
     Yaml(#[from] serde_saphyr::Error),
+    /// Generating the Valkey TLS certificates failed.
+    #[error("Valkey TLS certificate generation failed: {0}")]
+    Certificate(#[from] rcgen::Error),
 }
 
 #[derive(Debug, Clone)]
@@ -719,6 +735,9 @@ impl DockerComposeStack {
             self.sandbox.join("ports.json"),
             serde_json::to_vec_pretty(&serde_json::json!({ "ports": self.ports }))?,
         )?;
+        if self.meta_backend == MetaBackend::Valkey {
+            write_valkey_tls_material(&self.sandbox.join(VALKEY_TLS_DIR))?;
+        }
         Ok(())
     }
 
@@ -1121,7 +1140,7 @@ LEFT JOIN LATERAL (
     }
 
     fn compose_environment(&self) -> Vec<(String, String)> {
-        compose_environment(&self.run_id, &self.ports, self.meta_backend)
+        compose_environment(&self.run_id, &self.ports, self.meta_backend, &self.sandbox)
     }
 
     fn command_check(
@@ -1493,11 +1512,14 @@ fn port_check(port: &ServicePort, executor: &dyn CommandExecutor) -> InfraCheck 
 }
 
 /// Environment for every `docker compose` command of one run: the run id, the
-/// allocated host ports, and the profile of the selected metadata backend.
+/// allocated host ports, and the profile of the selected metadata backend. A
+/// Valkey run also names its TLS material directory below `sandbox`, so a later
+/// `up` of one service keeps the same bind mount.
 pub fn compose_environment(
     run_id: &str,
     ports: &[ServicePort],
     meta_backend: MetaBackend,
+    sandbox: &Path,
 ) -> Vec<(String, String)> {
     let mut env = vec![("STUDIOFS_E2E_RUN_ID".to_string(), run_id.to_string())];
     env.extend(
@@ -1506,7 +1528,42 @@ pub fn compose_environment(
             .map(|port| (port.env_var.clone(), port.host_port.to_string())),
     );
     env.extend(meta_backend.compose_environment());
+    if meta_backend == MetaBackend::Valkey {
+        // Compose resolves relative bind sources against the compose file, not the cwd.
+        let dir = std::path::absolute(sandbox.join(VALKEY_TLS_DIR))
+            .unwrap_or_else(|_| sandbox.join(VALKEY_TLS_DIR));
+        env.push((VALKEY_TLS_DIR_ENV.to_string(), dir.display().to_string()));
+    }
     env
+}
+
+/// Writes a throwaway CA (`ca.pem`) and a `localhost`/`127.0.0.1` server
+/// certificate (`server.pem`, `server.key`) for the Compose Valkey TLS
+/// listener. Every run gets a fresh CA, so no key is ever reused or committed.
+pub fn write_valkey_tls_material(dir: &Path) -> Result<(), InfraError> {
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair,
+        KeyUsagePurpose,
+    };
+    let mut ca_params = CertificateParams::new(Vec::new())?;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "studiofs-e2e Valkey CA");
+    let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate()?)?;
+    let server_key = KeyPair::generate()?;
+    let mut server_params =
+        CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])?;
+    server_params
+        .distinguished_name
+        .push(DnType::CommonName, "localhost");
+    let server = server_params.signed_by(&server_key, &ca)?;
+    fs::create_dir_all(dir)?;
+    fs::write(dir.join("ca.pem"), ca.pem())?;
+    fs::write(dir.join("server.pem"), server.pem())?;
+    fs::write(dir.join("server.key"), server_key.serialize_pem())?;
+    Ok(())
 }
 
 fn command_failure_detail(status: i32, stderr: &str) -> String {
@@ -1522,7 +1579,10 @@ fn service_port_specs(meta_backend: MetaBackend) -> Vec<ServicePortSpec> {
     SERVICE_PORTS
         .iter()
         .copied()
-        .filter(|spec| meta_backend == MetaBackend::Valkey || spec.service != VALKEY_SERVICE_NAME)
+        .filter(|spec| {
+            meta_backend == MetaBackend::Valkey
+                || !matches!(spec.service, VALKEY_SERVICE_NAME | VALKEY_TLS_SERVICE_NAME)
+        })
         .collect()
 }
 
