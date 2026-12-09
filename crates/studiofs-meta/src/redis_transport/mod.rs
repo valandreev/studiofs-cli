@@ -1,7 +1,8 @@
 //! Redis-compatible shared metadata transport (SFS-1042).
 //!
 //! Connects to standalone Redis OSS (>= 8.0.3) and Valkey (>= 8.1.3) servers
-//! over `redis://` or `rediss://`, proves the fail-closed admission rules from
+//! over `redis://` or `rediss://` (certified on Valkey 9.2.1; the others are
+//! admitted as compatible), proves the fail-closed admission rules from
 //! `docs/architecture/redis-compatible-backend-feasibility.md` section 5.1, and
 //! exposes a bounded command pool, dedicated Pub/Sub subscribers, and the
 //! same-connection `WAITAOF` durable-write primitive.
