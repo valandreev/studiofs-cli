@@ -189,7 +189,13 @@ fn probe(
         .args(["45s"])
         .arg(binary)
         .args(["trash-days", &a.volume_name, "7"])
-        .env("STUDIOFS_CLIENT_ROOT", &a.client_root);
+        .env("STUDIOFS_CLIENT_ROOT", &a.client_root)
+        .envs(
+            context
+                .client_controller_config
+                .as_ref()
+                .and_then(crate::client::ClientControllerConfig::tls_env),
+        );
     checked_command(retention, "enable shared trash retention")?;
     controller.mount_all()?;
     eprintln!("trash acceptance: two independent clients mounted");

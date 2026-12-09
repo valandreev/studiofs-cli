@@ -1568,8 +1568,9 @@ Server config is changed through a raw admin connection. Each wait is bounded
 (30 s, 100 ms polls). `redis-transport-summary.json` holds the check names and
 redacted transport errors only, never a URL or password.
 
-For the TLS listener, the runner writes a new CA and a `localhost`/`127.0.0.1`
-server certificate to `<sandbox>/valkey-tls/` (`rcgen`) before `compose up`.
+For the TLS listener, the runner writes the run's CA and `localhost`/`127.0.0.1`
+server certificate (see SFS-1174 below) to `<sandbox>/valkey-tls/` (`rcgen`)
+before `compose up`.
 Compose mounts that directory read-only through `STUDIOFS_E2E_VALKEY_TLS_DIR`.
 Valkey listens with TLS on container port 6380 (host
 `STUDIOFS_E2E_VALKEY_TLS_PORT`, default 26380). The client validates the
@@ -1577,6 +1578,55 @@ certificate with `tls_ca_file`. No key is committed or reused between runs.
 
 Results on Windows 11, Docker 29.10 (2026-12-09): 3 of 3 runs passed
 (`sfs1167-transport-1` to `-3`).
+
+### SFS-1174 Compose PostgreSQL over TLS
+
+The Compose PostgreSQL (`postgres:18-alpine`) serves TLS for every
+`--infra compose` run. Before `compose up`, the runner writes one fresh CA and
+one `localhost`/`127.0.0.1` server certificate (`rcgen`) to
+`<sandbox>/postgres-tls/`, plus a `pg_hba.conf`. A Valkey run gets the same CA
+and certificate in `<sandbox>/valkey-tls/`, so one `STUDIOFS_TLS_CA_FILE`
+trusts both listeners. No key or certificate is committed or reused between
+runs.
+
+- Compose mounts the directory read-only through
+  `STUDIOFS_E2E_POSTGRES_TLS_DIR`. PostgreSQL refuses a key with group or world
+  access, and a Windows bind mount shows 0777, so a wrapper command copies the
+  key to `/run/studiofs-tls/server.key` (`0600`, owner `postgres`) and starts
+  `docker-entrypoint.sh postgres` with `ssl=on`, `ssl_cert_file`,
+  `ssl_key_file`, `ssl_ca_file` and `hba_file=/tls/pg_hba.conf`.
+- `pg_hba.conf` trusts the unix socket (healthcheck, `docker compose exec psql`
+  diagnostics) and accepts TCP only as `hostssl`, so a cleartext client is
+  refused.
+- Mounted clients and `studiofs` CLI calls use
+  `postgres://...?sslmode=require` and get
+  `STUDIOFS_TLS_CA_FILE=<sandbox>/postgres-tls/ca.pem`. With the StudioFS
+  rustls connector, `require` validates the certificate chain and the host
+  name; there is no skip-verify mode. Harness connections (large-history
+  fixture, Snapshot v2, recoverable trash, scratch, Janitor benchmark) use the
+  same connector with the run CA through `ClientControllerConfig::postgres_tls`.
+- The CA only adds a trust root for S3 (`studiofs_data::http`): RustFS stays on
+  `http://`, and the WebPKI roots are unchanged.
+- Released binaries predate PostgreSQL `STUDIOFS_TLS_CA_FILE` support, so they
+  cannot trust the run CA. `mounted-forward-compat-matrix` and
+  `published-volume-fixture-capture` therefore use `sslmode=disable`, and a
+  run that includes them adds a `hostnossl` line to `pg_hba.conf`. A
+  `janitor-live-benchmark` baseline binary
+  (`STUDIOFS_JANITOR_BENCH_BASELINE_BINARY`) needs a build with that support.
+
+After `compose up --wait`, the preflight check `postgres TLS with the per-run
+CA` connects to the published port. It fails the run unless the run-CA
+connection succeeds with `pg_stat_ssl.ssl = true`, connections that trust only
+the WebPKI roots or another fresh CA, and a `sslmode=prefer` connection without
+the run CA, fail with a certificate error instead of falling back to
+cleartext, and a `sslmode=disable` connection is refused by
+`pg_hba.conf` (or, in a run with released binaries, connects without TLS). The
+result is in `preflight.checks` of the run report; it never includes the DSN.
+
+Teardown deletes `server.key` from both TLS directories after `compose down`,
+and the Linux E2E workflow excludes the TLS directories and the clients'
+local metadata databases (`client-root/meta/`) from the uploaded artifact, so
+a run that died before teardown leaks no key or DSN either.
 
 ### SFS-1172 Redis publication after an unresolved unknown outcome
 

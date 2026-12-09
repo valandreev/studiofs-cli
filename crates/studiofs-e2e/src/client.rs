@@ -16,7 +16,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::infra::{MetaBackend, ServicePort, VALKEY_FIXTURE_USER, VALKEY_SERVICE_NAME};
+use crate::infra::{
+    MetaBackend, ServicePort, VALKEY_FIXTURE_USER, VALKEY_SERVICE_NAME, run_ca_file,
+};
 use crate::process_diagnostics::capture_process_diagnostics_best_effort;
 use crate::process_job::ChildJob;
 #[cfg(target_os = "macos")]
@@ -82,6 +84,9 @@ pub struct ClientControllerConfig {
     pub mount_arg_overrides: BTreeMap<String, Vec<String>>,
     /// Per-client `studiofs` binary path overrides for multi-binary compatibility scenarios.
     pub client_bin_overrides: BTreeMap<String, PathBuf>,
+    /// PEM CA of the run's TLS services. Every `studiofs` process gets it as
+    /// `STUDIOFS_TLS_CA_FILE`, and harness PostgreSQL connections trust it.
+    pub tls_ca_file: Option<PathBuf>,
 }
 
 // The metadata DSN, S3 keys and caller-supplied override values may carry
@@ -118,6 +123,7 @@ impl fmt::Debug for ClientControllerConfig {
             .field("client_env_override_names", &env_override_names)
             .field("mount_arg_override_counts", &mount_arg_counts)
             .field("client_bin_overrides", &self.client_bin_overrides)
+            .field("tls_ca_file", &self.tls_ca_file)
             .finish()
     }
 }
@@ -185,6 +191,24 @@ impl ClientControllerConfig {
     /// The shared metadata server this configuration mounts against.
     pub fn meta_backend(&self) -> MetaBackend {
         MetaBackend::from_dsn(&self.meta_dsn)
+    }
+
+    /// `STUDIOFS_TLS_CA_FILE` for a `studiofs` process, when the run has a CA.
+    pub fn tls_env(&self) -> Option<(String, String)> {
+        self.tls_ca_file.as_deref().map(|path| {
+            (
+                "STUDIOFS_TLS_CA_FILE".to_string(),
+                path.display().to_string(),
+            )
+        })
+    }
+
+    /// TLS connector for harness PostgreSQL connections: the StudioFS rustls
+    /// transport trusting the WebPKI roots plus `tls_ca_file`, with no
+    /// verification bypass. A `sslmode=disable` DSN still connects in cleartext.
+    pub fn postgres_tls(&self) -> io::Result<studiofs_meta::pg_transport::StudioPgTls> {
+        studiofs_meta::pg_transport::StudioPgTls::with_ca_file(self.tls_ca_file.as_deref())
+            .map_err(|error| io::Error::other(error.to_string()))
     }
 
     /// Build a controller configuration from repository `.env` / process environment.
@@ -263,6 +287,8 @@ impl ClientControllerConfig {
             client_env_overrides: BTreeMap::new(),
             mount_arg_overrides: BTreeMap::new(),
             client_bin_overrides: BTreeMap::new(),
+            tls_ca_file: optional_external_env(&env_file, "STUDIOFS_TLS_CA_FILE")
+                .map(PathBuf::from),
         })
     }
 
@@ -297,12 +323,20 @@ impl ClientControllerConfig {
             optional_external_env(&env_file, E2E_MOUNT_ROOT_ENV).as_deref(),
             DEFAULT_CLIENT_NAMES,
         )?;
+        // `require` verifies the chain and hostname: the StudioFS connector has
+        // no skip-verify path. Released binaries cannot trust the run CA.
+        let sslmode = if scenario_name.is_some_and(crate::scenario::uses_cleartext_postgres) {
+            "disable"
+        } else {
+            "require"
+        };
         Ok(Self {
             studiofs_bin,
+            tls_ca_file: Some(run_ca_file(&sandbox)),
             sandbox,
             volume_name: volume_stem,
             meta_dsn: format!(
-                "postgres://studiofs:studiofs@{}:{}",
+                "postgres://studiofs:studiofs@{}:{}?sslmode={sslmode}",
                 postgres.host, postgres.host_port
             ),
             s3: S3Config {
@@ -1839,6 +1873,7 @@ impl<E: ClientProcessExecutor> MultiClientController<E> {
             args,
             env: client_env_with_overrides(
                 client,
+                self.config.tls_env(),
                 self.config
                     .client_env_overrides
                     .get(client.name.as_str())
@@ -2308,9 +2343,11 @@ fn client_env(client: &ClientSpec) -> Vec<(String, String)> {
 
 fn client_env_with_overrides(
     client: &ClientSpec,
+    tls_env: Option<(String, String)>,
     overrides: Option<&[(String, String)]>,
 ) -> Vec<(String, String)> {
     let mut env = client_env(client);
+    env.extend(tls_env);
     if let Some(overrides) = overrides {
         for (key, value) in overrides {
             env.retain(|(existing_key, _)| existing_key != key);
@@ -3342,6 +3379,7 @@ mod tests {
                 vec!["--token=arg-token-6630".to_string()],
             )]),
             client_bin_overrides: BTreeMap::new(),
+            tls_ca_file: None,
         };
         let rendered = format!("{config:?} {config:#?}");
         for secret in [
@@ -3473,6 +3511,7 @@ mod tests {
             client_env_overrides: BTreeMap::new(),
             mount_arg_overrides: BTreeMap::new(),
             client_bin_overrides: BTreeMap::new(),
+            tls_ca_file: None,
         };
         let mut controller = MultiClientController::new(
             config,
@@ -3792,7 +3831,7 @@ macfuse on /Volumes/studiofs/client-a/projectfs (macfuse, local)\n";
             PathBuf::from("target/e2e-env-test/mount"),
         );
         let overrides = [(WINFSP_DIR_INFO_TIMEOUT_ENV.to_string(), "0".to_string())];
-        let env = client_env_with_overrides(&client, Some(&overrides));
+        let env = client_env_with_overrides(&client, None, Some(&overrides));
 
         assert_eq!(
             env.iter()

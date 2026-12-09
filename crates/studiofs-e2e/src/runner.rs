@@ -394,10 +394,17 @@ pub fn run_with_executor(
     let infra_mode = request.infra;
     let meta_backend = request.meta_backend;
     let compose_stack = if has_runnable && infra_mode == InfraMode::Compose {
-        Some(DockerComposeStack::new(
-            ComposeConfig::for_run(&run_id, &sandbox, request.port_range.clone())
-                .with_meta_backend(meta_backend),
-        )?)
+        Some(
+            DockerComposeStack::new(
+                ComposeConfig::for_run(&run_id, &sandbox, request.port_range.clone())
+                    .with_meta_backend(meta_backend),
+            )?
+            .with_postgres_cleartext(
+                scenarios
+                    .iter()
+                    .any(|resolved| scenario::uses_cleartext_postgres(resolved.definition.name)),
+            ),
+        )
     } else {
         None
     };
@@ -1586,11 +1593,25 @@ fn prepare_preflight(
     }
 
     match stack.start(executor) {
-        Ok(()) => checks.push(PreflightCheckReport {
-            name: "docker compose up --wait".to_string(),
-            status: RunStatus::Passed,
-            detail: "required services are running or healthy".to_string(),
-        }),
+        Ok(()) => {
+            checks.push(PreflightCheckReport {
+                name: "docker compose up --wait".to_string(),
+                status: RunStatus::Passed,
+                detail: "required services are running or healthy".to_string(),
+            });
+            let tls = preflight_check_report(stack.postgres_tls_check(executor));
+            let failed = tls.status != RunStatus::Passed;
+            checks.push(tls);
+            if failed {
+                return Ok(PreparedPreflight {
+                    report: PreflightReport {
+                        status: RunStatus::PreflightFailed,
+                        checks,
+                    },
+                    compose_start_attempted: true,
+                });
+            }
+        }
         Err(err) => {
             checks.push(PreflightCheckReport {
                 name: "docker compose up --wait".to_string(),
@@ -4869,6 +4890,53 @@ plain child stderr\n",
     }
 
     #[test]
+    fn failed_postgres_tls_probe_fails_preflight_and_tears_down_compose()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let executor = RecordingExecutor {
+            fail_postgres_tls: Cell::new(true),
+            ..RecordingExecutor::default()
+        };
+
+        let outcome = run_with_executor(
+            RunRequest {
+                root: temp.path().join("e2e-runs"),
+                run_id: Some("postgres-tls-probe-failed".to_string()),
+                scenarios: vec![scenario::TEST_PASSING.to_string()],
+                seed: 382,
+                studiofs_bin: None,
+                platform: PlatformSelection::Auto,
+                retention: RetentionPolicy::Always,
+                report: None,
+                port_range: Some("33840-33850".to_string()),
+                timeout: None,
+                infra: InfraMode::Compose,
+                meta_backend: MetaBackend::Postgres,
+            },
+            &executor,
+        )?;
+
+        assert_eq!(outcome.status, RunStatus::PreflightFailed);
+        assert!(
+            executor
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call.args.iter().any(|arg| arg == "down"))
+        );
+        assert!(
+            !executor
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call.args.contains(&"run-one".to_string())),
+            "no scenario may run after a failed TLS probe"
+        );
+        assert!(!outcome.sandbox.join("postgres-tls/server.key").exists());
+        Ok(())
+    }
+
+    #[test]
     fn preflight_failure_cleanup_failure_keeps_primary_exit_code_in_cleanup_proof()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
@@ -5082,6 +5150,7 @@ plain child stderr\n",
         poison_events_path_after_up: RefCell<Option<PathBuf>>,
         poison_failure_boundary_path_after_up: RefCell<Option<PathBuf>>,
         fail_up: Cell<bool>,
+        fail_postgres_tls: Cell<bool>,
         fail_logs: Cell<bool>,
         fail_child_supervision_io: Cell<bool>,
         fail_first_child_report: Cell<bool>,
@@ -5093,6 +5162,16 @@ plain child stderr\n",
     impl CommandExecutor for RecordingExecutor {
         fn probe_port(&self, _host: &str, _port: u16) -> std::io::Result<()> {
             Ok(())
+        }
+
+        fn probe_postgres_tls(
+            &self,
+            _probe: &crate::infra::PostgresTlsProbe,
+        ) -> Result<String, String> {
+            if self.fail_postgres_tls.get() {
+                return Err("another fresh CA: connection without the run CA succeeded".to_string());
+            }
+            Ok("recorded".to_string())
         }
 
         fn run(&self, command: &crate::infra::CommandSpec) -> std::io::Result<CommandOutput> {

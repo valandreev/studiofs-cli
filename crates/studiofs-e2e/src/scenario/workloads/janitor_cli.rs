@@ -82,6 +82,7 @@ impl JanitorVolume {
             .env("STUDIOFS_CLIENT_ROOT", &self.client_root)
             .env("STUDIOFS_DAEMON_LOG_DIR", self.client_root.join("logs"))
             .env("STUDIOFS_DAEMON_LOG_STEM", "studiofs-janitor-cli")
+            .envs(self.config.tls_env())
             .stdin(Stdio::null());
         command
     }

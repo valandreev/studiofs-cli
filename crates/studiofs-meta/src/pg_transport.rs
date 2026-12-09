@@ -6,6 +6,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
+use std::path::Path;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,12 +23,15 @@ pub struct StudioPgTlsStream<S>(tokio_rustls::client::TlsStream<S>);
 pub type StudioPgConnection =
     tokio_postgres::Connection<tokio_postgres::Socket, StudioPgTlsStream<tokio_postgres::Socket>>;
 
+/// `tokio-postgres` TLS connector with full certificate-chain and hostname
+/// verification. There is no option to skip verification.
 #[derive(Clone)]
-struct StudioPgTls {
+pub struct StudioPgTls {
     config: Arc<rustls::ClientConfig>,
 }
 
-struct StudioPgTlsConnect {
+/// Per-connection handshake state of [`StudioPgTls`].
+pub struct StudioPgTlsConnect {
     hostname: String,
     connector: tokio_rustls::TlsConnector,
 }
@@ -54,6 +58,15 @@ impl StudioPgTls {
             config: shared_client_config()?,
         })
     }
+
+    /// Trusts the WebPKI roots plus the PEM CAs in `ca_file`. Unlike the
+    /// process-wide connector it ignores `STUDIOFS_TLS_CA_FILE` and is built
+    /// fresh, so one process can trust a different CA per connection target.
+    pub fn with_ca_file(ca_file: Option<&Path>) -> MetaResult<Self> {
+        Ok(Self {
+            config: build_client_config(ca_file).map_err(MetaError::Storage)?,
+        })
+    }
 }
 
 fn shared_client_config() -> MetaResult<Arc<rustls::ClientConfig>> {
@@ -61,31 +74,34 @@ fn shared_client_config() -> MetaResult<Arc<rustls::ClientConfig>> {
 
     CLIENT_CONFIG
         .get_or_init(|| {
-            let mut root_store = rustls::RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            };
-            add_extra_ca_roots(&mut root_store)?;
-            let provider = rustls::crypto::ring::default_provider();
-            let config = rustls::ClientConfig::builder_with_provider(provider.into())
-                .with_safe_default_protocol_versions()
-                .map_err(|error| format!("failed to configure postgres TLS versions: {error}"))?
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-
-            Ok(Arc::new(config))
+            let ca_file = std::env::var_os("STUDIOFS_TLS_CA_FILE").filter(|p| !p.is_empty());
+            build_client_config(ca_file.as_deref().map(Path::new))
         })
         .as_ref()
         .map(Arc::clone)
         .map_err(|error| MetaError::Storage(error.clone()))
 }
 
-/// Adds the PEM CAs named by `STUDIOFS_TLS_CA_FILE` (a private or local test CA)
-/// to the WebPKI roots. Mirrors `studiofs_data::http::client_tls_config`.
-fn add_extra_ca_roots(roots: &mut rustls::RootCertStore) -> Result<(), String> {
-    use rustls::pki_types::{CertificateDer, pem::PemObject};
-    let Some(path) = std::env::var_os("STUDIOFS_TLS_CA_FILE").filter(|p| !p.is_empty()) else {
-        return Ok(());
+fn build_client_config(ca_file: Option<&Path>) -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut root_store = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
+    if let Some(ca_file) = ca_file {
+        add_extra_ca_roots(&mut root_store, ca_file)?;
+    }
+    let provider = rustls::crypto::ring::default_provider();
+    let config = rustls::ClientConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("failed to configure postgres TLS versions: {error}"))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// Adds the PEM CAs in `path` (`STUDIOFS_TLS_CA_FILE`: a private or local test
+/// CA) to the WebPKI roots. Mirrors `studiofs_data::http::client_tls_config`.
+fn add_extra_ca_roots(roots: &mut rustls::RootCertStore, path: &Path) -> Result<(), String> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
     let invalid =
         || "STUDIOFS_TLS_CA_FILE is unreadable or holds no valid PEM certificate".to_owned();
     let mut added = 0usize;
@@ -464,6 +480,24 @@ mod tests {
                 let _ = dotenvy::dotenv();
             }
         });
+    }
+
+    #[test]
+    fn explicit_ca_file_must_hold_a_pem_certificate() {
+        assert!(super::StudioPgTls::with_ca_file(None).is_ok());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.pem");
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "not a certificate").expect("write");
+        for path in [missing, empty] {
+            let error = super::StudioPgTls::with_ca_file(Some(&path))
+                .err()
+                .expect("an unusable CA file fails closed");
+            assert!(
+                error.to_string().contains("no valid PEM certificate"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

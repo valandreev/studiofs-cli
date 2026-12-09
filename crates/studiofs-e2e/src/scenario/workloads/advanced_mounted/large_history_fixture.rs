@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use studiofs_meta::MetaEvent;
 use studiofs_meta::events::encode_event;
+use studiofs_meta::pg_transport::StudioPgTls;
 use studiofs_meta::redb_engine::{RedbMetaEngine, RedbSnapshot};
 use studiofs_meta::schema::{DirEntryValue, FileType, InodeAttr, ROOT_INO};
-use tokio_postgres::NoTls;
 
 use super::*;
 use crate::client::ClientControllerConfig;
@@ -91,17 +91,20 @@ pub(in crate::scenario) struct LargeHistoryReplayGate {
 }
 
 impl LargeHistoryReplayGate {
-    pub(in crate::scenario) fn acquire(dsn: &str) -> Result<Self, ScenarioError> {
+    pub(in crate::scenario) fn acquire(
+        config: &ClientControllerConfig,
+    ) -> Result<Self, ScenarioError> {
         let (acquired_tx, acquired_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::channel();
-        let dsn = dsn.to_string();
+        let dsn = config.meta_dsn.clone();
+        let tls = config.postgres_tls()?;
         let thread = thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|_| io::Error::other("large-history replay gate runtime failed"))?;
             runtime.block_on(async move {
-                let (mut client, connection) = tokio_postgres::connect(&dsn, NoTls)
+                let (mut client, connection) = tokio_postgres::connect(&dsn, tls)
                     .await
                     .map_err(|_| io::Error::other("large-history replay gate connection failed"))?;
                 let _connection_guard = ConnectionGuard {
@@ -200,6 +203,7 @@ pub(in crate::scenario) fn seed_large_history_fixture(
         .map_err(ScenarioError::Io)?;
     let summary = runtime.block_on(seed_large_history_fixture_async(
         &config.meta_dsn,
+        config.postgres_tls()?,
         volume_name,
         fixture_root,
         scenario_dir,
@@ -227,15 +231,17 @@ pub(in crate::scenario) fn append_large_history_moving_head_fixture(
         .map_err(ScenarioError::Io)?;
     runtime.block_on(append_large_history_moving_head_fixture_async(
         &config.meta_dsn,
+        config.postgres_tls()?,
         volume_name,
     ))
 }
 
 async fn append_large_history_moving_head_fixture_async(
     dsn: &str,
+    tls: StudioPgTls,
     volume_name: &str,
 ) -> Result<u64, ScenarioError> {
-    let (mut client, connection) = tokio_postgres::connect(dsn, NoTls).await.map_err(|_| {
+    let (mut client, connection) = tokio_postgres::connect(dsn, tls).await.map_err(|_| {
         ScenarioError::Io(io::Error::other(
             "large-history moving-head fixture connection failed",
         ))
@@ -398,11 +404,12 @@ async fn insert_fixture_events(
 
 async fn seed_large_history_fixture_async(
     dsn: &str,
+    tls: StudioPgTls,
     volume_name: &str,
     fixture_root: &str,
     scenario_dir: &Path,
 ) -> Result<LargeHistoryFixtureSummary, ScenarioError> {
-    let (mut client, connection) = tokio_postgres::connect(dsn, NoTls).await.map_err(|_| {
+    let (mut client, connection) = tokio_postgres::connect(dsn, tls).await.map_err(|_| {
         ScenarioError::Io(io::Error::other(
             "large-history PostgreSQL fixture connection failed",
         ))

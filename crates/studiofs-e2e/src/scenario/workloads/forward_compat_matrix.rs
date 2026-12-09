@@ -614,7 +614,7 @@ fn exercise_replay_kill(
         wait_for_published_write(controller, CLIENT_SUCCESSOR, config, before)?;
         let target = u64::try_from(observe_metadata_version(config, Duration::from_secs(15))?)
             .map_err(|_| io::Error::other("negative metadata version"))?;
-        let gate = super::advanced_mounted::LargeHistoryReplayGate::acquire(&config.meta_dsn)?;
+        let gate = super::advanced_mounted::LargeHistoryReplayGate::acquire(config)?;
         let killed = (|| -> Result<u64, ScenarioError> {
             controller.mount_until_lifecycle_ready(CLIENT_BASELINE)?;
             let mut pending = None;

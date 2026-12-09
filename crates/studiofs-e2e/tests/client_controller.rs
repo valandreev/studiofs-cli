@@ -539,6 +539,32 @@ fn bootstrap_workflow_reports_local_metadata_cleanup_failures_with_client_path()
 }
 
 #[test]
+fn every_client_command_trusts_the_run_ca_even_with_env_overrides() {
+    let temp = studiofs_test_support::workspace_target_tempdir("test-");
+    let executor = RecordingExecutor::new();
+    let calls = Rc::clone(&executor.calls);
+    let ca = temp.path().join("postgres-tls").join("ca.pem");
+    let mut config = test_config(temp.path());
+    config.tls_ca_file = Some(ca.clone());
+    let mut controller = MultiClientController::new(config, executor);
+    controller.create_clients(["client-a", "client-b"]).unwrap();
+    controller
+        .set_client_env_overrides("client-b", [("STUDIOFS_MOUNT_BACKEND", "fuse")])
+        .unwrap();
+    controller.init_first_client().unwrap();
+    controller.discover_additional_clients().unwrap();
+    controller.mount_all().unwrap();
+
+    let calls = calls.borrow();
+    assert!(calls.len() >= 4);
+    let expected = ("STUDIOFS_TLS_CA_FILE".to_string(), ca.display().to_string());
+    assert!(
+        calls.iter().all(|call| call.env.contains(&expected)),
+        "{calls:?}"
+    );
+}
+
+#[test]
 fn compose_service_config_derives_unique_volume_and_docker_endpoints() {
     let temp = studiofs_test_support::workspace_target_tempdir("test-");
     let config = ClientControllerConfig::from_compose_services(
@@ -555,14 +581,54 @@ fn compose_service_config_derives_unique_volume_and_docker_endpoints() {
     .unwrap();
 
     assert_eq!(config.volume_name, "sfs-e2e-run-1-20260502-321");
+    // TLS with chain and hostname verification against the per-run CA (SFS-1174).
     assert_eq!(
         config.meta_dsn,
-        "postgres://studiofs:studiofs@127.0.0.1:35432"
+        "postgres://studiofs:studiofs@127.0.0.1:35432?sslmode=require"
+    );
+    let ca = temp
+        .path()
+        .join("run-1")
+        .join("postgres-tls")
+        .join("ca.pem");
+    assert_eq!(config.tls_ca_file.as_deref(), Some(ca.as_path()));
+    assert_eq!(
+        config.tls_env(),
+        Some(("STUDIOFS_TLS_CA_FILE".to_string(), ca.display().to_string()))
+    );
+    let debug = format!("{config:?}");
+    assert!(
+        !debug.contains("studiofs:studiofs") && !debug.contains("sslmode"),
+        "{debug}"
     );
     assert_eq!(config.s3.endpoint, "http://127.0.0.1:39000");
     assert_eq!(config.s3.bucket, "studiofs-e2e-run-1-20260502");
     assert_eq!(config.s3.access_key, "rustfsadmin");
     assert_eq!(config.s3.secret_key, "rustfsadmin");
+
+    // Released binaries cannot trust the run CA, so only those scenarios keep cleartext.
+    for (scenario, sslmode) in [
+        ("mounted-forward-compat-matrix", "disable"),
+        ("published-volume-fixture-capture", "disable"),
+        ("basic-multi-client-smoke", "require"),
+    ] {
+        let config = ClientControllerConfig::from_compose_services_for_scenario(
+            Path::new("studiofs-test-bin").to_path_buf(),
+            temp.path().join("run-1"),
+            "Run_1.20260502",
+            321,
+            scenario,
+            &[
+                service_port("postgres", 35432),
+                service_port("rustfs", 39000),
+            ],
+        )
+        .unwrap();
+        assert!(
+            config.meta_dsn.ends_with(&format!("?sslmode={sslmode}")),
+            "{scenario}"
+        );
+    }
 }
 
 #[test]
@@ -1386,6 +1452,7 @@ fn test_config(root: &Path) -> ClientControllerConfig {
         client_env_overrides: std::collections::BTreeMap::new(),
         mount_arg_overrides: std::collections::BTreeMap::new(),
         client_bin_overrides: std::collections::BTreeMap::new(),
+        tls_ca_file: None,
     }
 }
 

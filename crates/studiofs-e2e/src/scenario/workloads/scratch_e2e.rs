@@ -1088,7 +1088,7 @@ fn query_event_log_count(config: &ClientControllerConfig) -> Result<i64, Scenari
     runtime.block_on(async {
         let (client, connection) = tokio::time::timeout(
             DB_TIMEOUT,
-            tokio_postgres::connect(&config.meta_dsn, tokio_postgres::NoTls),
+            tokio_postgres::connect(&config.meta_dsn, config.postgres_tls()?),
         )
         .await
         .map_err(|_| io::Error::other("event_log count connection timed out"))?

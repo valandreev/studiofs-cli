@@ -1,8 +1,29 @@
 name: studiofs-e2e
 
 services:
+  # TLS server (SFS-1174). Before `up`, the runner writes a per-run CA, a
+  # localhost/127.0.0.1 server certificate and pg_hba.conf to the directory named
+  # by STUDIOFS_E2E_POSTGRES_TLS_DIR; a manual `up` must provide that directory.
+  # PostgreSQL refuses a key with group/world access, and a Windows bind mount
+  # shows 0777, so the wrapper copies the key to a private file first. TCP
+  # clients must use TLS unless the runner's pg_hba.conf allows cleartext for a
+  # run with released binaries; the unix socket (healthcheck, `docker compose
+  # exec psql` diagnostics) stays trusted.
   postgres:
     image: postgres:18-alpine
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        install -d -o postgres -g postgres -m 0700 /run/studiofs-tls
+        install -o postgres -g postgres -m 0600 /tls/server.key /run/studiofs-tls/server.key
+        exec docker-entrypoint.sh postgres \
+          -c ssl=on \
+          -c ssl_cert_file=/tls/server.pem \
+          -c ssl_key_file=/run/studiofs-tls/server.key \
+          -c ssl_ca_file=/tls/ca.pem \
+          -c hba_file=/tls/pg_hba.conf
     environment:
       POSTGRES_USER: studiofs
       POSTGRES_PASSWORD: studiofs
@@ -20,6 +41,10 @@ services:
       studiofs.e2e.service: "postgres"
     volumes:
       - postgres-data:/var/lib/postgresql
+      - type: bind
+        source: ${STUDIOFS_E2E_POSTGRES_TLS_DIR:-./postgres-tls}
+        target: /tls
+        read_only: true
 
   rustfs:
     image: rustfs/rustfs:latest

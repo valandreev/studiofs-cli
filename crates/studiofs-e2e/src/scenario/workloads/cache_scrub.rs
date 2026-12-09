@@ -85,8 +85,8 @@ fn exercise(
         clean_existing_local_metadata: true,
     })?;
     let client = controller.clients()[0].clone();
-    let uuid = studiofs_meta::open_meta_engine(&client.local_metadata_db)
-        .and_then(|meta| meta.get_format_info())
+    // The local copy holds the volume identity; no remote connection is needed.
+    let uuid = studiofs_meta::RedbMetaEngine::read_format_info_readonly(&client.local_metadata_db)
         .map_err(io::Error::other)?
         .uuid;
     let objects = client.cache_dir.join(uuid).join("payload").join("objects");

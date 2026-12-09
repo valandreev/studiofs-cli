@@ -319,17 +319,21 @@ fn run_measured(
 
 /// Concurrent foreground load: young S3 objects plus PostgreSQL reference inserts, paced
 /// at one operation pair per `interval`; returns per-operation latencies in milliseconds.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "spawned benchmark task owns its DSN, run-CA connector and load parameters"
+)]
 async fn foreground_load(
     writer: Operator,
     postgres_url: String,
+    tls: studiofs_meta::pg_transport::StudioPgTls,
     prefix: String,
     volume_id: i64,
     first_id: u64,
     interval: Duration,
     stop: Arc<AtomicBool>,
 ) -> anyhow::Result<(Vec<u64>, Vec<u64>, Vec<u64>)> {
-    let (client, connection) =
-        tokio_postgres::connect(&postgres_url, tokio_postgres::NoTls).await?;
+    let (client, connection) = tokio_postgres::connect(&postgres_url, tls).await?;
     let connection = tokio::spawn(connection);
     let (mut s3_ms, mut pg_ms, mut ids) = (Vec::new(), Vec::new(), Vec::new());
     let mut ticker = tokio::time::interval(interval);
@@ -486,10 +490,12 @@ fn bench(context: &ScenarioContext, config: ClientControllerConfig) -> anyhow::R
     );
 
     let stop_foreground = Arc::new(AtomicBool::new(false));
+    let pg_tls = config.postgres_tls()?;
     let foreground = (foreground_ms > 0).then(|| {
         runtime.spawn(foreground_load(
             writer.clone(),
             config.meta_dsn.clone(),
+            pg_tls,
             prefix.clone(),
             volume_id,
             base + objects + 1_000,
