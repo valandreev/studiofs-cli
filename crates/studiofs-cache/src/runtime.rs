@@ -381,6 +381,8 @@ pub struct LocalPayloadBackendRuntime {
     #[cfg(test)]
     low_space_wait_probe: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     #[cfg(test)]
+    low_space_wait_timeout: Mutex<Duration>,
+    #[cfg(test)]
     stop_next_put_before_index: AtomicBool,
     #[cfg(test)]
     rollback_after_absence: Mutex<
@@ -623,6 +625,8 @@ impl LocalPayloadBackendRuntime {
             low_space_wait_started: Mutex::new(None),
             #[cfg(test)]
             low_space_wait_probe: Mutex::new(None),
+            #[cfg(test)]
+            low_space_wait_timeout: Mutex::new(LOW_SPACE_UPLOAD_DRAIN_WAIT),
             #[cfg(test)]
             stop_next_put_before_index: AtomicBool::new(false),
             #[cfg(test)]
@@ -879,7 +883,18 @@ impl LocalPayloadBackendRuntime {
         self.storage_state_changed.notify_all();
     }
 
-    fn wait_for_storage_state_change(&self, observed_epoch: u64) -> bool {
+    fn low_space_upload_drain_wait(&self) -> Duration {
+        #[cfg(test)]
+        {
+            *self.low_space_wait_timeout.lock()
+        }
+        #[cfg(not(test))]
+        {
+            LOW_SPACE_UPLOAD_DRAIN_WAIT
+        }
+    }
+
+    fn wait_for_storage_state_change(&self, observed_epoch: u64, wait_timeout: Duration) -> bool {
         let mut epoch = self.storage_state_epoch.lock();
         if *epoch != observed_epoch {
             return true;
@@ -892,8 +907,16 @@ impl LocalPayloadBackendRuntime {
         if let Some(probe) = self.low_space_wait_probe.lock().as_ref() {
             let _ = probe.send(());
         }
-        self.storage_state_changed
-            .wait_for(&mut epoch, LOW_SPACE_UPLOAD_DRAIN_WAIT);
+        let deadline = Instant::now() + wait_timeout;
+        while *epoch == observed_epoch {
+            if self
+                .storage_state_changed
+                .wait_until(&mut epoch, deadline)
+                .timed_out()
+            {
+                break;
+            }
+        }
         *epoch != observed_epoch
     }
 
@@ -913,6 +936,7 @@ impl LocalPayloadBackendRuntime {
                 break;
             }
 
+            let observed_epoch = *self.storage_state_epoch.lock();
             let dirty_object_count = self.index.dirty_object_count()?;
             if dirty_object_count == 0 {
                 current_after_evict =
@@ -920,7 +944,7 @@ impl LocalPayloadBackendRuntime {
                 break;
             }
 
-            let observed_epoch = *self.storage_state_epoch.lock();
+            let wait_timeout = self.low_space_upload_drain_wait();
             debug!(
                 progress_waits,
                 current_bytes = current_after_evict,
@@ -928,10 +952,10 @@ impl LocalPayloadBackendRuntime {
                 payload_len,
                 dirty_object_count,
                 progress_wait_limit = LOW_SPACE_UPLOAD_DRAIN_PROGRESS_RETRIES,
-                wait_ms = LOW_SPACE_UPLOAD_DRAIN_WAIT.as_millis(),
+                wait_ms = wait_timeout.as_millis(),
                 "local payload runtime low-space put waiting for pending upload drain progress"
             );
-            if !self.wait_for_storage_state_change(observed_epoch) {
+            if !self.wait_for_storage_state_change(observed_epoch, wait_timeout) {
                 current_after_evict =
                     self.evict_to_target_bytes(target_bytes, "put_low_space_retry")?;
                 if !self
@@ -4289,6 +4313,7 @@ mod tests {
             .low_space_wait_started
             .lock()
             .replace(std::sync::Arc::clone(&wait_started));
+        *backend.low_space_wait_timeout.lock() = Duration::from_secs(5);
         let backend = std::sync::Arc::new(backend);
         let background = std::sync::Arc::clone(&backend);
         let background_ready = std::sync::Arc::clone(&ready);
@@ -4368,6 +4393,7 @@ mod tests {
 
         let (wait_started_tx, wait_started_rx) = std::sync::mpsc::channel();
         *backend.low_space_wait_probe.lock() = Some(wait_started_tx);
+        *backend.low_space_wait_timeout.lock() = Duration::from_secs(5);
         let background = std::sync::Arc::clone(&backend);
         let join = std::thread::spawn(move || {
             // Complete one upload per actual wait; keep enough dirty bytes to reject the put.
@@ -4386,10 +4412,58 @@ mod tests {
             Err(LocalPayloadBackendError::CapacityExhausted { .. })
         ));
         let wait_count = backend.low_space_progress_wait_count();
-        assert!(
-            wait_count <= LOW_SPACE_UPLOAD_DRAIN_PROGRESS_RETRIES as u64,
-            "progress-driven retry loop should not exceed the configured retry bound"
+        assert_eq!(
+            wait_count, LOW_SPACE_UPLOAD_DRAIN_PROGRESS_RETRIES as u64,
+            "progress-driven retry loop should observe each completed upload up to the configured retry bound"
         );
+        assert_eq!(backend.low_space_exhausted_wait_count(), 1);
+    }
+
+    #[test]
+    fn wait_for_storage_state_change_ignores_spurious_wakeup_until_epoch_advances() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let layout = LocalPayloadLayout::from_cache_root(temp.path());
+        create_v3_marker(&layout);
+
+        let backend = std::sync::Arc::new(
+            LocalPayloadBackendRuntime::open_with_budget(
+                LocalPayloadBackendConfig {
+                    cache_root: temp.path().to_path_buf(),
+                    volume_uuid: [0x88; 16],
+                },
+                Some(64),
+            )
+            .unwrap(),
+        );
+        let wait_started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        backend
+            .low_space_wait_started
+            .lock()
+            .replace(std::sync::Arc::clone(&wait_started));
+        let observed_epoch = *backend.storage_state_epoch.lock();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter_backend = std::sync::Arc::clone(&backend);
+        let join = std::thread::spawn(move || {
+            let changed = waiter_backend
+                .wait_for_storage_state_change(observed_epoch, Duration::from_secs(5));
+            done_tx.send(changed).unwrap();
+        });
+
+        wait_started.wait();
+        {
+            // Hold storage_state_epoch so notify_all runs only after the waiter
+            // has entered wait_until and released the mutex.
+            let _epoch = backend.storage_state_epoch.lock();
+            assert_eq!(backend.storage_state_changed.notify_all(), 1);
+        }
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        backend.note_storage_state_change();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        join.join().unwrap();
     }
 
     #[test]
