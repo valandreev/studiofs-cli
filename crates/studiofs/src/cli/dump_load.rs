@@ -386,7 +386,13 @@ async fn export_dump(
         refuse_live_sessions(admin.as_mut(), volume_id).await?;
         let export = admin.export_volume(volume_id).await?;
         // A client that mounted during the export could already have taken a
-        // slot or namespace the exported counters do not cover.
+        // slot or namespace the exported counters do not cover. The export
+        // reads one consistent head (a PostgreSQL MVCC snapshot, a Redis final
+        // head re-check), so a later publish lands past the dump, and a client
+        // still registered then is refused here. A client that registers,
+        // publishes and deregisters entirely in between only writes past the
+        // dump, which stopping every client first (the documented procedure)
+        // excludes.
         refuse_live_sessions(admin.as_mut(), volume_id).await?;
         if export.snapshot_entries > 0 && !allow_snapshots {
             return Err(DumpLoadError::SnapshotsPresent {

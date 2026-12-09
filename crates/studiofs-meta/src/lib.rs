@@ -975,6 +975,23 @@ mod tests {
         LOCAL_PG_NAMESPACE_VERSION_COUNTER, LOCAL_PG_VERSION_COUNTER,
     };
 
+    #[test]
+    #[cfg(feature = "redis")]
+    fn a_newer_redis_dump_does_not_name_postgresql() {
+        let revisions = [("future-component".to_owned(), 1)].into();
+
+        let error =
+            validate_restore_schema_revisions(schema::MetadataBackend::RedisCompatible, &revisions)
+                .unwrap_err()
+                .to_string();
+
+        assert!(
+            error.contains("schema component `future-component` is at version 1, newer than 0"),
+            "{error}"
+        );
+        assert!(!error.contains("PostgreSQL"), "{error}");
+    }
+
     #[tokio::test]
     #[cfg(feature = "redis")]
     async fn redis_volume_admin_opens_under_the_binding_key_prefix() {

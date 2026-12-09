@@ -167,6 +167,10 @@ you run `load` against anything but a disposable test database.
 cargo test -p studiofs --bin studiofs cli::dump_load::tests -- --include-ignored --test-threads=1
 ```
 
+The two `redis` cases in that module also need `STUDIOFS_TEST_REDIS_URL`
+(see the Redis-compatible transport live tests below). The PostgreSQL CI job
+runs the CLI suite with `--skip redis`.
+
 ### SFS-772 Live S3 and Combined S3/PostgreSQL CI Gate
 
 The automatic Linux gate in `.github/workflows/linux.yml` starts the

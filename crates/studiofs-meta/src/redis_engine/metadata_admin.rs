@@ -4,8 +4,8 @@
 //! Each method delegates to an existing Redis engine helper. Operations with no
 //! helper yet fail closed with a typed [`MetaError::Storage`](crate::engine::MetaError::Storage)
 //! that names the gap instead of inventing protocol. Dump and load (SFS-1165)
-//! read and write the backend-neutral dump content; see [`export_volume`] and
-//! [`restore_volume`].
+//! read and write the backend-neutral dump content; see `export_volume` and
+//! `restore_volume` below.
 //!
 //! Volume creation spans three trait calls on one session: `create_volume`
 //! allocates the ID and keeps the pending init here, then
@@ -1213,7 +1213,9 @@ fn live_catalog_entries(catalog: HashFields) -> SharedMetadataResult<u64> {
 /// Redis has no multi-key read snapshot, so the export pins and downloads the
 /// published baseline checkpoint, pages the tail up to the head that pin saw,
 /// and finally re-reads the head: a writer that moved it, a newer checkpoint,
-/// or a policy change fails the export instead of producing a torn dump.
+/// or a policy change fails the export instead of producing a torn dump. The
+/// snapshot catalog is counted after that re-read, because a snapshot capture
+/// does not move the head.
 /// `dump` refuses live client sessions before and after it calls this.
 async fn export_volume(
     adapter: &RedisEventLogAdapter,
@@ -1298,12 +1300,6 @@ async fn export_volume(
             value: last_issued.saturating_add(1),
         });
     }
-    let snapshot_entries = live_catalog_entries(
-        read_hash(transport, &keys.snap_cat, OP_EXPORT, &ctx)
-            .await
-            .map_err(admin_meta)?,
-    )
-    .map_err(admin_meta)?;
     let schema_revisions = recorded_components(adapter, &adapter.global_keys(), &ctx)
         .await
         .map_err(admin_meta)?
@@ -1322,6 +1318,14 @@ async fn export_volume(
             "volume {volume_id} changed while it was dumped; stop every client and retry"
         ))));
     }
+    // Read last: a snapshot capture adds catalog entries without moving the
+    // head, so one taken during the export must still be counted.
+    let snapshot_entries = live_catalog_entries(
+        read_hash(transport, &keys.snap_cat, OP_EXPORT, &ctx)
+            .await
+            .map_err(admin_meta)?,
+    )
+    .map_err(admin_meta)?;
     let format = crate::decode_format_info(&descriptor.format_info_bytes)?;
     let block_size = i32::try_from(format.block_size)
         .map_err(|_| MetaError::Storage("stored block size is out of range".to_owned()))?;
@@ -1499,8 +1503,8 @@ fn restored_state(restore: &SharedVolumeRestore<'_>) -> MetaResult<RestoredState
 }
 
 /// The tail after the checkpoint as script arguments, cut into pages of whole
-/// batches within the publication caps. A batch above a cap gets a page of its
-/// own, which the script refuses as too large.
+/// batches within the publication caps. A batch above a cap is refused here,
+/// before any Redis write: splitting it would break its atomicity.
 fn restore_pages<'a>(
     restore: &SharedVolumeRestore<'a>,
 ) -> MetaResult<Vec<Vec<LuaRestoredEvent<'a>>>> {
@@ -1509,6 +1513,13 @@ fn restore_pages<'a>(
     let mut batch_bytes = 0;
     let (mut page_events, mut page_bytes) = (0, 0);
     let mut flush = |batch: &mut Vec<LuaRestoredEvent<'a>>, batch_bytes: usize| {
+        if batch.len() > MAX_EVENTS_PER_PUBLISHED_BATCH || batch_bytes > MAX_PUBLISH_BATCH_BYTES {
+            let version = batch.first().map_or(0, |event| event.batch_version);
+            return Err(MetaError::Storage(format!(
+                "the dump's batch at version {version} holds {} events and {batch_bytes} payload                  bytes; Redis accepts at most {MAX_EVENTS_PER_PUBLISHED_BATCH} events and                  {MAX_PUBLISH_BATCH_BYTES} bytes per batch, so this dump cannot load into Redis",
+                batch.len()
+            )));
+        }
         let full = page_events + batch.len() > MAX_EVENTS_PER_PUBLISHED_BATCH
             || page_bytes + batch_bytes > MAX_PUBLISH_BATCH_BYTES;
         if pages.is_empty() || full {
@@ -1521,6 +1532,7 @@ fn restore_pages<'a>(
             .last_mut()
             .into_iter()
             .for_each(|page| page.append(batch));
+        Ok(())
     };
     for event in restore.rows.events() {
         if event.batch_version <= restore.state.checkpoint_version {
@@ -1532,7 +1544,7 @@ fn restore_pages<'a>(
             .last()
             .is_some_and(|last| last.batch_version != batch_version)
         {
-            flush(&mut batch, batch_bytes);
+            flush(&mut batch, batch_bytes)?;
             batch_bytes = 0;
         }
         let event_type =
@@ -1550,9 +1562,22 @@ fn restore_pages<'a>(
         });
     }
     if !batch.is_empty() {
-        flush(&mut batch, batch_bytes);
+        flush(&mut batch, batch_bytes)?;
     }
     Ok(pages)
+}
+
+/// The last value the dump's allocator counter `name` issued: the dump holds
+/// the next value to issue, Redis stores the last issued. A negative counter
+/// is refused, never coerced.
+fn last_issued(restore: &SharedVolumeRestore<'_>, name: &str) -> MetaResult<u64> {
+    let Some(counter) = restore.rows.counters().find(|counter| counter.name == name) else {
+        return Ok(0);
+    };
+    let next = u64::try_from(counter.value).map_err(|_| {
+        MetaError::Storage(format!("the dump's allocator counter {name} is negative"))
+    })?;
+    Ok(next.saturating_sub(1))
 }
 
 /// Loads a dump into a new Redis volume (`studiofs load`).
@@ -1586,16 +1611,6 @@ async fn restore_volume(
     } = restored_state(&restore)?;
     let pages = restore_pages(&restore)?;
     let protocol = restore.volume_protocol;
-    // The dump holds the next value to issue; Redis stores the last issued.
-    let last_issued = |name: &str| -> MetaResult<u64> {
-        let Some(counter) = restore.rows.counters().find(|counter| counter.name == name) else {
-            return Ok(0);
-        };
-        let next = u64::try_from(counter.value).map_err(|_| {
-            MetaError::Storage(format!("the dump's allocator counter {name} is negative"))
-        })?;
-        Ok(next.saturating_sub(1))
-    };
     let begin = LuaRestoreBegin {
         volume_uuid: restore.uuid.to_owned(),
         checkpoint_version: u64::try_from(state.checkpoint_version)
@@ -1604,8 +1619,8 @@ async fn restore_volume(
         write_requirement: protocol.write_requirement,
         requirements_json: protocol.encode_requirements()?,
         actor: RESTORE_ACTOR.to_owned(),
-        last_client_slot: last_issued(ALLOCATOR_COUNTERS[0])?,
-        last_allocator_namespace: last_issued(ALLOCATOR_COUNTERS[1])?,
+        last_client_slot: last_issued(&restore, ALLOCATOR_COUNTERS[0])?,
+        last_allocator_namespace: last_issued(&restore, ALLOCATOR_COUNTERS[1])?,
     };
 
     install_layout_and_library(transport, &adapter.global_keys(), &ctx)
@@ -1651,7 +1666,10 @@ async fn restore_volume(
     // From here a live admin session keeps the reclaim fence of a concurrent
     // `load` or `init` of the same name off this volume. It opens after
     // `sfs_restore_volume_begin`, which needs an empty session table and sets
-    // the policy epoch the session registers at.
+    // the policy epoch the session registers at. Before it opens, the reclaim
+    // fence still needs the stage to be `RECLAIM_MIN_AGE` old, so only a load
+    // stalled that long can be fenced, and it then fails closed: every later
+    // restore call and the session registration refuse a fenced volume.
     let backend = RedisVolumeAdminBackend::over(Arc::clone(adapter));
     let mut session = backend.open_session(volume_id, &admin_ctx()).await?;
     let restored = RestoreWrites {
@@ -2283,6 +2301,60 @@ mod tests {
             .collect();
         assert_eq!(shape, vec![(3_000, vec![2]), (2_000, vec![3])]);
         assert!(pages[0][0].event_type > 0);
+    }
+
+    /// A PostgreSQL batch above Redis's per-batch caps cannot be split without
+    /// breaking its atomicity, so the load refuses it before any Redis write.
+    #[test]
+    fn restore_pages_refuse_a_batch_above_the_redis_caps() {
+        let event = crate::events::MetaEvent::SetVolumeSettings {
+            settings: VolumeSettings::default(),
+        };
+        let payload = crate::events::encode_event(&event).unwrap();
+        let kind = event.kind();
+        let mut rows = vec![(1, kind, payload.clone())];
+        rows.extend((0..=MAX_EVENTS_PER_PUBLISHED_BATCH).map(|_| (2, kind, payload.clone())));
+        let rows = EventRows(rows);
+        let protocol = VolumeProtocol::baseline();
+
+        let error = restore_pages(&restore_of(&protocol, &rows, 0)).unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("batch at version 2"), "{message}");
+        assert!(message.contains("at most 4096 events"), "{message}");
+    }
+
+    struct CounterRows(i64);
+
+    impl SharedVolumeRestoreRows for CounterRows {
+        fn counters(&self) -> Box<dyn ExactSizeIterator<Item = SharedCounterView<'_>> + Send + '_> {
+            Box::new(std::iter::once(SharedCounterView {
+                name: ALLOCATOR_COUNTERS[0],
+                value: self.0,
+            }))
+        }
+
+        fn events(&self) -> Box<dyn ExactSizeIterator<Item = SharedEventView<'_>> + Send + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    #[test]
+    fn a_negative_allocator_counter_is_refused_not_reset() {
+        let protocol = VolumeProtocol::baseline();
+        let restore_with = |value| {
+            let rows = CounterRows(value);
+            last_issued(&restore_of(&protocol, &rows, 0), ALLOCATOR_COUNTERS[0])
+                .map_err(|error| error.to_string())
+        };
+
+        assert_eq!(restore_with(8), Ok(7));
+        assert_eq!(restore_with(0), Ok(0));
+        let refused = restore_with(-1).unwrap_err();
+        assert!(
+            refused.contains("next_client_slot is negative"),
+            "{refused}"
+        );
     }
 
     /// The Janitor protects only objects in `snap:refcnt`, so a load must seed
