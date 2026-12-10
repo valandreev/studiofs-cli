@@ -1144,6 +1144,35 @@ impl StudioVfs {
                 let vfs = Arc::clone(self);
                 self.track_background_task(runtime.spawn(async move {
                     vfs.wait_for_deferred_materialization_inflight(ino).await;
+                    // Materialization never persists a size-only dirty attr (handle-backed
+                    // growth). A sibling handle can outlive this writer for a long time
+                    // (WinFSP delays a cached reader's Close), so persist it here.
+                    if vfs.state.namespace.dirty_attrs.lock().contains_key(&ino) {
+                        let session = vfs
+                            .state
+                            .file_session
+                            .enter_op(ino, FileSessionOperation::Release)
+                            .await;
+                        let result = vfs
+                            .local_sync_barrier_with_outcome(
+                                ino,
+                                LocalSyncPolicy::Opportunistic,
+                                StickyErrorPolicy::Report,
+                                DirtyAttrPersistPolicy::PersistIfPresent,
+                            )
+                            .await;
+                        drop(session);
+                        vfs.state.file_session.gc_if_idle(ino);
+                        if let Err(error) = result
+                            && !vfs.suppress_deleted_inode_materialization_error(ino, &error)
+                        {
+                            warn!(
+                                ino,
+                                error = %error,
+                                "deferred writer release barrier failed"
+                            );
+                        }
+                    }
                     drop(barrier);
                     drop(guard);
                 }));

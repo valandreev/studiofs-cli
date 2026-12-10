@@ -1864,6 +1864,50 @@ fn os_cache_deferred_release_retains_writer_until_background_barrier_finishes() 
 }
 
 #[test]
+fn non_last_writer_release_persists_handle_growth_dirty_attr() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, meta) = make_test_vfs(&tmp, "non-last-writer-growth");
+    let runtime = rt.handle().clone();
+    rt.block_on(async move {
+        let attr = vfs
+            .create(ROOT_INO, b"growth.bin", 1000, 1000, 0o644)
+            .expect("create");
+        let writer = vfs
+            .open_file(attr.ino, OpenFlags::RDWR, false)
+            .expect("writer");
+        vfs.setattr_with_handle(Some(writer), attr.ino, SetattrArgs::size_only(4096))
+            .expect("handle-backed growth");
+        assert!(
+            vfs.state
+                .namespace
+                .dirty_attrs
+                .lock()
+                .contains_key(&attr.ino),
+            "handle-backed growth stays a local dirty attr"
+        );
+        // A sibling handle outlives the writer, as a WinFSP cached reader whose
+        // Close the cache manager delays.
+        let reader = vfs
+            .open_file(attr.ino, OpenFlags::RDONLY, false)
+            .expect("reader");
+
+        let outcome = vfs.release_fh_with_deferred_last_handle_barrier(writer, &runtime);
+        assert!(!outcome.closed_last_handle);
+        vfs.wait_for_deferred_release_inflight(attr.ino).await;
+
+        assert!(
+            !vfs.state
+                .namespace
+                .dirty_attrs
+                .lock()
+                .contains_key(&attr.ino)
+        );
+        assert_eq!(meta.get_attr(attr.ino).expect("persisted attr").size, 4096);
+        vfs.release_fh(reader).await.expect("reader release");
+    });
+}
+
+#[test]
 fn os_cache_cancelled_release_drops_writer_lifecycle_exactly_once() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, _meta) = make_test_vfs(&tmp, "os-cache-cancelled-release");
