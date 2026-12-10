@@ -45,6 +45,8 @@ struct InMemoryState {
     settings: VolumeSettings,
     events: Vec<ReplayedEventRow>,
     receipts: HashMap<[u8; 32], i64>,
+    /// Event kinds of the most recent `publish_event_batch` request, before deduplication.
+    last_publish_event_kinds: Vec<&'static str>,
     checkpoint_lease: Option<LeaseToken>,
     janitor_lock: Option<LeaseToken>,
     clock_offset_ms: i64,
@@ -388,6 +390,11 @@ impl SharedEventLogPort for InMemorySharedMetadataAdapter {
                 "publish_event_batch",
             )?;
             let mut guard = self.state.lock().expect("state lock");
+            guard.last_publish_event_kinds = request
+                .batches
+                .iter()
+                .flat_map(|batch| batch.events.iter().map(|ev| ev.event.kind()))
+                .collect();
             self.check_publication_fence(&guard, &request.fence)?;
             if let Some(digest) = request.retained_publication_digest
                 && let Some(&prior_version) = guard.receipts.get(&digest)
@@ -4954,7 +4961,8 @@ mod coordination_tests {
     /// below the advanced cursor, even though no completed range covers it.
     #[test]
     fn base_replacement_marker_clears_through_journal_ack_cursor_advance() {
-        use crate::engine::MetaInodes;
+        use crate::engine::{MetaFsOps, MetaInodes};
+        use crate::schema::ROOT_INO;
         use crate::schema::counters::NEXT_EVENT_SEQ;
         use crate::shared_metadata::replication::journal::LocalJournal;
         use crate::shared_metadata::replication::local_state::{
@@ -4968,6 +4976,18 @@ mod coordination_tests {
             setup_rebased_base_replacement_local_engine(&dir.path().join("meta.redb"));
         let pending_end = local.get_counter(NEXT_EVENT_SEQ).unwrap();
         assert!(!local.pending_base_replacement_seqs().unwrap().is_empty());
+        // Journal one real event at `pending_end` so the acked range below names an existing seq.
+        local
+            .create_dir(ROOT_INO, b"ack-probe", 0, 0, 0o755)
+            .unwrap();
+        assert_eq!(
+            local
+                .read_events_range(pending_end, pending_end + 1)
+                .unwrap()
+                .len(),
+            1,
+            "the acked range must cover a journaled event"
+        );
 
         // The cursor already sits past the bound seq, so that marker is stale.
         let version = AtomicI64::new(-1);
@@ -5040,18 +5060,29 @@ mod coordination_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (local, _ino, setup_end) =
             setup_rebased_base_replacement_local_engine(&dir.path().join("meta.redb"));
-        let pending_end = local.get_counter(NEXT_EVENT_SEQ).unwrap();
-        // Retained-receipt publications are the only digest-bearing batches, so the
-        // batch carries a receipt xattr with its own seq.
-        let mut pending_events = local.read_events_range(setup_end, pending_end).unwrap();
-        pending_events.push(MetaEvent::SetXattr {
-            ino: crate::schema::ROOT_INO,
-            name: crate::trash::RETAINED_RECEIPT_XATTR.to_vec(),
-            value: b"{}".to_vec(),
-            flags: 0,
-        });
-        let acked_end = pending_end + 1;
-        let seqs: Vec<u64> = (setup_end..acked_end).collect();
+        // Retained-receipt publications are the only digest-bearing batches. The fixture's
+        // retain step journaled the receipt SetXattr before `setup_end`, so the batch starts at
+        // that real seq and every seq it names exists in the local journal.
+        let first_seq = local
+            .first_event_seq()
+            .unwrap()
+            .expect("journal has events");
+        let window = local.read_events_range(first_seq, setup_end).unwrap();
+        assert_eq!(
+            window.len() as u64,
+            setup_end - first_seq,
+            "journal seqs must be contiguous"
+        );
+        let receipt_offset = window
+            .iter()
+            .position(|ev| {
+                matches!(ev, MetaEvent::SetXattr { name, .. } if name == crate::trash::RETAINED_RECEIPT_XATTR)
+            })
+            .expect("fixture retain step journals the receipt");
+        let batch_start = first_seq + receipt_offset as u64;
+        let acked_end = local.get_counter(NEXT_EVENT_SEQ).unwrap();
+        let pending_events = local.read_events_range(batch_start, acked_end).unwrap();
+        let seqs: Vec<u64> = (batch_start..acked_end).collect();
 
         let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
             SharedBackendProfile::postgres_baseline(),
@@ -5090,7 +5121,17 @@ mod coordination_tests {
         };
 
         // First attempt is stored as tag 8 because the capability is still inactive.
-        publish(refresh(RefreshMode::Publication).expect("session")).expect("first publish");
+        let first_session = refresh(RefreshMode::Publication).expect("session");
+        publish(first_session.clone()).expect("first publish");
+        {
+            let guard = adapter.state.lock().unwrap();
+            assert!(
+                guard
+                    .last_publish_event_kinds
+                    .contains(&"publish_regular_file_base_slices"),
+                "inactive capability sends the journaled tag 8"
+            );
+        }
         let stored_after_first = adapter.state.lock().unwrap().events.len();
 
         // Activation lands before the retry of the same batch.
@@ -5106,10 +5147,31 @@ mod coordination_tests {
                 crate::volume_protocol::FeatureState::Required,
             );
         }
-        publish(refresh(RefreshMode::Publication).expect("session after activation"))
-            .expect("retry deduplicated against the tag-8 receipt");
+        // Cached leases keep their captured policy until a heartbeat, so force one past the
+        // lost attempt's lease. This is the production stale-publication refresh path.
+        let retry_session = refresh(RefreshMode::ForcePublication(&first_session))
+            .expect("session after activation");
+        assert!(
+            retry_session
+                .protocol()
+                .requirements
+                .read
+                .contains(CAP_EVENT_REPLACE_BASE_SLICES_V1),
+            "forced refresh must carry the activated read capability"
+        );
+        let retry = publish(retry_session).expect("retry deduplicated against the tag-8 receipt");
+        assert!(retry.deduplicated, "retry must hit the tag-8 receipt");
         {
             let guard = adapter.state.lock().unwrap();
+            assert_eq!(
+                guard
+                    .last_publish_event_kinds
+                    .iter()
+                    .filter(|kind| **kind == "replace_regular_file_base_slices")
+                    .count(),
+                1,
+                "the retry must choose tag 23 for the bound record"
+            );
             assert_eq!(
                 guard.events.len(),
                 stored_after_first,
