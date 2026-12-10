@@ -9518,6 +9518,127 @@ fn complete_then_partial_publish_in_same_batch_preserves_each_event_spans() {
 }
 
 #[test]
+fn production_batch_matches_each_publish_to_its_ready_size() {
+    use crate::schema::counters::NEXT_EVENT_SEQ;
+    use crate::shared_metadata::replication::batching::split_projected_event_batches;
+
+    let (_sender_dir, sender) = temp_pg_engine_for_unit();
+    let (_receiver_dir, receiver) = temp_pg_engine_for_unit();
+    let file = sender
+        .create_file(ROOT_INO, b"publish-size-pairing.txt", 0, 0, 0o644)
+        .expect("create sender file");
+    let receiver_file = receiver
+        .create_file(ROOT_INO, b"publish-size-pairing.txt", 0, 0, 0o644)
+        .expect("create receiver file");
+    assert_eq!(file.ino, receiver_file.ino);
+
+    let block = DEFAULT_BLOCK_SIZE;
+    let short_size = 2 * u64::from(block);
+    let event_start = sender
+        .local
+        .get_counter(NEXT_EVENT_SEQ)
+        .expect("read initial event sequence");
+    set_file_state(&sender, file.ino, short_size, 1);
+    for (index, object_id) in [(0, 78_001), (1, 78_002)] {
+        sender
+            .stage_payload_slice(file.ino, index, &PayloadRef::new_full(object_id, block))
+            .expect("stage complete short version");
+    }
+    mark_overlay_objects_uploaded(&sender, file.ino, 1, &[78_001, 78_002]);
+    assert!(
+        sender
+            .publish_regular_file_overlay_to_base_if_matches(file.ino, 1)
+            .expect("publish complete short version")
+    );
+
+    let extended_size = 5 * u64::from(block);
+    set_file_state(&sender, file.ino, extended_size, 2);
+    sender
+        .stage_payload_slice(file.ino, 4, &PayloadRef::new_full(78_005, block))
+        .expect("stage sparse extension");
+    mark_overlay_objects_uploaded(&sender, file.ino, 2, &[78_005]);
+    assert!(
+        sender
+            .publish_regular_file_overlay_to_base_if_matches(file.ino, 2)
+            .expect("publish sparse extension")
+    );
+
+    let event_end = sender
+        .local
+        .get_counter(NEXT_EVENT_SEQ)
+        .expect("read final event sequence");
+    let journal_events = sender
+        .local
+        .read_events_range(event_start, event_end)
+        .expect("read publisher journal events");
+    let projected = RemoteApplyCoordinator::project_local_batch(&journal_events);
+    let mut oversized_span = None;
+    let batches =
+        split_projected_event_batches(projected.events, "publisher", i64::MAX, &mut oversized_span)
+            .expect("form production event batches");
+    assert_eq!(batches.len(), 1, "both publications must share one batch");
+    let batch = batches[0]
+        .events
+        .iter()
+        .map(|event| event.event.clone())
+        .collect::<Vec<_>>();
+    let publications = batch
+        .iter()
+        .filter(|event| matches!(event, MetaEvent::PublishRegularFileBaseSlices { .. }))
+        .count();
+    assert_eq!(publications, 2);
+
+    let stale_attr = {
+        let mut attr = receiver
+            .get_attr(receiver_file.ino)
+            .expect("load receiver attr");
+        attr.size = 5 * u64::from(block);
+        attr.committed_size = attr.size;
+        attr.content_epoch = 10;
+        attr.committed_content_epoch = 10;
+        attr.upload_state = UploadState::Ready;
+        attr
+    };
+    let stale_slices = (0_u32..5)
+        .map(|index| {
+            SliceRecord::new(
+                SliceId(u64::from(index)),
+                SliceOrder(0),
+                SliceRange::new(index * block, (index + 1) * block).expect("stale range"),
+                PayloadRef::new_full(79_000 + u64::from(index), block),
+            )
+        })
+        .collect();
+    apply_foreign_batch(
+        &receiver,
+        &[
+            MetaEvent::PublishRegularFileBaseSlices {
+                ino: receiver_file.ino,
+                chunk_slices: vec![(ChunkId(0), stale_slices)],
+            },
+            MetaEvent::SetAttr { attr: stale_attr },
+        ],
+        &OverlayConflictSets::default(),
+        &HashSet::new(),
+    )
+    .expect("seed stale receiver base");
+
+    apply_foreign_batch(
+        &receiver,
+        &batch,
+        &OverlayConflictSets::default(),
+        &HashSet::new(),
+    )
+    .expect("apply production-formed publication batch");
+
+    assert_eq!(
+        lookup_object_ids(&receiver, file.ino, extended_size).expect("lookup applied graph"),
+        vec![78_001, 78_002, 78_005],
+        "the short complete publish replaces stale prefix and the later sparse publish keeps those spans"
+    );
+}
+
+#[test]
 fn sparse_ready_self_batch_preserves_imported_disjoint_base_ranges_when_not_complete() {
     let (_dir, pg) = temp_pg_engine_for_unit();
 

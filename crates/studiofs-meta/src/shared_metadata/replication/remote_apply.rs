@@ -1075,37 +1075,42 @@ impl<'a> RemoteApplyCoordinator<'a> {
     pub(crate) fn partial_regular_file_publish_indices(
         batch_events: &[MetaEvent],
     ) -> HashSet<usize> {
-        let mut ready_sizes = HashMap::new();
-        for event in batch_events {
-            match event {
-                MetaEvent::SetAttr { attr }
-                    if attr.kind == FileType::RegularFile
-                        && attr.upload_state == UploadState::Ready
-                        && attr.content_epoch == attr.committed_content_epoch
-                        && attr.size == attr.committed_size =>
-                {
-                    ready_sizes.insert(attr.ino, attr.committed_size);
-                }
-                _ => {}
-            }
-        }
-
         // Index only Publish events so apply callers can filter unrelated events safely.
         let mut publish_index = 0;
         batch_events
             .iter()
-            .filter_map(|event| {
+            .enumerate()
+            .filter_map(|(event_index, event)| {
                 let MetaEvent::PublishRegularFileBaseSlices { ino, .. } = event else {
                     return None;
                 };
                 let index = publish_index;
                 publish_index += 1;
-                let partial = match ready_sizes.get(ino) {
-                    Some(0) => false,
-                    Some(committed_size) => !Self::batch_publish_payload_covers_committed_extent(
+                let ready_attr = batch_events[event_index + 1..]
+                    .iter()
+                    .take_while(|candidate| {
+                        !matches!(
+                            candidate,
+                            MetaEvent::PublishRegularFileBaseSlices { ino: next_ino, .. }
+                                | MetaEvent::ReplaceRegularFileBaseSlices { ino: next_ino, .. }
+                                if next_ino == ino
+                        )
+                    })
+                    .find_map(|candidate| match candidate {
+                        MetaEvent::SetAttr { attr } if attr.ino == *ino => Some(attr),
+                        _ => None,
+                    });
+                let partial = match ready_attr.filter(|attr| {
+                    attr.kind == FileType::RegularFile
+                        && attr.upload_state == UploadState::Ready
+                        && attr.content_epoch == attr.committed_content_epoch
+                        && attr.size == attr.committed_size
+                }) {
+                    Some(attr) if attr.committed_size == 0 => false,
+                    Some(attr) => !Self::batch_publish_payload_covers_committed_extent(
                         std::slice::from_ref(event),
                         *ino,
-                        *committed_size,
+                        attr.committed_size,
                     ),
                     None => true,
                 };
