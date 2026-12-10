@@ -11579,6 +11579,22 @@ fn handle_backed_clean_growth_persistence_matches_platform_policy() {
                 .cloned()
                 .expect("non-macOS handle-backed growth should defer strict persistence");
             assert_eq!(dirty_attr.size, logical_size);
+            assert!(
+                vfs.snapshot_pending_local_dirty_inodes().contains(&ino),
+                "metadata-only handle growth must enter the background local-dirty queue"
+            );
+            assert!(
+                vfs.should_background_flush_pending_local_dirty_inode(ino),
+                "metadata-only handle growth must be eligible for a background flush"
+            );
+            vfs.flush_pending_payloads_for_shutdown()
+                .await
+                .expect("shutdown should persist metadata-only handle growth");
+            assert_eq!(
+                meta.get_attr(ino).expect("persisted grown attr").size,
+                logical_size,
+                "shutdown drain must commit metadata-only handle growth"
+            );
         }
 
         vfs.release_fh(fh).await.unwrap();

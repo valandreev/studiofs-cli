@@ -1508,6 +1508,33 @@ impl StudioVfs {
         ino: Ino,
         sticky_error_policy: StickyErrorPolicy,
     ) -> VfsResult<ExplicitFlushOutcome> {
+        self.flush_inode_barrier_with_policy(
+            ino,
+            sticky_error_policy,
+            DirtyAttrPersistPolicy::Ignore,
+        )
+        .await
+    }
+
+    /// Persist dirty attrs under the inode barrier. Unlike the payload worker
+    /// path, this materializes concurrent writer-stack changes before commit.
+    pub(super) async fn flush_inode_with_dirty_attrs(&self, ino: Ino) -> VfsResult<()> {
+        self.reject_private_store_ino(ino)?;
+        self.flush_inode_barrier_with_policy(
+            ino,
+            StickyErrorPolicy::Ignore,
+            DirtyAttrPersistPolicy::PersistIfPresent,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn flush_inode_barrier_with_policy(
+        &self,
+        ino: Ino,
+        sticky_error_policy: StickyErrorPolicy,
+        dirty_attr_persist_policy: DirtyAttrPersistPolicy,
+    ) -> VfsResult<ExplicitFlushOutcome> {
         self.wait_for_deferred_release_inflight(ino).await;
         // Interrupt and join the deferred materializer before taking the
         // session's write-side materialize gate. Taking Flush first can block
@@ -1529,7 +1556,7 @@ impl StudioVfs {
                     ino,
                     self.local_sync_policy_for_barrier(ino),
                     sticky_error_policy,
-                    DirtyAttrPersistPolicy::Ignore,
+                    dirty_attr_persist_policy,
                 )
                 .await?;
             Ok(ExplicitFlushOutcome {
