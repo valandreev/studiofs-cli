@@ -4698,6 +4698,8 @@ mod coordination_tests {
             counters::NEXT_EVENT_SEQ,
         };
         use crate::shared_metadata::replication::coordinator::publish_projected_event_batches_via_port;
+        use crate::shared_metadata::replication::local_state::write_replay_position_in_txn;
+        use crate::shared_metadata::replication::remote_apply::RemoteReplayApplyOutcome;
         use crate::shared_metadata::replication::sessions::{ClientSessionManager, RefreshMode};
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
@@ -4712,7 +4714,43 @@ mod coordination_tests {
             let (local, ino, setup_end) =
                 setup_rebased_base_replacement_local_engine(&dir.path().join("meta.redb"));
 
-            // Journal always stores tag 8; marker is bound to that Publish seq.
+            // An unmarked ordinary publish of the same inode, authored after the bound one.
+            let mut unmarked_attr = local.get_attr(ino).unwrap();
+            unmarked_attr.content_epoch += 1;
+            let mut unmarked_slice = SliceRecord::new(
+                SliceId(3),
+                SliceOrder(0),
+                SliceRange::new(0, 64).unwrap(),
+                PayloadRef::new_partial(96_001, 64),
+            );
+            unmarked_slice.payload_state = PayloadRefState::LocalOnly;
+            local
+                .flush_regular_file_overlay_slices_with_attr(
+                    ino,
+                    &[(ChunkId(0), vec![unmarked_slice])],
+                    Some(&unmarked_attr),
+                )
+                .unwrap();
+            assert_eq!(
+                local
+                    .mark_regular_file_overlay_objects_uploaded_if_match(
+                        ino,
+                        unmarked_attr.content_epoch,
+                        &[96_001],
+                    )
+                    .unwrap(),
+                vec![96_001]
+            );
+            assert!(
+                local
+                    .publish_regular_file_overlay_to_base_if_matches(
+                        ino,
+                        unmarked_attr.content_epoch
+                    )
+                    .unwrap()
+            );
+
+            // Journal always stores tag 8; marker is bound to the first Publish seq only.
             let pending_end = local.get_counter(NEXT_EVENT_SEQ).unwrap();
             let pending_events = local.read_events_range(setup_end, pending_end).unwrap();
             let seqs: Vec<u64> = (setup_end..pending_end).collect();
@@ -4786,28 +4824,53 @@ mod coordination_tests {
             )
             .expect("publish");
 
-            let expected_kind = if active_capability {
-                "replace_regular_file_base_slices"
+            // Only the seq-bound record is upgraded; the unmarked publish stays tag 8.
+            let expected: &[&str] = if active_capability {
+                &[
+                    "replace_regular_file_base_slices",
+                    "publish_regular_file_base_slices",
+                ]
             } else {
-                "publish_regular_file_base_slices"
+                &[
+                    "publish_regular_file_base_slices",
+                    "publish_regular_file_base_slices",
+                ]
             };
             {
                 let guard = adapter.state.lock().unwrap();
+                let base_kinds: Vec<&str> = guard
+                    .events
+                    .iter()
+                    .map(|ev| ev.event_type.as_str())
+                    .filter(|kind| {
+                        matches!(
+                            *kind,
+                            "publish_regular_file_base_slices" | "replace_regular_file_base_slices"
+                        )
+                    })
+                    .collect();
                 assert_eq!(
-                    guard
-                        .events
-                        .iter()
-                        .filter(|ev| ev.event_type == expected_kind)
-                        .count(),
-                    1,
+                    base_kinds, expected,
                     "active_capability={active_capability}"
                 );
             }
 
-            // Ack clears the marker in both cases.
-            local
-                .prune_acknowledged_base_replacements_before(pending_end)
-                .unwrap();
+            // Acknowledge through the replay cursor, the production path that advances
+            // `flushed_event_seq` and prunes bound markers in one write transaction.
+            let txn = local.begin_write_txn().unwrap();
+            write_replay_position_in_txn(
+                &txn,
+                &RemoteReplayApplyOutcome {
+                    changed: false,
+                    max_version: -1,
+                    max_namespace_version: -1,
+                    flushed_event_seq: Some(pending_end),
+                    serving_reconciled: false,
+                    scratch_reconciliation: Default::default(),
+                },
+            )
+            .unwrap();
+            txn.commit().unwrap();
             assert!(local.pending_base_replacement_seqs().unwrap().is_empty());
 
             // A subsequent ordinary write/publish on the same inode sends tag 8 even when active.
@@ -4885,6 +4948,132 @@ mod coordination_tests {
                 "ordinary publish must never upgrade to tag 23"
             );
         }
+    }
+
+    /// Documented limitation (persisted-format-compatibility §5): activation between a
+    /// lost tag-8 response and its retry dedups the retry against the tag-8 receipt.
+    #[test]
+    fn base_replacement_retry_deduplicated_after_activation_stays_tag8_and_clears_marker() {
+        use crate::compat::CAP_EVENT_REPLACE_BASE_SLICES_V1;
+        use crate::engine::MetaInodes;
+        use crate::schema::counters::NEXT_EVENT_SEQ;
+        use crate::shared_metadata::replication::coordinator::publish_projected_event_batches_via_port;
+        use crate::shared_metadata::replication::local_state::write_replay_position_in_txn;
+        use crate::shared_metadata::replication::remote_apply::RemoteReplayApplyOutcome;
+        use crate::shared_metadata::replication::sessions::{
+            ClientSessionManager, ManagedSessionLease, RefreshMode,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (local, _ino, setup_end) =
+            setup_rebased_base_replacement_local_engine(&dir.path().join("meta.redb"));
+        let pending_end = local.get_counter(NEXT_EVENT_SEQ).unwrap();
+        // Retained-receipt publications are the only digest-bearing batches, so the
+        // batch carries a receipt xattr with its own seq.
+        let mut pending_events = local.read_events_range(setup_end, pending_end).unwrap();
+        pending_events.push(MetaEvent::SetXattr {
+            ino: crate::schema::ROOT_INO,
+            name: crate::trash::RETAINED_RECEIPT_XATTR.to_vec(),
+            value: b"{}".to_vec(),
+            flags: 0,
+        });
+        let acked_end = pending_end + 1;
+        let seqs: Vec<u64> = (setup_end..acked_end).collect();
+
+        let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+            SharedBackendProfile::postgres_baseline(),
+        ));
+        let manager = ClientSessionManager::new(crate::schema::MetadataBackend::Postgres);
+        let shutdown = AtomicBool::new(false);
+        let refresh = |mode: RefreshMode| {
+            manager.refresh_session(
+                Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+                Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+                adapter.volume_id,
+                Duration::from_secs(5),
+                &shutdown,
+                mode,
+                |fut| rt.block_on(fut),
+            )
+        };
+        let publish = |session: ManagedSessionLease| {
+            publish_projected_event_batches_via_port(
+                &local,
+                Arc::clone(&adapter) as Arc<dyn SharedEventLogPort>,
+                adapter.volume_id,
+                "client-slot:1",
+                1_000,
+                1024 * 1024,
+                Duration::from_secs(5),
+                pending_events.clone(),
+                Some(&seqs),
+                None,
+                &mut None,
+                || Ok(session.clone()),
+                |stale| refresh(RefreshMode::ForcePublication(stale)),
+                |fut| rt.block_on(fut),
+                |res| res,
+            )
+        };
+
+        // First attempt is stored as tag 8 because the capability is still inactive.
+        publish(refresh(RefreshMode::Publication).expect("session")).expect("first publish");
+        let stored_after_first = adapter.state.lock().unwrap().events.len();
+
+        // Activation lands before the retry of the same batch.
+        {
+            let mut guard = adapter.state.lock().unwrap();
+            let policy = guard.policy.as_mut().unwrap();
+            policy
+                .requirements
+                .read
+                .insert(CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned());
+            policy.requirements.features.insert(
+                CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned(),
+                crate::volume_protocol::FeatureState::Required,
+            );
+        }
+        publish(refresh(RefreshMode::Publication).expect("session after activation"))
+            .expect("retry deduplicated against the tag-8 receipt");
+        {
+            let guard = adapter.state.lock().unwrap();
+            assert_eq!(
+                guard.events.len(),
+                stored_after_first,
+                "deduplicated retry must not store a second copy"
+            );
+            assert!(
+                guard
+                    .events
+                    .iter()
+                    .all(|ev| ev.event_type != "replace_regular_file_base_slices"),
+                "the stored batch stays tag 8"
+            );
+        }
+
+        // Nothing is stuck: the marker remains until replay acknowledges the bound seq.
+        assert!(!local.pending_base_replacement_seqs().unwrap().is_empty());
+        let txn = local.begin_write_txn().unwrap();
+        write_replay_position_in_txn(
+            &txn,
+            &RemoteReplayApplyOutcome {
+                changed: false,
+                max_version: -1,
+                max_namespace_version: -1,
+                flushed_event_seq: Some(acked_end),
+                serving_reconciled: false,
+                scratch_reconciliation: Default::default(),
+            },
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        assert!(local.pending_base_replacement_seqs().unwrap().is_empty());
     }
 
     #[test]
