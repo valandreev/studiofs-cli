@@ -146,7 +146,12 @@ fn suppressed_replica_base_mirror_skips_invalidation_derivation_reads() {
     // Self-batch base mirroring discards its intents, so it must not derive them.
     let txn = engine.begin_write_txn().unwrap();
     txn.without_invalidations(|| {
-        RedbMetaEngine::apply_replica_events_to_base_in_txn(&txn, &events, &HashSet::new())
+        RedbMetaEngine::apply_replica_events_to_base_in_txn(
+            &txn,
+            &events,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
     })
     .unwrap();
     txn.commit().unwrap();
@@ -155,7 +160,13 @@ fn suppressed_replica_base_mirror_skips_invalidation_derivation_reads() {
 
     // Control: the same mirror outside suppression still derives and journals intents.
     let txn = engine.begin_write_txn().unwrap();
-    RedbMetaEngine::apply_replica_events_to_base_in_txn(&txn, &events, &HashSet::new()).unwrap();
+    RedbMetaEngine::apply_replica_events_to_base_in_txn(
+        &txn,
+        &events,
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .unwrap();
     txn.commit().unwrap();
     assert!(replication::take_replica_invalidation_derivations() > 0);
     assert!(!engine.take_invalidation_batches().is_empty());
@@ -447,6 +458,7 @@ fn self_rename_mirror_reconcile_uses_exact_dentry_keys() {
         RedbMetaEngine::apply_replica_events_to_base_in_txn(
             &txn,
             std::slice::from_ref(&rename),
+            &HashSet::new(),
             &HashSet::new(),
         )
     })

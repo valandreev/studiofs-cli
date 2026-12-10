@@ -9329,6 +9329,141 @@ fn protected_base_replacement_preserves_newer_local_payload() {
 }
 
 #[test]
+fn base_replacement_self_ack_matches_across_tag8_and_tag23() {
+    let chunk_slices = vec![(
+        ChunkId(0),
+        vec![SliceRecord::new(
+            SliceId(0),
+            SliceOrder(0),
+            SliceRange::new(0, 4096).expect("range"),
+            PayloadRef::new_partial(77_401, 4096),
+        )],
+    )];
+    let publish = MetaEvent::PublishRegularFileBaseSlices {
+        ino: 42,
+        chunk_slices: chunk_slices.clone(),
+    };
+    let replace = MetaEvent::ReplaceRegularFileBaseSlices {
+        ino: 42,
+        chunk_slices,
+    };
+
+    // Capability active: local journal stores tag 8, echoed remote batch carries tag 23.
+    assert_eq!(
+        RemoteApplyCoordinator::matching_local_prefix(
+            std::slice::from_ref(&publish),
+            std::slice::from_ref(&replace),
+            None,
+        )
+        .expect("match tag8 local against tag23 echo"),
+        Some(1)
+    );
+
+    // Capability inactive / opposite encoding: local tag 23 against echoed tag 8.
+    assert_eq!(
+        RemoteApplyCoordinator::matching_local_prefix(
+            std::slice::from_ref(&replace),
+            std::slice::from_ref(&publish),
+            None,
+        )
+        .expect("match tag23 local against tag8 echo"),
+        Some(1)
+    );
+
+    // Unequal slices must not match.
+    let different = MetaEvent::ReplaceRegularFileBaseSlices {
+        ino: 42,
+        chunk_slices: vec![(
+            ChunkId(0),
+            vec![SliceRecord::new(
+                SliceId(1),
+                SliceOrder(0),
+                SliceRange::new(0, 4096).expect("range"),
+                PayloadRef::new_partial(77_402, 4096),
+            )],
+        )],
+    };
+    assert_eq!(
+        RemoteApplyCoordinator::matching_local_prefix(&[publish], &[different], None)
+            .expect("mismatch"),
+        None
+    );
+}
+
+#[test]
+fn base_replacement_following_partial_publish_in_same_batch_still_replaces() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+
+    let file = pg
+        .create_file(ROOT_INO, b"partial-then-replace.txt", 0, 0, 0o644)
+        .expect("create file");
+    let logical_size = u64::from(DEFAULT_CHUNK_SIZE) + 4096;
+    set_file_state(&pg, file.ino, logical_size, 1);
+    let peer_tail = PayloadRef::new_partial(77_410, 4096);
+    pg.stage_payload_slice(
+        file.ino,
+        DEFAULT_CHUNK_SIZE / DEFAULT_BLOCK_SIZE,
+        &peer_tail,
+    )
+    .expect("stage peer tail");
+    mark_overlay_objects_uploaded(&pg, file.ino, 1, &[peer_tail.object_id]);
+    assert!(
+        pg.publish_regular_file_overlay_to_base_if_matches(file.ino, 1)
+            .expect("publish peer tail")
+    );
+
+    let partial_first = PayloadRef::new_partial(77_411, 4096);
+    let remote_replace = PayloadRef::new_partial(77_412, 4096);
+    let mut remote_attr = pg.get_attr(file.ino).expect("load attr");
+    remote_attr.size = logical_size;
+    remote_attr.committed_size = logical_size;
+    remote_attr.content_epoch = 2;
+    remote_attr.committed_content_epoch = 2;
+    remote_attr.upload_state = UploadState::Ready;
+    let remote_batch = vec![
+        MetaEvent::PublishRegularFileBaseSlices {
+            ino: file.ino,
+            chunk_slices: vec![(
+                ChunkId(0),
+                vec![SliceRecord::new(
+                    SliceId(0),
+                    SliceOrder(0),
+                    SliceRange::new(0, 4096).expect("partial range"),
+                    partial_first,
+                )],
+            )],
+        },
+        MetaEvent::ReplaceRegularFileBaseSlices {
+            ino: file.ino,
+            chunk_slices: vec![(
+                ChunkId(0),
+                vec![SliceRecord::new(
+                    SliceId(1),
+                    SliceOrder(0),
+                    SliceRange::new(0, 4096).expect("replace range"),
+                    remote_replace,
+                )],
+            )],
+        },
+        MetaEvent::SetAttr { attr: remote_attr },
+    ];
+
+    apply_foreign_batch(
+        &pg,
+        &remote_batch,
+        &OverlayConflictSets::default(),
+        &HashSet::new(),
+    )
+    .expect("apply batch with partial publish followed by replace");
+
+    assert_eq!(
+        lookup_object_ids(&pg, file.ino, logical_size).expect("lookup replaced graph"),
+        vec![remote_replace.object_id],
+        "ReplaceRegularFileBaseSlices must still replace the whole graph even when preceded by a partial Publish in the same batch"
+    );
+}
+
+#[test]
 fn sparse_ready_self_batch_preserves_imported_disjoint_base_ranges_when_not_complete() {
     let (_dir, pg) = temp_pg_engine_for_unit();
 

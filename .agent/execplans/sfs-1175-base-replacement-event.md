@@ -19,7 +19,9 @@ The losing peer of a retained-restore race (PR #1153) rebases its accepted write
 - [x] (2026-12-10) Coordinator upgrades only the seq-bound tag-8 record to tag 23 when the session policy's `read` set includes `CAP_EVENT_REPLACE_BASE_SLICES_V1` (no tag 23 ever stored in the local redb journal).
 - [x] (2026-12-10) Unit tests (codec, producer seq-binding & upgrade, same-cache 0.2.6 rollback decodability, marker cleanup, compat evaluator, reachability, apply unprotected and protected) pass.
 - [x] (2026-12-10) PostgreSQL lifecycle test extended. It compiles. It could not run here because the local PostgreSQL service was down.
-- [x] (2026-12-10) `docs/persisted-format-compatibility.md` §2 and §5 document `pending_base_replacement` and tag 23.
+- [x] (2026-12-10) `docs/persisted-format-compatibility.md` §2 and §5 document `pending_base_replacement`, tag 23, and the two-step rollback (`Required -> Compatible -> Available` plus checkpoint).
+- [x] (2026-12-10) Self-batch ack (`matching_local_prefix_omitting`) matches `PublishRegularFileBaseSlices` and `ReplaceRegularFileBaseSlices` with equal `(ino, chunk_slices)`.
+- [x] (2026-12-10) Base apply (`apply_events_to_base_in_txn`, `retained::apply_batch`) decides `partial` per event so a `ReplaceRegularFileBaseSlices` in the same batch as a partial `PublishRegularFileBaseSlices` still replaces.
 
 
 ## Surprises & Discoveries

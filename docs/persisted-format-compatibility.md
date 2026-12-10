@@ -618,12 +618,16 @@ that declares support for 0.2.5 (the compiled test successor of
     with `event_kind_unknown`, because unknown `event.` names are never
     ignorable. Before activation they mount, read, write and delete
     unchanged and lose only this convergence.
-  - Rollback: `deactivate` stops new tag 23 publication (the coordinator
-    publishes the journaled tag 8 record instead). Tag 23 rows that were
-    already persisted in PostgreSQL stay in the log. 0.2.5 and 0.2.6 readers
-    decode them as `UpgradeRequired` (unknown tag) and need a serving
-    checkpoint taken after the last tag 23 row. Downgrade of replay across
-    that history is unsupported.
+  - Rollback: one `deactivate` from `required` lands on `compatible`, not
+    `available`, and removes the capability from `read`; new publications
+    then go out as tag 8. Because `compatible` capabilities stay in the
+    policy's feature set and the evaluator still rejects unknown `event.*`
+    capabilities even when optional, 0.2.5 and 0.2.6 readers remain fenced
+    until a second `deactivate` moves the feature from `compatible` to
+    `available` and a serving checkpoint is taken after the last tag 23 row.
+    Tag 23 rows that were already persisted in PostgreSQL stay in the log;
+    0.2.5 and 0.2.6 readers decode them as `UpgradeRequired` (unknown tag),
+    so downgrade of replay across that history is unsupported.
 - Publication negotiation (SFS-1010): the registry names each tag's read
   capability. The publisher validates its session against the policy epoch
   and checks every event's oldest faithful tag against the policy `read`

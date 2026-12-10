@@ -290,12 +290,15 @@ impl SharedRetainedStateFold {
             }
             if let Some((ino, chunk_slices)) = event.base_slices() {
                 if self.inodes.contains(&ino) {
+                    let is_partial =
+                        matches!(event, MetaEvent::PublishRegularFileBaseSlices { .. })
+                            && partial_publish_inodes.contains(&ino);
                     // Every published batch is foreign to the shared base this
                     // reconstructs, as it is for a peer that replays it fresh.
                     RedbMetaEngine::apply_base_publish_to_graph(
                         self.base_graphs.entry(ino).or_default(),
                         chunk_slices,
-                        partial_publish_inodes.contains(&ino),
+                        is_partial,
                         false,
                     )?;
                 }

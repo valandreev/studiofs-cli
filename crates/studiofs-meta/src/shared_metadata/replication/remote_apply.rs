@@ -1854,7 +1854,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         );
         // A publication carries the sender's whole graph, and own history replays onto a rebuilt
         // base in PostgreSQL order, so it replaces base instead of merging as a partial update.
-        let partial_publish_inodes = if replays_own_history {
+        let mut partial_publish_inodes = if replays_own_history {
             HashSet::new()
         } else {
             Self::partial_regular_file_publish_inodes(&batch_events)
@@ -1864,9 +1864,9 @@ impl<'a> RemoteApplyCoordinator<'a> {
             &batch_events,
             &protected_regular_file_inodes,
         )?;
-        base_range_preserve_inodes.extend(partial_publish_inodes.iter().copied());
         if replays_own_history {
             base_range_preserve_inodes.clear();
+            partial_publish_inodes.clear();
         }
         let mut stale_partial_ready_attr_inodes = HashSet::new();
         for event in &batch_events {
@@ -1916,6 +1916,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 )
             }),
             &base_range_preserve_inodes,
+            &partial_publish_inodes,
         )?;
         let serving_events = batch_events
             .iter()
@@ -2162,10 +2163,12 @@ impl<'a> RemoteApplyCoordinator<'a> {
         // base tables must not re-announce them: the echo would purge unchanged OS
         // cache data and, for writers or removed inodes, fail adapter admission and
         // degrade cache coherence. Serving reconciliation below keeps its intents.
+        let empty_protected = HashSet::new();
         txn.without_invalidations(|| {
             RedbMetaEngine::apply_own_events_to_base_in_txn(
                 txn,
                 &batch_events,
+                &empty_protected,
                 &partial_publish_inodes,
             )
         })?;
@@ -2593,8 +2596,11 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 }
                 #[cfg(test)]
                 LOCAL_PROJECTION_WORK.with(|work| work.set(work.get() + 1));
-                if Self::project_remote_event(&local_events[source_index]).as_deref()
-                    != Some(remote_event)
+                if !Self::project_remote_event(&local_events[source_index])
+                    .as_deref()
+                    .is_some_and(|projected| {
+                        Self::events_match_for_self_ack(projected, remote_event)
+                    })
                 {
                     matches = false;
                     break;
@@ -2605,6 +2611,16 @@ impl<'a> RemoteApplyCoordinator<'a> {
             }
         }
         Ok(None)
+    }
+
+    fn events_match_for_self_ack(local_event: &MetaEvent, remote_event: &MetaEvent) -> bool {
+        if local_event == remote_event {
+            return true;
+        }
+        matches!(
+            (local_event.base_slices(), remote_event.base_slices()),
+            (Some(local), Some(remote)) if local == remote
+        )
     }
 
     fn update_prefix_event_visibility(

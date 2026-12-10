@@ -1411,6 +1411,7 @@ impl RedbMetaEngine {
             &txn,
             events.iter(),
             protected_regular_file_inodes,
+            &HashSet::new(),
         )?;
         let scratch_outcome =
             self.reconcile_scratch_after_tracked_mutations_in_txn(&txn, &pre_scratch)?;
@@ -1424,8 +1425,15 @@ impl RedbMetaEngine {
         txn: &RedbWriteTransaction<'_>,
         events: impl IntoIterator<Item = &'event crate::events::MetaEvent>,
         protected_regular_file_inodes: &HashSet<Ino>,
+        partial_publish_inodes: &HashSet<Ino>,
     ) -> MetaResult<()> {
-        Self::apply_events_to_base_in_txn(txn, events, protected_regular_file_inodes, false)
+        Self::apply_events_to_base_in_txn(
+            txn,
+            events,
+            protected_regular_file_inodes,
+            partial_publish_inodes,
+            false,
+        )
     }
 
     /// Mirrors this client's own events. A protected merge assumes an echo older than the local
@@ -1434,14 +1442,22 @@ impl RedbMetaEngine {
         txn: &RedbWriteTransaction<'_>,
         events: impl IntoIterator<Item = &'event crate::events::MetaEvent>,
         protected_regular_file_inodes: &HashSet<Ino>,
+        partial_publish_inodes: &HashSet<Ino>,
     ) -> MetaResult<()> {
-        Self::apply_events_to_base_in_txn(txn, events, protected_regular_file_inodes, true)
+        Self::apply_events_to_base_in_txn(
+            txn,
+            events,
+            protected_regular_file_inodes,
+            partial_publish_inodes,
+            true,
+        )
     }
 
     fn apply_events_to_base_in_txn<'event>(
         txn: &RedbWriteTransaction<'_>,
         events: impl IntoIterator<Item = &'event crate::events::MetaEvent>,
         protected_regular_file_inodes: &HashSet<Ino>,
+        partial_publish_inodes: &HashSet<Ino>,
         own_publish: bool,
     ) -> MetaResult<()> {
         for event in events {
@@ -1715,13 +1731,26 @@ impl RedbMetaEngine {
                         )?;
                     }
                 }
-                crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
-                | crate::events::MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices } => {
+                crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } => {
+                    let preserve = protected_regular_file_inodes.contains(ino)
+                        || partial_publish_inodes.contains(ino);
                     Self::merge_regular_file_base_publish_in_txn(
                         txn,
                         *ino,
                         chunk_slices.as_slice(),
-                        protected_regular_file_inodes.contains(ino),
+                        preserve,
+                        own_publish,
+                    )?;
+                }
+                crate::events::MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices } => {
+                    // A Replace is always complete and never takes preserve from the
+                    // batch-level partial set, only from protected / newer local authority.
+                    let preserve = protected_regular_file_inodes.contains(ino);
+                    Self::merge_regular_file_base_publish_in_txn(
+                        txn,
+                        *ino,
+                        chunk_slices.as_slice(),
+                        preserve,
                         own_publish,
                     )?;
                 }
