@@ -1202,6 +1202,23 @@ impl MountedWriterStack {
         self.dirty_bytes_for_inode(ino) > 0
     }
 
+    /// Time since the latest write accepted for `ino` while the stack still tracks its writer.
+    pub(super) fn time_since_last_write(&self, ino: Ino) -> Option<Duration> {
+        let file = {
+            let shard = self.shards[Self::inode_shard_index(ino)].lock();
+            shard.files.get(&ino).cloned()
+        }?;
+        let file = file.lock();
+        (file.ino == ino).then(|| file.last_write.elapsed())
+    }
+
+    #[cfg(test)]
+    pub(super) fn backdate_last_write_for_test(&self, ino: Ino, by: Duration) {
+        let shard = self.shards[Self::inode_shard_index(ino)].lock();
+        let mut file = shard.files[&ino].lock();
+        file.last_write -= by;
+    }
+
     pub(super) fn dirty_bytes_for_inode(&self, ino: Ino) -> usize {
         let file = {
             let shard = self.shards[Self::inode_shard_index(ino)].lock();

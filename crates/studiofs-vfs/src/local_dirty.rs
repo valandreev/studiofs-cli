@@ -2621,8 +2621,19 @@ impl StudioVfs {
     pub(super) fn should_background_flush_pending_local_dirty_inode(&self, ino: Ino) -> bool {
         let has_pending_payloads = self.has_pending_local_dirty_payloads_for_inode(ino);
         if !has_pending_payloads {
-            // Deferred namespace attrs are committed by the namespace drain.
+            // Deferred namespace attrs are committed by the namespace drain. Every
+            // write touches the dirty attr before its bytes reach the writer stack,
+            // so an active writer looks metadata-only between drains; its barrier
+            // would interrupt the deferred materializer and seal each write tail
+            // into a tiny payload object. Wait for writes to go idle instead.
             if self.state.writer_stack.has_dirty_writers(ino)
+                || self
+                    .state
+                    .writer_stack
+                    .time_since_last_write(ino)
+                    .is_some_and(|elapsed| {
+                        elapsed < Self::deferred_materialization_linger_duration()
+                    })
                 || self.has_deferred_namespace_attr_or_inode(ino)
                 || self.is_scratch_inode(ino).unwrap_or(true)
             {
