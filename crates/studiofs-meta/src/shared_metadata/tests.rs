@@ -4950,6 +4950,73 @@ mod coordination_tests {
         }
     }
 
+    /// The journal's production ack (`complete_local_event_ranges`) prunes a marker that sits
+    /// below the advanced cursor, even though no completed range covers it.
+    #[test]
+    fn base_replacement_marker_clears_through_journal_ack_cursor_advance() {
+        use crate::engine::MetaInodes;
+        use crate::schema::counters::NEXT_EVENT_SEQ;
+        use crate::shared_metadata::replication::journal::LocalJournal;
+        use crate::shared_metadata::replication::local_state::{
+            LocalEventProgress, LocalEventRange, PendingReplicationState,
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (local, _ino, _setup_end) =
+            setup_rebased_base_replacement_local_engine(&dir.path().join("meta.redb"));
+        let pending_end = local.get_counter(NEXT_EVENT_SEQ).unwrap();
+        assert!(!local.pending_base_replacement_seqs().unwrap().is_empty());
+
+        // The cursor already sits past the bound seq, so that marker is stale.
+        let version = AtomicI64::new(-1);
+        let namespace = AtomicI64::new(-1);
+        let flushed = AtomicU64::new(pending_end);
+        let replay_before_publish = AtomicBool::new(false);
+        let progress = Mutex::new(LocalEventProgress::default());
+        let position = Mutex::new(());
+        let pending = Mutex::new(PendingReplicationState::default());
+        let hidden = Mutex::new(None);
+        let visible = Mutex::new(None);
+        let open = Mutex::new(HashMap::new());
+        let inflight = AtomicU32::new(0);
+        let hook = Mutex::new(None);
+        let journal = LocalJournal {
+            local: &local,
+            local_version: &version,
+            namespace_version: &namespace,
+            flushed_event_seq: &flushed,
+            replay_before_publish: &replay_before_publish,
+            local_event_progress: &progress,
+            local_position_lock: &position,
+            pending_state: &pending,
+            pending_hidden_window: &hidden,
+            pending_visible_window: &visible,
+            active_open_inodes: &open,
+            inflight_replication_ops: &inflight,
+            volume_id: 1,
+            flush_interval: Duration::from_secs(1),
+            flush_idle_grace: Duration::from_secs(1),
+            flush_ops_threshold: 1,
+            catch_up_fault_hook: &hook,
+        };
+
+        // Ack one event past the cursor. That range does not cover the stale marker.
+        journal
+            .complete_local_event_ranges(&[LocalEventRange {
+                start: pending_end,
+                end: pending_end + 1,
+            }])
+            .unwrap();
+        assert_eq!(
+            flushed.load(Ordering::SeqCst),
+            pending_end + 1,
+            "the cursor must advance so the cursor prune path runs"
+        );
+        assert!(local.pending_base_replacement_seqs().unwrap().is_empty());
+    }
+
     /// Documented limitation (persisted-format-compatibility §5): activation between a
     /// lost tag-8 response and its retry dedups the retry against the tag-8 receipt.
     #[test]
