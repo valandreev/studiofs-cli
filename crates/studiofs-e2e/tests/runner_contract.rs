@@ -224,7 +224,9 @@ fn linux_workflow_runs_the_backend_matrix_with_one_command() {
     let workflow = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/linux-e2e.yml"),
     )
-    .unwrap();
+    .unwrap()
+    // Windows checkouts with core.autocrlf=true see CRLF.
+    .replace("\r\n", "\n");
     assert!(workflow.contains("options: [smoke, full, backend-matrix]"));
     let branch = workflow
         .split_once(r#"if [[ "${E2E_TARGET}" == "backend-matrix" ]]; then"#)
