@@ -288,6 +288,19 @@ impl SharedRetainedStateFold {
             if !track_base_graph {
                 continue;
             }
+            if let Some((ino, chunk_slices)) = event.base_slices() {
+                if self.inodes.contains(&ino) {
+                    // Every published batch is foreign to the shared base this
+                    // reconstructs, as it is for a peer that replays it fresh.
+                    RedbMetaEngine::apply_base_publish_to_graph(
+                        self.base_graphs.entry(ino).or_default(),
+                        chunk_slices,
+                        partial_publish_inodes.contains(&ino),
+                        false,
+                    )?;
+                }
+                continue;
+            }
             match event {
                 MetaEvent::SetAttr { attr } if self.inodes.contains(&attr.ino) => {
                     self.base_identities
@@ -316,19 +329,6 @@ impl SharedRetainedStateFold {
                         self.base_graphs.remove(&ino);
                         self.base_identities.remove(&ino);
                     }
-                }
-                MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
-                | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices }
-                    if self.inodes.contains(&ino) =>
-                {
-                    // Every published batch is foreign to the shared base this
-                    // reconstructs, as it is for a peer that replays it fresh.
-                    RedbMetaEngine::apply_base_publish_to_graph(
-                        self.base_graphs.entry(ino).or_default(),
-                        &chunk_slices,
-                        partial_publish_inodes.contains(&ino),
-                        false,
-                    )?;
                 }
                 MetaEvent::SetRegularFileOverlaySlices { ino, chunk_slices }
                     if self.inodes.contains(&ino) =>

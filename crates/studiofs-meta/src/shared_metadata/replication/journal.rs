@@ -196,7 +196,8 @@ impl<'a> LocalJournal<'a> {
             return Ok(());
         }
         self.local.set_counter(LOCAL_PG_FLUSHED_EVENT_SEQ, seq)?;
-        self.local.prune_acknowledged_base_replacements_before(seq)?;
+        self.local
+            .prune_acknowledged_base_replacements_before(seq)?;
         self.flushed_event_seq.store(seq, Ordering::SeqCst);
         Ok(())
     }

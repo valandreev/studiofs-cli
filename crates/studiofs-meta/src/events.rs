@@ -219,6 +219,8 @@ pub(crate) fn ensure_publishable<'a>(
         .try_for_each(|event| negotiate_wire_tag(event, protocol).map(drop))
 }
 
+pub(crate) type ChunkSliceList = (crate::schema::ChunkId, Vec<crate::schema::SliceRecord>);
+
 /// Represents a single mutation to the metadata state.
 /// These events are appended to a local journal and eventually pushed to S3
 /// to achieve Event Sourcing and Eventual Consistency.
@@ -463,6 +465,19 @@ impl MetaEvent {
                 | Self::RemoveLocalEntry { .. }
                 | Self::RenameEntry { .. }
         )
+    }
+
+    /// Returns `(ino, chunk_slices)` for regular-file base publication events
+    /// (`PublishRegularFileBaseSlices` or `ReplaceRegularFileBaseSlices`).
+    #[must_use]
+    pub(crate) fn base_slices(&self) -> Option<(u64, &[ChunkSliceList])> {
+        match self {
+            Self::PublishRegularFileBaseSlices { ino, chunk_slices }
+            | Self::ReplaceRegularFileBaseSlices { ino, chunk_slices } => {
+                Some((*ino, chunk_slices))
+            }
+            _ => None,
+        }
     }
 
     /// Returns the primary Inode associated with this event, if applicable.

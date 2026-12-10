@@ -934,26 +934,17 @@ impl RedbMetaEngine {
                     // winner's graph. Recover B's accepted graph from its unpublished publish
                     // event first, with any pending overlay layered above it.
                     let latest_published_chunks = || {
-                        rows[end + 1..]
-                            .iter()
-                            .rev()
-                            .find_map(|(_, event)| match event {
-                                crate::MetaEvent::PublishRegularFileBaseSlices {
-                                    ino: event_ino,
-                                    chunk_slices,
-                                }
-                                | crate::MetaEvent::ReplaceRegularFileBaseSlices {
-                                    ino: event_ino,
-                                    chunk_slices,
-                                } if *event_ino == ino => {
-                                    let mut chunks = chunk_slices.clone();
+                        rows[end + 1..].iter().rev().find_map(|(_, event)| {
+                            event.base_slices().and_then(|(event_ino, chunk_slices)| {
+                                (event_ino == ino).then(|| {
+                                    let mut chunks = chunk_slices.to_vec();
                                     for (_, slices) in &mut chunks {
                                         slices.sort_by_key(|slice| slice.order);
                                     }
-                                    Some(chunks)
-                                }
-                                _ => None,
+                                    chunks
+                                })
                             })
+                        })
                     };
                     let chunks = if Self::is_fully_published_regular_file(&current)
                         || (!Self::has_regular_file_chunk_rows_in_write_txn(
@@ -1006,11 +997,13 @@ impl RedbMetaEngine {
                     rebased.committed_size = 0;
                     rebased.upload_state = crate::UploadState::Updating;
                     for (seq, event) in &rows[end + 1..] {
-                        if matches!(event,
+                        if matches!(
+                            event,
                             crate::MetaEvent::SetRegularFileOverlaySlices { ino: event_ino, .. }
-                                | crate::MetaEvent::PublishRegularFileBaseSlices { ino: event_ino, .. }
-                                | crate::MetaEvent::ReplaceRegularFileBaseSlices { ino: event_ino, .. }
-                                if *event_ino == ino)
+                                if *event_ino == ino
+                        ) || event
+                            .base_slices()
+                            .is_some_and(|(event_ino, _)| event_ino == ino)
                             || matches!(event, crate::MetaEvent::SetAttr { attr } if attr.ino == ino)
                         {
                             replacements.insert(*seq, noop.clone());
@@ -1059,19 +1052,11 @@ impl RedbMetaEngine {
                 }
                 let mut idx = end + 1;
                 while idx + 1 < rows.len() {
-                    if let (
-                        (
-                            pub_seq,
-                            crate::MetaEvent::PublishRegularFileBaseSlices {
-                                ino: event_ino, ..
-                            }
-                            | crate::MetaEvent::ReplaceRegularFileBaseSlices {
-                                ino: event_ino, ..
-                            },
-                        ),
-                        (attr_seq, crate::MetaEvent::SetAttr { attr }),
-                    ) = (&rows[idx], &rows[idx + 1])
-                        && *event_ino == ino
+                    if let ((pub_seq, event), (attr_seq, crate::MetaEvent::SetAttr { attr })) =
+                        (&rows[idx], &rows[idx + 1])
+                        && event
+                            .base_slices()
+                            .is_some_and(|(event_ino, _)| event_ino == ino)
                         && attr.ino == ino
                         && attr.kind == FileType::RegularFile
                         && attr.content_epoch == restore_epoch

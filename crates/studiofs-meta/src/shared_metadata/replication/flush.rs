@@ -101,9 +101,7 @@ impl LocalJournal<'_> {
             .iter()
             .map(|&selected_index| {
                 selected_local_event_seq(&selected.ranges, selected_index).ok_or_else(|| {
-                    MetaError::Storage(
-                        "projected event has no local journal sequence".to_string(),
-                    )
+                    MetaError::Storage("projected event has no local journal sequence".to_string())
                 })
             })
             .collect::<MetaResult<Vec<_>>>()?;

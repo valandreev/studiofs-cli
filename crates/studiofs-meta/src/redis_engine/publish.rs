@@ -134,11 +134,11 @@ fn published_object_ids(chunk_slices: &[(ChunkId, Vec<SliceRecord>)]) -> BTreeSe
 /// the same inode overrides an earlier one, and removal events clear the set.
 /// `load` folds a restored tail with the same rule (SFS-1165).
 pub(super) fn fold_inode_objects(after: &mut BTreeMap<u64, BTreeSet<u64>>, event: &MetaEvent) {
+    if let Some((ino, chunk_slices)) = event.base_slices() {
+        after.insert(ino, published_object_ids(chunk_slices));
+        return;
+    }
     match event {
-        MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
-        | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices } => {
-            after.insert(*ino, published_object_ids(chunk_slices));
-        }
         MetaEvent::RemoveRegularFileGraph { ino } | MetaEvent::RemoveAttr { ino } => {
             after.insert(*ino, BTreeSet::new());
         }

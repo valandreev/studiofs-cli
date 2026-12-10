@@ -4507,11 +4507,11 @@ mod coordination_tests {
         use crate::engine::{MetaEngine, MetaFsOps, MetaInodes, MetaPayloadObjects};
         use crate::redb_engine::RedbMetaEngine;
         use crate::redb_engine::retained::tests::RestoreTestEntry;
-        use crate::trash::MetaVolumeSettings;
         use crate::schema::{
             ChunkId, PayloadRef, PayloadRefState, ROOT_INO, SliceId, SliceOrder, SliceRange,
             SliceRecord, counters::NEXT_EVENT_SEQ,
         };
+        use crate::trash::MetaVolumeSettings;
 
         let local = RedbMetaEngine::open(path).expect("open redb");
         local.init_root(0, 0).unwrap();
@@ -4530,15 +4530,11 @@ mod coordination_tests {
         .unwrap();
         local.set_format_info(&format).unwrap();
         local.compare_and_set_trash_days(0, 7).unwrap().unwrap();
-        let store = local
-            .create_dir(ROOT_INO, b"private", 0, 0, 0o700)
-            .unwrap();
+        let store = local.create_dir(ROOT_INO, b"private", 0, 0, 0o700).unwrap();
         let winner_parent = local
             .create_dir(ROOT_INO, b"winner-p", 0, 0, 0o755)
             .unwrap();
-        let loser_parent = local
-            .create_dir(ROOT_INO, b"loser-p", 0, 0, 0o755)
-            .unwrap();
+        let loser_parent = local.create_dir(ROOT_INO, b"loser-p", 0, 0, 0o755).unwrap();
         let source = local.create_dir(ROOT_INO, b"src", 0, 0, 0o755).unwrap();
         let file = local.create_file(source.ino, b"f", 0, 0, 0o644).unwrap();
 

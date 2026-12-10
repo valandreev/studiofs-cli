@@ -1055,13 +1055,19 @@ impl<'a> RemoteApplyCoordinator<'a> {
     pub(crate) fn regular_file_serving_reconcile_inodes(events: &[MetaEvent]) -> HashSet<Ino> {
         events
             .iter()
-            .filter_map(|event| match event {
-                MetaEvent::SetAttr { attr } if attr.kind == FileType::RegularFile => Some(attr.ino),
-                MetaEvent::PublishRegularFileBaseSlices { ino, .. }
-                | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
-                | MetaEvent::RemoveAttr { ino }
-                | MetaEvent::RemoveRegularFileGraph { ino } => Some(*ino),
-                _ => None,
+            .filter_map(|event| {
+                if let Some((ino, _)) = event.base_slices() {
+                    return Some(ino);
+                }
+                match event {
+                    MetaEvent::SetAttr { attr } if attr.kind == FileType::RegularFile => {
+                        Some(attr.ino)
+                    }
+                    MetaEvent::RemoveAttr { ino } | MetaEvent::RemoveRegularFileGraph { ino } => {
+                        Some(*ino)
+                    }
+                    _ => None,
+                }
             })
             .collect()
     }
@@ -1348,12 +1354,10 @@ impl<'a> RemoteApplyCoordinator<'a> {
 
         let mut ranges = Vec::new();
         for event in batch_events {
-            let (MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
-            | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices }) = event
-            else {
+            let Some((ino, chunk_slices)) = event.base_slices() else {
                 continue;
             };
-            if *ino != target_ino {
+            if ino != target_ino {
                 continue;
             }
             for (chunk_id, slices) in chunk_slices {
@@ -1404,12 +1408,10 @@ impl<'a> RemoteApplyCoordinator<'a> {
 
         let mut ranges = Vec::new();
         for event in batch_events {
-            let (MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
-            | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices }) = event
-            else {
+            let Some((ino, chunk_slices)) = event.base_slices() else {
                 continue;
             };
-            if *ino != target_ino {
+            if ino != target_ino {
                 continue;
             }
             for (chunk_id, slices) in chunk_slices {
@@ -1451,19 +1453,15 @@ impl<'a> RemoteApplyCoordinator<'a> {
     ) -> MetaResult<Vec<MetaEvent>> {
         let published_inodes: HashSet<Ino> = batch_events
             .iter()
-            .filter_map(|event| match event {
-                MetaEvent::PublishRegularFileBaseSlices { ino, .. }
-                | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => Some(*ino),
-                _ => None,
-            })
+            .filter_map(|event| event.base_slices().map(|(ino, _)| ino))
             .collect();
         let graph_event_inodes: HashSet<Ino> = batch_events
             .iter()
-            .filter_map(|event| match event {
-                MetaEvent::SetRegularFileOverlaySlices { ino, .. }
-                | MetaEvent::PublishRegularFileBaseSlices { ino, .. }
-                | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => Some(*ino),
-                _ => None,
+            .filter_map(|event| {
+                event.base_slices().map(|(ino, _)| ino).or(match event {
+                    MetaEvent::SetRegularFileOverlaySlices { ino, .. } => Some(*ino),
+                    _ => None,
+                })
             })
             .collect();
         if !batch_events.iter().any(|event| {
@@ -1583,16 +1581,13 @@ impl<'a> RemoteApplyCoordinator<'a> {
                     attr.committed_size,
                 );
             let has_payload_publish = batch_events.iter().any(|event| {
-                matches!(
-                    event,
-                    MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
-                    | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices }
-                        if *ino == attr.ino
-                            && chunk_slices
-                                .iter()
-                                .flat_map(|(_, slices)| slices)
-                                .any(|slice| slice.payload.is_some())
-                )
+                event.base_slices().is_some_and(|(ino, chunk_slices)| {
+                    ino == attr.ino
+                        && chunk_slices
+                            .iter()
+                            .flat_map(|(_, slices)| slices)
+                            .any(|slice| slice.payload.is_some())
+                })
             });
             let remote_should_replace_protected_graph = attr.committed_size
                 < current.committed_size
@@ -1632,17 +1627,14 @@ impl<'a> RemoteApplyCoordinator<'a> {
         let mut merged = Vec::new();
         let payload_publish_inodes: HashSet<Ino> = batch_events
             .iter()
-            .filter_map(|event| match event {
-                MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
-                | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices }
-                    if chunk_slices
+            .filter_map(|event| {
+                event.base_slices().and_then(|(ino, chunk_slices)| {
+                    chunk_slices
                         .iter()
                         .flat_map(|(_, slices)| slices)
-                        .any(|slice| slice.payload.is_some()) =>
-                {
-                    Some(*ino)
-                }
-                _ => None,
+                        .any(|slice| slice.payload.is_some())
+                        .then_some(ino)
+                })
             })
             .collect();
         for event in batch_events {
@@ -1948,17 +1940,15 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 {
                     return true;
                 }
-                matches!(
-                    event,
-                    MetaEvent::PublishRegularFileBaseSlices { ino, .. }
-                    | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
-                        if protected_regular_file_inodes.contains(ino)
-                ) || !Self::serving_event_conflicts_with_overlay(
-                    event,
-                    &overlay,
-                    &removed_inodes,
-                    &removed_inodes_with_local_regular_file_state,
-                )
+                event
+                    .base_slices()
+                    .is_some_and(|(ino, _)| protected_regular_file_inodes.contains(&ino))
+                    || !Self::serving_event_conflicts_with_overlay(
+                        event,
+                        &overlay,
+                        &removed_inodes,
+                        &removed_inodes_with_local_regular_file_state,
+                    )
             })
             .collect::<Vec<_>>();
         let applied_serving_state = !serving_events.is_empty();
@@ -1985,13 +1975,10 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 if !Self::event_has_aux_apply_effect(event) {
                     return false;
                 }
-                if matches!(
-                    event,
-                    MetaEvent::PublishRegularFileBaseSlices { ino, .. }
-                    | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
-                        if protected_regular_file_inodes.contains(ino)
-                            || partial_publish_inodes.contains(ino)
-                ) {
+                if event.base_slices().is_some_and(|(ino, _)| {
+                    protected_regular_file_inodes.contains(&ino)
+                        || partial_publish_inodes.contains(&ino)
+                }) {
                     return false;
                 }
                 !Self::aux_event_conflicts_with_overlay(
@@ -2153,11 +2140,12 @@ impl<'a> RemoteApplyCoordinator<'a> {
         let batch_events = batch_events
             .into_iter()
             .filter(|event| {
-                let ino = match event {
-                    MetaEvent::PublishRegularFileBaseSlices { ino, .. }
-                    | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => *ino,
-                    MetaEvent::SetAttr { attr } => attr.ino,
-                    _ => return true,
+                let ino = if let Some((ino, _)) = event.base_slices() {
+                    ino
+                } else if let MetaEvent::SetAttr { attr } = event {
+                    attr.ino
+                } else {
+                    return true;
                 };
                 !stale_self_publish_inodes.contains(&ino)
                     && !superseded_publish_inodes.contains(&ino)
@@ -2191,12 +2179,9 @@ impl<'a> RemoteApplyCoordinator<'a> {
             .iter()
             .filter(|event| {
                 Self::event_has_aux_apply_effect(event)
-                    && !matches!(
-                        event,
-                        MetaEvent::PublishRegularFileBaseSlices { ino, .. }
-                        | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
-                            if partial_publish_inodes.contains(ino)
-                    )
+                    && !event
+                        .base_slices()
+                        .is_some_and(|(ino, _)| partial_publish_inodes.contains(&ino))
             })
             .peekable();
         if aux_events.peek().is_some() {
@@ -2461,13 +2446,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         });
         let incoming: HashMap<_, _> = batch_events
             .iter()
-            .filter_map(|event| match event {
-                MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
-                | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices } => {
-                    Some((*ino, chunk_slices))
-                }
-                _ => None,
-            })
+            .filter_map(|event| event.base_slices())
             .collect();
         if incoming.is_empty() {
             return Ok((acknowledged, HashSet::new()));
@@ -2478,11 +2457,10 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 execution.check()?;
             }
             if boundary.is_none_or(|boundary| start.saturating_add(index as u64) >= boundary)
-                && let MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
-                | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices } = event
-                && incoming.contains_key(ino)
+                && let Some((ino, chunk_slices)) = event.base_slices()
+                && incoming.contains_key(&ino)
             {
-                latest.insert(*ino, chunk_slices);
+                latest.insert(ino, chunk_slices);
             }
         }
         let mut superseded = HashSet::new();
@@ -2493,7 +2471,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 ino,
             )?;
             // With no boundary the latest journal publication may be this batch itself.
-            if &current == latest_graph
+            if current.as_slice() == latest_graph
                 && (boundary.is_some() || incoming.get(&ino) != Some(&latest_graph))
             {
                 superseded.insert(ino);

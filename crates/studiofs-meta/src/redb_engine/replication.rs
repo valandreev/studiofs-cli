@@ -2708,18 +2708,10 @@ impl RedbMetaEngine {
 
         let mut ranges = Vec::new();
         for event in events {
-            let (crate::events::MetaEvent::PublishRegularFileBaseSlices {
-                ino: event_ino,
-                chunk_slices,
-            }
-            | crate::events::MetaEvent::ReplaceRegularFileBaseSlices {
-                ino: event_ino,
-                chunk_slices,
-            }) = event
-            else {
+            let Some((event_ino, chunk_slices)) = event.base_slices() else {
                 continue;
             };
-            if *event_ino != ino {
+            if event_ino != ino {
                 continue;
             }
             for (chunk_id, slices) in chunk_slices {
@@ -3392,7 +3384,10 @@ impl RedbMetaEngine {
             .open_table(PENDING_BASE_REPLACEMENT_TABLE)
             .map_err(|e| MetaError::Storage(e.to_string()))?;
         let mut out = HashSet::new();
-        for row in table.iter().map_err(|e| MetaError::Storage(e.to_string()))? {
+        for row in table
+            .iter()
+            .map_err(|e| MetaError::Storage(e.to_string()))?
+        {
             let (ino, seq) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
             if seq.value() > 0 {
                 out.insert((ino.value(), seq.value()));
@@ -3414,7 +3409,10 @@ impl RedbMetaEngine {
             .open_table(PENDING_BASE_REPLACEMENT_TABLE)
             .map_err(|e| MetaError::Storage(e.to_string()))?;
         let mut to_remove = Vec::new();
-        for row in table.iter().map_err(|e| MetaError::Storage(e.to_string()))? {
+        for row in table
+            .iter()
+            .map_err(|e| MetaError::Storage(e.to_string()))?
+        {
             let (ino, seq) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
             let bound = seq.value();
             if bound > 0 && bound < flushed_event_seq {
@@ -3440,7 +3438,8 @@ impl RedbMetaEngine {
         }
         let txn = self.begin_write_txn()?;
         Self::prune_acknowledged_base_replacements_in_txn(&txn, flushed_event_seq)?;
-        txn.commit().map_err(|e| MetaError::Storage(e.to_string()))?;
+        txn.commit()
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -3459,7 +3458,10 @@ impl RedbMetaEngine {
                 .open_table(PENDING_BASE_REPLACEMENT_TABLE)
                 .map_err(|e| MetaError::Storage(e.to_string()))?;
             let mut to_remove = Vec::new();
-            for row in table.iter().map_err(|e| MetaError::Storage(e.to_string()))? {
+            for row in table
+                .iter()
+                .map_err(|e| MetaError::Storage(e.to_string()))?
+            {
                 let (ino, seq) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
                 let bound = seq.value();
                 if bound > 0
@@ -3476,7 +3478,8 @@ impl RedbMetaEngine {
                     .map_err(|e| MetaError::Storage(e.to_string()))?;
             }
         }
-        txn.commit().map_err(|e| MetaError::Storage(e.to_string()))?;
+        txn.commit()
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
         Ok(())
     }
 
