@@ -2466,7 +2466,7 @@ pub(in crate::cli) fn write_marker_verified_record(meta_dir: &Path, format_info:
         warn!(
             volume = %format_info.name,
             path = %path.display(),
-            error = %error,
+            error = %format!("{error:#}"),
             "failed to persist local bucket ownership marker verification record"
         );
     }

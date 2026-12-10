@@ -1,1 +1,12 @@
 msrv = "1.95"
+
+# tempfile's Windows persist/keep pass raw paths to Win32 and fail past MAX_PATH
+# (260 chars); rename the closed `TempPath` with `std::fs::rename` instead.
+disallowed-methods = [
+    { path = "tempfile::NamedTempFile::persist", reason = "fails past Windows MAX_PATH; use into_temp_path() + std::fs::rename" },
+    { path = "tempfile::NamedTempFile::persist_noclobber", reason = "fails past Windows MAX_PATH; use into_temp_path() + std::fs::rename" },
+    { path = "tempfile::NamedTempFile::keep", reason = "fails past Windows MAX_PATH; use into_temp_path() + std::fs::rename" },
+    { path = "tempfile::TempPath::persist", reason = "fails past Windows MAX_PATH; use std::fs::rename" },
+    { path = "tempfile::TempPath::persist_noclobber", reason = "fails past Windows MAX_PATH; use std::fs::rename" },
+    { path = "tempfile::TempPath::keep", reason = "fails past Windows MAX_PATH; use std::fs::rename + disable_cleanup" },
+]

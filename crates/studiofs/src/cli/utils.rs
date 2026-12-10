@@ -363,7 +363,16 @@ pub(super) fn write_json_file_atomically(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+    // Create and rename through std: tempfile's Windows create/persist pass raw paths to
+    // Win32 and fail past MAX_PATH, while std adds the `\\?\` long-path prefix.
+    let mut temporary = tempfile::Builder::new()
+        .make_in(parent, |candidate| {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            options.open(candidate)
+        })
         .with_context(|| format!("create temporary file near '{}'", path.display()))?;
     {
         let mut writer = io::BufWriter::new(temporary.as_file_mut());
@@ -377,19 +386,23 @@ pub(super) fn write_json_file_atomically(
         .as_file()
         .sync_all()
         .with_context(|| format!("sync temporary file for '{}'", path.display()))?;
+    // Closes the handle; the guard still removes the temporary file on failure.
+    let mut temporary = temporary.into_temp_path();
     let mut retry_delays = FILE_REPLACE_RETRY_DELAYS.iter();
     loop {
-        match temporary.persist(path) {
-            Ok(_) => return Ok(()),
+        match std::fs::rename(&temporary, path) {
+            Ok(()) => {
+                temporary.disable_cleanup(true);
+                return Ok(());
+            }
             Err(error) => {
                 let delay = retry_delays
                     .next()
-                    .filter(|_| is_retryable_file_replace_error(&error.error));
+                    .filter(|_| is_retryable_file_replace_error(&error));
                 let Some(delay) = delay else {
-                    return Err(error.error)
+                    return Err(error)
                         .with_context(|| format!("replace file '{}'", path.display()));
                 };
-                temporary = error.file;
                 std::thread::sleep(*delay);
             }
         }
@@ -1047,6 +1060,28 @@ mod tests {
         let debug = format!("{updated:?}");
         assert!(!debug.contains("test-auth-token"));
         assert!(!debug.contains("studiofs-demo-diagnostics"));
+    }
+
+    #[test]
+    fn write_json_file_atomically_replaces_file_beyond_windows_max_path() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let segment = "d".repeat(120);
+        let dir = tmp.path().join(&segment).join(&segment);
+        std::fs::create_dir_all(&dir).expect("create long directory");
+        let path = dir.join(format!("{segment}.json"));
+        assert!(path.as_os_str().len() > 260);
+
+        write_json_file_atomically(&path, &1_u32).expect("write long-path record");
+        write_json_file_atomically(&path, &2_u32).expect("replace long-path record");
+
+        let value: u32 = serde_json::from_slice(&std::fs::read(&path).expect("read record"))
+            .expect("parse record");
+        assert_eq!(value, 2);
+        assert_eq!(
+            std::fs::read_dir(&dir).expect("list directory").count(),
+            1,
+            "temporary file must not be left behind"
+        );
     }
 
     #[test]

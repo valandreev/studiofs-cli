@@ -1315,6 +1315,10 @@ fn append_timeline_entries(path: &Path, entries: &[TimelineEntry]) -> Result<()>
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "short per-user investigation store path; a MAX_PATH failure is returned, not swallowed"
+)]
 fn persist_named_temp_file(
     mut temp_file: NamedTempFile,
     path: &Path,

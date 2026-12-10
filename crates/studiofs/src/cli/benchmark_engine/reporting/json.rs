@@ -145,6 +145,10 @@ fn write_report_file(
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "user-chosen report path; a MAX_PATH failure is returned to the user, not swallowed"
+)]
 fn persist_named_temp_file(
     mut temp_file: NamedTempFile,
     path: &Path,
@@ -168,6 +172,10 @@ fn persist_named_temp_file(
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "std has no no-clobber rename; a MAX_PATH failure is returned to the user, not swallowed"
+)]
 fn persist_named_temp_file_noclobber(
     mut temp_file: NamedTempFile,
     path: &Path,
