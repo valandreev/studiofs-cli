@@ -11602,6 +11602,61 @@ fn handle_backed_clean_growth_persistence_matches_platform_policy() {
 }
 
 #[test]
+fn background_metadata_only_flush_waits_for_writes_to_go_idle() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "metadata-only-flush-write-idle");
+    let _guard = rt.enter();
+
+    rt.block_on(async {
+        let attr = vfs
+            .create(1, b"metadata-only-flush-write-idle.bin", 0, 0, 0o644)
+            .expect("create test file");
+        let ino = attr.ino;
+        let fh = vfs
+            .open_file(ino, OpenFlags::RDWR, false)
+            .expect("open writable handle");
+
+        // A scattered writer between two drains: the deferred materializer has
+        // drained the writer stack and committed its payloads.
+        vfs.write_fh(fh, ino, 0, &[7; 4096])
+            .await
+            .expect("write payload through the handle");
+        vfs.materialize_writer_stack_for_inode(ino)
+            .await
+            .expect("materialize writer stack");
+        vfs.flush_local_dirty_state_background(ino, LocalSyncPolicy::Opportunistic)
+            .await
+            .expect("commit local dirty payloads");
+        // The next write touches the dirty attr before write admission hands
+        // its bytes to the writer stack.
+        let mut touched = vfs.getattr_async(ino).await.expect("load attr");
+        touched.touch_mtime();
+        touched.touch_ctime();
+        vfs.state.namespace.dirty_attrs.lock().insert(ino, touched);
+        assert!(!vfs.state.writer_stack.has_dirty_writers(ino));
+        assert!(!vfs.has_pending_local_dirty_payloads_for_inode(ino));
+
+        // A barrier here would interrupt the deferred materializer and seal
+        // each concurrent write tail into its own small payload object.
+        assert!(
+            !vfs.should_background_flush_pending_local_dirty_inode(ino),
+            "an inode written inside the linger window must not get a metadata-only barrier"
+        );
+
+        vfs.state.writer_stack.backdate_last_write_for_test(
+            ino,
+            StudioVfs::deferred_materialization_linger_duration(),
+        );
+        assert!(
+            vfs.should_background_flush_pending_local_dirty_inode(ino),
+            "an idle inode's dirty attr must still reach the background flush"
+        );
+
+        vfs.release_fh(fh).await.unwrap();
+    });
+}
+
+#[test]
 fn handle_backed_sparse_extend_publishes_logical_size_without_tail_payload() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "handle-sparse-extend-publish-size");
