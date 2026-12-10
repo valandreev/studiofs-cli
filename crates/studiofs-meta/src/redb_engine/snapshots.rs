@@ -631,6 +631,7 @@ impl RedbMetaEngine {
 
         if !preserve_local_state {
             Self::clear_table_in_txn(&txn, PENDING_REGULAR_FILE_COMPACTION_TABLE)?;
+            Self::clear_table_in_txn(&txn, PENDING_BASE_REPLACEMENT_TABLE)?;
         }
         if !preserve_event_log {
             Self::clear_table_in_txn(&txn, INODE_LIFECYCLE_TABLE)?;

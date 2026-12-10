@@ -357,7 +357,11 @@ pub(crate) fn write_replay_position_in_txn(
         ),
         (LOCAL_PG_FLUSHED_EVENT_SEQ, outcome.flushed_event_seq),
     ];
-    RedbMetaEngine::update_counters_in_txn(txn, &positions)
+    RedbMetaEngine::update_counters_in_txn(txn, &positions)?;
+    if let Some(flushed) = outcome.flushed_event_seq {
+        RedbMetaEngine::prune_acknowledged_base_replacements_in_txn(txn, flushed)?;
+    }
+    Ok(())
 }
 
 /// Returns `true` when the local `redb` overlay tables contain any unacknowledged mutation.

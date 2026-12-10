@@ -879,12 +879,17 @@ impl PgMetaEngine {
     pub(super) fn push_event_log_batch_locked(&self, events: &[MetaEvent]) -> MetaResult<i64> {
         let projected = RemoteApplyCoordinator::project_local_batch(events);
         let mut oversized_event_span = None;
-        self.push_projected_event_log_batch_locked(projected.events, &mut oversized_event_span)
+        self.push_projected_event_log_batch_locked(
+            projected.events,
+            None,
+            &mut oversized_event_span,
+        )
     }
 
     pub(super) fn push_projected_event_log_batch_locked(
         &self,
         events: Vec<MetaEvent>,
+        event_seqs: Option<&[u64]>,
         oversized_event_span: &mut Option<std::ops::Range<usize>>,
     ) -> MetaResult<i64> {
         if events.is_empty() {
@@ -906,6 +911,7 @@ impl PgMetaEngine {
                 self.sync_max_response_bytes_per_page,
                 self.port_deadline_budget(),
                 events,
+                event_seqs,
                 None,
                 oversized_event_span,
                 || self.acquire_publication_session(),

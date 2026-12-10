@@ -845,26 +845,29 @@ impl RedbMetaEngine {
                 )?;
             }
         }
-        // The publication coordinator sends this as tag 8 where the volume's
-        // readers cannot decode the replacement.
-        let replaces_peer_graph = txn
-            .open_table(PENDING_BASE_REPLACEMENT_TABLE)
-            .map_err(|e| MetaError::Storage(e.to_string()))?
-            .remove(ino)
-            .map_err(|e| MetaError::Storage(e.to_string()))?
-            .is_some();
-        let event = if replaces_peer_graph {
-            crate::events::MetaEvent::ReplaceRegularFileBaseSlices {
-                ino,
-                chunk_slices: published_base_chunks,
-            }
-        } else {
-            crate::events::MetaEvent::PublishRegularFileBaseSlices {
-                ino,
-                chunk_slices: published_base_chunks,
-            }
+        // Always journal tag 8 (`PublishRegularFileBaseSlices`) so the local
+        // journal stays decodable by 0.2.5/0.2.6 if reopened before publication.
+        // If a losing retained-restore rebase marked this inode (`0`), bind the
+        // marker to this specific journal sequence so the coordinator can upgrade
+        // only this record to tag 23 when the volume capability is active.
+        let event = crate::events::MetaEvent::PublishRegularFileBaseSlices {
+            ino,
+            chunk_slices: published_base_chunks,
         };
-        Self::append_event_in_txn(txn, &event)?;
+        let seq_id = Self::append_event_returning_seq_in_txn(txn, &event)?;
+        let mut pending_replace = txn
+            .open_table(PENDING_BASE_REPLACEMENT_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        if pending_replace
+            .get(ino)
+            .map_err(|e| MetaError::Storage(e.to_string()))?
+            .is_some_and(|bound| bound.value() == 0)
+        {
+            pending_replace
+                .insert(ino, seq_id)
+                .map_err(|e| MetaError::Storage(e.to_string()))?;
+        }
+        drop(pending_replace);
         Self::append_event_in_txn(txn, &crate::events::MetaEvent::SetAttr { attr })?;
 
         Ok(true)

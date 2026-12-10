@@ -13,13 +13,13 @@ The losing peer of a retained-restore race (PR #1153) rebases its accepted write
 
 ## Progress
 
-- [x] (2026-12-10) Codec: tag 23, PG kind `replace_regular_file_base_slices`, capability `event.replace_regular_file_base_slices.v1`, golden fixture.
+- [x] (2026-12-10) Codec: tag 23, PG kind `replace_regular_file_base_slices`, capability `event.replace_regular_file_base_slices.v1`, escaped golden fixture.
 - [x] (2026-12-10) Every match on `PublishRegularFileBaseSlices` handles the new variant identically, except partial classification.
-- [x] (2026-12-10) Producer: local marker table set by the losing rebase, consumed when the publication is authored.
-- [x] (2026-12-10) Publication fallback to tag 8 when the session policy lacks the capability.
-- [x] (2026-12-10) Unit tests (codec, fallback, compat evaluator, reachability, apply unprotected and protected) pass.
+- [x] (2026-12-10) Producer: local marker table `PENDING_BASE_REPLACEMENT_TABLE` (`u64 -> u64`) set to `0` by the losing rebase, bound to the authored tag-8 journal event's `seq` in `payload_objects.rs`, and cleared on ack, `!preserve_local_state` snapshot import, and inode discard.
+- [x] (2026-12-10) Coordinator upgrades only the seq-bound tag-8 record to tag 23 when the session policy's `read` set includes `CAP_EVENT_REPLACE_BASE_SLICES_V1` (no tag 23 ever stored in the local redb journal).
+- [x] (2026-12-10) Unit tests (codec, producer seq-binding & upgrade, same-cache 0.2.6 rollback decodability, marker cleanup, compat evaluator, reachability, apply unprotected and protected) pass.
 - [x] (2026-12-10) PostgreSQL lifecycle test extended. It compiles. It could not run here because the local PostgreSQL service was down.
-- [x] (2026-12-10) `docs/persisted-format-compatibility.md` §5 documents tag 23.
+- [x] (2026-12-10) `docs/persisted-format-compatibility.md` §2 and §5 document `pending_base_replacement` and tag 23.
 
 
 ## Surprises & Discoveries
@@ -36,12 +36,12 @@ The losing peer of a retained-restore race (PR #1153) rebases its accepted write
 - Decision: Replace behaves exactly like Publish everywhere, including the protected-base checks (`protected_base_range_preserve_inodes_in_txn`, coverage helpers, aux filters). The one exception is `RemoteApplyCoordinator::partial_regular_file_publish_inodes`, which never lists it.
   Rationale: this keeps the protected-base path and the overlay-conflict protection unchanged, so newer local authority state survives. Short-circuiting coverage to "complete" would have let a Replace overrule a protected newer local graph.
   Date/Author: 2026-12-10, implementation agent.
-- Decision: carry the rebase's intent in a local-only redb table `pending_base_replacement` (inode to marker byte). The rebase inserts the row in its transaction, and the publisher removes it when it authors the base event, choosing Replace instead of Publish.
-  Rationale: the redb engine does not know the volume protocol, and the publication is authored later by generic code. An older binary ignores the unknown table and authors tag 8, which is today's behavior.
-  Date/Author: 2026-12-10, implementation agent.
-- Decision: the protocol choice happens at publication time, in `publish_projected_event_batches_via_port`, on every attempt. `MetaEvent::for_protocol` turns Replace into Publish unless the session policy's `read` set holds the capability.
-  Rationale: a policy can change between authoring and publication, for example after `deactivate`. `ensure_publishable` would refuse an unrepresentable tag 23 and leave the journal pending forever. The fallback never refuses.
-  Date/Author: 2026-12-10, implementation agent.
+- Decision: carry the rebase's intent in a local-only optional redb table `pending_base_replacement` (`TableDefinition<u64, u64>`, inode to bound journal event sequence). The rebase inserts `(ino, 0)` in its transaction; `publish_regular_file_overlay_to_base_if_matches_in_txn` always appends tag 8 (`PublishRegularFileBaseSlices`) to the local journal and binds `0 -> seq_id`. The table is cleared once `seq_id` is acknowledged, on `!preserve_local_state` snapshot import, and on inode discard (`remove_inode_overlay_in_txn` / `remove_inode_lifecycle_in_txn`).
+  Rationale: tag 23 must never sit in the local redb journal while the capability is inactive, because reopening the same cache with 0.2.5/0.2.6 before publication would fail to decode tag 23 and block reconnect publication. 0.2.5/0.2.6 binaries ignore the optional table and publish tag 8. Binding to `seq_id` ensures a stale row can never match a later ordinary publication of the same inode.
+  Date/Author: 2026-12-10, implementation agent (updated in PR #1154 fix round).
+- Decision: the protocol choice happens at publication time, in `publish_projected_event_batches_via_port`, on every attempt. `batches_for_protocol` upgrades only the seq-bound tag-8 record to tag 23 when the session policy's `read` set holds `CAP_EVENT_REPLACE_BASE_SLICES_V1`, and otherwise keeps tag 8.
+  Rationale: a policy can change between authoring and publication, and retries re-choose per attempt while keeping `retained_publication_digest` stable (computed from the tag-8 events) and batch byte accounting valid.
+  Date/Author: 2026-12-10, implementation agent (updated in PR #1154 fix round).
 - Decision: retained child-purge span matchers (`retained.rs` case 2 and `batching.rs`) were left matching Publish only.
   Rationale: those spans are authored by the unlink base rollback, which always emits Publish.
   Date/Author: 2026-12-10, implementation agent.
@@ -101,11 +101,11 @@ Golden fixture for `ReplaceRegularFileBaseSlices { ino: 21, chunk_slices: sample
 
     // crates/studiofs-meta/src/events.rs
     MetaEvent::ReplaceRegularFileBaseSlices { ino: u64, chunk_slices: Vec<(ChunkId, Vec<SliceRecord>)> }
-    impl MetaEvent { pub(crate) fn for_protocol(self, protocol: &VolumeProtocol) -> Self }
+    impl MetaEvent { pub(crate) fn base_slices(&self) -> Option<(u64, &[(ChunkId, Vec<SliceRecord>)])> }
     // crates/studiofs-meta/src/compat.rs
     pub const CAP_EVENT_REPLACE_BASE_SLICES_V1: &str = "event.replace_regular_file_base_slices.v1";
     // crates/studiofs-meta/src/redb_engine/layout.rs
-    pub(super) const PENDING_BASE_REPLACEMENT_TABLE: TableDefinition<u64, u8>;
+    pub(super) const PENDING_BASE_REPLACEMENT_TABLE: TableDefinition<u64, u64>;
 
 
 Revision note (2026-12-10): initial plan written together with the implementation. The PostgreSQL run is recorded as environment-gated.

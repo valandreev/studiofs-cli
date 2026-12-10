@@ -2259,6 +2259,7 @@ fn coordinator_publish_retries_on_session_fence_lost_and_policy_epoch_stale() {
         Duration::from_secs(5),
         vec![event.clone()],
         None,
+        None,
         &mut oversized,
         || Ok(initial.clone()),
         |stale| {
@@ -2306,6 +2307,7 @@ fn coordinator_publish_retries_on_session_fence_lost_and_policy_epoch_stale() {
         1024 * 1024,
         Duration::from_secs(5),
         vec![event],
+        None,
         None,
         &mut oversized,
         || Ok(current_lease.clone()),
@@ -2388,6 +2390,7 @@ fn coordinator_negotiation_validates_session_and_shares_retry_budget() {
             1024 * 1024,
             timeout,
             vec![MetaEvent::RemoveAttr { ino: 7 }],
+            None,
             None,
             &mut None,
             || Ok(initial.clone()),
@@ -4495,6 +4498,432 @@ mod coordination_tests {
                     "{file} must remain backend-neutral and must not contain `{needle}`"
                 );
             }
+        }
+    }
+
+    fn setup_rebased_base_replacement_local_engine(
+        path: &std::path::Path,
+    ) -> (crate::redb_engine::RedbMetaEngine, u64, u64) {
+        use crate::engine::{MetaEngine, MetaFsOps, MetaInodes, MetaPayloadObjects};
+        use crate::redb_engine::RedbMetaEngine;
+        use crate::redb_engine::retained::tests::RestoreTestEntry;
+        use crate::trash::MetaVolumeSettings;
+        use crate::schema::{
+            ChunkId, PayloadRef, PayloadRefState, ROOT_INO, SliceId, SliceOrder, SliceRange,
+            SliceRecord, counters::NEXT_EVENT_SEQ,
+        };
+
+        let local = RedbMetaEngine::open(path).expect("open redb");
+        local.init_root(0, 0).unwrap();
+        let format = crate::FormatInfo::new(
+            "retained-test".into(),
+            "test".into(),
+            crate::FormatInfoDataStore {
+                endpoint: "http://127.0.0.1:9".into(),
+                bucket: "test".into(),
+                access_key: "test".into(),
+                secret_key: "test".into(),
+                region: "test".into(),
+            },
+            4,
+        )
+        .unwrap();
+        local.set_format_info(&format).unwrap();
+        local.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+        let store = local
+            .create_dir(ROOT_INO, b"private", 0, 0, 0o700)
+            .unwrap();
+        let winner_parent = local
+            .create_dir(ROOT_INO, b"winner-p", 0, 0, 0o755)
+            .unwrap();
+        let loser_parent = local
+            .create_dir(ROOT_INO, b"loser-p", 0, 0, 0o755)
+            .unwrap();
+        let source = local.create_dir(ROOT_INO, b"src", 0, 0, 0o755).unwrap();
+        let file = local.create_file(source.ino, b"f", 0, 0, 0o644).unwrap();
+
+        let mut base_attr = local.get_attr(file.ino).unwrap();
+        base_attr.size = 64;
+        base_attr.content_epoch = 1;
+        let mut base_slice = SliceRecord::new(
+            SliceId(0),
+            SliceOrder(0),
+            SliceRange::new(0, 64).unwrap(),
+            PayloadRef::new_partial(91_001, 64),
+        );
+        base_slice.payload_state = PayloadRefState::LocalOnly;
+        local
+            .flush_regular_file_overlay_slices_with_attr(
+                file.ino,
+                &[(ChunkId(0), vec![base_slice])],
+                Some(&base_attr),
+            )
+            .unwrap();
+        assert_eq!(
+            local
+                .mark_regular_file_overlay_objects_uploaded_if_match(file.ino, 1, &[91_001])
+                .unwrap(),
+            vec![91_001]
+        );
+        assert!(
+            local
+                .publish_regular_file_overlay_to_base_if_matches(file.ino, 1)
+                .unwrap()
+        );
+
+        let receipt = local.next_inode().unwrap();
+        let retained = local
+            .retain_namespace_entry(ROOT_INO, b"src", store.ino, receipt)
+            .unwrap();
+        let setup_end = local.get_counter(NEXT_EVENT_SEQ).unwrap();
+        local
+            .set_counter(
+                crate::schema::counters::LOCAL_PG_FLUSHED_EVENT_SEQ,
+                setup_end,
+            )
+            .unwrap();
+
+        let stage = local.create_dir(receipt, b"stage", 0, 0, 0o755).unwrap();
+        let stage_file = local.create_file(stage.ino, b"f", 0, 0, 0o644).unwrap();
+        let mut stage_attr = local.get_attr(stage_file.ino).unwrap();
+        stage_attr.size = 64;
+        stage_attr.content_epoch = 1;
+        let mut stage_slice = SliceRecord::new(
+            SliceId(0),
+            SliceOrder(0),
+            SliceRange::new(0, 64).unwrap(),
+            PayloadRef::new_partial(93_001, 64),
+        );
+        stage_slice.payload_state = PayloadRefState::LocalOnly;
+        local
+            .flush_regular_file_overlay_slices_with_attr(
+                stage_file.ino,
+                &[(ChunkId(0), vec![stage_slice])],
+                Some(&stage_attr),
+            )
+            .unwrap();
+
+        let loser = local
+            .restore_test_entry(receipt, loser_parent.ino, b"loser", b"stage", &[])
+            .unwrap();
+        let restore_ep = local.get_attr(file.ino).unwrap().content_epoch;
+        let mut later_attr = local.get_attr(file.ino).unwrap();
+        later_attr.size = 64;
+        later_attr.content_epoch = restore_ep + 1;
+        let mut later_slice = SliceRecord::new(
+            SliceId(1),
+            SliceOrder(1),
+            SliceRange::new(0, 64).unwrap(),
+            PayloadRef::new_partial(94_001, 64),
+        );
+        later_slice.payload_state = PayloadRefState::LocalOnly;
+        local
+            .flush_regular_file_overlay_slices_with_attr(
+                file.ino,
+                &[(ChunkId(0), vec![later_slice])],
+                Some(&later_attr),
+            )
+            .unwrap();
+
+        let mut winner_attr = local.get_attr(file.ino).unwrap();
+        winner_attr.content_epoch = restore_ep + 2;
+        winner_attr.committed_content_epoch = restore_ep + 2;
+        winner_attr.size = 31;
+        winner_attr.committed_size = 31;
+        winner_attr.upload_state = crate::schema::UploadState::Ready;
+        local
+            .apply_replica_events_to_base(&[
+                MetaEvent::AddEntry {
+                    parent: winner_parent.ino,
+                    name: b"winner".to_vec(),
+                    entry: crate::schema::DirEntryValue {
+                        ino: source.ino,
+                        kind: crate::schema::FileType::Directory,
+                    },
+                },
+                MetaEvent::SetAttr { attr: winner_attr },
+                MetaEvent::PublishRegularFileBaseSlices {
+                    ino: file.ino,
+                    chunk_slices: vec![(
+                        ChunkId(0),
+                        vec![SliceRecord::new(
+                            SliceId(9),
+                            SliceOrder(0),
+                            SliceRange::new(0, 31).unwrap(),
+                            PayloadRef::new_partial(99_001, 31),
+                        )],
+                    )],
+                },
+            ])
+            .unwrap();
+
+        let winner = crate::trash::RetainedEntry {
+            state: crate::trash::RetainedEntryState::Restored {
+                parent: winner_parent.ino,
+                name: b"winner".to_vec(),
+            },
+            revision: 1,
+            ..retained
+        };
+        local
+            .reconcile_losing_retained_restore(
+                &loser,
+                &winner,
+                setup_end,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap();
+
+        let rebased = local.get_attr(file.ino).unwrap();
+        assert_eq!(
+            local
+                .mark_regular_file_overlay_objects_uploaded_if_match(
+                    file.ino,
+                    rebased.content_epoch,
+                    &[94_001],
+                )
+                .unwrap(),
+            vec![94_001]
+        );
+        assert!(
+            local
+                .publish_regular_file_overlay_to_base_if_matches(file.ino, rebased.content_epoch)
+                .unwrap()
+        );
+        (local, file.ino, setup_end)
+    }
+
+    #[test]
+    fn base_replacement_producer_upgrades_only_bound_seq_when_active_and_clears_on_ack() {
+        use crate::compat::CAP_EVENT_REPLACE_BASE_SLICES_V1;
+        use crate::engine::{MetaEngine, MetaInodes, MetaPayloadObjects};
+        use crate::schema::{
+            ChunkId, PayloadRef, PayloadRefState, SliceId, SliceOrder, SliceRange, SliceRecord,
+            counters::NEXT_EVENT_SEQ,
+        };
+        use crate::shared_metadata::replication::coordinator::publish_projected_event_batches_via_port;
+        use crate::shared_metadata::replication::sessions::{ClientSessionManager, RefreshMode};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        for active_capability in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (local, ino, setup_end) =
+                setup_rebased_base_replacement_local_engine(&dir.path().join("meta.redb"));
+
+            // Journal always stores tag 8; marker is bound to that Publish seq.
+            let pending_end = local.get_counter(NEXT_EVENT_SEQ).unwrap();
+            let pending_events = local.read_events_range(setup_end, pending_end).unwrap();
+            let seqs: Vec<u64> = (setup_end..pending_end).collect();
+            let bound = local.pending_base_replacement_seqs().unwrap();
+            assert_eq!(bound.len(), 1);
+            let &(bound_ino, bound_seq) = bound.iter().next().unwrap();
+            assert_eq!(bound_ino, ino);
+            assert!(
+                matches!(
+                    &pending_events[(bound_seq - setup_end) as usize],
+                    MetaEvent::PublishRegularFileBaseSlices { ino: ev_ino, .. } if *ev_ino == ino
+                ),
+                "local journal must store tag 8 PublishRegularFileBaseSlices"
+            );
+
+            let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+                SharedBackendProfile::postgres_baseline(),
+            ));
+            if active_capability {
+                let mut guard = adapter.state.lock().unwrap();
+                let policy = guard.policy.as_mut().unwrap();
+                policy
+                    .requirements
+                    .read
+                    .insert(CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned());
+                policy.requirements.features.insert(
+                    CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned(),
+                    crate::volume_protocol::FeatureState::Required,
+                );
+            }
+            let manager = ClientSessionManager::new(crate::schema::MetadataBackend::Postgres);
+            let shutdown = AtomicBool::new(false);
+            let session = manager
+                .refresh_session(
+                    Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+                    Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+                    adapter.volume_id,
+                    Duration::from_secs(5),
+                    &shutdown,
+                    RefreshMode::Publication,
+                    |fut| rt.block_on(fut),
+                )
+                .expect("session");
+
+            publish_projected_event_batches_via_port(
+                &local,
+                Arc::clone(&adapter) as Arc<dyn SharedEventLogPort>,
+                adapter.volume_id,
+                "client-slot:1",
+                1_000,
+                1024 * 1024,
+                Duration::from_secs(5),
+                pending_events,
+                Some(&seqs),
+                None,
+                &mut None,
+                || Ok(session.clone()),
+                |stale| {
+                    manager.refresh_session(
+                        Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+                        Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+                        adapter.volume_id,
+                        Duration::from_secs(5),
+                        &shutdown,
+                        RefreshMode::ForcePublication(stale),
+                        |fut| rt.block_on(fut),
+                    )
+                },
+                |fut| rt.block_on(fut),
+                |res| res,
+            )
+            .expect("publish");
+
+            let expected_kind = if active_capability {
+                "replace_regular_file_base_slices"
+            } else {
+                "publish_regular_file_base_slices"
+            };
+            {
+                let guard = adapter.state.lock().unwrap();
+                assert_eq!(
+                    guard
+                        .events
+                        .iter()
+                        .filter(|ev| ev.event_type == expected_kind)
+                        .count(),
+                    1,
+                    "active_capability={active_capability}"
+                );
+            }
+
+            // Ack clears the marker in both cases.
+            local
+                .prune_acknowledged_base_replacements_before(pending_end)
+                .unwrap();
+            assert!(local.pending_base_replacement_seqs().unwrap().is_empty());
+
+            // A subsequent ordinary write/publish on the same inode sends tag 8 even when active.
+            let mut next_attr = local.get_attr(ino).unwrap();
+            next_attr.content_epoch += 1;
+            let mut next_slice = SliceRecord::new(
+                SliceId(2),
+                SliceOrder(0),
+                SliceRange::new(0, 64).unwrap(),
+                PayloadRef::new_partial(95_001, 64),
+            );
+            next_slice.payload_state = PayloadRefState::LocalOnly;
+            local
+                .flush_regular_file_overlay_slices_with_attr(
+                    ino,
+                    &[(ChunkId(0), vec![next_slice])],
+                    Some(&next_attr),
+                )
+                .unwrap();
+            assert_eq!(
+                local
+                    .mark_regular_file_overlay_objects_uploaded_if_match(
+                        ino,
+                        next_attr.content_epoch,
+                        &[95_001],
+                    )
+                    .unwrap(),
+                vec![95_001]
+            );
+            assert!(
+                local
+                    .publish_regular_file_overlay_to_base_if_matches(ino, next_attr.content_epoch)
+                    .unwrap()
+            );
+            let next_end = local.get_counter(NEXT_EVENT_SEQ).unwrap();
+            let next_events = local.read_events_range(pending_end, next_end).unwrap();
+            let next_seqs: Vec<u64> = (pending_end..next_end).collect();
+            publish_projected_event_batches_via_port(
+                &local,
+                Arc::clone(&adapter) as Arc<dyn SharedEventLogPort>,
+                adapter.volume_id,
+                "client-slot:1",
+                2_000,
+                1024 * 1024,
+                Duration::from_secs(5),
+                next_events,
+                Some(&next_seqs),
+                None,
+                &mut None,
+                || Ok(session.clone()),
+                |stale| {
+                    manager.refresh_session(
+                        Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+                        Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+                        adapter.volume_id,
+                        Duration::from_secs(5),
+                        &shutdown,
+                        RefreshMode::ForcePublication(stale),
+                        |fut| rt.block_on(fut),
+                    )
+                },
+                |fut| rt.block_on(fut),
+                |res| res,
+            )
+            .expect("ordinary publish");
+
+            let guard = adapter.state.lock().unwrap();
+            assert_eq!(
+                guard
+                    .events
+                    .iter()
+                    .filter(|ev| ev.event_type == "replace_regular_file_base_slices")
+                    .count(),
+                usize::from(active_capability),
+                "ordinary publish must never upgrade to tag 23"
+            );
+        }
+    }
+
+    #[test]
+    fn base_replacement_same_cache_rollback_keeps_026_decodable_journal() {
+        use crate::engine::MetaInodes;
+        use crate::events::decode_event;
+        use crate::redb_engine::RedbMetaEngine;
+        use crate::schema::counters::NEXT_EVENT_SEQ;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("meta.redb");
+        let (local, _ino, setup_end) = setup_rebased_base_replacement_local_engine(&db_path);
+        assert!(
+            !local.pending_base_replacement_seqs().unwrap().is_empty(),
+            "rebase marker must be bound before publication"
+        );
+        drop(local);
+
+        // Reopen the same cache (simulating a 0.2.6 binary opening it before publication).
+        let reopened = RedbMetaEngine::open(&db_path).expect("reopen redb");
+        let pending_end = reopened.get_counter(NEXT_EVENT_SEQ).unwrap();
+        let events = reopened.read_events_range(setup_end, pending_end).unwrap();
+        assert!(!events.is_empty());
+        for event in &events {
+            let encoded = encode_event(event).unwrap();
+            assert_ne!(
+                encoded[8], 23,
+                "tag 23 must never sit in the local redb journal"
+            );
+            assert!(
+                encoded[8] <= 21,
+                "every local journal record must use the 0.2.6 codec set (got tag {})",
+                encoded[8]
+            );
+            assert_eq!(decode_event(&encoded).unwrap(), *event);
         }
     }
 }

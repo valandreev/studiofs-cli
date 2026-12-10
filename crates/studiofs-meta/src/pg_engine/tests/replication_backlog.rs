@@ -4817,7 +4817,7 @@ fn failed_publication_replays_to_remote_head_before_next_publish() {
     let claimed = journal.claim_pending_batch(true).expect("claim batch");
     let result = journal.flush_pending_claimed_batch_with_restore(
         claimed,
-        |_, _| {
+        |_, _, _| {
             publishes.set(publishes.get() + 1);
             Err(MetaError::Storage("publication reply lost".into()))
         },
@@ -4833,7 +4833,7 @@ fn failed_publication_replays_to_remote_head_before_next_publish() {
     let claimed = journal.claim_pending_batch(true).expect("reclaim batch");
     let result = journal.flush_pending_claimed_batch_with_restore(
         claimed,
-        |_, _| panic!("must not publish before replay reaches the remote head"),
+        |_, _, _| panic!("must not publish before replay reaches the remote head"),
         |events, ranges| pg.losing_retained_terminal_records(events, ranges),
         || panic!("the catch-up replaces the single recovery page"),
         || {
@@ -4853,7 +4853,7 @@ fn failed_publication_replays_to_remote_head_before_next_publish() {
     let claimed = journal.claim_pending_batch(true).expect("reclaim batch");
     let result = journal.flush_pending_claimed_batch_with_restore(
         claimed,
-        |_, _| panic!("acknowledged events must not be published again"),
+        |_, _, _| panic!("acknowledged events must not be published again"),
         |events, ranges| pg.losing_retained_terminal_records(events, ranges),
         || panic!("the catch-up replaces the single recovery page"),
         || {

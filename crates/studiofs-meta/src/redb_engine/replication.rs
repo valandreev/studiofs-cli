@@ -3384,6 +3384,102 @@ impl RedbMetaEngine {
         Ok(matching)
     }
 
+    /// Return `(ino, bound_seq)` pairs for journaled `PublishRegularFileBaseSlices`
+    /// events that are marked for upgrade to `ReplaceRegularFileBaseSlices`.
+    pub(crate) fn pending_base_replacement_seqs(&self) -> MetaResult<HashSet<(Ino, u64)>> {
+        let txn = self.begin_read_txn()?;
+        let table = txn
+            .open_table(PENDING_BASE_REPLACEMENT_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let mut out = HashSet::new();
+        for row in table.iter().map_err(|e| MetaError::Storage(e.to_string()))? {
+            let (ino, seq) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
+            if seq.value() > 0 {
+                out.insert((ino.value(), seq.value()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Remove bound base-replacement markers whose journal sequence is strictly
+    /// below `flushed_event_seq` (i.e. already acknowledged).
+    pub(crate) fn prune_acknowledged_base_replacements_in_txn(
+        txn: &redb::WriteTransaction,
+        flushed_event_seq: u64,
+    ) -> MetaResult<()> {
+        if flushed_event_seq == 0 {
+            return Ok(());
+        }
+        let mut table = txn
+            .open_table(PENDING_BASE_REPLACEMENT_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let mut to_remove = Vec::new();
+        for row in table.iter().map_err(|e| MetaError::Storage(e.to_string()))? {
+            let (ino, seq) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
+            let bound = seq.value();
+            if bound > 0 && bound < flushed_event_seq {
+                to_remove.push(ino.value());
+            }
+        }
+        for ino in to_remove {
+            table
+                .remove(ino)
+                .map_err(|e| MetaError::Storage(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Remove bound base-replacement markers whose journal sequence is strictly
+    /// below `flushed_event_seq` (i.e. already acknowledged).
+    pub(crate) fn prune_acknowledged_base_replacements_before(
+        &self,
+        flushed_event_seq: u64,
+    ) -> MetaResult<()> {
+        if flushed_event_seq == 0 {
+            return Ok(());
+        }
+        let txn = self.begin_write_txn()?;
+        Self::prune_acknowledged_base_replacements_in_txn(&txn, flushed_event_seq)?;
+        txn.commit().map_err(|e| MetaError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Remove bound base-replacement markers whose journal sequence falls in any
+    /// of the completed `ranges`.
+    pub(crate) fn clear_base_replacements_in_ranges(
+        &self,
+        ranges: &[crate::shared_metadata::replication::local_state::LocalEventRange],
+    ) -> MetaResult<()> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let txn = self.begin_write_txn()?;
+        {
+            let mut table = txn
+                .open_table(PENDING_BASE_REPLACEMENT_TABLE)
+                .map_err(|e| MetaError::Storage(e.to_string()))?;
+            let mut to_remove = Vec::new();
+            for row in table.iter().map_err(|e| MetaError::Storage(e.to_string()))? {
+                let (ino, seq) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
+                let bound = seq.value();
+                if bound > 0
+                    && ranges
+                        .iter()
+                        .any(|range| range.start <= bound && bound < range.end)
+                {
+                    to_remove.push(ino.value());
+                }
+            }
+            for ino in to_remove {
+                table
+                    .remove(ino)
+                    .map_err(|e| MetaError::Storage(e.to_string()))?;
+            }
+        }
+        txn.commit().map_err(|e| MetaError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     /// Return the lowest sequence number still present in the local event log.
     #[cfg(test)]
     pub(crate) fn first_event_seq(&self) -> MetaResult<Option<u64>> {

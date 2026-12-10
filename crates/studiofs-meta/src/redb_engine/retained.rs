@@ -1042,9 +1042,11 @@ impl RedbMetaEngine {
                     Self::update_counter_in_txn(&txn, counters::USED_SPACE, |_| Ok(used_space))?;
                     // Peers that took the winner's graph keep it in B's holes under a
                     // partial publication, so B's next publication replaces it.
+                    // Stored as 0 until `publish_regular_file_overlay_to_base_if_matches_in_txn`
+                    // binds it to the authored journal event's sequence number.
                     txn.open_table(PENDING_BASE_REPLACEMENT_TABLE)
                         .map_err(|e| MetaError::Storage(e.to_string()))?
-                        .insert(ino, 1)
+                        .insert(ino, 0)
                         .map_err(|e| MetaError::Storage(e.to_string()))?;
                     Self::invalidate_replica_inode(&txn, ino, true)?;
                     continue;
@@ -1077,6 +1079,18 @@ impl RedbMetaEngine {
                     {
                         replacements.insert(*pub_seq, noop.clone());
                         replacements.insert(*attr_seq, noop.clone());
+                        let mut pending = txn
+                            .open_table(PENDING_BASE_REPLACEMENT_TABLE)
+                            .map_err(|e| MetaError::Storage(e.to_string()))?;
+                        if pending
+                            .get(ino)
+                            .map_err(|e| MetaError::Storage(e.to_string()))?
+                            .is_some_and(|bound| bound.value() == *pub_seq)
+                        {
+                            pending
+                                .remove(ino)
+                                .map_err(|e| MetaError::Storage(e.to_string()))?;
+                        }
                         idx += 2;
                         continue;
                     }
@@ -2162,7 +2176,7 @@ pub(crate) struct RetainedChildPurgeSpan {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::trash::MetaVolumeSettings;
 
@@ -2263,7 +2277,7 @@ mod tests {
         assert_eq!(engine.read_events_range(0, u64::MAX).unwrap(), journal);
     }
 
-    trait RestoreTestEntry {
+    pub(crate) trait RestoreTestEntry {
         fn restore_test_entry(
             &self,
             receipt: Ino,
@@ -4227,5 +4241,71 @@ mod tests {
                 .publish_regular_file_overlay_to_base_if_matches(file3.ino, rebased3.content_epoch)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn base_replacement_marker_clears_on_snapshot_import_and_inode_discard() {
+        let temp = studiofs_test_support::workspace_target_tempdir("base-replace-cleanup-");
+        let engine = engine(&temp.path().join("db"));
+        let file = engine
+            .create_file(ROOT_INO, b"target", 0, 0, 0o644)
+            .unwrap();
+
+        let has_marker = |ino: Ino| -> bool {
+            let txn = engine.begin_read_txn().unwrap();
+            let table = txn.open_table(PENDING_BASE_REPLACEMENT_TABLE).unwrap();
+            table.get(ino).unwrap().is_some()
+        };
+
+        // 1. Unlink (nlink == 0) clears the marker.
+        {
+            let txn = engine.begin_write_txn().unwrap();
+            txn.open_table(PENDING_BASE_REPLACEMENT_TABLE)
+                .unwrap()
+                .insert(file.ino, 0)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        assert!(has_marker(file.ino));
+        engine.unlink(ROOT_INO, b"target").unwrap();
+        assert!(!has_marker(file.ino));
+
+        // 2. remove_attr clears the marker.
+        let file2 = engine
+            .create_file(ROOT_INO, b"target2", 0, 0, 0o644)
+            .unwrap();
+        {
+            let txn = engine.begin_write_txn().unwrap();
+            txn.open_table(PENDING_BASE_REPLACEMENT_TABLE)
+                .unwrap()
+                .insert(file2.ino, 42)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        assert!(has_marker(file2.ino));
+        engine.remove_attr(file2.ino).unwrap();
+        assert!(!has_marker(file2.ino));
+
+        // 3. Snapshot import with !preserve_local_state clears the marker,
+        //    whereas preserve_local_state = true preserves it.
+        let snapshot = engine.export_snapshot().unwrap();
+        let file3 = engine
+            .create_file(ROOT_INO, b"target3", 0, 0, 0o644)
+            .unwrap();
+        {
+            let txn = engine.begin_write_txn().unwrap();
+            txn.open_table(PENDING_BASE_REPLACEMENT_TABLE)
+                .unwrap()
+                .insert(file3.ino, 99)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        assert!(has_marker(file3.ino));
+        engine
+            .import_remote_snapshot_preserving_local_state(&snapshot)
+            .unwrap();
+        assert!(has_marker(file3.ino));
+        engine.import_remote_snapshot(&snapshot).unwrap();
+        assert!(!has_marker(file3.ino));
     }
 }

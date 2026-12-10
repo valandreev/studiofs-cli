@@ -183,8 +183,10 @@ fn event_codec(tag: u8) -> MetaResult<Option<&'static str>> {
 /// The policy row decides; no event history is scanned. A mutation the
 /// oldest faithful tag cannot carry for every reader is refused, never
 /// re-encoded with fewer fields.
-// Each mutation has one faithful tag. Tag 23 is not a re-encoding of tag 8: the
-// publication coordinator chooses between them first (`MetaEvent::for_protocol`).
+// Each mutation has one faithful tag in the local journal. Tag 23 is not
+// journaled directly: the publication coordinator upgrades a marked journaled
+// tag-8 record to tag 23 only while `CAP_EVENT_REPLACE_BASE_SLICES_V1` is
+// active in the session policy's `read` set.
 fn negotiate_wire_tag(event: &MetaEvent, protocol: &VolumeProtocol) -> MetaResult<u8> {
     let &(tag, _, capability) = registered_codec(event.wire_tag())?;
     if protocol.requirements.read.contains(capability) {
@@ -461,24 +463,6 @@ impl MetaEvent {
                 | Self::RemoveLocalEntry { .. }
                 | Self::RenameEntry { .. }
         )
-    }
-
-    /// The event publication sends under `protocol`. A base replacement the
-    /// volume's readers have not all declared goes out as today's partial
-    /// publication, so publication is never refused for it (SFS-1175).
-    #[must_use]
-    pub(crate) fn for_protocol(self, protocol: &VolumeProtocol) -> Self {
-        match self {
-            Self::ReplaceRegularFileBaseSlices { ino, chunk_slices }
-                if !protocol
-                    .requirements
-                    .read
-                    .contains(CAP_EVENT_REPLACE_BASE_SLICES_V1) =>
-            {
-                Self::PublishRegularFileBaseSlices { ino, chunk_slices }
-            }
-            event => event,
-        }
     }
 
     /// Returns the primary Inode associated with this event, if applicable.
@@ -1554,7 +1538,7 @@ mod tests {
             ino: 21,
             chunk_slices: sample_slices(),
         };
-        let fixture = b"SFS-EVT 	 ";
+        let fixture = b"SFS-EVT\x01\x17\x15\x01\x03\x01\x04\x05\x06\x07\x01\x08\x00\x09\x02\x00";
         assert_eq!(encode_event(&event).unwrap(), fixture);
         assert_eq!(decode_event(fixture).unwrap(), event);
         assert_eq!(
@@ -1584,7 +1568,7 @@ mod tests {
     }
 
     #[test]
-    fn base_replacement_publishes_as_tag8_until_its_capability_is_read_required() {
+    fn base_replacement_tag23_requires_active_read_capability() {
         let replace = MetaEvent::ReplaceRegularFileBaseSlices {
             ino: 21,
             chunk_slices: sample_slices(),
@@ -1594,12 +1578,10 @@ mod tests {
             chunk_slices: sample_slices(),
         };
         let baseline = VolumeProtocol::baseline();
-        let fallback = replace.clone().for_protocol(&baseline);
-        assert_eq!(fallback, publish);
-        assert_eq!(encode_event(&fallback).unwrap()[8], 8);
-        assert_eq!(fallback.kind().len(), replace.kind().len());
-        ensure_publishable([&fallback], &baseline).unwrap();
-        // Never sent unconverted under the old protocol: negotiation would refuse it.
+        assert_eq!(encode_event(&publish).unwrap()[8], 8);
+        assert_eq!(publish.kind().len(), replace.kind().len());
+        ensure_publishable([&publish], &baseline).unwrap();
+        // Tag 23 is never sent under the baseline protocol: negotiation refuses it.
         assert!(matches!(
             ensure_publishable([&replace], &baseline),
             Err(MetaError::VolumeProtocolRejected(
@@ -1611,9 +1593,8 @@ mod tests {
         ));
 
         let active = policy_with_base_replacement();
-        assert_eq!(replace.clone().for_protocol(&active), replace);
         assert_eq!(negotiate_wire_tag(&replace, &active).unwrap(), 23);
-        assert_eq!(publish.clone().for_protocol(&active), publish);
+        assert_eq!(negotiate_wire_tag(&publish, &active).unwrap(), 8);
     }
 
     #[test]

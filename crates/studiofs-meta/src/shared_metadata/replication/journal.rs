@@ -196,6 +196,7 @@ impl<'a> LocalJournal<'a> {
             return Ok(());
         }
         self.local.set_counter(LOCAL_PG_FLUSHED_EVENT_SEQ, seq)?;
+        self.local.prune_acknowledged_base_replacements_before(seq)?;
         self.flushed_event_seq.store(seq, Ordering::SeqCst);
         Ok(())
     }
@@ -309,6 +310,7 @@ impl<'a> LocalJournal<'a> {
             trim_local_event_ranges_before(&mut completed_ranges, next);
             trim_local_event_ranges_before(&mut progress.published, next);
         }
+        self.local.clear_base_replacements_in_ranges(ranges)?;
         trim_local_event_ranges_before(&mut local_only_completed, next);
         progress.completed = completed_ranges;
         progress.local_only_completed = local_only_completed;

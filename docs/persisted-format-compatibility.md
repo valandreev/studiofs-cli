@@ -403,6 +403,10 @@ that declares support for 0.2.5 (the compiled test successor of
 - Writers: the mounted engine, `discover`, `upgrade`, snapshot materialization.
 - Successor may change additively: new tables that an older binary never
   opens, if the local format identity records them as optional.
+  `PENDING_BASE_REPLACEMENT_TABLE` (`pending_base_replacement`, `u64 -> u64`,
+  SFS-1175) is an optional local-only table opened alongside the other tables;
+  0.2.5 and 0.2.6 binaries ignore it and publish the local journal's tag 8
+  records on reconnect.
 - Incompatible: changing an existing table's key or value encoding.
 - Fail-closed outcome: typed `LocalUpgradeRequired` before any write
   transaction; the cache is never reset. Owner:
@@ -596,22 +600,30 @@ that declares support for 0.2.5 (the compiled test successor of
   newer local authority state. Its read capability
   `event.replace_regular_file_base_slices.v1` is optional. The baseline policy
   does not list it, so new volumes stay mountable by 0.2.5 and 0.2.6 clients.
-  Only the losing retained-restore rebase authors it. The publication
-  coordinator sends it as tag 23 only while the session policy's `read` set
-  holds the capability. Otherwise it re-encodes the event as tag 8, which has
-  the same payload and kind length, so publication is never refused and the
-  journal never gets stuck. Under tag 8, peers keep today's partial merge,
-  so a peer with data in the publisher's holes keeps it.
+  Only the losing retained-restore rebase marks an inode for replacement (in
+  the optional local `pending_base_replacement` table). The local journal
+  always stores `PublishRegularFileBaseSlices` (tag 8) and binds the marker
+  to that record's journal sequence. At publication, the coordinator upgrades
+  only that bound record to tag 23 while the session policy's `read` set
+  holds the capability; otherwise it sends the journaled tag 8 record as-is,
+  which has the same payload and kind length, so publication is never refused
+  and the journal never gets stuck. Both outcomes clear the marker once the
+  record's publication is acknowledged. Because tag 23 never sits in the
+  local redb journal, reopening the same cache with a 0.2.5 or 0.2.6 binary
+  before publication decodes and publishes the tag 8 record on reconnect.
+  Under tag 8, peers keep today's partial merge, so a peer with data in the
+  publisher's holes keeps it.
   - Activation uses the feature cutover (`expand`, `migrate`,
     `activate --role read`). From `migrate` on, 0.(N-1) readers are refused
     with `event_kind_unknown`, because unknown `event.` names are never
     ignorable. Before activation they mount, read, write and delete
     unchanged and lose only this convergence.
-  - Rollback: `deactivate` stops new tag 23 publication. Tag 23 rows that
-    were already persisted stay in the log. 0.2.5 and 0.2.6 readers decode
-    them as `UpgradeRequired` (unknown tag) and need a serving checkpoint
-    taken after the last tag 23 row. Downgrade of replay across that history
-    is unsupported.
+  - Rollback: `deactivate` stops new tag 23 publication (the coordinator
+    publishes the journaled tag 8 record instead). Tag 23 rows that were
+    already persisted in PostgreSQL stay in the log. 0.2.5 and 0.2.6 readers
+    decode them as `UpgradeRequired` (unknown tag) and need a serving
+    checkpoint taken after the last tag 23 row. Downgrade of replay across
+    that history is unsupported.
 - Publication negotiation (SFS-1010): the registry names each tag's read
   capability. The publisher validates its session against the policy epoch
   and checks every event's oldest faithful tag against the policy `read`
