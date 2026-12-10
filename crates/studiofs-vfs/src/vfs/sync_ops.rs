@@ -1556,7 +1556,18 @@ impl StudioVfs {
                     ino,
                     self.local_sync_policy_for_barrier(ino),
                     sticky_error_policy,
-                    dirty_attr_persist_policy,
+                    if matches!(
+                        dirty_attr_persist_policy,
+                        DirtyAttrPersistPolicy::PersistIfPresent
+                    ) && self.is_scratch_inode(ino)?
+                    {
+                        // Scratch attrs live outside the tracked inode table.
+                        // Drain local payload state but leave attr persistence to
+                        // the scratch-aware operation that owns that metadata.
+                        DirtyAttrPersistPolicy::Ignore
+                    } else {
+                        dirty_attr_persist_policy
+                    },
                 )
                 .await?;
             Ok(ExplicitFlushOutcome {
