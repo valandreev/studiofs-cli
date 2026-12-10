@@ -5270,20 +5270,31 @@ fn retained_restore_losing_to_settled_peer_purge_preserves_inode_and_bytes() {
         let b_meta = open(&b_db);
         let mut delayed_upload_cfg = test_vfs_config_raw_from_env();
         delayed_upload_cfg.upload_delay_ms = Some(60_000);
+        // A's restore must run on a view that has not replayed B's purge; keep the
+        // fallback timer from re-polling even if the env shortens it.
+        delayed_upload_cfg.metadata_invalidation_sync_interval_ms = Some(3_600_000);
         let delayed_upload_cfg = delayed_upload_cfg
             .validate()
             .expect("valid delayed upload cfg");
+        let synced_before_vfs = a_meta
+            .metadata_invalidation_diagnostics()
+            .last_successful_sync_unix_ms;
         let a_vfs = make_vfs_from_meta_with_config(
             a_meta.clone(),
             &info,
             &a_cache,
             delayed_upload_cfg,
         );
-        // The invalidation worker's first fallback tick syncs immediately; let it finish
-        // so it cannot replay B's purge into A's view before the restore below.
+        // The worker's first fallback tick syncs immediately; wait for that sync itself
+        // so it cannot land after B publishes the purge.
+        // ponytail: a lifecycle NOTIFY could still wake one more sync before restore;
+        // add a VFS invalidation-worker test seam if this test flakes again.
         assert!(
             wait_until(Duration::from_secs(15), || {
-                a_vfs.coherence_health_snapshot().last_progress_unix_ms.is_some()
+                a_meta
+                    .metadata_invalidation_diagnostics()
+                    .last_successful_sync_unix_ms
+                    != synced_before_vfs
             })
             .await,
             "A's startup metadata invalidation sync must complete"
