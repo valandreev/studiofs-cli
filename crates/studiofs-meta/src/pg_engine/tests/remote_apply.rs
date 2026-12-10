@@ -9078,8 +9078,7 @@ fn sparse_ready_foreign_publish_preserves_disjoint_base_ranges_when_not_complete
         },
     ];
     assert!(
-        RemoteApplyCoordinator::partial_regular_file_publish_inodes(&remote_batch)
-            .contains(&file.ino),
+        RemoteApplyCoordinator::partial_regular_file_publish_indices(&remote_batch).contains(&0),
         "sparse ready publish payloads do not cover committed EOF"
     );
 
@@ -9249,7 +9248,7 @@ fn base_replacement_over_peer_data_in_hole_reads_exactly_publisher_content() {
         MetaEvent::SetAttr { attr: remote_attr },
     ];
     assert!(
-        RemoteApplyCoordinator::partial_regular_file_publish_inodes(&remote_batch).is_empty(),
+        RemoteApplyCoordinator::partial_regular_file_publish_indices(&remote_batch).is_empty(),
         "a base replacement is never a partial publication"
     );
 
@@ -9464,6 +9463,61 @@ fn base_replacement_following_partial_publish_in_same_batch_still_replaces() {
 }
 
 #[test]
+fn complete_then_partial_publish_in_same_batch_preserves_each_event_spans() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let file = pg
+        .create_file(ROOT_INO, b"complete-then-partial.txt", 0, 0, 0o644)
+        .expect("create file");
+    let block = DEFAULT_BLOCK_SIZE;
+    let logical_size = 3 * u64::from(block);
+    set_file_state(&pg, file.ino, logical_size, 1);
+    let record = |slice_id, start, object_id| {
+        SliceRecord::new(
+            SliceId(slice_id),
+            SliceOrder(0),
+            SliceRange::new(start, start + block).expect("slice range"),
+            PayloadRef::new_full(object_id, block),
+        )
+    };
+    let complete = MetaEvent::PublishRegularFileBaseSlices {
+        ino: file.ino,
+        chunk_slices: vec![(
+            ChunkId(0),
+            vec![
+                record(1, 0, 77_501),
+                record(2, block, 77_502),
+                record(3, 2 * block, 77_503),
+            ],
+        )],
+    };
+    let partial = MetaEvent::PublishRegularFileBaseSlices {
+        ino: file.ino,
+        chunk_slices: vec![(ChunkId(0), vec![record(2, block, 77_504)])],
+    };
+    let mut attr = pg.get_attr(file.ino).expect("load attr");
+    attr.size = logical_size;
+    attr.committed_size = logical_size;
+    attr.content_epoch = 2;
+    attr.committed_content_epoch = 2;
+    attr.upload_state = UploadState::Ready;
+    let batch = vec![complete, partial, MetaEvent::SetAttr { attr }];
+
+    apply_foreign_batch(
+        &pg,
+        &batch,
+        &OverlayConflictSets::default(),
+        &HashSet::new(),
+    )
+    .expect("apply complete then partial publishes");
+
+    assert_eq!(
+        lookup_object_ids(&pg, file.ino, logical_size).expect("lookup merged graph"),
+        vec![77_501, 77_502, 77_503],
+        "the partial event preserves ranges from the earlier complete event"
+    );
+}
+
+#[test]
 fn sparse_ready_self_batch_preserves_imported_disjoint_base_ranges_when_not_complete() {
     let (_dir, pg) = temp_pg_engine_for_unit();
 
@@ -9510,8 +9564,7 @@ fn sparse_ready_self_batch_preserves_imported_disjoint_base_ranges_when_not_comp
         },
     ];
     assert!(
-        RemoteApplyCoordinator::partial_regular_file_publish_inodes(&self_batch)
-            .contains(&file.ino),
+        RemoteApplyCoordinator::partial_regular_file_publish_indices(&self_batch).contains(&0),
         "self sparse publish payloads do not cover committed EOF"
     );
 
@@ -9608,8 +9661,7 @@ fn sparse_ready_self_batch_with_holes_preserves_disjoint_payload_ranges() {
         "hole/tombstone slices reproduce the range-complete sparse publish"
     );
     assert!(
-        RemoteApplyCoordinator::partial_regular_file_publish_inodes(&self_batch)
-            .contains(&file.ino),
+        RemoteApplyCoordinator::partial_regular_file_publish_indices(&self_batch).contains(&0),
         "range-complete sparse self publish is still partial when payloads do not cover committed EOF"
     );
 
@@ -9663,8 +9715,7 @@ fn stale_self_publish_does_not_fill_truncate_tombstone() {
     // The publish from before the truncate reaches this client after the truncate.
     let stale_batch = vec![publish(77_301, 0x2000, None)];
     assert!(
-        RemoteApplyCoordinator::partial_regular_file_publish_inodes(&stale_batch)
-            .contains(&file.ino),
+        RemoteApplyCoordinator::partial_regular_file_publish_indices(&stale_batch).contains(&0),
         "a publish without a ready attr takes the partial merge path"
     );
     apply_visible_self_batch(&pg, &stale_batch).expect("apply stale self publish");
@@ -9717,7 +9768,7 @@ fn stale_complete_self_publish_does_not_rewind_newer_local_base() {
     )
     .events;
     assert!(
-        RemoteApplyCoordinator::partial_regular_file_publish_inodes(&stale_batch).is_empty(),
+        RemoteApplyCoordinator::partial_regular_file_publish_indices(&stale_batch).is_empty(),
         "the stale publish must cover its committed extent"
     );
     apply_visible_self_batch(&pg, &stale_batch).expect("apply stale self publish");

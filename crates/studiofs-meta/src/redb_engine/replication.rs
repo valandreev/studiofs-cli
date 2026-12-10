@@ -1425,13 +1425,13 @@ impl RedbMetaEngine {
         txn: &RedbWriteTransaction<'_>,
         events: impl IntoIterator<Item = &'event crate::events::MetaEvent>,
         protected_regular_file_inodes: &HashSet<Ino>,
-        partial_publish_inodes: &HashSet<Ino>,
+        partial_publish_indices: &HashSet<usize>,
     ) -> MetaResult<()> {
         Self::apply_events_to_base_in_txn(
             txn,
             events,
             protected_regular_file_inodes,
-            partial_publish_inodes,
+            partial_publish_indices,
             false,
         )
     }
@@ -1442,13 +1442,13 @@ impl RedbMetaEngine {
         txn: &RedbWriteTransaction<'_>,
         events: impl IntoIterator<Item = &'event crate::events::MetaEvent>,
         protected_regular_file_inodes: &HashSet<Ino>,
-        partial_publish_inodes: &HashSet<Ino>,
+        partial_publish_indices: &HashSet<usize>,
     ) -> MetaResult<()> {
         Self::apply_events_to_base_in_txn(
             txn,
             events,
             protected_regular_file_inodes,
-            partial_publish_inodes,
+            partial_publish_indices,
             true,
         )
     }
@@ -1457,9 +1457,10 @@ impl RedbMetaEngine {
         txn: &RedbWriteTransaction<'_>,
         events: impl IntoIterator<Item = &'event crate::events::MetaEvent>,
         protected_regular_file_inodes: &HashSet<Ino>,
-        partial_publish_inodes: &HashSet<Ino>,
+        partial_publish_indices: &HashSet<usize>,
         own_publish: bool,
     ) -> MetaResult<()> {
+        let mut publish_index = 0;
         for event in events {
             Self::invalidate_replica_event(txn, event)?;
             match event {
@@ -1732,8 +1733,9 @@ impl RedbMetaEngine {
                     }
                 }
                 crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } => {
-                    let preserve = protected_regular_file_inodes.contains(ino)
-                        || partial_publish_inodes.contains(ino);
+                    let partial = partial_publish_indices.contains(&publish_index);
+                    publish_index += 1;
+                    let preserve = protected_regular_file_inodes.contains(ino) || partial;
                     Self::merge_regular_file_base_publish_in_txn(
                         txn,
                         *ino,

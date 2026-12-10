@@ -2640,7 +2640,7 @@ fn shared_retained_base_graph_merges_a_partial_winner_publish_like_replay() {
         ],
     ];
     assert!(
-        RemoteApplyCoordinator::partial_regular_file_publish_inodes(&batches[1]).contains(&INO),
+        RemoteApplyCoordinator::partial_regular_file_publish_indices(&batches[1]).contains(&0),
         "the winner's second publish must be a partial publication"
     );
 
@@ -2714,6 +2714,79 @@ fn shared_retained_base_graph_merges_a_partial_winner_publish_like_replay() {
         reconstructed, replayed,
         "the reconstructed shared base must match replay over the whole file"
     );
+}
+
+#[test]
+fn shared_retained_fold_preserves_complete_then_partial_publish_spans() {
+    use crate::schema::{
+        ChunkId, DEFAULT_BLOCK_SIZE, PayloadRef, SliceId, SliceOrder, SliceRange, SliceRecord,
+        UploadState,
+    };
+    use crate::shared_metadata::replication::retained::SharedRetainedStateFold;
+
+    const INO: Ino = 501;
+    let block = DEFAULT_BLOCK_SIZE;
+    let file_size = 3 * u64::from(block);
+    let mut attr = crate::schema::InodeAttr::new_file(INO, crate::types::ROOT_INO, 0, 0, 0o644);
+    attr.size = file_size;
+    attr.committed_size = file_size;
+    attr.content_epoch = 2;
+    attr.committed_content_epoch = 2;
+    attr.upload_state = UploadState::Ready;
+    let slice = |id, start, object_id| {
+        SliceRecord::new(
+            SliceId(id),
+            SliceOrder(0),
+            SliceRange::new(start, start + block).expect("slice range"),
+            PayloadRef::new_full(object_id, block),
+        )
+    };
+    let batch = vec![
+        MetaEvent::PublishRegularFileBaseSlices {
+            ino: INO,
+            chunk_slices: vec![(
+                ChunkId(0),
+                vec![
+                    slice(1, 0, 83_001),
+                    slice(2, block, 83_002),
+                    slice(3, 2 * block, 83_003),
+                ],
+            )],
+        },
+        MetaEvent::PublishRegularFileBaseSlices {
+            ino: INO,
+            chunk_slices: vec![(ChunkId(0), vec![slice(4, block, 83_004)])],
+        },
+        MetaEvent::SetAttr { attr },
+    ];
+    let mut fold = SharedRetainedStateFold::for_local_events(&[MetaEvent::SetAttr {
+        attr: crate::schema::InodeAttr::new_file(INO, crate::types::ROOT_INO, 0, 0, 0o644),
+    }]);
+    fold.apply_batch(batch, true)
+        .expect("fold complete then partial batch");
+    let states = fold.finish();
+    let graph = states
+        .get(&INO)
+        .and_then(|state| state.base_graph.as_ref())
+        .expect("reconstructed base graph");
+    let spans = graph
+        .chunks
+        .iter()
+        .flat_map(|(chunk_id, slices)| {
+            let mut state = crate::schema::RegularFileChunkState::default();
+            for slice in slices {
+                state.slices.insert(slice.slice_id, slice.clone());
+            }
+            crate::schema::resolve_chunk_slice_spans(
+                *chunk_id,
+                SliceRange::new(0, file_size as u32).expect("query range"),
+                None,
+                Some(&state),
+            )
+        })
+        .filter_map(|span| span.payload.map(|payload| payload.object_id))
+        .collect::<Vec<_>>();
+    assert_eq!(spans, vec![83_001, 83_002, 83_003]);
 }
 
 #[test]
