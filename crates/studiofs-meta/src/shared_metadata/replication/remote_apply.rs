@@ -1837,8 +1837,12 @@ impl<'a> RemoteApplyCoordinator<'a> {
         } else {
             RedbMetaEngine::pending_restored_inodes_in_txn(txn, &overlay.dentry_keys)?
         };
-        removed_inodes_with_local_regular_file_state
-            .extend(pending_restored_inodes.iter().copied());
+        removed_inodes_with_local_regular_file_state.extend(
+            pending_restored_inodes
+                .iter()
+                .copied()
+                .filter(|ino| removed_inodes.contains(ino)),
+        );
         // A publication carries the sender's whole graph, and own history replays onto a rebuilt
         // base in PostgreSQL order, so it replaces base instead of merging as a partial update.
         let partial_publish_inodes = if replays_own_history {
