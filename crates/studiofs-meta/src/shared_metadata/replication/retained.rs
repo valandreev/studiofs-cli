@@ -318,6 +318,7 @@ impl SharedRetainedStateFold {
                     }
                 }
                 MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
+                | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices }
                     if self.inodes.contains(&ino) =>
                 {
                     // Every published batch is foreign to the shared base this

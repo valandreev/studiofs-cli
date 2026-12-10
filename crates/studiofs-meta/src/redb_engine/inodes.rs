@@ -1035,6 +1035,7 @@ impl RedbMetaEngine {
                 crate::events::MetaEvent::RemoveAttr { ino }
                 | crate::events::MetaEvent::SetRegularFileOverlaySlices { ino, .. }
                 | crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                | crate::events::MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
                 | crate::events::MetaEvent::RemoveRegularFileGraph { ino } => {
                     candidate_inos.insert(*ino);
                 }

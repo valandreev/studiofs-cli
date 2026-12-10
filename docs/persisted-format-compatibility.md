@@ -589,6 +589,29 @@ that declares support for 0.2.5 (the compiled test successor of
   ordinary encoder in both builds emits tag 10 for the equivalent mutation.
   Publishing a successor tag requires an activated capability and the
   encoding selection from [SFS-1010](https://linear.app/valandreev/issue/SFS-1010).
+- Tag 23 `replace_regular_file_base_slices` (SFS-1175) carries the tag 8
+  payload, but every peer applies it as a complete publication: the whole
+  published base graph is replaced, and holes and tombstones read as zeros
+  instead of keeping the receiver's data. The protected-base merge still keeps
+  newer local authority state. Its read capability
+  `event.replace_regular_file_base_slices.v1` is optional. The baseline policy
+  does not list it, so new volumes stay mountable by 0.2.5 and 0.2.6 clients.
+  Only the losing retained-restore rebase authors it. The publication
+  coordinator sends it as tag 23 only while the session policy's `read` set
+  holds the capability. Otherwise it re-encodes the event as tag 8, which has
+  the same payload and kind length, so publication is never refused and the
+  journal never gets stuck. Under tag 8, peers keep today's partial merge,
+  so a peer with data in the publisher's holes keeps it.
+  - Activation uses the feature cutover (`expand`, `migrate`,
+    `activate --role read`). From `migrate` on, 0.(N-1) readers are refused
+    with `event_kind_unknown`, because unknown `event.` names are never
+    ignorable. Before activation they mount, read, write and delete
+    unchanged and lose only this convergence.
+  - Rollback: `deactivate` stops new tag 23 publication. Tag 23 rows that
+    were already persisted stay in the log. 0.2.5 and 0.2.6 readers decode
+    them as `UpgradeRequired` (unknown tag) and need a serving checkpoint
+    taken after the last tag 23 row. Downgrade of replay across that history
+    is unsupported.
 - Publication negotiation (SFS-1010): the registry names each tag's read
   capability. The publisher validates its session against the policy epoch
   and checks every event's oldest faithful tag against the policy `read`

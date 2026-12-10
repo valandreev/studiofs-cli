@@ -941,6 +941,10 @@ impl RedbMetaEngine {
                                 crate::MetaEvent::PublishRegularFileBaseSlices {
                                     ino: event_ino,
                                     chunk_slices,
+                                }
+                                | crate::MetaEvent::ReplaceRegularFileBaseSlices {
+                                    ino: event_ino,
+                                    chunk_slices,
                                 } if *event_ino == ino => {
                                     let mut chunks = chunk_slices.clone();
                                     for (_, slices) in &mut chunks {
@@ -1005,6 +1009,7 @@ impl RedbMetaEngine {
                         if matches!(event,
                             crate::MetaEvent::SetRegularFileOverlaySlices { ino: event_ino, .. }
                                 | crate::MetaEvent::PublishRegularFileBaseSlices { ino: event_ino, .. }
+                                | crate::MetaEvent::ReplaceRegularFileBaseSlices { ino: event_ino, .. }
                                 if *event_ino == ino)
                             || matches!(event, crate::MetaEvent::SetAttr { attr } if attr.ino == ino)
                         {
@@ -1035,6 +1040,12 @@ impl RedbMetaEngine {
                         return Err(MetaError::TargetChanged);
                     }
                     Self::update_counter_in_txn(&txn, counters::USED_SPACE, |_| Ok(used_space))?;
+                    // Peers that took the winner's graph keep it in B's holes under a
+                    // partial publication, so B's next publication replaces it.
+                    txn.open_table(PENDING_BASE_REPLACEMENT_TABLE)
+                        .map_err(|e| MetaError::Storage(e.to_string()))?
+                        .insert(ino, 1)
+                        .map_err(|e| MetaError::Storage(e.to_string()))?;
                     Self::invalidate_replica_inode(&txn, ino, true)?;
                     continue;
                 }
@@ -1050,6 +1061,9 @@ impl RedbMetaEngine {
                         (
                             pub_seq,
                             crate::MetaEvent::PublishRegularFileBaseSlices {
+                                ino: event_ino, ..
+                            }
+                            | crate::MetaEvent::ReplaceRegularFileBaseSlices {
                                 ino: event_ino, ..
                             },
                         ),
@@ -1993,6 +2007,7 @@ impl RedbMetaEngine {
                 MetaEvent::RemoveAttr { ino }
                 | MetaEvent::SetRegularFileOverlaySlices { ino, .. }
                 | MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
                 | MetaEvent::RemoveRegularFileGraph { ino }
                 | MetaEvent::SetSymlinkTarget { ino, .. }
                 | MetaEvent::SetXattr { ino, .. }

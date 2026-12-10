@@ -135,7 +135,8 @@ fn published_object_ids(chunk_slices: &[(ChunkId, Vec<SliceRecord>)]) -> BTreeSe
 /// `load` folds a restored tail with the same rule (SFS-1165).
 pub(super) fn fold_inode_objects(after: &mut BTreeMap<u64, BTreeSet<u64>>, event: &MetaEvent) {
     match event {
-        MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } => {
+        MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
+        | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices } => {
             after.insert(*ino, published_object_ids(chunk_slices));
         }
         MetaEvent::RemoveRegularFileGraph { ino } | MetaEvent::RemoveAttr { ino } => {

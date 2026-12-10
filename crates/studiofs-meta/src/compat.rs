@@ -31,6 +31,9 @@ pub const MIGRATABLE_VOLUME_FORMATS: RangeInclusive<u16> = 5..=6;
 
 /// Event wire envelope `SFS-EVT` version 1 with the baseline tag set.
 pub const CAP_EVENT_CODEC_V1: &str = "event.codec.v1";
+/// Tag 23 `replace_regular_file_base_slices` (SFS-1175). Optional: publication
+/// emits the tag only after a cutover adds it to the volume's read set.
+pub const CAP_EVENT_REPLACE_BASE_SLICES_V1: &str = "event.replace_regular_file_base_slices.v1";
 /// STFS payload object version 2 (`studiofs_data::object::VERSION`).
 pub const CAP_PAYLOAD_STFS_V2: &str = "payload.stfs.v2";
 /// STFS payload object version 3 (`studiofs_data::object::VERSION_V3`).
@@ -106,6 +109,7 @@ impl ClientCapabilities {
                 CAP_PAYLOAD_STFS_V2,
                 CAP_PAYLOAD_STFS_V3,
                 CAP_PAYLOAD_SFEC_V1,
+                CAP_EVENT_REPLACE_BASE_SLICES_V1,
                 #[cfg(feature = "test-successor")]
                 crate::test_successor::SET_USER_XATTR_CAPABILITY,
             ]),
@@ -765,6 +769,29 @@ mod tests {
             );
             assert_eq!(decision.compatibility, Compatibility::UpgradeRequired);
         }
+    }
+
+    #[test]
+    fn compat_base_replacement_capability_fences_only_activated_volumes() {
+        // A 0.2.5/0.2.6 reader declares the baseline read set only.
+        let mut old_reader = ClientCapabilities::current();
+        old_reader.read.remove(CAP_EVENT_REPLACE_BASE_SLICES_V1);
+        let volume = VolumeRequirements::baseline();
+        assert_eq!(
+            evaluate(&old_reader, &volume, &baseline_local()).compatibility,
+            Compatibility::CompatibleRw
+        );
+        let mut activated = volume;
+        activated
+            .read
+            .insert(CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned());
+        let decision = evaluate(&old_reader, &activated, &baseline_local());
+        assert_eq!(
+            reason(&decision, Operation::Replay),
+            Some("event_kind_unknown")
+        );
+        assert_eq!(decision.compatibility, Compatibility::UpgradeRequired);
+        assert_eq!(eval(&activated).compatibility, Compatibility::CompatibleRw);
     }
 
     #[test]

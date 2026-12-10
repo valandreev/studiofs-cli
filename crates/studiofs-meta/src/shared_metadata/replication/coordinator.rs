@@ -18,8 +18,9 @@ use crate::redb_engine::{PendingRecoveryDentry, RedbMetaEngine};
 use crate::schema::{RegularFileOverlayState, UploadState};
 use crate::shared_metadata::error::PublicationFenceReason;
 use crate::shared_metadata::{
-    EncodedEventBatch, PayloadUploadWatermark, PublishEventBatchRequest, PublishEventBatchResponse,
-    RemoteCallContext, ReplayPage, ReplayPageRequest, SharedEventLogPort, SharedMetadataError,
+    EncodedEvent, EncodedEventBatch, PayloadUploadWatermark, PublishEventBatchRequest,
+    PublishEventBatchResponse, RemoteCallContext, ReplayPage, ReplayPageRequest,
+    SharedEventLogPort, SharedMetadataError,
 };
 use crate::types::{DirEntryValue, FileType, Ino, InodeAttr};
 use crate::version::{SHARED_VOLUME_FORMAT, SHARED_WRITE_REQUIREMENT};
@@ -661,6 +662,8 @@ where
 
         let mut attempt = 0_u8;
         loop {
+            // Encodings are chosen per attempt: a refreshed session may carry a new policy.
+            let batches = batches_for_protocol(&batches, session.protocol())?;
             let publishable = crate::events::ensure_publishable(
                 batches
                     .iter()
@@ -724,6 +727,35 @@ where
     })();
 
     record_remote_result(remote_result)
+}
+
+/// Re-encodes each event as [`MetaEvent::for_protocol`] chooses; the fallback
+/// keeps the payload and the kind length, so batch sizes stay valid.
+fn batches_for_protocol(
+    batches: &[EncodedEventBatch],
+    protocol: &crate::volume_protocol::VolumeProtocol,
+) -> MetaResult<Vec<EncodedEventBatch>> {
+    batches
+        .iter()
+        .map(|batch| {
+            let events = batch
+                .events
+                .iter()
+                .map(|encoded| {
+                    let event = encoded.event.clone().for_protocol(protocol);
+                    if event == encoded.event {
+                        return Ok(encoded.clone());
+                    }
+                    let payload = crate::events::encode_event(&event)?;
+                    Ok(EncodedEvent { event, payload })
+                })
+                .collect::<MetaResult<_>>()?;
+            Ok(EncodedEventBatch {
+                events,
+                payload_bytes: batch.payload_bytes,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

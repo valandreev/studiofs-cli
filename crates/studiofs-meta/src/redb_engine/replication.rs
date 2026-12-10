@@ -694,7 +694,8 @@ impl RedbMetaEngine {
             MetaEvent::SetSymlinkTarget { ino, .. }
             | MetaEvent::RemoveRegularFileGraph { ino }
             | MetaEvent::SetRegularFileOverlaySlices { ino, .. }
-            | MetaEvent::PublishRegularFileBaseSlices { ino, .. } => {
+            | MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+            | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => {
                 Self::invalidate_replica_inode(txn, *ino, true)?
             }
             MetaEvent::AddEntry {
@@ -1299,7 +1300,8 @@ impl RedbMetaEngine {
                 crate::events::MetaEvent::RemoveRegularFileGraph { ino } => {
                     Self::clear_regular_file_graph_in_txn(txn, *ino)?;
                 }
-                crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } => {
+                crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
+                | crate::events::MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices } => {
                     Self::merge_regular_file_base_publish_in_txn(
                         txn,
                         *ino,
@@ -1713,7 +1715,8 @@ impl RedbMetaEngine {
                         )?;
                     }
                 }
-                crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } => {
+                crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
+                | crate::events::MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices } => {
                     Self::merge_regular_file_base_publish_in_txn(
                         txn,
                         *ino,
@@ -1813,6 +1816,7 @@ impl RedbMetaEngine {
             | MetaEvent::SetSymlinkTarget { ino, .. }
             | MetaEvent::SetRegularFileOverlaySlices { ino, .. }
             | MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+            | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
             | MetaEvent::RemoveRegularFileGraph { ino } => single(*ino)?,
             MetaEvent::AddEntry { parent, entry, .. } => {
                 (!tombstoned(*parent)? && !tombstoned(entry.ino)?).then_some(Cow::Borrowed(event))
@@ -2274,7 +2278,8 @@ impl RedbMetaEngine {
                         }
                     }
                 }
-                crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, .. } => {
+                crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                | crate::events::MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => {
                     if Self::serving_overlay_can_follow_base_publish_in_txn(txn, *ino)? {
                         Self::clear_regular_file_serving_overlay_in_txn(txn, *ino)?;
                     }
@@ -2447,6 +2452,7 @@ impl RedbMetaEngine {
                 }
                 MetaEvent::SetRegularFileOverlaySlices { ino, .. }
                 | MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
                 | MetaEvent::RemoveRegularFileGraph { ino } => {
                     scope.inodes.insert(*ino);
                 }
@@ -2702,10 +2708,14 @@ impl RedbMetaEngine {
 
         let mut ranges = Vec::new();
         for event in events {
-            let crate::events::MetaEvent::PublishRegularFileBaseSlices {
+            let (crate::events::MetaEvent::PublishRegularFileBaseSlices {
                 ino: event_ino,
                 chunk_slices,
-            } = event
+            }
+            | crate::events::MetaEvent::ReplaceRegularFileBaseSlices {
+                ino: event_ino,
+                chunk_slices,
+            }) = event
             else {
                 continue;
             };

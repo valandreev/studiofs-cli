@@ -533,7 +533,8 @@ impl<'a> RemoteApplyCoordinator<'a> {
         match event {
             MetaEvent::SetAttr { attr } if attr.kind == FileType::RegularFile => Some(attr.ino),
             MetaEvent::SetRegularFileOverlaySlices { ino, .. }
-            | MetaEvent::PublishRegularFileBaseSlices { ino, .. } => Some(*ino),
+            | MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+            | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => Some(*ino),
             _ => None,
         }
     }
@@ -567,7 +568,8 @@ impl<'a> RemoteApplyCoordinator<'a> {
                         .any(|slice| slice.payload_state != PayloadRefState::Published)
                 });
             }
-            MetaEvent::PublishRegularFileBaseSlices { chunk_slices, .. } => {
+            MetaEvent::PublishRegularFileBaseSlices { chunk_slices, .. }
+            | MetaEvent::ReplaceRegularFileBaseSlices { chunk_slices, .. } => {
                 state.published |= chunk_slices.is_empty()
                     || chunk_slices.iter().any(|(_, slices)| {
                         slices.iter().any(|slice| {
@@ -682,7 +684,8 @@ impl<'a> RemoteApplyCoordinator<'a> {
             | MetaEvent::RemoveEntry { .. }
             | MetaEvent::RemoveLocalEntry { .. }
             | MetaEvent::RenameEntry { .. } => false,
-            MetaEvent::PublishRegularFileBaseSlices { .. } => true,
+            MetaEvent::PublishRegularFileBaseSlices { .. }
+            | MetaEvent::ReplaceRegularFileBaseSlices { .. } => true,
             MetaEvent::SetSymlinkTarget { .. }
             | MetaEvent::SetXattr { .. }
             | MetaEvent::RemoveXattr { .. }
@@ -792,6 +795,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             }
             MetaEvent::SetRegularFileOverlaySlices { ino, .. }
             | MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+            | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
             | MetaEvent::RemoveRegularFileGraph { ino } => {
                 overlay.block_inodes.insert(*ino);
             }
@@ -912,6 +916,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             MetaEvent::RemoveAttr { .. }
             | MetaEvent::RemoveRegularFileGraph { .. }
             | MetaEvent::PublishRegularFileBaseSlices { .. }
+            | MetaEvent::ReplaceRegularFileBaseSlices { .. }
             | MetaEvent::SetSymlinkTarget { .. }
             | MetaEvent::SetXattr { .. }
             | MetaEvent::RemoveXattr { .. }
@@ -957,7 +962,8 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 }
                 overlay.block_inodes.contains(ino)
             }
-            MetaEvent::PublishRegularFileBaseSlices { ino, .. } => {
+            MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+            | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => {
                 overlay.block_inodes.contains(ino)
             }
             MetaEvent::SetSymlinkTarget { ino, .. } => {
@@ -1036,7 +1042,8 @@ impl<'a> RemoteApplyCoordinator<'a> {
                         .contains(&encode_acl_rule_key(*ino, principal))
             }
             MetaEvent::SetRegularFileOverlaySlices { .. } => false,
-            MetaEvent::PublishRegularFileBaseSlices { ino, .. } => {
+            MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+            | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => {
                 overlay.block_inodes.contains(ino)
             }
             MetaEvent::RemoveRegularFileGraph { .. }
@@ -1051,6 +1058,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             .filter_map(|event| match event {
                 MetaEvent::SetAttr { attr } if attr.kind == FileType::RegularFile => Some(attr.ino),
                 MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
                 | MetaEvent::RemoveAttr { ino }
                 | MetaEvent::RemoveRegularFileGraph { ino } => Some(*ino),
                 _ => None,
@@ -1213,6 +1221,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                     continue;
                 }
                 MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
                 | MetaEvent::RemoveRegularFileGraph { ino } => *ino,
                 MetaEvent::RemoveEntry { parent, name }
                 | MetaEvent::RemoveLocalEntry { parent, name } => {
@@ -1339,7 +1348,9 @@ impl<'a> RemoteApplyCoordinator<'a> {
 
         let mut ranges = Vec::new();
         for event in batch_events {
-            let MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } = event else {
+            let (MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
+            | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices }) = event
+            else {
                 continue;
             };
             if *ino != target_ino {
@@ -1393,7 +1404,9 @@ impl<'a> RemoteApplyCoordinator<'a> {
 
         let mut ranges = Vec::new();
         for event in batch_events {
-            let MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } = event else {
+            let (MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
+            | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices }) = event
+            else {
                 continue;
             };
             if *ino != target_ino {
@@ -1439,7 +1452,8 @@ impl<'a> RemoteApplyCoordinator<'a> {
         let published_inodes: HashSet<Ino> = batch_events
             .iter()
             .filter_map(|event| match event {
-                MetaEvent::PublishRegularFileBaseSlices { ino, .. } => Some(*ino),
+                MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => Some(*ino),
                 _ => None,
             })
             .collect();
@@ -1447,7 +1461,8 @@ impl<'a> RemoteApplyCoordinator<'a> {
             .iter()
             .filter_map(|event| match event {
                 MetaEvent::SetRegularFileOverlaySlices { ino, .. }
-                | MetaEvent::PublishRegularFileBaseSlices { ino, .. } => Some(*ino),
+                | MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => Some(*ino),
                 _ => None,
             })
             .collect();
@@ -1571,6 +1586,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 matches!(
                     event,
                     MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
+                    | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices }
                         if *ino == attr.ino
                             && chunk_slices
                                 .iter()
@@ -1618,6 +1634,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             .iter()
             .filter_map(|event| match event {
                 MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
+                | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices }
                     if chunk_slices
                         .iter()
                         .flat_map(|(_, slices)| slices)
@@ -1934,6 +1951,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 matches!(
                     event,
                     MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                    | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
                         if protected_regular_file_inodes.contains(ino)
                 ) || !Self::serving_event_conflicts_with_overlay(
                     event,
@@ -1970,6 +1988,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 if matches!(
                     event,
                     MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                    | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
                         if protected_regular_file_inodes.contains(ino)
                             || partial_publish_inodes.contains(ino)
                 ) {
@@ -2043,6 +2062,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             MetaEvent::RemoveAttr { ino }
             | MetaEvent::SetRegularFileOverlaySlices { ino, .. }
             | MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+            | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
             | MetaEvent::RemoveRegularFileGraph { ino } => Some(*ino),
             _ => None,
         };
@@ -2134,7 +2154,8 @@ impl<'a> RemoteApplyCoordinator<'a> {
             .into_iter()
             .filter(|event| {
                 let ino = match event {
-                    MetaEvent::PublishRegularFileBaseSlices { ino, .. } => *ino,
+                    MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                    | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => *ino,
                     MetaEvent::SetAttr { attr } => attr.ino,
                     _ => return true,
                 };
@@ -2173,6 +2194,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                     && !matches!(
                         event,
                         MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                        | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
                             if partial_publish_inodes.contains(ino)
                     )
             })
@@ -2440,7 +2462,8 @@ impl<'a> RemoteApplyCoordinator<'a> {
         let incoming: HashMap<_, _> = batch_events
             .iter()
             .filter_map(|event| match event {
-                MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } => {
+                MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
+                | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices } => {
                     Some((*ino, chunk_slices))
                 }
                 _ => None,
@@ -2455,7 +2478,8 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 execution.check()?;
             }
             if boundary.is_none_or(|boundary| start.saturating_add(index as u64) >= boundary)
-                && let MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } = event
+                && let MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
+                | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices } = event
                 && incoming.contains_key(ino)
             {
                 latest.insert(*ino, chunk_slices);

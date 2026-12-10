@@ -12728,6 +12728,61 @@ fn retained_losing_restore_published_post_restore_write_survives_replay_before_f
     }
 }
 
+/// Activates base replacement (tag 23) for reads through the feature cutover
+/// before any client of `volume` opens (SFS-1175).
+fn activate_base_replacement(volume: &PgTestVolume) {
+    use crate::volume_protocol::{
+        CapabilityRole, CutoverLocalState, CutoverPhase, CutoverRequest, OfflineClientPolicy,
+    };
+    let volume_id = volume.volume_id;
+    run_async(with_pg_test_client(
+        &volume.dsn,
+        move |mut client| async move {
+            for (phase, roles) in [
+                (CutoverPhase::Expand, vec![]),
+                (CutoverPhase::Migrate, vec![]),
+                (CutoverPhase::Activate, vec![CapabilityRole::Read]),
+            ] {
+                let request = CutoverRequest {
+                    feature: crate::compat::CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned(),
+                    phase,
+                    roles: roles.into_iter().collect(),
+                    write_requirement: None,
+                    offline_client_policy: OfflineClientPolicy::BlockUnknownWork,
+                };
+                crate::pg_engine::execute_feature_cutover(
+                    &mut client,
+                    volume_id,
+                    None,
+                    &request,
+                    &crate::compat::ClientCapabilities::current(),
+                    "sfs1175-test",
+                    &CutoverLocalState::default(),
+                )
+                .await?;
+            }
+            Ok(())
+        },
+    ))
+    .unwrap();
+}
+
+fn pg_event_types(dsn: &str, volume_id: i64) -> Vec<String> {
+    run_async(with_pg_test_client(dsn, move |client| async move {
+        client
+            .query(
+                "SELECT event_type FROM event_log WHERE vol = $1 ORDER BY seq_id",
+                &[&volume_id],
+            )
+            .await
+            .map_err(|error| MetaError::Storage(error.to_string()))
+    }))
+    .unwrap()
+    .into_iter()
+    .map(|row| row.get(0))
+    .collect()
+}
+
 #[test]
 #[ignore = "requires PostgreSQL; a later-generation write after a locally published losing restore must survive replay before flush"]
 fn retained_losing_restore_later_generation_write_survives_replay_before_flush() {
@@ -12735,10 +12790,17 @@ fn retained_losing_restore_later_generation_write_survives_replay_before_flush()
     use crate::trash::{MetaRetainedStore, MetaVolumeSettings};
 
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
-    for (promote_later_write, sparse_restore) in
-        [(false, false), (true, false), (false, true), (true, true)]
-    {
-        let label = format!("promote={promote_later_write} sparse={sparse_restore}");
+    // `replace` activates tag 23; without it the sparse rebase keeps today's
+    // partial publication (tag 8) and peers keep their data in its holes.
+    for (promote_later_write, sparse_restore, replace) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, true),
+        (true, true, true),
+        (false, true, false),
+    ] {
+        let label =
+            format!("promote={promote_later_write} sparse={sparse_restore} replace={replace}");
         let volume = PgTestVolume::new(
             &dsn,
             &format!(
@@ -12751,6 +12813,9 @@ fn retained_losing_restore_later_generation_write_survives_replay_before_flush()
                 if sparse_restore { "sparse" } else { "dense" },
             ),
         );
+        if replace {
+            activate_base_replacement(&volume);
+        }
         let dir = studiofs_test_support::workspace_target_tempdir("retained-later-gen-write-");
         let a_path = dir.path().join("a");
         let b_path = dir.path().join("b");
@@ -12954,6 +13019,15 @@ fn retained_losing_restore_later_generation_write_survives_replay_before_flush()
         );
         publish_and_pull(&b);
         sync_all_pages(&a);
+        let replacements = pg_event_types(&dsn, volume.volume_id)
+            .into_iter()
+            .filter(|kind| kind == "replace_regular_file_base_slices")
+            .count();
+        assert_eq!(
+            replacements,
+            usize::from(sparse_restore && replace),
+            "{label}: only the rebased publication replaces, and only once tag 23 is active"
+        );
 
         drop(a);
         drop(b);
@@ -12969,10 +13043,9 @@ fn retained_losing_restore_later_generation_write_survives_replay_before_flush()
                 engine.lookup(loser_parent.ino, b"loser").is_err(),
                 "{name} loser"
             );
-            // A peer merges a publication whose payload leaves a hole inside the
-            // committed extent as a partial update (tombstones do not count as
-            // coverage), so cross-peer bytes are compared only for dense files.
-            if !sparse_restore || name == "b" {
+            // Without tag 23 a peer merges the sparse rebased publication as a
+            // partial update and keeps its data in the holes (SFS-1175).
+            if !sparse_restore || replace || name == "b" {
                 assert_eq!(
                     lookup_object_ids(engine, file.ino, b_len).unwrap(),
                     expected_objects,

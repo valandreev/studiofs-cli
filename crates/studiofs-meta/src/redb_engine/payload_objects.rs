@@ -845,13 +845,26 @@ impl RedbMetaEngine {
                 )?;
             }
         }
-        Self::append_event_in_txn(
-            txn,
-            &crate::events::MetaEvent::PublishRegularFileBaseSlices {
+        // The publication coordinator sends this as tag 8 where the volume's
+        // readers cannot decode the replacement.
+        let replaces_peer_graph = txn
+            .open_table(PENDING_BASE_REPLACEMENT_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?
+            .remove(ino)
+            .map_err(|e| MetaError::Storage(e.to_string()))?
+            .is_some();
+        let event = if replaces_peer_graph {
+            crate::events::MetaEvent::ReplaceRegularFileBaseSlices {
                 ino,
                 chunk_slices: published_base_chunks,
-            },
-        )?;
+            }
+        } else {
+            crate::events::MetaEvent::PublishRegularFileBaseSlices {
+                ino,
+                chunk_slices: published_base_chunks,
+            }
+        };
+        Self::append_event_in_txn(txn, &event)?;
         Self::append_event_in_txn(txn, &crate::events::MetaEvent::SetAttr { attr })?;
 
         Ok(true)

@@ -459,7 +459,8 @@ fn affected_inodes(events: &[MetaEvent]) -> BTreeSet<u64> {
         .filter_map(|event| match event {
             MetaEvent::RemoveAttr { ino }
             | MetaEvent::RemoveRegularFileGraph { ino }
-            | MetaEvent::PublishRegularFileBaseSlices { ino, .. } => Some(*ino),
+            | MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+            | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => Some(*ino),
             MetaEvent::RenameEntry {
                 displaced_remove_attr_ino,
                 ..
@@ -473,7 +474,8 @@ fn affected_inodes(events: &[MetaEvent]) -> BTreeSet<u64> {
 fn fold_published_events(after_by_inode: &mut BTreeMap<u64, BTreeSet<u64>>, events: &[MetaEvent]) {
     for event in events {
         match event {
-            MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } => {
+            MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
+            | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices } => {
                 let objects = chunk_slices
                     .iter()
                     .flat_map(|(_, slices)| slices.iter())
@@ -1858,6 +1860,20 @@ mod tests {
         fold_published_events(&mut after, &events);
 
         assert_eq!(after[&7], BTreeSet::from([13]));
+    }
+
+    #[test]
+    fn base_replacement_payloads_are_reachable() {
+        let mut after = BTreeMap::from([(7, BTreeSet::from([11]))]);
+        let events = [MetaEvent::ReplaceRegularFileBaseSlices {
+            ino: 7,
+            chunk_slices: vec![(ChunkId(0), vec![published_slice(14)])],
+        }];
+
+        fold_published_events(&mut after, &events);
+
+        assert_eq!(after[&7], BTreeSet::from([14]));
+        assert_eq!(affected_inodes(&events), BTreeSet::from([7]));
     }
 
     #[test]

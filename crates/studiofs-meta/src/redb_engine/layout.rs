@@ -47,6 +47,13 @@ pub(super) const INODE_LIFECYCLE_TABLE: TableDefinition<u64, &[u8]> =
 pub(super) const PENDING_REGULAR_FILE_RECOVERY_TABLE: TableDefinition<u64, &[u8]> =
     TableDefinition::new("pending_regular_file_recovery");
 
+/// Regular files whose next local publication replaces the peers' whole base
+/// graph (SFS-1175): set by the losing retained-restore rebase, consumed when the
+/// publication is authored. Local-only; an older binary ignores the table and
+/// publishes the partial event.
+pub(super) const PENDING_BASE_REPLACEMENT_TABLE: TableDefinition<u64, u8> =
+    TableDefinition::new("pending_base_replacement");
+
 /// Local tombstones hiding remote-visible base attrs.
 pub(super) const INODE_TOMBSTONES_TABLE: TableDefinition<u64, u8> =
     TableDefinition::new("inode_tombstones");
