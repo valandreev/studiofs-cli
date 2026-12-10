@@ -40,7 +40,9 @@ impl PgMetaEngine {
     ) -> MetaResult<Option<RecentFlush>> {
         self.local_journal().flush_pending_claimed_batch(
             batch,
-            |events, oversized| self.push_projected_event_log_batch_locked(events, oversized),
+            |events, event_seqs, oversized| {
+                self.push_projected_event_log_batch_locked(events, Some(event_seqs), oversized)
+            },
             |events, ranges| self.losing_retained_terminal_records(events, ranges),
         )
     }
@@ -52,7 +54,9 @@ impl PgMetaEngine {
         self.local_journal()
             .flush_pending_claimed_batch_with_restore(
                 batch,
-                |events, oversized| self.push_projected_event_log_batch_locked(events, oversized),
+                |events, event_seqs, oversized| {
+                    self.push_projected_event_log_batch_locked(events, Some(event_seqs), oversized)
+                },
                 |events, ranges| self.losing_retained_terminal_records(events, ranges),
                 || self.pull_foreign_events_locked(None),
                 || self.catch_up_to_remote_head_locked(),

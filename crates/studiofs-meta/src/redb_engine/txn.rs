@@ -766,6 +766,13 @@ impl RedbMetaEngine {
         txn: &redb::WriteTransaction,
         event: &crate::events::MetaEvent,
     ) -> MetaResult<()> {
+        Self::append_event_returning_seq_in_txn(txn, event).map(|_| ())
+    }
+
+    pub(super) fn append_event_returning_seq_in_txn(
+        txn: &redb::WriteTransaction,
+        event: &crate::events::MetaEvent,
+    ) -> MetaResult<u64> {
         let mut counters = txn
             .open_table(COUNTERS_TABLE)
             .map_err(|e| MetaError::Storage(e.to_string()))?;
@@ -787,7 +794,7 @@ impl RedbMetaEngine {
         let data = crate::events::encode_event(event)?;
         events.insert(seq_id, data.as_slice())?;
 
-        Ok(())
+        Ok(seq_id)
     }
 
     fn open_folded_dentry_indexes_in_write_txn(
@@ -1347,6 +1354,7 @@ impl RedbMetaEngine {
         } else {
             tombstones.remove(ino)?;
         }
+        Self::remove_pending_base_replacement_in_txn(txn, ino)?;
         super::logical_usage::record_inode_size(txn, ino, 0)
     }
 

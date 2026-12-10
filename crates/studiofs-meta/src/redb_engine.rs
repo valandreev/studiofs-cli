@@ -31,6 +31,9 @@ use self::layout::*;
 
 mod fs_ops;
 mod logical_usage;
+#[cfg(test)]
+pub(crate) mod retained;
+#[cfg(not(test))]
 mod retained;
 pub(crate) use retained::{
     RetainedSettlement, SharedRetainedBaseGraph, SharedRetainedBaseIdentity,
@@ -1229,6 +1232,7 @@ impl RedbMetaEngine {
             let _ = txn.open_table(BASE_INODES_TABLE);
             let _ = txn.open_table(INODE_LIFECYCLE_TABLE);
             let _ = txn.open_table(PENDING_REGULAR_FILE_RECOVERY_TABLE);
+            let _ = txn.open_table(PENDING_BASE_REPLACEMENT_TABLE);
             let _ = txn.open_table(INODE_TOMBSTONES_TABLE);
             let _ = txn.open_table(DENTRIES_TABLE);
             let _ = txn.open_table(DENTRIES_BY_INODE_TABLE);

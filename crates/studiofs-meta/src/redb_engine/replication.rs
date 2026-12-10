@@ -694,7 +694,8 @@ impl RedbMetaEngine {
             MetaEvent::SetSymlinkTarget { ino, .. }
             | MetaEvent::RemoveRegularFileGraph { ino }
             | MetaEvent::SetRegularFileOverlaySlices { ino, .. }
-            | MetaEvent::PublishRegularFileBaseSlices { ino, .. } => {
+            | MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+            | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => {
                 Self::invalidate_replica_inode(txn, *ino, true)?
             }
             MetaEvent::AddEntry {
@@ -1299,7 +1300,8 @@ impl RedbMetaEngine {
                 crate::events::MetaEvent::RemoveRegularFileGraph { ino } => {
                     Self::clear_regular_file_graph_in_txn(txn, *ino)?;
                 }
-                crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } => {
+                crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
+                | crate::events::MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices } => {
                     Self::merge_regular_file_base_publish_in_txn(
                         txn,
                         *ino,
@@ -1409,6 +1411,7 @@ impl RedbMetaEngine {
             &txn,
             events.iter(),
             protected_regular_file_inodes,
+            &HashSet::new(),
         )?;
         let scratch_outcome =
             self.reconcile_scratch_after_tracked_mutations_in_txn(&txn, &pre_scratch)?;
@@ -1422,8 +1425,15 @@ impl RedbMetaEngine {
         txn: &RedbWriteTransaction<'_>,
         events: impl IntoIterator<Item = &'event crate::events::MetaEvent>,
         protected_regular_file_inodes: &HashSet<Ino>,
+        partial_publish_inodes: &HashSet<Ino>,
     ) -> MetaResult<()> {
-        Self::apply_events_to_base_in_txn(txn, events, protected_regular_file_inodes, false)
+        Self::apply_events_to_base_in_txn(
+            txn,
+            events,
+            protected_regular_file_inodes,
+            partial_publish_inodes,
+            false,
+        )
     }
 
     /// Mirrors this client's own events. A protected merge assumes an echo older than the local
@@ -1432,14 +1442,22 @@ impl RedbMetaEngine {
         txn: &RedbWriteTransaction<'_>,
         events: impl IntoIterator<Item = &'event crate::events::MetaEvent>,
         protected_regular_file_inodes: &HashSet<Ino>,
+        partial_publish_inodes: &HashSet<Ino>,
     ) -> MetaResult<()> {
-        Self::apply_events_to_base_in_txn(txn, events, protected_regular_file_inodes, true)
+        Self::apply_events_to_base_in_txn(
+            txn,
+            events,
+            protected_regular_file_inodes,
+            partial_publish_inodes,
+            true,
+        )
     }
 
     fn apply_events_to_base_in_txn<'event>(
         txn: &RedbWriteTransaction<'_>,
         events: impl IntoIterator<Item = &'event crate::events::MetaEvent>,
         protected_regular_file_inodes: &HashSet<Ino>,
+        partial_publish_inodes: &HashSet<Ino>,
         own_publish: bool,
     ) -> MetaResult<()> {
         for event in events {
@@ -1714,11 +1732,25 @@ impl RedbMetaEngine {
                     }
                 }
                 crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } => {
+                    let preserve = protected_regular_file_inodes.contains(ino)
+                        || partial_publish_inodes.contains(ino);
                     Self::merge_regular_file_base_publish_in_txn(
                         txn,
                         *ino,
                         chunk_slices.as_slice(),
-                        protected_regular_file_inodes.contains(ino),
+                        preserve,
+                        own_publish,
+                    )?;
+                }
+                crate::events::MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices } => {
+                    // A Replace is always complete and never takes preserve from the
+                    // batch-level partial set, only from protected / newer local authority.
+                    let preserve = protected_regular_file_inodes.contains(ino);
+                    Self::merge_regular_file_base_publish_in_txn(
+                        txn,
+                        *ino,
+                        chunk_slices.as_slice(),
+                        preserve,
                         own_publish,
                     )?;
                 }
@@ -1813,6 +1845,7 @@ impl RedbMetaEngine {
             | MetaEvent::SetSymlinkTarget { ino, .. }
             | MetaEvent::SetRegularFileOverlaySlices { ino, .. }
             | MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+            | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
             | MetaEvent::RemoveRegularFileGraph { ino } => single(*ino)?,
             MetaEvent::AddEntry { parent, entry, .. } => {
                 (!tombstoned(*parent)? && !tombstoned(entry.ino)?).then_some(Cow::Borrowed(event))
@@ -2274,7 +2307,8 @@ impl RedbMetaEngine {
                         }
                     }
                 }
-                crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, .. } => {
+                crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                | crate::events::MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => {
                     if Self::serving_overlay_can_follow_base_publish_in_txn(txn, *ino)? {
                         Self::clear_regular_file_serving_overlay_in_txn(txn, *ino)?;
                     }
@@ -2447,6 +2481,7 @@ impl RedbMetaEngine {
                 }
                 MetaEvent::SetRegularFileOverlaySlices { ino, .. }
                 | MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
                 | MetaEvent::RemoveRegularFileGraph { ino } => {
                     scope.inodes.insert(*ino);
                 }
@@ -2702,14 +2737,10 @@ impl RedbMetaEngine {
 
         let mut ranges = Vec::new();
         for event in events {
-            let crate::events::MetaEvent::PublishRegularFileBaseSlices {
-                ino: event_ino,
-                chunk_slices,
-            } = event
-            else {
+            let Some((event_ino, chunk_slices)) = event.base_slices() else {
                 continue;
             };
-            if *event_ino != ino {
+            if event_ino != ino {
                 continue;
             }
             for (chunk_id, slices) in chunk_slices {
@@ -3372,6 +3403,129 @@ impl RedbMetaEngine {
             }
         }
         Ok(matching)
+    }
+
+    /// Return `(ino, bound_seq)` pairs for journaled `PublishRegularFileBaseSlices`
+    /// events that are marked for upgrade to `ReplaceRegularFileBaseSlices`.
+    pub(crate) fn pending_base_replacement_seqs(&self) -> MetaResult<HashSet<(Ino, u64)>> {
+        let txn = self.begin_read_txn()?;
+        let table = txn
+            .open_table(PENDING_BASE_REPLACEMENT_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let mut out = HashSet::new();
+        for row in table
+            .iter()
+            .map_err(|e| MetaError::Storage(e.to_string()))?
+        {
+            let (ino, seq) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
+            if seq.value() > 0 {
+                out.insert((ino.value(), seq.value()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Remove bound base-replacement markers whose journal sequence is strictly
+    /// below `flushed_event_seq` (i.e. already acknowledged).
+    pub(crate) fn prune_acknowledged_base_replacements_in_txn(
+        txn: &redb::WriteTransaction,
+        flushed_event_seq: u64,
+    ) -> MetaResult<()> {
+        if flushed_event_seq == 0 {
+            return Ok(());
+        }
+        let mut table = txn
+            .open_table(PENDING_BASE_REPLACEMENT_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let mut to_remove = Vec::new();
+        for row in table
+            .iter()
+            .map_err(|e| MetaError::Storage(e.to_string()))?
+        {
+            let (ino, seq) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
+            let bound = seq.value();
+            if bound > 0 && bound < flushed_event_seq {
+                to_remove.push(ino.value());
+            }
+        }
+        for ino in to_remove {
+            table
+                .remove(ino)
+                .map_err(|e| MetaError::Storage(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Remove bound base-replacement markers whose journal sequence falls in any
+    /// of the completed `ranges`, inside an existing write transaction.
+    pub(crate) fn clear_base_replacements_in_ranges_in_txn(
+        txn: &redb::WriteTransaction,
+        ranges: &[crate::shared_metadata::replication::local_state::LocalEventRange],
+    ) -> MetaResult<()> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let mut table = txn
+            .open_table(PENDING_BASE_REPLACEMENT_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let mut to_remove = Vec::new();
+        for row in table
+            .iter()
+            .map_err(|e| MetaError::Storage(e.to_string()))?
+        {
+            let (ino, seq) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
+            let bound = seq.value();
+            if bound > 0
+                && ranges
+                    .iter()
+                    .any(|range| range.start <= bound && bound < range.end)
+            {
+                to_remove.push(ino.value());
+            }
+        }
+        for ino in to_remove {
+            table
+                .remove(ino)
+                .map_err(|e| MetaError::Storage(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Persist the flushed cursor (when `flushed_event_seq` is set) and clear the
+    /// markers it or `ranges` acknowledge, in one write transaction. Opens no
+    /// write transaction when there is nothing to write.
+    pub(crate) fn persist_flushed_and_clear_base_replacements(
+        &self,
+        flushed_event_seq: Option<u64>,
+        ranges: &[crate::shared_metadata::replication::local_state::LocalEventRange],
+    ) -> MetaResult<()> {
+        let prune_below = flushed_event_seq.unwrap_or(0);
+        if flushed_event_seq.is_none() {
+            let applies = self
+                .pending_base_replacement_seqs()?
+                .iter()
+                .any(|&(_, bound)| {
+                    (prune_below > 0 && bound < prune_below)
+                        || ranges
+                            .iter()
+                            .any(|range| range.start <= bound && bound < range.end)
+                });
+            if !applies {
+                return Ok(());
+            }
+        }
+        let txn = self.begin_write_txn()?;
+        if let Some(seq) = flushed_event_seq {
+            txn.open_table(COUNTERS_TABLE)
+                .map_err(|e| MetaError::Storage(e.to_string()))?
+                .insert(crate::schema::counters::LOCAL_PG_FLUSHED_EVENT_SEQ, seq)
+                .map_err(|e| MetaError::Storage(e.to_string()))?;
+        }
+        Self::prune_acknowledged_base_replacements_in_txn(&txn, prune_below)?;
+        Self::clear_base_replacements_in_ranges_in_txn(&txn, ranges)?;
+        txn.commit()
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     /// Return the lowest sequence number still present in the local event log.

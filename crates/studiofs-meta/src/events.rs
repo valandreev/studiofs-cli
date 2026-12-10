@@ -1,4 +1,4 @@
-use crate::compat::CAP_EVENT_CODEC_V1;
+use crate::compat::{CAP_EVENT_CODEC_V1, CAP_EVENT_REPLACE_BASE_SLICES_V1};
 use crate::engine::{MetaError, MetaResult, UpgradeRequiredReason};
 use crate::types::{DirEntryValue, InodeAttr};
 use crate::volume_protocol::{ProtocolRejection, VolumeProtocol};
@@ -33,6 +33,7 @@ const TAG_SET_VOLUME_SETTINGS_V2: u8 = 20;
 const TAG_SET_VOLUME_SETTINGS_V3: u8 = 21;
 #[cfg(feature = "test-successor")]
 const TAG_SET_USER_XATTR: u8 = 22;
+const TAG_REPLACE_REGULAR_FILE_BASE_SLICES: u8 = 23;
 
 // Append only. Each tag fixes a postcard layout and its apply semantics.
 // A change in layout or meaning needs a new tag and a required capability.
@@ -108,6 +109,11 @@ const EVENT_CODECS: &[(u8, Option<&str>, &str)] = &[
         Some("set_user_xattr"),
         crate::test_successor::SET_USER_XATTR_CAPABILITY,
     ),
+    (
+        TAG_REPLACE_REGULAR_FILE_BASE_SLICES,
+        Some("replace_regular_file_base_slices"),
+        CAP_EVENT_REPLACE_BASE_SLICES_V1,
+    ),
 ];
 
 const _: () = {
@@ -121,7 +127,7 @@ const _: () = {
     }
 };
 
-/// Resolves a numeric `MetaEvent` wire tag (`1..=22`) to its canonical event
+/// Resolves a numeric `MetaEvent` wire tag (`1..=23`) to its canonical event
 /// kind name (matching [`MetaEvent::kind`]), if registered in this binary.
 #[cfg_attr(not(feature = "redis"), allow(dead_code))]
 pub(crate) fn kind_for_wire_tag(tag: u16) -> Option<&'static str> {
@@ -177,9 +183,10 @@ fn event_codec(tag: u8) -> MetaResult<Option<&'static str>> {
 /// The policy row decides; no event history is scanned. A mutation the
 /// oldest faithful tag cannot carry for every reader is refused, never
 /// re-encoded with fewer fields.
-// ponytail: every emitted tag shares `event.codec.v1`, so the oldest faithful
-// tag is the only candidate. A future tag with its own capability must try the
-// faithful tags oldest-first and encode publication with the chosen one.
+// Each mutation has one faithful tag in the local journal. Tag 23 is not
+// journaled directly: the publication coordinator upgrades a marked journaled
+// tag-8 record to tag 23 only while `CAP_EVENT_REPLACE_BASE_SLICES_V1` is
+// active in the session policy's `read` set.
 fn negotiate_wire_tag(event: &MetaEvent, protocol: &VolumeProtocol) -> MetaResult<u8> {
     let &(tag, _, capability) = registered_codec(event.wire_tag())?;
     if protocol.requirements.read.contains(capability) {
@@ -211,6 +218,8 @@ pub(crate) fn ensure_publishable<'a>(
         .into_iter()
         .try_for_each(|event| negotiate_wire_tag(event, protocol).map(drop))
 }
+
+pub(crate) type ChunkSliceList = (crate::schema::ChunkId, Vec<crate::schema::SliceRecord>);
 
 /// Represents a single mutation to the metadata state.
 /// These events are appended to a local journal and eventually pushed to S3
@@ -318,6 +327,18 @@ pub enum MetaEvent {
         chunk_slices: Vec<(crate::schema::ChunkId, Vec<crate::schema::SliceRecord>)>,
     },
 
+    /// Publish the remote-visible base graph as an authoritative replacement
+    /// (SFS-1175): every peer applies it as complete, so holes read as zeros
+    /// instead of keeping the receiver's data. Same payload as
+    /// [`Self::PublishRegularFileBaseSlices`]; foreign apply still keeps newer
+    /// local authority state through the protected-base merge.
+    ReplaceRegularFileBaseSlices {
+        /// File inode whose published base graph is replaced.
+        ino: u64,
+        /// Final published base rows as `(chunk_id, slices)` pairs.
+        chunk_slices: Vec<(crate::schema::ChunkId, Vec<crate::schema::SliceRecord>)>,
+    },
+
     // ─── Target & Extended Attributes ────────────────────────────────────────
     /// Set a symlink target.
     SetSymlinkTarget {
@@ -395,6 +416,7 @@ impl MetaEvent {
             Self::RemoveRegularFileGraph { .. } => "remove_regular_file_graph",
             Self::SetRegularFileOverlaySlices { .. } => "set_regular_file_overlay_slices",
             Self::PublishRegularFileBaseSlices { .. } => "publish_regular_file_base_slices",
+            Self::ReplaceRegularFileBaseSlices { .. } => "replace_regular_file_base_slices",
             Self::SetSymlinkTarget { .. } => "set_symlink_target",
             Self::SetXattr { .. } => "set_xattr",
             Self::RemoveXattr { .. } => "remove_xattr",
@@ -423,6 +445,7 @@ impl MetaEvent {
             Self::RemoveRegularFileGraph { .. } => TAG_REMOVE_REGULAR_FILE_GRAPH,
             Self::SetRegularFileOverlaySlices { .. } => TAG_SET_REGULAR_FILE_OVERLAY_SLICES,
             Self::PublishRegularFileBaseSlices { .. } => TAG_PUBLISH_REGULAR_FILE_BASE_SLICES,
+            Self::ReplaceRegularFileBaseSlices { .. } => TAG_REPLACE_REGULAR_FILE_BASE_SLICES,
             Self::SetSymlinkTarget { .. } => TAG_SET_SYMLINK_TARGET,
             Self::SetXattr { .. } => TAG_SET_XATTR,
             Self::RemoveXattr { .. } => TAG_REMOVE_XATTR,
@@ -444,6 +467,19 @@ impl MetaEvent {
         )
     }
 
+    /// Returns `(ino, chunk_slices)` for regular-file base publication events
+    /// (`PublishRegularFileBaseSlices` or `ReplaceRegularFileBaseSlices`).
+    #[must_use]
+    pub(crate) fn base_slices(&self) -> Option<(u64, &[ChunkSliceList])> {
+        match self {
+            Self::PublishRegularFileBaseSlices { ino, chunk_slices }
+            | Self::ReplaceRegularFileBaseSlices { ino, chunk_slices } => {
+                Some((*ino, chunk_slices))
+            }
+            _ => None,
+        }
+    }
+
     /// Returns the primary Inode associated with this event, if applicable.
     /// This is useful for partitioning or logical clocks.
     pub fn primary_ino(&self) -> Option<u64> {
@@ -458,7 +494,8 @@ impl MetaEvent {
             Self::RenameEntry { parent, .. } => Some(*parent),
             Self::RemoveRegularFileGraph { ino } => Some(*ino),
             Self::SetRegularFileOverlaySlices { ino, .. } => Some(*ino),
-            Self::PublishRegularFileBaseSlices { ino, .. } => Some(*ino),
+            Self::PublishRegularFileBaseSlices { ino, .. }
+            | Self::ReplaceRegularFileBaseSlices { ino, .. } => Some(*ino),
             Self::SetSymlinkTarget { ino, .. } => Some(*ino),
             Self::SetXattr { ino, .. } => Some(*ino),
             Self::RemoveXattr { ino, .. } => Some(*ino),
@@ -529,7 +566,8 @@ pub fn encode_event(event: &MetaEvent) -> MetaResult<Vec<u8>> {
         ),
         MetaEvent::RemoveRegularFileGraph { ino } => encode_event_envelope(tag, ino),
         MetaEvent::SetRegularFileOverlaySlices { ino, chunk_slices }
-        | MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } => {
+        | MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices }
+        | MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices } => {
             encode_event_envelope(tag, &(*ino, chunk_slices))
         }
         MetaEvent::SetSymlinkTarget { ino, target } => encode_event_envelope(tag, &(*ino, target)),
@@ -747,6 +785,10 @@ fn decode_tagged_event(tag: u8, payload: &[u8]) -> MetaResult<MetaEvent> {
         TAG_PUBLISH_REGULAR_FILE_BASE_SLICES => {
             let (ino, chunk_slices) = decode_event_payload(tag, payload)?;
             Ok(MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices })
+        }
+        TAG_REPLACE_REGULAR_FILE_BASE_SLICES => {
+            let (ino, chunk_slices) = decode_event_payload(tag, payload)?;
+            Ok(MetaEvent::ReplaceRegularFileBaseSlices { ino, chunk_slices })
         }
         TAG_SET_SYMLINK_TARGET => {
             let (ino, target) = decode_event_payload(tag, payload)?;
@@ -1489,6 +1531,85 @@ mod tests {
         ));
         assert_eq!(pending, before);
         ensure_publishable(&pending, &VolumeProtocol::baseline()).unwrap();
+    }
+
+    /// The baseline policy with tag 23 activated for reads (SFS-1175).
+    pub(crate) fn policy_with_base_replacement() -> VolumeProtocol {
+        let mut policy = VolumeProtocol::baseline();
+        let sets = &mut policy.requirements;
+        sets.read
+            .insert(CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned());
+        sets.features.insert(
+            CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned(),
+            crate::volume_protocol::FeatureState::Required,
+        );
+        policy.validate().unwrap();
+        policy
+    }
+
+    #[test]
+    fn base_replacement_tag23_golden_fixture() {
+        let event = MetaEvent::ReplaceRegularFileBaseSlices {
+            ino: 21,
+            chunk_slices: sample_slices(),
+        };
+        let fixture = b"SFS-EVT\x01\x17\x15\x01\x03\x01\x04\x05\x06\x07\x01\x08\x00\x09\x02\x00";
+        assert_eq!(encode_event(&event).unwrap(), fixture);
+        assert_eq!(decode_event(fixture).unwrap(), event);
+        assert_eq!(
+            decode_event_with_type("replace_regular_file_base_slices", fixture).unwrap(),
+            event
+        );
+        assert!(decode_event_with_type("publish_regular_file_base_slices", fixture).is_err());
+        assert!(matches!(
+            decode_event(&fixture[..fixture.len() - 1]),
+            Err(MetaError::Serialization(_))
+        ));
+        // Tag 23 has no legacy ordinal and its own read capability: a 0.2.5/0.2.6
+        // reader, which lacks both, refuses it as UpgradeRequired.
+        assert_eq!(
+            registered_codec(TAG_REPLACE_REGULAR_FILE_BASE_SLICES)
+                .unwrap()
+                .2,
+            CAP_EVENT_REPLACE_BASE_SLICES_V1
+        );
+        assert!(
+            !VolumeProtocol::baseline()
+                .requirements
+                .read
+                .contains(CAP_EVENT_REPLACE_BASE_SLICES_V1),
+            "new volumes must stay readable by 0.2.5/0.2.6 clients"
+        );
+    }
+
+    #[test]
+    fn base_replacement_tag23_requires_active_read_capability() {
+        let replace = MetaEvent::ReplaceRegularFileBaseSlices {
+            ino: 21,
+            chunk_slices: sample_slices(),
+        };
+        let publish = MetaEvent::PublishRegularFileBaseSlices {
+            ino: 21,
+            chunk_slices: sample_slices(),
+        };
+        let baseline = VolumeProtocol::baseline();
+        assert_eq!(encode_event(&publish).unwrap()[8], 8);
+        assert_eq!(publish.kind().len(), replace.kind().len());
+        ensure_publishable([&publish], &baseline).unwrap();
+        // Tag 23 is never sent under the baseline protocol: negotiation refuses it.
+        assert!(matches!(
+            ensure_publishable([&replace], &baseline),
+            Err(MetaError::VolumeProtocolRejected(
+                ProtocolRejection::EventNotRepresentable {
+                    capability: CAP_EVENT_REPLACE_BASE_SLICES_V1,
+                    ..
+                }
+            ))
+        ));
+
+        let active = policy_with_base_replacement();
+        assert_eq!(negotiate_wire_tag(&replace, &active).unwrap(), 23);
+        assert_eq!(negotiate_wire_tag(&publish, &active).unwrap(), 8);
     }
 
     #[test]

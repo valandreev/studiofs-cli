@@ -403,6 +403,10 @@ that declares support for 0.2.5 (the compiled test successor of
 - Writers: the mounted engine, `discover`, `upgrade`, snapshot materialization.
 - Successor may change additively: new tables that an older binary never
   opens, if the local format identity records them as optional.
+  `PENDING_BASE_REPLACEMENT_TABLE` (`pending_base_replacement`, `u64 -> u64`,
+  SFS-1175) is an optional local-only table opened alongside the other tables;
+  0.2.5 and 0.2.6 binaries ignore it and publish the local journal's tag 8
+  records on reconnect.
 - Incompatible: changing an existing table's key or value encoding.
 - Fail-closed outcome: typed `LocalUpgradeRequired` before any write
   transaction; the cache is never reset. Owner:
@@ -589,6 +593,50 @@ that declares support for 0.2.5 (the compiled test successor of
   ordinary encoder in both builds emits tag 10 for the equivalent mutation.
   Publishing a successor tag requires an activated capability and the
   encoding selection from [SFS-1010](https://linear.app/valandreev/issue/SFS-1010).
+- Tag 23 `replace_regular_file_base_slices` (SFS-1175) carries the tag 8
+  payload, but every peer applies it as a complete publication: the whole
+  published base graph is replaced, and holes and tombstones read as zeros
+  instead of keeping the receiver's data. The protected-base merge still keeps
+  newer local authority state. Its read capability
+  `event.replace_regular_file_base_slices.v1` is optional. The baseline policy
+  does not list it, so new volumes stay mountable by 0.2.5 and 0.2.6 clients.
+  Only the losing retained-restore rebase marks an inode for replacement (in
+  the optional local `pending_base_replacement` table). The local journal
+  always stores `PublishRegularFileBaseSlices` (tag 8) and binds the marker
+  to that record's journal sequence. At publication, the coordinator upgrades
+  only that bound record to tag 23 while the session policy's `read` set
+  holds the capability; otherwise it sends the journaled tag 8 record as-is,
+  which has the same payload and kind length, so publication is never refused
+  and the journal never gets stuck. Both outcomes clear the marker once the
+  record's publication is acknowledged. Because tag 23 never sits in the
+  local redb journal, reopening the same cache with a 0.2.5 or 0.2.6 binary
+  before publication decodes and publishes the tag 8 record on reconnect.
+  Under tag 8, peers keep today's partial merge, so a peer with data in the
+  publisher's holes keeps it.
+  - Accepted limitation (no protocol change): if activation lands between a
+    lost response for a tag 8 publication and its retry, the retry is sent as
+    tag 23 but carries the same retained-publication digest, which is computed
+    from the tag 8 events. The server deduplicates it against the tag 8
+    receipt, so the stored batch stays tag 8 and that one replacement degrades
+    to the pre-activation partial merge, the same as an inactive volume. Nothing
+    sticks: the deduplicated response is a normal success, and the marker clears
+    when replay acknowledges the bound sequence. Pinned by
+    `base_replacement_retry_deduplicated_after_activation_stays_tag8_and_clears_marker`.
+  - Activation uses the feature cutover (`expand`, `migrate`,
+    `activate --role read`). From `migrate` on, 0.(N-1) readers are refused
+    with `event_kind_unknown`, because unknown `event.` names are never
+    ignorable. Before activation they mount, read, write and delete
+    unchanged and lose only this convergence.
+  - Rollback: one `deactivate` from `required` lands on `compatible`, not
+    `available`, and removes the capability from `read`; new publications
+    then go out as tag 8. Because `compatible` capabilities stay in the
+    policy's feature set and the evaluator still rejects unknown `event.*`
+    capabilities even when optional, 0.2.5 and 0.2.6 readers remain fenced
+    until a second `deactivate` moves the feature from `compatible` to
+    `available` and a serving checkpoint is taken after the last tag 23 row.
+    Tag 23 rows that were already persisted in PostgreSQL stay in the log;
+    0.2.5 and 0.2.6 readers decode them as `UpgradeRequired` (unknown tag),
+    so downgrade of replay across that history is unsupported.
 - Publication negotiation (SFS-1010): the registry names each tag's read
   capability. The publisher validates its session against the policy epoch
   and checks every event's oldest faithful tag against the policy `read`

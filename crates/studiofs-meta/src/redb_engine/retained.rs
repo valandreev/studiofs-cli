@@ -934,22 +934,17 @@ impl RedbMetaEngine {
                     // winner's graph. Recover B's accepted graph from its unpublished publish
                     // event first, with any pending overlay layered above it.
                     let latest_published_chunks = || {
-                        rows[end + 1..]
-                            .iter()
-                            .rev()
-                            .find_map(|(_, event)| match event {
-                                crate::MetaEvent::PublishRegularFileBaseSlices {
-                                    ino: event_ino,
-                                    chunk_slices,
-                                } if *event_ino == ino => {
-                                    let mut chunks = chunk_slices.clone();
+                        rows[end + 1..].iter().rev().find_map(|(_, event)| {
+                            event.base_slices().and_then(|(event_ino, chunk_slices)| {
+                                (event_ino == ino).then(|| {
+                                    let mut chunks = chunk_slices.to_vec();
                                     for (_, slices) in &mut chunks {
                                         slices.sort_by_key(|slice| slice.order);
                                     }
-                                    Some(chunks)
-                                }
-                                _ => None,
+                                    chunks
+                                })
                             })
+                        })
                     };
                     let chunks = if Self::is_fully_published_regular_file(&current)
                         || (!Self::has_regular_file_chunk_rows_in_write_txn(
@@ -1002,10 +997,13 @@ impl RedbMetaEngine {
                     rebased.committed_size = 0;
                     rebased.upload_state = crate::UploadState::Updating;
                     for (seq, event) in &rows[end + 1..] {
-                        if matches!(event,
+                        if matches!(
+                            event,
                             crate::MetaEvent::SetRegularFileOverlaySlices { ino: event_ino, .. }
-                                | crate::MetaEvent::PublishRegularFileBaseSlices { ino: event_ino, .. }
-                                if *event_ino == ino)
+                                if *event_ino == ino
+                        ) || event
+                            .base_slices()
+                            .is_some_and(|(event_ino, _)| event_ino == ino)
                             || matches!(event, crate::MetaEvent::SetAttr { attr } if attr.ino == ino)
                         {
                             replacements.insert(*seq, noop.clone());
@@ -1035,6 +1033,14 @@ impl RedbMetaEngine {
                         return Err(MetaError::TargetChanged);
                     }
                     Self::update_counter_in_txn(&txn, counters::USED_SPACE, |_| Ok(used_space))?;
+                    // Peers that took the winner's graph keep it in B's holes under a
+                    // partial publication, so B's next publication replaces it.
+                    // Stored as 0 until `publish_regular_file_overlay_to_base_if_matches_in_txn`
+                    // binds it to the authored journal event's sequence number.
+                    txn.open_table(PENDING_BASE_REPLACEMENT_TABLE)
+                        .map_err(|e| MetaError::Storage(e.to_string()))?
+                        .insert(ino, 0)
+                        .map_err(|e| MetaError::Storage(e.to_string()))?;
                     Self::invalidate_replica_inode(&txn, ino, true)?;
                     continue;
                 }
@@ -1046,16 +1052,11 @@ impl RedbMetaEngine {
                 }
                 let mut idx = end + 1;
                 while idx + 1 < rows.len() {
-                    if let (
-                        (
-                            pub_seq,
-                            crate::MetaEvent::PublishRegularFileBaseSlices {
-                                ino: event_ino, ..
-                            },
-                        ),
-                        (attr_seq, crate::MetaEvent::SetAttr { attr }),
-                    ) = (&rows[idx], &rows[idx + 1])
-                        && *event_ino == ino
+                    if let ((pub_seq, event), (attr_seq, crate::MetaEvent::SetAttr { attr })) =
+                        (&rows[idx], &rows[idx + 1])
+                        && event
+                            .base_slices()
+                            .is_some_and(|(event_ino, _)| event_ino == ino)
                         && attr.ino == ino
                         && attr.kind == FileType::RegularFile
                         && attr.content_epoch == restore_epoch
@@ -1063,6 +1064,18 @@ impl RedbMetaEngine {
                     {
                         replacements.insert(*pub_seq, noop.clone());
                         replacements.insert(*attr_seq, noop.clone());
+                        let mut pending = txn
+                            .open_table(PENDING_BASE_REPLACEMENT_TABLE)
+                            .map_err(|e| MetaError::Storage(e.to_string()))?;
+                        if pending
+                            .get(ino)
+                            .map_err(|e| MetaError::Storage(e.to_string()))?
+                            .is_some_and(|bound| bound.value() == *pub_seq)
+                        {
+                            pending
+                                .remove(ino)
+                                .map_err(|e| MetaError::Storage(e.to_string()))?;
+                        }
                         idx += 2;
                         continue;
                     }
@@ -1993,6 +2006,7 @@ impl RedbMetaEngine {
                 MetaEvent::RemoveAttr { ino }
                 | MetaEvent::SetRegularFileOverlaySlices { ino, .. }
                 | MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
                 | MetaEvent::RemoveRegularFileGraph { ino }
                 | MetaEvent::SetSymlinkTarget { ino, .. }
                 | MetaEvent::SetXattr { ino, .. }
@@ -2147,7 +2161,7 @@ pub(crate) struct RetainedChildPurgeSpan {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::trash::MetaVolumeSettings;
 
@@ -2248,7 +2262,7 @@ mod tests {
         assert_eq!(engine.read_events_range(0, u64::MAX).unwrap(), journal);
     }
 
-    trait RestoreTestEntry {
+    pub(crate) trait RestoreTestEntry {
         fn restore_test_entry(
             &self,
             receipt: Ino,
@@ -4212,5 +4226,71 @@ mod tests {
                 .publish_regular_file_overlay_to_base_if_matches(file3.ino, rebased3.content_epoch)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn base_replacement_marker_clears_on_snapshot_import_and_inode_discard() {
+        let temp = studiofs_test_support::workspace_target_tempdir("base-replace-cleanup-");
+        let engine = engine(&temp.path().join("db"));
+        let file = engine
+            .create_file(ROOT_INO, b"target", 0, 0, 0o644)
+            .unwrap();
+
+        let has_marker = |ino: Ino| -> bool {
+            let txn = engine.begin_read_txn().unwrap();
+            let table = txn.open_table(PENDING_BASE_REPLACEMENT_TABLE).unwrap();
+            table.get(ino).unwrap().is_some()
+        };
+
+        // 1. Unlink (nlink == 0) clears the marker.
+        {
+            let txn = engine.begin_write_txn().unwrap();
+            txn.open_table(PENDING_BASE_REPLACEMENT_TABLE)
+                .unwrap()
+                .insert(file.ino, 0)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        assert!(has_marker(file.ino));
+        engine.unlink(ROOT_INO, b"target").unwrap();
+        assert!(!has_marker(file.ino));
+
+        // 2. remove_attr clears the marker.
+        let file2 = engine
+            .create_file(ROOT_INO, b"target2", 0, 0, 0o644)
+            .unwrap();
+        {
+            let txn = engine.begin_write_txn().unwrap();
+            txn.open_table(PENDING_BASE_REPLACEMENT_TABLE)
+                .unwrap()
+                .insert(file2.ino, 42)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        assert!(has_marker(file2.ino));
+        engine.remove_attr(file2.ino).unwrap();
+        assert!(!has_marker(file2.ino));
+
+        // 3. Snapshot import with !preserve_local_state clears the marker,
+        //    whereas preserve_local_state = true preserves it.
+        let snapshot = engine.export_snapshot().unwrap();
+        let file3 = engine
+            .create_file(ROOT_INO, b"target3", 0, 0, 0o644)
+            .unwrap();
+        {
+            let txn = engine.begin_write_txn().unwrap();
+            txn.open_table(PENDING_BASE_REPLACEMENT_TABLE)
+                .unwrap()
+                .insert(file3.ino, 99)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        assert!(has_marker(file3.ino));
+        engine
+            .import_remote_snapshot_preserving_local_state(&snapshot)
+            .unwrap();
+        assert!(has_marker(file3.ino));
+        engine.import_remote_snapshot(&snapshot).unwrap();
+        assert!(!has_marker(file3.ino));
     }
 }

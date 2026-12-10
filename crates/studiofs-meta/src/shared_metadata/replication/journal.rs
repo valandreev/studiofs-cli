@@ -13,7 +13,7 @@ use tracing::warn;
 use crate::engine::{MetaError, MetaInodes, MetaResult};
 use crate::events::MetaEvent;
 use crate::redb_engine::RedbMetaEngine;
-use crate::schema::{ROOT_INO, UploadState, counters::LOCAL_PG_FLUSHED_EVENT_SEQ};
+use crate::schema::{ROOT_INO, UploadState};
 use crate::types::{FileType, Ino};
 
 use super::coordinator::{
@@ -187,15 +187,11 @@ impl<'a> LocalJournal<'a> {
             .local_position_lock
             .lock()
             .map_err(|_| MetaError::Storage("pg local position lock poisoned".to_string()))?;
-        self.persist_flushed_event_seq_locked(seq)
-    }
-
-    /// Persist the cursor while the caller holds `local_position_lock`.
-    pub(crate) fn persist_flushed_event_seq_locked(&self, seq: u64) -> MetaResult<()> {
         if seq <= self.flushed_event_seq.load(Ordering::SeqCst) {
             return Ok(());
         }
-        self.local.set_counter(LOCAL_PG_FLUSHED_EVENT_SEQ, seq)?;
+        self.local
+            .persist_flushed_and_clear_base_replacements(Some(seq), &[])?;
         self.flushed_event_seq.store(seq, Ordering::SeqCst);
         Ok(())
     }
@@ -304,8 +300,12 @@ impl<'a> LocalJournal<'a> {
             &progress,
             &completed_ranges,
         );
-        if next > cursor {
-            self.persist_flushed_event_seq_locked(next)?;
+        // One write transaction covers the cursor and the marker prune; none opens when neither changes.
+        let advanced = (next > cursor).then_some(next);
+        self.local
+            .persist_flushed_and_clear_base_replacements(advanced, ranges)?;
+        if let Some(next) = advanced {
+            self.flushed_event_seq.store(next, Ordering::SeqCst);
             trim_local_event_ranges_before(&mut completed_ranges, next);
             trim_local_event_ranges_before(&mut progress.published, next);
         }

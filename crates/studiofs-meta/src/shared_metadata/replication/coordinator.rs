@@ -18,8 +18,9 @@ use crate::redb_engine::{PendingRecoveryDentry, RedbMetaEngine};
 use crate::schema::{RegularFileOverlayState, UploadState};
 use crate::shared_metadata::error::PublicationFenceReason;
 use crate::shared_metadata::{
-    EncodedEventBatch, PayloadUploadWatermark, PublishEventBatchRequest, PublishEventBatchResponse,
-    RemoteCallContext, ReplayPage, ReplayPageRequest, SharedEventLogPort, SharedMetadataError,
+    EncodedEvent, EncodedEventBatch, PayloadUploadWatermark, PublishEventBatchRequest,
+    PublishEventBatchResponse, RemoteCallContext, ReplayPage, ReplayPageRequest,
+    SharedEventLogPort, SharedMetadataError,
 };
 use crate::types::{DirEntryValue, FileType, Ino, InodeAttr};
 use crate::version::{SHARED_VOLUME_FORMAT, SHARED_WRITE_REQUIREMENT};
@@ -614,6 +615,7 @@ pub(crate) fn publish_projected_event_batches_via_port<A, F, R, M>(
     max_response_bytes: i64,
     command_timeout: Duration,
     events: Vec<MetaEvent>,
+    event_seqs: Option<&[u64]>,
     payload_watermark: Option<PayloadUploadWatermark>,
     oversized_event_span: &mut Option<std::ops::Range<usize>>,
     acquire_session: A,
@@ -646,6 +648,30 @@ where
         ));
     }
 
+    let pending_replacements = if event_seqs.is_some() {
+        local.pending_base_replacement_seqs()?
+    } else {
+        std::collections::HashSet::new()
+    };
+    let upgrade_indices: std::collections::HashSet<usize> = event_seqs
+        .filter(|seqs| !pending_replacements.is_empty() && seqs.len() == events.len())
+        .map(|seqs| {
+            events
+                .iter()
+                .zip(seqs.iter())
+                .enumerate()
+                .filter_map(|(idx, (event, &seq))| match event {
+                    MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                        if pending_replacements.contains(&(*ino, seq)) =>
+                    {
+                        Some(idx)
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let retained_publication_digest = publication_digest(client_id, &events)?;
     let batches: Vec<EncodedEventBatch> =
         split_projected_event_batches(events, client_id, max_response_bytes, oversized_event_span)?;
@@ -661,6 +687,8 @@ where
 
         let mut attempt = 0_u8;
         loop {
+            // Encodings are chosen per attempt: a refreshed session may carry a new policy.
+            let batches = batches_for_protocol(&batches, &upgrade_indices, session.protocol())?;
             let publishable = crate::events::ensure_publishable(
                 batches
                     .iter()
@@ -724,6 +752,56 @@ where
     })();
 
     record_remote_result(remote_result)
+}
+
+/// Upgrades journaled `PublishRegularFileBaseSlices` records in
+/// `upgrade_indices` to `ReplaceRegularFileBaseSlices` (tag 23) when the
+/// session policy's `read` set includes `CAP_EVENT_REPLACE_BASE_SLICES_V1`.
+/// Otherwise keeps tag 8, which has identical payload and kind length, so
+/// publication is never refused and batch byte accounting stays valid.
+fn batches_for_protocol(
+    batches: &[EncodedEventBatch],
+    upgrade_indices: &std::collections::HashSet<usize>,
+    protocol: &crate::volume_protocol::VolumeProtocol,
+) -> MetaResult<Vec<EncodedEventBatch>> {
+    let upgrade_active = !upgrade_indices.is_empty()
+        && protocol
+            .requirements
+            .read
+            .contains(crate::compat::CAP_EVENT_REPLACE_BASE_SLICES_V1);
+    if !upgrade_active {
+        return Ok(batches.to_vec());
+    }
+    let mut flat_idx = 0usize;
+    batches
+        .iter()
+        .map(|batch| {
+            let events = batch
+                .events
+                .iter()
+                .map(|encoded| {
+                    let idx = flat_idx;
+                    flat_idx += 1;
+                    if upgrade_indices.contains(&idx)
+                        && let MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } =
+                            &encoded.event
+                    {
+                        let event = MetaEvent::ReplaceRegularFileBaseSlices {
+                            ino: *ino,
+                            chunk_slices: chunk_slices.clone(),
+                        };
+                        let payload = crate::events::encode_event(&event)?;
+                        return Ok(EncodedEvent { event, payload });
+                    }
+                    Ok(encoded.clone())
+                })
+                .collect::<MetaResult<_>>()?;
+            Ok(EncodedEventBatch {
+                events,
+                payload_bytes: batch.payload_bytes,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

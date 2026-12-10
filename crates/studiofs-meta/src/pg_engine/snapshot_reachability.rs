@@ -456,34 +456,40 @@ where
 fn affected_inodes(events: &[MetaEvent]) -> BTreeSet<u64> {
     events
         .iter()
-        .filter_map(|event| match event {
-            MetaEvent::RemoveAttr { ino }
-            | MetaEvent::RemoveRegularFileGraph { ino }
-            | MetaEvent::PublishRegularFileBaseSlices { ino, .. } => Some(*ino),
-            MetaEvent::RenameEntry {
-                displaced_remove_attr_ino,
-                ..
-            } => *displaced_remove_attr_ino,
-            MetaEvent::SetRegularFileOverlaySlices { .. } => None,
-            _ => None,
+        .filter_map(|event| {
+            if let Some((ino, _)) = event.base_slices() {
+                return Some(ino);
+            }
+            match event {
+                MetaEvent::RemoveAttr { ino } | MetaEvent::RemoveRegularFileGraph { ino } => {
+                    Some(*ino)
+                }
+                MetaEvent::RenameEntry {
+                    displaced_remove_attr_ino,
+                    ..
+                } => *displaced_remove_attr_ino,
+                MetaEvent::SetRegularFileOverlaySlices { .. } => None,
+                _ => None,
+            }
         })
         .collect()
 }
 
 fn fold_published_events(after_by_inode: &mut BTreeMap<u64, BTreeSet<u64>>, events: &[MetaEvent]) {
     for event in events {
+        if let Some((ino, chunk_slices)) = event.base_slices() {
+            let objects = chunk_slices
+                .iter()
+                .flat_map(|(_, slices)| slices.iter())
+                .filter_map(|slice| {
+                    (slice.payload_state == PayloadRefState::Published)
+                        .then_some(slice.payload.as_ref()?.object_id)
+                })
+                .collect();
+            after_by_inode.insert(ino, objects);
+            continue;
+        }
         match event {
-            MetaEvent::PublishRegularFileBaseSlices { ino, chunk_slices } => {
-                let objects = chunk_slices
-                    .iter()
-                    .flat_map(|(_, slices)| slices.iter())
-                    .filter_map(|slice| {
-                        (slice.payload_state == PayloadRefState::Published)
-                            .then_some(slice.payload.as_ref()?.object_id)
-                    })
-                    .collect();
-                after_by_inode.insert(*ino, objects);
-            }
             MetaEvent::RemoveRegularFileGraph { ino } | MetaEvent::RemoveAttr { ino } => {
                 after_by_inode.insert(*ino, BTreeSet::new());
             }
@@ -1858,6 +1864,20 @@ mod tests {
         fold_published_events(&mut after, &events);
 
         assert_eq!(after[&7], BTreeSet::from([13]));
+    }
+
+    #[test]
+    fn base_replacement_payloads_are_reachable() {
+        let mut after = BTreeMap::from([(7, BTreeSet::from([11]))]);
+        let events = [MetaEvent::ReplaceRegularFileBaseSlices {
+            ino: 7,
+            chunk_slices: vec![(ChunkId(0), vec![published_slice(14)])],
+        }];
+
+        fold_published_events(&mut after, &events);
+
+        assert_eq!(after[&7], BTreeSet::from([14]));
+        assert_eq!(affected_inodes(&events), BTreeSet::from([7]));
     }
 
     #[test]

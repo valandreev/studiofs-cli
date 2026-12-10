@@ -45,6 +45,8 @@ struct InMemoryState {
     settings: VolumeSettings,
     events: Vec<ReplayedEventRow>,
     receipts: HashMap<[u8; 32], i64>,
+    /// Event kinds of the most recent `publish_event_batch` request, before deduplication.
+    last_publish_event_kinds: Vec<&'static str>,
     checkpoint_lease: Option<LeaseToken>,
     janitor_lock: Option<LeaseToken>,
     clock_offset_ms: i64,
@@ -388,6 +390,11 @@ impl SharedEventLogPort for InMemorySharedMetadataAdapter {
                 "publish_event_batch",
             )?;
             let mut guard = self.state.lock().expect("state lock");
+            guard.last_publish_event_kinds = request
+                .batches
+                .iter()
+                .flat_map(|batch| batch.events.iter().map(|ev| ev.event.kind()))
+                .collect();
             self.check_publication_fence(&guard, &request.fence)?;
             if let Some(digest) = request.retained_publication_digest
                 && let Some(&prior_version) = guard.receipts.get(&digest)
@@ -2259,6 +2266,7 @@ fn coordinator_publish_retries_on_session_fence_lost_and_policy_epoch_stale() {
         Duration::from_secs(5),
         vec![event.clone()],
         None,
+        None,
         &mut oversized,
         || Ok(initial.clone()),
         |stale| {
@@ -2306,6 +2314,7 @@ fn coordinator_publish_retries_on_session_fence_lost_and_policy_epoch_stale() {
         1024 * 1024,
         Duration::from_secs(5),
         vec![event],
+        None,
         None,
         &mut oversized,
         || Ok(current_lease.clone()),
@@ -2388,6 +2397,7 @@ fn coordinator_negotiation_validates_session_and_shares_retry_budget() {
             1024 * 1024,
             timeout,
             vec![MetaEvent::RemoveAttr { ino: 7 }],
+            None,
             None,
             &mut None,
             || Ok(initial.clone()),
@@ -4495,6 +4505,739 @@ mod coordination_tests {
                     "{file} must remain backend-neutral and must not contain `{needle}`"
                 );
             }
+        }
+    }
+
+    fn setup_rebased_base_replacement_local_engine(
+        path: &std::path::Path,
+    ) -> (crate::redb_engine::RedbMetaEngine, u64, u64) {
+        use crate::engine::{MetaEngine, MetaFsOps, MetaInodes, MetaPayloadObjects};
+        use crate::redb_engine::RedbMetaEngine;
+        use crate::redb_engine::retained::tests::RestoreTestEntry;
+        use crate::schema::{
+            ChunkId, PayloadRef, PayloadRefState, ROOT_INO, SliceId, SliceOrder, SliceRange,
+            SliceRecord, counters::NEXT_EVENT_SEQ,
+        };
+        use crate::trash::MetaVolumeSettings;
+
+        let local = RedbMetaEngine::open(path).expect("open redb");
+        local.init_root(0, 0).unwrap();
+        let format = crate::FormatInfo::new(
+            "retained-test".into(),
+            "test".into(),
+            crate::FormatInfoDataStore {
+                endpoint: "http://127.0.0.1:9".into(),
+                bucket: "test".into(),
+                access_key: "test".into(),
+                secret_key: "test".into(),
+                region: "test".into(),
+            },
+            4,
+        )
+        .unwrap();
+        local.set_format_info(&format).unwrap();
+        local.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+        let store = local.create_dir(ROOT_INO, b"private", 0, 0, 0o700).unwrap();
+        let winner_parent = local
+            .create_dir(ROOT_INO, b"winner-p", 0, 0, 0o755)
+            .unwrap();
+        let loser_parent = local.create_dir(ROOT_INO, b"loser-p", 0, 0, 0o755).unwrap();
+        let source = local.create_dir(ROOT_INO, b"src", 0, 0, 0o755).unwrap();
+        let file = local.create_file(source.ino, b"f", 0, 0, 0o644).unwrap();
+
+        let mut base_attr = local.get_attr(file.ino).unwrap();
+        base_attr.size = 64;
+        base_attr.content_epoch = 1;
+        let mut base_slice = SliceRecord::new(
+            SliceId(0),
+            SliceOrder(0),
+            SliceRange::new(0, 64).unwrap(),
+            PayloadRef::new_partial(91_001, 64),
+        );
+        base_slice.payload_state = PayloadRefState::LocalOnly;
+        local
+            .flush_regular_file_overlay_slices_with_attr(
+                file.ino,
+                &[(ChunkId(0), vec![base_slice])],
+                Some(&base_attr),
+            )
+            .unwrap();
+        assert_eq!(
+            local
+                .mark_regular_file_overlay_objects_uploaded_if_match(file.ino, 1, &[91_001])
+                .unwrap(),
+            vec![91_001]
+        );
+        assert!(
+            local
+                .publish_regular_file_overlay_to_base_if_matches(file.ino, 1)
+                .unwrap()
+        );
+
+        let receipt = local.next_inode().unwrap();
+        let retained = local
+            .retain_namespace_entry(ROOT_INO, b"src", store.ino, receipt)
+            .unwrap();
+        let setup_end = local.get_counter(NEXT_EVENT_SEQ).unwrap();
+        local
+            .set_counter(
+                crate::schema::counters::LOCAL_PG_FLUSHED_EVENT_SEQ,
+                setup_end,
+            )
+            .unwrap();
+
+        let stage = local.create_dir(receipt, b"stage", 0, 0, 0o755).unwrap();
+        let stage_file = local.create_file(stage.ino, b"f", 0, 0, 0o644).unwrap();
+        let mut stage_attr = local.get_attr(stage_file.ino).unwrap();
+        stage_attr.size = 64;
+        stage_attr.content_epoch = 1;
+        let mut stage_slice = SliceRecord::new(
+            SliceId(0),
+            SliceOrder(0),
+            SliceRange::new(0, 64).unwrap(),
+            PayloadRef::new_partial(93_001, 64),
+        );
+        stage_slice.payload_state = PayloadRefState::LocalOnly;
+        local
+            .flush_regular_file_overlay_slices_with_attr(
+                stage_file.ino,
+                &[(ChunkId(0), vec![stage_slice])],
+                Some(&stage_attr),
+            )
+            .unwrap();
+
+        let loser = local
+            .restore_test_entry(receipt, loser_parent.ino, b"loser", b"stage", &[])
+            .unwrap();
+        let restore_ep = local.get_attr(file.ino).unwrap().content_epoch;
+        let mut later_attr = local.get_attr(file.ino).unwrap();
+        later_attr.size = 64;
+        later_attr.content_epoch = restore_ep + 1;
+        let mut later_slice = SliceRecord::new(
+            SliceId(1),
+            SliceOrder(1),
+            SliceRange::new(0, 64).unwrap(),
+            PayloadRef::new_partial(94_001, 64),
+        );
+        later_slice.payload_state = PayloadRefState::LocalOnly;
+        local
+            .flush_regular_file_overlay_slices_with_attr(
+                file.ino,
+                &[(ChunkId(0), vec![later_slice])],
+                Some(&later_attr),
+            )
+            .unwrap();
+
+        let mut winner_attr = local.get_attr(file.ino).unwrap();
+        winner_attr.content_epoch = restore_ep + 2;
+        winner_attr.committed_content_epoch = restore_ep + 2;
+        winner_attr.size = 31;
+        winner_attr.committed_size = 31;
+        winner_attr.upload_state = crate::schema::UploadState::Ready;
+        local
+            .apply_replica_events_to_base(&[
+                MetaEvent::AddEntry {
+                    parent: winner_parent.ino,
+                    name: b"winner".to_vec(),
+                    entry: crate::schema::DirEntryValue {
+                        ino: source.ino,
+                        kind: crate::schema::FileType::Directory,
+                    },
+                },
+                MetaEvent::SetAttr { attr: winner_attr },
+                MetaEvent::PublishRegularFileBaseSlices {
+                    ino: file.ino,
+                    chunk_slices: vec![(
+                        ChunkId(0),
+                        vec![SliceRecord::new(
+                            SliceId(9),
+                            SliceOrder(0),
+                            SliceRange::new(0, 31).unwrap(),
+                            PayloadRef::new_partial(99_001, 31),
+                        )],
+                    )],
+                },
+            ])
+            .unwrap();
+
+        let winner = crate::trash::RetainedEntry {
+            state: crate::trash::RetainedEntryState::Restored {
+                parent: winner_parent.ino,
+                name: b"winner".to_vec(),
+            },
+            revision: 1,
+            ..retained
+        };
+        local
+            .reconcile_losing_retained_restore(
+                &loser,
+                &winner,
+                setup_end,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap();
+
+        let rebased = local.get_attr(file.ino).unwrap();
+        assert_eq!(
+            local
+                .mark_regular_file_overlay_objects_uploaded_if_match(
+                    file.ino,
+                    rebased.content_epoch,
+                    &[94_001],
+                )
+                .unwrap(),
+            vec![94_001]
+        );
+        assert!(
+            local
+                .publish_regular_file_overlay_to_base_if_matches(file.ino, rebased.content_epoch)
+                .unwrap()
+        );
+        (local, file.ino, setup_end)
+    }
+
+    #[test]
+    fn base_replacement_producer_upgrades_only_bound_seq_when_active_and_clears_on_ack() {
+        use crate::compat::CAP_EVENT_REPLACE_BASE_SLICES_V1;
+        use crate::engine::{MetaEngine, MetaInodes, MetaPayloadObjects};
+        use crate::schema::{
+            ChunkId, PayloadRef, PayloadRefState, SliceId, SliceOrder, SliceRange, SliceRecord,
+            counters::NEXT_EVENT_SEQ,
+        };
+        use crate::shared_metadata::replication::coordinator::publish_projected_event_batches_via_port;
+        use crate::shared_metadata::replication::local_state::write_replay_position_in_txn;
+        use crate::shared_metadata::replication::remote_apply::RemoteReplayApplyOutcome;
+        use crate::shared_metadata::replication::sessions::{ClientSessionManager, RefreshMode};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        for active_capability in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (local, ino, setup_end) =
+                setup_rebased_base_replacement_local_engine(&dir.path().join("meta.redb"));
+
+            // An unmarked ordinary publish of the same inode, authored after the bound one.
+            let mut unmarked_attr = local.get_attr(ino).unwrap();
+            unmarked_attr.content_epoch += 1;
+            let mut unmarked_slice = SliceRecord::new(
+                SliceId(3),
+                SliceOrder(0),
+                SliceRange::new(0, 64).unwrap(),
+                PayloadRef::new_partial(96_001, 64),
+            );
+            unmarked_slice.payload_state = PayloadRefState::LocalOnly;
+            local
+                .flush_regular_file_overlay_slices_with_attr(
+                    ino,
+                    &[(ChunkId(0), vec![unmarked_slice])],
+                    Some(&unmarked_attr),
+                )
+                .unwrap();
+            assert_eq!(
+                local
+                    .mark_regular_file_overlay_objects_uploaded_if_match(
+                        ino,
+                        unmarked_attr.content_epoch,
+                        &[96_001],
+                    )
+                    .unwrap(),
+                vec![96_001]
+            );
+            assert!(
+                local
+                    .publish_regular_file_overlay_to_base_if_matches(
+                        ino,
+                        unmarked_attr.content_epoch
+                    )
+                    .unwrap()
+            );
+
+            // Journal always stores tag 8; marker is bound to the first Publish seq only.
+            let pending_end = local.get_counter(NEXT_EVENT_SEQ).unwrap();
+            let pending_events = local.read_events_range(setup_end, pending_end).unwrap();
+            let seqs: Vec<u64> = (setup_end..pending_end).collect();
+            let bound = local.pending_base_replacement_seqs().unwrap();
+            assert_eq!(bound.len(), 1);
+            let &(bound_ino, bound_seq) = bound.iter().next().unwrap();
+            assert_eq!(bound_ino, ino);
+            assert!(
+                matches!(
+                    &pending_events[(bound_seq - setup_end) as usize],
+                    MetaEvent::PublishRegularFileBaseSlices { ino: ev_ino, .. } if *ev_ino == ino
+                ),
+                "local journal must store tag 8 PublishRegularFileBaseSlices"
+            );
+
+            let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+                SharedBackendProfile::postgres_baseline(),
+            ));
+            if active_capability {
+                let mut guard = adapter.state.lock().unwrap();
+                let policy = guard.policy.as_mut().unwrap();
+                policy
+                    .requirements
+                    .read
+                    .insert(CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned());
+                policy.requirements.features.insert(
+                    CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned(),
+                    crate::volume_protocol::FeatureState::Required,
+                );
+            }
+            let manager = ClientSessionManager::new(crate::schema::MetadataBackend::Postgres);
+            let shutdown = AtomicBool::new(false);
+            let session = manager
+                .refresh_session(
+                    Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+                    Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+                    adapter.volume_id,
+                    Duration::from_secs(5),
+                    &shutdown,
+                    RefreshMode::Publication,
+                    |fut| rt.block_on(fut),
+                )
+                .expect("session");
+
+            publish_projected_event_batches_via_port(
+                &local,
+                Arc::clone(&adapter) as Arc<dyn SharedEventLogPort>,
+                adapter.volume_id,
+                "client-slot:1",
+                1_000,
+                1024 * 1024,
+                Duration::from_secs(5),
+                pending_events,
+                Some(&seqs),
+                None,
+                &mut None,
+                || Ok(session.clone()),
+                |stale| {
+                    manager.refresh_session(
+                        Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+                        Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+                        adapter.volume_id,
+                        Duration::from_secs(5),
+                        &shutdown,
+                        RefreshMode::ForcePublication(stale),
+                        |fut| rt.block_on(fut),
+                    )
+                },
+                |fut| rt.block_on(fut),
+                |res| res,
+            )
+            .expect("publish");
+
+            // Only the seq-bound record is upgraded; the unmarked publish stays tag 8.
+            let expected: &[&str] = if active_capability {
+                &[
+                    "replace_regular_file_base_slices",
+                    "publish_regular_file_base_slices",
+                ]
+            } else {
+                &[
+                    "publish_regular_file_base_slices",
+                    "publish_regular_file_base_slices",
+                ]
+            };
+            {
+                let guard = adapter.state.lock().unwrap();
+                let base_kinds: Vec<&str> = guard
+                    .events
+                    .iter()
+                    .map(|ev| ev.event_type.as_str())
+                    .filter(|kind| {
+                        matches!(
+                            *kind,
+                            "publish_regular_file_base_slices" | "replace_regular_file_base_slices"
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    base_kinds, expected,
+                    "active_capability={active_capability}"
+                );
+            }
+
+            // Acknowledge through the replay cursor, the production path that advances
+            // `flushed_event_seq` and prunes bound markers in one write transaction.
+            let txn = local.begin_write_txn().unwrap();
+            write_replay_position_in_txn(
+                &txn,
+                &RemoteReplayApplyOutcome {
+                    changed: false,
+                    max_version: -1,
+                    max_namespace_version: -1,
+                    flushed_event_seq: Some(pending_end),
+                    serving_reconciled: false,
+                    scratch_reconciliation: Default::default(),
+                },
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            assert!(local.pending_base_replacement_seqs().unwrap().is_empty());
+
+            // A subsequent ordinary write/publish on the same inode sends tag 8 even when active.
+            let mut next_attr = local.get_attr(ino).unwrap();
+            next_attr.content_epoch += 1;
+            let mut next_slice = SliceRecord::new(
+                SliceId(2),
+                SliceOrder(0),
+                SliceRange::new(0, 64).unwrap(),
+                PayloadRef::new_partial(95_001, 64),
+            );
+            next_slice.payload_state = PayloadRefState::LocalOnly;
+            local
+                .flush_regular_file_overlay_slices_with_attr(
+                    ino,
+                    &[(ChunkId(0), vec![next_slice])],
+                    Some(&next_attr),
+                )
+                .unwrap();
+            assert_eq!(
+                local
+                    .mark_regular_file_overlay_objects_uploaded_if_match(
+                        ino,
+                        next_attr.content_epoch,
+                        &[95_001],
+                    )
+                    .unwrap(),
+                vec![95_001]
+            );
+            assert!(
+                local
+                    .publish_regular_file_overlay_to_base_if_matches(ino, next_attr.content_epoch)
+                    .unwrap()
+            );
+            let next_end = local.get_counter(NEXT_EVENT_SEQ).unwrap();
+            let next_events = local.read_events_range(pending_end, next_end).unwrap();
+            let next_seqs: Vec<u64> = (pending_end..next_end).collect();
+            publish_projected_event_batches_via_port(
+                &local,
+                Arc::clone(&adapter) as Arc<dyn SharedEventLogPort>,
+                adapter.volume_id,
+                "client-slot:1",
+                2_000,
+                1024 * 1024,
+                Duration::from_secs(5),
+                next_events,
+                Some(&next_seqs),
+                None,
+                &mut None,
+                || Ok(session.clone()),
+                |stale| {
+                    manager.refresh_session(
+                        Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+                        Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+                        adapter.volume_id,
+                        Duration::from_secs(5),
+                        &shutdown,
+                        RefreshMode::ForcePublication(stale),
+                        |fut| rt.block_on(fut),
+                    )
+                },
+                |fut| rt.block_on(fut),
+                |res| res,
+            )
+            .expect("ordinary publish");
+
+            let guard = adapter.state.lock().unwrap();
+            assert_eq!(
+                guard
+                    .events
+                    .iter()
+                    .filter(|ev| ev.event_type == "replace_regular_file_base_slices")
+                    .count(),
+                usize::from(active_capability),
+                "ordinary publish must never upgrade to tag 23"
+            );
+        }
+    }
+
+    /// The journal's production ack (`complete_local_event_ranges`) prunes a marker that sits
+    /// below the advanced cursor, even though no completed range covers it.
+    #[test]
+    fn base_replacement_marker_clears_through_journal_ack_cursor_advance() {
+        use crate::engine::{MetaFsOps, MetaInodes};
+        use crate::schema::ROOT_INO;
+        use crate::schema::counters::NEXT_EVENT_SEQ;
+        use crate::shared_metadata::replication::journal::LocalJournal;
+        use crate::shared_metadata::replication::local_state::{
+            LocalEventProgress, LocalEventRange, PendingReplicationState,
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (local, _ino, _setup_end) =
+            setup_rebased_base_replacement_local_engine(&dir.path().join("meta.redb"));
+        let pending_end = local.get_counter(NEXT_EVENT_SEQ).unwrap();
+        assert!(!local.pending_base_replacement_seqs().unwrap().is_empty());
+        // Journal one real event at `pending_end` so the acked range below names an existing seq.
+        local
+            .create_dir(ROOT_INO, b"ack-probe", 0, 0, 0o755)
+            .unwrap();
+        assert_eq!(
+            local
+                .read_events_range(pending_end, pending_end + 1)
+                .unwrap()
+                .len(),
+            1,
+            "the acked range must cover a journaled event"
+        );
+
+        // The cursor already sits past the bound seq, so that marker is stale.
+        let version = AtomicI64::new(-1);
+        let namespace = AtomicI64::new(-1);
+        let flushed = AtomicU64::new(pending_end);
+        let replay_before_publish = AtomicBool::new(false);
+        let progress = Mutex::new(LocalEventProgress::default());
+        let position = Mutex::new(());
+        let pending = Mutex::new(PendingReplicationState::default());
+        let hidden = Mutex::new(None);
+        let visible = Mutex::new(None);
+        let open = Mutex::new(HashMap::new());
+        let inflight = AtomicU32::new(0);
+        let hook = Mutex::new(None);
+        let journal = LocalJournal {
+            local: &local,
+            local_version: &version,
+            namespace_version: &namespace,
+            flushed_event_seq: &flushed,
+            replay_before_publish: &replay_before_publish,
+            local_event_progress: &progress,
+            local_position_lock: &position,
+            pending_state: &pending,
+            pending_hidden_window: &hidden,
+            pending_visible_window: &visible,
+            active_open_inodes: &open,
+            inflight_replication_ops: &inflight,
+            volume_id: 1,
+            flush_interval: Duration::from_secs(1),
+            flush_idle_grace: Duration::from_secs(1),
+            flush_ops_threshold: 1,
+            catch_up_fault_hook: &hook,
+        };
+
+        // Ack one event past the cursor. That range does not cover the stale marker.
+        journal
+            .complete_local_event_ranges(&[LocalEventRange {
+                start: pending_end,
+                end: pending_end + 1,
+            }])
+            .unwrap();
+        assert_eq!(
+            flushed.load(Ordering::SeqCst),
+            pending_end + 1,
+            "the cursor must advance so the cursor prune path runs"
+        );
+        assert!(local.pending_base_replacement_seqs().unwrap().is_empty());
+    }
+
+    /// Documented limitation (persisted-format-compatibility §5): activation between a
+    /// lost tag-8 response and its retry dedups the retry against the tag-8 receipt.
+    #[test]
+    fn base_replacement_retry_deduplicated_after_activation_stays_tag8_and_clears_marker() {
+        use crate::compat::CAP_EVENT_REPLACE_BASE_SLICES_V1;
+        use crate::engine::MetaInodes;
+        use crate::schema::counters::NEXT_EVENT_SEQ;
+        use crate::shared_metadata::replication::coordinator::publish_projected_event_batches_via_port;
+        use crate::shared_metadata::replication::local_state::write_replay_position_in_txn;
+        use crate::shared_metadata::replication::remote_apply::RemoteReplayApplyOutcome;
+        use crate::shared_metadata::replication::sessions::{
+            ClientSessionManager, ManagedSessionLease, RefreshMode,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (local, _ino, setup_end) =
+            setup_rebased_base_replacement_local_engine(&dir.path().join("meta.redb"));
+        // Retained-receipt publications are the only digest-bearing batches. The fixture's
+        // retain step journaled the receipt SetXattr before `setup_end`, so the batch starts at
+        // that real seq and every seq it names exists in the local journal.
+        let first_seq = local
+            .first_event_seq()
+            .unwrap()
+            .expect("journal has events");
+        let window = local.read_events_range(first_seq, setup_end).unwrap();
+        assert_eq!(
+            window.len() as u64,
+            setup_end - first_seq,
+            "journal seqs must be contiguous"
+        );
+        let receipt_offset = window
+            .iter()
+            .position(|ev| {
+                matches!(ev, MetaEvent::SetXattr { name, .. } if name == crate::trash::RETAINED_RECEIPT_XATTR)
+            })
+            .expect("fixture retain step journals the receipt");
+        let batch_start = first_seq + receipt_offset as u64;
+        let acked_end = local.get_counter(NEXT_EVENT_SEQ).unwrap();
+        let pending_events = local.read_events_range(batch_start, acked_end).unwrap();
+        let seqs: Vec<u64> = (batch_start..acked_end).collect();
+
+        let adapter = Arc::new(InMemorySharedMetadataAdapter::new(
+            SharedBackendProfile::postgres_baseline(),
+        ));
+        let manager = ClientSessionManager::new(crate::schema::MetadataBackend::Postgres);
+        let shutdown = AtomicBool::new(false);
+        let refresh = |mode: RefreshMode| {
+            manager.refresh_session(
+                Arc::clone(&adapter) as Arc<dyn SharedSessionPort>,
+                Arc::clone(&adapter) as Arc<dyn SharedVolumeBootstrapPort>,
+                adapter.volume_id,
+                Duration::from_secs(5),
+                &shutdown,
+                mode,
+                |fut| rt.block_on(fut),
+            )
+        };
+        let publish = |session: ManagedSessionLease| {
+            publish_projected_event_batches_via_port(
+                &local,
+                Arc::clone(&adapter) as Arc<dyn SharedEventLogPort>,
+                adapter.volume_id,
+                "client-slot:1",
+                1_000,
+                1024 * 1024,
+                Duration::from_secs(5),
+                pending_events.clone(),
+                Some(&seqs),
+                None,
+                &mut None,
+                || Ok(session.clone()),
+                |stale| refresh(RefreshMode::ForcePublication(stale)),
+                |fut| rt.block_on(fut),
+                |res| res,
+            )
+        };
+
+        // First attempt is stored as tag 8 because the capability is still inactive.
+        let first_session = refresh(RefreshMode::Publication).expect("session");
+        publish(first_session.clone()).expect("first publish");
+        {
+            let guard = adapter.state.lock().unwrap();
+            assert!(
+                guard
+                    .last_publish_event_kinds
+                    .contains(&"publish_regular_file_base_slices"),
+                "inactive capability sends the journaled tag 8"
+            );
+        }
+        let stored_after_first = adapter.state.lock().unwrap().events.len();
+
+        // Activation lands before the retry of the same batch.
+        {
+            let mut guard = adapter.state.lock().unwrap();
+            let policy = guard.policy.as_mut().unwrap();
+            policy
+                .requirements
+                .read
+                .insert(CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned());
+            policy.requirements.features.insert(
+                CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned(),
+                crate::volume_protocol::FeatureState::Required,
+            );
+        }
+        // Cached leases keep their captured policy until a heartbeat, so force one past the
+        // lost attempt's lease. This is the production stale-publication refresh path.
+        let retry_session = refresh(RefreshMode::ForcePublication(&first_session))
+            .expect("session after activation");
+        assert!(
+            retry_session
+                .protocol()
+                .requirements
+                .read
+                .contains(CAP_EVENT_REPLACE_BASE_SLICES_V1),
+            "forced refresh must carry the activated read capability"
+        );
+        let retry = publish(retry_session).expect("retry deduplicated against the tag-8 receipt");
+        assert!(retry.deduplicated, "retry must hit the tag-8 receipt");
+        {
+            let guard = adapter.state.lock().unwrap();
+            assert_eq!(
+                guard
+                    .last_publish_event_kinds
+                    .iter()
+                    .filter(|kind| **kind == "replace_regular_file_base_slices")
+                    .count(),
+                1,
+                "the retry must choose tag 23 for the bound record"
+            );
+            assert_eq!(
+                guard.events.len(),
+                stored_after_first,
+                "deduplicated retry must not store a second copy"
+            );
+            assert!(
+                guard
+                    .events
+                    .iter()
+                    .all(|ev| ev.event_type != "replace_regular_file_base_slices"),
+                "the stored batch stays tag 8"
+            );
+        }
+
+        // Nothing is stuck: the marker remains until replay acknowledges the bound seq.
+        assert!(!local.pending_base_replacement_seqs().unwrap().is_empty());
+        let txn = local.begin_write_txn().unwrap();
+        write_replay_position_in_txn(
+            &txn,
+            &RemoteReplayApplyOutcome {
+                changed: false,
+                max_version: -1,
+                max_namespace_version: -1,
+                flushed_event_seq: Some(acked_end),
+                serving_reconciled: false,
+                scratch_reconciliation: Default::default(),
+            },
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        assert!(local.pending_base_replacement_seqs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn base_replacement_same_cache_rollback_keeps_026_decodable_journal() {
+        use crate::engine::MetaInodes;
+        use crate::events::decode_event;
+        use crate::redb_engine::RedbMetaEngine;
+        use crate::schema::counters::NEXT_EVENT_SEQ;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("meta.redb");
+        let (local, _ino, setup_end) = setup_rebased_base_replacement_local_engine(&db_path);
+        assert!(
+            !local.pending_base_replacement_seqs().unwrap().is_empty(),
+            "rebase marker must be bound before publication"
+        );
+        drop(local);
+
+        // Reopen the same cache (simulating a 0.2.6 binary opening it before publication).
+        let reopened = RedbMetaEngine::open(&db_path).expect("reopen redb");
+        let pending_end = reopened.get_counter(NEXT_EVENT_SEQ).unwrap();
+        let events = reopened.read_events_range(setup_end, pending_end).unwrap();
+        assert!(!events.is_empty());
+        for event in &events {
+            let encoded = encode_event(event).unwrap();
+            assert_ne!(
+                encoded[8], 23,
+                "tag 23 must never sit in the local redb journal"
+            );
+            assert!(
+                encoded[8] <= 21,
+                "every local journal record must use the 0.2.6 codec set (got tag {})",
+                encoded[8]
+            );
+            assert_eq!(decode_event(&encoded).unwrap(), *event);
         }
     }
 }

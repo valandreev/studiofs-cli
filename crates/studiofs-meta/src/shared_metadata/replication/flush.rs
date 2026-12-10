@@ -44,7 +44,7 @@ impl LocalJournal<'_> {
     pub(crate) fn flush_pending_claimed_batch(
         &self,
         batch: ClaimedPendingBatch,
-        publish: impl FnOnce(Vec<MetaEvent>, &mut Option<Range<usize>>) -> MetaResult<i64>,
+        publish: impl FnOnce(Vec<MetaEvent>, &[u64], &mut Option<Range<usize>>) -> MetaResult<i64>,
         classify_retained_losses: impl FnOnce(
             &[MetaEvent],
             &[LocalEventRange],
@@ -97,8 +97,20 @@ impl LocalJournal<'_> {
                 })
                 .collect::<Vec<_>>()
         });
+        let projected_event_seqs = projected_source_event_indices
+            .iter()
+            .map(|&selected_index| {
+                selected_local_event_seq(&selected.ranges, selected_index).ok_or_else(|| {
+                    MetaError::Storage("projected event has no local journal sequence".to_string())
+                })
+            })
+            .collect::<MetaResult<Vec<_>>>()?;
         let mut oversized_projected_event_span = None;
-        let batch_version = match publish(projected.events, &mut oversized_projected_event_span) {
+        let batch_version = match publish(
+            projected.events,
+            &projected_event_seqs,
+            &mut oversized_projected_event_span,
+        ) {
             Ok(batch_version) => batch_version,
             Err(error @ MetaError::EventTooLarge { .. }) => {
                 let projected_span = oversized_projected_event_span.ok_or_else(|| {
@@ -194,7 +206,7 @@ impl LocalJournal<'_> {
     pub(crate) fn flush_pending_claimed_batch_with_restore(
         &self,
         batch: ClaimedPendingBatch,
-        publish: impl FnOnce(Vec<MetaEvent>, &mut Option<Range<usize>>) -> MetaResult<i64>,
+        publish: impl FnOnce(Vec<MetaEvent>, &[u64], &mut Option<Range<usize>>) -> MetaResult<i64>,
         classify_retained_losses: impl FnOnce(
             &[MetaEvent],
             &[LocalEventRange],

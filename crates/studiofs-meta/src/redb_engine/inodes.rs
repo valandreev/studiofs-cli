@@ -477,11 +477,25 @@ impl RedbMetaEngine {
         Ok(())
     }
 
+    pub(super) fn remove_pending_base_replacement_in_txn(
+        txn: &redb::WriteTransaction,
+        ino: Ino,
+    ) -> MetaResult<()> {
+        let mut table = txn
+            .open_table(PENDING_BASE_REPLACEMENT_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let _ = table
+            .remove(ino)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     pub(super) fn remove_inode_lifecycle_in_txn(
         txn: &redb::WriteTransaction,
         ino: Ino,
     ) -> MetaResult<()> {
         Self::remove_pending_regular_file_recovery_in_txn(txn, ino)?;
+        Self::remove_pending_base_replacement_in_txn(txn, ino)?;
         let mut table = txn
             .open_table(INODE_LIFECYCLE_TABLE)
             .map_err(|e| MetaError::Storage(e.to_string()))?;
@@ -1035,6 +1049,7 @@ impl RedbMetaEngine {
                 crate::events::MetaEvent::RemoveAttr { ino }
                 | crate::events::MetaEvent::SetRegularFileOverlaySlices { ino, .. }
                 | crate::events::MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                | crate::events::MetaEvent::ReplaceRegularFileBaseSlices { ino, .. }
                 | crate::events::MetaEvent::RemoveRegularFileGraph { ino } => {
                     candidate_inos.insert(*ino);
                 }

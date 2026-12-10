@@ -1041,6 +1041,7 @@ fn table_removals_of_absent_keys_remain_idempotent() {
             &txn,
             &replica_removals,
             &HashSet::new(),
+            &HashSet::new(),
         )
         .unwrap();
         RedbMetaEngine::apply_replica_serving_state_in_txn(&txn, &replica_removals, false).unwrap();
