@@ -22,6 +22,10 @@ The losing peer of a retained-restore race (PR #1153) rebases its accepted write
 - [x] (2026-12-10) `docs/persisted-format-compatibility.md` §2 and §5 document `pending_base_replacement`, tag 23, and the two-step rollback (`Required -> Compatible -> Available` plus checkpoint).
 - [x] (2026-12-10) Self-batch ack (`matching_local_prefix_omitting`) matches `PublishRegularFileBaseSlices` and `ReplaceRegularFileBaseSlices` with equal `(ino, chunk_slices)`.
 - [x] (2026-12-10) Base apply (`apply_events_to_base_in_txn`, `retained::apply_batch`) decides `partial` per event so a `ReplaceRegularFileBaseSlices` in the same batch as a partial `PublishRegularFileBaseSlices` still replaces.
+- [x] (2026-12-10, round 2) Ack prunes markers inside the cursor write transaction (`persist_flushed_and_clear_base_replacements`). It opens no write transaction when no marker applies. `pg_pending_deletion_batch_applies_locally_in_one_transaction` passes again (it was 4 write transactions, now 2).
+- [x] (2026-12-10, round 2) Producer test sends an unmarked ordinary publish of the same inode in the same request, and asserts the exact ordered kinds `[replace, publish]` with tag 23 only on the bound record. The marker is cleared through `write_replay_position_in_txn`, the replay cursor path. Mutating that prune call makes the test fail.
+- [x] (2026-12-10, round 2) New `base_replacement_retry_deduplicated_after_activation_stays_tag8_and_clears_marker` covers the accepted activation/retry limitation (see Decision Log). The batch carries the retained receipt xattr, because only that batch is digest-bearing.
+- [ ] PostgreSQL lifecycle run (`retained_losing_restore_later_generation_write_survives_replay_before_flush`) is still environment-gated; see Outcomes.
 
 
 ## Surprises & Discoveries
@@ -30,6 +34,9 @@ The losing peer of a retained-restore race (PR #1153) rebases its accepted write
   Evidence: `crates/studiofs-meta/src/redb_engine/chunk_state.rs`, the `!preserve_current_tombstoned_ranges` branch.
 - Observation: the rebase does not author the publication itself. It writes overlay slices and sets the file to `Updating`, and the ordinary publisher later authors the base event in `publish_regular_file_overlay_to_base_if_matches_in_txn`. A durable marker therefore has to carry the intent from the rebase to the publisher.
 - Observation: `replace_regular_file_base_slices` and `publish_regular_file_base_slices` both have 32 characters. The tag 8 fallback changes only byte 8 of the envelope, so batch size accounting stays valid after re-encoding.
+- Observation (round 2): the ack path opened three write transactions per acknowledgement (cursor counter, unconditional marker prune, and marker clear whenever ranges were non-empty). That broke the one-acknowledgement transaction budget in `pg_pending_deletion_batch_applies_locally_in_one_transaction`. The marker prune now lives in the cursor transaction, and it opens nothing when no marker applies.
+  Evidence: the failing assertion was `left: 4, right: 2` before the change, and the test passes after it.
+- Observation (round 2): the retained-publication digest is computed only for batches that carry a `SetXattr` with `RETAINED_RECEIPT_XATTR` (`batching.rs::publication_digest`). Plain publications are never deduplicated by digest, so the activation/retry limitation applies only to retained-receipt publications.
 - Observation: capabilities in the `event.` namespace are never ignorable by the compat evaluator. Moving the feature to `compatible` (cutover `migrate`) already refuses 0.2.5 and 0.2.6 readers, not only `activate`.
 
 
@@ -44,6 +51,12 @@ The losing peer of a retained-restore race (PR #1153) rebases its accepted write
 - Decision: the protocol choice happens at publication time, in `publish_projected_event_batches_via_port`, on every attempt. `batches_for_protocol` upgrades only the seq-bound tag-8 record to tag 23 when the session policy's `read` set holds `CAP_EVENT_REPLACE_BASE_SLICES_V1`, and otherwise keeps tag 8.
   Rationale: a policy can change between authoring and publication, and retries re-choose per attempt while keeping `retained_publication_digest` stable (computed from the tag-8 events) and batch byte accounting valid.
   Date/Author: 2026-12-10, implementation agent (updated in PR #1154 fix round).
+- Decision (round 2): one write transaction for the cursor and the marker prune. `persist_flushed_and_clear_base_replacements` replaces the standalone `prune_acknowledged_base_replacements_before` and `clear_base_replacements_in_ranges` helpers. It reads the marker table first and opens a write transaction only when a marker applies or the cursor advances.
+  Rationale: acknowledgement cost stays at the existing budget, and a stale marker can never survive an acknowledged bound sequence.
+  Date/Author: 2026-12-10, implementation agent (PR #1154 round 2).
+- Decision (round 2): accept the activation/retry limitation documented in `docs/persisted-format-compatibility.md` §5. No protocol change. The owner decided this.
+  Rationale: the retry is deduplicated against the tag 8 receipt. The marker clears through the normal acknowledgement, and the replacement degrades to the pre-activation partial merge, the same as an inactive volume.
+  Date/Author: 2026-12-10, repo owner decision relayed to the implementation agent (PR #1154 round 2).
 - Decision: retained child-purge span matchers (`retained.rs` case 2 and `batching.rs`) were left matching Publish only.
   Rationale: those spans are authored by the unlink base rollback, which always emits Publish.
   Date/Author: 2026-12-10, implementation agent.

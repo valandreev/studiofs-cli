@@ -613,6 +613,15 @@ that declares support for 0.2.5 (the compiled test successor of
   before publication decodes and publishes the tag 8 record on reconnect.
   Under tag 8, peers keep today's partial merge, so a peer with data in the
   publisher's holes keeps it.
+  - Accepted limitation (no protocol change): if activation lands between a
+    lost response for a tag 8 publication and its retry, the retry is sent as
+    tag 23 but carries the same retained-publication digest, which is computed
+    from the tag 8 events. The server deduplicates it against the tag 8
+    receipt, so the stored batch stays tag 8 and that one replacement degrades
+    to the pre-activation partial merge, the same as an inactive volume. Nothing
+    sticks: the deduplicated response is a normal success, and the marker clears
+    when replay acknowledges the bound sequence. Pinned by
+    `base_replacement_retry_deduplicated_after_activation_stays_tag8_and_clears_marker`.
   - Activation uses the feature cutover (`expand`, `migrate`,
     `activate --role read`). From `migrate` on, 0.(N-1) readers are refused
     with `event_kind_unknown`, because unknown `event.` names are never
