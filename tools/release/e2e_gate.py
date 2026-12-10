@@ -54,8 +54,9 @@ def run(cmd: list[str]) -> int:
 
 def build() -> None:
     for cmd in (
-        ["cargo", "build", "--release", "-p", "studiofs", "--locked"],
-        ["cargo", "build", "-p", "studiofs-e2e", "--locked"],
+        # step_command() runs these from REPO/target, so ignore a CARGO_TARGET_DIR override.
+        ["cargo", "build", "--release", "-p", "studiofs", "--locked", "--target-dir", str(REPO / "target")],
+        ["cargo", "build", "-p", "studiofs-e2e", "--locked", "--target-dir", str(REPO / "target")],
         [sys.executable, "tools/test_successor/build.py", "--require-complete"],
     ):
         if run(cmd) != 0:

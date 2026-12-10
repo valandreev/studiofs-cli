@@ -37,6 +37,17 @@ class StepCommandTests(unittest.TestCase):
         self.assertNotIn("--timeout", forward)
 
 
+class BuildTests(unittest.TestCase):
+    def test_cargo_builds_pin_the_repo_target_dir_step_commands_read(self) -> None:
+        calls = []
+        with mock.patch.object(e2e_gate, "run", lambda cmd: calls.append(cmd) or 0):
+            e2e_gate.build()
+        cargo = [cmd for cmd in calls if cmd[0] == "cargo"]
+        self.assertEqual(len(cargo), 2)
+        for cmd in cargo:
+            self.assertEqual(cmd[cmd.index("--target-dir") + 1], str(e2e_gate.REPO / "target"))
+
+
 class RepeatTests(unittest.TestCase):
     def test_single_run_keeps_plain_run_ids_and_repeats_are_numbered(self) -> None:
         self.assertEqual(e2e_gate.run_id_for("p", "forward", 1, 1), "p-forward")
