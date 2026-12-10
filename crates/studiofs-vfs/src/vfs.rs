@@ -4841,12 +4841,15 @@ impl StudioVfs {
             );
             return;
         }
-        if let Err(error) = temp_file.persist(&path).map_err(|error| error.error) {
-            warn!(
+        // std::fs::rename handles paths past Windows MAX_PATH; tempfile's persist does not.
+        let mut temp_path = temp_file.into_temp_path();
+        match std::fs::rename(&temp_path, &path) {
+            Ok(()) => temp_path.disable_cleanup(true),
+            Err(error) => warn!(
                 path = %path.display(),
                 error = %error,
                 "failed to persist zeroio shutdown snapshot"
-            );
+            ),
         }
     }
 

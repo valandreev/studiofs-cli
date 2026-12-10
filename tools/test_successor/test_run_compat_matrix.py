@@ -38,6 +38,26 @@ class HostKeyTests(unittest.TestCase):
             self.assertEqual(len(digest), 64)
 
 
+class DownloadRetryTests(unittest.TestCase):
+    def test_retries_transient_failure_then_succeeds(self) -> None:
+        failure = rcm.subprocess.CalledProcessError(1, ["gh"])
+        with mock.patch.object(rcm.subprocess, "run", side_effect=[failure, None]) as run, mock.patch.object(
+            rcm.time, "sleep"
+        ) as sleep:
+            rcm.download_release_asset(Path("."), "v0.2.4", "a.zip", Path("out"))
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(rcm.DOWNLOAD_RETRY_DELAYS_SECONDS[0])
+
+    def test_raises_after_bounded_attempts(self) -> None:
+        failure = rcm.subprocess.CalledProcessError(1, ["gh"])
+        with mock.patch.object(rcm.subprocess, "run", side_effect=failure) as run, mock.patch.object(
+            rcm.time, "sleep"
+        ):
+            with self.assertRaises(rcm.subprocess.CalledProcessError):
+                rcm.download_release_asset(Path("."), "v0.2.4", "a.zip", Path("out"))
+        self.assertEqual(run.call_count, len(rcm.DOWNLOAD_RETRY_DELAYS_SECONDS) + 1)
+
+
 class ArchiveTests(unittest.TestCase):
     def test_reads_studiofs_from_zip_and_tar(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

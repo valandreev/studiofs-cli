@@ -25,6 +25,7 @@ import platform
 import subprocess
 import sys
 import tarfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -132,6 +133,23 @@ def read_archive_member(archive: Path, basename: str) -> bytes:
     raise ValueError(f"expected one {basename} inside {archive}, found {len(matches)}")
 
 
+# Back-off before each retry of a GitHub download; absorbs transient 5xx responses.
+DOWNLOAD_RETRY_DELAYS_SECONDS = (5, 20)
+
+
+def download_release_asset(repo: Path, tag: str, name: str, work_dir: Path) -> None:
+    command = ["gh", "release", "download", tag, "--pattern", name, "--dir", str(work_dir), "--clobber"]
+    for delay in (*DOWNLOAD_RETRY_DELAYS_SECONDS, None):
+        try:
+            subprocess.run(command, cwd=repo, check=True)
+            return
+        except subprocess.CalledProcessError:
+            if delay is None:
+                raise
+            print(f"note: downloading {name} from {tag} failed; retrying in {delay}s", file=sys.stderr)
+            time.sleep(delay)
+
+
 def ensure_published_binary(repo: Path, tag: str, explicit: str | None, skip: bool) -> Path | None:
     """Return a SHA-256-verified published `studiofs` for this host, downloading it once.
 
@@ -155,11 +173,7 @@ def ensure_published_binary(repo: Path, tag: str, explicit: str | None, skip: bo
     work_dir.mkdir(parents=True, exist_ok=True)
     archive = work_dir / name
     if not archive.is_file():
-        subprocess.run(
-            ["gh", "release", "download", tag, "--pattern", name, "--dir", str(work_dir)],
-            cwd=repo,
-            check=True,
-        )
+        download_release_asset(repo, tag, name, work_dir)
     actual = sha256_file(archive)
     if actual != expected:
         raise ValueError(f"{name} SHA-256 mismatch: expected {expected}, got {actual}")
