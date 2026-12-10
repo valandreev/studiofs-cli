@@ -1529,6 +1529,51 @@ impl StudioVfs {
         .map(|_| ())
     }
 
+    /// Background persist of a metadata-only dirty attr. Unlike
+    /// `flush_inode_with_dirty_attrs`, it never interrupts or waits for deferred
+    /// work and never queues behind a writer: the decision is re-checked under
+    /// the exclusive `Flush` permit, which also keeps new writes out until the
+    /// attr is persisted. Anything busy defers the attr to a later tick.
+    pub(super) async fn flush_idle_dirty_attrs_background(&self, ino: Ino) -> VfsResult<()> {
+        self.reject_private_store_ino(ino)?;
+        let deferred_work_inflight = || {
+            self.state.deferred_materialize_inflight.contains(ino)
+                || self.state.deferred_release_inflight.contains(ino)
+        };
+        if deferred_work_inflight() {
+            return Ok(());
+        }
+        let Some(session) = self
+            .state
+            .file_session
+            .enter_op(ino, FileSessionOperation::Flush)
+            .now_or_never()
+        else {
+            return Ok(());
+        };
+        let result = async {
+            if deferred_work_inflight()
+                || self.is_synthesized_ignored_ino(ino)
+                || self.has_pending_local_dirty_payloads_for_inode(ino)
+                || !self.should_background_flush_pending_local_dirty_inode(ino)
+            {
+                return Ok(());
+            }
+            self.local_sync_barrier_with_outcome(
+                ino,
+                self.local_sync_policy_for_barrier(ino),
+                StickyErrorPolicy::Ignore,
+                DirtyAttrPersistPolicy::PersistIfPresent,
+            )
+            .await
+            .map(|_| ())
+        }
+        .await;
+        drop(session);
+        self.state.file_session.gc_if_idle(ino);
+        result
+    }
+
     async fn flush_inode_barrier_with_policy(
         &self,
         ino: Ino,

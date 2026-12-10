@@ -757,12 +757,7 @@ impl StudioVfs {
                         let vfs = Arc::clone(&self);
                         Some(async move {
                             if !vfs.has_pending_local_dirty_payloads_for_inode(ino) {
-                                // Payloads committed since the check: re-check the
-                                // metadata-only gate before taking a barrier.
-                                if !vfs.should_background_flush_pending_local_dirty_inode(ino) {
-                                    return (ino, Ok(()));
-                                }
-                                return (ino, vfs.flush_inode_with_dirty_attrs(ino).await);
+                                return (ino, vfs.flush_idle_dirty_attrs_background(ino).await);
                             }
                             let session = vfs
                                 .state

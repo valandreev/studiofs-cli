@@ -11657,6 +11657,95 @@ fn background_metadata_only_flush_waits_for_writes_to_go_idle() {
 }
 
 #[test]
+fn background_metadata_only_flush_yields_to_a_write_admitted_after_its_check() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "metadata-only-flush-yields");
+    let _guard = rt.enter();
+
+    rt.block_on(async {
+        let attr = vfs
+            .create(1, b"metadata-only-flush-yields.bin", 0, 0, 0o644)
+            .expect("create test file");
+        let ino = attr.ino;
+        let fh = vfs
+            .open_file(ino, OpenFlags::RDWR, false)
+            .expect("open writable handle");
+        vfs.write_fh(fh, ino, 0, &[7; 4096])
+            .await
+            .expect("write payload through the handle");
+        vfs.materialize_writer_stack_for_inode(ino)
+            .await
+            .expect("materialize writer stack");
+        vfs.flush_local_dirty_state_background(ino, LocalSyncPolicy::Opportunistic)
+            .await
+            .expect("commit local dirty payloads");
+        let mut touched = vfs.getattr_async(ino).await.expect("load attr");
+        touched.touch_mtime();
+        touched.touch_ctime();
+        let touched_mtime = touched.mtime;
+        vfs.state.namespace.dirty_attrs.lock().insert(ino, touched);
+        vfs.state.writer_stack.backdate_last_write_for_test(
+            ino,
+            StudioVfs::deferred_materialization_linger_duration(),
+        );
+        assert!(
+            vfs.should_background_flush_pending_local_dirty_inode(ino),
+            "the worker's check sees an idle metadata-only inode"
+        );
+        let bounded = Duration::from_secs(5);
+
+        // A write admitted after the worker's check holds the file session.
+        let write_session = vfs
+            .state
+            .file_session
+            .enter_op(ino, FileSessionOperation::Write)
+            .await;
+        tokio::time::timeout(bounded, vfs.flush_idle_dirty_attrs_background(ino))
+            .await
+            .expect("the background flush must not queue behind a writer")
+            .expect("yielding to a writer is not an error");
+        assert_ne!(
+            meta.get_attr(ino).expect("load attr").mtime,
+            touched_mtime,
+            "the attr waits for a later tick"
+        );
+        drop(write_session);
+        vfs.state.file_session.gc_if_idle(ino);
+
+        // That write's deferred materializer is lingering on the inode.
+        let (entry, materializer) = vfs
+            .state
+            .deferred_materialize_inflight
+            .try_register_or_update_occupied(ino, || {})
+            .expect("register deferred materializer");
+        tokio::time::timeout(bounded, vfs.flush_idle_dirty_attrs_background(ino))
+            .await
+            .expect("the background flush must not interrupt or wait for the materializer")
+            .expect("yielding to the materializer is not an error");
+        assert_ne!(meta.get_attr(ino).expect("load attr").mtime, touched_mtime);
+        assert_eq!(
+            entry.interrupt_waiter_count(),
+            0,
+            "the lingering materializer must not be interrupted"
+        );
+        drop(materializer);
+        drop(entry);
+
+        tokio::time::timeout(bounded, vfs.flush_idle_dirty_attrs_background(ino))
+            .await
+            .expect("an idle inode flush completes")
+            .expect("persist the metadata-only attr");
+        assert_eq!(
+            meta.get_attr(ino).expect("load persisted attr").mtime,
+            touched_mtime,
+            "an idle inode's metadata-only attr is persisted"
+        );
+
+        vfs.release_fh(fh).await.unwrap();
+    });
+}
+
+#[test]
 fn handle_backed_sparse_extend_publishes_logical_size_without_tail_payload() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "handle-sparse-extend-publish-size");
