@@ -12181,6 +12181,809 @@ fn retained_losing_restore_published_write_advances_past_checkpointed_winner_epo
     );
 }
 
+fn publish_truncated_small_file_epoch(
+    engine: &PgMetaEngine,
+    ino: Ino,
+    new_size: u32,
+    object_id: u64,
+) -> u64 {
+    use crate::engine::MetaEngine;
+    use crate::schema::{
+        ChunkId, DEFAULT_CHUNK_SIZE, PayloadRefState, SliceId, SliceOrder, SliceRange, SliceRecord,
+    };
+
+    let mut attr = engine.get_attr(ino).unwrap();
+    attr.content_epoch += 1;
+    attr.size = u64::from(new_size);
+    attr.upload_state = UploadState::Updating;
+    attr.mtime = InodeAttr::now_nanos();
+    attr.ctime = attr.mtime;
+    let mut data_slice = SliceRecord::new(
+        SliceId(0),
+        SliceOrder(0),
+        SliceRange::new(0, new_size).unwrap(),
+        PayloadRef::new_partial(object_id, new_size),
+    );
+    data_slice.payload_state = PayloadRefState::LocalOnly;
+    let mut slices = vec![data_slice];
+    if new_size < DEFAULT_CHUNK_SIZE {
+        slices.push(SliceRecord::tombstone(
+            SliceId(1),
+            SliceOrder(1),
+            SliceRange::new(new_size, DEFAULT_CHUNK_SIZE).unwrap(),
+        ));
+    }
+    engine
+        .flush_regular_file_overlay_slices_with_attr(ino, &[(ChunkId(0), slices)], Some(&attr))
+        .unwrap();
+    mark_overlay_objects_uploaded(engine, ino, attr.content_epoch, &[object_id]);
+    assert!(
+        engine
+            .publish_regular_file_overlay_to_base_if_matches(ino, attr.content_epoch)
+            .unwrap()
+    );
+    attr.content_epoch
+}
+
+#[test]
+#[ignore = "requires PostgreSQL; pristine promoted losing restore must reapply winner after replay before flush"]
+fn retained_losing_restore_pristine_promoted_reapplies_winner_after_replay_before_flush() {
+    use crate::trash::{MetaRetainedStore, MetaVolumeSettings};
+
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    for direct_file in [true, false] {
+        for sync_first in [false, true] {
+            let suffix = match (direct_file, sync_first) {
+                (true, false) => "retained-pristine-promoted-file-flush",
+                (true, true) => "retained-pristine-promoted-file-sync",
+                (false, false) => "retained-pristine-promoted-dir-flush",
+                (false, true) => "retained-pristine-promoted-dir-sync",
+            };
+            let volume = PgTestVolume::new(&dsn, suffix);
+            let dir =
+                studiofs_test_support::workspace_target_tempdir("retained-pristine-promoted-");
+            let a_path = dir.path().join("a");
+            let b_path = dir.path().join("b");
+            seed_local(&a_path, &volume.format_info());
+            seed_local(&b_path, &volume.format_info());
+
+            let a = retained_test_engine(&a_path);
+            a.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+            let winner_parent = a
+                .create_dir(ROOT_INO, b"winner-parent", 0, 0, 0o755)
+                .unwrap();
+            let loser_parent = a
+                .create_dir(ROOT_INO, b"loser-parent", 0, 0, 0o755)
+                .unwrap();
+            let (retained_root_ino, file) = if direct_file {
+                let file = create_published_small_file(&a, ROOT_INO, b"source", 91_001);
+                (file.ino, file)
+            } else {
+                let source = a.create_dir(ROOT_INO, b"source", 0, 0, 0o755).unwrap();
+                let file = create_published_small_file(&a, source.ino, b"file", 91_001);
+                (source.ino, file)
+            };
+            a.link(file.ino, ROOT_INO, b"outside").unwrap();
+            let store = a.create_dir(ROOT_INO, b"private", 0, 0, 0o700).unwrap();
+            let receipt = a.next_inode().unwrap();
+            a.retain_namespace_entry(ROOT_INO, b"source", store.ino, receipt)
+                .unwrap();
+            publish_and_pull(&a);
+
+            let b = retained_test_engine(&b_path);
+            sync_all_pages(&b);
+
+            // A wins the receipt and advances through two smaller Ready epochs.
+            if direct_file {
+                let a_stage = a.create_file(receipt, b"stage", 0, 0, 0o644).unwrap();
+                stage_exact_small_payload(&a, a_stage.ino, 92_001, 64);
+            } else {
+                let a_stage = a.create_dir(receipt, b"stage", 0, 0, 0o755).unwrap();
+                let a_stage_file = a.create_file(a_stage.ino, b"file", 0, 0, 0o644).unwrap();
+                stage_exact_small_payload(&a, a_stage_file.ino, 92_001, 64);
+            }
+            let a_restored = a
+                .restore_retained_entry(
+                    receipt,
+                    winner_parent.ino,
+                    b"winner",
+                    b"stage",
+                    &retained_test_source_fences(&a, receipt),
+                )
+                .unwrap();
+            let a_restore_epoch = a_restored.upload_epochs[&file.ino];
+            mark_overlay_objects_uploaded(&a, file.ino, a_restore_epoch, &[92_001]);
+            assert!(
+                a.publish_regular_file_overlay_to_base_if_matches(file.ino, a_restore_epoch)
+                    .unwrap()
+            );
+            publish_truncated_small_file_epoch(&a, file.ino, 31, 95_001);
+            let winner_epoch = publish_truncated_small_file_epoch(&a, file.ino, 31, 95_002);
+            assert!(winner_epoch > a_restore_epoch + 1);
+            publish_and_pull(&a);
+
+            // B performs a competing pristine restore and promotes it locally.
+            if direct_file {
+                let b_stage = b.create_file(receipt, b"stage", 0, 0, 0o644).unwrap();
+                stage_exact_small_payload(&b, b_stage.ino, 93_001, 64);
+            } else {
+                let b_stage = b.create_dir(receipt, b"stage", 0, 0, 0o755).unwrap();
+                let b_stage_file = b.create_file(b_stage.ino, b"file", 0, 0, 0o644).unwrap();
+                stage_exact_small_payload(&b, b_stage_file.ino, 93_001, 64);
+            }
+            let b_restored = b
+                .restore_retained_entry(
+                    receipt,
+                    loser_parent.ino,
+                    b"loser",
+                    b"stage",
+                    &retained_test_source_fences(&b, receipt),
+                )
+                .unwrap();
+            let b_restore_epoch = b_restored.upload_epochs[&file.ino];
+            mark_overlay_objects_uploaded(&b, file.ino, b_restore_epoch, &[93_001]);
+            assert!(
+                b.publish_regular_file_overlay_to_base_if_matches(file.ino, b_restore_epoch)
+                    .unwrap()
+            );
+
+            if sync_first {
+                b.sync_metadata().unwrap();
+                assert_eq!(
+                    b.get_attr(file.ino).unwrap().content_epoch,
+                    b_restore_epoch,
+                    "direct_file={direct_file}: foreign replay must preserve B's live pending-restored epoch before reconciliation"
+                );
+            }
+            b.request_eager_flush();
+            let err = b
+                .flush_metadata()
+                .expect_err("B's distinct restore must lose shared publication");
+            assert!(err.to_string().contains("retained"), "{err}");
+            assert!(
+                b.lookup(loser_parent.ino, b"loser").is_err(),
+                "direct_file={direct_file}, sync_first={sync_first}: loser alias must be removed"
+            );
+            assert_eq!(
+                b.lookup(winner_parent.ino, b"winner").unwrap().ino,
+                retained_root_ino,
+                "direct_file={direct_file}, sync_first={sync_first}: winner alias must become visible"
+            );
+            b.sync_metadata().unwrap();
+
+            let assert_winner = |engine: &PgMetaEngine, label: &str| {
+                let attr = engine.get_attr(file.ino).unwrap();
+                assert_eq!(attr.upload_state, UploadState::Ready, "{label}");
+                assert_eq!(attr.content_epoch, winner_epoch, "{label}");
+                assert_eq!(attr.committed_content_epoch, winner_epoch, "{label}");
+                assert_eq!(attr.size, 31, "{label}");
+                assert_eq!(attr.committed_size, 31, "{label}");
+                assert_eq!(
+                    lookup_object_ids(engine, file.ino, 31).unwrap(),
+                    vec![95_002],
+                    "{label}"
+                );
+            };
+
+            assert_winner(
+                &b,
+                &format!("direct_file={direct_file}, sync_first={sync_first} before flush"),
+            );
+            for _ in 0..4 {
+                publish_and_pull(&b);
+                if b.replication_backlog().pending_ops == 0 {
+                    break;
+                }
+            }
+            sync_all_pages(&a);
+            assert_eq!(
+                b.replication_backlog().pending_ops,
+                0,
+                "direct_file={direct_file}, sync_first={sync_first}: losing restore events must retire cleanly"
+            );
+            assert_winner(
+                &a,
+                &format!("direct_file={direct_file}, sync_first={sync_first} peer a"),
+            );
+            assert_winner(
+                &b,
+                &format!("direct_file={direct_file}, sync_first={sync_first} before reopen"),
+            );
+            drop(b);
+            let b = retained_test_engine(&b_path);
+            assert_winner(
+                &b,
+                &format!("direct_file={direct_file}, sync_first={sync_first} after reopen"),
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires PostgreSQL; pristine unpublished losing restore must reinstall winner base slices after replay before flush"]
+fn retained_losing_restore_pristine_unpublished_reapplies_winner_base_after_replay_before_flush() {
+    use crate::trash::{MetaRetainedStore, MetaVolumeSettings};
+
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    for promote_before_flush in [false, true] {
+        let suffix = if promote_before_flush {
+            "retained-pristine-unpub-then-promote"
+        } else {
+            "retained-pristine-unpub-direct"
+        };
+        let volume = PgTestVolume::new(&dsn, suffix);
+        let dir = studiofs_test_support::workspace_target_tempdir("retained-pristine-unpublished-");
+        let a_path = dir.path().join("a");
+        let b_path = dir.path().join("b");
+        seed_local(&a_path, &volume.format_info());
+        seed_local(&b_path, &volume.format_info());
+
+        let a = retained_test_engine(&a_path);
+        a.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+        let winner_parent = a
+            .create_dir(ROOT_INO, b"winner-parent", 0, 0, 0o755)
+            .unwrap();
+        let loser_parent = a
+            .create_dir(ROOT_INO, b"loser-parent", 0, 0, 0o755)
+            .unwrap();
+        let source = a.create_dir(ROOT_INO, b"source", 0, 0, 0o755).unwrap();
+        let file = create_published_small_file(&a, source.ino, b"file", 91_001);
+        a.link(file.ino, ROOT_INO, b"outside").unwrap();
+        let store = a.create_dir(ROOT_INO, b"private", 0, 0, 0o700).unwrap();
+        let receipt = a.next_inode().unwrap();
+        a.retain_namespace_entry(ROOT_INO, b"source", store.ino, receipt)
+            .unwrap();
+        publish_and_pull(&a);
+
+        let b = retained_test_engine(&b_path);
+        sync_all_pages(&b);
+
+        // A wins the receipt and advances through two smaller Ready epochs.
+        let a_stage = a.create_dir(receipt, b"stage", 0, 0, 0o755).unwrap();
+        let a_stage_file = a.create_file(a_stage.ino, b"file", 0, 0, 0o644).unwrap();
+        stage_exact_small_payload(&a, a_stage_file.ino, 92_001, 64);
+        let a_restored = a
+            .restore_retained_entry(
+                receipt,
+                winner_parent.ino,
+                b"winner",
+                b"stage",
+                &retained_test_source_fences(&a, receipt),
+            )
+            .unwrap();
+        let a_restore_epoch = a_restored.upload_epochs[&file.ino];
+        mark_overlay_objects_uploaded(&a, file.ino, a_restore_epoch, &[92_001]);
+        assert!(
+            a.publish_regular_file_overlay_to_base_if_matches(file.ino, a_restore_epoch)
+                .unwrap()
+        );
+        publish_truncated_small_file_epoch(&a, file.ino, 31, 95_001);
+        let winner_epoch = publish_truncated_small_file_epoch(&a, file.ino, 31, 95_002);
+        assert!(winner_epoch > a_restore_epoch + 1);
+        publish_and_pull(&a);
+
+        // B performs a competing pristine restore and leaves it unpromoted in overlay.
+        let b_stage = b.create_dir(receipt, b"stage", 0, 0, 0o755).unwrap();
+        let b_stage_file = b.create_file(b_stage.ino, b"file", 0, 0, 0o644).unwrap();
+        stage_exact_small_payload(&b, b_stage_file.ino, 93_001, 64);
+        let b_restored = b
+            .restore_retained_entry(
+                receipt,
+                loser_parent.ino,
+                b"loser",
+                b"stage",
+                &retained_test_source_fences(&b, receipt),
+            )
+            .unwrap();
+        let b_restore_epoch = b_restored.upload_epochs[&file.ino];
+
+        // Replay A while B's restore is unpromoted (`REGULAR_FILE_OVERLAY_TABLE` non-empty):
+        // foreign apply protects base ranges, leaving REGULAR_FILE_BASE_TABLE at stale 91_001.
+        b.sync_metadata().unwrap();
+
+        if promote_before_flush {
+            mark_overlay_objects_uploaded(&b, file.ino, b_restore_epoch, &[93_001]);
+            assert!(
+                b.publish_regular_file_overlay_to_base_if_matches(file.ino, b_restore_epoch)
+                    .unwrap()
+            );
+            b.request_eager_flush();
+            let err = b
+                .flush_metadata()
+                .expect_err("B's distinct restore must lose shared publication");
+            assert!(err.to_string().contains("retained"), "{err}");
+        } else {
+            let flushed = b.flushed_event_seq.load(Ordering::SeqCst);
+            let next = b.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+            let pending = b.local.read_events_range(flushed, next).unwrap();
+            let (losing, _) = b
+                .losing_retained_terminal_records(
+                    &pending,
+                    &[LocalEventRange {
+                        start: flushed.max(1),
+                        end: next,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(losing.len(), 1, "actual losing restore classification");
+        }
+        b.sync_metadata().unwrap();
+
+        let assert_winner = |engine: &PgMetaEngine, label: &str| {
+            let attr = engine.get_attr(file.ino).unwrap();
+            assert_eq!(attr.upload_state, UploadState::Ready, "{label}");
+            assert_eq!(attr.content_epoch, winner_epoch, "{label}");
+            assert_eq!(attr.committed_content_epoch, winner_epoch, "{label}");
+            assert_eq!(attr.size, 31, "{label}");
+            assert_eq!(attr.committed_size, 31, "{label}");
+            assert_eq!(
+                lookup_object_ids(engine, file.ino, 31).unwrap(),
+                vec![95_002],
+                "{label}: REGULAR_FILE_BASE_TABLE must reflect winner slices, not stale baseline"
+            );
+        };
+
+        assert_winner(&b, &format!("promote={promote_before_flush} before reopen"));
+        if promote_before_flush {
+            publish_and_pull(&b);
+            assert_eq!(
+                b.replication_backlog().pending_ops,
+                0,
+                "promote={promote_before_flush}: losing restore events must retire cleanly"
+            );
+        }
+        drop(b);
+        let b = retained_test_engine(&b_path);
+        assert_winner(&b, &format!("promote={promote_before_flush} after reopen"));
+    }
+}
+
+#[test]
+#[ignore = "requires PostgreSQL; published post-restore write on losing restore must survive replay before flush"]
+fn retained_losing_restore_published_post_restore_write_survives_replay_before_flush() {
+    use crate::engine::MetaEngine;
+    use crate::trash::{MetaRetainedStore, MetaVolumeSettings};
+
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    let volume = PgTestVolume::new(&dsn, "retained-losing-write-replay-before-flush");
+    let dir = studiofs_test_support::workspace_target_tempdir("retained-losing-write-flush-");
+    let a_path = dir.path().join("a");
+    let b_path = dir.path().join("b");
+    seed_local(&a_path, &volume.format_info());
+    seed_local(&b_path, &volume.format_info());
+
+    let a = retained_test_engine(&a_path);
+    a.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+    let winner_parent = a
+        .create_dir(ROOT_INO, b"winner-parent", 0, 0, 0o755)
+        .unwrap();
+    let loser_parent = a
+        .create_dir(ROOT_INO, b"loser-parent", 0, 0, 0o755)
+        .unwrap();
+    let source = a.create_dir(ROOT_INO, b"source", 0, 0, 0o755).unwrap();
+    let graph_size = u64::from(crate::schema::DEFAULT_CHUNK_SIZE) + 64;
+    let stage_graph = |engine: &PgMetaEngine, ino, object| {
+        set_file_state(engine, ino, graph_size, 1);
+        let chunks = [(0, crate::schema::DEFAULT_CHUNK_SIZE), (1, 64)].map(|(chunk, size)| {
+            (
+                crate::schema::ChunkId(chunk),
+                vec![crate::schema::SliceRecord::new(
+                    crate::schema::SliceId(0),
+                    crate::schema::SliceOrder(0),
+                    crate::schema::SliceRange::new(0, size).unwrap(),
+                    PayloadRef::new_partial(object + chunk, size),
+                )],
+            )
+        });
+        engine
+            .flush_regular_file_overlay_slices(ino, &chunks)
+            .unwrap();
+    };
+    let file = a.create_file(source.ino, b"file", 0, 0, 0o644).unwrap();
+    stage_graph(&a, file.ino, 91_001);
+    mark_overlay_objects_uploaded(&a, file.ino, 1, &[91_001, 91_002]);
+    assert!(
+        a.publish_regular_file_overlay_to_base_if_matches(file.ino, 1)
+            .unwrap()
+    );
+    a.link(file.ino, ROOT_INO, b"outside").unwrap();
+    let store = a.create_dir(ROOT_INO, b"private", 0, 0, 0o700).unwrap();
+    let receipt = a.next_inode().unwrap();
+    a.retain_namespace_entry(ROOT_INO, b"source", store.ino, receipt)
+        .unwrap();
+    publish_and_pull(&a);
+
+    let b = retained_test_engine(&b_path);
+    sync_all_pages(&b);
+
+    // A wins the receipt and writes object 95_001 at epoch 3.
+    let a_stage = a.create_dir(receipt, b"stage", 0, 0, 0o755).unwrap();
+    let a_stage_file = a.create_file(a_stage.ino, b"file", 0, 0, 0o644).unwrap();
+    stage_graph(&a, a_stage_file.ino, 92_001);
+    let a_restored = a
+        .restore_retained_entry(
+            receipt,
+            winner_parent.ino,
+            b"winner",
+            b"stage",
+            &retained_test_source_fences(&a, receipt),
+        )
+        .unwrap();
+    let a_restore_epoch = a_restored.upload_epochs[&file.ino];
+    mark_overlay_objects_uploaded(&a, file.ino, a_restore_epoch, &[92_001, 92_002]);
+    assert!(
+        a.publish_regular_file_overlay_to_base_if_matches(file.ino, a_restore_epoch)
+            .unwrap()
+    );
+    let mut a_attr = a.get_attr(file.ino).unwrap();
+    a_attr.content_epoch += 1;
+    a_attr.upload_state = UploadState::Updating;
+    let a_patch = crate::schema::SliceRecord::new(
+        crate::schema::SliceId(0),
+        crate::schema::SliceOrder(0),
+        crate::schema::SliceRange::new(24, 40).unwrap(),
+        PayloadRef::new_partial(95_001, 16),
+    );
+    a.flush_regular_file_overlay_slices_with_attr(
+        file.ino,
+        &[(crate::schema::ChunkId(0), vec![a_patch])],
+        Some(&a_attr),
+    )
+    .unwrap();
+    mark_overlay_objects_uploaded(&a, file.ino, a_attr.content_epoch, &[95_001]);
+    assert!(
+        a.publish_regular_file_overlay_to_base_if_matches(file.ino, a_attr.content_epoch)
+            .unwrap()
+    );
+    publish_and_pull(&a);
+
+    // B restores offline, accepts a patch write 94_001 at 24..40, and promotes it locally.
+    let b_stage = b.create_dir(receipt, b"stage", 0, 0, 0o755).unwrap();
+    let b_stage_file = b.create_file(b_stage.ino, b"file", 0, 0, 0o644).unwrap();
+    stage_graph(&b, b_stage_file.ino, 93_001);
+    let b_restored = b
+        .restore_retained_entry(
+            receipt,
+            loser_parent.ino,
+            b"loser",
+            b"stage",
+            &retained_test_source_fences(&b, receipt),
+        )
+        .unwrap();
+    let b_restore_epoch = b_restored.upload_epochs[&file.ino];
+    let later_object = 94_001;
+    let b_attr = b.get_attr(file.ino).unwrap();
+    assert_eq!(b_attr.content_epoch, b_restore_epoch);
+    let b_patch = crate::schema::SliceRecord::new(
+        crate::schema::SliceId(0),
+        crate::schema::SliceOrder(0),
+        crate::schema::SliceRange::new(24, 40).unwrap(),
+        PayloadRef::new_partial(later_object, 16),
+    );
+    b.flush_regular_file_overlay_slices_with_attr(
+        file.ino,
+        &[(crate::schema::ChunkId(0), vec![b_patch])],
+        Some(&b_attr),
+    )
+    .unwrap();
+    mark_overlay_objects_uploaded(
+        &b,
+        file.ino,
+        b_restore_epoch,
+        &[93_001, 93_002, later_object],
+    );
+    assert!(
+        b.publish_regular_file_overlay_to_base_if_matches(file.ino, b_restore_epoch)
+            .unwrap()
+    );
+
+    // Flush through the real path where replay_before_publish replays A before B's publish fails.
+    b.request_eager_flush();
+    let err = b
+        .flush_metadata()
+        .expect_err("B's distinct restore must lose shared publication");
+    assert!(err.to_string().contains("retained"), "{err}");
+
+    let expected_objects = vec![93_001, later_object, 93_001, 93_002];
+    assert_eq!(
+        lookup_object_ids(&b, file.ino, graph_size).unwrap(),
+        expected_objects,
+        "B must retain its accepted post-restore slices rather than A's base slices"
+    );
+    let pending = b.get_attr(file.ino).unwrap();
+    assert!(
+        pending.content_epoch > a.get_attr(file.ino).unwrap().content_epoch,
+        "accepted B content must rebase above winner epoch"
+    );
+    assert_ne!(pending.upload_state, UploadState::Ready);
+    assert_eq!(pending.committed_content_epoch, 0);
+
+    assert!(
+        b.publish_regular_file_overlay_to_base_if_matches(file.ino, pending.content_epoch)
+            .unwrap()
+    );
+    publish_and_pull(&b);
+    sync_all_pages(&a);
+
+    drop(a);
+    drop(b);
+    let a = retained_test_engine(&a_path);
+    let b = retained_test_engine(&b_path);
+    for (name, engine) in [("a", &a), ("b", &b)] {
+        assert_eq!(
+            engine.lookup(winner_parent.ino, b"winner").unwrap().ino,
+            source.ino,
+            "{name} winner"
+        );
+        assert!(
+            engine.lookup(loser_parent.ino, b"loser").is_err(),
+            "{name} loser"
+        );
+        assert_eq!(
+            lookup_object_ids(engine, file.ino, graph_size).unwrap(),
+            expected_objects,
+            "{name} converged bytes"
+        );
+        assert_eq!(engine.replication_backlog().pending_ops, 0, "{name}");
+    }
+}
+
+#[test]
+#[ignore = "requires PostgreSQL; a later-generation write after a locally published losing restore must survive replay before flush"]
+fn retained_losing_restore_later_generation_write_survives_replay_before_flush() {
+    use crate::engine::MetaEngine;
+    use crate::trash::{MetaRetainedStore, MetaVolumeSettings};
+
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    for (promote_later_write, sparse_restore) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let label = format!("promote={promote_later_write} sparse={sparse_restore}");
+        let volume = PgTestVolume::new(
+            &dsn,
+            &format!(
+                "retained-later-gen-{}-{}",
+                if promote_later_write {
+                    "promoted"
+                } else {
+                    "overlay"
+                },
+                if sparse_restore { "sparse" } else { "dense" },
+            ),
+        );
+        let dir = studiofs_test_support::workspace_target_tempdir("retained-later-gen-write-");
+        let a_path = dir.path().join("a");
+        let b_path = dir.path().join("b");
+        seed_local(&a_path, &volume.format_info());
+        seed_local(&b_path, &volume.format_info());
+
+        let a = retained_test_engine(&a_path);
+        a.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+        let winner_parent = a
+            .create_dir(ROOT_INO, b"winner-parent", 0, 0, 0o755)
+            .unwrap();
+        let loser_parent = a
+            .create_dir(ROOT_INO, b"loser-parent", 0, 0, 0o755)
+            .unwrap();
+        let source = a.create_dir(ROOT_INO, b"source", 0, 0, 0o755).unwrap();
+        let graph_size = u64::from(crate::schema::DEFAULT_CHUNK_SIZE) + 64;
+        let stage_graph = |engine: &PgMetaEngine, ino, object| {
+            set_file_state(engine, ino, graph_size, 1);
+            let chunks = [(0, crate::schema::DEFAULT_CHUNK_SIZE), (1, 64)].map(|(chunk, size)| {
+                (
+                    crate::schema::ChunkId(chunk),
+                    vec![crate::schema::SliceRecord::new(
+                        crate::schema::SliceId(0),
+                        crate::schema::SliceOrder(0),
+                        crate::schema::SliceRange::new(0, size).unwrap(),
+                        PayloadRef::new_partial(object + chunk, size),
+                    )],
+                )
+            });
+            engine
+                .flush_regular_file_overlay_slices(ino, &chunks)
+                .unwrap();
+        };
+        let file = a.create_file(source.ino, b"file", 0, 0, 0o644).unwrap();
+        stage_graph(&a, file.ino, 91_001);
+        mark_overlay_objects_uploaded(&a, file.ino, 1, &[91_001, 91_002]);
+        assert!(
+            a.publish_regular_file_overlay_to_base_if_matches(file.ino, 1)
+                .unwrap()
+        );
+        a.link(file.ino, ROOT_INO, b"outside").unwrap();
+        let store = a.create_dir(ROOT_INO, b"private", 0, 0, 0o700).unwrap();
+        let receipt = a.next_inode().unwrap();
+        a.retain_namespace_entry(ROOT_INO, b"source", store.ino, receipt)
+            .unwrap();
+        publish_and_pull(&a);
+
+        let b = retained_test_engine(&b_path);
+        sync_all_pages(&b);
+
+        // A wins the receipt and writes object 95_001 at epoch 3.
+        let a_stage = a.create_dir(receipt, b"stage", 0, 0, 0o755).unwrap();
+        let a_stage_file = a.create_file(a_stage.ino, b"file", 0, 0, 0o644).unwrap();
+        stage_graph(&a, a_stage_file.ino, 92_001);
+        let a_restored = a
+            .restore_retained_entry(
+                receipt,
+                winner_parent.ino,
+                b"winner",
+                b"stage",
+                &retained_test_source_fences(&a, receipt),
+            )
+            .unwrap();
+        let a_restore_epoch = a_restored.upload_epochs[&file.ino];
+        mark_overlay_objects_uploaded(&a, file.ino, a_restore_epoch, &[92_001, 92_002]);
+        assert!(
+            a.publish_regular_file_overlay_to_base_if_matches(file.ino, a_restore_epoch)
+                .unwrap()
+        );
+        let mut a_attr = a.get_attr(file.ino).unwrap();
+        a_attr.content_epoch += 1;
+        a_attr.upload_state = UploadState::Updating;
+        // In the sparse case A extends chunk 1 with data at 64..128, which B's file
+        // later leaves as a hole.
+        let (a_chunk, a_range) = if sparse_restore {
+            a_attr.size = graph_size + 64;
+            (1, (64, 128))
+        } else {
+            (0, (24, 40))
+        };
+        let a_patch = crate::schema::SliceRecord::new(
+            crate::schema::SliceId(0),
+            crate::schema::SliceOrder(0),
+            crate::schema::SliceRange::new(a_range.0, a_range.1).unwrap(),
+            PayloadRef::new_partial(95_001, a_range.1 - a_range.0),
+        );
+        a.flush_regular_file_overlay_slices_with_attr(
+            file.ino,
+            &[(crate::schema::ChunkId(a_chunk), vec![a_patch])],
+            Some(&a_attr),
+        )
+        .unwrap();
+        mark_overlay_objects_uploaded(&a, file.ino, a_attr.content_epoch, &[95_001]);
+        assert!(
+            a.publish_regular_file_overlay_to_base_if_matches(file.ino, a_attr.content_epoch)
+                .unwrap()
+        );
+        publish_and_pull(&a);
+
+        // B restores offline and publishes the restored generation locally; only then does a
+        // normal write start a newer pending generation above the restore epoch.
+        let b_stage = b.create_dir(receipt, b"stage", 0, 0, 0o755).unwrap();
+        let b_stage_file = b.create_file(b_stage.ino, b"file", 0, 0, 0o644).unwrap();
+        stage_graph(&b, b_stage_file.ino, 93_001);
+        let b_restored = b
+            .restore_retained_entry(
+                receipt,
+                loser_parent.ino,
+                b"loser",
+                b"stage",
+                &retained_test_source_fences(&b, receipt),
+            )
+            .unwrap();
+        let b_restore_epoch = b_restored.upload_epochs[&file.ino];
+        mark_overlay_objects_uploaded(&b, file.ino, b_restore_epoch, &[93_001, 93_002]);
+        assert!(
+            b.publish_regular_file_overlay_to_base_if_matches(file.ino, b_restore_epoch)
+                .unwrap()
+        );
+        let later_object = 94_001;
+        let mut b_attr = b.get_attr(file.ino).unwrap();
+        b_attr.content_epoch += 1;
+        b_attr.upload_state = UploadState::Updating;
+        let b_later_epoch = b_attr.content_epoch;
+        // In the sparse case B writes past its EOF, leaving 64..128 of chunk 1 as a hole.
+        let (b_chunk, b_range) = if sparse_restore {
+            b_attr.size = graph_size + 80;
+            (1, (128, 144))
+        } else {
+            (0, (24, 40))
+        };
+        let b_patch = crate::schema::SliceRecord::new(
+            crate::schema::SliceId(0),
+            crate::schema::SliceOrder(0),
+            crate::schema::SliceRange::new(b_range.0, b_range.1).unwrap(),
+            PayloadRef::new_partial(later_object, b_range.1 - b_range.0),
+        );
+        b.flush_regular_file_overlay_slices_with_attr(
+            file.ino,
+            &[(crate::schema::ChunkId(b_chunk), vec![b_patch])],
+            Some(&b_attr),
+        )
+        .unwrap();
+        let b_len = b_attr.size;
+        assert!(b.get_attr(file.ino).unwrap().content_epoch > b_restore_epoch);
+        if promote_later_write {
+            mark_overlay_objects_uploaded(&b, file.ino, b_later_epoch, &[later_object]);
+            assert!(
+                b.publish_regular_file_overlay_to_base_if_matches(file.ino, b_later_epoch)
+                    .unwrap()
+            );
+        }
+
+        // Flush through the real path where replay_before_publish replays A before B's publish fails.
+        // Rebase only moves references to bytes B already accepted.
+        let used_space_before = b
+            .local
+            .get_counter(crate::schema::counters::USED_SPACE)
+            .unwrap();
+        b.request_eager_flush();
+        let err = b
+            .flush_metadata()
+            .expect_err("B's distinct restore must lose shared publication");
+        assert!(err.to_string().contains("retained"), "{err}");
+
+        assert_eq!(
+            b.local
+                .get_counter(crate::schema::counters::USED_SPACE)
+                .unwrap(),
+            used_space_before,
+            "{label}: rebasing accepted content must not charge its bytes again"
+        );
+        let expected_objects = if sparse_restore {
+            vec![93_001, 93_002, later_object]
+        } else {
+            vec![93_001, later_object, 93_001, 93_002]
+        };
+        assert_eq!(
+            lookup_object_ids(&b, file.ino, b_len).unwrap(),
+            expected_objects,
+            "{label}: B must retain its later-generation write over its restored graph, with holes read as holes"
+        );
+        let pending = b.get_attr(file.ino).unwrap();
+        assert!(
+            pending.content_epoch > a.get_attr(file.ino).unwrap().content_epoch,
+            "accepted B content must rebase above winner epoch"
+        );
+        assert_ne!(pending.upload_state, UploadState::Ready);
+        assert_eq!(pending.committed_content_epoch, 0);
+
+        // The rebased generation uploads its accepted objects like any pending write.
+        mark_overlay_objects_uploaded(
+            &b,
+            file.ino,
+            pending.content_epoch,
+            &[93_001, 93_002, later_object],
+        );
+        assert!(
+            b.publish_regular_file_overlay_to_base_if_matches(file.ino, pending.content_epoch)
+                .unwrap()
+        );
+        publish_and_pull(&b);
+        sync_all_pages(&a);
+
+        drop(a);
+        drop(b);
+        let a = retained_test_engine(&a_path);
+        let b = retained_test_engine(&b_path);
+        for (name, engine) in [("a", &a), ("b", &b)] {
+            assert_eq!(
+                engine.lookup(winner_parent.ino, b"winner").unwrap().ino,
+                source.ino,
+                "{name} winner"
+            );
+            assert!(
+                engine.lookup(loser_parent.ino, b"loser").is_err(),
+                "{name} loser"
+            );
+            // A peer merges a publication whose payload leaves a hole inside the
+            // committed extent as a partial update (tombstones do not count as
+            // coverage), so cross-peer bytes are compared only for dense files.
+            if !sparse_restore || name == "b" {
+                assert_eq!(
+                    lookup_object_ids(engine, file.ino, b_len).unwrap(),
+                    expected_objects,
+                    "{label}: {name} converged bytes"
+                );
+            }
+            assert_eq!(engine.replication_backlog().pending_ops, 0, "{name}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires PostgreSQL; durable child purge versus peer restore in both orders"]
 fn test_pg_retained_child_purge_versus_peer_restore_never_deletes_live_child() {

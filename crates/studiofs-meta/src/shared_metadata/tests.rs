@@ -2552,6 +2552,7 @@ fn classify_losing_retained_terminal_records_via_in_memory_ports() {
         .block_on(classify_losing_retained_terminal_records_via_ports(
             &local,
             0,
+            0,
             adapter.volume_id,
             &events,
             &ranges,
@@ -2567,6 +2568,142 @@ fn classify_losing_retained_terminal_records_via_in_memory_ports() {
 
     assert_eq!(losing_indices, vec![0, 1]);
     assert_eq!(stale_expiries, vec![(101, 2)]);
+}
+
+#[test]
+fn shared_retained_base_graph_merges_a_partial_winner_publish_like_replay() {
+    use crate::engine::MetaPayloadObjects;
+    use crate::redb_engine::RedbMetaEngine;
+    use crate::schema::{
+        ChunkId, DEFAULT_BLOCK_SIZE, InodeAttr, PayloadRef, RegularFileChunkState, SliceId,
+        SliceOrder, SliceRange, SliceRecord, UploadState, resolve_chunk_slice_spans,
+    };
+    use crate::shared_metadata::replication::remote_apply::{
+        OverlayConflictSets, RemoteApplyCoordinator,
+    };
+    use crate::shared_metadata::replication::retained::SharedRetainedStateFold;
+    use std::collections::HashSet;
+
+    const INO: Ino = 500;
+    let block = DEFAULT_BLOCK_SIZE;
+    let file_size = 3 * u64::from(block);
+    let slice = |id: u64, order: u64, start: u32, object_id: u64| {
+        SliceRecord::new(
+            SliceId(id),
+            SliceOrder(order),
+            SliceRange::new(start, start + block).expect("slice range"),
+            PayloadRef::new_full(object_id, block),
+        )
+    };
+    let ready_attr = |epoch: u64| {
+        let mut attr = InodeAttr::new_file(INO, crate::types::ROOT_INO, 0, 0, 0o644);
+        attr.size = file_size;
+        attr.committed_size = file_size;
+        attr.content_epoch = epoch;
+        attr.committed_content_epoch = epoch;
+        attr.upload_state = UploadState::Ready;
+        attr
+    };
+    // Batch 1 publishes blocks 0 and 2; batch 2 is the winner's partial write:
+    // it publishes only block 1 and does not cover the committed extent.
+    let batches = vec![
+        vec![
+            MetaEvent::PublishRegularFileBaseSlices {
+                ino: INO,
+                chunk_slices: vec![(
+                    ChunkId(0),
+                    vec![slice(0, 0, 0, 81_001), slice(1, 1, 2 * block, 81_003)],
+                )],
+            },
+            MetaEvent::SetAttr {
+                attr: ready_attr(1),
+            },
+        ],
+        vec![
+            MetaEvent::PublishRegularFileBaseSlices {
+                ino: INO,
+                chunk_slices: vec![(ChunkId(0), vec![slice(0, 0, block, 82_002)])],
+            },
+            MetaEvent::SetAttr {
+                attr: ready_attr(2),
+            },
+        ],
+    ];
+    assert!(
+        RemoteApplyCoordinator::partial_regular_file_publish_inodes(&batches[1]).contains(&INO),
+        "the winner's second publish must be a partial publication"
+    );
+
+    // Reference: what replay leaves in REGULAR_FILE_BASE_TABLE on a fresh peer.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let reference = RedbMetaEngine::open(dir.path().join("reference.redb")).expect("open redb");
+    for batch in &batches {
+        RemoteApplyCoordinator::new(&reference)
+            .apply_foreign_batch(batch, &OverlayConflictSets::default(), &HashSet::new())
+            .expect("replay batch");
+    }
+    let objects = |spans: Vec<crate::schema::ResolvedSliceSpan>| {
+        spans
+            .into_iter()
+            .map(|span| {
+                (
+                    span.range.start,
+                    span.range.end,
+                    span.payload
+                        .map(|payload| (payload.object_id, payload.offset)),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let replayed = objects(
+        reference
+            .lookup_regular_file_slices(INO, 0, file_size)
+            .expect("lookup replayed base"),
+    );
+    assert_eq!(
+        replayed
+            .iter()
+            .map(|(_, _, payload)| payload.map(|(object_id, _)| object_id))
+            .collect::<Vec<_>>(),
+        vec![Some(81_001), Some(82_002), Some(81_003)],
+        "replay keeps the ranges a partial publication does not cover"
+    );
+
+    // The shared reconstruction folds the same batches as a peer replays them.
+    let mut fold = SharedRetainedStateFold::for_local_events(&[MetaEvent::SetAttr {
+        attr: ready_attr(7),
+    }]);
+    for batch in &batches {
+        fold.apply_batch(batch.clone(), true)
+            .expect("fold shared batch");
+    }
+    let states = fold.finish();
+    let graph = states
+        .get(&INO)
+        .and_then(|state| state.base_graph.as_ref())
+        .expect("reconstructed base graph");
+    let reconstructed = objects(
+        graph
+            .chunks
+            .iter()
+            .flat_map(|(chunk_id, slices)| {
+                let mut state = RegularFileChunkState::default();
+                for slice in slices {
+                    state.slices.insert(slice.slice_id, slice.clone());
+                }
+                resolve_chunk_slice_spans(
+                    *chunk_id,
+                    SliceRange::new(0, 3 * block).expect("query range"),
+                    None,
+                    Some(&state),
+                )
+            })
+            .collect(),
+    );
+    assert_eq!(
+        reconstructed, replayed,
+        "the reconstructed shared base must match replay over the whole file"
+    );
 }
 
 #[test]

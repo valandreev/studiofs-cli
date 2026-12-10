@@ -13089,3 +13089,150 @@ fn rename_ordered_after_foreign_unlink_does_not_resurrect_bodyless_inode() {
         );
     }
 }
+
+#[test]
+fn foreign_unrelated_remove_attr_does_not_grandfather_live_pending_restored_file() {
+    use crate::schema::{ChunkId, PayloadRefState, SliceId, SliceOrder, SliceRange, SliceRecord};
+    use crate::trash::{MetaVolumeSettings, RetainedSourceFence};
+
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    pg.local.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+    let stage_exact_small = |ino: Ino, object_id: u64| {
+        set_file_state(&pg, ino, 64, 1);
+        let mut slice = SliceRecord::new(
+            SliceId(0),
+            SliceOrder(0),
+            SliceRange::new(0, 64).unwrap(),
+            PayloadRef::new_partial(object_id, 64),
+        );
+        slice.payload_state = PayloadRefState::LocalOnly;
+        pg.flush_regular_file_overlay_slices(ino, &[(ChunkId(0), vec![slice])])
+            .unwrap();
+    };
+    let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("start");
+    let unrelated = pg.create_file(ROOT_INO, b"unrelated", 0, 0, 0o644).unwrap();
+    let dest = pg.create_dir(ROOT_INO, b"dest", 0, 0, 0o755).unwrap();
+    let store = pg.create_dir(ROOT_INO, b"private", 0, 0, 0o700).unwrap();
+
+    let source1 = pg.create_dir(ROOT_INO, b"source1", 0, 0, 0o755).unwrap();
+    let file1 = create_published_small_file(&pg, source1.ino, b"file1", 91_001);
+    let receipt1 = pg.next_inode().unwrap();
+    pg.local
+        .retain_namespace_entry(ROOT_INO, b"source1", store.ino, receipt1)
+        .unwrap();
+
+    let source2 = pg.create_dir(ROOT_INO, b"source2", 0, 0, 0o755).unwrap();
+    let file2 = create_published_small_file(&pg, source2.ino, b"file2", 91_002);
+    let receipt2 = pg.next_inode().unwrap();
+    pg.local
+        .retain_namespace_entry(ROOT_INO, b"source2", store.ino, receipt2)
+        .unwrap();
+
+    let ack_end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let setup_events = pg.local.read_events_range(start, ack_end).unwrap();
+    pg.local
+        .apply_replica_events_to_base(&RemoteApplyCoordinator::project_remote_events(
+            &setup_events,
+        ))
+        .unwrap();
+    pg.local_journal()
+        .persist_flushed_event_seq(ack_end)
+        .unwrap();
+
+    // Restore source1 and locally promote file1 to Ready at restore_epoch1.
+    let stage1 = pg.create_dir(receipt1, b"stage1", 0, 0, 0o755).unwrap();
+    let stage1_file = pg.create_file(stage1.ino, b"file1", 0, 0, 0o644).unwrap();
+    stage_exact_small(stage1_file.ino, 93_001);
+    let fences1: Vec<_> = [source1.ino, file1.ino]
+        .into_iter()
+        .map(|ino| {
+            let attr = pg.get_attr(ino).unwrap();
+            RetainedSourceFence {
+                ino,
+                ctime: attr.ctime,
+                size: attr.size,
+                content_epoch: attr.content_epoch,
+            }
+        })
+        .collect();
+    let restored1 = pg
+        .local
+        .restore_retained_entry(receipt1, dest.ino, b"restored1", b"stage1", &fences1)
+        .unwrap();
+    let restore_epoch1 = restored1.upload_epochs[&file1.ino];
+    mark_overlay_objects_uploaded(&pg, file1.ino, restore_epoch1, &[93_001]);
+    assert!(
+        pg.publish_regular_file_overlay_to_base_if_matches(file1.ino, restore_epoch1)
+            .unwrap()
+    );
+
+    // Restore source2 and keep file2 unpromoted in overlay at restore_epoch2.
+    let stage2 = pg.create_dir(receipt2, b"stage2", 0, 0, 0o755).unwrap();
+    let stage2_file = pg.create_file(stage2.ino, b"file2", 0, 0, 0o644).unwrap();
+    stage_exact_small(stage2_file.ino, 93_002);
+    let fences2: Vec<_> = [source2.ino, file2.ino]
+        .into_iter()
+        .map(|ino| {
+            let attr = pg.get_attr(ino).unwrap();
+            RetainedSourceFence {
+                ino,
+                ctime: attr.ctime,
+                size: attr.size,
+                content_epoch: attr.content_epoch,
+            }
+        })
+        .collect();
+    let restored2 = pg
+        .local
+        .restore_retained_entry(receipt2, dest.ino, b"restored2", b"stage2", &fences2)
+        .unwrap();
+    let restore_epoch2 = restored2.upload_epochs[&file2.ino];
+
+    let overlay = pg.local_journal().local_overlay_conflicts().unwrap();
+    let mut foreign_attr1 = pg.get_attr(file1.ino).unwrap();
+    foreign_attr1.content_epoch = restore_epoch1 + 2;
+    foreign_attr1.committed_content_epoch = foreign_attr1.content_epoch;
+    foreign_attr1.size = 31;
+    foreign_attr1.committed_size = 31;
+    foreign_attr1.upload_state = UploadState::Ready;
+
+    // An unrelated RemoveAttr must not grandfather live pending-restored file1 into
+    // overwriting its INODES_TABLE attr from BASE_INODES_TABLE, while a foreign RemoveAttr
+    // actually targeting pending-restored file2 still preserves file2 without forcing Ready.
+    let foreign_batch = vec![
+        MetaEvent::RemoveEntry {
+            parent: ROOT_INO,
+            name: b"unrelated".to_vec(),
+        },
+        MetaEvent::RemoveAttr { ino: unrelated.ino },
+        MetaEvent::SetAttr {
+            attr: foreign_attr1.clone(),
+        },
+        MetaEvent::RemoveAttr { ino: file2.ino },
+        MetaEvent::RemoveRegularFileGraph { ino: file2.ino },
+    ];
+    apply_foreign_batch(&pg, &foreign_batch, &overlay, &HashSet::new()).unwrap();
+
+    assert_eq!(
+        pg.get_attr(file1.ino).unwrap().content_epoch,
+        restore_epoch1,
+        "unrelated RemoveAttr must not overwrite live pending-restored file1 before reconciliation"
+    );
+    assert_eq!(
+        pg.local
+            .get_base_attr(file1.ino)
+            .unwrap()
+            .unwrap()
+            .content_epoch,
+        foreign_attr1.content_epoch,
+        "foreign base table still advances for file1"
+    );
+    let kept2 = pg.get_attr(file2.ino).unwrap();
+    assert_eq!(kept2.content_epoch, restore_epoch2);
+    assert_ne!(
+        kept2.upload_state,
+        UploadState::Ready,
+        "foreign RemoveAttr targeting pending-restored file2 must keep its fresh unpromoted upload state"
+    );
+    assert_eq!(lookup_object_ids(&pg, file2.ino, 64).unwrap(), vec![93_002]);
+}

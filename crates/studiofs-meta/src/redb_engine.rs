@@ -32,7 +32,10 @@ use self::layout::*;
 mod fs_ops;
 mod logical_usage;
 mod retained;
-pub(crate) use retained::{RetainedSettlement, UnackedChildPurges};
+pub(crate) use retained::{
+    RetainedSettlement, SharedRetainedBaseGraph, SharedRetainedBaseIdentity,
+    SharedRetainedFileState, UnackedChildPurges,
+};
 
 impl From<redb::StorageError> for MetaError {
     fn from(error: redb::StorageError) -> Self {

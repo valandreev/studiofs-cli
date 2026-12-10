@@ -615,7 +615,7 @@ impl RedbMetaEngine {
         Ok(())
     }
 
-    fn invalidate_replica_inode(
+    pub(super) fn invalidate_replica_inode(
         txn: &RedbWriteTransaction<'_>,
         ino: Ino,
         content: bool,

@@ -548,81 +548,12 @@ impl RedbMetaEngine {
             } else {
                 RegularFileChunkState::default()
             };
-
-            for incoming in incoming_slices {
-                if incoming.payload.is_none() && preserve_current_tombstoned_ranges {
-                    continue;
-                }
-                if preserve_current_tombstoned_ranges {
-                    let Some(payload) = incoming.payload.as_ref() else {
-                        continue;
-                    };
-                    let uncovered_ranges =
-                        resolve_chunk_slice_spans(*chunk_id, incoming.range, Some(&state), None)
-                            .into_iter()
-                            // This client's publish can replay after its own later truncate,
-                            // so an own publish fills only true holes, never a tombstone.
-                            .filter(|span| {
-                                span.source == ResolvedSliceSource::Hole
-                                    || (!own_publish && span.payload.is_none())
-                            })
-                            .map(|span| span.range)
-                            .collect::<Vec<_>>();
-                    for uncovered in uncovered_ranges {
-                        let offset_delta = uncovered
-                            .start
-                            .checked_sub(incoming.range.start)
-                            .ok_or_else(|| {
-                                MetaError::Storage(
-                                    "protected base merge produced an invalid range".to_string(),
-                                )
-                            })?;
-                        let mut clipped_payload = *payload;
-                        clipped_payload.offset = clipped_payload
-                            .offset
-                            .checked_add(offset_delta)
-                            .ok_or_else(|| {
-                            MetaError::Storage("payload offset overflow".to_string())
-                        })?;
-                        clipped_payload.length = uncovered.len();
-                        let slice_id = state
-                            .try_alloc_slice_id()
-                            .ok_or_else(|| MetaError::Storage("slice id overflow".to_string()))?;
-                        let slice_order = state.try_alloc_slice_order().ok_or_else(|| {
-                            MetaError::Storage("slice order overflow".to_string())
-                        })?;
-                        state.slices.insert(
-                            slice_id,
-                            SliceRecord {
-                                slice_id,
-                                order: slice_order,
-                                range: uncovered,
-                                payload: Some(clipped_payload),
-                                payload_state: PayloadRefState::Published,
-                            },
-                        );
-                    }
-                } else {
-                    let slice_id = state
-                        .try_alloc_slice_id()
-                        .ok_or_else(|| MetaError::Storage("slice id overflow".to_string()))?;
-                    let slice_order = state
-                        .try_alloc_slice_order()
-                        .ok_or_else(|| MetaError::Storage("slice order overflow".to_string()))?;
-                    state.slices.insert(
-                        slice_id,
-                        SliceRecord {
-                            slice_id,
-                            order: slice_order,
-                            range: incoming.range,
-                            payload: incoming.payload,
-                            payload_state: PayloadRefState::Published,
-                        },
-                    );
-                }
-            }
-
-            state.refresh_fragmentation_metrics();
+            Self::merge_protected_base_publish_chunk(
+                &mut state,
+                *chunk_id,
+                incoming_slices,
+                own_publish,
+            )?;
             if state.is_empty() {
                 let _ = table
                     .remove(key.as_slice())
@@ -633,6 +564,121 @@ impl RedbMetaEngine {
                     .insert(key.as_slice(), encoded.as_slice())
                     .map_err(|e| MetaError::Storage(e.to_string()))?;
             }
+        }
+        Ok(())
+    }
+
+    /// Merges one chunk of a published base event into a protected base chunk:
+    /// incoming payload fills only uncovered spans, so ranges outside a partial
+    /// publication keep their current slices. A foreign publish also replaces
+    /// tombstoned spans; this client's own publish fills only true holes.
+    fn merge_protected_base_publish_chunk(
+        state: &mut RegularFileChunkState,
+        chunk_id: ChunkId,
+        incoming_slices: &[SliceRecord],
+        own_publish: bool,
+    ) -> MetaResult<()> {
+        for incoming in incoming_slices {
+            let Some(payload) = incoming.payload.as_ref() else {
+                continue;
+            };
+            let uncovered_ranges =
+                resolve_chunk_slice_spans(chunk_id, incoming.range, Some(state), None)
+                    .into_iter()
+                    // This client's publish can replay after its own later truncate,
+                    // so an own publish fills only true holes, never a tombstone.
+                    .filter(|span| {
+                        span.source == ResolvedSliceSource::Hole
+                            || (!own_publish && span.payload.is_none())
+                    })
+                    .map(|span| span.range)
+                    .collect::<Vec<_>>();
+            for uncovered in uncovered_ranges {
+                let offset_delta = uncovered
+                    .start
+                    .checked_sub(incoming.range.start)
+                    .ok_or_else(|| {
+                        MetaError::Storage(
+                            "protected base merge produced an invalid range".to_string(),
+                        )
+                    })?;
+                let mut clipped_payload = *payload;
+                clipped_payload.offset = clipped_payload
+                    .offset
+                    .checked_add(offset_delta)
+                    .ok_or_else(|| MetaError::Storage("payload offset overflow".to_string()))?;
+                clipped_payload.length = uncovered.len();
+                let slice_id = state
+                    .try_alloc_slice_id()
+                    .ok_or_else(|| MetaError::Storage("slice id overflow".to_string()))?;
+                let slice_order = state
+                    .try_alloc_slice_order()
+                    .ok_or_else(|| MetaError::Storage("slice order overflow".to_string()))?;
+                state.slices.insert(
+                    slice_id,
+                    SliceRecord {
+                        slice_id,
+                        order: slice_order,
+                        range: uncovered,
+                        payload: Some(clipped_payload),
+                        payload_state: PayloadRefState::Published,
+                    },
+                );
+            }
+        }
+        state.refresh_fragmentation_metrics();
+        Ok(())
+    }
+
+    /// Applies a `PublishRegularFileBaseSlices` event to an in-memory base graph
+    /// with the same rules as [`Self::merge_regular_file_base_publish_in_txn`]:
+    /// a complete publication replaces the graph, while a protected (partial)
+    /// one merges per chunk and keeps ranges it does not cover.
+    pub(crate) fn apply_base_publish_to_graph(
+        graph: &mut BTreeMap<ChunkId, RegularFileChunkState>,
+        chunk_slices: &[(ChunkId, Vec<SliceRecord>)],
+        preserve_current_tombstoned_ranges: bool,
+        own_publish: bool,
+    ) -> MetaResult<()> {
+        if !preserve_current_tombstoned_ranges || chunk_slices.is_empty() {
+            graph.clear();
+            if preserve_current_tombstoned_ranges {
+                return Ok(());
+            }
+            for (chunk_id, incoming_slices) in chunk_slices {
+                Self::set_base_chunk_in_graph(graph, *chunk_id, incoming_slices)?;
+            }
+            return Ok(());
+        }
+        for (chunk_id, incoming_slices) in chunk_slices {
+            let state = graph.entry(*chunk_id).or_default();
+            Self::merge_protected_base_publish_chunk(
+                state,
+                *chunk_id,
+                incoming_slices,
+                own_publish,
+            )?;
+            if state.is_empty() {
+                graph.remove(chunk_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces one chunk of an in-memory base graph the way
+    /// [`Self::set_regular_file_chunk_state_in_txn`] replaces a base row.
+    pub(crate) fn set_base_chunk_in_graph(
+        graph: &mut BTreeMap<ChunkId, RegularFileChunkState>,
+        chunk_id: ChunkId,
+        slices: &[SliceRecord],
+    ) -> MetaResult<()> {
+        if slices.is_empty() {
+            graph.remove(&chunk_id);
+        } else {
+            graph.insert(
+                chunk_id,
+                Self::regular_file_chunk_state_from_slices(slices)?,
+            );
         }
         Ok(())
     }

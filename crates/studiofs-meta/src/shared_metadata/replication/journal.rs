@@ -312,6 +312,10 @@ impl<'a> LocalJournal<'a> {
         trim_local_event_ranges_before(&mut local_only_completed, next);
         progress.completed = completed_ranges;
         progress.local_only_completed = local_only_completed;
+        drop(progress);
+        // Journal rewrites in place change event boundaries without advancing NEXT_EVENT_SEQ.
+        *self.lock_pending_visible_window() = None;
+        *self.lock_pending_hidden_window() = None;
         Ok(())
     }
 
