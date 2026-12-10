@@ -172,7 +172,8 @@ def ensure_published_binary(repo: Path, tag: str, explicit: str | None, skip: bo
     work_dir = repo / "target" / "sfs-1002-published" / tag
     work_dir.mkdir(parents=True, exist_ok=True)
     archive = work_dir / name
-    if not archive.is_file():
+    # A cached archive can be partial: gh writes the destination in place.
+    if not archive.is_file() or sha256_file(archive) != expected:
         download_release_asset(repo, tag, name, work_dir)
     actual = sha256_file(archive)
     if actual != expected:

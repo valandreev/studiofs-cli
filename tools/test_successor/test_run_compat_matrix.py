@@ -58,6 +58,45 @@ class DownloadRetryTests(unittest.TestCase):
         self.assertEqual(run.call_count, len(rcm.DOWNLOAD_RETRY_DELAYS_SECONDS) + 1)
 
 
+class CachedArchiveTests(unittest.TestCase):
+    def test_redownloads_partial_cached_archive_and_reverifies(self) -> None:
+        exe = rcm.studiofs_exe_name()
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as zf:
+            zf.writestr(f"pkg/{exe}", b"published")
+        good = buffer.getvalue()
+        asset = ("a.zip", hashlib.sha256(good).hexdigest())
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            work_dir = repo / "target" / "sfs-1002-published" / "v9"
+            work_dir.mkdir(parents=True)
+            (work_dir / "a.zip").write_bytes(good[:10])  # left by an interrupted download
+
+            def download(_repo: Path, _tag: str, name: str, out: Path) -> None:
+                (out / name).write_bytes(good)
+
+            with mock.patch.dict(rcm.PUBLISHED_ASSETS, {("v9", *rcm.host_key()): asset}), mock.patch.object(
+                rcm, "download_release_asset", side_effect=download
+            ) as fetch:
+                cached = rcm.ensure_published_binary(repo, "v9", None, False)
+            fetch.assert_called_once()
+            self.assertEqual(cached.read_bytes(), b"published")
+
+    def test_still_rejects_mismatch_after_fresh_download(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+
+            def download(_repo: Path, _tag: str, name: str, out: Path) -> None:
+                (out / name).write_bytes(b"tampered")
+
+            with mock.patch.dict(rcm.PUBLISHED_ASSETS, {("v9", *rcm.host_key()): ("a.zip", "0" * 64)}), mock.patch.object(
+                rcm, "download_release_asset", side_effect=download
+            ) as fetch:
+                with self.assertRaises(ValueError):
+                    rcm.ensure_published_binary(repo, "v9", None, False)
+            fetch.assert_called_once()
+
+
 class ArchiveTests(unittest.TestCase):
     def test_reads_studiofs_from_zip_and_tar(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
