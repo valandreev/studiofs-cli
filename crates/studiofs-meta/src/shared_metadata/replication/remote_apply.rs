@@ -1072,36 +1072,49 @@ impl<'a> RemoteApplyCoordinator<'a> {
             .collect()
     }
 
-    pub(crate) fn partial_regular_file_publish_inodes(batch_events: &[MetaEvent]) -> HashSet<Ino> {
-        let mut ready_sizes = HashMap::new();
-        let mut publish_inodes = HashSet::new();
-        for event in batch_events {
-            match event {
-                MetaEvent::SetAttr { attr }
-                    if attr.kind == FileType::RegularFile
+    pub(crate) fn partial_regular_file_publish_indices(
+        batch_events: &[MetaEvent],
+    ) -> HashSet<usize> {
+        // Index only Publish events so apply callers can filter unrelated events safely.
+        let mut publish_index = 0;
+        batch_events
+            .iter()
+            .enumerate()
+            .filter_map(|(event_index, event)| {
+                let MetaEvent::PublishRegularFileBaseSlices { ino, .. } = event else {
+                    return None;
+                };
+                let index = publish_index;
+                publish_index += 1;
+                let ready_attr = batch_events[event_index + 1..]
+                    .iter()
+                    .take_while(|candidate| {
+                        !matches!(
+                            candidate,
+                            MetaEvent::PublishRegularFileBaseSlices { ino: next_ino, .. }
+                                | MetaEvent::ReplaceRegularFileBaseSlices { ino: next_ino, .. }
+                                if next_ino == ino
+                        )
+                    })
+                    .find_map(|candidate| match candidate {
+                        MetaEvent::SetAttr { attr } if attr.ino == *ino => Some(attr),
+                        _ => None,
+                    });
+                let partial = match ready_attr.filter(|attr| {
+                    attr.kind == FileType::RegularFile
                         && attr.upload_state == UploadState::Ready
                         && attr.content_epoch == attr.committed_content_epoch
-                        && attr.size == attr.committed_size =>
-                {
-                    ready_sizes.insert(attr.ino, attr.committed_size);
-                }
-                MetaEvent::PublishRegularFileBaseSlices { ino, .. } => {
-                    publish_inodes.insert(*ino);
-                }
-                _ => {}
-            }
-        }
-
-        publish_inodes
-            .into_iter()
-            .filter(|ino| match ready_sizes.get(ino) {
-                Some(0) => false,
-                Some(committed_size) => !Self::batch_publish_payload_covers_committed_extent(
-                    batch_events,
-                    *ino,
-                    *committed_size,
-                ),
-                None => true,
+                        && attr.size == attr.committed_size
+                }) {
+                    Some(attr) if attr.committed_size == 0 => false,
+                    Some(attr) => !Self::batch_publish_payload_covers_committed_extent(
+                        std::slice::from_ref(event),
+                        *ino,
+                        attr.committed_size,
+                    ),
+                    None => true,
+                };
+                partial.then_some(index)
             })
             .collect()
     }
@@ -1854,11 +1867,21 @@ impl<'a> RemoteApplyCoordinator<'a> {
         );
         // A publication carries the sender's whole graph, and own history replays onto a rebuilt
         // base in PostgreSQL order, so it replaces base instead of merging as a partial update.
-        let mut partial_publish_inodes = if replays_own_history {
+        let mut partial_publish_indices = if replays_own_history {
             HashSet::new()
         } else {
-            Self::partial_regular_file_publish_inodes(&batch_events)
+            Self::partial_regular_file_publish_indices(&batch_events)
         };
+        let mut partial_publish_inodes = HashSet::new();
+        let mut publish_index = 0;
+        for event in &batch_events {
+            if let MetaEvent::PublishRegularFileBaseSlices { ino, .. } = event {
+                if partial_publish_indices.contains(&publish_index) {
+                    partial_publish_inodes.insert(*ino);
+                }
+                publish_index += 1;
+            }
+        }
         let mut base_range_preserve_inodes = self.protected_base_range_preserve_inodes_in_txn(
             txn,
             &batch_events,
@@ -1866,6 +1889,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         )?;
         if replays_own_history {
             base_range_preserve_inodes.clear();
+            partial_publish_indices.clear();
             partial_publish_inodes.clear();
         }
         let mut stale_partial_ready_attr_inodes = HashSet::new();
@@ -1916,7 +1940,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 )
             }),
             &base_range_preserve_inodes,
-            &partial_publish_inodes,
+            &partial_publish_indices,
         )?;
         let serving_events = batch_events
             .iter()
@@ -2157,7 +2181,17 @@ impl<'a> RemoteApplyCoordinator<'a> {
         reconcile_inodes.retain(|ino| {
             !stale_self_publish_inodes.contains(ino) && !superseded_publish_inodes.contains(ino)
         });
-        let partial_publish_inodes = Self::partial_regular_file_publish_inodes(&batch_events);
+        let partial_publish_indices = Self::partial_regular_file_publish_indices(&batch_events);
+        let mut partial_publish_inodes = HashSet::new();
+        let mut publish_index = 0;
+        for event in &batch_events {
+            if let MetaEvent::PublishRegularFileBaseSlices { ino, .. } = event {
+                if partial_publish_indices.contains(&publish_index) {
+                    partial_publish_inodes.insert(*ino);
+                }
+                publish_index += 1;
+            }
+        }
         // These events already changed the local serving view and reached the
         // mounted kernel through this client's own callbacks. Mirroring them into
         // base tables must not re-announce them: the echo would purge unchanged OS
@@ -2169,7 +2203,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 txn,
                 &batch_events,
                 &empty_protected,
-                &partial_publish_inodes,
+                &partial_publish_indices,
             )
         })?;
         let mut local_removals = crate::redb_engine::ReplayLocalJournal::default();

@@ -4730,7 +4730,7 @@ fn journal_retained_child_purge(pg: &PgMetaEngine) -> (LocalEventRange, Vec<i64>
     let projected = RemoteApplyCoordinator::project_local_batch(&events).events;
     assert_eq!(projected, events, "fixture purge must project unchanged");
     let span_len =
-        crate::shared_metadata::replication::batching::projected_child_purge_group_len(&events, 0);
+        crate::shared_metadata::replication::batching::projected_event_group_len(&events, 0);
     assert!(span_len > 1, "fixture must journal one child-purge group");
     assert_eq!(
         span_len as u64,

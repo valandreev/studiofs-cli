@@ -273,12 +273,21 @@ impl SharedRetainedStateFold {
         let track_base_graph = track_base_graph && !self.inodes.is_empty();
         // Replay merges a publication that does not cover the committed extent
         // into the current base instead of replacing it; mirror that per batch.
-        let partial_publish_inodes = if track_base_graph {
-            RemoteApplyCoordinator::partial_regular_file_publish_inodes(&events)
+        let partial_publish_indices = if track_base_graph {
+            RemoteApplyCoordinator::partial_regular_file_publish_indices(&events)
         } else {
             HashSet::new()
         };
+        let mut publish_index = 0;
         for event in events {
+            let event_publish_index =
+                if matches!(event, MetaEvent::PublishRegularFileBaseSlices { .. }) {
+                    let index = publish_index;
+                    publish_index += 1;
+                    Some(index)
+                } else {
+                    None
+                };
             if let MetaEvent::SetAttr { ref attr } = event
                 && self.inodes.contains(&attr.ino)
             {
@@ -290,9 +299,8 @@ impl SharedRetainedStateFold {
             }
             if let Some((ino, chunk_slices)) = event.base_slices() {
                 if self.inodes.contains(&ino) {
-                    let is_partial =
-                        matches!(event, MetaEvent::PublishRegularFileBaseSlices { .. })
-                            && partial_publish_inodes.contains(&ino);
+                    let is_partial = event_publish_index
+                        .is_some_and(|index| partial_publish_indices.contains(&index));
                     // Every published batch is foreign to the shared base this
                     // reconstructs, as it is for a peer that replays it fresh.
                     RedbMetaEngine::apply_base_publish_to_graph(

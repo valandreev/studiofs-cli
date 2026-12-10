@@ -868,6 +868,7 @@ impl RedbMetaEngine {
                 .map_err(|e| MetaError::Storage(e.to_string()))?;
         }
         drop(pending_replace);
+        // The ready SetAttr immediately follows this publish, pairing each payload with its EOF.
         Self::append_event_in_txn(txn, &crate::events::MetaEvent::SetAttr { attr })?;
 
         Ok(true)
