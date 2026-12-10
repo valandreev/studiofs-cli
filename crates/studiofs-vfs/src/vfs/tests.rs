@@ -21946,6 +21946,27 @@ fn deferred_namespace_barrier_resumes_background_drain_after_its_cutoff() {
 }
 
 #[test]
+fn background_local_dirty_flush_leaves_deferred_creates_to_namespace_drain() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "deferred-create-not-local-dirty");
+    let _guard = rt.enter();
+    let attr = InodeAttr::new_file(9_000_055, ROOT_INO, 0, 0, 0o644);
+    enqueue_deferred_namespace_create(&vfs, &attr, b"queued.txt");
+
+    assert!(
+        vfs.state
+            .namespace
+            .dirty_attrs
+            .lock()
+            .contains_key(&attr.ino)
+    );
+    assert!(
+        !vfs.should_background_flush_pending_local_dirty_inode(attr.ino),
+        "a queued create's attr belongs to the deferred namespace drain"
+    );
+}
+
+#[test]
 fn shutdown_bounds_a_stalled_deferred_namespace_drain() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "shutdown-deferred-namespace-timeout");
