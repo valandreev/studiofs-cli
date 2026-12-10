@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
+use std::sync::Once;
 
 use studiofs_meta::MetaError;
 use studiofs_meta::compat::ClientCapabilities;
@@ -48,6 +49,41 @@ use studiofs_meta::{
 use uuid::Uuid;
 
 const URL_ENV: &str = "STUDIOFS_TEST_REDIS_URL";
+
+/// Returns the Redis URL from the process environment, falling back to the
+/// workspace `.env` (or `STUDIOFS_TEST_REDIS_ENV_FILE`) like the other Redis live
+/// tests. dotenvy never overrides a variable that is already set.
+///
+/// These tests are `#[ignore]`d, so reaching this means `--ignored` asked for
+/// them explicitly: a missing, empty, or unreadable URL fails the test instead
+/// of passing without contacting a server. The URL is never printed.
+fn redis_url() -> String {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let root = studiofs_test_support::workspace_root();
+        if let Some(file) = std::env::var_os("STUDIOFS_TEST_REDIS_ENV_FILE") {
+            let path = root.join(file);
+            assert!(
+                path.is_file(),
+                "STUDIOFS_TEST_REDIS_ENV_FILE does not name a file"
+            );
+            dotenvy::from_path(&path).expect("STUDIOFS_TEST_REDIS_ENV_FILE must parse");
+        }
+        let path = root.join(".env");
+        if path.is_file() {
+            dotenvy::from_path(&path).expect("the workspace .env must parse");
+        }
+    });
+    match std::env::var(URL_ENV) {
+        Ok(url) if !url.trim().is_empty() => url,
+        Ok(_) => panic!("{URL_ENV} is empty; set it to a test Redis server"),
+        Err(std::env::VarError::NotPresent) => panic!(
+            "{URL_ENV} is not set in the environment or the workspace .env; \
+             start tools/redis-test/start-redis-test-server.sh or export it"
+        ),
+        Err(std::env::VarError::NotUnicode(_)) => panic!("{URL_ENV} is not valid UTF-8"),
+    }
+}
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -424,6 +460,13 @@ async fn run_reclaim_after_destroy_fence_flow(url: &str, prefix: &str) -> TestRe
         .await
         .map_err(|_| "cannot connect to the test Redis server")?;
     // A foreign checkpoint lease leaves the volume active at head 0, unpublished.
+    // The expiry must stay a canonical Lua integer (below 2^53); a larger value
+    // parses as no expiry, and the claim would then treat the lease as expired.
+    let lease_expires_at_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )? + 3_600_000;
     redis::cmd("HSET")
         .arg(&keys.chk_lease)
         .arg("owner")
@@ -431,7 +474,7 @@ async fn run_reclaim_after_destroy_fence_flow(url: &str, prefix: &str) -> TestRe
         .arg("fencing_token")
         .arg(1)
         .arg("expires_at_ms")
-        .arg(i64::MAX / 2)
+        .arg(lease_expires_at_ms)
         .query_async::<()>(&mut conn)
         .await?;
     let seeded = admin
@@ -1165,10 +1208,7 @@ async fn delete_prefix_keys(url: &str, prefix: &str) -> TestResult<usize> {
 #[tokio::test]
 #[ignore = "requires STUDIOFS_TEST_REDIS_URL pointing at a Redis-compatible server"]
 async fn redis_init_volume_round_trips_under_a_private_prefix() {
-    let Ok(url) = std::env::var(URL_ENV) else {
-        eprintln!("skipped: {URL_ENV} is not set; no Redis server was contacted");
-        return;
-    };
+    let url = redis_url();
     let prefix = format!("sfs:test:{}", Uuid::new_v4());
 
     let flow = run_admin_flow(&url, &prefix).await;
@@ -1182,10 +1222,7 @@ async fn redis_init_volume_round_trips_under_a_private_prefix() {
 #[tokio::test]
 #[ignore = "requires STUDIOFS_TEST_REDIS_URL pointing at a Redis-compatible server"]
 async fn redis_interrupted_init_is_reclaimed_by_the_next_init() {
-    let Ok(url) = std::env::var(URL_ENV) else {
-        eprintln!("skipped: {URL_ENV} is not set; no Redis server was contacted");
-        return;
-    };
+    let url = redis_url();
     let prefix = format!("sfs:test:{}", Uuid::new_v4());
 
     let flow = run_interrupted_init_flow(&url, &prefix).await;
@@ -1198,10 +1235,7 @@ async fn redis_interrupted_init_is_reclaimed_by_the_next_init() {
 #[tokio::test]
 #[ignore = "requires STUDIOFS_TEST_REDIS_URL pointing at a Redis-compatible server"]
 async fn redis_init_stopped_after_reservation_is_reclaimed() {
-    let Ok(url) = std::env::var(URL_ENV) else {
-        eprintln!("skipped: {URL_ENV} is not set; no Redis server was contacted");
-        return;
-    };
+    let url = redis_url();
     let prefix = format!("sfs:test:{}", Uuid::new_v4());
 
     let flow = run_reserved_only_flow(&url, &prefix).await;
@@ -1214,10 +1248,7 @@ async fn redis_init_stopped_after_reservation_is_reclaimed() {
 #[tokio::test]
 #[ignore = "requires STUDIOFS_TEST_REDIS_URL pointing at a Redis-compatible server"]
 async fn redis_reclaim_never_adopts_a_destroy_fence() {
-    let Ok(url) = std::env::var(URL_ENV) else {
-        eprintln!("skipped: {URL_ENV} is not set; no Redis server was contacted");
-        return;
-    };
+    let url = redis_url();
     let prefix = format!("sfs:test:{}", Uuid::new_v4());
 
     let flow = run_reclaim_after_destroy_fence_flow(&url, &prefix).await;
@@ -1230,10 +1261,7 @@ async fn redis_reclaim_never_adopts_a_destroy_fence() {
 #[tokio::test]
 #[ignore = "requires STUDIOFS_TEST_REDIS_URL pointing at a Redis-compatible server"]
 async fn redis_feature_cutover_matches_the_postgres_workflow() {
-    let Ok(url) = std::env::var(URL_ENV) else {
-        eprintln!("skipped: {URL_ENV} is not set; no Redis server was contacted");
-        return;
-    };
+    let url = redis_url();
     let prefix = format!("sfs:test:{}", Uuid::new_v4());
 
     let flow = run_cutover_flow(&url, &prefix).await;
