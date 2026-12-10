@@ -5279,6 +5279,15 @@ fn retained_restore_losing_to_settled_peer_purge_preserves_inode_and_bytes() {
             &a_cache,
             delayed_upload_cfg,
         );
+        // The invalidation worker's first fallback tick syncs immediately; let it finish
+        // so it cannot replay B's purge into A's view before the restore below.
+        assert!(
+            wait_until(Duration::from_secs(15), || {
+                a_vfs.coherence_health_snapshot().last_progress_unix_ms.is_some()
+            })
+            .await,
+            "A's startup metadata invalidation sync must complete"
+        );
 
         // B wins purge authority, settles it, and publishes settlement before A publishes restore.
         b_meta
@@ -5302,8 +5311,13 @@ fn retained_restore_losing_to_settled_peer_purge_preserves_inode_and_bytes() {
             a_vfs.local_payload_backend().remove(*object_id).unwrap();
             assert!(!a_vfs.local_payload_backend().contains(*object_id));
         }
-        assert!(matches!(a_vfs.restore_retained_entry(a_meta.as_ref(), receipt, ROOT_INO, b"restored.bin").await,
-            Err(VfsError::RemoteContentPending)));
+        let first_restore = a_vfs
+            .restore_retained_entry(a_meta.as_ref(), receipt, ROOT_INO, b"restored.bin")
+            .await;
+        assert!(
+            matches!(first_restore, Err(VfsError::RemoteContentPending)),
+            "restore with evicted bodies must report RemoteContentPending, got {first_restore:?}"
+        );
         assert!(a_vfs.lookup(ROOT_INO, b"restored.bin").is_err());
         assert!(
             wait_until(Duration::from_secs(15), || {
