@@ -4429,10 +4429,10 @@ fn attr_only_lifecycle_overlay_does_not_block_committed_base_payload_replay() {
     apply_foreign_batch(
         &pg,
         &[
+            remote_publish,
             MetaEvent::SetAttr {
                 attr: remote_attr.clone(),
             },
-            remote_publish,
         ],
         &overlay,
         &HashSet::new(),
@@ -6540,12 +6540,12 @@ fn unit_remote_projection_keeps_published_file_visible_when_unpublished_epoch_is
     apply_foreign_batch(
         &writer,
         &[
-            MetaEvent::SetAttr {
-                attr: replacement.clone(),
-            },
             MetaEvent::PublishRegularFileBaseSlices {
                 ino: replacement.ino,
                 chunk_slices: vec![],
+            },
+            MetaEvent::SetAttr {
+                attr: replacement.clone(),
             },
             MetaEvent::AddEntry {
                 parent: dir.ino,

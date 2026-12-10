@@ -87,10 +87,21 @@ pub(crate) fn is_retained_publication_rejection(error: &MetaError) -> bool {
             })
 }
 
-/// Length of an atomic retained child-purge group starting at `start` so batch
-/// splitting never separates a child-purge fence from its paired mutation events
-/// across `batch_version` boundaries.
-pub(crate) fn projected_child_purge_group_len(events: &[MetaEvent], start: usize) -> usize {
+/// Length of an atomic projected event group starting at `start` so batch
+/// splitting never separates a retained child-purge fence from its paired
+/// mutations or a regular-file publication from its following attributes.
+pub(crate) fn projected_event_group_len(events: &[MetaEvent], start: usize) -> usize {
+    if let [
+        MetaEvent::PublishRegularFileBaseSlices {
+            ino: published_ino, ..
+        },
+        MetaEvent::SetAttr { attr },
+        ..,
+    ] = events.get(start..).unwrap_or_default()
+        && *published_ino == attr.ino
+    {
+        return 2;
+    }
     let Some(MetaEvent::SetXattr {
         ino, name, value, ..
     }) = events.get(start)
@@ -173,7 +184,7 @@ pub(crate) fn split_projected_event_batches(
 
     let mut event_index = 0usize;
     while event_index < events.len() {
-        let group_len = projected_child_purge_group_len(&events, event_index);
+        let group_len = projected_event_group_len(&events, event_index);
         let mut group_encoded = Vec::with_capacity(group_len);
         let mut group_response_bytes = 0_i64;
         let mut group_payload_bytes = 0_i64;

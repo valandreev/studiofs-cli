@@ -4808,7 +4808,6 @@ mod coordination_tests {
                         kind: crate::schema::FileType::Directory,
                     },
                 },
-                MetaEvent::SetAttr { attr: winner_attr },
                 MetaEvent::PublishRegularFileBaseSlices {
                     ino: file.ino,
                     chunk_slices: vec![(
@@ -4821,6 +4820,7 @@ mod coordination_tests {
                         )],
                     )],
                 },
+                MetaEvent::SetAttr { attr: winner_attr },
             ])
             .unwrap();
 

@@ -1066,7 +1066,8 @@ impl PgMetaEngine {
 mod tests {
     use super::*;
     use crate::schema::{
-        ChunkId, PayloadRef, PayloadRefState, SliceId, SliceOrder, SliceRange, SliceRecord,
+        ChunkId, InodeAttr, PayloadRef, PayloadRefState, SliceId, SliceOrder, SliceRange,
+        SliceRecord,
     };
 
     #[test]
@@ -1126,6 +1127,76 @@ mod tests {
         )
         .expect("a valid publication event must fit the default replay cap");
         assert_eq!(batches.len(), 1);
+    }
+
+    #[test]
+    fn regular_file_publication_and_following_setattr_are_one_byte_bounded_group() {
+        let ino = 42;
+        let events = vec![
+            MetaEvent::SetXattr {
+                ino: ino + 1,
+                name: b"padding".to_vec(),
+                value: vec![0; 1024],
+                flags: 0,
+            },
+            MetaEvent::PublishRegularFileBaseSlices {
+                ino,
+                chunk_slices: vec![],
+            },
+            MetaEvent::SetAttr {
+                attr: InodeAttr {
+                    ino,
+                    kind: crate::FileType::RegularFile,
+                    mode: 0o644,
+                    uid: 1,
+                    gid: 1,
+                    size: 0,
+                    committed_size: 0,
+                    nlink: 1,
+                    mtime: 0,
+                    ctime: 0,
+                    atime: 0,
+                    parent: 1,
+                    crtime: 0,
+                    win_attrs: 0,
+                    content_epoch: 0,
+                    committed_content_epoch: 0,
+                    upload_state: crate::schema::UploadState::Ready,
+                },
+            },
+        ];
+        let response_bytes = events
+            .iter()
+            .map(|event| {
+                let payload = encode_event(event).expect("test event should encode");
+                encoded_event_response_bytes(event.kind(), payload.len(), "client-slot:1")
+                    .expect("response size should fit BIGINT")
+            })
+            .collect::<Vec<_>>();
+        let max_response_bytes = response_bytes[0] + response_bytes[1];
+        assert!(response_bytes[2] < response_bytes[0]);
+        assert!(response_bytes[1] + response_bytes[2] <= max_response_bytes);
+
+        let mut oversized_event_span = None;
+        let batches = PgMetaEngine::split_projected_event_batches(
+            events,
+            "client-slot:1",
+            max_response_bytes,
+            &mut oversized_event_span,
+        )
+        .expect("the pair fits the cap after starting a new batch");
+
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[1].events.len(), 2);
+        assert!(matches!(
+            batches[1].events[0].event,
+            MetaEvent::PublishRegularFileBaseSlices { ino: published_ino, .. } if published_ino == ino
+        ));
+        assert!(matches!(
+            &batches[1].events[1].event,
+            MetaEvent::SetAttr { attr } if attr.ino == ino
+        ));
+        assert_eq!(oversized_event_span, None);
     }
 
     #[test]
