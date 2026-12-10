@@ -756,6 +756,9 @@ impl StudioVfs {
                         }
                         let vfs = Arc::clone(&self);
                         Some(async move {
+                            if !vfs.has_pending_local_dirty_payloads_for_inode(ino) {
+                                return (ino, vfs.flush_inode_with_dirty_attrs(ino).await);
+                            }
                             let session = vfs
                                 .state
                                 .file_session
@@ -763,6 +766,7 @@ impl StudioVfs {
                                 .await;
                             let flush_result = async {
                                 if vfs.shutdown_requested()
+                                    || !vfs.has_pending_local_dirty_payloads_for_inode(ino)
                                     || !vfs.should_background_flush_pending_local_dirty_inode(ino)
                                 {
                                     return Ok(());

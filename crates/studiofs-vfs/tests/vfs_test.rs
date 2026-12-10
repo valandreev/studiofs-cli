@@ -11919,9 +11919,6 @@ fn truncate_after_create_is_locally_durable_without_flush() {
 
 #[test]
 fn full_block_write_with_offline_s3_stays_local_until_flush_then_queues_upload() {
-    let _restore_disable = ScopedEnvVar::capture("STUDIOFS_DISABLE_BACKGROUND_SLAB_FLUSH");
-    set_test_env("STUDIOFS_DISABLE_BACKGROUND_SLAB_FLUSH", "1");
-
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let db_path = tmp.path().join("meta.redb");
     let cache_dir = tmp.path().join("cache");
@@ -11945,6 +11942,7 @@ fn full_block_write_with_offline_s3_stays_local_until_flush_then_queues_upload()
         let vfs_config = VfsConfigRaw {
             max_dirty_bytes: Some(16 * 1024 * 1024),
             write_eager_flush_batch_bytes: Some(block_size * 4),
+            disable_background_slab_flush: Some(true),
             ..VfsConfigRaw::default()
         }
         .validate()

@@ -472,6 +472,39 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_keeps_scratch_dirty_attrs_out_of_tracked_metadata() {
+        let temp = studiofs_test_support::workspace_target_tempdir("scratch-shutdown-dirty-attr-");
+        let (runtime, vfs, meta) = super::super::tests::make_unstarted_test_vfs(&temp, VOLUME);
+        let attr = vfs
+            .store_scratch_entry(NAME, InodeAttr::new_file(0, ROOT_INO, 0, 0, 0o644))
+            .unwrap();
+
+        runtime
+            .block_on(vfs.write_scratch(0, attr.ino, 0, &[]))
+            .expect("empty scratch write should be accepted");
+        assert!(
+            vfs.state
+                .namespace
+                .dirty_attrs
+                .lock()
+                .contains_key(&attr.ino)
+        );
+        let events_before_shutdown = meta.read_events_range(0, u64::MAX).unwrap().len();
+
+        runtime
+            .block_on(vfs.shutdown(Duration::ZERO))
+            .expect("shutdown should ignore scratch attrs in tracked flush");
+
+        assert!(meta.get_scratch_attr(attr.ino).is_ok());
+        assert!(meta.get_attr(attr.ino).is_err());
+        assert_eq!(
+            meta.read_events_range(0, u64::MAX).unwrap().len(),
+            events_before_shutdown,
+            "scratch metadata remains local and unpublished"
+        );
+    }
+
+    #[test]
     fn scratch_write_schedules_background_materialization() {
         let temp = studiofs_test_support::workspace_target_tempdir("scratch-writeback-");
         let (runtime, vfs, _meta) = super::super::tests::make_unstarted_test_vfs(&temp, VOLUME);

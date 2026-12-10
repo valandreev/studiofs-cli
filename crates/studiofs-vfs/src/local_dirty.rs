@@ -2399,8 +2399,14 @@ impl StudioVfs {
                 *inode_bytes.entry(*ino).or_default() += bytes;
             }
         }
+        drop(pending_chunk_slices);
+        drop(indexes);
+        drop(pending);
+        for ino in self.state.namespace.dirty_attrs.lock().keys() {
+            inode_bytes.entry(*ino).or_default();
+        }
         let mut inos_with_bytes: Vec<(Ino, usize)> = inode_bytes.into_iter().collect();
-        inos_with_bytes.sort_unstable_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+        inos_with_bytes.sort_unstable_by_key(|(ino, bytes)| (std::cmp::Reverse(*bytes), *ino));
         inos_with_bytes.into_iter().map(|(ino, _)| ino).collect()
     }
 
@@ -2613,8 +2619,16 @@ impl StudioVfs {
     }
 
     pub(super) fn should_background_flush_pending_local_dirty_inode(&self, ino: Ino) -> bool {
-        if !self.has_pending_local_dirty_payloads_for_inode(ino) {
-            return false;
+        let has_pending_payloads = self.has_pending_local_dirty_payloads_for_inode(ino);
+        if !has_pending_payloads {
+            // Deferred namespace attrs are committed by the namespace drain.
+            if self.state.writer_stack.has_dirty_writers(ino)
+                || self.has_deferred_namespace_attr_or_inode(ino)
+                || self.is_scratch_inode(ino).unwrap_or(true)
+            {
+                return false;
+            }
+            return self.state.namespace.dirty_attrs.lock().contains_key(&ino);
         }
 
         let pending_slices = self.snapshot_pending_persisted_local_dirty_slices(ino);
@@ -3724,7 +3738,7 @@ impl StudioVfs {
         );
         let mut first_error = None;
         for ino in inos {
-            if let Err(e) = self.flush(ino).await {
+            if let Err(e) = self.flush_inode_with_dirty_attrs(ino).await {
                 warn!(ino, error = %e, "VFS shutdown: flush inode failed");
                 if first_error.is_none() {
                     first_error = Some(e);
