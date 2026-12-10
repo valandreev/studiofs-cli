@@ -25,6 +25,7 @@ The losing peer of a retained-restore race (PR #1153) rebases its accepted write
 - [x] (2026-12-10, round 2) Ack prunes markers inside the cursor write transaction (`persist_flushed_and_clear_base_replacements`). It opens no write transaction when no marker applies. `pg_pending_deletion_batch_applies_locally_in_one_transaction` passes again (it was 4 write transactions, now 2).
 - [x] (2026-12-10, round 2) Producer test sends an unmarked ordinary publish of the same inode in the same request, and asserts the exact ordered kinds `[replace, publish]` with tag 23 only on the bound record. The marker is cleared through `write_replay_position_in_txn`, the replay cursor path. Mutating that prune call makes the test fail.
 - [x] (2026-12-10, round 2) New `base_replacement_retry_deduplicated_after_activation_stays_tag8_and_clears_marker` covers the accepted activation/retry limitation (see Decision Log). The batch carries the retained receipt xattr, because only that batch is digest-bearing.
+- [x] (2026-12-10, round 2) `base_replacement_marker_clears_through_journal_ack_cursor_advance` drives the journal's production ack (`LocalJournal::complete_local_event_ranges`). It covers the cursor-advance prune, which the replay test does not reach. Mutating that prune makes it fail.
 - [ ] PostgreSQL lifecycle run (`retained_losing_restore_later_generation_write_survives_replay_before_flush`) is still environment-gated; see Outcomes.
 
 
