@@ -704,11 +704,27 @@ fn run_chaos(
     // A mounted client dies right after an fsynced write and remounts.
     let phase_start = Instant::now();
     let crash_client = &writers[2];
-    let crash_op = ChaosOp::Write(
-        format!("{}/crash.txt", client_dir(&crash_client.name)),
-        payload(&crash_client.name, "crash"),
-    );
-    crash_op.apply(&crash_client.mount_point)?;
+    let crash_path = format!("{}/crash.txt", client_dir(&crash_client.name));
+    let crash_payload = payload(&crash_client.name, "crash");
+    let crash_op = ChaosOp::Write(crash_path.clone(), crash_payload.clone());
+    let crash_path = crash_client.mount_point.join(crash_path);
+    chaos_io_pool().run(
+        format!(
+            "metadata chaos durable crash write on {}",
+            crash_path.display()
+        ),
+        MOUNTED_WRITE_READBACK_TIMEOUT,
+        move || {
+            write_parented_with_barrier_sync_progress(
+                &crash_path,
+                &crash_payload,
+                None,
+                "metadata-chaos-client-crash",
+                None,
+                BarrierWriteMode::Overwrite,
+            )
+        },
+    )?;
     model.record(&crash_op);
     controller.force_kill(&crash_client.name)?;
     controller.remount(&crash_client.name)?;
