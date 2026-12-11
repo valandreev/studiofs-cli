@@ -1402,13 +1402,16 @@ fn run_baseline_successor_pair(
     controller.set_client_bin_override("client-post-activation", binaries.successor_bin.clone())?;
     controller.set_client_bin_override(CLIENT_SUCCESSOR, binaries.successor_bin.clone())?;
     controller.set_client_bin_override(CLIENT_COLD_SUCCESSOR, binaries.successor_bin.clone())?;
-    for name in [
-        CLIENT_SUCCESSOR,
-        CLIENT_BASELINE,
-        CLIENT_COLD_BASELINE,
-        CLIENT_COLD_SUCCESSOR,
-    ] {
+    for name in [CLIENT_SUCCESSOR, CLIENT_COLD_SUCCESSOR] {
         controller.set_client_env_overrides(name, fast_sync_env())?;
+    }
+    // Only the successor publishes the dual format 4 + 5 checkpoint that cell 2
+    // waits for; a baseline that refreshed first would publish format 4 alone.
+    for name in [CLIENT_BASELINE, CLIENT_COLD_BASELINE] {
+        let env = fast_sync_env()
+            .into_iter()
+            .filter(|(key, _)| key != "STUDIOFS_PG_CHECKPOINT_MAX_VERSION_LAG");
+        controller.set_client_env_overrides(name, env)?;
     }
 
     let result = (|| -> Result<(), ScenarioError> {
