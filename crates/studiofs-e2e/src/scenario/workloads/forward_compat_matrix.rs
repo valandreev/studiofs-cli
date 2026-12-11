@@ -1407,10 +1407,18 @@ fn run_baseline_successor_pair(
     }
     // Only the successor publishes the dual format 4 + 5 checkpoint that cell 2
     // waits for; a baseline that refreshed first would publish format 4 alone.
+    // Set the triggers explicitly: an omitted override inherits the runner's env.
     for name in [CLIENT_BASELINE, CLIENT_COLD_BASELINE] {
-        let env = fast_sync_env()
-            .into_iter()
-            .filter(|(key, _)| key != "STUDIOFS_PG_CHECKPOINT_MAX_VERSION_LAG");
+        let mut env = fast_sync_env();
+        env.retain(|(key, _)| key != "STUDIOFS_PG_CHECKPOINT_MAX_VERSION_LAG");
+        env.extend(
+            [
+                "STUDIOFS_PG_CHECKPOINT_MAX_VERSION_LAG",
+                "STUDIOFS_PG_CHECKPOINT_MAX_EVENT_BYTES",
+                "STUDIOFS_PG_CHECKPOINT_MAX_AGE_SECS",
+            ]
+            .map(|key| (key.to_string(), "1000000000000".to_string())),
+        );
         controller.set_client_env_overrides(name, env)?;
     }
 
