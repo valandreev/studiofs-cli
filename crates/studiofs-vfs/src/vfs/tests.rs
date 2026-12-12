@@ -17948,10 +17948,6 @@ fn sfs1177_background_payload_rename_does_not_recreate_displaced_inode() {
         .await
         .expect("overlay mutations complete within the test bound")
         .expect("all admitted overlay mutations succeed");
-        assert!(
-            attr_waits_for_completion,
-            "the second attr-bearing batch must complete before its file session is released"
-        );
         assert!(matches!(
             meta.get_attr(displaced.ino),
             Err(studiofs_meta::MetaError::InodeNotFound(_))
@@ -17959,6 +17955,10 @@ fn sfs1177_background_payload_rename_does_not_recreate_displaced_inode() {
         assert!(
             vfs.getattr(displaced.ino).is_err(),
             "getattr and the metadata engine must both observe the removed inode"
+        );
+        assert!(
+            attr_waits_for_completion,
+            "the second attr-bearing batch must complete before its file session is released"
         );
     });
 }
