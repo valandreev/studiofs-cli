@@ -17834,6 +17834,136 @@ fn test_rename_over_existing_target_discards_pending_local_state() {
 }
 
 #[test]
+fn sfs1177_background_payload_rename_does_not_recreate_displaced_inode() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs1177-payload-then-attr");
+    let _guard = rt.enter();
+    rt.block_on(async {
+        let source = vfs
+            .create(1, b"rename-source.txt", 0, 0, 0o644)
+            .expect("create source");
+        let displaced = vfs
+            .create(1, b"rename-target.txt", 0, 0, 0o644)
+            .expect("create displaced target");
+        vfs.write(displaced.ino, 0, b"target")
+            .await
+            .expect("write displaced target");
+        assert!(vfs.has_pending_local_dirty_payloads_for_inode(displaced.ino));
+
+        let payload_gate = Arc::new(super::local_dirty::OverlayBatchTestGate::new());
+        vfs.state
+            .local_dirty
+            .overlay_batch
+            .pause_next_batch_for_test(Arc::clone(&payload_gate));
+        let worker_vfs = Arc::clone(&vfs);
+        let worker = tokio::spawn(async move {
+            worker_vfs
+                .flush_one_background_local_dirty_inode(displaced.ino)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), payload_gate.started.notified())
+            .await
+            .expect("production dirty worker reaches the payload overlay commit");
+        assert!(
+            payload_gate
+                .wait_flags
+                .lock()
+                .contains(&(displaced.ino, true))
+        );
+
+        let attr_gate = Arc::new(super::local_dirty::OverlayBatchTestGate::new());
+        vfs.state
+            .local_dirty
+            .overlay_batch
+            .pause_next_batch_for_test(Arc::clone(&attr_gate));
+        let rename_vfs = Arc::clone(&vfs);
+        let rename = tokio::spawn(async move {
+            rename_vfs.rename(1, b"rename-source.txt", 1, b"rename-target.txt", true)
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if vfs
+                    .peek_dirty_attr(displaced.ino)
+                    .is_some_and(|attr| attr.nlink == 0)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("rename link bookkeeping marks the displaced dirty attr unlinked");
+        assert_eq!(
+            vfs.lookup(1, b"rename-target.txt")
+                .expect("replacement path exists")
+                .ino,
+            source.ino
+        );
+        assert_eq!(
+            vfs.sync_meta()
+                .get_attr(displaced.ino)
+                .expect("displaced row remains until Release")
+                .nlink,
+            0
+        );
+
+        payload_gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), attr_gate.started.notified())
+            .await
+            .expect("post-payload dirty-attr snapshot queues its own overlay batch");
+        let attr_waits_for_completion = attr_gate
+            .wait_flags
+            .lock()
+            .iter()
+            .any(|(ino, wait)| *ino == displaced.ino && *wait);
+
+        if attr_waits_for_completion {
+            attr_gate.release.notify_one();
+        }
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("background worker completes")
+            .expect("background worker joins")
+            .expect("background worker flush succeeds");
+        tokio::time::timeout(Duration::from_secs(5), rename)
+            .await
+            .expect("rename completes")
+            .expect("rename task joins")
+            .expect("rename overwrite succeeds");
+        if !attr_waits_for_completion {
+            assert!(
+                vfs.getattr(displaced.ino).is_err(),
+                "rename finalizes the displaced inode before the late attr batch"
+            );
+            assert!(matches!(
+                meta.get_attr(displaced.ino),
+                Err(studiofs_meta::MetaError::InodeNotFound(_))
+            ));
+            attr_gate.release.notify_one();
+        }
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            vfs.wait_for_volatile_overlay_batches(),
+        )
+        .await
+        .expect("overlay mutations complete within the test bound")
+        .expect("all admitted overlay mutations succeed");
+        assert!(matches!(
+            meta.get_attr(displaced.ino),
+            Err(studiofs_meta::MetaError::InodeNotFound(_))
+        ));
+        assert!(
+            vfs.getattr(displaced.ino).is_err(),
+            "getattr and the metadata engine must both observe the removed inode"
+        );
+        assert!(
+            attr_waits_for_completion,
+            "the second attr-bearing batch must complete before its file session is released"
+        );
+    });
+}
+
+#[test]
 fn rename_over_existing_target_invalidates_displaced_inode_attr_cache() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, meta) = make_test_vfs(&tmp, "rename-displaced-cache-invalidation");

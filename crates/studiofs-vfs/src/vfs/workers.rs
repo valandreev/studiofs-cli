@@ -747,43 +747,11 @@ impl StudioVfs {
                 continue;
             }
             for inode_batch in dirty_inodes.chunks(MAX_LOCAL_DIRTY_FLUSHES_IN_FLIGHT) {
-                let results =
-                    futures::future::join_all(inode_batch.iter().copied().filter_map(|ino| {
-                        if self.shutdown_requested()
-                            || !self.should_background_flush_pending_local_dirty_inode(ino)
-                        {
-                            return None;
-                        }
-                        let vfs = Arc::clone(&self);
-                        Some(async move {
-                            if !vfs.has_pending_local_dirty_payloads_for_inode(ino) {
-                                return (ino, vfs.flush_idle_dirty_attrs_background(ino).await);
-                            }
-                            let session = vfs
-                                .state
-                                .file_session
-                                .enter_op(ino, FileSessionOperation::Materialize)
-                                .await;
-                            let flush_result = async {
-                                if vfs.shutdown_requested()
-                                    || !vfs.has_pending_local_dirty_payloads_for_inode(ino)
-                                    || !vfs.should_background_flush_pending_local_dirty_inode(ino)
-                                {
-                                    return Ok(());
-                                }
-                                vfs.flush_local_dirty_state_background(
-                                    ino,
-                                    LocalSyncPolicy::Opportunistic,
-                                )
-                                .await
-                            }
-                            .await;
-                            drop(session);
-                            vfs.state.file_session.gc_if_idle(ino);
-                            (ino, flush_result)
-                        })
-                    }))
-                    .await;
+                let results = futures::future::join_all(inode_batch.iter().copied().map(|ino| {
+                    let vfs = Arc::clone(&self);
+                    async move { (ino, vfs.flush_one_background_local_dirty_inode(ino).await) }
+                }))
+                .await;
                 for (ino, flush_result) in results {
                     if let Err(error) = flush_result {
                         warn!(
@@ -798,6 +766,39 @@ impl StudioVfs {
                 }
             }
         }
+    }
+
+    /// Run the per-inode branch of the periodic dirty worker. Keeping the
+    /// admission recheck and session ownership together lets focused tests
+    /// exercise the production worker path without waiting for its timer.
+    pub(super) async fn flush_one_background_local_dirty_inode(&self, ino: Ino) -> VfsResult<()> {
+        if self.shutdown_requested() || !self.should_background_flush_pending_local_dirty_inode(ino)
+        {
+            return Ok(());
+        }
+        if !self.has_pending_local_dirty_payloads_for_inode(ino) {
+            return self.flush_idle_dirty_attrs_background(ino).await;
+        }
+
+        let session = self
+            .state
+            .file_session
+            .enter_op(ino, FileSessionOperation::Materialize)
+            .await;
+        let flush_result = async {
+            if self.shutdown_requested()
+                || !self.has_pending_local_dirty_payloads_for_inode(ino)
+                || !self.should_background_flush_pending_local_dirty_inode(ino)
+            {
+                return Ok(());
+            }
+            self.flush_local_dirty_state_background(ino, LocalSyncPolicy::Opportunistic)
+                .await
+        }
+        .await;
+        drop(session);
+        self.state.file_session.gc_if_idle(ino);
+        flush_result
     }
 
     pub(super) async fn background_epoch_finalizer(self: Arc<Self>) {

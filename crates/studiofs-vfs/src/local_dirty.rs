@@ -357,6 +357,8 @@ struct QueuedOverlayMutation {
     write_path_started_at: Instant,
     descriptor_bytes: usize,
     admission: tokio::sync::OwnedSemaphorePermit,
+    #[cfg(test)]
+    wait_for_completion: bool,
 }
 
 #[derive(Default)]
@@ -403,6 +405,33 @@ pub(super) struct OverlayBatchState {
     inner: Mutex<OverlayBatchInner>,
     admission: Arc<tokio::sync::Semaphore>,
     space_available: tokio::sync::Notify,
+    #[cfg(test)]
+    before_apply_for_test: Mutex<Option<Arc<OverlayBatchTestGate>>>,
+}
+
+#[cfg(test)]
+pub(super) struct OverlayBatchTestGate {
+    pub(super) started: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+    pub(super) wait_flags: Mutex<Vec<(Ino, bool)>>,
+}
+
+#[cfg(test)]
+impl OverlayBatchTestGate {
+    pub(super) fn new() -> Self {
+        Self {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            wait_flags: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[cfg(test)]
+impl OverlayBatchState {
+    pub(super) fn pause_next_batch_for_test(&self, gate: Arc<OverlayBatchTestGate>) {
+        *self.before_apply_for_test.lock() = Some(gate);
+    }
 }
 
 pub(super) struct LocalDirtyState {
@@ -471,6 +500,8 @@ impl LocalDirtyState {
                     OVERLAY_BATCH_MAX_QUEUED_OPERATIONS,
                 )),
                 space_available: tokio::sync::Notify::new(),
+                #[cfg(test)]
+                before_apply_for_test: Mutex::new(None),
             },
             overlay_metadata_error: Mutex::new(None),
             overlay_metadata_degraded: AtomicBool::new(false),
@@ -657,6 +688,8 @@ impl StudioVfs {
                         write_path_started_at: self.write_path_started_at,
                         descriptor_bytes,
                         admission: queued_admission,
+                        #[cfg(test)]
+                        wait_for_completion,
                     });
                     Some(if inner.draining {
                         false
@@ -864,9 +897,13 @@ async fn drain_regular_file_overlay_batches(state: Arc<VfsState>, meta: MetaExec
         let mut write_path_started_at = None;
         let mut admitted_operations = 0;
         let mut coalesced_operations = 0;
+        #[cfg(test)]
+        let mut wait_flags = Vec::new();
         {
             let mut inner = state.local_dirty.overlay_batch.inner.lock();
             while let Some(queued) = inner.queue.pop_front() {
+                #[cfg(test)]
+                wait_flags.push((queued.mutation.ino, queued.wait_for_completion));
                 inner.queued_descriptor_bytes = inner
                     .queued_descriptor_bytes
                     .saturating_sub(queued.descriptor_bytes);
@@ -921,6 +958,19 @@ async fn drain_regular_file_overlay_batches(state: Arc<VfsState>, meta: MetaExec
 
         let started = Instant::now();
         let actual_operations = mutations.len();
+        #[cfg(test)]
+        let test_gate = state
+            .local_dirty
+            .overlay_batch
+            .before_apply_for_test
+            .lock()
+            .take();
+        #[cfg(test)]
+        if let Some(gate) = test_gate {
+            *gate.wait_flags.lock() = wait_flags;
+            gate.started.notify_one();
+            gate.release.notified().await;
+        }
         let result = run_meta(meta.clone(), move |engine: Arc<dyn VfsMeta>| {
             engine.apply_regular_file_overlay_batch(&mutations)
         })

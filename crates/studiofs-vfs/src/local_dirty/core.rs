@@ -430,16 +430,12 @@ where
     ) -> VfsResult<DrainOutcome> {
         if persisted_blocks.is_empty() && dirty_chunk_slices.is_empty() {
             if let Some(attr) = attr_to_persist {
+                // An attr-bearing overlay can upsert an inode that a concurrent
+                // rename or unlink has already retired. Keep the caller's inode
+                // session until the batch applies, even for opportunistic drains.
                 let committed_attr = self
                     .commit_meta
-                    .commit_overlay(
-                        ino,
-                        Vec::new(),
-                        Some(attr),
-                        persist_config
-                            .local_sync_policy
-                            .requires_write_path_durability(),
-                    )
+                    .commit_overlay(ino, Vec::new(), Some(attr), true)
                     .await?;
                 self.observer
                     .on_metadata_committed(ino, committed_attr.as_ref());
@@ -480,6 +476,7 @@ where
                 chunk_slices,
                 attr_to_persist,
                 !persisted_blocks.is_empty()
+                    || had_attr_to_persist
                     || persist_config
                         .local_sync_policy
                         .requires_write_path_durability(),
