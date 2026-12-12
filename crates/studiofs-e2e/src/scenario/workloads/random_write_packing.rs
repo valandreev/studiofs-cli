@@ -159,6 +159,11 @@ fn measure(
                 }
             }
             let before_fsync = fs::read_to_string(mount.join(".studiofs-runtime-stats"))?;
+            // Uploads completed after the last sample but before fsync still count.
+            if UploadSample::parse(&before_fsync)?.shows_upload_progress(completed_before_writes) {
+                upload_during_writes = true;
+                first_upload_ms.get_or_insert(started.elapsed().as_millis() as u64);
+            }
             let fsync_started = Instant::now();
             file.sync_all()?;
             let fsync_ms = fsync_started.elapsed().as_secs_f64() * 1000.0;
@@ -234,25 +239,25 @@ struct UploadSample {
 impl UploadSample {
     fn parse(stats_text: &str) -> io::Result<Self> {
         let stats = RuntimeStatsSnapshot::parse_text(stats_text).map_err(io::Error::other)?;
-        let gauge = |name| {
-            stats
-                .upload_queue
+        // A renamed metric must fail instead of silently disabling one progress signal.
+        let missing =
+            |name: &str| io::Error::other(format!("runtime stats lack upload_queue.{name}"));
+        let section = &stats.upload_queue;
+        let gauge = |name: &str| {
+            section
                 .gauges
                 .get(name)
-                .map_or(0, |metric| metric.value)
+                .map(|metric| metric.value)
+                .ok_or_else(|| missing(name))
         };
-        let completed = stats
-            .upload_queue
-            .counters
-            .get("completed")
-            .map(|metric| metric.value)
-            .ok_or_else(|| {
-                io::Error::other("runtime stats lack the upload_queue.completed counter")
-            })?;
         Ok(Self {
-            pending: gauge("pending_depth"),
-            active: gauge("active_uploads"),
-            completed,
+            pending: gauge("pending_depth")?,
+            active: gauge("active_uploads")?,
+            completed: section
+                .counters
+                .get("completed")
+                .map(|metric| metric.value)
+                .ok_or_else(|| missing("completed"))?,
         })
     }
 
@@ -398,10 +403,17 @@ mod tests {
             completed: 0,
         };
         assert!(in_flight.shows_upload_progress(0));
-        assert!(
-            UploadSample::parse("# studiofs_runtime_stats schema_version=1\n").is_err(),
-            "a renamed counter must not silently disable the completed-upload signal"
-        );
+        for missing in ["completed", "active_uploads", "pending_depth"] {
+            let partial: String = text
+                .lines()
+                .filter(|line| !line.contains(missing))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            assert!(
+                UploadSample::parse(&partial).is_err(),
+                "a renamed {missing} metric must not silently disable a progress signal"
+            );
+        }
     }
 
     #[test]

@@ -1934,7 +1934,8 @@ target/debug/studiofs-e2e run mounted-random-write-packing --studiofs-bin target
 
 The scenario performs 15 seconds of random 4 KiB writes over a 256 MiB file and
 samples the upload queue every 100 ms. It fails unless a sample during the 15 s
-of writes shows upload progress: an active upload with a pending backlog, or a
+of writes, or the snapshot taken after the last write and before fsync, shows
+upload progress: an active upload with a pending backlog, or a
 rise in the monotonic `upload_queue.completed` counter over its pre-write value
 (a fast object store can finish every upload between samples). It also requires
 that fsync completes within 60 s (the spanned metadata commit time stays in the
