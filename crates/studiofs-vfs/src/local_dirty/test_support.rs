@@ -2529,7 +2529,7 @@ mod tests {
         assert!(outcome.persisted_blocks.is_empty());
         assert_eq!(
             events.snapshot(),
-            vec!["metadata:admit".to_string(), "observer".to_string()]
+            vec!["metadata:wait".to_string(), "observer".to_string()]
         );
         assert!(uploads.lock().expect("uploads lock").is_empty());
         assert_eq!(*observed_inodes.lock().expect("observer lock"), vec![ino]);
