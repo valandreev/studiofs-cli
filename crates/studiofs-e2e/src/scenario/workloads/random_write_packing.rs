@@ -130,6 +130,8 @@ fn measure(
             let mut upload_during_writes = false;
             let mut first_upload_ms = None;
             let mut samples = Vec::new();
+            let baseline = fs::read_to_string(mount.join(".studiofs-runtime-stats"))?;
+            let completed_before_writes = UploadSample::parse(&baseline)?.completed;
             let started = Instant::now();
             let mut last_sample = started;
             while started.elapsed() < Duration::from_secs(15) {
@@ -144,26 +146,16 @@ fn measure(
                 if last_sample.elapsed() >= SAMPLE_INTERVAL {
                     last_sample = Instant::now();
                     let text = fs::read_to_string(mount.join(".studiofs-runtime-stats"))?;
-                    let stats =
-                        RuntimeStatsSnapshot::parse_text(&text).map_err(io::Error::other)?;
-                    let pending = stats
-                        .upload_queue
-                        .gauges
-                        .get("pending_depth")
-                        .map_or(0, |metric| metric.value);
-                    let active = stats
-                        .upload_queue
-                        .gauges
-                        .get("active_uploads")
-                        .map_or(0, |metric| metric.value);
+                    let sample = UploadSample::parse(&text)?;
                     let elapsed_ms = started.elapsed().as_millis() as u64;
-                    if pending > 0 && active > 0 {
+                    if sample.shows_upload_progress(completed_before_writes) {
                         upload_during_writes = true;
                         first_upload_ms.get_or_insert(elapsed_ms);
                     }
-                    samples.push(
-                        json!({"elapsed_ms": elapsed_ms, "pending": pending, "active": active}),
-                    );
+                    samples.push(json!({
+                        "elapsed_ms": elapsed_ms, "pending": sample.pending,
+                        "active": sample.active, "completed": sample.completed,
+                    }));
                 }
             }
             let before_fsync = fs::read_to_string(mount.join(".studiofs-runtime-stats"))?;
@@ -229,6 +221,47 @@ fn readback_mismatch(
         }
     }
     json!({"actual_len": actual.len(), "mismatching_blocks": blocks, "samples": samples})
+}
+
+/// One upload-queue observation taken while the random writes are still running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UploadSample {
+    pending: u64,
+    active: u64,
+    completed: u64,
+}
+
+impl UploadSample {
+    fn parse(stats_text: &str) -> io::Result<Self> {
+        let stats = RuntimeStatsSnapshot::parse_text(stats_text).map_err(io::Error::other)?;
+        let gauge = |name| {
+            stats
+                .upload_queue
+                .gauges
+                .get(name)
+                .map_or(0, |metric| metric.value)
+        };
+        let completed = stats
+            .upload_queue
+            .counters
+            .get("completed")
+            .map(|metric| metric.value)
+            .ok_or_else(|| {
+                io::Error::other("runtime stats lack the upload_queue.completed counter")
+            })?;
+        Ok(Self {
+            pending: gauge("pending_depth"),
+            active: gauge("active_uploads"),
+            completed,
+        })
+    }
+
+    /// Uploads progress during writes when one is caught in flight behind a backlog, or when
+    /// the monotonic completed counter rose: a fast store can finish every upload between
+    /// 100 ms samples, so the in-flight gauges alone can miss all of them.
+    fn shows_upload_progress(self, completed_before_writes: u64) -> bool {
+        (self.pending > 0 && self.active > 0) || self.completed > completed_before_writes
+    }
 }
 
 /// Cumulative local metadata commit time; the delta across fsync covers its final overlay commit.
@@ -334,6 +367,40 @@ mod tests {
         assert!(
             accepted_write_bytes("# studiofs_runtime_stats schema_version=1\n").is_err(),
             "a renamed counter must not turn into a zero object bound"
+        );
+    }
+
+    #[test]
+    fn upload_progress_counts_uploads_completed_between_samples() {
+        // A retained macOS run: 159 uploads completed during the writes, yet no 100 ms sample
+        // caught an active upload because each one finished between samples.
+        let text = "# studiofs_runtime_stats schema_version=1\n\
+                    counter upload_queue.completed count 159\n\
+                    gauge upload_queue.active_uploads count 0\n\
+                    gauge upload_queue.pending_depth count 0\n";
+        let sample = UploadSample::parse(text).unwrap();
+        assert_eq!(
+            sample,
+            UploadSample {
+                pending: 0,
+                active: 0,
+                completed: 159
+            }
+        );
+        assert!(sample.shows_upload_progress(0));
+        assert!(
+            !sample.shows_upload_progress(159),
+            "no upload since the baseline"
+        );
+        let in_flight = UploadSample {
+            pending: 3,
+            active: 1,
+            completed: 0,
+        };
+        assert!(in_flight.shows_upload_progress(0));
+        assert!(
+            UploadSample::parse("# studiofs_runtime_stats schema_version=1\n").is_err(),
+            "a renamed counter must not silently disable the completed-upload signal"
         );
     }
 

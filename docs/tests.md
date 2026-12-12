@@ -1933,10 +1933,12 @@ target/debug/studiofs-e2e run mounted-random-write-packing --studiofs-bin target
 ```
 
 The scenario performs 15 seconds of random 4 KiB writes over a 256 MiB file and
-samples the upload queue every 100 ms. It fails unless an active upload with a
-pending backlog appears during the 15 s of writes, fsync completes within 60 s (the
-spanned metadata commit time stays in the summary as a diagnostic), readback matches, physical payload
-objects stay within `vfs_write.accepted_bytes` divided by pack size plus partial
+samples the upload queue every 100 ms. It fails unless a sample during the 15 s
+of writes shows upload progress: an active upload with a pending backlog, or a
+rise in the monotonic `upload_queue.completed` counter over its pre-write value
+(a fast object store can finish every upload between samples). It also requires
+that fsync completes within 60 s (the spanned metadata commit time stays in the
+summary as a diagnostic), readback matches, physical payload objects stay within `vfs_write.accepted_bytes` divided by pack size plus partial
 drains, accepted bytes cover every requested write, and the live runtime stats
 text stays within half of its 64 KiB reported size. Accepted bytes can exceed the
 requested bytes: on a 16 KiB-page Mac the created handle uses UBC, so each 4 KiB
