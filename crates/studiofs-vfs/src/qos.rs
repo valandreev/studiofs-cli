@@ -43,7 +43,7 @@ impl Drop for ForegroundLocalIoPermit {
     fn drop(&mut self) {
         drop(self.permit.take());
         if self.slots.available_permits() == FOREGROUND_LOCAL_IO_SLOTS {
-            self.idle.notify_one();
+            self.idle.notify_waiters();
         }
     }
 }
@@ -399,9 +399,30 @@ impl Drop for TransitWaiter<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::TransitMemoryBudget;
+    use super::{QosController, TransitMemoryBudget, VfsConfig};
     use tokio::sync::oneshot;
     use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn last_foreground_permit_wakes_all_idle_waiters() {
+        let qos = QosController::from_config(&VfsConfig::default());
+        let first = qos.acquire_foreground_local_io(1).await.unwrap();
+        let last = qos.acquire_foreground_local_io(1).await.unwrap();
+        let a = qos.wait_foreground_local_io_idle();
+        let b = qos.wait_foreground_local_io_idle();
+        tokio::pin!(a, b);
+        assert!(futures::poll!(&mut a).is_pending());
+        assert!(futures::poll!(&mut b).is_pending());
+
+        drop(first);
+        assert!(futures::poll!(&mut a).is_pending());
+        assert!(futures::poll!(&mut b).is_pending());
+
+        drop(last);
+        timeout(Duration::from_secs(1), async { tokio::join!(a, b) })
+            .await
+            .expect("both waiters must finish on the same idle transition");
+    }
 
     #[tokio::test]
     async fn transit_memory_budget_prioritizes_foreground_waiters() {
