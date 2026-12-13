@@ -3270,6 +3270,27 @@ impl<'a> RemoteApplyCoordinator<'a> {
             // Captured local-only bindings outrank older included events such as
             // an unreplayed rename source, even after their journal events are acked.
             state.bindings.extend(protected_local_bindings);
+            // A rejected restore is not a pending move. Rebasing its destination
+            // would hide the immutable winner even after the loser is retired.
+            if !directory_moves.is_empty() {
+                for index in super::batching::lost_terminal_records_in_txn(txn, &events)? {
+                    if let MetaEvent::SetXattr {
+                        ino, name, value, ..
+                    } = &events[index]
+                        && name == crate::trash::RETAINED_RECEIPT_XATTR
+                        && let Ok(record) = decode_retained_entry(*ino, value)
+                        && directory_moves.contains_key(&record.inode)
+                        && let crate::trash::RetainedEntryState::Restored { parent, name } =
+                            record.state
+                    {
+                        let key = encode_dentry_key(parent, &name);
+                        if matches!(state.bindings.get(&key), Some(Some(entry)) if entry.ino == record.inode)
+                        {
+                            state.bindings.remove(&key);
+                        }
+                    }
+                }
+            }
             // A directory has one binding. A pending local rename owns that name
             // until its self batch is acknowledged, even on a foreign-only page.
             if !applied_self_batch {
