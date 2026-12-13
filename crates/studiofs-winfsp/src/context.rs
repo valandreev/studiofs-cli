@@ -1468,7 +1468,9 @@ impl StudioFsContext {
         }
         let vfs = self.vfs.clone();
         let fh = handle.fh;
+        let callback = self.async_callback_tracker.enter_task();
         self.rt.spawn(async move {
+            let _callback = callback;
             let _ = vfs.release_fh(fh).await;
         });
     }
@@ -2819,6 +2821,21 @@ mod tests {
             acl_namespace_epoch: 0,
             access_level: 2,
         }
+    }
+
+    #[test]
+    fn sfs1207_unreturned_release_counts_until_task_drops() {
+        let (_tmp, _vfs, mut ctx, _queue) = make_test_context("release-tracking");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        ctx.rt = runtime.handle().clone();
+        let tracker = ctx.async_callback_tracker();
+        tracker.close();
+        ctx.release_unreturned_handle(&StudioFileHandle::new(42, false, 7, OpenFlags::RDONLY));
+        assert!(!tracker.wait_for_quiescence(Duration::ZERO));
+        drop(runtime);
+        assert!(tracker.wait_for_quiescence(Duration::from_secs(1)));
     }
 
     #[test]

@@ -1851,11 +1851,31 @@ fn take_upload_ledger_batch(inner: &mut UploadLedgerBatchInner) -> Vec<UploadLed
     inner.queue.drain(..take).collect()
 }
 
+struct UploadLedgerDrainGuard<'a> {
+    queue: &'a UploadLedgerBatchQueue,
+    armed: bool,
+}
+
+impl Drop for UploadLedgerDrainGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut inner = self.queue.inner.lock();
+            inner.draining = false;
+            // Wake followers even when their leader is cancelled during the batch delay.
+            inner.queue.clear();
+        }
+    }
+}
+
 async fn drain_upload_ledger_batch_queue(
     queue: Arc<UploadLedgerBatchQueue>,
     meta: MetaExecutor<dyn VfsMeta>,
     operation: UploadLedgerBatchOperation,
 ) {
+    let mut guard = UploadLedgerDrainGuard {
+        queue: &queue,
+        armed: true,
+    };
     loop {
         tokio::time::sleep(UPLOAD_LEDGER_BATCH_DELAY).await;
         let requests = {
@@ -1863,6 +1883,7 @@ async fn drain_upload_ledger_batch_queue(
             let requests = take_upload_ledger_batch(&mut inner);
             if requests.is_empty() {
                 inner.draining = false;
+                guard.armed = false;
                 return;
             }
             requests
@@ -2994,6 +3015,42 @@ mod tests {
             assert_eq!(active_workers.load(Ordering::Relaxed), 1);
         }
         assert_eq!(active_workers.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn sfs1207_cancelled_ledger_leader_releases_followers_and_allows_restart() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "ledger-cancel");
+        rt.block_on(async {
+            let batcher = UploadLedgerBatcher::new();
+            let submit = || {
+                batcher.begin(
+                    vfs.meta.clone(),
+                    vec![UploadedFragmentLedgerEntry {
+                        volume_id: 7,
+                        object_id: 11,
+                        fragment_index: 0,
+                        object_key: "objects/11".to_owned(),
+                        expected_byte_length: 1,
+                        expected_sha256: [0; 32],
+                    }],
+                )
+            };
+            let mut leader = Box::pin(submit());
+            let mut follower = Box::pin(submit());
+            assert!(futures::poll!(&mut leader).is_pending());
+            assert!(futures::poll!(&mut follower).is_pending());
+            drop(leader);
+            let error = tokio::time::timeout(Duration::from_secs(2), follower)
+                .await
+                .expect("follower stranded")
+                .unwrap_err();
+            assert!(error.to_string().contains("batcher stopped"));
+            tokio::time::timeout(Duration::from_secs(2), submit())
+                .await
+                .expect("successor stranded")
+                .expect("restart ledger");
+        });
     }
 
     #[test]

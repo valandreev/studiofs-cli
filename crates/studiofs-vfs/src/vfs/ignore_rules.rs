@@ -1255,6 +1255,75 @@ mod tests {
         assert!(take_refresh_permit(rules));
     }
 
+    #[test]
+    fn ignore_rules_refresh_when_materializer_retires_after_a_skipped_pass() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("ignore-rules-retire-");
+        let (runtime, vfs, _meta) = super::super::tests::make_unstarted_test_vfs_at(
+            tmp.path(),
+            "ignore-rules-retire",
+            crate::VfsConfig::default(),
+            None,
+        );
+        let _guard = runtime.enter();
+        let mut changes = vfs.subscribe_ignore_rules_changes();
+        runtime.block_on(async {
+            let ino = vfs.create(ROOT_INO, RULE_FILE, 0, 0, 0o644).unwrap().ino;
+            let (entry, guard) = vfs
+                .state
+                .deferred_materialize_inflight
+                .try_register(ino)
+                .unwrap();
+            let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+            vfs.write_fh(fh, ino, 0, b"*.tmp\n").await.unwrap();
+            vfs.flush_volatile_writeback_with_outcome(ino, fh)
+                .await
+                .unwrap();
+            vfs.release_fh_with_deferred_last_handle_barrier(fh, runtime.handle());
+            vfs.materialize_writer_stack_for_inode(ino).await.unwrap();
+            vfs.flush_local_dirty_state_background(ino, crate::LocalSyncPolicy::Opportunistic)
+                .await
+                .unwrap();
+            assert!(!vfs.inode_has_local_dirty_state(ino));
+
+            // Consume the coalesced close/flush permit while the materializer
+            // still owns its entry, exactly as the background loop can do.
+            let mut sources = RuleSources::new();
+            let mut versions = BTreeMap::new();
+            let mut persist = false;
+            assert!(take_refresh_permit(&vfs.ignore_rules));
+            assert!(matches!(
+                vfs.refresh_ignore_rules(&mut sources, &mut versions, &mut persist)
+                    .await,
+                RefreshOutcome::Loaded
+            ));
+            assert_eq!(
+                vfs.classify_scratch_path(b"file.tmp", false),
+                ScratchClass::Tracked
+            );
+            assert!(!take_refresh_permit(&vfs.ignore_rules));
+
+            vfs.finish_deferred_materialization_task(entry, true);
+            drop(guard);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                vfs.wait_for_deferred_release_inflight(ino),
+            )
+            .await
+            .expect("deferred release completed");
+            assert!(
+                take_refresh_permit(&vfs.ignore_rules),
+                "missing refresh after materialization"
+            );
+            vfs.refresh_ignore_rules(&mut sources, &mut versions, &mut persist)
+                .await;
+            assert_eq!(
+                vfs.classify_scratch_path(b"file.tmp", false),
+                ScratchClass::Scratch
+            );
+            assert_eq!(changes.try_recv().unwrap(), vec![Vec::<u8>::new()]);
+        });
+    }
+
     /// WinFSP writes a rule file through the volatile writeback flush and the deferred
     /// last-handle release; the new rules must load without a remount.
     #[test]

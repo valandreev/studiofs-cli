@@ -17150,7 +17150,8 @@ fn release_fh_cleans_cached_dirty_attr_after_foreign_unlink() {
 #[test]
 fn release_fh_preserves_dirty_state_when_metadata_is_missing_without_orphan_marker() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_test_vfs(&tmp, "release-missing-attr-keeps-upload-state");
+    // Keep the periodic flusher from persisting the seeded attr before unlink.
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "release-missing-attr-keeps-upload-state");
     let _guard = rt.enter();
     rt.block_on(async {
         let name = b"release-missing-attr-keeps-upload-state.txt";
@@ -17161,9 +17162,15 @@ fn release_fh_preserves_dirty_state_when_metadata_is_missing_without_orphan_mark
         meta.unlink(ROOT_INO, name)
             .expect("simulate missing metadata without an invalidation tombstone");
 
-        vfs.release_fh(fh)
+        assert!(vfs.inode_has_local_dirty_state(ino));
+        let error = vfs
+            .release_fh(fh)
             .await
             .expect_err("unmarked missing metadata must not trigger destructive orphan cleanup");
+        assert!(
+            StudioVfs::is_inode_not_found_error(&error, ino),
+            "{error:?}"
+        );
 
         assert!(
             vfs.inode_has_local_dirty_state(ino),
@@ -18836,7 +18843,7 @@ fn deferred_create_conflict_keeps_competing_entry_visible_through_vfs_lookup() {
         vfs.state.local_dirty.pending_payloads.lock().insert(
             (deferred.ino, 0),
             PendingPayload {
-                data: payload,
+                data: payload.freeze(),
                 dirty: true,
                 reserved_object_id: None,
                 persisted_len: None,
