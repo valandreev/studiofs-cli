@@ -2339,6 +2339,13 @@ host with FUSE, storage services, and a GUI tray session. Retain the mounted
 write profile under `target/`; tray Health polling must no longer appear beneath
 `StudioVfs::zeroio_runtime_snapshot` in the profile.
 
+### Pending replication ranges
+
+Run `cargo test -p studiofs-meta --lib delayed_visible_prefix_` locally.
+Both tests record a later range before an earlier visible mutation. The
+claimed flush must include the entire range and its projected operation
+count whether the later mutation is visible to peers or local only.
+
 ### SFS-890 PostgreSQL Replication Flush Cost per Namespace Operation
 
 The `pg-meta-poll` flush and self-acknowledgement path used to cost more CPU
