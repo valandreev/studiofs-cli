@@ -1914,11 +1914,13 @@ impl PgMetaEngine {
         // This wrapper only tracks local event-seq growth for replication.
         let (result, (before_seq, after_seq)) = self.local.capture_mutation_range(f)?;
         let hint = hint(&result);
-        drop(pending_guard);
-        if self
-            .local_journal()
-            .mark_pending_after_mutation(before_seq, after_seq, hint)?
-        {
+        // A later writer or flush must not see the commit without its pending range.
+        if self.local_journal().mark_pending_after_mutation_locked(
+            pending_guard,
+            before_seq,
+            after_seq,
+            hint,
+        )? {
             self.signal_poll_wakeup();
         }
         Ok(result)

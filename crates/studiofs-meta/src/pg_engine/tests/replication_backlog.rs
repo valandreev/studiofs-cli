@@ -879,6 +879,84 @@ fn removing_unpublished_regular_attr_does_not_create_remote_backlog() {
 }
 
 #[test]
+fn empty_and_failed_mutations_do_not_claim_another_threads_commit() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let ino = pg.next_inode().expect("allocate inode");
+    let (wakeup, _) = &*pg.background_workers.poll_wakeup;
+    *wakeup.lock().unwrap() = false;
+
+    // The counter advances inside the wrapper, but this thread commits nothing.
+    pg.mutate(|local| {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| local.create_dir_with_ino(ino, ROOT_INO, b"other", 0, 0, 0o755))
+                .join()
+                .unwrap()
+        })?;
+        Ok(())
+    })
+    .expect("empty mutation");
+    assert_eq!(pg.local.lookup(ROOT_INO, b"other").unwrap().ino, ino);
+    assert!(pg.create_dir(ROOT_INO, b"other", 0, 0, 0o755).is_err());
+    assert!(pg.local_journal().claim_pending_batch(true).is_none());
+    assert!(!*wakeup.lock().unwrap());
+
+    let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    pg.create_dir(ROOT_INO, b"owned", 0, 0, 0o755).unwrap();
+    let batch = pg.local_journal().claim_pending_batch(true).unwrap();
+    assert_eq!(batch.event_start, start);
+    assert_eq!(
+        batch.event_end,
+        pg.local.get_counter(NEXT_EVENT_SEQ).unwrap()
+    );
+}
+
+fn assert_delayed_visible_prefix_is_claimed(local_only_suffix: bool) {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let next_seq = || pg.local.get_counter(NEXT_EVENT_SEQ).expect("event cursor");
+    // Commit the first writer's events but delay its journal mark until the
+    // second writer has recorded its range, without relying on scheduling.
+    let ino = pg.next_inode().expect("allocate first inode");
+    let start = next_seq();
+    pg.local
+        .create_dir_with_ino(ino, ROOT_INO, b"first", 0, 0, 0o755)
+        .expect("commit visible prefix");
+    let middle = next_seq();
+    if local_only_suffix {
+        pg.create_file(ROOT_INO, b"draft", 0, 0, 0o644)
+            .expect("record local-only suffix");
+    } else {
+        pg.create_dir(ROOT_INO, b"second", 0, 0, 0o755)
+            .expect("record visible suffix");
+    }
+    let end = next_seq();
+    assert!(start < middle && middle < end);
+    let journal = pg.local_journal();
+    journal
+        .mark_pending_after_mutation(start, middle, PendingMutationHint::Unknown)
+        .expect("record delayed prefix");
+    let batch = journal
+        .claim_pending_batch(true)
+        .expect("visible prefix must flush");
+    assert_eq!((batch.event_start, batch.event_end), (start, end));
+    let events = pg.local.read_events_range(start, end).expect("full range");
+    assert_eq!(
+        batch.ops,
+        RemoteApplyCoordinator::project_local_batch(&events).visible_ops
+    );
+}
+
+#[test]
+fn delayed_visible_prefix_precedes_visible_suffix() {
+    assert_delayed_visible_prefix_is_claimed(false);
+}
+
+#[test]
+fn delayed_visible_prefix_survives_local_only_suffix() {
+    assert_delayed_visible_prefix_is_claimed(true);
+}
+
+#[test]
 fn pending_state_survives_flushed_cursor_persist_failure() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let file = pg
