@@ -3881,6 +3881,56 @@ mod coordination_tests {
     }
 
     #[test]
+    fn file_lock_failed_release_stops_renewal_and_allows_peer_after_expiry() {
+        let adapter = InMemorySharedMetadataAdapter::new(SharedBackendProfile::postgres_baseline());
+        let client = FileLockLeaseCoordinator::new();
+        let ttl = Duration::from_secs(100);
+        let ino = 93;
+        block_on(async {
+            let kind = HardLockKind::Exclusive;
+            assert!(matches!(
+                client
+                    .acquire(&adapter, 1, ino, "a", kind, ttl, &ctx())
+                    .await,
+                Ok(FileLockLeaseAcquireOutcome::Acquired(_))
+            ));
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let cancelled = RemoteCallContext::with_timeout(ttl, cancel);
+            assert!(matches!(
+                client.release(&adapter, 1, ino, "a", &cancelled).await,
+                Err(SharedMetadataError::Cancelled { .. })
+            ));
+            assert!(matches!(
+                adapter
+                    .acquire_file_lock(1, ino, "b", kind, ttl, &ctx())
+                    .await,
+                Ok(FileLockLeaseAcquireOutcome::Blocked(_))
+            ));
+
+            // Run the renewal sweep before expiry, then cross the original TTL.
+            adapter.state.lock().expect("state").clock_offset_ms = 60_000;
+            let due = client
+                .held()
+                .due_renewals(Instant::now() + Duration::from_secs(60));
+            for &(inode, lease_ttl, _) in &due {
+                client
+                    .renew(&adapter, 1, inode, "a", lease_ttl, &ctx())
+                    .await
+                    .expect("renew");
+            }
+            adapter.state.lock().expect("state").clock_offset_ms = 110_000;
+            assert!(matches!(
+                adapter
+                    .acquire_file_lock(1, ino, "b", kind, ttl, &ctx())
+                    .await,
+                Ok(FileLockLeaseAcquireOutcome::Acquired(_))
+            ));
+            assert!(due.is_empty());
+        });
+    }
+
+    #[test]
     fn file_lock_due_renewal_sweep_updates_generation_and_forgets_lost_lease() {
         let adapter = InMemorySharedMetadataAdapter::new(SharedBackendProfile::postgres_baseline());
         let client_a = FileLockLeaseCoordinator::new();
