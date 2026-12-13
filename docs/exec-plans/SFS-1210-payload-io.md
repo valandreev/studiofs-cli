@@ -10,7 +10,8 @@ A short cold read can fetch multiple authenticated SFEC frames. Charge the encry
 - [x] 2026-12-13 — Reproduced Unix errno, cancellation, preemption and short-range errors. Implemented fixes. Five focused WSL cache checks passed.
 - [x] 2026-12-13 — Windows cache (4), data (20), and VFS (6) selected tests passed. The scheduler regression previously failed the 1.6-second minimum. Check, formatting, and WSL cache Clippy passed.
 - [x] 2026-12-13 — Removed the redundant return binding reported by Clippy. Windows all-targets Clippy with warnings denied, check and formatting passed. Reviewed the cache, scheduler, budget, tests and documentation diff.
-- [x] 2026-12-13 � Reproduced cancellation before and during settlement and preserved unpaid ciphertext charges across both boundaries.
+- [x] 2026-12-13 — Reproduced cancellation before and during settlement and preserved unpaid ciphertext charges across both boundaries.
+- [x] 2026-12-13 — Reproduced a refunded full GET during settlement (351000 vs 500288 microseconds). Use completed charges for full GETs and refundable reservations only before range requests.
 
 ## Discoveries and decisions
 

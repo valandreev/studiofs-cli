@@ -1089,8 +1089,13 @@ impl DataStore {
                 end: range.end,
             });
         }
-        self.charge_download_bytes(SFEC_HEADER_FIXED_LEN as u64, foreground)
-            .await?;
+        if !self
+            .payload_throttle
+            .acquire_download(SFEC_HEADER_FIXED_LEN, foreground)
+            .await
+        {
+            return Err(DataError::TransferCancelled);
+        }
         Ok(RangeDownloadBudget {
             store: self,
             range: range.clone(),
@@ -1101,11 +1106,9 @@ impl DataStore {
 
     /// Charge encrypted bytes measured from completed GETs.
     pub async fn charge_download_bytes(&self, bytes: u64, foreground: bool) -> DataResult<()> {
-        let bytes = usize::try_from(bytes)
-            .map_err(|_| DataError::Storage("object is too large to charge".into()))?;
         if !self
             .payload_throttle
-            .acquire_download(bytes, foreground)
+            .settle_download(bytes, foreground)
             .await
         {
             return Err(DataError::TransferCancelled);
@@ -3305,6 +3308,52 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn full_download_cancelled_during_settlement_keeps_completed_bytes() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let store =
+            DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
+        let key = "cancelled-full-get";
+        let plaintext = Bytes::from(vec![7; 250_000]);
+        store.put_by_key(key, plaintext.clone()).await.unwrap();
+        let len = raw.stat(key).await.unwrap().content_length();
+        store.set_payload_limits(None, Some(8));
+
+        let started = tokio::time::Instant::now();
+        let mut read = Box::pin(store.get_by_key_with_stats(key));
+        assert!(futures::poll!(&mut read).is_pending());
+        tokio::time::advance(Duration::from_millis(100)).await;
+        drop(read);
+
+        let (payload, stats) = store.get_by_key_with_stats(key).await.unwrap();
+        assert_eq!(payload.to_bytes(), plaintext);
+        assert_eq!(stats.encrypted_bytes, len);
+        // At 8 Mbps both completed GETs cost one microsecond per byte.
+        let expected = 2 * u128::from(len);
+        let elapsed = started.elapsed().as_micros();
+        assert!(
+            (expected..expected + 6_000).contains(&elapsed),
+            "{elapsed} vs {expected}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn payload_range_cancelled_before_get_refunds_prefix() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
+        store.set_payload_limits(None, Some(1));
+        for _ in 0..100 {
+            let mut reservation = Box::pin(store.acquire_download_range_budget(&(0..1), true));
+            assert!(futures::poll!(&mut reservation).is_pending());
+        }
+        let started = tokio::time::Instant::now();
+        let _budget = store
+            .acquire_download_range_budget(&(0..1), true)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(3));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn payload_range_cancelled_after_frame_get() {
         check_range_cost(RangeEnd::DropAfterGet).await;
     }
@@ -3826,7 +3875,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(
             !task.is_finished(),
-            "the complete encrypted size must be charged before the GET"
+            "the complete encrypted size must be charged before returning the plaintext"
         );
         tokio::time::advance(Duration::from_millis(100)).await;
 
