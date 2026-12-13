@@ -28,12 +28,34 @@ const DEFAULT_APP_NAME: &str = "studiofs.mount";
 const DEFAULT_SAMPLE_RATE: u32 = 100;
 const PROFILE_DIR_NAME: &str = "profiles";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ProfileEndpoint {
     url: String,
     username: Option<String>,
     password: Option<String>,
     tenant_id: Option<String>,
+}
+
+impl std::fmt::Debug for ProfileEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileEndpoint")
+            .field("url", &"<redacted>")
+            .field("has_username", &self.username.is_some())
+            .field("has_password", &self.password.is_some())
+            .field("has_tenant_id", &self.tenant_id.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[test]
+fn sfs1206_profile_debug_hides_credentials_and_url() {
+    let endpoint = ProfileEndpoint {
+        url: "https://marker.invalid/?key=marker".into(),
+        username: Some("marker-user".into()),
+        password: Some("marker-password".into()),
+        tenant_id: Some("marker-tenant".into()),
+    };
+    assert!(!format!("{endpoint:?}{endpoint:#?}").contains("marker"));
 }
 
 pub struct MountProfileSession {
