@@ -462,11 +462,15 @@ fn unmount_unix_with_detach(
             Err(error) => return Err(error).context("cannot verify mount owner"),
         };
         if current.pid != pid || current.instance_id != record.instance_id {
-            anyhow::bail!("mount owner changed at '{mount_point}'; refusing to signal PID {pid}");
+            anyhow::bail!("mount owner changed at '{mount_point}', stopping unmount of PID {pid}");
         }
         Ok(true)
     };
 
+    // Detach acts on the path, which a new mount may have claimed since preflight.
+    if !original_mount_active()? {
+        return Ok(());
+    }
     detach(mount_point, timing.detach_timeout)?;
     // Detach can outlive the mount process. Its PID may already have been reused.
     if !original_mount_active()? {
@@ -757,6 +761,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn unix_unmount_refuses_replacement_before_detach() {
+        use std::time::Duration;
+
+        let result = unmount_unix_with_detach(
+            "/mnt/studiofs-test",
+            &record_for(12345, Some("original")),
+            |_| Ok(record_for(12345, Some("replacement"))),
+            test_mount_active,
+            |_, _| panic!("must not signal a replacement mount"),
+            |_, _| panic!("must not detach a replacement mount"),
+            UnixUnmountTiming {
+                detach_timeout: Duration::ZERO,
+                timeout: Duration::ZERO,
+                poll_interval: Duration::ZERO,
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("owner changed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unix_unmount_refuses_replacement_after_detach() {
         assert_replacement_is_preserved(54321, Some("original"), false);
     }
@@ -773,15 +798,21 @@ mod tests {
 
         let _guard = unix_test_lock();
         unix_signal_log().lock().unwrap().clear();
+        unix_event_log().lock().unwrap().clear();
         let original = record_for(12345, Some("original"));
         let result = unmount_unix_with_detach(
             "/mnt/studiofs-test",
             &original,
             |_| {
-                if during_probe && !unix_signal_log().lock().unwrap().contains(&0) {
-                    Ok(original.clone())
+                let replaced = if during_probe {
+                    unix_signal_log().lock().unwrap().contains(&0)
                 } else {
+                    unix_event_log().lock().unwrap().contains(&"detach")
+                };
+                if replaced {
                     Ok(record_for(pid, instance))
+                } else {
+                    Ok(original.clone())
                 }
             },
             test_mount_active,
@@ -1025,8 +1056,8 @@ mod tests {
         );
         assert_eq!(
             *unix_event_log().lock().unwrap(),
-            vec!["detach", "check lock", "signal", "check lock"],
-            "the lifecycle lock must be checked between detach and SIGTERM"
+            vec!["check lock", "detach", "check lock", "signal", "check lock"],
+            "the lifecycle lock must be checked before and after detach"
         );
     }
 
