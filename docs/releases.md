@@ -138,7 +138,7 @@ Keep detailed internal evidence in the tracker or the exec plan instead, and
 check the notes before merging:
 
 ```bash
-grep -nE 'SFS-[0-9]|linear\.app|exec-?plans|target/|\]\(\.' docs/release-notes/v<version>.md
+grep -niE 'SFS-[0-9]|linear\.app|exec-?plans|target/|\]\(\.' docs/release-notes/v<version>.md
 ```
 
 The command should print nothing. The `SFS-EVT` event wire name is a format
