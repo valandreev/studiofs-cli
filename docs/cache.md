@@ -16,6 +16,18 @@ Runtime components:
 | Local-backend contract | `local` | Backend-agnostic trait used by VFS read/write/upload paths |
 | Cached-store runtime | `cached_store`, `upload_queue`, `upload_stage` | Writer pages, staging, cached reads, pending-upload queue, upload helpers, pinning, and runtime metrics |
 
+## Cache budget admission
+
+Single puts and batches share a byte budget within each local backend runtime.
+A batch reserves space for all writer blocks first, then admits downloads in
+input order using the remaining space. Downloads can trigger eviction but never
+wait for uploads. Scratch payloads bypass this budget.
+
+Reservations count alongside committed index bytes until publication or failure.
+When a reservation ends, other admissions refresh their index snapshot before
+using the released space. The reservation mutex is released before index reads,
+eviction, upload waits, and payload I/O.
+
 ## Physical filesystem headroom
 
 The existing mount maintenance worker checks the filesystem containing the
