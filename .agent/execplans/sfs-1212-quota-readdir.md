@@ -10,6 +10,7 @@ Extending files should reuse the mounted volume policy, including an unlimited q
 - [x] (2026-12-13) Reproduced 64 settings reads, 20,000 scalar ACL transactions, and eviction of the second cached file with a one-inode cap.
 - [x] (2026-12-13) Implement commit-aware settings caching, runtime forwarding, one-snapshot ACL resolution and observed cache admission.
 - [x] (2026-12-13) Completed focused tests, check, Clippy, formatting and whitespace validation.
+- [x] (2026-12-13) Integrated SFS-1200 at 695b6210, verified base-only replay and exercised a two-child listing across a rule change.
 
 ## Surprises & Discoveries
 
@@ -29,7 +30,7 @@ Count begin_read_txn calls on the test thread. Exercise 64 consecutive policy re
 
 ## Concrete Steps
 
-From the checkout set $env:CARGO_TARGET_DIR = Join-Path $PWD 'target/sfs1212'. Run cargo test -j 3 -p studiofs-meta -p studiofs-vfs --lib -- redb_engine::volume_settings::tests:: redb_engine::acl::tests:: vfs::namespace::tests::readdir vfs::acl::tests::readdir vfs::acl::tests::effective_acl_cache_overflow vfs::tests::logical_quota_. Check both packages with cargo check -j 3 and cargo clippy -j 3 --all-targets -- -D warnings using -p studiofs-meta -p studiofs-vfs. Run cargo fmt --all -- --check and git diff --check.
+From the checkout set $env:CARGO_TARGET_DIR = Join-Path $PWD 'target/sfs1212'. Run cargo test -j 3 -p studiofs-meta -p studiofs-vfs --lib -- redb_engine::volume_settings::tests:: redb_engine::acl::tests:: vfs::namespace::tests::readdir vfs::acl::tests::readdir vfs::acl::tests::effective_acl_cache_ vfs::tests::logical_quota_ coherence_degradation_retires_os_cache_generation. Check both packages with cargo check -j 3 and cargo clippy -j 3 --all-targets -- -D warnings using -p studiofs-meta -p studiofs-vfs. Run cargo fmt --all -- --check and git diff --check.
 
 ## Validation and Acceptance
 
@@ -41,7 +42,7 @@ Tests use disposable local databases. Repeat the focused commands after edits. N
 
 ## Artifacts and Notes
 
-PR #1175 also touches acl.rs and namespace_ops.rs. Both branches capture AclEpochs before the parent lookup. When integrating, keep cache_effective_access_levels as the single insertion point and call the SFS-1200 BEFORE_ACL_INSERT hook there before taking the lock. Keep its AFTER_ACL_NAMESPACE_BUMP hook after dropping the lock, its worker reset ordering and its tests. Do not restore the per-child insert loop.
+The merge retains one AclEpochs type and one cache_effective_access_levels insertion path for both individual lookups and listings. BEFORE_ACL_INSERT runs before locking. The namespace bump drops the guard before AFTER_ACL_NAMESPACE_BUMP can re-enter the cache. Coherence loss retires observations and evicts stale parents before advancing the ACL namespace epoch. Explicit Reset still invalidates settings.
 
 ## Interfaces and Dependencies
 
@@ -54,3 +55,5 @@ On Windows, 14 metadata and 17 VFS tests passed. The counters measured one cold 
 Both affected crates passed check and Clippy with all targets and warnings denied. Workspace formatting and git diff --check passed. No full suites, mounted tests or live services ran. ACL batch storage errors propagate to the caller to avoid treating unavailable rules as inherited grants.
 
 Revision 2026-12-13. Recorded initial failures, runtime forwarding, observed results and the merge boundary with SFS-1200.
+
+Revision 2026-12-13 after integration. On Windows the combined filters passed 15 metadata and 23 VFS tests. The exact stale-parent coherence-loss test passed again in 0.10 seconds under a 30-second process deadline. The base-only test warmed the default policy and replayed two limits without a local overlay. The second limit changed without quota enablement and required one fresh read. The listing test warmed the parent and verified that neither child was admitted across a rule change. Source inspection confirmed both ordinary listing APIs propagate batch errors before inheritance or ACL admission. No storage fault was injected. Both crates passed check and all-target Clippy with warnings denied. Formatting and whitespace checks passed.

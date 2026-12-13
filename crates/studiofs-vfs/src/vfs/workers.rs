@@ -1292,7 +1292,7 @@ impl StudioVfs {
     }
 
     fn retire_untrusted_coherence_cache(&self) {
-        // Prevent older attribute reads from refilling the cache during eviction.
+        // Reject older in-flight fills before collecting the keys to evict.
         self.retire_all_attr_read_observations();
         let mut known_inodes = self.runtime_namespace_invalidation_inodes();
         // The root directory is the conservative anchor for OS directory/name
@@ -1300,7 +1300,7 @@ impl StudioVfs {
         known_inodes.insert(ROOT_INO);
         self.bump_namespace_epoch();
         self.invalidate_attr_read_cache(known_inodes.clone());
-        // A new ACL walk must not inherit through a stale cached parent.
+        // A walk that observes the new epoch must not see a cached old parent.
         self.bump_acl_namespace_epoch();
         self.invalidate_kernel_inodes(known_inodes);
     }

@@ -300,6 +300,27 @@ mod tests {
     }
 
     #[test]
+    fn base_only_replay_refreshes_cached_settings_without_overlay_or_reset() {
+        let temp = studiofs_test_support::workspace_target_tempdir("quota-base-");
+        let engine = RedbMetaEngine::open(temp.path().join("meta.redb")).unwrap();
+        assert_eq!(engine.volume_settings().unwrap(), VolumeSettings::default());
+        for (revision, limit) in [(1, 4096), (2, 512)] {
+            let settings = VolumeSettings {
+                revision,
+                logical_quota_bytes: Some(limit),
+                ..VolumeSettings::default()
+            };
+            engine
+                .apply_replica_events_to_base(&[crate::MetaEvent::SetVolumeSettings { settings }])
+                .unwrap();
+            let before = READ_TXNS.get();
+            assert_eq!(engine.volume_settings().unwrap(), settings);
+            assert_eq!(engine.volume_settings().unwrap(), settings);
+            assert_eq!(READ_TXNS.get() - before, 1);
+        }
+    }
+
+    #[test]
     fn settings_fill_crossing_commit_reloads_the_new_limit() {
         let temp = studiofs_test_support::workspace_target_tempdir("quota-crossing-");
         let engine = RedbMetaEngine::open(temp.path().join("meta.redb")).unwrap();
