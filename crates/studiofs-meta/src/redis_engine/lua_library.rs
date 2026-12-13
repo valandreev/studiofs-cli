@@ -419,7 +419,7 @@ pub struct LuaSettingsCasRequest {
 }
 
 /// Request for `sfs_update_s3_settings` (7 KEYS).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LuaS3UpdateRequest {
     /// SFS-1014 publication fence.
     pub fence: PublicationFence,
@@ -431,6 +431,16 @@ pub struct LuaS3UpdateRequest {
     pub next_format_info: Vec<u8>,
     /// Optional settings revision CAS + change (trash-days update) committed with it.
     pub settings: Option<(u64, LuaSettingsEvent)>,
+}
+
+impl std::fmt::Debug for LuaS3UpdateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LuaS3UpdateRequest")
+            .field("expected_format_info", &"<redacted>")
+            .field("next_format_info", &"<redacted>")
+            .field("has_settings", &self.settings.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Request for `sfs_register_session` (3 KEYS).
@@ -2239,6 +2249,42 @@ mod tests {
         let mut items = vec![bulk("err"), bulk(code)];
         items.extend(fields.iter().map(|field| bulk(field)));
         array(items)
+    }
+
+    #[test]
+    fn sfs1206_s3_request_debug_hides_raw_payloads() {
+        let request = LuaS3UpdateRequest {
+            fence: fence(),
+            expected_uuid: "volume".into(),
+            expected_format_info: b"expected-marker".to_vec(),
+            next_format_info: b"next-marker".to_vec(),
+            settings: Some((
+                1,
+                LuaSettingsEvent {
+                    next_payload: b"settings-marker".to_vec(),
+                    client_id: "client".into(),
+                    client_timestamp_ms: 1,
+                    event_type: 19,
+                    event_payload: b"event-marker".to_vec(),
+                },
+            )),
+        };
+        for debug in [format!("{request:?}"), format!("{request:#?}")] {
+            let compact: String = debug.split_whitespace().collect();
+            for marker in [
+                "expected-marker",
+                "next-marker",
+                "settings-marker",
+                "event-marker",
+            ] {
+                let bytes = marker
+                    .bytes()
+                    .map(|b| b.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                assert!(!debug.contains(marker) && !compact.contains(&bytes));
+            }
+        }
     }
 
     fn fence() -> PublicationFence {
