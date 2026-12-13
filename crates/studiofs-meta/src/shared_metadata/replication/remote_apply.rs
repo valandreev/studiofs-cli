@@ -854,16 +854,22 @@ impl<'a> RemoteApplyCoordinator<'a> {
     ) -> MetaResult<()> {
         candidates.extend(Self::overlay_conflicts_for_events(batch_events).dentry_keys);
         for event in batch_events {
-            let ino = match event {
-                MetaEvent::RenameEntry { entry, .. } => entry.ino,
-                MetaEvent::RemoveAttr { ino } => *ino,
+            let (ino, displaced) = match event {
+                MetaEvent::RenameEntry {
+                    entry,
+                    displaced_remove_attr_ino,
+                    ..
+                } => (entry.ino, *displaced_remove_attr_ino),
+                MetaEvent::RemoveAttr { ino } => (*ino, None),
                 _ => continue,
             };
             // Retaining an open inode or a cursor gap must not retain published
             // aliases; final reconciliation still protects pending local names.
-            candidates.extend(RedbMetaEngine::serving_dentry_keys_for_inode_in_txn(
-                txn, ino,
-            )?);
+            for candidate in std::iter::once(ino).chain(displaced) {
+                candidates.extend(RedbMetaEngine::serving_dentry_keys_for_inode_in_txn(
+                    txn, candidate,
+                )?);
+            }
         }
         Ok(())
     }
@@ -993,6 +999,10 @@ impl<'a> RemoteApplyCoordinator<'a> {
         }
     }
 
+    fn set_attr_conflicts_with_overlay(ino: Ino, overlay: &OverlayConflictSets) -> bool {
+        overlay.block_inodes.contains(&ino) || overlay.attr_inodes.contains(&ino)
+    }
+
     pub(crate) fn serving_event_conflicts_with_overlay(
         event: &MetaEvent,
         overlay: &OverlayConflictSets,
@@ -1001,9 +1011,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
     ) -> bool {
         match event {
             MetaEvent::SetVolumeSettings { .. } => false,
-            MetaEvent::SetAttr { attr } => {
-                overlay.block_inodes.contains(&attr.ino) || overlay.attr_inodes.contains(&attr.ino)
-            }
+            MetaEvent::SetAttr { attr } => Self::set_attr_conflicts_with_overlay(attr.ino, overlay),
             MetaEvent::RemoveAttr { ino } => {
                 if overlay.remove_attr_inodes.contains(ino) {
                     return true;
@@ -1066,6 +1074,24 @@ impl<'a> RemoteApplyCoordinator<'a> {
                     }
                     MetaEvent::RemoveAttr { ino } | MetaEvent::RemoveRegularFileGraph { ino } => {
                         Some(*ino)
+                    }
+                    MetaEvent::RenameEntry {
+                        entry,
+                        displaced_set_attr,
+                        displaced_remove_attr_ino,
+                        ..
+                    } => {
+                        // Directory replacement cannot displace a regular file. A missing
+                        // base row alone must not trigger file cleanup for a directory.
+                        displaced_set_attr
+                            .as_ref()
+                            .as_ref()
+                            .filter(|attr| attr.kind == FileType::RegularFile)
+                            .map(|attr| attr.ino)
+                            .or_else(|| {
+                                displaced_remove_attr_ino
+                                    .filter(|_| entry.kind != FileType::Directory)
+                            })
                     }
                     _ => None,
                 }
@@ -1968,18 +1994,21 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 ..
             } = event
             {
-                let protected = |ino: Ino| {
-                    overlay.remove_attr_inodes.contains(&ino)
-                        || overlay.attr_inodes.contains(&ino)
-                        || overlay.block_inodes.contains(&ino)
-                };
+                // An open handle pins the inode, but does not own clean attributes.
                 for attr in [displaced_set_attr.as_mut(), moved_dir_attr.as_mut()] {
-                    if attr.as_ref().is_some_and(|attr| protected(attr.ino)) {
+                    if attr.as_ref().is_some_and(|attr| {
+                        Self::set_attr_conflicts_with_overlay(attr.ino, &overlay)
+                    }) {
                         *attr = None;
                     }
                 }
                 if displaced_remove_attr_ino.is_some_and(|ino| {
-                    protected(ino) || removed_inodes_with_local_regular_file_state.contains(&ino)
+                    Self::serving_event_conflicts_with_overlay(
+                        &MetaEvent::RemoveAttr { ino },
+                        &overlay,
+                        &removed_inodes,
+                        &removed_inodes_with_local_regular_file_state,
+                    )
                 }) {
                     *displaced_remove_attr_ino = None;
                 }
@@ -2778,9 +2807,13 @@ impl<'a> RemoteApplyCoordinator<'a> {
         RedbMetaEngine::record_regular_file_serving_reconcile_call_for_test();
         let mut ready_inodes = HashSet::new();
         for ino in inodes {
-            if overlay.attr_inodes.contains(ino)
-                || overlay.block_inodes.contains(ino)
-                || overlay.remove_attr_inodes.contains(ino)
+            if Self::set_attr_conflicts_with_overlay(*ino, overlay) {
+                continue;
+            }
+            // A missing base row would remove the serving mirror. An open handle
+            // pins that mirror, but must still see acknowledged link-count updates.
+            if overlay.remove_attr_inodes.contains(ino)
+                && RedbMetaEngine::get_base_attr_in_write_txn(txn, *ino)?.is_none()
             {
                 continue;
             }

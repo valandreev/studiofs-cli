@@ -3034,14 +3034,147 @@ fn replay_unlink_after_overlay_refresh(
 }
 
 #[test]
+fn replay_rename_page_reconciles_displaced_inode_after_self_ack() {
+    for (has_alias, open) in [(true, false), (false, false), (false, true), (true, true)] {
+        let (_dir, pg) = temp_pg_engine_for_unit();
+        let source = create_published_small_file(&pg, ROOT_INO, b"source", 77_225);
+        let target = create_published_small_file(&pg, ROOT_INO, b"target", 77_226);
+        if has_alias {
+            pg.link(target.ino, ROOT_INO, b"alias").unwrap();
+        }
+        let before = pg.get_attr(target.ino).unwrap();
+        let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+        let setup = pg.local.read_events_range(1, start).unwrap();
+        pg.local
+            .apply_replica_events_to_base(
+                &RemoteApplyCoordinator::project_local_batch(&setup).events,
+            )
+            .unwrap();
+        pg.local_journal().persist_flushed_event_seq(start).unwrap();
+        pg.rename(ROOT_INO, b"source", ROOT_INO, b"target").unwrap();
+        let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+        let events = pg.local.read_events_range(start, end).unwrap();
+        let projected = RemoteApplyCoordinator::project_local_batch(&events).events;
+        assert!(
+            projected
+                .iter()
+                .any(|event| matches!(event, MetaEvent::RenameEntry { .. }))
+        );
+        // Simulate an older serving mirror surviving repair until the local rename replays.
+        pg.local
+            .apply_replica_serving_state(&[MetaEvent::SetAttr { attr: before }])
+            .unwrap();
+        if open {
+            pg.note_active_open_inode(target.ino);
+        }
+        if open && !has_alias {
+            pg.local
+                .apply_replica_serving_state(&[MetaEvent::AddEntry {
+                    parent: ROOT_INO,
+                    name: b"obsolete".to_vec(),
+                    entry: DirEntryValue {
+                        ino: target.ino,
+                        kind: FileType::RegularFile,
+                    },
+                }])
+                .unwrap();
+            assert_eq!(pg.lookup(ROOT_INO, b"obsolete").unwrap().ino, target.ino);
+        }
+        let outcome = RemoteApplyCoordinator::new(&pg.local)
+            .apply_decoded_batches(
+                vec![
+                    DecodedReplayBatch {
+                        batch_version: 1,
+                        events: create_file_events(ROOT_INO + 99_001, ROOT_INO, b"peer"),
+                        is_self_batch: false,
+                    },
+                    DecodedReplayBatch {
+                        batch_version: 2,
+                        events: projected,
+                        is_self_batch: true,
+                    },
+                ],
+                None,
+                RemoteReplayApplyContext {
+                    last_seq: 0,
+                    current_namespace_version: 0,
+                    flushed_event_seq: start,
+                    next_event_seq: end,
+                    initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome.flushed_event_seq, Some(end));
+        assert_eq!(pg.lookup(ROOT_INO, b"target").unwrap().ino, source.ino);
+        if has_alias {
+            assert_eq!(pg.lookup(ROOT_INO, b"alias").unwrap().ino, target.ino);
+            assert_eq!(pg.get_attr(target.ino).unwrap().nlink, 1);
+        } else if open {
+            assert_eq!(pg.get_attr(target.ino).unwrap().size, 64);
+            assert!(matches!(
+                pg.lookup(ROOT_INO, b"obsolete"),
+                Err(MetaError::EntryNotFound { .. })
+            ));
+        } else {
+            assert!(matches!(
+                pg.get_attr(target.ino),
+                Err(MetaError::InodeNotFound(_))
+            ));
+        }
+    }
+}
+
+fn replay_rename_page(
+    pg: &PgMetaEngine,
+    start: u64,
+    overlay: OverlayConflictSets,
+    rename: MetaEvent,
+) {
+    let batches = vec![DecodedReplayBatch {
+        batch_version: 1,
+        events: vec![rename],
+        is_self_batch: false,
+    }];
+    RemoteApplyCoordinator::new(&pg.local)
+        .apply_decoded_batches(
+            batches,
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 0,
+                current_namespace_version: 0,
+                flushed_event_seq: start,
+                next_event_seq: pg.local.get_counter(NEXT_EVENT_SEQ).unwrap(),
+                initial_overlay: overlay,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
 fn foreign_rename_preserves_displaced_open_or_dirty_inode() {
-    for (open, has_alias) in [(true, false), (false, false), (false, true), (true, true)] {
+    for (open, has_alias, dirty) in [
+        (true, false, false),
+        (false, false, true),
+        (false, true, true),
+        (true, true, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
         let (_dir, pg) = temp_pg_engine_for_unit();
         let source = create_published_small_file(&pg, ROOT_INO, b"source", 77_222);
         let target = create_published_small_file(&pg, ROOT_INO, b"target", 77_223);
         if has_alias {
             pg.link(target.ino, ROOT_INO, b"alias").unwrap();
         }
+        let setup = pg
+            .local
+            .read_events_range(1, pg.local.get_counter(NEXT_EVENT_SEQ).unwrap())
+            .unwrap();
+        pg.local
+            .apply_replica_events_to_base(
+                &RemoteApplyCoordinator::project_local_batch(&setup).events,
+            )
+            .unwrap();
         let mut displaced = pg.get_attr(target.ino).unwrap();
         displaced.nlink -= 1;
         let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
@@ -3050,7 +3183,7 @@ fn foreign_rename_preserves_displaced_open_or_dirty_inode() {
             pg.note_active_open_inode(target.ino);
         }
         let overlay = pg.local_journal().local_overlay_conflicts().unwrap();
-        if !open {
+        if dirty {
             // Model a write after the overlay sample. The transaction must also
             // check the displaced inode's current local file state.
             set_file_state(&pg, target.ino, 71, 2);
@@ -3072,36 +3205,54 @@ fn foreign_rename_preserves_displaced_open_or_dirty_inode() {
             old_parent_attr: Box::new(None),
             new_parent_attr: Box::new(None),
         };
-        apply_foreign_batch(&pg, &[rename], &overlay, &HashSet::new()).unwrap();
+        replay_rename_page(&pg, end, overlay, rename);
         assert_eq!(pg.lookup(ROOT_INO, b"target").unwrap().ino, source.ino);
         assert!(matches!(
             pg.lookup(ROOT_INO, b"source"),
             Err(MetaError::EntryNotFound { .. })
         ));
         let attr = pg.get_attr(target.ino).unwrap();
-        assert_eq!(attr.size, if open { 64 } else { 71 });
+        assert_eq!(attr.size, if dirty { 71 } else { 64 });
         if has_alias {
             assert_eq!(pg.lookup(ROOT_INO, b"alias").unwrap().ino, target.ino);
-            assert_eq!(attr.nlink, 2);
+            assert_eq!(attr.nlink, if dirty { 2 } else { 1 });
         }
     }
 }
 
 #[test]
 fn foreign_rename_preserves_local_moved_directory_attr() {
+    check_directory_rename(true);
+}
+
+#[test]
+fn replay_rename_page_updates_open_directory_parent() {
+    check_directory_rename(false);
+}
+
+fn check_directory_rename(dirty: bool) {
     let (_dir, pg) = temp_pg_engine_for_unit();
-    let source = pg.create_dir(ROOT_INO, b"source", 0, 0, 0o755).unwrap();
-    let target = pg.create_dir(ROOT_INO, b"target", 0, 0, 0o755).unwrap();
+    let parent = pg.create_dir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap();
+    let mut source = pg.create_dir(ROOT_INO, b"source", 0, 0, 0o755).unwrap();
+    let target = pg.create_dir(parent.ino, b"target", 0, 0, 0o755).unwrap();
     let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
     pg.local_journal().persist_flushed_event_seq(end).unwrap();
-    let mut attr = pg.get_attr(source.ino).unwrap();
-    attr.uid = 123;
-    pg.set_attr(&attr).unwrap();
+    source.parent = parent.ino;
+    if dirty {
+        let mut chmod = pg.get_attr(target.ino).unwrap();
+        chmod.mode = 0o700;
+        pg.set_attr(&chmod).unwrap();
+        let mut attr = pg.get_attr(source.ino).unwrap();
+        attr.uid = 123;
+        pg.set_attr(&attr).unwrap();
+    } else {
+        pg.note_active_open_inode(source.ino);
+    }
     let overlay = pg.local_journal().local_overlay_conflicts().unwrap();
     let rename = MetaEvent::RenameEntry {
         parent: ROOT_INO,
         name: b"source".to_vec(),
-        new_parent: ROOT_INO,
+        new_parent: parent.ino,
         new_name: b"target".to_vec(),
         entry: DirEntryValue {
             ino: source.ino,
@@ -3113,9 +3264,13 @@ fn foreign_rename_preserves_local_moved_directory_attr() {
         old_parent_attr: Box::new(None),
         new_parent_attr: Box::new(None),
     };
-    apply_foreign_batch(&pg, &[rename], &overlay, &HashSet::new()).unwrap();
-    assert_eq!(pg.lookup(ROOT_INO, b"target").unwrap().ino, source.ino);
-    assert_eq!(pg.get_attr(source.ino).unwrap().uid, 123);
+    replay_rename_page(&pg, end, overlay, rename);
+    assert_eq!(pg.lookup(parent.ino, b"target").unwrap().ino, source.ino);
+    if dirty {
+        assert_eq!(pg.get_attr(source.ino).unwrap().uid, 123);
+    } else {
+        assert_eq!(pg.get_attr(source.ino).unwrap().parent, parent.ino);
+    }
     assert!(matches!(
         pg.get_attr(target.ino),
         Err(MetaError::InodeNotFound(_))
