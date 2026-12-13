@@ -50,7 +50,7 @@ use super::diagnostics::{RedisDiagnosticsRecorder, RedisDiagnosticsSnapshot};
 use super::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
 use super::lua_library::{LuaPruneReply, publish_event_batch_cmd};
 use super::publish::{
-    RedisBatchIdentity, RedisPublishOutcome, prepare_publish_request,
+    RedisBatchIdentity, RedisPublishOutcome, build_lua_publish_request,
     publication_request_fingerprint, publish_event_batch_once, release_client_ack,
     validate_publication_session,
 };
@@ -573,8 +573,7 @@ impl RedisEventLogAdapter {
         // check and BEFORE recording `pending_unknown`, so neither local
         // validation nor deadline expiry during projection can ever wedge the
         // slot before any RPC is issued.
-        let lua =
-            prepare_publish_request(self.transport.as_ref(), keys, request, identity, ctx).await?;
+        let lua = build_lua_publish_request(request, identity)?;
         let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
         ctx.check("publish_event_batch")?;
         let mut attempting = state.clone();
@@ -1467,9 +1466,6 @@ mod tests {
             _ctx: &'a RemoteCallContext,
         ) -> RedisTransportFuture<'a, Value> {
             let args = cmd_text(cmd);
-            if args[0] == "HSCAN" && args[1].ends_with(":acl") {
-                return Box::pin(async { Ok(Value::Array(vec![bulk("0"), Value::Array(vec![])])) });
-            }
             let step = self
                 .steps
                 .lock()

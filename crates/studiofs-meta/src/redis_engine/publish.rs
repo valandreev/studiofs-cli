@@ -211,48 +211,6 @@ fn acl_ops(events: &[EncodedEvent], known: &mut BTreeMap<u64, BTreeSet<String>>)
     ops
 }
 
-/// The checksum-pinned v1 library accepts only explicit field deletes. Resolve
-/// existing mirror fields before dispatch and include deletes in the same FCALL.
-/// Foreground authorization always reads the local event-derived ACL.
-pub(super) async fn prepare_publish_request(
-    transport: &dyn RedisCommandTransport,
-    keys: &VolumeKeys,
-    request: &PublishEventBatchRequest,
-    identity: RedisBatchIdentity,
-    ctx: &RemoteCallContext,
-) -> SharedMetadataResult<LuaPublishRequest> {
-    let mut lua = build_lua_publish_request(request, identity)?;
-    let removed: BTreeSet<_> = lua
-        .batches
-        .iter()
-        .flat_map(|batch| &batch.trash_ops)
-        .filter_map(|op| match op {
-            LuaTrashOp::CheckInodeRemoval { ino } => Some(*ino),
-            _ => None,
-        })
-        .collect();
-    if removed.is_empty() {
-        return Ok(lua);
-    }
-    let mut known = BTreeMap::<u64, BTreeSet<String>>::new();
-    super::settings::scan_hash(transport, &keys.acl, OP_PUBLISH, ctx, |field, _| {
-        let field = String::from_utf8(field)
-            .map_err(|_| integrity_error(OP_PUBLISH, "invalid ACL field"))?;
-        if let Some((prefix, _)) = field.split_once(':')
-            && let Ok(ino) = prefix.parse::<u64>()
-            && removed.contains(&ino)
-        {
-            known.entry(ino).or_default().insert(field);
-        }
-        Ok(())
-    })
-    .await?;
-    for (batch, input) in lua.batches.iter_mut().zip(&request.batches) {
-        batch.acl_ops = acl_ops(&input.events, &mut known);
-    }
-    Ok(lua)
-}
-
 fn lua_batch(
     batch: &EncodedEventBatch,
     known: &mut BTreeMap<u64, BTreeSet<String>>,
@@ -357,6 +315,10 @@ pub fn build_lua_publish_request(
     if events > MAX_EVENTS_PER_PUBLISHED_BATCH {
         return Err(too_large(events, MAX_EVENTS_PER_PUBLISHED_BATCH));
     }
+    // The v1 ACL mirror has no inode index. Clear only fields written earlier
+    // in this request, across batch boundaries. Older fields can remain stale
+    // after removal or displacement. Authorization uses event-derived redb.
+    // Scanning the volume here could exhaust every publication retry deadline.
     let mut known = BTreeMap::new();
     let batches = request
         .batches
@@ -537,7 +499,7 @@ pub async fn publish_event_batch_once(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<RedisPublishOutcome> {
     ctx.check(OP_PUBLISH)?;
-    let lua = prepare_publish_request(transport, keys, request, identity, ctx).await?;
+    let lua = build_lua_publish_request(request, identity)?;
     let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
     publish_prepared_event_batch_once(
         transport,
@@ -686,21 +648,6 @@ pub(super) mod test_support {
             cmd: &'a redis::Cmd,
             _ctx: &'a RemoteCallContext,
         ) -> RedisTransportFuture<'a, redis::Value> {
-            if command_args(cmd)[0] == "HSCAN"
-                && command_args(cmd)[1].ends_with(":acl")
-                && !matches!(
-                    self.steps.lock().unwrap().front(),
-                    Some(Step::Query {
-                        command: "HSCAN",
-                        ..
-                    })
-                )
-            {
-                return Box::pin(ready(Ok(redis::Value::Array(vec![
-                    redis::Value::BulkString(b"0".to_vec()),
-                    redis::Value::Array(vec![]),
-                ]))));
-            }
             let reply = match self.pop() {
                 Step::Query { command, reply } => {
                     assert_eq!(command_args(cmd)[0], command, "unexpected query");
@@ -1150,81 +1097,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acl_removal_pages_existing_mirror_without_changing_the_v1_fingerprint() {
-        let page = |cursor, fields| Step::Query {
-            command: "HSCAN",
-            reply: Ok(array(vec![bulk(cursor), array(fields)])),
-        };
+    async fn acl_removal_without_rules_publishes_displacing_rename_without_reads() {
+        let req = request(vec![batch(vec![MetaEvent::RenameEntry {
+            parent: 1,
+            name: b"from".to_vec(),
+            new_parent: 1,
+            new_name: b"to".to_vec(),
+            entry: crate::types::DirEntryValue {
+                ino: 59,
+                kind: crate::types::FileType::Directory,
+            },
+            displaced_set_attr: Box::new(None),
+            displaced_remove_attr_ino: Some(60),
+            moved_dir_attr: Box::new(None),
+            old_parent_attr: Box::new(None),
+            new_parent_attr: Box::new(None),
+        }])]);
+        let lua = build_lua_publish_request(&req, identity()).unwrap();
+        assert_eq!(
+            lua.request_fingerprint,
+            publication_request_fingerprint(&req)
+        );
+        assert!(lua.batches[0].acl_ops.is_empty());
+        assert_eq!(
+            lua.batches[0].trash_ops,
+            [LuaTrashOp::CheckInodeRemoval { ino: 60 }]
+        );
+
         let transport = ScriptedTransport::new(vec![
-            page(
-                "7",
-                vec![
-                    bulk("60:alice"),
-                    bulk("1:0"),
-                    bulk("600:other"),
-                    bulk("1:0"),
-                ],
-            ),
-            page(
-                "0",
-                vec![
-                    bulk("60:team:bob"),
-                    bulk("2:0"),
-                    bulk("60:alice"),
-                    bulk("1:0"),
-                ],
-            ),
+            Step::Fcall {
+                function: FN_PUBLISH_EVENT_BATCH,
+                reply: Ok((publish_ok(5, 5, 1, 150), durable(1))),
+            },
+            hint_published(TEST_CH_META, r#"{"v":5}"#),
         ]);
-        let request = one_event_request();
-        let projected = prepare_publish_request(&transport, &keys(), &request, identity(), &ctx())
-            .await
-            .unwrap();
+        let diagnostics = RedisDiagnosticsRecorder::default();
+        let outcome =
+            publish_event_batch_once(&transport, &keys(), &req, identity(), &diagnostics, &ctx())
+                .await
+                .unwrap();
+        assert_eq!(outcome.response.last_batch_version, 5);
         assert_eq!(transport.remaining(), 0);
-        assert_eq!(
-            projected.request_fingerprint,
-            publication_request_fingerprint(&request)
-        );
-        assert_eq!(
-            projected.batches[0].acl_ops,
-            vec![
-                LuaAclOp::Delete {
-                    field: "60:alice".into()
-                },
-                LuaAclOp::Delete {
-                    field: "60:team:bob".into()
-                },
-            ]
-        );
     }
 
     #[test]
-    fn acl_removal_clears_existing_and_new_fields_before_recreation() {
-        let mut known = BTreeMap::from([(42, BTreeSet::from(["42:existing".to_owned()]))]);
-        let set = || {
-            encoded(MetaEvent::SetAclRule {
-                ino: 42,
-                principal: "new".to_owned(),
-                access_level: AccessLevel::ReadOnly,
-            })
+    fn acl_removal_clears_prior_batch_fields_before_recreation() {
+        let set = |principal: &str| MetaEvent::SetAclRule {
+            ino: 42,
+            principal: principal.to_owned(),
+            access_level: AccessLevel::ReadOnly,
         };
-        let ops = acl_ops(
-            &[set(), encoded(MetaEvent::RemoveAttr { ino: 42 }), set()],
-            &mut known,
-        );
-        assert_eq!(ops.len(), 4);
+        let req = request(vec![
+            batch(vec![set("alice"), set("team:bob")]),
+            batch(vec![MetaEvent::RemoveAttr { ino: 42 }, set("alice")]),
+        ]);
+        let lua = build_lua_publish_request(&req, identity()).unwrap();
         assert_eq!(
-            ops[1],
-            LuaAclOp::Delete {
-                field: "42:existing".to_owned()
-            }
+            lua.batches[1].acl_ops,
+            [
+                LuaAclOp::Delete {
+                    field: "42:alice".into()
+                },
+                LuaAclOp::Delete {
+                    field: "42:team:bob".into()
+                },
+                LuaAclOp::Set {
+                    field: "42:alice".into(),
+                    access_level: AccessLevel::ReadOnly as u8,
+                },
+            ]
         );
-        assert_eq!(
-            ops[2],
-            LuaAclOp::Delete {
-                field: "42:new".to_owned()
-            }
-        );
-        assert_eq!(known[&42], BTreeSet::from(["42:new".to_owned()]));
     }
 
     #[test]
