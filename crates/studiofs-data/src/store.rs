@@ -290,10 +290,29 @@ impl RangeDownloadBudget<'_> {
     }
 
     /// Charge completed frame bodies exactly once, excluding the prepaid prefix.
-    pub async fn finish(self) -> DataResult<()> {
-        self.store
-            .charge_download_bytes(self.frame_bytes.into_inner(), self.foreground)
+    pub async fn finish(mut self) -> DataResult<()> {
+        // Transfer ownership to the settlement ticket in this poll. Dropping
+        // an unpolled finish future still runs the budget's Drop below.
+        let bytes = std::mem::take(self.frame_bytes.get_mut());
+        if self
+            .store
+            .payload_throttle
+            .settle_download(bytes, self.foreground)
             .await
+        {
+            Ok(())
+        } else {
+            Err(DataError::TransferCancelled)
+        }
+    }
+}
+
+impl Drop for RangeDownloadBudget<'_> {
+    fn drop(&mut self) {
+        let bytes = *self.frame_bytes.get_mut();
+        if bytes != 0 {
+            self.store.payload_throttle.retain_download(bytes);
+        }
     }
 }
 
@@ -3217,6 +3236,87 @@ mod tests {
         // Frame 1 directly follows frame 0 and is merged into the head read: nothing to overlap.
         let peak = peak_concurrent_range_reads(DEFAULT_SFEC_FRAME_SIZE as u64 + 10, 4096).await;
         assert_eq!(peak, 1, "adjacent frame must not issue a separate read");
+    }
+
+    enum RangeEnd {
+        DropAfterGet,
+        DropDuringSettlement,
+        RequestTimeout,
+    }
+
+    async fn check_range_cost(end: RangeEnd) {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let store =
+            DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
+        let key = "cancelled-range";
+        store
+            .put_by_key(
+                key,
+                create_object_buffer(Bytes::from(vec![7; 250_000])).unwrap(),
+            )
+            .await
+            .unwrap();
+        let len = raw.stat(key).await.unwrap().content_length();
+        store.set_payload_limits(None, Some(8));
+        let budget = store
+            .acquire_download_range_budget(&(0..1), true)
+            .await
+            .unwrap();
+        let read = budget.read_frames(key, SFEC_HEADER_FIXED_LEN as u64..len);
+        if matches!(end, RangeEnd::RequestTimeout) {
+            // Complete a real frame GET, then stall the remaining request
+            // inside the timeout while the scheduler owns the budget.
+            let request = async {
+                read.await.unwrap();
+                std::future::pending::<()>().await;
+            };
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(10), request)
+                    .await
+                    .is_err()
+            );
+        } else {
+            read.await.unwrap();
+        }
+        let started = tokio::time::Instant::now();
+        match end {
+            RangeEnd::DropDuringSettlement => {
+                let mut finish = Box::pin(budget.finish());
+                assert!(futures::poll!(&mut finish).is_pending());
+                tokio::time::advance(std::time::Duration::from_millis(100)).await;
+                drop(finish);
+            }
+            RangeEnd::DropAfterGet => drop(budget),
+            RangeEnd::RequestTimeout => budget.finish().await.unwrap(),
+        }
+        // At 8 Mbps each ciphertext byte takes one microsecond. A real
+        // subsequent read pays its own full cost plus the prior frame body.
+        let (payload, stats) = store
+            .get_payload_range_by_key_with_stats(key, 0..1)
+            .await
+            .unwrap();
+        assert_eq!(payload.as_ref(), &[7]);
+        let expected = u128::from(len - SFEC_HEADER_FIXED_LEN as u64 + stats.encrypted_bytes);
+        let elapsed = started.elapsed().as_micros();
+        assert!(
+            (expected..expected + 6_000).contains(&elapsed),
+            "{elapsed} vs {expected}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn payload_range_cancelled_after_frame_get() {
+        check_range_cost(RangeEnd::DropAfterGet).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn payload_range_cancelled_during_settlement() {
+        check_range_cost(RangeEnd::DropDuringSettlement).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn payload_range_timeout_settles_completed_frames_once() {
+        check_range_cost(RangeEnd::RequestTimeout).await;
     }
 
     #[tokio::test(start_paused = true)]

@@ -10,6 +10,7 @@ A short cold read can fetch multiple authenticated SFEC frames. Charge the encry
 - [x] 2026-12-13 — Reproduced Unix errno, cancellation, preemption and short-range errors. Implemented fixes. Five focused WSL cache checks passed.
 - [x] 2026-12-13 — Windows cache (4), data (20), and VFS (6) selected tests passed. The scheduler regression previously failed the 1.6-second minimum. Check, formatting, and WSL cache Clippy passed.
 - [x] 2026-12-13 — Removed the redundant return binding reported by Clippy. Windows all-targets Clippy with warnings denied, check and formatting passed. Reviewed the cache, scheduler, budget, tests and documentation diff.
+- [x] 2026-12-13 � Reproduced cancellation before and during settlement and preserved unpaid ciphertext charges across both boundaries.
 
 ## Discoveries and decisions
 
@@ -46,3 +47,13 @@ In WSL use the absolute target/sfs1210-linux directory and select unbuffered_fal
 Revised 2026-12-13 after regression runs to record the observed failures and the reason for accounting at queue transitions and completed reads.
 
 Review follow-up on 2026-12-13 added both Darwin unsupported-operation codes to the fallback test and scheduled that test and handle reuse in the macOS payload read job. The range scheduler test now resumes real time before the header reservation completes and asserts zero retries and zero S3 errors.
+
+## Caller cancellation follow-up
+
+The initial paused-clock regressions measured 1,000 and 101,000 microseconds instead of at least 250,174 for a completed frame followed by another prefix at 8 Mbps. The second case dropped settlement after 100 ms. Both tests now read a second encrypted payload through the direct API and bound the total service time on both sides to detect double charging. A separate timeout test stalls the request after the GET and explicitly finishes its budget.
+
+Direct reads and FetchScheduler share RangeDownloadBudget. Drop retains completed bytes until the first poll of finish transfers ownership to a non-refundable ticket. Ticket removal credits elapsed service before preserving the balance. The throttle combines abandoned bytes at the queue head or after a live waiter so later cancellations cannot continually postpone earlier foreground requests. Idle time pays down the head balance. No cancellation creates a persistent task or queue entry. Network timeout and permit boundaries are unchanged.
+
+Repeat the focused data and VFS commands above. The payload_throttle selection includes 1,000 cancelled settlements, finite rate changes, unlimited mode and shutdown. The payload_range_ selection covers both cancellation points, timeout, short reads and authentication failure.
+
+Windows validation passed for 24 data tests and 6 VFS tests, cargo check, all-targets Clippy with warnings denied for both crates, formatting and diff hygiene. The timeout test uses a stalled future after an in-memory GET. No live S3 or mount was exercised.
