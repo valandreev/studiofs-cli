@@ -1603,13 +1603,20 @@ impl VfsUploadMetaPort {
     }
 }
 
+fn upload_inode_attr(result: VfsResult<InodeAttr>) -> VfsResult<Option<InodeAttr>> {
+    // Returning None authorizes removal of the only local copy.
+    match result {
+        Ok(attr) => Ok(Some(attr)),
+        Err(VfsError::Meta(studiofs_meta::MetaError::InodeNotFound(_))) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 impl UploadMetaPort for VfsUploadMetaPort {
     async fn get_attr(&self, ino: Ino) -> VfsResult<Option<InodeAttr>> {
         let meta = self.vfs.meta.clone();
-        Ok(
-            run_meta_maintenance(meta, move |engine: Arc<dyn VfsMeta>| engine.get_attr(ino))
-                .await
-                .ok(),
+        upload_inode_attr(
+            run_meta_maintenance(meta, move |engine: Arc<dyn VfsMeta>| engine.get_attr(ino)).await,
         )
     }
 
@@ -3329,6 +3336,7 @@ mod tests {
         reattached_uploads: Arc<Mutex<Vec<ReattachedUploadRecord>>>,
         reattach_epoch: Arc<Mutex<Option<u64>>>,
         reattach_epoch_sequence: Arc<Mutex<Vec<Option<u64>>>>,
+        attr_error: Arc<Mutex<Option<VfsError>>>,
         advance_epoch_after_get_attr: Arc<AtomicBool>,
         restore_overlay_on_gate: Arc<Mutex<Option<(Ino, u64)>>>,
     }
@@ -3345,6 +3353,7 @@ mod tests {
                 reattached_uploads: Arc::new(Mutex::new(Vec::new())),
                 reattach_epoch: Arc::new(Mutex::new(None)),
                 reattach_epoch_sequence: Arc::new(Mutex::new(Vec::new())),
+                attr_error: Arc::default(),
                 advance_epoch_after_get_attr: Arc::new(AtomicBool::new(false)),
                 restore_overlay_on_gate: Arc::new(Mutex::new(None)),
             }
@@ -3353,6 +3362,9 @@ mod tests {
 
     impl UploadMetaPort for FakeMeta {
         async fn get_attr(&self, ino: Ino) -> VfsResult<Option<InodeAttr>> {
+            if let Some(error) = self.attr_error.lock().take() {
+                return upload_inode_attr(Err(error));
+            }
             let mut attrs = self.attrs.lock();
             let attr = attrs.get(&ino).cloned().flatten();
             // Models a local size change committing right after this read.
@@ -4575,6 +4587,59 @@ mod tests {
             let entry = index.get_entry(object_id).unwrap().unwrap();
             assert_eq!(entry.xxh64, expected, "object {object_id}");
         }
+    }
+
+    #[tokio::test]
+    async fn process_upload_preserves_local_payload_on_attr_storage_error() {
+        let (processor, coordinator, local, meta, _, _, _) = processor_fixture();
+        let op = make_pending_upload();
+        coordinator.pending_inodes.lock().insert(op.ino);
+        *meta.attr_error.lock() = Some(VfsError::Meta(studiofs_meta::MetaError::Storage(
+            "transient attribute read failure".into(),
+        )));
+
+        let outcome = processor.process_upload(op.clone()).await;
+
+        assert!(local.upload_stage_removed.lock().is_empty());
+        assert!(local.removed.lock().is_empty());
+        assert!(local.upload_hot_removed.lock().is_empty());
+        assert!(coordinator.cancelled.lock().is_empty());
+        assert_eq!(outcome, UploadOutcome::Requeued);
+        let requeued = coordinator.requeued.lock();
+        assert_eq!(requeued.len(), 1);
+        assert_eq!(requeued[0].object_id, op.object_id);
+        assert_eq!(requeued[0].retry_count, op.retry_count + 1);
+    }
+
+    #[tokio::test]
+    async fn process_upload_cancels_when_attr_reports_missing_inode() {
+        let (processor, coordinator, local, meta, _, _, _) = processor_fixture();
+        let op = make_pending_upload();
+        coordinator.pending_inodes.lock().insert(op.ino);
+        *meta.attr_error.lock() = Some(VfsError::Meta(studiofs_meta::MetaError::InodeNotFound(
+            op.ino,
+        )));
+
+        let outcome = processor.process_upload(op.clone()).await;
+
+        assert_eq!(outcome, UploadOutcome::CancelledDeleted);
+        assert_eq!(local.removed.lock().as_slice(), &[op.object_id]);
+        assert_eq!(coordinator.cancelled.lock().as_slice(), &[op.object_id]);
+    }
+
+    #[tokio::test]
+    async fn cancel_stale_upload_preserves_local_payload_on_attr_error() {
+        let (processor, coordinator, local, meta, _, _, _) = processor_fixture();
+        let op = make_pending_upload();
+        *meta.attr_error.lock() = Some(VfsError::Other("metadata task failed".into()));
+
+        let result = processor.cancel_stale_upload(&op).await;
+
+        assert!(matches!(result, Err(VfsError::Other(_))));
+        assert!(local.upload_stage_removed.lock().is_empty());
+        assert!(local.removed.lock().is_empty());
+        assert!(local.upload_hot_removed.lock().is_empty());
+        assert!(coordinator.cancelled.lock().is_empty());
     }
 
     #[tokio::test]
