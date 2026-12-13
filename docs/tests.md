@@ -2048,6 +2048,16 @@ fsx gate:
 STUDIOFS_FSX_STRESS_SEED=11 cargo test -p studiofs-vfs --lib vfs::tests::fsx_like_write_truncate_stress_keeps_overlay_payloads -- --ignored --exact --nocapture
 ```
 
+### Open inodes and local attributes during replay
+
+These local metadata tests check open handles after a self-acknowledgement
+or a child purge rebuilds the overlay. They also verify that a foreign rename
+updates directory entries while preserving protected inode attributes.
+
+```sh
+cargo test -p studiofs-meta --lib -- replay_preserves_open_inode_after_ foreign_rename_preserves_
+```
+
 ### SFS-1021 Self-Publish Replay Preserves the Local Graph
 
 The metadata regressions cover truncate tombstones, an older complete publish,
