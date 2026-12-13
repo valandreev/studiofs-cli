@@ -380,6 +380,10 @@ impl KernelInvalidator for LiveKernelInvalidator {
         self.inner.inval_entry(parent, name);
     }
 
+    fn invalidation_delivery_failure_count(&self) -> u64 {
+        self.inner.invalidation_delivery_failure_count()
+    }
+
     fn reset_diagnostics(&self) {
         self.inner.reset_diagnostics();
     }
@@ -414,6 +418,10 @@ impl KernelInvalidator for OpenCacheKernelInvalidator {
 
     fn inval_entry(&self, parent: u64, name: &[u8]) {
         self.inner.inval_entry(parent, name);
+    }
+
+    fn invalidation_delivery_failure_count(&self) -> u64 {
+        self.inner.invalidation_delivery_failure_count()
     }
 
     fn reset_diagnostics(&self) {
