@@ -2794,6 +2794,12 @@ pub trait MetaReplication: Send + Sync {
         None
     }
 
+    /// Local commit boundary for short-lived negative xattr observations.
+    /// Engines without a reliable, nonblocking boundary disable reuse.
+    fn local_commit_generation(&self) -> Option<u64> {
+        None
+    }
+
     /// Drain committed invalidation scopes for the single mounted cache consumer.
     fn take_invalidation_batches(&self) -> Vec<crate::coherence::InvalidationBatch> {
         Vec::new()

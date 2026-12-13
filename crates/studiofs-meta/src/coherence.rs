@@ -143,6 +143,8 @@ impl PendingInvalidations {
 
 #[derive(Default)]
 pub(crate) struct InvalidationJournal {
+    // Includes commits with no cache intents, such as a capability xattr write.
+    commit_generation: u64,
     generation: u64,
     batches: Vec<InvalidationBatch>,
     count: usize,
@@ -150,7 +152,12 @@ pub(crate) struct InvalidationJournal {
 }
 
 impl InvalidationJournal {
+    pub(crate) fn commit_generation(&self) -> Option<u64> {
+        (self.commit_generation != u64::MAX).then_some(self.commit_generation)
+    }
+
     pub(crate) fn publish(&mut self, mut pending: PendingInvalidations) -> bool {
+        self.commit_generation = self.commit_generation.saturating_add(1);
         if pending.intents.is_empty() {
             return false;
         }

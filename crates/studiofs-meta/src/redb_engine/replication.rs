@@ -3573,6 +3573,15 @@ impl RedbMetaEngine {
 }
 
 impl MetaReplication for RedbMetaEngine {
+    fn local_commit_generation(&self) -> Option<u64> {
+        // Do not reuse an observation between redb commit and journal publication.
+        let _writer = self.write_txn_lock.try_lock().ok()?;
+        self.invalidation_journal
+            .try_lock()
+            .ok()?
+            .commit_generation()
+    }
+
     fn take_invalidation_batches(&self) -> Vec<crate::coherence::InvalidationBatch> {
         self.invalidation_journal
             .lock()

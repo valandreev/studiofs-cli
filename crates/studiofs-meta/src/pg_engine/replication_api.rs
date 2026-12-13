@@ -26,6 +26,10 @@ pub async fn query_remote_metadata_size(
 }
 
 impl MetaReplication for PgMetaEngine {
+    fn local_commit_generation(&self) -> Option<u64> {
+        self.local.local_commit_generation()
+    }
+
     fn take_invalidation_batches(&self) -> Vec<crate::coherence::InvalidationBatch> {
         self.local.take_invalidation_batches()
     }
