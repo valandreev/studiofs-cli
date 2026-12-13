@@ -3232,73 +3232,103 @@ fn replay_rename_page_updates_open_directory_parent() {
 
 #[test]
 fn replay_rename_page_preserves_pending_directory_move_until_self_ack() {
-    for same_parent in [false, true] {
-        let (_dir, pg) = temp_pg_engine_for_unit();
-        let peer = pg.create_dir(ROOT_INO, b"peer", 0, 0, 0o755).unwrap();
-        let local = pg.create_dir(ROOT_INO, b"local", 0, 0, 0o755).unwrap();
-        let mut source = pg.create_dir(ROOT_INO, b"source", 0, 0, 0o755).unwrap();
-        let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-        let setup = pg.local.read_events_range(1, start).unwrap();
-        pg.local
-            .apply_replica_events_to_base(
-                &RemoteApplyCoordinator::project_local_batch(&setup).events,
-            )
-            .unwrap();
-        pg.local_journal().persist_flushed_event_seq(start).unwrap();
-        let local_parent = if same_parent { ROOT_INO } else { local.ino };
-        pg.rename(ROOT_INO, b"source", local_parent, b"mine")
-            .unwrap();
-        let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
-        let events = pg.local.read_events_range(start, end).unwrap();
-        source.parent = peer.ino;
-        let rename = MetaEvent::RenameEntry {
-            parent: ROOT_INO,
-            name: b"source".to_vec(),
-            new_parent: peer.ino,
-            new_name: b"theirs".to_vec(),
-            entry: DirEntryValue {
-                ino: source.ino,
-                kind: FileType::Directory,
-            },
-            displaced_set_attr: Box::new(None),
-            displaced_remove_attr_ino: None,
-            moved_dir_attr: Box::new(Some(source.clone())),
-            old_parent_attr: Box::new(None),
-            new_parent_attr: Box::new(None),
-        };
-        let overlay = pg.local_journal().local_overlay_conflicts().unwrap();
-        replay_rename_page(&pg, start, overlay.clone(), rename);
-        let check_binding = || {
-            assert_eq!(pg.lookup(local_parent, b"mine").unwrap().ino, source.ino);
-            assert_eq!(pg.get_attr(source.ino).unwrap().parent, local_parent);
-            for (parent, name) in [(ROOT_INO, b"source"), (peer.ino, b"theirs")] {
-                assert!(matches!(
-                    pg.lookup(parent, name),
-                    Err(MetaError::EntryNotFound { .. })
-                ));
-            }
-        };
-        check_binding();
-        let outcome = RemoteApplyCoordinator::new(&pg.local)
-            .apply_decoded_batches(
-                vec![DecodedReplayBatch {
-                    batch_version: 2,
-                    events: RemoteApplyCoordinator::project_local_batch(&events).events,
-                    is_self_batch: true,
-                }],
-                None,
-                RemoteReplayApplyContext {
-                    last_seq: 1,
-                    current_namespace_version: 1,
-                    flushed_event_seq: start,
-                    next_event_seq: end,
-                    initial_overlay: overlay,
-                },
-            )
-            .unwrap();
-        check_binding();
-        assert_eq!(outcome.flushed_event_seq, Some(end));
+    check_directory_move_through_ack(LocalDirectoryChange::Move);
+    check_directory_move_through_ack(LocalDirectoryChange::RenameInPlace);
+}
+
+#[test]
+fn replay_rename_page_keeps_moved_parent_after_local_attr_ack() {
+    check_directory_move_through_ack(LocalDirectoryChange::ChangeUid);
+}
+
+enum LocalDirectoryChange {
+    Move,
+    RenameInPlace,
+    ChangeUid,
+}
+
+fn check_directory_move_through_ack(change: LocalDirectoryChange) {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let peer = pg.create_dir(ROOT_INO, b"peer", 0, 0, 0o755).unwrap();
+    let local = pg.create_dir(ROOT_INO, b"local", 0, 0, 0o755).unwrap();
+    let mut source = pg.create_dir(ROOT_INO, b"source", 0, 0, 0o755).unwrap();
+    let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let setup = pg.local.read_events_range(1, start).unwrap();
+    pg.local
+        .apply_replica_events_to_base(&RemoteApplyCoordinator::project_local_batch(&setup).events)
+        .unwrap();
+    pg.local_journal().persist_flushed_event_seq(start).unwrap();
+    let local_parent = match change {
+        LocalDirectoryChange::Move => Some(local.ino),
+        LocalDirectoryChange::RenameInPlace => Some(ROOT_INO),
+        LocalDirectoryChange::ChangeUid => None,
+    };
+    if let Some(parent) = local_parent {
+        pg.rename(ROOT_INO, b"source", parent, b"mine").unwrap();
+    } else {
+        let mut attr = source.clone();
+        attr.uid = 123;
+        pg.set_attr(&attr).unwrap();
     }
+    let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let events = pg.local.read_events_range(start, end).unwrap();
+    source.parent = peer.ino;
+    let rename = MetaEvent::RenameEntry {
+        parent: ROOT_INO,
+        name: b"source".to_vec(),
+        new_parent: peer.ino,
+        new_name: b"theirs".to_vec(),
+        entry: DirEntryValue {
+            ino: source.ino,
+            kind: FileType::Directory,
+        },
+        displaced_set_attr: Box::new(None),
+        displaced_remove_attr_ino: None,
+        moved_dir_attr: Box::new(Some(source.clone())),
+        old_parent_attr: Box::new(None),
+        new_parent_attr: Box::new(None),
+    };
+    let overlay = pg.local_journal().local_overlay_conflicts().unwrap();
+    replay_rename_page(&pg, start, overlay.clone(), rename);
+    let check_binding = || {
+        let moved = pg.get_attr(source.ino).unwrap();
+        assert!(matches!(
+            pg.lookup(ROOT_INO, b"source"),
+            Err(MetaError::EntryNotFound { .. })
+        ));
+        if let Some(parent) = local_parent {
+            assert_eq!(pg.lookup(parent, b"mine").unwrap().ino, source.ino);
+            assert_eq!(moved.parent, parent);
+            assert!(matches!(
+                pg.lookup(peer.ino, b"theirs"),
+                Err(MetaError::EntryNotFound { .. })
+            ));
+        } else {
+            assert_eq!(pg.lookup(peer.ino, b"theirs").unwrap().ino, source.ino);
+            assert_eq!(moved.uid, 123);
+            assert_eq!(moved.parent, peer.ino);
+        }
+    };
+    check_binding();
+    let outcome = RemoteApplyCoordinator::new(&pg.local)
+        .apply_decoded_batches(
+            vec![DecodedReplayBatch {
+                batch_version: 2,
+                events: RemoteApplyCoordinator::project_local_batch(&events).events,
+                is_self_batch: true,
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 1,
+                current_namespace_version: 1,
+                flushed_event_seq: start,
+                next_event_seq: end,
+                initial_overlay: overlay,
+            },
+        )
+        .unwrap();
+    check_binding();
+    assert_eq!(outcome.flushed_event_seq, Some(end));
 }
 
 fn check_directory_rename(dirty: bool) {
