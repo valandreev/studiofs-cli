@@ -151,23 +151,23 @@ impl AimdController {
     /// Acquire a permit.  Blocks (async) until the number of in-flight
     /// requests drops below `floor(window)`.
     pub async fn acquire(&self) -> AimdPermit<'_> {
+        if let Some(permit) = self.try_acquire() {
+            return permit;
+        }
+        self.wait_for_permit(|| self.try_acquire()).await
+    }
+
+    /// Retry a failed admission, including any caller-specific reservation policy.
+    pub(crate) async fn wait_for_permit<'a>(
+        &'a self,
+        mut try_admit: impl FnMut() -> Option<AimdPermit<'a>>,
+    ) -> AimdPermit<'a> {
         loop {
-            // Neutral releases use notify_one, so register before checking the window.
-            let notified = self.notify.notified();
+            let notified = self.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
-                let mut st = self.state.lock();
-                let now = revalidate_idle_if_enabled_locked(&mut st);
-                let limit = effective_limit_from_state(&st);
-                if st.in_flight < limit {
-                    st.in_flight += 1;
-                    update_last_activity_if_enabled(&mut st, now);
-                    return AimdPermit {
-                        controller: self,
-                        resolved: false,
-                    };
-                }
+            if let Some(permit) = try_admit() {
+                return permit;
             }
             notified.await;
         }
@@ -197,8 +197,9 @@ impl AimdController {
     /// is now available. Callers must re-check their admission condition after
     /// awaiting it.
     ///
-    /// Register the future *before* checking admission conditions to avoid
-    /// missed wakeups.
+    /// After a failed fast path, pin this future and call `enable()` before
+    /// rechecking admission. Creation alone cannot prevent two `notify_one`
+    /// releases from coalescing before the first poll.
     pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
     }
@@ -588,18 +589,33 @@ mod tests {
     #[tokio::test]
     async fn two_neutral_releases_admit_both_waiting_acquires() {
         let controller = AimdController::new(test_config());
-        let first = controller.try_acquire().unwrap();
-        let second = controller.try_acquire().unwrap();
-        let a = controller.acquire();
-        let b = controller.acquire();
-        tokio::pin!(a, b);
-        assert!(futures::poll!(&mut a).is_pending());
-        assert!(futures::poll!(&mut b).is_pending());
+        use futures::FutureExt;
 
-        drop((first, second));
-        let _permits = tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(a, b) })
-            .await
-            .expect("both released slots must be usable without another release");
+        let mut held = Some((
+            controller.try_acquire().unwrap(),
+            controller.try_acquire().unwrap(),
+        ));
+        let mut second = None;
+        // Nest the second check inside the first so neither Notified has been
+        // polled when both neutral releases happen. Without enable(), only the
+        // inner waiter consumes the single stored notification.
+        let first = controller
+            .wait_for_permit(|| {
+                let result = controller.try_acquire();
+                if result.is_none() {
+                    second = controller
+                        .wait_for_permit(|| {
+                            let result = controller.try_acquire();
+                            drop(held.take());
+                            result
+                        })
+                        .now_or_never();
+                }
+                result
+            })
+            .now_or_never();
+        assert!(second.is_some(), "inner waiter missed its release");
+        assert!(first.is_some(), "outer waiter missed its release");
         assert!(controller.try_acquire().is_none());
     }
 

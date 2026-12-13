@@ -195,8 +195,6 @@ impl StudioVfs {
 
             let mut inserted_pending = false;
             let notified = self.state.file_lock.lock_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             let local_allowed = {
                 let mut pending = self.state.file_lock.pending_acquires.lock();
                 if match pending.get(&ino) {

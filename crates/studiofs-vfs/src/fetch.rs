@@ -1089,26 +1089,11 @@ impl FetchScheduler {
             let permit = match class {
                 FetchClass::Foreground => self.aimd.acquire().await,
                 FetchClass::Prefetch { .. } => {
-                    let deadline = Instant::now()
-                        + Duration::from_millis(
-                            self.prefetch_acquire_wait_ms.load(Ordering::Acquire),
-                        );
-                    loop {
-                        let notified = self.aimd.notified();
-                        if let Some(permit) = self.try_acquire_prefetch_permit() {
-                            break permit;
-                        }
-                        let now = Instant::now();
-                        if now >= deadline {
-                            self.metrics.prefetch_skips.fetch_add(1, Ordering::Relaxed);
-                            return Err(FetchError::PrefetchSkipped);
-                        }
-                        let remaining = deadline.saturating_duration_since(now);
-                        if tokio::time::timeout(remaining, notified).await.is_err() {
-                            self.metrics.prefetch_skips.fetch_add(1, Ordering::Relaxed);
-                            return Err(FetchError::PrefetchSkipped);
-                        }
-                    }
+                    let Some(permit) = self.acquire_prefetch_permit().await else {
+                        self.metrics.prefetch_skips.fetch_add(1, Ordering::Relaxed);
+                        return Err(FetchError::PrefetchSkipped);
+                    };
+                    permit
                 }
             };
             let _fetch_qos =
@@ -1438,6 +1423,22 @@ impl FetchScheduler {
         }
         let reserve = effective_prefetch_reserve_slots(self.prefetch_reserve_slots, limit);
         self.aimd.in_flight().saturating_add(reserve) < limit
+    }
+
+    async fn acquire_prefetch_permit(&self) -> Option<AimdPermit<'_>> {
+        let wait = Duration::from_millis(self.prefetch_acquire_wait_ms());
+        let deadline = tokio::time::Instant::now() + wait;
+        let permit = self.try_acquire_prefetch_permit();
+        if permit.is_some() || wait.is_zero() {
+            return permit;
+        }
+        tokio::time::timeout_at(
+            deadline,
+            self.aimd
+                .wait_for_permit(|| self.try_acquire_prefetch_permit()),
+        )
+        .await
+        .ok()
     }
 
     fn try_acquire_prefetch_permit(&self) -> Option<AimdPermit<'_>> {
@@ -1914,6 +1915,49 @@ mod tests {
             expected
         );
         assert_eq!(scheduler.metrics.s3_fetches.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefetch_permit_respects_zero_wait_and_original_deadline() {
+        use futures::FutureExt;
+
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (mut scheduler, _raw, _cached_store, _config) =
+            make_encrypted_fetch_scheduler(&tmp, "prefetch-permit-wait");
+        Arc::get_mut(&mut scheduler).unwrap().prefetch_reserve_slots = 1;
+        scheduler.set_prefetch_wait_ms(0);
+        let mut held = Vec::new();
+        while let Some(permit) = scheduler.aimd.try_acquire() {
+            held.push(permit);
+        }
+        assert!(matches!(
+            scheduler.acquire_prefetch_permit().now_or_never(),
+            Some(None)
+        ));
+
+        scheduler.set_prefetch_wait_ms(100);
+        let waiting = scheduler.acquire_prefetch_permit();
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        tokio::time::advance(Duration::from_millis(60)).await;
+        drop(held.pop().unwrap());
+        assert!(
+            !scheduler.prefetch_admission_open(),
+            "foreground reserve must remain free"
+        );
+        assert!(futures::poll!(&mut waiting).is_pending());
+        tokio::time::advance(Duration::from_millis(40)).await;
+        assert!(matches!(
+            futures::poll!(&mut waiting),
+            std::task::Poll::Ready(None)
+        ));
+
+        drop(held);
+        scheduler.set_prefetch_wait_ms(0);
+        assert!(matches!(
+            scheduler.acquire_prefetch_permit().now_or_never(),
+            Some(Some(_))
+        ));
     }
 
     #[tokio::test]

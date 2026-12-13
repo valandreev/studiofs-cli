@@ -120,8 +120,6 @@ impl QosController {
     pub(crate) async fn wait_foreground_local_io_idle(&self) {
         loop {
             let notified = self.foreground_local_io_idle.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             if self.foreground_local_io_is_idle() {
                 return;
             }
@@ -289,8 +287,6 @@ impl TransitMemoryBudget {
 
         loop {
             let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             {
                 let current_budget = self.budget_bytes();
                 // Re-clamp after a potential budget shrink so we don't block

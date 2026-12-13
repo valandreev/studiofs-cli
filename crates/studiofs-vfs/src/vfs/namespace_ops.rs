@@ -770,8 +770,6 @@ impl StudioVfs {
     pub(super) async fn wait_for_deferred_namespace_metadata(&self, ino: Ino) -> VfsResult<()> {
         loop {
             let notified = self.state.namespace.deferred.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             {
                 let inner = self.state.namespace.deferred.inner.lock();
                 if let Some(error) = inner.errors.get(&ino) {
@@ -830,8 +828,6 @@ impl StudioVfs {
         let shutdown = self.state.shutdown.background_shutdown_token.clone();
         loop {
             let notified = self.state.namespace.deferred.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             {
                 let inner = self.state.namespace.deferred.inner.lock();
                 if let Some(error) = inner.errors.get(&progress.ino) {
@@ -859,8 +855,6 @@ impl StudioVfs {
     pub(super) async fn wait_for_deferred_namespace_cleanup(&self, ino: Ino) -> VfsResult<()> {
         loop {
             let notified = self.state.namespace.deferred.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             let cleanup_result = {
                 let inner = self.state.namespace.deferred.inner.lock();
                 if inner.cleanup_pending.contains(&ino) {
@@ -893,8 +887,6 @@ impl StudioVfs {
         let mut checked = None;
         loop {
             let notified = self.state.namespace.deferred.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             let progress = {
                 let inner = self.state.namespace.deferred.inner.lock();
                 if let Some(error) = inner.errors.get(&ino) {
@@ -956,8 +948,6 @@ impl StudioVfs {
     async fn wait_for_deferred_namespace_children(&self, dir: Ino) {
         loop {
             let notified = self.state.namespace.deferred.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             if !self.has_deferred_namespace_children(dir) {
                 return;
             }
@@ -1086,8 +1076,6 @@ impl StudioVfs {
         } else {
             loop {
                 let notified = self.state.namespace.deferred.notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
                 let (settled, take_over) = {
                     let inner = self.state.namespace.deferred.inner.lock();
                     if inner.settled_operations >= cutoff {
@@ -1152,8 +1140,6 @@ impl StudioVfs {
         tokio::pin!(sleep);
         loop {
             let notified = self.state.namespace.deferred.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             let (drained, cleanup_error) = {
                 let inner = self.state.namespace.deferred.inner.lock();
                 let cleanup_error = inner
@@ -1278,8 +1264,6 @@ impl StudioVfs {
             tokio::pin!(sleep);
             while cutoff.is_none() && batch.len() < DEFERRED_NAMESPACE_BATCH_MAX_OPERATIONS {
                 let notified = self.state.namespace.deferred.notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
                 if self.deferred_namespace_barrier_waiting() {
                     break;
                 }
