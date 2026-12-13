@@ -30,6 +30,11 @@ unsafe_op_in_unsafe_fn = "warn"
 dbg_macro = "warn"
 todo = "warn"
 
+[profile.release]
+lto = "thin"
+opt-level = 3
+codegen-units = 16
+
 [workspace.dependencies]
 reqsign-aws-v4 = { version = "~3.3.0", default-features = false }
 reqsign-core = { version = "3.3", default-features = false }
