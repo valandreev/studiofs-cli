@@ -6,6 +6,11 @@ use crate::{AclMeta, LockTier, OrderedMutex};
 use std::collections::HashMap;
 use tracing::trace;
 
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_ACL_INSERT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 /// Shared state used by ACL computations, including caches and cache invalidation epochs.
 pub(super) struct AclState {
     /// Cache of effective ACL values computed per inode.
@@ -31,13 +36,26 @@ impl AclState {
 /// Cached effective-access result for a single inode with its invalidation epochs.
 pub(super) struct EffectiveAclCacheEntry {
     access_level: AccessLevel,
-    acl_epoch: u64,
-    acl_namespace_epoch: u64,
+    epochs: AclEpochs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AclEpochs {
+    pub(super) acl_epoch: u64,
+    pub(super) acl_namespace_epoch: u64,
 }
 
 impl StudioVfs {
+    pub(super) fn acl_epochs(&self) -> AclEpochs {
+        AclEpochs {
+            acl_epoch: self.state.acl.acl_epoch.load(Ordering::Acquire),
+            acl_namespace_epoch: self.state.acl.acl_namespace_epoch.load(Ordering::Acquire),
+        }
+    }
+
     /// Increments the ACL epoch to invalidate cached effective access levels.
     pub(super) fn bump_acl_epoch(&self) {
+        let _cache = self.state.acl.effective_acl_cache.lock();
         self.state
             .acl
             .acl_epoch
@@ -49,6 +67,7 @@ impl StudioVfs {
 
     /// Increments the namespace ACL epoch to invalidate cached ACL derivations.
     pub(super) fn bump_acl_namespace_epoch(&self) {
+        let _cache = self.state.acl.effective_acl_cache.lock();
         self.state
             .acl
             .acl_namespace_epoch
@@ -90,25 +109,29 @@ impl StudioVfs {
 
     /// Reads a cached access level for the inode if it is still valid for current epochs.
     pub(super) fn effective_access_level_cached(&self, ino: Ino) -> Option<AccessLevel> {
-        let acl_epoch = self.state.acl.acl_epoch.load(Ordering::Acquire);
-        let acl_namespace_epoch = self.state.acl.acl_namespace_epoch.load(Ordering::Acquire);
-        self.state
-            .acl
-            .effective_acl_cache
-            .lock()
+        let cache = self.state.acl.effective_acl_cache.lock();
+        cache
             .get(&ino)
-            .copied()
-            .filter(|entry| {
-                entry.acl_epoch == acl_epoch && entry.acl_namespace_epoch == acl_namespace_epoch
-            })
+            .filter(|entry| entry.epochs == self.acl_epochs())
             .map(|entry| entry.access_level)
     }
 
     /// Stores an effective access level for an inode in the bounded cache.
-    pub(super) fn effective_access_level_cache_insert(&self, ino: Ino, access_level: AccessLevel) {
-        let acl_epoch = self.state.acl.acl_epoch.load(Ordering::Acquire);
-        let acl_namespace_epoch = self.state.acl.acl_namespace_epoch.load(Ordering::Acquire);
+    pub(super) fn effective_access_level_cache_insert(
+        &self,
+        ino: Ino,
+        access_level: AccessLevel,
+        observed: AclEpochs,
+    ) {
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_ACL_INSERT.take() {
+            hook();
+        }
+        // Both epoch bumps take this lock, so validation and publication are indivisible.
         let mut cache = self.state.acl.effective_acl_cache.lock();
+        if observed != self.acl_epochs() {
+            return;
+        }
         if cache.len() >= self.effective_acl_cache_capacity {
             let evict_count = (self.effective_acl_cache_capacity / 4).max(1);
             let keys_to_remove: Vec<Ino> = cache.keys().copied().take(evict_count).collect();
@@ -120,8 +143,7 @@ impl StudioVfs {
             ino,
             EffectiveAclCacheEntry {
                 access_level,
-                acl_epoch,
-                acl_namespace_epoch,
+                epochs: observed,
             },
         );
     }
@@ -138,6 +160,7 @@ impl StudioVfs {
             return Ok(access_level);
         }
 
+        let observed = self.acl_epochs();
         let mut current = ino;
         let mut depth = 0usize;
         let access_level = loop {
@@ -156,7 +179,7 @@ impl StudioVfs {
             depth += 1;
         };
 
-        self.effective_access_level_cache_insert(ino, access_level);
+        self.effective_access_level_cache_insert(ino, access_level, observed);
         Ok(access_level)
     }
 
@@ -224,13 +247,14 @@ impl StudioVfs {
         if let Some(actual) = self.effective_access_level_cached(real_parent) {
             return Ok(actual);
         }
+        let observed = self.acl_epochs();
         let meta = self.meta.clone();
         let principal = self.acl_principal.clone();
         let actual = run_meta(meta, move |engine| {
             Self::effective_access_level_meta(engine.as_ref(), &principal, real_parent)
         })
         .await?;
-        self.effective_access_level_cache_insert(real_parent, actual);
+        self.effective_access_level_cache_insert(real_parent, actual, observed);
         Ok(actual)
     }
 
@@ -309,13 +333,14 @@ impl StudioVfs {
             return self.finish_enforce_access(ino, required, actual);
         }
 
+        let observed = self.acl_epochs();
         let meta = self.meta.clone();
         let principal = self.acl_principal.clone();
         let actual = run_meta(meta, move |engine| {
             Self::effective_access_level_meta(engine.as_ref(), &principal, ino)
         })
         .await?;
-        self.effective_access_level_cache_insert(ino, actual);
+        self.effective_access_level_cache_insert(ino, actual, observed);
         self.finish_enforce_access(ino, required, actual)
     }
 
@@ -355,7 +380,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use studiofs_meta::schema::{CURRENT_FORMAT_VERSION, FormatInfo, MetadataConfig};
-    use studiofs_meta::{InodeAttr, MetaFormat, MetaInodes, RedbMetaEngine};
+    use studiofs_meta::{InodeAttr, MetaFormat, MetaFsOps, MetaInodes, RedbMetaEngine};
     use tempfile::TempDir;
     use tokio::runtime::Runtime;
 
@@ -432,6 +457,72 @@ mod tests {
     }
 
     #[test]
+    fn effective_acl_cache_rejects_walk_crossing_rule_change() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_test_vfs(&tmp, "rule-change", VfsConfig::default());
+        let _guard = rt.enter();
+        let child = vfs
+            .mkdir(ROOT_INO, b"child", 1000, 1000, 0o755)
+            .unwrap()
+            .ino;
+        let writer = vfs.clone();
+        BEFORE_ACL_INSERT.set(Some(Box::new(move || {
+            writer
+                .set_acl_rule(ROOT_INO, "*", AccessLevel::ReadOnly)
+                .unwrap();
+        })));
+        assert_eq!(
+            vfs.effective_access_level(child).unwrap(),
+            AccessLevel::ReadWrite
+        );
+        assert!(matches!(
+            vfs.enforce_access(child, AccessLevel::ReadWrite),
+            Err(VfsError::Meta(MetaError::AccessDenied {
+                actual: AccessLevel::ReadOnly,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn effective_acl_cache_rejects_async_walk_crossing_rename() {
+        use studiofs_meta::coherence::{InvalidationBatch, InvalidationIntent};
+
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, meta) = make_test_vfs(&tmp, "rename", VfsConfig::default());
+        let _guard = rt.enter();
+        let child = vfs
+            .mkdir(ROOT_INO, b"child", 1000, 1000, 0o755)
+            .unwrap()
+            .ino;
+        let restricted = vfs
+            .mkdir(ROOT_INO, b"restricted", 1000, 1000, 0o755)
+            .unwrap()
+            .ino;
+        vfs.set_acl_rule(restricted, "*", AccessLevel::ReadOnly)
+            .unwrap();
+        let observer = vfs.clone();
+        BEFORE_ACL_INSERT.set(Some(Box::new(move || {
+            // Simulate a peer with permission to move the directory.
+            meta.rename(ROOT_INO, b"child", restricted, b"child")
+                .unwrap();
+            observer.apply_semantic_invalidation_batch(InvalidationBatch {
+                generation: 1,
+                intents: vec![InvalidationIntent::Attributes { ino: child }],
+            });
+        })));
+        rt.block_on(vfs.enforce_access_async(child, AccessLevel::ReadWrite))
+            .unwrap();
+        assert!(matches!(
+            rt.block_on(vfs.enforce_access_async(child, AccessLevel::ReadWrite)),
+            Err(VfsError::Meta(MetaError::AccessDenied {
+                actual: AccessLevel::ReadOnly,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
     fn effective_acl_cache_overflow_evicts_partially() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let cfg = VfsConfig {
@@ -441,7 +532,7 @@ mod tests {
         let (_rt, vfs, _meta) = make_test_vfs(&tmp, "partial-cache-eviction", cfg);
 
         for ino in 10..=14 {
-            vfs.effective_access_level_cache_insert(ino, AccessLevel::ReadOnly);
+            vfs.effective_access_level_cache_insert(ino, AccessLevel::ReadOnly, vfs.acl_epochs());
         }
 
         let cache = vfs.state.acl.effective_acl_cache.lock();
