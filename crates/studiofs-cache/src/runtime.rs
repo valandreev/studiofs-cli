@@ -4372,7 +4372,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_budget_counts_pending_blocks_across_eviction_and_skipped_downloads() {
+    fn batch_budget_counts_pending_bytes_across_eviction_and_skipped_downloads() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let layout = LocalPayloadLayout::from_cache_root(temp.path());
         create_v3_marker(&layout);
