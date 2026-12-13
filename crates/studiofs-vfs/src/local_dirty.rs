@@ -3385,7 +3385,7 @@ impl StudioVfs {
 
     fn snapshot_dirty_local_dirty_payloads(&self, ino: Ino) -> VfsResult<Vec<DirtyWriteSnapshot>> {
         // Bytes clones retain the captured allocation even if a writer replaces
-        // or truncates the pending block while a local extent read is stalled.
+        // or truncates the pending payload while a local extent read is stalled.
         let captured = {
             let pending = self.state.local_dirty.pending_payloads.lock();
             let indexes = self.state.local_dirty.pending_payload_indexes.lock();
