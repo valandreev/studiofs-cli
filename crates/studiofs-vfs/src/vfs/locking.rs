@@ -267,6 +267,16 @@ impl Drop for FlockAttempt<'_> {
 }
 
 impl StudioVfs {
+    async fn wait_for_flock_retry(&self, wait: impl Future<Output = ()>) {
+        let shutdown = self.state.shutdown.shutdown_notify.notified();
+        if !self.shutdown_requested() {
+            tokio::select! {
+                _ = wait => {}
+                _ = shutdown => {}
+            }
+        }
+    }
+
     /// Acquire or release a file-level lock (flock semantics).
     ///
     /// - `Shared`: multiple readers allowed, blocks if exclusive lock held by another owner.
@@ -281,12 +291,15 @@ impl StudioVfs {
         owner: u64,
         blocking: bool,
     ) -> VfsResult<()> {
-        self.reject_private_store_ino(ino)?;
         let distributed = self.distributed_flock.as_ref();
         #[cfg(test)]
         let distributed =
             distributed.or_else(|| self.state.file_lock.backend.get().map(|b| &b.cfg));
         loop {
+            // Declare admission before the attempt so cancellation registers
+            // cleanup before shutdown can acquire the gate and join tasks.
+            let admission = self.try_mutating_operation_admission()?;
+            self.reject_private_store_ino(ino)?;
             let notified = self.state.file_lock.lock_notify.notified();
             let mut reservation = None;
             let local_allowed = {
@@ -318,7 +331,8 @@ impl StudioVfs {
                 if !blocking && op != LockKind::Unlock {
                     return Err(VfsError::WouldBlock);
                 }
-                notified.await;
+                drop(admission);
+                self.wait_for_flock_retry(notified).await;
                 continue;
             }
 
@@ -367,6 +381,7 @@ impl StudioVfs {
                             }
                         },
                     );
+                    drop(admission);
                     return rx
                         .await
                         .map_err(|_| VfsError::Other("flock release task stopped".into()))?;
@@ -394,7 +409,12 @@ impl StudioVfs {
                         return Err(VfsError::WouldBlock);
                     }
                     let retry_delay_ms = cfg.retry_base_ms.min(cfg.retry_max_ms);
-                    tokio::time::sleep(Duration::from_millis(retry_delay_ms)).await;
+                    drop(attempt);
+                    drop(admission);
+                    self.wait_for_flock_retry(tokio::time::sleep(Duration::from_millis(
+                        retry_delay_ms,
+                    )))
+                    .await;
                     continue;
                 }
             }
@@ -466,7 +486,8 @@ impl StudioVfs {
             if !blocking {
                 return Err(VfsError::WouldBlock);
             }
-            notified.await;
+            drop(admission);
+            self.wait_for_flock_retry(notified).await;
         }
     }
 }
@@ -837,6 +858,109 @@ mod tests {
                 assert_eq!(*backend.calls.lock().unwrap(), [Lease(LockKind::Exclusive), Sync, Flush, FlushMetadata, Lease(LockKind::Unlock), Lease(LockKind::Exclusive), Sync]);
             });
         }
+    }
+
+    #[test]
+    fn shutdown_joins_cancelled_flock_before_close() {
+        for op in [LockKind::Exclusive, LockKind::Unlock] {
+            let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+            let (rt, vfs, _meta) = make_test_vfs(&tmp, "shutdown");
+            let ino = vfs.create(1, b"lock", 1000, 1000, 0o644).unwrap().ino;
+            let resume = install_backend(&vfs, Lease(op));
+            let backend = vfs.state.file_lock.backend.get().unwrap();
+            rt.block_on(async {
+                if op == LockKind::Unlock {
+                    vfs.flock(ino, LockKind::Exclusive, 1, false).await.unwrap();
+                }
+                let mut active = Box::pin(vfs.flock(ino, op, 1, false));
+                tokio::select! {
+                    result = &mut active => panic!("early result {result:?}"),
+                    result = tokio::time::timeout(LIMIT, backend.entered.notified()) => result.unwrap(),
+                }
+                let mut waiter = Box::pin(vfs.flock(ino, LockKind::Shared, 2, true));
+                assert!(futures::poll!(&mut waiter).is_pending());
+                let cleanup = &vfs.state.shutdown.background_cleanup_tasks;
+                if op == LockKind::Unlock {
+                    assert!(!cleanup.lock().is_empty());
+                }
+                let mut shutdown = Box::pin(vfs.shutdown(Duration::ZERO));
+                assert!(futures::poll!(&mut shutdown).is_pending());
+                assert!(vfs.shutdown_requested());
+                let token = &vfs.state.shutdown.background_shutdown_token;
+                if op == LockKind::Exclusive {
+                    assert!(!token.is_cancelled(), "shutdown crossed active acquisition");
+                }
+                drop(active);
+                if op == LockKind::Exclusive {
+                    assert!(!cleanup.lock().is_empty());
+                }
+                tokio::select! {
+                    result = &mut shutdown => panic!("closed before release {result:?}"),
+                    result = tokio::time::timeout(LIMIT, async {
+                        token.cancelled().await;
+                        while !cleanup.lock().is_empty() {
+                            tokio::task::yield_now().await;
+                        }
+                    }) => result.expect("shutdown must take ownership of cleanup"),
+                }
+                assert!(matches!(tokio::time::timeout(LIMIT, waiter).await.unwrap(), Err(VfsError::Other(_))));
+                assert!(futures::poll!(&mut shutdown).is_pending());
+                resume.send(()).unwrap();
+                tokio::time::timeout(LIMIT, shutdown).await.unwrap().unwrap();
+                assert!(!vfs.state.file_lock.pending_acquires.lock().contains(&ino));
+                let calls = backend.calls.lock().unwrap();
+                assert_eq!(calls.last(), Some(&Lease(LockKind::Unlock)));
+                assert_eq!(calls.iter().filter(|&&step| step == Lease(LockKind::Unlock)).count(), 1);
+            });
+        }
+    }
+
+    #[test]
+    fn shutdown_rejects_late_acquire_and_unlock() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_test_vfs(&tmp, "late");
+        let ino = vfs.create(1, b"late", 1000, 1000, 0o644).unwrap().ino;
+        let _resume = install_backend(&vfs, Lease(LockKind::Shared));
+        let backend = vfs.state.file_lock.backend.get().unwrap();
+        rt.block_on(async {
+            vfs.flock(ino, LockKind::Exclusive, 1, false).await.unwrap();
+            vfs.shutdown(Duration::ZERO).await.unwrap();
+            for op in [LockKind::Exclusive, LockKind::Unlock] {
+                assert!(matches!(vfs.flock(ino, op, 1, false).await, Err(VfsError::Other(message)) if message == "VFS is shutting down"));
+            }
+            assert_eq!(*backend.calls.lock().unwrap(), [Lease(LockKind::Exclusive), Sync]);
+            assert_eq!(vfs.state.file_lock.file_locks.lock()[&ino].owner, 1);
+        });
+    }
+
+    #[test]
+    fn cancelled_downgrade_during_sync_keeps_exclusive() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_test_vfs(&tmp, "cancel-down");
+        let ino = vfs.create(1, b"down", 1000, 1000, 0o644).unwrap().ino;
+        rt.block_on(async {
+            vfs.flock(ino, LockKind::Exclusive, 1, false).await.unwrap();
+            let resume = install_backend(&vfs, Sync);
+            let backend = vfs.state.file_lock.backend.get().unwrap();
+            let mut down = Box::pin(vfs.flock(ino, LockKind::Shared, 1, false));
+            tokio::select! {
+                result = &mut down => panic!("early downgrade {result:?}"),
+                result = tokio::time::timeout(LIMIT, backend.entered.notified()) => result.unwrap(),
+            }
+            let done = vfs.state.file_lock.lock_notify.notified();
+            drop(down);
+            resume.send(()).unwrap();
+            tokio::time::timeout(LIMIT, done).await.unwrap();
+            assert!(matches!(
+                vfs.flock(ino, LockKind::Shared, 2, false).await,
+                Err(VfsError::WouldBlock)
+            ));
+            assert_eq!(*backend.calls.lock().unwrap(), [Sync]);
+            assert_eq!(
+                vfs.state.file_lock.file_locks.lock()[&ino].kind,
+                LockKind::Exclusive
+            );
+        });
     }
 
     #[test]
