@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn pg_file_lock_release_stops_renewal_before_remote_future_is_polled() {
+    let (_dir, engine) = temp_pg_engine_for_unit();
+    engine
+        .remote_format_validated
+        .store(true, Ordering::Release);
+    engine
+        .remote_identity_validated
+        .store(true, Ordering::Release);
+    engine.ensure_remote_format_validated().unwrap();
+    engine.current_client_id().unwrap();
+
+    let held = engine.file_lock_coordinator.held();
+    let ttl = Duration::from_secs(10);
+    let now = std::time::Instant::now();
+    held.remember(ROOT_INO, ttl, 1, now);
+    engine.background_workers.signal_stop();
+    let result = {
+        let _scope = super::super::runtime::WorkerRemoteCancellationScope::enter();
+        engine.release_file_lock_lease(ROOT_INO)
+    };
+    assert!(matches!(result, Err(MetaError::WorkerShutdownCancelled)));
+    assert!(held.due_renewals(now + ttl).is_empty());
+}
+
+#[test]
 fn pg_file_lock_operations_require_remote_identity_validation() {
     let (_dir, engine) = temp_pg_engine_for_unit();
     let reset_validation = || {

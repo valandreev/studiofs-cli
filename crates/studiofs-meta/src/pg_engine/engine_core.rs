@@ -317,11 +317,13 @@ impl MetaEngineCore for PgMetaEngine {
     }
 
     fn release_file_lock_lease(&self, ino: Ino) -> MetaResult<FileLockLeaseReleaseOutcome> {
-        self.ensure_remote_format_validated()?;
-        let adapter = self.shared_adapter();
         let coordinator = Arc::clone(&self.file_lock_coordinator);
-        let volume_id = self.volume_id;
+        // Validation can fail and run_async can cancel before polling release.
+        coordinator.held().forget(ino);
+        self.ensure_remote_format_validated()?;
         let client_id = self.current_client_id()?;
+        let adapter = self.shared_adapter();
+        let volume_id = self.volume_id;
         let command_timeout = self.port_deadline_budget();
         self.run_async(async move {
             let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
