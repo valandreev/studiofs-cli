@@ -59,6 +59,7 @@ pub(crate) struct BackgroundWorkerRegistry {
     poll_shutdown: Arc<AtomicBool>,
     pub(crate) poll_wakeup: Arc<(Mutex<bool>, Condvar)>,
     checkpoint_wakeup: Arc<(Mutex<bool>, Condvar)>,
+    lock_renew_wakeup: Arc<(Mutex<()>, Condvar)>,
     lock_notify_cancel: CancellationToken,
     metadata_notify_cancel: CancellationToken,
     pub(crate) state: Mutex<BackgroundWorkerState>,
@@ -79,6 +80,7 @@ impl BackgroundWorkerRegistry {
             poll_shutdown: Arc::new(AtomicBool::new(false)),
             poll_wakeup: Arc::new((Mutex::new(false), Condvar::new())),
             checkpoint_wakeup: Arc::new((Mutex::new(false), Condvar::new())),
+            lock_renew_wakeup: Arc::new((Mutex::new(()), Condvar::new())),
             lock_notify_cancel: CancellationToken::new(),
             metadata_notify_cancel: CancellationToken::new(),
             state: Mutex::new(BackgroundWorkerState {
@@ -117,6 +119,10 @@ impl BackgroundWorkerRegistry {
     #[must_use]
     pub(crate) fn checkpoint_wakeup(&self) -> Arc<(Mutex<bool>, Condvar)> {
         self.checkpoint_wakeup.clone()
+    }
+
+    pub(crate) fn lock_renew_wakeup(&self) -> Arc<(Mutex<()>, Condvar)> {
+        self.lock_renew_wakeup.clone()
     }
 
     /// Returns the file-lock notification listener's cancellation token.
@@ -231,6 +237,12 @@ impl BackgroundWorkerRegistry {
         self.poll_shutdown.store(true, Ordering::Release);
         self.signal_poll_wakeup();
         self.signal_checkpoint_wakeup();
+        // Order notification after the renewal worker's shutdown predicate check.
+        let (lock, wakeup) = &*self.lock_renew_wakeup;
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        wakeup.notify_all();
     }
 
     /// Stops and joins every installed worker thread within `timeout`.
