@@ -8,7 +8,7 @@ use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver},
 };
 use std::time::{Duration, Instant};
@@ -634,7 +634,6 @@ fn setattr_flags_supported(valid: u32) -> bool {
 
 struct FsKitControl {
     channel: Mutex<Option<NonNull<c_void>>>,
-    send_lock: Mutex<()>,
     stop_requested: AtomicBool,
     mount_point: Option<CString>,
     unmount_started: AtomicBool,
@@ -644,8 +643,10 @@ struct FsKitControl {
 }
 
 // Channel lifetime is guarded by the channel mutex plus per-operation retained
-// references. Sends and close are serialized. The session keeps the channel
-// open until the dispatcher answers the terminal DESTROY request.
+// references. macFUSE 5.3.3 Channel and XPCTransport are Sendable. Each
+// send builds its own XPC message. Close resolves an unopened channel and
+// cancels a pending XPC connection. Never hold a send lock across either call.
+// See macfuse/mount@313b9c68, Mount/Channel/{Channel,XPC/XPCTransport}.swift.
 unsafe impl Send for FsKitControl {}
 unsafe impl Sync for FsKitControl {}
 
@@ -653,7 +654,6 @@ impl FsKitControl {
     fn new(channel: NonNull<c_void>, mount_point: Option<CString>) -> Arc<Self> {
         Arc::new(Self {
             channel: Mutex::new(Some(channel)),
-            send_lock: Mutex::new(()),
             stop_requested: AtomicBool::new(false),
             mount_point,
             unmount_started: AtomicBool::new(false),
@@ -671,7 +671,6 @@ impl FsKitControl {
     ) -> Arc<Self> {
         Arc::new(Self {
             channel: Mutex::new(Some(channel)),
-            send_lock: Mutex::new(()),
             stop_requested: AtomicBool::new(false),
             mount_point,
             unmount_started: AtomicBool::new(false),
@@ -739,14 +738,24 @@ impl FsKitControl {
         }
     }
 
-    fn send(&self, buffers: &[iovec]) -> io::Result<()> {
-        let _send_lock = self.send_lock.lock();
+    fn with_send_channel(
+        &self,
+        send: impl FnOnce(&FsKitChannelRef) -> io::Result<()>,
+    ) -> io::Result<()> {
         let Some(channel) = self.retained_channel() else {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "macFUSE FSKit channel is closed",
             ));
         };
+        send(&channel)
+    }
+
+    fn send(&self, buffers: &[iovec]) -> io::Result<()> {
+        self.with_send_channel(|channel| Self::send_buffers(channel, buffers))
+    }
+
+    fn send_buffers(channel: &FsKitChannelRef, buffers: &[iovec]) -> io::Result<()> {
         // SAFETY: all iovec storage is owned by the caller for this synchronous
         // call, and the channel is retained until send returns.
         let sent =
@@ -777,7 +786,6 @@ impl FsKitControl {
     }
 
     fn close(&self) {
-        let _send_lock = self.send_lock.lock();
         let Some(channel) = self.channel.lock().take() else {
             return;
         };
@@ -2307,6 +2315,7 @@ fn invalidation_entry_bytes(parent: u64, name: &[u8]) -> Result<Vec<u8>, i32> {
     let total = size_of::<FuseOutHeader>()
         .checked_add(payload.len())
         .and_then(|total| total.checked_add(name.len()))
+        .and_then(|total| total.checked_add(1))
         .ok_or(libc::EOVERFLOW)?;
     let header = encode_copy(FuseOutHeader {
         len: u32::try_from(total).map_err(|_| libc::EOVERFLOW)?,
@@ -2315,26 +2324,108 @@ fn invalidation_entry_bytes(parent: u64, name: &[u8]) -> Result<Vec<u8>, i32> {
     });
     let mut frame = [header, payload].concat();
     frame.extend_from_slice(name);
+    // FUSE counts the terminator in the frame length only, never in namelen.
+    frame.push(0);
     Ok(frame)
 }
 
 struct FsKitKernelInvalidator {
-    control: Arc<FsKitControl>,
+    sender: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
+    failures: AtomicU64,
 }
 
-impl FsKitKernelInvalidator {
-    fn send_frame(&self, frame: Vec<u8>) {
+struct InvalidationWorker {
+    control: Arc<FsKitControl>,
+    invalidator: Arc<FsKitKernelInvalidator>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InvalidationWorker {
+    fn start(control: Arc<FsKitControl>) -> io::Result<Self> {
+        Self::spawn(control, 1024, Self::send_invalidation)
+    }
+
+    fn send_invalidation(channel: &FsKitChannelRef, frame: &[u8]) -> io::Result<()> {
         let buffer = iovec {
             iov_base: frame.as_ptr().cast_mut().cast(),
             iov_len: frame.len(),
         };
-        if let Err(error) = self.control.send(std::slice::from_ref(&buffer)) {
-            debug!(?error, "FSKit kernel invalidation could not be sent");
+        FsKitControl::send_buffers(channel, std::slice::from_ref(&buffer))
+    }
+
+    fn spawn(
+        control: Arc<FsKitControl>,
+        capacity: usize,
+        send: impl Fn(&FsKitChannelRef, &[u8]) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(capacity);
+        let invalidator = Arc::new(FsKitKernelInvalidator {
+            sender: Mutex::new(Some(sender)),
+            failures: AtomicU64::new(0),
+        });
+        let state = Arc::clone(&invalidator);
+        let transport = Arc::clone(&control);
+        let thread = std::thread::Builder::new()
+            .name("fskit-invalidation".into())
+            .spawn(move || {
+                for frame in receiver {
+                    if state.sender.lock().is_none() {
+                        break;
+                    }
+                    if let Err(error) = transport.with_send_channel(|channel| send(channel, &frame))
+                    {
+                        state.failures.fetch_add(1, Ordering::Relaxed);
+                        debug!(?error, "FSKit kernel invalidation could not be sent");
+                        if transport.channel.lock().is_none() {
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            control,
+            invalidator,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for InvalidationWorker {
+    fn drop(&mut self) {
+        // Disconnect even if the VFS still holds an invalidator snapshot.
+        // MFChannelInterrupt wakes receivers only. Close before joining so
+        // a send waiting for mount or XPC connection setup can finish.
+        self.invalidator.sender.lock().take();
+        self.control.close();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            warn!("FSKit invalidation worker panicked");
+        }
+    }
+}
+
+impl FsKitKernelInvalidator {
+    fn send_frame(&self, frame: Vec<u8>) {
+        let result = self
+            .sender
+            .lock()
+            .as_ref()
+            .map(|sender| sender.try_send(frame));
+        if !matches!(result, Some(Ok(()))) {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+            if let Some(Err(error)) = result {
+                warn!(%error, "FSKit kernel invalidation was not queued");
+            }
         }
     }
 }
 
 impl studiofs_vfs::KernelInvalidator for FsKitKernelInvalidator {
+    fn invalidation_delivery_failure_count(&self) -> u64 {
+        self.failures.load(Ordering::Relaxed)
+    }
+
     fn inval_inode(&self, ino: u64) {
         self.send_frame(invalidation_inode_bytes(ino, 0, 0));
     }
@@ -2347,6 +2438,7 @@ impl studiofs_vfs::KernelInvalidator for FsKitKernelInvalidator {
         match invalidation_entry_bytes(parent, name) {
             Ok(frame) => self.send_frame(frame),
             Err(errno) => {
+                self.failures.fetch_add(1, Ordering::Relaxed);
                 debug!(parent, errno, "FSKit entry invalidation name is too large");
             }
         }
@@ -2575,11 +2667,10 @@ pub(crate) fn mount_with_request(request: MacFuseMountRequest) -> io::Result<()>
         signal_handling,
         unmount_signal,
     )?;
-    vfs.set_kernel_invalidator(callback_state.kernel_invalidator(Arc::new(
-        FsKitKernelInvalidator {
-            control: Arc::clone(&session.control),
-        },
-    )));
+    let invalidations = InvalidationWorker::start(Arc::clone(&session.control))?;
+    vfs.set_kernel_invalidator(
+        callback_state.kernel_invalidator(invalidations.invalidator.clone()),
+    );
     let result = session.run(&dispatcher, mount_ready_callback);
     drop(signal_watcher);
     dispatcher.cancel_pending();
@@ -2598,7 +2689,7 @@ pub(crate) fn mount_with_request(request: MacFuseMountRequest) -> io::Result<()>
                 .map_or(Ok(()), Err)
         });
     drop(dispatcher);
-    session.control.close();
+    drop(invalidations);
     if let Some(worker) = session.mount_thread.take() {
         worker
             .join()
@@ -2642,7 +2733,7 @@ mod tests {
     }
 
     #[test]
-    fn request_exit_interrupts_blocked_receive_without_waiting_for_send_lock() {
+    fn request_exit_interrupts_blocked_receive() {
         use std::os::fd::IntoRawFd;
         use std::os::unix::net::UnixStream;
         use std::sync::Barrier;
@@ -2669,7 +2760,6 @@ mod tests {
         ready.wait();
         std::thread::sleep(std::time::Duration::from_millis(25));
 
-        let send_guard = control.send_lock.lock();
         let (done_sender, done_receiver) = mpsc::channel();
         let request_control = Arc::clone(&control);
         let requester = std::thread::spawn(move || {
@@ -2682,9 +2772,8 @@ mod tests {
             done_receiver
                 .recv_timeout(std::time::Duration::from_millis(250))
                 .is_ok(),
-            "request_exit waited for the send lock"
+            "request_exit did not interrupt the channel"
         );
-        drop(send_guard);
         requester.join().expect("join request thread");
         let (interrupted, errno) = receiver.join().expect("join receive thread");
         assert!(interrupted, "interrupt should fail the blocked wait");
@@ -3205,8 +3294,115 @@ mod tests {
         assert_eq!((entry_payload.parent, entry_payload.namelen), (7, 2));
         assert_eq!(
             &entry[size_of::<FuseOutHeader>() + size_of::<FuseNotifyInvalEntryOut>()..],
-            b"\xC3\xA9"
+            b"\xC3\xA9\0"
         );
+    }
+
+    #[test]
+    fn fskit_invalidation_close_wakes_pending_mount_send_and_discards_backlog() {
+        for unwind in [false, true] {
+            // An unopened MFChannel waits for its transport in SendMessage.
+            // Close must resolve that wait even when no mount ever starts.
+            // SAFETY: MFChannelCreate returns an owned channel or NULL.
+            let channel = NonNull::new(unsafe { MFChannelCreate() }).unwrap();
+            let control = FsKitControl::new(channel, None);
+            let (started, entered) = mpsc::channel();
+            let worker =
+                InvalidationWorker::spawn(Arc::clone(&control), 1, move |channel, frame| {
+                    started.send(()).unwrap();
+                    InvalidationWorker::send_invalidation(channel, frame)
+                })
+                .unwrap();
+            let invalidator = Arc::clone(&worker.invalidator);
+            invalidator.inval_inode(1);
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            invalidator.inval_inode(2);
+            invalidator.inval_inode(3);
+            assert_eq!(invalidator.invalidation_delivery_failure_count(), 1);
+
+            let (done, finished) = mpsc::channel();
+            let teardown = std::thread::spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _worker = worker;
+                    assert!(!unwind, "simulate session unwind");
+                }));
+                done.send(result.is_err()).unwrap();
+            });
+            assert_eq!(
+                finished.recv_timeout(Duration::from_secs(5)).unwrap(),
+                unwind
+            );
+            teardown.join().unwrap();
+            assert!(control.retained_channel().is_none());
+            control.close();
+            assert!(entered.try_recv().is_err());
+            assert_eq!(invalidator.invalidation_delivery_failure_count(), 2);
+            invalidator.inval_inode(4);
+            assert_eq!(invalidator.invalidation_delivery_failure_count(), 3);
+        }
+    }
+
+    #[test]
+    fn fskit_invalidation_does_not_block_replies_and_reports_wrapped_failures() {
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let fixture =
+            studiofs_vfs::contract_harness::ContractVfsFixture::new("fskit-invalidation").unwrap();
+        let callbacks = CallbackState::new(fixture.vfs(), fixture.runtime().handle().clone(), true);
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // SAFETY: ownership of the valid socket FD transfers to the channel.
+        let channel =
+            NonNull::new(unsafe { MFChannelCreateWithDeviceFileDescriptor(server.into_raw_fd()) })
+                .unwrap();
+        let control = FsKitControl::new(channel, None);
+        let (started, entered) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        let worker = InvalidationWorker::spawn(Arc::clone(&control), 1, move |_, _| {
+            started.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+            Err(io::ErrorKind::BrokenPipe.into())
+        })
+        .unwrap();
+        let wrapped = callbacks.kernel_invalidator(worker.invalidator.clone());
+        wrapped.inval_entry(1, b"first");
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        wrapped.inval_entry(1, b"queued");
+        let batch = studiofs_meta::coherence::InvalidationBatch {
+            generation: 1,
+            intents: vec![studiofs_meta::coherence::InvalidationIntent::Entry {
+                parent: 1,
+                name: b"overflow".to_vec(),
+                ancestors: None,
+                ino: None,
+            }],
+        };
+        assert_eq!(
+            wrapped.invalidate_batch(&batch, true),
+            studiofs_vfs::coherence::InvalidationAcceptance::Unsupported
+        );
+        assert_eq!(wrapped.invalidation_delivery_failure_count(), 1);
+
+        let reply_control = Arc::clone(&control);
+        let reply = std::thread::spawn(move || {
+            let header = encode_copy(reply_header(77, 0, 0).unwrap());
+            reply_control.send(&[iovec {
+                iov_base: header.as_ptr().cast_mut().cast(),
+                iov_len: header.len(),
+            }])
+        });
+        let mut bytes = [0; size_of::<FuseOutHeader>()];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(read_copy::<FuseOutHeader>(&bytes, 0).unwrap().unique, 77);
+        reply.join().unwrap().unwrap();
+        resume.send(()).unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(wrapped.invalidation_delivery_failure_count(), 2);
+        resume.send(()).unwrap();
+        drop(worker);
+        assert_eq!(wrapped.invalidation_delivery_failure_count(), 3);
     }
 
     #[test]
@@ -3223,9 +3419,8 @@ mod tests {
             NonNull::new(unsafe { MFChannelCreateWithDeviceFileDescriptor(server.into_raw_fd()) })
                 .expect("create channel");
         let control = FsKitControl::new(channel, None);
-        let invalidator = FsKitKernelInvalidator {
-            control: Arc::clone(&control),
-        };
+        let worker = InvalidationWorker::start(Arc::clone(&control)).unwrap();
+        let invalidator = &worker.invalidator;
 
         invalidator.inval_inode(42);
         invalidator.inval_inode_attrs(42);
@@ -3277,28 +3472,11 @@ mod tests {
         assert_eq!((entry_payload.parent, entry_payload.namelen), (7, 2));
         assert_eq!(
             &entry[size_of::<FuseOutHeader>() + size_of::<FuseNotifyInvalEntryOut>()..],
-            b"\xC3\xA9"
+            b"\xC3\xA9\0"
         );
 
+        drop(worker);
         control.close();
-    }
-
-    #[test]
-    fn fskit_invalidator_tolerates_a_closed_control() {
-        let control = Arc::new(FsKitControl {
-            channel: Mutex::new(None),
-            send_lock: Mutex::new(()),
-            stop_requested: AtomicBool::new(false),
-            mount_point: None,
-            unmount_started: AtomicBool::new(false),
-            unmount_error: Mutex::new(None),
-            unmount_hook: None,
-        });
-        let invalidator = FsKitKernelInvalidator { control };
-
-        invalidator.inval_inode(42);
-        invalidator.inval_inode_attrs(42);
-        invalidator.inval_entry(7, b"alias");
     }
 
     #[test]

@@ -24,11 +24,10 @@ use crate::shared_metadata::types::{
 
 use super::diagnostics::{RedisDiagnosticsRecorder, RedisPublishMetrics};
 use super::keyspace::VolumeKeys;
-use super::lua_library::publish_event_batch_cmd;
 use super::notifications::{metadata_hint_payload, publish_hint};
 use super::publish::{
-    AOF_CONFIRM_TTL, RedisBatchIdentity, RedisPublishOutcome, build_lua_publish_request,
-    elapsed_us, ensure_aof_barrier, integrity_error, publish_prepared_event_batch_once,
+    AOF_CONFIRM_TTL, OP_PUBLISH, RedisBatchIdentity, RedisPublishOutcome, elapsed_us,
+    ensure_aof_barrier, integrity_error, prepare_publish, publish_prepared_event_batch_once,
     storage_error,
 };
 use super::replay::read_head_state;
@@ -209,6 +208,7 @@ pub fn is_unknown_outcome_error(error: &SharedMetadataError) -> bool {
 }
 
 async fn hget(
+    operation: &'static str,
     transport: &dyn RedisCommandTransport,
     key: &str,
     field: impl redis::ToRedisArgs,
@@ -216,20 +216,55 @@ async fn hget(
 ) -> SharedMetadataResult<Option<String>> {
     let mut cmd = redis::cmd("HGET");
     cmd.arg(key).arg(field);
-    ctx.check(OP_RECONCILE)?;
+    ctx.check(operation)?;
     let value = transport
         .query_value(&cmd, ctx)
         .await
-        .map_err(|error| map_transport_error(OP_RECONCILE, error, ctx))?;
+        .map_err(|error| map_transport_error(operation, error, ctx))?;
     match value {
         redis::Value::Nil => Ok(None),
         redis::Value::BulkString(bytes) => String::from_utf8(bytes)
             .map(Some)
-            .map_err(|_| integrity_error(OP_RECONCILE, "reconcile hash value is not UTF-8")),
-        _ => Err(integrity_error(
-            OP_RECONCILE,
-            "unexpected reconcile hash reply type",
-        )),
+            .map_err(|_| integrity_error(operation, "hash value is not UTF-8")),
+        _ => Err(integrity_error(operation, "unexpected hash reply type")),
+    }
+}
+
+// Acknowledgements never move backwards, slot IDs are not reused and
+// v1 retains receipts. A later FCALL therefore cannot make a fresh write.
+pub(super) async fn publication_already_recorded(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    identity: RedisBatchIdentity,
+    digest: Option<[u8; 32]>,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<bool> {
+    let ack = hget(
+        OP_PUBLISH,
+        transport,
+        &keys.client_ack,
+        identity.client_slot,
+        ctx,
+    )
+    .await?;
+    if ack
+        .as_deref()
+        .and_then(ClientAckRecord::parse)
+        .is_some_and(|ack| ack.last_acked_slot_seq >= identity.slot_seq)
+    {
+        return Ok(true);
+    }
+    match digest {
+        Some(digest) => Ok(hget(
+            OP_PUBLISH,
+            transport,
+            &keys.receipts,
+            digest.as_slice(),
+            ctx,
+        )
+        .await?
+        .is_some()),
+        None => Ok(false),
     }
 }
 
@@ -295,9 +330,25 @@ pub async fn reconcile_unknown_outcome(
         return Err(storage_error(OP_RECONCILE, &reason));
     }
 
-    let ack_raw = hget(transport, &keys.client_ack, identity.client_slot, ctx).await?;
+    let ack_raw = hget(
+        OP_RECONCILE,
+        transport,
+        &keys.client_ack,
+        identity.client_slot,
+        ctx,
+    )
+    .await?;
     let receipt_raw = match retained_digest {
-        Some(digest) => hget(transport, &keys.receipts, digest.as_slice(), ctx).await?,
+        Some(digest) => {
+            hget(
+                OP_RECONCILE,
+                transport,
+                &keys.receipts,
+                digest.as_slice(),
+                ctx,
+            )
+            .await?
+        }
         None => None,
     };
 
@@ -562,15 +613,14 @@ pub async fn publish_event_batch_reconciled(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<RedisPublishOutcome> {
     ctx.check("publish_event_batch")?;
-    let lua = build_lua_publish_request(request, identity)?;
-    let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
+    let (cmd, fingerprint) = prepare_publish(transport, keys, request, identity, ctx).await?;
     publish_prepared_event_batch_reconciled(
         transport,
         keys,
         request,
         &cmd,
         identity,
-        &lua.request_fingerprint,
+        &fingerprint,
         max_reconcile_attempts,
         diagnostics,
         &AtomicBool::new(false),

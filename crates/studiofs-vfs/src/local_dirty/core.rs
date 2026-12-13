@@ -138,7 +138,7 @@ where
                 pending
                     .get(&(ino, block.block_index))
                     .filter(|current| {
-                        (current.is_local_extent() && current.persisted_len == Some(block.len()))
+                        block.matches_local_extent(current)
                             || (!current.is_local_extent()
                                 && current.data.as_ref() == block.as_ref())
                     })
@@ -165,7 +165,7 @@ where
         for block in blocks {
             let key = (ino, block.block_index);
             if let Some(current) = pending.get_mut(&key) {
-                if current.is_local_extent() && current.persisted_len == Some(block.len()) {
+                if block.matches_local_extent(current) {
                     if let Some(object_id) = current.reserved_object_id {
                         persisted_blocks.push(PersistedPayloadEntry::from_local_extent(
                             block.block_index,
@@ -174,7 +174,7 @@ where
                         ));
                         continue;
                     }
-                } else if current.data.as_ref() == block.as_ref() {
+                } else if !current.is_local_extent() && current.data.as_ref() == block.as_ref() {
                     let object_id = if let Some(object_id) = current.reserved_object_id {
                         object_id
                     } else {

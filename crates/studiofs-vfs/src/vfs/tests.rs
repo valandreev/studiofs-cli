@@ -3457,6 +3457,84 @@ pub(super) fn make_unstarted_test_vfs_at(
     (rt, vfs, meta)
 }
 
+#[test]
+fn sfs1211_read_ranges_at_max_offset_are_empty() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "max-offset");
+    assert!(
+        vfs.calculate_blocks_needed(u64::MAX, 2, u64::MAX)
+            .is_empty()
+    );
+}
+
+#[test]
+fn sfs1211_ignored_read_at_max_offset_returns_eof() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "ignored-max-offset");
+    rt.block_on(async {
+        let dir = vfs.mkdir(1, b".Spotlight-V100", 0, 0, 0o755).unwrap();
+        let attr = vfs.create(dir.ino, b"ignored", 0, 0, 0o644).unwrap();
+        assert!(vfs.read(attr.ino, u64::MAX, 2).await.unwrap().is_empty());
+    });
+}
+
+#[test]
+fn sfs1211_read_into_at_max_offset_leaves_buffer_untouched() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "regular-max-offset");
+    rt.block_on(async {
+        let attr = vfs.create(1, b"regular", 0, 0, 0o644).unwrap();
+        let mut buffer = [42; 2];
+        assert_eq!(
+            vfs.read_into(attr.ino, u64::MAX, &mut buffer)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(buffer, [42; 2]);
+    });
+}
+
+#[test]
+fn sfs1211_local_set_dispatches_sync_rename_to_blocking_pool() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "local-set-rename");
+    assert_eq!(
+        rt.handle().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::MultiThread
+    );
+    let file = vfs.create(ROOT_INO, b"before", 0, 0, 0o644).unwrap();
+    let worker = vfs.clone();
+    tokio::task::LocalSet::new().block_on(&rt, async move {
+        tokio::task::spawn_local(async move {
+            tokio::task::spawn_blocking(move || {
+                worker.rename(ROOT_INO, b"before", ROOT_INO, b"after", true)
+            })
+            .await
+            .unwrap()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    });
+    assert_eq!(vfs.lookup(ROOT_INO, b"after").unwrap().ino, file.ino);
+}
+
+#[test]
+fn sfs1211_current_thread_sync_operation_returns_error() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "current-thread");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        assert!(matches!(
+            vfs.run_sync_future(async { Ok(()) }),
+            Err(VfsError::OperationNotSupported)
+        ));
+    });
+}
+
 pub(super) fn make_unstarted_test_vfs(
     tmp: &TempDir,
     volume_suffix: &str,
@@ -18843,7 +18921,7 @@ fn deferred_create_conflict_keeps_competing_entry_visible_through_vfs_lookup() {
         vfs.state.local_dirty.pending_payloads.lock().insert(
             (deferred.ino, 0),
             PendingPayload {
-                data: payload,
+                data: payload.freeze(),
                 dirty: true,
                 reserved_object_id: None,
                 persisted_len: None,

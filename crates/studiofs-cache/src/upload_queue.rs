@@ -566,10 +566,10 @@ impl UploadQueue {
     }
 
     /// Earliest effective deadline among unclaimed uploads, without a backlog scan.
-    /// Returns zero when promoted IDs are already eligible for admission.
+    /// Returns zero for promoted IDs or remaining cancellations in the next batch.
     pub fn next_pending_upload_deadline(&self, initial_delay_ms: u64) -> Option<u64> {
         let state = self.pending_state.lock();
-        if !state.due_by_inode.is_empty() {
+        if !state.canceled_dirty.is_empty() || !state.due_by_inode.is_empty() {
             return Some(0);
         }
         let initial = state
@@ -1735,7 +1735,7 @@ mod tests {
         let canceled = HashSet::from([7]);
         let page = queue.claim_pending(8, 100, 0, &canceled);
         assert_eq!(page.len(), 8);
-        assert_eq!(queue.next_pending_upload_deadline(0), Some(u64::MAX));
+        assert_eq!(queue.next_pending_upload_deadline(0), Some(0));
         for op in page {
             assert!(queue.cancel(&op));
         }

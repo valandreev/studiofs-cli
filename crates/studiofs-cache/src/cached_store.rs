@@ -422,10 +422,11 @@ impl UploadHotState {
     }
 
     fn insert(&mut self, object_id: ObjectId, data: Bytes) {
-        if self.budget_bytes == 0 || data.is_empty() {
+        let len = data.len();
+        if len == 0 || len > self.budget_bytes {
+            self.remove(object_id);
             return;
         }
-        let len = data.len();
         self.next_generation = self.next_generation.saturating_add(1);
         let generation = self.next_generation;
         if let Some(previous) = self
@@ -1345,7 +1346,8 @@ impl CachedStoreWriterSlice {
             .checked_add(data_len)
             .ok_or(CachedStoreWriterError::OffsetTooLarge)?;
         let absolute_end = end;
-        let target_capacity = round_up_to_page(absolute_end, self.config.page_size);
+        let target_capacity = round_up_to_page(absolute_end, self.config.page_size)
+            .ok_or(CachedStoreWriterError::OffsetTooLarge)?;
         self.validate_buffer_limit(target_capacity)?;
         write(self, relative, old_len);
 
@@ -1894,11 +1896,8 @@ impl Drop for CachedStoreWriterSlice {
     }
 }
 
-fn round_up_to_page(len: usize, page_size: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    len.div_ceil(page_size) * page_size
+fn round_up_to_page(len: usize, page_size: usize) -> Option<usize> {
+    len.div_ceil(page_size).checked_mul(page_size)
 }
 
 #[cfg(test)]
@@ -3591,6 +3590,44 @@ mod tests {
             .expect("remove upload stage");
 
         assert!(cached_store.get_staged_for_upload(put.object_id).is_none());
+    }
+
+    #[test]
+    fn sfs1211_empty_hot_replacement_retires_old_bytes() {
+        let mut state = UploadHotState::new(4);
+        state.insert(1, Bytes::from_static(b"aa"));
+        state.insert(2, Bytes::from_static(b"bb"));
+        state.insert(1, Bytes::new());
+        assert!(state.get(1).is_none());
+        assert_eq!(state.get(2).as_deref(), Some(&b"bb"[..]));
+        assert_eq!(state.total_bytes, 2);
+    }
+
+    #[test]
+    fn sfs1211_oversized_hot_item_preserves_unrelated_entries() {
+        let mut state = UploadHotState::new(4);
+        state.insert(1, Bytes::from_static(b"aa"));
+        state.insert(2, Bytes::from_static(b"bb"));
+        state.insert(3, Bytes::from_static(b"large"));
+        assert_eq!(state.get(1).as_deref(), Some(&b"aa"[..]));
+        assert_eq!(state.get(2).as_deref(), Some(&b"bb"[..]));
+        assert!(state.get(3).is_none());
+        assert_eq!(state.total_bytes, 4);
+        state.insert(2, Bytes::from_static(b"large"));
+        assert!(state.get(2).is_none());
+        assert_eq!(state.total_bytes, 2);
+    }
+
+    #[test]
+    fn sfs1211_page_rounding_overflow_rejects_write_before_allocation() {
+        let dir = studiofs_test_support::workspace_target_tempdir("test-");
+        let (store, _rx) = temp_cached_store(&dir);
+        let mut writer = store.open_writer_slice(writer_config());
+        assert!(matches!(
+            writer.write_at(usize::MAX as u64 - 1, b"x"),
+            Err(CachedStoreWriterError::OffsetTooLarge)
+        ));
+        assert_eq!(writer.dirty_bytes(), 0);
     }
 
     #[test]

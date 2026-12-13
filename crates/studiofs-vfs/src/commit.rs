@@ -62,10 +62,27 @@ struct EpochPublicationBatchInner {
     draining: bool,
 }
 
+// Construct before spawning so dropping an unpolled task also releases waiters.
+struct EpochDrainGuard {
+    batcher: Arc<EpochPublicationBatcher>,
+    armed: bool,
+}
+
+impl Drop for EpochDrainGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut inner = self.batcher.inner.lock();
+            inner.draining = false;
+            // Dropping the senders reports "batcher stopped" to every queued caller.
+            inner.queue.clear();
+        }
+    }
+}
+
 impl EpochPublicationBatcher {
     async fn publish(
         self: &Arc<Self>,
-        meta: MetaExecutor<dyn VfsMeta>,
+        vfs: &StudioVfs,
         ino: studiofs_meta::Ino,
         content_epoch: u64,
     ) -> VfsResult<bool> {
@@ -85,10 +102,15 @@ impl EpochPublicationBatcher {
             }
         };
         if should_spawn {
-            let batcher = Arc::clone(self);
-            tokio::spawn(async move {
-                batcher.drain(meta).await;
-            });
+            let guard = EpochDrainGuard {
+                batcher: Arc::clone(self),
+                armed: true,
+            };
+            // The finalizer can be cancelled while local publication is still running.
+            vfs.spawn_background_cleanup_task_on(
+                &tokio::runtime::Handle::current(),
+                Self::drain(guard, vfs.meta.clone()),
+            );
         }
 
         match receiver.await {
@@ -100,14 +122,15 @@ impl EpochPublicationBatcher {
         }
     }
 
-    async fn drain(self: Arc<Self>, meta: MetaExecutor<dyn VfsMeta>) {
+    async fn drain(mut guard: EpochDrainGuard, meta: MetaExecutor<dyn VfsMeta>) {
         loop {
             let requests = {
-                let mut inner = self.inner.lock();
+                let mut inner = guard.batcher.inner.lock();
                 let take = EPOCH_PUBLICATION_BATCH_MAX_OPERATIONS.min(inner.queue.len());
                 let requests: Vec<_> = inner.queue.drain(..take).collect();
                 if requests.is_empty() {
                     inner.draining = false;
+                    guard.armed = false;
                     return;
                 }
                 requests
@@ -395,9 +418,7 @@ impl CommitCoordinator {
         }
         let publication_changes_visible_size = latest_attr.committed_size != latest_attr.size;
         let published = match if let Some(publisher) = publisher {
-            publisher
-                .publish(vfs.meta.clone(), ino, content_epoch)
-                .await
+            publisher.publish(vfs, ino, content_epoch).await
         } else {
             run_meta_maintenance(vfs.meta.clone(), move |engine: Arc<dyn VfsMeta>| {
                 engine.publish_regular_file_overlay_to_base_if_matches(ino, content_epoch)
@@ -695,6 +716,77 @@ where
 mod tests {
     use super::*;
     use studiofs_meta::MetaError;
+
+    #[test]
+    fn sfs1207_shutdown_joins_epoch_publication_after_caller_leaves() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (_rt, vfs, meta) = super::super::tests::make_unstarted_test_vfs(&tmp, "epoch-close");
+        let publisher = Arc::new(EpochPublicationBatcher::default());
+        let single = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        single.block_on(async {
+            let mut request = Box::pin(publisher.publish(&vfs, 42, 1));
+            assert!(futures::poll!(&mut request).is_pending());
+            drop(request);
+            assert_eq!(vfs.state.shutdown.background_cleanup_tasks.lock().len(), 1);
+            tokio::time::timeout(Duration::from_secs(5), vfs.shutdown(Duration::ZERO))
+                .await
+                .expect("shutdown stalled")
+                .expect("shutdown");
+            assert!(!publisher.inner.lock().draining);
+        });
+        drop(vfs);
+        drop(meta);
+        studiofs_meta::RedbMetaEngine::read_format_info_readonly(tmp.path().join("meta.redb"))
+            .expect("shutdown must release the store with the runtime still alive");
+    }
+
+    #[test]
+    fn sfs1207_epoch_drain_is_owned_before_first_poll_and_recovers_on_abort() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = super::super::tests::make_unstarted_test_vfs(&tmp, "epoch-abort");
+        let publisher = Arc::new(EpochPublicationBatcher::default());
+        let single = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut first = Box::pin(publisher.publish(&vfs, 42, 1));
+        let mut follower = Box::pin(publisher.publish(&vfs, 43, 1));
+        single.block_on(async {
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(futures::poll!(&mut follower).is_pending());
+        });
+        let tracked = vfs.state.shutdown.background_cleanup_tasks.lock().len();
+        drop(single);
+        rt.block_on(async {
+            for request in [first, follower] {
+                let error = tokio::time::timeout(Duration::from_secs(2), request)
+                    .await
+                    .expect("publication stranded")
+                    .unwrap_err();
+                assert!(error.to_string().contains("batcher stopped"));
+            }
+            assert_eq!(tracked, 1);
+            let published =
+                tokio::time::timeout(Duration::from_secs(2), publisher.publish(&vfs, 44, 1))
+                    .await
+                    .expect("successor stranded")
+                    .expect("successor should reach metadata");
+            assert!(!published, "missing inode must not be published");
+            tokio::time::timeout(Duration::from_secs(5), vfs.shutdown(Duration::ZERO))
+                .await
+                .expect("shutdown stalled")
+                .expect("shutdown");
+            assert!(
+                vfs.state
+                    .shutdown
+                    .background_cleanup_tasks
+                    .lock()
+                    .is_empty()
+            );
+        });
+    }
 
     #[test]
     fn publication_batch_preserves_metadata_error_kind() {

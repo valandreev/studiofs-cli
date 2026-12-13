@@ -1909,7 +1909,7 @@ impl StudioVfs {
 mod tests {
     use super::super::local_dirty::PendingPayload;
     use super::*;
-    use bytes::BytesMut;
+    use bytes::Bytes;
     use std::sync::Arc;
     use studiofs_meta::engine::MetaFsOps;
     use studiofs_meta::schema::{CURRENT_FORMAT_VERSION, FormatInfo, MetadataConfig};
@@ -3104,7 +3104,7 @@ mod tests {
         vfs.state.local_dirty.pending_payloads.lock().insert(
             (ino, 0),
             PendingPayload {
-                data: BytesMut::from(&b"local"[..]),
+                data: Bytes::from_static(b"local"),
                 dirty: true,
                 reserved_object_id: None,
                 persisted_len: None,
