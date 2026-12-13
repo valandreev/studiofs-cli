@@ -150,7 +150,8 @@ On backend startup, reconciliation runs before serving reads/writes:
    put or removal intents. Optional full sweep
    (`STUDIOFS_LOCAL_PAYLOAD_STARTUP_RECONCILE_MODE=full`) additionally removes
    stale index rows and scans for orphan payload files, including historical
-   orphans without a put intent.
+   orphans and shard temporary files without a put intent. Lightweight startup
+   does not enumerate the payload object tree.
 3. VFS startup replay scans local metadata and durable local payload state,
    restores upload-stage links for live unpublished objects, and rebuilds the
    runtime pending-upload queue.

@@ -771,9 +771,8 @@ impl LocalPayloadBackendRuntime {
     }
 
     fn has_index_entry(&self, object_id: u64) -> bool {
-        match self.index.get_entry(object_id) {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
+        match self.index.contains(object_id) {
+            Ok(present) => present,
             Err(error) => {
                 warn!(
                     object_id,
