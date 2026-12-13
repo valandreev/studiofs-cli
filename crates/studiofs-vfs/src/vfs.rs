@@ -4206,6 +4206,16 @@ type RetainedRestoreHook = Arc<
 >;
 
 /// The core VFS - satisfies filesystem operations using metadata + data + cache.
+///
+/// # Synchronous mutations
+///
+/// Methods such as `rename`, `unlink` and `link` can drive asynchronous work.
+/// Call them on a platform dispatcher thread or a Tokio multi-thread runtime
+/// where in-place blocking is allowed. Direct calls from a Tokio `LocalSet`
+/// can panic even on a multi-thread runtime. From a local task, move the
+/// entire synchronous call into `tokio::task::spawn_blocking` and await it.
+/// The synchronous bridge returns `VfsError::OperationNotSupported` on a
+/// current-thread runtime.
 pub struct StudioVfs {
     ignore_rules: ignore_rules::IgnoreRules,
     /// Preferred metadata execution boundary for hot-path call sites.

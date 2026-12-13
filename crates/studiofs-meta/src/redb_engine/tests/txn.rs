@@ -164,6 +164,7 @@ fn removal_fault_engine(backend: &RemoveFaultBackend) -> RedbMetaEngine {
         scratch_replay_merge_generation: std::sync::atomic::AtomicU64::new(0),
         scratch_index: RwLock::new(scratch::ScratchIndex::default()),
         scratch_cache_dir: RwLock::new(None),
+        settings_cache: Mutex::default(),
         invalidation_journal: Mutex::default(),
         invalidation_notify: Arc::new(tokio::sync::Notify::new()),
         allocator_state_write_hook: Mutex::new(None),

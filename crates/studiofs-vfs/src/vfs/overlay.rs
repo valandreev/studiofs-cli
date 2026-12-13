@@ -237,7 +237,7 @@ impl StudioVfs {
                 return Some(PendingOverlayBlockSource::Extent(object_id));
             }
             return Some(PendingOverlayBlockSource::Pending(
-                pending_payload.data.clone().freeze(),
+                pending_payload.data.clone(),
             ));
         }
         if self.has_pending_dirty_slices_for_block(ino, block_index) {

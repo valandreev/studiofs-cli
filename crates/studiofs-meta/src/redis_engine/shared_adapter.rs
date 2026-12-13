@@ -48,11 +48,10 @@ use super::bootstrap::{
 };
 use super::diagnostics::{RedisDiagnosticsRecorder, RedisDiagnosticsSnapshot};
 use super::keyspace::{GlobalKeys, RedisKeyPrefix, VolumeKeys};
-use super::lua_library::{LuaPruneReply, publish_event_batch_cmd};
+use super::lua_library::LuaPruneReply;
 use super::publish::{
-    RedisBatchIdentity, RedisPublishOutcome, build_lua_publish_request,
-    publication_request_fingerprint, publish_event_batch_once, release_client_ack,
-    validate_publication_session,
+    RedisBatchIdentity, RedisPublishOutcome, prepare_publish, publication_request_fingerprint,
+    publish_event_batch_once, release_client_ack, validate_publication_session,
 };
 use super::reconcile::{
     ClientAckRecord, UnknownOutcomeResolution, publish_event_batch_reconciled,
@@ -563,7 +562,6 @@ impl RedisEventLogAdapter {
         request: &PublishEventBatchRequest,
         ctx: &RemoteCallContext,
     ) -> SharedMetadataResult<RedisPublishOutcome> {
-        let fingerprint = publication_request_fingerprint(request);
         let was_already_pending = state.pending_unknown.is_some();
         let identity = RedisBatchIdentity {
             client_slot: state.client_slot,
@@ -573,8 +571,8 @@ impl RedisEventLogAdapter {
         // check and BEFORE recording `pending_unknown`, so neither local
         // validation nor deadline expiry during projection can ever wedge the
         // slot before any RPC is issued.
-        let lua = build_lua_publish_request(request, identity)?;
-        let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
+        let (cmd, fingerprint) =
+            prepare_publish(self.transport.as_ref(), keys, request, identity, ctx).await?;
         ctx.check("publish_event_batch")?;
         let mut attempting = state.clone();
         attempting.pending_unknown = Some(PendingSlotPublication {

@@ -1909,7 +1909,7 @@ impl StudioVfs {
 mod tests {
     use super::super::local_dirty::PendingPayload;
     use super::*;
-    use bytes::BytesMut;
+    use bytes::Bytes;
     use std::sync::Arc;
     use studiofs_meta::engine::MetaFsOps;
     use studiofs_meta::schema::{CURRENT_FORMAT_VERSION, FormatInfo, MetadataConfig};
@@ -2099,17 +2099,6 @@ mod tests {
         volume_suffix: &str,
     ) -> (Arc<Runtime>, Arc<StudioVfs>, Arc<RedbMetaEngine>) {
         let (rt, vfs, meta) = make_unstarted_test_vfs(tmp, volume_suffix);
-        let _guard = rt.enter();
-        vfs.start().expect("start vfs background workers");
-        (rt, vfs, meta)
-    }
-
-    fn make_test_vfs_with_config(
-        tmp: &TempDir,
-        volume_suffix: &str,
-        cfg: VfsConfig,
-    ) -> (Arc<Runtime>, Arc<StudioVfs>, Arc<RedbMetaEngine>) {
-        let (rt, vfs, meta) = make_unstarted_test_vfs_with_config(tmp, volume_suffix, cfg);
         let _guard = rt.enter();
         vfs.start().expect("start vfs background workers");
         (rt, vfs, meta)
@@ -2902,7 +2891,8 @@ mod tests {
             readdir_attr_batch_max_inodes: 1,
             ..VfsConfig::default()
         };
-        let (_rt, vfs, _meta) = make_test_vfs_with_config(&tmp, "readdir-with-attrs-cap", cfg);
+        let (_rt, vfs, _meta) =
+            make_unstarted_test_vfs_with_config(&tmp, "readdir-with-attrs-cap", cfg);
         let first = vfs
             .create(ROOT_INO, b"cap-first.txt", 1000, 1000, 0o640)
             .expect("create first file");
@@ -2910,7 +2900,24 @@ mod tests {
             .create(ROOT_INO, b"cap-second.txt", 1000, 1000, 0o640)
             .expect("create second file");
 
+        vfs.getattr(second.ino).unwrap();
+        assert!(
+            vfs.state
+                .namespace
+                .attr_read_cache
+                .lock()
+                .contains(second.ino)
+        );
         let entries = vfs.readdir_with_attrs(ROOT_INO).expect("readdir root");
+        assert!(
+            vfs.state
+                .namespace
+                .attr_read_cache
+                .lock()
+                .contains(second.ino),
+            "unfetched attr must survive"
+        );
+
         let created_entries = entries
             .iter()
             .filter(|entry| entry.entry.ino == first.ino || entry.entry.ino == second.ino)
@@ -3097,7 +3104,7 @@ mod tests {
         vfs.state.local_dirty.pending_payloads.lock().insert(
             (ino, 0),
             PendingPayload {
-                data: BytesMut::from(&b"local"[..]),
+                data: Bytes::from_static(b"local"),
                 dirty: true,
                 reserved_object_id: None,
                 persisted_len: None,

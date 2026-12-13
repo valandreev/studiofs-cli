@@ -174,6 +174,7 @@ pub struct RedbMetaEngine {
     scratch_replay_merge_generation: std::sync::atomic::AtomicU64,
     scratch_index: RwLock<scratch::ScratchIndex>,
     scratch_cache_dir: RwLock<Option<PathBuf>>,
+    settings_cache: Mutex<volume_settings::SettingsCache>,
     invalidation_journal: Mutex<InvalidationJournal>,
     pub(crate) invalidation_notify: Arc<tokio::sync::Notify>,
     #[cfg(test)]
@@ -500,6 +501,8 @@ pub(crate) struct RedbWriteTransaction<'a> {
     write_metrics: &'a MetadataWriteMetrics,
     mutation_started: Instant,
     relaxed_durability: Option<&'a RelaxedDurabilityRuntime>,
+    settings_cache: &'a Mutex<volume_settings::SettingsCache>,
+    settings_changed: Cell<bool>,
     invalidation_journal: &'a Mutex<InvalidationJournal>,
     invalidation_notify: &'a tokio::sync::Notify,
     invalidations: RefCell<PendingInvalidations>,
@@ -792,6 +795,9 @@ impl RedbWriteTransaction<'_> {
     }
 
     pub(crate) fn invalidate(&self, intent: InvalidationIntent) {
+        if matches!(intent, InvalidationIntent::Reset) {
+            self.settings_changed.set(true);
+        }
         if self.invalidations_suppressed.get() {
             return;
         }
@@ -895,6 +901,8 @@ impl RedbWriteTransaction<'_> {
             mutation_started,
             relaxed_durability,
             _write_txn_guard,
+            settings_cache,
+            settings_changed,
             invalidation_journal,
             invalidation_notify,
             invalidations,
@@ -902,11 +910,22 @@ impl RedbWriteTransaction<'_> {
             invalidations_suppressed: _,
             serving_correction_exempt: _,
         } = self;
+        // Retire old hits before redb can publish, without holding the cache lock over fsync.
+        let settings_commit = settings_changed
+            .get()
+            .then(|| volume_settings::SettingsCommit::begin(settings_cache));
         let commit_started = Instant::now();
         MetadataWriteMetrics::observe(&write_metrics.mutation, commit_started - mutation_started);
+        #[cfg(test)]
+        if settings_changed.get()
+            && let Some(hook) = volume_settings::BEFORE_SETTINGS_COMMIT.take()
+        {
+            hook()?;
+        }
         let result = txn
             .commit()
             .map_err(|error| MetaError::Storage(error.to_string()));
+        drop(settings_commit);
         if result.is_ok()
             && let Some(runtime) = relaxed_durability
             && !runtime.state.force_immediate.load(Ordering::Acquire)
@@ -945,6 +964,11 @@ impl RedbWriteTransaction<'_> {
         MetadataWriteMetrics::observe(&write_metrics.mutation, mutation_started.elapsed());
         txn.abort()
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static READ_TXNS: Cell<usize> = const { Cell::new(0) };
 }
 
 impl RedbMetaEngine {
@@ -1001,6 +1025,8 @@ impl RedbMetaEngine {
     }
 
     pub(crate) fn begin_read_txn(&self) -> MetaResult<ReadTransaction> {
+        #[cfg(test)]
+        READ_TXNS.set(READ_TXNS.get() + 1);
         if let Some(db) = self.db.as_ref() {
             let db = db
                 .read()
@@ -1102,6 +1128,8 @@ impl RedbMetaEngine {
             write_metrics: &self.write_metrics,
             mutation_started: Instant::now(),
             relaxed_durability: self.relaxed_durability.as_deref(),
+            settings_cache: &self.settings_cache,
+            settings_changed: Cell::new(false),
             invalidation_journal: &self.invalidation_journal,
             invalidation_notify: &self.invalidation_notify,
             invalidations: RefCell::default(),
@@ -1140,6 +1168,8 @@ impl RedbMetaEngine {
             write_metrics: &self.write_metrics,
             mutation_started: Instant::now(),
             relaxed_durability: None,
+            settings_cache: &self.settings_cache,
+            settings_changed: Cell::new(false),
             invalidation_journal: &self.invalidation_journal,
             invalidation_notify: &self.invalidation_notify,
             invalidations: RefCell::default(),
@@ -1323,6 +1353,7 @@ impl RedbMetaEngine {
             scratch_replay_merge_generation: std::sync::atomic::AtomicU64::new(0),
             scratch_index: RwLock::new(scratch::ScratchIndex::default()),
             scratch_cache_dir: RwLock::new(None),
+            settings_cache: Mutex::default(),
             invalidation_journal: Mutex::default(),
             invalidation_notify: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
@@ -1379,6 +1410,7 @@ impl RedbMetaEngine {
             scratch_replay_merge_generation: std::sync::atomic::AtomicU64::new(0),
             scratch_index: RwLock::new(scratch::ScratchIndex::default()),
             scratch_cache_dir: RwLock::new(None),
+            settings_cache: Mutex::default(),
             invalidation_journal: Mutex::default(),
             invalidation_notify: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]

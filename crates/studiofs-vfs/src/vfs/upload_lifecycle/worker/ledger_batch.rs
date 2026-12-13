@@ -32,16 +32,33 @@ fn take_upload_ledger_batch(inner: &mut UploadLedgerBatchInner) -> Vec<UploadLed
     inner.queue.drain(..take).collect()
 }
 
+// The leader mutex releases leadership on drop. Also close pending replies
+// before handing off so followers observe an interrupted batch.
+struct UploadLedgerDrainGuard<'a> {
+    queue: &'a UploadLedgerBatchQueue,
+    armed: bool,
+}
+
+impl Drop for UploadLedgerDrainGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.queue.inner.lock().queue.clear();
+        }
+    }
+}
+
 async fn drain_upload_ledger_batch_queue(
     queue: &UploadLedgerBatchQueue,
     meta: MetaExecutor<dyn VfsMeta>,
     operation: UploadLedgerBatchOperation,
 ) {
+    let mut guard = UploadLedgerDrainGuard { queue, armed: true };
     tokio::time::sleep(UPLOAD_LEDGER_BATCH_DELAY).await;
     let requests = {
         let mut inner = queue.inner.lock();
         let requests = take_upload_ledger_batch(&mut inner);
         if requests.is_empty() {
+            guard.armed = false;
             return;
         }
         requests
@@ -62,6 +79,7 @@ async fn drain_upload_ledger_batch_queue(
     for request in requests {
         let _ = request.result.send(result.clone());
     }
+    guard.armed = false;
 }
 
 #[derive(Clone)]

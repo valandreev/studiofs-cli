@@ -87,6 +87,10 @@ impl MetaVolumeSettings for PgMetaEngine {
         self.local.volume_settings()
     }
 
+    fn invalidate_volume_settings_cache(&self) {
+        self.local.invalidate_volume_settings_cache();
+    }
+
     fn compare_and_set_trash_days(
         &self,
         expected_revision: u64,

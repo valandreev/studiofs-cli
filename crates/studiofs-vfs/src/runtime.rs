@@ -688,6 +688,13 @@ impl<M: ?Sized + MetaAcl> MetaAcl for RuntimeMetaHandle<M> {
     );
     forward_method!(fn remove_acl_rule(&self, ino: Ino, principal: &str) -> MetaResult<()>);
     forward_method!(
+        fn get_acl_rules_batch(
+            &self,
+            inos: &[Ino],
+            principal: &str,
+        ) -> MetaResult<std::collections::HashMap<Ino, AccessLevel>>
+    );
+    forward_method!(
         fn get_acl_rule(
             &self,
             ino: Ino,

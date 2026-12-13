@@ -5,7 +5,9 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -778,22 +780,34 @@ int64_t studiofs_linux_fuse_init_patch_reply_flags2_for_test(int fd,
  * asleep. The wrapper chains to libfuse's handler and then re-sends the signal
  * to the loop thread so its sem_wait() returns EINTR.
  */
-static void (*studiofs_linux_fuse_exit_handlers[NSIG])(int);
-static pthread_t studiofs_linux_fuse_loop_thread;
-static volatile sig_atomic_t studiofs_linux_fuse_loop_thread_active;
+typedef void (*studiofs_exit_handler)(int);
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_POINTER_LOCK_FREE == 2,
+               "signal forwarding requires lock-free atomics");
+static _Atomic(studiofs_exit_handler) studiofs_linux_fuse_exit_handlers[NSIG];
+static atomic_int studiofs_linux_fuse_loop_tid;
+static atomic_uint studiofs_linux_fuse_forwarders;
 
 static void studiofs_linux_fuse_forward_exit_signal(int sig) {
     int saved_errno = errno;
-    void (*handler)(int) = studiofs_linux_fuse_exit_handlers[sig];
+    atomic_fetch_add(&studiofs_linux_fuse_forwarders, 1);
+    studiofs_exit_handler handler = atomic_load(&studiofs_linux_fuse_exit_handlers[sig]);
     if (handler != NULL) {
         handler(sig);
+        int tid = atomic_load(&studiofs_linux_fuse_loop_tid);
+        if (tid > 0 && tid != syscall(SYS_gettid)) {
+            (void)syscall(SYS_tgkill, getpid(), tid, sig);
+        }
     }
-    if (studiofs_linux_fuse_loop_thread_active &&
-        !pthread_equal(pthread_self(), studiofs_linux_fuse_loop_thread)) {
-        /* pthread_kill() is async-signal-safe. */
-        (void)pthread_kill(studiofs_linux_fuse_loop_thread, sig);
-    }
+    atomic_fetch_sub(&studiofs_linux_fuse_forwarders, 1);
     errno = saved_errno;
+}
+
+/* Called only outside signal context. After clearing a target, wait for
+ * handlers that could still hold its old value before allowing reuse. */
+static void studiofs_linux_fuse_drain_forwarders(void) {
+    while (atomic_load(&studiofs_linux_fuse_forwarders) != 0) {
+        sched_yield();
+    }
 }
 
 /* Wrap the plain handler installed for `sig`; returns 1 when wrapped. */
@@ -830,15 +844,16 @@ void studiofs_linux_fuse_unwrap_exit_signal(int sig) {
         (void)sigaction(sig, &current, NULL);
     }
     studiofs_linux_fuse_exit_handlers[sig] = NULL;
+    studiofs_linux_fuse_drain_forwarders();
 }
 
 void studiofs_linux_fuse_enter_loop_thread(void) {
-    studiofs_linux_fuse_loop_thread = pthread_self();
-    studiofs_linux_fuse_loop_thread_active = 1;
+    atomic_store(&studiofs_linux_fuse_loop_tid, (int)syscall(SYS_gettid));
 }
 
 void studiofs_linux_fuse_leave_loop_thread(void) {
-    studiofs_linux_fuse_loop_thread_active = 0;
+    atomic_store(&studiofs_linux_fuse_loop_tid, 0);
+    studiofs_linux_fuse_drain_forwarders();
 }
 
 static int studiofs_linux_fuse_run_session_loop_mt(struct fuse_session *session,
