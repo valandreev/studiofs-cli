@@ -32,6 +32,7 @@ const NO_ACCESS_ORDER: u64 = u64::MAX;
 
 const PAYLOAD_OBJECTS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("payload_objects");
 const DIRTY_ORDER_TABLE: TableDefinition<u64, u64> = TableDefinition::new("dirty_order");
+const EVICTION_ORDER_TABLE: TableDefinition<u64, u64> = TableDefinition::new("eviction_order");
 const ACCESS_ORDER_TABLE: TableDefinition<u64, u64> = TableDefinition::new("access_order");
 const COUNTERS_TABLE: TableDefinition<&str, u64> = TableDefinition::new("counters");
 
@@ -561,7 +562,7 @@ impl CacheIndex {
                 .open_table(PAYLOAD_OBJECTS_TABLE)
                 .map_err(storage_error)?;
             let mut dirty_order = txn.open_table(DIRTY_ORDER_TABLE).map_err(storage_error)?;
-            let mut access_order = txn.open_table(ACCESS_ORDER_TABLE).map_err(storage_error)?;
+            let mut access_order = AccessOrders::open(&txn)?;
             let mut counters = txn.open_table(COUNTERS_TABLE).map_err(storage_error)?;
 
             let old = read_entry_write(&payloads, update.object_id)?;
@@ -614,7 +615,7 @@ impl CacheIndex {
                 .open_table(PAYLOAD_OBJECTS_TABLE)
                 .map_err(storage_error)?;
             let mut dirty_order = txn.open_table(DIRTY_ORDER_TABLE).map_err(storage_error)?;
-            let mut access_order = txn.open_table(ACCESS_ORDER_TABLE).map_err(storage_error)?;
+            let mut access_order = AccessOrders::open(&txn)?;
             let mut counters = txn.open_table(COUNTERS_TABLE).map_err(storage_error)?;
 
             for update in updates.iter().cloned().map(normalize_upsert) {
@@ -735,7 +736,7 @@ impl CacheIndex {
                 .open_table(PAYLOAD_OBJECTS_TABLE)
                 .map_err(storage_error)?;
             let mut dirty_order = txn.open_table(DIRTY_ORDER_TABLE).map_err(storage_error)?;
-            let mut access_order = txn.open_table(ACCESS_ORDER_TABLE).map_err(storage_error)?;
+            let mut access_order = AccessOrders::open(&txn)?;
             let mut counters = txn.open_table(COUNTERS_TABLE).map_err(storage_error)?;
 
             for object_id in object_ids {
@@ -777,7 +778,7 @@ impl CacheIndex {
                 .open_table(PAYLOAD_OBJECTS_TABLE)
                 .map_err(storage_error)?;
             let mut dirty_order = txn.open_table(DIRTY_ORDER_TABLE).map_err(storage_error)?;
-            let mut access_order = txn.open_table(ACCESS_ORDER_TABLE).map_err(storage_error)?;
+            let mut access_order = AccessOrders::open(&txn)?;
             let mut counters = txn.open_table(COUNTERS_TABLE).map_err(storage_error)?;
 
             let Some(old) = read_entry_write(&payloads, object_id)? else {
@@ -847,7 +848,7 @@ impl CacheIndex {
                 .open_table(PAYLOAD_OBJECTS_TABLE)
                 .map_err(storage_error)?;
             let mut dirty_order = txn.open_table(DIRTY_ORDER_TABLE).map_err(storage_error)?;
-            let mut access_order = txn.open_table(ACCESS_ORDER_TABLE).map_err(storage_error)?;
+            let mut access_order = AccessOrders::open(&txn)?;
             let mut counters = txn.open_table(COUNTERS_TABLE).map_err(storage_error)?;
 
             let Some(old) = read_entry_write(&payloads, object_id)? else {
@@ -900,7 +901,7 @@ impl CacheIndex {
                 .open_table(PAYLOAD_OBJECTS_TABLE)
                 .map_err(storage_error)?;
             let mut dirty_order = txn.open_table(DIRTY_ORDER_TABLE).map_err(storage_error)?;
-            let mut access_order = txn.open_table(ACCESS_ORDER_TABLE).map_err(storage_error)?;
+            let mut access_order = AccessOrders::open(&txn)?;
             let mut counters = txn.open_table(COUNTERS_TABLE).map_err(storage_error)?;
 
             let Some(old) = read_entry_write(&payloads, object_id)? else {
@@ -948,7 +949,7 @@ impl CacheIndex {
                 .open_table(PAYLOAD_OBJECTS_TABLE)
                 .map_err(storage_error)?;
             let mut dirty_order = txn.open_table(DIRTY_ORDER_TABLE).map_err(storage_error)?;
-            let mut access_order = txn.open_table(ACCESS_ORDER_TABLE).map_err(storage_error)?;
+            let mut access_order = AccessOrders::open(&txn)?;
             let mut counters = txn.open_table(COUNTERS_TABLE).map_err(storage_error)?;
 
             let Some(old) = read_entry_write(&payloads, object_id)? else {
@@ -1023,7 +1024,7 @@ impl CacheIndex {
                 .open_table(PAYLOAD_OBJECTS_TABLE)
                 .map_err(storage_error)?;
             let mut dirty_order = txn.open_table(DIRTY_ORDER_TABLE).map_err(storage_error)?;
-            let mut access_order = txn.open_table(ACCESS_ORDER_TABLE).map_err(storage_error)?;
+            let mut access_order = AccessOrders::open(&txn)?;
             let mut counters = txn.open_table(COUNTERS_TABLE).map_err(storage_error)?;
 
             let Some(old) = read_entry_write(&payloads, object_id)? else {
@@ -1059,7 +1060,7 @@ impl CacheIndex {
                 .open_table(PAYLOAD_OBJECTS_TABLE)
                 .map_err(storage_error)?;
             let mut dirty_order = txn.open_table(DIRTY_ORDER_TABLE).map_err(storage_error)?;
-            let mut access_order = txn.open_table(ACCESS_ORDER_TABLE).map_err(storage_error)?;
+            let mut access_order = AccessOrders::open(&txn)?;
             let mut counters = txn.open_table(COUNTERS_TABLE).map_err(storage_error)?;
             let mut batch_delta = AccountingDelta::default();
 
@@ -1069,10 +1070,16 @@ impl CacheIndex {
                 };
                 remove_order_link(&mut dirty_order, old.dirty_order, *object_id, "dirty")?;
                 remove_order_link(
-                    &mut access_order,
+                    &mut access_order.tracked,
                     stored_access_link(&old),
                     *object_id,
                     "access",
+                )?;
+                remove_order_link(
+                    &mut access_order.eviction,
+                    eviction_link(&old),
+                    *object_id,
+                    "eviction",
                 )?;
                 let _ = payloads.remove(object_id).map_err(storage_error)?;
                 batch_delta.subtract_entry(&old)?;
@@ -1274,6 +1281,17 @@ impl CacheIndex {
         self.access_order_page(start_after, limit)
     }
 
+    pub(crate) fn last_eviction_order(&self) -> Result<Option<u64>, CacheIndexError> {
+        let txn = self.db.begin_read().map_err(storage_error)?;
+        let order = txn
+            .open_table(EVICTION_ORDER_TABLE)
+            .map_err(storage_error)?;
+        Ok(order
+            .last()
+            .map_err(storage_error)?
+            .map(|(seq, _)| seq.value()))
+    }
+
     /// Page uploaded+evictable candidates in deterministic access order.
     pub fn eviction_candidates_page(
         &self,
@@ -1291,7 +1309,7 @@ impl CacheIndex {
         start_after: Option<u64>,
         limit: usize,
     ) -> Result<EvictionCandidatePage, CacheIndexError> {
-        self.eviction_candidates_page_inner(start_after, limit, None)
+        self.eviction_candidates_page_inner(start_after, limit, EVICTION_ORDER_TABLE)
     }
 
     /// Scan at most `limit` access-order rows for uploaded, evictable payloads.
@@ -1300,14 +1318,14 @@ impl CacheIndex {
         start_after: Option<u64>,
         limit: usize,
     ) -> Result<EvictionCandidatePage, CacheIndexError> {
-        self.eviction_candidates_page_inner(start_after, limit, Some(limit))
+        self.eviction_candidates_page_inner(start_after, limit, ACCESS_ORDER_TABLE)
     }
 
     fn eviction_candidates_page_inner(
         &self,
         start_after: Option<u64>,
         limit: usize,
-        max_scanned_rows: Option<usize>,
+        table: TableDefinition<'_, u64, u64>,
     ) -> Result<EvictionCandidatePage, CacheIndexError> {
         if limit == 0 {
             return Ok(EvictionCandidatePage::default());
@@ -1316,7 +1334,7 @@ impl CacheIndex {
         let payloads = txn
             .open_table(PAYLOAD_OBJECTS_TABLE)
             .map_err(storage_error)?;
-        let access_order = txn.open_table(ACCESS_ORDER_TABLE).map_err(storage_error)?;
+        let access_order = txn.open_table(table).map_err(storage_error)?;
 
         let start = match start_after {
             Some(last_seen) => match last_seen.checked_add(1) {
@@ -1330,16 +1348,11 @@ impl CacheIndex {
         let mut scanned_rows = 0_u64;
         let mut skipped_non_evictable = 0_u64;
         let mut next_cursor = None;
-        let mut iter = access_order.range(start..).map_err(storage_error)?;
-        loop {
-            if ordered.len() >= limit
-                || max_scanned_rows.is_some_and(|max| scanned_rows >= max as u64)
-            {
-                break;
-            }
-            let Some(pair) = iter.next() else {
-                break;
-            };
+        for pair in access_order
+            .range(start..)
+            .map_err(storage_error)?
+            .take(limit)
+        {
             let (order, object_id) = pair.map_err(storage_error)?;
             let order = order.value();
             let object_id = object_id.value();
@@ -1355,10 +1368,7 @@ impl CacheIndex {
                     entry.access_order
                 )));
             }
-            if entry.lifecycle == LocalPayloadLifecycleState::Uploaded
-                && entry.evictable
-                && entry.origin != LocalPayloadOrigin::Scratch
-            {
+            if eviction_link(&entry).is_some() {
                 ordered.push(EvictionCandidateEntry {
                     object_id,
                     payload_len: entry.payload_len,
@@ -1455,6 +1465,47 @@ impl CacheIndex {
                 counters
                     .insert(COUNTER_SCRATCH_EXCLUDED_FROM_ACCESS_ORDER, 1)
                     .map_err(storage_error)?;
+            }
+            // Older clients (including 0.2.7) can change eligibility without advancing
+            // access sequence. Reconcile on writable open, leaving matching links intact.
+            let mut eviction = txn
+                .open_table(EVICTION_ORDER_TABLE)
+                .map_err(storage_error)?;
+            let mut expected = 0_u64;
+            for pair in access_order.iter().map_err(storage_error)? {
+                let (seq, key) = pair.map_err(storage_error)?;
+                let id = key.value();
+                let Some(entry) = read_entry_write(&payloads, id)? else {
+                    continue;
+                };
+                if eviction_link(&entry).is_some() {
+                    expected += 1;
+                    let seq = seq.value();
+                    if eviction
+                        .get(seq)
+                        .map_err(storage_error)?
+                        .is_none_or(|value| value.value() != id)
+                    {
+                        eviction.insert(seq, id).map_err(storage_error)?;
+                    }
+                }
+            }
+            // Missing links are now present, so any excess is stale after rollback.
+            if eviction.len().map_err(storage_error)? > expected {
+                let mut stale = Vec::new();
+                for pair in eviction.iter().map_err(storage_error)? {
+                    let (seq, key) = pair.map_err(storage_error)?;
+                    if read_entry_write(&payloads, key.value())?
+                        .as_ref()
+                        .and_then(eviction_link)
+                        != Some(seq.value())
+                    {
+                        stale.push(seq.value());
+                    }
+                }
+                for seq in stale {
+                    eviction.remove(seq).map_err(storage_error)?;
+                }
             }
         }
 
@@ -1603,13 +1654,36 @@ fn read_entry_write(
         .transpose()
 }
 
+struct AccessOrders<'txn> {
+    tracked: redb::Table<'txn, u64, u64>,
+    eviction: redb::Table<'txn, u64, u64>,
+}
+
+impl<'txn> AccessOrders<'txn> {
+    fn open(txn: &'txn redb::WriteTransaction) -> Result<Self, CacheIndexError> {
+        Ok(Self {
+            tracked: txn.open_table(ACCESS_ORDER_TABLE).map_err(storage_error)?,
+            eviction: txn
+                .open_table(EVICTION_ORDER_TABLE)
+                .map_err(storage_error)?,
+        })
+    }
+}
+
+fn eviction_link(entry: &StoredEntry) -> Option<u64> {
+    (entry.lifecycle == LocalPayloadLifecycleState::Uploaded
+        && entry.evictable
+        && entry.origin != LocalPayloadOrigin::Scratch)
+        .then_some(entry.access_order)
+}
+
 fn apply_entry_change(
     object_id: u64,
     old: Option<&StoredEntry>,
     new: Option<&StoredEntry>,
     payloads: &mut redb::Table<'_, u64, &[u8]>,
     dirty_order: &mut redb::Table<'_, u64, u64>,
-    access_order: &mut redb::Table<'_, u64, u64>,
+    access_order: &mut AccessOrders<'_>,
     counters: &mut redb::Table<'_, &str, u64>,
 ) -> Result<(), CacheIndexError> {
     let old_dirty_order = old.and_then(|entry| entry.dirty_order);
@@ -1625,16 +1699,25 @@ fn apply_entry_change(
         }
     }
 
-    let old_access_order = old.and_then(stored_access_link);
-    let new_access_order = new.and_then(tracked_access_order);
-    if old_access_order != new_access_order {
-        if let Some(old_access) = old_access_order {
-            remove_order_link(access_order, Some(old_access), object_id, "access")?;
-        }
-        if let Some(new_access) = new_access_order {
-            access_order
-                .insert(&new_access, &object_id)
-                .map_err(storage_error)?;
+    for (table, previous, next, name) in [
+        (
+            &mut access_order.tracked,
+            old.and_then(stored_access_link),
+            new.and_then(tracked_access_order),
+            "access",
+        ),
+        (
+            &mut access_order.eviction,
+            old.and_then(eviction_link),
+            new.and_then(eviction_link),
+            "eviction",
+        ),
+    ] {
+        if previous != next {
+            remove_order_link(table, previous, object_id, name)?;
+            if let Some(seq) = next {
+                table.insert(seq, object_id).map_err(storage_error)?;
+            }
         }
     }
 
@@ -3175,6 +3258,70 @@ mod tests {
     }
 
     #[test]
+    fn sfs1202_reopen_repairs_legacy_missing_and_stale_eviction_links() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let path = temp.path().join("cache.redb");
+        let index = open_index(&path);
+        upsert_dirty(&index, 1, 10);
+        upsert_uploaded(&index, 2, 10);
+        let seq = index.get_entry(1).unwrap().unwrap().access_order;
+        let txn = index.db.begin_write().unwrap();
+        txn.delete_table(EVICTION_ORDER_TABLE).unwrap();
+        txn.commit().unwrap();
+        drop(index);
+        let index = open_index(&path);
+        assert_eq!(
+            index.eviction_candidates_page(None, 1).unwrap()[0].object_id,
+            2
+        );
+        // Model a rollback client that changed eligibility without maintaining this table.
+        let txn = index.db.begin_write().unwrap();
+        txn.delete_table(EVICTION_ORDER_TABLE).unwrap();
+        txn.open_table(EVICTION_ORDER_TABLE)
+            .unwrap()
+            .insert(seq, 1)
+            .unwrap();
+        txn.commit().unwrap();
+        drop(index);
+        let index = open_index(&path);
+        let page = index.eviction_candidates_page_stats(None, 1).unwrap();
+        assert_eq!(page.entries[0].object_id, 2);
+        assert_eq!(page.scanned_rows, 1);
+        assert_eq!(index.access_order_object_ids().unwrap(), vec![1, 2]);
+    }
+
+    #[test]
+    fn sfs1202_eviction_skips_dirty_prefix_on_reopen_and_transitions() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let path = temp.path().join("cache.redb");
+        let index = open_index(&path);
+        for id in 1..=64 {
+            upsert_dirty(&index, id, 1);
+        }
+        upsert_uploaded(&index, 65, 1);
+        drop(index);
+        let index = open_index(&path);
+        let page = index.eviction_candidates_page_stats(None, 1).unwrap();
+        assert_eq!(page.entries[0].object_id, 65);
+        assert_eq!(page.scanned_rows, 1);
+        index.mark_uploading(1).unwrap();
+        index.mark_uploaded(1).unwrap();
+        assert_eq!(
+            index.eviction_candidates_page(None, 1).unwrap()[0].object_id,
+            1
+        );
+        upsert_dirty(&index, 1, 1);
+        index.remove_batch(&[65]).unwrap();
+        assert_eq!(
+            index
+                .eviction_candidates_page_stats(None, 1)
+                .unwrap()
+                .scanned_rows,
+            0
+        );
+    }
+
+    #[test]
     fn eviction_candidates_filter_to_uploaded_evictable_rows() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let db_path = temp.path().join("cache.redb");
@@ -3203,8 +3350,8 @@ mod tests {
         assert_eq!(ids_after_touch, vec![3, 1]);
 
         let page = index.eviction_candidates_page_stats(None, 16).unwrap();
-        assert_eq!(page.skipped_non_evictable, 1);
-        assert_eq!(page.scanned_rows, 3);
+        assert_eq!(page.skipped_non_evictable, 0);
+        assert_eq!(page.scanned_rows, 2);
     }
 
     #[test]
@@ -3488,7 +3635,7 @@ mod tests {
 
         assert_eq!(index.access_order_object_ids().unwrap(), vec![1, 100]);
         let page = index.eviction_candidates_page_stats(None, 64).unwrap();
-        assert_eq!(page.scanned_rows, 2);
+        assert_eq!(page.scanned_rows, 1);
     }
 
     #[test]

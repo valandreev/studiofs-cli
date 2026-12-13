@@ -28,6 +28,25 @@ When a reservation ends, other admissions refresh their index snapshot before
 using the released space. The reservation mutex is released before index reads,
 eviction, upload waits, and payload I/O.
 
+Budget eviction pages through `eviction_order`, a derived redb table containing
+only uploaded, evictable, non-scratch objects. Changes update it in the same
+transaction as the payload row and original `access_order` links. A writable
+open scans tracked links and repairs missing or stale candidates because older
+clients, including 0.2.7, can change eligibility without maintaining this table.
+The index format and row encoding are unchanged. Read-only status skips this scan.
+
+A pass stops at the highest candidate sequence observed when it starts.
+Planned bytes only size deletion batches. The runtime rechecks eligibility
+under the mutation stripes, credits actual removals and continues through the
+page when another writer or pin prevents reclamation.
+
+Read descriptor misses open outside the shard lock. Both descriptor caches
+check the shard generation again before admitting the result. Removal also
+invalidates after unlink to discard handles reopened during deletion.
+Before a batch intent exists, each staged entry owns its temporary file.
+A failed write or sync cleans up the partial file, and a staging failure drops
+the completed entries from all workers.
+
 ## Physical filesystem headroom
 
 The existing mount maintenance worker checks the filesystem containing the
