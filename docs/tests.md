@@ -6,6 +6,11 @@ StudioFS runs Linux PR verification automatically in GitHub Actions
 (`.github/workflows/linux.yml`). The macOS, Windows, and smoke workflows are manual-only and can be started from the GitHub Actions UI
 when hosted signal is useful.
 
+For the native FSKit invalidation and rejected-open regressions, dispatch
+Rust CI with `fskit_only` enabled. This runs the focused macOS tests with
+MFMount.framework and skips the workspace and Windows jobs. It requires no
+mounted filesystem. Leave the option off for the usual verification matrix.
+
 The authoritative matrix — what each job checks, what is not covered
 automatically, and the compile/unit/smoke distinctions — lives in
 [docs/contributing.md](contributing.md#verification-matrix).

@@ -623,22 +623,77 @@ struct LinuxFuseAllocatedCreate {
     lookup: FuseLookupReservation,
 }
 
+// A callback may panic after libfuse freed the request, or after handing
+// it to a write guard. Only the current owner may issue a fallback reply.
+struct PendingReply {
+    raw: *mut raw::FuseReq,
+    pending: std::cell::Cell<bool>,
+}
+
+impl PendingReply {
+    fn take(&self) -> *mut raw::FuseReq {
+        assert!(self.pending.replace(false), "FUSE reply already consumed");
+        self.raw
+    }
+}
+
+fn contain_panic<T>(callback: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            // A custom panic payload may itself panic in Drop at the ABI boundary.
+            std::mem::forget(payload);
+            None
+        }
+    }
+}
+
+fn reply_panic_error(req: *mut raw::FuseReq) {
+    // SAFETY: request_callback retained exclusive ownership of the pending reply.
+    unsafe { raw::fuse_reply_err(req, libc::EIO) };
+}
+
+fn reply_panic_none(req: *mut raw::FuseReq) {
+    // SAFETY: a pending FORGET can only be consumed with reply_none.
+    unsafe { raw::fuse_reply_none(req) };
+}
+
+fn request_callback(
+    raw: *mut raw::FuseReq,
+    fallback: impl FnOnce(*mut raw::FuseReq),
+    callback: impl FnOnce(&PendingReply),
+) {
+    let req = PendingReply {
+        raw,
+        pending: std::cell::Cell::new(true),
+    };
+    if contain_panic(|| callback(&req)).is_none() && req.pending.get() {
+        fallback(req.take());
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn studiofs_linux_fuse_connection_max_background(
     userdata: *mut c_void,
 ) -> u32 {
-    callback_state_from_userdata(userdata)
-        .map(|state| state.connection_config.max_background)
-        .unwrap_or_else(|| LinuxFuseConnectionConfig::default().max_background)
+    contain_panic(|| {
+        callback_state_from_userdata(userdata)
+            .map(|state| state.connection_config.max_background)
+            .unwrap_or_else(|| LinuxFuseConnectionConfig::default().max_background)
+    })
+    .unwrap_or_default()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn studiofs_linux_fuse_connection_congestion_threshold(
     userdata: *mut c_void,
 ) -> u32 {
-    callback_state_from_userdata(userdata)
-        .map(|state| state.connection_config.congestion_threshold)
-        .unwrap_or_else(|| LinuxFuseConnectionConfig::default().congestion_threshold)
+    contain_panic(|| {
+        callback_state_from_userdata(userdata)
+            .map(|state| state.connection_config.congestion_threshold)
+            .unwrap_or_else(|| LinuxFuseConnectionConfig::default().congestion_threshold)
+    })
+    .unwrap_or_default()
 }
 
 /// Query whether the session requests asynchronous direct I/O.
@@ -651,25 +706,34 @@ pub unsafe extern "C" fn studiofs_linux_fuse_connection_congestion_threshold(
 pub unsafe extern "C" fn studiofs_linux_fuse_connection_wants_async_dio(
     userdata: *mut c_void,
 ) -> c_int {
-    fuse_flag(callback_state_from_userdata(userdata).is_some_and(|state| state.async_direct_io))
+    contain_panic(|| {
+        fuse_flag(callback_state_from_userdata(userdata).is_some_and(|state| state.async_direct_io))
+    })
+    .unwrap_or_default()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn studiofs_linux_fuse_connection_wants_writeback_cache(
     userdata: *mut c_void,
 ) -> c_int {
-    // Without a session there is no chosen policy; never request writeback.
-    fuse_flag(
-        callback_state_from_userdata(userdata)
-            .is_some_and(|state| state.cache_policy.wants_writeback_cache()),
-    )
+    contain_panic(|| {
+        // Without a session there is no chosen policy; never request writeback.
+        fuse_flag(
+            callback_state_from_userdata(userdata)
+                .is_some_and(|state| state.cache_policy.wants_writeback_cache()),
+        )
+    })
+    .unwrap_or_default()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn studiofs_linux_fuse_connection_wants_direct_io_mmap(
     userdata: *mut c_void,
 ) -> c_int {
-    fuse_flag(callback_state_from_userdata(userdata).is_some_and(|state| state.direct_io_mmap))
+    contain_panic(|| {
+        fuse_flag(callback_state_from_userdata(userdata).is_some_and(|state| state.direct_io_mmap))
+    })
+    .unwrap_or_default()
 }
 
 #[unsafe(no_mangle)]
@@ -685,41 +749,44 @@ pub unsafe extern "C" fn studiofs_linux_fuse_record_connection(
     capable_features: u64,
     enabled_features: u64,
 ) {
-    let Some(state) = callback_state_from_userdata(userdata) else {
-        return;
-    };
-    let cache_policy = match state.cache_policy {
-        LinuxFuseCachePolicy::Direct => "direct",
-        LinuxFuseCachePolicy::Adaptive => "adaptive",
-        LinuxFuseCachePolicy::Kernel => "kernel",
-    };
-    tracing::info!(
-        cache_policy,
-        capable_features,
-        enabled_features,
-        requested_max_background = state.connection_config.max_background,
-        effective_max_background,
-        effective_congestion_threshold,
-        worker_threads = state
-            .connection_config
-            .worker_thread_count(has_worker_limit()),
-        "Linux FUSE connection initialized"
-    );
-    state
-        .vfs
-        .record_fuse_connection_snapshot(VfsFuseConnectionSnapshot {
-            snapshot_generation: 1,
-            cache_policy: cache_policy.into(),
-            requested_max_read_bytes: requested_max_read,
-            requested_max_readahead_bytes: requested_max_readahead,
-            effective_max_read_bytes: effective_max_read,
-            effective_max_readahead_bytes: effective_max_readahead,
-            effective_max_write_bytes: effective_max_write,
-            effective_max_background: Some(effective_max_background),
-            effective_congestion_threshold: Some(effective_congestion_threshold),
+    contain_panic(|| {
+        let Some(state) = callback_state_from_userdata(userdata) else {
+            return;
+        };
+        let cache_policy = match state.cache_policy {
+            LinuxFuseCachePolicy::Direct => "direct",
+            LinuxFuseCachePolicy::Adaptive => "adaptive",
+            LinuxFuseCachePolicy::Kernel => "kernel",
+        };
+        tracing::info!(
+            cache_policy,
             capable_features,
             enabled_features,
-        });
+            requested_max_background = state.connection_config.max_background,
+            effective_max_background,
+            effective_congestion_threshold,
+            worker_threads = state
+                .connection_config
+                .worker_thread_count(has_worker_limit()),
+            "Linux FUSE connection initialized"
+        );
+        state
+            .vfs
+            .record_fuse_connection_snapshot(VfsFuseConnectionSnapshot {
+                snapshot_generation: 1,
+                cache_policy: cache_policy.into(),
+                requested_max_read_bytes: requested_max_read,
+                requested_max_readahead_bytes: requested_max_readahead,
+                effective_max_read_bytes: effective_max_read,
+                effective_max_readahead_bytes: effective_max_readahead,
+                effective_max_write_bytes: effective_max_write,
+                effective_max_background: Some(effective_max_background),
+                effective_congestion_threshold: Some(effective_congestion_threshold),
+                capable_features,
+                enabled_features,
+            });
+    })
+    .unwrap_or_default()
 }
 
 pub(crate) fn has_worker_limit() -> bool {
@@ -1361,7 +1428,10 @@ impl SessionInvalidationTarget {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn studiofs_linux_fuse_destroy(userdata: *mut c_void) {
-    let _ = userdata;
+    contain_panic(|| {
+        let _ = userdata;
+    })
+    .unwrap_or_default()
 }
 
 #[unsafe(no_mangle)]
@@ -1370,9 +1440,11 @@ pub extern "C" fn studiofs_linux_fuse_forget(
     ino: raw::FuseIno,
     nlookup: u64,
 ) {
-    forget_request_with(callback_state(req), ino, nlookup, || {
-        // SAFETY: FORGET requests must receive exactly one non-error reply.
-        unsafe { raw::fuse_reply_none(req) };
+    request_callback(req, reply_panic_none, |req| {
+        forget_request_with(callback_state(req.raw), ino, nlookup, || {
+            // SAFETY: FORGET requests must receive exactly one non-error reply.
+            unsafe { raw::fuse_reply_none(req.take()) };
+        });
     });
 }
 
@@ -1397,13 +1469,15 @@ pub extern "C" fn studiofs_linux_fuse_lookup(
     parent: raw::FuseIno,
     name: *const c_char,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    let result =
-        with_name_bytes(name, |name| state.lookup(parent, name)).unwrap_or(Err(libc::EINVAL));
-    reply_entry_result(req, state, result);
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        let result =
+            with_name_bytes(name, |name| state.lookup(parent, name)).unwrap_or(Err(libc::EINVAL));
+        reply_entry_result(req, state, result);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1412,17 +1486,20 @@ pub extern "C" fn studiofs_linux_fuse_getattr(
     ino: raw::FuseIno,
     _fi: *mut raw::FuseFileInfo,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    match state.getattr(ino) {
-        Ok(attr) => {
-            // SAFETY: `attr` is initialized and valid for this synchronous reply.
-            unsafe { raw::fuse_reply_attr(req, &attr, state.fuse_ttl_for_ino(ino)) };
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        match state.getattr(ino) {
+            Ok(attr) => {
+                let ttl = state.fuse_ttl_for_ino(ino);
+                // SAFETY: `attr` is initialized and valid for this synchronous reply.
+                unsafe { raw::fuse_reply_attr(req.take(), &attr, ttl) };
+            }
+            Err(errno) => reply_error(req, errno),
         }
-        Err(errno) => reply_error(req, errno),
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1433,29 +1510,32 @@ pub extern "C" fn studiofs_linux_fuse_setattr(
     to_set: c_int,
     fi: *mut raw::FuseFileInfo,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    if state.read_only {
-        reply_error(req, libc::EROFS);
-        return;
-    }
-    let args = match setattr_args(attr.cast_const(), to_set) {
-        Ok(args) => args,
-        Err(errno) => {
-            reply_error(req, errno);
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        if state.read_only {
+            reply_error(req, libc::EROFS);
             return;
         }
-    };
-    match state.setattr(state.vfs_file_handle(fi), ino, args) {
-        Ok(attr) => {
-            let attr = state.attr_to_stat(&attr);
-            // SAFETY: `attr` is initialized and valid for this synchronous reply.
-            unsafe { raw::fuse_reply_attr(req, &attr, state.fuse_ttl_for_ino(ino)) };
+        let args = match setattr_args(attr.cast_const(), to_set) {
+            Ok(args) => args,
+            Err(errno) => {
+                reply_error(req, errno);
+                return;
+            }
+        };
+        match state.setattr(state.vfs_file_handle(fi), ino, args) {
+            Ok(attr) => {
+                let attr = state.attr_to_stat(&attr);
+                let ttl = state.fuse_ttl_for_ino(ino);
+                // SAFETY: `attr` is initialized and valid for this synchronous reply.
+                unsafe { raw::fuse_reply_attr(req.take(), &attr, ttl) };
+            }
+            Err(errno) => reply_error(req, errno),
         }
-        Err(errno) => reply_error(req, errno),
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1466,28 +1546,31 @@ pub extern "C" fn studiofs_linux_fuse_create(
     mode: mode_t,
     fi: *mut raw::FuseFileInfo,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    if require_file_info(fi).is_err() {
-        reply_error(req, libc::EINVAL);
-        return;
-    }
-    let caller = state.request_caller(req);
-    let result = with_name_bytes(name, |name| state.create(caller, parent, name, mode, fi))
-        .unwrap_or(Err(libc::EINVAL));
-    match result {
-        Ok(allocated) => {
-            let result = state.run_create_reply_transaction(allocated, |attr, prepared, lookup| {
-                reply_create(req, state, fi, attr, prepared, lookup)
-            });
-            if let Err(errno) = result {
-                reply_error(req, errno);
-            }
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        if require_file_info(fi).is_err() {
+            reply_error(req, libc::EINVAL);
+            return;
         }
-        Err(errno) => reply_error(req, errno),
-    }
+        let caller = state.request_caller(req.raw);
+        let result = with_name_bytes(name, |name| state.create(caller, parent, name, mode, fi))
+            .unwrap_or(Err(libc::EINVAL));
+        match result {
+            Ok(allocated) => {
+                let result = state
+                    .run_create_reply_transaction(allocated, |attr, prepared, lookup| {
+                        reply_create(req, state, fi, attr, prepared, lookup)
+                    });
+                if let Err(errno) = result {
+                    reply_error(req, errno);
+                }
+            }
+            Err(errno) => reply_error(req, errno),
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1497,14 +1580,16 @@ pub extern "C" fn studiofs_linux_fuse_mkdir(
     name: *const c_char,
     mode: mode_t,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    let caller = state.request_caller(req);
-    let result = with_name_bytes(name, |name| state.mkdir(caller, parent, name, mode))
-        .unwrap_or(Err(libc::EINVAL));
-    reply_entry_result(req, state, result);
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        let caller = state.request_caller(req.raw);
+        let result = with_name_bytes(name, |name| state.mkdir(caller, parent, name, mode))
+            .unwrap_or(Err(libc::EINVAL));
+        reply_entry_result(req, state, result);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1515,14 +1600,16 @@ pub extern "C" fn studiofs_linux_fuse_mknod(
     mode: mode_t,
     _rdev: libc::dev_t,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    let caller = state.request_caller(req);
-    let result = with_name_bytes(name, |name| state.mknod(caller, parent, name, mode))
-        .unwrap_or(Err(libc::EINVAL));
-    reply_entry_result(req, state, result);
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        let caller = state.request_caller(req.raw);
+        let result = with_name_bytes(name, |name| state.mknod(caller, parent, name, mode))
+            .unwrap_or(Err(libc::EINVAL));
+        reply_entry_result(req, state, result);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1532,17 +1619,19 @@ pub extern "C" fn studiofs_linux_fuse_symlink(
     parent: raw::FuseIno,
     name: *const c_char,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    let caller = state.request_caller(req);
-    let result = with_name_bytes(link, |target| {
-        with_name_bytes(name, |name| state.symlink(caller, parent, name, target))
-    })
-    .flatten()
-    .unwrap_or(Err(libc::EINVAL));
-    reply_entry_result(req, state, result);
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        let caller = state.request_caller(req.raw);
+        let result = with_name_bytes(link, |target| {
+            with_name_bytes(name, |name| state.symlink(caller, parent, name, target))
+        })
+        .flatten()
+        .unwrap_or(Err(libc::EINVAL));
+        reply_entry_result(req, state, result);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1551,14 +1640,17 @@ pub extern "C" fn studiofs_linux_fuse_unlink(
     parent: raw::FuseIno,
     name: *const c_char,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    match with_name_bytes(name, |name| state.unlink(parent, name)).unwrap_or(Err(libc::EINVAL)) {
-        Ok(()) => reply_error(req, 0),
-        Err(errno) => reply_error(req, errno),
-    }
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        match with_name_bytes(name, |name| state.unlink(parent, name)).unwrap_or(Err(libc::EINVAL))
+        {
+            Ok(()) => reply_error(req, 0),
+            Err(errno) => reply_error(req, errno),
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1567,14 +1659,16 @@ pub extern "C" fn studiofs_linux_fuse_rmdir(
     parent: raw::FuseIno,
     name: *const c_char,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    match with_name_bytes(name, |name| state.rmdir(parent, name)).unwrap_or(Err(libc::EINVAL)) {
-        Ok(()) => reply_error(req, 0),
-        Err(errno) => reply_error(req, errno),
-    }
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        match with_name_bytes(name, |name| state.rmdir(parent, name)).unwrap_or(Err(libc::EINVAL)) {
+            Ok(()) => reply_error(req, 0),
+            Err(errno) => reply_error(req, errno),
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1586,36 +1680,38 @@ pub extern "C" fn studiofs_linux_fuse_rename(
     newname: *const c_char,
     flags: c_uint,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    if flags != 0 {
-        reply_error(req, libc::EINVAL);
-        return;
-    }
-    let result = with_name_bytes(name, |name| {
-        with_name_bytes(newname, |newname| {
-            state.rename(parent, name, newparent, newname)
-        })
-    })
-    .flatten()
-    .unwrap_or(Err(libc::EINVAL));
-    match result {
-        Ok(()) => {
-            let target_name = (state.vfs.should_bypass_bridge_entry_cache(parent)
-                || state.vfs.should_bypass_bridge_entry_cache(newparent))
-            .then(|| with_name_bytes(newname, <[u8]>::to_vec))
-            .flatten();
-            reply_error(req, 0);
-            // Rename keeps the source kernel inode, while trash/restore changes
-            // the projected inode. Notify off-callback after releasing its reply.
-            if let Some(name) = target_name {
-                let _ = state.invalidation_queue.push_entry(newparent, &name);
-            }
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        if flags != 0 {
+            reply_error(req, libc::EINVAL);
+            return;
         }
-        Err(errno) => reply_error(req, errno),
-    }
+        let result = with_name_bytes(name, |name| {
+            with_name_bytes(newname, |newname| {
+                state.rename(parent, name, newparent, newname)
+            })
+        })
+        .flatten()
+        .unwrap_or(Err(libc::EINVAL));
+        match result {
+            Ok(()) => {
+                let target_name = (state.vfs.should_bypass_bridge_entry_cache(parent)
+                    || state.vfs.should_bypass_bridge_entry_cache(newparent))
+                .then(|| with_name_bytes(newname, <[u8]>::to_vec))
+                .flatten();
+                reply_error(req, 0);
+                // Rename keeps the source kernel inode, while trash/restore changes
+                // the projected inode. Notify off-callback after releasing its reply.
+                if let Some(name) = target_name {
+                    let _ = state.invalidation_queue.push_entry(newparent, &name);
+                }
+            }
+            Err(errno) => reply_error(req, errno),
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1625,27 +1721,29 @@ pub extern "C" fn studiofs_linux_fuse_link(
     newparent: raw::FuseIno,
     newname: *const c_char,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    let lookup = state.inode_liveness.reserve_lookup(ino);
-    let result = with_name_bytes(newname, |newname| state.link(ino, newparent, newname))
-        .unwrap_or(Err(libc::EINVAL));
-    match result {
-        Ok((attr, cache_safe)) => {
-            let attr_timeout = if cache_safe {
-                state.fuse_ttl_for_ino(attr.ino)
-            } else {
-                0.0
-            };
-            reply_reserved_entry_with_timeout(state, &attr, lookup, attr_timeout, |entry| {
-                // SAFETY: `entry` is initialized and valid for this synchronous reply.
-                unsafe { raw::fuse_reply_entry(req, entry) }
-            });
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        let lookup = state.inode_liveness.reserve_lookup(ino);
+        let result = with_name_bytes(newname, |newname| state.link(ino, newparent, newname))
+            .unwrap_or(Err(libc::EINVAL));
+        match result {
+            Ok((attr, cache_safe)) => {
+                let attr_timeout = if cache_safe {
+                    state.fuse_ttl_for_ino(attr.ino)
+                } else {
+                    0.0
+                };
+                reply_reserved_entry_with_timeout(state, &attr, lookup, attr_timeout, |entry| {
+                    // SAFETY: `entry` is initialized and valid for this synchronous reply.
+                    unsafe { raw::fuse_reply_entry(req.take(), entry) }
+                });
+            }
+            Err(errno) => reply_error(req, errno),
         }
-        Err(errno) => reply_error(req, errno),
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1654,22 +1752,24 @@ pub extern "C" fn studiofs_linux_fuse_open(
     ino: raw::FuseIno,
     fi: *mut raw::FuseFileInfo,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    if require_file_info(fi).is_err() {
-        reply_error(req, libc::EINVAL);
-        return;
-    }
-    match state.run_open_reply_transaction(
-        ino,
-        || state.open(state.request_caller(req), ino, fi),
-        |prepared| reply_file_open(req, fi, prepared),
-    ) {
-        Ok(_) => {}
-        Err(errno) => reply_error(req, errno),
-    }
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        if require_file_info(fi).is_err() {
+            reply_error(req, libc::EINVAL);
+            return;
+        }
+        match state.run_open_reply_transaction(
+            ino,
+            || state.open(state.request_caller(req.raw), ino, fi),
+            |prepared| reply_file_open(req, fi, prepared),
+        ) {
+            Ok(_) => {}
+            Err(errno) => reply_error(req, errno),
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1680,46 +1780,58 @@ pub extern "C" fn studiofs_linux_fuse_read(
     off: off_t,
     fi: *mut raw::FuseFileInfo,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    let started = Instant::now();
-    match state.read(ino, size, off, fi) {
-        Ok(buffer) => {
-            let read = buffer.as_ref().len();
-            state
-                .vfs
-                .record_fuse_read_callback(read, started.elapsed(), false);
-            state.reply_with_pooled_read_buffer(buffer, |buffer| {
-                // SAFETY: `buffer` remains owned by the pool helper until this
-                // synchronous reply returns.
-                unsafe { raw::fuse_reply_buf(req, buffer.as_ptr().cast::<c_char>(), buffer.len()) }
-            });
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        let started = Instant::now();
+        match state.read(ino, size, off, fi) {
+            Ok(buffer) => {
+                let read = buffer.as_ref().len();
+                state
+                    .vfs
+                    .record_fuse_read_callback(read, started.elapsed(), false);
+                state.reply_with_pooled_read_buffer(buffer, |buffer| {
+                    // SAFETY: `buffer` remains owned by the pool helper until this
+                    // synchronous reply returns.
+                    unsafe {
+                        raw::fuse_reply_buf(
+                            req.take(),
+                            buffer.as_ptr().cast::<c_char>(),
+                            buffer.len(),
+                        )
+                    }
+                });
+            }
+            Err(errno) => {
+                state
+                    .vfs
+                    .record_fuse_read_callback(size, started.elapsed(), true);
+                reply_error(req, errno);
+            }
         }
-        Err(errno) => {
-            state
-                .vfs
-                .record_fuse_read_callback(size, started.elapsed(), true);
-            reply_error(req, errno);
-        }
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn studiofs_linux_fuse_readlink(req: *mut raw::FuseReq, ino: raw::FuseIno) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    match state.readlink(ino) {
-        Ok(target) => {
-            // Linux readlink replies are byte buffers without a trailing NUL.
-            // SAFETY: `target` is valid for this synchronous reply.
-            unsafe { raw::fuse_reply_buf(req, target.as_ptr().cast::<c_char>(), target.len()) };
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        match state.readlink(ino) {
+            Ok(target) => {
+                // Linux readlink replies are byte buffers without a trailing NUL.
+                // SAFETY: `target` is valid for this synchronous reply.
+                unsafe {
+                    raw::fuse_reply_buf(req.take(), target.as_ptr().cast::<c_char>(), target.len())
+                };
+            }
+            Err(errno) => reply_error(req, errno),
         }
-        Err(errno) => reply_error(req, errno),
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1731,49 +1843,51 @@ pub extern "C" fn studiofs_linux_fuse_write(
     off: off_t,
     fi: *mut raw::FuseFileInfo,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    let started = Instant::now();
-    let caller = state.request_caller(req);
-    match state.queue_async_write(
-        FuseWriteCallbackContext {
-            reply: FuseReqPtr(req),
-            started,
-            caller,
-        },
-        ino,
-        buf,
-        size,
-        off,
-        fi,
-    ) {
-        Ok(true) => return,
-        Ok(false) => {}
-        Err(errno) => {
-            state
-                .vfs
-                .record_fuse_write_callback(size, started.elapsed(), true);
-            reply_error(req, errno);
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
             return;
+        };
+        let started = Instant::now();
+        let caller = state.request_caller(req.raw);
+        match state.queue_async_write(
+            FuseWriteCallbackContext {
+                reply: || FuseReqPtr(req.take()),
+                started,
+                caller,
+            },
+            ino,
+            buf,
+            size,
+            off,
+            fi,
+        ) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(errno) => {
+                state
+                    .vfs
+                    .record_fuse_write_callback(size, started.elapsed(), true);
+                reply_error(req, errno);
+                return;
+            }
         }
-    }
-    match state.write(caller, ino, buf, size, off, fi) {
-        Ok(written) => {
-            state
-                .vfs
-                .record_fuse_write_callback(size, started.elapsed(), false);
-            // SAFETY: `req` is live and this consumes the callback reply.
-            unsafe { raw::fuse_reply_write(req, written as size_t) };
+        match state.write(caller, ino, buf, size, off, fi) {
+            Ok(written) => {
+                state
+                    .vfs
+                    .record_fuse_write_callback(size, started.elapsed(), false);
+                // SAFETY: `req` is live and this consumes the callback reply.
+                unsafe { raw::fuse_reply_write(req.take(), written as size_t) };
+            }
+            Err(errno) => {
+                state
+                    .vfs
+                    .record_fuse_write_callback(size, started.elapsed(), true);
+                reply_error(req, errno);
+            }
         }
-        Err(errno) => {
-            state
-                .vfs
-                .record_fuse_write_callback(size, started.elapsed(), true);
-            reply_error(req, errno);
-        }
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1782,17 +1896,19 @@ pub extern "C" fn studiofs_linux_fuse_flush(
     _ino: raw::FuseIno,
     fi: *mut raw::FuseFileInfo,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    match file_handle(fi)
-        .ok_or(libc::EBADF)
-        .and_then(|fh| state.flush(fh))
-    {
-        Ok(()) => reply_error(req, 0),
-        Err(errno) => reply_error(req, errno),
-    }
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        match file_handle(fi)
+            .ok_or(libc::EBADF)
+            .and_then(|fh| state.flush(fh))
+        {
+            Ok(()) => reply_error(req, 0),
+            Err(errno) => reply_error(req, errno),
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1802,14 +1918,16 @@ pub extern "C" fn studiofs_linux_fuse_fsync(
     datasync: c_int,
     fi: *mut raw::FuseFileInfo,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    match state.fsync(file_handle(fi), ino, datasync != 0) {
-        Ok(()) => reply_error(req, 0),
-        Err(errno) => reply_error(req, errno),
-    }
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        match state.fsync(file_handle(fi), ino, datasync != 0) {
+            Ok(()) => reply_error(req, 0),
+            Err(errno) => reply_error(req, errno),
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1818,13 +1936,15 @@ pub extern "C" fn studiofs_linux_fuse_release(
     _ino: raw::FuseIno,
     fi: *mut raw::FuseFileInfo,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    let fh = file_handle(fi);
-    let result = fh.ok_or(libc::EBADF).and_then(|fh| state.release(fh));
-    finish_regular_release_with(state, fh, result, |errno| reply_error(req, errno));
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        let fh = file_handle(fi);
+        let result = fh.ok_or(libc::EBADF).and_then(|fh| state.release(fh));
+        finish_regular_release_with(state, fh, result, |errno| reply_error(req, errno));
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1833,20 +1953,22 @@ pub extern "C" fn studiofs_linux_fuse_opendir(
     ino: raw::FuseIno,
     fi: *mut raw::FuseFileInfo,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    match state.getattr_attr(ino) {
-        Ok(attr) if attr.kind == FileType::Directory => match state.open_dir(&attr) {
-            Ok(handle) => {
-                reply_dir_open(req, fi, handle);
-            }
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        match state.getattr_attr(ino) {
+            Ok(attr) if attr.kind == FileType::Directory => match state.open_dir(&attr) {
+                Ok(handle) => {
+                    reply_dir_open(req, fi, handle);
+                }
+                Err(errno) => reply_error(req, errno),
+            },
+            Ok(_) => reply_error(req, libc::ENOTDIR),
             Err(errno) => reply_error(req, errno),
-        },
-        Ok(_) => reply_error(req, libc::ENOTDIR),
-        Err(errno) => reply_error(req, errno),
-    }
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1857,24 +1979,28 @@ pub extern "C" fn studiofs_linux_fuse_readdir(
     off: off_t,
     fi: *mut raw::FuseFileInfo,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    let Some(handle) = dir_handle(fi) else {
-        reply_error(req, libc::EBADF);
-        return;
-    };
-    let mut buffer = state.directory_buffers.take(size);
-    match state.readdir(req, ino, handle, off, &mut buffer) {
-        Ok(()) => {
-            let bytes = buffer.as_slice();
-            // SAFETY: `bytes` is valid for this synchronous reply.
-            unsafe { raw::fuse_reply_buf(req, bytes.as_ptr().cast::<c_char>(), bytes.len()) };
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        let Some(handle) = dir_handle(fi) else {
+            reply_error(req, libc::EBADF);
+            return;
+        };
+        let mut buffer = state.directory_buffers.take(size);
+        match state.readdir(req.raw, ino, handle, off, &mut buffer) {
+            Ok(()) => {
+                let bytes = buffer.as_slice();
+                // SAFETY: `bytes` is valid for this synchronous reply.
+                unsafe {
+                    raw::fuse_reply_buf(req.take(), bytes.as_ptr().cast::<c_char>(), bytes.len())
+                };
+            }
+            Err(errno) => reply_error(req, errno),
         }
-        Err(errno) => reply_error(req, errno),
-    }
-    state.directory_buffers.put(buffer);
+        state.directory_buffers.put(buffer);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1885,26 +2011,34 @@ pub extern "C" fn studiofs_linux_fuse_readdirplus(
     off: off_t,
     fi: *mut raw::FuseFileInfo,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    let Some(handle) = dir_handle(fi) else {
-        reply_error(req, libc::EBADF);
-        return;
-    };
-    let mut buffer = state.directory_buffers.take(size);
-    match state.readdirplus(req, ino, handle, off, &mut buffer) {
-        Ok(reservations) => {
-            let bytes = buffer.as_slice();
-            reply_reserved_entries_with(state, reservations, || {
-                // SAFETY: `bytes` is valid for this synchronous reply.
-                unsafe { raw::fuse_reply_buf(req, bytes.as_ptr().cast::<c_char>(), bytes.len()) }
-            });
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        let Some(handle) = dir_handle(fi) else {
+            reply_error(req, libc::EBADF);
+            return;
+        };
+        let mut buffer = state.directory_buffers.take(size);
+        match state.readdirplus(req.raw, ino, handle, off, &mut buffer) {
+            Ok(reservations) => {
+                let bytes = buffer.as_slice();
+                reply_reserved_entries_with(state, reservations, || {
+                    // SAFETY: `bytes` is valid for this synchronous reply.
+                    unsafe {
+                        raw::fuse_reply_buf(
+                            req.take(),
+                            bytes.as_ptr().cast::<c_char>(),
+                            bytes.len(),
+                        )
+                    }
+                });
+            }
+            Err(errno) => reply_error(req, errno),
         }
-        Err(errno) => reply_error(req, errno),
-    }
-    state.directory_buffers.put(buffer);
+        state.directory_buffers.put(buffer);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1913,27 +2047,31 @@ pub extern "C" fn studiofs_linux_fuse_releasedir(
     _ino: raw::FuseIno,
     fi: *mut raw::FuseFileInfo,
 ) {
-    let handle = dir_handle(fi).map(|handle| {
-        // SAFETY: `opendir` created this pointer with `Box::into_raw`, and
-        // libfuse calls `releasedir` once for each successful directory open.
-        unsafe { Box::from_raw(handle.as_ptr()) }
+    request_callback(req, reply_panic_error, |req| {
+        let handle = dir_handle(fi).map(|handle| {
+            // SAFETY: `opendir` created this pointer with `Box::into_raw`, and
+            // libfuse calls `releasedir` once for each successful directory open.
+            unsafe { Box::from_raw(handle.as_ptr()) }
+        });
+        finish_dir_release_with(handle, || reply_error(req, 0));
     });
-    finish_dir_release_with(handle, || reply_error(req, 0));
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn studiofs_linux_fuse_statfs(req: *mut raw::FuseReq, _ino: raw::FuseIno) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    match state.statfs() {
-        Ok(stat) => {
-            // SAFETY: `stat` is initialized and valid for this synchronous reply.
-            unsafe { raw::fuse_reply_statfs(req, &stat) };
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        match state.statfs() {
+            Ok(stat) => {
+                // SAFETY: `stat` is initialized and valid for this synchronous reply.
+                unsafe { raw::fuse_reply_statfs(req.take(), &stat) };
+            }
+            Err(errno) => reply_error(req, errno),
         }
-        Err(errno) => reply_error(req, errno),
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1945,25 +2083,27 @@ pub extern "C" fn studiofs_linux_fuse_setxattr(
     size: size_t,
     flags: c_int,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    let Ok(flags) = u32::try_from(flags) else {
-        reply_error(req, libc::EINVAL);
-        return;
-    };
-    let result = with_name_bytes(name, |name| {
-        with_xattr_value(value, size, |value| {
-            state.set_xattr(ino, name, value, flags)
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        let Ok(flags) = u32::try_from(flags) else {
+            reply_error(req, libc::EINVAL);
+            return;
+        };
+        let result = with_name_bytes(name, |name| {
+            with_xattr_value(value, size, |value| {
+                state.set_xattr(ino, name, value, flags)
+            })
         })
-    })
-    .flatten()
-    .unwrap_or(Err(libc::EINVAL));
-    match result {
-        Ok(()) => reply_error(req, 0),
-        Err(errno) => reply_error(req, errno),
-    }
+        .flatten()
+        .unwrap_or(Err(libc::EINVAL));
+        match result {
+            Ok(()) => reply_error(req, 0),
+            Err(errno) => reply_error(req, errno),
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1973,31 +2113,33 @@ pub extern "C" fn studiofs_linux_fuse_getxattr(
     name: *const c_char,
     size: size_t,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    if size == 0 {
-        let result = with_name_bytes(name, |name| state.get_xattr_size(ino, name))
-            .unwrap_or(Err(libc::EINVAL));
-        match result {
-            Ok(Some(value_size)) => {
-                // SAFETY: `req` is live and this consumes the callback reply.
-                unsafe { raw::fuse_reply_xattr(req, value_size) };
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        if size == 0 {
+            let result = with_name_bytes(name, |name| state.get_xattr_size(ino, name))
+                .unwrap_or(Err(libc::EINVAL));
+            match result {
+                Ok(Some(value_size)) => {
+                    // SAFETY: `req` is live and this consumes the callback reply.
+                    unsafe { raw::fuse_reply_xattr(req.take(), value_size) };
+                }
+                Ok(None) => reply_error(req, libc::ENODATA),
+                Err(errno) => reply_error(req, errno),
             }
+            return;
+        }
+
+        let result =
+            with_name_bytes(name, |name| state.get_xattr(ino, name)).unwrap_or(Err(libc::EINVAL));
+        match result {
+            Ok(Some(value)) => reply_xattr_value(req, size, &value),
             Ok(None) => reply_error(req, libc::ENODATA),
             Err(errno) => reply_error(req, errno),
         }
-        return;
-    }
-
-    let result =
-        with_name_bytes(name, |name| state.get_xattr(ino, name)).unwrap_or(Err(libc::EINVAL));
-    match result {
-        Ok(Some(value)) => reply_xattr_value(req, size, &value),
-        Ok(None) => reply_error(req, libc::ENODATA),
-        Err(errno) => reply_error(req, errno),
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2006,19 +2148,21 @@ pub extern "C" fn studiofs_linux_fuse_listxattr(
     ino: raw::FuseIno,
     size: size_t,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    match state.list_xattrs(ino) {
-        Ok(names) if size == 0 => {
-            let value_size = names.iter().map(|name| name.len() + 1).sum();
-            // SAFETY: `req` is live and this consumes the callback reply.
-            unsafe { raw::fuse_reply_xattr(req, value_size) };
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        match state.list_xattrs(ino) {
+            Ok(names) if size == 0 => {
+                let value_size = names.iter().map(|name| name.len() + 1).sum();
+                // SAFETY: `req` is live and this consumes the callback reply.
+                unsafe { raw::fuse_reply_xattr(req.take(), value_size) };
+            }
+            Ok(names) => reply_xattr_value(req, size, &format_xattr_name_list(&names)),
+            Err(errno) => reply_error(req, errno),
         }
-        Ok(names) => reply_xattr_value(req, size, &format_xattr_name_list(&names)),
-        Err(errno) => reply_error(req, errno),
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2027,16 +2171,18 @@ pub extern "C" fn studiofs_linux_fuse_removexattr(
     ino: raw::FuseIno,
     name: *const c_char,
 ) {
-    let Some(state) = callback_state(req) else {
-        reply_error(req, libc::EIO);
-        return;
-    };
-    let result =
-        with_name_bytes(name, |name| state.remove_xattr(ino, name)).unwrap_or(Err(libc::EINVAL));
-    match result {
-        Ok(()) => reply_error(req, 0),
-        Err(errno) => reply_error(req, errno),
-    }
+    request_callback(req, reply_panic_error, |req| {
+        let Some(state) = callback_state(req.raw) else {
+            reply_error(req, libc::EIO);
+            return;
+        };
+        let result = with_name_bytes(name, |name| state.remove_xattr(ino, name))
+            .unwrap_or(Err(libc::EINVAL));
+        match result {
+            Ok(()) => reply_error(req, 0),
+            Err(errno) => reply_error(req, errno),
+        }
+    });
 }
 
 fn callback_state(req: *mut raw::FuseReq) -> Option<&'static SessionState> {
@@ -2818,7 +2964,7 @@ impl SessionState {
 
     fn queue_async_write<R: FuseWriteReply + 'static>(
         &self,
-        callback: FuseWriteCallbackContext<R>,
+        callback: FuseWriteCallbackContext<impl FnOnce() -> R>,
         ino: u64,
         buf: *const c_char,
         size: usize,
@@ -2855,7 +3001,7 @@ impl SessionState {
                 InlineWriteSlot::acquire(&self.inline_writes, self.inline_write_limit)
         {
             let task_guard = FuseWriteTaskGuard::with_metrics(
-                callback.reply,
+                (callback.reply)(),
                 ticket,
                 Arc::clone(&self.vfs),
                 size,
@@ -2898,7 +3044,7 @@ impl SessionState {
         let data = with_write_data_slice(buf, size, Bytes::copy_from_slice)?;
         let vfs = self.vfs.clone();
         let task_guard = FuseWriteTaskGuard::with_metrics(
-            callback.reply,
+            (callback.reply)(),
             ticket,
             Arc::clone(&self.vfs),
             size,
@@ -3634,14 +3780,14 @@ fn fuse_flag(value: bool) -> c_int {
 }
 
 fn reply_entry_result(
-    req: *mut raw::FuseReq,
+    req: &PendingReply,
     state: &SessionState,
     result: Result<ObservedInodeAttr, i32>,
 ) -> c_int {
     match result {
         Ok(observed) => match reply_entry_with(state, observed, |entry| {
             // SAFETY: `entry` is initialized and valid for this synchronous reply.
-            unsafe { raw::fuse_reply_entry(req, entry) }
+            unsafe { raw::fuse_reply_entry(req.take(), entry) }
         }) {
             Ok(result) => result,
             Err(errno) => {
@@ -3754,7 +3900,7 @@ fn reply_reserved_entries_with(
 }
 
 fn reply_dir_open(
-    req: *mut raw::FuseReq,
+    req: &PendingReply,
     fi: *mut raw::FuseFileInfo,
     handle: NonNull<DirectoryHandle>,
 ) -> c_int {
@@ -3768,7 +3914,7 @@ fn reply_dir_open(
     // using the exact system header layout.
     let result = unsafe {
         studiofs_linux_fuse_dir_file_info_init(fi, handle.as_ptr() as u64);
-        raw::fuse_reply_open(req, fi)
+        raw::fuse_reply_open(req.take(), fi)
     };
     finish_dir_open_reply(handle, result)
 }
@@ -3808,7 +3954,7 @@ fn finish_regular_release_with(
 }
 
 fn reply_file_open(
-    req: *mut raw::FuseReq,
+    req: &PendingReply,
     fi: *mut raw::FuseFileInfo,
     prepared: LinuxFusePreparedOpen,
 ) -> c_int {
@@ -3826,12 +3972,12 @@ fn reply_file_open(
             fuse_flag(prepared.cache.keep_cache),
             fuse_flag(prepared.cache.parallel_direct_writes),
         );
-        raw::fuse_reply_open(req, fi)
+        raw::fuse_reply_open(req.take(), fi)
     }
 }
 
 fn reply_create(
-    req: *mut raw::FuseReq,
+    req: &PendingReply,
     state: &SessionState,
     fi: *mut raw::FuseFileInfo,
     attr: &InodeAttr,
@@ -3844,7 +3990,7 @@ fn reply_create(
     }
     reply_create_with(state, fi, attr, prepared, lookup, |entry, fi| {
         // SAFETY: `entry` and `fi` are initialized and valid for this synchronous reply.
-        unsafe { raw::fuse_reply_create(req, entry, fi) }
+        unsafe { raw::fuse_reply_create(req.take(), entry, fi) }
     })
 }
 
@@ -3869,19 +4015,19 @@ fn reply_create_with(
     reply_reserved_entry_with(state, attr, lookup, |entry| reply(entry, fi))
 }
 
-fn reply_error(req: *mut raw::FuseReq, errno: c_int) {
+fn reply_error(req: &PendingReply, errno: c_int) {
     // SAFETY: libfuse accepts errno 0 as a successful empty reply for callbacks
     // whose contract is `fuse_reply_err`.
-    unsafe { raw::fuse_reply_err(req, errno) };
+    unsafe { raw::fuse_reply_err(req.take(), errno) };
 }
 
-fn reply_xattr_value(req: *mut raw::FuseReq, size: usize, value: &[u8]) {
+fn reply_xattr_value(req: &PendingReply, size: usize, value: &[u8]) {
     debug_assert!(size > 0);
     if size < value.len() {
         reply_error(req, libc::ERANGE);
     } else {
         // SAFETY: `value` is valid for this synchronous reply.
-        unsafe { raw::fuse_reply_buf(req, value.as_ptr().cast::<c_char>(), value.len()) };
+        unsafe { raw::fuse_reply_buf(req.take(), value.as_ptr().cast::<c_char>(), value.len()) };
     }
 }
 
@@ -4388,9 +4534,32 @@ mod tests {
     }
 
     #[test]
+    fn callback_panic_replies_only_before_ownership_transfers() {
+        for transfer in [false, true] {
+            let mut replies = 0;
+            let raw = std::ptr::dangling_mut();
+            super::request_callback(
+                raw,
+                |request| {
+                    assert_eq!(request, raw);
+                    replies += 1;
+                },
+                |request| {
+                    if transfer {
+                        assert_eq!(request.take(), raw);
+                    }
+                    panic!("injected callback panic");
+                },
+            );
+            assert_eq!(replies, usize::from(!transfer));
+        }
+    }
+
+    #[test]
     fn exit_signal_on_another_thread_wakes_the_session_loop_thread() {
         // SIGUSR2 stands in for SIGINT so the test never touches the harness's
         // own interrupt handling; the shim wraps any plain handler the same way.
+        EXIT_SIGNAL_TEST_HITS.store(0, Ordering::SeqCst);
         let signal = libc::SIGUSR2;
         // SAFETY: plain sigaction calls on a zeroed, then kernel-filled struct.
         let previous = unsafe {
@@ -4422,7 +4591,9 @@ mod tests {
                 libc::sigdelset(&mut waiting, signal);
                 super::studiofs_linux_fuse_enter_loop_thread();
                 ready_tx.send(()).expect("test receiver remains alive");
-                while EXIT_SIGNAL_TEST_HITS.load(Ordering::SeqCst) == 0 {
+                // The first hit runs on the raising thread. Only the second
+                // proves the wrapper actually interrupted the loop thread.
+                while EXIT_SIGNAL_TEST_HITS.load(Ordering::SeqCst) < 2 {
                     libc::sigsuspend(&waiting);
                 }
                 super::studiofs_linux_fuse_leave_loop_thread();
@@ -4449,7 +4620,7 @@ mod tests {
         };
         woke.expect("an exit signal on another thread must wake the loop thread");
         loop_thread.join().expect("loop thread must not panic");
-        assert!(EXIT_SIGNAL_TEST_HITS.load(Ordering::SeqCst) >= 1);
+        assert_eq!(EXIT_SIGNAL_TEST_HITS.load(Ordering::SeqCst), 2);
         assert_eq!(
             restored_handler, record_exit_signal_for_test as *const () as libc::sighandler_t,
             "unwrap must reinstall the original handler so libfuse can remove it"
@@ -6743,7 +6914,7 @@ mod tests {
         let write = |data: &[u8], offset: libc::off_t| {
             state.queue_async_write(
                 super::FuseWriteCallbackContext {
-                    reply: ThreadRecordingWriteReply {
+                    reply: || ThreadRecordingWriteReply {
                         replies: Arc::clone(&replies),
                     },
                     started: Instant::now(),
@@ -6814,7 +6985,7 @@ mod tests {
         assert_eq!(
             state.queue_async_write(
                 super::FuseWriteCallbackContext {
-                    reply: ThreadRecordingWriteReply {
+                    reply: || ThreadRecordingWriteReply {
                         replies: Arc::clone(&replies),
                     },
                     started: Instant::now(),
