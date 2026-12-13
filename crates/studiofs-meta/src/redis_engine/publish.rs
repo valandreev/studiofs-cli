@@ -42,7 +42,7 @@ use super::wire_bytes::{
     MAX_CLIENT_ID_BYTES, MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES,
 };
 
-const OP_PUBLISH: &str = "publish_event_batch";
+pub(super) const OP_PUBLISH: &str = "publish_event_batch";
 const OP_VALIDATE: &str = "validate_publication_session";
 const OP_RELEASE: &str = "release_client_ack";
 const OP_BARRIER: &str = "ensure_aof_barrier";
@@ -1264,6 +1264,81 @@ mod tests {
             Vec::<u64>::new()
         );
         assert_eq!(lua.batches[1].inode_replacements[0].object_ids, vec![7]);
+    }
+
+    #[tokio::test]
+    async fn prepare_publish_fences_a_retry_in_the_second_upload_page() {
+        let objects = (1..=1000)
+            .map(|id| slice(id, PayloadRefState::Published))
+            .collect();
+        let req = request(vec![
+            batch(vec![MetaEvent::PublishRegularFileBaseSlices {
+                ino: 10,
+                chunk_slices: chunk(objects),
+            }]),
+            batch(vec![MetaEvent::PublishRegularFileBaseSlices {
+                ino: 20,
+                chunk_slices: chunk(vec![
+                    slice(1000, PayloadRefState::Published),
+                    slice(1001, PayloadRefState::Published),
+                ]),
+            }]),
+        ]);
+        let transport = ScriptedTransport::new(vec![
+            Step::Query {
+                command: "HMGET",
+                reply: Ok(array(vec![redis::Value::Nil; 1000])),
+            },
+            Step::Query {
+                command: "HMGET",
+                reply: Ok(array(vec![bulk(
+                    r#"{"state":"retry_wait","last_error":"cli janitor remote deletion retry required"}"#,
+                )])),
+            },
+            Step::Query {
+                command: "HGET",
+                reply: Ok(redis::Value::Nil),
+            },
+        ]);
+        let result = prepare_publish(&transport, &keys(), &req, identity(), &ctx()).await;
+        assert!(matches!(
+            result,
+            Err(SharedMetadataError::PublicationFenced(
+                PublicationFenceReason::PayloadObjectFenced
+            ))
+        ));
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn prepare_publish_attributes_malformed_ledger_and_ack_replies_to_publication() {
+        let req = request(vec![batch(vec![MetaEvent::PublishRegularFileBaseSlices {
+            ino: 10,
+            chunk_slices: chunk(vec![slice(7, PayloadRefState::Published)]),
+        }])]);
+        let legacy = bulk(
+            r#"{"state":"retry_wait","last_error":"cli janitor remote deletion retry required"}"#,
+        );
+        for reply in [array(vec![]), array(vec![bulk("{")]), array(vec![legacy])] {
+            let transport = ScriptedTransport::new(vec![
+                Step::Query {
+                    command: "HMGET",
+                    reply: Ok(reply),
+                },
+                Step::Query {
+                    command: "HGET",
+                    reply: Ok(redis::Value::Int(1)),
+                },
+            ]);
+            let result = prepare_publish(&transport, &keys(), &req, identity(), &ctx()).await;
+            assert!(matches!(
+                result,
+                Err(SharedMetadataError::Integrity {
+                    operation: OP_PUBLISH,
+                    ..
+                })
+            ));
+        }
     }
 
     #[tokio::test]

@@ -1655,6 +1655,7 @@ would need an atomic server-side fence. Older unpatched clients do not
 perform this additional check.
 
 ```bash
+cargo test -p studiofs-meta --features redis --lib prepare_publish_
 cargo test -p studiofs-meta --lib publication_rejects_deleted_payload_object -- --ignored
 cargo test -p studiofs-meta --features redis --test redis_event_log_live publication_fences_legacy_janitor_retries -- --ignored
 ```
