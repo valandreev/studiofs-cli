@@ -182,7 +182,7 @@ impl std::fmt::Display for MountRecordStatus {
 }
 
 /// JSON state shared by a foreground mount child and detached parent.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct MountRecordInfo {
     #[serde(default = "default_mount_record_version")]
     pub record_version: u32,
@@ -454,12 +454,22 @@ fn update_mount_record_status_at(
 }
 
 // Preserve extension fields even when the current client does not understand them.
-#[derive(Serialize, Deserialize)]
-struct MountRecordDocument {
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct MountRecordDocument {
     #[serde(flatten)]
-    info: MountRecordInfo,
+    pub(crate) info: MountRecordInfo,
     #[serde(flatten)]
-    extra: serde_json::Map<String, serde_json::Value>,
+    pub(crate) extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for MountRecordDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MountRecordDocument")
+            .field("record_version", &self.info.record_version)
+            .field("pid", &self.info.pid)
+            .field("has_diagnostics", &self.info.diagnostics.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The monitor holds its publication lock across this entire transaction.

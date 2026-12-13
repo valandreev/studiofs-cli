@@ -61,6 +61,10 @@ pub(super) fn discover_sessions_in(
             Ok(record) => record,
             Err(_) => continue,
         };
+        let record = record.info;
+        if record.mount_point.is_empty() || record.volume.is_empty() {
+            continue;
+        }
         let Some(discovery) = record.diagnostics else {
             continue;
         };
@@ -72,32 +76,7 @@ pub(super) fn discover_sessions_in(
     Ok(sessions)
 }
 
-#[derive(Serialize, Deserialize, Default)]
-pub(super) struct MountRecord {
-    #[serde(default)]
-    pub(super) record_version: u32,
-    pub(super) pid: u32,
-    pub(super) mount_point: String,
-    pub(super) volume: String,
-    #[serde(default)]
-    pub(super) cache_path: Option<String>,
-    #[serde(default)]
-    pub(super) instance_id: Option<String>,
-    #[serde(default)]
-    pub(super) diagnostics: Option<LocalDiagnosticsDiscovery>,
-    #[serde(flatten)]
-    pub(super) extra: BTreeMap<String, serde_json::Value>,
-}
-
-impl std::fmt::Debug for MountRecord {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MountRecord")
-            .field("record_version", &self.record_version)
-            .field("pid", &self.pid)
-            .field("has_diagnostics", &self.diagnostics.is_some())
-            .finish_non_exhaustive()
-    }
-}
+pub(super) use utils::MountRecordDocument as MountRecord;
 
 pub(super) fn discovery_from_source(
     session: DiagnosticsSessionInfo,

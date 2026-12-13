@@ -414,7 +414,10 @@ fn sfs1206_record_debug_hides_nested_secrets() {
     let mut discovery = sample_discovery(1);
     discovery.auth_token = "marker-token".into();
     let mut record = MountRecord {
-        diagnostics: Some(discovery),
+        info: utils::MountRecordInfo {
+            diagnostics: Some(discovery),
+            ..Default::default()
+        },
         ..Default::default()
     };
     record.extra.insert(
@@ -473,14 +476,17 @@ fn write_mount_record(
 ) {
     let path = dir.join(format!("{}.json", utils::sanitize_mount_point(mount_point)));
     let record = MountRecord {
-        record_version: 2,
-        pid,
-        mount_point: mount_point.to_string(),
-        volume: "demo".to_string(),
-        cache_path: Some("cache".to_string()),
-        instance_id: Some(format!("instance-{pid}")),
-        diagnostics: discovery,
-        extra: BTreeMap::new(),
+        info: utils::MountRecordInfo {
+            record_version: 2,
+            pid,
+            mount_point: mount_point.to_string(),
+            volume: "demo".to_string(),
+            cache_path: Some("cache".to_string()),
+            instance_id: Some(format!("instance-{pid}")),
+            diagnostics: discovery,
+            ..Default::default()
+        },
+        ..Default::default()
     };
     fs::write(
         path,
