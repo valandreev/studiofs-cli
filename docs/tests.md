@@ -2357,6 +2357,13 @@ host with FUSE, storage services, and a GUI tray session. Retain the mounted
 write profile under `target/`; tray Health polling must no longer appear beneath
 `StudioVfs::zeroio_runtime_snapshot` in the profile.
 
+### Pending replication ranges
+
+Run `cargo test -p studiofs-meta --lib delayed_visible_prefix_` locally.
+Both tests record a later range before an earlier visible mutation. The
+claimed flush must include the entire range and its projected operation
+count whether the later mutation is visible to peers or local only.
+
 ### SFS-890 PostgreSQL Replication Flush Cost per Namespace Operation
 
 The `pg-meta-poll` flush and self-acknowledgement path used to cost more CPU
@@ -3478,6 +3485,18 @@ When a test owns an explicit Tokio runtime around `StudioVfs`, shut the VFS
 down inside `block_on(...)` before calling `rt.shutdown_background()`. This
 avoids teardown-only panics from background timer tasks trying to observe a
 runtime that is already shutting down.
+
+## Effective ACL cache invalidation
+
+The focused tests interrupt a permission lookup with a rule change or a
+directory move. They cover synchronous and asynchronous lookups, ignored
+entries and directory listings. A separate check starts a lookup as soon as
+the namespace ACL epoch advances after loss of coherence. In each case the
+next access must respect the new restriction.
+
+```sh
+cargo test -p studiofs-vfs --lib -- effective_acl_cache_rejects_ coherence_degradation_retires_os_cache_generation
+```
 
 ## Platform Bridge Smoke Tests
 
