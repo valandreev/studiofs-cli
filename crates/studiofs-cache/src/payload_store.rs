@@ -266,12 +266,14 @@ impl FilePayloadStore {
     ///
     /// Returns `None` if the payload is missing or if an error occurs while reading it.
     pub fn get(&self, object_id: u64) -> Option<Bytes> {
-        let file = if self.read_mode == LocalPayloadReadMode::Unbuffered {
-            self.cached_buffered_read_fallback_handle(object_id)
-        } else {
-            self.cached_read_handle(object_id)
-        }
-        .ok()?;
+        // F_NOCACHE allows ordinary pread buffers. Windows direct I/O requires alignment.
+        let file =
+            if !cfg!(target_os = "macos") && self.read_mode == LocalPayloadReadMode::Unbuffered {
+                self.cached_buffered_read_fallback_handle(object_id)
+            } else {
+                self.cached_read_handle(object_id)
+            }
+            .ok()?;
         self.get_with_file(object_id, file.as_ref())
     }
 
@@ -3120,7 +3122,7 @@ mod tests {
     }
 
     #[test]
-    fn unbuffered_get_reuses_buffered_handle_without_building_paths() {
+    fn unbuffered_get_reuses_cached_handle_without_building_paths() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let store = FilePayloadStore::open_with_modes(
             LocalPayloadLayout::from_cache_root(temp.path()),
@@ -3138,6 +3140,12 @@ mod tests {
             paths_before + u64::from(!cfg!(windows))
         );
         assert_eq!(store.read_handle_stats().cached, 1);
+        #[cfg(target_os = "macos")]
+        assert!(
+            store.shared.read_handles.shards[read_fd_shard_idx(703)]
+                .lock()
+                .contains(&703)
+        );
         store.put(703, b"new").unwrap();
         assert_eq!(store.get(703).unwrap().as_ref(), b"new");
         store.remove(703).unwrap();

@@ -262,6 +262,60 @@ pub struct RemoteObjectReadStats {
     pub plaintext_bytes: u64,
 }
 
+/// One admitted range request. Finish after releasing network permits, even on timeout.
+#[must_use = "finish the range budget to charge completed frame reads"]
+pub struct RangeDownloadBudget<'a> {
+    store: &'a DataStore,
+    range: Range<u64>,
+    foreground: bool,
+    // Head and distant target may complete concurrently, even if the other read fails.
+    frame_bytes: std::sync::atomic::AtomicU64,
+}
+
+impl RangeDownloadBudget<'_> {
+    async fn read_frames(&self, key: &str, range: Range<u64>) -> DataResult<Buffer> {
+        let bytes = self.store.op.read_with(key).range(range).await?;
+        self.frame_bytes
+            .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(bytes)
+    }
+
+    fn encrypted_bytes(&self) -> u64 {
+        SFEC_HEADER_FIXED_LEN as u64 + self.frame_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Fetch and authenticate this range inside the caller's request timeout.
+    pub async fn read(&mut self, key: &str) -> DataResult<(Bytes, RemoteObjectReadStats)> {
+        self.store.read_admitted_range(key, self).await
+    }
+
+    /// Charge completed frame bodies exactly once, excluding the prepaid prefix.
+    pub async fn finish(mut self) -> DataResult<()> {
+        // Transfer ownership to the settlement ticket in this poll. Dropping
+        // an unpolled finish future still runs the budget's Drop below.
+        let bytes = std::mem::take(self.frame_bytes.get_mut());
+        if self
+            .store
+            .payload_throttle
+            .settle_download(bytes, self.foreground)
+            .await
+        {
+            Ok(())
+        } else {
+            Err(DataError::TransferCancelled)
+        }
+    }
+}
+
+impl Drop for RangeDownloadBudget<'_> {
+    fn drop(&mut self) {
+        let bytes = *self.frame_bytes.get_mut();
+        if bytes != 0 {
+            self.store.payload_throttle.retain_download(bytes);
+        }
+    }
+}
+
 /// Configuration for the data store.
 #[derive(Clone)]
 pub struct DataStoreConfig {
@@ -1023,32 +1077,38 @@ impl DataStore {
         (upload, download, upload_wait, download_wait)
     }
 
-    /// Charge the frame header and requested encrypted range before request admission.
+    /// Admit the fixed SFEC prefix. Frame geometry and compressed offsets are still unknown.
     pub async fn acquire_download_range_budget(
         &self,
         range: &Range<u64>,
         foreground: bool,
-    ) -> DataResult<()> {
-        let bytes = usize::try_from(range.end.saturating_sub(range.start))
-            .unwrap_or(usize::MAX)
-            .saturating_add(SFEC_HEADER_FIXED_LEN);
+    ) -> DataResult<RangeDownloadBudget<'_>> {
+        if range.start >= range.end || range.end > u64::from(crate::object::MAX_OBJECT_SIZE) {
+            return Err(DataError::InvalidRange {
+                start: range.start,
+                end: range.end,
+            });
+        }
         if !self
             .payload_throttle
-            .acquire_download(bytes, foreground)
+            .acquire_download(SFEC_HEADER_FIXED_LEN, foreground)
             .await
         {
             return Err(DataError::TransferCancelled);
         }
-        Ok(())
+        Ok(RangeDownloadBudget {
+            store: self,
+            range: range.clone(),
+            foreground,
+            frame_bytes: Default::default(),
+        })
     }
 
-    /// Charge bytes measured from a completed full-object GET.
+    /// Charge encrypted bytes measured from completed GETs.
     pub async fn charge_download_bytes(&self, bytes: u64, foreground: bool) -> DataResult<()> {
-        let bytes = usize::try_from(bytes)
-            .map_err(|_| DataError::Storage("object is too large to charge".into()))?;
         if !self
             .payload_throttle
-            .acquire_download(bytes, foreground)
+            .settle_download(bytes, foreground)
             .await
         {
             return Err(DataError::TransferCancelled);
@@ -1372,14 +1432,19 @@ impl DataStore {
         key: &str,
         range: Range<u64>,
     ) -> DataResult<(Bytes, RemoteObjectReadStats)> {
-        // Caller-range errors are not corruption; envelope-derived failures below stay corrupt.
+        let mut budget = self.acquire_download_range_budget(&range, true).await?;
+        let result = budget.read(key).await;
+        budget.finish().await?;
+        result
+    }
+
+    async fn read_admitted_range(
+        &self,
+        key: &str,
+        budget: &RangeDownloadBudget<'_>,
+    ) -> DataResult<(Bytes, RemoteObjectReadStats)> {
+        let range = budget.range.clone();
         let invalid_range = || DataError::Crypto(crypto::CryptoError::FrameLayoutOverflow);
-        if range.start >= range.end || range.end > u64::from(crate::object::MAX_OBJECT_SIZE) {
-            return Err(DataError::InvalidRange {
-                start: range.start,
-                end: range.end,
-            });
-        }
         let fixed = self
             .op
             .read_with(key)
@@ -1429,18 +1494,14 @@ impl DataStore {
         let (round2, separate_target) = match &target_range {
             Some(target) if !merge_target && !deferred_target => {
                 let (round2, target_bytes) = futures::try_join!(
-                    self.op
-                        .read_with(key)
-                        .range(SFEC_HEADER_FIXED_LEN as u64..round2_end)
-                        .into_future(),
-                    self.op.read_with(key).range(target.clone()).into_future(),
+                    budget.read_frames(key, SFEC_HEADER_FIXED_LEN as u64..round2_end),
+                    budget.read_frames(key, target.clone()),
                 )?;
                 (round2, Some(target_bytes))
             }
             _ => (
-                self.op
-                    .read_with(key)
-                    .range(SFEC_HEADER_FIXED_LEN as u64..round2_end)
+                budget
+                    .read_frames(key, SFEC_HEADER_FIXED_LEN as u64..round2_end)
                     .await?,
                 None,
             ),
@@ -1458,7 +1519,6 @@ impl DataStore {
             usize::try_from(offset - SFEC_HEADER_FIXED_LEN as u64).map_err(|_| invalid_range())
         };
         let first_ciphertext = round2.slice(tail_len..local(head_range.end)?.min(round2.len()));
-        let mut encrypted_bytes = fixed.len() as u64 + round2.len() as u64;
         let first = self
             .decrypt_payload_range(key, header_bytes.clone(), first_ciphertext, 0..first_end)
             .await?;
@@ -1466,18 +1526,8 @@ impl DataStore {
         if object_header.version == crate::object::VERSION_V3 {
             // Stored offsets are authoritative only after the seek table in frame 0 authenticates.
             // For canonical 64 KiB v3 framing no target bytes have been fetched speculatively.
-            if let Some(ref read) = separate_target {
-                encrypted_bytes += read.len() as u64;
-            }
             return self
-                .read_v3_payload_range(
-                    key,
-                    range,
-                    sfec_header,
-                    header_bytes,
-                    first,
-                    encrypted_bytes,
-                )
+                .read_v3_payload_range(key, range, sfec_header, header_bytes, first, budget)
                 .await;
         }
         if payload_len > crate::object::CLOUD_FRAGMENT_SIZE as u64 {
@@ -1495,13 +1545,11 @@ impl DataStore {
             let ciphertext = if merge_target {
                 round2.slice(local(target.start)?..local(target.end)?.min(round2.len()))
             } else {
-                let read = match separate_target {
+                match separate_target {
                     Some(read) => read,
-                    None if deferred_target => self.op.read_with(key).range(target.clone()).await?,
+                    None if deferred_target => budget.read_frames(key, target).await?,
                     None => return Err(invalid_range()),
-                };
-                encrypted_bytes += read.len() as u64;
-                read
+                }
             };
             let remaining = self
                 .decrypt_payload_range(key, header_bytes, ciphertext, remaining_start..end)
@@ -1516,7 +1564,7 @@ impl DataStore {
             }
         };
         let stats = RemoteObjectReadStats {
-            encrypted_bytes,
+            encrypted_bytes: budget.encrypted_bytes(),
             plaintext_bytes: payload.len() as u64,
         };
         Ok((payload, stats))
@@ -1529,7 +1577,7 @@ impl DataStore {
         layout: SfecHeader,
         header_bytes: Bytes,
         first: Bytes,
-        mut encrypted_bytes: u64,
+        budget: &RangeDownloadBudget<'_>,
     ) -> DataResult<(Bytes, RemoteObjectReadStats)> {
         let table = crate::object::V3SeekTable::parse_from_plaintext(&first)?;
         if ObjectHeader::SIZE as u64 + table.compressed_size() as u64 != layout.plaintext_len() {
@@ -1552,8 +1600,7 @@ impl DataStore {
                 let ciphertext_range = layout
                     .ciphertext_range(remaining.clone())
                     .map_err(crypto::CryptoError::from)?;
-                let ciphertext = self.op.read_with(key).range(ciphertext_range).await?;
-                encrypted_bytes += ciphertext.len() as u64;
+                let ciphertext = budget.read_frames(key, ciphertext_range).await?;
                 let plaintext = self
                     .decrypt_payload_range(key, header_bytes, ciphertext, remaining)
                     .await?;
@@ -1565,7 +1612,7 @@ impl DataStore {
         self.record_decompression(decode_start.elapsed());
         let payload = result?;
         let stats = RemoteObjectReadStats {
-            encrypted_bytes,
+            encrypted_bytes: budget.encrypted_bytes(),
             plaintext_bytes: payload.len() as u64,
         };
         Ok((payload, stats))
@@ -3194,6 +3241,177 @@ mod tests {
         assert_eq!(peak, 1, "adjacent frame must not issue a separate read");
     }
 
+    enum RangeEnd {
+        DropAfterGet,
+        DropDuringSettlement,
+        RequestTimeout,
+    }
+
+    async fn check_range_cost(end: RangeEnd) {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let store =
+            DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
+        let key = "cancelled-range";
+        store
+            .put_by_key(
+                key,
+                create_object_buffer(Bytes::from(vec![7; 250_000])).unwrap(),
+            )
+            .await
+            .unwrap();
+        let len = raw.stat(key).await.unwrap().content_length();
+        store.set_payload_limits(None, Some(8));
+        let budget = store
+            .acquire_download_range_budget(&(0..1), true)
+            .await
+            .unwrap();
+        let read = budget.read_frames(key, SFEC_HEADER_FIXED_LEN as u64..len);
+        if matches!(end, RangeEnd::RequestTimeout) {
+            // Complete a real frame GET, then stall the remaining request
+            // inside the timeout while the scheduler owns the budget.
+            let request = async {
+                read.await.unwrap();
+                std::future::pending::<()>().await;
+            };
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(10), request)
+                    .await
+                    .is_err()
+            );
+        } else {
+            read.await.unwrap();
+        }
+        let started = tokio::time::Instant::now();
+        match end {
+            RangeEnd::DropDuringSettlement => {
+                let mut finish = Box::pin(budget.finish());
+                assert!(futures::poll!(&mut finish).is_pending());
+                tokio::time::advance(std::time::Duration::from_millis(100)).await;
+                drop(finish);
+            }
+            RangeEnd::DropAfterGet => drop(budget),
+            RangeEnd::RequestTimeout => budget.finish().await.unwrap(),
+        }
+        // At 8 Mbps each ciphertext byte takes one microsecond. A real
+        // subsequent read pays its own full cost plus the prior frame body.
+        let (payload, stats) = store
+            .get_payload_range_by_key_with_stats(key, 0..1)
+            .await
+            .unwrap();
+        assert_eq!(payload.as_ref(), &[7]);
+        let expected = u128::from(len - SFEC_HEADER_FIXED_LEN as u64 + stats.encrypted_bytes);
+        let elapsed = started.elapsed().as_micros();
+        assert!(
+            (expected..expected + 6_000).contains(&elapsed),
+            "{elapsed} vs {expected}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_download_cancelled_during_settlement_keeps_completed_bytes() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let store =
+            DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
+        let key = "cancelled-full-get";
+        let plaintext = Bytes::from(vec![7; 250_000]);
+        store.put_by_key(key, plaintext.clone()).await.unwrap();
+        let len = raw.stat(key).await.unwrap().content_length();
+        store.set_payload_limits(None, Some(8));
+
+        let started = tokio::time::Instant::now();
+        let mut read = Box::pin(store.get_by_key_with_stats(key));
+        assert!(futures::poll!(&mut read).is_pending());
+        tokio::time::advance(Duration::from_millis(100)).await;
+        drop(read);
+
+        let (payload, stats) = store.get_by_key_with_stats(key).await.unwrap();
+        assert_eq!(payload.to_bytes(), plaintext);
+        assert_eq!(stats.encrypted_bytes, len);
+        // At 8 Mbps both completed GETs cost one microsecond per byte.
+        let expected = 2 * u128::from(len);
+        let elapsed = started.elapsed().as_micros();
+        assert!(
+            (expected..expected + 6_000).contains(&elapsed),
+            "{elapsed} vs {expected}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn payload_range_cancelled_before_get_refunds_prefix() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
+        store.set_payload_limits(None, Some(1));
+        for _ in 0..100 {
+            let mut reservation = Box::pin(store.acquire_download_range_budget(&(0..1), true));
+            assert!(futures::poll!(&mut reservation).is_pending());
+        }
+        let started = tokio::time::Instant::now();
+        let _budget = store
+            .acquire_download_range_budget(&(0..1), true)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn payload_range_cancelled_after_frame_get() {
+        check_range_cost(RangeEnd::DropAfterGet).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn payload_range_cancelled_during_settlement() {
+        check_range_cost(RangeEnd::DropDuringSettlement).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn payload_range_timeout_settles_completed_frames_once() {
+        check_range_cost(RangeEnd::RequestTimeout).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn payload_range_charges_ciphertext_once_for_small_and_short_reads() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let store =
+            DataStore::with_operator_for_test(&encrypted_test_config(), raw.clone()).unwrap();
+        let key = "unit-volume/objects/aa/bb/range-budget";
+        store
+            .put_by_key(
+                key,
+                create_object_buffer(Bytes::from(vec![7; 250_000])).unwrap(),
+            )
+            .await
+            .unwrap();
+        let remote_len = raw.stat(key).await.unwrap().content_length();
+        store.set_payload_limits(None, Some(8));
+        for range in [0..4096, 249_999..1_000_000] {
+            let before = store.payload_limit_status().3;
+            let (_, stats) = store
+                .get_payload_range_by_key_with_stats(key, range)
+                .await
+                .unwrap();
+            assert_eq!(stats.encrypted_bytes, remote_len);
+            let waited = store.payload_limit_status().3 - before;
+            let expected = remote_len * 1000;
+            assert!(
+                (expected..expected + 4_000_000).contains(&waited),
+                "{waited} vs {expected}"
+            );
+        }
+
+        // Authentication failure must not erase the bytes fetched before a fallback.
+        let mut corrupted = raw.read(key).await.unwrap().to_bytes().to_vec();
+        *corrupted.last_mut().unwrap() ^= 1;
+        raw.write(key, corrupted).await.unwrap();
+        let before = store.payload_limit_status().3;
+        assert!(matches!(
+            store
+                .get_payload_range_by_key_with_stats(key, 0..4096)
+                .await,
+            Err(DataError::Crypto(crypto::CryptoError::AuthenticationFailed))
+        ));
+        assert!(store.payload_limit_status().3 - before >= remote_len * 1000);
+    }
+
     #[tokio::test]
     async fn payload_range_short_object_stays_within_remote_length() {
         let raw = Operator::new(Memory::default()).unwrap();
@@ -3657,7 +3875,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(
             !task.is_finished(),
-            "the complete encrypted size must be charged before the GET"
+            "the complete encrypted size must be charged before returning the plaintext"
         );
         tokio::time::advance(Duration::from_millis(100)).await;
 
