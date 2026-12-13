@@ -29,7 +29,11 @@ impl MountAccess {
                 drop(state);
                 request_shutdown();
             }
-            State::Attached(_) => unreachable!("only one bridge per mount"),
+            // The newest bridge is the one serving; never panic a live mount here.
+            State::Attached(_) => {
+                tracing::warn!("mount shutdown handler registered twice; replacing it");
+                *state = State::Attached(Box::new(request_shutdown));
+            }
         }
     }
 
@@ -94,5 +98,17 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         access.on_revoked(move || tx.send(()).unwrap());
         rx.try_recv().expect("early denial must request shutdown");
+    }
+
+    #[test]
+    fn mount_access_second_registration_replaces_handler() {
+        let access = MountAccess::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let first = tx.clone();
+        access.on_revoked(move || first.send("first").unwrap());
+        access.on_revoked(move || tx.send("second").unwrap());
+        access.revoke();
+        assert_eq!(rx.try_recv(), Ok("second"));
+        assert!(rx.try_recv().is_err());
     }
 }
