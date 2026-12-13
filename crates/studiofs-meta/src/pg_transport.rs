@@ -211,10 +211,8 @@ pub async fn connect_studiofs_postgres(
 }
 
 fn classify_postgres_connect_error(error: tokio_postgres::Error) -> MetaError {
-    // A privilege error during startup precedes the volume query.
-    if error.code().is_some_and(|code| code.code() == "42501") {
-        return MetaError::Storage("postgres connect failed (SQLSTATE 42501)".into());
-    }
+    // Startup 42501 is a lost CONNECT privilege on the target database: an
+    // explicit denial. Only the mount access check acts on it by unmounting.
     classify_postgres_admin_error("postgres connect failed", error)
 }
 
@@ -493,12 +491,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mount_access_postgres_connect_requires_authentication_rejection() {
+    async fn mount_access_postgres_connect_rejection_is_denial() {
+        // 42501 at startup is PostgreSQL's "permission denied for database" (no CONNECT).
         for code in ["28P01", "28000", "42501"] {
             let error = super::classify_postgres_connect_error(postgres_error_response(code).await);
-            assert_eq!(
+            assert!(
                 matches!(error, crate::MetaError::ControllerAccessDenied),
-                code != "42501",
+                "{code}: {error}"
+            );
+        }
+        for code in ["53300", "57P03", "3D000"] {
+            let error = super::classify_postgres_connect_error(postgres_error_response(code).await);
+            assert!(
+                !matches!(error, crate::MetaError::ControllerAccessDenied),
                 "{code}"
             );
         }
