@@ -2055,6 +2055,8 @@ or a child purge rebuilds the overlay. They also verify that a foreign rename
 updates the parent of an open or locally edited directory while preserving its
 local UID. A competing local directory rename keeps its sole binding and parent
 through self-acknowledgement, including a rename within the original parent.
+This also covers a published rename waiting for replay and a peer renaming
+from a stale source path while a local UID change remains pending.
 Replay also updates the link count of a clean hard-linked target. A pending chmod
 alone cannot keep a displaced, closed directory alive. The replay-page checks
 also cover a later self-acknowledgement, including removal of stale names while

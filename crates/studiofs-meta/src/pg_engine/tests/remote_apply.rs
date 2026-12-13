@@ -3136,6 +3136,15 @@ fn replay_rename_page(
         is_self_batch: false,
     }];
     RemoteApplyCoordinator::new(&pg.local)
+        .with_local_event_overlay_exclusions(
+            pg.local_journal().local_event_overlay_exclusions().unwrap(),
+        )
+        .with_published_prefixes(
+            pg.local_journal()
+                .unprocessed_local_event_progress()
+                .unwrap()
+                .published_prefixes,
+        )
         .apply_decoded_batches(
             batches,
             None,
@@ -3232,22 +3241,34 @@ fn replay_rename_page_updates_open_directory_parent() {
 
 #[test]
 fn replay_rename_page_preserves_pending_directory_move_until_self_ack() {
-    check_directory_move_through_ack(LocalDirectoryChange::Move);
-    check_directory_move_through_ack(LocalDirectoryChange::RenameInPlace);
+    check_directory_move_through_ack(LocalDirectoryChange::Move, false);
+    check_directory_move_through_ack(LocalDirectoryChange::RenameInPlace, false);
+}
+
+#[test]
+fn replay_rename_page_keeps_published_directory_move_until_self_ack() {
+    check_directory_move_through_ack(LocalDirectoryChange::Move, true);
+    check_directory_move_through_ack(LocalDirectoryChange::RenameInPlace, true);
 }
 
 #[test]
 fn replay_rename_page_keeps_moved_parent_after_local_attr_ack() {
-    check_directory_move_through_ack(LocalDirectoryChange::ChangeUid);
+    check_directory_move_through_ack(LocalDirectoryChange::ChangeUid, false);
+}
+
+#[test]
+fn replay_rename_page_reconciles_same_parent_rename_from_stale_source() {
+    check_directory_move_through_ack(LocalDirectoryChange::ChangeUidAfterMove, false);
 }
 
 enum LocalDirectoryChange {
     Move,
     RenameInPlace,
     ChangeUid,
+    ChangeUidAfterMove,
 }
 
-fn check_directory_move_through_ack(change: LocalDirectoryChange) {
+fn check_directory_move_through_ack(change: LocalDirectoryChange, published: bool) {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let peer = pg.create_dir(ROOT_INO, b"peer", 0, 0, 0o755).unwrap();
     let local = pg.create_dir(ROOT_INO, b"local", 0, 0, 0o755).unwrap();
@@ -3261,7 +3282,7 @@ fn check_directory_move_through_ack(change: LocalDirectoryChange) {
     let local_parent = match change {
         LocalDirectoryChange::Move => Some(local.ino),
         LocalDirectoryChange::RenameInPlace => Some(ROOT_INO),
-        LocalDirectoryChange::ChangeUid => None,
+        LocalDirectoryChange::ChangeUid | LocalDirectoryChange::ChangeUidAfterMove => None,
     };
     if let Some(parent) = local_parent {
         pg.rename(ROOT_INO, b"source", parent, b"mine").unwrap();
@@ -3272,9 +3293,18 @@ fn check_directory_move_through_ack(change: LocalDirectoryChange) {
     }
     let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
     let events = pg.local.read_events_range(start, end).unwrap();
+    if published {
+        let range = LocalEventRange { start, end };
+        pg.local_journal()
+            .mark_local_event_ranges_published_with_prefix(&[range], Some((2, vec![range])))
+            .unwrap();
+    }
     source.parent = peer.ino;
+    // A peer can still see the directory under its old parent after our
+    // previous move to the root. Its rename is then local to that old parent.
+    let stale_source = matches!(change, LocalDirectoryChange::ChangeUidAfterMove);
     let rename = MetaEvent::RenameEntry {
-        parent: ROOT_INO,
+        parent: if stale_source { peer.ino } else { ROOT_INO },
         name: b"source".to_vec(),
         new_parent: peer.ino,
         new_name: b"theirs".to_vec(),
@@ -3289,6 +3319,9 @@ fn check_directory_move_through_ack(change: LocalDirectoryChange) {
         new_parent_attr: Box::new(None),
     };
     let overlay = pg.local_journal().local_overlay_conflicts().unwrap();
+    if published {
+        assert!(overlay.dentry_keys.is_empty());
+    }
     replay_rename_page(&pg, start, overlay.clone(), rename);
     let check_binding = || {
         let moved = pg.get_attr(source.ino).unwrap();

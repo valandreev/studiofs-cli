@@ -3037,7 +3037,6 @@ impl<'a> RemoteApplyCoordinator<'a> {
             let events = RedbMetaEngine::canonicalize_replay_batch_in_txn(txn, &batch.events)?;
             for event in events.iter() {
                 if let MetaEvent::RenameEntry {
-                    parent,
                     new_parent,
                     new_name,
                     entry,
@@ -3045,13 +3044,8 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 } = event
                     && entry.kind == FileType::Directory
                 {
-                    // A later same-parent rename changes the final name but
-                    // does not undo an earlier move in this page.
-                    let (destination, changed_parent) = directory_moves
-                        .entry(entry.ino)
-                        .or_insert_with(|| (Vec::new(), false));
-                    *destination = encode_dentry_key(*new_parent, new_name);
-                    *changed_parent |= parent != new_parent;
+                    // A peer's source can be stale even for a same-parent rename.
+                    directory_moves.insert(entry.ino, encode_dentry_key(*new_parent, new_name));
                 }
             }
             let rewritten = matches!(events, Cow::Owned(_)).then_some(&events[..]);
@@ -3243,7 +3237,12 @@ impl<'a> RemoteApplyCoordinator<'a> {
         }
         let mut final_overlay = Self::merge_overlay_conflicts(&overlay, &replay_protected_overlay);
         let pending_namespace = if applied_self_batch
-            || (!directory_moves.is_empty() && !overlay.dentry_keys.is_empty())
+            || (!directory_moves.is_empty()
+                && (!overlay.dentry_keys.is_empty()
+                    || self
+                        .published_prefixes
+                        .iter()
+                        .any(|(version, _)| *version > max_version)))
         {
             // Published prefixes whose PG version has not replayed yet are
             // still local-only state for the base view, so rebase them too.
@@ -3284,8 +3283,8 @@ impl<'a> RemoteApplyCoordinator<'a> {
             let mut hidden = Vec::new();
             for (key, entry) in &state.bindings {
                 if let Some(entry) = entry
-                    && let Some((destination, _)) = directory_moves.get(&entry.ino)
-                    && destination != key
+                    && let Some(destination) = directory_moves.get_mut(&entry.ino)
+                    && *destination != *key
                 {
                     let (parent, name) = decode_dentry_key(destination)?;
                     if RedbMetaEngine::lookup_merged_exact_in_write_txn(txn, parent, name)?.as_ref()
@@ -3293,6 +3292,8 @@ impl<'a> RemoteApplyCoordinator<'a> {
                     {
                         hidden.push(destination.clone());
                     }
+                    // Rebase restores this local name, so it also owns the parent.
+                    destination.clone_from(key);
                 }
             }
             for key in hidden {
@@ -3337,15 +3338,13 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 RedbMetaEngine::rebase_pending_local_namespace_in_txn(txn, pending_namespace)
             })?;
         }
-        for (ino, (destination, changed_parent)) in directory_moves {
+        for (ino, destination) in directory_moves {
             if let Some(execution) = execution {
                 execution.check()?;
             }
-            if changed_parent {
-                let (parent, name) = decode_dentry_key(&destination)?;
-                applied_any |=
-                    RedbMetaEngine::reconcile_directory_parent_in_txn(txn, ino, parent, name)?;
-            }
+            let (parent, name) = decode_dentry_key(&destination)?;
+            applied_any |=
+                RedbMetaEngine::reconcile_directory_parent_in_txn(txn, ino, parent, name)?;
         }
         for (key, before) in &self_bindings_before {
             if let Some(execution) = execution {
