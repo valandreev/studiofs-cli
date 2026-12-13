@@ -632,7 +632,9 @@ pub(in crate::scenario) fn prepare_hotspot_helper_exe(
         .and_then(|extension| extension.to_str())
         .unwrap_or("exe");
     let helper = helper_dir.join(format!("studiofs-e2e-hotspot-helper.{extension}"));
-    if !helper.exists() {
+    // A hard link gives the helper its own process name without rewriting the
+    // ~0.5 GB debug binary per scenario, which stalls slow disks for seconds.
+    if !helper.exists() && fs::hard_link(&source, &helper).is_err() {
         fs::copy(source, &helper)?;
     }
     Ok(helper)
