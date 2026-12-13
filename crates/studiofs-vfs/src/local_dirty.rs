@@ -8,7 +8,7 @@ const PENDING_SLICE_COMMIT_MAX_AGE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub(super) struct PendingPayload {
-    pub(super) data: BytesMut,
+    pub(super) data: Bytes,
     pub(super) dirty: bool,
     pub(super) reserved_object_id: Option<u64>,
     pub(super) persisted_len: Option<usize>,
@@ -17,7 +17,7 @@ pub(super) struct PendingPayload {
 impl PendingPayload {
     fn buffered(data: BytesMut, reserved_object_id: Option<u64>) -> Self {
         Self {
-            data,
+            data: data.freeze(),
             dirty: true,
             reserved_object_id,
             persisted_len: None,
@@ -26,7 +26,7 @@ impl PendingPayload {
 
     fn local_extent(object_id: u64, len: usize) -> Self {
         Self {
-            data: BytesMut::new(),
+            data: Bytes::new(),
             dirty: false,
             reserved_object_id: Some(object_id),
             persisted_len: Some(len),
@@ -62,7 +62,10 @@ impl PendingPayload {
     }
 
     fn recycle_buffer(self) -> Option<BytesMut> {
-        (self.memory_len() > 0).then_some(self.data)
+        if self.memory_len() == 0 {
+            return None;
+        }
+        self.data.try_into_mut().ok()
     }
 }
 
@@ -296,13 +299,22 @@ impl DirtyWriteData {
 pub(super) struct DirtyWriteSnapshot {
     pub(super) block_index: u32,
     pub(super) data: DirtyWriteData,
+    local_extent_id: Option<u64>,
 }
 
 impl DirtyWriteSnapshot {
+    fn matches_local_extent(&self, current: &PendingPayload) -> bool {
+        // A same-length replacement belongs to a later flush.
+        self.local_extent_id.is_some()
+            && self.local_extent_id == current.local_extent_id()
+            && current.persisted_len == Some(self.len())
+    }
+
     pub(super) fn from_mutable(block_index: u32, data: BytesMut) -> Self {
         Self {
             block_index,
             data: DirtyWriteData::Mutable(data),
+            local_extent_id: None,
         }
     }
 
@@ -310,6 +322,7 @@ impl DirtyWriteSnapshot {
         Self {
             block_index,
             data: DirtyWriteData::Shared(data),
+            local_extent_id: None,
         }
     }
 
@@ -1756,7 +1769,7 @@ impl<'a> LocalDirtyFlushSession<'a> {
             return Ok(());
         }
 
-        let blocks_to_buffer = self.vfs.snapshot_dirty_local_dirty_payloads(self.ino);
+        let blocks_to_buffer = self.vfs.snapshot_dirty_local_dirty_payloads(self.ino)?;
         let mut dirty_attr = {
             self.vfs
                 .state
@@ -3370,37 +3383,47 @@ impl StudioVfs {
         self.clear_pending_dirty_slices_for_block(ino, block_index);
     }
 
-    fn snapshot_dirty_local_dirty_payloads(&self, ino: Ino) -> Vec<DirtyWriteSnapshot> {
-        // Point-in-time view of dirty local-visible payload. Writers may race
-        // ahead after this snapshot; commit keeps newer bytes dirty so a later
-        // flush retries with the fresh view instead of dropping updates.
-        let pending = self.state.local_dirty.pending_payloads.lock();
-        let indexes = self.state.local_dirty.pending_payload_indexes.lock();
-        indexes
-            .get(&ino)
-            .into_iter()
-            .flat_map(|inode_indexes| inode_indexes.iter())
-            .filter_map(|block_index| {
-                let pending = pending.get(&(ino, *block_index))?;
-                if pending.is_local_extent() {
-                    let object_id = pending
-                        .local_extent_id()
-                        .expect("local extent pending payload must have an object id");
-                    let data = self
-                        .local_payload_backend
-                        .get(object_id)
-                        .expect("local payload missing for dirty local extent snapshot");
-                    Some(DirtyWriteSnapshot::from_shared(*block_index, data))
-                } else if pending.dirty {
-                    Some(DirtyWriteSnapshot::from_mutable(
-                        *block_index,
-                        self.clone_into_write_buffer(pending.data.as_ref()),
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect()
+    fn snapshot_dirty_local_dirty_payloads(&self, ino: Ino) -> VfsResult<Vec<DirtyWriteSnapshot>> {
+        // Bytes clones retain the captured allocation even if a writer replaces
+        // or truncates the pending block while a local extent read is stalled.
+        let captured = {
+            let pending = self.state.local_dirty.pending_payloads.lock();
+            let indexes = self.state.local_dirty.pending_payload_indexes.lock();
+            let Some(indexes) = indexes.get(&ino) else {
+                return Ok(Vec::new());
+            };
+            indexes
+                .iter()
+                .filter_map(|&block_index| {
+                    let payload = pending.get(&(ino, block_index))?;
+                    (payload.dirty || payload.is_local_extent())
+                        .then(|| (block_index, payload.clone()))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut blocks = Vec::with_capacity(captured.len());
+        for (block_index, payload) in captured {
+            let Some(object_id) = payload.local_extent_id() else {
+                blocks.push(DirtyWriteSnapshot::from_shared(block_index, payload.data));
+                continue;
+            };
+            let data = self
+                .local_payload_backend
+                .get(object_id)
+                .filter(|data| data.len() == payload.logical_len())
+                .ok_or_else(|| {
+                    VfsError::Io(std::io::Error::other(format!(
+                        "incomplete or missing dirty extent for inode {ino}, block {block_index}, object {object_id}"
+                    )))
+                })?;
+            blocks.push(DirtyWriteSnapshot {
+                block_index,
+                data: DirtyWriteData::Shared(data),
+                local_extent_id: Some(object_id),
+            });
+        }
+        Ok(blocks)
     }
 
     fn snapshot_dirty_local_dirty_chunk_slices(
@@ -3514,7 +3537,7 @@ impl StudioVfs {
                 if pending_payload.is_local_extent() {
                     continue;
                 }
-                let data = pending_payload.data.clone().freeze();
+                let data = pending_payload.data.clone();
                 buffered_block_data.insert(slice.block_index, data.clone());
                 (data, None)
             };
@@ -3635,7 +3658,7 @@ impl StudioVfs {
                 block_offset,
                 seq: 0,
                 object_id: None,
-                data: block.data.clone().freeze(),
+                data: block.data.clone(),
             });
         }
         drop(indexes);
