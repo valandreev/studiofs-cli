@@ -2805,40 +2805,45 @@ mod tests {
         assert_eq!(active_workers.load(Ordering::Relaxed), 0);
     }
 
-    #[test]
-    fn sfs1207_cancelled_ledger_leader_releases_followers_and_allows_restart() {
+    #[tokio::test(start_paused = true)]
+    async fn sfs1207_cancelled_ledger_leader_releases_followers_and_allows_restart() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-        let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "ledger-cancel");
-        rt.block_on(async {
-            let batcher = UploadLedgerBatcher::new();
-            let submit = || {
-                batcher.begin(
-                    vfs.meta.clone(),
-                    vec![UploadedFragmentLedgerEntry {
-                        volume_id: 7,
-                        object_id: 11,
-                        fragment_index: 0,
-                        object_key: "objects/11".to_owned(),
-                        expected_byte_length: 1,
-                        expected_sha256: [0; 32],
-                    }],
-                )
-            };
-            let mut leader = Box::pin(submit());
-            let mut follower = Box::pin(submit());
-            assert!(futures::poll!(&mut leader).is_pending());
-            assert!(futures::poll!(&mut follower).is_pending());
-            drop(leader);
-            let error = tokio::time::timeout(Duration::from_secs(2), follower)
-                .await
-                .expect("follower stranded")
-                .unwrap_err();
-            assert!(error.to_string().contains("batcher stopped"));
-            tokio::time::timeout(Duration::from_secs(2), submit())
-                .await
-                .expect("successor stranded")
-                .expect("restart ledger");
-        });
+        let engine = RedbMetaEngine::open(tmp.path().join("meta.redb")).expect("open ledger");
+        let meta = MetaExecutor::new(Arc::new(engine) as Arc<dyn VfsMeta>);
+        let batcher = UploadLedgerBatcher::new();
+        let submit = || {
+            batcher.begin(
+                meta.clone(),
+                vec![UploadedFragmentLedgerEntry {
+                    volume_id: 7,
+                    object_id: 11,
+                    fragment_index: 0,
+                    object_key: "objects/11".to_owned(),
+                    expected_byte_length: 1,
+                    expected_sha256: [0; 32],
+                }],
+            )
+        };
+        let mut leader = Box::pin(submit());
+        let mut followers = [Box::pin(submit()), Box::pin(submit())];
+        // Freeze the batch delay until both followers have queued.
+        assert!(futures::poll!(&mut leader).is_pending());
+        for follower in &mut followers {
+            assert!(futures::poll!(follower).is_pending());
+        }
+        drop(leader);
+        tokio::time::resume();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            futures::future::try_join_all(followers),
+        )
+        .await
+        .expect("followers stranded")
+        .expect("untaken requests must survive cancellation");
+        tokio::time::timeout(Duration::from_secs(2), submit())
+            .await
+            .expect("successor stranded")
+            .expect("restart ledger");
     }
 
     #[test]

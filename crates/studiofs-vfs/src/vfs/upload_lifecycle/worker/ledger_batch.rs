@@ -1,5 +1,6 @@
 //! Owned, bounded metadata batching around fragment uploads.
 use super::*;
+use studiofs_meta::snapshot_ports::UploadedFragmentLedger;
 
 // The ledger remains a pre/post-PUT fence, but concurrent object workers share
 // each PG transaction instead of paying one transaction per object.
@@ -32,54 +33,31 @@ fn take_upload_ledger_batch(inner: &mut UploadLedgerBatchInner) -> Vec<UploadLed
     inner.queue.drain(..take).collect()
 }
 
-// The leader mutex releases leadership on drop. Also close pending replies
-// before handing off so followers observe an interrupted batch.
-struct UploadLedgerDrainGuard<'a> {
-    queue: &'a UploadLedgerBatchQueue,
-    armed: bool,
-}
-
-impl Drop for UploadLedgerDrainGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.queue.inner.lock().queue.clear();
-        }
-    }
-}
-
-async fn drain_upload_ledger_batch_queue(
+// Cancellation drops only the senders taken here. Every queued submitter
+// also waits for the leader mutex and can take over when it is released.
+async fn drain_upload_ledger_batch_queue<M: UploadedFragmentLedger + ?Sized + 'static>(
     queue: &UploadLedgerBatchQueue,
-    meta: MetaExecutor<dyn VfsMeta>,
+    meta: MetaExecutor<M>,
     operation: UploadLedgerBatchOperation,
 ) {
-    let mut guard = UploadLedgerDrainGuard { queue, armed: true };
     tokio::time::sleep(UPLOAD_LEDGER_BATCH_DELAY).await;
-    let requests = {
-        let mut inner = queue.inner.lock();
-        let requests = take_upload_ledger_batch(&mut inner);
-        if requests.is_empty() {
-            guard.armed = false;
-            return;
-        }
-        requests
-    };
+    let requests = take_upload_ledger_batch(&mut queue.inner.lock());
+    if requests.is_empty() {
+        return;
+    }
     let entries = requests
         .iter()
         .flat_map(|request| request.entries.iter().cloned())
         .collect::<Vec<_>>();
-    let result = run_meta_maintenance(
-        meta.clone(),
-        move |engine: Arc<dyn VfsMeta>| match operation {
-            UploadLedgerBatchOperation::Begin => engine.begin_fragment_uploads(&entries),
-            UploadLedgerBatchOperation::Confirm => engine.confirm_fragment_uploads(&entries),
-        },
-    )
+    let result = run_meta_maintenance(meta, move |engine: Arc<M>| match operation {
+        UploadLedgerBatchOperation::Begin => engine.begin_fragment_uploads(&entries),
+        UploadLedgerBatchOperation::Confirm => engine.confirm_fragment_uploads(&entries),
+    })
     .await
     .map_err(Arc::new);
     for request in requests {
         let _ = request.result.send(result.clone());
     }
-    guard.armed = false;
 }
 
 #[derive(Clone)]
@@ -102,9 +80,9 @@ impl UploadLedgerBatcher {
         }
     }
 
-    async fn submit(
+    async fn submit<M: UploadedFragmentLedger + ?Sized + 'static>(
         queue: &Arc<UploadLedgerBatchQueue>,
-        meta: MetaExecutor<dyn VfsMeta>,
+        meta: MetaExecutor<M>,
         entries: Vec<UploadedFragmentLedgerEntry>,
         operation: UploadLedgerBatchOperation,
         operation_name: &'static str,
@@ -152,9 +130,9 @@ impl UploadLedgerBatcher {
         .await
     }
 
-    pub(super) async fn confirm(
+    pub(super) async fn confirm<M: UploadedFragmentLedger + ?Sized + 'static>(
         &self,
-        meta: MetaExecutor<dyn VfsMeta>,
+        meta: MetaExecutor<M>,
         entries: Vec<UploadedFragmentLedgerEntry>,
     ) -> VfsResult<()> {
         Self::submit(
@@ -178,6 +156,139 @@ fn clone_upload_ledger_error(error: &VfsError) -> VfsError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use studiofs_meta::MetaResult;
+    use studiofs_meta::snapshot_ports::{
+        UploadedFragmentReconciliationClaim, UploadedFragmentReconciliationOutcome,
+        UploadedObjectDeletionClaim, UploadedObjectDeletionOutcome,
+    };
+
+    struct BlockingLedger {
+        entered: tokio::sync::Notify,
+        release: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+        finished: tokio::sync::Notify,
+        batches: parking_lot::Mutex<Vec<Vec<u64>>>,
+    }
+
+    impl UploadedFragmentLedger for BlockingLedger {
+        fn confirm_fragment_uploads(
+            &self,
+            entries: &[UploadedFragmentLedgerEntry],
+        ) -> MetaResult<()> {
+            self.batches
+                .lock()
+                .push(entries.iter().map(|entry| entry.object_id).collect());
+            if entries[0].object_id == 11 {
+                self.entered.notify_one();
+                self.release
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release blocked confirmation");
+                self.finished.notify_one();
+            }
+            Ok(())
+        }
+
+        fn fragment_ledger_volume_id(&self) -> MetaResult<studiofs_meta::snapshot::VolumeId> {
+            Ok(7)
+        }
+
+        fn begin_fragment_upload(&self, _: &UploadedFragmentLedgerEntry) -> MetaResult<()> {
+            unreachable!()
+        }
+
+        fn confirm_fragment_uploaded(&self, _: &UploadedFragmentLedgerEntry) -> MetaResult<()> {
+            unreachable!()
+        }
+
+        fn claim_uploaded_fragment_reconciliation(
+            &self,
+            _: &str,
+        ) -> MetaResult<Vec<UploadedFragmentReconciliationClaim>> {
+            unreachable!()
+        }
+
+        fn finish_uploaded_fragment_reconciliation(
+            &self,
+            _: &str,
+            _: &UploadedFragmentReconciliationClaim,
+            _: UploadedFragmentReconciliationOutcome,
+        ) -> MetaResult<()> {
+            unreachable!()
+        }
+
+        fn claim_uploaded_object_deletion(
+            &self,
+            _: u64,
+            _: &str,
+        ) -> MetaResult<UploadedObjectDeletionClaim> {
+            unreachable!()
+        }
+
+        fn finish_uploaded_object_deletion(
+            &self,
+            _: u64,
+            _: &str,
+            _: i64,
+            _: UploadedObjectDeletionOutcome,
+        ) -> MetaResult<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_ledger_leader_only_interrupts_taken_confirmations() {
+        let (release, released) = std::sync::mpsc::channel();
+        let ledger = Arc::new(BlockingLedger {
+            entered: Default::default(),
+            release: parking_lot::Mutex::new(released),
+            finished: Default::default(),
+            batches: Default::default(),
+        });
+        let meta = MetaExecutor::new(ledger.clone());
+        let batcher = UploadLedgerBatcher::new();
+        let submit = |object_id| {
+            batcher.confirm(
+                meta.clone(),
+                vec![UploadedFragmentLedgerEntry {
+                    volume_id: 7,
+                    object_id,
+                    fragment_index: 0,
+                    object_key: format!("objects/{object_id}"),
+                    expected_byte_length: 1,
+                    expected_sha256: [0; 32],
+                }],
+            )
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut leader = Box::pin(submit(11));
+            let mut taken = Box::pin(submit(12));
+            assert!(futures::poll!(&mut leader).is_pending());
+            assert!(futures::poll!(&mut taken).is_pending());
+            tokio::time::resume();
+            tokio::select! {
+                () = ledger.entered.notified() => {}
+                result = &mut leader => panic!("leader completed before release: {result:?}"),
+            }
+            let mut queued = Box::pin(submit(13));
+            assert!(futures::poll!(&mut queued).is_pending());
+            drop(leader);
+            release.send(()).unwrap();
+            ledger.finished.notified().await;
+            let error = taken.await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("upload ledger confirm batcher stopped")
+            );
+            queued.await.expect("untaken confirmation must survive");
+            submit(14).await.expect("subsequent confirmation");
+            assert_eq!(*ledger.batches.lock(), [vec![11, 12], vec![13], vec![14]]);
+        })
+        .await
+        .expect("ledger handoff stalled");
+    }
+
     #[test]
     fn upload_ledger_batches_entries_from_multiple_objects() {
         let mut inner = UploadLedgerBatchInner::default();
