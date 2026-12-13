@@ -10,6 +10,8 @@ An administrator can revoke a user's metadata access. Every new shared mount mus
 - [x] 2026-12-13 16:55 UTC. Implement and test admission, denial classification and graceful shutdown.
 - [x] 2026-12-13 16:59 UTC. Update contracts and validate the affected packages.
 
+- [x] 2026-12-13. SFS-1221 review follow-up. Reproduced the Redis retry and both daemon record failures. Bounded the heartbeat to one fresh connection, preserved typed startup refusals and added regression tests.
+
 ## Surprises & Discoveries
 
 The native Windows ready callback used to precede registration of the shutdown sender. Registration now comes first. Redis snapshot ports retain an adapter but need their source engine held for the lifetime of the access checks. Pooled connections can outlive account changes. The shared engine has an existing 15-second session heartbeat.
@@ -18,9 +20,13 @@ The native Windows ready callback used to precede registration of the shutdown s
 
 2026-12-13. Use the volume UUID read for admission, and a fresh connection on the poll worker's heartbeat for account changes hidden by pooling. Preserve deferred replay and the offline engine API for administrative opens. Reuse native shutdown and local journal replay. No persistent data changes.
 
+2026-12-13. The worker now gives connection setup and the volume read one shared connect-timeout budget inside the existing cancellation scope. PostgreSQL uses the active pool's URL. Redis opens one unpooled connection using the existing TLS setup, bypassing retries and server admission for this read only. Cold admission and write policy remain unchanged. Only an explicit denial trips the mount latch.
+
+The daemon reports a typed startup refusal while the native bridge is still starting. After attachment any exit clears the record during cleanup. The native readiness callback determines the phase.
+
 ## Outcomes & Retrospective
 
-All 43 focused tests passed. A PostgreSQL wire error fixture and a Redis test server exercise denial handling. The runtime test reopens redb and checks the pending inode and journal counters after shutdown. Three crash scenarios now bring the controller back before remount while S3 remains down. No service configuration was available for live PostgreSQL or Valkey tests. Native attachment, revocation, subsequent payload publication and peer convergence still need live validation. Linux and macOS were inspected only.
+The original implementation passed 43 focused tests. A PostgreSQL wire error fixture and a Redis test server exercise denial handling. The runtime test reopens redb and checks the pending inode and journal counters after shutdown. Three crash scenarios now bring the controller back before remount while S3 remains down. No service configuration was available for live PostgreSQL or Valkey tests. Native attachment, revocation, subsequent payload publication and peer convergence still need live validation. Linux and macOS were inspected only.
 
 ## Context and Orientation
 
@@ -58,6 +64,17 @@ The initial checkout on `t3/mount-metadata-access-gate` was clean at `b1ec449d3`
 - `cargo fmt --check -p studiofs-meta -p studiofs-winfsp -p studiofs -p studiofs-e2e` — Passed.
 - `git diff --check` — Passed.
 
+### SFS-1221 review validation
+
+- `cargo test -p studiofs-meta --features redis --lib mount_access` — RED with 7 passing and 1 failing. The fake server counted four connections instead of two after admission and a dropped recheck. GREEN with 8 passing after the fix, covering both AUTH rejection and volume ACL rejection.
+- `cargo test -p studiofs --bin studiofs mount_access_daemon` — RED with 2 failures. The parent saw the generic failure and the post-attach PID file remained.
+- `cargo test -p studiofs --bin studiofs -- mount_access_daemon mount_record_state_maps failed_mount_record_is_retained prepared_mount_launch_failure_removes_foreground_record prepared_mount_launch_success_invokes_backend_and_removes_pid_file sfs1206_mount_record_publication wait_for_daemon_mount_record_rejects_failed_child_state` — 8 passed. The tests exercise an on-disk daemon record and an attached fake bridge returning an error. They do not start a native mount or a separate daemon process.
+- `cargo test -p studiofs-meta --features redis --lib -- mount_access prepare_for_close_cancels_poll_metadata_sync prepare_for_close_cancels_inflight_remote_step eviction_policy_change_revokes_read_write probe_facts_reports_a_refused_server_without_admitting_it` — 12 passed, including cancellation of in-flight poll work and the unchanged Redis server admission policy.
+- `cargo check -p studiofs-meta --no-default-features --features redis --tests` — passed.
+- `cargo check -p studiofs-meta -p studiofs --features studiofs-meta/redis` — passed.
+- `cargo clippy -p studiofs-meta -p studiofs --features studiofs-meta/redis --all-targets -- -D warnings` — passed.
+- `cargo fmt -p studiofs-meta -p studiofs`, `cargo fmt --check -p studiofs-meta -p studiofs` and `git diff --check` — passed.
+
 ### Files changed
 
 - `.agent/execplans/mount-metadata-access-gate.md`
@@ -73,16 +90,19 @@ The initial checkout on `t3/mount-metadata-access-gate` was clean at `b1ec449d3`
 - `crates/studiofs-meta/src/pg_engine/metadata_notify.rs`
 - `crates/studiofs-meta/src/pg_engine/runtime.rs`
 - `crates/studiofs-meta/src/pg_engine/shared_adapter.rs`
+- `crates/studiofs-meta/src/pg_engine/shared_backend.rs`
 - `crates/studiofs-meta/src/pg_engine/tests/lifecycle.rs`
 - `crates/studiofs-meta/src/pg_engine/tests/mod.rs`
 - `crates/studiofs-meta/src/pg_transport.rs`
 - `crates/studiofs-meta/src/redis_engine/binding.rs`
+- `crates/studiofs-meta/src/redis_engine/shared_adapter.rs`
 - `crates/studiofs-meta/src/redis_engine/transport.rs`
 - `crates/studiofs-meta/src/redis_transport/connect.rs`
 - `crates/studiofs-meta/src/redis_transport/mod.rs`
 - `crates/studiofs-meta/src/redis_transport/probe.rs`
 - `crates/studiofs-meta/src/shared_metadata/coordination/notifications.rs`
 - `crates/studiofs-meta/src/shared_metadata/error.rs`
+- `crates/studiofs-meta/src/shared_metadata/tests.rs`
 - `crates/studiofs-winfsp/src/lib.rs`
 - `crates/studiofs/src/cli/mount/backend.rs`
 - `crates/studiofs/src/cli/mount/mod.rs`
@@ -101,4 +121,4 @@ The initial checkout on `t3/mount-metadata-access-gate` was clean at `b1ec449d3`
 
 Use `SharedBackendHandle::fetch_remote_uuid`, the shared engine runtime, and the existing CLI bridge shutdown mechanisms. Keep denial callbacks free of engine references.
 
-Revision of 2026-12-13. Recorded the original admission and shutdown plan, then updated it with the bridge ordering, snapshot ownership, recovery scenario changes and final validation evidence.
+Revision of 2026-12-13. Recorded the original admission and shutdown plan, then updated it with the bridge ordering, snapshot ownership, recovery scenario changes and final validation evidence. Added the SFS-1221 review regressions, heartbeat budget and daemon record lifecycle after reproducing the reported failures.

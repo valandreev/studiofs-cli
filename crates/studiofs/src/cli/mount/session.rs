@@ -1656,10 +1656,16 @@ impl PreparedMount {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MountPhase {
+    Starting,
+    Attached,
+    Failed(Option<&'static str>),
+}
+
 /// Mutable lifecycle state shared by the monitor thread and the native attach callback.
 struct MountStatusMonitorState {
-    attached: bool,
-    failed: bool,
+    phase: MountPhase,
     last_published: Option<(utils::MountRecordStatus, Option<&'static str>)>,
 }
 
@@ -1694,8 +1700,7 @@ impl MountStatusMonitor {
             mount_point,
             instance_id,
             state: Mutex::new(MountStatusMonitorState {
-                attached: false,
-                failed: false,
+                phase: MountPhase::Starting,
                 // `write_pid_file` already persisted this state. Do not let
                 // the first monitor poll overwrite a newer diagnostics record.
                 last_published: Some((utils::MountRecordStatus::Starting, None)),
@@ -1705,12 +1710,12 @@ impl MountStatusMonitor {
     }
 
     fn mark_attached(shared: &Arc<MountStatusMonitorShared>) -> MountStatusPublishOutcome {
-        shared.state.lock().attached = true;
+        shared.state.lock().phase = MountPhase::Attached;
         Self::publish_state(shared)
     }
 
-    fn mark_failed(&self) {
-        self.shared.state.lock().failed = true;
+    fn mark_failed(&self, error: &anyhow::Error) {
+        self.shared.state.lock().phase = MountPhase::Failed(controller_failure_state(error));
         const RETRIES: usize = 3;
         for attempt in 0..RETRIES {
             match Self::publish_state(&self.shared) {
@@ -1748,11 +1753,11 @@ impl MountStatusMonitor {
 
     fn publish_state(shared: &Arc<MountStatusMonitorShared>) -> MountStatusPublishOutcome {
         let _publication_guard = shared.publication_lock.lock();
-        let (attached, failed, last_published) = {
+        let (phase, last_published) = {
             let state = shared.state.lock();
-            (state.attached, state.failed, state.last_published)
+            (state.phase, state.last_published)
         };
-        let next = mount_record_state(attached, failed, shared.vfs.sync_status());
+        let next = mount_record_state(phase, shared.vfs.sync_status());
         if last_published == Some(next) {
             return MountStatusPublishOutcome::Published;
         }
@@ -1764,11 +1769,8 @@ impl MountStatusMonitor {
             next.1,
         ) {
             Ok(()) => {
-                let (attached, failed) = {
-                    let state = shared.state.lock();
-                    (state.attached, state.failed)
-                };
-                let current = mount_record_state(attached, failed, shared.vfs.sync_status());
+                let phase = shared.state.lock().phase;
+                let current = mount_record_state(phase, shared.vfs.sync_status());
                 if current == next {
                     shared.state.lock().last_published = Some(next);
                 }
@@ -1869,19 +1871,13 @@ fn should_retain_failed_mount_record(
 }
 
 fn mount_record_state(
-    attached: bool,
-    failed: bool,
+    phase: MountPhase,
     sync_status: PgSyncStatus,
 ) -> (utils::MountRecordStatus, Option<&'static str>) {
-    if !attached {
-        return (
-            if failed {
-                utils::MountRecordStatus::Failed
-            } else {
-                utils::MountRecordStatus::Starting
-            },
-            None,
-        );
+    match phase {
+        MountPhase::Starting => return (utils::MountRecordStatus::Starting, None),
+        MountPhase::Failed(reason) => return (utils::MountRecordStatus::Failed, reason),
+        MountPhase::Attached => {}
     }
 
     let (status, lifecycle) = match sync_status.lifecycle {
@@ -1898,14 +1894,7 @@ fn mount_record_state(
         }
         PgSyncLifecycle::Fatal => (utils::MountRecordStatus::Failed, "fatal"),
     };
-    (
-        if failed {
-            utils::MountRecordStatus::Failed
-        } else {
-            status
-        },
-        Some(lifecycle),
-    )
+    (status, Some(lifecycle))
 }
 
 struct MountRuntimeGuard {
@@ -1931,12 +1920,20 @@ impl MountRuntimeGuard {
         #[cfg(target_os = "macos")]
         let _signal_guard = studiofs_macfuse::ProcessSignalGuard::install_for_cli()?;
         let mount_result = self.launch_mount();
-        let retain_failed_record = mount_result.is_err()
-            && self.mount_status_monitor.is_some()
-            && should_retain_failed_mount_record(
+        // The parent needs a refusal only during startup. Once the bridge has
+        // attached, even an error exit (including revocation) is an unmount.
+        let retain_failed_record = if let Err(error) = &mount_result
+            && let Some(monitor) = &self.mount_status_monitor
+            && matches!(monitor.shared.state.lock().phase, MountPhase::Starting)
+        {
+            monitor.mark_failed(error);
+            should_retain_failed_mount_record(
                 self.prepared.plan.command.detach,
                 std::env::var_os(daemon_mount_point_env_key()).is_some(),
-            );
+            )
+        } else {
+            false
+        };
         let cleanup_error = self.cleanup_with_record_removal(!retain_failed_record);
         let result = finish_mount_result(mount_result, cleanup_error);
         if result.is_ok() {
@@ -1948,16 +1945,8 @@ impl MountRuntimeGuard {
     fn launch_mount(&mut self) -> anyhow::Result<()> {
         self.prepared.write_pid_file()?;
         self.start_mount_status_monitor()?;
-        let result = (|| -> anyhow::Result<()> {
-            self.prepared.print_ready()?;
-            self.serve_foreground()
-        })();
-        if result.is_err()
-            && let Some(monitor) = self.mount_status_monitor.as_ref()
-        {
-            monitor.mark_failed();
-        }
-        result
+        self.prepared.print_ready()?;
+        self.serve_foreground()
     }
 
     fn start_mount_status_monitor(&mut self) -> anyhow::Result<()> {
@@ -4318,25 +4307,34 @@ mod tests {
             (MetaError::Timeout(String::new()), CONTROLLER_UNAVAILABLE),
         ] {
             let error = anyhow::Error::new(error).context("mount failed");
+            let fixture =
+                studiofs_vfs::contract_harness::ContractVfsFixture::new("daemon-refusal").unwrap();
+            let temp = studiofs_test_support::workspace_target_tempdir("test-");
+            let claim = startup_mount_point(&temp);
+            let point = claim.to_string();
+            let lock = utils::try_acquire_mount_lock(&point).unwrap().unwrap();
+            lock.persist_record_state(
+                &point,
+                "demo",
+                4242,
+                None,
+                utils::MountRecordStatus::Starting,
+                None,
+            )
+            .unwrap();
+            let monitor =
+                MountStatusMonitor::start(fixture.vfs(), point.clone(), lock.instance_id().into())
+                    .unwrap();
+            monitor.mark_failed(&error);
+            drop(monitor);
             let result = wait_for_daemon_mount_record_with(
-                "/tmp/demo",
+                &point,
                 4242,
                 test_record_wait(Duration::from_secs(1)),
-                |_| {
-                    Ok(utils::MountRecordInfo {
-                        record_version: 2,
-                        pid: 4242,
-                        mount_point: "/tmp/demo".to_owned(),
-                        volume: "demo".to_owned(),
-                        cache_path: None,
-                        instance_id: None,
-                        status: utils::MountRecordStatus::Failed,
-                        sync_lifecycle: controller_failure_state(&error).map(str::to_owned),
-                        diagnostics: None,
-                    })
-                },
+                utils::read_mount_record,
                 || Ok(false),
             );
+            utils::remove_pid_file(&point).unwrap();
             assert_eq!(result.unwrap_err().to_string(), expected);
         }
     }
@@ -4412,7 +4410,7 @@ mod tests {
         });
         read();
         let current = utils::read_mount_record(&point).unwrap();
-        let expected = mount_record_state(true, false, shared.vfs.sync_status());
+        let expected = mount_record_state(MountPhase::Attached, shared.vfs.sync_status());
         assert_eq!(current.status, expected.0);
         assert_eq!(current.sync_lifecycle.as_deref(), expected.1);
         assert_eq!(current.diagnostics.as_ref(), Some(&discovery));
@@ -4454,8 +4452,7 @@ mod tests {
     #[test]
     fn mount_record_state_maps_pg_catch_up_without_claiming_live() {
         let (status, lifecycle) = mount_record_state(
-            true,
-            false,
+            MountPhase::Attached,
             PgSyncStatus::new(
                 PgSyncLifecycle::CatchingUp,
                 studiofs_meta::engine::MetadataAuthorityStatus::read_only(),
@@ -4543,6 +4540,49 @@ mod tests {
             "foreground backend failure should remove the mount record"
         );
         assert!(!utils::mount_is_active(&actual_mount_path).expect("check mount lock"));
+    }
+
+    #[test]
+    fn mount_access_daemon_removes_record_after_attached_backend_exits_with_error() {
+        struct AttachedBackend;
+        impl MountBackend for AttachedBackend {
+            fn name(&self) -> &'static str {
+                "AttachedBackend"
+            }
+            fn serve(&self, launch: BackendLaunch) -> io::Result<()> {
+                (launch.mount_ready_callback)();
+                Err(io::Error::other("detached"))
+            }
+        }
+
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (meta_dir, engine, _) = seed_mount_meta_db(&temp, "demo");
+        drop(engine);
+        let mount_point = startup_mount_point(&temp);
+        let mut prepared = MountPlan::resolve(MountRequest {
+            command: mount_command(
+                "demo",
+                &meta_dir,
+                Some(mount_point.to_string()),
+                Some(temp.path().join("cache")),
+                Some("64GB"),
+            ),
+            settings_config: startup_settings_config(mount_point.to_string(), None, Some("64GB")),
+        })
+        .unwrap()
+        .prepare(|| Box::new(AttachedBackend))
+        .unwrap();
+        // Exercise the daemon child without spawning a process or changing its environment.
+        prepared.plan.command.detach = true;
+        let point = prepared.plan.actual_mount_path.clone();
+        let error = prepared.launch().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("AttachedBackend error: detached")
+        );
+        assert!(!utils::pid_file_path(&point).unwrap().exists());
+        assert!(!utils::mount_is_active(&point).unwrap());
     }
 
     #[test]
