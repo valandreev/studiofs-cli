@@ -854,16 +854,22 @@ impl<'a> RemoteApplyCoordinator<'a> {
     ) -> MetaResult<()> {
         candidates.extend(Self::overlay_conflicts_for_events(batch_events).dentry_keys);
         for event in batch_events {
-            let ino = match event {
-                MetaEvent::RenameEntry { entry, .. } => entry.ino,
-                MetaEvent::RemoveAttr { ino } => *ino,
+            let (ino, displaced) = match event {
+                MetaEvent::RenameEntry {
+                    entry,
+                    displaced_remove_attr_ino,
+                    ..
+                } => (entry.ino, *displaced_remove_attr_ino),
+                MetaEvent::RemoveAttr { ino } => (*ino, None),
                 _ => continue,
             };
             // Retaining an open inode or a cursor gap must not retain published
             // aliases; final reconciliation still protects pending local names.
-            candidates.extend(RedbMetaEngine::serving_dentry_keys_for_inode_in_txn(
-                txn, ino,
-            )?);
+            for candidate in std::iter::once(ino).chain(displaced) {
+                candidates.extend(RedbMetaEngine::serving_dentry_keys_for_inode_in_txn(
+                    txn, candidate,
+                )?);
+            }
         }
         Ok(())
     }
@@ -993,6 +999,10 @@ impl<'a> RemoteApplyCoordinator<'a> {
         }
     }
 
+    fn set_attr_conflicts_with_overlay(ino: Ino, overlay: &OverlayConflictSets) -> bool {
+        overlay.block_inodes.contains(&ino) || overlay.attr_inodes.contains(&ino)
+    }
+
     pub(crate) fn serving_event_conflicts_with_overlay(
         event: &MetaEvent,
         overlay: &OverlayConflictSets,
@@ -1001,9 +1011,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
     ) -> bool {
         match event {
             MetaEvent::SetVolumeSettings { .. } => false,
-            MetaEvent::SetAttr { attr } => {
-                overlay.block_inodes.contains(&attr.ino) || overlay.attr_inodes.contains(&attr.ino)
-            }
+            MetaEvent::SetAttr { attr } => Self::set_attr_conflicts_with_overlay(attr.ino, overlay),
             MetaEvent::RemoveAttr { ino } => {
                 if overlay.remove_attr_inodes.contains(ino) {
                     return true;
@@ -1023,6 +1031,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             | MetaEvent::RemoveLocalEntry { parent, name } => overlay
                 .dentry_keys
                 .contains(&encode_dentry_key(*parent, name)),
+            // Namespace reconciliation still runs when individual rename attrs are protected.
             MetaEvent::RenameEntry { .. } => false,
             MetaEvent::SetSymlinkTarget { ino, .. } => {
                 overlay.block_inodes.contains(ino)
@@ -1065,6 +1074,24 @@ impl<'a> RemoteApplyCoordinator<'a> {
                     }
                     MetaEvent::RemoveAttr { ino } | MetaEvent::RemoveRegularFileGraph { ino } => {
                         Some(*ino)
+                    }
+                    MetaEvent::RenameEntry {
+                        entry,
+                        displaced_set_attr,
+                        displaced_remove_attr_ino,
+                        ..
+                    } => {
+                        // Directory replacement cannot displace a regular file. A missing
+                        // base row alone must not trigger file cleanup for a directory.
+                        displaced_set_attr
+                            .as_ref()
+                            .as_ref()
+                            .filter(|attr| attr.kind == FileType::RegularFile)
+                            .map(|attr| attr.ino)
+                            .or_else(|| {
+                                displaced_remove_attr_ino
+                                    .filter(|_| entry.kind != FileType::Directory)
+                            })
                     }
                     _ => None,
                 }
@@ -1135,7 +1162,11 @@ impl<'a> RemoteApplyCoordinator<'a> {
                         removed.insert(entry.ino);
                     }
                 }
-                MetaEvent::RemoveAttr { ino } => {
+                MetaEvent::RemoveAttr { ino }
+                | MetaEvent::RenameEntry {
+                    displaced_remove_attr_ino: Some(ino),
+                    ..
+                } => {
                     removed.insert(*ino);
                 }
                 _ => {}
@@ -1227,6 +1258,17 @@ impl<'a> RemoteApplyCoordinator<'a> {
         for event in batch_events {
             let ino = match event {
                 MetaEvent::SetAttr { attr } if attr.kind == FileType::RegularFile => attr.ino,
+                MetaEvent::RenameEntry {
+                    displaced_set_attr, ..
+                } => {
+                    let Some(attr) = displaced_set_attr.as_ref() else {
+                        continue;
+                    };
+                    if attr.kind != FileType::RegularFile {
+                        continue;
+                    }
+                    attr.ino
+                }
                 MetaEvent::AddEntry {
                     parent,
                     name,
@@ -1942,6 +1984,36 @@ impl<'a> RemoteApplyCoordinator<'a> {
             &base_range_preserve_inodes,
             &partial_publish_indices,
         )?;
+        // Base must see the complete rename. Only prune the embedded serving writes,
+        // leaving both names and the parent timestamp/link reconciliation intact.
+        for event in &mut batch_events {
+            if let MetaEvent::RenameEntry {
+                displaced_set_attr,
+                displaced_remove_attr_ino,
+                moved_dir_attr,
+                ..
+            } = event
+            {
+                // An open handle pins the inode, but does not own clean attributes.
+                for attr in [displaced_set_attr.as_mut(), moved_dir_attr.as_mut()] {
+                    if attr.as_ref().is_some_and(|attr| {
+                        Self::set_attr_conflicts_with_overlay(attr.ino, &overlay)
+                    }) {
+                        *attr = None;
+                    }
+                }
+                if displaced_remove_attr_ino.is_some_and(|ino| {
+                    Self::serving_event_conflicts_with_overlay(
+                        &MetaEvent::RemoveAttr { ino },
+                        &overlay,
+                        &removed_inodes,
+                        &removed_inodes_with_local_regular_file_state,
+                    )
+                }) {
+                    *displaced_remove_attr_ino = None;
+                }
+            }
+        }
         let serving_events = batch_events
             .iter()
             .filter(|event| {
@@ -2735,9 +2807,13 @@ impl<'a> RemoteApplyCoordinator<'a> {
         RedbMetaEngine::record_regular_file_serving_reconcile_call_for_test();
         let mut ready_inodes = HashSet::new();
         for ino in inodes {
-            if overlay.attr_inodes.contains(ino)
-                || overlay.block_inodes.contains(ino)
-                || overlay.remove_attr_inodes.contains(ino)
+            if Self::set_attr_conflicts_with_overlay(*ino, overlay) {
+                continue;
+            }
+            // A missing base row would remove the serving mirror. An open handle
+            // pins that mirror, but must still see acknowledged link-count updates.
+            if overlay.remove_attr_inodes.contains(ino)
+                && RedbMetaEngine::get_base_attr_in_write_txn(txn, *ino)?.is_none()
             {
                 continue;
             }
@@ -2925,6 +3001,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         let mut replay_protected_overlay = OverlayConflictSets::default();
         let mut acknowledged_flushed_event_seq = None;
         let mut applied_self_batch = false;
+        let mut directory_moves = HashMap::new();
         let mut overlay_is_dirty = false;
         let empty_protected_base_inodes = HashSet::new();
         // Inodes this client's own batches removed. Serving cleanup of their
@@ -2958,6 +3035,19 @@ impl<'a> RemoteApplyCoordinator<'a> {
             }
             // Raw events still match the local journal; appliers see the merged namespace.
             let events = RedbMetaEngine::canonicalize_replay_batch_in_txn(txn, &batch.events)?;
+            for event in events.iter() {
+                if let MetaEvent::RenameEntry {
+                    new_parent,
+                    new_name,
+                    entry,
+                    ..
+                } = event
+                    && entry.kind == FileType::Directory
+                {
+                    // A peer's source can be stale even for a same-parent rename.
+                    directory_moves.insert(entry.ino, encode_dentry_key(*new_parent, new_name));
+                }
+            }
             let rewritten = matches!(events, Cow::Owned(_)).then_some(&events[..]);
             let mut touched_keys = HashSet::new();
             for events in std::iter::once(&batch.events[..]).chain(rewritten) {
@@ -2986,6 +3076,22 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 }
             }
             reconcile_dentry_keys.extend(touched_keys);
+            // The journal cannot reconstruct open handles or local-only bindings.
+            let refresh_overlay = |overlay: &mut OverlayConflictSets, start| -> MetaResult<()> {
+                let mut refreshed = Self::overlay_conflicts_for_local_range_in_txn(
+                    txn,
+                    start,
+                    replay_next_event_seq,
+                    &self.local_event_overlay_exclusions,
+                    execution,
+                )?;
+                refreshed.remove_attr_inodes = std::mem::take(&mut overlay.remove_attr_inodes);
+                refreshed
+                    .dentry_keys
+                    .extend(protected_local_bindings.keys().cloned());
+                *overlay = refreshed;
+                Ok(())
+            };
             // Own events from before a redb repair replay onto serving and base rebuilt from
             // an older checkpoint, so they are ordered like any other client's history.
             let replay_as_self = batch.is_self_batch
@@ -3048,16 +3154,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                             }
                         }
                         if reconciled_child_purge {
-                            overlay = Self::overlay_conflicts_for_local_range_in_txn(
-                                txn,
-                                context.flushed_event_seq,
-                                replay_next_event_seq,
-                                &self.local_event_overlay_exclusions,
-                                execution,
-                            )?;
-                            overlay
-                                .dentry_keys
-                                .extend(protected_local_bindings.keys().cloned());
+                            refresh_overlay(&mut overlay, context.flushed_event_seq)?;
                         }
                     }
                     let effective_overlay =
@@ -3107,16 +3204,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             }
             max_version = batch.batch_version;
             if overlay_is_dirty {
-                overlay = Self::overlay_conflicts_for_local_range_in_txn(
-                    txn,
-                    context.flushed_event_seq,
-                    replay_next_event_seq,
-                    &self.local_event_overlay_exclusions,
-                    execution,
-                )?;
-                overlay
-                    .dentry_keys
-                    .extend(protected_local_bindings.keys().cloned());
+                refresh_overlay(&mut overlay, context.flushed_event_seq)?;
                 if batch.is_self_batch {
                     Self::clear_resolved_self_regular_file_protection(
                         &mut replay_protected_overlay,
@@ -3148,7 +3236,14 @@ impl<'a> RemoteApplyCoordinator<'a> {
             execution.check()?;
         }
         let mut final_overlay = Self::merge_overlay_conflicts(&overlay, &replay_protected_overlay);
-        let pending_namespace = if applied_self_batch {
+        let pending_namespace = if applied_self_batch
+            || (!directory_moves.is_empty()
+                && (!overlay.dentry_keys.is_empty()
+                    || self
+                        .published_prefixes
+                        .iter()
+                        .any(|(version, _)| *version > max_version)))
+        {
             // Published prefixes whose PG version has not replayed yet are
             // still local-only state for the base view, so rebase them too.
             let mut unreplayed = self
@@ -3175,6 +3270,56 @@ impl<'a> RemoteApplyCoordinator<'a> {
             // Captured local-only bindings outrank older included events such as
             // an unreplayed rename source, even after their journal events are acked.
             state.bindings.extend(protected_local_bindings);
+            // A rejected restore is not a pending move. Rebasing its destination
+            // would hide the immutable winner even after the loser is retired.
+            if !directory_moves.is_empty() {
+                for index in super::batching::lost_terminal_records_in_txn(txn, &events)? {
+                    if let MetaEvent::SetXattr {
+                        ino, name, value, ..
+                    } = &events[index]
+                        && name == crate::trash::RETAINED_RECEIPT_XATTR
+                        && let Ok(record) = decode_retained_entry(*ino, value)
+                        && directory_moves.contains_key(&record.inode)
+                        && let crate::trash::RetainedEntryState::Restored { parent, name } =
+                            record.state
+                    {
+                        let key = encode_dentry_key(parent, &name);
+                        if matches!(state.bindings.get(&key), Some(Some(entry)) if entry.ino == record.inode)
+                        {
+                            state.bindings.remove(&key);
+                        }
+                    }
+                }
+            }
+            // A directory has one binding. A pending local rename owns that name
+            // until its self batch is acknowledged, even on a foreign-only page.
+            if !applied_self_batch {
+                state.bindings.retain(|_, entry| {
+                    entry
+                        .as_ref()
+                        .is_some_and(|entry| directory_moves.contains_key(&entry.ino))
+                });
+                state.removed_inodes.clear();
+            }
+            let mut hidden = Vec::new();
+            for (key, entry) in &state.bindings {
+                if let Some(entry) = entry
+                    && let Some(destination) = directory_moves.get_mut(&entry.ino)
+                    && *destination != *key
+                {
+                    let (parent, name) = decode_dentry_key(destination)?;
+                    if RedbMetaEngine::lookup_merged_exact_in_write_txn(txn, parent, name)?.as_ref()
+                        == Some(entry)
+                    {
+                        hidden.push(destination.clone());
+                    }
+                    // Rebase restores this local name, so it also owns the parent.
+                    destination.clone_from(key);
+                }
+            }
+            for key in hidden {
+                state.bindings.entry(key).or_insert(None);
+            }
             for key in state.bindings.keys() {
                 if let Some(execution) = execution {
                     execution.check()?;
@@ -3213,6 +3358,14 @@ impl<'a> RemoteApplyCoordinator<'a> {
             applied_any |= txn.without_invalidations(|| {
                 RedbMetaEngine::rebase_pending_local_namespace_in_txn(txn, pending_namespace)
             })?;
+        }
+        for (ino, destination) in directory_moves {
+            if let Some(execution) = execution {
+                execution.check()?;
+            }
+            let (parent, name) = decode_dentry_key(&destination)?;
+            applied_any |=
+                RedbMetaEngine::reconcile_directory_parent_in_txn(txn, ino, parent, name)?;
         }
         for (key, before) in &self_bindings_before {
             if let Some(execution) = execution {
