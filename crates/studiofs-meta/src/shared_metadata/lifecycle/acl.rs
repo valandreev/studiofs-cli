@@ -14,6 +14,11 @@ use crate::types::Ino;
 /// One mirrored ACL projection mutation derived from a committed event batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AclProjectionOp<'a> {
+    /// Remove all rules when the inode itself disappears.
+    Clear {
+        /// Removed inode.
+        ino: Ino,
+    },
     /// Upsert an ACL rule for `(ino, principal)` with `access_level`.
     Upsert {
         /// Target inode.
@@ -40,6 +45,11 @@ pub fn collect_acl_projection_ops<'a>(
     events: impl IntoIterator<Item = &'a MetaEvent>,
 ) -> impl Iterator<Item = AclProjectionOp<'a>> {
     events.into_iter().filter_map(|event| match event {
+        MetaEvent::RemoveAttr { ino }
+        | MetaEvent::RenameEntry {
+            displaced_remove_attr_ino: Some(ino),
+            ..
+        } => Some(AclProjectionOp::Clear { ino: *ino }),
         MetaEvent::SetAclRule {
             ino,
             principal,
@@ -84,6 +94,7 @@ mod tests {
         assert_eq!(
             ops,
             vec![
+                AclProjectionOp::Clear { ino: 10 },
                 AclProjectionOp::Upsert {
                     ino: 42,
                     principal: "alice",

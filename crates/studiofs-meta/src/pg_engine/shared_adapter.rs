@@ -14,7 +14,6 @@ use crate::allocator_state::MAX_NAMESPACE;
 use crate::client_sessions::ClientSession;
 use crate::compat::ClientCapabilities;
 use crate::engine::{MetaError, MetaResult, UpgradeRequiredReason};
-use crate::events::MetaEvent;
 use crate::schema::FormatInfo;
 use crate::shared_metadata::SharedBackendProfile;
 use crate::shared_metadata::error::{
@@ -822,12 +821,11 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                                     checkpoint_freshness_observation_from_row(&batch_version_row)?;
                                 last_observation = Some(batch_observation);
 
-                                let batch_domain_events: Vec<MetaEvent> =
-                                    batch.events.iter().map(|ev| ev.event.clone()).collect();
+                                let batch_domain_events = || batch.events.iter().map(|ev| &ev.event);
                                 super::retained::apply_retained_authority(
                                     &tx,
                                     volume_id,
-                                    &batch_domain_events,
+                                    batch_domain_events(),
                                     true,
                                     &mut retained_locked,
                                 )
@@ -860,7 +858,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
 
                                 let acl_ops =
                                     crate::shared_metadata::lifecycle::acl::collect_acl_projection_ops(
-                                        &batch_domain_events,
+                                        batch_domain_events(),
                                     );
                                 super::acl_projection::apply_pg_acl_projection(
                                     &tx, volume_id, acl_ops,
@@ -871,7 +869,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                                     &tx,
                                     volume_id,
                                     batch_version,
-                                    &batch_domain_events,
+                                    batch_domain_events(),
                                 )
                                 .await?;
                                 last_batch_version = Some(batch_version);

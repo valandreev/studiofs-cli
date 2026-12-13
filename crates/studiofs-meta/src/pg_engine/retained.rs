@@ -16,14 +16,14 @@ pub(super) use crate::shared_metadata::replication::batching::lost_terminal_reco
 /// comparisons and their namespace events commit in the same PG transaction.
 /// `validate_expiry` gates a fresh expiry against the current shared settings revision;
 /// historical seeding passes false because its policy is not yet restored.
-pub(super) async fn apply_retained_authority(
+pub(super) async fn apply_retained_authority<'a>(
     tx: &tokio_postgres::Transaction<'_>,
     volume: i64,
-    events: &[MetaEvent],
+    events: impl IntoIterator<Item = &'a MetaEvent> + Clone,
     validate_expiry: bool,
     locked: &mut HashMap<i64, crate::trash::RetainedEntry>,
 ) -> MetaResult<()> {
-    for event in events {
+    for event in events.clone() {
         let MetaEvent::SetXattr {
             ino, name, value, ..
         } = event
@@ -199,10 +199,10 @@ pub async fn seed_retained_authority<'a>(
 
 /// A published receipt keeps its inode and record in base: a delayed client
 /// proves its terminal record lost only from that replayed winner.
-async fn reject_receipt_removal(
+async fn reject_receipt_removal<'a>(
     tx: &tokio_postgres::Transaction<'_>,
     volume: i64,
-    events: &[MetaEvent],
+    events: impl IntoIterator<Item = &'a MetaEvent> + Clone,
 ) -> MetaResult<()> {
     let removed = collect_removed_receipt_candidates(events, |ino| {
         i64::try_from(ino)

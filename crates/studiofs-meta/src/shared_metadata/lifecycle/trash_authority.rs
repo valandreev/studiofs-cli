@@ -116,8 +116,8 @@ pub fn retained_receipt_removal_error(ino: impl std::fmt::Display) -> MetaError 
 /// Validates candidate inodes as they are encountered, preserving event order
 /// when both candidate validation and receipt xattr removal would fail.
 /// The backend must verify the returned inodes have no authority row.
-pub fn collect_removed_receipt_candidates<T>(
-    events: &[MetaEvent],
+pub fn collect_removed_receipt_candidates<'a, T>(
+    events: impl IntoIterator<Item = &'a MetaEvent>,
     mut validate_inode: impl FnMut(Ino) -> MetaResult<T>,
 ) -> MetaResult<Vec<T>> {
     let mut removed = Vec::new();
