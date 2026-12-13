@@ -747,6 +747,9 @@ impl StudioVfs {
                     && self.state.writer_stack.dirty_bytes_for_inode(ino) > 0
             });
         let Some((next_entry, next_guard)) = next_task else {
+            // A refresh triggered by close or flush can skip the rule file
+            // while this entry is in flight. A clean release won't signal again.
+            self.ignore_rules.note_local_barrier(ino);
             return;
         };
         let runtime = tokio::runtime::Handle::current();
