@@ -2624,6 +2624,32 @@ impl RedbMetaEngine {
         Self::dentry_keys_for_inode_in_write_index(txn, DENTRIES_BY_INODE_TABLE, ino)
     }
 
+    /// Merge only the parent of a confirmed move into locally edited attributes.
+    pub(crate) fn reconcile_directory_parent_in_txn(
+        txn: &RedbWriteTransaction<'_>,
+        ino: Ino,
+        parent: Ino,
+        name: &[u8],
+    ) -> MetaResult<bool> {
+        if !Self::lookup_merged_exact_in_write_txn(txn, parent, name)?
+            .is_some_and(|entry| entry.ino == ino && entry.kind == FileType::Directory)
+        {
+            return Ok(false);
+        }
+        let mut attr = match Self::get_attr_merged_in_write_txn(txn, ino) {
+            Ok(attr) => attr,
+            Err(MetaError::InodeNotFound(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if attr.parent == parent {
+            return Ok(false);
+        }
+        attr.parent = parent;
+        Self::set_inode_in_txn(txn, &attr)?;
+        txn.invalidate(InvalidationIntent::Attributes { ino });
+        Ok(true)
+    }
+
     pub(crate) fn reconcile_serving_dentries_from_base_in_txn(
         txn: &RedbWriteTransaction<'_>,
         dentry_keys: &HashSet<Vec<u8>>,
