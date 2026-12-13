@@ -929,10 +929,10 @@ fn copy_for_unbuffered_test<'a>(scratch: &'a mut UnbufferedWriteBuffer, buf: &[u
 
 #[cfg(unix)]
 fn is_unbuffered_io_unsupported_error_impl(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS)
-    )
+    // Darwin distinguishes ENOTSUP from EOPNOTSUPP. Linux aliases them.
+    error.raw_os_error().is_some_and(|errno| {
+        [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL, libc::ENOSYS].contains(&errno)
+    })
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1096,7 +1096,7 @@ mod tests {
         let unsupported = |errno| {
             super::is_unbuffered_io_unsupported_error(&std::io::Error::from_raw_os_error(errno))
         };
-        for errno in [libc::EOPNOTSUPP, libc::EINVAL, libc::ENOSYS] {
+        for errno in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL, libc::ENOSYS] {
             assert!(unsupported(errno));
         }
         for errno in [libc::ENOENT, libc::EMFILE, libc::EIO, libc::EACCES] {

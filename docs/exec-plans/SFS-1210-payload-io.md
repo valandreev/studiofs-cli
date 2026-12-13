@@ -44,3 +44,5 @@ Repeat focused tests against disposable fixtures. No service or persisted format
 In WSL use the absolute target/sfs1210-linux directory and select unbuffered_fallback_only_for_unsupported_operations, future_cancellation, unbuffered_get, cancellation_index and due_claim_preserves in studiofs-cache. The five tests and all-targets cache Clippy passed. The macOS primary-handle assertion requires macOS. These checks use memory-backed storage, with no live S3 or mounted validation.
 
 Revised 2026-12-13 after regression runs to record the observed failures and the reason for accounting at queue transitions and completed reads.
+
+Review follow-up on 2026-12-13 added both Darwin unsupported-operation codes to the fallback test and scheduled that test and handle reuse in the macOS payload read job. The range scheduler test now resumes real time before the header reservation completes and asserts zero retries and zero S3 errors.
