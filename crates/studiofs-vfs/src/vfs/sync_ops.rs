@@ -784,11 +784,11 @@ impl StudioVfs {
         &self,
         fh: u64,
         before_handle_close: F,
-    ) -> Option<HandleReleaseContext>
+    ) -> Option<(HandleReleaseContext, super::handle_table::LastRelease)>
     where
         F: FnOnce(&OpenFile, u32),
     {
-        let Some((open_file, remaining, remaining_write)) =
+        let Some((open_file, remaining, remaining_write, release)) =
             self.handle_table.close_with(fh, |open_file, remaining| {
                 self.state.writer_stack.mark_closed(open_file.fh);
                 before_handle_close(open_file, remaining);
@@ -825,20 +825,23 @@ impl StudioVfs {
         self.sync_meta().note_open_handle(ino, false);
         self.clear_access_tracking_for_stream(ino, stream_id);
         self.debug_pending_inode_state(ino, "release_handle_closed");
-        if remaining > 0 {
+        let Some(release) = release else {
             drop(os_cache_writer_lease);
             drop(os_cache_foreground_read_lease);
             return None;
-        }
+        };
         let invalidate_kernel_attrs = self.inode_has_pending_local_state(ino);
         self.debug_pending_inode_state(ino, "release_last_handle");
-        Some(HandleReleaseContext {
-            open_file,
-            ino,
-            invalidate_kernel_attrs,
-            os_cache_writer_lease,
-            os_cache_foreground_read_lease,
-        })
+        Some((
+            HandleReleaseContext {
+                open_file,
+                ino,
+                invalidate_kernel_attrs,
+                os_cache_writer_lease,
+                os_cache_foreground_read_lease,
+            },
+            release,
+        ))
     }
 
     pub(super) async fn cleanup_orphan_on_last_handle_close(
@@ -1083,7 +1086,7 @@ impl StudioVfs {
     /// Release a handle and report whether this close owned the actual
     /// last-handle path, plus whether it had to drain local dirty state there.
     pub async fn release_fh_with_outcome(&self, fh: u64) -> VfsResult<ReleaseFhOutcome> {
-        let Some(context) = self.close_handle_for_release(fh, |_, _| {}) else {
+        let Some((context, _release)) = self.close_handle_for_release(fh, |_, _| {}) else {
             // Non-final handle closes stop here and never enter the
             // last-handle drain path, so any error returned by this method
             // necessarily comes from the final release flow below.
@@ -1126,7 +1129,7 @@ impl StudioVfs {
     ) -> ReleaseFhOutcome {
         let mut deferred_release_barrier = None;
         let mut deferred_release_ino = None;
-        let Some(context) = self.close_handle_for_release(fh, |open_file, remaining| {
+        let Some((context, release)) = self.close_handle_for_release(fh, |open_file, remaining| {
             let local_state_pending = self.inode_has_pending_local_state(open_file.ino);
             let write_capable = open_file.flags.allows_write();
             if remaining == 0 || (write_capable && local_state_pending) {
@@ -1209,6 +1212,7 @@ impl StudioVfs {
         let (barrier, guard) = deferred_release_barrier
             .expect("last-handle deferred release must register its barrier before close");
         self.track_background_task(runtime.spawn(async move {
+            let _release = release;
             let _os_cache_writer_lease = os_cache_writer_lease;
             let _os_cache_foreground_read_lease = os_cache_foreground_read_lease;
             tokio::task::yield_now().await;

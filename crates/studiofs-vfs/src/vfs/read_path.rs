@@ -1773,6 +1773,15 @@ impl<'a> ReadMetadataResolver<'a> {
     }
 
     fn clear_stale_state(&self) {
+        self.vfs
+            .state
+            .namespace
+            .attr_read_cache
+            .lock()
+            .remove(self.ino);
+        if !self.vfs.handle_table.begin_stale_cleanup(self.ino) {
+            return;
+        }
         self.vfs.clear_pending_payloads_for_inode(self.ino);
         self.vfs.clear_inode_incarnation(self.ino);
         self.vfs
@@ -1781,13 +1790,6 @@ impl<'a> ReadMetadataResolver<'a> {
             .dirty_attrs
             .lock()
             .remove(&self.ino);
-        self.vfs
-            .state
-            .namespace
-            .attr_read_cache
-            .lock()
-            .remove(self.ino);
-        let _ = self.vfs.handle_table.take_orphan(self.ino);
     }
 
     fn stale_inode_not_found(&self) -> VfsError {
@@ -5104,6 +5106,142 @@ pub(super) mod tests {
         assert!(!vfs.state.namespace.attr_read_cache.lock().contains(ino));
     }
 
+    fn seed_pending_read_state(vfs: &StudioVfs, ino: Ino) -> InodeAttr {
+        let mut cached_attr = InodeAttr::new_file(ino, ROOT_INO, 1000, 1000, 0o644);
+        cached_attr.size = 5;
+        vfs.state.local_dirty.pending_payloads.lock().insert(
+            (ino, 0),
+            PendingPayload {
+                data: BytesMut::from(&b"stale"[..]),
+                dirty: true,
+                reserved_object_id: None,
+                persisted_len: None,
+            },
+        );
+        vfs.state
+            .local_dirty
+            .pending_payload_indexes
+            .lock()
+            .entry(ino)
+            .or_default()
+            .insert(0);
+        vfs.state
+            .local_dirty
+            .pending_bytes
+            .fetch_add(5, AtomicOrdering::Relaxed);
+        vfs.refresh_inode_incarnation_state_from_attr(ino, &cached_attr);
+        cached_attr
+    }
+
+    #[test]
+    fn stale_metadata_preserves_open_orphan_until_last_release() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "stale-open-orphan");
+        let _guard = rt.enter();
+        rt.block_on(async {
+            let name = b"open-orphan";
+            let ino = vfs.create(ROOT_INO, name, 0, 0, 0o644).unwrap().ino;
+            let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+            vfs.write(ino, 0, b"payload").await.unwrap();
+            vfs.flush(ino).await.unwrap();
+            vfs.unlink(ROOT_INO, name).unwrap();
+            let mut data = [0; 7];
+            assert_eq!(vfs.read_into_fh(fh, ino, 0, &mut data).await.unwrap(), 7);
+            assert_eq!(&data, b"payload");
+
+            // Model metadata disappearing before the open handle is released.
+            meta.remove_attr(ino).unwrap();
+            vfs.invalidate_attr_read_cache([ino]);
+            assert!(matches!(
+                vfs.getattr(ino),
+                Err(VfsError::Meta(MetaError::InodeNotFound(found))) if found == ino
+            ));
+            assert!(matches!(
+                vfs.resolve_read_metadata_async(ino, 0, 7).await,
+                Err(VfsError::Meta(MetaError::InodeNotFound(found))) if found == ino
+            ));
+
+            // A lookup already past the cache probes can miss after a writer
+            // has installed newer local state. Only its cached attr is stale.
+            let resolver = ReadMetadataResolver::new(&vfs, ino);
+            let attr = seed_pending_read_state(&vfs, ino);
+            vfs.state
+                .namespace
+                .dirty_attrs
+                .lock()
+                .insert(ino, attr.clone());
+            vfs.state.namespace.attr_read_cache.lock().put(
+                ino,
+                attr,
+                ATTR_CACHE_TTL,
+                Instant::now(),
+            );
+            assert!(matches!(
+                resolver.load_attr_from_meta().await,
+                Err(VfsError::Meta(MetaError::InodeNotFound(found))) if found == ino
+            ));
+            assert!(!vfs.state.namespace.attr_read_cache.lock().contains(ino));
+            assert_eq!(vfs.getattr(ino).unwrap().size, 5);
+            assert!(vfs.has_pending_local_dirty_payloads_for_inode(ino));
+            assert!(
+                vfs.state
+                    .incarnation
+                    .inode_incarnations
+                    .lock()
+                    .contains_key(&ino)
+            );
+            assert!(!vfs.live_extent_records_for_inode(ino).is_empty());
+            vfs.release_fh(fh).await.unwrap();
+            assert!(vfs.live_extent_records_for_inode(ino).is_empty());
+            assert!(!vfs.has_pending_local_dirty_payloads_for_inode(ino));
+            assert!(vfs.peek_dirty_attr(ino).is_none());
+            assert!(
+                !vfs.state
+                    .incarnation
+                    .inode_incarnations
+                    .lock()
+                    .contains_key(&ino)
+            );
+        });
+    }
+
+    #[test]
+    fn stale_metadata_preserves_orphan_while_last_release_waits_for_read() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "stale-closing-orphan");
+        let _guard = rt.enter();
+        rt.block_on(async {
+            let name = b"closing-orphan";
+            let ino = vfs.create(ROOT_INO, name, 0, 0, 0o644).unwrap().ino;
+            let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+            vfs.write(ino, 0, b"payload").await.unwrap();
+            vfs.flush(ino).await.unwrap();
+            vfs.unlink(ROOT_INO, name).unwrap();
+            meta.remove_attr(ino).unwrap();
+            vfs.invalidate_attr_read_cache([ino]);
+
+            let read = vfs
+                .state
+                .file_session
+                .enter_op(ino, FileSessionOperation::Read)
+                .await;
+            let mut release = std::pin::pin!(vfs.release_fh(fh));
+            assert!(futures::poll!(&mut release).is_pending());
+            assert_eq!(vfs.handle_table.open_count(ino), 0);
+            assert!(matches!(
+                vfs.getattr(ino),
+                Err(VfsError::Meta(MetaError::InodeNotFound(found))) if found == ino
+            ));
+            assert!(!vfs.live_extent_records_for_inode(ino).is_empty());
+            drop(read);
+            tokio::time::timeout(Duration::from_secs(5), release)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(vfs.live_extent_records_for_inode(ino).is_empty());
+        });
+    }
+
     #[test]
     fn resolve_read_metadata_async_clears_stale_runtime_state_when_inode_is_missing() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
@@ -5111,29 +5249,7 @@ pub(super) mod tests {
         let _guard = rt.enter();
         rt.block_on(async {
             let ino = 9_001;
-            let mut cached_attr = InodeAttr::new_file(ino, ROOT_INO, 1000, 1000, 0o644);
-            cached_attr.size = 5;
-            vfs.state.local_dirty.pending_payloads.lock().insert(
-                (ino, 0),
-                PendingPayload {
-                    data: BytesMut::from(&b"stale"[..]),
-                    dirty: true,
-                    reserved_object_id: None,
-                    persisted_len: None,
-                },
-            );
-            vfs.state
-                .local_dirty
-                .pending_payload_indexes
-                .lock()
-                .entry(ino)
-                .or_default()
-                .insert(0);
-            vfs.state
-                .local_dirty
-                .pending_bytes
-                .fetch_add(5, AtomicOrdering::Relaxed);
-            vfs.refresh_inode_incarnation_state_from_attr(ino, &cached_attr);
+            seed_pending_read_state(&vfs, ino);
             vfs.handle_table.mark_orphan(ino);
 
             let err = vfs
@@ -5170,29 +5286,7 @@ pub(super) mod tests {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let (_rt, vfs, _meta) = make_test_vfs(&tmp, "getattr-stale-runtime-missing-ino");
         let ino = 9_101;
-        let mut cached_attr = InodeAttr::new_file(ino, ROOT_INO, 1000, 1000, 0o644);
-        cached_attr.size = 5;
-        vfs.state.local_dirty.pending_payloads.lock().insert(
-            (ino, 0),
-            PendingPayload {
-                data: BytesMut::from(&b"stale"[..]),
-                dirty: true,
-                reserved_object_id: None,
-                persisted_len: None,
-            },
-        );
-        vfs.state
-            .local_dirty
-            .pending_payload_indexes
-            .lock()
-            .entry(ino)
-            .or_default()
-            .insert(0);
-        vfs.state
-            .local_dirty
-            .pending_bytes
-            .fetch_add(5, AtomicOrdering::Relaxed);
-        vfs.refresh_inode_incarnation_state_from_attr(ino, &cached_attr);
+        seed_pending_read_state(&vfs, ino);
         vfs.handle_table.mark_orphan(ino);
 
         let err = vfs
