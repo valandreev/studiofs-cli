@@ -5419,7 +5419,7 @@ mod tests {
     use super::super::local_dirty::PendingPayload;
     use super::super::tests::make_unstarted_test_vfs;
     use super::*;
-    use bytes::BytesMut;
+    use bytes::Bytes;
     use studiofs_meta::schema::ROOT_INO;
     use studiofs_meta::{MetaFsOps, MetaInodes, MetaNamespace};
 
@@ -6315,7 +6315,7 @@ mod tests {
         vfs.state.local_dirty.pending_payloads.lock().insert(
             (missing.ino, 0),
             PendingPayload {
-                data: BytesMut::from(&b"stale"[..]),
+                data: Bytes::from_static(b"stale"),
                 dirty: true,
                 reserved_object_id: None,
                 persisted_len: None,
@@ -6359,7 +6359,7 @@ mod tests {
         vfs.state.local_dirty.pending_payloads.lock().insert(
             (replacement.ino, 0),
             PendingPayload {
-                data: BytesMut::from(&b"keep"[..]),
+                data: Bytes::from_static(b"keep"),
                 dirty: true,
                 reserved_object_id: None,
                 persisted_len: None,
@@ -6469,7 +6469,7 @@ mod tests {
         vfs.state.local_dirty.pending_payloads.lock().insert(
             (live.ino, 0),
             PendingPayload {
-                data: BytesMut::from(&b"live"[..]),
+                data: Bytes::from_static(b"live"),
                 dirty: true,
                 reserved_object_id: None,
                 persisted_len: None,

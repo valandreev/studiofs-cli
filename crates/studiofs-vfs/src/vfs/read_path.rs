@@ -3017,7 +3017,7 @@ pub(super) mod tests {
         ReadMetadataResolver, ReadRange, ReadRangeList, ReadSegment, ReadSegmentSource,
         RemoteFetchMode,
     };
-    use bytes::{Bytes, BytesMut};
+    use bytes::Bytes;
     use std::any::Any;
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -3200,6 +3200,7 @@ pub(super) mod tests {
     }
 
     pub(in crate::vfs) struct CountingLocalPayloadBackend {
+        pub(in crate::vfs) get_gate: IoGate,
         pub(in crate::vfs) contains_gate: IoGate,
         read_into_gate: IoGate,
         inner: Arc<dyn LocalPayloadBackend>,
@@ -3216,6 +3217,7 @@ pub(super) mod tests {
     impl CountingLocalPayloadBackend {
         fn new(inner: Arc<dyn LocalPayloadBackend>) -> Self {
             Self {
+                get_gate: IoGate::default(),
                 contains_gate: IoGate::default(),
                 read_into_gate: IoGate::default(),
                 inner,
@@ -3278,6 +3280,7 @@ pub(super) mod tests {
         }
 
         fn get(&self, object_id: u64) -> Option<Bytes> {
+            self.get_gate.pass();
             self.get_calls.fetch_add(1, AtomicOrdering::Relaxed);
             self.inner.get(object_id)
         }
@@ -4487,7 +4490,7 @@ pub(super) mod tests {
             vfs.state.local_dirty.pending_payloads.lock().insert(
                 (ino, 0),
                 PendingPayload {
-                    data: BytesMut::from(&b"stale"[..]),
+                    data: Bytes::from_static(b"stale"),
                     dirty: true,
                     reserved_object_id: None,
                     persisted_len: None,
@@ -4575,7 +4578,7 @@ pub(super) mod tests {
             vfs.state.local_dirty.pending_payloads.lock().insert(
                 (ino, 0),
                 PendingPayload {
-                    data: BytesMut::from(&b"local"[..]),
+                    data: Bytes::from_static(b"local"),
                     dirty: true,
                     reserved_object_id: None,
                     persisted_len: None,
@@ -4920,7 +4923,7 @@ pub(super) mod tests {
             vfs.state.local_dirty.pending_payloads.lock().insert(
                 (ino, 1),
                 PendingPayload {
-                    data: BytesMut::from(&payload[64 * 1024..128 * 1024]),
+                    data: Bytes::copy_from_slice(&payload[64 * 1024..128 * 1024]),
                     dirty: true,
                     reserved_object_id: None,
                     persisted_len: None,
@@ -5112,7 +5115,7 @@ pub(super) mod tests {
         vfs.state.local_dirty.pending_payloads.lock().insert(
             (ino, 0),
             PendingPayload {
-                data: BytesMut::from(&b"stale"[..]),
+                data: Bytes::from_static(b"stale"),
                 dirty: true,
                 reserved_object_id: None,
                 persisted_len: None,
@@ -6070,7 +6073,7 @@ pub(super) mod tests {
             vfs.state.local_dirty.pending_payloads.lock().insert(
                 (ino, 0),
                 PendingPayload {
-                    data: BytesMut::from(&b"dirty!!!"[..]),
+                    data: Bytes::from_static(b"dirty!!!"),
                     dirty: true,
                     reserved_object_id: None,
                     persisted_len: None,
