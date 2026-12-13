@@ -29,6 +29,8 @@ const ENTRY_ENCODING_VERSION_V2: u8 = 2;
 const ENTRY_ENCODING_VERSION: u8 = 3;
 const NO_DIRTY_ORDER: u64 = u64::MAX;
 const NO_ACCESS_ORDER: u64 = u64::MAX;
+// allocate_sequence checks the increment before returning, so MAX is never a link.
+const EVICTION_READY: u64 = u64::MAX;
 
 const PAYLOAD_OBJECTS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("payload_objects");
 const DIRTY_ORDER_TABLE: TableDefinition<u64, u64> = TableDefinition::new("dirty_order");
@@ -1287,7 +1289,10 @@ impl CacheIndex {
             .open_table(EVICTION_ORDER_TABLE)
             .map_err(storage_error)?;
         Ok(order
-            .last()
+            .range(..EVICTION_READY)
+            .map_err(storage_error)?
+            .next_back()
+            .transpose()
             .map_err(storage_error)?
             .map(|(seq, _)| seq.value()))
     }
@@ -1349,7 +1354,7 @@ impl CacheIndex {
         let mut skipped_non_evictable = 0_u64;
         let mut next_cursor = None;
         for pair in access_order
-            .range(start..)
+            .range(start..EVICTION_READY)
             .map_err(storage_error)?
             .take(limit)
         {
@@ -1454,58 +1459,31 @@ impl CacheIndex {
                 }
             }
 
-            let scratch_excluded = counters
+            let scratch_marker = counters
                 .get(COUNTER_SCRATCH_EXCLUDED_FROM_ACCESS_ORDER)
                 .map_err(storage_error)?
-                .is_some_and(|value| value.value() != 0);
-            if !scratch_excluded {
-                if had_scratch_counter && payloads_exist {
-                    prune_scratch_access_order_links(&payloads, &mut access_order)?;
-                }
-                counters
-                    .insert(COUNTER_SCRATCH_EXCLUDED_FROM_ACCESS_ORDER, 1)
-                    .map_err(storage_error)?;
-            }
-            // Older clients (including 0.2.7) can change eligibility without advancing
-            // access sequence. Reconcile on writable open, leaving matching links intact.
+                .map(|value| value.value());
             let mut eviction = txn
                 .open_table(EVICTION_ORDER_TABLE)
                 .map_err(storage_error)?;
-            let mut expected = 0_u64;
-            for pair in access_order.iter().map_err(storage_error)? {
-                let (seq, key) = pair.map_err(storage_error)?;
-                let id = key.value();
-                let Some(entry) = read_entry_write(&payloads, id)? else {
-                    continue;
-                };
-                if eviction_link(&entry).is_some() {
-                    expected += 1;
-                    let seq = seq.value();
-                    if eviction
-                        .get(seq)
-                        .map_err(storage_error)?
-                        .is_none_or(|value| value.value() != id)
-                    {
-                        eviction.insert(seq, id).map_err(storage_error)?;
-                    }
+            // v0.2.5 through v0.2.7 set a zero scratch marker to one before
+            // allowing any writes. Arm that migration only for a downgrade.
+            // The reserved row proves this table was built and scratch was
+            // already pruned, even when there are no eviction candidates.
+            let ready = eviction
+                .get(EVICTION_READY)
+                .map_err(storage_error)?
+                .is_some_and(|value| value.value() == 1);
+            if !ready || scratch_marker != Some(0) {
+                if scratch_marker.unwrap_or_default() == 0 && had_scratch_counter && payloads_exist
+                {
+                    prune_scratch_access_order_links(&payloads, &mut access_order)?;
                 }
-            }
-            // Missing links are now present, so any excess is stale after rollback.
-            if eviction.len().map_err(storage_error)? > expected {
-                let mut stale = Vec::new();
-                for pair in eviction.iter().map_err(storage_error)? {
-                    let (seq, key) = pair.map_err(storage_error)?;
-                    if read_entry_write(&payloads, key.value())?
-                        .as_ref()
-                        .and_then(eviction_link)
-                        != Some(seq.value())
-                    {
-                        stale.push(seq.value());
-                    }
-                }
-                for seq in stale {
-                    eviction.remove(seq).map_err(storage_error)?;
-                }
+                reconcile_eviction_order(&payloads, &access_order, &mut eviction)?;
+                eviction.insert(EVICTION_READY, 1).map_err(storage_error)?;
+                counters
+                    .insert(COUNTER_SCRATCH_EXCLUDED_FROM_ACCESS_ORDER, 0)
+                    .map_err(storage_error)?;
             }
         }
 
@@ -1514,12 +1492,66 @@ impl CacheIndex {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SCHEMA_ROWS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn reconcile_eviction_order(
+    payloads: &redb::Table<'_, u64, &[u8]>,
+    access_order: &redb::Table<'_, u64, u64>,
+    eviction: &mut redb::Table<'_, u64, u64>,
+) -> Result<(), CacheIndexError> {
+    eviction.remove(EVICTION_READY).map_err(storage_error)?;
+    let mut expected = 0_u64;
+    for pair in access_order.iter().map_err(storage_error)? {
+        #[cfg(test)]
+        SCHEMA_ROWS_VISITED.set(SCHEMA_ROWS_VISITED.get() + 1);
+        let (seq, key) = pair.map_err(storage_error)?;
+        let id = key.value();
+        let Some(entry) = read_entry_write(payloads, id)? else {
+            continue;
+        };
+        if eviction_link(&entry).is_some() {
+            expected += 1;
+            let seq = seq.value();
+            if eviction
+                .get(seq)
+                .map_err(storage_error)?
+                .is_none_or(|value| value.value() != id)
+            {
+                eviction.insert(seq, id).map_err(storage_error)?;
+            }
+        }
+    }
+    // Missing links are now present, so any excess is stale after rollback.
+    if eviction.len().map_err(storage_error)? > expected {
+        let mut stale = Vec::new();
+        for pair in eviction.iter().map_err(storage_error)? {
+            let (seq, key) = pair.map_err(storage_error)?;
+            if read_entry_write(payloads, key.value())?
+                .as_ref()
+                .and_then(eviction_link)
+                != Some(seq.value())
+            {
+                stale.push(seq.value());
+            }
+        }
+        for seq in stale {
+            eviction.remove(seq).map_err(storage_error)?;
+        }
+    }
+    Ok(())
+}
+
 fn prune_scratch_access_order_links(
     payloads: &redb::Table<'_, u64, &[u8]>,
     access_order: &mut redb::Table<'_, u64, u64>,
 ) -> Result<(), CacheIndexError> {
     let iter = payloads.iter().map_err(storage_error)?;
     for pair in iter {
+        #[cfg(test)]
+        SCHEMA_ROWS_VISITED.set(SCHEMA_ROWS_VISITED.get() + 1);
         let (key, value) = pair.map_err(storage_error)?;
         let object_id = key.value();
         let entry = decode_entry(value.value(), object_id)?;
@@ -3267,14 +3299,20 @@ mod tests {
         let seq = index.get_entry(1).unwrap().unwrap().access_order;
         let txn = index.db.begin_write().unwrap();
         txn.delete_table(EVICTION_ORDER_TABLE).unwrap();
+        txn.open_table(COUNTERS_TABLE)
+            .unwrap()
+            .insert(COUNTER_SCRATCH_EXCLUDED_FROM_ACCESS_ORDER, 1)
+            .unwrap();
         txn.commit().unwrap();
         drop(index);
+        SCHEMA_ROWS_VISITED.set(0);
         let index = open_index(&path);
+        assert_eq!(SCHEMA_ROWS_VISITED.get(), 2);
         assert_eq!(
             index.eviction_candidates_page(None, 1).unwrap()[0].object_id,
             2
         );
-        // Model a rollback client that changed eligibility without maintaining this table.
+        // A replaced table of the same length lacks the readiness row.
         let txn = index.db.begin_write().unwrap();
         txn.delete_table(EVICTION_ORDER_TABLE).unwrap();
         txn.open_table(EVICTION_ORDER_TABLE)
@@ -3291,6 +3329,89 @@ mod tests {
     }
 
     #[test]
+    fn sfs1202_legacy_upload_and_remove_without_sequence_or_byte_changes() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let path = temp.path().join("cache.redb");
+        let index = open_index(&path);
+        upsert_dirty(&index, 1, 0);
+        upsert_uploaded(&index, 2, 0);
+        index
+            .upsert(CacheIndexUpsert {
+                object_id: 3,
+                payload_key: b"zero".to_vec(),
+                payload_len: 0,
+                lifecycle: LocalPayloadLifecycleState::Uploaded,
+                origin: LocalPayloadOrigin::Local,
+                upload_state: LocalPayloadUploadState::None,
+                evictable: false,
+            })
+            .unwrap();
+        let stale = index.get_entry(2).unwrap().unwrap().access_order;
+        // Reproduce the legacy writable open, then mark_uploaded on a dirty
+        // and an already uploaded row, and remove the old candidate. The
+        // legacy writer knows nothing about the derived table.
+        let txn = index.db.begin_write().unwrap();
+        {
+            let mut counters = txn.open_table(COUNTERS_TABLE).unwrap();
+            assert_eq!(
+                required_counter(&counters, COUNTER_SCRATCH_EXCLUDED_FROM_ACCESS_ORDER).unwrap(),
+                0
+            );
+            counters
+                .insert(COUNTER_SCRATCH_EXCLUDED_FROM_ACCESS_ORDER, 1)
+                .unwrap();
+            let mut payloads = txn.open_table(PAYLOAD_OBJECTS_TABLE).unwrap();
+            for id in [1, 3] {
+                let mut entry = read_entry_write(&payloads, id).unwrap().unwrap();
+                if let Some(seq) = entry.dirty_order.take() {
+                    txn.open_table(DIRTY_ORDER_TABLE)
+                        .unwrap()
+                        .remove(seq)
+                        .unwrap();
+                }
+                entry.lifecycle = LocalPayloadLifecycleState::Uploaded;
+                entry.upload_state = LocalPayloadUploadState::None;
+                entry.evictable = true;
+                payloads
+                    .insert(id, encode_entry(&entry).unwrap().as_slice())
+                    .unwrap();
+            }
+            payloads.remove(2).unwrap();
+            txn.open_table(ACCESS_ORDER_TABLE)
+                .unwrap()
+                .remove(stale)
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        drop(index);
+
+        let index = open_index(&path);
+        let page = index.eviction_candidates_page_stats(None, 8).unwrap();
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| entry.object_id)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert_eq!(page.scanned_rows, 2);
+        assert_eq!(index.dirty_object_count().unwrap(), 0);
+        drop(index);
+        SCHEMA_ROWS_VISITED.set(0);
+        let index = open_index(&path);
+        index.remove_batch(&[1, 3]).unwrap();
+        assert_eq!(index.last_eviction_order().unwrap(), None);
+        assert_eq!(
+            index
+                .eviction_candidates_page_stats(None, 8)
+                .unwrap()
+                .scanned_rows,
+            0
+        );
+        assert_eq!(SCHEMA_ROWS_VISITED.get(), 0);
+    }
+
+    #[test]
     fn sfs1202_eviction_skips_dirty_prefix_on_reopen_and_transitions() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let path = temp.path().join("cache.redb");
@@ -3299,10 +3420,12 @@ mod tests {
             upsert_dirty(&index, id, 1);
         }
         upsert_uploaded(&index, 65, 1);
+        SCHEMA_ROWS_VISITED.set(0);
         drop(index);
         let index = open_index(&path);
         let page = index.eviction_candidates_page_stats(None, 1).unwrap();
         assert_eq!(page.entries[0].object_id, 65);
+        assert_eq!(SCHEMA_ROWS_VISITED.get(), 0);
         assert_eq!(page.scanned_rows, 1);
         index.mark_uploading(1).unwrap();
         index.mark_uploaded(1).unwrap();
