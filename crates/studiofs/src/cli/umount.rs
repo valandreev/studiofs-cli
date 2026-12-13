@@ -6,7 +6,9 @@ use clap::Args;
 #[cfg(unix)]
 use anyhow::{Context, anyhow};
 
-type ReadPidFn = fn(&str) -> Result<(u32, String, String)>;
+use super::utils::MountRecordInfo;
+
+type ReadRecordFn = fn(&str) -> Result<MountRecordInfo>;
 type RemovePidFn = fn(&str) -> Result<()>;
 type IsRunningFn = fn(u32) -> bool;
 type IsMountActiveFn = fn(&str) -> Result<bool>;
@@ -31,12 +33,13 @@ impl UmountArgs {
 
 fn run_with(
     mount_point: &str,
-    read_pid_file: ReadPidFn,
+    read_record: ReadRecordFn,
     remove_pid_file: RemovePidFn,
     is_process_running: IsRunningFn,
     is_mount_active: IsMountActiveFn,
 ) -> Result<()> {
-    let (pid, mp, volume) = read_pid_file(mount_point)?;
+    let record = read_record(mount_point)?;
+    let (pid, mp, volume) = (record.pid, &record.mount_point, &record.volume);
 
     if !is_mount_active(mount_point)? {
         remove_pid_file(mount_point)?;
@@ -68,7 +71,7 @@ fn run_with(
     #[cfg(windows)]
     unmount_windows(mount_point, pid, is_mount_active)?;
     #[cfg(unix)]
-    unmount_unix(mount_point, pid, is_mount_active)?;
+    unmount_unix(mount_point, &record, read_record, is_mount_active)?;
 
     remove_record_after_unmount(
         mount_point,
@@ -86,7 +89,7 @@ pub fn run(mount_point: &str) -> Result<()> {
     let mount_point = super::utils::normalize_mount_point(mount_point);
     run_with(
         &mount_point,
-        super::utils::read_pid_file,
+        super::utils::read_mount_record,
         super::utils::remove_inactive_pid_file,
         super::utils::is_process_running,
         super::utils::mount_is_active,
@@ -253,8 +256,6 @@ fn terminate_windows_process(
 // ─── Unix ────────────────────────────────────────────────────────────────────
 
 #[cfg(unix)]
-type UnixSignalFn = fn(u32, libc::c_int) -> std::io::Result<()>;
-#[cfg(unix)]
 type UnixDetachFn = fn(&str, std::time::Duration) -> Result<()>;
 
 #[cfg(unix)]
@@ -287,12 +288,18 @@ pub(crate) fn reap_child_with_timeout(
 }
 
 #[cfg(unix)]
-fn unmount_unix(mount_point: &str, pid: u32, is_mount_active: IsMountActiveFn) -> Result<()> {
+fn unmount_unix(
+    mount_point: &str,
+    record: &MountRecordInfo,
+    read_record: ReadRecordFn,
+    is_mount_active: IsMountActiveFn,
+) -> Result<()> {
     use std::time::Duration;
 
     unmount_unix_with_detach(
         mount_point,
-        pid,
+        record,
+        read_record,
         is_mount_active,
         super::utils::send_unix_signal,
         detach_unix_mount,
@@ -425,17 +432,44 @@ fn detach_unix_mount(_mount_point: &str, _timeout: std::time::Duration) -> Resul
 #[cfg(unix)]
 fn unmount_unix_with_detach(
     mount_point: &str,
-    pid: u32,
+    record: &MountRecordInfo,
+    read_record: impl Fn(&str) -> Result<MountRecordInfo>,
     is_mount_active: IsMountActiveFn,
-    signal: UnixSignalFn,
+    mut signal: impl FnMut(u32, libc::c_int) -> std::io::Result<()>,
     detach: UnixDetachFn,
     timing: UnixUnmountTiming,
 ) -> Result<()> {
     use std::time::Instant;
 
+    let pid = record.pid;
+    // A remount can hold the same lock with a different owner. Legacy records
+    // match only another record with the same PID and no instance ID.
+    let original_mount_active = || -> Result<bool> {
+        if !is_mount_active(mount_point)? {
+            return Ok(false);
+        }
+        let current = match read_record(mount_point) {
+            Ok(current) => current,
+            // The mount removes its record just before dropping its lock.
+            // Stop signaling and let remove_record_after_unmount await release.
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error).context("cannot verify mount owner"),
+        };
+        if current.pid != pid || current.instance_id != record.instance_id {
+            anyhow::bail!("mount owner changed at '{mount_point}'; refusing to signal PID {pid}");
+        }
+        Ok(true)
+    };
+
     detach(mount_point, timing.detach_timeout)?;
     // Detach can outlive the mount process. Its PID may already have been reused.
-    if !is_mount_active(mount_point)? {
+    if !original_mount_active()? {
         return Ok(());
     }
 
@@ -454,7 +488,7 @@ fn unmount_unix_with_detach(
     let deadline = Instant::now() + timing.timeout;
     loop {
         std::thread::sleep(timing.poll_interval);
-        if !is_mount_active(mount_point)? {
+        if !original_mount_active()? {
             break;
         }
         if let Err(err) = signal(pid, 0) {
@@ -464,7 +498,7 @@ fn unmount_unix_with_detach(
             return Err(err).with_context(|| format!("failed to probe mount process {pid}"));
         }
         if Instant::now() >= deadline {
-            if !is_mount_active(mount_point)? {
+            if !original_mount_active()? {
                 break;
             }
             tracing::warn!("mount process did not exit within 15 s — sending SIGKILL");
@@ -478,30 +512,6 @@ fn unmount_unix_with_detach(
     }
 
     Ok(())
-}
-
-#[cfg(unix)]
-#[cfg(test)]
-fn unmount_unix_with(
-    mount_point: &str,
-    pid: u32,
-    is_mount_active: IsMountActiveFn,
-    signal: UnixSignalFn,
-    timeout: std::time::Duration,
-    poll_interval: std::time::Duration,
-) -> Result<()> {
-    unmount_unix_with_detach(
-        mount_point,
-        pid,
-        is_mount_active,
-        signal,
-        |_mount_point, _timeout| Ok(()),
-        UnixUnmountTiming {
-            detach_timeout: std::time::Duration::ZERO,
-            timeout,
-            poll_interval,
-        },
-    )
 }
 
 #[cfg(test)]
@@ -538,11 +548,44 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn test_read_pid_file(mount_point: &str) -> Result<(u32, String, String)> {
+    #[cfg(unix)]
+    fn unmount_unix_with(
+        mount_point: &str,
+        pid: u32,
+        is_mount_active: IsMountActiveFn,
+        signal: impl FnMut(u32, libc::c_int) -> std::io::Result<()>,
+        timeout: std::time::Duration,
+        poll_interval: std::time::Duration,
+    ) -> Result<()> {
+        unmount_unix_with_detach(
+            mount_point,
+            &record_for(pid, None),
+            |_| Ok(record_for(pid, None)),
+            is_mount_active,
+            signal,
+            |_mount_point, _timeout| Ok(()),
+            UnixUnmountTiming {
+                detach_timeout: std::time::Duration::ZERO,
+                timeout,
+                poll_interval,
+            },
+        )
+    }
+
+    fn record_for(pid: u32, instance_id: Option<&str>) -> MountRecordInfo {
+        serde_json::from_value(serde_json::json!({"pid": pid, "instance_id": instance_id})).unwrap()
+    }
+
+    fn test_read_pid_file(mount_point: &str) -> Result<MountRecordInfo> {
         let state = pid_state();
         state
             .value
             .clone()
+            .map(|(pid, mount_point, volume)| MountRecordInfo {
+                mount_point,
+                volume,
+                ..record_for(pid, None)
+            })
             .ok_or_else(|| anyhow!("No mount found for '{mount_point}'. Is it mounted?"))
     }
 
@@ -714,6 +757,107 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn unix_unmount_refuses_replacement_after_detach() {
+        assert_replacement_is_preserved(54321, Some("original"), false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_unmount_refuses_reused_pid_before_escalation() {
+        assert_replacement_is_preserved(12345, Some("replacement"), true);
+    }
+
+    #[cfg(unix)]
+    fn assert_replacement_is_preserved(pid: u32, instance: Option<&str>, during_probe: bool) {
+        use std::time::Duration;
+
+        let _guard = unix_test_lock();
+        unix_signal_log().lock().unwrap().clear();
+        let original = record_for(12345, Some("original"));
+        let result = unmount_unix_with_detach(
+            "/mnt/studiofs-test",
+            &original,
+            |_| {
+                if during_probe && !unix_signal_log().lock().unwrap().contains(&0) {
+                    Ok(original.clone())
+                } else {
+                    Ok(record_for(pid, instance))
+                }
+            },
+            test_mount_active,
+            record_unix_signal,
+            record_unix_detach,
+            UnixUnmountTiming {
+                detach_timeout: Duration::ZERO,
+                timeout: Duration::ZERO,
+                poll_interval: Duration::ZERO,
+            },
+        );
+        let signals = unix_signal_log().lock().unwrap().clone();
+        let expected: &[i32] = if during_probe {
+            &[libc::SIGTERM, 0]
+        } else {
+            &[]
+        };
+        assert_eq!(signals, expected);
+        assert!(result.unwrap_err().to_string().contains("owner changed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_unmount_missing_record_defers_to_lock_cleanup() {
+        use std::time::Duration;
+
+        unmount_unix_with_detach(
+            "/mnt/studiofs-test",
+            &record_for(12345, Some("original")),
+            |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()),
+            test_mount_active,
+            |_, _| panic!("cannot signal without a record"),
+            |_, _| Ok(()),
+            UnixUnmountTiming {
+                detach_timeout: Duration::ZERO,
+                timeout: Duration::ZERO,
+                poll_interval: Duration::ZERO,
+            },
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_unmount_sigkill_distinguishes_denial_from_exit() {
+        use std::time::Duration;
+
+        for errno in [libc::EPERM, libc::ESRCH] {
+            let mut signals = Vec::new();
+            let result = unmount_unix_with(
+                "/mnt/studiofs-test",
+                12345,
+                test_mount_active,
+                |pid, signal| {
+                    assert_eq!(pid, 12345);
+                    signals.push(signal);
+                    if signal == libc::SIGKILL {
+                        return Err(std::io::Error::from_raw_os_error(errno));
+                    }
+                    Ok(())
+                },
+                Duration::ZERO,
+                Duration::ZERO,
+            );
+            assert_eq!(signals, [libc::SIGTERM, 0, libc::SIGKILL]);
+            if errno == libc::ESRCH {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err().downcast::<std::io::Error>().unwrap();
+                assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unix_unmount_returns_once_mountpoint_is_inactive() {
         use std::time::Duration;
 
@@ -860,7 +1004,8 @@ mod tests {
 
         let result = unmount_unix_with_detach(
             "/mnt/studiofs-test",
-            12345,
+            &record_for(12345, None),
+            |_| Ok(record_for(12345, None)),
             |_| {
                 unix_event_log().lock().unwrap().push("check lock");
                 Ok(unix_signal_log().lock().unwrap().is_empty())

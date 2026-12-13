@@ -2865,11 +2865,13 @@ read path.
 
 On Unix, run the following CLI regressions without mounting a volume.
 They use injected signal and detach functions to check PID validation,
-lock checks before termination and escalation, and the different outcomes
-of `EPERM` and `ESRCH`. The mount record must remain while the lock is held.
+lifecycle lock and owner checks before termination and escalation, and the
+different outcomes of `EPERM` and `ESRCH` during probes and forced shutdown.
+A changed PID or instance ID must stop signaling. Legacy records without an
+instance ID must still match the original PID. Cleanup requires lock release.
 
 ```sh
-cargo test -p studiofs --bin studiofs -- unix_unmount_ unix_signals_reject_group_selectors
+cargo test -p studiofs --bin studiofs -- unix_unmount_ unix_signals_reject_group_selectors unix_process_running
 ```
 
 ### Smoke test descriptions

@@ -500,7 +500,7 @@ pub(crate) fn read_mount_record(mount_point: &str) -> Result<MountRecordInfo> {
     let normalized = normalize_mount_point(mount_point);
     let path = pid_file_path(&normalized)?;
     let data = std::fs::read_to_string(&path)
-        .map_err(|_| anyhow!("No mount found for '{mount_point}'. Is it mounted?"))?;
+        .with_context(|| format!("No mount found for '{mount_point}'. Is it mounted?"))?;
     parse_mount_record(&data, &normalized)
 }
 
@@ -608,6 +608,14 @@ fn checked_unix_signal(
     kill(pid, signal)
 }
 
+#[cfg(unix)]
+fn unix_process_running(pid: u32, signal: impl FnOnce(u32, libc::c_int) -> io::Result<()>) -> bool {
+    match signal(pid, 0) {
+        Ok(()) => true,
+        Err(error) => error.raw_os_error() == Some(libc::EPERM),
+    }
+}
+
 /// Check whether a process with the given PID is still alive.
 pub fn is_process_running(pid: u32) -> bool {
     #[cfg(windows)]
@@ -641,10 +649,7 @@ pub fn is_process_running(pid: u32) -> bool {
 
     #[cfg(unix)]
     {
-        match send_unix_signal(pid, 0) {
-            Ok(()) => true,
-            Err(error) => error.raw_os_error() == Some(libc::EPERM),
-        }
+        unix_process_running(pid, send_unix_signal)
     }
 }
 
@@ -1304,6 +1309,18 @@ mod tests {
     }
 
     // ── is_process_running ───────────────────────────────────────────────
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_process_running_distinguishes_denial_from_exit() {
+        for (errno, expected) in [(libc::EPERM, true), (libc::ESRCH, false)] {
+            let running = unix_process_running(12345, |pid, signal| {
+                assert_eq!((pid, signal), (12345, 0));
+                Err(io::Error::from_raw_os_error(errno))
+            });
+            assert_eq!(running, expected);
+        }
+    }
 
     #[cfg(unix)]
     #[test]
