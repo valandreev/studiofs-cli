@@ -9,7 +9,7 @@ pub(crate) enum LocalDiagnosticsEndpoint {
     WindowsNamedPipe { name: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct LocalDiagnosticsDiscovery {
     pub protocol_version: u32,
     pub session_id: String,
@@ -24,6 +24,17 @@ pub(crate) struct LocalDiagnosticsDiscovery {
     pub started_unix_ms: u64,
     pub endpoint: LocalDiagnosticsEndpoint,
     pub auth_token: String,
+}
+
+impl std::fmt::Debug for LocalDiagnosticsDiscovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalDiagnosticsDiscovery")
+            .field("protocol_version", &self.protocol_version)
+            .field("pid", &self.pid)
+            .field("read_only", &self.read_only)
+            .field("auth_token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
