@@ -377,7 +377,7 @@ impl SessionState {
                     .as_deref(),
             ),
             available_memory: (cache_policy == LinuxFuseCachePolicy::Adaptive)
-                .then(SystemMemorySampler::system),
+                .then(crate::cache_policy::system_memory_sampler),
             read_buffers: SyncReadBufferPool::new(),
             directory_buffers: DirectoryEntryBufferPool::default(),
             directory_snapshots: DirectorySnapshotCache::default(),

@@ -7,8 +7,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod directory_cache;
 /// Per-inode serialization for FUSE open/create cache decisions and replies.
 pub mod fuse_open_reply;
+pub mod memory_sampler;
+pub mod read_buffer;
 
 #[cfg(unix)]
 /// POSIX bridge conversions shared by Unix bridge adapters.

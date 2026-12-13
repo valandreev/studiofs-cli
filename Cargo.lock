@@ -5180,8 +5180,10 @@ name = "studiofs-bridge"
 version = "0.2.8"
 dependencies = [
  "libc",
+ "parking_lot",
  "studiofs-meta",
  "studiofs-vfs",
+ "tracing",
 ]
 
 [[package]]
@@ -5413,6 +5415,7 @@ dependencies = [
  "dotenvy",
  "futures",
  "parking_lot",
+ "studiofs-bridge",
  "studiofs-data",
  "studiofs-meta",
  "studiofs-test-support",

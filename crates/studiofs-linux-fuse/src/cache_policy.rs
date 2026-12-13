@@ -1,14 +1,8 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use studiofs_bridge::read_buffer::{PooledReadBuffer, ReadBufferPool};
+pub(crate) type SyncReadBuffer = PooledReadBuffer;
+pub(crate) use studiofs_bridge::memory_sampler::SystemMemorySampler;
 use studiofs_vfs::vfs::{OsCacheDisposition, OsCacheOpenDecision, OsCacheReason};
-
-const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-// Leave room for measurement and scheduling before the previous sample expires.
-const MEMORY_SAMPLE_TTL: Duration = Duration::from_secs(2);
-const MAX_SYNC_READ_BUFFERS: usize = 32;
-const MAX_RETAINED_SYNC_READ_BUFFER_CAPACITY: usize = 8 * 1024 * 1024;
 
 /// Linux FUSE operating-system cache policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -160,197 +154,43 @@ pub(crate) fn decide_open_cache(
     }
 }
 
-#[derive(Default)]
-struct MemorySnapshot {
-    available_bytes: AtomicU64,
-    sampled_at_millis: AtomicU64,
-}
-
-impl MemorySnapshot {
-    fn publish(&self, available: Option<u64>, sampled_at: Duration) {
-        self.available_bytes
-            .store(available.unwrap_or(0), Ordering::Relaxed);
-        self.sampled_at_millis.store(
-            duration_millis(sampled_at).saturating_add(1),
-            Ordering::Release,
-        );
-    }
-
-    fn available_memory_at(&self, now: Duration) -> Option<u64> {
-        let sampled_at = self.sampled_at_millis.load(Ordering::Acquire);
-        if sampled_at == 0
-            || duration_millis(now).saturating_sub(sampled_at - 1)
-                >= duration_millis(MEMORY_SAMPLE_TTL)
-        {
-            return None;
-        }
-        normalize_available_memory(self.available_bytes.load(Ordering::Relaxed))
-    }
-}
-
-fn duration_millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX - 1)
-}
-
 fn normalize_available_memory(available_memory: u64) -> Option<u64> {
     (available_memory != 0).then_some(available_memory)
 }
 
-/// Owned background sampler; foreground readers only load the atomic snapshot.
-pub(crate) struct SystemMemorySampler {
-    started_at: Instant,
-    snapshot: Arc<MemorySnapshot>,
-    stop: mpsc::Sender<()>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+pub(crate) fn system_memory_sampler() -> SystemMemorySampler {
+    let mut system = sysinfo::System::new().ok();
+    SystemMemorySampler::start(move || {
+        let system = system.as_mut()?;
+        system.refresh_memory();
+        normalize_available_memory(system.available_memory())
+    })
 }
 
-impl SystemMemorySampler {
-    pub(crate) fn system() -> Self {
-        // `System::new` fails only where sysinfo is unsupported; report unknown memory.
-        let mut system = sysinfo::System::new().ok();
-        Self::start(move || {
-            let system = system.as_mut()?;
-            system.refresh_memory();
-            normalize_available_memory(system.available_memory())
-        })
-    }
-
-    pub(crate) fn start(mut sample: impl FnMut() -> Option<u64> + Send + 'static) -> Self {
-        let started_at = Instant::now();
-        let snapshot = Arc::new(MemorySnapshot::default());
-        let (stop, stopped) = mpsc::channel();
-        let worker_snapshot = Arc::clone(&snapshot);
-        let worker = thread::Builder::new()
-            .name("studiofs-fuse-memory".into())
-            .spawn(move || {
-                loop {
-                    let sampled_at = started_at.elapsed();
-                    let available = sample();
-                    worker_snapshot.publish(available, sampled_at);
-                    match stopped.recv_timeout(MEMORY_SAMPLE_INTERVAL) {
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            })
-            .inspect_err(
-                |error| tracing::warn!(%error, "Linux FUSE memory sampler could not start"),
-            )
-            .ok();
-        Self {
-            started_at,
-            snapshot,
-            stop,
-            worker: Mutex::new(worker),
-        }
-    }
-
-    pub(crate) fn available_memory(&self) -> Option<u64> {
-        self.snapshot.available_memory_at(self.started_at.elapsed())
-    }
-
-    pub(crate) fn shutdown(&self) {
-        let _ = self.stop.send(());
-        let mut worker = self
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(worker) = worker.take()
-            && worker.join().is_err()
-        {
-            tracing::warn!("Linux FUSE memory sampler panicked");
-        }
-    }
-}
-
-impl Drop for SystemMemorySampler {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-/// Bounded reusable buffer pool for synchronous Linux reads.
 #[derive(Default)]
-pub(crate) struct SyncReadBufferPool {
-    buffers: Mutex<Vec<Vec<u8>>>,
-}
-
-pub(crate) struct SyncReadBuffer {
-    buffer: Vec<u8>,
-    visible_len: usize,
-}
-
-impl SyncReadBuffer {
-    pub(crate) fn truncate(&mut self, len: usize) {
-        self.visible_len = self.visible_len.min(len);
-    }
-}
-
-impl AsMut<[u8]> for SyncReadBuffer {
-    fn as_mut(&mut self) -> &mut [u8] {
-        &mut self.buffer[..self.visible_len]
-    }
-}
-
-impl AsRef<[u8]> for SyncReadBuffer {
-    fn as_ref(&self) -> &[u8] {
-        &self.buffer[..self.visible_len]
-    }
-}
+pub(crate) struct SyncReadBufferPool(Arc<ReadBufferPool>);
 
 impl SyncReadBufferPool {
     pub(crate) fn new() -> Self {
         Self::default()
     }
-
-    /// Returns initialized storage that may contain data from a previous read.
-    /// Reply only with the prefix overwritten by a successful VFS read.
-    pub(crate) fn take(&self, len: usize) -> SyncReadBuffer {
-        let mut buffer = self
-            .buffers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop()
-            .unwrap_or_default();
-        // Preserve initialized storage across short reads; only growth needs zero-fill.
-        if buffer.len() < len {
-            buffer.resize(len, 0);
-        }
-        SyncReadBuffer {
-            buffer,
-            visible_len: len,
-        }
+    pub(crate) fn take(&self, len: usize) -> PooledReadBuffer {
+        self.0.acquire_sync(len)
     }
-
-    pub(crate) fn put(&self, buffer: SyncReadBuffer) {
-        let buffer = buffer.buffer;
-        if buffer.capacity() > MAX_RETAINED_SYNC_READ_BUFFER_CAPACITY {
-            return;
-        }
-        let mut buffers = self
-            .buffers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if buffers.len() < MAX_SYNC_READ_BUFFERS {
-            buffers.push(buffer);
-        }
+    pub(crate) fn put(&self, buffer: PooledReadBuffer) {
+        drop(buffer);
     }
-
     #[cfg(test)]
     fn retained_count(&self) -> usize {
-        self.buffers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        self.0.available_count()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CachePolicySelection, LinuxFuseCachePolicy, MEMORY_SAMPLE_INTERVAL, MemorySnapshot,
-        OpenCacheDecision, ReadAheadIntent, SyncReadBufferPool, SystemMemorySampler,
-        decide_open_cache, normalize_available_memory,
+        CachePolicySelection, LinuxFuseCachePolicy, OpenCacheDecision, ReadAheadIntent,
+        SyncReadBufferPool, SystemMemorySampler, decide_open_cache, normalize_available_memory,
     };
     use std::time::Duration;
     use studiofs_vfs::vfs::{OsCacheDisposition, OsCacheReason};
@@ -618,51 +458,6 @@ mod tests {
     }
 
     #[test]
-    fn memory_snapshot_stays_fresh_while_next_scheduled_sample_completes() {
-        let snapshot = MemorySnapshot::default();
-        snapshot.publish(Some(4096), Duration::ZERO);
-        // Two 10 ms measurements around the worker's one-second wait.
-        assert_eq!(
-            snapshot.available_memory_at(MEMORY_SAMPLE_INTERVAL + Duration::from_millis(20)),
-            Some(4096)
-        );
-        snapshot.publish(
-            Some(8192),
-            MEMORY_SAMPLE_INTERVAL + Duration::from_millis(10),
-        );
-        assert_eq!(
-            snapshot.available_memory_at(MEMORY_SAMPLE_INTERVAL * 2 + Duration::from_millis(40)),
-            Some(8192)
-        );
-    }
-
-    #[test]
-    fn memory_snapshot_expires_after_two_seconds_and_recovers() {
-        let snapshot = MemorySnapshot::default();
-        assert_eq!(snapshot.available_memory_at(Duration::ZERO), None);
-        snapshot.publish(Some(4096), Duration::ZERO);
-        assert_eq!(
-            snapshot.available_memory_at(Duration::from_millis(1999)),
-            Some(4096)
-        );
-        assert_eq!(snapshot.available_memory_at(Duration::from_secs(2)), None);
-        snapshot.publish(None, Duration::from_secs(2));
-        assert_eq!(snapshot.available_memory_at(Duration::from_secs(2)), None);
-        snapshot.publish(Some(8192), Duration::from_secs(3));
-        assert_eq!(
-            snapshot.available_memory_at(Duration::from_secs(3)),
-            Some(8192)
-        );
-    }
-
-    #[test]
-    fn memory_snapshot_does_not_treat_slow_measurement_as_fresh() {
-        let snapshot = MemorySnapshot::default();
-        snapshot.publish(Some(4096), Duration::ZERO);
-        assert_eq!(snapshot.available_memory_at(Duration::from_secs(2)), None);
-    }
-
-    #[test]
     fn memory_readers_finish_while_background_sample_is_blocked_and_drop_joins() {
         use std::sync::mpsc;
         use std::thread;
@@ -676,7 +471,6 @@ mod tests {
             exited_tx.send(()).unwrap();
             Some(4096)
         });
-        let snapshot = std::sync::Arc::downgrade(&sampler.snapshot);
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let results = thread::scope(|scope| {
             let (done_tx, done_rx) = mpsc::channel();
@@ -698,8 +492,7 @@ mod tests {
             results
         });
         drop(sampler);
-        assert!(snapshot.upgrade().is_none(), "drop must join the worker");
-        exited_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        exited_rx.try_recv().expect("drop must join the worker");
         assert!(results.iter().all(|result| matches!(result, Ok(None))));
     }
 
@@ -721,7 +514,7 @@ mod tests {
         };
         let total_kib = parse_kib("MemTotal:");
         let available_kib = parse_kib("MemAvailable:");
-        let sampler = SystemMemorySampler::system();
+        let sampler = super::system_memory_sampler();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let available = loop {
             if let Some(available) = sampler.available_memory() {

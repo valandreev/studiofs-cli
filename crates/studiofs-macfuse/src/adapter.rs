@@ -46,7 +46,7 @@ use crate::low_level::{
 };
 
 mod memory_sampler;
-mod read_buffer;
+use studiofs_bridge::read_buffer;
 
 use memory_sampler::SystemMemorySampler;
 use read_buffer::{
@@ -900,7 +900,7 @@ impl StudioVfsAdapter {
             runtime_handle,
             read_only,
             MACFUSE_READ_MAX_PENDING_BYTES,
-            SystemMemorySampler::system(),
+            memory_sampler::system(),
         )
     }
 
@@ -1853,7 +1853,7 @@ impl StudioVfsAdapter {
         offset: u64,
         size: u32,
         cancellation: CancellationToken,
-    ) -> Result<Vec<u8>, i32> {
+    ) -> Result<PooledReadBuffer, i32> {
         let state = ReadExecutionState {
             vfs: Arc::clone(&self.vfs),
             shared: Arc::clone(&self.shared),
@@ -1903,7 +1903,7 @@ impl StudioVfsAdapter {
         {
             Ok(bytes) => {
                 read_guard.finish_with(AsyncReadOutcome::Completed);
-                Ok(bytes.to_vec())
+                Ok(bytes)
             }
             Err(errno) => {
                 let outcome = if errno == MACFUSE_READ_INTERRUPTED_ERRNO {

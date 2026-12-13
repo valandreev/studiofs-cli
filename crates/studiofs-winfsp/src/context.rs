@@ -243,7 +243,7 @@ pub struct StudioFileHandle {
     /// Bytes served through WinFSP read callbacks for this handle.
     read_callback_bytes: AtomicU64,
     /// WinFSP directory buffer for efficient directory enumeration.
-    dir_buffer: DirBuffer,
+    dir_buffer: Arc<DirBuffer>,
     /// Captured text for synthetic runtime stats reads.
     runtime_stats_snapshot: Option<Vec<u8>>,
 }
@@ -277,7 +277,7 @@ impl StudioFileHandle {
             disable_os_cache: false,
             read_callbacks: AtomicU64::new(0),
             read_callback_bytes: AtomicU64::new(0),
-            dir_buffer: DirBuffer::new(),
+            dir_buffer: Arc::new(DirBuffer::new()),
             runtime_stats_snapshot: None,
         }
     }
@@ -1167,7 +1167,7 @@ pub struct StudioFsContext {
     /// WinFSP after their native callbacks return STATUS_PENDING.
     async_callback_tracker: Arc<WinfspAsyncCallbackTracker>,
     callback_barrier_state: CallbackBarrierState,
-    directory_snapshot_cache: DirectorySnapshotCache,
+    directory_snapshot_cache: Arc<DirectorySnapshotCache>,
     /// Upper bound for one synchronous WinFSP flush callback wait.
     flush_callback_timeout: Duration,
     #[cfg(test)]
@@ -1248,7 +1248,7 @@ impl StudioFsContext {
             invalidation_queue,
             async_callback_tracker: Arc::new(WinfspAsyncCallbackTracker::new()),
             callback_barrier_state: CallbackBarrierState::new(),
-            directory_snapshot_cache: DirectorySnapshotCache::default(),
+            directory_snapshot_cache: Arc::default(),
             flush_callback_timeout: winfsp_flush_callback_timeout(),
             #[cfg(test)]
             _test_runtime: None,
@@ -1297,7 +1297,7 @@ impl StudioFsContext {
             invalidation_queue,
             async_callback_tracker: Arc::new(WinfspAsyncCallbackTracker::new()),
             callback_barrier_state: CallbackBarrierState::new(),
-            directory_snapshot_cache: DirectorySnapshotCache::default(),
+            directory_snapshot_cache: Arc::default(),
             flush_callback_timeout: winfsp_flush_callback_timeout(),
             _test_runtime: Some(rt),
         }
@@ -1775,203 +1775,7 @@ fn winfsp_flush_callback_timeout() -> Duration {
     )))
 }
 
-impl StudioFsContext {
-    fn build_directory_snapshot(
-        &self,
-        context: &StudioFileHandle,
-        lock: &DirBufferLock<'_>,
-    ) -> winfsp::Result<Option<DirectorySnapshot>> {
-        trace!(
-            target: "studiofs_winfsp::metadata_baseline::directory_buffer",
-            "WinFSP directory buffer construction"
-        );
-        const DOT: &[u16] = &[b'.' as u16];
-        const DOTDOT: &[u16] = &[b'.' as u16, b'.' as u16];
-
-        let mut dot = CachedDirInfo::new();
-        dot.set_name_raw(DOT)?;
-        let attr = self.vfs.getattr(context.ino).map_err(vfs_to_winfsp_err)?;
-        *dot.file_info_mut() = attr_to_file_info(&attr);
-
-        let mut dotdot = CachedDirInfo::new();
-        dotdot.set_name_raw(DOTDOT)?;
-        *dotdot.file_info_mut() = attr_to_file_info(&attr);
-        let mut dotdot = Some(dotdot);
-
-        let entries = self
-            .vfs
-            .readdir_with_attrs(context.ino)
-            .map_err(vfs_to_winfsp_err)?;
-        let mut name_u16 = Vec::<u16>::new();
-        let fixed_byte_size = DirectorySnapshot::fixed_byte_size(dotdot.is_some());
-        let byte_budget = self.directory_snapshot_cache.byte_budget_if_enabled();
-        let mut children: Vec<DirectorySnapshotChild> = Vec::new();
-        let mut child_names = Vec::new();
-        let mut snapshot_byte_size = fixed_byte_size;
-        let mut dir_info = CachedDirInfo::new();
-        let mut direct = byte_budget.is_none_or(|budget| fixed_byte_size > budget);
-
-        if direct {
-            let _ = lock.write(&mut dot);
-            if let Some(dotdot) = dotdot.as_mut() {
-                let _ = lock.write(dotdot);
-            }
-        }
-
-        for entry_with_attr in &entries {
-            let entry = &entry_with_attr.entry;
-            if maybe_hide_platform_root_entry(&self.vfs, context.ino, &entry.name)? {
-                continue;
-            }
-            encode_entry_name_utf16_lossy(&entry.name, &mut name_u16);
-            if name_u16.len() > MAX_WINDOWS_COMPONENT_UTF16_UNITS {
-                warn!(
-                    ino = context.ino,
-                    entry_ino = entry.ino,
-                    utf16_len = name_u16.len(),
-                    max_utf16_len = MAX_WINDOWS_COMPONENT_UTF16_UNITS,
-                    "read_directory skipping overlong entry name"
-                );
-                continue;
-            }
-
-            let fetched_attr;
-            let child_attr = match &entry_with_attr.attr {
-                Some(attr) => attr,
-                None => match self.vfs.getattr(entry.ino) {
-                    Ok(attr) => {
-                        fetched_attr = attr;
-                        &fetched_attr
-                    }
-                    Err(VfsError::Meta(MetaError::InodeNotFound(_))) => continue,
-                    Err(error) => {
-                        warn!(
-                            entry = %String::from_utf8_lossy(&entry.name),
-                            entry_ino = entry.ino,
-                            error = %error,
-                            "read_directory failed to load entry attr"
-                        );
-                        continue;
-                    }
-                },
-            };
-            let file_info = attr_to_file_info(child_attr);
-            let child_entry_size = DirectorySnapshotChild::accounted_bytes(1, name_u16.len());
-
-            if !direct
-                && byte_budget.is_some_and(|budget| {
-                    snapshot_byte_size.saturating_add(child_entry_size) > budget
-                })
-            {
-                let _ = lock.write(&mut dot);
-                if let Some(dotdot) = dotdot.as_mut() {
-                    let _ = lock.write(dotdot);
-                }
-                for child in children.drain(..) {
-                    if let Err(error) = child.write_to(&child_names, &mut dir_info, lock) {
-                        warn!(
-                            ino = context.ino,
-                            error = ?error,
-                            "DirBuffer write failed while falling back from directory snapshot"
-                        );
-                        return Ok(None);
-                    }
-                }
-                children = Vec::new();
-                child_names = Vec::new();
-                direct = true;
-            }
-
-            if direct {
-                if prepare_directory_entry(&mut dir_info, name_u16.as_slice(), file_info).is_err() {
-                    let display_name = String::from_utf8_lossy(&entry.name);
-                    warn!(
-                        "failed to set name for entry '{}': bytes={} utf16_len={}",
-                        display_name,
-                        entry.name.len(),
-                        name_u16.len()
-                    );
-                    continue;
-                }
-                if let Err(error) = lock.write(&mut dir_info) {
-                    warn!(
-                        ino = context.ino,
-                        error = ?error,
-                        "DirBuffer write failed while populating directory directly"
-                    );
-                    return Ok(None);
-                }
-            } else {
-                children.push(DirectorySnapshotChild::new(
-                    &mut child_names,
-                    name_u16.as_slice(),
-                    file_info,
-                ));
-                snapshot_byte_size = snapshot_byte_size.saturating_add(child_entry_size);
-            }
-        }
-
-        if direct {
-            return Ok(None);
-        }
-
-        children.shrink_to_fit();
-        child_names.shrink_to_fit();
-        Ok(Some(DirectorySnapshot::new(
-            dot,
-            dotdot,
-            children,
-            child_names,
-        )))
-    }
-
-    fn populate_directory_buffer(
-        &self,
-        context: &StudioFileHandle,
-        lock: &DirBufferLock<'_>,
-    ) -> winfsp::Result<()> {
-        let observation = self
-            .vfs
-            .directory_enumeration_observation(context.ino)
-            .map_err(vfs_to_winfsp_err)?;
-        let key = DirectorySnapshotCacheKey::new(context.ino);
-        let snapshot = match self.directory_snapshot_cache.lookup(&key, observation) {
-            Some(snapshot) => snapshot,
-            None => {
-                let Some(snapshot) = self.build_directory_snapshot(context, lock)? else {
-                    return Ok(());
-                };
-                let snapshot = Arc::new(snapshot);
-                let current_observation = self
-                    .vfs
-                    .directory_enumeration_observation(context.ino)
-                    .map_err(vfs_to_winfsp_err)?;
-                if current_observation == observation {
-                    let _ =
-                        self.directory_snapshot_cache
-                            .insert(key, observation, snapshot.clone());
-                } else {
-                    self.directory_snapshot_cache.note_stale_build();
-                }
-                snapshot
-            }
-        };
-
-        debug!(
-            ino = context.ino,
-            count = snapshot.children_len(),
-            "read_directory"
-        );
-        if let Err(error) = snapshot.write_to(lock) {
-            warn!(
-                ino = context.ino,
-                error = ?error,
-                "DirBuffer write failed while replaying directory snapshot"
-            );
-        }
-        Ok(())
-    }
-}
+mod directory_reader;
 
 impl FileSystemContext for StudioFsContext {
     type FileContext = StudioFileHandle;
@@ -2727,7 +2531,11 @@ impl AsyncFileSystemContext for StudioFsContext {
         buffer: &mut [u8],
     ) -> winfsp::Result<u32> {
         let _callback = self.async_callback_tracker.try_enter()?;
-        <Self as FileSystemContext>::read_directory(self, context, pattern, marker, buffer)
+        let _ = pattern;
+        if marker.is_none() {
+            self.populate_directory_async(context).await?;
+        }
+        Ok(context.dir_buffer.read(marker, buffer))
     }
 
     fn spawn_task(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
@@ -3327,6 +3135,23 @@ mod tests {
     }
 
     #[test]
+    fn directory_snapshot_async_population_reuses_the_snapshot_and_releases_tracker() {
+        let (_tmp, vfs, ctx, _queue) = make_test_context("async-directory-snapshot");
+        vfs.create(ROOT_INO, b"async.txt", 0, 0, 0o644).unwrap();
+        let handle = StudioFileHandle::new(ROOT_INO, true, 0, OpenFlags::RDONLY);
+        for _ in 0..2 {
+            ctx.rt
+                .block_on(ctx.populate_directory_async(&handle))
+                .unwrap();
+        }
+        assert_eq!(ctx.directory_snapshot_cache.snapshot().hits, 1);
+        assert!(
+            ctx.async_callback_tracker
+                .wait_for_quiescence(std::time::Duration::from_secs(1))
+        );
+    }
+
+    #[test]
     fn directory_snapshot_stores_compact_entries_for_short_names() {
         let (_tmp, vfs, mut ctx, _queue) = make_test_context("compact-directory-snapshot");
         let long_name = "a-longer-child-name.txt";
@@ -3339,8 +3164,9 @@ mod tests {
         let child_size = std::mem::size_of::<super::directory_cache::DirectorySnapshotChild>();
         let name_units = long_name.encode_utf16().count() + short_name.encode_utf16().count();
         let expected_bytes = 2 * entry_size + 2 * child_size + name_units * 2;
-        ctx.directory_snapshot_cache =
-            super::directory_cache::DirectorySnapshotCache::new(1, expected_bytes);
+        ctx.directory_snapshot_cache = Arc::new(
+            super::directory_cache::DirectorySnapshotCache::new(1, expected_bytes),
+        );
         let handle = StudioFileHandle::new(ROOT_INO, true, 0, OpenFlags::RDONLY);
         let lock = handle
             .dir_buffer
@@ -3385,8 +3211,9 @@ mod tests {
         let one_child_bytes = std::mem::size_of::<super::directory_cache::DirectorySnapshotChild>()
             + child_name_units * std::mem::size_of::<u16>();
         let byte_budget = fixed_byte_size + one_child_bytes;
-        ctx.directory_snapshot_cache =
-            super::directory_cache::DirectorySnapshotCache::new(1, byte_budget);
+        ctx.directory_snapshot_cache = Arc::new(
+            super::directory_cache::DirectorySnapshotCache::new(1, byte_budget),
+        );
         let handle = StudioFileHandle::new(ROOT_INO, true, 0, OpenFlags::RDONLY);
 
         let lock = handle
