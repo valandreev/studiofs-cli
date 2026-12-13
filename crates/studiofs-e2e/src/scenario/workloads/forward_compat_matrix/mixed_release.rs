@@ -1303,9 +1303,13 @@ fn exercise_dirty_restart(
         expect_bytes(&writer_mount, &marker, &bytes)?;
         wait_for_dirty_marker(controller, writer, bytes.len())?;
         controller.force_kill(writer)?;
+        // Require live mount admission on both releases. S3 stays unavailable
+        // until the writer has recovered the pending upload.
+        compose.start_service(POSTGRES_SERVICE_NAME, &SystemCommandExecutor)?;
+        services.retain(|service| *service != POSTGRES_SERVICE_NAME);
         controller.remount_until_lifecycle_ready(writer)?;
         expect_bytes(&writer_mount, &marker, &bytes)?;
-        // The pending upload, not the offline peer's view, proves the bytes
+        // The pending upload, not the peer's view, proves the bytes
         // were still unpublished across the restart.
         wait_for_dirty_marker(controller, writer, bytes.len())
     })();
@@ -1324,7 +1328,7 @@ fn exercise_dirty_restart(
         &op_name(writer, DIRTY_RESTART_STEP),
         CellStatus::Passed,
         format!(
-            "one pending upload survived offline process restart and published to reconnected {peer}; sha256={}",
+            "one pending upload survived an S3-offline process restart and published to reconnected {peer}; sha256={}",
             bytes_sha256(&bytes)
         ),
     );

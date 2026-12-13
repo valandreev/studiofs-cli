@@ -49,6 +49,21 @@ Core principles:
 - Remote visibility switches atomically at the file-version boundary after
   payload upload, metadata publication, and peer apply.
 
+## Mount admission and revocation
+
+Before native attachment, every shared mount authenticates to PostgreSQL or
+a Redis-compatible controller and reads the UUID of its configured volume
+under a deadline. A local root, a saved client slot or a previously verified
+storage marker cannot substitute for this check. Local-only volumes and
+offline administrative opens retain their existing behavior.
+
+After admission, a controller outage leaves local serving in place. The
+replication worker checks access with a fresh connection on its session
+heartbeat so pooled connections cannot indefinitely hide account changes.
+An explicit authentication or authorization rejection triggers the native
+graceful unmount path. Shutdown preserves unpublished metadata and payloads
+for replay after an authorized remount.
+
 ## Workspace Graph
 
 ```text

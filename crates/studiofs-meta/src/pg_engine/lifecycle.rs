@@ -48,7 +48,7 @@ impl PgMetaEngine {
 
     pub(super) fn start_background_poll(
         engine: Weak<Self>,
-        interval: Duration,
+        replication_interval: Option<Duration>,
         shutdown: Arc<AtomicBool>,
         wakeup: Arc<(Mutex<bool>, Condvar)>,
     ) -> MetaResult<std::thread::JoinHandle<()>> {
@@ -58,7 +58,7 @@ impl PgMetaEngine {
                 let _cancellation = super::runtime::WorkerRemoteCancellationScope::enter();
                 let mut last_retained_sweep: Option<Instant> = None;
                 let mut s3_refresh_failed = false;
-                let mut poll_deadline = Instant::now() + interval;
+                let mut poll_deadline = replication_interval.map(|interval| Instant::now() + interval);
                 let mut heartbeat_deadline = Instant::now() + super::client_sessions::HEARTBEAT_INTERVAL;
                 loop {
                     if shutdown.load(Ordering::Acquire) {
@@ -68,7 +68,7 @@ impl PgMetaEngine {
                     let mut wakeup_guard = wakeup_lock
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let deadline = poll_deadline.min(heartbeat_deadline);
+                    let deadline = poll_deadline.map_or(heartbeat_deadline, |poll| poll.min(heartbeat_deadline));
                     while !*wakeup_guard {
                         if shutdown.load(Ordering::Acquire) {
                             return;
@@ -84,7 +84,7 @@ impl PgMetaEngine {
                             Err(poisoned) => poisoned.into_inner().0,
                         };
                     }
-                    let poll_due = *wakeup_guard || Instant::now() >= poll_deadline;
+                    let poll_due = poll_deadline.is_some_and(|deadline| *wakeup_guard || Instant::now() >= deadline);
                     *wakeup_guard = false;
                     drop(wakeup_guard);
                     if shutdown.load(Ordering::Acquire) {
@@ -94,9 +94,12 @@ impl PgMetaEngine {
                         break;
                     };
                     if Instant::now() >= heartbeat_deadline {
-                        if engine.remote_identity_validated.load(Ordering::Acquire) {
+                        if replication_interval.is_some() && engine.remote_identity_validated.load(Ordering::Acquire) {
                             engine.heartbeat_client_session();
                         }
+                        // The runtime reports explicit denial. An inconclusive probe
+                        // must never change local authority or interrupt the session.
+                        let _ = engine.recheck_mount_access();
                         heartbeat_deadline = Instant::now() + super::client_sessions::HEARTBEAT_INTERVAL;
                     }
                     if !poll_due {
@@ -219,7 +222,7 @@ impl PgMetaEngine {
                             "shared metadata background synchronization did not complete"
                         );
                     }
-                    poll_deadline = Instant::now() + interval;
+                    poll_deadline = replication_interval.map(|interval| Instant::now() + interval);
                 }
             })
             .map_err(|error| {

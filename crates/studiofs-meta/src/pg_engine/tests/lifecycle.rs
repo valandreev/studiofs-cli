@@ -1,6 +1,59 @@
 use super::*;
 use crate::trash::decode_retained_entry;
 
+#[test]
+fn mount_access_runtime_only_denial_requests_shutdown_and_preserves_local_work() {
+    let (dir, mut engine) = temp_pg_engine_for_unit();
+    let access = Arc::new(crate::MountAccess::default());
+    engine.mount_access = Some(access.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    access.on_revoked(move || tx.send(()).unwrap());
+    let file = engine
+        .create_file(ROOT_INO, b"pending", 0, 0, 0o644)
+        .unwrap();
+    let pending = engine.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let ack = engine
+        .local
+        .get_counter(LOCAL_PG_FLUSHED_EVENT_SEQ)
+        .unwrap();
+    assert!(pending > ack);
+
+    for error in [
+        MetaError::RemoteUnavailable(String::new()),
+        MetaError::Timeout(String::new()),
+        MetaError::Storage(String::new()),
+    ] {
+        assert!(
+            engine
+                .run_async::<(), _>(async move { Err(error) })
+                .is_err()
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+    }
+    let denied = super::super::shared_adapter::meta_error_to_shared(
+        "publish",
+        MetaError::ControllerAccessDenied,
+    );
+    let _ = engine.run_async::<(), _>(async move { Err(denied.into_meta_error()) });
+    rx.try_recv().expect("denial must request native unmount");
+    engine.sync_local_metadata().unwrap();
+    engine.prepare_for_close().unwrap();
+    drop(engine);
+    let reopened = reopen_unit_pg_engine_for_test(&dir.path().join("meta.redb"));
+    assert_eq!(reopened.lookup(ROOT_INO, b"pending").unwrap().ino, file.ino);
+    assert_eq!(reopened.local.get_counter(NEXT_EVENT_SEQ).unwrap(), pending);
+    assert_eq!(
+        reopened
+            .local
+            .get_counter(LOCAL_PG_FLUSHED_EVENT_SEQ)
+            .unwrap(),
+        ack
+    );
+}
+
 fn retained_test_source_fences(
     engine: &PgMetaEngine,
     receipt: Ino,
@@ -4746,7 +4799,7 @@ fn prepare_for_close_cancels_poll_metadata_sync() {
         }));
         let handle = PgMetaEngine::start_background_poll(
             Arc::downgrade(&engine),
-            Duration::from_secs(3600),
+            Some(Duration::from_secs(3600)),
             engine.background_workers.poll_shutdown(),
             engine.background_workers.poll_wakeup(),
         )

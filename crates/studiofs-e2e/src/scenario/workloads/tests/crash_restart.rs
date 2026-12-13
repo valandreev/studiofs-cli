@@ -64,10 +64,10 @@ fn crash_restart_recovery_runs_both_modes_reuses_client_root_and_converges() {
             &format!("{POSTGRES_SERVICE_NAME}_stop"),
             "snapshot_offline",
             "force_kill_client-a",
+            &format!("{POSTGRES_SERVICE_NAME}_start"),
             "remount_client-a",
             "snapshot_offline",
             &format!("{RUSTFS_SERVICE_NAME}_start"),
-            &format!("{POSTGRES_SERVICE_NAME}_start"),
             "snapshot_online",
             "force_kill_client-a",
             "remount_client-a",
@@ -144,7 +144,6 @@ fn crash_restart_rejects_peer_visible_while_services_are_offline() {
     );
     assert!(driver.actions.borrow().ends_with(&[
         format!("{RUSTFS_SERVICE_NAME}_start"),
-        format!("{POSTGRES_SERVICE_NAME}_start"),
         "unmount_all".to_string()
     ]));
 }
@@ -567,8 +566,9 @@ fn crash_restart_restores_both_services_after_offline_remount_failure() {
             .contains("injected offline remount failure")
     );
     assert!(driver.actions.borrow().ends_with(&[
-        format!("{RUSTFS_SERVICE_NAME}_start"),
         format!("{POSTGRES_SERVICE_NAME}_start"),
+        "remount_client-a".to_string(),
+        format!("{RUSTFS_SERVICE_NAME}_start"),
         "unmount_all".to_string(),
     ]));
 }
@@ -603,7 +603,6 @@ fn crash_restart_restores_rustfs_after_postgres_stop_failure() {
 #[test]
 fn crash_restart_reports_primary_and_all_service_restore_errors() {
     let (context, mut driver, _temp) = crash_restart_fault_fixture();
-    driver.offline_remount_fails = true;
     driver.publication_start_fails = true;
 
     let error = run_crash_restart_with_driver(
@@ -617,7 +616,7 @@ fn crash_restart_reports_primary_and_all_service_restore_errors() {
     let ScenarioError::CrashRestartRestoreAfterFailure { primary, restore } = error else {
         panic!("expected recovery and restore errors, got {error}");
     };
-    assert!(primary.contains("injected offline remount failure"));
+    assert!(primary.contains("injected publication start failure"));
     assert!(restore.contains(&format!("{RUSTFS_SERVICE_NAME}:")));
     assert!(restore.contains(&format!("{POSTGRES_SERVICE_NAME}:")));
     assert_eq!(driver.actions.borrow().last().unwrap(), "unmount_all");

@@ -514,8 +514,8 @@ and after final convergence.
 
 The four cells cover bidirectional namespace and file mutations, fresh
 checkpoint bootstrap after pruning, warm event replay across a stop and
-remount, and publication of previously unpublished payloads after an offline
-process restart. Both releases read the other's checkpoint and payloads.
+remount, and publication of previously unpublished payloads after a restart
+with S3 offline. Restore the metadata controller before remounting. Both releases read the other's checkpoint and payloads.
 Each checkpoint check validates the published `metadata_state` checkpoint
 the way a bootstrapping client does and requires format 4 read from the
 checkpoint bytes, with no alternative encodings.

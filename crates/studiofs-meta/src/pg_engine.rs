@@ -165,6 +165,7 @@ type PgBackgroundWorker = crate::shared_metadata::coordination::workers::Backgro
 pub struct PgMetaEngine {
     local: Arc<RedbMetaEngine>,
     backend: shared_backend::SharedBackendHandle,
+    mount_access: Option<Arc<crate::MountAccess>>,
     volume_id: i64,
     client_id: Mutex<String>,
     client_slot_plus_one: AtomicU64,
@@ -738,6 +739,12 @@ impl PgMetaEngine {
     }
 
     pub(super) fn record_pg_sync_failure(&self, error: &MetaError) {
+        // Some publication paths return a nested result from the async bridge.
+        if matches!(error, MetaError::ControllerAccessDenied)
+            && let Some(access) = &self.mount_access
+        {
+            access.revoke();
+        }
         if let Ok(mut progress) = self.pg_sync_progress_state.lock() {
             progress.current_page = None;
             if matches!(
@@ -1358,6 +1365,78 @@ impl PgMetaEngine {
         path: impl AsRef<Path>,
         options: PgOpenOptions,
     ) -> MetaResult<Arc<Self>> {
+        Self::open_inner(path.as_ref(), options, None)
+    }
+
+    fn shared_backend(
+        info: &FormatInfo,
+        pg_pool_size: usize,
+        connect_timeout: Duration,
+        command_timeout: Duration,
+    ) -> MetaResult<(shared_backend::SharedBackendHandle, i64)> {
+        Ok(match info.metadata.backend {
+            MetadataBackend::Postgres => {
+                let pg = info.metadata.postgres.as_ref().ok_or_else(|| {
+                    MetaError::Storage(
+                        "missing metadata.postgres config for Postgres backend".to_string(),
+                    )
+                })?;
+                if pg.url.trim().is_empty() {
+                    return Err(MetaError::Storage(
+                        "metadata.postgres.url must not be empty".to_string(),
+                    ));
+                }
+                let pool_size = resolve_pg_pool_size(pg_pool_size)?;
+                let command_pool = Arc::new(runtime::PgConnectionPool::new(
+                    pg.url.clone(),
+                    connect_timeout,
+                    connect_timeout,
+                    pool_size,
+                )?);
+                (
+                    shared_backend::SharedBackendHandle::postgres(
+                        command_pool,
+                        connect_timeout,
+                        command_timeout,
+                    ),
+                    pg.volume_id,
+                )
+            }
+            #[cfg(feature = "redis")]
+            MetadataBackend::RedisCompatible => {
+                let redis = crate::redis_engine::binding::volume_binding(info)?;
+                let adapter = crate::redis_engine::binding::volume_adapter_lazy(redis)?;
+                (
+                    shared_backend::SharedBackendHandle::redis(adapter, command_timeout),
+                    redis.volume_id,
+                )
+            }
+            #[cfg(not(feature = "redis"))]
+            MetadataBackend::RedisCompatible => return Err(MetaError::RedisMountUnsupported),
+            MetadataBackend::RedbLocal => {
+                return Err(MetaError::Storage("shared metadata binding missing".into()));
+            }
+        })
+    }
+
+    // Existing connections can remain authenticated after an account is disabled.
+    // A separate checkout must authenticate again, even on an otherwise idle mount.
+    fn recheck_mount_access(&self) -> MetaResult<()> {
+        if self.mount_access.is_none() {
+            return Ok(());
+        }
+        let info = self.local.get_format_info()?;
+        let (probe, volume_id) =
+            Self::shared_backend(&info, 1, self.connect_timeout, self.command_timeout)?;
+        self.run_async(async move { probe.fetch_remote_uuid(volume_id).await })
+            .map(|_| ())
+    }
+
+    pub(crate) fn open_inner(
+        path: &Path,
+        options: PgOpenOptions,
+        mount_access: Option<Arc<crate::MountAccess>>,
+    ) -> MetaResult<Arc<Self>> {
         let local = Arc::new(RedbMetaEngine::open(path)?);
         let repair_local_graph_recovery_pending =
             local.get_counter(LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER)? != 0;
@@ -1438,53 +1517,28 @@ impl PgMetaEngine {
             )),
         );
 
-        let (backend, volume_id) = match info.metadata.backend {
-            MetadataBackend::Postgres => {
-                let pg = info.metadata.postgres.as_ref().ok_or_else(|| {
-                    MetaError::Storage(
-                        "missing metadata.postgres config for Postgres backend".to_string(),
-                    )
-                })?;
-                if pg.url.trim().is_empty() {
-                    return Err(MetaError::Storage(
-                        "metadata.postgres.url must not be empty".to_string(),
-                    ));
-                }
-                let pool_size = resolve_pg_pool_size(options.pg_pool_size)?;
-                let command_pool = Arc::new(runtime::PgConnectionPool::new(
-                    pg.url.clone(),
-                    connect_timeout,
-                    connect_timeout,
-                    pool_size,
-                )?);
-                (
-                    shared_backend::SharedBackendHandle::postgres(
-                        command_pool,
-                        connect_timeout,
-                        command_timeout,
-                    ),
-                    pg.volume_id,
-                )
-            }
-            #[cfg(feature = "redis")]
-            MetadataBackend::RedisCompatible => {
-                let redis = crate::redis_engine::binding::volume_binding(&info)?;
-                let adapter = crate::redis_engine::binding::volume_adapter_lazy(redis)?;
-                (
-                    shared_backend::SharedBackendHandle::redis(adapter, command_timeout),
-                    redis.volume_id,
-                )
-            }
-            #[cfg(not(feature = "redis"))]
-            MetadataBackend::RedisCompatible => return Err(MetaError::RedisMountUnsupported),
-            MetadataBackend::RedbLocal => unreachable!("checked above"),
-        };
+        let (backend, volume_id) = Self::shared_backend(
+            &info,
+            options.pg_pool_size,
+            connect_timeout,
+            command_timeout,
+        )?;
+        let remote_runtime = runtime::RemoteRuntime::new("studiofs-pg-remote-runtime")?;
+        if mount_access.is_some() {
+            let probe = backend.clone();
+            let result =
+                remote_runtime.block_on(async move { probe.fetch_remote_uuid(volume_id).await });
+            crate::mount_access::admit(&info.uuid, result)?;
+        }
 
         let remote_transport_unavailable = if defer_remote_startup_probes {
             false
         } else {
             match backend.validate_startup_schema(volume_id) {
                 Ok(StartupSchemaValidation::Available) => false,
+                Ok(StartupSchemaValidation::Fallback(error)) if mount_access.is_some() => {
+                    return Err(error);
+                }
                 Ok(StartupSchemaValidation::Fallback(error)) => {
                     warn!(
                         error = %error,
@@ -1565,6 +1619,7 @@ impl PgMetaEngine {
         let engine = Arc::new(Self {
             local,
             backend,
+            mount_access,
             volume_id,
             client_id: Mutex::new(
                 client_slot
@@ -1610,7 +1665,7 @@ impl PgMetaEngine {
             pending_state: Mutex::new(PendingReplicationState::default()),
             pending_hidden_window: Mutex::new(None),
             pending_visible_window: Mutex::new(None),
-            remote_runtime: runtime::RemoteRuntime::new("studiofs-pg-remote-runtime")?,
+            remote_runtime,
             allocator_runtime: Mutex::new(inode_allocator::AllocatorRuntime::default()),
             allocator_refill_lock: Mutex::new(()),
             allocator_bootstrap_retry_state: common_allocator::AllocatorBootstrapRetry::default(),
@@ -1831,17 +1886,29 @@ impl PgMetaEngine {
         if engine.remote_identity_validated.load(Ordering::Acquire) {
             engine.heartbeat_client_session();
         }
+        if engine
+            .mount_access
+            .as_ref()
+            .is_some_and(|access| access.is_revoked())
+        {
+            return Err(MetaError::ControllerAccessDenied);
+        }
         if options.background_poll {
             engine.ensure_metadata_notify_listener_started()?;
+        }
+        // Disabling replication for a diagnostic mount cannot disable access checks.
+        if options.background_poll || engine.mount_access.is_some() {
             let handle = Self::start_background_poll(
                 Arc::downgrade(&engine),
-                engine.poll_interval,
+                options.background_poll.then_some(engine.poll_interval),
                 engine.background_workers.poll_shutdown(),
                 engine.background_workers.poll_wakeup(),
             )?;
             engine
                 .background_workers
                 .install_handle(PgBackgroundWorker::Poll, handle)?;
+        }
+        if options.background_poll {
             let checkpoint_handle = Self::start_background_checkpoint_coordinator(
                 Arc::downgrade(&engine),
                 engine.background_workers.poll_shutdown(),

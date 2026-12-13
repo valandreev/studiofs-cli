@@ -180,7 +180,7 @@ and read-only.
 `open_meta_engine_with_options(...)` selects backend in two phases:
 
 1. Probe `FormatInfo` via `RedbMetaEngine::read_format_info_readonly(path)` (read-only open, no exclusive write lock).
-2. If `metadata.backend == Postgres`, open `PgMetaEngine`; otherwise open `RedbMetaEngine`.
+2. PostgreSQL and Redis-compatible volumes use `PgMetaEngine` with their respective shared adapters. Local-only volumes use `RedbMetaEngine`.
 
 Safety and fallback behavior:
 - If the metadata DB file is missing (`NotFound`), readonly probe is treated as `NotFormatted`, and `RedbMetaEngine::open(...)` creates/opens local metadata.
@@ -196,19 +196,19 @@ Each StudioFS volume is assigned a unique `disk_uuid` during initialization (`st
 
 To prevent accidental data corruption or inconsistent states when a volume is deleted and recreated with the same name, StudioFS performs a mandatory UUID verification during `mount` and `destroy` operations:
 
-- **Mount**: the client may establish local serving readiness from a valid
-  local root independently of remote replay. UUID verification remains a
-  separate safety/authority check; a mismatch blocks remote use and
-  write-capable operation without turning replay into an unbounded mount wait.
+- **Mount**: `open_meta_engine_for_mount` requires a bounded read of the shared
+  volume UUID before starting replication workers. A mismatch refuses the mount.
+  Remote replay and write authority remain separate from this admission check.
 - **Destroy**: Before performing a remote destruction of S3 data and shared metadata, the UUID is verified. PostgreSQL volumes check it through the metadata engine before confirmation. Redis volumes check it when they read the shared format shown for confirmation, and again in the destroy fence before any deletion. If a mismatch is detected, the command deletes nothing and suggests using `--local` to only clean up the stale local metadata.
 
 ### Offline Behavior
 
-If the remote PostgreSQL database is unreachable during a `mount` or `destroy` command:
-- **Mount**: an existing valid local root can become locally serving-ready
-  without replaying remote history. Catch-up and any missing write authority
-  are reported separately, and a fresh client remains read-only until its
-  checkpoint, startup target, and authority requirements are satisfied.
+- **New shared mount**: PostgreSQL or the Redis-compatible controller must be
+  reachable and authorize the volume read, including after a crash. A timeout
+  or refusal leaves the local root available for a later attempt.
+- **Running mount**: network failures leave local work available. Explicit
+  controller denial requests graceful shutdown and preserves pending work.
+  A fresh client still needs its checkpoint, startup target and write authority.
 - **Discover**: a new client cannot complete checkpoint-first bootstrap without
   a valid remote checkpoint, but an already imported local checkpoint remains a
   recoverable local/read-only state for a later catch-up attempt.

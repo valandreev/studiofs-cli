@@ -3,6 +3,17 @@
 
 The volume is ready, but your editing application does not yet know where to find the media. Let us mount it in your computer's file system: in Windows it will appear as a drive with a letter, and on macOS or Linux as a folder. That is what `studiofs mount` does.
 
+## Access to a shared volume
+
+Each time you mount, PostgreSQL or Valkey must be reachable and allow your
+account to read the volume metadata. If the controller is unavailable, restore
+connectivity and try again. A saved mount or local cache cannot bypass this check.
+
+A temporary outage leaves an already mounted drive available. If the controller
+explicitly denies access, StudioFS unmounts the drive. Keep the local metadata
+and cache. After the administrator restores access, mount again on the same
+computer with the same client root to resume publishing pending changes.
+
 ## Windows: choosing an available drive letter
 
 Open PowerShell and run:

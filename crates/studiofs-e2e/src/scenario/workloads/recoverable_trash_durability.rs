@@ -377,6 +377,10 @@ fn probe(
             context.scenario_dir.join("writer-killed-before-reopen.db"),
         )?;
         eprintln!("trash durability: writer hard killed with unpublished durable receipts");
+        if postgres_offline {
+            // Reauthorize the writer while payload publication remains blocked.
+            compose.start_service(POSTGRES_SERVICE_NAME, &SystemCommandExecutor)?;
+        }
         warm.remount("client-a")?;
     }
     for (path, bytes) in [
@@ -434,7 +438,6 @@ fn probe(
         eprintln!(
             "trash durability: S3-offline reopen retained exact bytes and restored file/directory"
         );
-        compose.start_service(POSTGRES_SERVICE_NAME, &SystemCommandExecutor)?;
         compose.start_service(RUSTFS_SERVICE_NAME, &SystemCommandExecutor)?;
         *paused = false;
     }
@@ -534,7 +537,7 @@ fn probe(
     save(
         context,
         "durability-summary.json",
-        &json!({"offline_crash_replay": offline_crash_replay, "hard_kill": offline_crash_replay, "same_writer_metadata_cache_reopened": offline_crash_replay, "file_and_directory_restored_while_s3_stopped": offline_crash_replay, "postgres_offline_during_reopen": postgres_offline, "shared_head_before": shared_before, "shared_head_after": shared_after, "peer_exact_bytes_after_publication": true, "fresh_remote_bootstrap": true, "cold_metadata_absent_before_discover": true, "cold_cache_empty_before_discover": true, "warm_clients_unmounted_before_cold_discover": true, "cold_s3_gets_before": gets_before, "cold_s3_gets_after": gets_after, "checked_paths": checked_paths, "expected_attrs": expected_attrs, "actual_attrs": actual_attrs, "file_sha256": bytes_sha256(BODY), "child_sha256": bytes_sha256(CHILD)}),
+        &json!({"offline_crash_replay": offline_crash_replay, "hard_kill": offline_crash_replay, "same_writer_metadata_cache_reopened": offline_crash_replay, "file_and_directory_restored_while_s3_stopped": offline_crash_replay, "postgres_offline_during_reopen": false, "shared_head_before": shared_before, "shared_head_after": shared_after, "peer_exact_bytes_after_publication": true, "fresh_remote_bootstrap": true, "cold_metadata_absent_before_discover": true, "cold_cache_empty_before_discover": true, "warm_clients_unmounted_before_cold_discover": true, "cold_s3_gets_before": gets_before, "cold_s3_gets_after": gets_after, "checked_paths": checked_paths, "expected_attrs": expected_attrs, "actual_attrs": actual_attrs, "file_sha256": bytes_sha256(BODY), "child_sha256": bytes_sha256(CHILD)}),
     )?;
     eprintln!(
         "trash durability: fresh client exact remote bytes/attributes/receipt and S3 GETs verified"

@@ -86,8 +86,13 @@ Mount a previously initialized volume. On Windows, the mount point is a drive \
 letter (e.g. Z:). On macOS and Linux, it is an existing directory path. Linux \
 mounts use libfuse3 and require `fusermount3` (and /dev/fuse) to be available.
 
+Each shared mount requires a reachable PostgreSQL or Redis-compatible controller \
+that grants access to the volume. A running mount survives outages and unmounts \
+on explicit access denial. Keep the local metadata and cache to publish pending \
+changes after access is restored.
+
 The local client uses its cached metadata database while synchronizing shared \
-state through PostgreSQL. Same-mount reads observe accepted writes \
+state in the background. Same-mount reads observe accepted writes \
 immediately through the Local-First view. Other mounts converge after \
 background upload and metadata publish; close does not imply a global \
 close-to-open barrier.

@@ -42,9 +42,9 @@ pub async fn connect_volume_adapter(config: &RedisConfig) -> MetaResult<Arc<Redi
     connect_redis_adapter(&config.url, &config.key_prefix).await
 }
 
-/// Builds the volume's adapter without contacting the server, so a local-first
-/// mount opens while Redis is down. The first command connects and proves
-/// admission; callers validate layout and library before remote use.
+/// Builds the adapter without contacting the server. Mount admission reads the
+/// volume UUID on the first connection. Layout and library checks still run
+/// before replication.
 pub fn volume_adapter_lazy(config: &RedisConfig) -> MetaResult<Arc<RedisEventLogAdapter>> {
     let prefix = RedisKeyPrefix::new(&config.key_prefix)?;
     let endpoint =

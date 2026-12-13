@@ -1552,7 +1552,7 @@ pub(in crate::scenario) fn run_crash_restart_mode(
                 convergence_timeout,
                 poll_interval,
             )?;
-            for service in [RUSTFS_SERVICE_NAME, POSTGRES_SERVICE_NAME] {
+            for service in [RUSTFS_SERVICE_NAME, metadata_service_name(context)] {
                 // A stop can change the service state even when it returns an error.
                 services_to_restore.push(service);
                 driver.stop_publication_service(service)?;
@@ -1591,6 +1591,13 @@ pub(in crate::scenario) fn run_crash_restart_mode(
 
         let restart_started = Instant::now();
         driver.force_kill(&crashed.name)?;
+        if offline {
+            // Cold admission needs the controller. Keep object storage down to
+            // prove unpublished payload recovery before any upload can finish.
+            let controller = metadata_service_name(context);
+            driver.start_publication_service(controller)?;
+            services_to_restore.retain(|service| *service != controller);
+        }
         driver.remount(&crashed.name, offline)?;
         let restart_elapsed_ms = restart_started.elapsed().as_millis();
 

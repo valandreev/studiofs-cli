@@ -196,6 +196,18 @@ Writeback rules:
 
 Foreground mounted IO uses the local metadata view.
 
+Before any shared mount attaches, including a read-only or automatic mount,
+the controller must accept the account and return the expected volume UUID.
+An unavailable controller, a timeout or an explicit denial refuses the mount.
+There is no offline grace period. Local-only volumes need no controller.
+
+A running mount continues through transient outages. An explicit controller
+authentication or authorization denial initiates graceful unmount. Ordinary
+file ACL failures and replication policy fences do not trigger this action.
+Retain the journal, local metadata and unpublished payloads so a later
+authorized mount can resume publication. No foreground callback performs a
+controller access probe.
+
 PostgreSQL responsibilities:
 
 - initial bootstrap and checkpoint loading;

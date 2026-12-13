@@ -720,10 +720,7 @@ fn keepalive_ping(sink: &PubSubSink, endpoint: &RedisEndpoint, limit: Duration) 
     Box::pin(async move {
         match tokio::time::timeout_at(deadline, sink.ping::<String>()).await {
             Ok(Ok(_)) => Ok(()),
-            Ok(Err(e)) => Err(unavailable(
-                &endpoint,
-                format!("keepalive PING failed: {e}"),
-            )),
+            Ok(Err(e)) => Err(classify_redis_error(&endpoint, &e)),
             Err(_) => Err(unavailable(&endpoint, "keepalive PING timed out")),
         }
     })
@@ -1122,7 +1119,7 @@ mod tests {
             ],
         );
         assert!(
-            matches!(&refused, Err(RedisTransportError::Unsupported { reason, .. }) if reason.contains("anchor")),
+            matches!(&refused, Err(RedisTransportError::Authentication { .. })),
             "a positive WAITAOF without the anchor write must not count, got {refused:?}"
         );
     }
@@ -1197,6 +1194,8 @@ mod tests {
                             }
                             ["WAITAOF", ..] => "*2\r\n:1\r\n:0\r\n".to_owned(),
                             ["PING", ..] => "+PONG\r\n".to_owned(),
+                            ["HGET", "SFS:V1:{V:1}:META", "UUID"] => bulk("unit-uuid"),
+                            ["HGET", ..] => "-NOPERM no access to this volume\r\n".to_owned(),
                             _ => "+OK\r\n".to_owned(),
                         };
                         if write.write_all(reply.as_bytes()).await.is_err() {
@@ -1207,6 +1206,61 @@ mod tests {
             }
         });
         (port, server)
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mount_access_redis_proves_the_bound_volume_even_with_deferred_startup() {
+        use crate::{
+            FormatInfo, FormatInfoDataStore, MetaError, MetaFormat, MetaOpenOptions, MountAccess,
+            RedbMetaEngine,
+        };
+        let (port, server) = fake_redis(Arc::new(Mutex::new("noeviction".into()))).await;
+        let dir = studiofs_test_support::workspace_target_tempdir("mount-access-");
+        for volume_id in [1, 2] {
+            let path = dir.path().join(format!("{volume_id}.db"));
+            let mut info = FormatInfo::new(
+                "demo".into(),
+                "unit-uuid".into(),
+                FormatInfoDataStore {
+                    endpoint: "http://127.0.0.1:9000".into(),
+                    bucket: "test".into(),
+                    access_key: "test".into(),
+                    secret_key: "test".into(),
+                    region: String::new(),
+                },
+                4,
+            )
+            .unwrap();
+            info.metadata.backend = crate::schema::MetadataBackend::RedisCompatible;
+            info.metadata.redis = Some(crate::schema::RedisConfig {
+                url: format!("redis://127.0.0.1:{port}/0"),
+                volume_id,
+                key_prefix: "sfs:v1".into(),
+            });
+            let local = RedbMetaEngine::open(&path).unwrap();
+            local.set_format_info(&info).unwrap();
+            local.init_root(0, 0).unwrap();
+            drop(local);
+            let result = crate::open_meta_engine_for_mount(
+                path,
+                MetaOpenOptions {
+                    background_poll: false,
+                    defer_remote_startup_probes: true,
+                    ..Default::default()
+                },
+                Arc::new(MountAccess::default()),
+            );
+            if volume_id == 1 {
+                let engine = result.unwrap();
+                assert_eq!(engine.get_format_info().unwrap().uuid, "unit-uuid");
+                engine.prepare_for_close().unwrap();
+            } else {
+                assert!(matches!(result, Err(MetaError::ControllerAccessDenied)));
+            }
+        }
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

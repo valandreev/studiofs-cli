@@ -253,6 +253,7 @@ pub(super) fn meta_error_to_shared(
         MetaError::EventTooLarge { estimated, limit } => {
             SharedMetadataError::EventTooLarge { estimated, limit }
         }
+        MetaError::ControllerAccessDenied => SharedMetadataError::ControllerAccessDenied,
         MetaError::Timeout(detail) => SharedMetadataError::DeadlineExceeded {
             operation,
             detail: RedactedBackendMessage::new(detail),

@@ -75,6 +75,9 @@ pub(crate) trait MetadataNotificationHooks {
     /// Returns `false` if the owning engine has been dropped.
     fn is_alive(&self) -> bool;
 
+    /// A controller rejected the notification account or subscription.
+    fn on_access_denied(&self) {}
+
     /// Called before each reconnect attempt after the initial subscribe.
     fn on_reconnect_attempt(&self);
 
@@ -131,7 +134,10 @@ pub(crate) async fn run_metadata_notification_loop(
             Ok(NotificationControl::Continue) => {
                 reconnect_delay = config.backoff.min_delay;
             }
-            Err(_) => {
+            Err(error) => {
+                if matches!(error, SharedMetadataError::ControllerAccessDenied) {
+                    hooks.on_access_denied();
+                }
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,

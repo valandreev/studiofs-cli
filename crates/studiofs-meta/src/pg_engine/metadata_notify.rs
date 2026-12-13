@@ -18,6 +18,14 @@ impl MetadataNotificationHooks for PgMetadataNotificationHooks {
         self.engine.upgrade().is_some()
     }
 
+    fn on_access_denied(&self) {
+        if let Some(engine) = self.engine.upgrade()
+            && let Some(access) = &engine.mount_access
+        {
+            access.revoke();
+        }
+    }
+
     fn on_reconnect_attempt(&self) {
         if let Some(engine_arc) = self.engine.upgrade() {
             engine_arc
