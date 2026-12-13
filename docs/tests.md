@@ -2468,6 +2468,19 @@ cargo test -p studiofs-linux-fuse --lib runtime_stats_open_serves_captured_snaps
 This focused test does not establish mounted acceptance. The mounted check is
 `studiofs perf <mount> --json --count 1` on a Linux mount, which must succeed.
 
+### VFS idle and permit waiters
+
+The last foreground I/O permit must wake both idle waiters. The AIMD test
+releases two permits after both admission checks fail, before either waiter
+first polls its notification. Both must proceed without a third release.
+Prefetch tests check zero wait, a fixed deadline, and a foreground request
+queued behind prefetch. One release must wake the reader when only its
+reserved slot is available.
+
+```sh
+cargo test -p studiofs-vfs --lib -- last_foreground_permit_wakes_all_idle_waiters two_neutral_releases_admit_both_waiting_acquires prefetch_permit_respects_zero_wait_and_original_deadline one_release_wakes_foreground_behind_reserved_prefetch
+```
+
 ### SFS-885 Fragmented Overlay Mutation Regressions
 
 Random small writes used to leave one overlay record per write, so the
