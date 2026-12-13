@@ -2292,6 +2292,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_unknown_survives_checkout_failure_on_republish() {
+        let transport = Scripted::new(vec![
+            Step::Fcall(FN_PUBLISH_EVENT_BATCH, Err(unavailable())),
+            Step::Reprove(RedisAdmission::ReadWrite),
+            Step::Query("HGET", Ok(bulk("0:0:0:0"))),
+            Step::Fcall(
+                FN_PUBLISH_EVENT_BATCH,
+                Err(RedisTransportError::NotDispatched(Box::new(unavailable()))),
+            ),
+        ]);
+        let adapter = adapter_with(&transport);
+        leave_unknown_outcome(&adapter, &sample_request(101)).await;
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn checkout_failure_before_first_publish_leaves_no_pending_unknown() {
+        let transport = Scripted::new(vec![Step::Fcall(
+            FN_PUBLISH_EVENT_BATCH,
+            Err(RedisTransportError::NotDispatched(Box::new(unavailable()))),
+        )]);
+        let adapter = adapter_with(&transport);
+        let error = adapter
+            .publish_event_batch(&sample_request(101), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
+        assert_eq!(adapter.pending_unknown_publication(1), None);
+        assert_eq!(adapter.next_batch_identity(1).unwrap().slot_seq, 1);
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
     async fn pending_unknown_is_cleared_only_when_transport_proves_no_dispatch() {
         let cases = [
             (

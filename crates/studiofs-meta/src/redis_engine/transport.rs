@@ -80,6 +80,20 @@ async fn bound_transport_call<T, F>(
 where
     F: Future<Output = RedisTransportResult<T>>,
 {
+    let polled = AtomicBool::new(false);
+    bound_tracked_call(endpoint, ctx, &polled, async {
+        polled.store(true, Ordering::Relaxed);
+        fut.await
+    })
+    .await
+}
+
+async fn bound_tracked_call<T>(
+    endpoint: &str,
+    ctx: &RemoteCallContext,
+    dispatched: &AtomicBool,
+    fut: impl Future<Output = RedisTransportResult<T>>,
+) -> RedisTransportResult<T> {
     let deadline = || RedisTransportError::Unavailable {
         endpoint: endpoint.to_owned(),
         detail: RedactedBackendMessage::new("operation deadline elapsed"),
@@ -91,19 +105,13 @@ where
     let Some(remaining) = ctx.remaining() else {
         return Err(not_dispatched(deadline()));
     };
-    // Set on the first poll of `fut`; until then nothing can reach the server.
-    let polled = AtomicBool::new(false);
-    let tracked = async {
-        polled.store(true, Ordering::Relaxed);
-        fut.await
-    };
     let result = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => Err(RedisTransportError::Cancelled),
-        res = tokio::time::timeout(remaining, tracked) => res.unwrap_or_else(|_| Err(deadline())),
+        res = tokio::time::timeout(remaining, fut) => res.unwrap_or_else(|_| Err(deadline())),
     };
     match result {
-        Err(error) if !polled.load(Ordering::Relaxed) => Err(not_dispatched(error)),
+        Err(error) if !dispatched.load(Ordering::Relaxed) => Err(not_dispatched(error)),
         other => other,
     }
 }
@@ -131,10 +139,12 @@ impl RedisCommandTransport for RedisPool {
     ) -> RedisTransportFuture<'a, (redis::Value, DurableWriteOutcome)> {
         Box::pin(async move {
             let endpoint = self.endpoint_redacted();
-            bound_transport_call(
+            let dispatched = AtomicBool::new(false);
+            bound_tracked_call(
                 &endpoint,
                 ctx,
-                RedisPool::execute_fcall_waitaof(self, cmd, &ctx.cancel),
+                &dispatched,
+                self.execute_fcall_waitaof_tracked(cmd, &ctx.cancel, &dispatched),
             )
             .await
         })

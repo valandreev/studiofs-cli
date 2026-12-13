@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::redis_transport::RedisAdmission;
@@ -456,7 +456,10 @@ pub(super) async fn publish_prepared_event_batch_reconciled(
             Ok(outcome) => return Ok(outcome),
             Err(error) => error,
         };
-        if !(is_unknown_outcome_error(&error)
+        // A checkout failure alone needs no reconciliation. A prior attempt
+        // may still have reached Redis, so the flag spans all retries.
+        if !(maybe_dispatched.load(Ordering::Relaxed)
+            && is_unknown_outcome_error(&error)
             && reconciles < max_reconcile_attempts
             && !ctx.is_cancelled()
             && ctx.remaining().is_some())

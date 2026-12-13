@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -185,6 +186,17 @@ impl RedisPool {
         cmd: &redis::Cmd,
         cancel: &CancellationToken,
     ) -> RedisTransportResult<(redis::Value, DurableWriteOutcome)> {
+        self.execute_fcall_waitaof_tracked(cmd, cancel, &AtomicBool::new(false))
+            .await
+    }
+
+    /// Exposes the dispatch boundary to the engine's outer deadline and cancellation guard.
+    pub(crate) async fn execute_fcall_waitaof_tracked(
+        &self,
+        cmd: &redis::Cmd,
+        cancel: &CancellationToken,
+        dispatched: &AtomicBool,
+    ) -> RedisTransportResult<(redis::Value, DurableWriteOutcome)> {
         let waitaof_ms = u64::try_from(self.config.waitaof_timeout.as_millis()).unwrap_or(u64::MAX);
         let mut waitaof = redis::cmd("WAITAOF");
         waitaof.arg(1).arg(0).arg(waitaof_ms);
@@ -206,6 +218,8 @@ impl RedisPool {
             "durable fcall",
             cancel,
             async {
+                // From the first pipeline poll onward the reply may be lost after execution.
+                dispatched.store(true, Ordering::Relaxed);
                 pipe.query_async::<Vec<redis::Value>>(&mut checkout.conn)
                     .await
                     .map_err(|e| classify_redis_error(&self.endpoint, &e))
@@ -905,6 +919,54 @@ mod tests {
             retry_base_delay: Duration::from_millis(10),
             retry_max_delay: Duration::from_millis(50),
             ..RedisPoolConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn fcall_checkout_failure_is_not_dispatched() {
+        use crate::redis_engine::RedisCommandTransport;
+        use crate::shared_metadata::types::RemoteCallContext;
+
+        let pool = RedisPool::lazy(
+            endpoint(),
+            RedisPoolConfig {
+                max_connections: 1,
+                connect_timeout: Duration::from_millis(50),
+                ..fast_config(1)
+            },
+        )
+        .unwrap();
+        let _held = pool.permits.acquire().await.unwrap();
+        let ctx = RemoteCallContext::with_timeout(Duration::from_secs(5), CancellationToken::new());
+        let cmd = redis::cmd("FCALL");
+        let mut waiting = RedisCommandTransport::execute_fcall_waitaof(&pool, &cmd, &ctx);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        ctx.cancel.cancel();
+        assert_eq!(
+            waiting.await.unwrap_err(),
+            RedisTransportError::NotDispatched(Box::new(RedisTransportError::Cancelled))
+        );
+
+        // Outer deadline, inner permit timeout, then a closed semaphore.
+        for (timeout, closed) in [
+            (Duration::from_millis(5), false),
+            (Duration::from_secs(5), false),
+            (Duration::from_secs(5), true),
+        ] {
+            if closed {
+                pool.permits.close();
+            }
+            let ctx = RemoteCallContext::with_timeout(timeout, CancellationToken::new());
+            let error =
+                RedisCommandTransport::execute_fcall_waitaof(&pool, &redis::cmd("FCALL"), &ctx)
+                    .await
+                    .unwrap_err();
+            assert!(error.is_retryable());
+            assert!(
+                matches!(error, RedisTransportError::NotDispatched(ref cause)
+                if matches!(**cause, RedisTransportError::Unavailable { .. })),
+                "{error:?}"
+            );
         }
     }
 
