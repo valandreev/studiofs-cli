@@ -2,6 +2,11 @@ name: Rust CI
 
 on:
   workflow_dispatch:
+    inputs:
+      fskit_only:
+        description: Run only the native FSKit invalidation and rejected-open regressions
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,19 +50,39 @@ jobs:
       - name: Install macFUSE
         run: brew install --cask macfuse
 
+      - name: Native FSKit invalidation and rejected-open regressions
+        if: inputs.fskit_only
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          set -eo pipefail
+          framework=/Library/Filesystems/macfuse.fs/Contents/Frameworks/MFMount.framework
+          test -f "$framework/Headers/MFMount.h" && test -f "$framework/MFMount" || {
+            echo "::error::The native FSKit tests require MFMount.framework"
+            exit 1
+          }
+          cargo test -p studiofs-macfuse --lib -- fskit_invalid rejected_runtime_stats_open_releases_snapshot \
+            | tee "$RUNNER_TEMP/fskit-tests.log"
+          test "$(grep -cE '^test .*::fskit_invalid.* \.\.\. ok$' "$RUNNER_TEMP/fskit-tests.log")" -ge 4
+          grep -qE '^test .*::rejected_runtime_stats_open_releases_snapshot \.\.\. ok$' "$RUNNER_TEMP/fskit-tests.log"
+
       - name: cargo clippy
+        if: ${{ !inputs.fskit_only }}
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: cargo clippy (all features)
+        if: ${{ !inputs.fskit_only }}
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: cargo test
+        if: ${{ !inputs.fskit_only }}
         # Exclude the platform bridge crate so the workspace run does not duplicate
         # the work performed by the explicit named steps below. Those steps are
         # the sole source of signal for backend-owned macOS paths.
         run: cargo test --workspace --all-targets --exclude studiofs-macfuse -- --nocapture
 
       - name: cargo test (studiofs-macfuse — macOS paths)
+        if: ${{ !inputs.fskit_only }}
         # Sole runner for the macOS native bridge; macFUSE is the default macOS mount backend.
         # Keep it separate from the Linux FUSE bridge.
         run: cargo test -p studiofs-macfuse --lib -- --nocapture
@@ -65,6 +90,7 @@ jobs:
   # ─── Windows Verification ──────────────────────────────────────────
   windows:
     name: Windows
+    if: ${{ !inputs.fskit_only }}
     runs-on: windows-latest
     steps:
       - name: Checkout
