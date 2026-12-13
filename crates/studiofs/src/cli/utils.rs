@@ -500,7 +500,7 @@ pub(crate) fn read_mount_record(mount_point: &str) -> Result<MountRecordInfo> {
     let normalized = normalize_mount_point(mount_point);
     let path = pid_file_path(&normalized)?;
     let data = std::fs::read_to_string(&path)
-        .map_err(|_| anyhow!("No mount found for '{mount_point}'. Is it mounted?"))?;
+        .with_context(|| format!("No mount found for '{mount_point}'. Is it mounted?"))?;
     parse_mount_record(&data, &normalized)
 }
 
@@ -583,6 +583,39 @@ pub fn shutdown_event_name(mount_point: &str) -> String {
     format!("Local\\StudioFS_{sanitized}")
 }
 
+#[cfg(unix)]
+pub(super) fn send_unix_signal(pid: u32, signal: libc::c_int) -> io::Result<()> {
+    checked_unix_signal(pid, signal, |pid, signal| {
+        // SAFETY: Only positive, representable process IDs reach kill, never group selectors.
+        if unsafe { libc::kill(pid, signal) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    })
+}
+
+#[cfg(unix)]
+fn checked_unix_signal(
+    pid: u32,
+    signal: libc::c_int,
+    kill: impl FnOnce(libc::pid_t, libc::c_int) -> io::Result<()>,
+) -> io::Result<()> {
+    let pid = i32::try_from(pid)
+        .ok()
+        .filter(|&pid| pid > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid Unix PID"))?;
+    kill(pid, signal)
+}
+
+#[cfg(unix)]
+fn unix_process_running(pid: u32, signal: impl FnOnce(u32, libc::c_int) -> io::Result<()>) -> bool {
+    match signal(pid, 0) {
+        Ok(()) => true,
+        Err(error) => error.raw_os_error() == Some(libc::EPERM),
+    }
+}
+
 /// Check whether a process with the given PID is still alive.
 pub fn is_process_running(pid: u32) -> bool {
     #[cfg(windows)]
@@ -616,8 +649,7 @@ pub fn is_process_running(pid: u32) -> bool {
 
     #[cfg(unix)]
     {
-        // SAFETY: signal 0 is a portable process existence probe with no delivery side effects.
-        unsafe { libc::kill(pid as i32, 0) == 0 }
+        unix_process_running(pid, send_unix_signal)
     }
 }
 
@@ -1277,6 +1309,38 @@ mod tests {
     }
 
     // ── is_process_running ───────────────────────────────────────────────
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_process_running_distinguishes_denial_from_exit() {
+        for (errno, expected) in [(libc::EPERM, true), (libc::ESRCH, false)] {
+            let running = unix_process_running(12345, |pid, signal| {
+                assert_eq!((pid, signal), (12345, 0));
+                Err(io::Error::from_raw_os_error(errno))
+            });
+            assert_eq!(running, expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_signals_reject_group_selectors_before_calling_kill() {
+        for pid in [0, i32::MAX as u32 + 1, u32::MAX] {
+            for signal in [0, libc::SIGTERM, libc::SIGKILL] {
+                let error =
+                    checked_unix_signal(pid, signal, |_, _| panic!("unexpected kill")).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            }
+            assert!(!is_process_running(pid));
+        }
+        for pid in [1, i32::MAX as u32] {
+            checked_unix_signal(pid, 0, |target, signal| {
+                assert_eq!((target as u32, signal), (pid, 0));
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
 
     #[test]
     fn current_process_is_running() {
