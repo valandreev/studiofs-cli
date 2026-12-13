@@ -13,7 +13,7 @@ use super::{OpenFile, OpenFlags, ReadAheadOwner, ReadAheadToken};
 struct HandleCounts {
     open: u32,
     write: u32,
-    releasing: u32,
+    releasing: usize,
 }
 
 /// Keeps the inode owned while a last close waits for its Release session.
@@ -26,11 +26,10 @@ pub(super) struct LastRelease {
 impl Drop for LastRelease {
     fn drop(&mut self) {
         let mut handles = self.handles.write();
-        let counts = handles
-            .counts
-            .get_mut(&self.ino)
-            .expect("registered release");
-        counts.releasing -= 1;
+        let Some(counts) = handles.counts.get_mut(&self.ino) else {
+            return;
+        };
+        counts.releasing = counts.releasing.saturating_sub(1);
         if counts.open == 0 && counts.releasing == 0 {
             handles.counts.remove(&self.ino);
         }
@@ -227,7 +226,7 @@ impl HandleTable {
         let remaining_write = counts_for_inode.write;
         debug_assert_eq!(counts_for_inode.open, remaining);
         let release = (remaining == 0).then(|| {
-            counts_for_inode.releasing += 1;
+            counts_for_inode.releasing = counts_for_inode.releasing.saturating_add(1);
             LastRelease {
                 handles: Arc::clone(&self.handles),
                 ino: open_file.ino,
@@ -429,6 +428,33 @@ mod tests {
 
         assert!(closed.is_some());
         assert!(ht.get(opened.fh).is_none());
+    }
+
+    #[test]
+    fn last_release_drop_tolerates_missing_or_empty_counts() {
+        let ht = HandleTable::new();
+        for ino in [41, 42] {
+            let file = ht.open(ino, OpenFlags::RDWR, None, false);
+            let release = ht.close_with(file.fh, |_, _| {}).unwrap().3.unwrap();
+            if ino == 41 {
+                ht.handles.write().counts.remove(&ino);
+            } else {
+                ht.handles.write().counts.get_mut(&ino).unwrap().releasing = 0;
+            }
+            drop(release);
+            assert!(ht.begin_stale_cleanup(ino));
+        }
+    }
+
+    #[test]
+    fn last_release_count_never_wraps_to_zero() {
+        let ht = HandleTable::new();
+        let file = ht.open(42, OpenFlags::RDWR, None, false);
+        ht.handles.write().counts.get_mut(&42).unwrap().releasing = usize::MAX;
+        let release = ht.close_with(file.fh, |_, _| {}).unwrap().3.unwrap();
+        assert_eq!(ht.handles.read().counts[&42].releasing, usize::MAX);
+        drop(release);
+        assert!(!ht.begin_stale_cleanup(42));
     }
 
     #[test]
