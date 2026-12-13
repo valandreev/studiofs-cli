@@ -404,7 +404,9 @@ impl RedisPool {
         cancel: &CancellationToken,
     ) -> RedisTransportResult<MultiplexedConnection> {
         with_retry(&self.config, cancel, move || async move {
-            let mut conn = self.open_multiplexed(cancel).await?;
+            let mut conn = self
+                .open_multiplexed(self.config.connect_timeout, cancel)
+                .await?;
             bounded(
                 &self.endpoint,
                 self.config.response_timeout,
@@ -425,7 +427,9 @@ impl RedisPool {
         &self,
         cancel: &CancellationToken,
     ) -> RedisTransportResult<RedisServerFacts> {
-        let mut conn = self.open_multiplexed(cancel).await?;
+        let mut conn = self
+            .open_multiplexed(self.config.connect_timeout, cancel)
+            .await?;
         bounded(
             &self.endpoint,
             self.config.response_timeout,
@@ -456,41 +460,51 @@ impl RedisPool {
         result
     }
 
+    /// One unpooled connection and one read. Reuse the pool's TLS setup, never
+    /// its authenticated connections, retry policy or admission state.
+    #[cfg(feature = "postgres")]
+    pub(crate) async fn probe_access(
+        &self,
+        cmd: &redis::Cmd,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> RedisTransportResult<()> {
+        let mut conn = self.open_multiplexed(timeout, cancel).await?;
+        cmd.query_async::<redis::Value>(&mut conn)
+            .await
+            .map(|_| ())
+            .map_err(|error| classify_redis_error(&self.endpoint, &error))
+    }
+
     /// Opens one multiplexed command connection for one attempt.
     async fn open_multiplexed(
         &self,
+        connect_timeout: Duration,
         cancel: &CancellationToken,
     ) -> RedisTransportResult<MultiplexedConnection> {
         let info = self.endpoint.connection_info();
         let config = AsyncConnectionConfig::new()
-            .set_connection_timeout(Some(self.config.connect_timeout))
+            .set_connection_timeout(Some(connect_timeout))
             .set_response_timeout(Some(self.config.response_timeout));
         let (endpoint, tls) = (self.endpoint.clone(), self.tls.clone());
-        bounded(
-            &self.endpoint,
-            self.config.connect_timeout,
-            "connect",
-            cancel,
-            async {
-                // Pooled connections outlive the caller's runtime (sync bridges
-                // build short-lived ones), so the socket and its driver live on
-                // the process-wide connection runtime instead.
-                let task = connection_runtime(&self.endpoint)?.spawn(async move {
-                    let stream = dial(&endpoint, tls.as_ref()).await?;
-                    let (conn, driver) =
-                        MultiplexedConnection::new_with_config(&info, stream, config)
-                            .await
-                            .map_err(|e| classify_redis_error(&endpoint, &e))?;
-                    // The driver ends by itself when the last connection handle is dropped.
-                    tokio::spawn(driver);
-                    Ok(conn)
-                });
-                // A timed-out or cancelled connect must not keep dialing.
-                let _abort = AbortOnDrop(task.abort_handle());
-                task.await
-                    .map_err(|_| unavailable(&self.endpoint, "connect task failed"))?
-            },
-        )
+        bounded(&self.endpoint, connect_timeout, "connect", cancel, async {
+            // Pooled connections outlive the caller's runtime (sync bridges
+            // build short-lived ones), so the socket and its driver live on
+            // the process-wide connection runtime instead.
+            let task = connection_runtime(&self.endpoint)?.spawn(async move {
+                let stream = dial(&endpoint, tls.as_ref()).await?;
+                let (conn, driver) = MultiplexedConnection::new_with_config(&info, stream, config)
+                    .await
+                    .map_err(|e| classify_redis_error(&endpoint, &e))?;
+                // The driver ends by itself when the last connection handle is dropped.
+                tokio::spawn(driver);
+                Ok(conn)
+            });
+            // A timed-out or cancelled connect must not keep dialing.
+            let _abort = AbortOnDrop(task.abort_handle());
+            task.await
+                .map_err(|_| unavailable(&self.endpoint, "connect task failed"))?
+        })
         .await
     }
 
@@ -1133,10 +1147,34 @@ mod tests {
         assert!(matches!(result, Err(RedisTransportError::Server { .. })));
     }
 
+    #[derive(Clone, Copy, Default)]
+    enum FakeAccess {
+        #[default]
+        Allow,
+        Disconnect,
+        WrongPass,
+        NoPerm,
+    }
+
+    #[derive(Default)]
+    struct FakeRedisState {
+        access: FakeAccess,
+        connections: usize,
+        probes: usize,
+        uuid_reads: usize,
+    }
+
     /// Minimal RESP2 server owned by one test: it reports Redis 8.0.3 with the
     /// admission-safe config, except for a `maxmemory-policy` the test controls.
     /// Unknown commands (handshake `CLIENT SETINFO`, `SET`) get `+OK`.
     async fn fake_redis(policy: Arc<Mutex<String>>) -> (u16, tokio::task::JoinHandle<()>) {
+        fake_redis_with_state(policy, Arc::default()).await
+    }
+
+    async fn fake_redis_with_state(
+        policy: Arc<Mutex<String>>,
+        state: Arc<Mutex<FakeRedisState>>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
         async fn read_command<R: tokio::io::AsyncBufRead + Unpin>(
@@ -1168,6 +1206,15 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         let server = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
+                let state = Arc::clone(&state);
+                let access = {
+                    let mut state = lock(&state);
+                    state.connections += 1;
+                    state.access
+                };
+                if matches!(access, FakeAccess::Disconnect) {
+                    continue;
+                }
                 let policy = Arc::clone(&policy);
                 tokio::spawn(async move {
                     let (read, mut write) = socket.into_split();
@@ -1175,7 +1222,13 @@ mod tests {
                     while let Some(args) = read_command(&mut reader).await {
                         let upper: Vec<String> =
                             args.iter().map(|a| a.to_ascii_uppercase()).collect();
+                        if matches!(upper.first().map(String::as_str), Some("INFO" | "CONFIG")) {
+                            lock(&state).probes += 1;
+                        }
                         let reply = match upper.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                            ["AUTH", ..] if matches!(access, FakeAccess::WrongPass) => {
+                                "-WRONGPASS access revoked\r\n".to_owned()
+                            }
                             ["INFO", "SERVER"] => {
                                 bulk("# Server\r\nredis_version:8.0.3\r\nredis_mode:standalone\r\n")
                             }
@@ -1194,7 +1247,14 @@ mod tests {
                             }
                             ["WAITAOF", ..] => "*2\r\n:1\r\n:0\r\n".to_owned(),
                             ["PING", ..] => "+PONG\r\n".to_owned(),
-                            ["HGET", "SFS:V1:{V:1}:META", "UUID"] => bulk("unit-uuid"),
+                            ["HGET", "SFS:V1:{V:1}:META", "UUID"] => {
+                                lock(&state).uuid_reads += 1;
+                                if matches!(access, FakeAccess::NoPerm) {
+                                    "-NOPERM access revoked\r\n".to_owned()
+                                } else {
+                                    bulk("unit-uuid")
+                                }
+                            }
                             ["HGET", ..] => "-NOPERM no access to this volume\r\n".to_owned(),
                             _ => "+OK\r\n".to_owned(),
                         };
@@ -1209,39 +1269,101 @@ mod tests {
     }
 
     #[cfg(feature = "postgres")]
+    fn seed_redis_mount(path: &std::path::Path, port: u16, volume_id: i64) {
+        use crate::{FormatInfo, FormatInfoDataStore, MetaFormat, RedbMetaEngine};
+        let mut info = FormatInfo::new(
+            "demo".into(),
+            "unit-uuid".into(),
+            FormatInfoDataStore {
+                endpoint: "http://127.0.0.1:9000".into(),
+                bucket: "test".into(),
+                access_key: "test".into(),
+                secret_key: "test".into(),
+                region: String::new(),
+            },
+            4,
+        )
+        .unwrap();
+        info.metadata.backend = crate::schema::MetadataBackend::RedisCompatible;
+        info.metadata.redis = Some(crate::schema::RedisConfig {
+            url: format!("redis://:test@127.0.0.1:{port}/0"),
+            volume_id,
+            key_prefix: "sfs:v1".into(),
+        });
+        let local = RedbMetaEngine::open(path).unwrap();
+        local.set_format_info(&info).unwrap();
+        local.init_root(0, 0).unwrap();
+        drop(local);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mount_access_redis_recheck_uses_one_fresh_connection_without_admission() {
+        use crate::{MetaError, MetaReplication, MountAccess, PgMetaEngine, PgOpenOptions};
+
+        for denial in [FakeAccess::WrongPass, FakeAccess::NoPerm] {
+            let state = Arc::new(Mutex::new(FakeRedisState::default()));
+            let (port, server) =
+                fake_redis_with_state(Arc::new(Mutex::new("noeviction".into())), state.clone())
+                    .await;
+            let dir = studiofs_test_support::workspace_target_tempdir("mount-recheck-");
+            let path = dir.path().join("meta.db");
+            seed_redis_mount(&path, port, 1);
+            let access = Arc::new(MountAccess::default());
+            let engine = PgMetaEngine::open_inner(
+                &path,
+                PgOpenOptions {
+                    background_poll: false,
+                    defer_remote_startup_probes: true,
+                    ..Default::default()
+                },
+                Some(access.clone()),
+            )
+            .unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            access.on_revoked(move || tx.send(()).unwrap());
+            let probes = lock(&state).probes;
+            assert!(probes > 0);
+            assert_eq!(lock(&state).uuid_reads, 1);
+
+            lock(&state).access = FakeAccess::Disconnect;
+            assert!(
+                engine
+                    .recheck_mount_access()
+                    .unwrap_err()
+                    .is_reachability_error()
+            );
+            assert!(!access.is_revoked());
+            assert_eq!(lock(&state).connections, 2);
+
+            lock(&state).access = FakeAccess::Allow;
+            engine.recheck_mount_access().unwrap();
+            assert_eq!(lock(&state).uuid_reads, 2);
+            assert!(!access.is_revoked());
+
+            lock(&state).access = denial;
+            assert!(matches!(
+                engine.recheck_mount_access(),
+                Err(MetaError::ControllerAccessDenied)
+            ));
+            rx.try_recv().expect("fresh rejection requests unmount");
+            assert_eq!(lock(&state).connections, 4);
+            assert_eq!(lock(&state).probes, probes);
+            engine.prepare_for_close().unwrap();
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[cfg(feature = "postgres")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mount_access_redis_proves_the_bound_volume_even_with_deferred_startup() {
-        use crate::{
-            FormatInfo, FormatInfoDataStore, MetaError, MetaFormat, MetaOpenOptions, MountAccess,
-            RedbMetaEngine,
-        };
+        use crate::{MetaError, MetaOpenOptions, MountAccess};
         let (port, server) = fake_redis(Arc::new(Mutex::new("noeviction".into()))).await;
         let dir = studiofs_test_support::workspace_target_tempdir("mount-access-");
         for volume_id in [1, 2] {
             let path = dir.path().join(format!("{volume_id}.db"));
-            let mut info = FormatInfo::new(
-                "demo".into(),
-                "unit-uuid".into(),
-                FormatInfoDataStore {
-                    endpoint: "http://127.0.0.1:9000".into(),
-                    bucket: "test".into(),
-                    access_key: "test".into(),
-                    secret_key: "test".into(),
-                    region: String::new(),
-                },
-                4,
-            )
-            .unwrap();
-            info.metadata.backend = crate::schema::MetadataBackend::RedisCompatible;
-            info.metadata.redis = Some(crate::schema::RedisConfig {
-                url: format!("redis://127.0.0.1:{port}/0"),
-                volume_id,
-                key_prefix: "sfs:v1".into(),
-            });
-            let local = RedbMetaEngine::open(&path).unwrap();
-            local.set_format_info(&info).unwrap();
-            local.init_root(0, 0).unwrap();
-            drop(local);
+            seed_redis_mount(&path, port, volume_id);
             let result = crate::open_meta_engine_for_mount(
                 path,
                 MetaOpenOptions {

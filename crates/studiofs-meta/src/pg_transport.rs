@@ -470,7 +470,10 @@ mod tests {
     async fn mount_access_postgres_classifies_only_explicit_denials() {
         use crate::engine::MetaError;
         use tokio::io::AsyncWriteExt;
-        for code in ["28P01", "28000", "42501", "3D000", "42P01", "57P03"] {
+        for code in [
+            "28P01", "28000", "42501", "3D000", "42P01", "53300", "57P01", "57P02", "57P03",
+            "25006",
+        ] {
             // A PostgreSQL ErrorResponse exercises the driver and runtime error mapper.
             let (socket, mut peer) = tokio::io::duplex(1024);
             let fields = format!("SFATAL\0C{code}\0Msensitive detail\0\0");
@@ -487,8 +490,8 @@ mod tests {
                 .unwrap();
             let error = super::classify_postgres_error("probe", error);
             match code {
-                "3D000" | "42P01" => assert!(matches!(error, MetaError::Storage(_))),
-                "57P03" => assert!(error.is_reachability_error()),
+                "3D000" | "42P01" | "25006" => assert!(matches!(error, MetaError::Storage(_))),
+                "53300" | "57P01" | "57P02" | "57P03" => assert!(error.is_reachability_error()),
                 _ => {
                     assert!(
                         matches!(error, MetaError::ControllerAccessDenied),

@@ -1421,15 +1421,20 @@ impl PgMetaEngine {
 
     // Existing connections can remain authenticated after an account is disabled.
     // A separate checkout must authenticate again, even on an otherwise idle mount.
-    fn recheck_mount_access(&self) -> MetaResult<()> {
+    pub(crate) fn recheck_mount_access(&self) -> MetaResult<()> {
         if self.mount_access.is_none() {
             return Ok(());
         }
-        let info = self.local.get_format_info()?;
-        let (probe, volume_id) =
-            Self::shared_backend(&info, 1, self.connect_timeout, self.command_timeout)?;
-        self.run_async(async move { probe.fetch_remote_uuid(volume_id).await })
-            .map(|_| ())
+        let backend = self.backend.clone();
+        let volume_id = self.volume_id;
+        let timeout = self.connect_timeout;
+        self.run_async(async move {
+            tokio::time::timeout(timeout, backend.recheck_mount_access(volume_id, timeout))
+                .await
+                .map_err(|_| {
+                    MetaError::Timeout("metadata controller access check timed out".into())
+                })?
+        })
     }
 
     pub(crate) fn open_inner(

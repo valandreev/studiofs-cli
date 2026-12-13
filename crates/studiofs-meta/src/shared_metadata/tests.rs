@@ -4087,6 +4087,7 @@ mod coordination_tests {
     enum ScriptedStep {
         Yield(ChangeNotification),
         IdleThenError,
+        AccessDenied,
         WaitCancelled,
     }
 
@@ -4117,6 +4118,9 @@ mod coordination_tests {
                 ctx.check("next_notification")?;
                 match self.steps.pop_front() {
                     Some(ScriptedStep::Yield(notification)) => Ok(notification),
+                    Some(ScriptedStep::AccessDenied) => {
+                        Err(SharedMetadataError::ControllerAccessDenied)
+                    }
                     Some(ScriptedStep::IdleThenError) => Err(SharedMetadataError::Unavailable {
                         operation: "next_notification",
                         detail: RedactedBackendMessage::new("simulated connection drop"),
@@ -4157,6 +4161,62 @@ mod coordination_tests {
                     .unwrap_or_default();
                 Ok(Box::new(ScriptedSubscription { steps }) as Box<dyn SharedChangeSubscription>)
             })
+        }
+    }
+
+    #[test]
+    fn mount_access_notifications_only_signal_explicit_denial() {
+        #[derive(Default)]
+        struct Hooks {
+            reconnects: AtomicUsize,
+            denials: AtomicUsize,
+        }
+
+        impl MetadataNotificationHooks for Hooks {
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn on_access_denied(&self) {
+                self.denials.fetch_add(1, Ordering::Relaxed);
+            }
+            fn on_reconnect_attempt(&self) {
+                self.reconnects.fetch_add(1, Ordering::Relaxed);
+            }
+            fn on_notification_received(&self) {
+                unreachable!()
+            }
+            fn reconcile_metadata(&self, _: bool) -> Result<NotificationControl, ()> {
+                Ok(if self.reconnects.load(Ordering::Relaxed) == 0 {
+                    NotificationControl::Continue
+                } else {
+                    NotificationControl::Stop
+                })
+            }
+        }
+
+        for (step, expected) in [
+            (ScriptedStep::IdleThenError, 0),
+            (ScriptedStep::AccessDenied, 1),
+        ] {
+            let port = ScriptedNotificationPort::new(vec![vec![step], vec![]]);
+            let hooks = Hooks::default();
+            block_on(run_metadata_notification_loop(
+                &port,
+                MetadataNotificationLoopConfig {
+                    volume_id: 1,
+                    connect_timeout: Duration::from_secs(1),
+                    idle_poll_interval: Duration::from_secs(1),
+                    backoff: NotificationBackoffPolicy {
+                        min_delay: Duration::ZERO,
+                        max_delay: Duration::ZERO,
+                    },
+                },
+                &AtomicBool::new(false),
+                &CancellationToken::new(),
+                &hooks,
+            ));
+            assert_eq!(hooks.denials.load(Ordering::Relaxed), expected);
+            assert_eq!(port.subscribe_calls.load(Ordering::Relaxed), 2);
         }
     }
 

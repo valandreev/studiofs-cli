@@ -251,6 +251,39 @@ impl SharedBackendHandle {
         }
     }
 
+    /// Authenticate once on a new connection without disturbing the serving pool.
+    pub(super) async fn recheck_mount_access(
+        &self,
+        volume_id: i64,
+        timeout: Duration,
+    ) -> MetaResult<()> {
+        match self {
+            Self::Postgres { command_pool, .. } => {
+                let pool = PgConnectionPool::new(
+                    command_pool.postgres_url().to_owned(),
+                    timeout,
+                    timeout,
+                    1,
+                )?;
+                Self::postgres(Arc::new(pool), timeout, timeout)
+                    .fetch_remote_uuid(volume_id)
+                    .await
+                    .map(|_| ())
+            }
+            #[cfg(feature = "redis")]
+            Self::Redis { adapter, .. } => {
+                let ctx = RemoteCallContext::with_timeout(
+                    timeout,
+                    tokio_util::sync::CancellationToken::new(),
+                );
+                adapter
+                    .recheck_volume_access(volume_id, &ctx)
+                    .await
+                    .map_err(SharedMetadataError::into_meta_error)
+            }
+        }
+    }
+
     /// Reads the authoritative remote volume UUID even before a checkpoint has
     /// populated shared `format_info`.
     pub(super) async fn fetch_remote_uuid(&self, volume_id: i64) -> MetaResult<String> {

@@ -400,7 +400,17 @@ mod tests {
             std::time::Duration::from_secs(1),
             tokio_util::sync::CancellationToken::new(),
         );
-        for code in ["WRONGPASS", "NOAUTH", "NOPERM", "LOADING", "ERR"] {
+        for code in [
+            "WRONGPASS",
+            "NOAUTH",
+            "NOPERM",
+            "BUSY",
+            "TRYAGAIN",
+            "READONLY",
+            "MASTERDOWN",
+            "LOADING",
+            "ERR",
+        ] {
             let reply = format!("-{code} sensitive detail\r\n");
             let error = redis::parse_redis_value(reply.as_bytes())
                 .unwrap()
@@ -409,8 +419,10 @@ mod tests {
             let error = map_transport_error("probe", classify_redis_error(&endpoint, &error), &ctx)
                 .into_meta_error();
             match code {
-                "LOADING" => assert!(error.is_reachability_error()),
-                "ERR" => assert!(matches!(error, MetaError::Storage(_))),
+                "BUSY" | "TRYAGAIN" | "LOADING" => assert!(error.is_reachability_error()),
+                "READONLY" | "MASTERDOWN" | "ERR" => {
+                    assert!(matches!(error, MetaError::Storage(_)))
+                }
                 _ => {
                     assert!(
                         matches!(error, MetaError::ControllerAccessDenied),
