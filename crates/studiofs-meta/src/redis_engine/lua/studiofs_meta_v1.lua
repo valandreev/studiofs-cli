@@ -40,6 +40,8 @@ local TWO_32 = 4294967296
 local FRAMING_BYTES = 69
 local EMPTY_ACK = '0:0:0:0'
 local RETRY_MESSAGE = 'remote deletion retry required'
+local J = {}
+J.JANITOR_RETRY_MESSAGE = 'cli janitor remote deletion retry required'
 local TRASH_STATES = { retained = true, restored = true, purge_user = true, purge_expired = true }
 
 -- ---------------------------------------------------------------------------
@@ -513,7 +515,8 @@ local function check_payload_fence(V, o)
   local doc = upload_doc(V, o.oid)
   if doc ~= nil then
     if doc.state == 'delete_pending' or doc.state == 'deleted'
-        or (doc.state == 'retry_wait' and doc.last_error == RETRY_MESSAGE) then
+        or (doc.state == 'retry_wait' and
+            (doc.last_error == RETRY_MESSAGE or doc.last_error == J.JANITOR_RETRY_MESSAGE)) then
       throw('PAYLOAD_PUBLICATION_FENCED', o.oid)
     end
     return
@@ -4091,7 +4094,6 @@ end
 -- Snapshot pin test shared by the WU3 and WU4 deletion paths. A cut version c
 -- pins the closed interval [start, end) and the open interval [start, inf), so
 -- one ZRANGEBYSCORE per interval is enough. Called only after unpack_u64.
-local J = {}
 function J.snapshot_pinned(open_key, hist_key, cuts_key, oid)
   local open_raw = redis.call('HGET', open_key, oid)
   if open_raw ~= false then
@@ -4260,7 +4262,6 @@ end
 -- Every write is validated first; a refusal writes nothing.
 
 J.JANITOR_DEFER_MS = 60000
-J.JANITOR_RETRY_MESSAGE = 'cli janitor remote deletion retry required'
 J.MAX_JANITOR_OBJECTS = 1000
 J.MAX_FENCE_PRUNE = 1024
 J.MAX_SWEEP_JSON = 16384

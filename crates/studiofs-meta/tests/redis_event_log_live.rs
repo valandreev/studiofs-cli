@@ -2433,6 +2433,61 @@ async fn upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis
     run_live(server.url(), upload_ledger_scenario).await;
 }
 
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
+async fn publication_fences_legacy_janitor_retries() {
+    let Some(server) = DisposableRedisServer::start("publication_fences_legacy_janitor_retries")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        vol.create_volume(&VolumeSettings::default()).await;
+        let session = vol.register("retry-owner").await;
+        let (adapter, _) = vol.bound_adapter().await;
+        let oid = object_id(5, 1);
+        let field = oid.to_string();
+        let req = request(
+            "retry-client",
+            session.fence(),
+            vec![batch(vec![base_slices(10, &[oid])])],
+        );
+        let pool = vol.pool.as_ref();
+        let uploads = &vol.keys.gc_uploads;
+        for message in [
+            "remote deletion retry required",
+            "cli janitor remote deletion retry required",
+        ] {
+            let doc = serde_json::json!({"state": "retry_wait", "last_error": message}).to_string();
+            hset(pool, uploads, &[(&field, &doc)]).await;
+            assert_refused_without_writes(
+                &vol,
+                &adapter,
+                &req,
+                SharedMetadataError::PublicationFenced(PublicationFenceReason::PayloadObjectFenced),
+                message,
+            )
+            .await;
+            assert_eq!(hget(pool, uploads, &field).await, Some(doc));
+            assert!(!hexists(pool, &vol.keys.snap_refcnt, &field).await);
+        }
+
+        hset(
+            pool,
+            uploads,
+            &[(
+                &field,
+                r#"{"state":"retry_wait","last_error":"remote proof retry required"}"#,
+            )],
+        )
+        .await;
+        publish(&adapter, &req).await;
+        let raw = hget(pool, uploads, &field).await.expect("upload record");
+        let doc: serde_json::Value = serde_json::from_str(&raw).expect("upload JSON");
+        assert_eq!(doc["state"], "published");
+    })
+    .await;
+}
+
 async fn cocommit(vol: Arc<LiveVolume>) {
     vol.create_volume(&VolumeSettings::default()).await;
     let session = vol.register("cocommit-owner").await;

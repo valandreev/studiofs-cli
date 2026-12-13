@@ -1635,6 +1635,19 @@ and the Linux E2E workflow excludes the TLS directories and the clients'
 local metadata databases (`client-root/meta/`) from the uploaded artifact, so
 a run that died before teardown leaks no key or DSN either.
 
+### SFS-1197 Legacy Janitor deletion retries
+
+Before Janitor backfill, publication must reject both mounted and CLI deletion
+retries in `retry_wait` without promoting the upload. A remote proof retry
+must still transition to `published`. The PostgreSQL test needs a disposable
+local database via `STUDIOFS_TEST_PG_DSN`. The Redis test starts its own
+Valkey 9.2.1 container through Docker.
+
+```bash
+cargo test -p studiofs-meta --lib publication_rejects_deleted_payload_object -- --ignored
+cargo test -p studiofs-meta --features redis --test redis_event_log_live publication_fences_legacy_janitor_retries -- --ignored
+```
+
 ### SFS-1172 Redis publication after an unresolved unknown outcome
 
 A Redis publication whose reply is lost, and whose in-call reconciliation also

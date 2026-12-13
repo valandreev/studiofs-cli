@@ -60,24 +60,41 @@ fn publication_rejects_deleted_payload_object() {
             .contains("after deletion has started"));
         tx.rollback().await.expect("rollback rejected publication");
 
-        // A failed deletion finished by an older mounted Janitor stays fenced, while
+        // Failed deletions by older mounted and CLI Janitors stay fenced, while
         // an upload awaiting reconciliation retry remains publishable.
         client
             .execute(
-                "INSERT INTO snapshot_payload_upload_objects (vol, object_id, state, last_error) VALUES ($1, 12, 'retry_wait', 'remote deletion retry required'), ($1, 13, 'retry_wait', 'remote proof retry required')",
+                "INSERT INTO snapshot_payload_upload_objects (vol, object_id, state, last_error) VALUES
+                 ($1, 12, 'retry_wait', 'remote deletion retry required'),
+                 ($1, 13, 'retry_wait', 'remote proof retry required'),
+                 ($1, 14, 'retry_wait', 'cli janitor remote deletion retry required')",
                 &[&volume.volume_id],
             )
             .await
             .expect("insert retry_wait upload objects");
-        let tx = client.transaction().await.expect("start legacy retry publication");
-        apply_object_lifetime_changes(&tx, volume.volume_id, 1, &[publish_event(7, 12)])
-            .await
-            .expect_err("publication must reject a legacy deletion retry row");
-        tx.rollback().await.expect("rollback rejected legacy retry publication");
+        for id in [12, 14] {
+            let tx = client.transaction().await.expect("start legacy retry publication");
+            let error = apply_object_lifetime_changes(&tx, volume.volume_id, 1, &[publish_event(7, id)])
+                .await
+                .expect_err("publication must reject a legacy deletion retry row");
+            assert!(error.to_string().contains("after deletion has started"));
+            let row = tx.query_one(
+                "SELECT state, publish_batch_version FROM snapshot_payload_upload_objects WHERE vol = $1 AND object_id = $2",
+                &[&volume.volume_id, &(id as i64)],
+            ).await.expect("read fenced upload before rollback");
+            assert_eq!(row.get::<_, String>(0), "retry_wait");
+            assert_eq!(row.get::<_, Option<i64>>(1), None);
+            tx.rollback().await.expect("rollback rejected legacy retry publication");
+        }
         let tx = client.transaction().await.expect("start upload retry publication");
         apply_object_lifetime_changes(&tx, volume.volume_id, 1, &[publish_event(8, 13)])
             .await
             .expect("an upload retry row stays publishable");
+        let row = tx.query_one(
+            "SELECT state FROM snapshot_payload_upload_objects WHERE vol = $1 AND object_id = 13",
+            &[&volume.volume_id],
+        ).await.expect("read published upload");
+        assert_eq!(row.get::<_, String>(0), "published");
         tx.rollback().await.expect("rollback upload retry publication");
 
         let references = client
