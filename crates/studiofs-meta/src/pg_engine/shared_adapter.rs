@@ -821,7 +821,8 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                                     checkpoint_freshness_observation_from_row(&batch_version_row)?;
                                 last_observation = Some(batch_observation);
 
-                                let batch_domain_events = || batch.events.iter().map(|ev| &ev.event);
+                                fn domain_event(row: &crate::shared_metadata::types::EncodedEvent) -> &crate::events::MetaEvent { &row.event }
+                                let batch_domain_events = || batch.events.iter().map(domain_event);
                                 super::retained::apply_retained_authority(
                                     &tx,
                                     volume_id,

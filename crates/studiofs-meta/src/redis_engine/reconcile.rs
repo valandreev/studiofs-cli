@@ -27,9 +27,8 @@ use super::keyspace::VolumeKeys;
 use super::lua_library::publish_event_batch_cmd;
 use super::notifications::{metadata_hint_payload, publish_hint};
 use super::publish::{
-    AOF_CONFIRM_TTL, RedisBatchIdentity, RedisPublishOutcome, build_lua_publish_request,
-    elapsed_us, ensure_aof_barrier, integrity_error, publish_prepared_event_batch_once,
-    storage_error,
+    AOF_CONFIRM_TTL, RedisBatchIdentity, RedisPublishOutcome, elapsed_us, ensure_aof_barrier,
+    integrity_error, prepare_publish_request, publish_prepared_event_batch_once, storage_error,
 };
 use super::replay::read_head_state;
 use super::transport::{RedisCommandTransport, map_transport_error};
@@ -562,7 +561,7 @@ pub async fn publish_event_batch_reconciled(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<RedisPublishOutcome> {
     ctx.check("publish_event_batch")?;
-    let lua = build_lua_publish_request(request, identity)?;
+    let lua = prepare_publish_request(transport, keys, request, identity, ctx).await?;
     let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
     publish_prepared_event_batch_reconciled(
         transport,

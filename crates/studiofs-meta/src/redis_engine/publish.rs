@@ -177,27 +177,86 @@ fn trash_ops(events: &[EncodedEvent]) -> SharedMetadataResult<Vec<LuaTrashOp>> {
 }
 
 /// ACL projection writes in event order, so a later rule supersedes an earlier one.
-fn acl_ops(events: &[EncodedEvent]) -> Vec<LuaAclOp> {
-    events
-        .iter()
-        .filter_map(|encoded| match &encoded.event {
-            MetaEvent::SetAclRule {
+fn acl_ops(events: &[EncodedEvent], known: &mut BTreeMap<u64, BTreeSet<String>>) -> Vec<LuaAclOp> {
+    use crate::shared_metadata::lifecycle::acl::{AclProjectionOp, collect_acl_projection_ops};
+    let mut ops = Vec::new();
+    for op in collect_acl_projection_ops(events.iter().map(|row| &row.event)) {
+        match op {
+            AclProjectionOp::Upsert {
                 ino,
                 principal,
                 access_level,
-            } => Some(LuaAclOp::Set {
-                field: format!("{ino}:{principal}"),
-                access_level: *access_level as u8,
-            }),
-            MetaEvent::RemoveAclRule { ino, principal } => Some(LuaAclOp::Delete {
-                field: format!("{ino}:{principal}"),
-            }),
-            _ => None,
-        })
-        .collect()
+            } => {
+                let field = format!("{ino}:{principal}");
+                known.entry(ino).or_default().insert(field.clone());
+                ops.push(LuaAclOp::Set {
+                    field,
+                    access_level: access_level as u8,
+                });
+            }
+            AclProjectionOp::Remove { ino, principal } => {
+                let field = format!("{ino}:{principal}");
+                if let Some(fields) = known.get_mut(&ino) {
+                    fields.remove(&field);
+                }
+                ops.push(LuaAclOp::Delete { field });
+            }
+            AclProjectionOp::Clear { ino } => {
+                if let Some(fields) = known.remove(&ino) {
+                    ops.extend(fields.into_iter().map(|field| LuaAclOp::Delete { field }));
+                }
+            }
+        }
+    }
+    ops
 }
 
-fn lua_batch(batch: &EncodedEventBatch) -> SharedMetadataResult<LuaPublishBatch> {
+/// The checksum-pinned v1 library accepts only explicit field deletes. Resolve
+/// existing mirror fields before dispatch and include deletes in the same FCALL.
+/// Foreground authorization always reads the local event-derived ACL.
+pub(super) async fn prepare_publish_request(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    request: &PublishEventBatchRequest,
+    identity: RedisBatchIdentity,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<LuaPublishRequest> {
+    let mut lua = build_lua_publish_request(request, identity)?;
+    let removed: BTreeSet<_> = lua
+        .batches
+        .iter()
+        .flat_map(|batch| &batch.trash_ops)
+        .filter_map(|op| match op {
+            LuaTrashOp::CheckInodeRemoval { ino } => Some(*ino),
+            _ => None,
+        })
+        .collect();
+    if removed.is_empty() {
+        return Ok(lua);
+    }
+    let mut known = BTreeMap::<u64, BTreeSet<String>>::new();
+    super::settings::scan_hash(transport, &keys.acl, OP_PUBLISH, ctx, |field, _| {
+        let field = String::from_utf8(field)
+            .map_err(|_| integrity_error(OP_PUBLISH, "invalid ACL field"))?;
+        if let Some((prefix, _)) = field.split_once(':')
+            && let Ok(ino) = prefix.parse::<u64>()
+            && removed.contains(&ino)
+        {
+            known.entry(ino).or_default().insert(field);
+        }
+        Ok(())
+    })
+    .await?;
+    for (batch, input) in lua.batches.iter_mut().zip(&request.batches) {
+        batch.acl_ops = acl_ops(&input.events, &mut known);
+    }
+    Ok(lua)
+}
+
+fn lua_batch(
+    batch: &EncodedEventBatch,
+    known: &mut BTreeMap<u64, BTreeSet<String>>,
+) -> SharedMetadataResult<LuaPublishBatch> {
     Ok(LuaPublishBatch {
         events: batch
             .events
@@ -208,7 +267,7 @@ fn lua_batch(batch: &EncodedEventBatch) -> SharedMetadataResult<LuaPublishBatch>
             })
             .collect(),
         trash_ops: trash_ops(&batch.events)?,
-        acl_ops: acl_ops(&batch.events),
+        acl_ops: acl_ops(&batch.events, known),
         inode_replacements: fold_inode_replacements(&batch.events),
     })
 }
@@ -298,10 +357,11 @@ pub fn build_lua_publish_request(
     if events > MAX_EVENTS_PER_PUBLISHED_BATCH {
         return Err(too_large(events, MAX_EVENTS_PER_PUBLISHED_BATCH));
     }
+    let mut known = BTreeMap::new();
     let batches = request
         .batches
         .iter()
-        .map(lua_batch)
+        .map(|batch| lua_batch(batch, &mut known))
         .collect::<SharedMetadataResult<Vec<_>>>()?;
     let request_fingerprint = publication_request_fingerprint(request);
     Ok(LuaPublishRequest {
@@ -477,7 +537,7 @@ pub async fn publish_event_batch_once(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<RedisPublishOutcome> {
     ctx.check(OP_PUBLISH)?;
-    let lua = build_lua_publish_request(request, identity)?;
+    let lua = prepare_publish_request(transport, keys, request, identity, ctx).await?;
     let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
     publish_prepared_event_batch_once(
         transport,
@@ -626,6 +686,12 @@ pub(super) mod test_support {
             cmd: &'a redis::Cmd,
             _ctx: &'a RemoteCallContext,
         ) -> RedisTransportFuture<'a, redis::Value> {
+            if command_args(cmd)[0] == "HSCAN" && command_args(cmd)[1].ends_with(":acl") {
+                return Box::pin(ready(Ok(redis::Value::Array(vec![
+                    redis::Value::BulkString(b"0".to_vec()),
+                    redis::Value::Array(vec![]),
+                ]))));
+            }
             let reply = match self.pop() {
                 Step::Query { command, reply } => {
                     assert_eq!(command_args(cmd)[0], command, "unexpected query");
@@ -1072,6 +1138,36 @@ mod tests {
             build_lua_publish_request(&req, identity()),
             Err(SharedMetadataError::Integrity { .. })
         ));
+    }
+
+    #[test]
+    fn acl_removal_clears_existing_and_new_fields_before_recreation() {
+        let mut known = BTreeMap::from([(42, BTreeSet::from(["42:existing".to_owned()]))]);
+        let set = || {
+            encoded(MetaEvent::SetAclRule {
+                ino: 42,
+                principal: "new".to_owned(),
+                access_level: AccessLevel::ReadOnly,
+            })
+        };
+        let ops = acl_ops(
+            &[set(), encoded(MetaEvent::RemoveAttr { ino: 42 }), set()],
+            &mut known,
+        );
+        assert_eq!(ops.len(), 4);
+        assert_eq!(
+            ops[1],
+            LuaAclOp::Delete {
+                field: "42:existing".to_owned()
+            }
+        );
+        assert_eq!(
+            ops[2],
+            LuaAclOp::Delete {
+                field: "42:new".to_owned()
+            }
+        );
+        assert_eq!(known[&42], BTreeSet::from(["42:new".to_owned()]));
     }
 
     #[test]
