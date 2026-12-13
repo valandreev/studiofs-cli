@@ -447,14 +447,35 @@ fn update_mount_record_status_at(
     status: MountRecordStatus,
     sync_lifecycle: Option<&str>,
 ) -> std::result::Result<(), MountRecordUpdateError> {
+    update_mount_record_at(path, mount_point, expected_instance_id, |record| {
+        record.status = status;
+        record.sync_lifecycle = sync_lifecycle.map(str::to_string);
+    })
+}
+
+// Preserve extension fields even when the current client does not understand them.
+#[derive(Serialize, Deserialize)]
+struct MountRecordDocument {
+    #[serde(flatten)]
+    info: MountRecordInfo,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The monitor holds its publication lock across this entire transaction.
+pub(super) fn update_mount_record_at(
+    path: &Path,
+    mount_point: &str,
+    expected_instance_id: &str,
+    update: impl FnOnce(&mut MountRecordInfo),
+) -> std::result::Result<(), MountRecordUpdateError> {
     let mut record = read_mount_record_for_update(path, mount_point)?;
-    if record.instance_id.as_deref() != Some(expected_instance_id) {
+    if record.info.instance_id.as_deref() != Some(expected_instance_id) {
         return Err(MountRecordUpdateError::InstanceChanged {
             mount_point: mount_point.to_string(),
         });
     }
-    record.status = status;
-    record.sync_lifecycle = sync_lifecycle.map(str::to_string);
+    update(&mut record.info);
     write_json_file_atomically(path, &record).map_err(MountRecordUpdateError::Other)
 }
 
@@ -507,7 +528,7 @@ pub(crate) fn read_mount_record(mount_point: &str) -> Result<MountRecordInfo> {
 fn read_mount_record_for_update(
     path: &Path,
     mount_point: &str,
-) -> std::result::Result<MountRecordInfo, MountRecordUpdateError> {
+) -> std::result::Result<MountRecordDocument, MountRecordUpdateError> {
     let data = std::fs::read_to_string(path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             MountRecordUpdateError::NotFound {
@@ -520,20 +541,27 @@ fn read_mount_record_for_update(
             )
         }
     })?;
-    parse_mount_record(&data, &normalize_mount_point(mount_point))
-        .map_err(MountRecordUpdateError::Other)
+    let mut document: MountRecordDocument = serde_json::from_str(&data)
+        .context("corrupt mount record PID file")
+        .map_err(MountRecordUpdateError::Other)?;
+    apply_mount_record_defaults(&mut document.info, &normalize_mount_point(mount_point));
+    Ok(document)
 }
 
 fn parse_mount_record(data: &str, normalized_mount_point: &str) -> Result<MountRecordInfo> {
     let mut record: MountRecordInfo =
         serde_json::from_str(data).context("corrupt mount record PID file")?;
+    apply_mount_record_defaults(&mut record, normalized_mount_point);
+    Ok(record)
+}
+
+fn apply_mount_record_defaults(record: &mut MountRecordInfo, normalized_mount_point: &str) {
     if record.mount_point.is_empty() {
         record.mount_point = normalized_mount_point.to_string();
     }
     if record.volume.is_empty() {
         record.volume = "unknown".to_string();
     }
-    Ok(record)
 }
 
 /// Remove PID file if it exists.

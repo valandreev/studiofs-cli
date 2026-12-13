@@ -13,6 +13,7 @@ impl LocalDiagnosticsHost {
         mount_point: &str,
         source: Arc<dyn DiagnosticsDataSource>,
         profiling_backend: Arc<dyn RuntimeProfilingBackend>,
+        publish: impl FnOnce(&LocalDiagnosticsDiscovery) -> Result<()>,
     ) -> Result<Self> {
         #[cfg(test)]
         if let Some(message) = TEST_START_FAILURE
@@ -29,7 +30,8 @@ impl LocalDiagnosticsHost {
         #[cfg(unix)]
         let endpoint_path = bind_unix_listener_path(&endpoint)?;
         let discovery = discovery_from_source(source.session_info(), endpoint.clone());
-        publish_discovery(mount_point, &discovery)?;
+        ensure_owner_only_directory(&mounts_dir)?;
+        publish(&discovery)?;
 
         let lease_manager = Arc::new(ControllerLeaseManager::default());
         let investigation_store = match InvestigationStore::default_store() {
@@ -70,8 +72,9 @@ impl LocalDiagnosticsHost {
         mount_point: &str,
         source: Arc<dyn DiagnosticsDataSource>,
         profiling_backend: Arc<dyn RuntimeProfilingBackend>,
+        publish: impl FnOnce(&LocalDiagnosticsDiscovery) -> Result<()>,
     ) -> Option<Self> {
-        match Self::start(runtime, mount_point, source, profiling_backend) {
+        match Self::start(runtime, mount_point, source, profiling_backend, publish) {
             Ok(host) => Some(host),
             Err(error) => {
                 warn!(
