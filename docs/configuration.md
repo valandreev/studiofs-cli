@@ -26,6 +26,11 @@ starts. The root contains local metadata databases, mount records, daemon logs,
 investigation artifacts, and the default cache path `<client-root>/meta/<name>/cache`
 when neither `--cache-dir` nor persisted `cache_dir` is set.
 
+Mount records can contain a live diagnostics authentication token. Keep the
+client root private and exclude raw mount records from support bundles. The
+mount process publishes diagnostics and lifecycle changes by replacing the
+record atomically. On Unix it creates the replacement with mode `0600`.
+
 The operator-facing mount surface intentionally stays small. Regular operators
 should primarily use:
 
