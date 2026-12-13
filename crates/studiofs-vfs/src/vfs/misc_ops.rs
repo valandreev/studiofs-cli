@@ -227,6 +227,9 @@ impl StudioVfs {
         future: impl std::future::Future<Output = VfsResult<T>>,
     ) -> VfsResult<T> {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+                return Err(VfsError::OperationNotSupported);
+            }
             tokio::task::block_in_place(|| handle.block_on(future))
         } else if let Some(handle) = self.state.mount_runtime.get() {
             // Platform dispatcher threads (libfuse, macFUSE, WinFSP) run
@@ -238,9 +241,7 @@ impl StudioVfs {
             self.state
                 .sync_future_runtime_fallbacks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tokio::runtime::Runtime::new()
-                .expect("failed to create tokio runtime for synchronous VFS operation")
-                .block_on(future)
+            tokio::runtime::Runtime::new()?.block_on(future)
         }
     }
 
