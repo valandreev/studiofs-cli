@@ -1720,6 +1720,20 @@ impl MountStatusMonitor {
         }
     }
 
+    fn publish_discovery(
+        shared: &MountStatusMonitorShared,
+        discovery: &crate::diagnostics::LocalDiagnosticsDiscovery,
+    ) -> anyhow::Result<()> {
+        let _guard = shared.publication_lock.lock();
+        utils::update_mount_record_at(
+            &utils::pid_file_path(&shared.mount_point)?,
+            &shared.mount_point,
+            &shared.instance_id,
+            |record| record.diagnostics = Some(discovery.clone()),
+        )?;
+        Ok(())
+    }
+
     fn publish_state(shared: &Arc<MountStatusMonitorShared>) -> MountStatusPublishOutcome {
         let _publication_guard = shared.publication_lock.lock();
         let (attached, failed, last_published) = {
@@ -1994,21 +2008,22 @@ impl MountRuntimeGuard {
             mount_point = %actual_mount_path,
             "starting mount backend"
         );
+        let monitor = self
+            .mount_status_monitor
+            .as_ref()
+            .context("mount status monitor was not started before backend launch")?;
         self.diagnostics_host = LocalDiagnosticsHost::start_best_effort(
             &runtime_handle,
             &actual_mount_path,
             diagnostics_source,
             profiling_backend,
+            |discovery| MountStatusMonitor::publish_discovery(&monitor.shared, discovery),
         );
         let foreground = self
             .prepared
             .foreground
             .as_ref()
             .context("foreground runtime disappeared before backend launch")?;
-        let monitor = self
-            .mount_status_monitor
-            .as_ref()
-            .context("mount status monitor was not started before backend launch")?;
         let serve_result = foreground.backend.serve(BackendLaunch {
             vfs,
             runtime_handle,
@@ -4254,6 +4269,90 @@ mod tests {
         .expect_err("failed child state should fail readiness wait");
 
         assert!(err.to_string().contains("reported failed mount state"));
+    }
+
+    #[test]
+    fn sfs1206_mount_record_publication_preserves_both_writers() {
+        use studiofs_vfs::contract_harness::ContractVfsFixture;
+
+        let fixture = ContractVfsFixture::new("record-publication").unwrap();
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let claim = startup_mount_point(&temp);
+        let point = claim.to_string();
+        let lock = utils::try_acquire_mount_lock(&point).unwrap().unwrap();
+        let path = utils::pid_file_path(&point).unwrap();
+        let shared =
+            MountStatusMonitor::new_shared(fixture.vfs(), point.clone(), lock.instance_id().into());
+        let mut discovery = diagnostics::sample_discovery(1);
+        discovery.mount_point = point.clone();
+        let initial = serde_json::json!({
+            "pid": discovery.pid, "mount_point": point, "volume": discovery.volume,
+            "instance_id": lock.instance_id(), "future": {"version": 42}
+        });
+        utils::write_json_file_atomically(&path, &initial).unwrap();
+        let barrier = std::sync::Barrier::new(3);
+        let read = || {
+            let bytes = std::fs::read(&path).unwrap();
+            let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(record["instance_id"], lock.instance_id());
+            assert_eq!(record["future"]["version"], 42);
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                assert!(matches!(
+                    MountStatusMonitor::mark_attached(&shared),
+                    MountStatusPublishOutcome::Published
+                ));
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                MountStatusMonitor::publish_discovery(&shared, &discovery).unwrap();
+            });
+            barrier.wait();
+            for _ in 0..32 {
+                read();
+            }
+        });
+        read();
+        let current = utils::read_mount_record(&point).unwrap();
+        let expected = mount_record_state(true, false, shared.vfs.sync_status());
+        assert_eq!(current.status, expected.0);
+        assert_eq!(current.sync_lifecycle.as_deref(), expected.1);
+        assert_eq!(current.diagnostics.as_ref(), Some(&discovery));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // A reader that opened the old snapshot must never see a rewrite in place.
+        let old = std::fs::File::open(&path).unwrap();
+        discovery.auth_token = "rotated-marker".into();
+        MountStatusMonitor::publish_discovery(&shared, &discovery).unwrap();
+        let previous: utils::MountRecordInfo = serde_json::from_reader(old).unwrap();
+        assert_eq!(previous, current);
+        assert_eq!(
+            utils::read_mount_record(&point)
+                .unwrap()
+                .diagnostics
+                .as_ref(),
+            Some(&discovery)
+        );
+
+        let mut replacement = initial;
+        replacement["instance_id"] = "replacement".into();
+        utils::write_json_file_atomically(&path, &replacement).unwrap();
+        assert!(MountStatusMonitor::publish_discovery(&shared, &discovery).is_err());
+        assert!(
+            utils::read_mount_record(&point)
+                .unwrap()
+                .diagnostics
+                .is_none()
+        );
+        utils::remove_pid_file(&point).unwrap();
     }
 
     #[test]
