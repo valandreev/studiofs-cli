@@ -1710,9 +1710,9 @@ struct UploadState {
     pending_epoch_finalizations_notify: tokio::sync::Notify,
     upload_sticky_errors: OrderedMutex<std::collections::HashMap<Ino, String>>,
     upload_completion_batch: tokio::sync::Mutex<UploadCompletionBatch>,
-    upload_completion_draining: AtomicBool,
+    upload_completion_draining: tokio::sync::Mutex<()>,
     overlay_presence_batch: tokio::sync::Mutex<UploadCompletionBatch>,
-    overlay_presence_draining: AtomicBool,
+    overlay_presence_draining: tokio::sync::Mutex<()>,
     startup_replay_counts: OrderedMutex<HashMap<(Ino, u64), u64>>,
     active_upload_workers: AtomicUsize,
     upload_requeues: AtomicU64,
@@ -1973,11 +1973,11 @@ impl UploadState {
             upload_completion_batch: tokio::sync::Mutex::new(UploadCompletionBatch {
                 pending: Vec::new(),
             }),
-            upload_completion_draining: AtomicBool::new(false),
+            upload_completion_draining: tokio::sync::Mutex::new(()),
             overlay_presence_batch: tokio::sync::Mutex::new(UploadCompletionBatch {
                 pending: Vec::new(),
             }),
-            overlay_presence_draining: AtomicBool::new(false),
+            overlay_presence_draining: tokio::sync::Mutex::new(()),
             startup_replay_counts: OrderedMutex::new(HashMap::new(), LockTier::Upload),
             active_upload_workers: AtomicUsize::new(0),
             upload_requeues: AtomicU64::new(0),
@@ -4574,7 +4574,8 @@ impl StudioVfs {
                 .state
                 .upload
                 .upload_completion_draining
-                .load(Ordering::Acquire);
+                .try_lock()
+                .is_err();
         let upload_work = self.pending_upload_count() != 0
             || self.upload_scheduler.in_flight() != 0
             || upload_runtime_active
@@ -8571,8 +8572,11 @@ impl StudioVfs {
 
     /// Verify a mutating handle can still write even if a foreign unlink removed
     /// namespace metadata after the handle was opened.
-    pub(super) fn enforce_write_access_for_handle(&self, fh: u64, ino: Ino) -> VfsResult<OpenFile> {
-        let open_file = self.enforce_mutating_handle_access(fh, ino)?;
+    pub(super) fn enforce_write_access_for_handle(
+        &self,
+        open_file: OpenFile,
+        ino: Ino,
+    ) -> VfsResult<OpenFile> {
         self.ensure_no_deferred_namespace_error(ino)?;
         match self.enforce_access(ino, AccessLevel::ReadWrite) {
             Ok(()) => Ok(open_file),

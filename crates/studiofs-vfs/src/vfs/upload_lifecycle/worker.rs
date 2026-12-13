@@ -1449,25 +1449,6 @@ struct VfsUploadMetaPort {
     vfs: Arc<StudioVfs>,
 }
 
-struct UploadCompletionDrainGuard<'a> {
-    draining: &'a std::sync::atomic::AtomicBool,
-    armed: bool,
-}
-
-impl UploadCompletionDrainGuard<'_> {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for UploadCompletionDrainGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.draining.store(false, Ordering::Release);
-        }
-    }
-}
-
 /// Per-object overlay queries that concurrent upload workers coalesce into one
 /// metadata call per `(ino, expected_epoch)`, so a fragmented file costs one
 /// overlay scan per batch instead of one per object.
@@ -1494,7 +1475,7 @@ impl VfsUploadMetaPort {
         kind: OverlayObjectBatchKind,
     ) -> (
         &tokio::sync::Mutex<super::super::UploadCompletionBatch>,
-        &std::sync::atomic::AtomicBool,
+        &tokio::sync::Mutex<()>,
     ) {
         let upload = &self.vfs.state.upload;
         match kind {
@@ -1509,7 +1490,8 @@ impl VfsUploadMetaPort {
         }
     }
 
-    /// Queues one object; the first caller to find the batch idle drains it.
+    /// Each waiter races its result against a fair leadership permit. A leader
+    /// runs one bounded batch, then yields ownership even on cancellation.
     async fn run_overlay_object_batched(
         &self,
         kind: OverlayObjectBatchKind,
@@ -1518,84 +1500,71 @@ impl VfsUploadMetaPort {
         object_id: u64,
     ) -> VfsResult<bool> {
         let (batch, draining) = self.overlay_object_batch(kind);
-        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        let should_drain = {
-            let mut batch = batch.lock().await;
-            batch
-                .pending
-                .push(super::super::UploadCompletionBatchEntry {
-                    ino,
-                    expected_epoch,
-                    object_id,
-                    result_tx,
-                });
-            draining
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        };
-        if should_drain {
-            self.drain_overlay_object_batch(kind).await;
-        }
-        result_rx
+        let (result_tx, mut result_rx) = tokio::sync::oneshot::channel();
+        batch
+            .lock()
             .await
-            .map_err(|_| VfsError::Other(format!("{} batch result was dropped", kind.label())))?
+            .pending
+            .push(super::super::UploadCompletionBatchEntry {
+                ino,
+                expected_epoch,
+                object_id,
+                result_tx,
+            });
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut result_rx => return result.map_err(|_| VfsError::Other(format!("{} batch result was dropped", kind.label())))?,
+                _leader = draining.lock() => self.drain_overlay_object_batch(kind).await,
+            }
+        }
     }
 
     async fn drain_overlay_object_batch(&self, kind: OverlayObjectBatchKind) {
-        let (batch, draining) = self.overlay_object_batch(kind);
-        let mut guard = UploadCompletionDrainGuard {
-            draining,
-            armed: true,
+        let (batch, _) = self.overlay_object_batch(kind);
+        tokio::task::yield_now().await;
+        let entries = {
+            let mut batch = batch.lock().await;
+            let count = batch.pending.len().min(UPLOAD_LEDGER_BATCH_MAX_REQUESTS);
+            batch.pending.drain(..count).collect::<Vec<_>>()
         };
-        loop {
-            tokio::task::yield_now().await;
-            let entries = {
-                let mut batch = batch.lock().await;
-                if batch.pending.is_empty() {
-                    draining.store(false, Ordering::Release);
-                    guard.disarm();
-                    return;
-                }
-                std::mem::take(&mut batch.pending)
-            };
 
-            let mut groups: BTreeMap<(Ino, u64), Vec<super::super::UploadCompletionBatchEntry>> =
-                BTreeMap::new();
-            for entry in entries {
-                groups
-                    .entry((entry.ino, entry.expected_epoch))
-                    .or_default()
-                    .push(entry);
-            }
+        let mut groups: BTreeMap<(Ino, u64), Vec<super::super::UploadCompletionBatchEntry>> =
+            BTreeMap::new();
+        for entry in entries {
+            groups
+                .entry((entry.ino, entry.expected_epoch))
+                .or_default()
+                .push(entry);
+        }
 
-            for ((ino, expected_epoch), entries) in groups {
-                let object_ids: Vec<u64> = entries.iter().map(|entry| entry.object_id).collect();
-                let result = match kind {
-                    OverlayObjectBatchKind::Presence => {
-                        self.regular_file_overlay_objects_if_match(ino, expected_epoch, &object_ids)
-                            .await
-                    }
-                    OverlayObjectBatchKind::Completion => {
-                        self.mark_regular_file_overlay_objects_uploaded_if_match(
-                            ino,
-                            expected_epoch,
-                            &object_ids,
-                        )
+        for ((ino, expected_epoch), entries) in groups {
+            let object_ids: Vec<u64> = entries.iter().map(|entry| entry.object_id).collect();
+            let result = match kind {
+                OverlayObjectBatchKind::Presence => {
+                    self.regular_file_overlay_objects_if_match(ino, expected_epoch, &object_ids)
                         .await
+                }
+                OverlayObjectBatchKind::Completion => {
+                    self.mark_regular_file_overlay_objects_uploaded_if_match(
+                        ino,
+                        expected_epoch,
+                        &object_ids,
+                    )
+                    .await
+                }
+            };
+            match result {
+                Ok(matched) => {
+                    let matched: HashSet<u64> = matched.into_iter().collect();
+                    for entry in entries {
+                        let _ = entry.result_tx.send(Ok(matched.contains(&entry.object_id)));
                     }
-                };
-                match result {
-                    Ok(matched) => {
-                        let matched: HashSet<u64> = matched.into_iter().collect();
-                        for entry in entries {
-                            let _ = entry.result_tx.send(Ok(matched.contains(&entry.object_id)));
-                        }
-                    }
-                    Err(error) => {
-                        let error = error.to_string();
-                        for entry in entries {
-                            let _ = entry.result_tx.send(Err(VfsError::Other(error.clone())));
-                        }
+                }
+                Err(error) => {
+                    let error = error.to_string();
+                    for entry in entries {
+                        let _ = entry.result_tx.send(Err(VfsError::Other(error.clone())));
                     }
                 }
             }
@@ -1833,10 +1802,10 @@ struct UploadLedgerBatchRequest {
 #[derive(Default)]
 struct UploadLedgerBatchInner {
     queue: VecDeque<UploadLedgerBatchRequest>,
-    draining: bool,
 }
 
 struct UploadLedgerBatchQueue {
+    leader: tokio::sync::Mutex<()>,
     inner: parking_lot::Mutex<UploadLedgerBatchInner>,
 }
 
@@ -1852,40 +1821,34 @@ fn take_upload_ledger_batch(inner: &mut UploadLedgerBatchInner) -> Vec<UploadLed
 }
 
 async fn drain_upload_ledger_batch_queue(
-    queue: Arc<UploadLedgerBatchQueue>,
+    queue: &UploadLedgerBatchQueue,
     meta: MetaExecutor<dyn VfsMeta>,
     operation: UploadLedgerBatchOperation,
 ) {
-    loop {
-        tokio::time::sleep(UPLOAD_LEDGER_BATCH_DELAY).await;
-        let requests = {
-            let mut inner = queue.inner.lock();
-            let requests = take_upload_ledger_batch(&mut inner);
-            if requests.is_empty() {
-                inner.draining = false;
-                return;
-            }
-            requests
-        };
-        let entries = requests
-            .iter()
-            .flat_map(|request| request.entries.iter().cloned())
-            .collect::<Vec<_>>();
-        let result =
-            run_meta_maintenance(
-                meta.clone(),
-                move |engine: Arc<dyn VfsMeta>| match operation {
-                    UploadLedgerBatchOperation::Begin => engine.begin_fragment_uploads(&entries),
-                    UploadLedgerBatchOperation::Confirm => {
-                        engine.confirm_fragment_uploads(&entries)
-                    }
-                },
-            )
-            .await
-            .map_err(Arc::new);
-        for request in requests {
-            let _ = request.result.send(result.clone());
+    tokio::time::sleep(UPLOAD_LEDGER_BATCH_DELAY).await;
+    let requests = {
+        let mut inner = queue.inner.lock();
+        let requests = take_upload_ledger_batch(&mut inner);
+        if requests.is_empty() {
+            return;
         }
+        requests
+    };
+    let entries = requests
+        .iter()
+        .flat_map(|request| request.entries.iter().cloned())
+        .collect::<Vec<_>>();
+    let result = run_meta_maintenance(
+        meta.clone(),
+        move |engine: Arc<dyn VfsMeta>| match operation {
+            UploadLedgerBatchOperation::Begin => engine.begin_fragment_uploads(&entries),
+            UploadLedgerBatchOperation::Confirm => engine.confirm_fragment_uploads(&entries),
+        },
+    )
+    .await
+    .map_err(Arc::new);
+    for request in requests {
+        let _ = request.result.send(result.clone());
     }
 }
 
@@ -1899,9 +1862,11 @@ impl UploadLedgerBatcher {
     fn new() -> Self {
         Self {
             begin: Arc::new(UploadLedgerBatchQueue {
+                leader: tokio::sync::Mutex::new(()),
                 inner: parking_lot::Mutex::new(UploadLedgerBatchInner::default()),
             }),
             confirm: Arc::new(UploadLedgerBatchQueue {
+                leader: tokio::sync::Mutex::new(()),
                 inner: parking_lot::Mutex::new(UploadLedgerBatchInner::default()),
             }),
         }
@@ -1917,25 +1882,23 @@ impl UploadLedgerBatcher {
         if entries.is_empty() {
             return Ok(());
         }
-        let (result_sender, result_receiver) = oneshot::channel();
-        let should_spawn = {
-            let mut inner = queue.inner.lock();
-            inner.queue.push_back(UploadLedgerBatchRequest {
+        let (result_sender, mut result_receiver) = oneshot::channel();
+        queue
+            .inner
+            .lock()
+            .queue
+            .push_back(UploadLedgerBatchRequest {
                 entries,
                 result: result_sender,
             });
-            if inner.draining {
-                false
-            } else {
-                inner.draining = true;
-                true
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut result_receiver => break result,
+                _leader = queue.leader.lock() => drain_upload_ledger_batch_queue(queue, meta.clone(), operation).await,
             }
         };
-        if should_spawn {
-            let queue = Arc::clone(queue);
-            drain_upload_ledger_batch_queue(queue, meta, operation).await;
-        }
-        match result_receiver.await {
+        match result {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(clone_upload_ledger_error(&error)),
             Err(_) => Err(VfsError::Other(format!(
@@ -3103,30 +3066,20 @@ mod tests {
     }
 
     #[test]
-    fn upload_completion_drain_guard_resets_draining_on_drop() {
-        let draining = AtomicBool::new(true);
-        {
-            let _guard = UploadCompletionDrainGuard {
-                draining: &draining,
-                armed: true,
-            };
+    fn upload_ledger_leader_takes_only_one_bounded_batch() {
+        let mut inner = UploadLedgerBatchInner::default();
+        for _ in 0..=UPLOAD_LEDGER_BATCH_MAX_REQUESTS {
+            let (result, _) = oneshot::channel();
+            inner.queue.push_back(UploadLedgerBatchRequest {
+                entries: Vec::new(),
+                result,
+            });
         }
-
-        assert!(!draining.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn upload_completion_drain_guard_disarm_preserves_draining_flag() {
-        let draining = AtomicBool::new(true);
-        {
-            let mut guard = UploadCompletionDrainGuard {
-                draining: &draining,
-                armed: true,
-            };
-            guard.disarm();
-        }
-
-        assert!(draining.load(Ordering::Acquire));
+        assert_eq!(
+            take_upload_ledger_batch(&mut inner).len(),
+            UPLOAD_LEDGER_BATCH_MAX_REQUESTS
+        );
+        assert_eq!(inner.queue.len(), 1);
     }
 
     #[test]
