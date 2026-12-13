@@ -686,7 +686,16 @@ pub(super) mod test_support {
             cmd: &'a redis::Cmd,
             _ctx: &'a RemoteCallContext,
         ) -> RedisTransportFuture<'a, redis::Value> {
-            if command_args(cmd)[0] == "HSCAN" && command_args(cmd)[1].ends_with(":acl") {
+            if command_args(cmd)[0] == "HSCAN"
+                && command_args(cmd)[1].ends_with(":acl")
+                && !matches!(
+                    self.steps.lock().unwrap().front(),
+                    Some(Step::Query {
+                        command: "HSCAN",
+                        ..
+                    })
+                )
+            {
                 return Box::pin(ready(Ok(redis::Value::Array(vec![
                     redis::Value::BulkString(b"0".to_vec()),
                     redis::Value::Array(vec![]),
@@ -1138,6 +1147,54 @@ mod tests {
             build_lua_publish_request(&req, identity()),
             Err(SharedMetadataError::Integrity { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn acl_removal_pages_existing_mirror_without_changing_the_v1_fingerprint() {
+        let page = |cursor, fields| Step::Query {
+            command: "HSCAN",
+            reply: Ok(array(vec![bulk(cursor), array(fields)])),
+        };
+        let transport = ScriptedTransport::new(vec![
+            page(
+                "7",
+                vec![
+                    bulk("60:alice"),
+                    bulk("1:0"),
+                    bulk("600:other"),
+                    bulk("1:0"),
+                ],
+            ),
+            page(
+                "0",
+                vec![
+                    bulk("60:team:bob"),
+                    bulk("2:0"),
+                    bulk("60:alice"),
+                    bulk("1:0"),
+                ],
+            ),
+        ]);
+        let request = one_event_request();
+        let projected = prepare_publish_request(&transport, &keys(), &request, identity(), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(transport.remaining(), 0);
+        assert_eq!(
+            projected.request_fingerprint,
+            publication_request_fingerprint(&request)
+        );
+        assert_eq!(
+            projected.batches[0].acl_ops,
+            vec![
+                LuaAclOp::Delete {
+                    field: "60:alice".into()
+                },
+                LuaAclOp::Delete {
+                    field: "60:team:bob".into()
+                },
+            ]
+        );
     }
 
     #[test]
