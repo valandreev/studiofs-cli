@@ -1,12 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use studiofs_meta::types::Ino;
 use studiofs_meta::{FileLockLeaseAcquireOutcome, HardLockKind};
 
-use super::{StudioVfs, VfsError, VfsResult};
+use super::{StudioVfs, VfsError, VfsResult, VfsState};
 use crate::VfsMeta;
-use crate::runtime::run_meta;
+use crate::runtime::{MetaExecutor, run_meta};
 use crate::{LockTier, OrderedMutex};
 
 #[derive(Clone)]
@@ -36,14 +36,11 @@ pub(super) struct FileLock {
     shared_counts: HashMap<u64, u32>,
 }
 
-#[derive(Debug)]
-struct PendingFlockAcquire {
-    kind: LockKind,
-}
-
 pub(super) struct FileLockState {
     pub(super) file_locks: OrderedMutex<HashMap<Ino, FileLock>>,
-    pending_acquires: OrderedMutex<HashMap<Ino, PendingFlockAcquire>>,
+    pending_acquires: OrderedMutex<HashSet<Ino>>,
+    #[cfg(test)]
+    backend: std::sync::OnceLock<tests::Backend>,
     pub(super) lock_notify: tokio::sync::Notify,
 }
 
@@ -51,7 +48,9 @@ impl FileLockState {
     pub(super) fn new() -> Self {
         Self {
             file_locks: OrderedMutex::new(HashMap::new(), LockTier::FileLock),
-            pending_acquires: OrderedMutex::new(HashMap::new(), LockTier::FileLock),
+            pending_acquires: OrderedMutex::new(HashSet::new(), LockTier::FileLock),
+            #[cfg(test)]
+            backend: std::sync::OnceLock::new(),
             lock_notify: tokio::sync::Notify::new(),
         }
     }
@@ -77,19 +76,38 @@ fn file_lock_allows(entry: Option<&FileLock>, op: LockKind, owner: u64) -> bool 
     }
 }
 
-fn pending_flock_conflicts(pending: &PendingFlockAcquire, op: LockKind) -> bool {
-    debug_assert_ne!(pending.kind, LockKind::Unlock);
-    debug_assert_ne!(op, LockKind::Unlock);
-    true
+/// Owns the inode reservation until local commit or remote rollback finishes.
+/// Never drop this while holding either file-lock mutex.
+struct FlockReservation {
+    state: Arc<VfsState>,
+    meta: MetaExecutor<dyn VfsMeta>,
+    ino: Ino,
+    lease_ttl: Duration,
+    previous: Option<LockKind>,
 }
 
-impl StudioVfs {
-    pub(super) async fn acquire_distributed_flock(
-        &self,
-        cfg: &DistributedFlock,
-        ino: Ino,
-        op: LockKind,
-    ) -> VfsResult<bool> {
+impl Drop for FlockReservation {
+    fn drop(&mut self) {
+        self.state
+            .file_lock
+            .pending_acquires
+            .lock()
+            .remove(&self.ino);
+        self.state.file_lock.lock_notify.notify_waiters();
+    }
+}
+
+impl FlockReservation {
+    async fn apply(&self, op: LockKind) -> VfsResult<bool> {
+        let ino = self.ino;
+        #[cfg(test)]
+        if self.state.file_lock.backend.get().is_some() {
+            let state = self.state.clone();
+            return run_meta(self.meta.clone(), move |_| {
+                state.file_lock.backend.get().unwrap().operation(Some(op))
+            })
+            .await;
+        }
         let meta = self.meta.clone();
         match op {
             LockKind::Shared | LockKind::Exclusive => {
@@ -98,7 +116,7 @@ impl StudioVfs {
                     LockKind::Exclusive => HardLockKind::Exclusive,
                     LockKind::Unlock => unreachable!("unlock handled above"),
                 };
-                let lease_ttl = cfg.lease_ttl;
+                let lease_ttl = self.lease_ttl;
                 let outcome = run_meta(meta, move |engine: Arc<dyn VfsMeta>| {
                     engine.acquire_file_lock_lease(ino, kind, lease_ttl)
                 })
@@ -115,6 +133,66 @@ impl StudioVfs {
         }
     }
 
+    async fn rollback(&self, op: LockKind) {
+        // PostgreSQL leases are per client, not per local owner. A reentrant
+        // acquire must leave the existing lease intact, including conversions.
+        let restore = self.previous.unwrap_or(LockKind::Unlock);
+        if restore != op && !matches!(self.apply(restore).await, Ok(true)) {
+            tracing::warn!(
+                ino = self.ino,
+                ?restore,
+                "failed to roll back distributed flock"
+            );
+        }
+    }
+
+    async fn acquire(self, op: LockKind) -> VfsResult<Option<Self>> {
+        if !self.apply(op).await? {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        let state = self.state.clone();
+        let sync = run_meta(self.meta.clone(), move |engine| {
+            #[cfg(test)]
+            if let Some(b) = state.file_lock.backend.get() {
+                return b.operation(None).map(|_| ());
+            }
+            engine.sync_metadata()
+        })
+        .await;
+        if let Err(error) = sync {
+            self.rollback(op).await;
+            return Err(error);
+        }
+        Ok(Some(self))
+    }
+}
+
+/// Dropping run_meta's waiter cannot stop an already submitted blocking call.
+/// Transfer the same future to shutdown-owned cleanup so a late grant cannot
+/// race a subsequent owner or leave a renewed lease without a local holder.
+struct FlockAttempt<'a> {
+    vfs: &'a StudioVfs,
+    runtime: tokio::runtime::Handle,
+    op: LockKind,
+    work: Option<futures::future::BoxFuture<'static, VfsResult<Option<FlockReservation>>>>,
+}
+
+impl Drop for FlockAttempt<'_> {
+    fn drop(&mut self) {
+        if let Some(work) = self.work.take() {
+            let op = self.op;
+            self.vfs
+                .spawn_background_cleanup_task_on(&self.runtime, async move {
+                    if let Ok(Some(lease)) = work.await {
+                        lease.rollback(op).await;
+                    }
+                });
+        }
+    }
+}
+
+impl StudioVfs {
     /// Acquire or release a file-level lock (flock semantics).
     ///
     /// - `Shared`: multiple readers allowed, blocks if exclusive lock held by another owner.
@@ -124,7 +202,46 @@ impl StudioVfs {
     /// If `blocking` is false and the lock cannot be acquired, returns `VfsError::WouldBlock`.
     pub async fn flock(&self, ino: Ino, op: LockKind, owner: u64, blocking: bool) -> VfsResult<()> {
         self.reject_private_store_ino(ino)?;
+        let distributed = self.distributed_flock.as_ref();
+        #[cfg(test)]
+        let distributed =
+            distributed.or_else(|| self.state.file_lock.backend.get().map(|b| &b.cfg));
         loop {
+            let notified = self.state.file_lock.lock_notify.notified();
+            let mut reservation = None;
+            let local_allowed = {
+                let mut pending = self.state.file_lock.pending_acquires.lock();
+                // All local owners share one remote lease, including conversions
+                // and the final unlock. Never overlap their remote operations.
+                if pending.contains(&ino) {
+                    false
+                } else {
+                    let locks = self.state.file_lock.file_locks.lock();
+                    if file_lock_allows(locks.get(&ino), op, owner) {
+                        if let Some(cfg) = distributed {
+                            pending.insert(ino);
+                            reservation = Some(FlockReservation {
+                                state: self.state.clone(),
+                                meta: self.meta.clone(),
+                                ino,
+                                lease_ttl: cfg.lease_ttl,
+                                previous: locks.get(&ino).map(|entry| entry.kind),
+                            });
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if !local_allowed {
+                if !blocking && op != LockKind::Unlock {
+                    return Err(VfsError::WouldBlock);
+                }
+                notified.await;
+                continue;
+            }
+
             if op == LockKind::Unlock {
                 let (had_local_lock, release_remote_lock) = {
                     let mut locks = self.state.file_lock.file_locks.lock();
@@ -158,7 +275,7 @@ impl StudioVfs {
 
                 if had_local_lock {
                     if release_remote_lock {
-                        let Some(cfg) = &self.distributed_flock else {
+                        let Some(lease) = reservation.as_ref() else {
                             self.state.file_lock.lock_notify.notify_waiters();
                             return Ok(());
                         };
@@ -176,9 +293,7 @@ impl StudioVfs {
                                 first_error = Some(error);
                             }
                         }
-                        if let Err(error) = self
-                            .acquire_distributed_flock(cfg, ino, LockKind::Unlock)
-                            .await
+                        if let Err(error) = lease.apply(LockKind::Unlock).await
                             && first_error.is_none()
                         {
                             first_error = Some(error);
@@ -193,52 +308,17 @@ impl StudioVfs {
                 return Ok(());
             }
 
-            let mut inserted_pending = false;
-            let notified = self.state.file_lock.lock_notify.notified();
-            let local_allowed = {
-                let mut pending = self.state.file_lock.pending_acquires.lock();
-                if match pending.get(&ino) {
-                    Some(existing) => pending_flock_conflicts(existing, op),
-                    None => false,
-                } {
-                    false
-                } else {
-                    let locks = self.state.file_lock.file_locks.lock();
-                    if file_lock_allows(locks.get(&ino), op, owner) {
-                        if self.distributed_flock.is_some() {
-                            pending.insert(ino, PendingFlockAcquire { kind: op });
-                            inserted_pending = true;
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                }
-            };
-            if !local_allowed {
-                if !blocking {
-                    return Err(VfsError::WouldBlock);
-                }
-                notified.await;
-                continue;
-            }
-
-            if let Some(cfg) = &self.distributed_flock {
-                let acquired = match self.acquire_distributed_flock(cfg, ino, op).await {
-                    Ok(acquired) => acquired,
-                    Err(err) => {
-                        if inserted_pending {
-                            self.state.file_lock.pending_acquires.lock().remove(&ino);
-                            self.state.file_lock.lock_notify.notify_waiters();
-                        }
-                        return Err(err);
-                    }
+            if let (Some(cfg), Some(lease)) = (distributed, reservation.take()) {
+                let mut attempt = FlockAttempt {
+                    vfs: self,
+                    runtime: tokio::runtime::Handle::current(),
+                    op,
+                    work: Some(Box::pin(lease.acquire(op))),
                 };
-                if !acquired {
-                    if inserted_pending {
-                        self.state.file_lock.pending_acquires.lock().remove(&ino);
-                        self.state.file_lock.lock_notify.notify_waiters();
-                    }
+                let result = attempt.work.as_mut().expect("new flock attempt").await;
+                attempt.work = None;
+                reservation = result?;
+                if reservation.is_none() {
                     if !blocking {
                         return Err(VfsError::WouldBlock);
                     }
@@ -246,26 +326,10 @@ impl StudioVfs {
                     tokio::time::sleep(Duration::from_millis(retry_delay_ms)).await;
                     continue;
                 }
-                let meta = self.meta.clone();
-                run_meta(meta, move |engine: Arc<dyn VfsMeta>| {
-                    engine.sync_metadata()?;
-                    Ok(())
-                })
-                .await
-                .inspect_err(|_| {
-                    if inserted_pending {
-                        self.state.file_lock.pending_acquires.lock().remove(&ino);
-                        self.state.file_lock.lock_notify.notify_waiters();
-                    }
-                })?;
             }
 
             let committed = {
-                let mut pending = self.state.file_lock.pending_acquires.lock();
                 let mut locks = self.state.file_lock.file_locks.lock();
-                if inserted_pending {
-                    pending.remove(&ino);
-                }
                 match op {
                     LockKind::Shared => {
                         let entry = locks.entry(ino).or_insert(FileLock {
@@ -325,17 +389,11 @@ impl StudioVfs {
                     LockKind::Unlock => true,
                 }
             };
-            if inserted_pending {
-                self.state.file_lock.lock_notify.notify_waiters();
-            }
             if committed {
                 return Ok(());
             }
-
-            if let Some(cfg) = &self.distributed_flock {
-                let _ = self
-                    .acquire_distributed_flock(cfg, ino, LockKind::Unlock)
-                    .await;
+            if let Some(lease) = reservation {
+                lease.rollback(op).await;
             }
             if !blocking {
                 return Err(VfsError::WouldBlock);
@@ -472,39 +530,19 @@ mod tests {
     }
 
     #[test]
-    fn pending_acquire_blocks_second_local_distributed_attempt() {
-        let pending = PendingFlockAcquire {
-            kind: LockKind::Exclusive,
-        };
-
-        assert!(
-            pending_flock_conflicts(&pending, LockKind::Exclusive),
-            "a second exclusive owner must not start a duplicate distributed acquire"
-        );
-        assert!(
-            pending_flock_conflicts(&pending, LockKind::Shared),
-            "a shared owner must wait for the in-flight exclusive acquire"
-        );
-        assert!(
-            pending_flock_conflicts(&pending, LockKind::Exclusive),
-            "same-owner reentrant attempts still wait until the first acquire commits locally"
-        );
-    }
-
-    #[test]
-    fn pending_shared_acquire_still_serializes_local_pg_attempts() {
-        let pending = PendingFlockAcquire {
-            kind: LockKind::Shared,
-        };
-
-        assert!(
-            pending_flock_conflicts(&pending, LockKind::Shared),
-            "compatible shared owners should not stampede into PostgreSQL while the first acquire is pending"
-        );
-        assert!(
-            pending_flock_conflicts(&pending, LockKind::Exclusive),
-            "exclusive owners must wait for an in-flight shared acquire"
-        );
+    fn pending_acquire_serializes_shared_and_exclusive_attempts() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_test_vfs(&tmp, "pending-conflict");
+        let ino = vfs.create(1, b"pending", 1000, 1000, 0o644).unwrap().ino;
+        vfs.state.file_lock.pending_acquires.lock().insert(ino);
+        rt.block_on(async {
+            for op in [LockKind::Exclusive, LockKind::Shared] {
+                assert!(matches!(
+                    vfs.flock(ino, op, 1, false).await,
+                    Err(VfsError::WouldBlock)
+                ));
+            }
+        });
     }
 
     #[test]
@@ -516,25 +554,9 @@ mod tests {
             .expect("create file");
 
         rt.block_on(async {
-            vfs.state.file_lock.pending_acquires.lock().insert(
-                file.ino,
-                PendingFlockAcquire {
-                    kind: LockKind::Exclusive,
-                },
-            );
-
-            let waiter_vfs = vfs.clone();
-            let waiter = tokio::spawn(async move {
-                waiter_vfs
-                    .flock(file.ino, LockKind::Exclusive, 2, true)
-                    .await
-            });
-
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            assert!(
-                !waiter.is_finished(),
-                "blocking flock should wait while a local acquire is pending"
-            );
+            vfs.state.file_lock.pending_acquires.lock().insert(file.ino);
+            let mut waiter = Box::pin(vfs.flock(file.ino, LockKind::Exclusive, 2, true));
+            assert!(futures::poll!(&mut waiter).is_pending());
 
             vfs.state
                 .file_lock
@@ -543,10 +565,167 @@ mod tests {
                 .remove(&file.ino);
             vfs.state.file_lock.lock_notify.notify_waiters();
 
-            waiter
+            tokio::time::timeout(LIMIT, waiter)
                 .await
                 .expect("waiter task should complete")
                 .expect("waiter should acquire after pending state is cleared");
+        });
+    }
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    pub(super) struct Backend {
+        pub(super) cfg: DistributedFlock,
+        calls: std::sync::Mutex<Vec<Option<LockKind>>>,
+        pause: Option<LockKind>,
+        entered: tokio::sync::Notify,
+        resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        fail_sync: std::sync::atomic::AtomicBool,
+    }
+
+    impl Backend {
+        pub(super) fn operation(&self, op: Option<LockKind>) -> studiofs_meta::MetaResult<bool> {
+            let first = {
+                let mut calls = self.calls.lock().unwrap();
+                let first = !calls.contains(&op);
+                calls.push(op);
+                first
+            };
+            if first && op == self.pause {
+                self.entered.notify_one();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(LIMIT)
+                    .expect("resume metadata");
+            }
+            if op.is_none()
+                && self
+                    .fail_sync
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(studiofs_meta::MetaError::Storage(
+                    "injected sync failure".into(),
+                ));
+            }
+            Ok(true)
+        }
+    }
+
+    fn install_backend(vfs: &StudioVfs, pause: Option<LockKind>) -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(
+            vfs.state
+                .file_lock
+                .backend
+                .set(Backend {
+                    cfg: DistributedFlock {
+                        lease_ttl: LIMIT,
+                        retry_base_ms: 1,
+                        retry_max_ms: 1
+                    },
+                    calls: Default::default(),
+                    pause,
+                    entered: Default::default(),
+                    resume: std::sync::Mutex::new(rx),
+                    fail_sync: false.into(),
+                })
+                .is_ok()
+        );
+        tx
+    }
+
+    fn cancel_at(pause: Option<LockKind>) {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_test_vfs(&tmp, "cancel");
+        let ino = vfs.create(1, b"cancel", 1000, 1000, 0o644).unwrap().ino;
+        let resume = install_backend(&vfs, pause);
+        let backend = vfs.state.file_lock.backend.get().unwrap();
+        rt.block_on(async {
+            let mut first = Box::pin(vfs.flock(ino, LockKind::Exclusive, 1, false));
+            tokio::select! {
+                result = &mut first => panic!("early result {result:?}"),
+                result = tokio::time::timeout(LIMIT, backend.entered.notified()) => result.unwrap(),
+            }
+            let mut waiter = Box::pin(vfs.flock(ino, LockKind::Exclusive, 2, true));
+            assert!(futures::poll!(&mut waiter).is_pending());
+            drop(first);
+            resume.send(()).unwrap();
+            tokio::time::timeout(LIMIT, waiter)
+                .await
+                .expect("waiter must wake")
+                .unwrap();
+            let calls = backend.calls.lock().unwrap();
+            let unlock = calls
+                .iter()
+                .position(|op| *op == Some(LockKind::Unlock))
+                .expect("cancelled lease released");
+            assert_eq!(&calls[unlock + 1..], &[Some(LockKind::Exclusive), None]);
+        });
+    }
+
+    #[test]
+    fn cancelled_during_acquire_wakes_waiter() {
+        cancel_at(Some(LockKind::Exclusive));
+    }
+
+    #[test]
+    fn cancelled_during_sync_wakes_waiter() {
+        cancel_at(None);
+    }
+
+    #[test]
+    fn sync_failure_releases_lease_before_return() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_test_vfs(&tmp, "sync-error");
+        let ino = vfs.create(1, b"sync", 1000, 1000, 0o644).unwrap().ino;
+        let _resume = install_backend(&vfs, Some(LockKind::Shared));
+        let backend = vfs.state.file_lock.backend.get().unwrap();
+        backend
+            .fail_sync
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        rt.block_on(async {
+            let result = vfs.flock(ino, LockKind::Exclusive, 1, false).await;
+            assert!(matches!(result, Err(VfsError::Meta(studiofs_meta::MetaError::Storage(msg))) if msg == "injected sync failure"));
+            assert_eq!(*backend.calls.lock().unwrap(), [Some(LockKind::Exclusive), None, Some(LockKind::Unlock)]);
+            vfs.flock(ino, LockKind::Exclusive, 2, false).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn failed_shared_join_and_upgrade_preserve_existing_lease() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_test_vfs(&tmp, "conversion");
+        let ino = vfs.create(1, b"conversion", 1000, 1000, 0o644).unwrap().ino;
+        let _resume = install_backend(&vfs, Some(LockKind::Unlock));
+        let backend = vfs.state.file_lock.backend.get().unwrap();
+        rt.block_on(async {
+            vfs.flock(ino, LockKind::Shared, 1, false).await.unwrap();
+            for (op, owner) in [(LockKind::Shared, 2), (LockKind::Exclusive, 1)] {
+                backend
+                    .fail_sync
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                assert!(matches!(
+                    vfs.flock(ino, op, owner, false).await,
+                    Err(VfsError::Meta(_))
+                ));
+                assert!(matches!(
+                    vfs.flock(ino, LockKind::Exclusive, 3, false).await,
+                    Err(VfsError::WouldBlock)
+                ));
+            }
+            assert_eq!(
+                *backend.calls.lock().unwrap(),
+                [
+                    Some(LockKind::Shared),
+                    None,
+                    Some(LockKind::Shared),
+                    None,
+                    Some(LockKind::Exclusive),
+                    None,
+                    Some(LockKind::Shared),
+                ]
+            );
         });
     }
 }
