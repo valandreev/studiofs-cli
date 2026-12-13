@@ -28,6 +28,13 @@ class StepCommandTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--timeout") + 1], "30m")
         self.assertEqual(cmd[cmd.index("--run-id") + 1], "p-scenarios")
 
+    def test_valkey_step_runs_valkey_only_scenarios_on_a_valkey_run(self) -> None:
+        cmd = e2e_gate.step_command("valkey", gate_args(), "p-valkey")
+        self.assertEqual(cmd[cmd.index("--scenario") + 1], "mounted-metadata-access-revocation-valkey")
+        self.assertEqual(cmd[cmd.index("--meta-backend") + 1], "valkey")
+        self.assertEqual(cmd[cmd.index("--infra") + 1], "compose")
+        self.assertIn("valkey", e2e_gate.SCENARIO_STEPS)
+
     def test_matrix_steps_skip_build_and_only_crash_injects_faults(self) -> None:
         forward = e2e_gate.step_command("forward", gate_args(), "p-forward")
         crash = e2e_gate.step_command("crash", gate_args(), "p-crash")
@@ -54,7 +61,7 @@ class RepeatTests(unittest.TestCase):
         self.assertEqual(e2e_gate.run_id_for("p", "forward", 3, 10), "p-r3-forward")
 
     def test_failed_iteration_stops_the_loop(self) -> None:
-        outcomes = iter([0, 0, 1, 0])  # iteration 2's scenarios step fails
+        outcomes = iter([0, 0, 0, 1, 0, 0])  # iteration 2's scenarios step fails
         calls = []
 
         def fake_run(cmd: list[str]) -> int:
@@ -69,9 +76,9 @@ class RepeatTests(unittest.TestCase):
             self.assertEqual(e2e_gate.main(), 1)
             summary = json.loads(next(Path(tmp).glob("*-summary.json")).read_text(encoding="utf-8"))
 
-        self.assertEqual(len(calls), 4)  # both steps of iterations 1 and 2, nothing after
+        self.assertEqual(len(calls), 6)  # all three steps of iterations 1 and 2, nothing after
         self.assertEqual(summary["iterations_run"], 2)
-        self.assertEqual([r["passed"] for r in summary["steps"]], [True, True, False, True])
+        self.assertEqual([r["passed"] for r in summary["steps"]], [True, True, True, False, True, True])
 
     def test_cleanup_removes_passed_iterations_and_keeps_the_last(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -92,11 +99,11 @@ class RepeatTests(unittest.TestCase):
             remaining = sorted(p.name for p in Path(tmp).iterdir() if p.is_dir())
             summary = json.loads(next(Path(tmp).glob("*-summary.json")).read_text(encoding="utf-8"))
 
-        self.assertEqual(len(remaining), 2)
+        self.assertEqual(len(remaining), 3)
         self.assertTrue(all("-r3-" in name for name in remaining))
-        self.assertEqual([r.get("cleaned") for r in summary["steps"]], [True, True, True, True, None, None])
-        self.assertTrue(all("report" not in r for r in summary["steps"][:4]))
-        self.assertTrue(all("report" in r for r in summary["steps"][4:]))
+        self.assertEqual([r.get("cleaned") for r in summary["steps"]], [True] * 6 + [None] * 3)
+        self.assertTrue(all("report" not in r for r in summary["steps"][:6]))
+        self.assertTrue(all("report" in r for r in summary["steps"][6:]))
 
     def test_cleanup_keeps_a_run_dir_that_still_holds_a_mount(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

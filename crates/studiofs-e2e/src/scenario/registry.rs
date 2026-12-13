@@ -11,6 +11,10 @@ use super::workloads::forward_compat_matrix::{
 use super::workloads::janitor_cli::{JanitorLiveBenchmark, JanitorPostgresRestart};
 use super::workloads::macos_mmap_exec::MacosMmapExec;
 use super::workloads::macos_recoverable_trash::{MACOS_RECOVERABLE_TRASH, MacosRecoverableTrash};
+use super::workloads::metadata_access_revocation::{
+    METADATA_ACCESS_REVOCATION_POSTGRES, METADATA_ACCESS_REVOCATION_VALKEY,
+    MetadataAccessRevocation,
+};
 use super::workloads::metadata_chaos::{
     MOUNTED_METADATA_CHAOS_MULTI_CLIENT, MountedMetadataChaosMultiClient,
 };
@@ -100,6 +104,8 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
             RedisMultiClientSmoke.definition(),
             MountedMetadataChaosMultiClient.definition(),
             RedisTransportFailureHandling.definition(),
+            MetadataAccessRevocation::Postgres.definition(),
+            MetadataAccessRevocation::Valkey.definition(),
         ]
     })
 }
@@ -110,15 +116,17 @@ pub const RELEASE_GATE_SELECTOR: &str = "release-gate";
 /// Registered scenarios the `release-gate` selector leaves out. The fixture
 /// capture and the Janitor benchmark are opt-in tools. The forward-compat matrix
 /// migrates the shared PostgreSQL irreversibly, so `tools/release/e2e_gate.py`
-/// runs it in its own sandbox.
+/// runs it in its own sandbox. The Valkey access-revocation scenario needs a
+/// Valkey run, which the gate's `valkey` step provides.
 const PUBLISHED_VOLUME_FIXTURE_CAPTURE: &str = "published-volume-fixture-capture";
 
-const RELEASE_GATE_EXCLUDED: [&str; 5] = [
+const RELEASE_GATE_EXCLUDED: [&str; 6] = [
     PUBLISHED_VOLUME_FIXTURE_CAPTURE,
     "janitor-live-benchmark",
     MOUNTED_FORWARD_COMPAT_MATRIX,
     REDIS_MULTI_CLIENT_SMOKE,
     REDIS_TRANSPORT_FAILURE_HANDLING,
+    METADATA_ACCESS_REVOCATION_VALKEY,
 ];
 
 /// Scenarios that run released `studiofs` binaries. Those predate PostgreSQL
@@ -210,6 +218,8 @@ pub(crate) fn resolve_scenario(name: &str) -> Option<Box<dyn Scenario>> {
         REDIS_TRANSPORT_FAILURE_HANDLING | "redis-transport" => {
             Some(Box::new(RedisTransportFailureHandling))
         }
+        METADATA_ACCESS_REVOCATION_POSTGRES => Some(Box::new(MetadataAccessRevocation::Postgres)),
+        METADATA_ACCESS_REVOCATION_VALKEY => Some(Box::new(MetadataAccessRevocation::Valkey)),
         MOUNTED_METADATA_CHAOS_MULTI_CLIENT | "metadata-chaos" => {
             Some(Box::new(MountedMetadataChaosMultiClient))
         }

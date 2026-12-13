@@ -1415,6 +1415,27 @@ impl<E: ClientProcessExecutor> MultiClientController<E> {
         Ok(())
     }
 
+    /// Returns the exit status once a named client's mount process has exited on
+    /// its own; `None` while it still runs. An exited client can be remounted.
+    pub fn mount_process_exit(
+        &mut self,
+        client: &str,
+    ) -> Result<Option<i32>, ClientControllerError> {
+        let index = self.client_index(client)?;
+        let Some(process) = self.clients[index].process.as_mut() else {
+            return Err(ClientControllerError::Io(io::Error::other(format!(
+                "{client} has no tracked mount process"
+            ))));
+        };
+        let Some(status) = process.try_wait()? else {
+            return Ok(None);
+        };
+        self.clients[index].process = None;
+        self.clients[index].spec.process_id = None;
+        self.clients[index].spec.state = ClientLifecycleState::Exited;
+        Ok(Some(status))
+    }
+
     /// Cleans up stale mount artifacts and remounts a named client.
     pub fn remount(&mut self, client: &str) -> Result<(), ClientControllerError> {
         self.remount_with_readiness(client, true)

@@ -13,6 +13,8 @@ Steps:
 3. `scenarios`: `studiofs-e2e run --scenario release-gate`, every registered
    scenario except opt-in tools and the forward-compat matrix. Scenarios for
    another OS are reported as skipped.
+   `valkey`: the Valkey-only release scenarios (`VALKEY_SCENARIOS`) in a run
+   with `--meta-backend valkey`.
 4. `forward`: the SFS-1019 forward-compat matrix in its own sandbox, because the
    successor migrates the shared PostgreSQL irreversibly.
 5. `crash`: the same matrix with SFS-1020 crash/rollback fault injection.
@@ -42,8 +44,10 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 EXE = ".exe" if sys.platform == "win32" else ""
-STEPS = ("scenarios", "forward", "crash")
-SCENARIO_STEPS = ("scenarios", "forward")
+STEPS = ("scenarios", "valkey", "forward", "crash")
+SCENARIO_STEPS = ("scenarios", "valkey", "forward")
+# Scenarios the PostgreSQL `release-gate` run would only skip.
+VALKEY_SCENARIOS = ("mounted-metadata-access-revocation-valkey",)
 MATRIX_ARTIFACT = Path("artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json")
 
 
@@ -73,12 +77,14 @@ def common_args(args: argparse.Namespace, run_id: str) -> list[str]:
 
 
 def step_command(step: str, args: argparse.Namespace, run_id: str) -> list[str]:
-    if step == "scenarios":
+    if step in ("scenarios", "valkey"):
+        selector = ["--scenario", "release-gate"]
+        if step == "valkey":
+            selector = ["--scenario", ",".join(VALKEY_SCENARIOS), "--meta-backend", "valkey"]
         return [
             str(REPO / "target" / "debug" / f"studiofs-e2e{EXE}"),
             "run",
-            "--scenario",
-            "release-gate",
+            *selector,
             "--studiofs-bin",
             str(REPO / "target" / "release" / f"studiofs{EXE}"),
             "--infra",
@@ -170,7 +176,7 @@ def main() -> int:
     parser.add_argument(
         "--scenarios-only",
         action="store_true",
-        help="run every E2E scenario (the scenarios and forward steps) on any worktree; skips the crash matrix",
+        help="run every E2E scenario (the scenarios, valkey and forward steps) on any worktree; skips the crash matrix",
     )
     parser.add_argument(
         "--repeat",

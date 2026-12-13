@@ -366,6 +366,7 @@ Then it runs three steps, each with its own run id `<prefix>-<step>`:
 | Step | What runs | Notes |
 |---|---|---|
 | `scenarios` | `studiofs-e2e run --scenario release-gate` with the release binary | Every registered scenario except the opt-in `published-volume-fixture-capture` and `janitor-live-benchmark` and the forward-compat matrix. Scenarios for another OS, such as `mounted-macos-mmap-exec` off macOS, are reported as `skipped`. |
+| `valkey` | `studiofs-e2e run --scenario mounted-metadata-access-revocation-valkey --meta-backend valkey` | The Valkey-only release scenarios (`VALKEY_SCENARIOS` in the gate), which the PostgreSQL `release-gate` run would only skip. Part of `--scenarios-only`. |
 | `forward` | `tools/test_successor/run_compat_matrix.py` | The SFS-1019 matrix gets its own sandbox because the successor migrates the shared PostgreSQL irreversibly. The published `v0.2.4` binary for the host is downloaded and SHA-256-verified, so its fenced-client cell must run. |
 | `crash` | the same matrix with `--crash-rollback` | The SFS-1020 fault-injection matrix, including the `v0.2.2` format-5 adoption pair. |
 
@@ -1545,6 +1546,34 @@ in CI from this change), and mixed-release `(0.2.5, 0.2.7)` /
 migration, a 0.2.6 version-5 dump loaded into Valkey, and the refusal of 0.2.6
 on a Valkey URL by hand on macOS (2026-12-09); see the pre-release evidence in
 [the 0.2.7 release notes](release-notes/v0.2.7.md#pre-release-evidence).
+
+### SFS-1221 Metadata controller access gate (Compose PostgreSQL and Valkey)
+
+`mounted-metadata-access-revocation-postgres` (PostgreSQL runs) and
+`mounted-metadata-access-revocation-valkey` (`--meta-backend valkey` runs) mount
+two clients against the run's own controller and check four things:
+
+1. A running mount survives a 35 s controller outage (two access rechecks) and
+   keeps accepting writes.
+2. A cold mount is refused with `metadata controller unavailable; mount refused`
+   while the controller is stopped.
+3. With object storage stopped, a write is accepted and then the fixture account
+   is revoked: `ALTER ROLE studiofs PASSWORD ...` over PostgreSQL's trusted unix
+   socket, or `ACL SETUSER studiofs resetpass ...` in the Valkey container. The
+   running mount exits by itself, and a cold mount is refused with
+   `access to volume metadata was revoked/denied`.
+4. After the secret is restored, the writer remounts with the pending write, and
+   once object storage is back the peer reads the same bytes.
+
+The scenario always restores the secret; a Valkey restart is the fallback,
+because its ACL comes from the container command. `tools/release/e2e_gate.py`
+runs the PostgreSQL scenario in its `scenarios` step and the Valkey one in its
+`valkey` step:
+
+```bash
+target/debug/studiofs-e2e run mounted-metadata-access-revocation-valkey \
+  --meta-backend valkey --infra compose --studiofs-bin target/release/studiofs
+```
 
 ### SFS-1167 Redis transport failure handling (Compose Valkey)
 

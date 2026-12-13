@@ -1383,6 +1383,25 @@ impl ComposeServiceControl {
         Ok(())
     }
 
+    /// Runs a command inside a running compose service and returns its stdout.
+    /// The action label holds only the service name, so arguments such as
+    /// passwords never reach errors.
+    pub fn exec_service(
+        &self,
+        service: &str,
+        args: &[&str],
+        executor: &dyn CommandExecutor,
+    ) -> Result<String, InfraError> {
+        let mut command = self.compose_command();
+        command.timeout = Some(COMPOSE_DIAGNOSTIC_TIMEOUT);
+        command
+            .args
+            .extend(["exec", "-T", service].map(str::to_string));
+        command.args.extend(args.iter().map(|arg| arg.to_string()));
+        let output = run_success(executor, &format!("docker compose exec {service}"), command)?;
+        Ok(output.stdout)
+    }
+
     /// Sends `SIGKILL` to a compose service: a crash without a clean shutdown.
     pub fn kill_service(
         &self,
