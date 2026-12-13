@@ -173,6 +173,10 @@ struct PayloadStoreSharedState {
     #[cfg(test)]
     fail_directory_sync: Mutex<Option<PathBuf>>,
     #[cfg(test)]
+    fail_partial_write: Mutex<Option<u64>>,
+    #[cfg(test)]
+    reopen_before_remove: Mutex<Option<u64>>,
+    #[cfg(test)]
     fail_remove: Mutex<Option<u64>>,
     #[cfg(test)]
     unbuffered_write_alignment_override: Mutex<Option<usize>>,
@@ -245,6 +249,10 @@ impl FilePayloadStore {
                 read_counters: PayloadReadCounters::default(),
                 #[cfg(test)]
                 fail_directory_sync: Mutex::new(None),
+                #[cfg(test)]
+                fail_partial_write: Mutex::new(None),
+                #[cfg(test)]
+                reopen_before_remove: Mutex::new(None),
                 #[cfg(test)]
                 fail_remove: Mutex::new(None),
                 #[cfg(test)]
@@ -554,15 +562,12 @@ impl FilePayloadStore {
         let mut staged = self.stage_batch_payloads(&prepared, durable_sync)?;
 
         let intent = self.write_batch_payload_intent(&staged, durable_sync)?;
-        for idx in 0..staged.len() {
-            if let Err(error) = self.commit_staged_batch_payload(&mut staged[idx], durable_sync) {
-                self.cleanup_staged_batch_payloads(&staged[idx + 1..]);
-                // The intent lets startup preserve indexed files and remove orphan outputs.
-                return Err(error);
-            }
-            let object_id = staged[idx].entry.object_id;
+        for entry in &mut staged {
+            // On failure the intent owns published outputs and Drop removes remaining temps.
+            self.commit_staged_batch_payload(entry, durable_sync)?;
+            let object_id = entry.entry.object_id;
             self.invalidate_cached_read_handle(object_id);
-            self.install_staged_read_handle(object_id, staged[idx].read_handle.take());
+            self.install_staged_read_handle(object_id, entry.read_handle.take());
         }
 
         if durable_sync {
@@ -726,7 +731,14 @@ impl FilePayloadStore {
             )
             .into());
         }
-        match std::fs::remove_file(&payload_path) {
+        #[cfg(test)]
+        if self.shared.reopen_before_remove.lock().take() == Some(object_id) {
+            self.cached_read_handle(object_id).unwrap();
+        }
+        let result = std::fs::remove_file(&payload_path);
+        // A reader may have reopened the old file between invalidation and unlink.
+        self.invalidate_cached_read_handle(object_id);
+        match result {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => {
@@ -893,13 +905,26 @@ impl FilePayloadStore {
         }
 
         let (mut temp_file, temp_path) = self.create_temp_file(temp_dir, object_id)?;
-        platform::write_all(&mut temp_file, data)?;
-        if sync_file_data {
-            platform::sync_data(&temp_file)?;
-            self.shared
-                .barrier_counters
-                .per_put_file_sync_calls
-                .fetch_add(1, Ordering::Relaxed);
+        let mut write = || -> io::Result<()> {
+            #[cfg(test)]
+            if *self.shared.fail_partial_write.lock() == Some(object_id) {
+                platform::write_all(&mut temp_file, &data[..1])?;
+                return Err(io::Error::from(io::ErrorKind::StorageFull));
+            }
+            platform::write_all(&mut temp_file, data)?;
+            if sync_file_data {
+                platform::sync_data(&temp_file)?;
+                self.shared
+                    .barrier_counters
+                    .per_put_file_sync_calls
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        };
+        if let Err(error) = write() {
+            drop(temp_file);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error.into());
         }
         Ok(StagedPayloadFile {
             path: temp_path,
@@ -1000,9 +1025,15 @@ impl FilePayloadStore {
         durable_sync: bool,
     ) -> Result<(), FilePayloadStoreError> {
         match platform::rename_atomic(&staged.temp_path, &staged.payload_path) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                staged.temp_path.clear();
+                Ok(())
+            }
             Err(error) if platform::is_cross_device_link_error(&error) => {
-                let _ = std::fs::remove_file(&staged.temp_path);
+                let retain_read_handle = staged.read_handle.take().is_some();
+                if std::fs::remove_file(&staged.temp_path).is_ok() {
+                    staged.temp_path.clear();
+                }
                 let payload_local_temp = self.write_temp_payload_file(
                     &staged.payload_dir,
                     staged.entry.object_id,
@@ -1015,7 +1046,6 @@ impl FilePayloadStore {
                     let _ = std::fs::remove_file(&payload_local_temp.path);
                     return Err(FilePayloadStoreError::Io(rename_error));
                 }
-                let retain_read_handle = staged.read_handle.is_some();
                 staged.read_handle = staged_read_handle(
                     payload_local_temp.file,
                     payload_local_temp.io_mode,
@@ -1023,16 +1053,7 @@ impl FilePayloadStore {
                 );
                 Ok(())
             }
-            Err(error) => {
-                let _ = std::fs::remove_file(&staged.temp_path);
-                Err(FilePayloadStoreError::Io(error))
-            }
-        }
-    }
-
-    fn cleanup_staged_batch_payloads(&self, staged: &[StagedBatchPayload<'_>]) {
-        for entry in staged {
-            let _ = std::fs::remove_file(&entry.temp_path);
+            Err(error) => Err(FilePayloadStoreError::Io(error)),
         }
     }
 
@@ -1041,23 +1062,20 @@ impl FilePayloadStore {
         staged: &[StagedBatchPayload<'_>],
         durable_sync: bool,
     ) -> Result<PathBuf, FilePayloadStoreError> {
-        let write_intent = || {
-            let mut content = String::new();
-            // Retain the v1 phase header for compatibility; recovery uses index presence.
-            content.push_str("version=1\nphase=committing\n");
-            for entry in staged {
-                let object_id = entry.entry.object_id;
-                let temp = self.intent_relative_path(&entry.temp_path)?;
-                let final_path = self.intent_relative_path(&entry.payload_path)?;
-                let _ = write!(content, "object={object_id}|temp_hex=");
-                write_batch_intent_path_hex(&mut content, temp);
-                content.push_str("|final_hex=");
-                write_batch_intent_path_hex(&mut content, final_path);
-                content.push('\n');
-            }
-            self.write_payload_intent(&content, durable_sync)
-        };
-        write_intent().inspect_err(|_| self.cleanup_staged_batch_payloads(staged))
+        let mut content = String::new();
+        // Retain the v1 phase header for compatibility; recovery uses index presence.
+        content.push_str("version=1\nphase=committing\n");
+        for entry in staged {
+            let object_id = entry.entry.object_id;
+            let temp = self.intent_relative_path(&entry.temp_path)?;
+            let final_path = self.intent_relative_path(&entry.payload_path)?;
+            let _ = write!(content, "object={object_id}|temp_hex=");
+            write_batch_intent_path_hex(&mut content, temp);
+            content.push_str("|final_hex=");
+            write_batch_intent_path_hex(&mut content, final_path);
+            content.push('\n');
+        }
+        self.write_payload_intent(&content, durable_sync)
     }
 
     fn write_payload_intent(
@@ -1421,10 +1439,14 @@ impl FilePayloadStore {
         mut opener: impl FnMut(&Self, &Path) -> io::Result<(File, PayloadFileIoMode)>,
     ) -> io::Result<Arc<CachedReadHandle>> {
         let shard = read_fd_shard_idx(object_id);
-        if let Some(file) = cache.shards[shard].lock().get(&object_id).cloned() {
-            cache.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(file);
-        }
+        let generation = {
+            let mut handles = cache.shards[shard].lock();
+            if let Some(file) = handles.get(&object_id).cloned() {
+                cache.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(file);
+            }
+            cache.generations[shard].load(Ordering::Relaxed)
+        };
 
         cache.misses.fetch_add(1, Ordering::Relaxed);
         let path = self.payload_object_path(object_id);
@@ -1463,7 +1485,9 @@ impl FilePayloadStore {
             cache.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(existing);
         }
-        cache.insert_and_unlock(handles, object_id, Arc::clone(&file));
+        if cache.generations[shard].load(Ordering::Relaxed) == generation {
+            cache.insert_and_unlock(handles, object_id, Arc::clone(&file));
+        }
         Ok(file)
     }
 
@@ -1517,14 +1541,17 @@ impl FilePayloadStore {
     }
 
     fn invalidate_cached_read_handle(&self, object_id: u64) {
-        // Bound before dropping so the handles close after each shard lock is released.
-        let _primary = self.shared.read_handles.shards[read_fd_shard_idx(object_id)]
-            .lock()
-            .pop(&object_id);
-        let _fallback = self.shared.buffered_read_fallback_handles.shards
-            [read_fd_shard_idx(object_id)]
-        .lock()
-        .pop(&object_id);
+        let shard = read_fd_shard_idx(object_id);
+        for cache in [
+            &self.shared.read_handles,
+            &self.shared.buffered_read_fallback_handles,
+        ] {
+            let mut handles = cache.shards[shard].lock();
+            cache.generations[shard].fetch_add(1, Ordering::Relaxed);
+            let displaced = handles.pop(&object_id);
+            drop(handles);
+            drop(displaced);
+        }
     }
 
     #[cfg(test)]
@@ -1624,6 +1651,11 @@ impl FilePayloadStore {
     }
 
     #[cfg(test)]
+    pub(super) fn reopen_before_remove_for_test(&self, object_id: u64) {
+        *self.shared.reopen_before_remove.lock() = Some(object_id);
+    }
+
+    #[cfg(test)]
     pub(crate) fn fail_next_remove_for_test(&self, object_id: u64) {
         *self.shared.fail_remove.lock() = Some(object_id);
     }
@@ -1695,6 +1727,8 @@ impl FilePayloadStore {
 #[derive(Debug)]
 struct ReadHandleCache {
     shards: [Mutex<LruCache<u64, Arc<CachedReadHandle>>>; READ_FD_CACHE_SHARDS],
+    // Accessed only under the corresponding shard lock, including on empty misses.
+    generations: [AtomicU64; READ_FD_CACHE_SHARDS],
     hits: CachePaddedAtomicU64,
     misses: CachePaddedAtomicU64,
     evictions: CachePaddedAtomicU64,
@@ -1755,6 +1789,7 @@ impl ReadHandleCache {
         let shard_cap = read_fd_cache_shard_cap(capacity);
         Self {
             shards: array::from_fn(|_| Mutex::new(LruCache::new(shard_cap))),
+            generations: array::from_fn(|_| AtomicU64::new(0)),
             hits: CachePaddedAtomicU64::new(0),
             misses: CachePaddedAtomicU64::new(0),
             evictions: CachePaddedAtomicU64::new(0),
@@ -2544,7 +2579,7 @@ mod tests {
             .stage_one_batch_payload(&prepared[0], false, false)
             .unwrap();
         assert!(unretained.read_handle.is_none());
-        store.cleanup_staged_batch_payloads(std::slice::from_ref(&unretained));
+        drop(unretained);
 
         let staged = store.stage_batch_payloads(&prepared, false).unwrap();
         let retained_from = count - store.read_handle_family_capacity_for_test();
@@ -2558,7 +2593,7 @@ mod tests {
                 .iter()
                 .all(|entry| entry.read_handle.is_some())
         );
-        store.cleanup_staged_batch_payloads(&staged);
+        drop(staged);
     }
 
     #[cfg(windows)]
@@ -3108,6 +3143,98 @@ mod tests {
         store.remove(703).unwrap();
         assert_eq!(store.read_handle_stats().cached, 0);
         assert!(store.get(703).is_none());
+    }
+
+    #[test]
+    fn sfs1202_open_crossing_remove_cannot_repopulate_either_cache() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let store =
+            FilePayloadStore::open(LocalPayloadLayout::from_cache_root(temp.path())).unwrap();
+        for cache in [
+            &store.shared.read_handles,
+            &store.shared.buffered_read_fallback_handles,
+        ] {
+            store.put(7, b"old").unwrap();
+            store.invalidate_cached_read_handle(7);
+            let opened = store
+                .cached_read_handle_from_cache(7, cache, |this, path| {
+                    let file = platform::open_read_only(path)?;
+                    this.remove(7).unwrap();
+                    Ok((file, PayloadFileIoMode::Buffered))
+                })
+                .unwrap();
+            drop(opened);
+            assert!(
+                store
+                    .cached_read_handle_from_cache(7, cache, |this, path| this.open_for_read(path))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn sfs1202_fallback_open_crossing_rewrite_reads_replacement_on_next_miss() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let store =
+            FilePayloadStore::open(LocalPayloadLayout::from_cache_root(temp.path())).unwrap();
+        store.put(7, b"old").unwrap();
+        let cache = &store.shared.buffered_read_fallback_handles;
+        let opened = store
+            .cached_read_handle_from_cache(7, cache, |this, path| {
+                let file = platform::open_read_only(path)?;
+                this.put(7, b"replacement").unwrap();
+                Ok((file, PayloadFileIoMode::Buffered))
+            })
+            .unwrap();
+        drop(opened);
+        let next = store
+            .cached_read_handle_from_cache(7, cache, |_, path| {
+                Ok((platform::open_read_only(path)?, PayloadFileIoMode::Buffered))
+            })
+            .unwrap();
+        assert_eq!(next.file.metadata().unwrap().len(), 11);
+    }
+
+    #[test]
+    fn sfs1202_sequential_cleanup() {
+        assert_partial_write_cleanup(LocalPayloadSyncMode::Durable);
+    }
+
+    #[test]
+    fn sfs1202_parallel_cleanup() {
+        assert_partial_write_cleanup(LocalPayloadSyncMode::Fast);
+    }
+
+    fn assert_partial_write_cleanup(mode: LocalPayloadSyncMode) {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let layout = LocalPayloadLayout::from_cache_root(temp.path());
+        let store = FilePayloadStore::open_with_sync_mode(layout.clone(), mode).unwrap();
+        let entries: Vec<_> = (0..=FAST_BATCH_STAGING_MAX_CONCURRENCY as u64)
+            .map(|object_id| PayloadBatchEntry {
+                object_id,
+                data: b"abc",
+            })
+            .collect();
+        *store.shared.fail_partial_write.lock() = Some(entries.last().unwrap().object_id);
+        assert!(
+            matches!(store.put_batch(&entries), Err(FilePayloadStoreError::Io(e)) if e.kind()==io::ErrorKind::StorageFull)
+        );
+        for dir in std::iter::once(layout.tmp_dir.clone()).chain(entries.iter().map(|e| {
+            layout
+                .payload_object_path(e.object_id)
+                .parent()
+                .unwrap()
+                .to_owned()
+        })) {
+            assert!(
+                std::fs::read_dir(&dir).unwrap().all(|e| !e
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")),
+                "leaked temp in {dir:?}"
+            );
+        }
     }
 
     #[test]
@@ -3759,6 +3886,17 @@ struct StagedBatchPayload<'a> {
     payload_dir: PathBuf,
     temp_path: PathBuf,
     read_handle: Option<Arc<CachedReadHandle>>,
+}
+
+// Until rename, ownership follows the staged entry through worker-local and joined
+// vectors. Early returns (including a sibling worker failure) drop every owner.
+impl Drop for StagedBatchPayload<'_> {
+    fn drop(&mut self) {
+        if !self.temp_path.as_os_str().is_empty() {
+            drop(self.read_handle.take());
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
+    }
 }
 
 #[derive(Debug)]

@@ -279,9 +279,9 @@ where
     if !published_object_ids.is_empty() {
         let states = client
             .query(
-                // Older mounted Janitors finished a failed deletion as 'retry_wait' with
-                // this marker; that payload may be partly deleted, so it stays fenced.
-                "SELECT object_id, CASE WHEN state = 'retry_wait' AND last_error = 'remote deletion retry required' THEN 'delete_pending' ELSE state END FROM snapshot_payload_upload_objects WHERE vol = $1 AND object_id = ANY($2::BIGINT[]) FOR UPDATE",
+                // Older mounted and CLI Janitors left possibly partial deletions in
+                // retry_wait. Fence both markers even before Janitor backfill.
+                "SELECT object_id, CASE WHEN state = 'retry_wait' AND last_error IN ('remote deletion retry required', 'cli janitor remote deletion retry required') THEN 'delete_pending' ELSE state END FROM snapshot_payload_upload_objects WHERE vol = $1 AND object_id = ANY($2::BIGINT[]) FOR UPDATE",
                 &[&volume_id, &published_object_ids],
             )
             .await

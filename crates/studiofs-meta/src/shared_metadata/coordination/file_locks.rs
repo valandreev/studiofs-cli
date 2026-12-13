@@ -582,14 +582,19 @@ impl FileLockLeaseCoordinator {
         owner: &str,
         ctx: &RemoteCallContext,
     ) -> SharedMetadataResult<FileLockLeaseReleaseOutcome> {
+        // The last local owner is gone. Stop renewal before the fallible RPC
+        // so a failed release expires and a late reply cannot drop a new grant.
+        self.held.forget(ino);
         let outcome = port.release_file_lock(volume_id, ino, owner, ctx).await?;
         self.record_release(ino, &outcome);
         Ok(outcome)
     }
 
-    /// Records the local cache/held effect of a release outcome.
-    pub(crate) fn record_release(&self, ino: Ino, outcome: &FileLockLeaseReleaseOutcome) {
-        self.held.forget(ino);
+    /// A release reply only updates the last known remote snapshot.
+    fn record_release(&self, ino: Ino, outcome: &FileLockLeaseReleaseOutcome) {
+        if self.held.generation(ino) != 0 {
+            return;
+        }
         match outcome {
             FileLockLeaseReleaseOutcome::Released(snapshot)
             | FileLockLeaseReleaseOutcome::NotHeld(snapshot) => {
@@ -615,6 +620,30 @@ impl FileLockLeaseCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_release_reply_preserves_new_grant_and_renewal() {
+        let client = FileLockLeaseCoordinator::new();
+        let ttl = Duration::from_secs(10);
+        let now = Instant::now();
+        let lease = FileLockLease {
+            ino: 42,
+            kind: HardLockKind::Exclusive,
+            exclusive_owner: Some("client-a".to_owned()),
+            shared_owners: BTreeSet::new(),
+            generation: 3,
+            lease_expires_at_unix_ms: 10_000,
+        };
+        client.record_acquire(
+            &FileLockLeaseAcquireOutcome::Acquired(lease.clone()),
+            ttl,
+            now,
+        );
+        client.record_release(42, &FileLockLeaseReleaseOutcome::Released(None));
+
+        assert_eq!(client.cache().get_live(42, 1), Some(lease));
+        assert_eq!(client.held().due_renewals(now + ttl), vec![(42, ttl, 3)]);
+    }
 
     #[test]
     fn shared_exclusive_transitions_and_monotonic_generation_across_expiry() {
