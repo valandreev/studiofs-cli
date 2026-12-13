@@ -402,7 +402,29 @@ fn mounts_dir_temp() -> TempDir {
     studiofs_test_support::workspace_target_tempdir("test-")
 }
 
-fn sample_discovery(protocol_version: u32) -> LocalDiagnosticsDiscovery {
+#[test]
+fn sfs1206_discovery_debug_hides_token() {
+    let mut discovery = sample_discovery(1);
+    discovery.auth_token = "marker-token".into();
+    assert!(!format!("{discovery:?}{discovery:#?}").contains("marker"));
+}
+
+#[test]
+fn sfs1206_record_debug_hides_nested_secrets() {
+    let mut discovery = sample_discovery(1);
+    discovery.auth_token = "marker-token".into();
+    let mut record = MountRecord {
+        diagnostics: Some(discovery),
+        ..Default::default()
+    };
+    record.extra.insert(
+        "unknown".into(),
+        serde_json::json!({"nested": "marker-secret"}),
+    );
+    assert!(!format!("{record:?}{record:#?}").contains("marker"));
+}
+
+pub(crate) fn sample_discovery(protocol_version: u32) -> LocalDiagnosticsDiscovery {
     LocalDiagnosticsDiscovery {
         protocol_version,
         session_id: "session-123".to_string(),
