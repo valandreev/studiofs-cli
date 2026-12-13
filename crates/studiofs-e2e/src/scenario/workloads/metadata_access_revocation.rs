@@ -5,7 +5,9 @@
 //!
 //! 1. a running mount survives a controller outage longer than two access
 //!    rechecks and keeps accepting writes;
-//! 2. a cold mount is refused while the controller is unreachable;
+//! 2. a cold mount is refused while the controller is unreachable; on Valkey,
+//!    denying only channel subscription (`resetchannels`) is not a revocation
+//!    and the mount keeps working;
 //! 3. revoking the client's credentials unmounts the running mount by itself,
 //!    and a cold mount is then refused as access denied;
 //! 4. after access is restored, the write accepted just before revocation (while
@@ -29,6 +31,8 @@ const WRITER: &str = "client-a";
 const PEER: &str = "client-b";
 const OUTAGE_FILE: &str = "access-gate-outage.txt";
 const OUTAGE_PAYLOAD: &[u8] = b"accepted while the metadata controller was down\n";
+const PARTIAL_DENIAL_FILE: &str = "access-gate-partial-denial.txt";
+const PARTIAL_DENIAL_PAYLOAD: &[u8] = b"accepted while channel subscription was denied\n";
 const PENDING_FILE: &str = "access-gate-pending.txt";
 const PENDING_PAYLOAD: &[u8] = b"accepted before revocation, published after restore\n";
 /// The product rechecks access once per 15 s heartbeat; hold an outage across two.
@@ -88,30 +92,7 @@ impl MetadataAccessRevocation {
                 )?;
             }
             Self::Valkey => {
-                let next = format!(">{next}");
-                let reply = compose.exec_service(
-                    VALKEY_SERVICE_NAME,
-                    &[
-                        "valkey-cli",
-                        "--user",
-                        VALKEY_FIXTURE_USER,
-                        "--pass",
-                        current,
-                        "--no-auth-warning",
-                        "ACL",
-                        "SETUSER",
-                        VALKEY_FIXTURE_USER,
-                        "resetpass",
-                        &next,
-                    ],
-                    &SystemCommandExecutor,
-                )?;
-                // valkey-cli exits 0 on an error reply; only `OK` proves the change.
-                if reply.trim() != "OK" {
-                    return Err(scenario_io(
-                        "Valkey refused ACL SETUSER for the fixture user",
-                    ));
-                }
+                valkey_acl_setuser(compose, current, &["resetpass", &format!(">{next}")])?
             }
         }
         Ok(())
@@ -135,6 +116,45 @@ impl MetadataAccessRevocation {
             Err(error) => Err(error),
         }
     }
+}
+
+/// Runs `ACL SETUSER` for the fixture user through the Valkey container.
+fn valkey_acl_setuser(
+    compose: &ComposeServiceControl,
+    password: &str,
+    rules: &[&str],
+) -> Result<(), ScenarioError> {
+    let mut args = vec![
+        "valkey-cli",
+        "--user",
+        VALKEY_FIXTURE_USER,
+        "--pass",
+        password,
+        "--no-auth-warning",
+        "ACL",
+        "SETUSER",
+        VALKEY_FIXTURE_USER,
+    ];
+    args.extend_from_slice(rules);
+    let reply = compose.exec_service(VALKEY_SERVICE_NAME, &args, &SystemCommandExecutor)?;
+    // valkey-cli exits 0 on an error reply; only `OK` proves the change.
+    if reply.trim() != "OK" {
+        return Err(scenario_io(
+            "Valkey refused ACL SETUSER for the fixture user",
+        ));
+    }
+    Ok(())
+}
+
+/// Puts back the channel permission a partial denial removed; a restart is the
+/// fallback because the ACL comes from the container command.
+fn restore_valkey_channels(compose: &ComposeServiceControl) -> Result<(), ScenarioError> {
+    if let Err(error) = valkey_acl_setuser(compose, FIXTURE_SECRET, &["allchannels"]) {
+        eprintln!("access revocation: channel restore failed ({error}); restarting Valkey");
+        compose.stop_service(VALKEY_SERVICE_NAME, &SystemCommandExecutor)?;
+        compose.start_service(VALKEY_SERVICE_NAME, &SystemCommandExecutor)?;
+    }
+    Ok(())
 }
 
 impl Scenario for MetadataAccessRevocation {
@@ -173,6 +193,11 @@ impl Scenario for MetadataAccessRevocation {
             && let Err(error) = self.restore(&compose)
         {
             recovery_errors.push(format!("restore credentials: {error}"));
+        }
+        if state.channels_denied
+            && let Err(error) = restore_valkey_channels(&compose)
+        {
+            recovery_errors.push(format!("restore channel permission: {error}"));
         }
         for service in state.stopped.drain(..) {
             if let Err(error) = compose.start_service(service, &SystemCommandExecutor) {
@@ -222,6 +247,7 @@ impl Scenario for MetadataAccessRevocation {
 struct Restore {
     bootstrapped: bool,
     revoked: bool,
+    channels_denied: bool,
     stopped: Vec<&'static str>,
 }
 
@@ -299,6 +325,27 @@ impl MetadataAccessRevocation {
         state.start(compose, service)?;
         eprintln!("access revocation: cold mount refused while the controller was down");
 
+        // 2b. Valkey: denying only channel subscription is not a revocation.
+        let partial_denial_survived = if self == Self::Valkey {
+            state.channels_denied = true;
+            valkey_acl_setuser(compose, FIXTURE_SECRET, &["resetchannels"])?;
+            bounded_mounted_write(
+                writer_mount.join(PARTIAL_DENIAL_FILE),
+                PARTIAL_DENIAL_PAYLOAD.to_vec(),
+                "write while channels are denied",
+                MOUNTED_WRITE_READBACK_TIMEOUT,
+            )?;
+            expect_alive_for(controller, WRITER, OUTAGE_HOLD)?;
+            restore_valkey_channels(compose)?;
+            state.channels_denied = false;
+            eprintln!(
+                "access revocation: mount survived a {OUTAGE_HOLD:?} channel-only ACL denial"
+            );
+            Some(true)
+        } else {
+            None
+        };
+
         // 3. Revocation unmounts the running mount; its pending write stays local.
         state.stop(compose, RUSTFS_SERVICE_NAME)?;
         bounded_mounted_write(
@@ -339,6 +386,14 @@ impl MetadataAccessRevocation {
             PUBLICATION_TIMEOUT,
             POLL,
         )?;
+        if partial_denial_survived.is_some() {
+            wait_for_mounted_payload_readback(
+                &peer_mount.join(PARTIAL_DENIAL_FILE),
+                PARTIAL_DENIAL_PAYLOAD,
+                PUBLICATION_TIMEOUT,
+                POLL,
+            )?;
+        }
         eprintln!("access revocation: pending write survived revocation and reached the peer");
 
         let summary = json!({
@@ -347,6 +402,7 @@ impl MetadataAccessRevocation {
             "controller": service,
             "outage_mount_survived": true,
             "outage_hold_ms": OUTAGE_HOLD.as_millis(),
+            "partial_denial_mount_survived": partial_denial_survived,
             "cold_mount_refused_unavailable": unavailable,
             "revoked_mount_exited": true,
             "revoked_mount_exit_status": exit_status,
@@ -464,6 +520,11 @@ fn validate_summary(summary: &serde_json::Value) -> Result<(), String> {
     if let Some(flag) = flags.iter().find(|flag| summary[**flag] != true) {
         return Err(format!("access revocation summary: {flag} is not true"));
     }
+    if summary["controller"] == VALKEY_SERVICE_NAME
+        && summary["partial_denial_mount_survived"] != true
+    {
+        return Err("access revocation summary: channel-only denial was not survived".to_owned());
+    }
     let expected_pending = &summary["expected_pending_sha256"];
     if summary["pending_sha256_local"] != *expected_pending
         || summary["pending_sha256_peer"] != *expected_pending
@@ -507,6 +568,12 @@ mod tests {
         let mut lost = passing();
         lost["pending_sha256_peer"] = json!("other");
         assert!(validate_summary(&lost).is_err());
+
+        let mut valkey = passing();
+        valkey["controller"] = json!(VALKEY_SERVICE_NAME);
+        assert!(validate_summary(&valkey).is_err());
+        valkey["partial_denial_mount_survived"] = json!(true);
+        assert!(validate_summary(&valkey).is_ok());
     }
 
     #[test]

@@ -1556,7 +1556,9 @@ two clients against the run's own controller and check four things:
 1. A running mount survives a 35 s controller outage (two access rechecks) and
    keeps accepting writes.
 2. A cold mount is refused with `metadata controller unavailable; mount refused`
-   while the controller is stopped.
+   while the controller is stopped. On Valkey, the scenario then denies only
+   channel subscription (`ACL SETUSER studiofs resetchannels`): that is not a
+   revocation, so the mount must stay up for 35 s and keep accepting writes.
 3. With object storage stopped, a write is accepted and then the fixture account
    is revoked: `ALTER ROLE studiofs PASSWORD ...` over PostgreSQL's trusted unix
    socket, or `ACL SETUSER studiofs resetpass ...` in the Valkey container. The
