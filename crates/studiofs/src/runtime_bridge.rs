@@ -49,6 +49,13 @@ where
     })
 }
 
+/// Only for synchronous callbacks dispatched by `spawn_blocking`. The mount
+/// runtime owns tasks spawned by the callback and can drive them even with
+/// one worker because this caller occupies a blocking-pool thread.
+pub(crate) fn block_on_from_blocking_pool<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Handle::current().block_on(future)
+}
+
 pub fn block_on<T, E, F>(future: F) -> Result<T, E>
 where
     T: Send,
@@ -69,6 +76,49 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn sfs1213_blocking_pool_keeps_mount_runtime_and_thread() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mount = runtime.handle().id();
+        let (tx, rx) = mpsc::channel();
+        runtime.spawn_blocking(move || {
+            let caller = std::thread::current().id();
+            let result = block_on_from_blocking_pool(async {
+                let child = tokio::spawn(async { tokio::runtime::Handle::current().id() });
+                Ok::<_, io::Error>((std::thread::current().id(), child.await.unwrap()))
+            });
+            tx.send((caller, result)).unwrap();
+        });
+        let completed = rx.recv_timeout(Duration::from_secs(5));
+        runtime.shutdown_background();
+        let (caller, result) = completed.unwrap();
+        let (driver, child_runtime) = result.unwrap();
+        assert_eq!(child_runtime, mount);
+        assert_eq!(driver, caller);
+    }
+
+    #[test]
+    fn sfs1213_single_worker_can_drive_nested_spawn() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        runtime.spawn(async move {
+            let result =
+                block_on(async { Ok::<_, io::Error>(tokio::spawn(async { 42 }).await.unwrap()) });
+            tx.send(result).unwrap();
+        });
+        let completed = rx.recv_timeout(Duration::from_secs(5));
+        runtime.shutdown_background();
+        assert_eq!(completed.unwrap().unwrap(), 42);
+    }
 
     #[test]
     fn sfs1213_concurrent_callers_can_complete_in_reverse_order() {
