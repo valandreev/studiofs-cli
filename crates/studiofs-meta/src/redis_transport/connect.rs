@@ -482,13 +482,19 @@ impl RedisPool {
 
     /// Checks out a connection, opening one when the idle list is empty.
     async fn checkout(&self, cancel: &CancellationToken) -> RedisTransportResult<Checkout<'_>> {
-        let permit = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(RedisTransportError::Cancelled),
-            permit = Arc::clone(&self.permits).acquire_owned() => permit,
-        };
-        let permit =
-            permit.map_err(|_| unavailable(&self.endpoint, "connection pool is closed"))?;
+        let permit = bounded(
+            &self.endpoint,
+            self.config.connect_timeout,
+            "pool checkout",
+            cancel,
+            async {
+                Arc::clone(&self.permits)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| unavailable(&self.endpoint, "connection pool is closed"))
+            },
+        )
+        .await?;
         let idle = lock(&self.idle).pop();
         let conn = match idle {
             Some(conn) => conn,
@@ -900,6 +906,32 @@ mod tests {
             retry_max_delay: Duration::from_millis(50),
             ..RedisPoolConfig::default()
         }
+    }
+
+    #[tokio::test]
+    async fn saturated_checkout_times_out_and_respects_cancellation() {
+        let pool = RedisPool::lazy(
+            endpoint(),
+            RedisPoolConfig {
+                max_connections: 1,
+                connect_timeout: Duration::from_millis(5),
+                ..fast_config(1)
+            },
+        )
+        .unwrap();
+        let held = pool.permits.acquire().await.unwrap();
+        let cancel = CancellationToken::new();
+        assert!(matches!(
+            pool.checkout(&cancel).await,
+            Err(RedisTransportError::Unavailable { .. })
+        ));
+        cancel.cancel();
+        assert!(matches!(
+            pool.checkout(&cancel).await,
+            Err(RedisTransportError::Cancelled)
+        ));
+        drop(held);
+        assert_eq!(pool.permits.available_permits(), 1);
     }
 
     #[tokio::test]
