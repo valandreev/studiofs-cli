@@ -1023,6 +1023,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             | MetaEvent::RemoveLocalEntry { parent, name } => overlay
                 .dentry_keys
                 .contains(&encode_dentry_key(*parent, name)),
+            // Namespace reconciliation still runs when individual rename attrs are protected.
             MetaEvent::RenameEntry { .. } => false,
             MetaEvent::SetSymlinkTarget { ino, .. } => {
                 overlay.block_inodes.contains(ino)
@@ -1135,7 +1136,11 @@ impl<'a> RemoteApplyCoordinator<'a> {
                         removed.insert(entry.ino);
                     }
                 }
-                MetaEvent::RemoveAttr { ino } => {
+                MetaEvent::RemoveAttr { ino }
+                | MetaEvent::RenameEntry {
+                    displaced_remove_attr_ino: Some(ino),
+                    ..
+                } => {
                     removed.insert(*ino);
                 }
                 _ => {}
@@ -1227,6 +1232,17 @@ impl<'a> RemoteApplyCoordinator<'a> {
         for event in batch_events {
             let ino = match event {
                 MetaEvent::SetAttr { attr } if attr.kind == FileType::RegularFile => attr.ino,
+                MetaEvent::RenameEntry {
+                    displaced_set_attr, ..
+                } => {
+                    let Some(attr) = displaced_set_attr.as_ref() else {
+                        continue;
+                    };
+                    if attr.kind != FileType::RegularFile {
+                        continue;
+                    }
+                    attr.ino
+                }
                 MetaEvent::AddEntry {
                     parent,
                     name,
@@ -1942,6 +1958,33 @@ impl<'a> RemoteApplyCoordinator<'a> {
             &base_range_preserve_inodes,
             &partial_publish_indices,
         )?;
+        // Base must see the complete rename. Only prune the embedded serving writes,
+        // leaving both names and the parent timestamp/link reconciliation intact.
+        for event in &mut batch_events {
+            if let MetaEvent::RenameEntry {
+                displaced_set_attr,
+                displaced_remove_attr_ino,
+                moved_dir_attr,
+                ..
+            } = event
+            {
+                let protected = |ino: Ino| {
+                    overlay.remove_attr_inodes.contains(&ino)
+                        || overlay.attr_inodes.contains(&ino)
+                        || overlay.block_inodes.contains(&ino)
+                };
+                for attr in [displaced_set_attr.as_mut(), moved_dir_attr.as_mut()] {
+                    if attr.as_ref().is_some_and(|attr| protected(attr.ino)) {
+                        *attr = None;
+                    }
+                }
+                if displaced_remove_attr_ino.is_some_and(|ino| {
+                    protected(ino) || removed_inodes_with_local_regular_file_state.contains(&ino)
+                }) {
+                    *displaced_remove_attr_ino = None;
+                }
+            }
+        }
         let serving_events = batch_events
             .iter()
             .filter(|event| {
@@ -2986,6 +3029,22 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 }
             }
             reconcile_dentry_keys.extend(touched_keys);
+            // The journal cannot reconstruct open handles or local-only bindings.
+            let refresh_overlay = |overlay: &mut OverlayConflictSets, start| -> MetaResult<()> {
+                let mut refreshed = Self::overlay_conflicts_for_local_range_in_txn(
+                    txn,
+                    start,
+                    replay_next_event_seq,
+                    &self.local_event_overlay_exclusions,
+                    execution,
+                )?;
+                refreshed.remove_attr_inodes = std::mem::take(&mut overlay.remove_attr_inodes);
+                refreshed
+                    .dentry_keys
+                    .extend(protected_local_bindings.keys().cloned());
+                *overlay = refreshed;
+                Ok(())
+            };
             // Own events from before a redb repair replay onto serving and base rebuilt from
             // an older checkpoint, so they are ordered like any other client's history.
             let replay_as_self = batch.is_self_batch
@@ -3048,16 +3107,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                             }
                         }
                         if reconciled_child_purge {
-                            overlay = Self::overlay_conflicts_for_local_range_in_txn(
-                                txn,
-                                context.flushed_event_seq,
-                                replay_next_event_seq,
-                                &self.local_event_overlay_exclusions,
-                                execution,
-                            )?;
-                            overlay
-                                .dentry_keys
-                                .extend(protected_local_bindings.keys().cloned());
+                            refresh_overlay(&mut overlay, context.flushed_event_seq)?;
                         }
                     }
                     let effective_overlay =
@@ -3107,16 +3157,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             }
             max_version = batch.batch_version;
             if overlay_is_dirty {
-                overlay = Self::overlay_conflicts_for_local_range_in_txn(
-                    txn,
-                    context.flushed_event_seq,
-                    replay_next_event_seq,
-                    &self.local_event_overlay_exclusions,
-                    execution,
-                )?;
-                overlay
-                    .dentry_keys
-                    .extend(protected_local_bindings.keys().cloned());
+                refresh_overlay(&mut overlay, context.flushed_event_seq)?;
                 if batch.is_self_batch {
                     Self::clear_resolved_self_regular_file_protection(
                         &mut replay_protected_overlay,

@@ -2925,6 +2925,204 @@ fn foreign_unlink_during_local_append_removes_serving_dentry() {
 }
 
 #[test]
+fn replay_preserves_open_inode_after_self_ack() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let file = create_published_small_file(&pg, ROOT_INO, b"open", 77_220);
+    let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    pg.local_journal().persist_flushed_event_seq(start).unwrap();
+    pg.create_dir(ROOT_INO, b"ack", 0, 0, 0o755).unwrap();
+    let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let events = pg.local.read_events_range(start, end).unwrap();
+    let first = DecodedReplayBatch {
+        batch_version: 1,
+        events: RemoteApplyCoordinator::project_local_batch(&events).events,
+        is_self_batch: true,
+    };
+    let outcome = replay_unlink_after_overlay_refresh(&pg, file.ino, start, first);
+    assert_eq!(outcome, Some(end));
+}
+
+#[test]
+fn replay_preserves_open_inode_after_losing_child_purge() {
+    use crate::trash::{MetaVolumeSettings, RETAINED_RECEIPT_XATTR, RetainedEntryState};
+
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let file = create_published_small_file(&pg, ROOT_INO, b"open", 77_221);
+    pg.local.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+    let dir = pg
+        .local
+        .create_dir(ROOT_INO, b"folder", 0, 0, 0o755)
+        .unwrap();
+    let child = pg.local.create_dir(dir.ino, b"empty", 0, 0, 0o755).unwrap();
+    let store = pg
+        .local
+        .create_dir(ROOT_INO, b"private", 0, 0, 0o700)
+        .unwrap();
+    let receipt = pg.local.next_inode().unwrap();
+    pg.local
+        .retain_namespace_entry(ROOT_INO, b"folder", store.ino, receipt)
+        .unwrap();
+    let mut winner = pg.local.retained_entry(receipt).unwrap().unwrap();
+    winner.state = RetainedEntryState::Restored {
+        parent: ROOT_INO,
+        name: b"restored".to_vec(),
+    };
+    winner.revision = 1;
+    let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    pg.local_journal().persist_flushed_event_seq(start).unwrap();
+    pg.local
+        .purge_retained_child(receipt, dir.ino, b"empty", child.ino, true)
+        .unwrap();
+    let first = DecodedReplayBatch {
+        batch_version: 1,
+        events: vec![MetaEvent::SetXattr {
+            ino: receipt,
+            name: RETAINED_RECEIPT_XATTR.to_vec(),
+            value: serde_json::to_vec(&winner).unwrap(),
+            flags: 0,
+        }],
+        is_self_batch: false,
+    };
+    replay_unlink_after_overlay_refresh(&pg, file.ino, start, first);
+    let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let retired = pg.local.read_events_range(start, end).unwrap();
+    assert!(!retired.is_empty());
+    assert!(
+        RemoteApplyCoordinator::project_local_batch(&retired)
+            .events
+            .is_empty()
+    );
+}
+
+fn replay_unlink_after_overlay_refresh(
+    pg: &PgMetaEngine,
+    ino: Ino,
+    start: u64,
+    first: DecodedReplayBatch,
+) -> Option<u64> {
+    pg.note_active_open_inode(ino);
+    let unlink = DecodedReplayBatch {
+        batch_version: 2,
+        events: vec![
+            MetaEvent::RemoveEntry {
+                parent: ROOT_INO,
+                name: b"open".to_vec(),
+            },
+            MetaEvent::RemoveAttr { ino },
+        ],
+        is_self_batch: false,
+    };
+    let outcome = RemoteApplyCoordinator::new(&pg.local)
+        .apply_decoded_batches(
+            vec![first, unlink],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 0,
+                current_namespace_version: 0,
+                flushed_event_seq: start,
+                next_event_seq: pg.local.get_counter(NEXT_EVENT_SEQ).unwrap(),
+                initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        pg.lookup(ROOT_INO, b"open"),
+        Err(MetaError::EntryNotFound { .. })
+    ));
+    assert_eq!(pg.get_attr(ino).unwrap().size, 64);
+    outcome.flushed_event_seq
+}
+
+#[test]
+fn foreign_rename_preserves_displaced_open_or_dirty_inode() {
+    for (open, has_alias) in [(true, false), (false, false), (false, true), (true, true)] {
+        let (_dir, pg) = temp_pg_engine_for_unit();
+        let source = create_published_small_file(&pg, ROOT_INO, b"source", 77_222);
+        let target = create_published_small_file(&pg, ROOT_INO, b"target", 77_223);
+        if has_alias {
+            pg.link(target.ino, ROOT_INO, b"alias").unwrap();
+        }
+        let mut displaced = pg.get_attr(target.ino).unwrap();
+        displaced.nlink -= 1;
+        let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+        pg.local_journal().persist_flushed_event_seq(end).unwrap();
+        if open {
+            pg.note_active_open_inode(target.ino);
+        }
+        let overlay = pg.local_journal().local_overlay_conflicts().unwrap();
+        if !open {
+            // Model a write after the overlay sample. The transaction must also
+            // check the displaced inode's current local file state.
+            set_file_state(&pg, target.ino, 71, 2);
+            pg.stage_payload_slice(target.ino, 1, &PayloadRef::new_partial(77_224, 7))
+                .unwrap();
+        }
+        let rename = MetaEvent::RenameEntry {
+            parent: ROOT_INO,
+            name: b"source".to_vec(),
+            new_parent: ROOT_INO,
+            new_name: b"target".to_vec(),
+            entry: DirEntryValue {
+                ino: source.ino,
+                kind: FileType::RegularFile,
+            },
+            displaced_set_attr: Box::new(has_alias.then_some(displaced)),
+            displaced_remove_attr_ino: (!has_alias).then_some(target.ino),
+            moved_dir_attr: Box::new(None),
+            old_parent_attr: Box::new(None),
+            new_parent_attr: Box::new(None),
+        };
+        apply_foreign_batch(&pg, &[rename], &overlay, &HashSet::new()).unwrap();
+        assert_eq!(pg.lookup(ROOT_INO, b"target").unwrap().ino, source.ino);
+        assert!(matches!(
+            pg.lookup(ROOT_INO, b"source"),
+            Err(MetaError::EntryNotFound { .. })
+        ));
+        let attr = pg.get_attr(target.ino).unwrap();
+        assert_eq!(attr.size, if open { 64 } else { 71 });
+        if has_alias {
+            assert_eq!(pg.lookup(ROOT_INO, b"alias").unwrap().ino, target.ino);
+            assert_eq!(attr.nlink, 2);
+        }
+    }
+}
+
+#[test]
+fn foreign_rename_preserves_local_moved_directory_attr() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let source = pg.create_dir(ROOT_INO, b"source", 0, 0, 0o755).unwrap();
+    let target = pg.create_dir(ROOT_INO, b"target", 0, 0, 0o755).unwrap();
+    let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    pg.local_journal().persist_flushed_event_seq(end).unwrap();
+    let mut attr = pg.get_attr(source.ino).unwrap();
+    attr.uid = 123;
+    pg.set_attr(&attr).unwrap();
+    let overlay = pg.local_journal().local_overlay_conflicts().unwrap();
+    let rename = MetaEvent::RenameEntry {
+        parent: ROOT_INO,
+        name: b"source".to_vec(),
+        new_parent: ROOT_INO,
+        new_name: b"target".to_vec(),
+        entry: DirEntryValue {
+            ino: source.ino,
+            kind: FileType::Directory,
+        },
+        displaced_set_attr: Box::new(None),
+        displaced_remove_attr_ino: Some(target.ino),
+        moved_dir_attr: Box::new(Some(source.clone())),
+        old_parent_attr: Box::new(None),
+        new_parent_attr: Box::new(None),
+    };
+    apply_foreign_batch(&pg, &[rename], &overlay, &HashSet::new()).unwrap();
+    assert_eq!(pg.lookup(ROOT_INO, b"target").unwrap().ino, source.ino);
+    assert_eq!(pg.get_attr(source.ino).unwrap().uid, 123);
+    assert!(matches!(
+        pg.get_attr(target.ino),
+        Err(MetaError::InodeNotFound(_))
+    ));
+}
+
+#[test]
 fn foreign_unlink_during_active_open_handle_preserves_inode_binding() {
     let (_dir, pg) = temp_pg_engine_for_unit();
 
