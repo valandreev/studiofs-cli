@@ -965,15 +965,16 @@ fn decode_symlink_reparse(buffer: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Convert a Windows FILETIME (100ns intervals since 1601-01-01) to a TimeSpec.
-/// Returns `TimeSpec::Omit` if the value is 0 (unchanged).
+/// Omit Windows control values and timestamps outside the VFS nanosecond range.
 fn filetime_to_timespec(ft: u64) -> TimeSpec {
-    if ft == 0 {
+    if ft == 0 || ft >= u64::MAX - 1 {
         return TimeSpec::Omit;
     }
     const EPOCH_DIFF: u64 = 116_444_736_000_000_000; // 100ns intervals between 1601 and 1970
-    let intervals_since_epoch = (ft).saturating_sub(EPOCH_DIFF);
-    let nanos = intervals_since_epoch as i64 * 100; // 100ns → ns
-    TimeSpec::Set(nanos)
+    i64::try_from(ft.saturating_sub(EPOCH_DIFF))
+        .ok()
+        .and_then(|intervals| intervals.checked_mul(100))
+        .map_or(TimeSpec::Omit, TimeSpec::Set)
 }
 
 /// Create a binary security descriptor granting full access to Everyone.
@@ -2111,6 +2112,7 @@ impl FileSystemContext for StudioFsContext {
     ) -> winfsp::Result<Self::FileContext> {
         self.ensure_writable()?;
         if is_runtime_stats_windows_path(file_name) {
+            let create_options = current_winfsp_create_options(create_options);
             let disposition = create_disposition_from_create_options(create_options);
             if (create_options & FILE_DIRECTORY_FILE_OPTION) != 0 {
                 return Err(winfsp::FspError::from(STATUS_NOT_A_DIRECTORY));
@@ -4213,6 +4215,22 @@ mod tests {
             async move { vfs.release_fh(handle.fh).await }
         })
         .expect("release handle");
+    }
+
+    #[test]
+    fn filetime_omits_sentinels_and_unrepresentable_nanoseconds() {
+        const EPOCH: u64 = 116_444_736_000_000_000;
+        let last = EPOCH + i64::MAX as u64 / 100;
+        for ft in [0, u64::MAX, u64::MAX - 1, last + 1, u64::MAX - 2] {
+            assert!(matches!(super::filetime_to_timespec(ft), TimeSpec::Omit));
+        }
+        assert!(
+            matches!(super::filetime_to_timespec(last), TimeSpec::Set(n) if n == i64::MAX / 100 * 100)
+        );
+        assert!(matches!(
+            super::filetime_to_timespec(EPOCH + 1),
+            TimeSpec::Set(100)
+        ));
     }
 
     #[test]

@@ -2307,6 +2307,7 @@ fn invalidation_entry_bytes(parent: u64, name: &[u8]) -> Result<Vec<u8>, i32> {
     let total = size_of::<FuseOutHeader>()
         .checked_add(payload.len())
         .and_then(|total| total.checked_add(name.len()))
+        .and_then(|total| total.checked_add(1))
         .ok_or(libc::EOVERFLOW)?;
     let header = encode_copy(FuseOutHeader {
         len: u32::try_from(total).map_err(|_| libc::EOVERFLOW)?,
@@ -2315,21 +2316,78 @@ fn invalidation_entry_bytes(parent: u64, name: &[u8]) -> Result<Vec<u8>, i32> {
     });
     let mut frame = [header, payload].concat();
     frame.extend_from_slice(name);
+    // FUSE counts the terminator in the frame length only, never in namelen.
+    frame.push(0);
     Ok(frame)
 }
 
 struct FsKitKernelInvalidator {
-    control: Arc<FsKitControl>,
+    sender: std::sync::Weak<mpsc::SyncSender<Vec<u8>>>,
+}
+
+// Only the mount owns a strong sender. VFS snapshots can outlive registration
+// without keeping the receiver alive or retaining the native channel.
+struct InvalidationWorker {
+    sender: Option<Arc<mpsc::SyncSender<Vec<u8>>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InvalidationWorker {
+    fn start(control: Arc<FsKitControl>) -> io::Result<(Self, FsKitKernelInvalidator)> {
+        Self::spawn(1024, move |frame| {
+            let buffer = iovec {
+                iov_base: frame.as_ptr().cast_mut().cast(),
+                iov_len: frame.len(),
+            };
+            if let Err(error) = control.send(std::slice::from_ref(&buffer)) {
+                debug!(?error, "FSKit kernel invalidation could not be sent");
+            }
+        })
+    }
+
+    fn spawn(
+        capacity: usize,
+        send: impl Fn(Vec<u8>) + Send + 'static,
+    ) -> io::Result<(Self, FsKitKernelInvalidator)> {
+        let (sender, receiver) = mpsc::sync_channel(capacity);
+        let sender = Arc::new(sender);
+        let invalidator = FsKitKernelInvalidator {
+            sender: Arc::downgrade(&sender),
+        };
+        let thread = std::thread::Builder::new()
+            .name("fskit-invalidation".into())
+            .spawn(move || {
+                for frame in receiver {
+                    send(frame);
+                }
+            })?;
+        Ok((
+            Self {
+                sender: Some(sender),
+                thread: Some(thread),
+            },
+            invalidator,
+        ))
+    }
+}
+
+impl Drop for InvalidationWorker {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            warn!("FSKit invalidation worker panicked");
+        }
+    }
 }
 
 impl FsKitKernelInvalidator {
     fn send_frame(&self, frame: Vec<u8>) {
-        let buffer = iovec {
-            iov_base: frame.as_ptr().cast_mut().cast(),
-            iov_len: frame.len(),
-        };
-        if let Err(error) = self.control.send(std::slice::from_ref(&buffer)) {
-            debug!(?error, "FSKit kernel invalidation could not be sent");
+        if let Some(sender) = self.sender.upgrade()
+            && let Err(error) = sender.try_send(frame)
+        {
+            warn!(%error, "FSKit kernel invalidation was not queued");
         }
     }
 }
@@ -2575,11 +2633,8 @@ pub(crate) fn mount_with_request(request: MacFuseMountRequest) -> io::Result<()>
         signal_handling,
         unmount_signal,
     )?;
-    vfs.set_kernel_invalidator(callback_state.kernel_invalidator(Arc::new(
-        FsKitKernelInvalidator {
-            control: Arc::clone(&session.control),
-        },
-    )));
+    let (invalidations, invalidator) = InvalidationWorker::start(Arc::clone(&session.control))?;
+    vfs.set_kernel_invalidator(callback_state.kernel_invalidator(Arc::new(invalidator)));
     let result = session.run(&dispatcher, mount_ready_callback);
     drop(signal_watcher);
     dispatcher.cancel_pending();
@@ -2598,6 +2653,7 @@ pub(crate) fn mount_with_request(request: MacFuseMountRequest) -> io::Result<()>
                 .map_or(Ok(()), Err)
         });
     drop(dispatcher);
+    drop(invalidations);
     session.control.close();
     if let Some(worker) = session.mount_thread.take() {
         worker
@@ -3205,8 +3261,31 @@ mod tests {
         assert_eq!((entry_payload.parent, entry_payload.namelen), (7, 2));
         assert_eq!(
             &entry[size_of::<FuseOutHeader>() + size_of::<FuseNotifyInvalEntryOut>()..],
-            b"\xC3\xA9"
+            b"\xC3\xA9\0"
         );
+    }
+
+    #[test]
+    fn fskit_invalidation_queue_bounds_backlog_and_drains_before_close() {
+        let (started, entered) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        let (sent, frames) = mpsc::channel();
+        let (worker, invalidator) = InvalidationWorker::spawn(1, move |frame| {
+            if frame == [1] {
+                started.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            sent.send(frame).unwrap();
+        })
+        .unwrap();
+        invalidator.send_frame(vec![1]);
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        invalidator.send_frame(vec![2]);
+        invalidator.send_frame(vec![3]);
+        resume.send(()).unwrap();
+        drop(worker);
+        invalidator.send_frame(vec![4]);
+        assert_eq!(frames.into_iter().collect::<Vec<_>>(), [vec![1], vec![2]]);
     }
 
     #[test]
@@ -3223,9 +3302,7 @@ mod tests {
             NonNull::new(unsafe { MFChannelCreateWithDeviceFileDescriptor(server.into_raw_fd()) })
                 .expect("create channel");
         let control = FsKitControl::new(channel, None);
-        let invalidator = FsKitKernelInvalidator {
-            control: Arc::clone(&control),
-        };
+        let (worker, invalidator) = InvalidationWorker::start(Arc::clone(&control)).unwrap();
 
         invalidator.inval_inode(42);
         invalidator.inval_inode_attrs(42);
@@ -3277,9 +3354,10 @@ mod tests {
         assert_eq!((entry_payload.parent, entry_payload.namelen), (7, 2));
         assert_eq!(
             &entry[size_of::<FuseOutHeader>() + size_of::<FuseNotifyInvalEntryOut>()..],
-            b"\xC3\xA9"
+            b"\xC3\xA9\0"
         );
 
+        drop(worker);
         control.close();
     }
 
@@ -3294,7 +3372,7 @@ mod tests {
             unmount_error: Mutex::new(None),
             unmount_hook: None,
         });
-        let invalidator = FsKitKernelInvalidator { control };
+        let (_worker, invalidator) = InvalidationWorker::start(control).unwrap();
 
         invalidator.inval_inode(42);
         invalidator.inval_inode_attrs(42);
