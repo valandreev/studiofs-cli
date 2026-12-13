@@ -18,7 +18,7 @@ pub struct PhysicalSpaceStatus {
     pub reserve_bytes: Option<u64>,
     /// Logical payload bytes removed in the last pass, not physical space freed.
     pub reclaimed_payload_bytes: u64,
-    /// Last maintenance outcome, including why reclamation could not proceed.
+    /// Current maintenance phase or last outcome, including why reclamation stopped.
     pub outcome: &'static str,
 }
 
@@ -93,8 +93,7 @@ impl LocalPayloadBackendRuntime {
         let Some(_owner) = self.eviction_pass_lock.try_lock() else {
             return Ok(());
         };
-        // The eviction owner is the only writer. Keep the last complete sample
-        // available to admission throughout sampling, scanning and durable removal.
+        // The eviction owner is the only writer. Never hold the status lock across I/O.
         let mut state = *self.disk_pressure.lock();
         // Consume an early-refresh request only after taking eviction ownership.
         let refresh_requested = self
@@ -148,6 +147,12 @@ impl LocalPayloadBackendRuntime {
             );
             return Ok(());
         }
+
+        // Scratch admission must see the new reserve before a scan or a
+        // contended mutation gate can delay reclamation. Only a subsequent
+        // physical sample can confirm that space has been recovered.
+        state.outcome = "reclaiming";
+        *self.disk_pressure.lock() = *state;
 
         let reclaim = (|| -> Result<(), LocalPayloadBackendError> {
             let page = self

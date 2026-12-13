@@ -580,6 +580,45 @@ fn scratch_rows_do_not_consume_physical_pressure_scan_budget() {
 }
 
 #[test]
+fn sfs1213_scratch_sees_low_sample_while_eviction_is_blocked() {
+    let (_temp, backend) = backend();
+    let start = Instant::now();
+    backend.put(1, b"cached", true).unwrap();
+    backend
+        .run_disk_pressure_maintenance(start, |_| Ok(space(RECOVERED_BYTES, TOTAL_BYTES)))
+        .unwrap();
+    backend.admit_scratch_write().unwrap();
+
+    std::thread::scope(|scope| {
+        let gate = backend.lock_payload_mutations(&[1]);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        *backend.payload_gate_probe.lock() = Some(tx);
+        let pass = scope.spawn(|| {
+            let mut samples = [LOW_BYTES, RECOVERED_BYTES].into_iter();
+            backend.run_disk_pressure_maintenance(start + SAMPLE_INTERVAL, |_| {
+                Ok(space(samples.next().unwrap(), TOTAL_BYTES))
+            })
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(backend.disk_pressure.try_lock().is_some());
+        let admission = backend.admit_scratch_write();
+        let status = backend.physical_space_status();
+        drop(gate);
+        pass.join().unwrap().unwrap();
+
+        assert!(matches!(
+            admission,
+            Err(LocalPayloadBackendError::Io(error)) if error.kind() == io::ErrorKind::StorageFull
+        ));
+        assert_eq!(status.available_bytes, Some(LOW_BYTES));
+        assert_eq!(status.outcome, "reclaiming");
+    });
+    assert!(!backend.contains(1));
+    backend.admit_scratch_write().unwrap();
+    assert_eq!(backend.physical_space_status().outcome, "healthy");
+}
+
+#[test]
 fn sfs1213_sampling_keeps_foreground_diagnostics_available() {
     let (_temp, backend) = backend();
     backend.put(1, b"cached", true).unwrap();

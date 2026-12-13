@@ -54,6 +54,8 @@ Rerun with the same isolated target. Logs stay under target/sfs1213. Revert this
 
 ## Outcomes and retrospective
 
+Review follow-up for PR #1185. With a healthy previous sample and eviction blocked on the payload mutation gate, scratch admission accepted a write below the reserve. Publish the new pressure sample before scanning, then publish the final outcome after reclamation. The regression checks rejection during the blocked pass and admission after confirmed recovery.
+
 All 46 cache, 9 bridge and 3 CLI tests passed. Formatting, check and Clippy for all three packages passed. No mounted, remote-service, benchmark or full-suite validation was run.
 
 ## Artifacts and Notes
