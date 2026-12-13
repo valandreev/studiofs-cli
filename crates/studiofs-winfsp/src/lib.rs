@@ -828,6 +828,15 @@ fn winfsp_async_callback_drain_timeout() -> std::time::Duration {
 /// `shutdown_event_name` — if `Some`, a Win32 named event is created so that an
 /// external process (`studiofs umount`) can signal a graceful shutdown.
 pub fn mount_and_serve(request: WinfspMountRequest) -> std::io::Result<()> {
+    mount_and_serve_with_shutdown(request, |_| {})
+}
+
+/// Give the caller a session-specific shutdown sender before reporting attachment.
+/// A message follows the same callback drain and VFS shutdown path as Ctrl+C.
+pub fn mount_and_serve_with_shutdown(
+    request: WinfspMountRequest,
+    register: impl FnOnce(std::sync::mpsc::Sender<()>),
+) -> std::io::Result<()> {
     use winfsp::host::{FileSystemHost, FileSystemParams, FineGuard, VolumeParams};
 
     use crate::context::PreparedWinfspNotifications;
@@ -930,12 +939,11 @@ this usually means Administrator privileges are required, or WinFSP must be conf
     tracing::info!("mounted StudioFS at {mount_point}, press Ctrl+C to unmount");
     host.start_with_threads(options.dispatcher_threads)
         .map_err(|err| std::io::Error::other(format!("failed to start WinFSP host: {err}")))?;
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    register(tx.clone());
     if let Some(callback) = mount_ready_callback {
         callback();
     }
-
-    // Block until Ctrl+C or external shutdown event
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
 
     // If an event name is provided, create a named event and watch for it in
     // a background thread.  When the event is signalled (`studiofs umount`),

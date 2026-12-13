@@ -79,12 +79,6 @@ pub async fn probe_server(
         .await
     {
         Ok(text) => text,
-        Err(error) if is_acl_denial(&error) => {
-            return Err(unsupported(
-                &endpoint.to_string(),
-                "cannot identify server: grant INFO to the ACL user".to_owned(),
-            ));
-        }
         Err(error) => return Err(classify_redis_error(endpoint, &error)),
     };
     let server = parse_info(&server_text);
@@ -162,8 +156,8 @@ pub async fn probe_server(
 
 /// Maps a redis-rs error to the transport taxonomy without leaking server text.
 ///
-/// Connection-level and transient failures become `Unavailable`, credential
-/// rejections become `Authentication`, and every other error reply is `Server`.
+/// Transient failures become `Unavailable`. Credential or ACL rejections
+/// become `Authentication`. Other error replies become `Server`.
 pub(crate) fn classify_redis_error(
     endpoint: &RedisEndpoint,
     error: &redis::RedisError,
@@ -171,7 +165,7 @@ pub(crate) fn classify_redis_error(
     let endpoint_text = endpoint.to_string();
     let detail = || RedactedBackendMessage::new(error.detail().unwrap_or(error.category()));
     if error.kind() == redis::ErrorKind::AuthenticationFailed
-        || matches!(error.code(), Some("NOAUTH" | "WRONGPASS"))
+        || matches!(error.code(), Some("NOAUTH" | "WRONGPASS" | "NOPERM"))
     {
         return RedisTransportError::Authentication {
             endpoint: endpoint_text,
@@ -395,6 +389,50 @@ mod tests {
     const VALKEY_8_1_3: &str = "# Server\r\nredis_version:7.2.4\r\nserver_name:valkey\r\n\
         valkey_version:8.1.3\r\nredis_mode:standalone\r\n";
     const ENDPOINT: &str = "redis://127.0.0.1:6379";
+
+    #[test]
+    fn mount_access_redis_denials_survive_port_mapping() {
+        use crate::engine::MetaError;
+        use crate::redis_engine::transport::map_transport_error;
+        use crate::shared_metadata::RemoteCallContext;
+        let endpoint = RedisEndpoint::parse(ENDPOINT).unwrap();
+        let ctx = RemoteCallContext::with_timeout(
+            std::time::Duration::from_secs(1),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        for code in [
+            "WRONGPASS",
+            "NOAUTH",
+            "NOPERM",
+            "BUSY",
+            "TRYAGAIN",
+            "READONLY",
+            "MASTERDOWN",
+            "LOADING",
+            "ERR",
+        ] {
+            let reply = format!("-{code} sensitive detail\r\n");
+            let error = redis::parse_redis_value(reply.as_bytes())
+                .unwrap()
+                .extract_error()
+                .unwrap_err();
+            let error = map_transport_error("probe", classify_redis_error(&endpoint, &error), &ctx)
+                .into_meta_error();
+            match code {
+                "BUSY" | "TRYAGAIN" | "LOADING" => assert!(error.is_reachability_error()),
+                "READONLY" | "MASTERDOWN" | "ERR" => {
+                    assert!(matches!(error, MetaError::Storage(_)))
+                }
+                _ => {
+                    assert!(
+                        matches!(error, MetaError::ControllerAccessDenied),
+                        "{code}: {error}"
+                    );
+                    assert!(!format!("{error:?} {error}").contains("sensitive"));
+                }
+            }
+        }
+    }
 
     fn ready_redis() -> RedisServerFacts {
         RedisServerFacts {

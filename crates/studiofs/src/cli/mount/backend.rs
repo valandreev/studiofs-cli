@@ -8,6 +8,7 @@ use tokio::runtime::Handle;
 pub(crate) const MOUNT_BACKEND_ENV: &str = "STUDIOFS_MOUNT_BACKEND";
 
 pub(crate) struct BackendLaunch {
+    pub(crate) access: Arc<studiofs_meta::MountAccess>,
     pub(crate) vfs: Arc<StudioVfs>,
     pub(crate) runtime_handle: Handle,
     pub(crate) mount_point: String,
@@ -69,6 +70,9 @@ impl MountBackend for MacFuseMountBackend {
     }
 
     fn serve(&self, launch: BackendLaunch) -> io::Result<()> {
+        let signal = studiofs_macfuse::MacFuseUnmountSignal::new();
+        let unmount = signal.clone();
+        launch.access.on_revoked(move || unmount.request_unmount());
         let request = studiofs_macfuse::MacFuseMountRequest::new(
             launch.vfs,
             launch.runtime_handle,
@@ -76,6 +80,7 @@ impl MountBackend for MacFuseMountBackend {
             launch.volume_name,
         )
         .with_read_only(launch.read_only)
+        .with_unmount_signal(signal)
         .with_run_in_foreground(launch.run_in_foreground)
         .with_mount_ready_callback(launch.mount_ready_callback);
         studiofs_macfuse::mount_with_request(request)
@@ -92,6 +97,9 @@ impl MountBackend for MacFuseFsKitMountBackend {
     }
 
     fn serve(&self, launch: BackendLaunch) -> io::Result<()> {
+        let signal = studiofs_macfuse::MacFuseUnmountSignal::new();
+        let unmount = signal.clone();
+        launch.access.on_revoked(move || unmount.request_unmount());
         let request = studiofs_macfuse::MacFuseMountRequest::new(
             launch.vfs,
             launch.runtime_handle,
@@ -99,6 +107,7 @@ impl MountBackend for MacFuseFsKitMountBackend {
             launch.volume_name,
         )
         .with_read_only(launch.read_only)
+        .with_unmount_signal(signal)
         .with_run_in_foreground(launch.run_in_foreground)
         .with_mount_ready_callback(launch.mount_ready_callback);
         studiofs_macfuse::mount_with_fskit_request(request)
@@ -116,6 +125,7 @@ impl MountBackend for LinuxFuseMountBackend {
 
     fn serve(&self, launch: BackendLaunch) -> io::Result<()> {
         let BackendLaunch {
+            access,
             vfs,
             runtime_handle,
             mount_point,
@@ -132,7 +142,17 @@ impl MountBackend for LinuxFuseMountBackend {
             read_only,
         )
         .with_allow_other(allow_other)
-        .with_mount_ready_callback(mount_ready_callback);
+        .with_mount_ready_callback(move || {
+            // libfuse installs its process exit handlers before invoking this callback.
+            access.on_revoked(|| {
+                if let Err(error) =
+                    crate::cli::utils::send_unix_signal(std::process::id(), libc::SIGTERM)
+                {
+                    tracing::error!(%error, "failed to signal libfuse shutdown");
+                }
+            });
+            mount_ready_callback();
+        });
         studiofs_linux_fuse::mount_with_request(request)
     }
 }
@@ -184,7 +204,11 @@ impl MountBackend for WinfspMountBackend {
             mount_ready_callback: None,
         }
         .with_mount_ready_callback(launch.mount_ready_callback);
-        studiofs_winfsp::mount_and_serve(request)
+        studiofs_winfsp::mount_and_serve_with_shutdown(request, move |shutdown| {
+            launch.access.on_revoked(move || {
+                let _ = shutdown.send(());
+            });
+        })
     }
 }
 

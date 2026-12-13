@@ -132,6 +132,7 @@ pub(crate) async fn run_metadata_notification_loop(
                 reconnect_delay = config.backoff.min_delay;
             }
             Err(_) => {
+                // Channel permissions are independent of volume access. Polling continues.
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,

@@ -467,6 +467,10 @@ pub enum MetaError {
         schema: i16,
     },
 
+    /// The controller explicitly rejected authentication or authorization.
+    #[error("access to volume metadata was revoked/denied")]
+    ControllerAccessDenied,
+
     /// The metadata backend or remote service could not be reached.
     #[error("remote unavailable: {0}")]
     RemoteUnavailable(String),

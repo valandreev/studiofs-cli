@@ -242,6 +242,7 @@ pub(super) mod janitor_cli;
 mod logical_quota;
 pub(super) mod macos_mmap_exec;
 pub(super) mod macos_recoverable_trash;
+pub(super) mod metadata_access_revocation;
 pub(super) mod metadata_chaos;
 mod namespace_collision;
 mod posix_acl_xattr;

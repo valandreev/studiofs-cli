@@ -41,7 +41,7 @@ pub enum RedisTransportError {
         /// Redacted failure detail.
         detail: RedactedBackendMessage,
     },
-    /// The server rejected the credentials (`WRONGPASS`, `NOAUTH`, `NOPERM` on auth).
+    /// The server rejected authentication or command/key access.
     #[error("Redis server {endpoint} rejected authentication for user {user}")]
     Authentication {
         /// Redacted endpoint display.

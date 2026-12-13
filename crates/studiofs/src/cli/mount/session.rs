@@ -29,8 +29,7 @@ use studiofs_data::{DataStoreConfig, normalize_s3_endpoint_transport};
 use studiofs_meta::engine::{PgSyncLifecycle, PgSyncStatus};
 use studiofs_meta::snapshot::SnapshotId;
 use studiofs_meta::{
-    FormatInfo, MetaEngine, MetaFormat, MetaOpenOptions, open_meta_engine,
-    open_meta_engine_with_options,
+    FormatInfo, MetaEngine, MetaFormat, MetaOpenOptions, MountAccess, open_meta_engine_for_mount,
 };
 #[cfg(test)]
 use studiofs_vfs::VfsConfig;
@@ -111,6 +110,9 @@ struct PreparedMount {
 }
 
 struct PreparedSnapshotMount {
+    // Redis snapshot ports retain only the adapter. Keep the source engine's
+    // access heartbeat alive even when the VFS serves a separate snapshot.
+    source_meta: Arc<dyn MetaEngine>,
     mount: Arc<SnapshotMount>,
 }
 
@@ -119,6 +121,7 @@ pub(crate) struct MountSession {
 }
 
 struct PreparedForegroundRuntime {
+    access: Arc<MountAccess>,
     cache_path: PathBuf,
     cache_path_str: String,
     backend: Box<dyn MountBackend>,
@@ -135,12 +138,14 @@ trait MountRuntimeMeta: Send + Sync + VfsMeta {}
 impl<T> MountRuntimeMeta for T where T: ?Sized + Send + Sync + VfsMeta {}
 
 struct OpenedLiveMountMeta {
+    access: Arc<MountAccess>,
     source_meta: Arc<dyn MetaEngine>,
     runtime_meta: Arc<dyn VfsMeta>,
     format_info: FormatInfo,
 }
 
 struct MountMetaSession<M: ?Sized + MountRuntimeMeta> {
+    access: Arc<MountAccess>,
     source_meta: Arc<dyn MetaEngine>,
     meta: Arc<M>,
     format_info: FormatInfo,
@@ -1017,7 +1022,7 @@ fn block_on_snapshot_mount_shutdown(
     runtime_handle: tokio::runtime::Handle,
     prepared: PreparedSnapshotMount,
 ) -> anyhow::Result<()> {
-    let PreparedSnapshotMount { mount } = prepared;
+    let PreparedSnapshotMount { source_meta, mount } = prepared;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime_handle.block_on(async move {
             mount
@@ -1026,8 +1031,9 @@ fn block_on_snapshot_mount_shutdown(
                 .map_err(|error| anyhow::anyhow!("snapshot lease release failed: {error}"))
         })
     }));
+    let close = source_meta.prepare_for_close().map_err(anyhow::Error::from);
     match result {
-        Ok(result) => result,
+        Ok(result) => result.and(close),
         Err(_) => Err(anyhow::anyhow!(
             "snapshot lease shutdown panicked during unmount"
         )),
@@ -1264,6 +1270,7 @@ impl MountPlan {
             mount_point: &str,
             volume: &str,
             retain_record: bool,
+            error: &anyhow::Error,
         ) {
             if retain_record {
                 if let Err(error) = mount_lock.persist_record_state(
@@ -1272,7 +1279,7 @@ impl MountPlan {
                     std::process::id(),
                     None,
                     utils::MountRecordStatus::Failed,
-                    None,
+                    controller_failure_state(error),
                 ) {
                     warn!(
                         error = ?error,
@@ -1311,6 +1318,7 @@ impl MountPlan {
             })?;
 
         let MountMetaSession {
+            access,
             source_meta,
             meta,
             format_info,
@@ -1328,6 +1336,7 @@ impl MountPlan {
                     &self.actual_mount_path,
                     &self.command.name,
                     retain_failed_record,
+                    &error,
                 );
                 return Err(error);
             }
@@ -1419,7 +1428,7 @@ impl MountPlan {
                     |error| anyhow::anyhow!("failed to init snapshot data store: {error}"),
                 )?);
                 let snapshot_session = SnapshotMountSession::from_meta_engine(
-                    source_meta,
+                    source_meta.clone(),
                     data_store,
                     Arc::new(SystemSnapshotClock),
                     SnapshotMountConfig::new(self.base_cache_path.clone()),
@@ -1461,6 +1470,7 @@ impl MountPlan {
                 (
                     vfs,
                     Some(PreparedSnapshotMount {
+                        source_meta,
                         mount: snapshot_mount,
                     }),
                 )
@@ -1539,6 +1549,7 @@ impl MountPlan {
 
             snapshot_runtime_dir_guard.disarm();
             Ok(PreparedForegroundRuntime {
+                access,
                 cache_path,
                 cache_path_str,
                 backend,
@@ -1565,6 +1576,7 @@ impl MountPlan {
                     &self.actual_mount_path,
                     &self.command.name,
                     retain_failed_record,
+                    &error,
                 );
                 Err(error)
             }
@@ -1644,10 +1656,16 @@ impl PreparedMount {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MountPhase {
+    Starting,
+    Attached,
+    Failed(Option<&'static str>),
+}
+
 /// Mutable lifecycle state shared by the monitor thread and the native attach callback.
 struct MountStatusMonitorState {
-    attached: bool,
-    failed: bool,
+    phase: MountPhase,
     last_published: Option<(utils::MountRecordStatus, Option<&'static str>)>,
 }
 
@@ -1682,8 +1700,7 @@ impl MountStatusMonitor {
             mount_point,
             instance_id,
             state: Mutex::new(MountStatusMonitorState {
-                attached: false,
-                failed: false,
+                phase: MountPhase::Starting,
                 // `write_pid_file` already persisted this state. Do not let
                 // the first monitor poll overwrite a newer diagnostics record.
                 last_published: Some((utils::MountRecordStatus::Starting, None)),
@@ -1693,12 +1710,12 @@ impl MountStatusMonitor {
     }
 
     fn mark_attached(shared: &Arc<MountStatusMonitorShared>) -> MountStatusPublishOutcome {
-        shared.state.lock().attached = true;
+        shared.state.lock().phase = MountPhase::Attached;
         Self::publish_state(shared)
     }
 
-    fn mark_failed(&self) {
-        self.shared.state.lock().failed = true;
+    fn mark_failed(&self, error: &anyhow::Error) {
+        self.shared.state.lock().phase = MountPhase::Failed(controller_failure_state(error));
         const RETRIES: usize = 3;
         for attempt in 0..RETRIES {
             match Self::publish_state(&self.shared) {
@@ -1736,11 +1753,11 @@ impl MountStatusMonitor {
 
     fn publish_state(shared: &Arc<MountStatusMonitorShared>) -> MountStatusPublishOutcome {
         let _publication_guard = shared.publication_lock.lock();
-        let (attached, failed, last_published) = {
+        let (phase, last_published) = {
             let state = shared.state.lock();
-            (state.attached, state.failed, state.last_published)
+            (state.phase, state.last_published)
         };
-        let next = mount_record_state(attached, failed, shared.vfs.sync_status());
+        let next = mount_record_state(phase, shared.vfs.sync_status());
         if last_published == Some(next) {
             return MountStatusPublishOutcome::Published;
         }
@@ -1752,11 +1769,8 @@ impl MountStatusMonitor {
             next.1,
         ) {
             Ok(()) => {
-                let (attached, failed) = {
-                    let state = shared.state.lock();
-                    (state.attached, state.failed)
-                };
-                let current = mount_record_state(attached, failed, shared.vfs.sync_status());
+                let phase = shared.state.lock().phase;
+                let current = mount_record_state(phase, shared.vfs.sync_status());
                 if current == next {
                     shared.state.lock().last_published = Some(next);
                 }
@@ -1857,19 +1871,13 @@ fn should_retain_failed_mount_record(
 }
 
 fn mount_record_state(
-    attached: bool,
-    failed: bool,
+    phase: MountPhase,
     sync_status: PgSyncStatus,
 ) -> (utils::MountRecordStatus, Option<&'static str>) {
-    if !attached {
-        return (
-            if failed {
-                utils::MountRecordStatus::Failed
-            } else {
-                utils::MountRecordStatus::Starting
-            },
-            None,
-        );
+    match phase {
+        MountPhase::Starting => return (utils::MountRecordStatus::Starting, None),
+        MountPhase::Failed(reason) => return (utils::MountRecordStatus::Failed, reason),
+        MountPhase::Attached => {}
     }
 
     let (status, lifecycle) = match sync_status.lifecycle {
@@ -1886,14 +1894,7 @@ fn mount_record_state(
         }
         PgSyncLifecycle::Fatal => (utils::MountRecordStatus::Failed, "fatal"),
     };
-    (
-        if failed {
-            utils::MountRecordStatus::Failed
-        } else {
-            status
-        },
-        Some(lifecycle),
-    )
+    (status, Some(lifecycle))
 }
 
 struct MountRuntimeGuard {
@@ -1919,12 +1920,20 @@ impl MountRuntimeGuard {
         #[cfg(target_os = "macos")]
         let _signal_guard = studiofs_macfuse::ProcessSignalGuard::install_for_cli()?;
         let mount_result = self.launch_mount();
-        let retain_failed_record = mount_result.is_err()
-            && self.mount_status_monitor.is_some()
-            && should_retain_failed_mount_record(
+        // The parent needs a refusal only during startup. Once the bridge has
+        // attached, even an error exit (including revocation) is an unmount.
+        let retain_failed_record = if let Err(error) = &mount_result
+            && let Some(monitor) = &self.mount_status_monitor
+            && matches!(monitor.shared.state.lock().phase, MountPhase::Starting)
+        {
+            monitor.mark_failed(error);
+            should_retain_failed_mount_record(
                 self.prepared.plan.command.detach,
                 std::env::var_os(daemon_mount_point_env_key()).is_some(),
-            );
+            )
+        } else {
+            false
+        };
         let cleanup_error = self.cleanup_with_record_removal(!retain_failed_record);
         let result = finish_mount_result(mount_result, cleanup_error);
         if result.is_ok() {
@@ -1936,16 +1945,8 @@ impl MountRuntimeGuard {
     fn launch_mount(&mut self) -> anyhow::Result<()> {
         self.prepared.write_pid_file()?;
         self.start_mount_status_monitor()?;
-        let result = (|| -> anyhow::Result<()> {
-            self.prepared.print_ready()?;
-            self.serve_foreground()
-        })();
-        if result.is_err()
-            && let Some(monitor) = self.mount_status_monitor.as_ref()
-        {
-            monitor.mark_failed();
-        }
-        result
+        self.prepared.print_ready()?;
+        self.serve_foreground()
     }
 
     fn start_mount_status_monitor(&mut self) -> anyhow::Result<()> {
@@ -2024,7 +2025,11 @@ impl MountRuntimeGuard {
             .foreground
             .as_ref()
             .context("foreground runtime disappeared before backend launch")?;
+        if foreground.access.is_revoked() {
+            return Err(studiofs_meta::engine::MetaError::ControllerAccessDenied.into());
+        }
         let serve_result = foreground.backend.serve(BackendLaunch {
+            access: foreground.access.clone(),
             vfs,
             runtime_handle,
             mount_point: actual_mount_path,
@@ -2037,7 +2042,11 @@ impl MountRuntimeGuard {
             run_in_foreground,
         });
 
-        serve_result.map_err(|error| anyhow::anyhow!("{backend_name} error: {error}"))
+        serve_result.map_err(|error| anyhow::anyhow!("{backend_name} error: {error}"))?;
+        if foreground.access.is_revoked() {
+            return Err(studiofs_meta::engine::MetaError::ControllerAccessDenied.into());
+        }
+        Ok(())
     }
 
     fn cleanup_with_record_removal(&mut self, remove_mount_record: bool) -> Option<anyhow::Error> {
@@ -2388,20 +2397,42 @@ fn read_live_mount_format_info<M: ?Sized + MetaFormat>(
     })
 }
 
+const CONTROLLER_UNAVAILABLE: &str = "metadata controller unavailable; mount refused";
+
+fn controller_failure_state(error: &anyhow::Error) -> Option<&'static str> {
+    match error.downcast_ref::<studiofs_meta::engine::MetaError>()? {
+        studiofs_meta::engine::MetaError::ControllerAccessDenied => {
+            Some("controller_access_denied")
+        }
+        error if error.is_reachability_error() => Some("controller_unavailable"),
+        _ => None,
+    }
+}
+
 fn open_live_mount_meta(name: &str, meta_dir: &Path) -> anyhow::Result<OpenedLiveMountMeta> {
     let db_path = meta_dir.join(format!("{name}.db"));
     debug!("opening volume {name:?} from {db_path:?}");
-    let source_meta = open_meta_engine_with_options(
+    let access = Arc::new(MountAccess::default());
+    let source_meta = open_meta_engine_for_mount(
         &db_path,
         MetaOpenOptions {
             background_poll: metadata_background_poll_enabled(),
             defer_remote_startup_probes: true,
             ..Default::default()
         },
-    )?;
+        access.clone(),
+    )
+    .map_err(|error| {
+        if error.is_reachability_error() {
+            anyhow::Error::new(error).context(CONTROLLER_UNAVAILABLE)
+        } else {
+            error.into()
+        }
+    })?;
     let format_info = read_live_mount_format_info(name, source_meta.as_ref())?;
     let runtime_meta = into_vfs_meta(source_meta.clone());
     Ok(OpenedLiveMountMeta {
+        access,
         source_meta,
         runtime_meta,
         format_info,
@@ -2651,11 +2682,13 @@ fn resolve_mount_meta_session(
     read_only: bool,
 ) -> anyhow::Result<MountMetaSession<dyn VfsMeta>> {
     let OpenedLiveMountMeta {
+        access,
         source_meta,
         runtime_meta,
         format_info,
     } = open_live_mount_meta(name, meta_dir)?;
     let mut session = MountMetaSession {
+        access,
         source_meta,
         meta: runtime_meta,
         format_info,
@@ -2826,6 +2859,15 @@ where
                     attached = Some(record);
                 }
                 utils::MountRecordStatus::Failed => {
+                    match record.sync_lifecycle.as_deref() {
+                        Some("controller_access_denied") => {
+                            return Err(
+                                studiofs_meta::engine::MetaError::ControllerAccessDenied.into()
+                            );
+                        }
+                        Some("controller_unavailable") => anyhow::bail!(CONTROLLER_UNAVAILABLE),
+                        _ => {}
+                    }
                     anyhow::bail!(
                         "background mount process reported failed mount state for '{}'",
                         mount_point
@@ -2915,9 +2957,13 @@ fn daemon_mount_point_env_key() -> &'static str {
 
 fn daemon_log_stem(name: &str, meta_dir: &Path) -> anyhow::Result<String> {
     let db_path = meta_dir.join(format!("{name}.db"));
-    let meta = open_meta_engine(&db_path)?;
-    let format_info = meta.get_format_info()?;
-    Ok(compose_daemon_log_stem(name, &format_info.uuid))
+    // The child owns admission and recovery. Selecting a log file must not start
+    // a second engine or contact the controller before the child opens the root.
+    match studiofs_meta::RedbMetaEngine::read_format_info_readonly(&db_path) {
+        Ok(info) => Ok(compose_daemon_log_stem(name, &info.uuid)),
+        Err(error) if error.is_redb_repair_needed() => Ok(sanitize_log_component(name)),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn compose_daemon_log_stem(name: &str, volume_uuid: &str) -> String {
@@ -3781,7 +3827,7 @@ mod tests {
     }
 
     #[test]
-    fn mount_meta_session_resolves_postgres_backend_from_local_redb_without_network() {
+    fn mount_meta_session_refuses_unreachable_controller_even_with_local_redb() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-mount-meta-pg-");
         let meta_dir = temp.path().join("meta");
         std::fs::create_dir_all(&meta_dir).expect("create meta dir");
@@ -3791,7 +3837,13 @@ mod tests {
         let mut format_info = postgres_format_info("demo-pg");
         format_info.endpoint = "http://127.0.0.1:9000".to_string();
         format_info.metadata.postgres = Some(studiofs_meta::PostgresConfig {
-            url: "test-postgres-dsn".to_string(),
+            url: format!(
+                "postgres://{}/studiofs",
+                std::net::TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+            ),
             volume_id: 1,
         });
         engine
@@ -3800,13 +3852,12 @@ mod tests {
         engine.init_root(0, 0).expect("init root");
         drop(engine);
 
-        let session = resolve_mount_meta_session("demo-pg", &meta_dir, None, false)
-            .expect("local Postgres format info must resolve from local redb");
-
-        assert_eq!(session.format_info.uuid, format_info.uuid);
+        let error = resolve_mount_meta_session("demo-pg", &meta_dir, None, false)
+            .err()
+            .expect("mount must require a live controller");
         assert_eq!(
-            session.format_info.metadata.backend,
-            studiofs_meta::schema::MetadataBackend::Postgres
+            error.to_string(),
+            "metadata controller unavailable; mount refused"
         );
     }
 
@@ -4246,6 +4297,49 @@ mod tests {
     }
 
     #[test]
+    fn mount_access_daemon_reports_controller_refusals() {
+        use studiofs_meta::engine::MetaError;
+        for (error, expected) in [
+            (
+                MetaError::ControllerAccessDenied,
+                "access to volume metadata was revoked/denied",
+            ),
+            (MetaError::Timeout(String::new()), CONTROLLER_UNAVAILABLE),
+        ] {
+            let error = anyhow::Error::new(error).context("mount failed");
+            let fixture =
+                studiofs_vfs::contract_harness::ContractVfsFixture::new("daemon-refusal").unwrap();
+            let temp = studiofs_test_support::workspace_target_tempdir("test-");
+            let claim = startup_mount_point(&temp);
+            let point = claim.to_string();
+            let lock = utils::try_acquire_mount_lock(&point).unwrap().unwrap();
+            lock.persist_record_state(
+                &point,
+                "demo",
+                4242,
+                None,
+                utils::MountRecordStatus::Starting,
+                None,
+            )
+            .unwrap();
+            let monitor =
+                MountStatusMonitor::start(fixture.vfs(), point.clone(), lock.instance_id().into())
+                    .unwrap();
+            monitor.mark_failed(&error);
+            drop(monitor);
+            let result = wait_for_daemon_mount_record_with(
+                &point,
+                4242,
+                test_record_wait(Duration::from_secs(1)),
+                utils::read_mount_record,
+                || Ok(false),
+            );
+            utils::remove_pid_file(&point).unwrap();
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[test]
     fn wait_for_daemon_mount_record_rejects_failed_child_state() {
         let err = wait_for_daemon_mount_record_with(
             "/tmp/demo",
@@ -4316,7 +4410,7 @@ mod tests {
         });
         read();
         let current = utils::read_mount_record(&point).unwrap();
-        let expected = mount_record_state(true, false, shared.vfs.sync_status());
+        let expected = mount_record_state(MountPhase::Attached, shared.vfs.sync_status());
         assert_eq!(current.status, expected.0);
         assert_eq!(current.sync_lifecycle.as_deref(), expected.1);
         assert_eq!(current.diagnostics.as_ref(), Some(&discovery));
@@ -4358,8 +4452,7 @@ mod tests {
     #[test]
     fn mount_record_state_maps_pg_catch_up_without_claiming_live() {
         let (status, lifecycle) = mount_record_state(
-            true,
-            false,
+            MountPhase::Attached,
             PgSyncStatus::new(
                 PgSyncLifecycle::CatchingUp,
                 studiofs_meta::engine::MetadataAuthorityStatus::read_only(),
@@ -4447,6 +4540,49 @@ mod tests {
             "foreground backend failure should remove the mount record"
         );
         assert!(!utils::mount_is_active(&actual_mount_path).expect("check mount lock"));
+    }
+
+    #[test]
+    fn mount_access_daemon_removes_record_after_attached_backend_exits_with_error() {
+        struct AttachedBackend;
+        impl MountBackend for AttachedBackend {
+            fn name(&self) -> &'static str {
+                "AttachedBackend"
+            }
+            fn serve(&self, launch: BackendLaunch) -> io::Result<()> {
+                (launch.mount_ready_callback)();
+                Err(io::Error::other("detached"))
+            }
+        }
+
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (meta_dir, engine, _) = seed_mount_meta_db(&temp, "demo");
+        drop(engine);
+        let mount_point = startup_mount_point(&temp);
+        let mut prepared = MountPlan::resolve(MountRequest {
+            command: mount_command(
+                "demo",
+                &meta_dir,
+                Some(mount_point.to_string()),
+                Some(temp.path().join("cache")),
+                Some("64GB"),
+            ),
+            settings_config: startup_settings_config(mount_point.to_string(), None, Some("64GB")),
+        })
+        .unwrap()
+        .prepare(|| Box::new(AttachedBackend))
+        .unwrap();
+        // Exercise the daemon child without spawning a process or changing its environment.
+        prepared.plan.command.detach = true;
+        let point = prepared.plan.actual_mount_path.clone();
+        let error = prepared.launch().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("AttachedBackend error: detached")
+        );
+        assert!(!utils::pid_file_path(&point).unwrap().exists());
+        assert!(!utils::mount_is_active(&point).unwrap());
     }
 
     #[test]

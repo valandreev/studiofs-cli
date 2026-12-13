@@ -494,8 +494,9 @@ each published event, its allocator state and its receipts are in the durable
 image. Every `PgMetaEngine` open sets the local-only
 `pgPublicationDurabilityFence` counter. An unclean image that has this counter
 and no pending repair marker keeps its graph and cursors and reopens like a
-clean one, without PostgreSQL. A batch whose acknowledgement was lost replays
-as a self batch and matches the durable journal. An image without the counter
+clean one, without a PostgreSQL graph import. Mount admission still requires
+PostgreSQL. A batch whose acknowledgement was lost replays as a self batch
+and matches the durable journal. An image without the counter
 (from an older binary) or with a repair already pending still sets the repair
 marker (see [ADR 0013](adr/0013-fenced-local-graph-survives-unclean-shutdown.md)).
 
@@ -518,12 +519,13 @@ may retain its separately defined local-first write behavior while PostgreSQL
 is temporarily unavailable; that exception must not allow a fresh client to
 skip its startup target.
 
-The exception covers a restart. An established client (persisted client slot,
-no fresh-client or graph-repair marker) that reopens while PostgreSQL is
-unreachable becomes `live` once startup or a remote operation sees the
-reachability failure. The grant ends for good the first time PostgreSQL answers
-the identity probe. Publication and replay still require that probe, so a UUID
-mismatch keeps the offline mutations local instead of publishing them.
+The engine can reopen a trusted durable local view offline for recovery.
+Attaching it as a filesystem always requires a live, authorized controller
+UUID read. After admission, reachability failures leave the mounted view
+available. Only an explicit rejection of fresh authentication or of the
+volume UUID read during the heartbeat check requests graceful unmount.
+Publication and notification errors leave the mount active. Unpublished work
+stays local until publication can resume.
 
 ## Local-Only Destruction Boundary
 

@@ -447,6 +447,10 @@ pub enum SharedMetadataError {
         cause: CancellationCause,
     },
 
+    /// Explicit rejection by the controller, independent of volume protocol fences.
+    #[error("access to volume metadata was revoked/denied")]
+    ControllerAccessDenied,
+
     /// Transient network, connection-pool, or backend availability failure (retryable).
     #[error("shared metadata backend unavailable ({operation}): {detail}")]
     Unavailable {
@@ -545,6 +549,7 @@ impl SharedMetadataError {
     #[must_use]
     pub fn into_meta_error(self) -> MetaError {
         match self {
+            Self::ControllerAccessDenied => MetaError::ControllerAccessDenied,
             Self::CasConflict {
                 resource,
                 expected,

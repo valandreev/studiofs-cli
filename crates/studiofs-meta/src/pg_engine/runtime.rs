@@ -470,16 +470,16 @@ impl PgMetaEngine {
             }
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            return match handle.runtime_flavor() {
+            match handle.runtime_flavor() {
                 RuntimeFlavor::MultiThread => {
                     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut))
                 }
                 RuntimeFlavor::CurrentThread => self.remote_runtime.block_on(fut),
                 _ => self.remote_runtime.block_on(fut),
-            };
+            }
+        } else {
+            self.remote_runtime.block_on(fut)
         }
-
-        self.remote_runtime.block_on(fut)
     }
 }
 

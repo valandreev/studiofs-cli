@@ -291,12 +291,7 @@ pub fn map_transport_error(
             operation,
             detail: RedactedBackendMessage::new(reason),
         },
-        RedisTransportError::Authentication { user, .. } => SharedMetadataError::Storage {
-            operation,
-            detail: RedactedBackendMessage::new(format!(
-                "Redis authentication rejected for user {user}"
-            )),
-        },
+        RedisTransportError::Authentication { .. } => SharedMetadataError::ControllerAccessDenied,
         RedisTransportError::InvalidEndpoint(reason) => SharedMetadataError::Storage {
             operation,
             detail: RedactedBackendMessage::new(reason),

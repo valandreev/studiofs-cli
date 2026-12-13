@@ -1,0 +1,114 @@
+//! Admission and one-shot shutdown notification for a single mount.
+
+use crate::engine::{MetaError, MetaResult};
+use std::sync::Mutex;
+
+/// A mount-scoped denial latch. Workers can observe a rejection before the
+/// native bridge has attached, so registering the shutdown handler also checks
+/// for an earlier denial. Never retain the engine or VFS in the handler.
+#[derive(Default)]
+pub struct MountAccess {
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Starting,
+    Attached(Box<dyn FnOnce() + Send>),
+    Revoked,
+}
+
+impl MountAccess {
+    /// Register the native bridge's nonblocking graceful shutdown request once.
+    pub fn on_revoked(&self, request_shutdown: impl FnOnce() + Send + 'static) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match *state {
+            State::Starting => *state = State::Attached(Box::new(request_shutdown)),
+            State::Revoked => {
+                drop(state);
+                request_shutdown();
+            }
+            // The newest bridge is the one serving; never panic a live mount here.
+            State::Attached(_) => {
+                tracing::warn!("mount shutdown handler registered twice; replacing it");
+                *state = State::Attached(Box::new(request_shutdown));
+            }
+        }
+    }
+
+    /// An explicit rejection is final for this session, even after a later success.
+    pub fn is_revoked(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()),
+            State::Revoked
+        )
+    }
+
+    pub(crate) fn revoke(&self) {
+        let previous = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *state, State::Revoked)
+        };
+        if let State::Attached(request_shutdown) = previous {
+            tracing::warn!("access to volume metadata was revoked/denied; unmounting");
+            request_shutdown();
+        }
+    }
+}
+
+pub(crate) fn admit(local: &str, result: MetaResult<String>) -> MetaResult<()> {
+    let remote = result?;
+    if local != remote {
+        return Err(MetaError::UuidMismatch {
+            local: local.to_owned(),
+            remote,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_access_requires_positive_identity_proof() {
+        assert!(admit("volume", Ok("volume".into())).is_ok());
+        assert!(matches!(
+            admit("volume", Ok("other".into())),
+            Err(MetaError::UuidMismatch { .. })
+        ));
+        for error in [
+            MetaError::RemoteUnavailable(String::new()),
+            MetaError::Timeout(String::new()),
+            MetaError::ControllerAccessDenied,
+        ] {
+            assert_eq!(
+                admit("volume", Err(error.clone())).unwrap_err().to_string(),
+                error.to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn mount_access_denial_before_attach_is_not_lost() {
+        let access = MountAccess::default();
+        access.revoke();
+        let (tx, rx) = std::sync::mpsc::channel();
+        access.on_revoked(move || tx.send(()).unwrap());
+        rx.try_recv().expect("early denial must request shutdown");
+    }
+
+    #[test]
+    fn mount_access_second_registration_replaces_handler() {
+        let access = MountAccess::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let first = tx.clone();
+        access.on_revoked(move || first.send("first").unwrap());
+        access.on_revoked(move || tx.send("second").unwrap());
+        access.revoke();
+        assert_eq!(rx.try_recv(), Ok("second"));
+        assert!(rx.try_recv().is_err());
+    }
+}

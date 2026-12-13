@@ -112,6 +112,7 @@ jobs:
               --scenario mounted-scratch-demote-two-client
               --scenario mounted-scratch-appledouble-two-client
               --scenario mounted-metadata-chaos-multi-client
+              --scenario mounted-metadata-access-revocation-postgres
             )
           fi
 

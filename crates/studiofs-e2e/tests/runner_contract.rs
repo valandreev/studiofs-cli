@@ -147,6 +147,7 @@ const FULL_E2E_OPT_IN_SCENARIOS: &[&str] = &[
     // The Linux E2E workflow provisions no Redis-compatible server.
     "redis-multi-client-smoke",
     "redis-transport-failure-handling",
+    "mounted-metadata-access-revocation-valkey",
 ];
 
 #[test]

@@ -30,6 +30,8 @@ pub mod compat;
 pub mod contract_harness;
 /// Backend-agnostic metadata contracts shared by all metadata engines.
 pub mod engine;
+mod mount_access;
+pub use mount_access::MountAccess;
 /// Internal metadata event-log payloads used for replication and recovery.
 pub mod events;
 /// Metadata protection snapshots for standalone object cleanup.
@@ -776,23 +778,45 @@ pub fn open_meta_engine_with_options(
     path: impl AsRef<Path>,
     options: MetaOpenOptions,
 ) -> MetaResult<Arc<dyn MetaEngine>> {
+    open_meta_engine_inner(path.as_ref(), options, None)
+}
+
+/// Opens a mount with mandatory shared-controller admission. Local-only engines
+/// have no controller. Administrative opens retain their existing offline policy.
+pub fn open_meta_engine_for_mount(
+    path: impl AsRef<Path>,
+    options: MetaOpenOptions,
+    access: Arc<MountAccess>,
+) -> MetaResult<Arc<dyn MetaEngine>> {
+    open_meta_engine_inner(path.as_ref(), options, Some(access))
+}
+
+fn open_meta_engine_inner(
+    path: &Path,
+    options: MetaOpenOptions,
+    access: Option<Arc<MountAccess>>,
+) -> MetaResult<Arc<dyn MetaEngine>> {
     #[cfg(not(feature = "postgres"))]
-    let _ = options;
-    let path = path.as_ref();
+    let _ = (options, access);
+    #[cfg(feature = "postgres")]
+    let open_shared = || {
+        PgMetaEngine::open_inner(
+            path,
+            PgOpenOptions {
+                background_poll: options.background_poll,
+                fresh_client: options.fresh_client,
+                pg_pool_size: options.pg_pool_size,
+                defer_remote_startup_probes: options.defer_remote_startup_probes,
+            },
+            access.clone(),
+        )
+    };
     match RedbMetaEngine::read_format_info_readonly(path) {
         Ok(info) => match info.metadata.backend {
             #[cfg(feature = "postgres")]
             MetadataBackend::Postgres => {
                 ensure_supported_format_version(&info)?;
-                let pg = PgMetaEngine::open_with_options(
-                    path,
-                    PgOpenOptions {
-                        background_poll: options.background_poll,
-                        fresh_client: options.fresh_client,
-                        pg_pool_size: options.pg_pool_size,
-                        defer_remote_startup_probes: options.defer_remote_startup_probes,
-                    },
-                )?;
+                let pg = open_shared()?;
                 let pg_info = pg.get_format_info()?;
                 ensure_supported_format_version(&pg_info)?;
                 if pg_info.metadata.backend != MetadataBackend::Postgres {
@@ -807,15 +831,7 @@ pub fn open_meta_engine_with_options(
             #[cfg(all(feature = "postgres", feature = "redis"))]
             MetadataBackend::RedisCompatible => {
                 ensure_supported_format_version(&info)?;
-                let engine = PgMetaEngine::open_with_options(
-                    path,
-                    PgOpenOptions {
-                        background_poll: options.background_poll,
-                        fresh_client: options.fresh_client,
-                        pg_pool_size: options.pg_pool_size,
-                        defer_remote_startup_probes: options.defer_remote_startup_probes,
-                    },
-                )?;
+                let engine = open_shared()?;
                 let opened_info = engine.get_format_info()?;
                 ensure_supported_format_version(&opened_info)?;
                 if opened_info.metadata.backend != MetadataBackend::RedisCompatible {
@@ -889,30 +905,14 @@ pub fn open_meta_engine_with_options(
             match info.metadata.backend {
                 #[cfg(feature = "postgres")]
                 MetadataBackend::Postgres => {
-                    let pg = PgMetaEngine::open_with_options(
-                        path,
-                        PgOpenOptions {
-                            background_poll: options.background_poll,
-                            fresh_client: options.fresh_client,
-                            pg_pool_size: options.pg_pool_size,
-                            defer_remote_startup_probes: options.defer_remote_startup_probes,
-                        },
-                    )?;
+                    let pg = open_shared()?;
                     Ok(pg)
                 }
                 #[cfg(not(feature = "postgres"))]
                 MetadataBackend::Postgres => Err(MetaError::PostgresSupportDisabled),
                 #[cfg(all(feature = "postgres", feature = "redis"))]
                 MetadataBackend::RedisCompatible => {
-                    let engine = PgMetaEngine::open_with_options(
-                        path,
-                        PgOpenOptions {
-                            background_poll: options.background_poll,
-                            fresh_client: options.fresh_client,
-                            pg_pool_size: options.pg_pool_size,
-                            defer_remote_startup_probes: options.defer_remote_startup_probes,
-                        },
-                    )?;
+                    let engine = open_shared()?;
                     Ok(engine)
                 }
                 #[cfg(not(all(feature = "postgres", feature = "redis")))]

@@ -1159,6 +1159,27 @@ impl SharedVolumeBootstrapPort for RedisEventLogAdapter {
 }
 
 impl RedisEventLogAdapter {
+    /// Reauthenticate the mount account without repeating server admission.
+    #[cfg(feature = "postgres")]
+    pub(crate) async fn recheck_volume_access(
+        &self,
+        volume_id: i64,
+        ctx: &RemoteCallContext,
+    ) -> SharedMetadataResult<()> {
+        const OP: &str = "recheck_volume_access";
+        ctx.check(OP)?;
+        let pool = self
+            .subscriber_pool
+            .as_ref()
+            .ok_or_else(|| storage(OP, "missing Redis connection pool"))?;
+        let keys = self.volume_keys(volume_id)?;
+        let mut cmd = redis::cmd("HGET");
+        cmd.arg(&keys.meta).arg("uuid");
+        pool.probe_access(&cmd, ctx.remaining().unwrap_or_default(), &ctx.cancel)
+            .await
+            .map_err(|error| super::transport::map_transport_error(OP, error, ctx))
+    }
+
     /// Reads the authoritative volume UUID from `meta` without requiring `format_info`.
     pub async fn fetch_volume_uuid(
         &self,

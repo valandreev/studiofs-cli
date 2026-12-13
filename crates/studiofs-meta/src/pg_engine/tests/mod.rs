@@ -636,6 +636,7 @@ fn unit_pg_engine_from_local(local: Arc<RedbMetaEngine>) -> PgMetaEngine {
     PgMetaEngine {
         local,
         backend,
+        mount_access: None,
         volume_id: 1,
         client_id: Mutex::new("unit-test".to_string()),
         client_slot_plus_one: AtomicU64::new(0),
