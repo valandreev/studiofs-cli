@@ -4280,6 +4280,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepare_payload_v3_returns_compression_permits_before_sealing() {
+        let admission = Arc::new(Semaphore::new(16));
+        let observed = admission.clone();
+        let store = DataStore::with_operator_for_test(
+            &encrypted_test_config(),
+            Operator::new(Memory::default()).unwrap(),
+        )
+        .unwrap();
+        // Eight compression chunks fit into one SFEC frame after compression.
+        let prepared = store
+            .prepare_payload_with_admission(
+                "unit-volume/objects/0001/compressed",
+                compressible_bytes(1024 * 1024),
+                CompressionPolicy::zstd_default(),
+                &admission,
+                move || assert_eq!(16 - observed.available_permits(), 1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.compression_outcome,
+            Some(FragmentUploadOutcome::V3)
+        );
+        assert_eq!(prepared.plaintext_len().div_ceil(SMALL_SFEC_FRAME_SIZE), 1);
+        assert_eq!(admission.available_permits(), 16);
+    }
+
+    #[tokio::test]
     async fn prepare_payload_policy_off_writes_v2_and_zstd_writes_v3_or_v2_for_random() {
         use crate::compression::decode_object_with_checksum;
         use crate::envelope::{DEFAULT_SFEC_FRAME_SIZE, SMALL_SFEC_FRAME_SIZE, SfecEnvelope};
