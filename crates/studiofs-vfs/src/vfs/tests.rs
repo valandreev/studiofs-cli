@@ -30990,6 +30990,18 @@ fn retained_restore_missing_body_queues_background_fetch_and_retries() {
             queued, 1,
             "missing restore body must schedule a background fetch"
         );
+        // Presence alone cannot authorize a restore. A truncated local body must
+        // neither be padded nor trigger a synchronous remote read during copy.
+        vfs.cached_store().put(object_id, b"short", true).unwrap();
+        assert!(vfs.cached_store().contains(object_id));
+        assert!(matches!(
+            vfs.restore_retained_entry(meta.as_ref(), receipt, ROOT_INO, b"restored")
+                .await,
+            Err(VfsError::Io(_))
+        ));
+        assert!(vfs.lookup(ROOT_INO, b"restored").is_err());
+        assert!(meta.retained_entry(receipt).unwrap().is_some());
+
         // Model the existing fetch scheduler's cache completion independently of remote services.
         vfs.cached_store().put(object_id, payload, true).unwrap();
         vfs.restore_retained_entry(meta.as_ref(), receipt, ROOT_INO, b"restored")

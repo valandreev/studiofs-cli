@@ -203,6 +203,10 @@ impl SfecHeaderLayout {
         self.frame_size
     }
 
+    pub(crate) fn frame_count(&self) -> u32 {
+        self.frame_count
+    }
+
     /// Map a nonempty plaintext range to the absolute ciphertext range covering
     /// all intersecting frames, including the serialized header offset.
     pub fn ciphertext_range(

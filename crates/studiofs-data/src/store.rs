@@ -1,6 +1,6 @@
 //! DataStore — S3 storage abstraction via OpenDAL.
 
-use crate::compression::{EncodedFragment, StoreRawReason, compress_fragment};
+use crate::compression::{EncodedFragment, StoreRawReason, compress_fragment_blocking};
 use crate::crypto::{self, ObjectCipher, VolumeMasterKey};
 use crate::envelope::{
     DEFAULT_SFEC_FRAME_SIZE, SFEC_HEADER_FIXED_LEN, SMALL_SFEC_FRAME_SIZE, SfecError, SfecHeader,
@@ -495,7 +495,24 @@ pub(crate) static CRYPTO_ADMISSION: LazyLock<Arc<Semaphore>> = LazyLock::new(|| 
 
 /// Frame-parallelism hint for an object payload of `len` bytes.
 fn crypto_worker_hint(len: usize) -> usize {
-    (len / crypto::DEFAULT_ENCRYPTION_FRAME_SIZE).max(1)
+    len.div_ceil(crypto::DEFAULT_ENCRYPTION_FRAME_SIZE).max(1)
+}
+
+// Peek only for admission. The cipher still validates and authenticates the envelope.
+fn decrypt_worker_hint(ciphertext: &Buffer) -> usize {
+    let prefix = ciphertext
+        .slice(..ciphertext.len().min(SFEC_HEADER_FIXED_LEN))
+        .to_bytes();
+    SfecHeaderLayout::from_prefix(&prefix)
+        .ok()
+        .filter(|layout| {
+            layout
+                .expected_ciphertext_len()
+                .ok()
+                .and_then(|len| len.checked_add(layout.header_len()))
+                == Some(ciphertext.len())
+        })
+        .map_or(1, |layout| (layout.frame_count() as usize).max(1))
 }
 
 /// Run object crypto or compression on the blocking pool once admitted.
@@ -1161,46 +1178,41 @@ impl DataStore {
         policy: CompressionPolicy,
     ) -> DataResult<PreparedPayload> {
         let logical_len = payload.len();
-        let compressed = compress_fragment(payload, policy).await?;
-        let outcome = compressed
-            .raw_reason()
-            .map_or(FragmentUploadOutcome::V3, FragmentUploadOutcome::Raw);
-        let mut prepared = match compressed.fragment {
-            EncodedFragment::V3(v3_buf) => {
-                self.seal_stfs_object(key, v3_buf, logical_len, SMALL_SFEC_FRAME_SIZE)
-                    .await?
-            }
-            EncodedFragment::StoreRaw { payload, .. } => {
-                self.build_v2_and_seal(key, payload, logical_len).await?
-            }
-        };
-        prepared.compression_outcome = Some(outcome);
-        Ok(prepared)
-    }
-
-    async fn build_v2_and_seal(
-        &self,
-        key: &str,
-        payload: Bytes,
-        logical_len: usize,
-    ) -> DataResult<PreparedPayload> {
         let key = key.to_string();
         let crypto = self.crypto.clone();
-        let max_workers = crypto_worker_hint(payload.len().saturating_add(ObjectHeader::SIZE));
+        // A v3 object must shrink. Each stage clamps the shared grant to its
+        // actual chunk or frame count, including the v2 fallback.
+        let max_workers = if policy.is_enabled() {
+            logical_len.div_ceil(SMALL_SFEC_FRAME_SIZE).max(1)
+        } else {
+            crypto_worker_hint(logical_len.saturating_add(ObjectHeader::SIZE))
+        };
         run_crypto_blocking(&CRYPTO_ADMISSION, max_workers, move |workers| {
-            let stfs_buf = create_object_buffer(payload)?;
-            seal_stfs_buffer_blocking(
+            let compressed = compress_fragment_blocking(payload, policy, workers)?;
+            let outcome = compressed
+                .raw_reason()
+                .map_or(FragmentUploadOutcome::V3, FragmentUploadOutcome::Raw);
+            let (stfs_buf, frame_size) = match compressed.fragment {
+                EncodedFragment::V3(buf) => (buf, SMALL_SFEC_FRAME_SIZE),
+                EncodedFragment::StoreRaw { payload, .. } => {
+                    (create_object_buffer(payload)?, DEFAULT_SFEC_FRAME_SIZE)
+                }
+            };
+            let mut prepared = seal_stfs_buffer_blocking(
                 &crypto,
                 &key,
                 stfs_buf,
                 logical_len,
-                DEFAULT_SFEC_FRAME_SIZE,
+                frame_size,
                 workers,
-            )
+            )?;
+            prepared.compression_outcome = Some(outcome);
+            Ok(prepared)
         })
         .await
     }
 
+    #[cfg(test)]
     async fn seal_stfs_object(
         &self,
         key: &str,
@@ -1876,7 +1888,7 @@ impl DataStore {
     async fn decrypt_payload(&self, key: &str, ciphertext: Buffer) -> DataResult<Buffer> {
         let key = key.to_string();
         let crypto = self.crypto.clone();
-        let max_workers = crypto_worker_hint(ciphertext.len());
+        let max_workers = decrypt_worker_hint(&ciphertext);
         run_crypto_blocking(&CRYPTO_ADMISSION, max_workers, move |workers| {
             let plaintext = crypto.cipher.decrypt_object(ciphertext, &key, workers)?;
             Ok(Buffer::from(plaintext))
@@ -1942,6 +1954,34 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
     use studiofs_meta::EncryptionConfig;
+
+    #[test]
+    fn crypto_worker_hint_counts_partial_final_frame() {
+        assert_eq!(crypto_worker_hint(0), 1);
+        assert_eq!(crypto_worker_hint(DEFAULT_SFEC_FRAME_SIZE), 1);
+        assert_eq!(crypto_worker_hint(DEFAULT_SFEC_FRAME_SIZE + 1), 2);
+    }
+
+    #[test]
+    fn decrypt_worker_hint_uses_validated_frame_geometry() {
+        let config = encrypted_test_config();
+        let crypto = config.crypto.to_runtime(&config.volume_uuid).unwrap();
+        for (size, count) in [(SMALL_SFEC_FRAME_SIZE, 17), (DEFAULT_SFEC_FRAME_SIZE, 2)] {
+            let sealed = crypto
+                .cipher
+                .encrypt_object(
+                    Bytes::from(vec![7; DEFAULT_SFEC_FRAME_SIZE + 1]),
+                    "geometry",
+                    crypto.key_id,
+                    size as u32,
+                    1,
+                )
+                .unwrap();
+            assert_eq!(decrypt_worker_hint(&sealed), count);
+            assert_eq!(decrypt_worker_hint(&sealed.slice(..sealed.len() - 1)), 1);
+        }
+        assert_eq!(decrypt_worker_hint(&Buffer::new()), 1);
+    }
 
     #[test]
     fn credential_holder_replaces_pair_atomically_and_redacts_debug() {

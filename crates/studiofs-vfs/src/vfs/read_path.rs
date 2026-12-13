@@ -229,6 +229,7 @@ struct DataReader<'a> {
     pending_content_epoch: Option<u64>,
     resolved_regular_file_slices: Option<&'a [ResolvedSliceSpan]>,
     allow_partial_remote_read: bool,
+    restore_local_only: bool,
 }
 
 impl<'a> DataReader<'a> {
@@ -248,6 +249,7 @@ impl<'a> DataReader<'a> {
             pending_content_epoch,
             resolved_regular_file_slices,
             allow_partial_remote_read: false,
+            restore_local_only: false,
         }
     }
 
@@ -267,7 +269,10 @@ impl<'a> DataReader<'a> {
             .filter_map(|claim| usize::try_from(claim.end.saturating_sub(self.offset)).ok())
             .max()
             .unwrap_or(0);
-        if !self.allow_partial_remote_read && !self.vfs.is_scratch_inode(self.ino)? {
+        if !self.restore_local_only
+            && !self.allow_partial_remote_read
+            && !self.vfs.is_scratch_inode(self.ino)?
+        {
             Self::fetch_missing_remote_blocks(self.vfs, &segments).await?;
         }
         let written = self
@@ -936,6 +941,11 @@ impl<'a> DataReader<'a> {
                     };
                     match read {
                         Some(read) if read == dst.len() => {}
+                        _ if self.restore_local_only => {
+                            return Err(VfsError::Io(std::io::Error::other(
+                                "incomplete retained payload",
+                            )));
+                        }
                         Some(read) => {
                             debug!(
                                 object_id,
@@ -1293,6 +1303,13 @@ impl<'a> DataReader<'a> {
                 span_resolved = true;
                 Self::note_prefetched_object_read(vfs, payload.object_id, read);
             }
+            // A restore presence probe is not proof of readable bytes. Never
+            // evict a pinned source or fetch synchronously during the copy.
+            if !span_resolved && self.restore_local_only {
+                return Err(VfsError::Io(std::io::Error::other(
+                    "incomplete retained payload",
+                )));
+            }
             if !span_resolved {
                 error!(
                     object_id = payload.object_id,
@@ -1323,6 +1340,11 @@ impl<'a> DataReader<'a> {
         }
 
         if !span_resolved {
+            if self.restore_local_only {
+                return Err(VfsError::Io(std::io::Error::other(
+                    "unreadable retained payload",
+                )));
+            }
             if vfs.is_scratch_inode(self.ino)? {
                 return Err(VfsError::Io(std::io::Error::other(
                     "scratch payload missing or truncated in local store",
@@ -1414,6 +1436,7 @@ impl MetadataRefreshDecision {
 }
 
 pub(super) struct PreparedForegroundRead {
+    pub(super) restore_local_only: bool,
     pub(super) context: ReadRequestContext,
     /// `None` when the inode had local pending state during preparation.
     pub(super) resolved_slices: Option<Arc<[ResolvedSliceSpan]>>,
@@ -2334,6 +2357,7 @@ impl StudioVfs {
             );
         }
         Ok(PreparedForegroundRead {
+            restore_local_only: false,
             context,
             resolved_slices,
             read_len,
@@ -2430,6 +2454,7 @@ impl StudioVfs {
             resolved_slices,
         );
         data_reader.allow_partial_remote_read = allow_partial_remote_read;
+        data_reader.restore_local_only = prepared.restore_local_only;
         let written = data_reader.read_into(buffer).await?;
 
         guard.record_bytes(written as u64);

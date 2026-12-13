@@ -1392,12 +1392,15 @@ impl LocalPayloadBackendRuntime {
 
         let _mutation = self.lock_payload_mutations(&[object_id]);
 
-        if only_if_absent && self.index.get_entry(object_id)?.is_some() {
-            return Ok(());
+        if only_if_absent {
+            // Absence under the mutation stripe also proves there is no stale checksum.
+            if self.index.get_entry(object_id)?.is_some() {
+                return Ok(());
+            }
+        } else {
+            // The file may be replaced before the new index row commits.
+            self.index.clear_checksums_before_put(&[object_id])?;
         }
-
-        // The file may be replaced before the new index row commits.
-        self.index.clear_checksums_before_put(&[object_id])?;
         let payload_commit = self
             .payload_store
             .put_with_intent(object_id, data)
@@ -3020,6 +3023,13 @@ mod tests {
         .unwrap();
         let checksum = |id| backend.index.get_entry(id).unwrap().unwrap().xxh64;
         let hello_xxh64 = 0x26c7827d889f6da3;
+
+        backend
+            .put_scrub_refetch(2, b"hello", Some(hello_xxh64))
+            .unwrap();
+        backend.put_scrub_refetch(2, b"world", None).unwrap();
+        assert_eq!(backend.get(2).unwrap().as_ref(), b"hello");
+        assert_eq!(checksum(2), Some(hello_xxh64));
 
         backend.put(1, b"hello", false).unwrap();
         assert_eq!(checksum(1), None);

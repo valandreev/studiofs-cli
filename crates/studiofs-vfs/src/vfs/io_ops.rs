@@ -46,13 +46,19 @@ impl StudioVfs {
             .file_session
             .enter_op(ino, FileSessionOperation::Read)
             .await;
-        let result = self.read_ordered(ino, offset, size).await;
+        let result = self.read_ordered(ino, offset, size, false).await;
         drop(session);
         self.state.file_session.gc_if_idle(ino);
         result
     }
 
-    async fn read_ordered(&self, ino: Ino, offset: u64, size: u32) -> VfsResult<Bytes> {
+    async fn read_ordered(
+        &self,
+        ino: Ino,
+        offset: u64,
+        size: u32,
+        restore_local_only: bool,
+    ) -> VfsResult<Bytes> {
         self.enforce_access(ino, AccessLevel::ReadOnly)?;
         if self.is_synthesized_ignored_ino(ino) {
             let ignored = self.visible_ignored_entry_snapshot(ino)?;
@@ -65,9 +71,10 @@ impl StudioVfs {
             buf.truncate(read as usize);
             return Ok(Bytes::from(buf));
         }
-        let prepared = self
+        let mut prepared = self
             .prepare_foreground_read(ino, offset, size as usize)
             .await?;
+        prepared.restore_local_only = restore_local_only;
         if prepared.context.placeholder_visible(self, ino) {
             return Err(VfsError::RemoteContentPending);
         }
@@ -843,7 +850,7 @@ impl StudioVfs {
                 for span in spans {
                     if let Some(payload) = span.payload
                         && missing.insert(payload.object_id)
-                        && self.cached_store().get(payload.object_id).is_none()
+                        && !self.cached_store().contains(payload.object_id)
                         && !self.try_enqueue_prefetch_work_item(
                             super::prefetch::PrefetchWorkItem::RestorePayload(payload.object_id),
                         )
@@ -1053,12 +1060,9 @@ impl StudioVfs {
                 .collect();
             let backend = self.cached_store().local_payload_backend().as_ref();
             let pins = PayloadPins::new(backend, ids);
-            let local = pins
-                .ids
-                .iter()
-                .all(|&id| self.cached_store().get(id).is_some());
+            let local = pins.ids.iter().all(|&id| backend.contains(id));
             let read = if local {
-                self.read_ordered(src_ino, offset, len).await
+                self.read_ordered(src_ino, offset, len, true).await
             } else {
                 Err(VfsError::RemoteContentPending)
             };

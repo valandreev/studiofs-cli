@@ -2825,6 +2825,9 @@ impl StudioVfs {
         let mut materialized_bytes = self
             .materialize_writer_stack_for_inode(preferred_ino)
             .await?;
+        if self.total_pending_write_buffer_bytes() <= self.max_dirty_bytes() {
+            return Ok(materialized_bytes);
+        }
         let dirty_inodes = self.state.writer_stack.snapshot_dirty_inodes_by_bytes();
         for ino in dirty_inodes {
             if self.total_pending_write_buffer_bytes() <= self.max_dirty_bytes() {
@@ -2860,6 +2863,9 @@ impl StudioVfs {
         let mut materialized_bytes = self
             .materialize_writer_stack_completed_blocks_for_inode(preferred_ino)
             .await?;
+        if self.state.writer_stack.total_dirty_bytes() <= self.max_dirty_bytes() {
+            return Ok(materialized_bytes);
+        }
         let dirty_inodes = self.state.writer_stack.snapshot_dirty_inodes_by_bytes();
         for ino in dirty_inodes {
             if self.state.writer_stack.total_dirty_bytes() <= self.max_dirty_bytes() {
