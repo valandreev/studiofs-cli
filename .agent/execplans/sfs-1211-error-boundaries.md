@@ -37,6 +37,8 @@ Use the existing PostgreSQL classifier, VfsResult and writer errors. No schema o
 
 ## Outcomes & Retrospective
 
+PR #1186 follow-up. A direct synchronous rename from a multi-thread runtime's LocalSet panicked inside block_in_place. The platform dispatchers do not use a LocalSet. Document the unsupported context on StudioVfs and test moving the whole rename to spawn_blocking from a local task. The destination lookup returned the original inode. The focused run below now covers 27 tests.
+
 All 21 focused tests passed on Windows (7 cache, 2 data, 4 metadata, 8 VFS). The closed PostgreSQL client uses an in-memory protocol handshake. The Redis diagnostic is checked directly. No live services, mounted IO or full suites were exercised. Formatting, check, all-target Clippy with warnings denied and diff whitespace checks passed.
 
 Repeat the final focused run with

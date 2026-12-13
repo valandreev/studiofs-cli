@@ -3496,6 +3496,31 @@ fn sfs1211_read_into_at_max_offset_leaves_buffer_untouched() {
 }
 
 #[test]
+fn sfs1211_local_set_dispatches_sync_rename_to_blocking_pool() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "local-set-rename");
+    assert_eq!(
+        rt.handle().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::MultiThread
+    );
+    let file = vfs.create(ROOT_INO, b"before", 0, 0, 0o644).unwrap();
+    let worker = vfs.clone();
+    tokio::task::LocalSet::new().block_on(&rt, async move {
+        tokio::task::spawn_local(async move {
+            tokio::task::spawn_blocking(move || {
+                worker.rename(ROOT_INO, b"before", ROOT_INO, b"after", true)
+            })
+            .await
+            .unwrap()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    });
+    assert_eq!(vfs.lookup(ROOT_INO, b"after").unwrap().ino, file.ino);
+}
+
+#[test]
 fn sfs1211_current_thread_sync_operation_returns_error() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "current-thread");

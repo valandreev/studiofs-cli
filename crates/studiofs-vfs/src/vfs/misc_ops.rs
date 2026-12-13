@@ -230,6 +230,8 @@ impl StudioVfs {
             if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
                 return Err(VfsError::OperationNotSupported);
             }
+            // Runtime flavor alone cannot detect a LocalSet. Its callers must
+            // dispatch the whole synchronous operation as documented on StudioVfs.
             tokio::task::block_in_place(|| handle.block_on(future))
         } else if let Some(handle) = self.state.mount_runtime.get() {
             // Platform dispatcher threads (libfuse, macFUSE, WinFSP) run
