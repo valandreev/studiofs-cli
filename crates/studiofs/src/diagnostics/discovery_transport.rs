@@ -57,11 +57,13 @@ pub(super) fn discover_sessions_in(
             Ok(bytes) => bytes,
             Err(_) => continue,
         };
-        let record = match serde_json::from_slice::<MountRecord>(&bytes) {
-            Ok(record) => record,
-            Err(_) => continue,
-        };
-        let record = record.info;
+        // The mount lock determines liveness here. Only the detached handshake
+        // needs to interpret lifecycle states, which newer clients can extend.
+        let record =
+            match serde_json::from_slice::<utils::MountRecordInfo<serde::de::IgnoredAny>>(&bytes) {
+                Ok(record) => record,
+                Err(_) => continue,
+            };
         if record.mount_point.is_empty() || record.volume.is_empty() {
             continue;
         }
@@ -76,6 +78,7 @@ pub(super) fn discover_sessions_in(
     Ok(sessions)
 }
 
+#[cfg(test)]
 pub(super) use utils::MountRecordDocument as MountRecord;
 
 pub(super) fn discovery_from_source(

@@ -6,6 +6,12 @@ impl StudioFsContext {
         &self,
         context: &StudioFileHandle,
     ) -> winfsp::Result<()> {
+        // Bound first-page materialization before queueing on Tokio's shared
+        // blocking pool. Cancellation must not free a running worker's slot.
+        let slot = Arc::clone(&self.directory_slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| winfsp::FspError::from(STATUS_UNSUCCESSFUL))?;
         let reader = self.directory_reader();
         let ino = context.ino;
         let directory = Arc::clone(&context.dir_buffer);
@@ -15,6 +21,7 @@ impl StudioFsContext {
         self.rt
             .spawn_blocking(move || {
                 let _task = task;
+                let _slot = slot;
                 let lock = directory.acquire(true, None)?;
                 reader.populate(ino, &lock)
             })

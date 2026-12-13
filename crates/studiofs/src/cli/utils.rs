@@ -183,7 +183,7 @@ impl std::fmt::Display for MountRecordStatus {
 
 /// JSON state shared by a foreground mount child and detached parent.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct MountRecordInfo {
+pub(crate) struct MountRecordInfo<Status = MountRecordStatus> {
     #[serde(default = "default_mount_record_version")]
     pub record_version: u32,
     pub pid: u32,
@@ -197,7 +197,7 @@ pub(crate) struct MountRecordInfo {
     pub instance_id: Option<String>,
     /// Local/native lifecycle state used by the detached handshake.
     #[serde(default)]
-    pub status: MountRecordStatus,
+    pub status: Status,
     /// PostgreSQL synchronization lifecycle, when known.
     #[serde(default)]
     pub sync_lifecycle: Option<String>,

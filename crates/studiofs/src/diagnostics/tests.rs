@@ -522,6 +522,26 @@ fn discover_sessions_filters_to_live_diagnostics_records() {
 }
 
 #[test]
+fn discover_sessions_accepts_newer_mount_status_without_rewriting_it() {
+    let dir = mounts_dir_temp();
+    let discovery = sample_discovery(DIAGNOSTICS_PROTOCOL_VERSION);
+    let path = dir.path().join("future.json");
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "pid": discovery.pid,
+        "mount_point": discovery.mount_point,
+        "volume": discovery.volume,
+        "status": "future_status",
+        "diagnostics": discovery,
+    }))
+    .unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let sessions = discover_sessions_in(dir.path(), |_| Ok(true)).unwrap();
+    assert_eq!(sessions, vec![discovery]);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert!(serde_json::from_slice::<MountRecord>(&bytes).is_err());
+}
+
+#[test]
 fn discover_sessions_skips_malformed_records() {
     let dir = mounts_dir_temp();
     fs::write(dir.path().join("broken.json"), b"{not-json").expect("write malformed record");

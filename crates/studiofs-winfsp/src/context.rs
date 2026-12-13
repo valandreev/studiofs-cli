@@ -1168,6 +1168,7 @@ pub struct StudioFsContext {
     async_callback_tracker: Arc<WinfspAsyncCallbackTracker>,
     callback_barrier_state: CallbackBarrierState,
     directory_snapshot_cache: Arc<DirectorySnapshotCache>,
+    directory_slots: Arc<tokio::sync::Semaphore>,
     /// Upper bound for one synchronous WinFSP flush callback wait.
     flush_callback_timeout: Duration,
     #[cfg(test)]
@@ -1249,6 +1250,9 @@ impl StudioFsContext {
             async_callback_tracker: Arc::new(WinfspAsyncCallbackTracker::new()),
             callback_barrier_state: CallbackBarrierState::new(),
             directory_snapshot_cache: Arc::default(),
+            directory_slots: Arc::new(tokio::sync::Semaphore::new(
+                crate::default_dispatcher_threads() as usize,
+            )),
             flush_callback_timeout: winfsp_flush_callback_timeout(),
             #[cfg(test)]
             _test_runtime: None,
@@ -1298,6 +1302,9 @@ impl StudioFsContext {
             async_callback_tracker: Arc::new(WinfspAsyncCallbackTracker::new()),
             callback_barrier_state: CallbackBarrierState::new(),
             directory_snapshot_cache: Arc::default(),
+            directory_slots: Arc::new(tokio::sync::Semaphore::new(
+                crate::default_dispatcher_threads() as usize,
+            )),
             flush_callback_timeout: winfsp_flush_callback_timeout(),
             _test_runtime: Some(rt),
         }
@@ -3132,6 +3139,28 @@ mod tests {
         let stats = cache.snapshot();
         assert_eq!(stats.occupancy_entries, 0);
         assert_eq!(stats.occupancy_bytes, 0);
+    }
+
+    #[test]
+    fn directory_snapshot_waits_for_capacity_before_scheduling_blocking_work() {
+        let (_tmp, _vfs, ctx, _queue) = make_test_context("bounded-directory");
+        let handle = StudioFileHandle::new(ROOT_INO, true, 0, OpenFlags::RDONLY);
+        ctx.rt.block_on(async {
+            let capacity = ctx.directory_slots.available_permits();
+            let held = ctx
+                .directory_slots
+                .try_acquire_many(capacity as u32)
+                .unwrap();
+            let mut read = Box::pin(ctx.populate_directory_async(&handle));
+            assert!(futures::poll!(&mut read).is_pending());
+            assert_eq!(ctx.async_callback_tracker.in_flight(), 0);
+            drop(held);
+            tokio::time::timeout(Duration::from_secs(5), read)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ctx.directory_slots.available_permits(), capacity);
+        });
     }
 
     #[test]
