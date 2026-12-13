@@ -1,6 +1,6 @@
 //! DataStore — S3 storage abstraction via OpenDAL.
 
-use crate::compression::{EncodedFragment, StoreRawReason, compress_fragment_blocking};
+use crate::compression::{EncodedFragment, StoreRawReason, compress_fragment_admitted};
 use crate::crypto::{self, ObjectCipher, VolumeMasterKey};
 use crate::envelope::{
     DEFAULT_SFEC_FRAME_SIZE, SFEC_HEADER_FIXED_LEN, SMALL_SFEC_FRAME_SIZE, SfecError, SfecHeader,
@@ -531,20 +531,12 @@ pub(crate) async fn run_crypto_blocking<T: Send + 'static>(
         .acquire_owned()
         .await
         .expect("crypto admission semaphore is never closed");
-    let extra = u32::try_from(
-        admission
-            .available_permits()
-            .min(max_workers.saturating_sub(1)),
-    )
-    .ok()
-    .filter(|&n| n > 0)
-    .and_then(|n| Arc::clone(admission).try_acquire_many_owned(n).ok());
-    let workers = 1 + extra.as_ref().map_or(0, |permits| permits.num_permits());
+    let admission = Arc::clone(admission);
     // `spawn_blocking` tasks cannot be aborted once running, so CPU pressure is
     // bounded by admission above rather than by a per-task timeout.
     match task::spawn_blocking(move || {
-        let _permits = (first, extra);
-        operation(workers)
+        let _permit = first;
+        with_idle_workers(&admission, max_workers, operation)
     })
     .await
     {
@@ -552,6 +544,25 @@ pub(crate) async fn run_crypto_blocking<T: Send + 'static>(
         Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
         Err(err) => Err(DataError::from(err)),
     }
+}
+
+/// The caller already owns one permit. Never wait for more while holding it.
+/// Drop extras as soon as this parallel stage joins, before the next stage.
+pub(crate) fn with_idle_workers<T>(
+    admission: &Semaphore,
+    max_workers: usize,
+    operation: impl FnOnce(usize) -> T,
+) -> T {
+    let extra = u32::try_from(
+        admission
+            .available_permits()
+            .min(max_workers.saturating_sub(1)),
+    )
+    .ok()
+    .filter(|&n| n > 0)
+    .and_then(|n| admission.try_acquire_many(n).ok());
+    let workers = 1 + extra.as_ref().map_or(0, |permits| permits.num_permits());
+    operation(workers)
 }
 
 fn parse_s3_endpoint(endpoint: &str) -> DataResult<ParsedEndpoint> {
@@ -1177,18 +1188,31 @@ impl DataStore {
         payload: Bytes,
         policy: CompressionPolicy,
     ) -> DataResult<PreparedPayload> {
+        self.prepare_payload_with_admission(
+            key,
+            payload,
+            policy,
+            &CRYPTO_ADMISSION,
+            #[cfg(test)]
+            || {},
+        )
+        .await
+    }
+
+    async fn prepare_payload_with_admission(
+        &self,
+        key: &str,
+        payload: Bytes,
+        policy: CompressionPolicy,
+        admission: &Arc<Semaphore>,
+        #[cfg(test)] before_seal: impl FnOnce() + Send + 'static,
+    ) -> DataResult<PreparedPayload> {
         let logical_len = payload.len();
         let key = key.to_string();
         let crypto = self.crypto.clone();
-        // A v3 object must shrink. Each stage clamps the shared grant to its
-        // actual chunk or frame count, including the v2 fallback.
-        let max_workers = if policy.is_enabled() {
-            logical_len.div_ceil(SMALL_SFEC_FRAME_SIZE).max(1)
-        } else {
-            crypto_worker_hint(logical_len.saturating_add(ObjectHeader::SIZE))
-        };
-        run_crypto_blocking(&CRYPTO_ADMISSION, max_workers, move |workers| {
-            let compressed = compress_fragment_blocking(payload, policy, workers)?;
+        let stages = admission.clone();
+        run_crypto_blocking(admission, 1, move |_| {
+            let compressed = compress_fragment_admitted(payload, policy, &stages)?;
             let outcome = compressed
                 .raw_reason()
                 .map_or(FragmentUploadOutcome::V3, FragmentUploadOutcome::Raw);
@@ -1204,7 +1228,9 @@ impl DataStore {
                 stfs_buf,
                 logical_len,
                 frame_size,
-                workers,
+                &stages,
+                #[cfg(test)]
+                before_seal,
             )?;
             prepared.compression_outcome = Some(outcome);
             Ok(prepared)
@@ -1222,9 +1248,16 @@ impl DataStore {
     ) -> DataResult<PreparedPayload> {
         let key = key.to_string();
         let crypto = self.crypto.clone();
-        let max_workers = stfs_buf.len().div_ceil(frame_size.max(1)).max(1);
-        run_crypto_blocking(&CRYPTO_ADMISSION, max_workers, move |workers| {
-            seal_stfs_buffer_blocking(&crypto, &key, stfs_buf, logical_len, frame_size, workers)
+        run_crypto_blocking(&CRYPTO_ADMISSION, 1, move |_| {
+            seal_stfs_buffer_blocking(
+                &crypto,
+                &key,
+                stfs_buf,
+                logical_len,
+                frame_size,
+                &CRYPTO_ADMISSION,
+                || {},
+            )
         })
         .await
     }
@@ -1903,7 +1936,8 @@ fn seal_stfs_buffer_blocking(
     stfs_buf: Buffer,
     logical_len: usize,
     frame_size: usize,
-    workers: usize,
+    admission: &Semaphore,
+    #[cfg(test)] before_seal: impl FnOnce(),
 ) -> DataResult<PreparedPayload> {
     let plaintext_len = stfs_buf.len();
     let mut header_bytes = [0u8; ObjectHeader::SIZE];
@@ -1920,10 +1954,14 @@ fn seal_stfs_buffer_blocking(
 
     let frame_size = u32::try_from(frame_size)
         .map_err(|_| crypto::CryptoError::from(SfecError::InvalidFrameSize(u32::MAX)))?;
-    let encrypted =
+    let frames = plaintext_len.div_ceil(frame_size.max(1) as usize);
+    let encrypted = with_idle_workers(admission, frames, |workers| {
+        #[cfg(test)]
+        before_seal();
         crypto
             .cipher
-            .encrypt_object(stfs_buf, key, crypto.key_id, frame_size, workers)?;
+            .encrypt_object(stfs_buf, key, crypto.key_id, frame_size, workers)
+    })?;
 
     Ok(PreparedPayload {
         encrypted,
@@ -4211,6 +4249,34 @@ mod tests {
             out.extend_from_slice(&pattern[..take]);
         }
         Bytes::from(out)
+    }
+
+    #[tokio::test]
+    async fn prepare_payload_raw_probe_fallback_holds_only_actual_frame_permits() {
+        let admission = Arc::new(Semaphore::new(16));
+        let observed = admission.clone();
+        let store = DataStore::with_operator_for_test(
+            &encrypted_test_config(),
+            Operator::new(Memory::default()).unwrap(),
+        )
+        .unwrap();
+        let prepared = store
+            .prepare_payload_with_admission(
+                "unit-volume/objects/0001/probe",
+                deterministic_random_bytes(DEFAULT_SFEC_FRAME_SIZE + 1),
+                CompressionPolicy::zstd_default(),
+                &admission,
+                move || {
+                    assert_eq!(16 - observed.available_permits(), 2);
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.compression_outcome,
+            Some(FragmentUploadOutcome::Raw(StoreRawReason::ProbeSkipped))
+        );
+        assert_eq!(admission.available_permits(), 16);
     }
 
     #[tokio::test]

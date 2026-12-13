@@ -7,6 +7,13 @@ use super::{
     format_object_fragment_keys, offset_within_block, warn,
 };
 
+#[derive(Debug, thiserror::Error)]
+#[error("incomplete retained payload {object_id}")]
+pub(super) struct IncompleteRetainedPayload {
+    pub(super) object_id: u64,
+    pub(super) required_len: u64,
+}
+
 pub(super) struct PayloadPins<'a> {
     backend: &'a dyn studiofs_cache::local::LocalPayloadBackend,
     ids: HashSet<u64>,
@@ -1067,6 +1074,24 @@ impl StudioVfs {
                 Err(VfsError::RemoteContentPending)
             };
             drop(pins);
+            // Revalidate only the failed range after releasing our pins. A
+            // protected local source must never be replaced by a remote copy.
+            if let Err(VfsError::Io(error)) = &read
+                && let Some(short) = error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<IncompleteRetainedPayload>())
+            {
+                let backend = self.cached_store().local_payload_backend().clone();
+                let (object_id, required_len) = (short.object_id, short.required_len);
+                let (outcome, timing) = super::run_local_cache_io_blocking(move || {
+                    Ok(backend.evict_truncated_download(object_id, required_len)?)
+                })
+                .await?;
+                self.record_local_cache_io_timing(timing);
+                if outcome != studiofs_cache::local::CorruptEvictionOutcome::NotEligible {
+                    return Err(VfsError::RemoteContentPending);
+                }
+            }
             let bytes = read?;
             if bytes.len() != len as usize {
                 return Err(VfsError::Io(std::io::Error::other(

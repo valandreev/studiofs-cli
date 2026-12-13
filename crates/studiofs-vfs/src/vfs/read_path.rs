@@ -942,9 +942,11 @@ impl<'a> DataReader<'a> {
                     match read {
                         Some(read) if read == dst.len() => {}
                         _ if self.restore_local_only => {
-                            return Err(VfsError::Io(std::io::Error::other(
-                                "incomplete retained payload",
-                            )));
+                            return Err(Self::incomplete_retained_payload(
+                                *object_id,
+                                block_offset,
+                                dst.len(),
+                            ));
                         }
                         Some(read) => {
                             debug!(
@@ -1281,6 +1283,16 @@ impl<'a> DataReader<'a> {
         (run_end, dst_end)
     }
 
+    fn incomplete_retained_payload(object_id: u64, offset: usize, len: usize) -> VfsError {
+        VfsError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            super::io_ops::IncompleteRetainedPayload {
+                object_id,
+                required_len: offset.saturating_add(len) as u64,
+            },
+        ))
+    }
+
     async fn assemble_committed_payload_into(
         &self,
         payload: &PayloadRef,
@@ -1306,9 +1318,11 @@ impl<'a> DataReader<'a> {
             // A restore presence probe is not proof of readable bytes. Never
             // evict a pinned source or fetch synchronously during the copy.
             if !span_resolved && self.restore_local_only {
-                return Err(VfsError::Io(std::io::Error::other(
-                    "incomplete retained payload",
-                )));
+                return Err(Self::incomplete_retained_payload(
+                    payload.object_id,
+                    block_offset,
+                    dst.len(),
+                ));
             }
             if !span_resolved {
                 error!(
@@ -1341,9 +1355,11 @@ impl<'a> DataReader<'a> {
 
         if !span_resolved {
             if self.restore_local_only {
-                return Err(VfsError::Io(std::io::Error::other(
-                    "unreadable retained payload",
-                )));
+                return Err(Self::incomplete_retained_payload(
+                    payload.object_id,
+                    block_offset,
+                    dst.len(),
+                ));
             }
             if vfs.is_scratch_inode(self.ino)? {
                 return Err(VfsError::Io(std::io::Error::other(
@@ -2414,13 +2430,17 @@ impl StudioVfs {
             self.upload_fg_read_latency_window,
             access.policy,
         );
-        self.enqueue_prefetch_hint(
-            ino,
-            access.stream_id,
-            access.policy,
-            &blocks_needed,
-            owner_token,
-        );
+        // Restore queues required objects only after releasing its source gates.
+        // Speculative read-ahead could race that recovery and consume queue space.
+        if !prepared.restore_local_only {
+            self.enqueue_prefetch_hint(
+                ino,
+                access.stream_id,
+                access.policy,
+                &blocks_needed,
+                owner_token,
+            );
+        }
         // This is the launch linearization point for speculative read-window
         // I/O. A Kernel switch before this check shrinks the DataReader to the
         // original caller request; I/O already launched after a successful

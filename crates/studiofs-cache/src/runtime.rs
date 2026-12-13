@@ -1644,6 +1644,33 @@ impl LocalPayloadBackend for LocalPayloadBackendRuntime {
         self
     }
 
+    fn evict_truncated_download(
+        &self,
+        object_id: u64,
+        required_len: u64,
+    ) -> Result<CorruptEvictionOutcome, LocalPayloadBackendError> {
+        let _mutation = self.lock_payload_mutations(&[object_id]);
+        let Some(entry) = self.index.get_entry(object_id)? else {
+            return Ok(CorruptEvictionOutcome::Changed);
+        };
+        if entry.origin != LocalPayloadOrigin::Downloaded || !self.can_evict_locked(&entry) {
+            return Ok(CorruptEvictionOutcome::NotEligible);
+        }
+        // Validate the current path, not the stale handle that reported EOF.
+        // A replacement can have arrived between the read and the last unpin.
+        match std::fs::metadata(self.layout.payload_object_path(object_id)) {
+            Ok(meta) if !meta.is_file() => return Ok(CorruptEvictionOutcome::NotEligible),
+            Ok(meta) if meta.len() >= required_len => {
+                return Ok(CorruptEvictionOutcome::NotCorrupt);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.remove_payloads_locked(&[object_id])?;
+        Ok(CorruptEvictionOutcome::Evicted)
+    }
+
     fn evict_corrupt(
         &self,
         object_id: u64,
@@ -2857,6 +2884,29 @@ mod tests {
             LocalPayloadLifecycleState::Dirty
         );
         assert_eq!(backend.dirty_object_ids(), vec![42]);
+    }
+
+    #[test]
+    fn evict_truncated_download_protects_pins_replacements_and_dirty_bytes() {
+        let temp = studiofs_test_support::workspace_target_tempdir("short-download-");
+        let layout = LocalPayloadLayout::from_cache_root(temp.path());
+        create_v3_marker(&layout);
+        let backend = LocalPayloadBackendRuntime::open(LocalPayloadBackendConfig {
+            cache_root: temp.path().to_path_buf(),
+            volume_uuid: [0xCD; 16],
+        })
+        .unwrap();
+        let evict = || backend.evict_truncated_download(1, 5).unwrap();
+        backend.put(1, b"x", true).unwrap();
+        backend.pin(1);
+        assert_eq!(evict(), CorruptEvictionOutcome::NotEligible);
+        backend.unpin(1);
+        backend.put(1, b"hello", true).unwrap();
+        assert_eq!(evict(), CorruptEvictionOutcome::NotCorrupt);
+        assert_eq!(backend.get(1).unwrap().as_ref(), b"hello");
+        backend.put(1, b"mine", false).unwrap();
+        assert_eq!(evict(), CorruptEvictionOutcome::NotEligible);
+        assert_eq!(backend.get(1).unwrap().as_ref(), b"mine");
     }
 
     #[test]

@@ -120,9 +120,9 @@ pub(crate) async fn compress_fragment_with_admission(
         return Ok(output);
     }
 
-    let max_workers = payload.len().div_ceil(DEFAULT_V3_CHUNK_SIZE).max(1);
-    run_crypto_blocking(admission, max_workers, move |workers| {
-        compress_fragment_blocking(payload, policy, workers).map_err(DataError::from)
+    let stages = admission.clone();
+    run_crypto_blocking(admission, 1, move |_| {
+        compress_fragment_admitted(payload, policy, &stages).map_err(DataError::from)
     })
     .await
 }
@@ -298,6 +298,30 @@ pub fn compress_fragment_blocking(
     policy: CompressionPolicy,
     workers: usize,
 ) -> Result<FragmentCompressionOutput, ObjectError> {
+    compress_fragment_inner(payload, policy, |data, level| {
+        compress_chunks_parallel(data, level, workers)
+    })
+}
+
+/// Called inside a blocking job that already owns the probe permit.
+pub(crate) fn compress_fragment_admitted(
+    payload: Bytes,
+    policy: CompressionPolicy,
+    admission: &Semaphore,
+) -> Result<FragmentCompressionOutput, ObjectError> {
+    compress_fragment_inner(payload, policy, |data, level| {
+        let chunks = data.len().div_ceil(DEFAULT_V3_CHUNK_SIZE);
+        crate::store::with_idle_workers(admission, chunks, |workers| {
+            compress_chunks_parallel(data, level, workers)
+        })
+    })
+}
+
+fn compress_fragment_inner(
+    payload: Bytes,
+    policy: CompressionPolicy,
+    compress: impl FnOnce(&Bytes, i32) -> Result<Vec<V3EncodedChunk>, ObjectError>,
+) -> Result<FragmentCompressionOutput, ObjectError> {
     if let Some(output) = precheck_fragment(&payload, policy)? {
         return Ok(output);
     }
@@ -310,7 +334,7 @@ pub fn compress_fragment_blocking(
         ));
     }
 
-    let chunks = compress_chunks_parallel(&payload, i32::from(policy.level()), workers)?;
+    let chunks = compress(&payload, i32::from(policy.level()))?;
 
     let seek_table_len = chunks.len() * std::mem::size_of::<u32>();
     let stored_chunks_bytes: usize = chunks
