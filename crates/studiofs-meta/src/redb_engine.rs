@@ -894,21 +894,22 @@ impl RedbWriteTransaction<'_> {
             invalidations_suppressed: _,
             serving_correction_exempt: _,
         } = self;
-        // A hit cannot observe the old limit once the new snapshot becomes visible.
-        let mut settings = settings_changed
+        // Retire old hits before redb can publish, without holding the cache lock over fsync.
+        let settings_commit = settings_changed
             .get()
-            .then(|| settings_cache.lock().unwrap_or_else(|e| e.into_inner()));
+            .then(|| volume_settings::SettingsCommit::begin(settings_cache));
         let commit_started = Instant::now();
         MetadataWriteMetrics::observe(&write_metrics.mutation, commit_started - mutation_started);
+        #[cfg(test)]
+        if settings_changed.get()
+            && let Some(hook) = volume_settings::BEFORE_SETTINGS_COMMIT.take()
+        {
+            hook()?;
+        }
         let result = txn
             .commit()
             .map_err(|error| MetaError::Storage(error.to_string()));
-        if result.is_ok()
-            && let Some(cache) = settings.as_mut()
-        {
-            cache.invalidate();
-        }
-        drop(settings);
+        drop(settings_commit);
         if result.is_ok()
             && let Some(runtime) = relaxed_durability
             && !runtime.state.force_immediate.load(Ordering::Acquire)

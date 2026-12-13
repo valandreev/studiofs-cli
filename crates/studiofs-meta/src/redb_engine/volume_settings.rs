@@ -8,14 +8,37 @@ pub(super) const BASE_VOLUME_SETTINGS_KEY: &str = "base_volume_settings";
 type SettingsReadHook = fn(&RedbMetaEngine);
 
 #[cfg(test)]
+type SettingsCommitHook = Box<dyn FnOnce() -> MetaResult<()>>;
+
+#[cfg(test)]
 thread_local! {
+    pub(super) static BEFORE_SETTINGS_COMMIT: Cell<Option<SettingsCommitHook>> = const { Cell::new(None) };
     static AFTER_SETTINGS_READ: Cell<Option<SettingsReadHook>> = const { Cell::new(None) };
 }
 
 #[derive(Default)]
 pub(super) struct SettingsCache {
     generation: u64,
+    committing: bool,
     value: Option<VolumeSettings>,
+}
+
+// The writer guard serializes settings commits, including bypass cleanup.
+pub(super) struct SettingsCommit<'a>(&'a Mutex<SettingsCache>);
+
+impl<'a> SettingsCommit<'a> {
+    pub(super) fn begin(cache: &'a Mutex<SettingsCache>) -> Self {
+        let mut state = cache.lock().unwrap_or_else(|e| e.into_inner());
+        state.invalidate();
+        state.committing = true;
+        Self(cache)
+    }
+}
+
+impl Drop for SettingsCommit<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).committing = false;
+    }
 }
 
 impl SettingsCache {
@@ -64,6 +87,11 @@ impl MetaVolumeSettings for RedbMetaEngine {
                     .settings_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                if cache.committing {
+                    // A snapshot opened during commit must never populate the cache.
+                    drop(cache);
+                    return self.read_volume_settings();
+                }
                 if let Some(settings) = cache.value {
                     return Ok(settings);
                 }
@@ -75,12 +103,12 @@ impl MetaVolumeSettings for RedbMetaEngine {
             if let Some(hook) = AFTER_SETTINGS_READ.take() {
                 hook(self);
             }
+            let settings = value?;
             let mut cache = self
                 .settings_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if cache.generation == generation {
-                let settings = value?;
                 cache.value = Some(settings);
                 return Ok(settings);
             }
@@ -318,6 +346,92 @@ mod tests {
             assert_eq!(engine.volume_settings().unwrap(), settings);
             assert_eq!(READ_TXNS.get() - before, 1);
         }
+    }
+
+    #[test]
+    fn settings_read_error_survives_concurrent_repair() {
+        let temp = studiofs_test_support::workspace_target_tempdir("quota-repair-");
+        let engine = RedbMetaEngine::open(temp.path().join("meta.redb")).unwrap();
+        let txn = engine.begin_write_txn().unwrap();
+        txn.open_table(SETTINGS_TABLE)
+            .unwrap()
+            .insert(VOLUME_SETTINGS_KEY, b"{".as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+        AFTER_SETTINGS_READ.set(Some(|engine| {
+            let txn = engine.begin_write_txn().unwrap();
+            txn.open_table(SETTINGS_TABLE)
+                .unwrap()
+                .remove(VOLUME_SETTINGS_KEY)
+                .unwrap();
+            txn.invalidate(InvalidationIntent::Reset);
+            txn.commit().unwrap();
+        }));
+        assert!(matches!(
+            engine.volume_settings(),
+            Err(MetaError::Serialization(_))
+        ));
+        assert_eq!(engine.volume_settings().unwrap(), VolumeSettings::default());
+    }
+
+    #[test]
+    fn settings_readers_bypass_cache_during_commit_and_rollback() {
+        let temp = studiofs_test_support::workspace_target_tempdir("quota-bypass-");
+        let engine =
+            std::sync::Arc::new(RedbMetaEngine::open(temp.path().join("meta.redb")).unwrap());
+        let initial = engine
+            .compare_and_set_logical_quota_bytes(0, Some(128))
+            .unwrap()
+            .unwrap();
+        assert_eq!(engine.volume_settings().unwrap(), initial);
+        for rollback in [true, false] {
+            let reader = engine.clone();
+            BEFORE_SETTINGS_COMMIT.set(Some(Box::new(move || {
+                // Fail immediately instead of deadlocking if commit holds the mutex.
+                assert!(reader.settings_cache.try_lock().is_ok());
+                let before = READ_TXNS.get();
+                for _ in 0..2 {
+                    assert_eq!(reader.volume_settings().unwrap(), initial);
+                }
+                assert_eq!(READ_TXNS.get() - before, 2);
+                if rollback {
+                    return Err(MetaError::Storage("injected rollback".into()));
+                }
+                Ok(())
+            })));
+            let result = engine.compare_and_set_logical_quota_bytes(1, Some(256));
+            let expected = if rollback {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("injected rollback")
+                );
+                Some(128)
+            } else {
+                result.unwrap().unwrap();
+                Some(256)
+            };
+            let before = READ_TXNS.get();
+            for _ in 0..2 {
+                assert_eq!(
+                    engine.volume_settings().unwrap().logical_quota_bytes,
+                    expected
+                );
+            }
+            assert_eq!(READ_TXNS.get() - before, 1);
+        }
+    }
+
+    #[test]
+    fn settings_cache_resumes_after_commit_unwinds() {
+        let cache = Mutex::new(SettingsCache::default());
+        let result = std::panic::catch_unwind(|| {
+            let _commit = SettingsCommit::begin(&cache);
+            panic!("injected unwind");
+        });
+        assert!(result.is_err());
+        assert!(!cache.lock().unwrap().committing);
     }
 
     #[test]
