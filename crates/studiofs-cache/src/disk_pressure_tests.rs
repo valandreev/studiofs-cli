@@ -578,3 +578,82 @@ fn scratch_rows_do_not_consume_physical_pressure_scan_budget() {
     assert_eq!(backend.get(1).unwrap().as_ref(), b"scratch");
     assert_eq!(backend.get(600).unwrap().as_ref(), b"scratch");
 }
+
+#[test]
+fn sfs1213_scratch_sees_low_sample_while_eviction_is_blocked() {
+    let (_temp, backend) = backend();
+    let start = Instant::now();
+    backend.put(1, b"cached", true).unwrap();
+    backend
+        .run_disk_pressure_maintenance(start, |_| Ok(space(RECOVERED_BYTES, TOTAL_BYTES)))
+        .unwrap();
+    backend.admit_scratch_write().unwrap();
+
+    std::thread::scope(|scope| {
+        let gate = backend.lock_payload_mutations(&[1]);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        *backend.payload_gate_probe.lock() = Some(tx);
+        let pass = scope.spawn(|| {
+            let mut samples = [LOW_BYTES, RECOVERED_BYTES].into_iter();
+            backend.run_disk_pressure_maintenance(start + SAMPLE_INTERVAL, |_| {
+                Ok(space(samples.next().unwrap(), TOTAL_BYTES))
+            })
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(backend.disk_pressure.try_lock().is_some());
+        let admission = backend.admit_scratch_write();
+        let status = backend.physical_space_status();
+        drop(gate);
+        pass.join().unwrap().unwrap();
+
+        assert!(matches!(
+            admission,
+            Err(LocalPayloadBackendError::Io(error)) if error.kind() == io::ErrorKind::StorageFull
+        ));
+        assert_eq!(status.available_bytes, Some(LOW_BYTES));
+        assert_eq!(status.outcome, "reclaiming");
+    });
+    assert!(!backend.contains(1));
+    backend.admit_scratch_write().unwrap();
+    assert_eq!(backend.physical_space_status().outcome, "healthy");
+}
+
+#[test]
+fn sfs1213_sampling_keeps_foreground_diagnostics_available() {
+    let (_temp, backend) = backend();
+    backend.put(1, b"cached", true).unwrap();
+    let mut calls = 0;
+    backend
+        .run_disk_pressure_maintenance(Instant::now(), |_| {
+            assert!(backend.disk_pressure.try_lock().is_some());
+            calls += 1;
+            Ok(space(
+                if calls == 1 {
+                    LOW_BYTES
+                } else {
+                    RECOVERED_BYTES
+                },
+                TOTAL_BYTES,
+            ))
+        })
+        .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(backend.physical_space_status().outcome, "healthy");
+}
+
+#[test]
+fn sfs1213_local_candidates_need_no_extra_origin_lookups() {
+    let (_temp, backend) = backend();
+    for id in 1..=8 {
+        backend.put(id, b"local", false).unwrap();
+        backend.mark_uploaded(id).unwrap();
+    }
+    let lookups = &backend.index.lookup_read_transactions;
+    let before = lookups.load(Ordering::Relaxed);
+    pressure(&backend, Instant::now());
+    assert_eq!(lookups.load(Ordering::Relaxed), before);
+    assert_eq!(
+        backend.physical_space_status().outcome,
+        "protected_or_exhausted"
+    );
+}

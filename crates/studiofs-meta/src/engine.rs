@@ -2751,6 +2751,25 @@ pub trait MetaAcl: Send + Sync {
 
     /// Get explicit ACL rule for `(ino, principal)`, if present.
     fn get_acl_rule(&self, ino: Ino, principal: &str) -> MetaResult<Option<AccessLevel>>;
+
+    /// Explicit rules for a listing, with wildcard fallback. Missing keys inherit.
+    fn get_acl_rules_batch(
+        &self,
+        inos: &[Ino],
+        principal: &str,
+    ) -> MetaResult<std::collections::HashMap<Ino, AccessLevel>> {
+        let mut rules = std::collections::HashMap::new();
+        for &ino in inos {
+            let level = match self.get_acl_rule(ino, principal)? {
+                None if principal != "*" => self.get_acl_rule(ino, "*")?,
+                level => level,
+            };
+            if let Some(level) = level {
+                rules.insert(ino, level);
+            }
+        }
+        Ok(rules)
+    }
 }
 
 /// Capability trait for replication, flushing, and remote consistency hooks.

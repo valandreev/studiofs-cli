@@ -106,7 +106,12 @@ pub(super) async fn read_bootstrap_checkpoint_and_decode_with_pool(
                     .read_only(true)
                     .start()
                     .await
-                    .map_err(descriptor_row_error)?;
+                    .map_err(|error| {
+                        PgMetaEngine::classify_pg_error(
+                            "postgres bootstrap checkpoint transaction start failed",
+                            error,
+                        )
+                    })?;
                 let read = async {
                     let (descriptor, checkpoint) = read_checkpoint(&tx, volume_id).await?;
                     super::check_volume_read_policy(&tx, volume_id, Some(&descriptor)).await?;
@@ -125,7 +130,12 @@ pub(super) async fn read_bootstrap_checkpoint_and_decode_with_pool(
                                 | MetaError::UnsupportedCheckpointEncoding { .. }
                         ) || super::volume_protocol::is_volume_read_policy_rejection(error)
                     },
-                    descriptor_row_error,
+                    |error| {
+                        PgMetaEngine::classify_pg_error(
+                            "postgres bootstrap checkpoint transaction finish failed",
+                            error,
+                        )
+                    },
                 )
                 .await
             })
@@ -176,15 +186,27 @@ pub async fn validate_checkpoint_replay(
     Ok(())
 }
 
+async fn checkpoint_encodings_available<C: tokio_postgres::GenericClient + Sync>(
+    client: &C,
+) -> MetaResult<bool> {
+    client
+        .query_one(sql::CHECKPOINT_ENCODINGS_AVAILABLE, &[])
+        .await
+        .map_err(|error| {
+            PgMetaEngine::classify_pg_error(
+                "postgres checkpoint encoding availability query failed",
+                error,
+            )
+        })?
+        .try_get(0)
+        .map_err(descriptor_row_error)
+}
+
 async fn read_checkpoint<C: tokio_postgres::GenericClient + Sync>(
     client: &C,
     volume_id: i64,
 ) -> MetaResult<(BootstrapCheckpointDescriptor, ServingCheckpoint)> {
-    let has_encodings: bool = client
-        .query_one(sql::CHECKPOINT_ENCODINGS_AVAILABLE, &[])
-        .await
-        .map_err(descriptor_row_error)?
-        .get(0);
+    let has_encodings = checkpoint_encodings_available(client).await?;
     // Every candidate query shares the caller's read snapshot.
     select_and_decode_checkpoint(
         has_encodings,
@@ -245,11 +267,7 @@ pub(super) async fn read_compatible_checkpoint_with_query<
     volume_id: i64,
     query: &crate::shared_metadata::CompatibleCheckpointQuery,
 ) -> MetaResult<crate::shared_metadata::CompatibleCheckpointResult> {
-    let has_encodings: bool = client
-        .query_one(sql::CHECKPOINT_ENCODINGS_AVAILABLE, &[])
-        .await
-        .map_err(descriptor_row_error)?
-        .get(0);
+    let has_encodings = checkpoint_encodings_available(client).await?;
     let row = checked_bootstrap_row(if has_encodings {
         let excluded_formats: Vec<i16> = query.excluded.iter().map(|item| item.0).collect();
         let excluded_schemas: Vec<i16> = query.excluded.iter().map(|item| item.1).collect();
@@ -1069,6 +1087,26 @@ mod tests {
         ChunkId, InodeAttr, PayloadRef, PayloadRefState, SliceId, SliceOrder, SliceRange,
         SliceRecord,
     };
+
+    #[tokio::test]
+    async fn sfs1211_closed_checkpoint_query_is_remote_unavailable() {
+        use tokio::io::AsyncWriteExt;
+        let (socket, mut peer) = tokio::io::duplex(1024);
+        // AuthenticationOk and ReadyForQuery complete startup without a real server.
+        peer.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+            .await
+            .unwrap();
+        let (client, connection) = tokio_postgres::Config::new()
+            .user("test")
+            .connect_raw(socket, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        drop(connection);
+        assert!(matches!(
+            read_checkpoint(&client, 1).await,
+            Err(MetaError::RemoteUnavailable(_))
+        ));
+    }
 
     #[test]
     fn encoded_payload_byte_accounting_matches_event_payloads() {

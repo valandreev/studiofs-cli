@@ -316,6 +316,9 @@ pub trait MetaVolumeSettings: Send + Sync {
     /// Read the durable serving value; absent settings mean the disabled default.
     fn volume_settings(&self) -> crate::MetaResult<VolumeSettings>;
 
+    /// Drop cached policy after a serving-view reset, including a synthesized reset.
+    fn invalidate_volume_settings_cache(&self) {}
+
     /// Atomically update retention if the serving revision still matches.
     /// Returns `None` for a stale revision, leaving storage unchanged.
     fn compare_and_set_trash_days(

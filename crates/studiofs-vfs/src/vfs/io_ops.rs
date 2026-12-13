@@ -69,7 +69,9 @@ impl StudioVfs {
         self.enforce_access(ino, AccessLevel::ReadOnly)?;
         if self.is_synthesized_ignored_ino(ino) {
             let ignored = self.visible_ignored_entry_snapshot(ino)?;
-            let end = (offset + size as u64).min(ignored.attr.size);
+            let end = offset
+                .saturating_add(u64::from(size))
+                .min(ignored.attr.size);
             let len = end.saturating_sub(offset) as usize;
             let mut buf = vec![0u8; len];
             let read = self
@@ -137,7 +139,7 @@ impl StudioVfs {
         buffer_len: usize,
         file_size: u64,
     ) -> Vec<(u32, usize, usize)> {
-        let end = (offset + buffer_len as u64).min(file_size);
+        let end = offset.saturating_add(buffer_len as u64).min(file_size);
         if offset >= end {
             return Vec::new();
         }
@@ -234,24 +236,19 @@ impl StudioVfs {
             return Err(VfsError::RemoteContentPending);
         }
         if prepared.read_len == 0 {
-            if offset < (offset + buffer.len() as u64) && !buffer.is_empty() {
-                // Requested range is beyond attr.size — this is a legitimate
-                // EOF response, but warn when the request was not trivially at
-                // or past EOF so we can detect attr.size mismatches in logs.
-                let req_end = offset.saturating_add(buffer.len() as u64);
-                if req_end > 0 && prepared.context.attr.size < req_end {
-                    debug!(
-                        ino,
-                        offset,
-                        requested_end = req_end,
-                        attr_size = prepared.context.attr.size,
-                        attr_upload_state = ?prepared.context.attr.upload_state,
-                        attr_committed_size = prepared.context.attr.committed_size,
-                        attr_content_epoch = prepared.context.attr.content_epoch,
-                        attr_committed_content_epoch = prepared.context.attr.committed_content_epoch,
-                        "read_into_impl: returning 0 bytes because attr.size < requested end (possible stale attr.size)"
-                    );
-                }
+            let req_end = offset.saturating_add(buffer.len() as u64);
+            if offset < req_end && prepared.context.attr.size < req_end {
+                debug!(
+                    ino,
+                    offset,
+                    requested_end = req_end,
+                    attr_size = prepared.context.attr.size,
+                    attr_upload_state = ?prepared.context.attr.upload_state,
+                    attr_committed_size = prepared.context.attr.committed_size,
+                    attr_content_epoch = prepared.context.attr.content_epoch,
+                    attr_committed_content_epoch = prepared.context.attr.committed_content_epoch,
+                    "read_into_impl: returning 0 bytes because attr.size < requested end (possible stale attr.size)"
+                );
             }
             return Ok(0);
         }

@@ -927,9 +927,17 @@ fn copy_for_unbuffered_test<'a>(scratch: &'a mut UnbufferedWriteBuffer, buf: &[u
     aligned
 }
 
-#[cfg(not(windows))]
-fn is_unbuffered_io_unsupported_error_impl(_error: &io::Error) -> bool {
-    true
+#[cfg(unix)]
+fn is_unbuffered_io_unsupported_error_impl(error: &io::Error) -> bool {
+    // Darwin distinguishes ENOTSUP from EOPNOTSUPP. Linux aliases them.
+    error.raw_os_error().is_some_and(|errno| {
+        [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL, libc::ENOSYS].contains(&errno)
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_unbuffered_io_unsupported_error_impl(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported
 }
 
 #[cfg(windows)]
@@ -1081,6 +1089,20 @@ fn u64_to_off_t(value: u64) -> io::Result<libc::off_t> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unbuffered_fallback_only_for_unsupported_operations() {
+        let unsupported = |errno| {
+            super::is_unbuffered_io_unsupported_error(&std::io::Error::from_raw_os_error(errno))
+        };
+        for errno in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL, libc::ENOSYS] {
+            assert!(unsupported(errno));
+        }
+        for errno in [libc::ENOENT, libc::EMFILE, libc::EIO, libc::EACCES] {
+            assert!(!unsupported(errno));
+        }
+    }
 
     #[test]
     fn filesystem_space_reports_sensible_values_for_nested_temp_path() {

@@ -380,6 +380,10 @@ impl KernelInvalidator for LiveKernelInvalidator {
         self.inner.inval_entry(parent, name);
     }
 
+    fn invalidation_delivery_failure_count(&self) -> u64 {
+        self.inner.invalidation_delivery_failure_count()
+    }
+
     fn reset_diagnostics(&self) {
         self.inner.reset_diagnostics();
     }
@@ -414,6 +418,10 @@ impl KernelInvalidator for OpenCacheKernelInvalidator {
 
     fn inval_entry(&self, parent: u64, name: &[u8]) {
         self.inner.inval_entry(parent, name);
+    }
+
+    fn invalidation_delivery_failure_count(&self) -> u64 {
+        self.inner.invalidation_delivery_failure_count()
     }
 
     fn reset_diagnostics(&self) {
@@ -1419,6 +1427,15 @@ impl StudioVfsAdapter {
     }
 
     pub(crate) fn reject_prepared_open(&self, ino: u64, fh: u64) {
+        if self.is_runtime_stats_file_ino(ino) {
+            if let Err(errno) = self.release(ino, fh) {
+                warn!(
+                    ino,
+                    fh, errno, "macFUSE failed to close rejected runtime stats open"
+                );
+            }
+            return;
+        }
         debug!(ino, fh, "macFUSE rolls back rejected open reply");
         self.vfs.abort_os_cache_open(fh);
         #[cfg(test)]
@@ -3410,6 +3427,24 @@ mod open_cache_snapshot_tests {
     }
 
     #[test]
+    fn rejected_runtime_stats_open_releases_snapshot() {
+        let fixture = ContractVfsFixture::new("macfuse-rejected-stats").expect("create fixture");
+        let adapter = StudioVfsAdapter::new(fixture.vfs(), fixture.runtime().handle().clone());
+        let ino = studiofs_vfs::RUNTIME_STATS_FILE_INO;
+        let open = adapter
+            .open(ino, libc::O_RDONLY)
+            .expect("open runtime stats");
+        assert!(
+            adapter
+                .runtime_stats_handles
+                .lock()
+                .contains_key(&open.file_handle())
+        );
+        adapter.reject_prepared_open(ino, open.file_handle());
+        assert!(adapter.runtime_stats_handles.lock().is_empty());
+    }
+
+    #[test]
     fn runtime_stats_open_stays_direct_and_preserves_macfuse_cache_json() {
         let fixture =
             ContractVfsFixture::new("macfuse-runtime-stats-cache-schema").expect("create fixture");
@@ -4184,32 +4219,10 @@ macfuse_callback! {
                             ?error,
                             "macFUSE open reply was rejected"
                         );
-                        if state.adapter.is_runtime_stats_file_ino(ino) {
-                            if let Err(errno) = state.adapter.release(ino, open.file_handle()) {
-                                warn!(
-                                    ino,
-                                    file_handle = open.file_handle(),
-                                    errno,
-                                    "macFUSE failed to close runtime stats after rejected open reply"
-                                );
-                            }
-                        } else {
-                            state.adapter.reject_prepared_open(ino, open.file_handle());
-                        }
-                    }
-                } else {
-                    if state.adapter.is_runtime_stats_file_ino(ino) {
-                        if let Err(errno) = state.adapter.release(ino, open.file_handle()) {
-                            warn!(
-                                ino,
-                                file_handle = open.file_handle(),
-                                errno,
-                                "macFUSE failed to close runtime stats without an open request"
-                            );
-                        }
-                    } else {
                         state.adapter.reject_prepared_open(ino, open.file_handle());
                     }
+                } else {
+                    state.adapter.reject_prepared_open(ino, open.file_handle());
                 }
             }
             Err(errno) => {

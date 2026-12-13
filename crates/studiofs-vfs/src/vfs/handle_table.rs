@@ -13,13 +13,34 @@ use super::{OpenFile, OpenFlags, ReadAheadOwner, ReadAheadToken};
 struct HandleCounts {
     open: u32,
     write: u32,
+    releasing: usize,
+}
+
+/// Keeps the inode owned while a last close waits for its Release session.
+/// Reopening and closing again can leave multiple releases outstanding.
+pub(super) struct LastRelease {
+    handles: Arc<RwLock<HandleTableData>>,
+    ino: Ino,
+}
+
+impl Drop for LastRelease {
+    fn drop(&mut self) {
+        let mut handles = self.handles.write();
+        let Some(counts) = handles.counts.get_mut(&self.ino) else {
+            return;
+        };
+        counts.releasing = counts.releasing.saturating_sub(1);
+        if counts.open == 0 && counts.releasing == 0 {
+            handles.counts.remove(&self.ino);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct HandleTableData {
     handles: HashMap<u64, OpenFile>,
     handles_by_inode: HashMap<Ino, HashSet<u64>>,
-    /// Inode -> currently open file descriptor counters.
+    /// Retained until both open handles and last-handle releases are gone.
     counts: HashMap<Ino, HandleCounts>,
     /// Inodes with an O_TRUNC open admitted but not yet registered as a handle.
     pending_truncate_opens: HashMap<Ino, u32>,
@@ -33,7 +54,7 @@ pub(super) struct HandleTable {
     /// Serializes scratch cleanup with final handle admission.
     pub(super) scratch_cleanup_epoch: RwLock<u64>,
     /// All open handles: fh -> OpenFile.
-    handles: RwLock<HandleTableData>,
+    handles: Arc<RwLock<HandleTableData>>,
     /// Inodes that were unlinked while still open (deferred deletion).
     orphans: Mutex<HashSet<Ino>>,
     /// Signalled after each close updates the counts. A waiter must arm
@@ -67,7 +88,7 @@ impl HandleTable {
         Self {
             next_fh: AtomicU64::new(1),
             scratch_cleanup_epoch: RwLock::new(0),
-            handles: RwLock::new(HandleTableData::default()),
+            handles: Arc::default(),
             orphans: Mutex::new(HashSet::new()),
             closed: tokio::sync::Notify::new(),
         }
@@ -158,12 +179,16 @@ impl HandleTable {
     #[cfg(test)]
     pub(super) fn close(&self, fh: u64) -> Option<(OpenFile, u32)> {
         self.close_with(fh, |_, _| {})
-            .map(|(open_file, remaining, _)| (open_file, remaining))
+            .map(|(open_file, remaining, _, _)| (open_file, remaining))
     }
 
     /// Close a file handle, invoking `before_remove` while the table lock still
     /// makes the handle and its last-handle status visible.
-    pub(super) fn close_with<F>(&self, fh: u64, before_remove: F) -> Option<(OpenFile, u32, u32)>
+    pub(super) fn close_with<F>(
+        &self,
+        fh: u64,
+        before_remove: F,
+    ) -> Option<(OpenFile, u32, u32, Option<LastRelease>)>
     where
         F: FnOnce(&OpenFile, u32),
     {
@@ -200,12 +225,26 @@ impl HandleTable {
         }
         let remaining_write = counts_for_inode.write;
         debug_assert_eq!(counts_for_inode.open, remaining);
-        if counts_for_inode.open == 0 {
-            handles.counts.remove(&open_file.ino);
-        }
+        let release = (remaining == 0).then(|| {
+            counts_for_inode.releasing = counts_for_inode.releasing.saturating_add(1);
+            LastRelease {
+                handles: Arc::clone(&self.handles),
+                ino: open_file.ino,
+            }
+        });
         // Counts are final under the lock; a waiter re-reads them after waking.
         self.closed.notify_waiters();
-        Some((open_file, remaining, remaining_write))
+        Some((open_file, remaining, remaining_write, release))
+    }
+
+    /// Discard a stale orphan marker only when no handle or final release owns it.
+    pub(super) fn begin_stale_cleanup(&self, ino: Ino) -> bool {
+        let handles = self.handles.read();
+        if handles.counts.contains_key(&ino) {
+            return false;
+        }
+        self.take_orphan(ino);
+        true
     }
 
     /// Get the number of open handles for an inode.
@@ -391,6 +430,51 @@ mod tests {
     }
 
     #[test]
+    fn last_release_drop_tolerates_missing_or_empty_counts() {
+        let ht = HandleTable::new();
+        for ino in [41, 42] {
+            let file = ht.open(ino, OpenFlags::RDWR, None, false);
+            let release = ht.close_with(file.fh, |_, _| {}).unwrap().3.unwrap();
+            if ino == 41 {
+                ht.handles.write().counts.remove(&ino);
+            } else {
+                ht.handles.write().counts.get_mut(&ino).unwrap().releasing = 0;
+            }
+            drop(release);
+            assert!(ht.begin_stale_cleanup(ino));
+        }
+    }
+
+    #[test]
+    fn last_release_count_never_wraps_to_zero() {
+        let ht = HandleTable::new();
+        let file = ht.open(42, OpenFlags::RDWR, None, false);
+        ht.handles.write().counts.get_mut(&42).unwrap().releasing = usize::MAX;
+        let release = ht.close_with(file.fh, |_, _| {}).unwrap().3.unwrap();
+        assert_eq!(ht.handles.read().counts[&42].releasing, usize::MAX);
+        drop(release);
+        assert!(!ht.begin_stale_cleanup(42));
+    }
+
+    #[test]
+    fn stale_cleanup_waits_for_overlapping_last_releases() {
+        let ht = HandleTable::new();
+        let close = || {
+            let file = ht.open(42, OpenFlags::RDWR, None, false);
+            ht.close_with(file.fh, |_, _| {}).unwrap().3.unwrap()
+        };
+        let first = close();
+        let second = close();
+        ht.mark_orphan(42);
+        drop(second);
+        assert_eq!(ht.open_count(42), 0);
+        assert!(!ht.begin_stale_cleanup(42));
+        assert!(ht.take_orphan(42));
+        drop(first);
+        assert!(ht.begin_stale_cleanup(42));
+    }
+
+    #[test]
     fn writer_lookup_and_close_count_follow_active_writer_handles() {
         let ht = HandleTable::new();
         let first = ht.open(42, OpenFlags::RDWR, None, false);
@@ -402,18 +486,18 @@ mod tests {
         assert!(!ht.is_valid_writer_for_inode(first.fh, 43));
         assert!(!ht.is_valid_writer_for_inode(u64::MAX, 42));
 
-        let (_, remaining_open, remaining_write) = ht
+        let (_, remaining_open, remaining_write, _) = ht
             .close_with(first.fh, |_, _| {})
             .expect("first writer must close");
         assert_eq!((remaining_open, remaining_write), (2, 1));
 
-        let (_, remaining_open, remaining_write) = ht
+        let (_, remaining_open, remaining_write, _) = ht
             .close_with(second.fh, |_, _| {})
             .expect("second writer must close");
         assert_eq!((remaining_open, remaining_write), (1, 0));
         assert!(!ht.is_valid_writer_for_inode(first.fh, 42));
 
-        let (_, remaining_open, remaining_write) = ht
+        let (_, remaining_open, remaining_write, _) = ht
             .close_with(reader.fh, |_, _| {})
             .expect("reader must close");
         assert_eq!((remaining_open, remaining_write), (0, 0));

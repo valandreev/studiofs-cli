@@ -18,11 +18,11 @@ pub struct PhysicalSpaceStatus {
     pub reserve_bytes: Option<u64>,
     /// Logical payload bytes removed in the last pass, not physical space freed.
     pub reclaimed_payload_bytes: u64,
-    /// Last maintenance outcome, including why reclamation could not proceed.
+    /// Current maintenance phase or last outcome, including why reclamation stopped.
     pub outcome: &'static str,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct DiskPressureState {
     last_attempt: Option<Instant>,
     last_sample: Option<(Instant, platform::FilesystemSpace)>,
@@ -93,7 +93,8 @@ impl LocalPayloadBackendRuntime {
         let Some(_owner) = self.eviction_pass_lock.try_lock() else {
             return Ok(());
         };
-        let mut state = self.disk_pressure.lock();
+        // The eviction owner is the only writer. Never hold the status lock across I/O.
+        let mut state = *self.disk_pressure.lock();
         // Consume an early-refresh request only after taking eviction ownership.
         let refresh_requested = self
             .disk_pressure_refresh_requested
@@ -105,6 +106,17 @@ impl LocalPayloadBackendRuntime {
         {
             return Ok(());
         }
+        let result = self.sample_and_reclaim(now, &mut state, &mut sampler);
+        *self.disk_pressure.lock() = state;
+        result
+    }
+
+    fn sample_and_reclaim(
+        &self,
+        now: Instant,
+        state: &mut DiskPressureState,
+        sampler: &mut impl FnMut(&Path) -> io::Result<platform::FilesystemSpace>,
+    ) -> Result<(), LocalPayloadBackendError> {
         state.last_attempt = Some(now);
         state.reclaimed_payload_bytes = 0;
         let mut sample = match sampler(&self.layout.runtime_root) {
@@ -136,6 +148,12 @@ impl LocalPayloadBackendRuntime {
             return Ok(());
         }
 
+        // Scratch admission must see the new reserve before a scan or a
+        // contended mutation gate can delay reclamation. Only a subsequent
+        // physical sample can confirm that space has been recovered.
+        state.outcome = "reclaiming";
+        *self.disk_pressure.lock() = *state;
+
         let reclaim = (|| -> Result<(), LocalPayloadBackendError> {
             let page = self
                 .index
@@ -154,11 +172,9 @@ impl LocalPayloadBackendRuntime {
                 .saturating_sub(sample.available_bytes)
                 .min(MAX_RECLAIM_BYTES);
             for candidate in page.entries {
-                if self.is_runtime_pinned(candidate.object_id)
-                    || !self
-                        .index
-                        .get_entry(candidate.object_id)?
-                        .is_some_and(|entry| entry.origin == LocalPayloadOrigin::Downloaded)
+                // evict_batch_internal rechecks both predicates under mutation gates.
+                if candidate.origin != LocalPayloadOrigin::Downloaded
+                    || self.is_runtime_pinned(candidate.object_id)
                 {
                     continue;
                 }

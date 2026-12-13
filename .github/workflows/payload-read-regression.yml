@@ -42,5 +42,10 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
       - name: Concurrent unbuffered reads
         run: cargo test -p studiofs-cache --lib runtime::file_payload_store::tests::unbuffered_reads_through_clones_overlap_at_platform_read -- --exact --nocapture
+      - name: Check macOS handle reuse and unsupported operation fallback
+        run: |
+          cargo test -p studiofs-cache --lib -- --exact \
+            runtime::file_payload_store::tests::unbuffered_get_reuses_cached_handle_without_building_paths \
+            runtime::platform::tests::unbuffered_fallback_only_for_unsupported_operations
       - name: Public unbuffered read API
         run: cargo test -p studiofs-cache --test payload_platform_api -- --nocapture

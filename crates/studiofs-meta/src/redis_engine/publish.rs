@@ -3,7 +3,7 @@
 //! [`build_lua_publish_request`](crate::redis_engine::publish::build_lua_publish_request) projects a [`PublishEventBatchRequest`](crate::shared_metadata::types::PublishEventBatchRequest) onto the
 //! `sfs_publish_event_batch` `FCALL`: per batch, the events, the trash-authority
 //! operations, the ACL writes, and the object-reference replacements. One
-//! [`publish_event_batch_once`](crate::redis_engine::publish::publish_event_batch_once) call is one `FCALL` plus its durability proof.
+//! [`publish_event_batch_once`](crate::redis_engine::publish::publish_event_batch_once) call checks referenced uploads, then issues one `FCALL` plus its durability proof.
 //! Recovery after an unknown outcome lives in [`super::reconcile`](crate::redis_engine::reconcile).
 
 #![forbid(unsafe_code)]
@@ -42,7 +42,7 @@ use super::wire_bytes::{
     MAX_CLIENT_ID_BYTES, MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES,
 };
 
-const OP_PUBLISH: &str = "publish_event_batch";
+pub(super) const OP_PUBLISH: &str = "publish_event_batch";
 const OP_VALIDATE: &str = "validate_publication_session";
 const OP_RELEASE: &str = "release_client_ack";
 const OP_BARRIER: &str = "ensure_aof_barrier";
@@ -351,6 +351,79 @@ pub fn build_lua_publish_request(
     })
 }
 
+// The released v1 library checks mounted deletion retries but misses legacy
+// CLI retries. Neither v1 settlement path creates these rows (both retain
+// delete_pending), so a clean read stays safe through FCALL and its retries.
+// Lua still checks all live deletion transitions atomically.
+pub(super) async fn prepare_publish(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    request: &PublishEventBatchRequest,
+    identity: RedisBatchIdentity,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<(redis::Cmd, String)> {
+    let lua = build_lua_publish_request(request, identity)?;
+    let mut ids: Vec<_> = lua
+        .batches
+        .iter()
+        .flat_map(|batch| &batch.inode_replacements)
+        .flat_map(|replacement| replacement.object_ids.iter().copied())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    'uploads: for chunk in ids.chunks(1000) {
+        ctx.check(OP_PUBLISH)?;
+        let mut cmd = redis::cmd("HMGET");
+        cmd.arg(&keys.gc_uploads).arg(chunk);
+        let reply = transport
+            .query_value(&cmd, ctx)
+            .await
+            .map_err(|error| map_transport_error(OP_PUBLISH, error, ctx))?;
+        let redis::Value::Array(rows) = reply else {
+            return Err(integrity_error(OP_PUBLISH, "invalid upload ledger reply"));
+        };
+        if rows.len() != chunk.len() {
+            return Err(integrity_error(
+                OP_PUBLISH,
+                "incomplete upload ledger reply",
+            ));
+        }
+        for row in rows {
+            let bytes = match row {
+                redis::Value::Nil => continue,
+                redis::Value::BulkString(bytes) => bytes,
+                _ => return Err(integrity_error(OP_PUBLISH, "invalid upload ledger field")),
+            };
+            let doc: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| integrity_error(OP_PUBLISH, "malformed upload ledger record"))?;
+            if doc["state"] == "retry_wait"
+                && doc["last_error"] == "cli janitor remote deletion retry required"
+            {
+                if !super::reconcile::publication_already_recorded(
+                    transport,
+                    keys,
+                    identity,
+                    lua.retained_publication_digest,
+                    ctx,
+                )
+                .await?
+                {
+                    return Err(SharedMetadataError::PublicationFenced(
+                        PublicationFenceReason::PayloadObjectFenced,
+                    ));
+                }
+                // Only a duplicate or a refusal is possible. Let Lua validate
+                // the session and fingerprint and return the original range.
+                break 'uploads;
+            }
+        }
+    }
+    Ok((
+        publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua),
+        lua.request_fingerprint,
+    ))
+}
+
 async fn fcall_waitaof(
     transport: &dyn RedisCommandTransport,
     cmd: &redis::Cmd,
@@ -506,8 +579,7 @@ pub async fn publish_event_batch_once(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<RedisPublishOutcome> {
     ctx.check(OP_PUBLISH)?;
-    let lua = build_lua_publish_request(request, identity)?;
-    let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
+    let (cmd, _) = prepare_publish(transport, keys, request, identity, ctx).await?;
     publish_prepared_event_batch_once(
         transport,
         keys,
@@ -1192,6 +1264,81 @@ mod tests {
             Vec::<u64>::new()
         );
         assert_eq!(lua.batches[1].inode_replacements[0].object_ids, vec![7]);
+    }
+
+    #[tokio::test]
+    async fn prepare_publish_fences_a_retry_in_the_second_upload_page() {
+        let objects = (1..=1000)
+            .map(|id| slice(id, PayloadRefState::Published))
+            .collect();
+        let req = request(vec![
+            batch(vec![MetaEvent::PublishRegularFileBaseSlices {
+                ino: 10,
+                chunk_slices: chunk(objects),
+            }]),
+            batch(vec![MetaEvent::PublishRegularFileBaseSlices {
+                ino: 20,
+                chunk_slices: chunk(vec![
+                    slice(1000, PayloadRefState::Published),
+                    slice(1001, PayloadRefState::Published),
+                ]),
+            }]),
+        ]);
+        let transport = ScriptedTransport::new(vec![
+            Step::Query {
+                command: "HMGET",
+                reply: Ok(array(vec![redis::Value::Nil; 1000])),
+            },
+            Step::Query {
+                command: "HMGET",
+                reply: Ok(array(vec![bulk(
+                    r#"{"state":"retry_wait","last_error":"cli janitor remote deletion retry required"}"#,
+                )])),
+            },
+            Step::Query {
+                command: "HGET",
+                reply: Ok(redis::Value::Nil),
+            },
+        ]);
+        let result = prepare_publish(&transport, &keys(), &req, identity(), &ctx()).await;
+        assert!(matches!(
+            result,
+            Err(SharedMetadataError::PublicationFenced(
+                PublicationFenceReason::PayloadObjectFenced
+            ))
+        ));
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn prepare_publish_attributes_malformed_ledger_and_ack_replies_to_publication() {
+        let req = request(vec![batch(vec![MetaEvent::PublishRegularFileBaseSlices {
+            ino: 10,
+            chunk_slices: chunk(vec![slice(7, PayloadRefState::Published)]),
+        }])]);
+        let legacy = bulk(
+            r#"{"state":"retry_wait","last_error":"cli janitor remote deletion retry required"}"#,
+        );
+        for reply in [array(vec![]), array(vec![bulk("{")]), array(vec![legacy])] {
+            let transport = ScriptedTransport::new(vec![
+                Step::Query {
+                    command: "HMGET",
+                    reply: Ok(reply),
+                },
+                Step::Query {
+                    command: "HGET",
+                    reply: Ok(redis::Value::Int(1)),
+                },
+            ]);
+            let result = prepare_publish(&transport, &keys(), &req, identity(), &ctx()).await;
+            assert!(matches!(
+                result,
+                Err(SharedMetadataError::Integrity {
+                    operation: OP_PUBLISH,
+                    ..
+                })
+            ));
+        }
     }
 
     #[tokio::test]
