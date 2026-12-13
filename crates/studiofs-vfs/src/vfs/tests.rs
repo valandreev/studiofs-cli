@@ -31022,7 +31022,7 @@ fn retained_restore_rejects_epoch_change_during_copy() {
 }
 
 #[test]
-fn retained_restore_missing_body_queues_background_fetch_and_retries() {
+fn retained_restore_missing_body_queues_fetch_and_protects_dirty_short_payload() {
     use studiofs_meta::trash::MetaVolumeSettings;
     let tmp = studiofs_test_support::workspace_target_tempdir("restore-fetch-");
     let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "restore-fetch");
@@ -31075,19 +31075,19 @@ fn retained_restore_missing_body_queues_background_fetch_and_retries() {
             queued, 1,
             "missing restore body must schedule a background fetch"
         );
-        // Model the existing fetch scheduler's cache completion independently of remote services.
-        vfs.cached_store().put(object_id, payload, true).unwrap();
-        vfs.restore_retained_entry(meta.as_ref(), receipt, ROOT_INO, b"restored")
-            .await
-            .unwrap();
-        assert_eq!(vfs.lookup(ROOT_INO, b"restored").unwrap().ino, file.ino);
+        // A short authoritative write cannot be discarded in favor of remote bytes.
+        vfs.cached_store().put(object_id, b"short", false).unwrap();
+        assert!(matches!(
+            vfs.restore_retained_entry(meta.as_ref(), receipt, ROOT_INO, b"restored")
+                .await,
+            Err(VfsError::Io(_))
+        ));
         assert_eq!(
-            vfs.read(file.ino, 0, payload.len() as u32)
-                .await
-                .unwrap()
-                .as_ref(),
-            payload
+            vfs.cached_store().get(object_id).unwrap().as_ref(),
+            b"short"
         );
+        assert!(vfs.lookup(ROOT_INO, b"restored").is_err());
+        assert!(meta.retained_entry(receipt).unwrap().is_some());
         vfs.shutdown(Duration::ZERO).await.unwrap();
     });
 }
@@ -31137,6 +31137,15 @@ fn retained_restore_empty_file_queues_committed_epoch_for_publication() {
 
 #[test]
 fn trash_view_remote_only_file_triggers_background_fetch_without_premature_receipt_and_retries() {
+    exercise_restore_background_fetch(false);
+}
+
+#[test]
+fn retained_restore_truncated_download_fetches_in_background_and_retries() {
+    exercise_restore_background_fetch(true);
+}
+
+fn exercise_restore_background_fetch(truncated: bool) {
     use opendal::{Operator, services::Memory};
     use studiofs_data::object::{create_object_buffer, format_object_fragment_keys};
     use studiofs_data::store::DataStore;
@@ -31215,11 +31224,19 @@ fn trash_view_remote_only_file_triggers_background_fetch_without_premature_recei
     meta.retain_namespace_entry(ROOT_INO, b"remote.bin", store_dir, receipt)
         .unwrap();
 
-    {
-        let _guard = rt.enter();
-        vfs.start().unwrap();
+    if truncated {
+        vfs.cached_store().put(object_id, &payload, true).unwrap();
+        let layout = studiofs_cache::LocalPayloadLayout::from_cache_root(tmp.path().join("cache"));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(layout.payload_object_path(object_id))
+            .unwrap()
+            .set_len(5)
+            .unwrap();
+        assert!(vfs.cached_store().contains(object_id));
+    } else {
+        assert!(vfs.cached_store().get(object_id).is_none());
     }
-    assert!(vfs.cached_store().get(object_id).is_none());
     let view = format!("$R{receipt:06X}");
     let sidecar = format!("$I{receipt:06X}");
 
@@ -31243,9 +31260,27 @@ fn trash_view_remote_only_file_triggers_background_fetch_without_premature_recei
     assert!(vfs.lookup(trash, view.as_bytes()).is_ok());
     assert!(vfs.lookup(trash, sidecar.as_bytes()).is_ok());
 
+    // With the worker stopped, prove that restore removed the bad copy and
+    // enqueued recovery without performing a synchronous fetch.
+    assert!(!vfs.cached_store().contains(object_id));
+    assert_eq!(
+        vfs.startup
+            .lifecycle
+            .lock()
+            .channels
+            .as_ref()
+            .unwrap()
+            .prefetch_rx
+            .len(),
+        1
+    );
+    {
+        let _guard = rt.enter();
+        vfs.start().unwrap();
+    }
     rt.block_on(async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while vfs.cached_store().get(object_id).is_none() {
+        while vfs.cached_store().get(object_id).as_deref() != Some(payload.as_slice()) {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "PrefetchWorker did not fetch evicted restore object {object_id} (prefetch_skips={})",

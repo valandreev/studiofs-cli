@@ -151,6 +151,16 @@ pub trait LocalPayloadBackend: Send + Sync {
     /// Returns `self` as `dyn Any` for downcasting to a concrete backend type.
     fn as_any(&self) -> &dyn Any;
 
+    /// Recheck a failed retained read under the mutation lock. Only a clean
+    /// download still shorter than the requested range may be discarded.
+    fn evict_truncated_download(
+        &self,
+        _object_id: u64,
+        _required_len: u64,
+    ) -> Result<CorruptEvictionOutcome, LocalPayloadBackendError> {
+        Ok(CorruptEvictionOutcome::NotEligible)
+    }
+
     /// Evicts an unchanged, eligible entry if a fresh read confirms corruption.
     /// Backends without scrub support leave the entry in place.
     fn evict_corrupt(

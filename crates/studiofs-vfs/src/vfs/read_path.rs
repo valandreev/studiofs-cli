@@ -229,6 +229,7 @@ struct DataReader<'a> {
     pending_content_epoch: Option<u64>,
     resolved_regular_file_slices: Option<&'a [ResolvedSliceSpan]>,
     allow_partial_remote_read: bool,
+    restore_local_only: bool,
 }
 
 impl<'a> DataReader<'a> {
@@ -248,6 +249,7 @@ impl<'a> DataReader<'a> {
             pending_content_epoch,
             resolved_regular_file_slices,
             allow_partial_remote_read: false,
+            restore_local_only: false,
         }
     }
 
@@ -267,7 +269,10 @@ impl<'a> DataReader<'a> {
             .filter_map(|claim| usize::try_from(claim.end.saturating_sub(self.offset)).ok())
             .max()
             .unwrap_or(0);
-        if !self.allow_partial_remote_read && !self.vfs.is_scratch_inode(self.ino)? {
+        if !self.restore_local_only
+            && !self.allow_partial_remote_read
+            && !self.vfs.is_scratch_inode(self.ino)?
+        {
             Self::fetch_missing_remote_blocks(self.vfs, &segments).await?;
         }
         let written = self
@@ -936,6 +941,13 @@ impl<'a> DataReader<'a> {
                     };
                     match read {
                         Some(read) if read == dst.len() => {}
+                        _ if self.restore_local_only => {
+                            return Err(Self::incomplete_retained_payload(
+                                *object_id,
+                                block_offset,
+                                dst.len(),
+                            ));
+                        }
                         Some(read) => {
                             debug!(
                                 object_id,
@@ -1271,6 +1283,16 @@ impl<'a> DataReader<'a> {
         (run_end, dst_end)
     }
 
+    fn incomplete_retained_payload(object_id: u64, offset: usize, len: usize) -> VfsError {
+        VfsError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            super::io_ops::IncompleteRetainedPayload {
+                object_id,
+                required_len: offset.saturating_add(len) as u64,
+            },
+        ))
+    }
+
     async fn assemble_committed_payload_into(
         &self,
         payload: &PayloadRef,
@@ -1292,6 +1314,15 @@ impl<'a> DataReader<'a> {
             if read == dst.len() {
                 span_resolved = true;
                 Self::note_prefetched_object_read(vfs, payload.object_id, read);
+            }
+            // A restore presence probe is not proof of readable bytes. Never
+            // evict a pinned source or fetch synchronously during the copy.
+            if !span_resolved && self.restore_local_only {
+                return Err(Self::incomplete_retained_payload(
+                    payload.object_id,
+                    block_offset,
+                    dst.len(),
+                ));
             }
             if !span_resolved {
                 error!(
@@ -1323,6 +1354,13 @@ impl<'a> DataReader<'a> {
         }
 
         if !span_resolved {
+            if self.restore_local_only {
+                return Err(Self::incomplete_retained_payload(
+                    payload.object_id,
+                    block_offset,
+                    dst.len(),
+                ));
+            }
             if vfs.is_scratch_inode(self.ino)? {
                 return Err(VfsError::Io(std::io::Error::other(
                     "scratch payload missing or truncated in local store",
@@ -1414,6 +1452,7 @@ impl MetadataRefreshDecision {
 }
 
 pub(super) struct PreparedForegroundRead {
+    pub(super) restore_local_only: bool,
     pub(super) context: ReadRequestContext,
     /// `None` when the inode had local pending state during preparation.
     pub(super) resolved_slices: Option<Arc<[ResolvedSliceSpan]>>,
@@ -2336,6 +2375,7 @@ impl StudioVfs {
             );
         }
         Ok(PreparedForegroundRead {
+            restore_local_only: false,
             context,
             resolved_slices,
             read_len,
@@ -2392,13 +2432,17 @@ impl StudioVfs {
             self.upload_fg_read_latency_window,
             access.policy,
         );
-        self.enqueue_prefetch_hint(
-            ino,
-            access.stream_id,
-            access.policy,
-            &blocks_needed,
-            owner_token,
-        );
+        // Restore queues required objects only after releasing its source gates.
+        // Speculative read-ahead could race that recovery and consume queue space.
+        if !prepared.restore_local_only {
+            self.enqueue_prefetch_hint(
+                ino,
+                access.stream_id,
+                access.policy,
+                &blocks_needed,
+                owner_token,
+            );
+        }
         // This is the launch linearization point for speculative read-window
         // I/O. A Kernel switch before this check shrinks the DataReader to the
         // original caller request; I/O already launched after a successful
@@ -2432,6 +2476,7 @@ impl StudioVfs {
             resolved_slices,
         );
         data_reader.allow_partial_remote_read = allow_partial_remote_read;
+        data_reader.restore_local_only = prepared.restore_local_only;
         let written = data_reader.read_into(buffer).await?;
 
         guard.record_bytes(written as u64);

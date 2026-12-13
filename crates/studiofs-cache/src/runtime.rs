@@ -1412,12 +1412,15 @@ impl LocalPayloadBackendRuntime {
 
         let _mutation = self.lock_payload_mutations(&[object_id]);
 
-        if only_if_absent && self.index.get_entry(object_id)?.is_some() {
-            return Ok(());
+        if only_if_absent {
+            // Absence under the mutation stripe also proves there is no stale checksum.
+            if self.index.get_entry(object_id)?.is_some() {
+                return Ok(());
+            }
+        } else {
+            // The file may be replaced before the new index row commits.
+            self.index.clear_checksums_before_put(&[object_id])?;
         }
-
-        // The file may be replaced before the new index row commits.
-        self.index.clear_checksums_before_put(&[object_id])?;
         let payload_commit = self
             .payload_store
             .put_with_intent(object_id, data)
@@ -1659,6 +1662,33 @@ impl LocalPayloadBackendRuntime {
 impl LocalPayloadBackend for LocalPayloadBackendRuntime {
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn evict_truncated_download(
+        &self,
+        object_id: u64,
+        required_len: u64,
+    ) -> Result<CorruptEvictionOutcome, LocalPayloadBackendError> {
+        let _mutation = self.lock_payload_mutations(&[object_id]);
+        let Some(entry) = self.index.get_entry(object_id)? else {
+            return Ok(CorruptEvictionOutcome::Changed);
+        };
+        if entry.origin != LocalPayloadOrigin::Downloaded || !self.can_evict_locked(&entry) {
+            return Ok(CorruptEvictionOutcome::NotEligible);
+        }
+        // Validate the current path, not the stale handle that reported EOF.
+        // A replacement can have arrived between the read and the last unpin.
+        match std::fs::metadata(self.layout.payload_object_path(object_id)) {
+            Ok(meta) if !meta.is_file() => return Ok(CorruptEvictionOutcome::NotEligible),
+            Ok(meta) if meta.len() >= required_len => {
+                return Ok(CorruptEvictionOutcome::NotCorrupt);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.remove_payloads_locked(&[object_id])?;
+        Ok(CorruptEvictionOutcome::Evicted)
     }
 
     fn evict_corrupt(
@@ -2877,6 +2907,29 @@ mod tests {
     }
 
     #[test]
+    fn evict_truncated_download_protects_pins_replacements_and_dirty_bytes() {
+        let temp = studiofs_test_support::workspace_target_tempdir("short-download-");
+        let layout = LocalPayloadLayout::from_cache_root(temp.path());
+        create_v3_marker(&layout);
+        let backend = LocalPayloadBackendRuntime::open(LocalPayloadBackendConfig {
+            cache_root: temp.path().to_path_buf(),
+            volume_uuid: [0xCD; 16],
+        })
+        .unwrap();
+        let evict = || backend.evict_truncated_download(1, 5).unwrap();
+        backend.put(1, b"x", true).unwrap();
+        backend.pin(1);
+        assert_eq!(evict(), CorruptEvictionOutcome::NotEligible);
+        backend.unpin(1);
+        backend.put(1, b"hello", true).unwrap();
+        assert_eq!(evict(), CorruptEvictionOutcome::NotCorrupt);
+        assert_eq!(backend.get(1).unwrap().as_ref(), b"hello");
+        backend.put(1, b"mine", false).unwrap();
+        assert_eq!(evict(), CorruptEvictionOutcome::NotEligible);
+        assert_eq!(backend.get(1).unwrap().as_ref(), b"mine");
+    }
+
+    #[test]
     fn evict_corrupt_rechecks_rewrite_and_upload_state() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let layout = LocalPayloadLayout::from_cache_root(temp.path());
@@ -3057,6 +3110,13 @@ mod tests {
         .unwrap();
         let checksum = |id| backend.index.get_entry(id).unwrap().unwrap().xxh64;
         let hello_xxh64 = 0x26c7827d889f6da3;
+
+        backend
+            .put_scrub_refetch(2, b"hello", Some(hello_xxh64))
+            .unwrap();
+        backend.put_scrub_refetch(2, b"world", None).unwrap();
+        assert_eq!(backend.get(2).unwrap().as_ref(), b"hello");
+        assert_eq!(checksum(2), Some(hello_xxh64));
 
         backend.put(1, b"hello", false).unwrap();
         assert_eq!(checksum(1), None);
