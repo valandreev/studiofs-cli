@@ -2487,6 +2487,13 @@ These focused tests do not establish mounted acceptance. The mounted check
 is `fio --rw=randwrite --bs=4k --size=256M --runtime=15 --time_based` on a
 Linux mount followed by `fsync` of the file, which must succeed.
 
+### Batch writes under cache pressure
+
+Run `cargo test -p studiofs-cache --lib batch_budget_` with local storage only.
+The two regressions check that an oversized writer batch fails before any
+block reaches disk and that eviction and skipped downloads still account for
+blocks already accepted into the same batch.
+
 ### SFS-752 Upload Queue Pin Ownership
 
 These focused tests use the real local payload backend without S3 or PostgreSQL.
