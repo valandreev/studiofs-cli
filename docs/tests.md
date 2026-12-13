@@ -1635,6 +1635,31 @@ and the Linux E2E workflow excludes the TLS directories and the clients'
 local metadata databases (`client-root/meta/`) from the uploaded artifact, so
 a run that died before teardown leaks no key or DSN either.
 
+### SFS-1197 Legacy Janitor deletion retries
+
+Before Janitor backfill, publication must reject both mounted and CLI deletion
+retries in `retry_wait` without promoting the upload. A remote proof retry
+must still transition to `published`. The PostgreSQL test needs a disposable
+local database via `STUDIOFS_TEST_PG_DSN`. The Redis test starts its own
+Valkey 9.2.1 container through Docker.
+
+The Redis adapter keeps the exact 0.2.7 Lua v1 library and checksum. Before
+publication it reads only the distinct object IDs in the projected inode
+replacements, one `HMGET` per 1,000 IDs and none for an empty set. On a
+legacy CLI retry it also checks the client acknowledgement and, if needed,
+the retained receipt so Lua can still deduplicate a committed request.
+Both v1 deletion settlement paths keep retries in `delete_pending`, which Lua
+checks atomically. No supported writer creates the legacy CLI row between
+the read and publication. A future writer that introduces such a transition
+would need an atomic server-side fence. Older unpatched clients do not
+perform this additional check.
+
+```bash
+cargo test -p studiofs-meta --features redis --lib prepare_publish_
+cargo test -p studiofs-meta --lib publication_rejects_deleted_payload_object -- --ignored
+cargo test -p studiofs-meta --features redis --test redis_event_log_live publication_fences_legacy_janitor_retries -- --ignored
+```
+
 ### SFS-1172 Redis publication after an unresolved unknown outcome
 
 A Redis publication whose reply is lost, and whose in-call reconciliation also
@@ -2356,6 +2381,13 @@ the product binary and use the registered `studiofs-e2e` scenario runner on a
 host with FUSE, storage services, and a GUI tray session. Retain the mounted
 write profile under `target/`; tray Health polling must no longer appear beneath
 `StudioVfs::zeroio_runtime_snapshot` in the profile.
+
+### Pending replication ranges
+
+Run `cargo test -p studiofs-meta --lib delayed_visible_prefix_` locally.
+Both tests record a later range before an earlier visible mutation. The
+claimed flush must include the entire range and its projected operation
+count whether the later mutation is visible to peers or local only.
 
 ### SFS-890 PostgreSQL Replication Flush Cost per Namespace Operation
 
@@ -3478,6 +3510,18 @@ When a test owns an explicit Tokio runtime around `StudioVfs`, shut the VFS
 down inside `block_on(...)` before calling `rt.shutdown_background()`. This
 avoids teardown-only panics from background timer tasks trying to observe a
 runtime that is already shutting down.
+
+## Effective ACL cache invalidation
+
+The focused tests interrupt a permission lookup with a rule change or a
+directory move. They cover synchronous and asynchronous lookups, ignored
+entries and directory listings. A separate check starts a lookup as soon as
+the namespace ACL epoch advances after loss of coherence. In each case the
+next access must respect the new restriction.
+
+```sh
+cargo test -p studiofs-vfs --lib -- effective_acl_cache_rejects_ coherence_degradation_retires_os_cache_generation
+```
 
 ## Platform Bridge Smoke Tests
 

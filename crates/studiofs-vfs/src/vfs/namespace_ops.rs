@@ -2854,6 +2854,7 @@ impl StudioVfs {
         ino: Ino,
     ) -> VfsResult<(Vec<DirEntry>, HashMap<Ino, InodeAttr>)> {
         self.enforce_metadata_serving_lifecycle()?;
+        let acl_epochs = self.acl_epochs();
         let parent_effective = self.effective_access_level(ino)?;
         if parent_effective == AccessLevel::NoAccess {
             return Ok((Vec::new(), HashMap::new()));
@@ -3074,7 +3075,7 @@ impl StudioVfs {
             Err(_) => false,
         });
         for (entry_ino, level) in cache_updates {
-            self.effective_access_level_cache_insert(entry_ino, level);
+            self.effective_access_level_cache_insert(entry_ino, level, acl_epochs);
         }
 
         let mut needs_generation_bump = false;
@@ -3123,6 +3124,7 @@ impl StudioVfs {
         &self,
         ino: Ino,
     ) -> VfsResult<super::DirectoryEnumerationObservation> {
+        let acl_epochs = self.acl_epochs();
         let access_level = self.effective_access_level(ino)?;
         let namespace = self.namespace_cache_token_for_parent(ino);
         Ok(super::DirectoryEnumerationObservation {
@@ -3133,8 +3135,8 @@ impl StudioVfs {
                 .namespace
                 .attribute_generation
                 .load(Ordering::Acquire),
-            acl_epoch: self.state.acl.acl_epoch.load(Ordering::Acquire),
-            acl_namespace_epoch: self.state.acl.acl_namespace_epoch.load(Ordering::Acquire),
+            acl_epoch: acl_epochs.acl_epoch,
+            acl_namespace_epoch: acl_epochs.acl_namespace_epoch,
             access_level: access_level as u8,
         })
     }

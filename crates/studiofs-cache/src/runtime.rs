@@ -451,6 +451,8 @@ pub struct LocalPayloadBackendRuntime {
     disk_pressure_refresh_requested: AtomicBool,
     payload_mutation_gates: [Mutex<()>; PAYLOAD_MUTATION_STRIPES],
     runtime_pinned: Mutex<RuntimePins>,
+    #[cfg(test)]
+    before_eviction: Mutex<Option<fn(&Self)>>,
     eviction_scan_visited_rows: AtomicU64,
     eviction_scan_skipped_non_evictable: AtomicU64,
     access_touch: AccessTouchFlusher,
@@ -694,6 +696,8 @@ impl LocalPayloadBackendRuntime {
             disk_pressure_refresh_requested: AtomicBool::new(false),
             payload_mutation_gates: std::array::from_fn(|_| Mutex::new(())),
             runtime_pinned: Mutex::new(RuntimePins::default()),
+            #[cfg(test)]
+            before_eviction: Mutex::new(None),
             eviction_scan_visited_rows: AtomicU64::new(0),
             eviction_scan_skipped_non_evictable: AtomicU64::new(0),
             last_dirty_orphan_prune_at: Mutex::new(
@@ -940,6 +944,10 @@ impl LocalPayloadBackendRuntime {
         object_ids: &[u64],
         downloaded_only: bool,
     ) -> Result<u64, LocalPayloadBackendError> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_eviction.lock().take() {
+            hook(self);
+        }
         let _mutations = self.lock_payload_mutations(object_ids);
         let mut eligible = Vec::with_capacity(object_ids.len());
         let mut removed_bytes = 0_u64;
@@ -1158,9 +1166,27 @@ impl LocalPayloadBackendRuntime {
         let mut cursor = None;
         // The deletion limit also caps Durable shard-directory barriers per batch.
         let mut batch = Vec::with_capacity(EVICTION_DELETE_BATCH_SIZE);
-        let mut estimated_current = stats.budgeted_bytes();
+        let mut current = stats.budgeted_bytes();
+        let mut planned = 0_u64;
+        let reclaim = |batch: &mut Vec<u64>,
+                       planned: &mut u64,
+                       current: u64|
+         -> Result<u64, LocalPayloadBackendError> {
+            let removed = self.evict_batch_internal(batch, false)?;
+            batch.clear();
+            let remaining = current.saturating_sub(removed);
+            if removed != std::mem::take(planned) || remaining <= target_bytes {
+                // A concurrent rewrite or removal can also change the starting total.
+                return Ok(self.index.stats()?.budgeted_bytes());
+            }
+            Ok(remaining)
+        };
+        // Bound this pass even when writers keep appending or touching candidates.
+        let Some(last) = self.index.last_eviction_order()? else {
+            return Ok(self.index.stats()?.budgeted_bytes());
+        };
         loop {
-            if estimated_current <= target_bytes {
+            if current <= target_bytes {
                 break;
             }
 
@@ -1169,17 +1195,10 @@ impl LocalPayloadBackendRuntime {
                 .eviction_candidates_page_stats(cursor, EVICTION_CANDIDATE_PAGE_SIZE)?;
             self.eviction_scan_visited_rows
                 .fetch_add(page.scanned_rows, Ordering::Relaxed);
-            if page.entries.is_empty() {
-                if page.skipped_non_evictable > 0 {
-                    self.eviction_scan_skipped_non_evictable
-                        .fetch_add(page.skipped_non_evictable, Ordering::Relaxed);
-                }
-                break;
-            }
-            cursor = page.entries.last().map(|entry| entry.access_order);
+            cursor = page.next_cursor;
             let mut skipped_non_evictable = page.skipped_non_evictable;
             for candidate in page.entries {
-                if estimated_current <= target_bytes {
+                if current <= target_bytes || candidate.access_order > last {
                     break;
                 }
                 if self.is_runtime_pinned(candidate.object_id) {
@@ -1187,10 +1206,9 @@ impl LocalPayloadBackendRuntime {
                     continue;
                 }
                 batch.push(candidate.object_id);
-                estimated_current = estimated_current.saturating_sub(candidate.payload_len);
-                if batch.len() >= EVICTION_DELETE_BATCH_SIZE {
-                    self.evict_batch_internal(&batch, false)?;
-                    batch.clear();
+                planned = planned.saturating_add(candidate.payload_len);
+                if batch.len() >= EVICTION_DELETE_BATCH_SIZE || planned >= current - target_bytes {
+                    current = reclaim(&mut batch, &mut planned, current)?;
                 }
             }
             if skipped_non_evictable > 0 {
@@ -1207,8 +1225,10 @@ impl LocalPayloadBackendRuntime {
                 );
             }
             if !batch.is_empty() {
-                self.evict_batch_internal(&batch, false)?;
-                batch.clear();
+                current = reclaim(&mut batch, &mut planned, current)?;
+            }
+            if cursor.is_none_or(|order| order >= last) {
+                break;
             }
         }
 
@@ -2973,6 +2993,23 @@ mod tests {
         });
         assert_eq!(std::fs::read(&path).unwrap(), b"world");
         assert!(backend.index.get_entry(1).unwrap().is_some());
+    }
+
+    #[test]
+    fn sfs1202_evict_corrupt_discards_handle_reopened_before_unlink() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let backend = small_budget_backend(temp.path());
+        backend
+            .put_with_checksum(1, b"hello", true, Some(0x26c7827d889f6da3))
+            .unwrap();
+        let observed = ObservedPayload::from(&backend.index.get_entry(1).unwrap().unwrap());
+        std::fs::write(backend.layout.payload_object_path(1), b"HELLO").unwrap();
+        backend.payload_store.reopen_before_remove_for_test(1);
+        assert_eq!(
+            backend.evict_corrupt(1, &observed).unwrap(),
+            CorruptEvictionOutcome::Evicted
+        );
+        assert!(backend.payload_store.get(1).is_none());
     }
 
     #[test]
@@ -4847,6 +4884,36 @@ mod tests {
     }
 
     #[test]
+    fn sfs1202_pin_after_selection_uses_next_candidate() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let backend = small_budget_backend(temp.path());
+        for id in 1..=3 {
+            backend.put(id, &[1; 8], true).unwrap();
+        }
+        *backend.before_eviction.lock() = Some(|backend| backend.pin(1));
+        backend.put(4, &[4; 16], false).unwrap();
+        assert_eq!(backend.get(4).unwrap().as_ref(), &[4; 16]);
+        assert_eq!(backend.storage_stats().current_bytes, 32);
+        assert!(backend.contains(1));
+        assert!(!backend.contains(2));
+        assert!(backend.contains(3));
+    }
+
+    #[test]
+    fn sfs1202_rewrite_after_selection_protects_dirty_data_and_continues() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let backend = small_budget_backend(temp.path());
+        for id in 1..=3 {
+            backend.put(id, &[1; 8], true).unwrap();
+        }
+        *backend.before_eviction.lock() = Some(|backend| backend.put(1, &[2; 8], false).unwrap());
+        assert_eq!(backend.evict_to_target_bytes_impl(16, "test").unwrap(), 16);
+        assert_eq!(backend.get(1).unwrap().as_ref(), &[2; 8]);
+        assert!(!backend.contains(2));
+        assert!(backend.contains(3));
+    }
+
+    #[test]
     fn local_backend_eviction_tracks_skipped_non_evictable_scan_rows() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let layout = LocalPayloadLayout::from_cache_root(temp.path());
@@ -4875,11 +4942,11 @@ mod tests {
             "the oldest disposable downloaded/uploaded payload object should be reclaimed first"
         );
         assert!(backend.contains(32));
-        assert!(
+        assert_eq!(
             backend
                 .eviction_scan_skipped_non_evictable
-                .load(std::sync::atomic::Ordering::Relaxed)
-                >= 1
+                .load(Ordering::Relaxed),
+            0
         );
         backend.pin(32);
         let before = backend
