@@ -2052,8 +2052,10 @@ STUDIOFS_FSX_STRESS_SEED=11 cargo test -p studiofs-vfs --lib vfs::tests::fsx_lik
 
 These local metadata tests check open handles after a self-acknowledgement
 or a child purge rebuilds the overlay. They also verify that a foreign rename
-updates the parent of an open, clean directory and the link count of a clean
-hard-linked target, while preserving locally dirty attributes. A pending chmod
+updates the parent of an open or locally edited directory while preserving its
+local UID. A competing local directory rename keeps its sole binding and parent
+through self-acknowledgement, including a rename within the original parent.
+Replay also updates the link count of a clean hard-linked target. A pending chmod
 alone cannot keep a displaced, closed directory alive. The replay-page checks
 also cover a later self-acknowledgement, including removal of stale names while
 an open handle still pins the displaced inode.

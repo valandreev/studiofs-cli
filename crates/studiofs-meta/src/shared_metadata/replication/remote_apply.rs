@@ -3001,6 +3001,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         let mut replay_protected_overlay = OverlayConflictSets::default();
         let mut acknowledged_flushed_event_seq = None;
         let mut applied_self_batch = false;
+        let mut directory_moves = HashMap::new();
         let mut overlay_is_dirty = false;
         let empty_protected_base_inodes = HashSet::new();
         // Inodes this client's own batches removed. Serving cleanup of their
@@ -3034,6 +3035,25 @@ impl<'a> RemoteApplyCoordinator<'a> {
             }
             // Raw events still match the local journal; appliers see the merged namespace.
             let events = RedbMetaEngine::canonicalize_replay_batch_in_txn(txn, &batch.events)?;
+            for event in events.iter() {
+                if let MetaEvent::RenameEntry {
+                    parent,
+                    new_parent,
+                    new_name,
+                    entry,
+                    ..
+                } = event
+                    && entry.kind == FileType::Directory
+                {
+                    // A later same-parent rename changes the final name but
+                    // does not undo an earlier move in this page.
+                    let (destination, changed_parent) = directory_moves
+                        .entry(entry.ino)
+                        .or_insert_with(|| (Vec::new(), false));
+                    *destination = encode_dentry_key(*new_parent, new_name);
+                    *changed_parent |= parent != new_parent;
+                }
+            }
             let rewritten = matches!(events, Cow::Owned(_)).then_some(&events[..]);
             let mut touched_keys = HashSet::new();
             for events in std::iter::once(&batch.events[..]).chain(rewritten) {
@@ -3222,7 +3242,9 @@ impl<'a> RemoteApplyCoordinator<'a> {
             execution.check()?;
         }
         let mut final_overlay = Self::merge_overlay_conflicts(&overlay, &replay_protected_overlay);
-        let pending_namespace = if applied_self_batch {
+        let pending_namespace = if applied_self_batch
+            || (!directory_moves.is_empty() && !overlay.dentry_keys.is_empty())
+        {
             // Published prefixes whose PG version has not replayed yet are
             // still local-only state for the base view, so rebase them too.
             let mut unreplayed = self
@@ -3249,6 +3271,33 @@ impl<'a> RemoteApplyCoordinator<'a> {
             // Captured local-only bindings outrank older included events such as
             // an unreplayed rename source, even after their journal events are acked.
             state.bindings.extend(protected_local_bindings);
+            // A directory has one binding. A pending local rename owns that name
+            // until its self batch is acknowledged, even on a foreign-only page.
+            if !applied_self_batch {
+                state.bindings.retain(|_, entry| {
+                    entry
+                        .as_ref()
+                        .is_some_and(|entry| directory_moves.contains_key(&entry.ino))
+                });
+                state.removed_inodes.clear();
+            }
+            let mut hidden = Vec::new();
+            for (key, entry) in &state.bindings {
+                if let Some(entry) = entry
+                    && let Some((destination, _)) = directory_moves.get(&entry.ino)
+                    && destination != key
+                {
+                    let (parent, name) = decode_dentry_key(destination)?;
+                    if RedbMetaEngine::lookup_merged_exact_in_write_txn(txn, parent, name)?.as_ref()
+                        == Some(entry)
+                    {
+                        hidden.push(destination.clone());
+                    }
+                }
+            }
+            for key in hidden {
+                state.bindings.entry(key).or_insert(None);
+            }
             for key in state.bindings.keys() {
                 if let Some(execution) = execution {
                     execution.check()?;
@@ -3287,6 +3336,16 @@ impl<'a> RemoteApplyCoordinator<'a> {
             applied_any |= txn.without_invalidations(|| {
                 RedbMetaEngine::rebase_pending_local_namespace_in_txn(txn, pending_namespace)
             })?;
+        }
+        for (ino, (destination, changed_parent)) in directory_moves {
+            if let Some(execution) = execution {
+                execution.check()?;
+            }
+            if changed_parent {
+                let (parent, name) = decode_dentry_key(&destination)?;
+                applied_any |=
+                    RedbMetaEngine::reconcile_directory_parent_in_txn(txn, ino, parent, name)?;
+            }
         }
         for (key, before) in &self_bindings_before {
             if let Some(execution) = execution {
