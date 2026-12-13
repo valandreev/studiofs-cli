@@ -106,7 +106,7 @@ pub async fn validate_layout_and_library(
 enum LoadedLibraryState {
     Absent,
     MatchesExpected,
-    Mismatch { loaded_checksum: String },
+    Mismatch,
 }
 
 /// Inspects `FUNCTION LIST LIBRARYNAME studiofs_meta_v1 WITHCODE` and compares
@@ -143,7 +143,7 @@ async fn inspect_loaded_library(
     if loaded_checksum == studiofs_meta_v1_checksum() {
         Ok(LoadedLibraryState::MatchesExpected)
     } else {
-        Ok(LoadedLibraryState::Mismatch { loaded_checksum })
+        Ok(LoadedLibraryState::Mismatch)
     }
 }
 
@@ -160,14 +160,11 @@ async fn ensure_library_loaded(
                 "studiofs_meta_v1 Redis Function library is not loaded; explicit install required",
             ),
         }),
-        LoadedLibraryState::Mismatch { loaded_checksum } => {
-            Err(SharedMetadataError::RepairRequired {
-                detail: RedactedBackendMessage::new(format!(
-                    "loaded studiofs_meta_v1 library checksum {loaded_checksum} disagrees with expected {}; explicit install or upgrade required",
-                    studiofs_meta_v1_checksum()
-                )),
-            })
-        }
+        LoadedLibraryState::Mismatch => Err(SharedMetadataError::RepairRequired {
+            detail: RedactedBackendMessage::new(
+                "loaded studiofs_meta_v1 library checksum differs - explicit install or upgrade required",
+            ),
+        }),
     }
 }
 
@@ -308,12 +305,11 @@ pub async fn install_layout_and_library(
 
         match inspect_loaded_library(transport, OP_INSTALL, ctx).await? {
             LoadedLibraryState::MatchesExpected => {}
-            LoadedLibraryState::Mismatch { loaded_checksum } => {
+            LoadedLibraryState::Mismatch => {
                 return Err(SharedMetadataError::RepairRequired {
-                    detail: RedactedBackendMessage::new(format!(
-                        "loaded studiofs_meta_v1 library checksum {loaded_checksum} differs from expected {}; refusing to replace server-wide functions",
-                        studiofs_meta_v1_checksum()
-                    )),
+                    detail: RedactedBackendMessage::new(
+                        "loaded studiofs_meta_v1 library checksum differs - refusing to replace server-wide functions",
+                    ),
                 });
             }
             LoadedLibraryState::Absent => {
@@ -324,12 +320,11 @@ pub async fn install_layout_and_library(
                 if let Err(load_err) = execute_durable(transport, &load, OP_INSTALL, ctx).await {
                     match inspect_loaded_library(transport, OP_INSTALL, ctx).await {
                         Ok(LoadedLibraryState::MatchesExpected) => {}
-                        Ok(LoadedLibraryState::Mismatch { loaded_checksum }) => {
+                        Ok(LoadedLibraryState::Mismatch) => {
                             return Err(SharedMetadataError::RepairRequired {
-                                detail: RedactedBackendMessage::new(format!(
-                                    "concurrent installer loaded studiofs_meta_v1 checksum {loaded_checksum} differing from expected {}; refusing to replace server-wide functions",
-                                    studiofs_meta_v1_checksum()
-                                )),
+                                detail: RedactedBackendMessage::new(
+                                    "concurrent installer loaded a different studiofs_meta_v1 revision - refusing to replace server-wide functions",
+                                ),
                             });
                         }
                         Ok(LoadedLibraryState::Absent) | Err(_) => return Err(load_err),
@@ -1356,6 +1351,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SharedMetadataError::RepairRequired { .. }));
+        assert!(
+            err.to_string()
+                .contains("explicit install or upgrade required")
+        );
     }
 
     #[tokio::test]
@@ -1482,6 +1481,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, SharedMetadataError::RepairRequired { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to replace server-wide functions")
+        );
         let commands = transport.commands();
         assert_eq!(commands.len(), 4);
         assert!(
@@ -1511,6 +1515,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, SharedMetadataError::RepairRequired { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to replace server-wide functions")
+        );
         assert_eq!(transport.commands().last().unwrap()[0], "EVAL");
     }
 

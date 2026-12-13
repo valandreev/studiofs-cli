@@ -1133,19 +1133,16 @@ impl DataStore {
 
     /// Get the S3 object key for a generic object (content-addressable).
     ///
-    /// Format: `{configured_data_prefix}{ab}/{cd}/{id}` for IDs with at least
-    /// four characters, or `{configured_data_prefix}{id}` for shorter IDs.
+    /// Keep both two-byte directories when both slices are valid UTF-8.
+    /// Short IDs and IDs split inside a character use the prefix directly.
     pub fn object_key(&self, object_id: &str) -> String {
         let configured_prefix = self.config.data_prefix.trim_end_matches('/');
-        if object_id.len() < 4 {
-            return format!("{configured_prefix}/{object_id}");
+        match (object_id.get(..2), object_id.get(2..4)) {
+            (Some(first), Some(second)) => {
+                format!("{configured_prefix}/{first}/{second}/{object_id}")
+            }
+            _ => format!("{configured_prefix}/{object_id}"),
         }
-        format!(
-            "{configured_prefix}/{}/{}/{}",
-            &object_id[0..2],
-            &object_id[2..4],
-            object_id
-        )
     }
 
     /// Upload a generic object to S3.
@@ -4301,6 +4298,21 @@ mod tests {
                 VolumeMarkerClaim::AlreadyOurs(ours)
             );
         }
+    }
+
+    #[test]
+    fn sfs1211_object_keys_do_not_split_utf8() {
+        let mut config = encrypted_test_config();
+        config.data_prefix = "tenant/demo/".into();
+        let store =
+            DataStore::with_operator_for_test(&config, Operator::new(Memory::default()).unwrap())
+                .unwrap();
+        for id in ["a界bc", "abc界", "abc"] {
+            assert_eq!(store.object_key(id), format!("tenant/demo/{id}"));
+        }
+        assert_eq!(store.object_key("abcd"), "tenant/demo/ab/cd/abcd");
+        assert_eq!(store.object_key("abcd界"), "tenant/demo/ab/cd/abcd界");
+        assert_eq!(store.object_key("éé"), "tenant/demo/é/é/éé");
     }
 
     #[tokio::test]
