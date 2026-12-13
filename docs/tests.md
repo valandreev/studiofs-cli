@@ -2861,6 +2861,17 @@ The `release_fh_` filter also runs the earlier release tests. These checks are
 unit-level: they do not prove the mounted kernel invalidation or the mounted
 read path.
 
+### Unix unmount and mount record cleanup
+
+On Unix, run the following CLI regressions without mounting a volume.
+They use injected signal and detach functions to check PID validation,
+lock checks before termination and escalation, and the different outcomes
+of `EPERM` and `ESRCH`. The mount record must remain while the lock is held.
+
+```sh
+cargo test -p studiofs --bin studiofs -- unix_unmount_ unix_signals_reject_group_selectors
+```
+
 ### Smoke test descriptions
 
 The `mount_sanity` integration tests in each bridge crate contain two tiers:
