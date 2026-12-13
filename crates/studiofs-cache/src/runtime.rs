@@ -1481,10 +1481,27 @@ impl LocalPayloadBackendRuntime {
             return Ok(());
         }
 
-        let mut updates = Vec::with_capacity(entries.len());
-        let mut persisted_entries = Vec::with_capacity(entries.len());
         // Eviction and upload-drain retries only see committed index rows.
         let mut committed_bytes = self.index.stats()?.budgeted_bytes();
+        // Reject an impossible writer batch before evicting anything or waiting for uploads.
+        let mut remaining_writer_bytes = 0_u64;
+        if !scratch && let Some(budget) = self.budget_governor.budget_bytes() {
+            remaining_writer_bytes = entries
+                .iter()
+                .filter(|entry| !entry.evictable)
+                .fold(0_u64, |total, entry| {
+                    total.saturating_add(entry.data.len() as u64)
+                });
+            if remaining_writer_bytes > budget {
+                return Err(LocalPayloadBackendError::CapacityExhausted {
+                    needed: remaining_writer_bytes,
+                    free: self.budget_governor.free_bytes(committed_bytes),
+                });
+            }
+        }
+
+        let mut updates = Vec::with_capacity(entries.len());
+        let mut persisted_entries = Vec::with_capacity(entries.len());
         let mut batch_pending_bytes = 0_u64;
 
         for entry in entries {
@@ -1496,6 +1513,18 @@ impl LocalPayloadBackendRuntime {
             })?;
 
             let incoming_bytes = batch_pending_bytes.saturating_add(payload_len);
+            // Downloads must leave room for all remaining writer blocks.
+            if !scratch
+                && entry.evictable
+                && self
+                    .budget_governor
+                    .exceeds_budget_after_insert(remaining_writer_bytes, incoming_bytes)
+            {
+                continue;
+            }
+            if !entry.evictable {
+                remaining_writer_bytes = remaining_writer_bytes.saturating_sub(payload_len);
+            }
             if !scratch
                 && let Some(target_bytes) = self
                     .budget_governor
@@ -4159,6 +4188,10 @@ mod tests {
             Some(32),
         )
         .unwrap();
+        backend.put(10, &[0xAA; 16], true).unwrap();
+        backend.put(11, &[0xBB; 16], false).unwrap();
+        backend.mark_uploading(11).unwrap();
+        *backend.low_space_wait_timeout.lock() = Duration::ZERO;
         let entries = [1, 2, 3].map(|object_id| LocalPayloadPut {
             object_id,
             data: Bytes::from_static(&[1; 16]),
@@ -4166,18 +4199,61 @@ mod tests {
         });
 
         let error = backend.put_batch(&entries).unwrap_err();
+        assert!(
+            backend.contains(10),
+            "an impossible batch evicted cached data"
+        );
+        assert!(backend.contains(11));
+        assert_eq!(backend.low_space_exhausted_wait_count(), 0);
         assert!(matches!(
             error,
             LocalPayloadBackendError::CapacityExhausted {
                 needed: 48,
-                free: 32
+                free: 0
             }
         ));
         for entry in entries {
             assert!(!backend.contains(entry.object_id));
             assert!(!layout.payload_object_path(entry.object_id).exists());
         }
-        assert_eq!(backend.index.stats().unwrap().budgeted_bytes(), 0);
+        assert_eq!(backend.index.stats().unwrap().budgeted_bytes(), 32);
+    }
+
+    #[test]
+    fn batch_budget_waits_for_upload_to_fit_the_whole_writer_batch() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let layout = LocalPayloadLayout::from_cache_root(temp.path());
+        create_v3_marker(&layout);
+        let backend = LocalPayloadBackendRuntime::open_with_budget(
+            LocalPayloadBackendConfig {
+                cache_root: temp.path().to_path_buf(),
+                volume_uuid: [0x73; 16],
+            },
+            Some(32),
+        )
+        .unwrap();
+        backend.put(10, &[0xAA; 16], false).unwrap();
+        backend.mark_uploading(10).unwrap();
+        let entries = [1, 2].map(|object_id| LocalPayloadPut {
+            object_id,
+            data: Bytes::from_static(&[1; 16]),
+            evictable: false,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        *backend.low_space_wait_probe.lock() = Some(tx);
+        *backend.low_space_wait_timeout.lock() = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| backend.put_batch(&entries));
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(!backend.contains(1));
+            backend.mark_uploaded(10).unwrap();
+            writer.join().unwrap().unwrap();
+        });
+        assert!(!backend.contains(10));
+        assert!(backend.contains(1));
+        assert!(backend.contains(2));
+        assert_eq!(backend.index.stats().unwrap().budgeted_bytes(), 32);
+        assert_eq!(backend.low_space_progress_wait_count(), 1);
     }
 
     #[test]
@@ -4194,7 +4270,7 @@ mod tests {
         )
         .unwrap();
         backend.put(1, &[1; 16], true).unwrap();
-        let entries = [2, 3, 4, 5].map(|object_id| LocalPayloadPut {
+        let entries = [2, 4, 3, 5].map(|object_id| LocalPayloadPut {
             object_id,
             data: Bytes::from_static(&[2; 16]),
             evictable: object_id >= 4,

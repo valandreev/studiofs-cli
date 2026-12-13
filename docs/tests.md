@@ -2490,9 +2490,10 @@ Linux mount followed by `fsync` of the file, which must succeed.
 ### Batch writes under cache pressure
 
 Run `cargo test -p studiofs-cache --lib batch_budget_` with local storage only.
-The two regressions check that an oversized writer batch fails before any
-block reaches disk and that eviction and skipped downloads still account for
-blocks already accepted into the same batch.
+An oversized writer batch must fail without evicting cached data or waiting
+for uploads. A batch that can fit after an upload completes must account for
+all pending blocks on retry. The mixed batch test checks that eviction and
+skipped downloads preserve the same accounting.
 
 ### SFS-752 Upload Queue Pin Ownership
 
