@@ -172,6 +172,10 @@ const OPAQUE_TOKEN_MIN_LEN: usize = 16;
 const LONG_TOKEN_MIN_LEN: usize = 20;
 
 fn looks_like_opaque_token(word: &str) -> bool {
+    // Public Redis Function library name used in repair instructions.
+    if word == "studiofs_meta_v1" {
+        return false;
+    }
     let word = word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
     word.len() >= LONG_TOKEN_MIN_LEN
         || (word.len() >= OPAQUE_TOKEN_MIN_LEN
@@ -697,5 +701,31 @@ impl SharedMetadataError {
 impl From<SharedMetadataError> for MetaError {
     fn from(error: SharedMetadataError) -> Self {
         error.into_meta_error()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RedactedBackendMessage;
+
+    #[test]
+    fn sfs1211_only_known_library_name_survives_token_redaction() {
+        let detail = RedactedBackendMessage::new(
+            "studiofs_meta_v1 Redis Function library is not loaded; explicit install required",
+        );
+        assert!(detail.as_str().contains("studiofs_meta_v1"));
+        assert!(detail.as_str().contains("explicit install required"));
+        for unsafe_message in [
+            "studiofs_meta_v2",
+            "studiofs_meta_v1x",
+            "_studiofs_meta_v1_",
+            "studiofs_meta_v1 another_opaque_123",
+            "studiofs_meta_v1 password=example",
+        ] {
+            assert_eq!(
+                RedactedBackendMessage::new(unsafe_message).as_str(),
+                RedactedBackendMessage::FALLBACK
+            );
+        }
     }
 }

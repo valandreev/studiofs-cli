@@ -578,6 +578,14 @@ impl MetaAcl for PgMetaEngine {
     fn get_acl_rule(&self, ino: Ino, principal: &str) -> MetaResult<Option<AccessLevel>> {
         self.local.get_acl_rule(ino, principal)
     }
+
+    fn get_acl_rules_batch(
+        &self,
+        inos: &[Ino],
+        principal: &str,
+    ) -> MetaResult<std::collections::HashMap<Ino, AccessLevel>> {
+        self.local.get_acl_rules_batch(inos, principal)
+    }
 }
 
 impl MetaEngine for PgMetaEngine {
