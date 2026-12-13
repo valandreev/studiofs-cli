@@ -920,6 +920,8 @@ async fn run_start_after_listing<S: JanitorObjectStore>(
 ) -> anyhow::Result<()> {
     // Last position whose closed candidates were fully processed; a stop rolls back only to here.
     let mut committed = checkpoint.clone();
+    // Later successful batches cannot close a gap in this sweep's coverage.
+    let mut sweep_failed = false;
     super::set_live_progress_phase(ctx.budget.progress.as_ref(), "listing");
     eprintln!("janitor phase=initial_listing started");
     let listing_started = Instant::now();
@@ -1015,6 +1017,7 @@ async fn run_start_after_listing<S: JanitorObjectStore>(
             .peak_buffered_candidates
             .max(u64::try_from(candidates.len()).unwrap_or(u64::MAX));
         if candidates.len() == MAX_JANITOR_ELIGIBILITY_BATCH {
+            let errors_before = (stats.head_errors, stats.delete_errors);
             process_candidate_batch(
                 ctx,
                 std::mem::take(&mut candidates),
@@ -1024,10 +1027,13 @@ async fn run_start_after_listing<S: JanitorObjectStore>(
                 stats,
             )
             .await?;
+            sweep_failed |= (stats.head_errors, stats.delete_errors) != errors_before;
             if stats.outcome != CycleOutcome::Complete {
-                *checkpoint = committed.clone();
-                stats.scan_complete = false;
+                sweep_failed = true;
                 break;
+            }
+            if sweep_failed {
+                continue;
             }
             committed = checkpoint.clone();
             // Saved per batch, so a later listing or metadata failure keeps this progress.
@@ -1046,21 +1052,26 @@ async fn run_start_after_listing<S: JanitorObjectStore>(
     );
     if reached_eof {
         candidates.extend(current.take());
-        checkpoint.after_key = None;
-        checkpoint.pending_object_id = None;
-        checkpoint.pending_key = None;
-        stats.scan_complete = true;
     }
     if !candidates.is_empty() {
         let listing_outcome = stats.outcome;
         stats.outcome = CycleOutcome::Complete;
+        let errors_before = (stats.head_errors, stats.delete_errors);
         process_candidate_batch(ctx, candidates, now, now_unix, cycle_started, stats).await?;
-        if stats.outcome != CycleOutcome::Complete {
-            *checkpoint = committed;
-            stats.scan_complete = false;
-        } else {
+        sweep_failed |= (stats.head_errors, stats.delete_errors) != errors_before
+            || stats.outcome != CycleOutcome::Complete;
+        if stats.outcome == CycleOutcome::Complete {
             stats.outcome = listing_outcome;
         }
+    }
+    if sweep_failed {
+        *checkpoint = committed;
+        stats.scan_complete = false;
+    } else if reached_eof {
+        checkpoint.after_key = None;
+        checkpoint.pending_object_id = None;
+        checkpoint.pending_key = None;
+        stats.scan_complete = true;
     }
     if stats.outcome == CycleOutcome::Complete && !reached_eof {
         stats.outcome = CycleOutcome::ScanBudgetExhausted;

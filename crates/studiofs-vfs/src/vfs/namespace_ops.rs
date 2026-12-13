@@ -2854,6 +2854,7 @@ impl StudioVfs {
         ino: Ino,
     ) -> VfsResult<(Vec<DirEntry>, HashMap<Ino, InodeAttr>)> {
         self.enforce_metadata_serving_lifecycle()?;
+        let acl_epochs = self.acl_epochs();
         let parent_effective = self.effective_access_level(ino)?;
         if parent_effective == AccessLevel::NoAccess {
             return Ok((Vec::new(), HashMap::new()));
@@ -3074,7 +3075,7 @@ impl StudioVfs {
             Err(_) => false,
         });
         for (entry_ino, level) in cache_updates {
-            self.effective_access_level_cache_insert(entry_ino, level);
+            self.effective_access_level_cache_insert(entry_ino, level, acl_epochs);
         }
 
         let mut needs_generation_bump = false;
@@ -3123,6 +3124,7 @@ impl StudioVfs {
         &self,
         ino: Ino,
     ) -> VfsResult<super::DirectoryEnumerationObservation> {
+        let acl_epochs = self.acl_epochs();
         let access_level = self.effective_access_level(ino)?;
         let namespace = self.namespace_cache_token_for_parent(ino);
         Ok(super::DirectoryEnumerationObservation {
@@ -3133,8 +3135,8 @@ impl StudioVfs {
                 .namespace
                 .attribute_generation
                 .load(Ordering::Acquire),
-            acl_epoch: self.state.acl.acl_epoch.load(Ordering::Acquire),
-            acl_namespace_epoch: self.state.acl.acl_namespace_epoch.load(Ordering::Acquire),
+            acl_epoch: acl_epochs.acl_epoch,
+            acl_namespace_epoch: acl_epochs.acl_namespace_epoch,
             access_level: access_level as u8,
         })
     }
@@ -5417,7 +5419,7 @@ mod tests {
     use super::super::local_dirty::PendingPayload;
     use super::super::tests::make_unstarted_test_vfs;
     use super::*;
-    use bytes::BytesMut;
+    use bytes::Bytes;
     use studiofs_meta::schema::ROOT_INO;
     use studiofs_meta::{MetaFsOps, MetaInodes, MetaNamespace};
 
@@ -6313,7 +6315,7 @@ mod tests {
         vfs.state.local_dirty.pending_payloads.lock().insert(
             (missing.ino, 0),
             PendingPayload {
-                data: BytesMut::from(&b"stale"[..]),
+                data: Bytes::from_static(b"stale"),
                 dirty: true,
                 reserved_object_id: None,
                 persisted_len: None,
@@ -6357,7 +6359,7 @@ mod tests {
         vfs.state.local_dirty.pending_payloads.lock().insert(
             (replacement.ino, 0),
             PendingPayload {
-                data: BytesMut::from(&b"keep"[..]),
+                data: Bytes::from_static(b"keep"),
                 dirty: true,
                 reserved_object_id: None,
                 persisted_len: None,
@@ -6467,7 +6469,7 @@ mod tests {
         vfs.state.local_dirty.pending_payloads.lock().insert(
             (live.ino, 0),
             PendingPayload {
-                data: BytesMut::from(&b"live"[..]),
+                data: Bytes::from_static(b"live"),
                 dirty: true,
                 reserved_object_id: None,
                 persisted_len: None,

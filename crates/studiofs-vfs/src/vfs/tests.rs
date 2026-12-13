@@ -18843,7 +18843,7 @@ fn deferred_create_conflict_keeps_competing_entry_visible_through_vfs_lookup() {
         vfs.state.local_dirty.pending_payloads.lock().insert(
             (deferred.ino, 0),
             PendingPayload {
-                data: payload,
+                data: payload.freeze(),
                 dirty: true,
                 reserved_object_id: None,
                 persisted_len: None,
