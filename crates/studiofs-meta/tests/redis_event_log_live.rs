@@ -2433,6 +2433,85 @@ async fn upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis
     run_live(server.url(), upload_ledger_scenario).await;
 }
 
+#[tokio::test]
+#[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
+async fn publication_fences_legacy_janitor_retries() {
+    let Some(server) = DisposableRedisServer::start("publication_fences_legacy_janitor_retries")
+    else {
+        return;
+    };
+    run_live(server.url(), |vol| async move {
+        vol.create_volume(&VolumeSettings::default()).await;
+        let session = vol.register("retry-owner").await;
+        let (adapter, slot) = vol.bound_adapter().await;
+        let oid = object_id(5, 1);
+        let field = oid.to_string();
+        let mut req = request(
+            "retry-client",
+            session.fence(),
+            vec![
+                batch(vec![base_slices(9, &[object_id(5, 2)])]),
+                batch(vec![base_slices(10, &[oid])]),
+            ],
+        );
+        let pool = vol.pool.as_ref();
+        let uploads = &vol.keys.gc_uploads;
+        for message in [
+            "remote deletion retry required",
+            "cli janitor remote deletion retry required",
+        ] {
+            let doc = serde_json::json!({"state": "retry_wait", "last_error": message}).to_string();
+            hset(pool, uploads, &[(&field, &doc)]).await;
+            assert_refused_without_writes(
+                &vol,
+                &adapter,
+                &req,
+                SharedMetadataError::PublicationFenced(PublicationFenceReason::PayloadObjectFenced),
+                message,
+            )
+            .await;
+            assert_eq!(hget(pool, uploads, &field).await, Some(doc));
+            assert!(!hexists(pool, &vol.keys.snap_refcnt, &field).await);
+        }
+
+        hset(
+            pool,
+            uploads,
+            &[(
+                &field,
+                r#"{"state":"retry_wait","last_error":"remote proof retry required"}"#,
+            )],
+        )
+        .await;
+        req.retained_publication_digest = Some(RETAINED_DIGEST);
+        publish(&adapter, &req).await;
+        let raw = hget(pool, uploads, &field).await.expect("upload record");
+        let doc: serde_json::Value = serde_json::from_str(&raw).expect("upload JSON");
+        assert_eq!(doc["state"], "published");
+
+        // A later ledger change must not mask a committed slot or receipt.
+        let legacy =
+            r#"{"state":"retry_wait","last_error":"cli janitor remote deletion retry required"}"#;
+        hset(pool, uploads, &[(&field, legacy)]).await;
+        let replay = adapter
+            .publish_event_batch_with_slot(
+                &req,
+                RedisBatchIdentity {
+                    client_slot: slot,
+                    slot_seq: 1,
+                },
+                &ctx(),
+            )
+            .await
+            .expect("replay acknowledged slot");
+        assert!(replay.response.deduplicated);
+        assert!(publish(&adapter, &req).await.deduplicated);
+        assert_eq!(head(&adapter).await, 2);
+        assert_eq!(hget(pool, uploads, &field).await.as_deref(), Some(legacy));
+    })
+    .await;
+}
+
 async fn cocommit(vol: Arc<LiveVolume>) {
     vol.create_volume(&VolumeSettings::default()).await;
     let session = vol.register("cocommit-owner").await;
