@@ -72,7 +72,7 @@ pub(super) fn discover_sessions_in(
     Ok(sessions)
 }
 
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 pub(super) struct MountRecord {
     #[serde(default)]
     pub(super) record_version: u32,
@@ -89,25 +89,14 @@ pub(super) struct MountRecord {
     pub(super) extra: BTreeMap<String, serde_json::Value>,
 }
 
-pub(super) fn publish_discovery(
-    mount_point: &str,
-    discovery: &LocalDiagnosticsDiscovery,
-) -> Result<()> {
-    let record_path = utils::pid_file_path(mount_point)?;
-    if let Some(parent) = record_path.parent() {
-        ensure_owner_only_directory(parent)?;
+impl std::fmt::Debug for MountRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MountRecord")
+            .field("record_version", &self.record_version)
+            .field("pid", &self.pid)
+            .field("has_diagnostics", &self.diagnostics.is_some())
+            .finish_non_exhaustive()
     }
-    let bytes = fs::read(&record_path).with_context(|| {
-        format!(
-            "read mount record '{}' before publishing diagnostics",
-            record_path.display()
-        )
-    })?;
-    let mut record: MountRecord = serde_json::from_slice(&bytes)?;
-    record.diagnostics = Some(discovery.clone());
-    fs::write(&record_path, serde_json::to_vec_pretty(&record)?)?;
-    ensure_owner_only_file(&record_path)?;
-    Ok(())
 }
 
 pub(super) fn discovery_from_source(
@@ -589,17 +578,6 @@ pub(super) fn ensure_owner_only_directory(path: &Path) -> Result<()> {
 
 #[cfg(not(unix))]
 pub(super) fn ensure_owner_only_directory(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-pub(super) fn ensure_owner_only_file(path: &Path) -> Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("restrict file permissions for '{}'", path.display()))
-}
-
-#[cfg(not(unix))]
-pub(super) fn ensure_owner_only_file(_path: &Path) -> Result<()> {
     Ok(())
 }
 
