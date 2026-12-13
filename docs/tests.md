@@ -1643,6 +1643,17 @@ must still transition to `published`. The PostgreSQL test needs a disposable
 local database via `STUDIOFS_TEST_PG_DSN`. The Redis test starts its own
 Valkey 9.2.1 container through Docker.
 
+The Redis adapter keeps the exact 0.2.7 Lua v1 library and checksum. Before
+publication it reads only the distinct object IDs in the projected inode
+replacements, one `HMGET` per 1,000 IDs and none for an empty set. On a
+legacy CLI retry it also checks the client acknowledgement and, if needed,
+the retained receipt so Lua can still deduplicate a committed request.
+Both v1 deletion settlement paths keep retries in `delete_pending`, which Lua
+checks atomically. No supported writer creates the legacy CLI row between
+the read and publication. A future writer that introduces such a transition
+would need an atomic server-side fence. Older unpatched clients do not
+perform this additional check.
+
 ```bash
 cargo test -p studiofs-meta --lib publication_rejects_deleted_payload_object -- --ignored
 cargo test -p studiofs-meta --features redis --test redis_event_log_live publication_fences_legacy_janitor_retries -- --ignored

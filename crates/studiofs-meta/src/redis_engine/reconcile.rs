@@ -24,12 +24,10 @@ use crate::shared_metadata::types::{
 
 use super::diagnostics::{RedisDiagnosticsRecorder, RedisPublishMetrics};
 use super::keyspace::VolumeKeys;
-use super::lua_library::publish_event_batch_cmd;
 use super::notifications::{metadata_hint_payload, publish_hint};
 use super::publish::{
-    AOF_CONFIRM_TTL, RedisBatchIdentity, RedisPublishOutcome, build_lua_publish_request,
-    elapsed_us, ensure_aof_barrier, integrity_error, publish_prepared_event_batch_once,
-    storage_error,
+    AOF_CONFIRM_TTL, RedisBatchIdentity, RedisPublishOutcome, elapsed_us, ensure_aof_barrier,
+    integrity_error, prepare_publish, publish_prepared_event_batch_once, storage_error,
 };
 use super::replay::read_head_state;
 use super::transport::{RedisCommandTransport, map_transport_error};
@@ -230,6 +228,31 @@ async fn hget(
             OP_RECONCILE,
             "unexpected reconcile hash reply type",
         )),
+    }
+}
+
+// Acknowledgements never move backwards, slot IDs are not reused and
+// v1 retains receipts. A later FCALL therefore cannot make a fresh write.
+pub(super) async fn publication_already_recorded(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    identity: RedisBatchIdentity,
+    digest: Option<[u8; 32]>,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<bool> {
+    let ack = hget(transport, &keys.client_ack, identity.client_slot, ctx).await?;
+    if ack
+        .as_deref()
+        .and_then(ClientAckRecord::parse)
+        .is_some_and(|ack| ack.last_acked_slot_seq >= identity.slot_seq)
+    {
+        return Ok(true);
+    }
+    match digest {
+        Some(digest) => Ok(hget(transport, &keys.receipts, digest.as_slice(), ctx)
+            .await?
+            .is_some()),
+        None => Ok(false),
     }
 }
 
@@ -562,15 +585,14 @@ pub async fn publish_event_batch_reconciled(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<RedisPublishOutcome> {
     ctx.check("publish_event_batch")?;
-    let lua = build_lua_publish_request(request, identity)?;
-    let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
+    let (cmd, fingerprint) = prepare_publish(transport, keys, request, identity, ctx).await?;
     publish_prepared_event_batch_reconciled(
         transport,
         keys,
         request,
         &cmd,
         identity,
-        &lua.request_fingerprint,
+        &fingerprint,
         max_reconcile_attempts,
         diagnostics,
         &AtomicBool::new(false),

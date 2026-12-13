@@ -3,7 +3,7 @@
 //! [`build_lua_publish_request`](crate::redis_engine::publish::build_lua_publish_request) projects a [`PublishEventBatchRequest`](crate::shared_metadata::types::PublishEventBatchRequest) onto the
 //! `sfs_publish_event_batch` `FCALL`: per batch, the events, the trash-authority
 //! operations, the ACL writes, and the object-reference replacements. One
-//! [`publish_event_batch_once`](crate::redis_engine::publish::publish_event_batch_once) call is one `FCALL` plus its durability proof.
+//! [`publish_event_batch_once`](crate::redis_engine::publish::publish_event_batch_once) call checks referenced uploads, then issues one `FCALL` plus its durability proof.
 //! Recovery after an unknown outcome lives in [`super::reconcile`](crate::redis_engine::reconcile).
 
 #![forbid(unsafe_code)]
@@ -351,6 +351,79 @@ pub fn build_lua_publish_request(
     })
 }
 
+// The released v1 library checks mounted deletion retries but misses legacy
+// CLI retries. Neither v1 settlement path creates these rows (both retain
+// delete_pending), so a clean read stays safe through FCALL and its retries.
+// Lua still checks all live deletion transitions atomically.
+pub(super) async fn prepare_publish(
+    transport: &dyn RedisCommandTransport,
+    keys: &VolumeKeys,
+    request: &PublishEventBatchRequest,
+    identity: RedisBatchIdentity,
+    ctx: &RemoteCallContext,
+) -> SharedMetadataResult<(redis::Cmd, String)> {
+    let lua = build_lua_publish_request(request, identity)?;
+    let mut ids: Vec<_> = lua
+        .batches
+        .iter()
+        .flat_map(|batch| &batch.inode_replacements)
+        .flat_map(|replacement| replacement.object_ids.iter().copied())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    'uploads: for chunk in ids.chunks(1000) {
+        ctx.check(OP_PUBLISH)?;
+        let mut cmd = redis::cmd("HMGET");
+        cmd.arg(&keys.gc_uploads).arg(chunk);
+        let reply = transport
+            .query_value(&cmd, ctx)
+            .await
+            .map_err(|error| map_transport_error(OP_PUBLISH, error, ctx))?;
+        let redis::Value::Array(rows) = reply else {
+            return Err(integrity_error(OP_PUBLISH, "invalid upload ledger reply"));
+        };
+        if rows.len() != chunk.len() {
+            return Err(integrity_error(
+                OP_PUBLISH,
+                "incomplete upload ledger reply",
+            ));
+        }
+        for row in rows {
+            let bytes = match row {
+                redis::Value::Nil => continue,
+                redis::Value::BulkString(bytes) => bytes,
+                _ => return Err(integrity_error(OP_PUBLISH, "invalid upload ledger field")),
+            };
+            let doc: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| integrity_error(OP_PUBLISH, "malformed upload ledger record"))?;
+            if doc["state"] == "retry_wait"
+                && doc["last_error"] == "cli janitor remote deletion retry required"
+            {
+                if !super::reconcile::publication_already_recorded(
+                    transport,
+                    keys,
+                    identity,
+                    lua.retained_publication_digest,
+                    ctx,
+                )
+                .await?
+                {
+                    return Err(SharedMetadataError::PublicationFenced(
+                        PublicationFenceReason::PayloadObjectFenced,
+                    ));
+                }
+                // Only a duplicate or a refusal is possible. Let Lua validate
+                // the session and fingerprint and return the original range.
+                break 'uploads;
+            }
+        }
+    }
+    Ok((
+        publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua),
+        lua.request_fingerprint,
+    ))
+}
+
 async fn fcall_waitaof(
     transport: &dyn RedisCommandTransport,
     cmd: &redis::Cmd,
@@ -506,8 +579,7 @@ pub async fn publish_event_batch_once(
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<RedisPublishOutcome> {
     ctx.check(OP_PUBLISH)?;
-    let lua = build_lua_publish_request(request, identity)?;
-    let cmd = publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua);
+    let (cmd, _) = prepare_publish(transport, keys, request, identity, ctx).await?;
     publish_prepared_event_batch_once(
         transport,
         keys,
