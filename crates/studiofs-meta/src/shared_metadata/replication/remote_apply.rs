@@ -17,6 +17,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+mod journal_view;
+use journal_view::ReplayJournal;
+
 const REPLAY_LOCK_WAIT_SLICE: Duration = Duration::from_millis(10);
 
 /// Every row in a persisted event batch must have the same client identity.
@@ -323,6 +326,7 @@ struct SelfBatchPrepareInput<'a> {
     batch_version: i64,
     batch_events: &'a [MetaEvent],
     pending_self_batches: &'a [Vec<MetaEvent>],
+    local_events: &'a [MetaEvent],
     flushed_event_seq: u64,
     next_event_seq: u64,
 }
@@ -1175,6 +1179,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         removed
     }
 
+    #[cfg(test)]
     pub(crate) fn local_regular_file_state_needs_foreign_protection(
         &self,
         ino: Ino,
@@ -2401,23 +2406,6 @@ impl<'a> RemoteApplyCoordinator<'a> {
         Self::overlay_conflicts_for_local_events(&events, start, excluded_ranges, execution)
     }
 
-    fn overlay_conflicts_for_local_range_in_txn(
-        txn: &RedbWriteTransaction<'_>,
-        start: u64,
-        end: u64,
-        excluded_ranges: &[LocalEventRange],
-        execution: Option<&RemoteReplayExecution<'_>>,
-    ) -> MetaResult<OverlayConflictSets> {
-        if end <= start {
-            return Ok(OverlayConflictSets::default());
-        }
-        let events =
-            RedbMetaEngine::read_events_range_in_write_txn_with_check(txn, start, end, || {
-                execution.map_or(Ok(()), RemoteReplayExecution::check)
-            })?;
-        Self::overlay_conflicts_for_local_events(&events, start, excluded_ranges, execution)
-    }
-
     #[cfg(test)]
     pub(crate) fn acknowledge_local_prefix_from_self_batch(
         &self,
@@ -2449,7 +2437,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         txn: &RedbWriteTransaction<'_>,
         batch_events: &[MetaEvent],
         pending_start: u64,
-        pending_end: u64,
+        pending_events: &[MetaEvent],
         execution: Option<&RemoteReplayExecution<'_>>,
     ) -> MetaResult<()> {
         let mut keys = Vec::new();
@@ -2465,10 +2453,9 @@ impl<'a> RemoteApplyCoordinator<'a> {
             return Ok(());
         }
         // No exclusions: published-but-unreplayed events can still reach base.
-        let pending = Self::overlay_conflicts_for_local_range_in_txn(
-            txn,
+        let pending = Self::overlay_conflicts_for_local_events(
+            pending_events,
             pending_start,
-            pending_end,
             &[],
             execution,
         )?;
@@ -2489,6 +2476,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             batch_version,
             batch_events,
             pending_self_batches,
+            local_events,
             flushed_event_seq,
             next_event_seq,
         } = *input;
@@ -2496,16 +2484,10 @@ impl<'a> RemoteApplyCoordinator<'a> {
             return Ok((None, HashSet::new()));
         }
         let start = flushed_event_seq.max(1);
-        let local_events = RedbMetaEngine::read_events_range_in_write_txn_with_check(
-            txn,
-            flushed_event_seq,
-            next_event_seq,
-            || execution.map_or(Ok(()), RemoteReplayExecution::check),
-        )?;
         // After a restart the in-memory retirement is gone; only base proves a loss.
-        let lost = super::batching::lost_terminal_records_in_txn(txn, &local_events)?;
+        let lost = super::batching::lost_terminal_records_in_txn(txn, local_events)?;
         let consumed = if pending_self_batches.is_empty() {
-            Self::matching_local_prefix_omitting(&local_events, batch_events, &lost, execution)?
+            Self::matching_local_prefix_omitting(local_events, batch_events, &lost, execution)?
         } else {
             let mut matched = None;
             for skip in 0..=pending_self_batches.len() {
@@ -2514,7 +2496,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 }
                 if skip == pending_self_batches.len() {
                     matched = Self::matching_local_prefix_omitting(
-                        &local_events,
+                        local_events,
                         batch_events,
                         &lost,
                         execution,
@@ -2534,7 +2516,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                     }
                     combined.extend(batch_events.iter().cloned());
                     matched = Self::matching_local_prefix_omitting(
-                        &local_events,
+                        local_events,
                         &combined,
                         &lost,
                         execution,
@@ -2774,24 +2756,26 @@ impl<'a> RemoteApplyCoordinator<'a> {
         if inodes.is_empty() {
             return Ok(false);
         }
-        let mut ready_inodes = HashSet::new();
-        for ino in inodes {
-            if overlay.attr_inodes.contains(ino)
-                || overlay.block_inodes.contains(ino)
-                || overlay.remove_attr_inodes.contains(ino)
-            {
-                continue;
-            }
-            if self.local_regular_file_state_needs_foreign_protection(*ino)? {
-                continue;
-            }
-            ready_inodes.insert(*ino);
-        }
-        self.local
-            .reconcile_regular_file_serving_from_base_with_protected_dentries(
-                &ready_inodes,
-                &overlay.dentry_keys,
-            )
+        // Snapshot import protects all open inodes, including those with a base row.
+        let candidates = inodes
+            .difference(&overlay.remove_attr_inodes)
+            .copied()
+            .collect();
+        let txn = self.local.begin_write_txn()?;
+        let pre_scratch = self
+            .local
+            .capture_pre_mutation_scratch_context_in_txn(&txn)?;
+        let changed = self.reconcile_regular_file_serving_from_base_with_overlay_in_txn(
+            &txn,
+            &candidates,
+            overlay,
+        )?;
+        let scratch = self
+            .local
+            .reconcile_scratch_after_tracked_mutations_in_txn(&txn, &pre_scratch)?;
+        txn.commit()?;
+        self.local.finish_scratch_reconciliation(scratch)?;
+        Ok(changed || scratch.changed)
     }
 
     fn reconcile_regular_file_serving_from_base_with_overlay_in_txn(
@@ -2953,10 +2937,18 @@ impl<'a> RemoteApplyCoordinator<'a> {
         let replay_next_event_seq = context
             .next_event_seq
             .max(txn.get_counter(crate::schema::counters::NEXT_EVENT_SEQ)?);
-        let appended_overlay = Self::overlay_conflicts_for_local_range_in_txn(
-            txn,
-            context.next_event_seq,
+        let mut journal = ReplayJournal::new(
+            context.flushed_event_seq.min(context.next_event_seq),
             replay_next_event_seq,
+        );
+        let appended_overlay = Self::overlay_conflicts_for_local_events(
+            journal.range(
+                txn,
+                context.next_event_seq,
+                replay_next_event_seq,
+                execution,
+            )?,
+            context.next_event_seq,
             &self.local_event_overlay_exclusions,
             execution,
         )?;
@@ -2971,11 +2963,11 @@ impl<'a> RemoteApplyCoordinator<'a> {
         if !self.local_only_completed.is_empty() {
             let mut events = Vec::new();
             for range in &self.local_only_completed {
-                events.extend(RedbMetaEngine::read_events_range_in_write_txn_with_check(
+                events.extend_from_slice(journal.range(
                     txn,
                     range.start.max(context.flushed_event_seq),
                     range.end.min(replay_next_event_seq),
-                    || execution.map_or(Ok(()), RemoteReplayExecution::check),
+                    execution,
                 )?);
             }
             let state = RedbMetaEngine::pending_local_namespace_bindings_in_txn(txn, &events)?;
@@ -3077,11 +3069,13 @@ impl<'a> RemoteApplyCoordinator<'a> {
             }
             reconcile_dentry_keys.extend(touched_keys);
             // The journal cannot reconstruct open handles or local-only bindings.
-            let refresh_overlay = |overlay: &mut OverlayConflictSets, start| -> MetaResult<()> {
-                let mut refreshed = Self::overlay_conflicts_for_local_range_in_txn(
-                    txn,
+            let refresh_overlay = |journal: &ReplayJournal,
+                                   overlay: &mut OverlayConflictSets,
+                                   start|
+             -> MetaResult<()> {
+                let mut refreshed = Self::overlay_conflicts_for_local_events(
+                    journal.range(txn, start, replay_next_event_seq, execution)?,
                     start,
-                    replay_next_event_seq,
                     &self.local_event_overlay_exclusions,
                     execution,
                 )?;
@@ -3106,6 +3100,12 @@ impl<'a> RemoteApplyCoordinator<'a> {
                             batch_version: batch.batch_version,
                             batch_events: &batch.events,
                             pending_self_batches: &pending_self.batches,
+                            local_events: journal.range(
+                                txn,
+                                context.flushed_event_seq,
+                                replay_next_event_seq,
+                                execution,
+                            )?,
                             flushed_event_seq: context.flushed_event_seq,
                             next_event_seq: context.next_event_seq,
                         },
@@ -3154,7 +3154,9 @@ impl<'a> RemoteApplyCoordinator<'a> {
                             }
                         }
                         if reconciled_child_purge {
-                            refresh_overlay(&mut overlay, context.flushed_event_seq)?;
+                            // Retiring a losing purge rewrites journal rows to inert events.
+                            journal.invalidate();
+                            refresh_overlay(&journal, &mut overlay, context.flushed_event_seq)?;
                         }
                     }
                     let effective_overlay =
@@ -3195,7 +3197,12 @@ impl<'a> RemoteApplyCoordinator<'a> {
                     txn,
                     &batch.events,
                     next_flushed_event_seq,
-                    replay_next_event_seq,
+                    journal.range(
+                        txn,
+                        next_flushed_event_seq,
+                        replay_next_event_seq,
+                        execution,
+                    )?,
                     execution,
                 )?;
             }
@@ -3204,7 +3211,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             }
             max_version = batch.batch_version;
             if overlay_is_dirty {
-                refresh_overlay(&mut overlay, context.flushed_event_seq)?;
+                refresh_overlay(&journal, &mut overlay, context.flushed_event_seq)?;
                 if batch.is_self_batch {
                     Self::clear_resolved_self_regular_file_protection(
                         &mut replay_protected_overlay,
@@ -3256,16 +3263,12 @@ impl<'a> RemoteApplyCoordinator<'a> {
             let exclusions =
                 subtract_local_event_ranges(&self.local_event_overlay_exclusions, &unreplayed);
             let mut included = Self::local_event_inclusion(context.flushed_event_seq, &exclusions);
-            let events = RedbMetaEngine::read_events_range_in_write_txn_with_check(
-                txn,
-                context.flushed_event_seq,
-                replay_next_event_seq,
-                || execution.map_or(Ok(()), RemoteReplayExecution::check),
-            )?
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, event)| included(index).then_some(event))
-            .collect::<Vec<_>>();
+            let events = journal
+                .into_suffix(txn, context.flushed_event_seq, execution)?
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, event)| included(index).then_some(event))
+                .collect::<Vec<_>>();
             let mut state = RedbMetaEngine::pending_local_namespace_bindings_in_txn(txn, &events)?;
             // Captured local-only bindings outrank older included events such as
             // an unreplayed rename source, even after their journal events are acked.
@@ -3405,6 +3408,22 @@ impl<'a> RemoteApplyCoordinator<'a> {
         let batches = Self::decode_replayed_rows(&rows, client_id)?;
         drop(rows);
         self.apply_decoded_batches(batches, recent_flush, context)
+    }
+
+    /// Validate one frozen checkpoint tail page before advancing the caller's cursor.
+    pub(crate) fn validated_tail_cursor(
+        cursor: i64,
+        target: i64,
+        rows: &[ReplayedEventRow],
+    ) -> MetaResult<i64> {
+        let batches = Self::decode_replayed_rows(rows, "")?;
+        let last = batches.last().ok_or(MetaError::ReplayGap {
+            local_version: cursor,
+            first_available_version: cursor,
+            target_version: target,
+        })?;
+        Self::validate_decoded_batch_continuity(cursor, &batches, target)?;
+        Ok(last.batch_version)
     }
 
     pub(crate) fn decode_replayed_rows(

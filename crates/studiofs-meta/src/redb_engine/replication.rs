@@ -1209,23 +1209,25 @@ impl RedbMetaEngine {
         start_seq: u64,
         end_seq: u64,
         mut check: impl FnMut() -> MetaResult<()>,
-    ) -> MetaResult<Vec<crate::events::MetaEvent>> {
+    ) -> MetaResult<(Vec<u64>, Vec<crate::events::MetaEvent>)> {
         if end_seq <= start_seq {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         }
         let table = txn
             .open_table(EVENT_LOG_TABLE)
             .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let mut seqs = Vec::new();
         let mut out = Vec::new();
         for row in table
             .range(start_seq..end_seq)
             .map_err(|e| MetaError::Storage(e.to_string()))?
         {
             check()?;
-            let (_seq, bytes) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
+            let (seq, bytes) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
+            seqs.push(seq.value());
             out.push(crate::events::decode_event(bytes.value())?);
         }
-        Ok(out)
+        Ok((seqs, out))
     }
 
     /// Apply only remote-visible auxiliary state from foreign replica events

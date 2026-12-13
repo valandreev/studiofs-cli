@@ -162,16 +162,7 @@ pub async fn validate_checkpoint_replay(
         )
         .await?;
         let replayed = pg_rows_to_replayed_rows(page.rows)?;
-        let batches = super::RemoteApplyCoordinator::decode_replayed_rows(&replayed, "")?;
-        let Some(last) = batches.last() else {
-            return Err(MetaError::ReplayGap {
-                local_version: cursor,
-                first_available_version: cursor,
-                target_version: target,
-            });
-        };
-        super::RemoteApplyCoordinator::validate_decoded_batch_continuity(cursor, &batches, target)?;
-        cursor = last.batch_version;
+        cursor = super::RemoteApplyCoordinator::validated_tail_cursor(cursor, target, &replayed)?;
     }
     Ok(())
 }

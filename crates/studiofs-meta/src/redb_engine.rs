@@ -489,7 +489,11 @@ pub(crate) struct CounterWriteTransaction<'a> {
     txn: &'a WriteTransaction,
 }
 
+mod mutation_range;
+use mutation_range::MutationRange;
+
 pub(crate) struct RedbWriteTransaction<'a> {
+    event_start: Option<u64>,
     txn: WriteTransaction,
     _db: RwLockReadGuard<'a, Database>,
     _write_txn_guard: MutexGuard<'a, ()>,
@@ -872,7 +876,18 @@ impl RedbWriteTransaction<'_> {
     }
 
     pub(crate) fn commit(self) -> MetaResult<()> {
+        self.commit_with_range().map(|_| ())
+    }
+
+    fn commit_with_range(self) -> MetaResult<Option<(u64, u64)>> {
         self.update_logical_usage()?;
+        let range = match self.event_start {
+            Some(start) => Some((
+                start,
+                self.get_counter(crate::schema::counters::NEXT_EVENT_SEQ)?,
+            )),
+            None => None,
+        };
         let Self {
             txn,
             _db,
@@ -883,6 +898,7 @@ impl RedbWriteTransaction<'_> {
             invalidation_journal,
             invalidation_notify,
             invalidations,
+            event_start: _,
             invalidations_suppressed: _,
             serving_correction_exempt: _,
         } = self;
@@ -908,8 +924,12 @@ impl RedbWriteTransaction<'_> {
         {
             invalidation_notify.notify_one();
         }
+        result?;
+        if let Some(bounds) = range {
+            MutationRange::record(invalidation_notify, bounds);
+        }
         drop(_write_txn_guard);
-        result
+        Ok(range)
     }
 
     pub(crate) fn abort(self) -> Result<(), redb::StorageError> {
@@ -1074,7 +1094,8 @@ impl RedbMetaEngine {
         let result = begin_redb_write_txn(&db, self.relaxed_durability.as_deref());
         MetadataWriteMetrics::observe(&self.write_metrics.begin_write, started.elapsed());
         let txn = result?;
-        Ok(RedbWriteTransaction {
+        let mut write = RedbWriteTransaction {
+            event_start: None,
             txn,
             _db: db,
             _write_txn_guard: write_txn_guard,
@@ -1086,7 +1107,11 @@ impl RedbMetaEngine {
             invalidations: RefCell::default(),
             serving_correction_exempt: RefCell::default(),
             invalidations_suppressed: Cell::new(false),
-        })
+        };
+        if MutationRange::active(write.invalidation_notify) {
+            write.event_start = Some(write.get_counter(crate::schema::counters::NEXT_EVENT_SEQ)?);
+        }
+        Ok(write)
     }
 
     pub(crate) fn begin_immediate_write_txn(&self) -> MetaResult<RedbWriteTransaction<'_>> {
@@ -1107,7 +1132,8 @@ impl RedbMetaEngine {
         let result = begin_immediate_redb_write_txn(&db);
         MetadataWriteMetrics::observe(&self.write_metrics.begin_write, started.elapsed());
         let txn = result?;
-        Ok(RedbWriteTransaction {
+        let mut write = RedbWriteTransaction {
+            event_start: None,
             txn,
             _db: db,
             _write_txn_guard: write_txn_guard,
@@ -1119,7 +1145,11 @@ impl RedbMetaEngine {
             invalidations: RefCell::default(),
             serving_correction_exempt: RefCell::default(),
             invalidations_suppressed: Cell::new(false),
-        })
+        };
+        if MutationRange::active(write.invalidation_notify) {
+            write.event_start = Some(write.get_counter(crate::schema::counters::NEXT_EVENT_SEQ)?);
+        }
+        Ok(write)
     }
 
     /// Open or create a metadata database at the given path.

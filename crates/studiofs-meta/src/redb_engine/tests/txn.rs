@@ -1099,3 +1099,33 @@ fn ignore_rules_cache_is_local_only_and_survives_reopen() {
         Some(b"second".as_slice())
     );
 }
+
+#[cfg(feature = "postgres")]
+#[test]
+fn mutation_range_tracks_only_committed_events_on_the_selected_engine() {
+    let engine = temp_engine();
+    let other = temp_engine();
+    let start = engine
+        .get_counter(crate::schema::counters::NEXT_EVENT_SEQ)
+        .unwrap();
+    let (_, range) = engine
+        .capture_mutation_range(|local| {
+            let txn = local.begin_write_txn()?;
+            RedbMetaEngine::append_event_in_txn(
+                &txn,
+                &crate::events::MetaEvent::RemoveAttr { ino: 17 },
+            )?;
+            txn.abort().unwrap();
+            other.create_symlink(ROOT_INO, b"other", b"/other", 0, 0)?;
+            local.create_symlink(ROOT_INO, b"a", b"/a", 0, 0)?;
+            local.create_symlink(ROOT_INO, b"b", b"/b", 0, 0)?;
+            Ok(())
+        })
+        .unwrap();
+    let end = engine
+        .get_counter(crate::schema::counters::NEXT_EVENT_SEQ)
+        .unwrap();
+    assert!(end > start);
+    assert_eq!(range, (start, end));
+    assert_eq!(engine.capture_mutation_range(|_| Ok(())).unwrap().1, (0, 0));
+}
