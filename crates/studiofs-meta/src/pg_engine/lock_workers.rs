@@ -6,7 +6,7 @@ use crate::shared_metadata::coordination::notifications::{
 };
 use crate::types::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -89,8 +89,11 @@ impl PgMetaEngine {
             MetaError::Storage("pg lock worker bootstrap missing self weak ref".to_string())
         })?;
 
-        let handle =
-            Self::start_lock_renew_worker(engine, self.background_workers.poll_shutdown())?;
+        let handle = Self::start_lock_renew_worker(
+            engine,
+            self.background_workers.poll_shutdown(),
+            self.background_workers.lock_renew_wakeup(),
+        )?;
         self.background_workers
             .install_handle(PgBackgroundWorker::LockRenew, handle)
     }
@@ -150,14 +153,14 @@ impl PgMetaEngine {
     fn start_lock_renew_worker(
         engine: Weak<Self>,
         shutdown: Arc<AtomicBool>,
+        wakeup: Arc<(Mutex<()>, Condvar)>,
     ) -> MetaResult<std::thread::JoinHandle<()>> {
         std::thread::Builder::new()
             .name("pg-lock-renew".into())
             .spawn(move || {
-                while !shutdown.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(50));
+                run_lock_renew_loop(&shutdown, &wakeup, || {
                     let Some(engine_arc) = engine.upgrade() else {
-                        break;
+                        return false;
                     };
                     let due = engine_arc
                         .file_lock_coordinator
@@ -166,7 +169,7 @@ impl PgMetaEngine {
 
                     for (ino, lease_ttl, _expected_generation) in due {
                         if shutdown.load(Ordering::Acquire) {
-                            break;
+                            return false;
                         }
                         let result = engine_arc.renew_file_lock_lease(ino, lease_ttl);
                         match result {
@@ -174,6 +177,7 @@ impl PgMetaEngine {
                             | Ok(FileLockLeaseRenewOutcome::Lost(_)) => {
                                 // `renew_file_lock_lease` already updated `file_lock_coordinator`.
                             }
+                            Err(MetaError::WorkerShutdownCancelled) => return false,
                             Err(_) => {
                                 engine_arc.file_lock_coordinator.held().schedule_retry(
                                     ino,
@@ -183,8 +187,73 @@ impl PgMetaEngine {
                             }
                         }
                     }
-                }
+                    true
+                });
             })
             .map_err(|e| MetaError::Storage(format!("failed to spawn pg-lock-renew thread: {e}")))
+    }
+}
+
+fn run_lock_renew_loop(
+    shutdown: &AtomicBool,
+    (lock, wakeup): &(Mutex<()>, Condvar),
+    mut renew: impl FnMut() -> bool,
+) {
+    let _cancellation = super::runtime::WorkerRemoteCancellationScope::enter();
+    loop {
+        let guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (guard, _) = wakeup
+            .wait_timeout_while(guard, Duration::from_millis(50), |_| {
+                !shutdown.load(Ordering::Acquire)
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(guard);
+        if shutdown.load(Ordering::Acquire) || !renew() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pg_engine::tests::temp_pg_engine_for_unit;
+
+    #[test]
+    fn sfs1207_lock_renew_shutdown_interrupts_remote_call() {
+        let (_dir, engine) = temp_pg_engine_for_unit();
+        let engine = Arc::new(engine);
+        let shutdown = engine.background_workers.poll_shutdown();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+        let worker = Arc::clone(&engine);
+        let handle = std::thread::spawn(move || {
+            let mut call = Some(async move {
+                started.send(()).unwrap();
+                let _ = blocked.await;
+                Ok(())
+            });
+            run_lock_renew_loop(
+                &shutdown,
+                &worker.background_workers.lock_renew_wakeup(),
+                || {
+                    let result = worker.run_async(call.take().unwrap());
+                    assert!(matches!(result, Err(MetaError::WorkerShutdownCancelled)));
+                    false
+                },
+            );
+        });
+        engine
+            .background_workers
+            .install_handle(PgBackgroundWorker::LockRenew, handle)
+            .unwrap();
+        ready
+            .recv_timeout(Duration::from_secs(3))
+            .expect("renewal started");
+        let result = engine.background_workers.shutdown(Duration::from_secs(2));
+        drop(release);
+        result.expect("renewal must exit while remote call is blocked");
     }
 }
