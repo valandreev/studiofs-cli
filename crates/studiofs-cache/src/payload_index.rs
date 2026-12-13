@@ -220,6 +220,8 @@ pub struct DirtyReplayEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Single eviction candidate row, ordered by access sequence.
 pub struct EvictionCandidateEntry {
+    /// Origin observed in the scan transaction, revalidated before eviction.
+    pub origin: LocalPayloadOrigin,
     /// The unique object id for the payload object.
     pub object_id: u64,
     /// Payload length in bytes.
@@ -1375,6 +1377,7 @@ impl CacheIndex {
             }
             if eviction_link(&entry).is_some() {
                 ordered.push(EvictionCandidateEntry {
+                    origin: entry.origin,
                     object_id,
                     payload_len: entry.payload_len,
                     access_order: order,

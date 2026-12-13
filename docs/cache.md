@@ -90,7 +90,9 @@ scan them; opening an older cache index prunes any pre-existing scratch links
 from `access_order` once on startup. A scratch batch writes its
 files durably before the index row commits. It is rejected with `StorageFull`
 when the cached sample shows available space below the 10% reserve; admission
-never samples the filesystem, and no sample admits the write.
+never samples the filesystem, and no sample admits the write. Maintenance
+publishes a low sample with outcome `reclaiming` before scanning or removing
+payloads. Scratch admission uses that sample until a fresh measurement arrives.
 
 The native sampler follows the cache location, including secondary volumes and
 directory links. Windows uses actual filesystem capacity and quota-limited

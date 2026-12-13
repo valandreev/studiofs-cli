@@ -106,17 +106,19 @@
 //!
 //! With `LocalPayloadBackendRuntime`, cached-store first/final pin transitions
 //! acquire locks in this order:
-//! `CachedStore::pinned` -> local backend payload mutation stripe gates ->
-//! backend `runtime_pinned`. `pin`, `unpin`, and the first pins in
-//! `submit_uploads_batch` hold the store-wide pin mutex through the backend
-//! transition so another owner cannot overtake its first/final reference.
+//! one `CachedStore::pinned` stripe -> matching backend payload mutation
+//! gate -> backend `runtime_pinned`. `pin` and `unpin` keep that stripe locked
+//! through the transition so another owner cannot overtake the first/final
+//! reference. `submit_uploads_batch` groups first pins by stripe and releases
+//! each stripe before taking the next. Payload I/O holding a matching gate
+//! can stall that stripe while other stripes remain available.
 //! Backend code holding a payload gate or `runtime_pinned` must not re-enter
-//! cached-store pin accounting. Batch gates are deduplicated and acquired in
+//! cached-store pin accounting. Backend batch gates are deduplicated and acquired in
 //! ascending stripe order. These auxiliary locks are outside `LockTier` and
 //! `LockOrderGuard`; the ordering is enforced by the call structure.
 //!
 //! Ignore-rule pin accounting takes its own mutex before backend stripe gates
-//! and never takes the cached-store pin mutex. The watched-inode mutex and local
+//! and never takes a cached-store pin stripe. The watched-inode mutex and local
 //! metadata reads are released before entering this pin accounting.
 //!
 //! Writer upload byte accounting acquires
@@ -130,12 +132,6 @@
 //! reconcile the accepted owner's bytes, and release accounting before backend
 //! reads or unpinning. Queue/backend code must not re-enter byte accounting.
 //! These locks are also outside `LockTier` and `LockOrderGuard`.
-//!
-//! Payload writes/removals hold the same stripe gates across I/O. A colliding
-//! gate can therefore stall unrelated pin transitions behind the store-wide
-//! mutex; a batch may wait for all 64 stripes. Per-object transition ordering
-//! is a possible performance change if contention is measured, and must retain
-//! the same logical/backend first/final ordering and stable batch lock order.
 //!
 //! # Usage
 //!

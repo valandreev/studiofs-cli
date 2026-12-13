@@ -25,13 +25,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 /// Serializes the cache-decision/reply transaction independently per inode.
 #[derive(Clone, Debug, Default)]
 pub struct FuseOpenReplySerializer {
-    inner: Arc<Inner>,
+    shards: Arc<[Shard; 32]>,
 }
 
 #[derive(Debug, Default)]
-struct Inner {
+struct Shard {
     state: Mutex<State>,
-    changed: Condvar,
+    #[cfg(test)]
+    queued: Condvar,
 }
 
 #[derive(Debug, Default)]
@@ -41,6 +42,7 @@ struct State {
 
 #[derive(Debug, Default)]
 struct InodeQueue {
+    changed: Option<Arc<Condvar>>,
     next_ticket: u64,
     serving_ticket: u64,
     held: bool,
@@ -53,7 +55,7 @@ struct InodeQueue {
 #[derive(Debug)]
 #[must_use = "dropping the guard ends the serialized FUSE open-reply transaction"]
 pub struct FuseOpenReplyGuard {
-    inner: Arc<Inner>,
+    serializer: FuseOpenReplySerializer,
     ino: u64,
 }
 
@@ -64,13 +66,18 @@ impl FuseOpenReplySerializer {
         Self::default()
     }
 
+    fn shard(&self, ino: u64) -> &Shard {
+        &self.shards[ino as usize % self.shards.len()]
+    }
+
     /// Blocks until this caller owns the next FIFO ticket for `ino`.
     ///
     /// Acquire this before VFS cache preparation. Keep the returned guard
     /// through reply acceptance or, for a rejected reply, through cache
     /// rollback and VFS handle release.
     pub fn lock(&self, ino: u64) -> FuseOpenReplyGuard {
-        let mut state = lock_recover(&self.inner.state);
+        let shard = self.shard(ino);
+        let mut state = lock_recover(&shard.state);
         let ticket = {
             let queue = state.inodes.entry(ino).or_default();
             let ticket = queue.next_ticket;
@@ -80,7 +87,8 @@ impl FuseOpenReplySerializer {
                 .expect("active FUSE open-reply ticket count overflowed");
             ticket
         };
-        self.inner.changed.notify_all();
+        #[cfg(test)]
+        shard.queued.notify_all();
 
         loop {
             let queue = state
@@ -90,13 +98,14 @@ impl FuseOpenReplySerializer {
             if !queue.held && queue.serving_ticket == ticket {
                 queue.held = true;
                 return FuseOpenReplyGuard {
-                    inner: Arc::clone(&self.inner),
+                    serializer: self.clone(),
                     ino,
                 };
             }
-            state = self
-                .inner
-                .changed
+            // A shared shard mutex protects the predicate. Only this inode's
+            // ticket holders wait on this condition variable.
+            let changed = Arc::clone(queue.changed.get_or_insert_with(Arc::default));
+            state = changed
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
@@ -104,7 +113,10 @@ impl FuseOpenReplySerializer {
 
     #[cfg(test)]
     fn tracked_inode_count(&self) -> usize {
-        lock_recover(&self.inner.state).inodes.len()
+        self.shards
+            .iter()
+            .map(|shard| lock_recover(&shard.state).inodes.len())
+            .sum()
     }
 
     #[cfg(test)]
@@ -112,7 +124,8 @@ impl FuseOpenReplySerializer {
         use std::time::{Duration, Instant};
 
         let deadline = Instant::now() + Duration::from_secs(1);
-        let mut state = lock_recover(&self.inner.state);
+        let shard = self.shard(ino);
+        let mut state = lock_recover(&shard.state);
         loop {
             let queued = state.inodes.get(&ino).map_or(0, |queue| {
                 queue
@@ -129,9 +142,8 @@ impl FuseOpenReplySerializer {
                 !remaining.is_zero(),
                 "timed out waiting for {expected} queued inode waiters; observed {queued}"
             );
-            let (next_state, timeout) = self
-                .inner
-                .changed
+            let (next_state, timeout) = shard
+                .queued
                 .wait_timeout(state, remaining)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state = next_state;
@@ -145,8 +157,8 @@ impl FuseOpenReplySerializer {
 
 impl Drop for FuseOpenReplyGuard {
     fn drop(&mut self) {
-        let mut state = lock_recover(&self.inner.state);
-        let remove = {
+        let mut state = lock_recover(&self.serializer.shard(self.ino).state);
+        {
             let queue = state
                 .inodes
                 .get_mut(&self.ino)
@@ -157,12 +169,17 @@ impl Drop for FuseOpenReplyGuard {
                 .serving_ticket
                 .checked_add(1)
                 .expect("active FUSE open-reply ticket count overflowed");
-            queue.serving_ticket == queue.next_ticket
-        };
-        if remove {
-            state.inodes.remove(&self.ino);
+            if queue.serving_ticket != queue.next_ticket {
+                // notify_one could select a later ticket and strand the head.
+                queue
+                    .changed
+                    .as_ref()
+                    .expect("waiting ticket registered")
+                    .notify_all();
+                return;
+            }
         }
-        self.inner.changed.notify_all();
+        state.inodes.remove(&self.ino);
     }
 }
 
@@ -261,12 +278,54 @@ mod tests {
     }
 
     #[test]
+    fn sfs1213_unrelated_inode_does_not_need_locked_map() {
+        let serializer = FuseOpenReplySerializer::new();
+        let held = serializer.shard(INO).state.lock().unwrap();
+        let other = serializer.clone();
+        let (done, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            drop(other.lock(INO + 1));
+            done.send(()).unwrap();
+        });
+        let progress = result.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        worker.join().unwrap();
+        progress.unwrap();
+    }
+
+    #[test]
+    fn sfs1213_inodes_in_one_shard_have_distinct_wakeups() {
+        let serializer = FuseOpenReplySerializer::new();
+        let other = INO + serializer.shards.len() as u64;
+        let first = serializer.lock(INO);
+        let second = serializer.lock(other);
+        let waiter = |ino| {
+            let serializer = serializer.clone();
+            thread::spawn(move || drop(serializer.lock(ino)))
+        };
+        let a = waiter(INO);
+        let b = waiter(other);
+        serializer.wait_for_queued_waiters(INO, 1);
+        serializer.wait_for_queued_waiters(other, 1);
+        let state = serializer.shard(INO).state.lock().unwrap();
+        assert!(!Arc::ptr_eq(
+            state.inodes[&INO].changed.as_ref().unwrap(),
+            state.inodes[&other].changed.as_ref().unwrap(),
+        ));
+        drop(state);
+        drop((first, second));
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(serializer.tracked_inode_count(), 0);
+    }
+
+    #[test]
     fn poisoned_state_lock_is_recovered() {
         let serializer = Arc::new(FuseOpenReplySerializer::new());
         let poisoning_serializer = Arc::clone(&serializer);
 
         let poisoning = thread::spawn(move || {
-            let _state = poisoning_serializer.inner.state.lock().unwrap();
+            let _state = poisoning_serializer.shard(INO).state.lock().unwrap();
             panic!("poison serializer state");
         });
         assert!(poisoning.join().is_err());

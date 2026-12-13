@@ -197,7 +197,7 @@ impl DiagnosticsDataSource for LiveMountDiagnosticsSource {
         if self.identity.read_only {
             anyhow::bail!("cannot promote scratch entries on a read-only mount");
         }
-        crate::runtime_bridge::block_on(async {
+        crate::runtime_bridge::block_on_from_blocking_pool(async {
             self.vfs
                 .promote_scratch_path(path)
                 .await
@@ -231,7 +231,7 @@ impl DiagnosticsDataSource for LiveMountDiagnosticsSource {
         if self.identity.read_only {
             anyhow::bail!("cannot clean scratch entries on a read-only mount");
         }
-        crate::runtime_bridge::block_on(async {
+        crate::runtime_bridge::block_on_from_blocking_pool(async {
             self.vfs
                 .clean_scratch_entries(path, older_than_secs)
                 .await

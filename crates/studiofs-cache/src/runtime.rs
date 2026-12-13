@@ -28,7 +28,7 @@ use crate::local::{
     LocalPayloadStorageStats, LocalPayloadUploadState, ObservedPayload,
 };
 
-const PAYLOAD_MUTATION_STRIPES: usize = 64;
+pub(crate) const PAYLOAD_MUTATION_STRIPES: usize = 64;
 /// Upper bound on payloads removed under one set of mutation stripes.
 pub const PAYLOAD_REMOVAL_CHUNK_OBJECTS: usize = 32;
 
