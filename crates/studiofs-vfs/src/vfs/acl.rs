@@ -9,6 +9,7 @@ use tracing::trace;
 #[cfg(test)]
 std::thread_local! {
     static BEFORE_ACL_INSERT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static AFTER_ACL_NAMESPACE_BUMP: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 /// Shared state used by ACL computations, including caches and cache invalidation epochs.
@@ -67,7 +68,7 @@ impl StudioVfs {
 
     /// Increments the namespace ACL epoch to invalidate cached ACL derivations.
     pub(super) fn bump_acl_namespace_epoch(&self) {
-        let _cache = self.state.acl.effective_acl_cache.lock();
+        let cache = self.state.acl.effective_acl_cache.lock();
         self.state
             .acl
             .acl_namespace_epoch
@@ -75,6 +76,11 @@ impl StudioVfs {
                 Some(current.saturating_add(1))
             })
             .ok();
+        drop(cache);
+        #[cfg(test)]
+        if let Some(hook) = AFTER_ACL_NAMESPACE_BUMP.take() {
+            hook();
+        }
     }
 
     /// Returns the ACL entry for an inode for the active principal, falling back to wildcard.
@@ -376,7 +382,7 @@ impl StudioVfs {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{DataStoreConfig, VfsConfig};
+    use super::super::{DataStoreConfig, FileType, VfsConfig};
     use super::*;
     use std::sync::Arc;
     use studiofs_meta::schema::{CURRENT_FORMAT_VERSION, FormatInfo, MetadataConfig};
@@ -520,6 +526,100 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn effective_acl_cache_rejects_stale_parent_on_coherence_loss() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, meta) = make_test_vfs(&tmp, "coherence-loss", VfsConfig::default());
+        let _guard = rt.enter();
+        let child = vfs
+            .mkdir(ROOT_INO, b"child", 1000, 1000, 0o755)
+            .unwrap()
+            .ino;
+        let restricted = vfs
+            .mkdir(ROOT_INO, b"restricted", 1000, 1000, 0o755)
+            .unwrap()
+            .ino;
+        vfs.set_acl_rule(restricted, "*", AccessLevel::ReadOnly)
+            .unwrap();
+        {
+            let mut health = vfs.coherence_health.lock();
+            health.note_sync_started();
+            health.note_sync_success(Some(4), Some(4), true, 2);
+        }
+        assert_eq!(vfs.getattr_unchecked(child).unwrap().parent, ROOT_INO);
+        meta.rename(ROOT_INO, b"child", restricted, b"child")
+            .unwrap();
+        assert!(vfs.state.namespace.attr_read_cache.lock().contains(child));
+        let reader = vfs.clone();
+        AFTER_ACL_NAMESPACE_BUMP.set(Some(Box::new(move || {
+            // A reader starts as soon as the new ACL epoch is visible.
+            reader.effective_access_level(child).unwrap();
+        })));
+        vfs.note_coherence_sync_failure();
+        assert_eq!(
+            vfs.effective_access_level(child).unwrap(),
+            AccessLevel::ReadOnly
+        );
+        assert!(AFTER_ACL_NAMESPACE_BUMP.take().is_none());
+    }
+
+    #[test]
+    fn effective_acl_cache_rejects_readdir_crossing_rule_change() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _) = make_test_vfs(&tmp, "readdir", VfsConfig::default());
+        let _guard = rt.enter();
+        let dir = vfs.mkdir(ROOT_INO, b"dir", 1000, 1000, 0o755).unwrap().ino;
+        let child = vfs.mkdir(dir, b"child", 1000, 1000, 0o755).unwrap().ino;
+        // Warm the parent so the hook fires on the child cache update.
+        assert_eq!(
+            vfs.effective_access_level(dir).unwrap(),
+            AccessLevel::ReadWrite
+        );
+        let writer = vfs.clone();
+        BEFORE_ACL_INSERT.set(Some(Box::new(move || {
+            writer
+                .set_acl_rule(dir, "*", AccessLevel::ReadOnly)
+                .unwrap();
+        })));
+        assert!(
+            vfs.readdir(dir)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.ino == child)
+        );
+        assert_eq!(
+            vfs.effective_access_level(child).unwrap(),
+            AccessLevel::ReadOnly
+        );
+    }
+
+    #[test]
+    fn effective_acl_cache_rejects_ignored_async_walk_crossing_rule_change() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _) = make_test_vfs(&tmp, "ignored", VfsConfig::default());
+        let _guard = rt.enter();
+        let dir = vfs.mkdir(ROOT_INO, b"dir", 1000, 1000, 0o755).unwrap().ino;
+        let ignored =
+            vfs.create_ignored_entry(dir, b".DS_Store", 1000, 1000, 0o644, FileType::RegularFile);
+        vfs.bump_acl_epoch();
+        let writer = vfs.clone();
+        BEFORE_ACL_INSERT.set(Some(Box::new(move || {
+            writer
+                .set_acl_rule(dir, "*", AccessLevel::ReadOnly)
+                .unwrap();
+        })));
+        assert_eq!(
+            rt.block_on(vfs.effective_access_level_for_ignored_async(ignored.ino))
+                .unwrap(),
+            AccessLevel::ReadWrite
+        );
+        assert_eq!(
+            rt.block_on(vfs.effective_access_level_for_ignored_async(ignored.ino))
+                .unwrap(),
+            AccessLevel::ReadOnly
+        );
     }
 
     #[test]

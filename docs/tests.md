@@ -3448,6 +3448,18 @@ down inside `block_on(...)` before calling `rt.shutdown_background()`. This
 avoids teardown-only panics from background timer tasks trying to observe a
 runtime that is already shutting down.
 
+## Effective ACL cache invalidation
+
+The focused tests interrupt a permission lookup with a rule change or a
+directory move. They cover synchronous and asynchronous lookups, ignored
+entries and directory listings. A separate check starts a lookup as soon as
+the namespace ACL epoch advances after loss of coherence. In each case the
+next access must respect the new restriction.
+
+```sh
+cargo test -p studiofs-vfs --lib -- effective_acl_cache_rejects_ coherence_degradation_retires_os_cache_generation
+```
+
 ## Platform Bridge Smoke Tests
 
 SFS-863 focused Windows capability and independent VFS ACL regressions:
