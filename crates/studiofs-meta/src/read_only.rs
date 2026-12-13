@@ -42,6 +42,12 @@ impl<M: ?Sized + MetaEngine> crate::trash::MetaVolumeSettings for ReadOnlyMetaEn
             .transpose()
             .map(Option::unwrap_or_default)
     }
+    fn invalidate_volume_settings_cache(&self) {
+        if let Some(store) = self.inner.retained_store() {
+            store.invalidate_volume_settings_cache();
+        }
+    }
+
     fn compare_and_set_trash_days(
         &self,
         _expected_revision: u64,
@@ -715,6 +721,14 @@ where
 
     fn get_acl_rule(&self, ino: Ino, principal: &str) -> MetaResult<Option<AccessLevel>> {
         self.inner.get_acl_rule(ino, principal)
+    }
+
+    fn get_acl_rules_batch(
+        &self,
+        inos: &[Ino],
+        principal: &str,
+    ) -> MetaResult<std::collections::HashMap<Ino, AccessLevel>> {
+        self.inner.get_acl_rules_batch(inos, principal)
     }
 }
 

@@ -1067,6 +1067,9 @@ impl StudioVfs {
         });
         if reset {
             self.note_coherence_reset_started(batch.generation);
+            if let Some(store) = self.sync_meta().retained_store() {
+                store.invalidate_volume_settings_cache();
+            }
             self.bump_namespace_epoch();
             self.retire_all_attr_read_observations();
             attr_inodes.extend(self.runtime_namespace_invalidation_inodes());

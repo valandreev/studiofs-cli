@@ -57,6 +57,59 @@ impl MetaAcl for RedbMetaEngine {
         Ok(())
     }
 
+    fn get_acl_rules_batch(
+        &self,
+        inos: &[Ino],
+        principal: &str,
+    ) -> MetaResult<HashMap<Ino, AccessLevel>> {
+        use redb::ReadableTableMetadata;
+
+        let mut result = HashMap::new();
+        if inos.is_empty() {
+            return Ok(result);
+        }
+        let txn = self.begin_read_txn()?;
+        let rules = txn
+            .open_table(ACL_RULES_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let base = txn
+            .open_table(BASE_ACL_RULES_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        // Test both layers in the same snapshot as the lookups. Tombstones alone grant nothing.
+        if rules.is_empty()? && base.is_empty()? {
+            return Ok(result);
+        }
+        let tombstones = txn
+            .open_table(ACL_RULE_TOMBSTONES_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let lookup = |ino, who: &str| -> MetaResult<Option<AccessLevel>> {
+            let key = encode_acl_rule_key(ino, who);
+            if tombstones.get(key.as_slice())?.is_some() {
+                return Ok(None);
+            }
+            let value = match rules.get(key.as_slice())? {
+                Some(value) => Some(value),
+                None => base.get(key.as_slice())?,
+            };
+            value
+                .map(|v| {
+                    AccessLevel::from_u8(v.value())
+                        .ok_or_else(|| MetaError::Serialization("invalid ACL access_level".into()))
+                })
+                .transpose()
+        };
+        for &ino in inos {
+            let level = match lookup(ino, principal)? {
+                None if principal != "*" => lookup(ino, "*")?,
+                level => level,
+            };
+            if let Some(level) = level {
+                result.insert(ino, level);
+            }
+        }
+        Ok(result)
+    }
+
     fn get_acl_rule(&self, ino: Ino, principal: &str) -> MetaResult<Option<AccessLevel>> {
         let key = encode_acl_rule_key(ino, principal);
         let txn = self.begin_read_txn()?;
@@ -86,5 +139,59 @@ impl MetaAcl for RedbMetaEngine {
                 .map(Some),
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_honors_base_rules_and_local_tombstones() {
+        let temp = studiofs_test_support::workspace_target_tempdir("acl-base-");
+        let engine = RedbMetaEngine::open(temp.path().join("meta.redb")).unwrap();
+        engine.init_root(0, 0).unwrap();
+        let rule = |principal: &str, access_level| crate::MetaEvent::SetAclRule {
+            ino: ROOT_INO,
+            principal: principal.into(),
+            access_level,
+        };
+        engine
+            .apply_replica_events_to_base(&[
+                rule("alice", AccessLevel::ReadWrite),
+                rule("*", AccessLevel::NoAccess),
+            ])
+            .unwrap();
+        let read = || engine.get_acl_rules_batch(&[ROOT_INO], "alice").unwrap();
+        assert_eq!(read()[&ROOT_INO], AccessLevel::ReadWrite);
+        engine.remove_acl_rule(ROOT_INO, "alice").unwrap();
+        assert_eq!(read()[&ROOT_INO], AccessLevel::NoAccess);
+        engine.remove_acl_rule(ROOT_INO, "*").unwrap();
+        assert!(read().is_empty());
+    }
+
+    #[test]
+    fn hot_path_acl_batch_uses_one_snapshot_with_or_without_rules() {
+        let temp = studiofs_test_support::workspace_target_tempdir("acl-batch-");
+        let engine = RedbMetaEngine::open(temp.path().join("meta.redb")).unwrap();
+        engine.init_root(0, 0).unwrap();
+        let inos = (ROOT_INO..ROOT_INO + 10000).collect::<Vec<_>>();
+        let read = || {
+            let before = READ_TXNS.get();
+            let rules = engine.get_acl_rules_batch(&inos, "alice").unwrap();
+            assert_eq!(READ_TXNS.get() - before, 1);
+            rules
+        };
+        assert!(read().is_empty());
+        engine
+            .set_acl_rule(ROOT_INO, "*", AccessLevel::NoAccess)
+            .unwrap();
+        assert_eq!(read()[&ROOT_INO], AccessLevel::NoAccess);
+        engine
+            .set_acl_rule(ROOT_INO, "alice", AccessLevel::ReadOnly)
+            .unwrap();
+        assert_eq!(read()[&ROOT_INO], AccessLevel::ReadOnly);
+        engine.remove_acl_rule(ROOT_INO, "alice").unwrap();
+        assert_eq!(read()[&ROOT_INO], AccessLevel::NoAccess);
     }
 }
