@@ -38,3 +38,7 @@ Revision after testing: a scan over all payload rows exposed an unrelated malfor
 The earlier unconditional scan is superseded. Tags v0.2.5 through v0.2.7 all commit the scratch migration flag as one on writable open when it is zero. Use zero plus a reserved readiness row in the derived table to identify a current index. Both are committed with reconciliation. This costs one scratch pass on the first downgrade and one tracked pass on re-upgrade, with no extra per-object writes. Aggregate counters alone cannot detect mark_uploaded on a zero-byte uploaded but ineligible row.
 
 A temporary probe compiled the v0.2.7 index source from the tag with workspace dependencies. It created three zero-byte rows, upgraded and touched a candidate, downgraded to mark an already uploaded row eligible, upgraded to verify order, then downgraded again to publish a dirty row and remove a candidate. The final upgrade returned exactly two links in order. The probe passed and was removed. Focused tests cover physical-pressure paging and the malformed unlinked rollback fixture. No mounted test or wall-clock benchmark was run.
+
+## Review follow-up on the reserved sequence
+
+Simulating a non-scratch row with no access sequence reproduced a collision during upload completion. Object 42 replaced the readiness value of 1. Both indexes now use the same stored sequence check, and reconciliation copies only matching links. The regression checks the marker and confirms a later touch restores normal eviction eligibility.

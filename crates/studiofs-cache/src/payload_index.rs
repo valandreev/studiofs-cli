@@ -30,7 +30,7 @@ const ENTRY_ENCODING_VERSION: u8 = 3;
 const NO_DIRTY_ORDER: u64 = u64::MAX;
 const NO_ACCESS_ORDER: u64 = u64::MAX;
 // allocate_sequence checks the increment before returning, so MAX is never a link.
-const EVICTION_READY: u64 = u64::MAX;
+const EVICTION_READY: u64 = NO_ACCESS_ORDER;
 
 const PAYLOAD_OBJECTS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("payload_objects");
 const DIRTY_ORDER_TABLE: TableDefinition<u64, u64> = TableDefinition::new("dirty_order");
@@ -1512,9 +1512,9 @@ fn reconcile_eviction_order(
         let Some(entry) = read_entry_write(payloads, id)? else {
             continue;
         };
-        if eviction_link(&entry).is_some() {
+        let seq = seq.value();
+        if eviction_link(&entry) == Some(seq) {
             expected += 1;
-            let seq = seq.value();
             if eviction
                 .get(seq)
                 .map_err(storage_error)?
@@ -1703,10 +1703,8 @@ impl<'txn> AccessOrders<'txn> {
 }
 
 fn eviction_link(entry: &StoredEntry) -> Option<u64> {
-    (entry.lifecycle == LocalPayloadLifecycleState::Uploaded
-        && entry.evictable
-        && entry.origin != LocalPayloadOrigin::Scratch)
-        .then_some(entry.access_order)
+    tracked_access_order(entry)
+        .filter(|_| entry.lifecycle == LocalPayloadLifecycleState::Uploaded && entry.evictable)
 }
 
 fn apply_entry_change(
@@ -1956,7 +1954,7 @@ fn is_dirty_like(lifecycle: LocalPayloadLifecycleState) -> bool {
 }
 
 fn tracked_access_order(entry: &StoredEntry) -> Option<u64> {
-    (entry.origin != LocalPayloadOrigin::Scratch).then_some(entry.access_order)
+    stored_access_link(entry).filter(|_| entry.origin != LocalPayloadOrigin::Scratch)
 }
 
 fn initial_access_order(
@@ -3287,6 +3285,44 @@ mod tests {
         }
 
         assert_eq!(index.touch_lru_len(), TOUCH_ACCESS_LRU_CAPACITY);
+    }
+
+    #[test]
+    fn sfs1202_missing_access_order_cannot_overwrite_eviction_readiness() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let index = open_index(&temp.path().join("cache.redb"));
+        upsert_dirty(&index, 42, 10);
+        // Simulate a decoded non-scratch row without a usable sequence.
+        let txn = index.db.begin_write().unwrap();
+        {
+            let mut payloads = txn.open_table(PAYLOAD_OBJECTS_TABLE).unwrap();
+            let mut entry = read_entry_write(&payloads, 42).unwrap().unwrap();
+            txn.open_table(ACCESS_ORDER_TABLE)
+                .unwrap()
+                .remove(entry.access_order)
+                .unwrap();
+            entry.access_order = NO_ACCESS_ORDER;
+            payloads
+                .insert(42, encode_entry(&entry).unwrap().as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+
+        index.mark_uploaded(42).unwrap();
+        {
+            let txn = index.db.begin_read().unwrap();
+            let eviction = txn.open_table(EVICTION_ORDER_TABLE).unwrap();
+            assert_eq!(eviction.get(EVICTION_READY).unwrap().unwrap().value(), 1);
+        }
+        assert!(index.access_order_object_ids().unwrap().is_empty());
+        assert_eq!(index.last_eviction_order().unwrap(), None);
+
+        index.touch_access(42).unwrap();
+        assert_eq!(index.access_order_object_ids().unwrap(), vec![42]);
+        assert_eq!(
+            index.eviction_candidates_page(None, 1).unwrap()[0].object_id,
+            42
+        );
     }
 
     #[test]
