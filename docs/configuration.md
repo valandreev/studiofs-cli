@@ -841,8 +841,9 @@ background transfer workers in one mount. Mbps uses decimal units:
 `1 Mbps = 125,000 bytes/second`. Each mount has its own aggregate budget.
 `0` disables the limit and preserves the original unlimited transfer path.
 Before each upload attempt, the complete encrypted object is charged to the shared
-budget. Full downloads charge the measured encrypted body after GET; range reads
-charge the requested range plus the fixed encrypted header allowance. This is an
+budget. Full downloads charge the measured encrypted body after GET. Range reads
+reserve the fixed SFEC prefix before GET and charge the remaining encrypted bytes
+afterward, including frame zero and any additional frames fetched. This is an
 accounting limit and may differ from wire bytes due to protocol overhead or range
 coalescing. Budget waits are excluded from network request timeouts. Each admitted request uses the original transfer path, so short-term
 bursts can reach one object per concurrent transfer; the limit controls the

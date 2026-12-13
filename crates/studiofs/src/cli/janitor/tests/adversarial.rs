@@ -4,6 +4,82 @@ use super::*;
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sweep_checkpoint_replays_head_failure_despite_later_successful_batches() {
+    let batch = MAX_JANITOR_ELIGIBILITY_BATCH as u64;
+    let store = FakeJanitorStore {
+        entries: fragment_entries(3 * batch + 1),
+        fail_head: true,
+        ..Default::default()
+    };
+    assert_sweep_replay(store, (1, 0)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sweep_checkpoint_replays_delete_failure_at_eof() {
+    let store = FakeJanitorStore {
+        entries: fragment_entries(MAX_JANITOR_ELIGIBILITY_BATCH as u64 + 1),
+        fail_delete: true,
+        ..Default::default()
+    };
+    assert_sweep_replay(store, (0, 1)).await;
+}
+
+async fn assert_sweep_replay(mut store: FakeJanitorStore, errors: (u64, u64)) {
+    // The first batch commits with the next object's first fragment pending.
+    let failed_id = MAX_JANITOR_ELIGIBILITY_BATCH as u64 + 1;
+    let first_key = store.entries
+        [MAX_JANITOR_ELIGIBILITY_BATCH * studiofs_data::object::CLOUD_FRAGMENT_COUNT]
+        .key
+        .clone();
+    let mut metadata = FakeJanitorMetadata {
+        default_eligibility: Some(JanitorEligibility::Protected),
+        outcomes: HashMap::from([(
+            failed_id,
+            JanitorEligibility::Eligible {
+                pending_deletion: None,
+            },
+        )]),
+        ..FakeJanitorMetadata::eligible()
+    };
+    let stats = run_one_cycle_resumable(
+        fake_cycle_context(&store, &mut metadata),
+        sweep_checkpoint(),
+        &sweep_scope(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!((stats.head_errors, stats.delete_errors), errors);
+    assert_eq!(
+        stats.cycle_outcome(),
+        pipeline::CycleOutcome::TransientErrors
+    );
+    assert_eq!(stats.initial_listing_entries, store.entries.len() as u64);
+    assert!(!stats.scan_complete);
+    assert_eq!(stats.scan_position, first_key);
+    // Only the first safe batch and the final save may write the cursor.
+    assert_eq!(metadata.sweep_checkpoint_writes, 2);
+    let saved = metadata.sweep_checkpoint.clone().unwrap();
+    assert_eq!(saved.after_key.as_ref(), Some(&first_key));
+    assert_eq!(saved.pending_key.as_ref(), Some(&first_key));
+    assert_eq!(saved.pending_object_id, Some(failed_id));
+
+    // The retry delay has expired. Only the sweep can rediscover the object.
+    metadata.gc_candidate_retries.clear();
+    store.fail_head = false;
+    store.fail_delete = false;
+    let mut ctx = fake_cycle_context(&store, &mut metadata);
+    ctx.budget.max_deletes = u64::MAX;
+    let resumed = run_one_cycle_resumable(ctx, saved, &sweep_scope(), true)
+        .await
+        .unwrap();
+    assert_eq!(resumed.queued_candidates_scanned, 0);
+    assert_eq!(resumed.deleted, 1);
+    assert!(resumed.scan_complete);
+    assert_eq!(metadata.sweep_checkpoint, Some(sweep_checkpoint()));
+}
+
 struct WriterInterleavingStore {
     inner: FakeJanitorStore,
     writer_active: Arc<AtomicBool>,

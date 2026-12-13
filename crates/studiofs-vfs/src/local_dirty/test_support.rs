@@ -1940,6 +1940,128 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dirty_payload_snapshot_releases_both_locks_and_preserves_captured_bytes() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (_rt, mut vfs, _meta) = make_unstarted_test_vfs(&tmp, "snapshot-stalled-get");
+        let backend = crate::vfs::read_path::tests::install_counting_backend(&mut vfs);
+        let vfs = &*vfs;
+        let ino = 85;
+        vfs.local_payload_backend()
+            .put(8009, b"disk", false)
+            .unwrap();
+        vfs.replace_pending_local_dirty_payload(ino, 0, PendingPayload::local_extent(8009, 4));
+        vfs.replace_pending_local_dirty_payload(
+            ino,
+            2,
+            PendingPayload::buffered(BytesMut::from(&b"old"[..]), None),
+        );
+        let original = vfs.state.local_dirty.pending_payloads.lock()[&(ino, 2)]
+            .data
+            .as_ptr();
+        backend.get_gate.hold();
+        std::thread::scope(|scope| {
+            let snapshot = scope.spawn(move || vfs.snapshot_dirty_local_dirty_payloads(ino));
+            backend.get_gate.wait_entered(1);
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                vfs.replace_pending_local_dirty_payload(
+                    ino,
+                    2,
+                    PendingPayload::buffered(BytesMut::from(&b"new"[..]), None),
+                );
+                let _ = tx.send(());
+            });
+            let replaced = rx.recv_timeout(Duration::from_secs(5));
+            backend.get_gate.release();
+            replaced.expect("writer must acquire both locks during the stalled get");
+            let blocks = snapshot.join().unwrap().unwrap();
+            assert_eq!(blocks.len(), 2);
+            assert_eq!(blocks[0].block_index, 0);
+            assert_eq!(blocks[0].as_ref(), b"disk");
+            assert_eq!(blocks[1].block_index, 2);
+            assert_eq!(blocks[1].as_ref(), b"old");
+            assert_eq!(blocks[1].as_ref().as_ptr(), original);
+            let pending = vfs.state.local_dirty.pending_payloads.lock();
+            assert_eq!(pending[&(ino, 2)].data.as_ref(), b"new");
+        });
+    }
+
+    #[test]
+    fn dirty_payload_snapshot_does_not_commit_a_same_length_replacement_extent() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "snapshot-replaced");
+        let ino = 86;
+        vfs.local_payload_backend()
+            .put(8011, b"old", false)
+            .unwrap();
+        vfs.replace_pending_local_dirty_payload(ino, 0, PendingPayload::local_extent(8011, 3));
+        let blocks = vfs.snapshot_dirty_local_dirty_payloads(ino).unwrap();
+        vfs.replace_pending_local_dirty_payload(ino, 0, PendingPayload::local_extent(8012, 3));
+        let mut pending = vfs.state.local_dirty.pending_payloads.lock();
+        let mut ids = std::collections::VecDeque::from([8013]);
+        let prepared = vfs
+            .local_dirty_drain()
+            .try_prepare_persisted_blocks(&mut pending, ino, blocks, &mut ids)
+            .unwrap();
+        assert_eq!(prepared[0].object_id, 8013);
+        assert_eq!(prepared[0].payload_bytes().unwrap().as_ref(), b"old");
+        commit_persisted_payload_state(&mut pending, ino, &prepared);
+        assert_eq!(pending[&(ino, 0)].local_extent_id(), Some(8012));
+    }
+
+    #[test]
+    fn dirty_payload_snapshot_missing_extent_fails_flush_and_retains_dirty_state() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "snapshot-missing");
+        let ino = vfs.create(1, b"missing.bin", 0, 0, 0o644).unwrap().ino;
+        vfs.replace_pending_local_dirty_payload(
+            ino,
+            0,
+            PendingPayload::buffered(BytesMut::from(&b"keep"[..]), None),
+        );
+        vfs.replace_pending_local_dirty_payload(ino, 1, PendingPayload::local_extent(8010, 4));
+        let result = rt.block_on(vfs.flush_local_dirty_state(ino, LocalSyncPolicy::Strict));
+        assert!(matches!(result, Err(VfsError::Io(_))), "{result:?}");
+        let pending = vfs.state.local_dirty.pending_payloads.lock();
+        assert_eq!(pending[&(ino, 0)].data.as_ref(), b"keep");
+        assert_eq!(pending[&(ino, 1)].local_extent_id(), Some(8010));
+    }
+
+    #[test]
+    fn dirty_payload_snapshot_rejects_short_extent_and_can_retry() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "snapshot-short");
+        let ino = 87;
+        vfs.local_payload_backend()
+            .put(8014, b"cut", false)
+            .unwrap();
+        vfs.replace_pending_local_dirty_payload(ino, 0, PendingPayload::local_extent(8014, 4));
+        assert!(matches!(
+            vfs.snapshot_dirty_local_dirty_payloads(ino),
+            Err(VfsError::Io(_))
+        ));
+
+        vfs.local_payload_backend()
+            .put(8015, b"full", false)
+            .unwrap();
+        vfs.replace_pending_local_dirty_payload(ino, 0, PendingPayload::local_extent(8015, 4));
+        let blocks = vfs.snapshot_dirty_local_dirty_payloads(ino).unwrap();
+        assert_eq!(blocks[0].as_ref(), b"full");
+        let mut pending = vfs.state.local_dirty.pending_payloads.lock();
+        let prepared = vfs
+            .local_dirty_drain()
+            .try_prepare_persisted_blocks(
+                &mut pending,
+                ino,
+                blocks,
+                &mut std::collections::VecDeque::new(),
+            )
+            .unwrap();
+        assert_eq!(prepared[0].object_id, 8015);
+        assert!(prepared[0].payload_bytes().is_none());
+    }
+
     fn assert_span_snapshot_releases_pending_payloads_during_presence_check(
         suffix: &str,
         seed: impl FnOnce(&StudioVfs),
