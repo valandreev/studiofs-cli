@@ -1063,8 +1063,25 @@ impl<'a> LocalJournal<'a> {
         Ok(unresolved_recoveries == 0)
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_pending_after_mutation(
         &self,
+        before_seq: u64,
+        after_seq: u64,
+        hint: PendingMutationHint,
+    ) -> MetaResult<bool> {
+        let state = self
+            .pending_state
+            .lock()
+            .map_err(|_| MetaError::Storage("pg pending state lock poisoned".to_string()))?;
+        self.mark_pending_after_mutation_locked(state, before_seq, after_seq, hint)
+    }
+
+    /// Consume the writer's guard so acknowledgement can release it before
+    /// acquiring local_position_lock and rechecking the pending state.
+    pub(crate) fn mark_pending_after_mutation_locked(
+        &self,
+        mut state: MutexGuard<'_, PendingReplicationState>,
         before_seq: u64,
         after_seq: u64,
         hint: PendingMutationHint,
@@ -1073,17 +1090,14 @@ impl<'a> LocalJournal<'a> {
             return Ok(false);
         }
         let now = Instant::now();
-        let mut state = self
-            .pending_state
-            .lock()
-            .map_err(|_| MetaError::Storage("pg pending state lock poisoned".to_string()))?;
-        if state.ops > 0 && state.event_start.is_some() && after_seq <= state.event_end {
-            // A later mutation may have published a higher event watermark
-            // before this caller reacquired the pending-state lock. Its range
-            // is already covered by that projection, so replaying the prefix
-            // here would only add contention.
+        if state.ops > 0
+            && state.event_start.is_some_and(|start| start <= before_seq)
+            && after_seq <= state.event_end
+        {
             return Ok(false);
         }
+        let event_start = state.event_start.unwrap_or(before_seq).min(before_seq);
+        let event_end = state.event_end.max(after_seq);
         if matches!(
             hint,
             PendingMutationHint::LocalOnly | PendingMutationHint::LocalOnlyDeletion
@@ -1095,12 +1109,11 @@ impl<'a> LocalJournal<'a> {
             // retire a fully canceled range immediately: there is no remote
             // work and no serving replay left once the unpublished inode has
             // been removed.
-            let event_start = state.event_start.unwrap_or(before_seq);
             if hint == PendingMutationHint::LocalOnlyDeletion
                 && state.ops == 0
                 && self.inflight_replication_ops.load(Ordering::SeqCst) == 0
             {
-                let events = self.local.read_events_range(event_start, after_seq)?;
+                let events = self.local.read_events_range(event_start, event_end)?;
                 let projected = RemoteApplyCoordinator::project_local_batch(&events);
                 if projected.visible_ops == 0 && !projected.needs_local_replay {
                     let expected_state = *state;
@@ -1108,26 +1121,23 @@ impl<'a> LocalJournal<'a> {
                     self.acknowledge_pending_state_if_unchanged(
                         expected_state,
                         event_start,
-                        after_seq,
+                        event_end,
                     )?;
                     return Ok(false);
                 }
             }
-            if state.event_start.is_none() {
-                state.event_start = Some(event_start);
-                if state.started_at.is_none() {
-                    state.started_at = Some(now);
-                }
-            }
+            state.event_start = Some(event_start);
+            state.started_at.get_or_insert(now);
             state.last_mutation_at = Some(now);
-            state.event_end = state.event_end.max(after_seq);
+            state.event_end = event_end;
             return Ok(false);
         }
         if self.extend_hidden_pending_window(&mut state, before_seq, after_seq, now)? {
             return Ok(false);
         }
-        if let Some(needs_eager_flush) =
-            self.extend_visible_pending_window(&mut state, after_seq, now)?
+        if state.event_start == Some(event_start)
+            && let Some(needs_eager_flush) =
+                self.extend_visible_pending_window(&mut state, after_seq, now)?
         {
             return Ok(needs_eager_flush);
         }
@@ -1154,22 +1164,19 @@ impl<'a> LocalJournal<'a> {
                 return Ok(false);
             }
         }
-        let event_start = state.event_start.unwrap_or(before_seq);
-        let events = self.local.read_events_range(event_start, after_seq)?;
+        let events = self.local.read_events_range(event_start, event_end)?;
         let projected = RemoteApplyCoordinator::project_local_batch(&events);
         if projected.visible_ops == 0 {
             if projected.needs_local_replay {
                 state.ops = 0;
                 state.force_flush = false;
                 state.event_start = Some(event_start);
-                state.event_end = state.event_end.max(after_seq);
+                state.event_end = event_end;
                 state.last_mutation_at = Some(now);
                 if state.started_at.is_none() {
                     state.started_at = Some(now);
                 }
-                if state.event_end == after_seq {
-                    self.cache_hidden_pending_window(event_start, after_seq, &events);
-                }
+                self.cache_hidden_pending_window(event_start, event_end, &events);
                 return Ok(false);
             }
             if state.ops == 0 {
@@ -1181,13 +1188,11 @@ impl<'a> LocalJournal<'a> {
                 self.acknowledge_pending_state_if_unchanged(
                     expected_state,
                     event_start,
-                    after_seq,
+                    event_end,
                 )?;
             } else {
-                if state.event_start.is_none() {
-                    state.event_start = Some(before_seq);
-                }
-                state.event_end = state.event_end.max(after_seq);
+                state.event_start = Some(event_start);
+                state.event_end = event_end;
             }
             return Ok(false);
         }
@@ -1197,15 +1202,13 @@ impl<'a> LocalJournal<'a> {
         state.ops = projected.visible_ops;
         state.last_mutation_at = Some(now);
         state.event_start = Some(event_start);
-        state.event_end = state.event_end.max(after_seq);
+        state.event_end = event_end;
         state.force_flush = projected.needs_eager_flush || state.ops >= self.flush_ops_threshold;
-        if state.event_end == after_seq {
-            *self.lock_pending_visible_window() = Some(PendingVisibleWindow {
-                event_start,
-                event_end: after_seq,
-                projection: VisibleWindowProjection::from_events(&events, &projected),
-            });
-        }
+        *self.lock_pending_visible_window() = Some(PendingVisibleWindow {
+            event_start,
+            event_end,
+            projection: VisibleWindowProjection::from_events(&events, &projected),
+        });
         Ok(projected.needs_eager_flush)
     }
 
@@ -1228,9 +1231,7 @@ impl<'a> LocalJournal<'a> {
         let Some(event_start) = state.event_start else {
             return Ok(None);
         };
-        // Concurrent mutations mark in any order and their ranges may
-        // overlap, so extend from the window's end: `[event_end, after_seq)`
-        // holds only committed events, whichever mutation wrote them.
+        // Extend from the window's end to include any intervening committed events.
         let window_end = state.event_end;
         if state.ops == 0 || after_seq <= window_end {
             return Ok(None);
