@@ -1190,6 +1190,7 @@ impl StudioVfs {
             LastHandleReleaseAction::Clean | LastHandleReleaseAction::IgnoredEntry
         ) {
             self.flush_deferred_kernel_invalidations(ino, context.invalidate_kernel_attrs);
+            drop(release);
             if let Some((barrier, guard)) = deferred_release_barrier {
                 drop(barrier);
                 drop(guard);
@@ -1211,8 +1212,10 @@ impl StudioVfs {
         let flush = KernelInvalidationFlush::new(Arc::clone(self), ino, invalidate_kernel_attrs);
         let (barrier, guard) = deferred_release_barrier
             .expect("last-handle deferred release must register its barrier before close");
+        // Tuple fields drop in order, even if the task is cancelled before its first poll.
+        // Retire the last close before removing the registry entry and waking waiters.
+        let completion = (release, barrier, guard);
         self.track_background_task(runtime.spawn(async move {
-            let _release = release;
             let _os_cache_writer_lease = os_cache_writer_lease;
             let _os_cache_foreground_read_lease = os_cache_foreground_read_lease;
             tokio::task::yield_now().await;
@@ -1240,10 +1243,7 @@ impl StudioVfs {
                     "deferred last-handle release barrier failed"
                 );
             }
-            // Drop the registry entry before releasing the async guard so waiters cannot
-            // wake up and observe an unlocked but still-registered barrier.
-            drop(barrier);
-            drop(guard);
+            drop(completion);
         }));
         ReleaseFhOutcome {
             closed_last_handle: true,

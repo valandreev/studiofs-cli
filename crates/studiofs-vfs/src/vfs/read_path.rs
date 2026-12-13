@@ -5243,6 +5243,73 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn stale_cleanup_resumes_after_deferred_last_release() {
+        // Observe the exact wakeup, before the release task can drop any more guards.
+        struct CleanupProbe {
+            vfs: Arc<StudioVfs>,
+            ino: Ino,
+            result: tokio::sync::mpsc::UnboundedSender<bool>,
+        }
+        impl std::task::Wake for CleanupProbe {
+            fn wake(self: Arc<Self>) {
+                let _ = self
+                    .result
+                    .send(self.vfs.handle_table.begin_stale_cleanup(self.ino));
+            }
+        }
+
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "stale-deferred-orphan");
+        let _guard = rt.enter();
+        rt.block_on(async {
+            let name = b"deferred-orphan";
+            let ino = vfs.create(ROOT_INO, name, 0, 0, 0o644).unwrap().ino;
+            let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+            vfs.write(ino, 0, b"payload").await.unwrap();
+            vfs.flush(ino).await.unwrap();
+            vfs.unlink(ROOT_INO, name).unwrap();
+            meta.remove_attr(ino).unwrap();
+            vfs.invalidate_attr_read_cache([ino]);
+
+            let read = vfs
+                .state
+                .file_session
+                .enter_op(ino, FileSessionOperation::Read)
+                .await;
+            let outcome = vfs.release_fh_with_deferred_last_handle_barrier(fh, rt.handle());
+            assert!(outcome.closed_last_handle);
+            assert!(matches!(
+                vfs.getattr(ino),
+                Err(VfsError::Meta(MetaError::InodeNotFound(found))) if found == ino
+            ));
+            assert!(!vfs.live_extent_records_for_inode(ino).is_empty());
+            let (result, mut observed) = tokio::sync::mpsc::unbounded_channel();
+            let waker = std::task::Waker::from(Arc::new(CleanupProbe {
+                vfs: Arc::clone(&vfs),
+                ino,
+                result,
+            }));
+            let mut waiter = std::pin::pin!(vfs.wait_for_deferred_release_inflight(ino));
+            assert!(
+                waiter
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(read);
+            let cleanup = tokio::time::timeout(Duration::from_secs(5), observed.recv())
+                .await
+                .expect("deferred release must wake the waiter");
+            assert!(vfs.live_extent_records_for_inode(ino).is_empty());
+            assert_eq!(
+                cleanup,
+                Some(true),
+                "last release still owns the inode at wakeup"
+            );
+        });
+    }
+
+    #[test]
     fn resolve_read_metadata_async_clears_stale_runtime_state_when_inode_is_missing() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let (rt, vfs, _meta) = make_test_vfs(&tmp, "read-metadata-stale-cache-missing-ino");
