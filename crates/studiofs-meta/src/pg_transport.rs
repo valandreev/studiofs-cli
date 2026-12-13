@@ -207,7 +207,15 @@ pub async fn connect_studiofs_postgres(
     config
         .connect(StudioPgTls::new()?)
         .await
-        .map_err(|error| classify_postgres_admin_error("postgres connect failed", error))
+        .map_err(classify_postgres_connect_error)
+}
+
+fn classify_postgres_connect_error(error: tokio_postgres::Error) -> MetaError {
+    // A privilege error during startup precedes the volume query.
+    if error.code().is_some_and(|code| code.code() == "42501") {
+        return MetaError::Storage("postgres connect failed (SQLSTATE 42501)".into());
+    }
+    classify_postgres_admin_error("postgres connect failed", error)
 }
 
 pub(crate) fn classify_postgres_error(
@@ -466,29 +474,45 @@ mod tests {
     use std::sync::OnceLock;
     use tokio_postgres::config::SslMode;
 
+    async fn postgres_error_response(code: &str) -> tokio_postgres::Error {
+        use tokio::io::AsyncWriteExt;
+        // A PostgreSQL ErrorResponse exercises the driver and runtime error mapper.
+        let (socket, mut peer) = tokio::io::duplex(1024);
+        let fields = format!("SFATAL\0C{code}\0Msensitive detail\0\0");
+        peer.write_all(b"E").await.unwrap();
+        peer.write_all(&u32::try_from(fields.len() + 4).unwrap().to_be_bytes())
+            .await
+            .unwrap();
+        peer.write_all(fields.as_bytes()).await.unwrap();
+        tokio_postgres::Config::new()
+            .user("test")
+            .connect_raw(socket, tokio_postgres::NoTls)
+            .await
+            .err()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn mount_access_postgres_connect_requires_authentication_rejection() {
+        for code in ["28P01", "28000", "42501"] {
+            let error = super::classify_postgres_connect_error(postgres_error_response(code).await);
+            assert_eq!(
+                matches!(error, crate::MetaError::ControllerAccessDenied),
+                code != "42501",
+                "{code}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn mount_access_postgres_classifies_only_explicit_denials() {
         use crate::engine::MetaError;
-        use tokio::io::AsyncWriteExt;
         for code in [
             "28P01", "28000", "42501", "3D000", "42P01", "53300", "57P01", "57P02", "57P03",
             "25006",
         ] {
-            // A PostgreSQL ErrorResponse exercises the driver and runtime error mapper.
-            let (socket, mut peer) = tokio::io::duplex(1024);
-            let fields = format!("SFATAL\0C{code}\0Msensitive detail\0\0");
-            peer.write_all(b"E").await.unwrap();
-            peer.write_all(&u32::try_from(fields.len() + 4).unwrap().to_be_bytes())
-                .await
-                .unwrap();
-            peer.write_all(fields.as_bytes()).await.unwrap();
-            let error = tokio_postgres::Config::new()
-                .user("test")
-                .connect_raw(socket, tokio_postgres::NoTls)
-                .await
-                .err()
-                .unwrap();
-            let error = super::classify_postgres_error("probe", error);
+            let error =
+                super::classify_postgres_error("probe", postgres_error_response(code).await);
             match code {
                 "3D000" | "42P01" | "25006" => assert!(matches!(error, MetaError::Storage(_))),
                 "53300" | "57P01" | "57P02" | "57P03" => assert!(error.is_reachability_error()),

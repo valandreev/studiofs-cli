@@ -60,9 +60,11 @@ offline administrative opens retain their existing behavior.
 After admission, a controller outage leaves local serving in place. The
 replication worker checks access with a fresh connection on its session
 heartbeat so pooled connections cannot indefinitely hide account changes.
-An explicit authentication or authorization rejection triggers the native
-graceful unmount path. Shutdown preserves unpublished metadata and payloads
-for replay after an authorized remount.
+Only a rejected login on that connection or an explicit denial of the volume
+UUID read triggers graceful unmount. If the controller denies a subscription,
+the listener retries and polling continues. Denials of individual commands or
+publications remain operation errors. Shutdown preserves unpublished metadata
+and payloads for replay after an authorized remount.
 
 ## Workspace Graph
 

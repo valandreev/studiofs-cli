@@ -469,7 +469,7 @@ impl PgMetaEngine {
                 result = fut => result,
             }
         };
-        let result = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
             match handle.runtime_flavor() {
                 RuntimeFlavor::MultiThread => {
                     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut))
@@ -479,13 +479,7 @@ impl PgMetaEngine {
             }
         } else {
             self.remote_runtime.block_on(fut)
-        };
-        if matches!(result, Err(MetaError::ControllerAccessDenied))
-            && let Some(access) = &self.mount_access
-        {
-            access.revoke();
         }
-        result
     }
 }
 

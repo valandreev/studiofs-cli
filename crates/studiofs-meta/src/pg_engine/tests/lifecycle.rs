@@ -2,7 +2,21 @@ use super::*;
 use crate::trash::decode_retained_entry;
 
 #[test]
-fn mount_access_runtime_only_denial_requests_shutdown_and_preserves_local_work() {
+fn mount_access_publication_denial_records_failure_without_revoking() {
+    let (_dir, mut engine) = temp_pg_engine_for_unit();
+    let access = Arc::new(crate::MountAccess::default());
+    engine.mount_access = Some(access.clone());
+    let error = MetaError::ControllerAccessDenied;
+    engine.record_pg_sync_failure(&error);
+    assert_eq!(
+        engine.pg_sync_progress_snapshot().last_sync_error,
+        Some(PgSyncFailure::from_error(&error))
+    );
+    assert!(!access.is_revoked());
+}
+
+#[test]
+fn mount_access_command_denial_preserves_mount_and_local_work() {
     let (dir, mut engine) = temp_pg_engine_for_unit();
     let access = Arc::new(crate::MountAccess::default());
     engine.mount_access = Some(access.clone());
@@ -37,8 +51,19 @@ fn mount_access_runtime_only_denial_requests_shutdown_and_preserves_local_work()
         "publish",
         MetaError::ControllerAccessDenied,
     );
-    let _ = engine.run_async::<(), _>(async move { Err(denied.into_meta_error()) });
-    rx.try_recv().expect("denial must request native unmount");
+    assert!(matches!(
+        engine.run_async::<(), _>(async move { Err(denied.into_meta_error()) }),
+        Err(MetaError::ControllerAccessDenied)
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    assert!(!access.is_revoked());
+
+    // A later confirmed revocation must still preserve the pending journal.
+    access.revoke();
+    rx.try_recv().expect("revocation requests native unmount");
     engine.sync_local_metadata().unwrap();
     engine.prepare_for_close().unwrap();
     drop(engine);

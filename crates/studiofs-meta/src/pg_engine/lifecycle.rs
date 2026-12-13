@@ -97,8 +97,8 @@ impl PgMetaEngine {
                         if replication_interval.is_some() && engine.remote_identity_validated.load(Ordering::Acquire) {
                             engine.heartbeat_client_session();
                         }
-                        // The runtime reports explicit denial. An inconclusive probe
-                        // must never change local authority or interrupt the session.
+                        // The check handles confirmed denials and leaves inconclusive
+                        // results for the next heartbeat.
                         let _ = engine.recheck_mount_access();
                         heartbeat_deadline = Instant::now() + super::client_sessions::HEARTBEAT_INTERVAL;
                     }

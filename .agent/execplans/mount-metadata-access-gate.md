@@ -2,7 +2,7 @@
 
 ## Purpose and Intent
 
-An administrator can revoke a user's metadata access. Every new shared mount must prove account access to its volume. Running mounts tolerate a network outage and detach gracefully on an explicit denial, preserving local work.
+An administrator can revoke a user's metadata access. Every new shared mount must prove account access to its volume. Running mounts tolerate outages and partial command denials. They detach gracefully only when a fresh access check confirms rejected authentication or denied access to the volume UUID, preserving local work.
 
 ## Progress
 
@@ -12,7 +12,11 @@ An administrator can revoke a user's metadata access. Every new shared mount mus
 
 - [x] 2026-12-13. SFS-1221 review follow-up. Reproduced the Redis retry and both daemon record failures. Bounded the heartbeat to one fresh connection, preserved typed startup refusals and added regression tests.
 
+- [x] 2026-12-13. Reproduced partial permission failures, restricted revocation to the heartbeat access check, and verified channel retry and local persistence.
+
 ## Surprises & Discoveries
+
+2026-12-13. The generic async bridge, publication failure recorder and notification listener each treated a partial permission denial as mount revocation. All four focused regressions failed on the original implementation, including a real listener retry against a fake Redis server.
 
 The native Windows ready callback used to precede registration of the shutdown sender. Registration now comes first. Redis snapshot ports retain an adapter but need their source engine held for the lifetime of the access checks. Pooled connections can outlive account changes. The shared engine has an existing 15-second session heartbeat.
 
@@ -24,6 +28,8 @@ The native Windows ready callback used to precede registration of the shutdown s
 
 The daemon reports a typed startup refusal while the native bridge is still starting. After attachment any exit clears the record during cleanup. The native readiness callback determines the phase.
 
+2026-12-13. Limit the shutdown request to an explicit rejection during the existing 15-second heartbeat check. Connection setup distinguishes authentication from a command privilege error before the UUID read. Retry notification subscriptions independently and retain the existing fallback poll and publication error handling.
+
 ## Outcomes & Retrospective
 
 The original implementation passed 43 focused tests. A PostgreSQL wire error fixture and a Redis test server exercise denial handling. The runtime test reopens redb and checks the pending inode and journal counters after shutdown. Three crash scenarios now bring the controller back before remount while S3 remains down. No service configuration was available for live PostgreSQL or Valkey tests. Native attachment, revocation, subsequent payload publication and peer convergence still need live validation. Linux and macOS were inspected only.
@@ -34,7 +40,7 @@ The CLI in `crates/studiofs/src/cli/mount/session.rs` prepares a single foregrou
 
 ## Plan of Work
 
-Carry denial through the PostgreSQL and Redis classifiers and shared port conversions. Gate mount opens before starting workers. Route worker errors into a one-shot shutdown request armed when the bridge attaches. Keep normal shutdown ownership and update the mount guide.
+Carry denial through the PostgreSQL and Redis classifiers and shared port conversions. Gate mount opens before starting workers. Route confirmed recheck denials into a one-shot shutdown request armed when the bridge attaches. Keep normal shutdown ownership and update the mount guide.
 
 ## Concrete Steps
 
@@ -42,7 +48,7 @@ From the repository root run `cargo test -p studiofs-meta --features redis --lib
 
 ## Validation and Acceptance
 
-Require nonzero passing tests. A refused connection blocks startup, a local volume opens, and only explicit denial requests graceful shutdown. For live validation use a disposable account and volume, disconnect the controller, restore it and revoke access. Verify detachment and subsequent replay with restored credentials.
+Require nonzero passing tests. A refused connection blocks startup, a local volume opens, and only rejected authentication or a denied volume UUID read during the heartbeat requests graceful shutdown. For live validation use a disposable account and volume, disconnect the controller, restore it and revoke access. Verify detachment and subsequent replay with restored credentials.
 
 ## Idempotence and Recovery
 
@@ -74,6 +80,23 @@ The initial checkout on `t3/mount-metadata-access-gate` was clean at `b1ec449d3`
 - `cargo check -p studiofs-meta -p studiofs --features studiofs-meta/redis` — passed.
 - `cargo clippy -p studiofs-meta -p studiofs --features studiofs-meta/redis --all-targets -- -D warnings` — passed.
 - `cargo fmt -p studiofs-meta -p studiofs`, `cargo fmt --check -p studiofs-meta -p studiofs` and `git diff --check` — passed.
+
+### SFS-1221 partial permission regression validation
+
+Started this follow-up at `a0e9e31ab` on Windows. The following checks used the existing worktree and configured Cargo target directory.
+
+- `cargo test -p studiofs-meta --features redis --lib mount_access` ran 10 tests before the fix. Six passed and four failed. The scripted subscription signalled denial once, the command requested shutdown, the publication failure revoked access, and the Redis listener revoked access despite a successful UUID recheck. All 10 passed after moving revocation to the heartbeat check. The final run passed 12 tests including the two setup cases below.
+- `cargo test -p studiofs-meta --features redis --lib connect_requires_authentication_rejection` failed both tests with the original mappings. PostgreSQL `42501` and Redis `NOPERM` were treated as authentication failures before the UUID read. Both passed after distinguishing setup from the read.
+- `cargo test -p studiofs-meta --features redis --lib -- prepare_for_close_cancels_poll_metadata_sync prepare_for_close_cancels_inflight_remote_step eviction_policy_change_revokes_read_write probe_facts_reports_a_refused_server_without_admitting_it` passed 4 tests.
+- `cargo fmt -p studiofs-meta` passed.
+- `cargo fmt --check -p studiofs-meta` passed.
+- `cargo check -p studiofs-meta --features redis` passed.
+- `cargo check -p studiofs-meta --no-default-features --features redis --tests` passed.
+- `cargo clippy -p studiofs-meta --features redis --all-targets -- -D warnings` passed.
+- `cargo clippy -p studiofs-meta --no-default-features --features redis --all-targets -- -D warnings` passed.
+- `git diff --check` passed.
+
+The Redis regression waits for a second SUBSCRIBE, verifies the listener reconnect count and a successful UUID read, then simulates WRONGPASS. The dedicated connection test also covers NOAUTH, NOPERM on HGET, and a dropped connection. PostgreSQL uses wire error fixtures. This follow-up did not run live services or a native mount.
 
 ### Files changed
 
@@ -121,4 +144,4 @@ The initial checkout on `t3/mount-metadata-access-gate` was clean at `b1ec449d3`
 
 Use `SharedBackendHandle::fetch_remote_uuid`, the shared engine runtime, and the existing CLI bridge shutdown mechanisms. Keep denial callbacks free of engine references.
 
-Revision of 2026-12-13. Recorded the original admission and shutdown plan, then updated it with the bridge ordering, snapshot ownership, recovery scenario changes and final validation evidence. Added the SFS-1221 review regressions, heartbeat budget and daemon record lifecycle after reproducing the reported failures.
+Revision of 2026-12-13. Recorded the original admission and shutdown plan, then updated it with the bridge ordering, snapshot ownership, recovery scenario changes and final validation evidence. Added the SFS-1221 review regressions, heartbeat budget and daemon record lifecycle after reproducing the reported failures. Recorded the partial permission fix and its regression evidence.

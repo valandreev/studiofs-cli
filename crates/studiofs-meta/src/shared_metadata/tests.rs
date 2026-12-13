@@ -4159,25 +4159,24 @@ mod coordination_tests {
                     .expect("sessions")
                     .pop_front()
                     .unwrap_or_default();
+                if matches!(steps.front(), Some(ScriptedStep::AccessDenied)) {
+                    return Err(SharedMetadataError::ControllerAccessDenied);
+                }
                 Ok(Box::new(ScriptedSubscription { steps }) as Box<dyn SharedChangeSubscription>)
             })
         }
     }
 
     #[test]
-    fn mount_access_notifications_only_signal_explicit_denial() {
+    fn mount_access_notifications_retry_after_denied_subscription() {
         #[derive(Default)]
         struct Hooks {
             reconnects: AtomicUsize,
-            denials: AtomicUsize,
         }
 
         impl MetadataNotificationHooks for Hooks {
             fn is_alive(&self) -> bool {
                 true
-            }
-            fn on_access_denied(&self) {
-                self.denials.fetch_add(1, Ordering::Relaxed);
             }
             fn on_reconnect_attempt(&self) {
                 self.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -4194,10 +4193,7 @@ mod coordination_tests {
             }
         }
 
-        for (step, expected) in [
-            (ScriptedStep::IdleThenError, 0),
-            (ScriptedStep::AccessDenied, 1),
-        ] {
+        for step in [ScriptedStep::IdleThenError, ScriptedStep::AccessDenied] {
             let port = ScriptedNotificationPort::new(vec![vec![step], vec![]]);
             let hooks = Hooks::default();
             block_on(run_metadata_notification_loop(
@@ -4215,7 +4211,7 @@ mod coordination_tests {
                 &CancellationToken::new(),
                 &hooks,
             ));
-            assert_eq!(hooks.denials.load(Ordering::Relaxed), expected);
+            assert_eq!(hooks.reconnects.load(Ordering::Relaxed), 1);
             assert_eq!(port.subscribe_calls.load(Ordering::Relaxed), 2);
         }
     }

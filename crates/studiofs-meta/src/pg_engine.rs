@@ -739,12 +739,6 @@ impl PgMetaEngine {
     }
 
     pub(super) fn record_pg_sync_failure(&self, error: &MetaError) {
-        // Some publication paths return a nested result from the async bridge.
-        if matches!(error, MetaError::ControllerAccessDenied)
-            && let Some(access) = &self.mount_access
-        {
-            access.revoke();
-        }
         if let Ok(mut progress) = self.pg_sync_progress_state.lock() {
             progress.current_page = None;
             if matches!(
@@ -1422,19 +1416,24 @@ impl PgMetaEngine {
     // Existing connections can remain authenticated after an account is disabled.
     // A separate checkout must authenticate again, even on an otherwise idle mount.
     pub(crate) fn recheck_mount_access(&self) -> MetaResult<()> {
-        if self.mount_access.is_none() {
+        let Some(access) = &self.mount_access else {
             return Ok(());
-        }
+        };
         let backend = self.backend.clone();
         let volume_id = self.volume_id;
         let timeout = self.connect_timeout;
-        self.run_async(async move {
+        let result = self.run_async(async move {
             tokio::time::timeout(timeout, backend.recheck_mount_access(volume_id, timeout))
                 .await
                 .map_err(|_| {
                     MetaError::Timeout("metadata controller access check timed out".into())
                 })?
-        })
+        });
+        // Only this fresh authentication and volume read can revoke a running mount.
+        if matches!(result, Err(MetaError::ControllerAccessDenied)) {
+            access.revoke();
+        }
+        result
     }
 
     pub(crate) fn open_inner(

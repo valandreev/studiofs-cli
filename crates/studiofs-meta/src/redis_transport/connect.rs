@@ -495,7 +495,7 @@ impl RedisPool {
                 let stream = dial(&endpoint, tls.as_ref()).await?;
                 let (conn, driver) = MultiplexedConnection::new_with_config(&info, stream, config)
                     .await
-                    .map_err(|e| classify_redis_error(&endpoint, &e))?;
+                    .map_err(|e| classify_redis_connect_error(&endpoint, &e))?;
                 // The driver ends by itself when the last connection handle is dropped.
                 tokio::spawn(driver);
                 Ok(conn)
@@ -898,6 +898,17 @@ fn unavailable(endpoint: &RedisEndpoint, detail: impl AsRef<str>) -> RedisTransp
     }
 }
 
+fn classify_redis_connect_error(
+    endpoint: &RedisEndpoint,
+    error: &redis::RedisError,
+) -> RedisTransportError {
+    // A setup command can be forbidden even when the volume HGET is allowed.
+    if error.code() == Some("NOPERM") {
+        return server(endpoint, "Redis connection setup command denied");
+    }
+    classify_redis_error(endpoint, error)
+}
+
 fn server(endpoint: &RedisEndpoint, detail: impl AsRef<str>) -> RedisTransportError {
     RedisTransportError::Server {
         endpoint: endpoint.to_string(),
@@ -1113,6 +1124,23 @@ mod tests {
     }
 
     #[test]
+    fn mount_access_redis_connect_requires_authentication_rejection() {
+        for code in ["WRONGPASS", "NOAUTH", "NOPERM"] {
+            let error = reply(format!("-{code} rejected\r\n").as_bytes())
+                .extract_error()
+                .unwrap_err();
+            assert_eq!(
+                matches!(
+                    classify_redis_connect_error(&endpoint(), &error),
+                    RedisTransportError::Authentication { .. }
+                ),
+                code != "NOPERM",
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
     fn noop_reply_counts_only_with_successful_anchor_write() {
         // A `duplicate` script reply writes nothing; the anchor SET carries the proof.
         let duplicate = reply(b"$9\r\nduplicate\r\n");
@@ -1152,6 +1180,8 @@ mod tests {
         #[default]
         Allow,
         Disconnect,
+        ChannelsDenied,
+        NoAuth,
         WrongPass,
         NoPerm,
     }
@@ -1162,6 +1192,8 @@ mod tests {
         connections: usize,
         probes: usize,
         uuid_reads: usize,
+        subscriptions: usize,
+        retried: Arc<tokio::sync::Notify>,
     }
 
     /// Minimal RESP2 server owned by one test: it reports Redis 8.0.3 with the
@@ -1226,8 +1258,24 @@ mod tests {
                             lock(&state).probes += 1;
                         }
                         let reply = match upper.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                            ["AUTH", ..] if matches!(access, FakeAccess::NoAuth) => {
+                                "-NOAUTH authentication required\r\n".to_owned()
+                            }
+                            ["CLIENT", "SETINFO", ..]
+                                if matches!(access, FakeAccess::ChannelsDenied) =>
+                            {
+                                "-NOPERM no client info access\r\n".to_owned()
+                            }
                             ["AUTH", ..] if matches!(access, FakeAccess::WrongPass) => {
                                 "-WRONGPASS access revoked\r\n".to_owned()
+                            }
+                            ["SUBSCRIBE", ..] if matches!(access, FakeAccess::ChannelsDenied) => {
+                                let mut state = lock(&state);
+                                state.subscriptions += 1;
+                                if state.subscriptions == 2 {
+                                    state.retried.notify_one();
+                                }
+                                "-NOPERM no channel access\r\n".to_owned()
                             }
                             ["INFO", "SERVER"] => {
                                 bulk("# Server\r\nredis_version:8.0.3\r\nredis_mode:standalone\r\n")
@@ -1298,10 +1346,66 @@ mod tests {
 
     #[cfg(feature = "postgres")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mount_access_redis_channel_denial_keeps_mount_until_auth_rejection() {
+        use crate::{MetaError, MetaReplication, MountAccess, PgMetaEngine, PgOpenOptions};
+
+        let state = Arc::new(Mutex::new(FakeRedisState {
+            access: FakeAccess::ChannelsDenied,
+            ..Default::default()
+        }));
+        let retried = lock(&state).retried.clone();
+        let (port, server) =
+            fake_redis_with_state(Arc::new(Mutex::new("noeviction".into())), state.clone()).await;
+        let dir = studiofs_test_support::workspace_target_tempdir("mount-channels-");
+        let path = dir.path().join("meta.db");
+        seed_redis_mount(&path, port, 1);
+        let access = Arc::new(MountAccess::default());
+        let engine = PgMetaEngine::open_inner(
+            &path,
+            PgOpenOptions {
+                background_poll: true,
+                defer_remote_startup_probes: true,
+                ..Default::default()
+            },
+            Some(access.clone()),
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), retried.notified())
+            .await
+            .expect("notification listener must retry SUBSCRIBE");
+        assert!(
+            engine
+                .metadata_invalidation_diagnostics()
+                .listener_reconnects
+                > 0
+        );
+        let reads = lock(&state).uuid_reads;
+        engine.recheck_mount_access().unwrap();
+        assert!(lock(&state).uuid_reads > reads);
+        assert!(!access.is_revoked());
+
+        lock(&state).access = FakeAccess::WrongPass;
+        assert!(matches!(
+            engine.recheck_mount_access(),
+            Err(MetaError::ControllerAccessDenied)
+        ));
+        assert!(access.is_revoked());
+        engine.prepare_for_close().unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mount_access_redis_recheck_uses_one_fresh_connection_without_admission() {
         use crate::{MetaError, MetaReplication, MountAccess, PgMetaEngine, PgOpenOptions};
 
-        for denial in [FakeAccess::WrongPass, FakeAccess::NoPerm] {
+        for denial in [
+            FakeAccess::WrongPass,
+            FakeAccess::NoAuth,
+            FakeAccess::NoPerm,
+        ] {
             let state = Arc::new(Mutex::new(FakeRedisState::default()));
             let (port, server) =
                 fake_redis_with_state(Arc::new(Mutex::new("noeviction".into())), state.clone())

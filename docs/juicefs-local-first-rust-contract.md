@@ -201,9 +201,12 @@ the controller must accept the account and return the expected volume UUID.
 An unavailable controller, a timeout or an explicit denial refuses the mount.
 There is no offline grace period. Local-only volumes need no controller.
 
-A running mount continues through transient outages. An explicit controller
-authentication or authorization denial initiates graceful unmount. Ordinary
-file ACL failures and replication policy fences do not trigger this action.
+A running mount continues through transient outages. Only the dedicated
+heartbeat check can initiate graceful unmount for lost access. The controller
+must explicitly reject authentication on a fresh connection or deny the UUID
+read for this volume. A denied subscription leaves fallback polling active.
+Other command errors, publication failures, file ACL failures and replication
+policy fences leave the mount in place.
 Retain the journal, local metadata and unpublished payloads so a later
 authorized mount can resume publication. No foreground callback performs a
 controller access probe.

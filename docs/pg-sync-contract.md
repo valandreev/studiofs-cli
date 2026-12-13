@@ -522,8 +522,10 @@ skip its startup target.
 The engine can reopen a trusted durable local view offline for recovery.
 Attaching it as a filesystem always requires a live, authorized controller
 UUID read. After admission, reachability failures leave the mounted view
-available. Explicit controller denial requests graceful unmount and keeps
-unpublished work local until the next authorized mount.
+available. Only an explicit rejection of fresh authentication or of the
+volume UUID read during the heartbeat check requests graceful unmount.
+Publication and notification errors leave the mount active. Unpublished work
+stays local until publication can resume.
 
 ## Local-Only Destruction Boundary
 
