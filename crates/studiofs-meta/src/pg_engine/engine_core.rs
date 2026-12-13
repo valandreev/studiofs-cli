@@ -318,11 +318,10 @@ impl MetaEngineCore for PgMetaEngine {
 
     fn release_file_lock_lease(&self, ino: Ino) -> MetaResult<FileLockLeaseReleaseOutcome> {
         let coordinator = Arc::clone(&self.file_lock_coordinator);
-        // Preflight can fail before the coordinator gets to retire the lease.
-        let client_id = self
-            .ensure_remote_format_validated()
-            .and_then(|()| self.current_client_id())
-            .inspect_err(|_| coordinator.held().forget(ino))?;
+        // Validation can fail and run_async can cancel before polling release.
+        coordinator.held().forget(ino);
+        self.ensure_remote_format_validated()?;
+        let client_id = self.current_client_id()?;
         let adapter = self.shared_adapter();
         let volume_id = self.volume_id;
         let command_timeout = self.port_deadline_budget();
