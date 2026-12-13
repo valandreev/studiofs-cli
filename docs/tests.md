@@ -2503,6 +2503,22 @@ These focused tests do not establish mounted acceptance. The mounted check
 is `fio --rw=randwrite --bs=4k --size=256M --runtime=15 --time_based` on a
 Linux mount followed by `fsync` of the file, which must succeed.
 
+### Batch writes under cache pressure
+
+Run `cargo test -p studiofs-cache --lib batch_budget_` with local storage only.
+An oversized writer batch must fail without evicting cached data or waiting
+for uploads. A batch that can fit after an upload completes must account for
+all pending blocks on retry. The mixed batch test checks that eviction and
+skipped downloads preserve the same accounting. With 16 protected bytes in a
+32-byte cache, a 16-byte download preceding a 16-byte writer must be skipped
+without waiting for uploads.
+
+The overlap tests hold a publication gate after admission and submit a second
+24-byte batch on different gates. With a 32-byte budget, the second writer must
+report 8 bytes free while the first single put or batch is still in flight.
+Other tests cover refreshing a batch snapshot after another put commits and
+reusing reservations after failed single and batch index writes.
+
 ### SFS-752 Upload Queue Pin Ownership
 
 These focused tests use the real local payload backend without S3 or PostgreSQL.
