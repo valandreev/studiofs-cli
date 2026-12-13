@@ -3854,6 +3854,22 @@ mod tests {
     }
 
     #[test]
+    fn vfs_upload_meta_get_attr_distinguishes_missing_inode_from_executor_failure() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "upload-attr-error");
+        let port = VfsUploadMetaPort { vfs };
+        let ino = make_pending_upload().ino;
+
+        assert!(matches!(rt.block_on(port.get_attr(ino)), Ok(None)));
+
+        // A stopped runtime rejects the real metadata executor's blocking task.
+        let handle = rt.handle().clone();
+        drop(rt);
+        let result = handle.block_on(port.get_attr(ino));
+        assert!(matches!(result, Err(VfsError::Join(error)) if error.is_cancelled()));
+    }
+
+    #[test]
     fn vfs_upload_meta_reattaches_newer_stale_upload_when_latest_range_is_hole() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "reattach-newer-stale-upload");
