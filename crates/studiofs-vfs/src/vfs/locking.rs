@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use studiofs_meta::types::Ino;
 use studiofs_meta::{FileLockLeaseAcquireOutcome, HardLockKind};
@@ -34,6 +35,15 @@ pub(super) struct FileLock {
     owner: u64,
     /// Per-owner shared lock reference counts (only meaningful when `kind == Shared`).
     shared_counts: HashMap<u64, u32>,
+}
+
+impl FileLock {
+    fn downgrade(&mut self) {
+        self.kind = LockKind::Shared;
+        self.shared_counts.clear();
+        self.shared_counts.insert(self.owner, 1);
+        self.owner = 0;
+    }
 }
 
 pub(super) struct FileLockState {
@@ -104,7 +114,12 @@ impl FlockReservation {
         if self.state.file_lock.backend.get().is_some() {
             let state = self.state.clone();
             return run_meta(self.meta.clone(), move |_| {
-                state.file_lock.backend.get().unwrap().operation(Some(op))
+                state
+                    .file_lock
+                    .backend
+                    .get()
+                    .unwrap()
+                    .operation(tests::Step::Lease(op))
             })
             .await;
         }
@@ -133,7 +148,16 @@ impl FlockReservation {
         }
     }
 
-    async fn rollback(&self, op: LockKind) {
+    async fn finish_cancelled(&self, op: LockKind) {
+        if self.previous == Some(LockKind::Exclusive) && op == LockKind::Shared {
+            // A peer can join immediately after the downgrade. Reacquiring
+            // Exclusive is no longer safe, so retain the owner's granted mode.
+            let mut locks = self.state.file_lock.file_locks.lock();
+            if let Some(entry) = locks.get_mut(&self.ino) {
+                entry.downgrade();
+            }
+            return;
+        }
         // PostgreSQL leases are per client, not per local owner. A reentrant
         // acquire must leave the existing lease intact, including conversions.
         let restore = self.previous.unwrap_or(LockKind::Unlock);
@@ -146,25 +170,73 @@ impl FlockReservation {
         }
     }
 
-    async fn acquire(self, op: LockKind) -> VfsResult<Option<Self>> {
-        if !self.apply(op).await? {
-            return Ok(None);
-        }
+    async fn sync(&self) -> VfsResult<()> {
         #[cfg(test)]
         let state = self.state.clone();
-        let sync = run_meta(self.meta.clone(), move |engine| {
+        run_meta(self.meta.clone(), move |engine| {
             #[cfg(test)]
             if let Some(b) = state.file_lock.backend.get() {
-                return b.operation(None).map(|_| ());
+                return b.operation(tests::Step::Sync).map(|_| ());
             }
             engine.sync_metadata()
         })
-        .await;
-        if let Err(error) = sync {
-            self.rollback(op).await;
+        .await
+    }
+
+    async fn acquire(self, op: LockKind, cancelled: Arc<AtomicBool>) -> VfsResult<Option<Self>> {
+        let downgrade = self.previous == Some(LockKind::Exclusive) && op == LockKind::Shared;
+        if downgrade {
+            // Sync while we still hold Exclusive. After granting Shared the
+            // backend may admit peers, so no fallible sync can follow it.
+            self.sync().await?;
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+        }
+        if !self.apply(op).await? {
+            return Ok(None);
+        }
+        if !downgrade
+            && !cancelled.load(Ordering::Relaxed)
+            && let Err(error) = self.sync().await
+        {
+            self.finish_cancelled(op).await;
             return Err(error);
         }
         Ok(Some(self))
+    }
+
+    async fn release(self, vfs: Arc<StudioVfs>) -> VfsResult<()> {
+        let flush = async {
+            #[cfg(test)]
+            if self.state.file_lock.backend.get().is_some() {
+                let state = self.state.clone();
+                run_meta(self.meta.clone(), move |_| {
+                    state
+                        .file_lock
+                        .backend
+                        .get()
+                        .unwrap()
+                        .operation(tests::Step::Flush)
+                })
+                .await?;
+            }
+            vfs.flush(self.ino).await?;
+            #[cfg(test)]
+            let state = self.state.clone();
+            run_meta(self.meta.clone(), move |engine| {
+                #[cfg(test)]
+                if let Some(backend) = state.file_lock.backend.get() {
+                    backend.operation(tests::Step::FlushMetadata)?;
+                }
+                engine.flush_metadata()?;
+                Ok(())
+            })
+            .await
+        }
+        .await;
+        let release = self.apply(LockKind::Unlock).await;
+        flush.and(release.map(|_| ()))
     }
 }
 
@@ -175,17 +247,19 @@ struct FlockAttempt<'a> {
     vfs: &'a StudioVfs,
     runtime: tokio::runtime::Handle,
     op: LockKind,
+    cancelled: Arc<AtomicBool>,
     work: Option<futures::future::BoxFuture<'static, VfsResult<Option<FlockReservation>>>>,
 }
 
 impl Drop for FlockAttempt<'_> {
     fn drop(&mut self) {
         if let Some(work) = self.work.take() {
+            self.cancelled.store(true, Ordering::Relaxed);
             let op = self.op;
             self.vfs
                 .spawn_background_cleanup_task_on(&self.runtime, async move {
                     if let Ok(Some(lease)) = work.await {
-                        lease.rollback(op).await;
+                        lease.finish_cancelled(op).await;
                     }
                 });
         }
@@ -200,7 +274,13 @@ impl StudioVfs {
     /// - `Unlock`: release the lock.
     ///
     /// If `blocking` is false and the lock cannot be acquired, returns `VfsError::WouldBlock`.
-    pub async fn flock(&self, ino: Ino, op: LockKind, owner: u64, blocking: bool) -> VfsResult<()> {
+    pub async fn flock(
+        self: &Arc<Self>,
+        ino: Ino,
+        op: LockKind,
+        owner: u64,
+        blocking: bool,
+    ) -> VfsResult<()> {
         self.reject_private_store_ino(ino)?;
         let distributed = self.distributed_flock.as_ref();
         #[cfg(test)]
@@ -273,47 +353,38 @@ impl StudioVfs {
                     (had, release_remote)
                 };
 
-                if had_local_lock {
-                    if release_remote_lock {
-                        let Some(lease) = reservation.as_ref() else {
-                            self.state.file_lock.lock_notify.notify_waiters();
-                            return Ok(());
-                        };
-                        let mut first_error = None;
-                        if let Err(error) = self.flush(ino).await {
-                            first_error = Some(error);
-                        } else {
-                            let meta = self.meta.clone();
-                            if let Err(error) = run_meta(meta, move |engine: Arc<dyn VfsMeta>| {
-                                engine.flush_metadata()?;
-                                Ok(())
-                            })
-                            .await
-                            {
-                                first_error = Some(error);
+                if release_remote_lock && let Some(lease) = reservation.take() {
+                    // Once the last local owner is removed, the entire release
+                    // belongs to shutdown, even if the caller drops its waiter.
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let vfs = self.clone();
+                    self.spawn_background_cleanup_task_on(
+                        &tokio::runtime::Handle::current(),
+                        async move {
+                            let result = lease.release(vfs).await;
+                            if let Err(Err(_)) = tx.send(result) {
+                                tracing::warn!(ino, "cancelled flock release failed");
                             }
-                        }
-                        if let Err(error) = lease.apply(LockKind::Unlock).await
-                            && first_error.is_none()
-                        {
-                            first_error = Some(error);
-                        }
-                        if let Some(error) = first_error {
-                            self.state.file_lock.lock_notify.notify_waiters();
-                            return Err(error);
-                        }
-                    }
+                        },
+                    );
+                    return rx
+                        .await
+                        .map_err(|_| VfsError::Other("flock release task stopped".into()))?;
+                }
+                if had_local_lock && reservation.is_none() {
                     self.state.file_lock.lock_notify.notify_waiters();
                 }
                 return Ok(());
             }
 
             if let (Some(cfg), Some(lease)) = (distributed, reservation.take()) {
+                let cancelled = Arc::new(AtomicBool::new(false));
                 let mut attempt = FlockAttempt {
                     vfs: self,
                     runtime: tokio::runtime::Handle::current(),
                     op,
-                    work: Some(Box::pin(lease.acquire(op))),
+                    work: Some(Box::pin(lease.acquire(op, cancelled.clone()))),
+                    cancelled,
                 };
                 let result = attempt.work.as_mut().expect("new flock attempt").await;
                 attempt.work = None;
@@ -349,10 +420,7 @@ impl StudioVfs {
                                 true
                             }
                             LockKind::Exclusive if entry.owner == owner => {
-                                entry.kind = LockKind::Shared;
-                                entry.owner = 0;
-                                entry.shared_counts.clear();
-                                entry.shared_counts.insert(owner, 1);
+                                entry.downgrade();
                                 true
                             }
                             _ => false,
@@ -393,7 +461,7 @@ impl StudioVfs {
                 return Ok(());
             }
             if let Some(lease) = reservation {
-                lease.rollback(op).await;
+                lease.finish_cancelled(op).await;
             }
             if !blocking {
                 return Err(VfsError::WouldBlock);
@@ -574,17 +642,28 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(5);
 
+    use Step::*;
+
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    pub(super) enum Step {
+        Lease(LockKind),
+        Sync,
+        Flush,
+        FlushMetadata,
+    }
+
     pub(super) struct Backend {
         pub(super) cfg: DistributedFlock,
-        calls: std::sync::Mutex<Vec<Option<LockKind>>>,
-        pause: Option<LockKind>,
+        calls: std::sync::Mutex<Vec<Step>>,
+        pause: Step,
         entered: tokio::sync::Notify,
         resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        blocked: std::sync::Mutex<Option<LockKind>>,
         fail_sync: std::sync::atomic::AtomicBool,
     }
 
     impl Backend {
-        pub(super) fn operation(&self, op: Option<LockKind>) -> studiofs_meta::MetaResult<bool> {
+        pub(super) fn operation(&self, op: Step) -> studiofs_meta::MetaResult<bool> {
             let first = {
                 let mut calls = self.calls.lock().unwrap();
                 let first = !calls.contains(&op);
@@ -599,7 +678,7 @@ mod tests {
                     .recv_timeout(LIMIT)
                     .expect("resume metadata");
             }
-            if op.is_none()
+            if op == Sync
                 && self
                     .fail_sync
                     .swap(false, std::sync::atomic::Ordering::Relaxed)
@@ -608,11 +687,11 @@ mod tests {
                     "injected sync failure".into(),
                 ));
             }
-            Ok(true)
+            Ok(!matches!(op, Lease(kind) if *self.blocked.lock().unwrap() == Some(kind)))
         }
     }
 
-    fn install_backend(vfs: &StudioVfs, pause: Option<LockKind>) -> std::sync::mpsc::Sender<()> {
+    fn install_backend(vfs: &StudioVfs, pause: Step) -> std::sync::mpsc::Sender<()> {
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(
             vfs.state
@@ -628,6 +707,7 @@ mod tests {
                     pause,
                     entered: Default::default(),
                     resume: std::sync::Mutex::new(rx),
+                    blocked: Default::default(),
                     fail_sync: false.into(),
                 })
                 .is_ok()
@@ -635,7 +715,7 @@ mod tests {
         tx
     }
 
-    fn cancel_at(pause: Option<LockKind>) {
+    fn cancel_at(pause: Step) {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let (rt, vfs, _meta) = make_test_vfs(&tmp, "cancel");
         let ino = vfs.create(1, b"cancel", 1000, 1000, 0o644).unwrap().ino;
@@ -658,20 +738,21 @@ mod tests {
             let calls = backend.calls.lock().unwrap();
             let unlock = calls
                 .iter()
-                .position(|op| *op == Some(LockKind::Unlock))
+                .position(|op| *op == Lease(LockKind::Unlock))
                 .expect("cancelled lease released");
-            assert_eq!(&calls[unlock + 1..], &[Some(LockKind::Exclusive), None]);
+            assert_eq!(unlock, if pause == Sync { 2 } else { 1 }, "{calls:?}");
+            assert_eq!(&calls[unlock + 1..], &[Lease(LockKind::Exclusive), Sync]);
         });
     }
 
     #[test]
     fn cancelled_during_acquire_wakes_waiter() {
-        cancel_at(Some(LockKind::Exclusive));
+        cancel_at(Lease(LockKind::Exclusive));
     }
 
     #[test]
     fn cancelled_during_sync_wakes_waiter() {
-        cancel_at(None);
+        cancel_at(Sync);
     }
 
     #[test]
@@ -679,7 +760,7 @@ mod tests {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let (rt, vfs, _meta) = make_test_vfs(&tmp, "sync-error");
         let ino = vfs.create(1, b"sync", 1000, 1000, 0o644).unwrap().ino;
-        let _resume = install_backend(&vfs, Some(LockKind::Shared));
+        let _resume = install_backend(&vfs, Lease(LockKind::Shared));
         let backend = vfs.state.file_lock.backend.get().unwrap();
         backend
             .fail_sync
@@ -687,7 +768,7 @@ mod tests {
         rt.block_on(async {
             let result = vfs.flock(ino, LockKind::Exclusive, 1, false).await;
             assert!(matches!(result, Err(VfsError::Meta(studiofs_meta::MetaError::Storage(msg))) if msg == "injected sync failure"));
-            assert_eq!(*backend.calls.lock().unwrap(), [Some(LockKind::Exclusive), None, Some(LockKind::Unlock)]);
+            assert_eq!(*backend.calls.lock().unwrap(), [Lease(LockKind::Exclusive), Sync, Lease(LockKind::Unlock)]);
             vfs.flock(ino, LockKind::Exclusive, 2, false).await.unwrap();
         });
     }
@@ -697,7 +778,7 @@ mod tests {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let (rt, vfs, _meta) = make_test_vfs(&tmp, "conversion");
         let ino = vfs.create(1, b"conversion", 1000, 1000, 0o644).unwrap().ino;
-        let _resume = install_backend(&vfs, Some(LockKind::Unlock));
+        let _resume = install_backend(&vfs, Lease(LockKind::Unlock));
         let backend = vfs.state.file_lock.backend.get().unwrap();
         rt.block_on(async {
             vfs.flock(ino, LockKind::Shared, 1, false).await.unwrap();
@@ -717,13 +798,126 @@ mod tests {
             assert_eq!(
                 *backend.calls.lock().unwrap(),
                 [
-                    Some(LockKind::Shared),
-                    None,
-                    Some(LockKind::Shared),
-                    None,
-                    Some(LockKind::Exclusive),
-                    None,
-                    Some(LockKind::Shared),
+                    Lease(LockKind::Shared),
+                    Sync,
+                    Lease(LockKind::Shared),
+                    Sync,
+                    Lease(LockKind::Exclusive),
+                    Sync,
+                    Lease(LockKind::Shared),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn cancelled_final_unlock_finishes_once_before_next_owner() {
+        for pause in [Lease(LockKind::Unlock), Flush, FlushMetadata] {
+            let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+            let (rt, vfs, _meta) = make_test_vfs(&tmp, "unlock");
+            let ino = vfs.create(1, b"unlock", 1000, 1000, 0o644).unwrap().ino;
+            let resume = install_backend(&vfs, pause);
+            let backend = vfs.state.file_lock.backend.get().unwrap();
+            rt.block_on(async {
+                vfs.flock(ino, LockKind::Exclusive, 1, false).await.unwrap();
+                let mut unlock = Box::pin(vfs.flock(ino, LockKind::Unlock, 1, false));
+                tokio::select! {
+                    result = &mut unlock => panic!("early unlock {result:?}"),
+                    result = tokio::time::timeout(LIMIT, backend.entered.notified()) => result.unwrap(),
+                }
+                let notified = vfs.state.file_lock.lock_notify.notified();
+                tokio::pin!(notified);
+                drop(unlock);
+                assert!(futures::poll!(&mut notified).is_pending());
+                assert!(matches!(vfs.flock(ino, LockKind::Exclusive, 2, false).await, Err(VfsError::WouldBlock)));
+                let mut waiter = Box::pin(vfs.flock(ino, LockKind::Exclusive, 2, true));
+                assert!(futures::poll!(&mut waiter).is_pending());
+                resume.send(()).unwrap();
+                tokio::time::timeout(LIMIT, waiter).await.unwrap().unwrap();
+                assert_eq!(*backend.calls.lock().unwrap(), [Lease(LockKind::Exclusive), Sync, Flush, FlushMetadata, Lease(LockKind::Unlock), Lease(LockKind::Exclusive), Sync]);
+            });
+        }
+    }
+
+    #[test]
+    fn cancelled_applied_downgrade_keeps_shared_owner_when_peer_joins() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_test_vfs(&tmp, "downgrade");
+        let ino = vfs.create(1, b"down", 1000, 1000, 0o644).unwrap().ino;
+        let resume = install_backend(&vfs, Lease(LockKind::Shared));
+        let backend = vfs.state.file_lock.backend.get().unwrap();
+        rt.block_on(async {
+            vfs.flock(ino, LockKind::Exclusive, 1, false).await.unwrap();
+            let mut down = Box::pin(vfs.flock(ino, LockKind::Shared, 1, false));
+            tokio::select! {
+                result = &mut down => panic!("early downgrade {result:?}"),
+                result = tokio::time::timeout(LIMIT, backend.entered.notified()) => result.unwrap(),
+            }
+            *backend.blocked.lock().unwrap() = Some(LockKind::Exclusive);
+            let done = vfs.state.file_lock.lock_notify.notified();
+            drop(down);
+            resume.send(()).unwrap();
+            tokio::time::timeout(LIMIT, done).await.unwrap();
+            vfs.flock(ino, LockKind::Shared, 2, false).await.unwrap();
+            vfs.flock(ino, LockKind::Unlock, 2, false).await.unwrap();
+            assert!(matches!(
+                vfs.flock(ino, LockKind::Exclusive, 2, false).await,
+                Err(VfsError::WouldBlock)
+            ));
+            assert_eq!(
+                *backend.calls.lock().unwrap(),
+                [
+                    Lease(LockKind::Exclusive),
+                    Sync,
+                    Sync,
+                    Lease(LockKind::Shared),
+                    Lease(LockKind::Shared),
+                    Sync
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn failed_sync_and_blocked_downgrade_preserve_exclusive_without_reacquiring() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_test_vfs(&tmp, "down-error");
+        let ino = vfs.create(1, b"down", 1000, 1000, 0o644).unwrap().ino;
+        let _resume = install_backend(&vfs, Lease(LockKind::Unlock));
+        let backend = vfs.state.file_lock.backend.get().unwrap();
+        rt.block_on(async {
+            vfs.flock(ino, LockKind::Exclusive, 1, false).await.unwrap();
+            backend.fail_sync.store(true, Ordering::Relaxed);
+            assert!(matches!(
+                vfs.flock(ino, LockKind::Shared, 1, false).await,
+                Err(VfsError::Meta(_))
+            ));
+            assert!(matches!(
+                vfs.flock(ino, LockKind::Shared, 2, false).await,
+                Err(VfsError::WouldBlock)
+            ));
+            assert_eq!(
+                *backend.calls.lock().unwrap(),
+                [Lease(LockKind::Exclusive), Sync, Sync]
+            );
+            *backend.blocked.lock().unwrap() = Some(LockKind::Shared);
+            assert!(matches!(
+                vfs.flock(ino, LockKind::Shared, 1, false).await,
+                Err(VfsError::WouldBlock)
+            ));
+            *backend.blocked.lock().unwrap() = None;
+            assert!(matches!(
+                vfs.flock(ino, LockKind::Shared, 2, false).await,
+                Err(VfsError::WouldBlock)
+            ));
+            assert_eq!(
+                *backend.calls.lock().unwrap(),
+                [
+                    Lease(LockKind::Exclusive),
+                    Sync,
+                    Sync,
+                    Sync,
+                    Lease(LockKind::Shared)
                 ]
             );
         });
