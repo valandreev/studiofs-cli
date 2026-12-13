@@ -86,7 +86,28 @@ struct Direction {
 struct Queue {
     limit_mbps: u64,
     next_id: u64,
-    waiters: VecDeque<(u64, bool)>,
+    waiters: VecDeque<Waiter>,
+    last_update: Option<Instant>,
+}
+
+struct Waiter {
+    id: u64,
+    foreground: bool,
+    remaining: f64,
+}
+
+impl Queue {
+    // Settle at the actual handoff, even if the preempted task is polled much later.
+    fn credit_front(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.last_update.replace(now)
+            && let Some(front) = self.waiters.front_mut()
+        {
+            let elapsed = now.duration_since(last).as_secs_f64();
+            front.remaining =
+                (front.remaining - elapsed * self.limit_mbps as f64 * 125_000.0).max(0.0);
+        }
+    }
 }
 
 impl Direction {
@@ -102,10 +123,13 @@ impl Direction {
     }
 
     fn set_limit(&self, mbps: u64) {
-        self.state
+        let mut queue = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .limit_mbps = mbps;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.credit_front();
+        queue.limit_mbps = mbps;
+        drop(queue);
         self.changed.notify_waiters();
     }
 
@@ -131,15 +155,18 @@ impl Direction {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             queue.next_id = queue.next_id.wrapping_add(1);
             let id = queue.next_id;
+            queue.credit_front();
+            let waiter = Waiter {
+                id,
+                foreground,
+                remaining: bytes as f64,
+            };
             if foreground {
-                let insert = queue
-                    .waiters
-                    .iter()
-                    .position(|(_, is_foreground)| !is_foreground);
+                let insert = queue.waiters.iter().position(|waiter| !waiter.foreground);
                 let index = insert.unwrap_or(queue.waiters.len());
-                queue.waiters.insert(index, (id, true));
+                queue.waiters.insert(index, waiter);
             } else {
-                queue.waiters.push_back((id, false));
+                queue.waiters.push_back(waiter);
             }
             id
         };
@@ -152,10 +179,6 @@ impl Direction {
             id: ticket_id,
         };
 
-        let mut remaining = bytes as f64;
-        let mut last_update = Instant::now();
-        let mut last_rate = self.limit();
-        let mut was_front = false;
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -166,17 +189,19 @@ impl Direction {
             if cancelled.load(Ordering::Acquire) {
                 return false;
             }
-            let (rate, is_front) = {
-                let queue = self
+            let (rate, remaining) = {
+                let mut queue = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                queue.credit_front();
                 (
                     queue.limit_mbps,
                     queue
                         .waiters
                         .front()
-                        .is_some_and(|(id, _)| *id == ticket_id),
+                        .filter(|waiter| waiter.id == ticket_id)
+                        .map(|waiter| waiter.remaining),
                 )
             };
             if rate == 0 {
@@ -187,29 +212,17 @@ impl Direction {
                 self.record_wait(started);
                 return true;
             }
-            if !is_front {
-                was_front = false;
+            let Some(remaining) = remaining else {
                 tokio::select! {
                     _ = &mut changed => continue,
                     _ = &mut cancelled_signal => return false,
                 }
-            }
-            let now = Instant::now();
-            if !was_front {
-                last_update = now;
-                was_front = true;
-                last_rate = rate;
-            }
-            remaining = (remaining
-                - now.duration_since(last_update).as_secs_f64() * last_rate as f64 * 125_000.0)
-                .max(0.0);
+            };
             // Sub-byte remainders would round to a zero sleep and spin.
             if remaining < 1.0 {
                 self.record_wait(started);
                 return true;
             }
-            last_update = now;
-            last_rate = rate;
             let wait = Duration::from_secs_f64(remaining / (rate as f64 * 125_000.0));
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
@@ -239,7 +252,8 @@ impl WaitTicket<'_> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(index) = queue.waiters.iter().position(|(id, _)| *id == self.id) {
+        queue.credit_front();
+        if let Some(index) = queue.waiters.iter().position(|waiter| waiter.id == self.id) {
             queue.waiters.remove(index);
         }
         drop(queue);
@@ -279,6 +293,26 @@ mod tests {
         first.await.unwrap();
         second.await.unwrap();
         assert!(Instant::now() - started >= Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preempted_prefetch_keeps_only_time_spent_at_the_front() {
+        let throttle = PayloadThrottle::new(0, 1);
+        let prefetch = throttle.acquire_download(125_000, false);
+        tokio::pin!(prefetch);
+        assert!(futures::poll!(&mut prefetch).is_pending());
+        tokio::time::advance(Duration::from_millis(400)).await;
+        let foreground = throttle.acquire_download(62_500, true);
+        tokio::pin!(foreground);
+        assert!(futures::poll!(&mut foreground).is_pending());
+        tokio::time::advance(Duration::from_millis(300)).await;
+        assert!(futures::poll!(&mut prefetch).is_pending());
+        assert!(foreground.await);
+        assert!(futures::poll!(&mut prefetch).is_pending());
+        tokio::time::advance(Duration::from_millis(599)).await;
+        assert!(futures::poll!(&mut prefetch).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures::poll!(&mut prefetch).is_ready());
     }
 
     #[tokio::test(start_paused = true)]

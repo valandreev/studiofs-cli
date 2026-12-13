@@ -1072,16 +1072,19 @@ impl FetchScheduler {
 
         for attempt in 0..max_attempts {
             attempts_made = attempt + 1;
-            if matches!(class, FetchClass::Foreground)
-                && let Some(range) = &payload_range
-            {
-                self.data_store
-                    .acquire_download_range_budget(range, true)
-                    .await
-                    .map_err(|source| FetchError::Exhausted {
-                        attempts: attempts_made,
-                        source,
-                    })?;
+            let foreground = matches!(class, FetchClass::Foreground);
+            let transfer_error = |source| FetchError::Exhausted {
+                attempts: attempts_made,
+                source,
+            };
+            let mut range_budget = None;
+            if foreground && let Some(range) = &payload_range {
+                range_budget = Some(
+                    self.data_store
+                        .acquire_download_range_budget(range, true)
+                        .await
+                        .map_err(transfer_error)?,
+                );
             }
             // Acquire an AIMD permit — blocks until the concurrency window
             // allows another in-flight request.
@@ -1101,16 +1104,13 @@ impl FetchScheduler {
                     FetchError::CacheAccess(format!("fetch qos permit failed: {e}"))
                 })?;
             // Prefetch budget is charged only after it has been admitted.
-            if matches!(class, FetchClass::Prefetch { .. })
-                && let Some(range) = &payload_range
-            {
-                self.data_store
-                    .acquire_download_range_budget(range, false)
-                    .await
-                    .map_err(|source| FetchError::Exhausted {
-                        attempts: attempts_made,
-                        source,
-                    })?;
+            if !foreground && let Some(range) = &payload_range {
+                range_budget = Some(
+                    self.data_store
+                        .acquire_download_range_budget(range, false)
+                        .await
+                        .map_err(transfer_error)?,
+                );
             }
             let wait_ms = duration_to_millis_u64(wait_start.elapsed());
             if wait_ms > 100 {
@@ -1123,16 +1123,12 @@ impl FetchScheduler {
             }
 
             let req_start = Instant::now();
-            let get_result = match &payload_range {
-                Some(range) => tokio::time::timeout(
-                    self.request_timeout,
-                    self.data_store
-                        .get_payload_range_by_key_with_stats(key, range.clone()),
-                )
-                .await
-                .map(|result| {
-                    result.map(|(payload, stats)| (opendal::Buffer::from(payload), stats))
-                }),
+            let get_result = match &mut range_budget {
+                Some(budget) => tokio::time::timeout(self.request_timeout, budget.read(key))
+                    .await
+                    .map(|result| {
+                        result.map(|(payload, stats)| (opendal::Buffer::from(payload), stats))
+                    }),
                 // Regular full fetch: bound encrypted body to fragment+envelope geometry.
                 // Snapshot artifacts use the generic full-read API elsewhere.
                 None => {
@@ -1146,22 +1142,25 @@ impl FetchScheduler {
             let req_elapsed = req_start.elapsed();
             let req_ms = duration_to_millis_u64(req_elapsed);
 
+            // Throttle completed frame bodies outside the network timeout and permits,
+            // including failed attempts that will be retried or fall back to a full GET.
+            drop(_fetch_qos);
+            let settle_range = async move {
+                if let Some(budget) = range_budget {
+                    budget.finish().await.map_err(transfer_error)?;
+                }
+                Ok::<_, FetchError>(())
+            };
             match get_result {
                 Ok(Ok((compressed, read_stats))) => {
                     self.record_s3_get(req_elapsed);
                     permit.success();
+                    settle_range.await?;
                     if payload_range.is_none() {
-                        drop(_fetch_qos);
                         self.data_store
-                            .charge_download_bytes(
-                                read_stats.encrypted_bytes,
-                                matches!(class, FetchClass::Foreground),
-                            )
+                            .charge_download_bytes(read_stats.encrypted_bytes, foreground)
                             .await
-                            .map_err(|source| FetchError::Exhausted {
-                                attempts: attempts_made,
-                                source,
-                            })?;
+                            .map_err(transfer_error)?;
                     }
                     self.metrics.s3_fetches.fetch_add(1, Ordering::Relaxed);
                     self.metrics
@@ -1217,6 +1216,7 @@ impl FetchScheduler {
                     // window is unaffected.
                     if matches!(&e, DataError::OpenDal(oe) if oe.kind() == ErrorKind::NotFound) {
                         drop(permit);
+                        settle_range.await?;
                         return Err(FetchError::NotFound {
                             key: key.to_owned(),
                         });
@@ -1248,6 +1248,7 @@ impl FetchScheduler {
                         drop(permit);
                     }
 
+                    settle_range.await?;
                     self.metrics.s3_errors.fetch_add(1, Ordering::Relaxed);
                     let retryable = e.is_retryable();
                     if !retryable {
@@ -1292,7 +1293,6 @@ impl FetchScheduler {
                                 "fetch failed, retrying"
                             );
                         }
-                        drop(_fetch_qos);
                         tokio::time::sleep(delay).await;
                     } else if retryable {
                         if matches!(class, FetchClass::Prefetch { .. }) {
@@ -1349,6 +1349,7 @@ impl FetchScheduler {
                     // overload.  Release permit neutrally so AIMD
                     // window stays intact.
                     drop(permit);
+                    settle_range.await?;
                     self.metrics.s3_errors.fetch_add(1, Ordering::Relaxed);
 
                     let timeout_err = DataError::Storage(format!(
@@ -1383,7 +1384,6 @@ impl FetchScheduler {
                                 "fetch timed out, retrying (AIMD window unchanged)"
                             );
                         }
-                        drop(_fetch_qos);
                         tokio::time::sleep(delay).await;
                     } else {
                         if matches!(class, FetchClass::Prefetch { .. }) {
@@ -1996,6 +1996,24 @@ mod tests {
 
     // Real time: on a paused clock, idle waits on blocking GET/decrypt auto-advance
     // into the 1 s request timeout before the post-GET budget wait is reached.
+    #[tokio::test]
+    async fn small_range_budget_covers_the_encrypted_frame_outside_request_timeout() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (mut scheduler, raw, _cached_store, config) =
+            make_encrypted_fetch_scheduler(&tmp, "small-range-budget");
+        let key = fragment_key(&config, 77, 0);
+        let payload = Bytes::from(vec![42; 200_000]);
+        put_encrypted_fragment(&scheduler, &raw, &key, payload.clone()).await;
+        scheduler.data_store.set_payload_limits(None, Some(1));
+        Arc::get_mut(&mut scheduler).unwrap().request_timeout = Duration::from_secs(1);
+        let bytes = scheduler
+            .fetch_block_range_after_local_miss(77, &[key], 0..4096)
+            .await
+            .unwrap();
+        assert_eq!(bytes, payload.slice(..4096));
+        assert!(scheduler.data_store.payload_limit_status().3 >= 1_600_000_000);
+    }
+
     #[tokio::test]
     async fn full_download_budget_wait_is_outside_fetch_request_timeout() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
