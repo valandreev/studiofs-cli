@@ -1920,11 +1920,13 @@ impl PgMetaEngine {
         let after_seq = self
             .local
             .get_counter(crate::schema::counters::NEXT_EVENT_SEQ)?;
-        drop(pending_guard);
-        if self
-            .local_journal()
-            .mark_pending_after_mutation(before_seq, after_seq, hint)?
-        {
+        // A later writer or flush must not see the commit without its pending range.
+        if self.local_journal().mark_pending_after_mutation_locked(
+            pending_guard,
+            before_seq,
+            after_seq,
+            hint,
+        )? {
             self.signal_poll_wakeup();
         }
         Ok(result)
