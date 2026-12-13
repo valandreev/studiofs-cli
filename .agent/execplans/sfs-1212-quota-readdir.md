@@ -1,0 +1,56 @@
+# SFS-1212 Reduce foreground settings and directory reads
+
+## Purpose / Big Picture
+
+Extending files should reuse the mounted volume policy, including an unlimited quota. Listing a directory should resolve child permissions from a single local snapshot and preserve cached attributes outside the configured fetch window.
+
+## Progress
+
+- [x] (2026-12-13) Trace retained_store, local settings CAS and replay, ACL precedence, and directory cache admission. Inspect PR #1175 at 80bcb931 read-only.
+- [x] (2026-12-13) Reproduced 64 settings reads, 20,000 scalar ACL transactions, and eviction of the second cached file with a one-inode cap.
+- [x] (2026-12-13) Implement commit-aware settings caching, runtime forwarding, one-snapshot ACL resolution and observed cache admission.
+- [x] (2026-12-13) Completed focused tests, check, Clippy, formatting and whitespace validation.
+
+## Surprises & Discoveries
+
+PgMetaEngine and the read-only wrapper delegate to local redb. Reset is currently emitted only on quota enablement, so it cannot be the only signal for invalidating settings.
+
+## Decision Log
+
+Keep cache lifetime per RedbMetaEngine. Mark changed settings on the write transaction independently of replication notifications. Resolve exact then wildcard in the same snapshot, checking overlay tombstones before base rules. Preserve local dirty and scratch data. Capture ACL epochs before computing parent permissions.
+
+## Context and Orientation
+
+In crates/studiofs-meta/src, redb_engine.rs owns transaction commit and redb_engine/volume_settings.rs handles CAS and replay. The MetaAcl port in engine.rs reaches redb_engine/acl.rs through pg_engine/local_traits.rs and read_only.rs. In crates/studiofs-vfs/src/vfs, statfs.rs reads the policy and namespace_ops.rs joins directory sources and populates caches through acl.rs.
+
+## Plan of Work
+
+Count begin_read_txn calls on the test thread. Exercise 64 consecutive policy reads and a listing of 10,000 inode numbers. Add a capped directory cache regression. Cache only successfully decoded settings and serialize invalidation with commit. Batch child rules, validate epochs, and restrict attribute admission to observed children.
+
+## Concrete Steps
+
+From the checkout set $env:CARGO_TARGET_DIR = Join-Path $PWD 'target/sfs1212'. Run cargo test -j 3 -p studiofs-meta -p studiofs-vfs --lib -- redb_engine::volume_settings::tests:: redb_engine::acl::tests:: vfs::namespace::tests::readdir vfs::acl::tests::readdir vfs::acl::tests::effective_acl_cache_overflow vfs::tests::logical_quota_. Check both packages with cargo check -j 3 and cargo clippy -j 3 --all-targets -- -D warnings using -p studiofs-meta -p studiofs-vfs. Run cargo fmt --all -- --check and git diff --check.
+
+## Validation and Acceptance
+
+Expect one cold settings transaction per generation and one child ACL transaction with or without rules. Verify inherited visibility, exact overrides, wildcard fallback, stale observation rejection and unaffected cache entries.
+
+## Idempotence and Recovery
+
+Tests use disposable local databases. Repeat the focused commands after edits. No persisted schema changes or service setup are required.
+
+## Artifacts and Notes
+
+PR #1175 also touches acl.rs and namespace_ops.rs. Both branches capture AclEpochs before the parent lookup. When integrating, keep cache_effective_access_levels as the single insertion point and call the SFS-1200 BEFORE_ACL_INSERT hook there before taking the lock. Keep its AFTER_ACL_NAMESPACE_BUMP hook after dropping the lock, its worker reset ordering and its tests. Do not restore the per-child insert loop.
+
+## Interfaces and Dependencies
+
+MetaAcl gains a batch method with a scalar fallback for other implementations. RuntimeMetaHandle, PgMetaEngine and ReadOnlyMetaEngine delegate the batch to local redb. MetaVolumeSettings exposes cache invalidation for synthesized reset intents.
+
+## Outcomes & Retrospective
+
+On Windows, 14 metadata and 17 VFS tests passed. The counters measured one cold transaction across 64 settings reads per generation and one ACL transaction across 10,000 inode IDs with and without rules. These are component counts, not the total cost of a directory listing or a quota-enabled write. The one-inode cap now preserves the unfetched attribute. A deterministic commit during a cold read forced a reload, and both ACL epoch changes rejected stale batches.
+
+Both affected crates passed check and Clippy with all targets and warnings denied. Workspace formatting and git diff --check passed. No full suites, mounted tests or live services ran. ACL batch storage errors propagate to the caller to avoid treating unavailable rules as inherited grants.
+
+Revision 2026-12-13. Recorded initial failures, runtime forwarding, observed results and the merge boundary with SFS-1200.

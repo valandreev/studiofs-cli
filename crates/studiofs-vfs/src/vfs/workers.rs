@@ -1067,6 +1067,9 @@ impl StudioVfs {
         });
         if reset {
             self.note_coherence_reset_started(batch.generation);
+            if let Some(store) = self.sync_meta().retained_store() {
+                store.invalidate_volume_settings_cache();
+            }
             self.bump_namespace_epoch();
             self.retire_all_attr_read_observations();
             attr_inodes.extend(self.runtime_namespace_invalidation_inodes());
@@ -1289,14 +1292,16 @@ impl StudioVfs {
     }
 
     fn retire_untrusted_coherence_cache(&self) {
+        // Prevent older attribute reads from refilling the cache during eviction.
+        self.retire_all_attr_read_observations();
         let mut known_inodes = self.runtime_namespace_invalidation_inodes();
         // The root directory is the conservative anchor for OS directory/name
         // cache state, which is not represented in `OsCacheState` generations.
         known_inodes.insert(ROOT_INO);
         self.bump_namespace_epoch();
-        self.bump_acl_namespace_epoch();
-        self.retire_all_attr_read_observations();
         self.invalidate_attr_read_cache(known_inodes.clone());
+        // A new ACL walk must not inherit through a stale cached parent.
+        self.bump_acl_namespace_epoch();
         self.invalidate_kernel_inodes(known_inodes);
     }
 

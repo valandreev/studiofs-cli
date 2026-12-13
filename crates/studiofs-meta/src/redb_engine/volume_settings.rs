@@ -4,6 +4,27 @@ use crate::trash::{MetaVolumeSettings, VolumeSettings};
 pub(super) const VOLUME_SETTINGS_KEY: &str = "volume_settings";
 pub(super) const BASE_VOLUME_SETTINGS_KEY: &str = "base_volume_settings";
 
+#[cfg(test)]
+type SettingsReadHook = fn(&RedbMetaEngine);
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_SETTINGS_READ: Cell<Option<SettingsReadHook>> = const { Cell::new(None) };
+}
+
+#[derive(Default)]
+pub(super) struct SettingsCache {
+    generation: u64,
+    value: Option<VolumeSettings>,
+}
+
+impl SettingsCache {
+    pub(super) fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.value = None;
+    }
+}
+
 impl RedbMetaEngine {
     pub(super) fn apply_volume_settings_in_txn(
         txn: &RedbWriteTransaction<'_>,
@@ -30,22 +51,47 @@ impl RedbMetaEngine {
         let bytes = serde_json::to_vec(settings)
             .map_err(|error| MetaError::Serialization(error.to_string()))?;
         table.insert(key, bytes.as_slice())?;
+        txn.settings_changed.set(true);
         Ok(())
     }
 }
 
 impl MetaVolumeSettings for RedbMetaEngine {
     fn volume_settings(&self) -> MetaResult<VolumeSettings> {
-        let txn = self.begin_read_txn()?;
-        let table = txn
-            .open_table(SETTINGS_TABLE)
-            .map_err(|error| MetaError::Storage(error.to_string()))?;
-        table
-            .get(VOLUME_SETTINGS_KEY)?
-            .or(table.get(BASE_VOLUME_SETTINGS_KEY)?)
-            .map(|entry| VolumeSettings::decode_json(entry.value()))
-            .transpose()
-            .map(Option::unwrap_or_default)
+        loop {
+            let generation = {
+                let cache = self
+                    .settings_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(settings) = cache.value {
+                    return Ok(settings);
+                }
+                cache.generation
+            };
+            // Open redb outside the cache lock to preserve database-before-cache lock order.
+            let value = self.read_volume_settings();
+            #[cfg(test)]
+            if let Some(hook) = AFTER_SETTINGS_READ.take() {
+                hook(self);
+            }
+            let mut cache = self
+                .settings_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.generation == generation {
+                let settings = value?;
+                cache.value = Some(settings);
+                return Ok(settings);
+            }
+        }
+    }
+
+    fn invalidate_volume_settings_cache(&self) {
+        self.settings_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate();
     }
 
     fn compare_and_set_trash_days(
@@ -78,6 +124,19 @@ impl MetaVolumeSettings for RedbMetaEngine {
 }
 
 impl RedbMetaEngine {
+    fn read_volume_settings(&self) -> MetaResult<VolumeSettings> {
+        let txn = self.begin_read_txn()?;
+        let table = txn
+            .open_table(SETTINGS_TABLE)
+            .map_err(|error| MetaError::Storage(error.to_string()))?;
+        table
+            .get(VOLUME_SETTINGS_KEY)?
+            .or(table.get(BASE_VOLUME_SETTINGS_KEY)?)
+            .map(|entry| VolumeSettings::decode_json(entry.value()))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
     fn update_settings(
         &self,
         expected_revision: u64,
@@ -115,6 +174,7 @@ impl RedbMetaEngine {
         txn.open_table(SETTINGS_TABLE)
             .map_err(|e| MetaError::Storage(e.to_string()))?
             .insert(VOLUME_SETTINGS_KEY, encoded.as_slice())?;
+        txn.settings_changed.set(true);
         Self::append_event_in_txn(&txn, &crate::MetaEvent::SetVolumeSettings { settings })?;
         txn.commit()
             .map_err(|e| MetaError::Storage(e.to_string()))?;
@@ -237,6 +297,63 @@ mod tests {
         let bootstrapped = RedbMetaEngine::open(temp.path().join("bootstrap.redb")).unwrap();
         bootstrapped.import_remote_snapshot(&snapshot).unwrap();
         assert_eq!(bootstrapped.volume_settings().unwrap(), expected);
+    }
+
+    #[test]
+    fn settings_fill_crossing_commit_reloads_the_new_limit() {
+        let temp = studiofs_test_support::workspace_target_tempdir("quota-crossing-");
+        let engine = RedbMetaEngine::open(temp.path().join("meta.redb")).unwrap();
+        AFTER_SETTINGS_READ.set(Some(|engine| {
+            engine
+                .compare_and_set_logical_quota_bytes(0, Some(128))
+                .unwrap()
+                .unwrap();
+        }));
+        assert_eq!(
+            engine.volume_settings().unwrap().logical_quota_bytes,
+            Some(128)
+        );
+        assert_eq!(
+            engine.volume_settings().unwrap().logical_quota_bytes,
+            Some(128)
+        );
+    }
+
+    #[test]
+    fn hot_path_settings_cache_tracks_committed_limits_and_reset() {
+        let temp = studiofs_test_support::workspace_target_tempdir("quota-cache-");
+        let engine = RedbMetaEngine::open(temp.path().join("meta.redb")).unwrap();
+        let check = |expected| {
+            let before = READ_TXNS.get();
+            for _ in 0..64 {
+                assert_eq!(
+                    engine.volume_settings().unwrap().logical_quota_bytes,
+                    expected
+                );
+            }
+            assert_eq!(READ_TXNS.get() - before, 1);
+        };
+        check(None);
+        let mut settings = engine
+            .compare_and_set_logical_quota_bytes(0, Some(4096))
+            .unwrap()
+            .unwrap();
+        check(Some(4096));
+        settings.revision += 1;
+        settings.logical_quota_bytes = Some(512);
+        engine
+            .apply_replica_serving_state(&[crate::MetaEvent::SetVolumeSettings { settings }])
+            .unwrap();
+        check(Some(512));
+        engine
+            .compare_and_set_logical_quota_bytes(2, None)
+            .unwrap()
+            .unwrap();
+        check(None);
+        let txn = engine.begin_write_txn().unwrap();
+        txn.invalidate(InvalidationIntent::Reset);
+        txn.commit().unwrap();
+        check(None);
     }
 
     #[test]

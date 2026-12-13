@@ -2854,6 +2854,7 @@ impl StudioVfs {
         ino: Ino,
     ) -> VfsResult<(Vec<DirEntry>, HashMap<Ino, InodeAttr>)> {
         self.enforce_metadata_serving_lifecycle()?;
+        let acl_epochs = self.acl_epochs();
         let parent_effective = self.effective_access_level(ino)?;
         if parent_effective == AccessLevel::NoAccess {
             return Ok((Vec::new(), HashMap::new()));
@@ -2911,49 +2912,49 @@ impl StudioVfs {
             false
         };
 
-        let mut existing_names = entries
-            .iter()
-            .map(|entry| entry.name.clone())
-            .collect::<HashSet<_>>();
         let mut confirmed_entry_inos = HashSet::new();
         let mut scratch_entry_inos = HashSet::new();
         let mut attrs_by_ino = HashMap::new();
         let merges_extra_sources = !deferred_children.is_empty() || !scratch_children.is_empty();
-        for (name, attr) in deferred_children {
-            if existing_names.contains(&name) {
-                continue;
-            }
-            existing_names.insert(name.clone());
-            entries.push(DirEntry {
-                name,
-                ino: attr.ino,
-                kind: attr.kind,
-            });
-            confirmed_entry_inos.insert(attr.ino);
-            attrs_by_ino.insert(attr.ino, attr);
-        }
-        if !scratch_children.is_empty() {
-            let dirty_attrs = self.state.namespace.dirty_attrs.lock();
-            for (name, attr) in scratch_children {
+        if merges_extra_sources {
+            let mut existing_names = entries
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect::<HashSet<_>>();
+            for (name, attr) in deferred_children {
                 if existing_names.contains(&name) {
                     continue;
                 }
                 existing_names.insert(name.clone());
-                let effective_attr = dirty_attrs.get(&attr.ino).cloned().unwrap_or(attr);
                 entries.push(DirEntry {
                     name,
-                    ino: effective_attr.ino,
-                    kind: effective_attr.kind,
+                    ino: attr.ino,
+                    kind: attr.kind,
                 });
-                scratch_entry_inos.insert(effective_attr.ino);
-                confirmed_entry_inos.insert(effective_attr.ino);
-                attrs_by_ino.insert(effective_attr.ino, effective_attr);
+                confirmed_entry_inos.insert(attr.ino);
+                attrs_by_ino.insert(attr.ino, attr);
             }
-        }
-        // Keep merged tracked + deferred + scratch entries in a deterministic
-        // byte order so paginated readdir offsets stay stable. A tracked-only
-        // listing keeps the metadata order.
-        if merges_extra_sources {
+            if !scratch_children.is_empty() {
+                let dirty_attrs = self.state.namespace.dirty_attrs.lock();
+                for (name, attr) in scratch_children {
+                    if existing_names.contains(&name) {
+                        continue;
+                    }
+                    existing_names.insert(name.clone());
+                    let effective_attr = dirty_attrs.get(&attr.ino).cloned().unwrap_or(attr);
+                    entries.push(DirEntry {
+                        name,
+                        ino: effective_attr.ino,
+                        kind: effective_attr.kind,
+                    });
+                    scratch_entry_inos.insert(effective_attr.ino);
+                    confirmed_entry_inos.insert(effective_attr.ino);
+                    attrs_by_ino.insert(effective_attr.ino, effective_attr);
+                }
+            }
+            // Keep merged tracked + deferred + scratch entries in a deterministic
+            // byte order so paginated readdir offsets stay stable. A tracked-only
+            // listing keeps the metadata order.
             entries.sort_by(|a, b| a.name.cmp(&b.name));
         }
         if !entries.is_empty() {
@@ -2962,13 +2963,12 @@ impl StudioVfs {
                 .map(|entry| entry.ino)
                 .take(self.readdir_attr_batch_max_inodes)
                 .collect::<Vec<_>>();
-            let attr_observations = {
-                let attr_cache = self.state.namespace.attr_read_cache.lock();
-                entries
-                    .iter()
-                    .map(|entry| (entry.ino, attr_cache.observation(entry.ino)))
-                    .collect::<HashMap<_, _>>()
-            };
+            let observed_attrs = self
+                .state
+                .namespace
+                .attr_read_cache
+                .lock()
+                .observe_attributes();
             let mut local_attr_inos = attrs_by_ino.keys().copied().collect::<HashSet<_>>();
             {
                 let dirty_attrs = self.state.namespace.dirty_attrs.lock();
@@ -3015,23 +3015,15 @@ impl StudioVfs {
             confirmed_entry_inos.extend(attrs_by_ino.keys().copied());
             let now = Instant::now();
             let mut attr_cache = self.state.namespace.attr_read_cache.lock();
-            for entry in &entries {
-                if local_attr_inos.contains(&entry.ino)
-                    || self.should_bypass_bridge_entry_cache(entry.ino)
-                {
-                    attr_cache.remove(entry.ino);
+            for entry in entries.iter().take(self.readdir_attr_batch_max_inodes) {
+                if !attr_cache.attributes_unchanged(entry.ino, observed_attrs) {
                     continue;
                 }
-                if let Some(attr) = attrs_by_ino.get(&entry.ino) {
-                    if let Some(observation) = attr_observations.get(&entry.ino).copied() {
-                        attr_cache.put_observed(
-                            entry.ino,
-                            attr.clone(),
-                            ATTR_CACHE_TTL,
-                            now,
-                            observation,
-                        );
-                    }
+                if !local_attr_inos.contains(&entry.ino)
+                    && !self.should_bypass_bridge_entry_cache(entry.ino)
+                    && let Some(attr) = attrs_by_ino.get(&entry.ino)
+                {
+                    attr_cache.put(entry.ino, attr.clone(), ATTR_CACHE_TTL, now);
                 } else {
                     attr_cache.remove(entry.ino);
                 }
@@ -3061,21 +3053,15 @@ impl StudioVfs {
             }
         }
 
-        let mut cache_updates: Vec<(Ino, AccessLevel)> = Vec::with_capacity(entries.len());
-        entries.retain(|entry| match self.acl_rule_for_inode(entry.ino) {
-            Ok(Some(level)) => {
-                cache_updates.push((entry.ino, level));
-                level != AccessLevel::NoAccess
-            }
-            Ok(None) => {
-                cache_updates.push((entry.ino, parent_effective));
-                parent_effective != AccessLevel::NoAccess
-            }
-            Err(_) => false,
+        let child_inos = entries.iter().map(|entry| entry.ino).collect::<Vec<_>>();
+        let rules = meta.get_acl_rules_batch(&child_inos, &self.acl_principal)?;
+        let mut cache_updates = Vec::with_capacity(entries.len());
+        entries.retain(|entry| {
+            let level = rules.get(&entry.ino).copied().unwrap_or(parent_effective);
+            cache_updates.push((entry.ino, level));
+            level != AccessLevel::NoAccess
         });
-        for (entry_ino, level) in cache_updates {
-            self.effective_access_level_cache_insert(entry_ino, level);
-        }
+        self.cache_effective_access_levels(cache_updates, acl_epochs);
 
         let mut needs_generation_bump = false;
         for entry in &entries {
@@ -3123,6 +3109,7 @@ impl StudioVfs {
         &self,
         ino: Ino,
     ) -> VfsResult<super::DirectoryEnumerationObservation> {
+        let acl_epochs = self.acl_epochs();
         let access_level = self.effective_access_level(ino)?;
         let namespace = self.namespace_cache_token_for_parent(ino);
         Ok(super::DirectoryEnumerationObservation {
@@ -3133,8 +3120,8 @@ impl StudioVfs {
                 .namespace
                 .attribute_generation
                 .load(Ordering::Acquire),
-            acl_epoch: self.state.acl.acl_epoch.load(Ordering::Acquire),
-            acl_namespace_epoch: self.state.acl.acl_namespace_epoch.load(Ordering::Acquire),
+            acl_epoch: acl_epochs.acl_epoch,
+            acl_namespace_epoch: acl_epochs.acl_namespace_epoch,
             access_level: access_level as u8,
         })
     }
