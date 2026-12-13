@@ -20,7 +20,7 @@ use crate::local::{
     LocalPayloadStorageStats,
 };
 use crate::metrics::{CachePipelineMetrics, CachePipelineMetricsSnapshot};
-use crate::runtime::LocalPayloadLayout;
+use crate::runtime::{LocalPayloadLayout, PAYLOAD_MUTATION_STRIPES};
 use crate::upload_queue::{
     ObjectFileMapping, PendingUpload, UploadQueue, UploadSubmitOutcome, now_unix_ms,
 };
@@ -356,6 +356,10 @@ struct UploadAccountingHook {
     release: std::sync::mpsc::Receiver<()>,
 }
 
+fn pin_stripe_index(id: ObjectId) -> usize {
+    id as usize % PAYLOAD_MUTATION_STRIPES
+}
+
 impl PinnedState {
     fn insert(&mut self, object_id: ObjectId) -> bool {
         let count = self.objects.entry(object_id).or_default();
@@ -509,10 +513,9 @@ pub struct CachedStore {
     upload_stage_store: UploadStageStore,
     /// In-memory hot-upload cache state.
     upload_hot: Mutex<UploadHotState>,
-    /// Pin accounting for currently referenced cached objects. First/final
-    /// transitions retain this lock through the backend mutation-gate transition.
-    // ponytail: store-wide transition lock; use per-object ordering if contention is measured.
-    pinned: Mutex<PinnedState>,
+    /// First/final pins hold only their matching stripe through the backend
+    /// mutation-gate transition, so another owner cannot overtake them.
+    pinned: [Mutex<PinnedState>; PAYLOAD_MUTATION_STRIPES],
     /// Queue that schedules staged uploads for worker dispatch.
     upload_queue: Arc<UploadQueue>,
     /// Writer-staged bytes attributed to accepted uploads by object id.
@@ -546,7 +549,7 @@ impl CachedStore {
             local_payload_backend,
             upload_stage_store,
             upload_hot: Mutex::new(UploadHotState::new(upload_hot_bytes)),
-            pinned: Mutex::new(PinnedState::default()),
+            pinned: std::array::from_fn(|_| Mutex::default()),
             upload_queue,
             pending_upload_bytes_by_object: Mutex::new(HashMap::new()),
             retired_uploads: Mutex::new(RetiredUploads::default()),
@@ -885,9 +888,20 @@ impl CachedStore {
         self.local_payload_backend.object_ids()
     }
 
+    #[cfg(test)]
+    fn has_no_pins(&self) -> bool {
+        self.pinned
+            .iter()
+            .all(|stripe| stripe.lock().objects.is_empty())
+    }
+
+    fn pin_stripe(&self, object_id: ObjectId) -> &Mutex<PinnedState> {
+        &self.pinned[pin_stripe_index(object_id)]
+    }
+
     /// Pins an object so it is not evicted while in use or pending upload.
     pub fn pin(&self, object_id: ObjectId) {
-        let mut pinned = self.pinned.lock();
+        let mut pinned = self.pin_stripe(object_id).lock();
         if pinned.insert(object_id) {
             self.local_payload_backend.pin(object_id);
         }
@@ -895,12 +909,12 @@ impl CachedStore {
 
     /// Returns whether the object is currently pinned.
     pub fn is_pinned(&self, object_id: ObjectId) -> bool {
-        self.pinned.lock().contains(object_id)
+        self.pin_stripe(object_id).lock().contains(object_id)
     }
 
     /// Releases a pin on an object, allowing eviction once the final pin is dropped.
     pub fn unpin(&self, object_id: ObjectId) {
-        let mut pinned = self.pinned.lock();
+        let mut pinned = self.pin_stripe(object_id).lock();
         if pinned.remove(object_id) {
             self.local_payload_backend.unpin(object_id);
         }
@@ -981,17 +995,20 @@ impl CachedStore {
 
     /// Submits a batch of upload ops, retaining one pin per new queue owner.
     pub fn submit_uploads_batch(&self, ops: &[UploadOp]) {
-        {
-            let mut pinned = self.pinned.lock();
-            let first_pins =
-                pinned.insert_many(ops.iter().map(|(_, _, _, object_id, _, _)| *object_id));
-            self.local_payload_backend.pin_batch(&first_pins);
-        }
         let mut object_ids = ops
             .iter()
             .map(|(_, _, _, object_id, _, _)| *object_id)
             .collect::<Vec<_>>();
-        object_ids.sort_unstable();
+        // Keep one logical stripe locked through its backend transition. Never
+        // hold one stripe while waiting for a different backend mutation gate.
+        object_ids.sort_unstable_by_key(|&id| (pin_stripe_index(id), id));
+        for group in object_ids.chunk_by(|a, b| pin_stripe_index(*a) == pin_stripe_index(*b)) {
+            let mut pinned = self.pin_stripe(group[0]).lock();
+            let first_pins = pinned.insert_many(group.iter().copied());
+            if !first_pins.is_empty() {
+                self.local_payload_backend.pin_batch(&first_pins);
+            }
+        }
         object_ids.dedup();
         if let Err(error) = self.upload_stage_store.link_payload_batch(&object_ids) {
             warn!(
@@ -2972,8 +2989,8 @@ mod tests {
         terminal.join().unwrap();
         assert_eq!(store.snapshot_writer_counters().pending_upload_bytes, 0);
         assert!(store.pending_upload_bytes_by_object.lock().is_empty());
-        assert_eq!(store.pinned.lock().objects.get(&101), Some(&1));
-        assert_eq!(store.pinned.lock().objects.get(&102), Some(&1));
+        assert_eq!(store.pin_stripe(101).lock().objects.get(&101), Some(&1));
+        assert_eq!(store.pin_stripe(102).lock().objects.get(&102), Some(&1));
         let metrics = store.cache_pipeline_metrics().upload_queue;
         assert_eq!(metrics.submitted, 4);
         assert_eq!(metrics.pending_depth_peak, 2);
@@ -2983,7 +3000,7 @@ mod tests {
             assert!(store.local_payload_backend.is_evictable(op.object_id));
         }
         assert_eq!(store.pending_upload_count(), 0);
-        assert!(store.pinned.lock().objects.is_empty());
+        assert!(store.has_no_pins());
     }
 
     #[test]
@@ -3004,7 +3021,7 @@ mod tests {
         let op = store.snapshot_pending_uploads().pop().unwrap();
         assert_eq!(op.payload_len, 7);
         store.complete_upload(&op);
-        assert!(store.pinned.lock().objects.is_empty());
+        assert!(store.has_no_pins());
     }
 
     #[test]
@@ -3028,7 +3045,7 @@ mod tests {
         );
         assert_eq!(store.snapshot_writer_counters().pending_upload_bytes, 0);
         assert!(store.pending_upload_bytes_by_object.lock().is_empty());
-        assert!(store.pinned.lock().objects.is_empty());
+        assert!(store.has_no_pins());
     }
 
     #[test]
@@ -3098,7 +3115,7 @@ mod tests {
                 store.complete_upload(&op);
             }
             assert_eq!(store.snapshot_writer_counters().pending_upload_bytes, 0);
-            assert!(store.pinned.lock().objects.is_empty());
+            assert!(store.has_no_pins());
         }
     }
 
@@ -3149,7 +3166,7 @@ mod tests {
             }
             assert_eq!(store.snapshot_writer_counters().pending_upload_bytes, 0);
             assert!(store.pending_upload_bytes_by_object.lock().is_empty());
-            assert!(store.pinned.lock().objects.is_empty());
+            assert!(store.has_no_pins());
         }
     }
 
@@ -3201,7 +3218,7 @@ mod tests {
             );
             assert_eq!(store.snapshot_writer_counters().pending_upload_bytes, 0);
             assert!(store.pending_upload_bytes_by_object.lock().is_empty());
-            assert!(store.pinned.lock().objects.is_empty());
+            assert!(store.has_no_pins());
         }
     }
 
@@ -3275,7 +3292,7 @@ mod tests {
             assert_eq!(counters.pending_upload_bytes, 0);
             assert!(store.pending_upload_bytes_by_object.lock().is_empty());
             assert_eq!(store.pending_upload_count(), 0);
-            assert!(store.pinned.lock().objects.is_empty());
+            assert!(store.has_no_pins());
             assert_eq!(
                 store.get_for_upload(10_000).as_deref(),
                 Some(&b"abcdefgh"[..])
@@ -3305,6 +3322,39 @@ mod tests {
     }
 
     #[test]
+    fn sfs1213_unrelated_pin_completes_during_backend_transition() {
+        let dir = studiofs_test_support::workspace_target_tempdir("test-");
+        let inner = temp_cached_store(&dir).0.local_payload_backend.clone();
+        let backend = Arc::new(RecordingOwnedPayloadBackend::new(inner));
+        let (store, _rx) =
+            CachedStore::open(CachedStoreConfig::new(dir.path()), backend.clone()).unwrap();
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        *backend.pin_transition_hook.lock() = Some(PinTransitionHook {
+            unpin_only: false,
+            entered,
+            release: wait,
+        });
+        let first = Arc::clone(&store);
+        let blocked = std::thread::spawn(move || first.pin(101));
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = Arc::clone(&store);
+        let (done, result) = std::sync::mpsc::channel();
+        let independent = std::thread::spawn(move || {
+            second.pin(102);
+            second.unpin(102);
+            done.send(()).unwrap();
+        });
+        let progress = result.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        blocked.join().unwrap();
+        independent.join().unwrap();
+        progress.unwrap();
+        assert!(store.is_pinned(101));
+        assert!(!store.is_pinned(102));
+    }
+
+    #[test]
     fn sfs752_backend_pin_transitions_hold_the_logical_pin_lock() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let inner = temp_cached_store(&dir).0.local_payload_backend.clone();
@@ -3312,6 +3362,7 @@ mod tests {
         let (store, _rx) =
             CachedStore::open(CachedStoreConfig::new(dir.path()), backend.clone()).unwrap();
         store.put(101, b"payload", false).unwrap();
+        store.put(102, b"payload", false).unwrap();
         // Pause exactly before the backend transition; logical state must stay
         // locked until it finishes so another owner cannot overtake it.
         for transition in 0..3 {
@@ -3326,19 +3377,20 @@ mod tests {
             let thread = std::thread::spawn(move || match transition {
                 0 => background.pin(101),
                 1 => background.unpin(101),
-                _ => background.submit_uploads_batch(&[(
-                    1,
-                    0,
-                    Some(ObjectFileMapping::whole(0, 7)),
-                    101,
-                    3,
-                    7,
-                )]),
+                _ => background.submit_uploads_batch(&[
+                    (1, 0, Some(ObjectFileMapping::whole(0, 7)), 101, 3, 7),
+                    (1, 7, Some(ObjectFileMapping::whole(7, 7)), 102, 3, 7),
+                ]),
             });
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            let was_locked = store.pinned.try_lock().is_none();
+            let was_locked = store.pin_stripe(101).try_lock().is_none();
+            let other_available = store.pin_stripe(102).try_lock().is_some();
             release_tx.send(()).unwrap();
             thread.join().unwrap();
+            assert!(
+                other_available,
+                "transition {transition} locked another stripe"
+            );
             assert!(
                 was_locked,
                 "backend transition {transition} must not be overtaken"
@@ -3355,13 +3407,13 @@ mod tests {
         for (ino, offset, epoch) in [(1, 0, 3), (1, 0, 2), (2, 0, 4), (1, 8, 4)] {
             store.submit_upload(ino, offset, 101, epoch);
         }
-        assert_eq!(store.pinned.lock().objects.get(&101), Some(&1));
+        assert_eq!(store.pin_stripe(101).lock().objects.get(&101), Some(&1));
         let op = store.snapshot_pending_uploads().pop().unwrap();
         store.mark_uploaded(101).unwrap();
         assert!(!store.local_payload_backend.is_evictable(101));
         store.complete_upload(&op);
         store.complete_upload(&op);
-        assert_eq!(store.pinned.lock().objects.get(&101), None);
+        assert_eq!(store.pin_stripe(101).lock().objects.get(&101), None);
         assert!(store.local_payload_backend.is_evictable(101));
     }
 
@@ -3379,14 +3431,14 @@ mod tests {
         ];
         store.submit_uploads_batch(&ops);
         store.submit_uploads_batch(&ops);
-        assert_eq!(store.pinned.lock().objects.get(&101), Some(&1));
-        assert_eq!(store.pinned.lock().objects.get(&102), Some(&1));
+        assert_eq!(store.pin_stripe(101).lock().objects.get(&101), Some(&1));
+        assert_eq!(store.pin_stripe(102).lock().objects.get(&102), Some(&1));
         for op in store.snapshot_pending_uploads() {
             store.mark_uploaded(op.object_id).unwrap();
             store.complete_upload(&op);
             assert!(store.local_payload_backend.is_evictable(op.object_id));
         }
-        assert!(store.pinned.lock().objects.is_empty());
+        assert!(store.has_no_pins());
         assert_eq!(store.pending_upload_count(), 0);
     }
 
@@ -3407,12 +3459,12 @@ mod tests {
             ..current.clone()
         };
         assert!(store.requeue_rebased_upload(&current, rebased.clone()));
-        assert_eq!(store.pinned.lock().objects.get(&101), Some(&2));
+        assert_eq!(store.pin_stripe(101).lock().objects.get(&101), Some(&2));
         store.mark_uploaded(101).unwrap();
         store.complete_upload(&current);
         assert!(!store.local_payload_backend.is_evictable(101));
         store.complete_upload(&rebased);
-        assert_eq!(store.pinned.lock().objects.get(&101), Some(&1));
+        assert_eq!(store.pin_stripe(101).lock().objects.get(&101), Some(&1));
         store.unpin(101);
         assert!(store.local_payload_backend.is_evictable(101));
     }
@@ -3430,7 +3482,7 @@ mod tests {
             (1, 8, Some(ObjectFileMapping::whole(8, 5)), 102, 3, 5),
         ]);
         assert_eq!(store.pending_upload_count(), 0);
-        assert!(store.pinned.lock().objects.is_empty());
+        assert!(store.has_no_pins());
         assert!(!store.local_payload_backend.is_evictable(101));
         assert!(!store.local_payload_backend.is_evictable(102));
         store.mark_uploaded(101).unwrap();
@@ -3459,7 +3511,7 @@ mod tests {
         store.submit_upload(1, 0, 101, 3); // Stale-upload fallback.
         store.submit_upload(1, 0, 101, 4); // Failed update restores the old owner.
         assert_eq!(store.snapshot_pending_uploads(), vec![op.clone()]);
-        assert_eq!(store.pinned.lock().objects.get(&101), Some(&1));
+        assert_eq!(store.pin_stripe(101).lock().objects.get(&101), Some(&1));
         assert_eq!(
             store.lifecycle_state(101),
             LocalPayloadLifecycleState::Dirty

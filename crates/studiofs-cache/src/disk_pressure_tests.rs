@@ -578,3 +578,43 @@ fn scratch_rows_do_not_consume_physical_pressure_scan_budget() {
     assert_eq!(backend.get(1).unwrap().as_ref(), b"scratch");
     assert_eq!(backend.get(600).unwrap().as_ref(), b"scratch");
 }
+
+#[test]
+fn sfs1213_sampling_keeps_foreground_diagnostics_available() {
+    let (_temp, backend) = backend();
+    backend.put(1, b"cached", true).unwrap();
+    let mut calls = 0;
+    backend
+        .run_disk_pressure_maintenance(Instant::now(), |_| {
+            assert!(backend.disk_pressure.try_lock().is_some());
+            calls += 1;
+            Ok(space(
+                if calls == 1 {
+                    LOW_BYTES
+                } else {
+                    RECOVERED_BYTES
+                },
+                TOTAL_BYTES,
+            ))
+        })
+        .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(backend.physical_space_status().outcome, "healthy");
+}
+
+#[test]
+fn sfs1213_local_candidates_need_no_extra_origin_lookups() {
+    let (_temp, backend) = backend();
+    for id in 1..=8 {
+        backend.put(id, b"local", false).unwrap();
+        backend.mark_uploaded(id).unwrap();
+    }
+    let lookups = &backend.index.lookup_read_transactions;
+    let before = lookups.load(Ordering::Relaxed);
+    pressure(&backend, Instant::now());
+    assert_eq!(lookups.load(Ordering::Relaxed), before);
+    assert_eq!(
+        backend.physical_space_status().outcome,
+        "protected_or_exhausted"
+    );
+}

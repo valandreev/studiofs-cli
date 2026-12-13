@@ -22,7 +22,7 @@ pub struct PhysicalSpaceStatus {
     pub outcome: &'static str,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct DiskPressureState {
     last_attempt: Option<Instant>,
     last_sample: Option<(Instant, platform::FilesystemSpace)>,
@@ -93,7 +93,9 @@ impl LocalPayloadBackendRuntime {
         let Some(_owner) = self.eviction_pass_lock.try_lock() else {
             return Ok(());
         };
-        let mut state = self.disk_pressure.lock();
+        // The eviction owner is the only writer. Keep the last complete sample
+        // available to admission throughout sampling, scanning and durable removal.
+        let mut state = *self.disk_pressure.lock();
         // Consume an early-refresh request only after taking eviction ownership.
         let refresh_requested = self
             .disk_pressure_refresh_requested
@@ -105,6 +107,17 @@ impl LocalPayloadBackendRuntime {
         {
             return Ok(());
         }
+        let result = self.sample_and_reclaim(now, &mut state, &mut sampler);
+        *self.disk_pressure.lock() = state;
+        result
+    }
+
+    fn sample_and_reclaim(
+        &self,
+        now: Instant,
+        state: &mut DiskPressureState,
+        sampler: &mut impl FnMut(&Path) -> io::Result<platform::FilesystemSpace>,
+    ) -> Result<(), LocalPayloadBackendError> {
         state.last_attempt = Some(now);
         state.reclaimed_payload_bytes = 0;
         let mut sample = match sampler(&self.layout.runtime_root) {
@@ -154,11 +167,9 @@ impl LocalPayloadBackendRuntime {
                 .saturating_sub(sample.available_bytes)
                 .min(MAX_RECLAIM_BYTES);
             for candidate in page.entries {
-                if self.is_runtime_pinned(candidate.object_id)
-                    || !self
-                        .index
-                        .get_entry(candidate.object_id)?
-                        .is_some_and(|entry| entry.origin == LocalPayloadOrigin::Downloaded)
+                // evict_batch_internal rechecks both predicates under mutation gates.
+                if candidate.origin != LocalPayloadOrigin::Downloaded
+                    || self.is_runtime_pinned(candidate.object_id)
                 {
                     continue;
                 }
