@@ -1417,12 +1417,8 @@ impl FetchScheduler {
     }
 
     fn prefetch_admission_open(&self) -> bool {
-        let limit = self.aimd.effective_limit();
-        if limit == 0 {
-            return false;
-        }
-        let reserve = effective_prefetch_reserve_slots(self.prefetch_reserve_slots, limit);
-        self.aimd.in_flight().saturating_add(reserve) < limit
+        self.aimd
+            .has_capacity_with_reserve(self.prefetch_reserve_slots)
     }
 
     async fn acquire_prefetch_permit(&self) -> Option<AimdPermit<'_>> {
@@ -1435,26 +1431,16 @@ impl FetchScheduler {
         tokio::time::timeout_at(
             deadline,
             self.aimd
-                .wait_for_permit(|| self.try_acquire_prefetch_permit()),
+                .wait_for_prefetch_permit(self.prefetch_reserve_slots),
         )
         .await
         .ok()
     }
 
     fn try_acquire_prefetch_permit(&self) -> Option<AimdPermit<'_>> {
-        if !self.prefetch_admission_open() {
-            return None;
-        }
-        self.aimd.try_acquire()
+        self.aimd
+            .try_acquire_with_reserve(self.prefetch_reserve_slots)
     }
-}
-
-fn effective_prefetch_reserve_slots(configured_reserve: usize, limit: usize) -> usize {
-    if limit <= 1 {
-        return 0;
-    }
-    let half_window = (limit / 2).max(1);
-    configured_reserve.min(limit - 1).min(half_window)
 }
 
 fn now_millis() -> u64 {
@@ -1915,6 +1901,32 @@ mod tests {
             expected
         );
         assert_eq!(scheduler.metrics.s3_fetches.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_release_wakes_foreground_behind_reserved_prefetch() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (mut scheduler, _raw, _cached_store, _config) =
+            make_encrypted_fetch_scheduler(&tmp, "prefetch-foreground-wake");
+        Arc::get_mut(&mut scheduler).unwrap().prefetch_reserve_slots = 1;
+        scheduler.set_prefetch_wait_ms(100);
+        let mut held = Vec::new();
+        while let Some(permit) = scheduler.aimd.try_acquire() {
+            held.push(permit);
+        }
+        assert!(held.len() > 1);
+
+        let prefetch = scheduler.acquire_prefetch_permit();
+        let foreground = scheduler.aimd.acquire();
+        tokio::pin!(prefetch, foreground);
+        assert!(futures::poll!(&mut prefetch).is_pending());
+        assert!(futures::poll!(&mut foreground).is_pending());
+
+        drop(held.pop().unwrap());
+        assert!(futures::poll!(&mut prefetch).is_pending());
+        let std::task::Poll::Ready(_permit) = futures::poll!(&mut foreground) else {
+            panic!("the reserved slot must satisfy the foreground read on the first release");
+        };
     }
 
     #[tokio::test(start_paused = true)]

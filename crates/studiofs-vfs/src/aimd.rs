@@ -114,6 +114,9 @@ pub struct AimdController {
     /// Woken whenever in-flight drops or the window grows, so that tasks
     /// blocked in `acquire()` can re-evaluate.
     notify: Notify,
+    // A prefetch cannot use the foreground reserve. It must not consume the
+    // only wakeup for a reader that can use that slot.
+    prefetch_notify: Notify,
     // Observability counters (atomic, lock-free reads).
     pub(crate) successes: AtomicU64,
     pub(crate) failures: AtomicU64,
@@ -143,6 +146,7 @@ impl AimdController {
                 idle_reset_after: cfg.idle_reset_after,
             }),
             notify: Notify::new(),
+            prefetch_notify: Notify::new(),
             successes: AtomicU64::new(0),
             failures: AtomicU64::new(0),
         }
@@ -154,16 +158,22 @@ impl AimdController {
         if let Some(permit) = self.try_acquire() {
             return permit;
         }
-        self.wait_for_permit(|| self.try_acquire()).await
+        Self::wait_for_permit(&self.notify, || self.try_acquire()).await
     }
 
-    /// Retry a failed admission, including any caller-specific reservation policy.
-    pub(crate) async fn wait_for_permit<'a>(
-        &'a self,
+    pub(crate) async fn wait_for_prefetch_permit(&self, reserve: usize) -> AimdPermit<'_> {
+        Self::wait_for_permit(&self.prefetch_notify, || {
+            self.try_acquire_with_reserve(reserve)
+        })
+        .await
+    }
+
+    async fn wait_for_permit<'a>(
+        notify: &Notify,
         mut try_admit: impl FnMut() -> Option<AimdPermit<'a>>,
     ) -> AimdPermit<'a> {
         loop {
-            let notified = self.notified();
+            let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if let Some(permit) = try_admit() {
@@ -176,10 +186,20 @@ impl AimdController {
     /// Non-blocking attempt to acquire a permit.  Returns `None` if the
     /// window is fully utilised.
     pub fn try_acquire(&self) -> Option<AimdPermit<'_>> {
+        self.try_acquire_with_reserve(0)
+    }
+
+    pub(crate) fn has_capacity_with_reserve(&self, reserve: usize) -> bool {
+        let mut st = self.state.lock();
+        revalidate_idle_if_enabled_locked(&mut st);
+        has_capacity(&st, reserve)
+    }
+
+    pub(crate) fn try_acquire_with_reserve(&self, reserve: usize) -> Option<AimdPermit<'_>> {
         let mut st = self.state.lock();
         let now = revalidate_idle_if_enabled_locked(&mut st);
-        let limit = effective_limit_from_state(&st);
-        if st.in_flight < limit {
+        // Check the reserve and claim capacity under the same lock.
+        if has_capacity(&st, reserve) {
             st.in_flight += 1;
             update_last_activity_if_enabled(&mut st, now);
             Some(AimdPermit {
@@ -204,6 +224,16 @@ impl AimdController {
         self.notify.notified()
     }
 
+    fn wake_after_release(&self, grew: bool) {
+        for queue in [&self.notify, &self.prefetch_notify] {
+            if grew {
+                queue.notify_waiters();
+            } else {
+                queue.notify_one();
+            }
+        }
+    }
+
     /// Record a successful completion and release one in-flight slot.
     fn on_success(&self) {
         self.successes.fetch_add(1, Ordering::Relaxed);
@@ -217,12 +247,7 @@ impl AimdController {
             let new_floor = floor_to_usize(st.window);
             grew = new_floor > old_floor;
         }
-        // If the window grew, multiple waiters may now be able to proceed.
-        if grew {
-            self.notify.notify_waiters();
-        } else {
-            self.notify.notify_one();
-        }
+        self.wake_after_release(grew);
     }
 
     /// Record a failed completion and release one in-flight slot.
@@ -244,8 +269,7 @@ impl AimdController {
                 );
             }
         }
-        // Still wake one waiter since we released a slot.
-        self.notify.notify_one();
+        self.wake_after_release(false);
     }
 
     /// Neutral release — gives back the in-flight slot without adjusting
@@ -257,7 +281,7 @@ impl AimdController {
             st.in_flight = st.in_flight.saturating_sub(1);
             update_last_activity_if_enabled(&mut st, None);
         }
-        self.notify.notify_one();
+        self.wake_after_release(false);
     }
 
     // ── Observability ────────────────────────────────────────────────────
@@ -339,6 +363,12 @@ fn revalidate_idle_duration_locked(st: &mut AimdState, idle_for: Duration) {
     if idle_for >= idle_reset_after {
         st.window = st.initial_window;
     }
+}
+
+fn has_capacity(st: &AimdState, reserve: usize) -> bool {
+    let limit = effective_limit_from_state(st);
+    // Reserve at most half the window, leaving a one-slot window usable.
+    st.in_flight < limit - reserve.min(limit / 2)
 }
 
 fn effective_limit_from_state(st: &AimdState) -> usize {
@@ -599,21 +629,19 @@ mod tests {
         // Nest the second check inside the first so neither Notified has been
         // polled when both neutral releases happen. Without enable(), only the
         // inner waiter consumes the single stored notification.
-        let first = controller
-            .wait_for_permit(|| {
-                let result = controller.try_acquire();
-                if result.is_none() {
-                    second = controller
-                        .wait_for_permit(|| {
-                            let result = controller.try_acquire();
-                            drop(held.take());
-                            result
-                        })
-                        .now_or_never();
-                }
-                result
-            })
-            .now_or_never();
+        let first = AimdController::wait_for_permit(&controller.notify, || {
+            let result = controller.try_acquire();
+            if result.is_none() {
+                second = AimdController::wait_for_permit(&controller.notify, || {
+                    let result = controller.try_acquire();
+                    drop(held.take());
+                    result
+                })
+                .now_or_never();
+            }
+            result
+        })
+        .now_or_never();
         assert!(second.is_some(), "inner waiter missed its release");
         assert!(first.is_some(), "outer waiter missed its release");
         assert!(controller.try_acquire().is_none());
