@@ -152,9 +152,10 @@ impl AimdController {
     /// requests drops below `floor(window)`.
     pub async fn acquire(&self) -> AimdPermit<'_> {
         loop {
-            // Register interest *before* checking state — the standard
-            // pattern to avoid lost wake-ups with `tokio::sync::Notify`.
+            // Neutral releases use notify_one, so register before checking the window.
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut st = self.state.lock();
                 let now = revalidate_idle_if_enabled_locked(&mut st);
@@ -582,6 +583,24 @@ mod tests {
         tokio::time::advance(Duration::from_secs(29)).await;
 
         assert_eq!(c.effective_limit(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_neutral_releases_admit_both_waiting_acquires() {
+        let controller = AimdController::new(test_config());
+        let first = controller.try_acquire().unwrap();
+        let second = controller.try_acquire().unwrap();
+        let a = controller.acquire();
+        let b = controller.acquire();
+        tokio::pin!(a, b);
+        assert!(futures::poll!(&mut a).is_pending());
+        assert!(futures::poll!(&mut b).is_pending());
+
+        drop((first, second));
+        let _permits = tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(a, b) })
+            .await
+            .expect("both released slots must be usable without another release");
+        assert!(controller.try_acquire().is_none());
     }
 
     #[tokio::test]

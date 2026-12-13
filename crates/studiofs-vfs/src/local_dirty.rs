@@ -557,6 +557,8 @@ impl StudioVfs {
                 .overlay_batch
                 .space_available
                 .notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let complete = {
                 let inner = self.state.local_dirty.overlay_batch.inner.lock();
                 inner.completed_sequence >= cutoff
@@ -633,6 +635,8 @@ impl StudioVfs {
                 .overlay_batch
                 .space_available
                 .notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let admitted = {
                 let mut inner = self.state.local_dirty.overlay_batch.inner.lock();
                 if self.shutdown_requested()
