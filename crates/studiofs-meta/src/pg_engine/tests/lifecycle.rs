@@ -836,7 +836,9 @@ fn test_pg_retained_stale_expiry_after_period_raise_is_retired() {
 
         // The retired proposal stays retired across restart.
         drop(second);
-        let second = reopen_pg_engine_with_retry(&second_path);
+        // Keep lifecycle sweeps manual after restart too. A background sweep could
+        // settle the newly acknowledged purge before we inspect its publication.
+        let second = retained_test_engine(&second_path);
         assert_eq!(second.replication_backlog().pending_ops, 0);
         assert_eq!(
             second.retained_entry(receipt).unwrap().unwrap().state,
