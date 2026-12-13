@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::events::MetaEvent;
 use crate::redis_transport::{DurableWriteOutcome, RedisTransportError};
+#[cfg(test)]
 use crate::schema::{ChunkId, PayloadRefState, SliceRecord};
 use crate::shared_metadata::error::{
     PublicationFenceReason, RedactedBackendMessage, SharedMetadataError, SharedMetadataResult,
@@ -120,37 +121,7 @@ fn publication_totals(request: &PublishEventBatchRequest) -> (usize, usize) {
         })
 }
 
-/// Object ids of the `Published` slices in a base chunk map.
-fn published_object_ids(chunk_slices: &[(ChunkId, Vec<SliceRecord>)]) -> BTreeSet<u64> {
-    chunk_slices
-        .iter()
-        .flat_map(|(_, slices)| slices.iter())
-        .filter(|slice| slice.payload_state == PayloadRefState::Published)
-        .filter_map(|slice| slice.payload.as_ref().map(|payload| payload.object_id))
-        .collect()
-}
-
-/// Applies one event to the per-inode published object sets: a later event for
-/// the same inode overrides an earlier one, and removal events clear the set.
-/// `load` folds a restored tail with the same rule (SFS-1165).
-pub(super) fn fold_inode_objects(after: &mut BTreeMap<u64, BTreeSet<u64>>, event: &MetaEvent) {
-    if let Some((ino, chunk_slices)) = event.base_slices() {
-        after.insert(ino, published_object_ids(chunk_slices));
-        return;
-    }
-    match event {
-        MetaEvent::RemoveRegularFileGraph { ino } | MetaEvent::RemoveAttr { ino } => {
-            after.insert(*ino, BTreeSet::new());
-        }
-        MetaEvent::RenameEntry {
-            displaced_remove_attr_ino: Some(ino),
-            ..
-        } => {
-            after.insert(*ino, BTreeSet::new());
-        }
-        _ => {}
-    }
-}
+pub(super) use crate::shared_metadata::replication::projection::fold_inode_objects;
 
 /// Full object-reference replacement per inode, folded in event order within one batch.
 ///
@@ -206,27 +177,44 @@ fn trash_ops(events: &[EncodedEvent]) -> SharedMetadataResult<Vec<LuaTrashOp>> {
 }
 
 /// ACL projection writes in event order, so a later rule supersedes an earlier one.
-fn acl_ops(events: &[EncodedEvent]) -> Vec<LuaAclOp> {
-    events
-        .iter()
-        .filter_map(|encoded| match &encoded.event {
-            MetaEvent::SetAclRule {
+fn acl_ops(events: &[EncodedEvent], known: &mut BTreeMap<u64, BTreeSet<String>>) -> Vec<LuaAclOp> {
+    use crate::shared_metadata::lifecycle::acl::{AclProjectionOp, collect_acl_projection_ops};
+    let mut ops = Vec::new();
+    for op in collect_acl_projection_ops(events.iter().map(|row| &row.event)) {
+        match op {
+            AclProjectionOp::Upsert {
                 ino,
                 principal,
                 access_level,
-            } => Some(LuaAclOp::Set {
-                field: format!("{ino}:{principal}"),
-                access_level: *access_level as u8,
-            }),
-            MetaEvent::RemoveAclRule { ino, principal } => Some(LuaAclOp::Delete {
-                field: format!("{ino}:{principal}"),
-            }),
-            _ => None,
-        })
-        .collect()
+            } => {
+                let field = format!("{ino}:{principal}");
+                known.entry(ino).or_default().insert(field.clone());
+                ops.push(LuaAclOp::Set {
+                    field,
+                    access_level: access_level as u8,
+                });
+            }
+            AclProjectionOp::Remove { ino, principal } => {
+                let field = format!("{ino}:{principal}");
+                if let Some(fields) = known.get_mut(&ino) {
+                    fields.remove(&field);
+                }
+                ops.push(LuaAclOp::Delete { field });
+            }
+            AclProjectionOp::Clear { ino } => {
+                if let Some(fields) = known.remove(&ino) {
+                    ops.extend(fields.into_iter().map(|field| LuaAclOp::Delete { field }));
+                }
+            }
+        }
+    }
+    ops
 }
 
-fn lua_batch(batch: &EncodedEventBatch) -> SharedMetadataResult<LuaPublishBatch> {
+fn lua_batch(
+    batch: &EncodedEventBatch,
+    known: &mut BTreeMap<u64, BTreeSet<String>>,
+) -> SharedMetadataResult<LuaPublishBatch> {
     Ok(LuaPublishBatch {
         events: batch
             .events
@@ -237,7 +225,7 @@ fn lua_batch(batch: &EncodedEventBatch) -> SharedMetadataResult<LuaPublishBatch>
             })
             .collect(),
         trash_ops: trash_ops(&batch.events)?,
-        acl_ops: acl_ops(&batch.events),
+        acl_ops: acl_ops(&batch.events, known),
         inode_replacements: fold_inode_replacements(&batch.events),
     })
 }
@@ -327,10 +315,15 @@ pub fn build_lua_publish_request(
     if events > MAX_EVENTS_PER_PUBLISHED_BATCH {
         return Err(too_large(events, MAX_EVENTS_PER_PUBLISHED_BATCH));
     }
+    // The v1 ACL mirror has no inode index. Clear only fields written earlier
+    // in this request, across batch boundaries. Older fields can remain stale
+    // after removal or displacement. Authorization uses event-derived redb.
+    // Scanning the volume here could exhaust every publication retry deadline.
+    let mut known = BTreeMap::new();
     let batches = request
         .batches
         .iter()
-        .map(lua_batch)
+        .map(|batch| lua_batch(batch, &mut known))
         .collect::<SharedMetadataResult<Vec<_>>>()?;
     let request_fingerprint = publication_request_fingerprint(request);
     Ok(LuaPublishRequest {
@@ -1173,6 +1166,79 @@ mod tests {
             build_lua_publish_request(&req, identity()),
             Err(SharedMetadataError::Integrity { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn acl_removal_without_rules_publishes_displacing_rename_without_reads() {
+        let req = request(vec![batch(vec![MetaEvent::RenameEntry {
+            parent: 1,
+            name: b"from".to_vec(),
+            new_parent: 1,
+            new_name: b"to".to_vec(),
+            entry: crate::types::DirEntryValue {
+                ino: 59,
+                kind: crate::types::FileType::Directory,
+            },
+            displaced_set_attr: Box::new(None),
+            displaced_remove_attr_ino: Some(60),
+            moved_dir_attr: Box::new(None),
+            old_parent_attr: Box::new(None),
+            new_parent_attr: Box::new(None),
+        }])]);
+        let lua = build_lua_publish_request(&req, identity()).unwrap();
+        assert_eq!(
+            lua.request_fingerprint,
+            publication_request_fingerprint(&req)
+        );
+        assert!(lua.batches[0].acl_ops.is_empty());
+        assert_eq!(
+            lua.batches[0].trash_ops,
+            [LuaTrashOp::CheckInodeRemoval { ino: 60 }]
+        );
+
+        let transport = ScriptedTransport::new(vec![
+            Step::Fcall {
+                function: FN_PUBLISH_EVENT_BATCH,
+                reply: Ok((publish_ok(5, 5, 1, 150), durable(1))),
+            },
+            hint_published(TEST_CH_META, r#"{"v":5}"#),
+        ]);
+        let diagnostics = RedisDiagnosticsRecorder::default();
+        let outcome =
+            publish_event_batch_once(&transport, &keys(), &req, identity(), &diagnostics, &ctx())
+                .await
+                .unwrap();
+        assert_eq!(outcome.response.last_batch_version, 5);
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[test]
+    fn acl_removal_clears_prior_batch_fields_before_recreation() {
+        let set = |principal: &str| MetaEvent::SetAclRule {
+            ino: 42,
+            principal: principal.to_owned(),
+            access_level: AccessLevel::ReadOnly,
+        };
+        let req = request(vec![
+            batch(vec![set("alice"), set("team:bob")]),
+            batch(vec![MetaEvent::RemoveAttr { ino: 42 }, set("alice")]),
+        ]);
+        let lua = build_lua_publish_request(&req, identity()).unwrap();
+        assert_eq!(
+            lua.batches[1].acl_ops,
+            [
+                LuaAclOp::Delete {
+                    field: "42:alice".into()
+                },
+                LuaAclOp::Delete {
+                    field: "42:team:bob".into()
+                },
+                LuaAclOp::Set {
+                    field: "42:alice".into(),
+                    access_level: AccessLevel::ReadOnly as u8,
+                },
+            ]
+        );
     }
 
     #[test]

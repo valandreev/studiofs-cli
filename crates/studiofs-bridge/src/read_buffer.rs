@@ -1,4 +1,4 @@
-//! Reusable reply storage for queued macFUSE reads.
+//! Reusable reply storage for native bridge reads.
 //!
 //! Pooled storage stays initialized across replies, so a recycled buffer still
 //! holds bytes from earlier reads, possibly of other inodes. Reply safety
@@ -13,26 +13,25 @@ use std::fmt;
 use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex as ParkingMutex;
 
 const MACFUSE_READ_BUFFER_POOL_MAX_BUFFERS: usize = 32;
-pub(super) const MACFUSE_READ_BUFFER_POOL_MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
-pub(super) const MACFUSE_READ_BUFFER_POOL_MAX_CAPACITY: usize = 8 * 1024 * 1024;
+pub const MACFUSE_READ_BUFFER_POOL_MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
+pub const MACFUSE_READ_BUFFER_POOL_MAX_CAPACITY: usize = 8 * 1024 * 1024;
 /// Debug and test builds overwrite lent storage with this byte so a VFS path
 /// that under-fills its reported prefix fails visibly instead of replying with
 /// stale bytes from an earlier read.
 #[cfg(any(test, debug_assertions))]
-pub(super) const MACFUSE_READ_BUFFER_POISON: u8 = 0xdb;
+pub const MACFUSE_READ_BUFFER_POISON: u8 = 0xdb;
 
 /// Bookkeeping snapshot of a [`ReadBufferPool`], reported through runtime stats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ReadBufferPoolStats {
-    pub(super) hits: u64,
-    pub(super) misses: u64,
-    pub(super) retained_bytes: usize,
+pub struct ReadBufferPoolStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub retained_bytes: usize,
 }
 
 #[derive(Default)]
@@ -45,9 +44,8 @@ struct PoolState {
 }
 
 #[derive(Default)]
-pub(super) struct ReadBufferPool {
+pub struct ReadBufferPool {
     state: ParkingMutex<PoolState>,
-    #[cfg(test)]
     freshly_zeroed_bytes: AtomicUsize,
 }
 
@@ -61,11 +59,35 @@ impl fmt::Debug for ReadBufferPool {
 }
 
 impl ReadBufferPool {
+    /// Linux synchronous reads reuse the last allocation across size classes.
+    /// As with queued reads, only overwritten bytes may be returned.
+    pub fn acquire_sync(self: &Arc<Self>, len: usize) -> PooledReadBuffer {
+        let mut storage = {
+            let mut state = self.state.lock();
+            if let Some(buffer) = state.buffers.pop() {
+                state.retained_bytes -= buffer.capacity();
+                state.hits += 1;
+                buffer
+            } else {
+                state.misses += 1;
+                Vec::new()
+            }
+        };
+        if storage.len() < len {
+            storage.resize(len, 0);
+        }
+        PooledReadBuffer {
+            pool: Arc::clone(self),
+            storage,
+            reply_len: len,
+        }
+    }
+
     /// Lend `len` initialized bytes with unspecified, possibly stale contents.
     ///
     /// The whole storage is reply-visible until the caller limits it to the
     /// prefix that the VFS actually overwrote.
-    pub(super) fn acquire(self: &Arc<Self>, len: usize) -> PooledReadBuffer {
+    pub fn acquire(self: &Arc<Self>, len: usize) -> PooledReadBuffer {
         #[cfg_attr(not(any(test, debug_assertions)), expect(unused_mut))]
         let mut storage = self.take_storage(len);
         #[cfg(any(test, debug_assertions))]
@@ -110,7 +132,6 @@ impl ReadBufferPool {
         state.misses += 1;
         drop(state);
         let alloc_len = class_len.unwrap_or(len);
-        #[cfg(test)]
         self.freshly_zeroed_bytes
             .fetch_add(alloc_len, Ordering::Relaxed);
         vec![0; alloc_len]
@@ -147,7 +168,7 @@ impl ReadBufferPool {
         drop(evicted);
     }
 
-    pub(super) fn snapshot(&self) -> ReadBufferPoolStats {
+    pub fn snapshot(&self) -> ReadBufferPoolStats {
         let state = self.state.lock();
         ReadBufferPoolStats {
             hits: state.hits,
@@ -156,18 +177,15 @@ impl ReadBufferPool {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn available_count(&self) -> usize {
+    pub fn available_count(&self) -> usize {
         self.state.lock().buffers.len()
     }
 
-    #[cfg(test)]
-    pub(super) fn last_available_capacity(&self) -> Option<usize> {
+    pub fn last_available_capacity(&self) -> Option<usize> {
         self.state.lock().buffers.last().map(Vec::capacity)
     }
 
-    #[cfg(test)]
-    pub(super) fn freshly_zeroed_bytes(&self) -> usize {
+    pub fn freshly_zeroed_bytes(&self) -> usize {
         self.freshly_zeroed_bytes.load(Ordering::Relaxed)
     }
 }
@@ -176,15 +194,19 @@ impl ReadBufferPool {
 ///
 /// Invariant: `reply_len <= storage.len()`. Bytes past `reply_len` stay
 /// initialized so later reads can reuse them without zero-filling.
-pub(super) struct PooledReadBuffer {
+pub struct PooledReadBuffer {
     pool: Arc<ReadBufferPool>,
     storage: Vec<u8>,
     reply_len: usize,
 }
 
 impl PooledReadBuffer {
+    pub fn truncate(&mut self, len: usize) {
+        self.limit_reply_len(len);
+    }
+
     /// Shrink the reply-visible prefix to at most `len` bytes; never grows it.
-    pub(super) fn limit_reply_len(&mut self, len: usize) {
+    pub fn limit_reply_len(&mut self, len: usize) {
         self.reply_len = self.reply_len.min(len);
     }
 }
@@ -213,6 +235,12 @@ impl DerefMut for PooledReadBuffer {
     fn deref_mut(&mut self) -> &mut Self::Target {
         debug_assert!(self.reply_len <= self.storage.len());
         &mut self.storage[..self.reply_len]
+    }
+}
+
+impl AsMut<[u8]> for PooledReadBuffer {
+    fn as_mut(&mut self) -> &mut [u8] {
+        self
     }
 }
 

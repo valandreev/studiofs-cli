@@ -25,6 +25,7 @@ mod flush;
 pub(crate) mod journal;
 /// Backend-neutral local journal cursor, range algebra, and pending window state.
 pub(crate) mod local_state;
+pub(crate) mod projection;
 /// Backend-neutral local journal projection, conflict resolution, and replay application.
 pub(crate) mod remote_apply;
 pub(crate) mod replay;

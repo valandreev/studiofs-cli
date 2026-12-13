@@ -173,14 +173,17 @@ On backend startup, reconciliation runs before serving reads/writes:
 
 1. Default (`lightweight`) mode replays single/batch put and removal intents,
    removing final payload files only when their index row is absent. It also
-   removes orphan temp files under `tmp/**` and prunes dirty/uploading index rows that
+   removes orphan temp files under `tmp/**`. Both fast and durable writes stage
+   there so an interruption before the put intent leaves a recoverable file.
+   Lightweight recovery also prunes dirty/uploading index rows that
    point to missing payload files. Indexed payloads and their upload-stage
    hardlinks survive regardless of upload lifecycle state.
 2. Lightweight mode removes unindexed final payloads only at paths named by
    put or removal intents. Optional full sweep
    (`STUDIOFS_LOCAL_PAYLOAD_STARTUP_RECONCILE_MODE=full`) additionally removes
    stale index rows and scans for orphan payload files, including historical
-   orphans without a put intent.
+   orphans and shard temporary files without a put intent. Lightweight startup
+   does not enumerate the payload object tree.
 3. VFS startup replay scans local metadata and durable local payload state,
    restores upload-stage links for live unpublished objects, and rebuilds the
    runtime pending-upload queue.

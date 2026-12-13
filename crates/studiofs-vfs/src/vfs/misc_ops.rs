@@ -18,6 +18,15 @@ fn reserved_scratch_xattr_error(ino: Ino) -> VfsError {
 }
 
 impl StudioVfs {
+    /// Return a local metadata stamp for a negative capability lookup.
+    /// Synthetic entries have no durable metadata identity.
+    pub fn write_capability_observation(&self, ino: Ino) -> Option<u64> {
+        if self.is_synthesized_ignored_ino(ino) || self.is_runtime_stats_file_ino(ino) {
+            return None;
+        }
+        self.sync_meta().local_commit_generation()
+    }
+
     /// Get an extended attribute value.
     pub fn get_xattr(&self, ino: Ino, name: &[u8]) -> VfsResult<Option<Vec<u8>>> {
         if let Err(err) = self.enforce_access(ino, AccessLevel::ReadOnly) {

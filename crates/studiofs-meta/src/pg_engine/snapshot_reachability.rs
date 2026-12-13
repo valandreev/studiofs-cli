@@ -9,6 +9,7 @@ use super::{LOCAL_PG_VERSION_COUNTER, PgMetaEngine};
 use crate::engine::{MetaError, MetaGc, MetaInodes, MetaResult};
 use crate::events::MetaEvent;
 use crate::redb_engine::RedbMetaEngine;
+#[cfg(test)]
 use crate::schema::PayloadRefState;
 use crate::snapshot::VolumeId;
 use crate::snapshot_ports::{
@@ -143,16 +144,16 @@ where
 
 /// Applies one ordered published metadata batch to the PostgreSQL reachability
 /// ledger inside the caller's transaction.
-pub(crate) async fn apply_object_lifetime_changes<C>(
+pub(crate) async fn apply_object_lifetime_changes<'a, C>(
     client: &C,
     volume_id: VolumeId,
     batch_version: i64,
-    events: &[MetaEvent],
+    events: impl IntoIterator<Item = &'a MetaEvent> + Clone,
 ) -> MetaResult<()>
 where
     C: GenericClient + Sync,
 {
-    if events.is_empty() {
+    if events.clone().into_iter().next().is_none() {
         return Ok(());
     }
 
@@ -172,7 +173,7 @@ where
         return Ok(());
     }
 
-    let affected_inodes = affected_inodes(events);
+    let affected_inodes = affected_inodes(events.clone());
     if affected_inodes.is_empty() {
         return Ok(());
     }
@@ -453,9 +454,9 @@ where
     Ok(())
 }
 
-fn affected_inodes(events: &[MetaEvent]) -> BTreeSet<u64> {
+fn affected_inodes<'a>(events: impl IntoIterator<Item = &'a MetaEvent>) -> BTreeSet<u64> {
     events
-        .iter()
+        .into_iter()
         .filter_map(|event| {
             if let Some((ino, _)) = event.base_slices() {
                 return Some(ino);
@@ -475,32 +476,12 @@ fn affected_inodes(events: &[MetaEvent]) -> BTreeSet<u64> {
         .collect()
 }
 
-fn fold_published_events(after_by_inode: &mut BTreeMap<u64, BTreeSet<u64>>, events: &[MetaEvent]) {
+fn fold_published_events<'a>(
+    after: &mut BTreeMap<u64, BTreeSet<u64>>,
+    events: impl IntoIterator<Item = &'a MetaEvent>,
+) {
     for event in events {
-        if let Some((ino, chunk_slices)) = event.base_slices() {
-            let objects = chunk_slices
-                .iter()
-                .flat_map(|(_, slices)| slices.iter())
-                .filter_map(|slice| {
-                    (slice.payload_state == PayloadRefState::Published)
-                        .then_some(slice.payload.as_ref()?.object_id)
-                })
-                .collect();
-            after_by_inode.insert(ino, objects);
-            continue;
-        }
-        match event {
-            MetaEvent::RemoveRegularFileGraph { ino } | MetaEvent::RemoveAttr { ino } => {
-                after_by_inode.insert(*ino, BTreeSet::new());
-            }
-            MetaEvent::RenameEntry {
-                displaced_remove_attr_ino: Some(ino),
-                ..
-            } => {
-                after_by_inode.insert(*ino, BTreeSet::new());
-            }
-            _ => {}
-        }
+        crate::shared_metadata::replication::projection::fold_inode_objects(after, event);
     }
 }
 

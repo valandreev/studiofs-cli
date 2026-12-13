@@ -878,6 +878,39 @@ fn removing_unpublished_regular_attr_does_not_create_remote_backlog() {
     );
 }
 
+#[test]
+fn empty_and_failed_mutations_do_not_claim_another_threads_commit() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let ino = pg.next_inode().expect("allocate inode");
+    let (wakeup, _) = &*pg.background_workers.poll_wakeup;
+    *wakeup.lock().unwrap() = false;
+
+    // The counter advances inside the wrapper, but this thread commits nothing.
+    pg.mutate(|local| {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| local.create_dir_with_ino(ino, ROOT_INO, b"other", 0, 0, 0o755))
+                .join()
+                .unwrap()
+        })?;
+        Ok(())
+    })
+    .expect("empty mutation");
+    assert_eq!(pg.local.lookup(ROOT_INO, b"other").unwrap().ino, ino);
+    assert!(pg.create_dir(ROOT_INO, b"other", 0, 0, 0o755).is_err());
+    assert!(pg.local_journal().claim_pending_batch(true).is_none());
+    assert!(!*wakeup.lock().unwrap());
+
+    let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    pg.create_dir(ROOT_INO, b"owned", 0, 0, 0o755).unwrap();
+    let batch = pg.local_journal().claim_pending_batch(true).unwrap();
+    assert_eq!(batch.event_start, start);
+    assert_eq!(
+        batch.event_end,
+        pg.local.get_counter(NEXT_EVENT_SEQ).unwrap()
+    );
+}
+
 fn assert_delayed_visible_prefix_is_claimed(local_only_suffix: bool) {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let next_seq = || pg.local.get_counter(NEXT_EVENT_SEQ).expect("event cursor");

@@ -257,25 +257,27 @@ pub struct CacheIndex {
     pub(crate) lookup_read_transactions: std::sync::atomic::AtomicU64,
 }
 
-fn normalize_upsert(mut update: CacheIndexUpsert) -> CacheIndexUpsert {
+fn normalized_lifecycle(update: &CacheIndexUpsert) -> LocalPayloadLifecycleState {
     if update.origin == LocalPayloadOrigin::Scratch {
-        update.lifecycle = LocalPayloadLifecycleState::Uploaded;
-        update.upload_state = LocalPayloadUploadState::None;
-        update.evictable = false;
-        return update;
-    }
-    if matches!(
-        update.lifecycle,
-        LocalPayloadLifecycleState::Dirty | LocalPayloadLifecycleState::Uploading
-    ) {
-        update.evictable = false;
-    }
-    if matches!(update.upload_state, LocalPayloadUploadState::Uploading) {
-        update.lifecycle = LocalPayloadLifecycleState::Uploading;
-    } else if matches!(update.upload_state, LocalPayloadUploadState::Pending) {
-        update.lifecycle = LocalPayloadLifecycleState::Dirty;
+        LocalPayloadLifecycleState::Uploaded
+    } else if update.upload_state == LocalPayloadUploadState::Uploading {
+        LocalPayloadLifecycleState::Uploading
+    } else if update.upload_state == LocalPayloadUploadState::Pending {
+        LocalPayloadLifecycleState::Dirty
     } else if update.origin == LocalPayloadOrigin::Downloaded {
-        update.lifecycle = LocalPayloadLifecycleState::Uploaded;
+        LocalPayloadLifecycleState::Uploaded
+    } else {
+        update.lifecycle
+    }
+}
+
+fn normalize_upsert(mut update: CacheIndexUpsert) -> CacheIndexUpsert {
+    if is_dirty_like(update.lifecycle) || update.origin == LocalPayloadOrigin::Scratch {
+        update.evictable = false;
+    }
+    update.lifecycle = normalized_lifecycle(&update);
+    if update.origin == LocalPayloadOrigin::Scratch {
+        update.upload_state = LocalPayloadUploadState::None;
     }
     update
 }
@@ -498,6 +500,21 @@ impl CacheIndex {
             .collect()
     }
 
+    /// Validate the row without allocating a copy of its variable-length key.
+    pub(crate) fn contains(&self, object_id: u64) -> Result<bool, CacheIndexError> {
+        #[cfg(test)]
+        self.note_lookup_read_for_test()?;
+        let txn = self.db.begin_read().map_err(storage_error)?;
+        let payloads = txn
+            .open_table(PAYLOAD_OBJECTS_TABLE)
+            .map_err(storage_error)?;
+        let Some(row) = payloads.get(object_id).map_err(storage_error)? else {
+            return Ok(false);
+        };
+        decode_entry_fields(row.value(), object_id, false)?;
+        Ok(true)
+    }
+
     /// Look up a single object id and return its current index entry, if present.
     pub fn get_entry(&self, object_id: u64) -> Result<Option<CacheIndexEntry>, CacheIndexError> {
         #[cfg(test)]
@@ -622,6 +639,23 @@ impl CacheIndex {
             let mut access_order = AccessOrders::open(&txn)?;
             let mut counters = txn.open_table(COUNTERS_TABLE).map_err(storage_error)?;
 
+            let mut delta = AccountingDelta::default();
+            let mut access = reserve_sequences(
+                &mut counters,
+                COUNTER_NEXT_ACCESS_SEQ,
+                updates
+                    .iter()
+                    .filter(|u| u.origin != LocalPayloadOrigin::Scratch)
+                    .count(),
+            )?;
+            let mut dirty = reserve_sequences(
+                &mut counters,
+                COUNTER_NEXT_DIRTY_SEQ,
+                updates
+                    .iter()
+                    .filter(|u| is_dirty_like(normalized_lifecycle(u)))
+                    .count(),
+            )?;
             for update in updates.iter().cloned().map(normalize_upsert) {
                 let old = read_entry_write(&payloads, update.object_id)?;
                 let mut new = StoredEntry {
@@ -634,23 +668,31 @@ impl CacheIndex {
                     last_access_unix_millis: now_unix_millis(),
                     evictable: update.evictable,
                     dirty_order: None,
-                    access_order: initial_access_order(update.origin, &mut counters)?,
+                    access_order: if update.origin == LocalPayloadOrigin::Scratch {
+                        NO_ACCESS_ORDER
+                    } else {
+                        access.next().ok_or_else(|| {
+                            CacheIndexError::Corruption("access reservation exhausted".into())
+                        })?
+                    },
                 };
                 if is_dirty_like(new.lifecycle) {
-                    new.dirty_order =
-                        Some(allocate_sequence(&mut counters, COUNTER_NEXT_DIRTY_SEQ)?);
+                    new.dirty_order = Some(dirty.next().ok_or_else(|| {
+                        CacheIndexError::Corruption("dirty reservation exhausted".into())
+                    })?);
                 }
 
-                apply_entry_change(
+                change_entry_rows(
                     update.object_id,
                     old.as_ref(),
                     Some(&new),
                     &mut payloads,
                     &mut dirty_order,
                     &mut access_order,
-                    &mut counters,
+                    &mut delta,
                 )?;
             }
+            apply_accounting_delta_values(&mut counters, delta)?;
         }
 
         txn.commit().map_err(storage_error)?;
@@ -747,10 +789,11 @@ impl CacheIndex {
                 let Some(old) = read_entry_write(&payloads, *object_id)? else {
                     continue;
                 };
-                let mut new = old.clone();
-                if new.origin != LocalPayloadOrigin::Scratch {
-                    new.access_order = allocate_sequence(&mut counters, COUNTER_NEXT_ACCESS_SEQ)?;
+                if old.origin == LocalPayloadOrigin::Scratch {
+                    continue;
                 }
+                let mut new = old.clone();
+                new.access_order = allocate_sequence(&mut counters, COUNTER_NEXT_ACCESS_SEQ)?;
                 new.last_access_unix_millis = now_unix_millis();
 
                 apply_entry_change(
@@ -1719,6 +1762,28 @@ fn apply_entry_change(
     access_order: &mut AccessOrders<'_>,
     counters: &mut redb::Table<'_, &str, u64>,
 ) -> Result<(), CacheIndexError> {
+    let mut delta = AccountingDelta::default();
+    change_entry_rows(
+        object_id,
+        old,
+        new,
+        payloads,
+        dirty_order,
+        access_order,
+        &mut delta,
+    )?;
+    apply_accounting_delta_values(counters, delta)
+}
+
+fn change_entry_rows(
+    object_id: u64,
+    old: Option<&StoredEntry>,
+    new: Option<&StoredEntry>,
+    payloads: &mut redb::Table<'_, u64, &[u8]>,
+    dirty_order: &mut redb::Table<'_, u64, u64>,
+    access_order: &mut AccessOrders<'_>,
+    delta: &mut AccountingDelta,
+) -> Result<(), CacheIndexError> {
     let old_dirty_order = old.and_then(|entry| entry.dirty_order);
     let new_dirty_order = new.and_then(|entry| entry.dirty_order);
     if old_dirty_order != new_dirty_order {
@@ -1754,7 +1819,14 @@ fn apply_entry_change(
         }
     }
 
-    apply_accounting_delta(counters, old, new)?;
+    let (current, dirty, evictable, scratch) = contribution(new);
+    if let Some(entry) = old {
+        delta.subtract_entry(entry)?;
+    }
+    delta.current_delta += i128::from(current);
+    delta.dirty_delta += i128::from(dirty);
+    delta.evictable_delta += i128::from(evictable);
+    delta.scratch_delta += i128::from(scratch);
 
     match new {
         Some(new_entry) => {
@@ -1790,24 +1862,6 @@ fn remove_order_link(
         }
     }
     Ok(())
-}
-
-fn apply_accounting_delta(
-    counters: &mut redb::Table<'_, &str, u64>,
-    old: Option<&StoredEntry>,
-    new: Option<&StoredEntry>,
-) -> Result<(), CacheIndexError> {
-    let (old_current, old_dirty, old_evictable, old_scratch) = contribution(old);
-    let (new_current, new_dirty, new_evictable, new_scratch) = contribution(new);
-    apply_accounting_delta_values(
-        counters,
-        AccountingDelta {
-            scratch_delta: i128::from(new_scratch) - i128::from(old_scratch),
-            current_delta: i128::from(new_current) - i128::from(old_current),
-            dirty_delta: i128::from(new_dirty) - i128::from(old_dirty),
-            evictable_delta: i128::from(new_evictable) - i128::from(old_evictable),
-        },
-    )
 }
 
 fn apply_accounting_delta_values(
@@ -1929,6 +1983,27 @@ where
         .ok_or_else(|| CacheIndexError::Corruption(format!("missing required counter '{key}'")))
 }
 
+fn reserve_sequences(
+    counters: &mut redb::Table<'_, &str, u64>,
+    name: &'static str,
+    count: usize,
+) -> Result<std::ops::Range<u64>, CacheIndexError> {
+    if count == 0 {
+        return Ok(0..0);
+    }
+    let first = counters
+        .get(name)
+        .map_err(storage_error)?
+        .map_or(0, |v| v.value());
+    let end = first.checked_add(count as u64).ok_or_else(|| {
+        CacheIndexError::Corruption(format!(
+            "counter '{name}' overflow while reserving sequences"
+        ))
+    })?;
+    counters.insert(name, end).map_err(storage_error)?;
+    Ok(first..end)
+}
+
 fn allocate_sequence(
     counters: &mut redb::Table<'_, &str, u64>,
     counter_name: &'static str,
@@ -1998,6 +2073,14 @@ fn encode_entry(entry: &StoredEntry) -> Result<Vec<u8>, CacheIndexError> {
 }
 
 fn decode_entry(raw: &[u8], object_id: u64) -> Result<StoredEntry, CacheIndexError> {
+    decode_entry_fields(raw, object_id, true)
+}
+
+fn decode_entry_fields(
+    raw: &[u8],
+    object_id: u64,
+    copy_key: bool,
+) -> Result<StoredEntry, CacheIndexError> {
     let Some(&version) = raw.get(ENTRY_OFFSET_VERSION) else {
         return Err(CacheIndexError::Corruption(format!(
             "entry too short for object_id={object_id}: len={}",
@@ -2005,15 +2088,21 @@ fn decode_entry(raw: &[u8], object_id: u64) -> Result<StoredEntry, CacheIndexErr
         )));
     };
     match version {
-        LEGACY_ENTRY_ENCODING_VERSION => decode_legacy_entry(raw, object_id),
-        ENTRY_ENCODING_VERSION_V2 | ENTRY_ENCODING_VERSION => decode_current_entry(raw, object_id),
+        LEGACY_ENTRY_ENCODING_VERSION => decode_legacy_entry(raw, object_id, copy_key),
+        ENTRY_ENCODING_VERSION_V2 | ENTRY_ENCODING_VERSION => {
+            decode_current_entry(raw, object_id, copy_key)
+        }
         _ => Err(CacheIndexError::Corruption(format!(
             "unknown entry encoding version for object_id={object_id}: {version}",
         ))),
     }
 }
 
-fn decode_current_entry(raw: &[u8], object_id: u64) -> Result<StoredEntry, CacheIndexError> {
+fn decode_current_entry(
+    raw: &[u8],
+    object_id: u64,
+    copy_key: bool,
+) -> Result<StoredEntry, CacheIndexError> {
     let has_checksum_field = raw[ENTRY_OFFSET_VERSION] == ENTRY_ENCODING_VERSION;
     let header_len = if has_checksum_field {
         ENTRY_HEADER_LEN
@@ -2073,7 +2162,11 @@ fn decode_current_entry(raw: &[u8], object_id: u64) -> Result<StoredEntry, Cache
             raw.len()
         )));
     }
-    let payload_key = raw[header_len..].to_vec();
+    let payload_key = if copy_key {
+        raw[header_len..].to_vec()
+    } else {
+        Vec::new()
+    };
 
     let dirty_order = if dirty_order_raw == NO_DIRTY_ORDER {
         None
@@ -2104,7 +2197,11 @@ fn decode_current_entry(raw: &[u8], object_id: u64) -> Result<StoredEntry, Cache
     })
 }
 
-fn decode_legacy_entry(raw: &[u8], object_id: u64) -> Result<StoredEntry, CacheIndexError> {
+fn decode_legacy_entry(
+    raw: &[u8],
+    object_id: u64,
+    copy_key: bool,
+) -> Result<StoredEntry, CacheIndexError> {
     if raw.len() < LEGACY_ENTRY_HEADER_LEN {
         return Err(CacheIndexError::Corruption(format!(
             "entry too short for object_id={object_id}: len={}",
@@ -2155,7 +2252,11 @@ fn decode_legacy_entry(raw: &[u8], object_id: u64) -> Result<StoredEntry, CacheI
             raw.len()
         )));
     }
-    let payload_key = raw[LEGACY_ENTRY_HEADER_LEN..].to_vec();
+    let payload_key = if copy_key {
+        raw[LEGACY_ENTRY_HEADER_LEN..].to_vec()
+    } else {
+        Vec::new()
+    };
     let dirty_order = if dirty_order_raw == NO_DIRTY_ORDER {
         None
     } else {
@@ -3616,7 +3717,14 @@ mod tests {
             upsert_scratch(&index, object_id, if object_id % 10 == 0 { 0 } else { 8 });
         }
 
+        assert!(index.contains(1).unwrap());
+        assert!(!index.contains(999_999).unwrap());
+        let before = index.get_entry(1).unwrap().unwrap();
         index.touch_access(1).unwrap();
+        assert_eq!(
+            index.get_entry(1).unwrap().unwrap().last_access_unix_millis,
+            before.last_access_unix_millis
+        );
         index
             .touch_access_many(&[500, 2_001, 2_500], Duration::ZERO)
             .unwrap();

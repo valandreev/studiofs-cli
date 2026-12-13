@@ -16,6 +16,7 @@ dotenvy.workspace = true
 studiofs-test-support.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+studiofs-bridge.workspace = true
 studiofs-vfs.workspace = true
 studiofs-meta.workspace = true
 tokio.workspace = true

@@ -1972,9 +1972,9 @@ impl StudioVfs {
                 .enter_op(ino, FileSessionOperation::Write)
                 .await,
         );
-        let open_file = self.enforce_mutating_handle_access(fh, ino).ok();
+        let open_file = self.enforce_mutating_handle_access(fh, ino);
         let _ = self.state.read.observe_write_access(
-            open_file.as_ref(),
+            open_file.as_ref().ok(),
             ino,
             offset,
             data.len(),
@@ -1982,7 +1982,7 @@ impl StudioVfs {
         );
         let mut drain_after_write = false;
         let result = async {
-            self.enforce_write_access_for_handle(fh, ino)?;
+            let open_file = self.enforce_write_access_for_handle(open_file?, ino)?;
             if self.is_synthesized_ignored_ino(ino) {
                 return self.write_ignored_entry(ino, offset, data.len());
             }
@@ -1993,7 +1993,13 @@ impl StudioVfs {
 
             let record_writer_stack_started = Instant::now();
             let written = self
-                .record_writer_stack_state_bytes(fh, ino, offset, data)
+                .record_writer_stack_state_payload(
+                    fh,
+                    ino,
+                    offset,
+                    VfsWritePayload::Borrowed(data),
+                    Some(&open_file),
+                )
                 .await?;
             self.record_vfs_write_record_writer_stack_state(record_writer_stack_started.elapsed());
 
@@ -2188,9 +2194,9 @@ impl StudioVfs {
                 .await,
         );
         self.record_vfs_write_file_session_wait(file_session_wait_started.elapsed());
-        let open_file = self.enforce_mutating_handle_access(fh, ino).ok();
+        let open_file = self.enforce_mutating_handle_access(fh, ino);
         let _ = self.state.read.observe_write_access(
-            open_file.as_ref(),
+            open_file.as_ref().ok(),
             ino,
             offset,
             data.len(),
@@ -2216,7 +2222,7 @@ impl StudioVfs {
         }
         // ── Buffer phase (fast: ~0.1 ms) ────────────────────────────────
         let result = async {
-            self.enforce_write_access_for_handle(fh, ino)?;
+            let open_file = self.enforce_write_access_for_handle(open_file?, ino)?;
             if self.is_synthesized_ignored_ino(ino) {
                 return self.write_ignored_entry(ino, offset, data.len());
             }
@@ -2226,16 +2232,9 @@ impl StudioVfs {
             self.note_vfs_write_call(data.len());
 
             let record_writer_stack_started = Instant::now();
-            let written = match data {
-                VfsWritePayload::Borrowed(data) => {
-                    self.record_writer_stack_state_bytes(fh, ino, offset, data)
-                        .await
-                }
-                VfsWritePayload::Owned(data) => {
-                    self.record_writer_stack_state_owned_bytes(fh, ino, offset, data)
-                        .await
-                }
-            };
+            let written = self
+                .record_writer_stack_state_payload(fh, ino, offset, data, Some(&open_file))
+                .await;
             self.record_vfs_write_record_writer_stack_state(record_writer_stack_started.elapsed());
             written
         }
@@ -2310,6 +2309,7 @@ impl StudioVfs {
     ///
     /// This is the shared entry point used by write paths to stage data for eventual
     /// materialization into local dirty state and upload.
+    #[cfg(test)]
     pub(super) async fn record_writer_stack_state_bytes(
         &self,
         fh: u64,
@@ -2317,19 +2317,14 @@ impl StudioVfs {
         offset: u64,
         data: &[u8],
     ) -> VfsResult<u32> {
-        self.record_writer_stack_state_payload(fh, ino, offset, VfsWritePayload::Borrowed(data))
-            .await
-    }
-
-    pub(super) async fn record_writer_stack_state_owned_bytes(
-        &self,
-        fh: u64,
-        ino: Ino,
-        offset: u64,
-        data: Bytes,
-    ) -> VfsResult<u32> {
-        self.record_writer_stack_state_payload(fh, ino, offset, VfsWritePayload::Owned(data))
-            .await
+        self.record_writer_stack_state_payload(
+            fh,
+            ino,
+            offset,
+            VfsWritePayload::Borrowed(data),
+            self.handle_table.get(fh).as_ref(),
+        )
+        .await
     }
 
     async fn record_writer_stack_state_payload(
@@ -2338,15 +2333,14 @@ impl StudioVfs {
         ino: Ino,
         offset: u64,
         data: VfsWritePayload<'_>,
+        open_file: Option<&OpenFile>,
     ) -> VfsResult<u32> {
         if self.is_scratch_inode(ino)? {
             return self.record_scratch_writer_stack_payload(fh, ino, offset, data);
         }
         loop {
             let dirty_attr = self.state.namespace.dirty_attrs.lock().get(&ino).cloned();
-            let mut open_attr = self
-                .handle_table
-                .get(fh)
+            let mut open_attr = open_file
                 .filter(|open_file| open_file.ino == ino)
                 .and_then(|open_file| open_file.open_attr());
             // Without a dirty attr the handle snapshot is only a fallback: a

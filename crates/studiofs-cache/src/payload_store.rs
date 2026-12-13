@@ -690,13 +690,10 @@ impl FilePayloadStore {
         unbuffered_scratch: &mut platform::UnbufferedWriteBuffer,
         retain_read_handle: bool,
     ) -> Result<StagedBatchPayload<'a>, FilePayloadStoreError> {
-        let temp_dir = if durable_sync {
-            self.layout.tmp_dir.as_path()
-        } else {
-            entry.payload_dir.as_path()
-        };
+        // Before the intent exists, lightweight recovery can find a staged file
+        // only in the runtime temp tree. This also covers fast batch writes.
         let staged_file = self.write_temp_payload_file_with_unbuffered_buffer(
-            temp_dir,
+            &self.layout.tmp_dir,
             entry.entry.object_id,
             entry.entry.data,
             durable_sync,
@@ -3848,7 +3845,10 @@ mod tests {
     }
 
     #[test]
-    fn fast_mode_put_batch_stages_temp_files_in_payload_shards() {
+    fn fast_mode_put_batch_recovers_interruption_before_intent() {
+        use crate::runtime::{
+            CacheIndex, LocalPayloadStartupReconcileMode, reconcile_startup_state,
+        };
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let layout = LocalPayloadLayout::from_cache_root(temp.path());
         let store =
@@ -3868,15 +3868,25 @@ mod tests {
         };
         std::fs::create_dir_all(&prepared.payload_dir).unwrap();
 
-        let staged = store
+        let mut staged = store
             .stage_one_batch_payload(&prepared, false, true)
             .unwrap();
 
-        assert_eq!(
-            staged.temp_path.parent(),
-            Some(prepared.payload_dir.as_path())
-        );
-        assert!(staged.temp_path.exists());
+        // Simulate process exit before the batch intent or a rename is written.
+        let path = std::mem::take(&mut staged.temp_path);
+        drop(staged);
+        drop(store);
+        assert!(path.exists());
+        let index = CacheIndex::open(&layout.redb_index_path).unwrap();
+        let report = reconcile_startup_state(
+            &layout,
+            &index,
+            LocalPayloadStartupReconcileMode::Lightweight,
+        )
+        .unwrap();
+        assert!(!path.exists());
+        assert_eq!(report.temp_files_removed, 1);
+        assert!(!prepared.payload_path.exists());
     }
 }
 

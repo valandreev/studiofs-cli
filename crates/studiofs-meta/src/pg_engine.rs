@@ -1912,14 +1912,8 @@ impl PgMetaEngine {
         // `f` is expected to execute one local redb operation that is already
         // atomic at the engine layer (single redb write txn where applicable).
         // This wrapper only tracks local event-seq growth for replication.
-        let before_seq = self
-            .local
-            .get_counter(crate::schema::counters::NEXT_EVENT_SEQ)?;
-        let result = f(&self.local)?;
+        let (result, (before_seq, after_seq)) = self.local.capture_mutation_range(f)?;
         let hint = hint(&result);
-        let after_seq = self
-            .local
-            .get_counter(crate::schema::counters::NEXT_EVENT_SEQ)?;
         // A later writer or flush must not see the commit without its pending range.
         if self.local_journal().mark_pending_after_mutation_locked(
             pending_guard,

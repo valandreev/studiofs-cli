@@ -1151,13 +1151,13 @@ impl FsKitRequest {
         )
     }
 
-    fn reply_read(mut self, payload: Vec<u8>, requested_size: u32) -> io::Result<()> {
+    fn reply_read(mut self, payload: &[u8], requested_size: u32) -> io::Result<()> {
         let message = self.take_message()?;
         send_read_bytes(
             &self.sender,
             message,
             self.header().unique,
-            &payload,
+            payload,
             requested_size,
         )
     }
@@ -1546,7 +1546,7 @@ impl FsKitDispatcher {
                 )
                 .await;
             let reply = match result {
-                Ok(bytes) => request.reply_read(bytes, requested_size),
+                Ok(bytes) => request.reply_read(&bytes, requested_size),
                 Err(errno) => request.reply_error(errno),
             };
             if let Err(error) = reply {

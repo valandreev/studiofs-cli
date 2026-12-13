@@ -377,7 +377,7 @@ impl SessionState {
                     .as_deref(),
             ),
             available_memory: (cache_policy == LinuxFuseCachePolicy::Adaptive)
-                .then(SystemMemorySampler::system),
+                .then(crate::cache_policy::system_memory_sampler),
             read_buffers: SyncReadBufferPool::new(),
             directory_buffers: DirectoryEntryBufferPool::default(),
             directory_snapshots: DirectorySnapshotCache::default(),
@@ -585,6 +585,7 @@ impl Drop for ForgetClosedHandle<'_> {
 }
 
 struct FuseOpenHandle {
+    capability_absent_at: Option<u64>,
     liveness: FuseOpenHandleGuard,
     /// Set once the kernel accepted the open without `direct_io`.
     kernel_buffered: bool,
@@ -2832,6 +2833,7 @@ impl SessionState {
             .insert(
                 fh,
                 FuseOpenHandle {
+                    capability_absent_at: None,
                     liveness: guard,
                     kernel_buffered: false,
                 },
@@ -3124,16 +3126,37 @@ impl SessionState {
         {
             return Ok(());
         }
-        if self
-            .vfs
-            .get_xattr_size(ino, b"security.capability")
-            .map_err(|error| vfs_err_to_errno(&error))?
-            .is_some()
-        {
-            match self.vfs.remove_xattr(ino, b"security.capability") {
-                Ok(()) => {}
-                Err(error) if xattr_mutation_err_to_errno(&error) == libc::ENODATA => {}
-                Err(error) => return Err(vfs_err_to_errno(&error)),
+        // A negative probe avoids both scratch classification and xattr redb reads.
+        // Never cache mode bits: chmod may still be in the VFS dirty overlay.
+        let stamp = self.vfs.write_capability_observation(ino);
+        let absent = stamp.is_some()
+            && self
+                .open_liveness_shard(fh)
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&fh)
+                .is_some_and(|handle| handle.capability_absent_at == stamp);
+        if !absent {
+            if self
+                .vfs
+                .get_xattr_size(ino, b"security.capability")
+                .map_err(|error| vfs_err_to_errno(&error))?
+                .is_some()
+            {
+                match self.vfs.remove_xattr(ino, b"security.capability") {
+                    Ok(()) => {}
+                    Err(error) if xattr_mutation_err_to_errno(&error) == libc::ENODATA => {}
+                    Err(error) => return Err(vfs_err_to_errno(&error)),
+                }
+            } else if stamp.is_some()
+                && stamp == self.vfs.write_capability_observation(ino)
+                && let Some(handle) = self
+                    .open_liveness_shard(fh)
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get_mut(&fh)
+            {
+                handle.capability_absent_at = stamp;
             }
         }
         self.kill_suid_sgid(caller, ino, Some(fh))

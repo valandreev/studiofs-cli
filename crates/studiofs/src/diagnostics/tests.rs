@@ -414,7 +414,10 @@ fn sfs1206_record_debug_hides_nested_secrets() {
     let mut discovery = sample_discovery(1);
     discovery.auth_token = "marker-token".into();
     let mut record = MountRecord {
-        diagnostics: Some(discovery),
+        info: utils::MountRecordInfo {
+            diagnostics: Some(discovery),
+            ..Default::default()
+        },
         ..Default::default()
     };
     record.extra.insert(
@@ -473,14 +476,17 @@ fn write_mount_record(
 ) {
     let path = dir.join(format!("{}.json", utils::sanitize_mount_point(mount_point)));
     let record = MountRecord {
-        record_version: 2,
-        pid,
-        mount_point: mount_point.to_string(),
-        volume: "demo".to_string(),
-        cache_path: Some("cache".to_string()),
-        instance_id: Some(format!("instance-{pid}")),
-        diagnostics: discovery,
-        extra: BTreeMap::new(),
+        info: utils::MountRecordInfo {
+            record_version: 2,
+            pid,
+            mount_point: mount_point.to_string(),
+            volume: "demo".to_string(),
+            cache_path: Some("cache".to_string()),
+            instance_id: Some(format!("instance-{pid}")),
+            diagnostics: discovery,
+            ..Default::default()
+        },
+        ..Default::default()
     };
     fs::write(
         path,
@@ -513,6 +519,26 @@ fn discover_sessions_filters_to_live_diagnostics_records() {
         discover_sessions_in(dir.path(), |mount_point| Ok(mount_point == "X:")).expect("discover");
 
     assert_eq!(sessions, vec![discovery]);
+}
+
+#[test]
+fn discover_sessions_accepts_newer_mount_status_without_rewriting_it() {
+    let dir = mounts_dir_temp();
+    let discovery = sample_discovery(DIAGNOSTICS_PROTOCOL_VERSION);
+    let path = dir.path().join("future.json");
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "pid": discovery.pid,
+        "mount_point": discovery.mount_point,
+        "volume": discovery.volume,
+        "status": "future_status",
+        "diagnostics": discovery,
+    }))
+    .unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let sessions = discover_sessions_in(dir.path(), |_| Ok(true)).unwrap();
+    assert_eq!(sessions, vec![discovery]);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert!(serde_json::from_slice::<MountRecord>(&bytes).is_err());
 }
 
 #[test]

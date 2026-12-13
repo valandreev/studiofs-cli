@@ -161,6 +161,40 @@ pub(crate) fn hash_fields(
     Ok(fields)
 }
 
+/// Visit bounded hash pages. Redis may repeat fields and return empty nonterminal pages.
+/// Callers accumulate sets, so repeats cannot double-count references.
+pub(super) async fn scan_hash(
+    transport: &dyn RedisCommandTransport,
+    key: &str,
+    operation: &'static str,
+    ctx: &RemoteCallContext,
+    mut visit: impl FnMut(Vec<u8>, Vec<u8>) -> SharedMetadataResult<()>,
+) -> SharedMetadataResult<()> {
+    let mut cursor = 0_u64;
+    loop {
+        let mut cmd = redis::cmd("HSCAN");
+        cmd.arg(key).arg(cursor).arg("COUNT").arg(512_u32);
+        let Value::Array(reply) = query(transport, &cmd, operation, ctx).await? else {
+            return Err(integrity(operation, "invalid HSCAN response"));
+        };
+        let [next, rows]: [Value; 2] = reply
+            .try_into()
+            .map_err(|_| integrity(operation, "invalid HSCAN shape"))?;
+        cursor = bytes_of(&next)
+            .and_then(|v| std::str::from_utf8(&v).ok()?.parse().ok())
+            .ok_or_else(|| integrity(operation, "invalid HSCAN cursor"))?;
+        if !matches!(rows, Value::Array(_) | Value::Map(_)) {
+            return Err(integrity(operation, "invalid HSCAN rows"));
+        }
+        for (field, value) in hash_fields(rows, operation)? {
+            visit(field, value)?;
+        }
+        if cursor == 0 {
+            return Ok(());
+        }
+    }
+}
+
 /// Reads every field of the hash at `key` with `HGETALL`.
 pub(crate) async fn read_hash(
     transport: &dyn RedisCommandTransport,

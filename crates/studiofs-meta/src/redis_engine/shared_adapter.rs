@@ -1218,22 +1218,22 @@ impl RedisEventLogAdapter {
     ) -> SharedMetadataResult<HashSet<u64>> {
         const OP: &str = "read_current_reference_object_ids";
         let keys = self.volume_keys(volume_id)?;
-        let mut cmd = redis::cmd("HKEYS");
-        cmd.arg(&keys.snap_refcnt);
-        let redis::Value::Array(items) = query(self.transport.as_ref(), &cmd, OP, ctx).await?
-        else {
-            return Err(integrity(OP, "HKEYS snap:refcnt reply is not an array"));
-        };
-        let mut out = HashSet::with_capacity(items.len());
-        for item in items {
-            let raw = bytes_of(&item)
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| integrity(OP, "snap:refcnt object id is not UTF-8"))?;
-            let oid = raw
-                .parse::<u64>()
-                .map_err(|_| integrity(OP, "snap:refcnt object id is invalid"))?;
-            out.insert(oid);
-        }
+        let mut out = HashSet::new();
+        super::settings::scan_hash(
+            self.transport.as_ref(),
+            &keys.snap_refcnt,
+            OP,
+            ctx,
+            |field, _| {
+                let oid = std::str::from_utf8(&field)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| integrity(OP, "snap:refcnt object id is invalid"))?;
+                out.insert(oid);
+                Ok(())
+            },
+        )
+        .await?;
         Ok(out)
     }
 
@@ -1296,20 +1296,27 @@ impl RedisEventLogAdapter {
             .is_some_and(|cache| cache.cuts == cuts);
 
         let mut pinned = HashSet::new();
-        let open_rows = read_hash(self.transport.as_ref(), &keys.snap_reach_open, OP, ctx).await?;
-        for (oid_bytes, start_bytes) in open_rows {
-            let oid = String::from_utf8(oid_bytes)
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or_else(|| integrity(OP, "snap:reach:open object id is invalid"))?;
-            let start = String::from_utf8(start_bytes)
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or_else(|| integrity(OP, "snap:reach:open start version is invalid"))?;
-            if max_cut >= start {
-                pinned.insert(oid);
-            }
-        }
+        super::settings::scan_hash(
+            self.transport.as_ref(),
+            &keys.snap_reach_open,
+            OP,
+            ctx,
+            |oid_bytes, start_bytes| {
+                let oid = String::from_utf8(oid_bytes)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(|| integrity(OP, "snap:reach:open object id is invalid"))?;
+                let start = String::from_utf8(start_bytes)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(|| integrity(OP, "snap:reach:open start version is invalid"))?;
+                if max_cut >= start {
+                    pinned.insert(oid);
+                }
+                Ok(())
+            },
+        )
+        .await?;
         if cached {
             let mut caches = self.lock_snapshot_pin_cache();
             // Re-checked under the lock: a concurrent call may have changed the cuts.
@@ -1321,28 +1328,35 @@ impl RedisEventLogAdapter {
                 return Ok(cache.pinned.clone());
             }
         }
-        let hist_rows = read_hash(self.transport.as_ref(), &keys.snap_reach_hist, OP, ctx).await?;
-        for (oid_bytes, blob) in hist_rows {
-            let oid = String::from_utf8(oid_bytes)
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or_else(|| integrity(OP, "snap:reach:hist object id is invalid"))?;
-            if pinned.contains(&oid) {
-                continue;
-            }
-            if blob.len() % 16 != 0 {
-                return Err(integrity(OP, "snap:reach:hist blob length is malformed"));
-            }
-            for chunk in blob.as_chunks::<16>().0 {
-                let start = u64::from_le_bytes(chunk[0..8].try_into().expect("8 bytes"));
-                let stop = u64::from_le_bytes(chunk[8..16].try_into().expect("8 bytes"));
-                let idx = cuts.partition_point(|&cut| cut < start);
-                if cuts.get(idx).is_some_and(|&cut| cut < stop) {
-                    pinned.insert(oid);
-                    break;
+        super::settings::scan_hash(
+            self.transport.as_ref(),
+            &keys.snap_reach_hist,
+            OP,
+            ctx,
+            |oid_bytes, blob| {
+                let oid = String::from_utf8(oid_bytes)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(|| integrity(OP, "snap:reach:hist object id is invalid"))?;
+                if pinned.contains(&oid) {
+                    return Ok(());
                 }
-            }
-        }
+                if blob.len() % 16 != 0 {
+                    return Err(integrity(OP, "snap:reach:hist blob length is malformed"));
+                }
+                for chunk in blob.as_chunks::<16>().0 {
+                    let start = u64::from_le_bytes(chunk[0..8].try_into().expect("8 bytes"));
+                    let stop = u64::from_le_bytes(chunk[8..16].try_into().expect("8 bytes"));
+                    let idx = cuts.partition_point(|&cut| cut < start);
+                    if cuts.get(idx).is_some_and(|&cut| cut < stop) {
+                        pinned.insert(oid);
+                        break;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await?;
         self.lock_snapshot_pin_cache().insert(
             volume_id,
             SnapshotPinCache {
@@ -2272,6 +2286,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_unknown_survives_checkout_failure_on_republish() {
+        let transport = Scripted::new(vec![
+            Step::Fcall(FN_PUBLISH_EVENT_BATCH, Err(unavailable())),
+            Step::Reprove(RedisAdmission::ReadWrite),
+            Step::Query("HGET", Ok(bulk("0:0:0:0"))),
+            Step::Fcall(
+                FN_PUBLISH_EVENT_BATCH,
+                Err(RedisTransportError::NotDispatched(Box::new(unavailable()))),
+            ),
+        ]);
+        let adapter = adapter_with(&transport);
+        leave_unknown_outcome(&adapter, &sample_request(101)).await;
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn checkout_failure_before_first_publish_leaves_no_pending_unknown() {
+        let transport = Scripted::new(vec![Step::Fcall(
+            FN_PUBLISH_EVENT_BATCH,
+            Err(RedisTransportError::NotDispatched(Box::new(unavailable()))),
+        )]);
+        let adapter = adapter_with(&transport);
+        let error = adapter
+            .publish_event_batch(&sample_request(101), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SharedMetadataError::Unavailable { .. }));
+        assert_eq!(adapter.pending_unknown_publication(1), None);
+        assert_eq!(adapter.next_batch_identity(1).unwrap().slot_seq, 1);
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
     async fn pending_unknown_is_cleared_only_when_transport_proves_no_dispatch() {
         let cases = [
             (
@@ -2372,6 +2419,16 @@ mod tests {
         assert_eq!(transport.remaining(), 0);
     }
 
+    fn scan_page(cursor: &[u8], rows: Vec<Value>) -> Step {
+        Step::Query(
+            "HSCAN",
+            Ok(Value::Array(vec![
+                Value::BulkString(cursor.to_vec()),
+                Value::Array(rows),
+            ])),
+        )
+    }
+
     #[tokio::test]
     async fn read_current_reference_object_ids_and_global_snapshot_pins_match_lua_intervals() {
         let mut hist_blob = Vec::new();
@@ -2382,14 +2439,23 @@ mod tests {
         unpinned_blob.extend_from_slice(&4_u64.to_le_bytes());
 
         let transport = Scripted::new(vec![
-            Step::Query(
-                "HKEYS",
-                Ok(Value::Array(vec![
+            scan_page(b"7", vec![]),
+            scan_page(
+                b"9",
+                vec![
                     Value::BulkString(b"100".to_vec()),
-                    Value::BulkString(b"200".to_vec()),
-                ])),
+                    Value::BulkString(b"1".to_vec()),
+                ],
             ),
-            // Empty cuts -> no pins, no extra HGETALL calls.
+            scan_page(
+                b"0",
+                vec![
+                    Value::BulkString(b"100".to_vec()),
+                    Value::BulkString(b"1".to_vec()),
+                    Value::BulkString(b"200".to_vec()),
+                    Value::BulkString(b"1".to_vec()),
+                ],
+            ),
             Step::Query("ZRANGE", Ok(Value::Array(vec![]))),
             // Active cut at version 10: pins open oid 300 (start=8 <= 10) and hist oid 400 ([5, 12)),
             // but not open oid 301 (start=11 > 10) or hist oid 401 ([1, 4)).
@@ -2400,23 +2466,23 @@ mod tests {
                     Value::BulkString(b"10".to_vec()),
                 ])),
             ),
-            Step::Query(
-                "HGETALL",
-                Ok(Value::Array(vec![
+            scan_page(
+                b"0",
+                vec![
                     Value::BulkString(b"300".to_vec()),
                     Value::BulkString(b"8".to_vec()),
                     Value::BulkString(b"301".to_vec()),
                     Value::BulkString(b"11".to_vec()),
-                ])),
+                ],
             ),
-            Step::Query(
-                "HGETALL",
-                Ok(Value::Array(vec![
+            scan_page(
+                b"0",
+                vec![
                     Value::BulkString(b"400".to_vec()),
                     Value::BulkString(hist_blob),
                     Value::BulkString(b"401".to_vec()),
                     Value::BulkString(unpinned_blob),
-                ])),
+                ],
             ),
         ]);
         let adapter = RedisEventLogAdapter::new(
@@ -2461,14 +2527,12 @@ mod tests {
             )
         };
         let hash = |pairs: Vec<(&[u8], Vec<u8>)>| {
-            Step::Query(
-                "HGETALL",
-                Ok(Value::Array(
-                    pairs
-                        .into_iter()
-                        .flat_map(|(field, value)| [bulk(field), Value::BulkString(value)])
-                        .collect(),
-                )),
+            scan_page(
+                b"0",
+                pairs
+                    .into_iter()
+                    .flat_map(|(field, value)| [bulk(field), Value::BulkString(value)])
+                    .collect(),
             )
         };
         let transport = Scripted::new(vec![

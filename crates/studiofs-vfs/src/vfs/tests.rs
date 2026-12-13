@@ -29147,6 +29147,30 @@ fn fsx_like_write_truncate_stress_keeps_overlay_payloads() {
 }
 
 #[test]
+fn capability_observation_retires_on_metadata_commit_before_worker_poll() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("capability-stamp-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "capability-stamp");
+    let _guard = rt.enter();
+    let ino = vfs
+        .create(ROOT_INO, b"capability", 0, 0, 0o644)
+        .unwrap()
+        .ino;
+    let stamp = vfs.write_capability_observation(ino).unwrap();
+    assert_eq!(
+        vfs.get_xattr_size(ino, b"security.capability").unwrap(),
+        None
+    );
+    assert_eq!(vfs.write_capability_observation(ino), Some(stamp));
+    studiofs_meta::MetaXattr::set_xattr(meta.as_ref(), ino, b"security.capability", b"value", 0)
+        .unwrap();
+    assert_eq!(
+        vfs.get_xattr_size(ino, b"security.capability").unwrap(),
+        Some(5)
+    );
+    assert_ne!(vfs.write_capability_observation(ino), Some(stamp));
+}
+
+#[test]
 fn xattr_mutations_invalidate_cached_attr_ctime() {
     let tmp = studiofs_test_support::workspace_target_tempdir("xattr-ctime-");
     let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "xattr-ctime");

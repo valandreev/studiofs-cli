@@ -691,7 +691,7 @@ impl FileSessionCounters {
 #[derive(Debug)]
 pub(super) struct FileSessionState {
     /// Active sessions tracked by inode.
-    sessions: Mutex<HashMap<Ino, Arc<FileSessionEntry>>>,
+    sessions: [Mutex<HashMap<Ino, Arc<FileSessionEntry>>>; 64],
     counters: Arc<FileSessionCounters>,
 }
 
@@ -699,14 +699,18 @@ impl FileSessionState {
     /// Creates a new file-session state map.
     pub(super) fn new() -> Self {
         Self {
-            sessions: Mutex::new(HashMap::new()),
+            sessions: std::array::from_fn(|_| Mutex::new(HashMap::new())),
             counters: Arc::new(FileSessionCounters::new()),
         }
     }
 
+    fn shard(&self, ino: Ino) -> &Mutex<HashMap<Ino, Arc<FileSessionEntry>>> {
+        &self.sessions[ino as usize % self.sessions.len()]
+    }
+
     /// Gets (or creates) the session entry for `ino`.
     pub(super) fn session(&self, ino: Ino) -> Arc<FileSessionEntry> {
-        let mut sessions = self.sessions.lock();
+        let mut sessions = self.shard(ino).lock();
         if let Some(existing) = sessions.get(&ino) {
             return Arc::clone(existing);
         }
@@ -720,7 +724,7 @@ impl FileSessionState {
     }
 
     fn live_session(&self, ino: Ino) -> Option<Arc<FileSessionEntry>> {
-        self.sessions.lock().get(&ino).cloned()
+        self.shard(ino).lock().get(&ino).cloned()
     }
 
     /// Returns whether an operation currently holds the inode's materialize gate.
@@ -759,7 +763,7 @@ impl FileSessionState {
 
     /// Removes an idle session entry when no handles remain.
     pub(super) fn gc_if_idle(&self, ino: Ino) -> bool {
-        let mut sessions = self.sessions.lock();
+        let mut sessions = self.shard(ino).lock();
         let Some(session) = sessions.get(&ino) else {
             return false;
         };
@@ -932,7 +936,7 @@ impl FileSessionState {
     }
 
     pub(super) fn debug_snapshot(&self, ino: Ino) -> Option<FileSessionDebugSnapshot> {
-        let session = self.sessions.lock().get(&ino).cloned()?;
+        let session = self.shard(ino).lock().get(&ino).cloned()?;
         Some(FileSessionDebugSnapshot {
             open_handles: session.open_handles.load(Ordering::Relaxed),
             queued_ops: session.queued_ops.load(Ordering::Relaxed),
@@ -1071,6 +1075,20 @@ mod tests {
             !open_file.is_read_ahead_token_current(armed),
             "a switch during async read preparation must invalidate speculative execution"
         );
+    }
+
+    #[test]
+    fn file_session_shards_preserve_identity_and_independent_admission() {
+        let state = FileSessionState::new();
+        let first = state.session(1);
+        let guard = state.shard(1).lock();
+        assert!(state.shard(2).try_lock().is_some());
+        assert!(state.shard(65).try_lock().is_none());
+        drop(guard);
+        assert!(Arc::ptr_eq(&first, &state.session(1)));
+        assert!(!state.gc_if_idle(1));
+        drop(first);
+        assert!(state.gc_if_idle(1));
     }
 
     #[test]

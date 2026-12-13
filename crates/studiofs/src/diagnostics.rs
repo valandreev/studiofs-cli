@@ -25,7 +25,6 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;

@@ -327,18 +327,8 @@ async fn read_discovery_checkpoint(
         let page = read_event_page(adapter.transport(), &keys, &request, &diagnostics, &ctx)
             .await
             .map_err(|error| SharedAdminError::Meta(error.into()))?;
-        let batches = RemoteApplyCoordinator::decode_replayed_rows(&page.rows, "")
+        cursor = RemoteApplyCoordinator::validated_tail_cursor(cursor, target, &page.rows)
             .map_err(SharedAdminError::Meta)?;
-        let Some(last) = batches.last() else {
-            return Err(SharedAdminError::Meta(MetaError::ReplayGap {
-                local_version: cursor,
-                first_available_version: cursor,
-                target_version: target,
-            }));
-        };
-        RemoteApplyCoordinator::validate_decoded_batch_continuity(cursor, &batches, target)
-            .map_err(SharedAdminError::Meta)?;
-        cursor = last.batch_version;
     }
     Ok(descriptor)
 }
