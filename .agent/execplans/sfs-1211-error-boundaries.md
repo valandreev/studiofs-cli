@@ -11,6 +11,7 @@ SFS-1211 covers PostgreSQL checkpoint reads in studiofs-meta/src/pg_engine/metad
 - [x] 2026-12-13 UTC. Confirmed affected paths and contracts.
 - [x] 2026-12-13 UTC. All nine regressions failed as expected, then passed with twelve neighboring tests.
 - [x] 2026-12-13 UTC. Reproduced the Unicode compatibility failure with the initial ASCII guard, preserved valid keys and reran final checks.
+- [x] 2026-12-13 UTC. Reproduced three lost Redis repair instructions and stale bytes after an empty replacement. Verified the corrections with the Redis feature enabled.
 
 ## Milestones and concrete steps
 
@@ -23,6 +24,8 @@ Expect unavailable transport errors, preserved row semantics and only the exact 
 ## Surprises & Discoveries
 
 The writer already exposes OffsetTooLarge. A replacement too large to cache can leave stale bytes if simply skipped.
+
+An empty replacement has the same risk. Both cases retire only the previous entry for that ID. Redis uses 16 hex characters for each checksum. Mixed letters and digits trigger the opaque-token filter, so omit digest values from these errors and retain strict filtering. The comparison against the actual loaded library is unchanged.
 
 ## Decision Log
 
@@ -40,4 +43,6 @@ Repeat the final focused run with
 
     cargo test -j 3 -p studiofs-meta -p studiofs-cache -p studiofs-data -p studiofs-vfs --lib --no-fail-fast sfs1211 -- redacted_backend_message_strips_dsns_and_secrets bootstrap_checkpoint_descriptor_rejects_invalid_invariants hot_upload_buffer_ writer_slice_rejects_write_when_rounded_capacity_exceeds_buffer_limit generic_object_lifecycle_uses_configured_data_prefix sync_namespace_ops_from_foreign_thread_run_on_mount_runtime ignored_entry_writes_preserve_synthetic_attr_size
 
-Final revision records compatibility evidence and the focused validation boundary.
+The review follow-up ran 26 focused tests on Windows (8 cache, 2 data, 8 metadata and 8 VFS). It used a recording Redis transport for the missing library, mismatched library and installer races. Repeat with
+
+    cargo test -j 3 -p studiofs-meta -p studiofs-cache -p studiofs-data -p studiofs-vfs --features studiofs-meta/redis --lib --no-fail-fast -- sfs1211 redacted_backend_message_strips_dsns_and_secrets bootstrap_checkpoint_descriptor_rejects_invalid_invariants hot_upload_buffer_ writer_slice_rejects_write_when_rounded_capacity_exceeds_buffer_limit generic_object_lifecycle_uses_configured_data_prefix sync_namespace_ops_from_foreign_thread_run_on_mount_runtime ignored_entry_writes_preserve_synthetic_attr_size validate_layout_fails_closed_when_loaded_library_code_differs_from_registry install_refuses_to_overwrite_differing_server_wide_library install_refuses_when_concurrent_cross_prefix_load validate_layout_fails_closed_when_function_list_is_empty

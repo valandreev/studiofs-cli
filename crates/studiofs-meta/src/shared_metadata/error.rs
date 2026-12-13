@@ -183,27 +183,6 @@ fn looks_like_opaque_token(word: &str) -> bool {
             && word.bytes().any(|byte| byte.is_ascii_alphabetic()))
 }
 
-#[test]
-fn sfs1211_only_known_library_name_survives_token_redaction() {
-    let detail = RedactedBackendMessage::new(
-        "studiofs_meta_v1 Redis Function library is not loaded; explicit install required",
-    );
-    assert!(detail.as_str().contains("studiofs_meta_v1"));
-    assert!(detail.as_str().contains("explicit install required"));
-    for unsafe_message in [
-        "studiofs_meta_v2",
-        "studiofs_meta_v1x",
-        "_studiofs_meta_v1_",
-        "studiofs_meta_v1 another_opaque_123",
-        "studiofs_meta_v1 password=example",
-    ] {
-        assert_eq!(
-            RedactedBackendMessage::new(unsafe_message).as_str(),
-            RedactedBackendMessage::FALLBACK
-        );
-    }
-}
-
 fn contains_sensitive_markers(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     if message.split_whitespace().any(looks_like_opaque_token) {
@@ -722,5 +701,31 @@ impl SharedMetadataError {
 impl From<SharedMetadataError> for MetaError {
     fn from(error: SharedMetadataError) -> Self {
         error.into_meta_error()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RedactedBackendMessage;
+
+    #[test]
+    fn sfs1211_only_known_library_name_survives_token_redaction() {
+        let detail = RedactedBackendMessage::new(
+            "studiofs_meta_v1 Redis Function library is not loaded; explicit install required",
+        );
+        assert!(detail.as_str().contains("studiofs_meta_v1"));
+        assert!(detail.as_str().contains("explicit install required"));
+        for unsafe_message in [
+            "studiofs_meta_v2",
+            "studiofs_meta_v1x",
+            "_studiofs_meta_v1_",
+            "studiofs_meta_v1 another_opaque_123",
+            "studiofs_meta_v1 password=example",
+        ] {
+            assert_eq!(
+                RedactedBackendMessage::new(unsafe_message).as_str(),
+                RedactedBackendMessage::FALLBACK
+            );
+        }
     }
 }

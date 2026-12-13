@@ -422,11 +422,8 @@ impl UploadHotState {
     }
 
     fn insert(&mut self, object_id: ObjectId, data: Bytes) {
-        if self.budget_bytes == 0 || data.is_empty() {
-            return;
-        }
         let len = data.len();
-        if len > self.budget_bytes {
+        if len == 0 || len > self.budget_bytes {
             self.remove(object_id);
             return;
         }
@@ -3593,6 +3590,17 @@ mod tests {
             .expect("remove upload stage");
 
         assert!(cached_store.get_staged_for_upload(put.object_id).is_none());
+    }
+
+    #[test]
+    fn sfs1211_empty_hot_replacement_retires_old_bytes() {
+        let mut state = UploadHotState::new(4);
+        state.insert(1, Bytes::from_static(b"aa"));
+        state.insert(2, Bytes::from_static(b"bb"));
+        state.insert(1, Bytes::new());
+        assert!(state.get(1).is_none());
+        assert_eq!(state.get(2).as_deref(), Some(&b"bb"[..]));
+        assert_eq!(state.total_bytes, 2);
     }
 
     #[test]
