@@ -311,14 +311,13 @@ impl HandleTable {
     }
 
     pub(super) fn clear_read_windows_for_inode(&self, ino: Ino) {
-        for open_file in self
-            .handles
-            .read()
-            .handles
-            .values()
-            .filter(|open_file| open_file.ino == ino)
-        {
-            open_file.clear_read_window();
+        let handles = self.handles.read();
+        if let Some(ids) = handles.handles_by_inode.get(&ino) {
+            for id in ids {
+                if let Some(file) = handles.handles.get(id) {
+                    file.clear_read_window();
+                }
+            }
         }
     }
 
@@ -604,6 +603,24 @@ mod tests {
         assert_eq!(ht.write_open_count(20), 0);
 
         assert!(ht.close(fh1.fh).is_none());
+    }
+
+    #[test]
+    fn clear_read_windows_only_affects_handles_for_target_inode() {
+        let ht = HandleTable::new();
+        let open = |ino| {
+            let file = ht.open(ino, OpenFlags::RDONLY, None, false);
+            file.replace_read_window(ino, 0, bytes::Bytes::from_static(b"x"));
+            assert_eq!(file.read_window_hit(ino, 0, &mut [0]), Some(1));
+            file
+        };
+        let first = open(10);
+        let second = open(10);
+        let other = open(20);
+        ht.clear_read_windows_for_inode(10);
+        assert_eq!(first.read_window_hit(10, 0, &mut [0]), None);
+        assert_eq!(second.read_window_hit(10, 0, &mut [0]), None);
+        assert_eq!(other.read_window_hit(20, 0, &mut [0]), Some(1));
     }
 
     #[test]

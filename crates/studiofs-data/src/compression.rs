@@ -120,9 +120,9 @@ pub(crate) async fn compress_fragment_with_admission(
         return Ok(output);
     }
 
-    let max_workers = payload.len().div_ceil(DEFAULT_V3_CHUNK_SIZE).max(1);
-    run_crypto_blocking(admission, max_workers, move |workers| {
-        compress_fragment_blocking(payload, policy, workers).map_err(DataError::from)
+    let stages = admission.clone();
+    run_crypto_blocking(admission, 1, move |_| {
+        compress_fragment_admitted(payload, policy, &stages).map_err(DataError::from)
     })
     .await
 }
@@ -240,13 +240,21 @@ pub(crate) async fn decompress_v3_range(
             } else {
                 let dctx = match decompressor.as_mut() {
                     Some(dctx) => dctx,
-                    None => decompressor.insert(Decompressor::new().map_err(ObjectError::from)?),
+                    None => decompressor.insert(take_decoder()?),
                 };
-                let mut decoded = vec![0; entry.original_len];
-                decompress_zstd_chunk_with(dctx, bytes, &mut decoded, entry.index)?;
-                out.extend_from_slice(&decoded[chunk.slice_in_chunk]);
+                dctx.scratch.resize(entry.original_len, 0);
+                decompress_zstd_chunk_with(
+                    &mut dctx.context,
+                    bytes,
+                    &mut dctx.scratch,
+                    entry.index,
+                )?;
+                out.extend_from_slice(&dctx.scratch[chunk.slice_in_chunk]);
             }
             offset += entry.stored_len;
+        }
+        if let Some(codec) = decompressor {
+            DECODERS.recycle(0, codec);
         }
         Ok(Bytes::from(out))
     })
@@ -290,6 +298,30 @@ pub fn compress_fragment_blocking(
     policy: CompressionPolicy,
     workers: usize,
 ) -> Result<FragmentCompressionOutput, ObjectError> {
+    compress_fragment_inner(payload, policy, |data, level| {
+        compress_chunks_parallel(data, level, workers)
+    })
+}
+
+/// Called inside a blocking job that already owns the probe permit.
+pub(crate) fn compress_fragment_admitted(
+    payload: Bytes,
+    policy: CompressionPolicy,
+    admission: &Semaphore,
+) -> Result<FragmentCompressionOutput, ObjectError> {
+    compress_fragment_inner(payload, policy, |data, level| {
+        let chunks = data.len().div_ceil(DEFAULT_V3_CHUNK_SIZE);
+        crate::store::with_idle_workers(admission, chunks, |workers| {
+            compress_chunks_parallel(data, level, workers)
+        })
+    })
+}
+
+fn compress_fragment_inner(
+    payload: Bytes,
+    policy: CompressionPolicy,
+    compress: impl FnOnce(&Bytes, i32) -> Result<Vec<V3EncodedChunk>, ObjectError>,
+) -> Result<FragmentCompressionOutput, ObjectError> {
     if let Some(output) = precheck_fragment(&payload, policy)? {
         return Ok(output);
     }
@@ -302,7 +334,7 @@ pub fn compress_fragment_blocking(
         ));
     }
 
-    let chunks = compress_chunks_parallel(&payload, i32::from(policy.level()), workers)?;
+    let chunks = compress(&payload, i32::from(policy.level()))?;
 
     let seek_table_len = chunks.len() * std::mem::size_of::<u32>();
     let stored_chunks_bytes: usize = chunks
@@ -363,6 +395,60 @@ fn precheck_fragment(
     )))
 }
 
+// Scoped workers do not survive a fragment. Share a small process-wide
+// cache across them, never holding its mutex during allocation or codec work.
+// Only successful operations recycle state. Oversized legacy range buffers
+// are dropped instead of retaining up to 4 MiB per idle decoder.
+const MAX_IDLE_CODECS: usize = 8;
+
+struct Codec<T> {
+    context: T,
+    scratch: Vec<u8>,
+}
+
+struct CodecPool<T>(Mutex<Vec<(i32, Codec<T>)>>);
+
+impl<T> CodecPool<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn take(
+        &self,
+        level: i32,
+        create: impl FnOnce() -> Result<T, ObjectError>,
+    ) -> Result<Codec<T>, ObjectError> {
+        {
+            let mut idle = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(index) = idle.iter().rposition(|(key, _)| *key == level) {
+                return Ok(idle.swap_remove(index).1);
+            }
+        }
+        Ok(Codec {
+            context: create()?,
+            scratch: Vec::new(),
+        })
+    }
+
+    fn recycle(&self, level: i32, mut codec: Codec<T>) {
+        if codec.scratch.capacity() > DEFAULT_V3_CHUNK_SIZE {
+            codec.scratch = Vec::new();
+        }
+        let mut idle = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if idle.len() == MAX_IDLE_CODECS {
+            idle.remove(0);
+        }
+        idle.push((level, codec));
+    }
+}
+
+static ENCODERS: CodecPool<Compressor<'static>> = CodecPool::new();
+static DECODERS: CodecPool<Decompressor<'static>> = CodecPool::new();
+
+fn take_decoder() -> Result<Codec<Decompressor<'static>>, ObjectError> {
+    DECODERS.take(0, || Ok(Decompressor::new()?))
+}
+
 fn new_chunk_compressor(level: i32) -> Result<Compressor<'static>, ObjectError> {
     let mut compressor = Compressor::new(level)?;
     compressor.include_checksum(false)?;
@@ -398,13 +484,18 @@ fn passes_entropy_probe(probe_slice: &[u8]) -> Result<bool, ObjectError> {
         return Ok(false);
     }
 
-    let mut compressor = new_chunk_compressor(PROBE_LEVEL)?;
-    let mut dst = Vec::with_capacity(max_compressed);
-    match compressor.compress_to_buffer(probe_slice, &mut dst) {
+    let mut codec = ENCODERS.take(PROBE_LEVEL, || new_chunk_compressor(PROBE_LEVEL))?;
+    codec.scratch.resize(max_compressed, 0);
+    let result = match codec
+        .context
+        .compress_to_buffer(probe_slice, codec.scratch.as_mut_slice())
+    {
         Ok(written) => Ok(saves_at_least_min_percent(probe_slice.len(), written)),
         Err(err) if is_dst_size_too_small(&err) => Ok(false),
-        Err(err) => Err(ObjectError::Io(err)),
-    }
+        Err(err) => return Err(ObjectError::Io(err)),
+    };
+    ENCODERS.recycle(PROBE_LEVEL, codec);
+    result
 }
 
 fn compress_chunks_parallel(
@@ -420,7 +511,7 @@ fn compress_chunks_parallel(
     let failed = AtomicBool::new(false);
 
     let run = || -> Result<(), ObjectError> {
-        let mut compressor = new_chunk_compressor(level)?;
+        let mut codec = ENCODERS.take(level, || new_chunk_compressor(level))?;
         while !failed.load(Ordering::Relaxed) {
             let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
             let Some((idx, slot)) = next else {
@@ -429,7 +520,7 @@ fn compress_chunks_parallel(
             let start = idx * DEFAULT_V3_CHUNK_SIZE;
             let end = (start + DEFAULT_V3_CHUNK_SIZE).min(payload.len());
             let chunk_slice = &payload[start..end];
-            let encoded = compress_one_chunk(&mut compressor, payload, start, end, chunk_slice);
+            let encoded = compress_one_chunk(&mut codec, payload, start, end, chunk_slice);
             match encoded {
                 Ok(chunk) => *slot = Some(chunk),
                 Err(err) => {
@@ -438,6 +529,7 @@ fn compress_chunks_parallel(
                 }
             }
         }
+        ENCODERS.recycle(level, codec);
         Ok(())
     };
     run_on_workers(workers, run)?;
@@ -454,7 +546,7 @@ fn compress_chunks_parallel(
 }
 
 fn compress_one_chunk(
-    compressor: &mut Compressor<'_>,
+    codec: &mut Codec<Compressor<'_>>,
     payload: &Bytes,
     start: usize,
     end: usize,
@@ -465,11 +557,14 @@ fn compress_one_chunk(
     }
     // A compressed chunk must strictly shrink (`stored_len < original_len`).
     let max_compressed = chunk_slice.len() - 1;
-    let mut dst = Vec::with_capacity(max_compressed);
-    match compressor.compress_to_buffer(chunk_slice, &mut dst) {
-        Ok(written) if written > 0 && written < chunk_slice.len() => {
-            Ok(V3EncodedChunk::Compressed(Bytes::from(dst)))
-        }
+    codec.scratch.resize(max_compressed, 0);
+    match codec
+        .context
+        .compress_to_buffer(chunk_slice, codec.scratch.as_mut_slice())
+    {
+        Ok(written) if written > 0 && written < chunk_slice.len() => Ok(
+            V3EncodedChunk::Compressed(Bytes::copy_from_slice(&codec.scratch[..written])),
+        ),
         Ok(_) => Ok(V3EncodedChunk::Raw(payload.slice(start..end))),
         Err(err) if is_dst_size_too_small(&err) => {
             Ok(V3EncodedChunk::Raw(payload.slice(start..end)))
@@ -518,7 +613,7 @@ fn decompress_v3_parsed(
     let failed = AtomicBool::new(false);
 
     let run = || -> Result<(), ObjectError> {
-        let mut decompressor: Option<Decompressor<'static>> = None;
+        let mut decompressor = None;
         while !failed.load(Ordering::Relaxed) {
             let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
             let Some((entry, dst)) = next else {
@@ -540,7 +635,7 @@ fn decompress_v3_parsed(
                         let dctx = match decompressor.as_mut() {
                             Some(dctx) => dctx,
                             None => {
-                                let created = Decompressor::new().map_err(|err| {
+                                let created = take_decoder().map_err(|err| {
                                     ObjectError::ChunkDecompression {
                                         chunk_index: entry.index,
                                         message: format!(
@@ -551,7 +646,12 @@ fn decompress_v3_parsed(
                                 decompressor.insert(created)
                             }
                         };
-                        decompress_zstd_chunk_with(dctx, stored.as_ref(), dst, entry.index)
+                        decompress_zstd_chunk_with(
+                            &mut dctx.context,
+                            stored.as_ref(),
+                            dst,
+                            entry.index,
+                        )
                     }
                 }
             };
@@ -559,6 +659,9 @@ fn decompress_v3_parsed(
                 failed.store(true, Ordering::Relaxed);
                 return Err(err);
             }
+        }
+        if let Some(codec) = decompressor {
+            DECODERS.recycle(0, codec);
         }
         Ok(())
     };
@@ -581,6 +684,44 @@ mod tests {
     use super::*;
     use crate::object::{V3SeekTable, read_header};
     use std::task::Poll;
+
+    #[test]
+    fn codec_pool_reuses_matching_level_and_bounds_idle_memory() {
+        let pool = CodecPool::new();
+        let mut allocations = 0;
+        for _ in 0..100 {
+            let mut codec = pool
+                .take(3, || {
+                    allocations += 1;
+                    new_chunk_compressor(3)
+                })
+                .unwrap();
+            codec.scratch.resize(DEFAULT_V3_CHUNK_SIZE, 0);
+            let written = codec
+                .context
+                .compress_to_buffer(b"compress me", codec.scratch.as_mut_slice())
+                .unwrap();
+            assert!(written > 0);
+            pool.recycle(3, codec);
+        }
+        assert_eq!(allocations, 1);
+        let mut probe = pool
+            .take(1, || {
+                allocations += 1;
+                new_chunk_compressor(1)
+            })
+            .unwrap();
+        assert_eq!(allocations, 2);
+        probe.scratch.resize(DEFAULT_V3_CHUNK_SIZE + 1, 0);
+        pool.recycle(1, probe);
+        let probe = pool.take(1, || unreachable!()).unwrap();
+        assert_eq!(probe.scratch.capacity(), 0);
+        for level in 1..=12 {
+            let codec = pool.take(level, || new_chunk_compressor(level)).unwrap();
+            pool.recycle(level, codec);
+        }
+        assert_eq!(pool.0.lock().unwrap().len(), MAX_IDLE_CODECS);
+    }
 
     const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
     const ZSTD_CONTENT_CHECKSUM_FLAG: u8 = 0x04;

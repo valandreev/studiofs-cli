@@ -1,13 +1,19 @@
+#[cfg(test)]
 use bytes::Bytes;
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
+#[cfg(test)]
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::Condvar;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
+#[cfg(test)]
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -124,7 +130,9 @@ pub(super) struct LandingZone {
     manifest_tmp_path: PathBuf,
     manifest_backup_path: PathBuf,
     files: Arc<Mutex<LandingFiles>>,
+    #[cfg(test)]
     writer: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(test)]
     writer_state: Arc<LandingWriterShared>,
     counters: Arc<LandingZoneCounters>,
     #[cfg(test)]
@@ -148,7 +156,7 @@ struct LandingZoneCounters {
 }
 
 struct LandingFiles {
-    data: File,
+    data: Option<File>,
     manifest: Option<File>,
     segments: Vec<LandingSegment>,
 }
@@ -170,6 +178,7 @@ impl Default for LandingQueueLimits {
     }
 }
 
+#[cfg(test)]
 struct QueuedLandingWrite {
     ino: u64,
     fh: u64,
@@ -177,12 +186,14 @@ struct QueuedLandingWrite {
     data: Bytes,
 }
 
+#[cfg(test)]
 impl QueuedLandingWrite {
     fn len(&self) -> usize {
         self.data.len()
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct LandingWriterState {
     queue: VecDeque<QueuedLandingWrite>,
@@ -192,8 +203,8 @@ struct LandingWriterState {
     error: Option<String>,
 }
 
+#[cfg(test)]
 impl LandingWriterState {
-    #[cfg(test)]
     fn can_accept(&self, write_len: usize, limits: LandingQueueLimits) -> bool {
         if self.queue.len() >= limits.max_writes.max(1) {
             return false;
@@ -204,7 +215,6 @@ impl LandingWriterState {
             || self.queue.is_empty()
     }
 
-    #[cfg(test)]
     fn push_queued(&mut self, write: QueuedLandingWrite) {
         self.queued_bytes = self.queued_bytes.saturating_add(write.len());
         self.queue.push_back(write);
@@ -232,6 +242,7 @@ impl LandingWriterState {
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct LandingWriterShared {
     state: Mutex<LandingWriterState>,
@@ -279,29 +290,25 @@ impl LandingZone {
         let initial_segments = Self::read_manifest_segments(&manifest_path)?;
         let recoverable_segments = initial_segments.len();
         let files = Arc::new(Mutex::new(LandingFiles {
-            data: data_file,
-            manifest: Some(manifest_file),
+            // Keep the startup permission checks, but retain no idle descriptors.
+            data: (recoverable_segments != 0).then_some(data_file),
+            manifest: (recoverable_segments != 0).then_some(manifest_file),
             segments: initial_segments,
         }));
-        let writer_state = Arc::new(LandingWriterShared::default());
         let counters = Arc::new(LandingZoneCounters {
             recoverable_segments: AtomicUsize::new(recoverable_segments),
             ..LandingZoneCounters::default()
         });
-        let writer = Some(Self::spawn_writer(
-            manifest_path.clone(),
-            files.clone(),
-            writer_state.clone(),
-            counters.clone(),
-        )?);
         Ok(Self {
             data_path,
             manifest_path,
             manifest_tmp_path,
             manifest_backup_path,
             files,
-            writer: Mutex::new(writer),
-            writer_state,
+            #[cfg(test)]
+            writer: Mutex::new(None),
+            #[cfg(test)]
+            writer_state: Arc::new(LandingWriterShared::default()),
             counters,
             #[cfg(test)]
             queue_limits: LandingQueueLimits::default(),
@@ -311,6 +318,21 @@ impl LandingZone {
     #[cfg(test)]
     pub(super) fn accept(&self, write: LandingWrite) -> io::Result<()> {
         let accept_started = Instant::now();
+        {
+            let mut writer = self
+                .writer
+                .lock()
+                .map_err(|_| io::Error::other("landing writer lock poisoned"))?;
+            if writer.is_none() {
+                *writer = Some(Self::spawn_writer(
+                    self.data_path.clone(),
+                    self.manifest_path.clone(),
+                    self.files.clone(),
+                    self.writer_state.clone(),
+                    self.counters.clone(),
+                )?);
+            }
+        }
         let write_len = write.data.len();
         let len = u64::try_from(write.data.len()).map_err(|_| {
             io::Error::new(
@@ -418,6 +440,7 @@ impl LandingZone {
     }
 
     pub(super) fn recover_with_data(&self) -> io::Result<Vec<LandingRecoverySegment>> {
+        #[cfg(test)]
         self.drain_pending()?;
         let segments = self
             .files
@@ -447,6 +470,7 @@ impl LandingZone {
     }
 
     pub(super) fn recoverable_inodes(&self) -> io::Result<HashSet<u64>> {
+        #[cfg(test)]
         self.drain_pending()?;
         Ok(self
             .files
@@ -459,6 +483,7 @@ impl LandingZone {
     }
 
     pub(super) fn clear_inode(&self, ino: u64) -> io::Result<()> {
+        #[cfg(test)]
         self.drain_pending()?;
         let mut files = self
             .files
@@ -478,7 +503,7 @@ impl LandingZone {
             return Ok(());
         }
         let retained_empty = retained.is_empty();
-        self.sync_landing_unlocked(&files).map_err(|err| {
+        self.sync_landing_unlocked(&mut files).map_err(|err| {
             io::Error::new(
                 err.kind(),
                 format!("landing sync before retire failed: {err}"),
@@ -493,9 +518,13 @@ impl LandingZone {
             })?;
         files.segments = retained;
         if retained_empty {
-            files.data.set_len(0).map_err(|err| {
-                io::Error::new(err.kind(), format!("landing data truncate failed: {err}"))
-            })?;
+            Self::ensure_append_file(&self.data_path, &mut files.data)?
+                .set_len(0)
+                .map_err(|err| {
+                    io::Error::new(err.kind(), format!("landing data truncate failed: {err}"))
+                })?;
+            files.data = None;
+            files.manifest = None;
         }
         self.counters
             .recoverable_segments
@@ -507,6 +536,7 @@ impl LandingZone {
         if inos.is_empty() {
             return Ok(());
         }
+        #[cfg(test)]
         self.drain_pending()?;
         let mut files = self
             .files
@@ -526,7 +556,7 @@ impl LandingZone {
             return Ok(());
         }
         let retained_empty = retained.is_empty();
-        self.sync_landing_unlocked(&files).map_err(|err| {
+        self.sync_landing_unlocked(&mut files).map_err(|err| {
             io::Error::new(
                 err.kind(),
                 format!("landing sync before retire failed: {err}"),
@@ -541,9 +571,13 @@ impl LandingZone {
             })?;
         files.segments = retained;
         if retained_empty {
-            files.data.set_len(0).map_err(|err| {
-                io::Error::new(err.kind(), format!("landing data truncate failed: {err}"))
-            })?;
+            Self::ensure_append_file(&self.data_path, &mut files.data)?
+                .set_len(0)
+                .map_err(|err| {
+                    io::Error::new(err.kind(), format!("landing data truncate failed: {err}"))
+                })?;
+            files.data = None;
+            files.manifest = None;
         }
         self.counters
             .recoverable_segments
@@ -574,19 +608,16 @@ impl LandingZone {
         }
     }
 
-    fn ensure_manifest_file<'a>(
-        manifest_path: &Path,
-        manifest_file: &'a mut Option<File>,
-    ) -> io::Result<&'a mut File> {
-        if manifest_file.is_none() {
-            *manifest_file = Some(open_landing_append_file(manifest_path)?);
+    fn ensure_append_file<'a>(path: &Path, file: &'a mut Option<File>) -> io::Result<&'a mut File> {
+        match file {
+            Some(handle) => Ok(handle),
+            None => Ok(file.insert(open_landing_append_file(path)?)),
         }
-        manifest_file
-            .as_mut()
-            .ok_or_else(|| io::Error::other("landing manifest handle unavailable"))
     }
 
+    #[cfg(test)]
     fn spawn_writer(
+        data_path: PathBuf,
         manifest_path: PathBuf,
         files: Arc<Mutex<LandingFiles>>,
         shared: Arc<LandingWriterShared>,
@@ -616,8 +647,13 @@ impl LandingZone {
                     };
                     shared.changed.notify_all();
 
-                    let result =
-                        Self::append_queued_writes(&manifest_path, &files, &counters, &batch);
+                    let result = Self::append_queued_writes(
+                        &data_path,
+                        &manifest_path,
+                        &files,
+                        &counters,
+                        &batch,
+                    );
                     let mut state = match shared.state.lock() {
                         Ok(state) => state,
                         Err(_) => return,
@@ -632,15 +668,22 @@ impl LandingZone {
             .map_err(|err| io::Error::new(err.kind(), format!("spawn landing writer: {err}")))
     }
 
+    #[cfg(test)]
     fn append_queued_writes(
+        data_path: &Path,
         manifest_path: &Path,
         files: &Mutex<LandingFiles>,
         counters: &LandingZoneCounters,
         queued_writes: &[QueuedLandingWrite],
     ) -> io::Result<()> {
         let append_started = Instant::now();
-        let result =
-            Self::append_queued_writes_inner(manifest_path, files, counters, queued_writes);
+        let result = Self::append_queued_writes_inner(
+            data_path,
+            manifest_path,
+            files,
+            counters,
+            queued_writes,
+        );
         record_latency(
             &counters.background_write_total_ns,
             &counters.background_write_max_ns,
@@ -649,7 +692,9 @@ impl LandingZone {
         result
     }
 
+    #[cfg(test)]
     fn append_queued_writes_inner(
+        data_path: &Path,
         manifest_path: &Path,
         files: &Mutex<LandingFiles>,
         counters: &LandingZoneCounters,
@@ -661,9 +706,10 @@ impl LandingZone {
         let mut manifest_records = String::new();
         let mut appended_segments = Vec::with_capacity(queued_writes.len());
         let mut appended_count = 0usize;
+        let data = Self::ensure_append_file(data_path, &mut files.data)?;
         for queued in queued_writes {
-            let data_offset = files.data.seek(SeekFrom::End(0))?;
-            files.data.write_all(queued.data.as_ref())?;
+            let data_offset = data.seek(SeekFrom::End(0))?;
+            data.write_all(queued.data.as_ref())?;
             let len = u64::try_from(queued.data.len()).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -681,7 +727,7 @@ impl LandingZone {
             appended_segments.push(segment);
             appended_count = appended_count.saturating_add(1);
         }
-        let manifest = Self::ensure_manifest_file(manifest_path, &mut files.manifest)?;
+        let manifest = Self::ensure_append_file(manifest_path, &mut files.manifest)?;
         manifest.seek(SeekFrom::End(0))?;
         manifest.write_all(manifest_records.as_bytes())?;
         files.segments.extend(appended_segments);
@@ -691,6 +737,7 @@ impl LandingZone {
         Ok(())
     }
 
+    #[cfg(test)]
     fn drain_pending(&self) -> io::Result<()> {
         let mut state = self
             .writer_state
@@ -714,9 +761,9 @@ impl LandingZone {
         }
     }
 
-    fn sync_landing_unlocked(&self, files: &LandingFiles) -> io::Result<()> {
+    fn sync_landing_unlocked(&self, files: &mut LandingFiles) -> io::Result<()> {
         let data_sync_started = Instant::now();
-        files.data.sync_data()?;
+        Self::ensure_append_file(&self.data_path, &mut files.data)?.sync_data()?;
         self.counters.data_syncs.fetch_add(1, Ordering::Relaxed);
         self.record_sync_latency(data_sync_started.elapsed());
         if let Some(manifest) = files.manifest.as_ref() {
@@ -828,6 +875,7 @@ fn remove_file_if_exists(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(test)]
 impl Drop for LandingZone {
     fn drop(&mut self) {
         if let Ok(mut state) = self.writer_state.state.lock() {
@@ -875,6 +923,7 @@ fn duration_ns_u64(duration: Duration) -> u64 {
     duration.as_nanos().min(u64::MAX as u128) as u64
 }
 
+#[cfg(test)]
 fn record_latency(total: &AtomicU64, max: &AtomicU64, duration: Duration) {
     let elapsed_ns = duration_ns_u64(duration);
     total.fetch_add(elapsed_ns, Ordering::Relaxed);
@@ -896,6 +945,26 @@ impl From<LandingSegment> for RecoveredLandingSegment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landing_zone_defers_writer_until_first_accept() {
+        let root = studiofs_test_support::workspace_target_tempdir("lazy-landing-");
+        let zone = LandingZone::open(root.path()).unwrap();
+        assert!(zone.writer.lock().unwrap().is_none());
+        {
+            let files = zone.files.lock().unwrap();
+            assert!(files.data.is_none() && files.manifest.is_none());
+        }
+        zone.accept(LandingWrite {
+            ino: 1,
+            fh: 2,
+            offset: 0,
+            data: Bytes::from_static(b"lazy"),
+        })
+        .unwrap();
+        assert!(zone.writer.lock().unwrap().is_some());
+        assert_eq!(zone.read(1, 0, 4).unwrap(), b"lazy");
+    }
 
     #[test]
     fn landing_zone_accepts_sequential_segments_and_reopens_manifest() {

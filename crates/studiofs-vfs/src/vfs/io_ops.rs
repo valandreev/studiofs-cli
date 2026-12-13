@@ -7,6 +7,13 @@ use super::{
     format_object_fragment_keys, offset_within_block, warn,
 };
 
+#[derive(Debug, thiserror::Error)]
+#[error("incomplete retained payload {object_id}")]
+pub(super) struct IncompleteRetainedPayload {
+    pub(super) object_id: u64,
+    pub(super) required_len: u64,
+}
+
 pub(super) struct PayloadPins<'a> {
     backend: &'a dyn studiofs_cache::local::LocalPayloadBackend,
     ids: HashSet<u64>,
@@ -46,13 +53,19 @@ impl StudioVfs {
             .file_session
             .enter_op(ino, FileSessionOperation::Read)
             .await;
-        let result = self.read_ordered(ino, offset, size).await;
+        let result = self.read_ordered(ino, offset, size, false).await;
         drop(session);
         self.state.file_session.gc_if_idle(ino);
         result
     }
 
-    async fn read_ordered(&self, ino: Ino, offset: u64, size: u32) -> VfsResult<Bytes> {
+    async fn read_ordered(
+        &self,
+        ino: Ino,
+        offset: u64,
+        size: u32,
+        restore_local_only: bool,
+    ) -> VfsResult<Bytes> {
         self.enforce_access(ino, AccessLevel::ReadOnly)?;
         if self.is_synthesized_ignored_ino(ino) {
             let ignored = self.visible_ignored_entry_snapshot(ino)?;
@@ -67,9 +80,10 @@ impl StudioVfs {
             buf.truncate(read as usize);
             return Ok(Bytes::from(buf));
         }
-        let prepared = self
+        let mut prepared = self
             .prepare_foreground_read(ino, offset, size as usize)
             .await?;
+        prepared.restore_local_only = restore_local_only;
         if prepared.context.placeholder_visible(self, ino) {
             return Err(VfsError::RemoteContentPending);
         }
@@ -840,7 +854,7 @@ impl StudioVfs {
                 for span in spans {
                     if let Some(payload) = span.payload
                         && missing.insert(payload.object_id)
-                        && self.cached_store().get(payload.object_id).is_none()
+                        && !self.cached_store().contains(payload.object_id)
                         && !self.try_enqueue_prefetch_work_item(
                             super::prefetch::PrefetchWorkItem::RestorePayload(payload.object_id),
                         )
@@ -1050,16 +1064,31 @@ impl StudioVfs {
                 .collect();
             let backend = self.cached_store().local_payload_backend().as_ref();
             let pins = PayloadPins::new(backend, ids);
-            let local = pins
-                .ids
-                .iter()
-                .all(|&id| self.cached_store().get(id).is_some());
+            let local = pins.ids.iter().all(|&id| backend.contains(id));
             let read = if local {
-                self.read_ordered(src_ino, offset, len).await
+                self.read_ordered(src_ino, offset, len, true).await
             } else {
                 Err(VfsError::RemoteContentPending)
             };
             drop(pins);
+            // Revalidate only the failed range after releasing our pins. A
+            // protected local source must never be replaced by a remote copy.
+            if let Err(VfsError::Io(error)) = &read
+                && let Some(short) = error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<IncompleteRetainedPayload>())
+            {
+                let backend = self.cached_store().local_payload_backend().clone();
+                let (object_id, required_len) = (short.object_id, short.required_len);
+                let (outcome, timing) = super::run_local_cache_io_blocking(move || {
+                    Ok(backend.evict_truncated_download(object_id, required_len)?)
+                })
+                .await?;
+                self.record_local_cache_io_timing(timing);
+                if outcome != studiofs_cache::local::CorruptEvictionOutcome::NotEligible {
+                    return Err(VfsError::RemoteContentPending);
+                }
+            }
             let bytes = read?;
             if bytes.len() != len as usize {
                 return Err(VfsError::Io(std::io::Error::other(
