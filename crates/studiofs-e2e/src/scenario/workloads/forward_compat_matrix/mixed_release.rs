@@ -239,14 +239,17 @@ fn binary_check_failures(
     pair: &ReleasePairReport,
     provenance: &BinaryProvenance,
 ) -> Vec<&'static str> {
-    let supported_successor = provenance
-        .candidate_release
-        .strip_prefix("0.2.")
-        .is_some_and(|patch| {
-            !patch.starts_with('0')
+    // The 0.3 line must keep 0.2.5+ clients working, so it pairs with the 0.2.5 baseline too.
+    let release = provenance.candidate_release.as_str();
+    let patch_above = |prefix: &str, floor: u64| {
+        release.strip_prefix(prefix).is_some_and(|patch| {
+            (patch == "0" || !patch.starts_with('0'))
+                && !patch.is_empty()
                 && patch.bytes().all(|byte| byte.is_ascii_digit())
-                && patch.parse::<u64>().is_ok_and(|patch| patch > 5)
-        });
+                && patch.parse::<u64>().is_ok_and(|patch| patch >= floor)
+        })
+    };
+    let supported_successor = patch_above("0.2.", 6) || patch_above("0.3.", 0);
     [
         (
             pair.baseline.client_release == "0.2.5",
@@ -258,7 +261,7 @@ fn binary_check_failures(
         ),
         (
             supported_successor,
-            "workspace version must be a 0.2.x release newer than 0.2.5",
+            "workspace version must be a 0.2.x release newer than 0.2.5 or a 0.3.x release",
         ),
         (
             pair.baseline.successor_build.is_none(),
@@ -1471,12 +1474,29 @@ mod tests {
                 "{release}"
             );
         }
-        for release in ["0.2.5", "0.2.4", "0.3.0", "0.2.7-dev.1", "0.2.07", "0.2.+7"] {
+        for release in [
+            "0.2.5",
+            "0.2.4",
+            "0.4.0",
+            "0.3.",
+            "0.3.01",
+            "0.2.7-dev.1",
+            "0.2.07",
+            "0.2.+7",
+        ] {
             pair.successor.client_release = release.into();
             provenance.candidate_release = release.into();
             assert_eq!(
                 binary_check_failures(&pair, &provenance),
-                ["workspace version must be a 0.2.x release newer than 0.2.5"],
+                ["workspace version must be a 0.2.x release newer than 0.2.5 or a 0.3.x release"],
+                "{release}"
+            );
+        }
+        for release in ["0.2.6", "0.2.17", "0.3.0", "0.3.12"] {
+            pair.successor.client_release = release.into();
+            provenance.candidate_release = release.into();
+            assert!(
+                binary_check_failures(&pair, &provenance).is_empty(),
                 "{release}"
             );
         }
