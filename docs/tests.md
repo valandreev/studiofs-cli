@@ -503,7 +503,7 @@ The wrapper verifies the host's published v0.2.5 archive by SHA-256 and
 builds the current workspace debug client (`target/debug/studiofs`) with
 `--locked` from a clean commit. The candidate's `client_release` must match
 `[workspace.package].version` in the root `Cargo.toml` and be a 0.2.x release
-newer than 0.2.5. The provenance records the expected release. The report
+newer than 0.2.5 or a 0.3.x release. The provenance records the expected release. The report
 rejects dirty and synthetic builds. All non-dev `redb` dependencies of the
 workspace must resolve to one 5.x version. `--mixed-025-026` remains an
 alias. SFS-1144, SFS-1145 and SFS-1146 cover release profiles and packaged
