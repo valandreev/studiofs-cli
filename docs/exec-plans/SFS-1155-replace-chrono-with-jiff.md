@@ -51,7 +51,9 @@ and retries, retained_views trash dates, CLI log dates, policy parsing, SigV4,
 report names and pprof nanos, and E2E timestamps/run IDs. Regenerate the
 reviewed inventory and record provenance in docs/legal/dependency-refresh-030-jiff.md.
 The existing numeric inode/event formats and serving checkpoint need no edits.
-Use the existing release gates for mixed clients and data safety.
+Use the existing release gates for mixed clients and data safety. They do not
+cover snapshot-policy handoff between releases. That check is required before
+0.3.0 ships and has not run yet; see the SFS-1155 section in docs/tests.md.
 
 ## Concrete Steps and validation
 
