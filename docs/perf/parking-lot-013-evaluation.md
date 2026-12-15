@@ -407,6 +407,7 @@ root=$HOME/target/lock-study-1fa9
 export CARGO_PROFILE_RELEASE_LTO=false
 for v in base candidate; do
   d=$root/$v-src
+  mkdir -p "$d"
   tar xf target/base.tar -C "$d"
   if [[ $v = candidate ]]; then cp target/candidate-src/Cargo.{toml,lock} "$d/"; fi
   python3 target/instrument.py "$d"
