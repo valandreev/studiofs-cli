@@ -17,7 +17,7 @@ pub(crate) struct MountedRuntimeInfo {
     pub(crate) cache_path: Option<PathBuf>,
 }
 
-fn normalize_path_for_compare(path: &Path) -> Option<String> {
+pub(super) fn normalize_path_for_compare(path: &Path) -> Option<String> {
     let raw = path.to_str()?;
     #[cfg(windows)]
     {

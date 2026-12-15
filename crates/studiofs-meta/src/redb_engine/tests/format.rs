@@ -1,4 +1,16 @@
 #[test]
+fn last_payload_root_stays_local_across_snapshot_refresh() {
+    let engine = temp_engine();
+    engine.record_payload_root("local-cache").unwrap();
+    let mut snapshot = engine.export_snapshot().unwrap();
+    assert!(!snapshot.settings.iter().any(|(key, _)| key == "last_payload_root"));
+    // An old binary may have copied every settings row into its snapshot.
+    snapshot.settings.push(("last_payload_root".into(), b"foreign-cache".to_vec()));
+    engine.import_remote_snapshot(&snapshot).unwrap();
+    assert_eq!(engine.last_payload_root().unwrap().as_deref(), Some("local-cache"));
+}
+
+#[test]
 fn test_format_info_roundtrip() {
     let engine = temp_engine();
     let info = test_format_info("updated-vol");

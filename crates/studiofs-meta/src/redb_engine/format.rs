@@ -1,5 +1,6 @@
 use super::*;
 
+pub(super) const LAST_PAYLOAD_ROOT: &str = "last_payload_root";
 pub(super) const LOCAL_UPGRADE_STAGE: &str = "local_redb_upgrade_stage";
 pub(super) const LOCAL_ADOPTION_STAGE: &str = "local_volume_adoption_stage";
 
@@ -45,6 +46,17 @@ pub(super) fn local_header(info: &FormatInfo, previous: Option<&[u8]>) -> MetaRe
 }
 
 impl RedbMetaEngine {
+    /// Read the last writable mount's local association under the stopped-cache lock.
+    pub fn last_payload_root(&self) -> MetaResult<Option<String>> {
+        let txn = self.begin_read_txn()?;
+        let table = txn
+            .open_table(SETTINGS_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        Ok(table
+            .get(LAST_PAYLOAD_ROOT)?
+            .and_then(|value| std::str::from_utf8(value.value()).ok().map(str::to_owned)))
+    }
+
     /// Read a stopped cache's migration header while retaining exclusive database ownership.
     /// This accepts the published legacy formats and the current format.
     pub fn format_info_for_upgrade(&self) -> MetaResult<FormatInfo> {

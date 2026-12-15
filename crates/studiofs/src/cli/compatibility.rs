@@ -127,20 +127,30 @@ pub(crate) fn read_local_facts(
     } else {
         BTreeMap::new()
     };
-    read_cache_facts(path, cache_dir, format, state, stores)
+    let root = selected_cache_root(path, cache_dir, &format.uuid)?;
+    read_cache_facts(&root, format, state, stores)
+}
+
+pub(super) fn selected_cache_root(
+    path: &Path,
+    cache_dir: Option<&Path>,
+    uuid: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    let settings = super::settings::load_studiofs_config()?;
+    Ok(
+        super::mount::resolve_cache_dir_for_mount(&settings, cache_dir)
+            .unwrap_or_else(|| path.with_file_name("cache"))
+            .join(uuid),
+    )
 }
 
 pub(super) fn read_cache_facts(
-    path: &Path,
-    cache_dir: Option<&Path>,
+    root: &Path,
     format: FormatInfo,
     state: CutoverLocalState,
     mut stores: BTreeMap<String, u16>,
 ) -> anyhow::Result<LocalFacts> {
-    let settings = super::settings::load_studiofs_config()?;
-    let cache_dir = super::mount::resolve_cache_dir_for_mount(&settings, cache_dir)
-        .unwrap_or_else(|| path.with_file_name("cache"));
-    let layout = LocalPayloadLayout::from_cache_root(cache_dir.join(&format.uuid));
+    let layout = LocalPayloadLayout::from_cache_root(root);
     let cache = match CacheIndex::read_status(&layout.redb_index_path) {
         Ok((stats, pending)) => Some((stats.dirty_bytes, pending)),
         Err(CacheIndexError::UnsupportedFormat { found, .. }) => {

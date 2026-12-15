@@ -228,20 +228,24 @@ impl MupdateArgs {
         let stopped = RedbMetaEngine::open_read_only(path)
             .context("Cannot inspect the stopped local metadata. Nothing was changed")?;
         let (format, state) = stopped.upgrade_and_cutover_state()?;
-        let (format, local_state, unsafe_cache) =
-            if matches!(phase, CutoverPhase::Activate | CutoverPhase::Contract) {
-                let facts = compatibility::read_cache_facts(
-                    path,
-                    self.cache_dir.as_deref(),
-                    format,
-                    state,
-                    Default::default(),
-                )?;
-                let unsafe_cache = !cache_ready(&facts);
-                (facts.format, facts.state, unsafe_cache)
-            } else {
-                (format, state, false)
-            };
+        let (format, local_state, unsafe_cache) = if matches!(
+            phase,
+            CutoverPhase::Activate | CutoverPhase::Contract
+        ) {
+            let root =
+                compatibility::selected_cache_root(path, self.cache_dir.as_deref(), &format.uuid)?;
+            let record = stopped.last_payload_root().ok().flatten();
+            if !cache_matches(record.as_deref(), &root) {
+                bail!(
+                    "Cannot verify the last writable mount's payload cache. Pass the --cache-dir the last mount used, or mount once with this release and unmount cleanly."
+                );
+            }
+            let facts = compatibility::read_cache_facts(&root, format, state, Default::default())?;
+            let unsafe_cache = !cache_ready(&facts);
+            (facts.format, facts.state, unsafe_cache)
+        } else {
+            (format, state, false)
+        };
         let binding = shared_binding(&format, &self.name)?;
         let roles: BTreeSet<CapabilityRole> = self.roles.into_iter().map(Into::into).collect();
         let request = CutoverRequest {
@@ -316,6 +320,20 @@ impl MupdateArgs {
         print!("{}", format_cutover_report(&report, false));
         Ok(())
     }
+}
+
+fn cache_matches(record: Option<&str>, selected: &std::path::Path) -> bool {
+    use super::mounted_runtime::normalize_path_for_compare;
+    let Some(record) = record.and_then(|s| normalize_path_for_compare(std::path::Path::new(s)))
+    else {
+        return false;
+    };
+    selected
+        .canonicalize()
+        .ok()
+        .and_then(|path| normalize_path_for_compare(&path))
+        .as_ref()
+        == Some(&record)
 }
 
 fn cache_ready(local: &compatibility::LocalFacts) -> bool {
@@ -1018,6 +1036,69 @@ mod tests {
         shared.shared_format = Some(7);
         local.format.format_version = 6;
         assert!(super::redis_action(&local.format, &shared, true).is_err());
+    }
+
+    #[test]
+    fn cutover_checks_last_writable_cache_before_inspecting_clean_default() {
+        use studiofs_cache::runtime::LocalPayloadLayout;
+        use studiofs_meta::RedbMetaEngine;
+        use studiofs_meta::engine::{MetaEngineCore, MetaFormat};
+        let dir = studiofs_test_support::workspace_target_tempdir("cache-binding-");
+        let path = dir.path().join("volume.db");
+        let engine = RedbMetaEngine::open(&path).unwrap();
+        let info = studiofs_meta::schema::FormatInfo::new(
+            "test".into(),
+            uuid::Uuid::new_v4().to_string(),
+            studiofs_meta::schema::FormatInfoDataStore {
+                endpoint: "http://localhost".into(),
+                bucket: "test".into(),
+                access_key: String::new(),
+                secret_key: String::new(),
+                region: "local".into(),
+            },
+            1,
+        )
+        .unwrap();
+        engine.set_format_info(&info).unwrap();
+        let default = dir.path().join("cache").join(&info.uuid);
+        let custom = dir.path().join("custom").join(&info.uuid);
+        for root in [&default, &custom] {
+            let layout = LocalPayloadLayout::from_cache_root(root);
+            layout.provision().unwrap();
+            drop(studiofs_cache::runtime::CacheIndex::open(&layout.redb_index_path).unwrap());
+        }
+        assert!(engine.last_payload_root().unwrap().is_none());
+        drop(engine);
+        let check = |phase, dry_run| {
+            let mut args = parse(&["mupdate", "volume"]).unwrap();
+            args.dry_run = dry_run;
+            args.cache_dir = Some(dir.path().join("cache"));
+            let error = args
+                .dispatch_feature_cutover(&path, "metadata.v1".into(), phase)
+                .unwrap_err();
+            assert!(error.to_string().contains("--cache-dir"), "{error}");
+        };
+        check(super::CutoverPhase::Activate, false);
+        let engine = RedbMetaEngine::open(&path).unwrap();
+        engine
+            .record_payload_root(custom.canonicalize().unwrap().to_str().unwrap())
+            .unwrap();
+        drop(engine);
+        let stage = LocalPayloadLayout::from_cache_root(&custom).upload_stage_objects_dir;
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("pending"), b"dirty").unwrap();
+        check(super::CutoverPhase::Contract, true);
+        check(super::CutoverPhase::Activate, false);
+        let stopped = RedbMetaEngine::open_read_only(&path).unwrap();
+        let root = stopped.last_payload_root().unwrap();
+        assert!(super::cache_matches(root.as_deref(), &custom));
+        std::fs::remove_file(stage.join("pending")).unwrap();
+        let (format, state) = stopped.upgrade_and_cutover_state().unwrap();
+        let facts =
+            super::compatibility::read_cache_facts(&custom, format, state, Default::default())
+                .unwrap();
+        assert_eq!(facts.cache, Some((0, 0)));
+        assert!(facts.staging_clear);
     }
 
     #[test]

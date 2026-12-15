@@ -17,6 +17,11 @@ use studiofs_meta::{
 const CLI_DEADLINE: Duration = Duration::from_secs(60);
 
 fn run_cli(root: &Path, args: &[&str]) -> Output {
+    // ProjectDirs resolves both known folders under the isolated Windows profile.
+    #[cfg(windows)]
+    for folder in ["AppData/Roaming", "AppData/Local"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
     studiofs_test_support::output_within(
         Command::new(env!("CARGO_BIN_EXE_studiofs"))
             .args(args)

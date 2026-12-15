@@ -53,7 +53,9 @@ impl RedbMetaEngine {
                 let (k, v) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
                 if matches!(
                     k.value(),
-                    super::format::LOCAL_UPGRADE_STAGE | super::format::LOCAL_ADOPTION_STAGE
+                    super::format::LOCAL_UPGRADE_STAGE
+                        | super::format::LOCAL_ADOPTION_STAGE
+                        | super::format::LAST_PAYLOAD_ROOT
                 ) {
                     continue;
                 }
@@ -643,12 +645,14 @@ impl RedbMetaEngine {
                 .map_err(|e| MetaError::Storage(e.to_string()))?;
             let previous_format = table.get("format")?.map(|value| value.value().to_vec());
             table
-                .retain(|_, _| false)
+                .retain(|key, _| key == super::format::LAST_PAYLOAD_ROOT)
                 .map_err(|e| MetaError::Storage(e.to_string()))?;
             for (k, v) in &snapshot.settings {
                 if matches!(
                     k.as_str(),
-                    super::format::LOCAL_UPGRADE_STAGE | super::format::LOCAL_ADOPTION_STAGE
+                    super::format::LOCAL_UPGRADE_STAGE
+                        | super::format::LOCAL_ADOPTION_STAGE
+                        | super::format::LAST_PAYLOAD_ROOT
                 ) {
                     continue;
                 }

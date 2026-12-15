@@ -1427,6 +1427,15 @@ impl MountPlan {
                         == studiofs_meta::PgSyncLifecycle::ReadOnlyCompatible,
                 &self.command.meta_dir,
             ))?;
+            if self.command.snapshot_id.is_none()
+                && !self.read_only_mount
+                && source_meta.pg_sync_status().lifecycle
+                    != studiofs_meta::PgSyncLifecycle::ReadOnlyCompatible
+            {
+                let root = cache_path.canonicalize()?;
+                source_meta
+                    .record_payload_root(root.to_str().context("Invalid payload cache path")?)?;
+            }
             let backend = backend_factory();
             let diagnostics_runtime_fingerprint = LiveMountRuntimeFingerprint {
                 bridge: backend.name().to_string(),

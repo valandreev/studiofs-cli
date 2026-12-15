@@ -1839,6 +1839,14 @@ impl MetaEngineCore for RedbMetaEngine {
         )
     }
 
+    fn record_payload_root(&self, root: &str) -> MetaResult<()> {
+        let txn = self.begin_immediate_write_txn()?;
+        txn.open_table(SETTINGS_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?
+            .insert(format::LAST_PAYLOAD_ROOT, root.as_bytes())?;
+        txn.commit().map_err(|e| MetaError::Storage(e.to_string()))
+    }
+
     fn set_scratch_cache_dir(&self, cache_dir: PathBuf) -> MetaResult<()> {
         self.configure_scratch_cache_dir(cache_dir)
     }
