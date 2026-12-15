@@ -975,19 +975,23 @@ read, create, overwrite, rename and delete, then publish to the same peers.
 |---|---|---|---|
 | PostgreSQL format 7 from 0.2.5 | 0.2.5, 0.2.6, 0.2.7, 0.2.8 and 0.3.0 | Baseline checkpoint plus retained wire-1 tail, existing snapshots and encrypted payloads, including new writes by 0.3.0 | Roll directly from any listed 0.2.x. Roll the binary back to 0.2.8. |
 | Valkey format 7 from 0.2.7 | 0.2.7, 0.2.8 and 0.3.0 | Same data and encodings, with the Valkey registry and matching library above | Same procedure and 0.2.8 rollback on the original prefix. |
-| Valkey with 0.2.5 or 0.2.6 | Unsupported backend | No discovery or mount | Install 0.2.8 before discovery. |
+| Valkey with 0.2.5 or 0.2.6 | Unsupported backend | `discover` rejects the unsupported `redis://` and `rediss://` schemes. Decoding Valkey `FormatInfo` returns `MetaError::UpgradeRequired` for the unknown `MetadataBackend` variant `redis_compatible`. | Install 0.2.8 before discovery. |
 | PostgreSQL format 5 or 6 from 0.2.0–0.2.4 | No mixed operation | `volume_format_needs_migration` | Stop all mounts and Janitors, back up, then use **0.2.5** `studiofs upgrade myvolume --dry-run` and `studiofs upgrade myvolume` on each stopped cache [before remounting](user-guide/en/32-upgrades-and-version-compatibility.md#upgrading-a-volume-from-02x-to-025). Never return to a pre-0.2.5 writer. |
 
-**First 0.3.0 client.** Recheck state under coordination. Apply only missing
-additive metadata that every supported client can ignore safely. PostgreSQL
-uses the [transaction advisory lock and migration ledger](../crates/studiofs-meta/src/pg_engine/migrations.rs).
-Valkey uses the [prefix layout lease and ownership-checked commit](../crates/studiofs-meta/src/redis_engine/bootstrap.rs)
-for layout work and the existing atomic policy epoch check for volume changes.
+**First 0.3.0 client.** The planned 0.3.0 release requires no shared-format
+change on format 7. Replace the binary and remount. Mounts never run DDL.
+Only explicit `init`, `load` and `mupdate` commands may apply additive,
+backward-compatible PostgreSQL expansion. They recheck state and apply
+missing steps idempotently under the existing
+[transaction advisory lock and migration ledger](../crates/studiofs-meta/src/pg_engine/migrations.rs).
+Every committed step must remain usable by older clients after interruption.
+
+Keep Valkey `P:{global}:layout` and the `studiofs_meta_v1` library frozen
+while 0.2.7 or 0.2.8 is supported. Those clients
+[fail closed](../crates/studiofs-meta/src/redis_engine/keyspace.rs) on unknown
+components, increased component versions or a changed library checksum.
 Keep [ADR 0020](adr/0020-redis-compatible-metadata-keyspace-and-protocol.md)
-validation intact. No silent layout installation, unknown registry fields or
-replacement of the instance-wide library. A competing or interrupted client
-rereads committed state and retries only missing steps. Every committed step
-must remain usable by old clients. Block the new client on uncertain state.
+validation intact. Block the new client on uncertain state.
 
 Keep format 7, the baseline write requirement, checkpoint and replay tail.
 Never expose unsupported optional entries or writable placeholders to old
@@ -1031,8 +1035,8 @@ on this page using `upgrade <volume>` describe **0.2.x** binaries.
    pending steps, local layout and unpublished events. Require
    `compatible_rw` and a plan limited to safe expansion. Stop on an unknown
    result, denied access or a blocker below.
-4. Run `studiofs mount myvolume Z: -d`. Normal rollout needs no manual
-   cutover. After interruption, repeat preflight before retrying the mount.
+4. Run `studiofs mount myvolume Z: -d`. The mount validates existing state
+   without running DDL. After interruption, repeat preflight before retrying the mount.
    Read an old file and verify create, overwrite, rename and deletion on a
    test file. Where an older peer is available, exchange writes in both
    directions, confirm pending changes arrive and remount that peer before
@@ -1053,10 +1057,11 @@ Keep all local work on every refusal.
 | Dirty or staged payloads, pending uploads, unacknowledged events or unknown counters | Continue in place only with proven recovery of that exact cache. Otherwise stop, reopen it with the last compatible binary and drain uploads **and** metadata acknowledgements. Zero unpublished events alone does not prove a clean payload cache. |
 | Compatible shared state and a proven clean cache that is lost, damaged or behind the replay floor without local recovery | Preserve any original files. In a fresh PowerShell session set `$env:STUDIOFS_CLIENT_ROOT` to a new empty directory, use a distinct cache and run `studiofs discover myvolume --meta $metaUrl` with the original endpoint in `$metaUrl`. Verify volume identity, checkpoint and peer data before use. Discovery cannot recover unpublished work. |
 | Missing format-7 policy | `incompatible` (`volume_policy_missing`). Stop and recover the authoritative metadata. |
-| Newer Valkey component | `UpgradeRequired`. Use a client supporting that registry. |
-| Unknown, missing, older or malformed Valkey registry entry or mismatched library | Layout validation returns `RepairRequired`. Stop for explicit backend recovery. |
+| Valkey with 0.2.5 or 0.2.6 | `discover` rejects `redis://` and `rediss://`. Decoding `redis_compatible` returns `MetaError::UpgradeRequired`. Install 0.2.8 before discovery. |
+| Newer Valkey component | `upgrade_required`. Use a client supporting that registry. |
+| Unknown, missing, older or malformed Valkey registry entry or mismatched library | Valkey layout validation returns `SharedMetadataError::RepairRequired`. Stop for explicit backend recovery. |
 | Known outdated local layout or required PostgreSQL schema needing migration | `needs_migration`. Use only the documented, backed-up manual path for that step. |
-| Newer or unknown local identity, newer volume, missing read capability, unknown event tag or wire, unsupported required payload codec or only newer checkpoints | `UpgradeRequired`. Use a capable binary. Stop replay before the offending batch. Never skip or translate unknown events. |
+| Newer or unknown local identity, newer volume, missing read capability, unknown event tag or wire, unsupported required payload codec or only newer checkpoints | `upgrade_required`. Use a capable binary. Stop replay before the offending batch. Never skip or translate unknown events. |
 | Volume or only available checkpoint below the supported range | `incompatible`. Recover with the release that wrote it. |
 | Readable but missing write authority | `compatible_ro` blocks publication. Restore authority with a capable client before resuming rollout. |
 | Missing maintenance authority | Refuse cleanup, pruning and GC for that actor. Use a compatible maintenance binary. |
@@ -1075,18 +1080,20 @@ Use [disaster recovery](#rollback-limits). Never clear a cache or reinitialize
 a volume to resolve incompatibility.
 
 **Release verification.** On Windows/WinFSP exercise both backends with real
-baseline, 0.2.8 and 0.3.0 binaries. Race two first clients, interrupt expansion
-before and after commit, retry, then roll back with pending uploads. Verify
+baseline, 0.2.8 and 0.3.0 binaries. Race two first mounts. Separately, interrupt
+PostgreSQL expansion via `mupdate` before and after commit, retry, then roll
+back with pending uploads. Verify
 old-peer remount, offline catch-up, fresh discovery, cold v2/v3 reads and
 read-only `studiofs smount myvolume <snapshot-id> Y:` against the original
 cut. Repeat mixed mounts, I/O, reconnect, refusal without data loss and
 rollback on Linux/FUSE and macOS/macFUSE for each backend.
 
-**Implementation gaps.** SFS-983 owns the migration dry run, safe retry and
-rollback guards for both backends. The [current 0.2.x command](../crates/studiofs/src/cli/upgrade.rs)
-can apply Valkey schema steps but refuses the shared format step. SFS-984
+**Implementation gaps.** SFS-984 owns the `mupdate` dry run, safe retry,
+interrupted-upgrade recovery and rollback guards for both backends, including
+the Valkey shared-format gap. The [current 0.2.x command](../crates/studiofs/src/cli/upgrade.rs)
+can apply Valkey schema steps but refuses the shared format step. SFS-983
 must extend [compatibility](../crates/studiofs/src/cli/compatibility.rs)
-to report rolling readiness and enforce the same bounded checks at discovery,
+to report rolling readiness and enforce the same bounded version and capability checks at discovery,
 mount, snapshot mount and write admission, without writing to S3.
 
 ### Capability and refusal examples

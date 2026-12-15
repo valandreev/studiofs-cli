@@ -35,8 +35,14 @@ the same volume as 0.3.0. Admission still requires the appropriate capabilities
 and access rights. A release string or an empty session list cannot grant
 write authority or justify a cutover.
 
-The first new client may perform only idempotent, backward-compatible Expand
-work under existing backend coordination. Each commit must be safe for an
+The planned 0.3.0 rollout on format 7 requires no shared-format change.
+Replace the binary and remount. Mounts never run DDL. Only explicit `init`,
+`load` and `mupdate` commands may apply additive, backward-compatible PostgreSQL
+expansion idempotently under existing migration coordination. Keep Valkey
+`P:{global}:layout` and `studiofs_meta_v1` frozen while 0.2.7 or 0.2.8 is
+supported. Both reject unknown or newer components and changed library checksums.
+
+Each commit must be safe for an
 older peer and for retry after interruption. Preserve local journals, pending
 payloads, snapshots and the baseline bootstrap and replay path. Rollback to
 0.2.8 keeps committed additions. Use the existing [shared protocol](0019-backend-neutral-shared-metadata-protocol.md)
