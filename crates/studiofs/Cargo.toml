@@ -50,7 +50,8 @@ sha2 = "0.10"
 rustls.workspace = true
 webpki-roots.workspace = true
 semver = "1"
-zip = { version = "8", default-features = false, features = ["deflate-flate2"] }
+same-file = "1"
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 tar = { version = "0.4", default-features = false }
 hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

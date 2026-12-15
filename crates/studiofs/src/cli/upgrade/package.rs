@@ -52,7 +52,10 @@ pub(super) fn verify(
             let file = zip
                 .by_name(&format!("{root}/{name}"))
                 .with_context(|| format!("Missing {name} in ZIP"))?;
-            ensure!(file.is_file(), "Invalid ZIP member {name}");
+            ensure!(
+                file.is_file() && !file.is_symlink(),
+                "Invalid ZIP member {name}"
+            );
             read_limited(file, limit)
         };
         (
