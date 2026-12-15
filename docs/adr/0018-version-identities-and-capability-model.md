@@ -1,11 +1,10 @@
 # Persisted Formats Use Separate Version Identities And A Per-Volume Capability Policy
 
-Status: Accepted (SFS-1001). Implementation is tracked in the Linear project
-"[0.2.5] Metadata Compatibility Layer". The boundary audit and the support
-matrix are in
-[persisted-format-compatibility.md](../persisted-format-compatibility.md).
+Status: Accepted (SFS-1001), extended for rolling upgrades (SFS-982).
+See the [production identities](../persisted-format-compatibility.md#025-baseline-identities)
+and [support matrix](../persisted-format-compatibility.md#030-rolling-upgrade).
 
-## Context
+## Context before 0.2.5
 
 StudioFS uses one number, `CURRENT_FORMAT_VERSION`
 (`crates/studiofs-meta/src/schema.rs:46`, value 6), for the local redb header,
@@ -27,12 +26,49 @@ carry every check a successor needs to fence it.
 
 ## Decision
 
+### Rolling upgrades through 0.3.x
+
+The support window applies per backend. PostgreSQL starts at 0.2.5 (format 7)
+and Valkey at 0.2.7. Throughout 0.3.x these clients, including 0.2.8, must
+remain mounted, remount and perform ordinary reads, writes and deletes on
+the same volume as 0.3.0. Admission still requires the appropriate capabilities
+and access rights. A release string or an empty session list cannot grant
+write authority or justify a cutover.
+
+The planned 0.3.0 rollout on format 7 requires no shared-format change.
+Replace the binary and remount. The 0.3.0 mount runs no DDL.
+
+For later 0.3.x and 0.N updates, the first upgraded client automatically
+applies pending safe, backward-compatible additions at mount or connect.
+Recheck and apply missing steps idempotently under the PostgreSQL migration
+lock (`MigrationPhase::Additive`) or the Valkey prefix layout lease with an
+ownership check at commit. Supported older peers must stay mounted read/write
+and be able to remount. Reserve `mupdate` for explicit preflight, recovery
+or deliberate cutover. Unsafe or non-additive steps require explicit
+`mupdate` cutover and never run automatically.
+
+Valkey expansion requires every supported peer to tolerate the result.
+Keep `P:{global}:layout` and `studiofs_meta_v1` frozen while 0.2.7 or 0.2.8
+is supported. Their `validate_layout_registry` checks reject unknown or
+newer components and changed library checksums.
+
+Each commit must be safe for an
+older peer and for retry after interruption. Preserve local journals, pending
+payloads, snapshots and the baseline bootstrap and replay path. Rollback to
+0.2.8 keeps committed additions. Use the existing [shared protocol](0019-backend-neutral-shared-metadata-protocol.md)
+and [Valkey layout checks](0020-redis-compatible-metadata-keyspace-and-protocol.md).
+
+Apply this test before **each** lifecycle phase. If an older client would
+reject an optional declaration, misread data or see a writable placeholder,
+keep the feature inactive. No automatic destructive migration or switch of
+event encoding is part of a rolling upgrade.
+
 ### Version identities
 
 Each persisted boundary gets its own identity. A successor changes only the
 identity it touches.
 
-| Identity | Today | Owner of the split |
+| Identity | At the original decision | Owner of the split |
 |---|---|---|
 | Client release | binary version, not persisted | SFS-1003 |
 | Shared metadata schema (backend schema components) | `studiofs_schema_components`, only `payload_gc` | SFS-1005 |
@@ -67,7 +103,8 @@ part of the 0.2.5 baseline set and is not a separate capability (ADR 0015).
 
 A capability is optional for a reader when the data it adds can be ignored
 without changing what the reader serves, for example a new table that only
-the successor reads. Optional capabilities never block an older binary.
+the successor reads. Only capabilities that pass this test may be exposed
+to an older binary as optional.
 
 ### Evaluator
 
@@ -173,8 +210,8 @@ that a server-side check can reject.
 
 ## Consequences
 
-- An additive change no longer locks out older binaries. Only an activated
-  required capability does, and the refusal is typed.
+- An additive change must preserve older binaries' access. Even an optional
+  unknown safety-critical capability can cause a typed refusal before Activate.
 - The 0.2.5 binary must ship the evaluator, the policy read, the session
   registration, the publication stamp, the maintenance stamp, typed
   `UpgradeRequired` for unknown `FormatInfo` fields, backend variants, event
@@ -188,5 +225,3 @@ that a server-side check can reject.
   run DDL against a database whose schema components are newer than it knows.
 - Rollback is possible only before Activate, or before Contract when the
   successor documents a deactivate step.
-- 0.3.0 upgrades start from 0.2.5 or later; its upgrade policy stays with
-  SFS-982 through SFS-985.

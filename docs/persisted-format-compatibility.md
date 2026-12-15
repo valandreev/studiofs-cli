@@ -1,10 +1,9 @@
-# Persisted-Format Audit And 0.2.5 Forward-Compatibility Policy
+# Persisted-Format Audit And Forward-Compatibility Policy
 
-Status: accepted policy for the 0.2.5 baseline
-([SFS-1001](https://linear.app/valandreev/issue/SFS-1001)). The version and
-capability model is recorded in
-[ADR 0018](adr/0018-version-identities-and-capability-model.md). Implementation
-is tracked in the Linear project "[0.2.5] Metadata Compatibility Layer".
+The [0.3.0 rolling upgrade](#030-rolling-upgrade) (SFS-982) extends the
+accepted 0.2.5 baseline (SFS-1001) and
+[ADR 0018](adr/0018-version-identities-and-capability-model.md).
+It defines release requirements. Cross-release verification is still required.
 
 This page lists every boundary where StudioFS persists bytes that another
 binary, another release, or a later process of the same binary reads back. For
@@ -16,15 +15,21 @@ below for the 0.2.5 release identities.
 
 ## 0.2.5 baseline identities
 
+These production identities carry forward to 0.3.0 unless a release is
+specified. The local revision 7, checkpoint 5 and event tag 22 in the
+[test successor](#test-successor) are test fixtures only.
+
 | Boundary | Baseline identity and accepted encodings | Source |
 |---|---|---|
-| PostgreSQL schema | `core` 1, `payload_gc` 2, `client_sessions` 1, `checkpoint_encodings` 1, `event_publication_fence` 1 | [`version.rs`](../crates/studiofs-meta/src/version.rs), [`migrations.rs`](../crates/studiofs-meta/src/pg_engine/migrations.rs) |
-| Shared metadata | `FormatInfo.format_version` and `metadata_state.metadata_format_version` 7. Write requirement 1 and initial policy epoch 1. | [`version.rs`](../crates/studiofs-meta/src/version.rs), [`schema.rs`](../crates/studiofs-meta/src/schema.rs), [`volume_protocol.rs`](../crates/studiofs-meta/src/volume_protocol.rs) |
-| Local redb | Layout revision 6, independent of the format-7 volume header | [`version.rs`](../crates/studiofs-meta/src/version.rs) |
-| Metadata events | Writes and reads `SFS-EVT` wire 1. The baseline decoder also reads unframed legacy ordinals. Baseline tags are 1–15 and 18–21. Tags 16–17 are reserved and 18 is local-journal-only. | [`events.rs`](../crates/studiofs-meta/src/events.rs) |
-| Serving checkpoint | Writes untagged format 4, schema 1. Reads formats 1–4 with schema 1. Format 4 remains the baseline replay and prune anchor. | [`version.rs`](../crates/studiofs-meta/src/version.rs), [`snapshot.rs`](../crates/studiofs-meta/src/snapshot.rs) |
-| Payload objects | STFS v2/v3, SFEC v1 and encryption config format 1 | [`object.rs`](../crates/studiofs-data/src/object.rs), [`envelope.rs`](../crates/studiofs-data/src/envelope.rs), [`schema.rs`](../crates/studiofs-meta/src/schema.rs) |
-| Other persisted stores | Payload index format 2 with entry encoding 3, snapshot artifact format 1/schema 1, dump format 5 | [`payload_index.rs`](../crates/studiofs-cache/src/payload_index.rs), [`snapshot_worker.rs`](../crates/studiofs-vfs/src/snapshot_worker.rs), [`dump_load.rs`](../crates/studiofs/src/cli/dump_load.rs) |
+| PostgreSQL schema | `payload_gc` 2. Revision 1 for `core`, `client_sessions`, `checkpoint_encodings`, `format_fences`, `event_publication_fence` and `maintenance_fence`. | [`POSTGRES_*_SCHEMA`](../crates/studiofs-meta/src/version.rs) and [`MIGRATIONS`, including `FORMAT_FENCES` and `MAINTENANCE_FENCE`](../crates/studiofs-meta/src/pg_engine/migrations.rs) |
+| Valkey (from 0.2.7) | All eight layout components at 1. The registry and installed `studiofs_meta_v1` library must match the expected Lua checksum. | [`REDIS_LAYOUT_VERSION`, `RedisLayoutComponent::ALL`](../crates/studiofs-meta/src/redis_engine/keyspace.rs), [`studiofs_meta_v1_checksum`](../crates/studiofs-meta/src/redis_engine/lua_library.rs) |
+| Shared metadata | `FormatInfo.format_version` 7 on both backends, also `metadata_state.metadata_format_version` 7 on PostgreSQL. Write requirement 1 and initial policy epoch 1. | [`SHARED_VOLUME_FORMAT`, `SHARED_WRITE_REQUIREMENT`](../crates/studiofs-meta/src/version.rs), [`CURRENT_FORMAT_VERSION`](../crates/studiofs-meta/src/schema.rs), [`INITIAL_POLICY_EPOCH`](../crates/studiofs-meta/src/volume_protocol.rs) |
+| Local redb | Independent revision 6. Payload index format 2, entry encoding 3. The derived 0.2.8 eviction index can be ignored by earlier readers. | [`LOCAL_METADATA_LAYOUT`](../crates/studiofs-meta/src/version.rs), [`INDEX_FORMAT_VERSION`, `ENTRY_ENCODING_VERSION`, `EVICTION_ORDER_TABLE`](../crates/studiofs-cache/src/payload_index.rs) |
+| Metadata events | Read/write `SFS-EVT` wire 1, read legacy ordinals 0–14. Shared baseline tags 1–15 and 19–21, reserved 16–17, local only 18. Readers from 0.2.7 also understand gated tag 23. | [`META_EVENT_READ_VERSIONS`, `META_EVENT_WRITE_VERSION`, `EVENT_CODECS`](../crates/studiofs-meta/src/events.rs), [`batches_for_protocol`](../crates/studiofs-meta/src/shared_metadata/replication/coordinator.rs) |
+| Serving checkpoint | Read formats 1–4 with schema 1. Keep writing untagged format 4/schema 1 as the bootstrap and pruning anchor. | [`SERVING_CHECKPOINT_FORMAT`, `SERVING_CHECKPOINT_SCHEMA` and their baseline constants](../crates/studiofs-meta/src/version.rs), [`ServingCheckpoint`](../crates/studiofs-meta/src/snapshot.rs) |
+| Payload objects | Read immutable STFS v2 and v3 from any 0.2.x release, including after legacy volume adoption. Preserve SFEC v1 frames (1 MiB and 64 KiB) and encryption config 1. | [`VERSION`, `VERSION_V3`](../crates/studiofs-data/src/object.rs), [`SFEC_VERSION`, `DEFAULT_SFEC_FRAME_SIZE`, `SMALL_SFEC_FRAME_SIZE`](../crates/studiofs-data/src/envelope.rs), [`CURRENT_ENCRYPTION_FORMAT_VERSION`](../crates/studiofs-meta/src/schema.rs) |
+| Snapshot artifacts | Format 1/schema 1, with a separately checked embedded volume header. | [`SNAPSHOT_ARTIFACT_FORMAT_VERSION`, `SNAPSHOT_ARTIFACT_SCHEMA_VERSION`](../crates/studiofs-vfs/src/snapshot_worker.rs), [mount checks](../crates/studiofs-vfs/src/snapshot_mount.rs) |
+| Metadata dumps | 0.2.5–0.2.6 read/write v5 (PostgreSQL). From 0.2.7 read v5/v6 and write v6 with the source backend. | [`DUMP_V5`, `DUMP_VERSION`](../crates/studiofs/src/cli/dump_load.rs) |
 
 The volume policy requires `event.codec.v1`, `payload.stfs.v2`,
 `payload.stfs.v3` and `payload.sfec.v1` for reads. It requires
@@ -42,8 +47,8 @@ fixture SHA-256 values in the [SFS-1002 manifest](../crates/studiofs-meta/tests/
 It also records the test-successor build manifest with its declared changes
 and the hashes of both binaries. Once sealed, any change to a persisted format
 in 0.2.5 requires a new seal and fresh acceptance evidence for the affected
-boundary. Run the existing `baseline_fixture_manifest` test to catch fixture
-byte drift and unlisted files. Pair it with decode and compiled-binary checks
+boundary. Run the [fixture manifest tests](../crates/studiofs-meta/tests/baseline_fixture_manifest.rs)
+to catch byte drift and unlisted files. Pair them with decode and compiled-binary checks
 to detect changes in format behavior.
 
 SFS-1020 pinned the format-7 `FormatInfo` and v5 dump from the working tree
@@ -83,7 +88,7 @@ Evidence:
   `damaged_payload_index_fails_closed_without_reset` show that a damaged redb
   header is an error in mount, format-upgrade and payload-index open paths,
   and that the file is neither recreated nor rewritten.
-  `baseline_fixture_manifest` confirms that the pinned bytes do not change.
+  `pinned_fixtures_match_manifest_checksums` confirms that the pinned bytes do not change.
 - With the published 0.2.5 Windows binary (SHA-256 `3209db39…eb74c`) and the
   0.2.6 build, one client root and cache were mounted on WinFSP in the order
   0.2.5 → 0.2.6 → 0.2.5 → 0.2.6 (cache created by 0.2.5) and 0.2.6 → 0.2.5
@@ -306,14 +311,9 @@ index.
   ([SFS-1014](https://linear.app/valandreev/issue/SFS-1014)). A GUC is a
   per-session PostgreSQL setting set with `set_config`. Separate PostgreSQL
   roles are out of scope.
-- 0.3.0 upgrades only from 0.2.5 or later. 0.2.0–0.2.4 volumes reach 0.3.0
-  only through the 0.2.5 `studiofs upgrade`. The 0.3.0 upgrade policy itself
-  stays owned by
-  [SFS-982](https://linear.app/valandreev/issue/SFS-982),
-  [SFS-983](https://linear.app/valandreev/issue/SFS-983),
-  [SFS-984](https://linear.app/valandreev/issue/SFS-984) and
-  [SFS-985](https://linear.app/valandreev/issue/SFS-985); this page only fixes
-  the 0.2.5 entry point they build on.
+- The [0.3.0 rolling upgrade](#030-rolling-upgrade) applies within each
+  backend's support window. Moving a volume between backends is a separate
+  [offline transfer](user-guide/en/33-valkey-a-metadata-server-without-postgresql.md#moving-a-volume-between-postgresql-and-valkey).
 - 0.2.7 (Redis-compatible metadata backend) is the first real successor of
   0.2.5. Version identities, evaluator inputs, volume policy, sessions and
   fencing are defined backend-neutrally in ADR 0018. PostgreSQL is the only
@@ -332,10 +332,8 @@ descriptor, and the publication predicate. Every check is an exact equality:
 
 - `decode_format_info` (`crates/studiofs-meta/src/lib.rs:93`) rejects any
   `format_version` other than the current one (`crates/studiofs-meta/src/lib.rs:96`).
-- `ensure_supported_format_version` (`crates/studiofs-meta/src/lib.rs:190`) and
-  `ensure_supported_pg_sync_format_version`
-  (`crates/studiofs-meta/src/lib.rs:206`) do the same for in-memory and
-  PostgreSQL values.
+- The in-memory and PostgreSQL checks also required equality. Their current
+  counterparts are [`ensure_supported_format_version` and `check_pg_volume_format`](../crates/studiofs-meta/src/lib.rs).
 - The bootstrap checkpoint descriptor repeats the check
   (`crates/studiofs-meta/src/engine.rs:141`).
 - Publication bumps `metadata_state.version` only when
@@ -460,11 +458,12 @@ that declares support for 0.2.5 (the compiled test successor of
   backend error. The Janitor requires `payload_gc` to equal exactly 2 and its
   guard triggers to be enabled
   (`crates/studiofs-meta/src/pg_engine/janitor.rs:430`).
-- Writers: DDL runs only from CLI commands: `init`
+- Writers: In the current implementation, DDL runs only from `init`
   (`crates/studiofs/src/cli/init.rs:322`, `crates/studiofs/src/cli/init.rs:420`),
   `load`
   (`crates/studiofs/src/cli/dump_load.rs:413`) and `upgrade`
-  (`crates/studiofs/src/cli/upgrade.rs:43`). Mounts never run DDL.
+  (`crates/studiofs/src/cli/upgrade.rs:43`). Mounts run no DDL in 0.3.0.
+  SFS-984 covers first-client additive expansion for later releases.
 - Database-wide versus per-volume: DDL, functions and triggers are database
   wide; every volume in the database shares them. Format, policy and
   activation are per volume (`metadata_state` row). The DDL uses
@@ -518,7 +517,8 @@ that declares support for 0.2.5 (the compiled test successor of
 - Location: `metadata_state` (`crates/studiofs-meta/src/pg_engine/schema.rs:70`)
   holds `metadata_format_version`, the serving checkpoint, and the publication
   counter.
-- Version field: `metadata_format_version SMALLINT`, value 6.
+- Version field: `metadata_format_version SMALLINT`, originally 6 and fixed
+  at 7 after 0.2.5 adoption.
 - Writer check: `BUMP_METADATA_VERSION`
   (`crates/studiofs-meta/src/pg_engine/sql.rs:51`) bumps only
   `WHERE vol = $1 AND metadata_format_version = $2`. Event publication passes
@@ -534,8 +534,7 @@ that declares support for 0.2.5 (the compiled test successor of
   (`crates/studiofs-meta/src/pg_engine/metadata_io.rs:671`).
 - `metadata_format_version` is also the read gate: the checkpoint descriptor
   (`crates/studiofs-meta/src/engine.rs:141`),
-  `ensure_supported_pg_sync_format_version`
-  (`crates/studiofs-meta/src/lib.rs:206`) and the Janitor
+  [`check_pg_volume_format`](../crates/studiofs-meta/src/lib.rs) and the Janitor
   (`crates/studiofs-meta/src/pg_engine/janitor.rs:571`) require exact
   equality. Raising it would lock out 0.2.5 readers, so a successor must not
   raise it at Activate. From format 7 on it stays fixed (ADR 0018).
@@ -623,10 +622,10 @@ that declares support for 0.2.5 (the compiled test successor of
     when replay acknowledges the bound sequence. Pinned by
     `base_replacement_retry_deduplicated_after_activation_stays_tag8_and_clears_marker`.
   - Activation uses the feature cutover (`expand`, `migrate`,
-    `activate --role read`). From `migrate` on, 0.(N-1) readers are refused
+    `activate --role read`). From `migrate` on, 0.2.5 and 0.2.6 readers are refused
     with `event_kind_unknown`, because unknown `event.` names are never
-    ignorable. Before activation they mount, read, write and delete
-    unchanged and lose only this convergence.
+    ignorable. Keep this feature out of `migrate` on PostgreSQL throughout
+    0.3.x, even if no such reader has a live lease.
   - Rollback: one `deactivate` from `required` lands on `compatible`, not
     `available`, and removes the capability from `read`; new publications
     then go out as tag 8. Because `compatible` capabilities stay in the
@@ -962,9 +961,158 @@ successor can fence it safely. "Current state" is what `main` does today.
 | Release line | Shared-volume client support | Adoption and evidence |
 |---|---|---|
 | 0.2.5 | 0.2.5 clients are the first supported readers and writers. | Volumes from 0.2.0–0.2.4 must be adopted through 0.2.5. |
-| Later 0.2.x, including 0.2.7 | Keep 0.2.5+ clients read-write on shared volumes in the support window. | Validate each successor on the backends it supports. The compiled test successor exercises the compatibility mechanisms. |
-| 0.3.x | Keep 0.2.5+ clients able to mount, read, write and delete throughout 0.3.x. | Direct upgrades start at 0.2.5. [SFS-982 through SFS-985](release-notes/v0.2.5.md#known-limitations-and-release-blockers) own the actual 0.3.0 migration and cross-release proof. |
+| Later 0.2.x | PostgreSQL from 0.2.5, Valkey from 0.2.7. | [0.2.8](release-notes/v0.2.8.md) is the latest published 0.2.x at planning. |
+| 0.3.x | Keep every supported 0.2.x client on its backend read-write throughout 0.3.x. | Apply the rolling contract below to both existing and newly provisioned volumes. |
 | 0.4.x and later | Each minor line protects the immediately preceding line when changing schema or volume state. | 0.4.x may drop support for 0.2.x. Each release defines and tests its supported migration source versions. |
+
+### 0.3.0 rolling upgrade
+
+The two supported rows work in both directions. Any subset of their clients
+can share one volume, with a separate root and cache per concurrent mount. Existing
+mounts keep working through expansion. A returning client can remount, replay,
+read, create, overwrite, rename and delete, then publish to the same peers.
+
+| Backend and source | Allowed clients together | Readable state before and after expansion | Upgrade and rollback |
+|---|---|---|---|
+| PostgreSQL format 7 from 0.2.5 | 0.2.5, 0.2.6, 0.2.7, 0.2.8 and 0.3.0 | Baseline checkpoint plus retained wire-1 tail, existing snapshots and encrypted payloads, including new writes by 0.3.0 | Roll directly from any listed 0.2.x. Roll the binary back to 0.2.8. |
+| Valkey format 7 from 0.2.7 | 0.2.7, 0.2.8 and 0.3.0 | Same data and encodings, with the Valkey registry and matching library above | Same procedure and 0.2.8 rollback on the original prefix. |
+| Valkey with 0.2.5 or 0.2.6 | Unsupported backend | `discover` rejects the unsupported `redis://` and `rediss://` schemes. Decoding Valkey `FormatInfo` returns `MetaError::UpgradeRequired` for the unknown `MetadataBackend` variant `redis_compatible`. | Install 0.2.8 before discovery. |
+| PostgreSQL format 5 or 6 from 0.2.0–0.2.4 | No mixed operation | `volume_format_needs_migration` | Stop all mounts and Janitors, back up, then use **0.2.5** `studiofs upgrade myvolume --dry-run` and `studiofs upgrade myvolume` on each stopped cache [before remounting](user-guide/en/32-upgrades-and-version-compatibility.md#upgrading-a-volume-from-02x-to-025). Never return to a pre-0.2.5 writer. |
+
+**First 0.3.0 client.** The planned 0.3.0 release requires no shared-format
+change on format 7. Replace the binary and remount. The 0.3.0 mount runs no DDL.
+
+**Later 0.3.x and 0.N updates.** When a safe, backward-compatible expansion
+is pending, the first upgraded client applies it automatically at mount or
+connect. Under coordination, recheck state and apply only missing steps
+idempotently, including on retry after interruption. Supported older peers
+must retain read/write access throughout and be able to remount after each commit.
+
+On PostgreSQL, run only `MigrationPhase::Additive` steps under the existing
+[transaction advisory lock and migration ledger](../crates/studiofs-meta/src/pg_engine/migrations.rs).
+On Valkey, hold the prefix layout lease and verify ownership at commit.
+Every supported peer must tolerate the resulting layout and library.
+Keep Valkey `P:{global}:layout` and the `studiofs_meta_v1` library frozen
+while 0.2.7 or 0.2.8 is supported. Their `validate_layout_registry` checks
+[fail closed](../crates/studiofs-meta/src/redis_engine/keyspace.rs) on unknown
+components, increased component versions or a changed library checksum.
+Keep [ADR 0020](adr/0020-redis-compatible-metadata-keyspace-and-protocol.md)
+validation intact. Block the new client on uncertain state.
+
+Keep format 7, the baseline write requirement, checkpoint and replay tail.
+Never expose unsupported optional entries or writable placeholders to old
+clients. Leave a feature inactive if any phase would change their view or
+authority, even with no active old sessions. In particular, keep tag 8 on
+baseline volumes and never enable [tag 23](#5-events-and-event-tags) as a
+side effect of upgrading. No automatic rewrite of local stores, shared data,
+events, snapshots or S3 objects is allowed.
+
+**Offline and stale clients.** An expired lease says nothing about unsent
+work. A running mount may continue local I/O during an outage, subject to
+local data availability. On reconnect, refresh the session and validate the
+epoch before replay or publication. Fence stale publication atomically and
+keep all unacknowledged journal entries. Resume only with valid
+authority. Preserve the [0.2.8 access gate](release-notes/v0.2.8.md#mount-access-gate)
+in 0.3.0. A new mount needs positive server access, and explicit denial shuts
+down a running mount gracefully. Earlier clients may still mount offline.
+Never count offline work as published or add a remote check to each file I/O.
+
+#### Upgrade one Windows client at a time
+
+These are the 0.3.0 release steps for `myvolume` on WinFSP drive `Z:`.
+The planned 0.3.0 CLI reserves `studiofs upgrade` for program updates and moves
+metadata operations to `studiofs mupdate` (SFS-1224). Examples elsewhere
+on this page using `upgrade <volume>` describe **0.2.x** binaries.
+
+1. Inventory all computers, including offline ones, and their client roots,
+   cache paths and versions. Verify a recoverable metadata backup for the
+   backend, encryption keys and referenced S3 objects. Record snapshot IDs
+   and cuts with `studiofs snapshot myvolume list`. Keep 0.2.8 available.
+2. Close writers on this computer. Check upload and metadata progress with
+   `studiofs perf Z: --section upload --section metadata --count 5`.
+   [Confirm remote completion](user-guide/en/17-unplug-safely-studiofs-umount.md#wait-for-synchronization-to-be-confirmed)
+   where possible. Run `studiofs umount Z:` and copy the stopped client root
+   and any separate payload cache together. Leave peers mounted.
+3. With the old binary run `studiofs compatibility myvolume` and
+   `studiofs upgrade myvolume --dry-run`. Resolve blockers before replacing
+   the binary. Install 0.3.0, keep the same local
+   paths, then run `studiofs compatibility myvolume`. For an optional
+   migration preflight, run `studiofs mupdate myvolume --dry-run`.
+   Check backend, format, sessions,
+   pending steps, local layout and unpublished events. Require
+   `compatible_rw` and no pending steps for 0.3.0. Stop on an unknown
+   result, denied access or a blocker below.
+4. Run `studiofs mount myvolume Z: -d`. The mount validates existing state
+   without running DDL. After interruption, repeat preflight before retrying the mount.
+   Read an old file and verify create, overwrite, rename and deletion on a
+   test file. Where an older peer is available, exchange writes in both
+   directions, confirm pending changes arrive and remount that peer before
+   upgrading it.
+5. To roll back, repeat step 2, reinstall 0.2.8, check
+   `studiofs compatibility myvolume` and remount the same cache only if
+   compatible. Leave committed additive changes in place. The rolling path
+   never crosses an irreversible boundary.
+
+#### When to stop or recover
+
+Use the [existing evaluator](../crates/studiofs-meta/src/compat.rs) per
+operation. The highest severity wins, with the first check breaking ties.
+Keep all local work on every refusal.
+
+| Condition | Required outcome |
+|---|---|
+| Dirty or staged payloads, pending uploads, unacknowledged events or unknown counters | Continue in place only with proven recovery of that exact cache. Otherwise stop, reopen it with the last compatible binary and drain uploads **and** metadata acknowledgements. Zero unpublished events alone does not prove a clean payload cache. |
+| Compatible shared state and a proven clean cache that is lost, damaged or behind the replay floor without local recovery | Preserve any original files. In a fresh PowerShell session set `$env:STUDIOFS_CLIENT_ROOT` to a new empty directory, use a distinct cache and run `studiofs discover myvolume --meta $metaUrl` with the original endpoint in `$metaUrl`. Verify volume identity, checkpoint and peer data before use. Discovery cannot recover unpublished work. |
+| Missing format-7 policy | `incompatible` (`volume_policy_missing`). Stop and recover the authoritative metadata. |
+| Valkey with 0.2.5 or 0.2.6 | `discover` rejects `redis://` and `rediss://`. Decoding `redis_compatible` returns `MetaError::UpgradeRequired`. Install 0.2.8 before discovery. |
+| Newer Valkey component | `upgrade_required`. Use a client supporting that registry. |
+| Unknown, missing, older or malformed Valkey registry entry or mismatched library | Valkey layout validation returns `SharedMetadataError::RepairRequired`. Stop for explicit backend recovery. |
+| Known outdated local layout or required PostgreSQL schema needing migration | `needs_migration`. Use only the documented, backed-up manual path for that step. |
+| Newer or unknown local identity, newer volume, missing read capability, unknown event tag or wire, unsupported required payload codec or only newer checkpoints | `upgrade_required`. Use a capable binary. Stop replay before the offending batch. Never skip or translate unknown events. |
+| Volume or only available checkpoint below the supported range | `incompatible`. Recover with the release that wrote it. |
+| Readable but missing write authority | `compatible_ro` blocks publication. Restore authority with a capable client before resuming rollout. |
+| Missing maintenance authority | Refuse cleanup, pruning and GC for that actor. Use a compatible maintenance binary. |
+| Unsupported snapshot artifact format or schema | Refuse that snapshot mount with `unsupported_artifact_version`. Preserve the artifact and references. |
+| Unsupported bytes encountered inside an S3 object | Fail that read with `EIO`. Never cache or replace the object. |
+
+**Manual recovery only.** Before any separate irreversible transition,
+account for every offline writer, drain all caches, stop mounts and maintenance,
+and back up shared metadata, stopped local stores, keys, snapshot catalog,
+artifacts and referenced objects consistently. Preserve checkpoint and event
+history needed for replay. Block on unresolved work or snapshot reachability.
+Routine rolling updates require no `mupdate`. Use it for explicit preflight,
+recovery or deliberate cutover. Unsafe or non-additive steps never run
+automatically and require an explicit `mupdate` cutover after a clean dry run.
+Once an incompatible local
+revision or required encoding commits, refuse binary rollback across it.
+Use [disaster recovery](#rollback-limits). Never clear a cache or reinitialize
+a volume to resolve incompatibility.
+
+**Release verification.** On Windows/WinFSP exercise both backends with real
+baseline, 0.2.8 and 0.3.0 binaries. Race two first mounts. Separately, interrupt
+PostgreSQL expansion via `mupdate` before and after commit, retry, then roll
+back with pending uploads. Verify
+old-peer remount, offline catch-up, fresh discovery, cold v2/v3 reads and
+read-only `studiofs smount myvolume <snapshot-id> Y:` against the original
+cut. Repeat mixed mounts, I/O, reconnect, refusal without data loss and
+rollback on Linux/FUSE and macOS/macFUSE for each backend.
+
+On both PostgreSQL and Valkey, start with a supported older peer mounted
+read/write and a candidate with a pending compatible additive step. Use a
+fixture step for 0.3.0, which has none (SFS-985/SFS-999). Mount the first
+upgraded client without `mupdate`. Interrupt before and after commit and
+retry the mount. Verify the step takes effect exactly once and the older
+peer keeps reading and writing throughout, remounts read/write and converges.
+
+**Implementation gaps.** SFS-984 owns automatic expansion, `mupdate`,
+interruption recovery, safe retry and rollback guards for both backends, including
+the Valkey shared-format gap. The [current 0.2.x command](../crates/studiofs/src/cli/upgrade.rs)
+can apply Valkey schema steps but refuses the shared format step. SFS-983
+must extend [compatibility](../crates/studiofs/src/cli/compatibility.rs)
+preflight to report rolling readiness and enforce the same bounded version and capability checks at discovery,
+mount, snapshot mount and write admission, without writing to S3.
+
+### Capability and refusal examples
 
 Rows are release pairs: the first release owns the persisted state or has
 activated the volume; the second is the binary acting on it. "Successor" is
@@ -1015,7 +1163,7 @@ The two identities are independent since SFS-1012. The local redb revision
 comes from its own marker (`read_local_revision`; an unmarked format-6 header
 is revision 6) and is checked against `LOCAL_METADATA_LAYOUT`, which is 6 in
 0.2.5. Shared `FormatInfo`, the descriptor,
-`ensure_supported_pg_sync_format_version`, and publication use
+`check_pg_volume_format`, and publication use
 `SHARED_VOLUME_FORMAT`, which is 7 in 0.2.5. No assertion ties the two
 together.
 
@@ -1111,7 +1259,9 @@ Operators drive per-volume Expand–Migrate–Activate–Contract transitions th
   a published serving checkpoint exists for the policy's (unchanged) checkpoint
   descriptor, and snapshot/GC state, without mutating anything. It may run
   while the volume is mounted; every other cutover requires it unmounted.
-- `expand` (`available`) and `migrate` (`compatible`) keep 0.2.5+ clients writable.
+- `expand` (`available`) and `migrate` (`compatible`) must keep supported
+  clients writable. Block the phase if its declaration alone would fence
+  a reader, as with tag 23 on a mixed PostgreSQL volume.
 - `activate` (`required`) atomically checks readiness under the `volumes` and
   `metadata_state` row locks used by publication, raises `write_requirement`
   when gating a write capability, and fences stale writers.
@@ -1151,8 +1301,8 @@ Operators drive per-volume Expand–Migrate–Activate–Contract transitions th
   payload-index upgrade. Retry the same command after interruption. The
   shared format and committed migrations stay applied, and local journals and
   payloads stay on disk.
-- **Disaster recovery.** Restore a consistent pre-cutover backup of
-  PostgreSQL, local metadata and payload stores with the matching binary.
+- **Disaster recovery.** Restore a consistent pre-cutover backup of the
+  shared backend, local metadata and payload stores with the matching binary.
   Recovery from that point can lose later published or local changes.
 
 ## Operator-facing migration rules
