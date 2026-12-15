@@ -40,6 +40,8 @@ mark the five capabilities required and start with no optional capabilities.
 [Capability sets](../crates/studiofs-meta/src/compat.rs) and
 [policy initialization](../crates/studiofs-meta/src/volume_protocol.rs).
 
+Valkey accepts a missing `proto` only for shared format 7 with `publication_epoch=0` and `write_requirement=1`, the unactivated 0.2.7–0.2.8 baseline.
+
 ### Format freeze
 
 The release-candidate seal records the source commit, generator commands and

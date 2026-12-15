@@ -875,6 +875,8 @@ pub(super) mod test_support {
         let floor = floor.to_string();
         let pairs = [
             ("metadata_format_version", "7"),
+            ("publication_epoch", "0"),
+            ("write_requirement", "1"),
             ("version", version.as_str()),
             ("checkpoint_version", "0"),
             ("checkpoint_publication_state", "pending"),

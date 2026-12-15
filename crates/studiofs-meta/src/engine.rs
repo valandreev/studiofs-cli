@@ -525,7 +525,7 @@ pub enum MetaError {
 
     /// A published 0.2.x volume needs explicit adoption.
     #[error(
-        "metadata format {found} needs migration; stop mounts and janitors, then with the 0.2.5 binary, run `studiofs upgrade <volume> --dry-run` on each cache"
+        "needs_migration: volume_format_needs_migration. Back up metadata format {found}, stop mounts and janitors, then with the 0.2.5 binary, run `studiofs upgrade <volume> --dry-run` on each cache"
     )]
     NeedsMigration {
         /// Legacy volume format.
@@ -540,7 +540,7 @@ pub enum MetaError {
 
     /// A persisted local or PostgreSQL metadata format is unsupported by this binary.
     #[error(
-        "unsupported metadata/PG sync format version: found {found}, expected {expected}; use a matching StudioFS binary. If the stored state is older than format 5, recreate the incompatible metadata or volume, then run `studiofs discover` for a fresh client"
+        "unsupported metadata/PG sync format version: found {found}, expected {expected}; preserve local caches and backups and use a matching StudioFS binary before rediscovery"
     )]
     UnsupportedFormatVersion {
         /// Version stored in local or PostgreSQL metadata.

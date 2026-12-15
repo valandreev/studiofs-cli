@@ -172,6 +172,16 @@ pub(crate) fn evaluate_protocol_for_role(
     )
 }
 
+/// Formats 5 and 6 need a publication session to install the first policy during adoption.
+pub(crate) fn missing_policy_validation(format: Option<u16>) -> PolicyValidation {
+    match format {
+        Some(5 | 6) => PolicyValidation::Compatible(0, Arc::new(VolumeProtocol::baseline())),
+        _ => PolicyValidation::Incompatible(
+            crate::volume_protocol::ProtocolRejection::Missing.into(),
+        ),
+    }
+}
+
 /// Validates a volume's protocol policy through [`SharedVolumeBootstrapPort`].
 ///
 /// Undecodable or structurally invalid policy records (for example an unknown
@@ -200,10 +210,13 @@ pub(crate) async fn validate_volume_protocol_via_port(
         Err(error) => return Err(error.into_meta_error()),
     };
     let Some(protocol) = protocol else {
-        return Ok(PolicyValidation::Compatible(
-            0,
-            Arc::new(VolumeProtocol::baseline_for(backend)),
-        ));
+        let identity = bootstrap
+            .resolve_volume(volume_id, ctx)
+            .await
+            .map_err(SharedMetadataError::into_meta_error)?;
+        return Ok(missing_policy_validation(Some(
+            identity.metadata_format_version,
+        )));
     };
     let epoch = i64::try_from(protocol.epoch)
         .map_err(|_| MetaError::Storage("volume policy epoch exceeds BIGINT".into()))?;

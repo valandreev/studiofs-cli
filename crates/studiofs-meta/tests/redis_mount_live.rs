@@ -405,6 +405,89 @@ fn redis_volume_opens_offline_with_deferred_probes() {
     engine.prepare_for_close().expect("close offline engine");
 }
 
+#[test]
+fn redis_cold_mount_refuses_unreachable_controller_even_with_local_root() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("meta.redb");
+    let format = redis_format("redis-offline", "redis://127.0.0.1:1", "sfs-offline", 1);
+    seed_local(&db, &format);
+    let error =
+        studiofs_meta::open_meta_engine_for_mount(&db, deferred_open_options(), Default::default())
+            .err()
+            .expect("cold mount needs positive access");
+    assert!(error.is_reachability_error(), "{error}");
+}
+
+#[test]
+#[ignore = "requires live Valkey via STUDIOFS_TEST_REDIS_URL"]
+fn redis_mount_admission_and_discovery_refuse_invalid_shared_state() {
+    use studiofs_meta::redis_engine::metadata_admin::RedisMetadataAdminBackend;
+    use studiofs_meta::shared_metadata::admin::SharedMetadataAdminBackend;
+    let live = LiveVolume::new("adm");
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("meta.redb");
+    seed_local(&db, &live.format);
+    let mount = || {
+        studiofs_meta::open_meta_engine_for_mount(&db, deferred_open_options(), Default::default())
+    };
+    let engine = mount().expect("epoch-zero baseline is readable");
+    engine.get_attr(ROOT_INO).unwrap();
+    engine.prepare_for_close().unwrap();
+    drop(engine);
+
+    let mut admin = live
+        .rt
+        .block_on(RedisMetadataAdminBackend::connect(
+            &test_redis_url(),
+            &live.key_prefix,
+        ))
+        .unwrap();
+    for (key, fields, reason) in [
+        (
+            &live.keys.meta,
+            vec!["metadata_format_version", "6"],
+            "volume_format_needs_migration",
+        ),
+        (
+            &live.keys.meta,
+            vec!["metadata_format_version", "7", "publication_epoch", "1"],
+            "volume_policy_missing",
+        ),
+        (
+            &live.globals.layout,
+            vec!["unknown_component", "1"],
+            "layout",
+        ),
+    ] {
+        let mut change = redis::cmd("HSET");
+        change.arg(key).arg(fields);
+        live.rt
+            .block_on(live.pool.query::<i64>(&change, &CancellationToken::new()))
+            .unwrap();
+        let observed = live
+            .rt
+            .block_on(admin.read_volume_head(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.uuid, live.format.uuid);
+        assert_eq!(
+            observed.format,
+            Some(if reason == "volume_format_needs_migration" {
+                6
+            } else {
+                7
+            })
+        );
+        let error = mount().err().expect("mount must refuse");
+        assert!(error.to_string().contains(reason), "{error}");
+        let error = live
+            .rt
+            .block_on(admin.read_discovery_checkpoint(&live.format.name))
+            .expect_err("discovery must refuse before pinning");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
 /// After a deferred open, the first remote read/publish re-checks the Redis
 /// layout and library and refuses a mismatch; once the layout matches again,
 /// the next attempt revalidates and proceeds.

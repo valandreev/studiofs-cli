@@ -122,6 +122,27 @@ impl ClientCapabilities {
         }
     }
 
+    /// Oldest supported rolling-upgrade writer on this backend (0.2.5 for
+    /// PostgreSQL, 0.2.7 for Valkey). Neither profile includes successor tags.
+    #[must_use]
+    pub fn oldest_supported(backend: MetadataBackend) -> Self {
+        let mut client = Self::for_backend(backend);
+        client.read = BTreeSet::from(BASELINE_WRITE_CAPABILITIES);
+        if backend == MetadataBackend::RedisCompatible {
+            client.read.insert(CAP_EVENT_REPLACE_BASE_SLICES_V1);
+        }
+        client.local_formats = vec![
+            VersionIdentity {
+                current: 6,
+                ..LOCAL_METADATA_LAYOUT
+            },
+            LOCAL_PAYLOAD_INDEX_FORMAT,
+        ];
+        client.checkpoint_format.current = crate::version::BASELINE_SERVING_CHECKPOINT_FORMAT;
+        client.checkpoint_schema.current = crate::version::BASELINE_SERVING_CHECKPOINT_SCHEMA;
+        client
+    }
+
     /// Capabilities of the current baseline binary for the PostgreSQL profile.
     ///
     /// Equivalent to [`Self::for_backend`] with [`MetadataBackend::Postgres`];
@@ -774,8 +795,7 @@ mod tests {
     #[test]
     fn compat_base_replacement_capability_fences_only_activated_volumes() {
         // A 0.2.5/0.2.6 reader declares the baseline read set only.
-        let mut old_reader = ClientCapabilities::current();
-        old_reader.read.remove(CAP_EVENT_REPLACE_BASE_SLICES_V1);
+        let old_reader = ClientCapabilities::oldest_supported(MetadataBackend::Postgres);
         let volume = VolumeRequirements::baseline();
         assert_eq!(
             evaluate(&old_reader, &volume, &baseline_local()).compatibility,
@@ -792,6 +812,20 @@ mod tests {
         );
         assert_eq!(decision.compatibility, Compatibility::UpgradeRequired);
         assert_eq!(eval(&activated).compatibility, Compatibility::CompatibleRw);
+        let redis = MetadataBackend::RedisCompatible;
+        let mut volume = VolumeRequirements::baseline_for(redis);
+        volume
+            .read
+            .insert(CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned());
+        assert_eq!(
+            evaluate(
+                &ClientCapabilities::oldest_supported(redis),
+                &volume,
+                &baseline_local()
+            )
+            .compatibility,
+            Compatibility::CompatibleRw
+        );
     }
 
     #[test]

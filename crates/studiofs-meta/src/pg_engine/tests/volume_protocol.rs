@@ -639,6 +639,200 @@ fn compatible_epoch_change_during_publication_keeps_local_writer() {
 
 #[test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
+fn deferred_mount_admission_checks_policy_before_local_writes() {
+    use crate::schema::counters::NEXT_EVENT_SEQ;
+    use crate::{MetaOpenOptions, MountAccess, open_meta_engine_for_mount};
+
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    for case in [
+        "missing",
+        "read",
+        "schema",
+        "write",
+        "baseline",
+        "maintenance",
+    ] {
+        let schema = IsolatedPgSchema::new(&dsn);
+        let volume = PgTestVolume::new(schema.dsn(), "sfs983-mount");
+        let vol = volume.volume_id;
+        let dir = studiofs_test_support::workspace_target_tempdir("admission-");
+        let path = dir.path().join("meta.redb");
+        seed_local(&path, &volume.format_info());
+        let writer = PgMetaEngine::open_with_options(
+            &path,
+            PgOpenOptions {
+                background_poll: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        writer
+            .create_dir(ROOT_INO, b"pending", 0, 0, 0o755)
+            .unwrap();
+        let seq = writer.get_counter(NEXT_EVENT_SEQ).unwrap();
+        writer.prepare_for_close().unwrap();
+        drop(writer);
+        let head = || {
+            sql_i64(
+                schema.dsn(),
+                "SELECT version FROM metadata_state WHERE vol = $1",
+                vol,
+                None,
+            )
+        };
+        let before = head();
+        let expected_error = match case {
+            "missing" => {
+                sql_i64(
+                    schema.dsn(),
+                    "DELETE FROM volume_protocol WHERE vol = $1",
+                    vol,
+                    None,
+                );
+                Some("volume_policy_missing")
+            }
+            "schema" => {
+                sql_i64(
+                    schema.dsn(),
+                    "DELETE FROM studiofs_schema_components WHERE component = 'core' AND $1::bigint > 0",
+                    vol,
+                    None,
+                );
+                Some("schema_component_missing")
+            }
+            "baseline" => None,
+            _ => {
+                let mut policy = VolumeProtocol::baseline();
+                let cap = "metadata.future.v1".to_owned();
+                policy
+                    .requirements
+                    .features
+                    .insert(cap.clone(), FeatureState::Required);
+                match case {
+                    "read" => &mut policy.requirements.read,
+                    "write" => &mut policy.requirements.write,
+                    _ => &mut policy.requirements.maintain,
+                }
+                .insert(cap);
+                sql_i64(
+                    schema.dsn(),
+                    "UPDATE volume_protocol SET requirements = $2::text::jsonb, policy_epoch = policy_epoch + 1 WHERE vol = $1",
+                    vol,
+                    Some(policy.encode_requirements().unwrap()),
+                );
+                (case == "read").then_some("read_capability_missing")
+            }
+        };
+        let counters = [
+            (LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER, 1),
+            (LOCAL_PG_VERSION_COUNTER, 42),
+            (LOCAL_PG_NAMESPACE_VERSION_COUNTER, 41),
+            (LOCAL_PG_PUBLICATION_FENCE_COUNTER, 0),
+            (LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, 0),
+        ];
+        let pending = if case == "read" {
+            let local = RedbMetaEngine::open(&path).unwrap();
+            for (key, value) in counters {
+                local.set_counter(key, value).unwrap();
+            }
+            local.set_remote_namespace_visibility_filter(false).unwrap();
+            let events = local.read_events_range(0, seq).unwrap();
+            assert!(!events.is_empty());
+            Some(events)
+        } else {
+            None
+        };
+        let result = open_meta_engine_for_mount(
+            &path,
+            MetaOpenOptions {
+                background_poll: false,
+                fresh_client: pending.is_some(),
+                defer_remote_startup_probes: true,
+                ..Default::default()
+            },
+            Arc::new(MountAccess::default()),
+        );
+        if let Some(reason) = expected_error {
+            let error = result.err().unwrap_or_else(|| panic!("{case} must refuse"));
+            assert!(error.to_string().contains(reason), "{case}: {error}");
+            if case == "schema" {
+                run_async(async {
+                    let mut admin = crate::open_shared_metadata_admin(schema.dsn()).await?;
+                    let result = admin.read_discovery_checkpoint(&volume.name).await;
+                    admin.abort().await;
+                    let error =
+                        result.expect_err("discover must validate the schema before pinning");
+                    assert!(error.to_string().contains(reason), "{error}");
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let local = RedbMetaEngine::open(&path).unwrap();
+            assert_eq!(local.get_counter(NEXT_EVENT_SEQ).unwrap(), seq);
+            local.lookup(ROOT_INO, b"pending").unwrap();
+            if let Some(events) = pending {
+                for (key, value) in counters {
+                    assert_eq!(local.get_counter(key).unwrap(), value, "{key}");
+                }
+                assert!(!local.remote_namespace_visibility_filter_enabled().unwrap());
+                assert_eq!(local.read_events_range(0, seq).unwrap(), events);
+                drop(local);
+                sql_i64(
+                    schema.dsn(),
+                    "UPDATE volume_protocol SET requirements = $2::text::jsonb, policy_epoch = policy_epoch + 1 WHERE vol = $1",
+                    vol,
+                    Some(VolumeProtocol::baseline().encode_requirements().unwrap()),
+                );
+                let reopened = open_meta_engine_for_mount(
+                    &path,
+                    MetaOpenOptions {
+                        background_poll: false,
+                        ..Default::default()
+                    },
+                    Arc::new(MountAccess::default()),
+                )
+                .unwrap();
+                assert_eq!(reopened.get_counter(LOCAL_PG_VERSION_COUNTER).unwrap(), 0);
+                assert_eq!(
+                    reopened
+                        .get_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER)
+                        .unwrap(),
+                    0
+                );
+                reopened.prepare_for_close().unwrap();
+            }
+        } else {
+            let engine = result.unwrap();
+            engine.lookup(ROOT_INO, b"pending").unwrap();
+            if case == "write" {
+                assert!(
+                    engine
+                        .create_dir(ROOT_INO, b"blocked", 0, 0, 0o755)
+                        .is_err()
+                );
+                assert_eq!(engine.get_counter(NEXT_EVENT_SEQ).unwrap(), seq);
+                assert_eq!(
+                    engine.pg_sync_status().lifecycle,
+                    PgSyncLifecycle::ReadOnlyCompatible
+                );
+            } else {
+                engine
+                    .create_dir(ROOT_INO, b"allowed", 0, 0, 0o755)
+                    .unwrap();
+                assert!(
+                    engine.pg_sync_status().allows_new_mutations(),
+                    "{case}: {:?}",
+                    engine.pg_sync_status()
+                );
+            }
+            engine.prepare_for_close().unwrap();
+        }
+        assert_eq!(head(), before, "{case}");
+    }
+}
+
+#[test]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
 fn mount_policy_change_freezes_local_writer() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);

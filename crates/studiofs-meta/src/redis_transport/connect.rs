@@ -1192,6 +1192,7 @@ mod tests {
         connections: usize,
         probes: usize,
         uuid_reads: usize,
+        admission_reads: usize,
         subscriptions: usize,
         retried: Arc<tokio::sync::Notify>,
     }
@@ -1252,6 +1253,9 @@ mod tests {
                     let (read, mut write) = socket.into_split();
                     let mut reader = BufReader::new(read);
                     while let Some(args) = read_command(&mut reader).await {
+                        if matches!(lock(&state).access, FakeAccess::Disconnect) {
+                            break;
+                        }
                         let upper: Vec<String> =
                             args.iter().map(|a| a.to_ascii_uppercase()).collect();
                         if matches!(upper.first().map(String::as_str), Some("INFO" | "CONFIG")) {
@@ -1302,6 +1306,63 @@ mod tests {
                                 } else {
                                     bulk("unit-uuid")
                                 }
+                            }
+                            ["HGETALL", "SFS:V1:{GLOBAL}:LAYOUT"] => {
+                                use crate::redis_engine::{
+                                    keyspace::RedisLayoutComponent,
+                                    lua_library::studiofs_meta_v1_checksum,
+                                };
+                                lock(&state).admission_reads += 1;
+                                let components = RedisLayoutComponent::ALL;
+                                let mut reply = format!("*{}\r\n", components.len() * 2);
+                                for c in components {
+                                    reply += &bulk(c.as_str());
+                                    reply += &bulk(&format!(
+                                        "{}:{}:1",
+                                        c.expected_version(),
+                                        studiofs_meta_v1_checksum()
+                                    ));
+                                }
+                                reply
+                            }
+                            ["FUNCTION", "LIST", ..] => {
+                                use crate::redis_engine::lua_library::STUDIOFS_META_V1_SOURCE;
+                                lock(&state).admission_reads += 1;
+                                format!(
+                                    "*1\r\n*4\r\n{}{}{}{}",
+                                    bulk("library_name"),
+                                    bulk("studiofs_meta_v1"),
+                                    bulk("library_code"),
+                                    bulk(STUDIOFS_META_V1_SOURCE)
+                                )
+                            }
+                            ["HGETALL", "SFS:V1:{V:1}:META"] => {
+                                lock(&state).admission_reads += 1;
+                                let entries = [
+                                    "metadata_format_version",
+                                    "7",
+                                    "publication_epoch",
+                                    "0",
+                                    "write_requirement",
+                                    "1",
+                                    "version",
+                                    "0",
+                                    "checkpoint_version",
+                                    "0",
+                                    "checkpoint_publication_state",
+                                    "pending",
+                                    "event_log_prune_floor",
+                                    "0",
+                                    "total_event_payload_bytes",
+                                    "0",
+                                    "checkpoint_total_event_bytes",
+                                    "0",
+                                ];
+                                format!("*{}\r\n{}", entries.len(), entries.map(bulk).concat())
+                            }
+                            ["HGETALL", "SFS:V1:{V:1}:PROTO"] => {
+                                lock(&state).admission_reads += 1;
+                                "*0\r\n".to_owned()
                             }
                             ["HGET", ..] => "-NOPERM no access to this volume\r\n".to_owned(),
                             _ => "+OK\r\n".to_owned(),
@@ -1461,9 +1522,63 @@ mod tests {
 
     #[cfg(feature = "postgres")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mount_access_redis_running_mount_keeps_local_io_during_outage() {
+        use crate::allocator_state::{AllocatorRecord, AllocatorStateV1};
+        use crate::types::ROOT_INO;
+        use crate::{MetaOpenOptions, MountAccess, RedbMetaEngine};
+        let state = Arc::new(Mutex::new(FakeRedisState::default()));
+        let (port, server) =
+            fake_redis_with_state(Arc::new(Mutex::new("noeviction".into())), state.clone()).await;
+        let dir = studiofs_test_support::workspace_target_tempdir("mount-outage-");
+        let path = dir.path().join("meta.db");
+        seed_redis_mount(&path, port, 1);
+        let local = RedbMetaEngine::open(&path).unwrap();
+        crate::shared_metadata::replication::allocator::persist_client_slot(&local, 0).unwrap();
+        local
+            .replace_allocator_state(
+                AllocatorStateV1::new(
+                    AllocatorRecord::new(1, 0).unwrap(),
+                    AllocatorRecord::new(2, 0).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        drop(local);
+        let access = Arc::new(MountAccess::default());
+        let engine = crate::open_meta_engine_for_mount(
+            &path,
+            MetaOpenOptions {
+                background_poll: false,
+                defer_remote_startup_probes: true,
+                ..Default::default()
+            },
+            access.clone(),
+        )
+        .unwrap();
+        assert!(engine.pg_sync_status().allows_new_mutations());
+        lock(&state).access = FakeAccess::Disconnect;
+        assert!(engine.sync_metadata().unwrap_err().is_reachability_error());
+        let created = engine
+            .create_dir(ROOT_INO, b"offline", 0, 0, 0o755)
+            .unwrap();
+        assert_eq!(
+            engine.lookup(ROOT_INO, b"offline").unwrap().ino,
+            created.ino
+        );
+        assert!(engine.replication_backlog().pending_ops > 0);
+        assert!(!access.is_revoked());
+        engine.prepare_for_close().unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mount_access_redis_proves_the_bound_volume_even_with_deferred_startup() {
         use crate::{MetaError, MetaOpenOptions, MountAccess};
-        let (port, server) = fake_redis(Arc::new(Mutex::new("noeviction".into()))).await;
+        let state = Arc::new(Mutex::new(FakeRedisState::default()));
+        let (port, server) =
+            fake_redis_with_state(Arc::new(Mutex::new("noeviction".into())), state.clone()).await;
         let dir = studiofs_test_support::workspace_target_tempdir("mount-access-");
         for volume_id in [1, 2] {
             let path = dir.path().join(format!("{volume_id}.db"));
@@ -1480,6 +1595,7 @@ mod tests {
             if volume_id == 1 {
                 let engine = result.unwrap();
                 assert_eq!(engine.get_format_info().unwrap().uuid, "unit-uuid");
+                assert_eq!(lock(&state).admission_reads, 4);
                 engine.prepare_for_close().unwrap();
             } else {
                 assert!(matches!(result, Err(MetaError::ControllerAccessDenied)));

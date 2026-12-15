@@ -60,8 +60,8 @@ use super::reconcile::{
 use super::replay::{read_event_page, read_head_state};
 use super::settings::{
     bytes_of, compare_and_set_volume_settings, integrity, list_retained_authority, query,
-    read_hash, read_raw_format_info, read_retained_authority_receipts, read_volume_protocol,
-    read_volume_settings, storage, update_shared_s3_settings,
+    read_raw_format_info, read_retained_authority_receipts, read_volume_settings, storage,
+    update_shared_s3_settings,
 };
 use super::transport::RedisCommandTransport;
 
@@ -1092,16 +1092,11 @@ impl SharedVolumeBootstrapPort for RedisEventLogAdapter {
         volume_id: i64,
         ctx: &'a RemoteCallContext,
     ) -> SharedMetadataFuture<'a, Option<VolumeProtocol>> {
-        const OP: &str = "read_volume_protocol";
         Box::pin(async move {
             let keys = self.volume_keys(volume_id)?;
-            let fields = read_hash(self.transport.as_ref(), &keys.proto, OP, ctx).await?;
-            if fields.is_empty() {
-                return Ok(None);
-            }
-            read_volume_protocol(self.transport.as_ref(), &keys, OP, ctx)
-                .await
-                .map(Some)
+            Ok(read_head_state(self.transport.as_ref(), &keys, ctx)
+                .await?
+                .policy)
         })
     }
 
@@ -2622,6 +2617,33 @@ mod tests {
                 ])),
             ),
             Step::Query("GET", Ok(Value::BulkString(format_bytes))),
+            Step::Query(
+                "HGETALL",
+                Ok(Value::Array(
+                    [
+                        "metadata_format_version",
+                        "7",
+                        "publication_epoch",
+                        "0",
+                        "write_requirement",
+                        "1",
+                        "version",
+                        "0",
+                        "checkpoint_version",
+                        "0",
+                        "checkpoint_publication_state",
+                        "pending",
+                        "event_log_prune_floor",
+                        "0",
+                        "total_event_payload_bytes",
+                        "0",
+                        "checkpoint_total_event_bytes",
+                        "0",
+                    ]
+                    .map(|s| Value::BulkString(s.as_bytes().to_vec()))
+                    .to_vec(),
+                )),
+            ),
             Step::Query("HGETALL", Ok(Value::Array(vec![]))),
         ]);
         let adapter = RedisEventLogAdapter::new(
@@ -2633,12 +2655,14 @@ mod tests {
         assert_eq!(identity.volume_id, 1);
         assert_eq!(identity.volume_uuid, format.uuid);
         assert_eq!(identity.format_info.name, "vol-test");
-        assert!(
+        assert_eq!(
             adapter
                 .read_volume_protocol(1, &ctx())
                 .await
                 .unwrap()
-                .is_none()
+                .unwrap()
+                .epoch,
+            0
         );
         assert_eq!(transport.remaining(), 0);
     }

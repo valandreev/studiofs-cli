@@ -1241,41 +1241,46 @@ impl PgMetaEngine {
     }
 
     fn read_remote_mount_policy(&self) -> MetaResult<(i64, u64, MetaResult<()>)> {
-        let adapter = self.shared_adapter();
-        let backend = self.backend.clone();
-        let backend_kind = self.backend.backend_kind();
-        let volume_id = self.volume_id;
-        let deadline_budget = self.port_deadline_budget();
-        // Deferred startup skipped the layout check, and a remote failure clears
-        // this flag, so the check also reruns after a reconnect.
-        let revalidate_layout = !self.remote_format_validated.load(Ordering::Acquire);
-        self.run_async(async move {
-            use crate::shared_metadata::{RemoteCallContext, SharedMetadataError};
-            let ctx = RemoteCallContext::with_timeout(
-                deadline_budget,
-                tokio_util::sync::CancellationToken::new(),
-            );
-            if revalidate_layout {
-                backend.revalidate_remote_layout(&ctx).await?;
-            }
-            let head_state = adapter
-                .read_head_state(volume_id, &ctx)
-                .await
-                .map_err(SharedMetadataError::into_meta_error)?;
-            let policy = head_state
-                .policy
-                .unwrap_or_else(crate::volume_protocol::VolumeProtocol::baseline);
-            volume_protocol::check_read_operations(&policy, None)?;
-            Ok((
-                head_state.head_version,
-                policy.epoch,
-                crate::shared_metadata::replication::sessions::evaluate_protocol_for_role(
-                    &policy,
-                    client_sessions::SessionRole::Mount,
-                    backend_kind,
-                ),
-            ))
-        })
+        self.run_async(Self::read_mount_policy(
+            self.backend.clone(),
+            self.volume_id,
+            !self.remote_format_validated.load(Ordering::Acquire),
+        ))
+    }
+
+    async fn read_mount_policy(
+        backend: shared_backend::SharedBackendHandle,
+        volume_id: i64,
+        revalidate_layout: bool,
+    ) -> MetaResult<(i64, u64, MetaResult<()>)> {
+        use crate::shared_metadata::{RemoteCallContext, SharedMetadataError};
+        let ctx = RemoteCallContext::with_timeout(
+            backend.port_deadline_budget(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        if revalidate_layout {
+            backend.revalidate_remote_layout(&ctx).await?;
+        }
+        let head = backend
+            .ports()
+            .read_head_state(volume_id, &ctx)
+            .await
+            .map_err(SharedMetadataError::into_meta_error)?;
+        crate::check_volume_format(head.metadata_format_version)?;
+        let policy = head
+            .policy
+            .ok_or(crate::volume_protocol::ProtocolRejection::Missing)?;
+        let kind = backend.backend_kind();
+        policy.check_mount_reads(kind)?;
+        Ok((
+            head.head_version,
+            policy.epoch,
+            crate::shared_metadata::replication::sessions::evaluate_protocol_for_role(
+                &policy,
+                client_sessions::SessionRole::Mount,
+                kind,
+            ),
+        ))
     }
 
     fn invalidate_remote_validation(&self) {
@@ -1462,21 +1467,8 @@ impl PgMetaEngine {
                 "shared metadata engine open requested for local-only volume".to_string(),
             ));
         }
-        if repair_local_graph_recovery_pending {
-            // A crash can persist the durable repair marker before the caller
-            // resets these cursors. Reset them here as well, before any remote
-            // snapshot/catch-up decision can trust the stale positions.
-            local.set_counter(LOCAL_PG_VERSION_COUNTER, 0)?;
-            local.set_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER, 0)?;
-        }
-        local.set_remote_namespace_visibility_filter(true)?;
-        // Every publication from this engine is fenced (`push_projected_event_log_batch_locked`).
-        local.set_counter(LOCAL_PG_PUBLICATION_FENCE_COUNTER, 1)?;
-
-        if options.fresh_client {
-            local.set_counter(LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, 1)?;
-        }
-        let fresh_client_pending = local.get_counter(LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER)? != 0;
+        let fresh_client_pending =
+            options.fresh_client || local.get_counter(LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER)? != 0;
         let defer_remote_startup_probes = options.defer_remote_startup_probes
             && !repair_local_graph_recovery_pending
             && !fresh_client_pending;
@@ -1537,21 +1529,44 @@ impl PgMetaEngine {
             command_timeout,
         )?;
         let remote_runtime = runtime::RemoteRuntime::new("studiofs-pg-remote-runtime")?;
-        if mount_access.is_some() {
+        // A deferred mount postpones catch-up, never controller admission.
+        // Finish the read-only probes before even reserving a client slot.
+        let write_refusal = if mount_access.is_some() {
             let probe = backend.clone();
-            let result =
-                remote_runtime.block_on(async move { probe.fetch_remote_uuid(volume_id).await });
-            crate::mount_access::admit(&info.uuid, result)?;
+            let uuid = info.uuid.clone();
+            let (_, _, write) = remote_runtime.block_on(async move {
+                tokio::time::timeout(probe.port_deadline_budget(), async {
+                    crate::mount_access::admit(&uuid, probe.fetch_remote_uuid(volume_id).await)?;
+                    Self::read_mount_policy(probe, volume_id, true).await
+                })
+                .await
+                .map_err(|_| MetaError::Timeout("metadata mount admission timed out".into()))?
+            })?;
+            write.err()
+        } else {
+            None
+        };
+        if repair_local_graph_recovery_pending {
+            // Auto-repair records the marker before admission. Reset the cursors
+            // before any remote snapshot/catch-up decision can trust stale positions.
+            local.set_counter(LOCAL_PG_VERSION_COUNTER, 0)?;
+            local.set_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER, 0)?;
         }
+        local.set_remote_namespace_visibility_filter(true)?;
+        // Every publication from this engine is fenced (`push_projected_event_log_batch_locked`).
+        local.set_counter(LOCAL_PG_PUBLICATION_FENCE_COUNTER, 1)?;
 
-        let remote_transport_unavailable = if defer_remote_startup_probes {
+        if options.fresh_client {
+            local.set_counter(LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, 1)?;
+        }
+        let read_only = write_refusal.is_some();
+
+        let remote_transport_unavailable = if mount_access.is_some() || defer_remote_startup_probes
+        {
             false
         } else {
             match backend.validate_startup_schema(volume_id) {
                 Ok(StartupSchemaValidation::Available) => false,
-                Ok(StartupSchemaValidation::Fallback(error)) if mount_access.is_some() => {
-                    return Err(error);
-                }
                 Ok(StartupSchemaValidation::Fallback(error)) => {
                     warn!(
                         error = %error,
@@ -1562,9 +1577,10 @@ impl PgMetaEngine {
                 Err(error) => return Err(error),
             }
         };
-        let remote_format_validated = !defer_remote_startup_probes && !remote_transport_unavailable;
+        let remote_format_validated = mount_access.is_some()
+            || (!defer_remote_startup_probes && !remote_transport_unavailable);
         // Shared S3 settings are refreshed by the background metadata poll.
-        let remote_identity_validated = false;
+        let remote_identity_validated = mount_access.is_some();
         let persisted_client_slot = common_allocator::load_persisted_client_slot(&local)?;
         let offline_write_authority = if persisted_client_slot.is_none()
             || fresh_client_pending
@@ -1579,7 +1595,7 @@ impl PgMetaEngine {
 
         let (client_slot, freshly_reserved_slot) = match persisted_client_slot {
             Some(slot) => (Some(slot), false),
-            None if fresh_client_pending => (None, false),
+            None if fresh_client_pending || read_only => (None, false),
             None if defer_remote_startup_probes => (None, false),
             None => (
                 Some(Self::ensure_client_slot_with_backend(
@@ -1589,6 +1605,7 @@ impl PgMetaEngine {
             ),
         };
         if let Some(slot) = client_slot
+            && !read_only
             && (freshly_reserved_slot
                 || (!defer_remote_startup_probes && !remote_transport_unavailable))
         {
@@ -1719,7 +1736,7 @@ impl PgMetaEngine {
             snapshot_reachability_bootstrap_lock: Mutex::new(()),
             metadata_source_connected: AtomicBool::new(false),
             remote_format_validated: AtomicBool::new(remote_format_validated),
-            remote_write_compatible: AtomicBool::new(true),
+            remote_write_compatible: AtomicBool::new(!read_only),
             remote_identity_validated: AtomicBool::new(remote_identity_validated),
             offline_write_authority: AtomicU8::new(offline_write_authority),
             remote_transport_unavailable: AtomicBool::new(remote_transport_unavailable),
@@ -1887,7 +1904,10 @@ impl PgMetaEngine {
         if let Some(client_slot) = client_slot {
             engine.cache_client_slot(client_slot)?;
         }
-        if !fresh_client_pending {
+        if let Some(error) = write_refusal {
+            engine.freeze_mount_policy(PgSyncLifecycle::ReadOnlyCompatible);
+            engine.record_pg_sync_failure(&error);
+        } else if !fresh_client_pending {
             if defer_remote_startup_probes {
                 if client_slot.is_some() {
                     let _ = engine.bootstrap_allocator_state_local_only();
@@ -1896,7 +1916,8 @@ impl PgMetaEngine {
                 let _ = engine.bootstrap_allocator_state_with_retry();
             }
         }
-        if engine.remote_identity_validated.load(Ordering::Acquire) {
+        if !defer_remote_startup_probes && engine.remote_identity_validated.load(Ordering::Acquire)
+        {
             engine.heartbeat_client_session();
         }
         if engine

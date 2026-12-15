@@ -106,7 +106,7 @@ pub enum ProtocolRejection {
     MaintenanceInProgress,
     /// The volume has no policy record.
     #[error(
-        "the volume has no protocol policy; run `studiofs mupdate <volume> --dry-run` to preview policy creation"
+        "incompatible: volume_policy_missing. Preserve local caches and restore the volume policy from a verified backup"
     )]
     Missing,
     /// Another change committed first; reread the policy and retry.
@@ -289,6 +289,21 @@ impl VolumeProtocol {
     pub fn write_requirement_refusal_detail(&self) -> Option<String> {
         self.publication_write_requirement_refusal()
             .map(|_| format!("write_requirement_newer ({})", self.write_requirement))
+    }
+
+    #[cfg(any(feature = "postgres", feature = "redis"))]
+    pub(crate) fn check_mount_reads(
+        &self,
+        backend: crate::schema::MetadataBackend,
+    ) -> crate::MetaResult<()> {
+        use crate::compat::Operation;
+        self.check_operations_with_client(
+            &ClientCapabilities::for_backend(backend),
+            VolumeRequirements::baseline_for(backend),
+            None,
+            &BTreeMap::new(),
+            &[Operation::Bootstrap, Operation::Replay],
+        )
     }
 
     /// Returns a refusal for a read or write operation against this policy.

@@ -130,7 +130,7 @@ impl MupdateArgs {
         let runtime = tokio::runtime::Runtime::new()?;
         if self.dry_run {
             // Read-only: the exclusive open below creates missing tables and commits.
-            let local = compatibility::read_local_facts(&path)?;
+            let local = compatibility::read_local_facts(&path, self.cache_dir.as_deref())?;
             let binding = shared_binding(&local.format, &self.name)?;
             let report = runtime
                 .block_on(async {
@@ -418,12 +418,18 @@ async fn dry_run_report(
     )
     .await;
     admin.abort().await;
-    Ok(render_dry_run(local, &shared?))
+    let shared = shared?;
+    let probe = match binding.redis {
+        Some(redis) => Some(compatibility::probe_redis_server(&redis.url).await),
+        None => None,
+    };
+    Ok(render_dry_run(local, &shared, probe.as_ref()))
 }
 
 fn render_dry_run(
     local: &compatibility::LocalFacts,
     shared: &compatibility::SharedFacts,
+    probe: Option<&compatibility::RedisServerProbe>,
 ) -> String {
     let mut report = String::from("Dry run: nothing was changed.\nSchema components:\n");
     for row in &shared.recorded {
@@ -461,6 +467,7 @@ fn render_dry_run(
         env!("STUDIOFS_BUILD_VERSION"),
         local,
         shared,
+        probe,
     ));
     report
 }
@@ -754,6 +761,8 @@ mod tests {
         let local = LocalFacts {
             format,
             state: CutoverLocalState::default(),
+            cache: None,
+            staging_clear: false,
             stores: std::collections::BTreeMap::new(),
         };
         let shared = SharedFacts {
@@ -766,7 +775,7 @@ mod tests {
             sessions: None,
         };
 
-        let report = render_dry_run(&local, &shared);
+        let report = render_dry_run(&local, &shared, None);
         assert!(
             report.contains("Schema migrations to apply:\n  studiofs_meta_v1 layout\n"),
             "{report}"

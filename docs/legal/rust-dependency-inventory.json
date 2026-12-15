@@ -4,7 +4,7 @@
   "inputs": {
     "lockfile": {
       "path": "Cargo.lock",
-      "sha256": "15cceeedd7112e61cc16bd0b6981323777e99867ff7a78642acab83c3d2639ff",
+      "sha256": "7fffa214f6d73937202a2f08bdbaa17850526b6686db66e7442a6055652c1c08",
       "sha256_input": "LF-normalized bytes"
     },
     "metadata_snapshot": {
@@ -44864,8 +44864,24 @@
       "distribution_obligation_profile": "spdx:db11fec9946737df",
       "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
       "target_scope_classification": "selected-for-studiofs-target",
-      "nonproduction_scope_hints": [],
+      "nonproduction_scope_hints": [
+        "has-workspace-or-dependency-dev-edge"
+      ],
       "resolved_incoming_dependency_edges": [
+        {
+          "from": {
+            "name": "studiofs",
+            "version": "0.3.0",
+            "source": null,
+            "workspace_path": "crates/studiofs"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "dev",
+              "target": null
+            }
+          ]
+        },
         {
           "from": {
             "name": "studiofs-cache",
@@ -52814,12 +52830,12 @@
       "repository": "https://github.com/valandreev/studiofs-cli",
       "manifest": {
         "path": "crates/studiofs/Cargo.toml",
-        "sha256": "a72a42c6d31f3ec2ca66f91415475c489f1aa49f0437b82cb44f96852fdab60f"
+        "sha256": "4b81ddf1cfce55f7fc1c4d9df16d5eae15a2fef26b67568617e994f3b2ad801d"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "a72a42c6d31f3ec2ca66f91415475c489f1aa49f0437b82cb44f96852fdab60f"
+          "sha256": "4b81ddf1cfce55f7fc1c4d9df16d5eae15a2fef26b67568617e994f3b2ad801d"
         }
       ],
       "cargo_cache_checksum_evidence": null,

@@ -59,11 +59,27 @@ pub async fn read_head_state(
         });
     }
     let meta = parse_meta_head(&meta_fields, READ_HEAD_OPERATION)?;
+    crate::check_volume_format(meta.metadata_format_version)
+        .map_err(|error| protocol_error(READ_HEAD_OPERATION, error))?;
     let proto_fields = read_hash(transport, &keys.proto, READ_HEAD_OPERATION, ctx).await?;
-    let policy = parse_policy(&proto_fields, READ_HEAD_OPERATION)?;
-    if let Some(policy) = &policy {
-        check_policy_mirror(&meta_fields, policy)?;
-    }
+    let policy = if let Some(policy) = parse_policy(&proto_fields, READ_HEAD_OPERATION)? {
+        check_policy_mirror(&meta_fields, &policy)?;
+        policy
+    } else {
+        // 0.2.7/8 did not materialize proto before the first activation.
+        if meta.metadata_format_version != 7
+            || meta_field(&meta_fields, "publication_epoch", READ_HEAD_OPERATION)? != "0"
+            || meta_field(&meta_fields, "write_requirement", READ_HEAD_OPERATION)? != "1"
+        {
+            return Err(SharedMetadataError::ProtocolRejected(
+                crate::volume_protocol::ProtocolRejection::Missing,
+            ));
+        }
+        VolumeProtocol {
+            epoch: 0,
+            ..VolumeProtocol::baseline_for(crate::schema::MetadataBackend::RedisCompatible)
+        }
+    };
     let checkpoint_age_ms = match meta.checkpoint_published_at_ms {
         Some(published_at_ms) => server_now_ms(transport, ctx)
             .await?
@@ -83,7 +99,7 @@ pub async fn read_head_state(
         total_event_payload_bytes: meta.total_event_payload_bytes,
         checkpoint_total_event_bytes: meta.checkpoint_total_event_bytes,
         checkpoint_age_ms,
-        policy,
+        policy: Some(policy),
     })
 }
 
@@ -839,6 +855,15 @@ fn check_policy_mirror(
 
 fn protocol_error(operation: &'static str, error: MetaError) -> SharedMetadataError {
     match error {
+        MetaError::NeedsMigration { found } => SharedMetadataError::NeedsMigration { found },
+        MetaError::UnsupportedFormatVersion { found, expected } => {
+            SharedMetadataError::PublicationFenced(
+                crate::shared_metadata::error::PublicationFenceReason::FormatMismatch {
+                    found,
+                    expected,
+                },
+            )
+        }
         MetaError::UpgradeRequired { reason } => SharedMetadataError::UpgradeRequired { reason },
         MetaError::RepairRequired(detail) => SharedMetadataError::RepairRequired {
             detail: RedactedBackendMessage::new(detail),
@@ -1119,6 +1144,8 @@ mod tests {
         let floor = floor.to_string();
         hash_reply(&[
             ("metadata_format_version", "7"),
+            ("publication_epoch", "0"),
+            ("write_requirement", "1"),
             ("version", &version),
             ("checkpoint_version", "0"),
             ("checkpoint_publication_state", "pending"),
@@ -1523,8 +1550,40 @@ mod tests {
         let transport = ScriptedTransport::new(vec![meta, redis::Value::Array(Vec::new())]);
         let head = read_head_state(&transport, &keys(), &ctx()).await.unwrap();
         assert_eq!(head.checkpoint_age_ms, 0);
-        assert_eq!(head.policy, None);
+        assert_eq!(head.policy.unwrap().epoch, 0);
         assert_eq!(transport.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn head_state_missing_policy_requires_unactivated_baseline() {
+        for (field, value, reason) in [
+            ("publication_epoch", "1", "volume_policy_missing"),
+            ("write_requirement", "2", "volume_policy_missing"),
+            (
+                "metadata_format_version",
+                "6",
+                "volume_format_needs_migration",
+            ),
+            ("metadata_format_version", "8", "unsupported metadata"),
+        ] {
+            let redis::Value::Array(mut entries) = meta_reply(3, 0) else {
+                unreachable!()
+            };
+            let pair = entries
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .find(|kv| kv[0] == bulk(field))
+                .unwrap();
+            pair[1] = bulk(value);
+            let transport =
+                ScriptedTransport::new(vec![redis::Value::Array(entries), hash_reply(&[])]);
+            let error = read_head_state(&transport, &keys(), &ctx())
+                .await
+                .unwrap_err()
+                .into_meta_error();
+            assert!(error.to_string().contains(reason), "{field}: {error}");
+        }
     }
 
     #[tokio::test]

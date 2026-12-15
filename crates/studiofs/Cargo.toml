@@ -89,6 +89,7 @@ studiofs-linux-fuse.workspace = true
 tray-icon = { version = "0.26.1", default-features = false, features = ["ksni"] }
 
 [dev-dependencies]
+redb.workspace = true
 # PostgreSQL fixtures only: production CLI code reaches shared metadata through
 # `studiofs_meta::shared_metadata::admin` (SFS-1039).
 studiofs-data = { workspace = true, features = ["test-utils"] }

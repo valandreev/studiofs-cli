@@ -326,6 +326,23 @@ impl CacheIndex {
         Self::open_database(path.to_path_buf(), db)
     }
 
+    /// Check a stopped index before creating a writable volume marker. Leave new
+    /// and interrupted empty caches for normal initialization. An unclean redb
+    /// file needs its normal exclusive recovery before the revision can be read.
+    pub fn check_mount_format(path: &Path) -> Result<(), CacheIndexError> {
+        if !path.try_exists()? || is_zero_byte_file(path) {
+            return Ok(());
+        }
+        match ReadOnlyDatabase::open(path) {
+            Ok(db) => Self::check_format(&db.begin_read().map_err(storage_error)?),
+            Err(DatabaseError::RepairAborted) => {
+                let db = Database::open(path).map_err(storage_error)?;
+                Self::check_format(&db.begin_read().map_err(storage_error)?)
+            }
+            Err(error) => Err(storage_error(error)),
+        }
+    }
+
     fn check_format(txn: &ReadTransaction) -> Result<(), CacheIndexError> {
         let counters = match txn.open_table(COUNTERS_TABLE) {
             Ok(counters) => counters,
@@ -2731,6 +2748,22 @@ mod tests {
     }
 
     #[test]
+    fn baseline_payload_index_fixture_admits_unclean_cache_without_losing_uploads() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-unclean-payload-index-");
+        let path = temp.path().join("cache.redb");
+        studiofs_test_support::copy_file_contents(baseline_payload_index_fixture(), &path).unwrap();
+        let before = CacheIndex::read_status(&path).unwrap();
+        assert!(before.0.dirty_bytes > 0 && before.1 > 0);
+        studiofs_test_support::mark_redb_repair_required(&path).unwrap();
+        assert!(matches!(
+            CacheIndex::read_status(&path),
+            Err(CacheIndexError::RepairRequired)
+        ));
+        CacheIndex::check_mount_format(&path).unwrap();
+        assert_eq!(CacheIndex::read_status(&path).unwrap(), before);
+    }
+
+    #[test]
     fn baseline_payload_index_fixture_refuses_newer_revision() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-newer-payload-index-");
         let path = temp.path().join("cache.redb");
@@ -2745,6 +2778,10 @@ mod tests {
             txn.commit().unwrap();
         }
         let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            CacheIndex::check_mount_format(&path),
+            Err(CacheIndexError::UnsupportedFormat { found: 3, .. })
+        ));
         assert!(matches!(
             CacheIndex::open(&path),
             Err(CacheIndexError::UnsupportedFormat {

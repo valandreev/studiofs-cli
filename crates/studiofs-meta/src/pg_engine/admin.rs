@@ -395,6 +395,7 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
                 .start()
                 .await
                 .map_err(failed("start discovery transaction"))?;
+            super::PgMetaEngine::validate_mount_components(&tx).await?;
             let row = tx
                 .query_opt(FETCH_REMOTE_VOLUME_ID_QUERY, &[&name])
                 .await
