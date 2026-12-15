@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use tokio_postgres::GenericClient;
 
@@ -36,7 +36,7 @@ pub(crate) struct SnapshotCaptureRequest {
 
 struct RawSnapshotSource {
     cut_version: i64,
-    captured_at: DateTime<Utc>,
+    captured_at: Timestamp,
     checkpoint_version: i64,
     checkpoint_format_version: i16,
     checkpoint_schema_version: i16,
@@ -339,7 +339,7 @@ impl PgSnapshotBackend {
                 };
 
                 let cut_version: i64 = source.get(0);
-                let captured_at: DateTime<Utc> = source.get(1);
+                let captured_at: Timestamp = super::read_pg_time(&source, 1)?;
                 let checkpoint_version: i64 = source.get(2);
                 let checkpoint_format_version: i16 = source.get(3);
                 let checkpoint_schema_version: i16 = source.get(4);
@@ -809,7 +809,7 @@ where
         .map_err(|_| snapshot_control_error("read published checkpoint"))?
         .ok_or_else(|| snapshot_control_error("published checkpoint is missing"))?;
     let cut_version: i64 = row.get(0);
-    let captured_at: DateTime<Utc> = row.get(1);
+    let captured_at: Timestamp = super::read_pg_time(&row, 1)?;
     SnapshotCut::new(volume_id, cut_version, captured_at)
         .map_err(|_| snapshot_control_error("published checkpoint is invalid"))
 }
@@ -862,7 +862,7 @@ where
         .ok_or_else(|| snapshot_control_error("snapshot checkpoint is missing"))?;
     let cut_version: i64 = checkpoint_row.get(0);
     let checkpoint_version: i64 = checkpoint_row.get(1);
-    let captured_at: DateTime<Utc> = checkpoint_row.get(2);
+    let captured_at: Timestamp = super::read_pg_time(&checkpoint_row, 2)?;
     let cut = SnapshotCut::new(request.volume_id, cut_version, captured_at)
         .map_err(|_| snapshot_control_error("published checkpoint is invalid"))?;
     let checkpoint_bytes: Vec<u8> = checkpoint_row.get(3);
@@ -974,7 +974,7 @@ pub(crate) async fn allocate_snapshot_id<C>(
     client: &C,
     volume_id: VolumeId,
     volume_name: &str,
-    captured_at: DateTime<Utc>,
+    captured_at: Timestamp,
     base_id: &SnapshotId,
 ) -> MetaResult<SnapshotId>
 where
@@ -1106,7 +1106,7 @@ mod tests {
 
     #[test]
     fn reconstruct_descriptor_validation_reports_unsupported_checkpoint_encoding() {
-        let cut = SnapshotCut::new(7, 10, Utc::now()).unwrap();
+        let cut = SnapshotCut::new(7, 10, Timestamp::now()).unwrap();
         let base = SnapshotSourceDescriptor {
             checkpoint_id: "snap-20260101-000000".to_string(),
             checkpoint_version: 10,

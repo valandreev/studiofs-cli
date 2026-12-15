@@ -18,8 +18,8 @@ redis = ["dep:redis", "dep:base64", "dep:futures", "dep:rustls", "dep:tokio-rust
 
 [dependencies]
 redb.workspace = true
-chrono.workspace = true
-chrono-tz.workspace = true
+jiff.workspace = true
+jiff-tzdb.workspace = true
 sha2.workspace = true
 serde.workspace = true
 postcard.workspace = true

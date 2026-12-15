@@ -1,10 +1,10 @@
 //! Snapshot v2 domain contracts.
 
-use chrono::{
-    DateTime, Duration as ChronoDuration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime,
-    TimeZone, Utc,
+use jiff::{
+    Timestamp,
+    civil::{Date, DateTime, Time},
+    tz::{AmbiguousOffset, TimeZone},
 };
-use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
@@ -41,6 +41,9 @@ pub enum SnapshotValidationError {
     /// A retention duration could not be added to its Ready timestamp.
     #[error("invalid snapshot expiration")]
     InvalidExpiration,
+    /// A policy slot was outside the representable UTC range.
+    #[error("snapshot policy time out of range")]
+    InvalidPolicyTime,
     /// An artifact descriptor contained an invalid field.
     #[error("invalid snapshot artifact descriptor")]
     InvalidArtifact,
@@ -103,14 +106,11 @@ pub struct SnapshotId(String);
 
 impl SnapshotId {
     /// Builds the unsuffixed identifier for a PostgreSQL cut-registration time.
-    pub fn from_cut(
-        volume_name: &str,
-        captured_at: DateTime<Utc>,
-    ) -> Result<Self, SnapshotIdError> {
+    pub fn from_cut(volume_name: &str, captured_at: Timestamp) -> Result<Self, SnapshotIdError> {
         validate_volume_name(volume_name)?;
         Ok(Self(format!(
             "{volume_name}.{}",
-            captured_at.format("%Y-%m-%dT%H-%M-%S%.3fZ")
+            captured_at.strftime("%Y-%m-%dT%H-%M-%S%.3fZ")
         )))
     }
 
@@ -129,7 +129,11 @@ impl SnapshotId {
             let (timestamp, suffix) = if timestamp_and_suffix.len() == TIMESTAMP_LEN {
                 (timestamp_and_suffix, None)
             } else {
-                let (timestamp, suffix) = timestamp_and_suffix.split_at(TIMESTAMP_LEN);
+                let Some((timestamp, suffix)) =
+                    timestamp_and_suffix.split_at_checked(TIMESTAMP_LEN)
+                else {
+                    continue;
+                };
                 let Ok(suffix) = parse_collision_suffix(suffix) else {
                     continue;
                 };
@@ -138,8 +142,7 @@ impl SnapshotId {
             let Some(timestamp_without_z) = timestamp.strip_suffix('Z') else {
                 continue;
             };
-            if NaiveDateTime::parse_from_str(timestamp_without_z, "%Y-%m-%dT%H-%M-%S%.3f").is_err()
-            {
+            if DateTime::strptime("%Y-%m-%dT%H-%M-%S%.3f", timestamp_without_z).is_err() {
                 continue;
             }
             let canonical = match suffix {
@@ -161,7 +164,7 @@ impl SnapshotId {
     /// Returns a PostgreSQL collision allocation derived from this base ID.
     pub(crate) fn with_collision_suffix(
         volume_name: &str,
-        captured_at: DateTime<Utc>,
+        captured_at: Timestamp,
         suffix: u64,
     ) -> Result<Self, SnapshotIdError> {
         if suffix < 2 {
@@ -202,12 +205,63 @@ impl FromStr for SnapshotId {
     }
 }
 
+// Snapshot v2 writes fractions in groups of three digits, including trailing zeros.
+fn fraction_digits(nanos: i32) -> usize {
+    if nanos == 0 {
+        0
+    } else if nanos % 1_000_000 == 0 {
+        3
+    } else if nanos % 1_000 == 0 {
+        6
+    } else {
+        9
+    }
+}
+
+fn timestamp_z(value: Timestamp) -> String {
+    format!(
+        "{value:.width$}",
+        width = fraction_digits(value.subsec_nanosecond())
+    )
+}
+
+/// Formats a UTC instant for the snapshot CLI and cache sidecars.
+pub fn format_timestamp(value: Timestamp) -> String {
+    format!(
+        "{:.width$}+00:00",
+        TimeZone::UTC.to_datetime(value),
+        width = fraction_digits(value.subsec_nanosecond())
+    )
+}
+
+pub(crate) fn serialize_timestamp<S: serde::Serializer>(
+    value: &Timestamp,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&timestamp_z(*value))
+}
+
+fn serialize_optional_timestamp<S: serde::Serializer>(
+    value: &Option<Timestamp>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value.map(timestamp_z).serialize(serializer)
+}
+
+fn serialize_time<S: serde::Serializer>(value: &Time, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&format_args!(
+        "{value:.width$}",
+        width = fraction_digits(value.subsec_nanosecond())
+    ))
+}
+
 /// The single immutable metadata cut identified by a snapshot.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 pub struct SnapshotCut {
     volume_id: VolumeId,
     cut_version: i64,
-    captured_at: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_timestamp")]
+    captured_at: Timestamp,
 }
 
 impl<'de> Deserialize<'de> for SnapshotCut {
@@ -219,7 +273,7 @@ impl<'de> Deserialize<'de> for SnapshotCut {
         struct SnapshotCutFields {
             volume_id: VolumeId,
             cut_version: i64,
-            captured_at: DateTime<Utc>,
+            captured_at: Timestamp,
         }
 
         let fields = SnapshotCutFields::deserialize(deserializer)?;
@@ -233,7 +287,7 @@ impl SnapshotCut {
     pub fn new(
         volume_id: VolumeId,
         cut_version: i64,
-        captured_at: DateTime<Utc>,
+        captured_at: Timestamp,
     ) -> Result<Self, SnapshotValidationError> {
         if volume_id <= 0 {
             return Err(SnapshotValidationError::InvalidVolumeId);
@@ -259,7 +313,7 @@ impl SnapshotCut {
     }
 
     /// Returns the PostgreSQL cut-registration timestamp in UTC.
-    pub const fn captured_at(&self) -> DateTime<Utc> {
+    pub const fn captured_at(&self) -> Timestamp {
         self.captured_at
     }
 }
@@ -601,17 +655,16 @@ impl SnapshotRetention {
     /// range cannot represent the computed expiry.
     pub fn expires_at(
         &self,
-        ready_at: DateTime<Utc>,
-    ) -> Result<Option<DateTime<Utc>>, SnapshotValidationError> {
+        ready_at: Timestamp,
+    ) -> Result<Option<Timestamp>, SnapshotValidationError> {
         let Some(ttl) = self.ttl else {
             return Ok(None);
         };
-        let ttl = ChronoDuration::from_std(ttl)
-            .map_err(|_| SnapshotValidationError::InvalidExpiration)?;
+
         ready_at
-            .checked_add_signed(ttl)
+            .checked_add(ttl)
             .map(Some)
-            .ok_or(SnapshotValidationError::InvalidExpiration)
+            .map_err(|_| SnapshotValidationError::InvalidExpiration)
     }
 }
 
@@ -634,7 +687,8 @@ impl<'de> Deserialize<'de> for SnapshotRetention {
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct SnapshotDailyPolicy {
     /// Local wall-clock time at which the policy becomes due.
-    daily_at: NaiveTime,
+    #[serde(serialize_with = "serialize_time")]
+    daily_at: Time,
     /// Persisted IANA timezone name, with `UTC` as the default.
     timezone: String,
     /// Finite automatic retention beginning at Ready publication.
@@ -647,14 +701,15 @@ pub enum SnapshotPolicySlot {
     /// A valid or ambiguous local time, resolved to its earlier UTC instant.
     Due {
         /// Local calendar date of the slot.
-        local_date: NaiveDate,
+        local_date: Date,
         /// UTC instant at which the slot became due.
-        due_at: DateTime<Utc>,
+        #[serde(serialize_with = "serialize_timestamp")]
+        due_at: Timestamp,
     },
     /// A local time that does not exist because of a spring-forward gap.
     SkippedDstGap {
         /// Local calendar date whose scheduled time was nonexistent.
-        local_date: NaiveDate,
+        local_date: Date,
     },
 }
 
@@ -665,7 +720,7 @@ impl<'de> Deserialize<'de> for SnapshotDailyPolicy {
     {
         #[derive(Deserialize)]
         struct SnapshotDailyPolicyFields {
-            daily_at: NaiveTime,
+            daily_at: Time,
             timezone: String,
             retention: SnapshotRetention,
         }
@@ -679,13 +734,21 @@ impl<'de> Deserialize<'de> for SnapshotDailyPolicy {
     }
 }
 
+// Use the same IANA 2025b rules on every host during the 0.2.x support window.
+fn policy_timezone(name: &str) -> Result<TimeZone, SnapshotValidationError> {
+    let (canonical, data) = jiff_tzdb::get(name)
+        .filter(|(canonical, _)| *canonical == name && name != "Factory")
+        .ok_or(SnapshotValidationError::InvalidText)?;
+    TimeZone::tzif(canonical, data).map_err(|_| SnapshotValidationError::InvalidText)
+}
+
 impl SnapshotDailyPolicy {
     /// The deterministic timezone used when a caller omits one.
     pub const DEFAULT_TIMEZONE: &'static str = "UTC";
 
     /// Creates a daily policy using UTC as its persisted timezone.
     pub fn with_default_timezone(
-        daily_at: NaiveTime,
+        daily_at: Time,
         retention: Duration,
     ) -> Result<Self, SnapshotValidationError> {
         Self::new(daily_at, Self::DEFAULT_TIMEZONE, retention)
@@ -693,7 +756,7 @@ impl SnapshotDailyPolicy {
 
     /// Creates a policy value without claiming PostgreSQL authority.
     pub fn new(
-        daily_at: NaiveTime,
+        daily_at: Time,
         timezone: impl Into<String>,
         retention: Duration,
     ) -> Result<Self, SnapshotValidationError> {
@@ -701,9 +764,7 @@ impl SnapshotDailyPolicy {
         if timezone.is_empty() || timezone.len() > 128 || !timezone.is_ascii() {
             return Err(SnapshotValidationError::InvalidText);
         }
-        timezone
-            .parse::<Tz>()
-            .map_err(|_| SnapshotValidationError::InvalidText)?;
+        policy_timezone(&timezone)?;
         Ok(Self {
             daily_at,
             timezone,
@@ -712,7 +773,7 @@ impl SnapshotDailyPolicy {
     }
 
     /// Returns the local scheduled time.
-    pub const fn daily_at(&self) -> NaiveTime {
+    pub const fn daily_at(&self) -> Time {
         self.daily_at
     }
 
@@ -729,44 +790,35 @@ impl SnapshotDailyPolicy {
     /// Resolves one local calendar date into its deterministic UTC slot.
     pub fn resolve_local_slot(
         &self,
-        local_date: NaiveDate,
+        local_date: Date,
     ) -> Result<SnapshotPolicySlot, SnapshotValidationError> {
-        let timezone = self
-            .timezone
-            .parse::<Tz>()
-            .map_err(|_| SnapshotValidationError::InvalidText)?;
-        Ok(self.resolve_local_slot_in_timezone(timezone, local_date))
+        self.resolve_local_slot_in_timezone(&policy_timezone(&self.timezone)?, local_date)
     }
 
     fn resolve_local_slot_in_timezone(
         &self,
-        timezone: Tz,
-        local_date: NaiveDate,
-    ) -> SnapshotPolicySlot {
-        let local_datetime = local_date.and_time(self.daily_at);
-        match timezone.from_local_datetime(&local_datetime) {
-            LocalResult::Single(value) => SnapshotPolicySlot::Due {
-                local_date,
-                due_at: value.with_timezone(&Utc),
-            },
-            LocalResult::Ambiguous(earlier, _) => SnapshotPolicySlot::Due {
-                local_date,
-                due_at: earlier.with_timezone(&Utc),
-            },
-            LocalResult::None => SnapshotPolicySlot::SkippedDstGap { local_date },
+        timezone: &TimeZone,
+        local_date: Date,
+    ) -> Result<SnapshotPolicySlot, SnapshotValidationError> {
+        let slot = timezone.to_ambiguous_timestamp(local_date.to_datetime(self.daily_at));
+        if matches!(slot.offset(), AmbiguousOffset::Gap { .. }) {
+            return Ok(SnapshotPolicySlot::SkippedDstGap { local_date });
         }
+        let due_at = slot
+            .earlier()
+            .map_err(|_| SnapshotValidationError::InvalidPolicyTime)?;
+        Ok(SnapshotPolicySlot::Due { local_date, due_at })
     }
 
     /// Returns the latest eligible due slot, at most one, after downtime.
     pub fn latest_due_slot(
         &self,
-        now: DateTime<Utc>,
-        latest_completed: Option<DateTime<Utc>>,
+        now: Timestamp,
+        latest_completed: Option<Timestamp>,
     ) -> Option<SnapshotPolicySlot> {
-        let timezone = self.timezone.parse::<Tz>().ok()?;
-        let local_now = now.with_timezone(&timezone);
-        let today = local_now.date_naive();
-        let today_slot = self.resolve_local_slot_in_timezone(timezone, today);
+        let timezone = policy_timezone(&self.timezone).ok()?;
+        let today = timezone.to_datetime(now).date();
+        let today_slot = self.resolve_local_slot_in_timezone(&timezone, today).ok()?;
         let slot = match today_slot {
             SnapshotPolicySlot::Due { due_at, .. } if due_at <= now => SnapshotPolicySlot::Due {
                 local_date: today,
@@ -774,8 +826,9 @@ impl SnapshotDailyPolicy {
             },
             SnapshotPolicySlot::SkippedDstGap { .. } => {
                 if let Some(yesterday_slot) = today
-                    .pred_opt()
-                    .map(|date| self.resolve_local_slot_in_timezone(timezone, date))
+                    .yesterday()
+                    .ok()
+                    .and_then(|date| self.resolve_local_slot_in_timezone(&timezone, date).ok())
                     && let SnapshotPolicySlot::Due { due_at, .. } = yesterday_slot
                     && due_at <= now
                     && latest_completed.is_none_or(|completed| due_at > completed)
@@ -785,8 +838,11 @@ impl SnapshotDailyPolicy {
                 SnapshotPolicySlot::SkippedDstGap { local_date: today }
             }
             _ => {
-                let yesterday = today.pred_opt()?;
-                match self.resolve_local_slot_in_timezone(timezone, yesterday) {
+                let yesterday = today.yesterday().ok()?;
+                match self
+                    .resolve_local_slot_in_timezone(&timezone, yesterday)
+                    .ok()?
+                {
                     SnapshotPolicySlot::Due { due_at, .. }
                         if due_at <= now
                             && latest_completed.is_none_or(|completed| due_at > completed) =>
@@ -825,7 +881,8 @@ pub struct SnapshotPolicyEvaluatorLease {
     /// Evaluator identity that owns the lease.
     pub owner: String,
     /// UTC expiry of the lease.
-    pub expires_at: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_timestamp")]
+    pub expires_at: Timestamp,
     /// Monotonically increasing fencing token.
     pub fencing_token: i64,
 }
@@ -836,22 +893,26 @@ pub enum SnapshotPolicyEvaluation {
     /// No active policy exists; the evaluator should poll again later.
     NoPolicy {
         /// Earliest next evaluation instant.
-        next_wake_at: DateTime<Utc>,
+        #[serde(serialize_with = "serialize_timestamp")]
+        next_wake_at: Timestamp,
     },
     /// A new automatic snapshot job was queued for the slot.
     Created {
         /// Earliest next evaluation instant.
-        next_wake_at: DateTime<Utc>,
+        #[serde(serialize_with = "serialize_timestamp")]
+        next_wake_at: Timestamp,
     },
     /// The slot already existed and its durable job should be followed.
     Followed {
         /// Earliest next evaluation instant.
-        next_wake_at: DateTime<Utc>,
+        #[serde(serialize_with = "serialize_timestamp")]
+        next_wake_at: Timestamp,
     },
     /// A spring-forward gap was recorded without creating a snapshot.
     SkippedDstGap {
         /// Earliest next evaluation instant.
-        next_wake_at: DateTime<Utc>,
+        #[serde(serialize_with = "serialize_timestamp")]
+        next_wake_at: Timestamp,
     },
 }
 
@@ -861,7 +922,6 @@ fn validate_retention(ttl: Option<Duration>) -> Result<(), SnapshotValidationErr
             || duration.subsec_nanos() != 0
             || duration.as_secs() > MAX_RETENTION_SECS
             || i64::try_from(duration.as_secs()).is_err()
-            || ChronoDuration::from_std(duration).is_err()
     }) {
         return Err(SnapshotValidationError::InvalidRetention);
     }
@@ -1089,7 +1149,8 @@ pub struct SnapshotArtifactDescriptor {
     /// Cut represented by the artifact.
     pub cut: SnapshotCut,
     /// Time at which the final object was verified.
-    pub verified_at: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_timestamp")]
+    pub verified_at: Timestamp,
 }
 
 impl SnapshotArtifactDescriptor {
@@ -1101,7 +1162,7 @@ impl SnapshotArtifactDescriptor {
         sha256: SnapshotSha256,
         byte_length: u64,
         cut: SnapshotCut,
-        verified_at: DateTime<Utc>,
+        verified_at: Timestamp,
     ) -> Result<Self, SnapshotValidationError> {
         let object_key = object_key.into();
         if object_key.is_empty() || object_key.contains("..") || object_key.contains('\0') {
@@ -1140,9 +1201,11 @@ pub struct SnapshotCatalogEntry {
     /// Retention policy.
     pub retention: SnapshotRetention,
     /// Durable Ready timestamp, if published.
-    pub ready_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "serialize_optional_timestamp")]
+    pub ready_at: Option<Timestamp>,
     /// Durable expiry timestamp, if finite.
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "serialize_optional_timestamp")]
+    pub expires_at: Option<Timestamp>,
     /// Final artifact descriptor, only after publication.
     pub artifact: Option<SnapshotArtifactDescriptor>,
     /// Redacted latest failure, if any.
@@ -1161,11 +1224,13 @@ pub struct SnapshotCreationJob {
     /// Current worker owner, if claimed.
     pub owner: Option<String>,
     /// Current lease expiry.
-    pub lease_expires_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "serialize_optional_timestamp")]
+    pub lease_expires_at: Option<Timestamp>,
     /// Fencing token for conditional writes.
     pub fencing_token: i64,
     /// Earliest next retry time.
-    pub next_retry_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "serialize_optional_timestamp")]
+    pub next_retry_at: Option<Timestamp>,
     /// Redacted latest failure.
     pub failure: Option<String>,
 }
@@ -1176,7 +1241,8 @@ pub struct SnapshotCreationLease {
     /// Worker that owns the lease.
     pub owner: String,
     /// Lease expiry in UTC.
-    pub expires_at: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_timestamp")]
+    pub expires_at: Timestamp,
     /// Monotonically increasing fencing token.
     pub fencing_token: i64,
 }
@@ -1187,7 +1253,8 @@ pub struct SnapshotCleanupLease {
     /// Worker that owns the cleanup lease.
     pub owner: String,
     /// Lease expiry in UTC.
-    pub expires_at: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_timestamp")]
+    pub expires_at: Timestamp,
     /// Monotonically increasing fencing token.
     pub fencing_token: i64,
 }
@@ -1215,9 +1282,11 @@ pub struct SnapshotMountLease {
     /// Immutable artifact checksum used to fence cache identity.
     pub cache_sha256: SnapshotSha256,
     /// Lease expiry in UTC.
-    pub expires_at: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_timestamp")]
+    pub expires_at: Timestamp,
     /// Last successful heartbeat.
-    pub heartbeat_at: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_timestamp")]
+    pub heartbeat_at: Timestamp,
     /// Monotonically increasing fencing token.
     pub fencing_token: i64,
     /// Whether release has been durably requested.
@@ -1402,7 +1471,6 @@ mod tests {
         assert!(!ServingCheckpoint::supports_format_version(6));
     }
     use super::*;
-    use chrono::{NaiveDate, TimeZone, Utc};
 
     fn assert_encoding<T>(value: &T, json: &str, bytes: &[u8])
     where
@@ -1434,6 +1502,10 @@ mod tests {
         ] {
             let cut = SnapshotCut::new(1, 2, stamp.parse().unwrap()).unwrap();
             let json = format!(r#"{{"volume_id":1,"cut_version":2,"captured_at":"{stamp}"}}"#);
+            assert_eq!(
+                format_timestamp(cut.captured_at()),
+                stamp.replace('Z', "+00:00")
+            );
             let mut bytes = vec![2, 4, u8::try_from(stamp.len()).unwrap()];
             bytes.extend_from_slice(stamp.as_bytes());
             assert_encoding(&cut, &json, &bytes);
@@ -1480,7 +1552,25 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_contract_out_of_range_values_are_rejected() {
+        let policy =
+            SnapshotDailyPolicy::with_default_timezone(Time::MIN, Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            policy.resolve_local_slot(Date::MIN),
+            Err(SnapshotValidationError::InvalidPolicyTime)
+        );
+        assert!(SnapshotId::parse("vol.2026-08-12T14-07-09.000é-2").is_err());
+        assert!(
+            serde_json::from_str::<SnapshotCut>(
+                r#"{"volume_id":1,"cut_version":2,"captured_at":"+010000-01-01T00:00:00Z"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn timestamp_contract_policy_zone_names_and_vancouver() {
+        assert_eq!(jiff_tzdb::VERSION, Some("2025b"));
         let policy = |name| {
             SnapshotDailyPolicy::new("09:00:00".parse().unwrap(), name, Duration::from_secs(60))
         };
@@ -1538,10 +1628,7 @@ mod tests {
 
     #[test]
     fn cut_uses_only_cut_version_and_captured_at() {
-        let captured_at = Utc
-            .with_ymd_and_hms(2026, 8, 12, 14, 7, 9)
-            .single()
-            .expect("valid UTC timestamp");
+        let captured_at = "2026-08-12T14:07:09Z".parse::<jiff::Timestamp>().unwrap();
         let cut = SnapshotCut::new(7, 42, captured_at).expect("valid snapshot cut");
 
         assert_eq!(cut.volume_id(), 7);
@@ -1556,10 +1643,7 @@ mod tests {
 
     #[test]
     fn snapshot_id_uses_volume_and_millisecond_utc_cut_timestamp() {
-        let captured_at = Utc
-            .with_ymd_and_hms(2026, 8, 12, 14, 7, 9)
-            .single()
-            .expect("valid UTC timestamp");
+        let captured_at = "2026-08-12T14:07:09Z".parse::<jiff::Timestamp>().unwrap();
         let id = SnapshotId::from_cut("projectfs", captured_at).expect("valid snapshot id");
 
         assert_eq!(id.as_str(), "projectfs.2026-08-12T14-07-09.000Z");
@@ -1573,10 +1657,7 @@ mod tests {
 
     #[test]
     fn snapshot_id_round_trips_volume_names_accepted_by_initialization() {
-        let captured_at = Utc
-            .with_ymd_and_hms(2026, 8, 12, 14, 7, 9)
-            .single()
-            .expect("valid UTC timestamp");
+        let captured_at = "2026-08-12T14:07:09Z".parse::<jiff::Timestamp>().unwrap();
 
         for volume_name in ["client.1", "client volume", "клиент"] {
             let id = SnapshotId::from_cut(volume_name, captured_at)
@@ -1631,7 +1712,7 @@ mod tests {
             SnapshotRetention::automatic(Duration::from_secs(60)).expect("finite retention");
 
         assert_eq!(
-            retention.expires_at(DateTime::<Utc>::MAX_UTC),
+            retention.expires_at(Timestamp::MAX),
             Err(SnapshotValidationError::InvalidExpiration)
         );
     }
@@ -1640,32 +1721,29 @@ mod tests {
     fn infinite_retention_has_no_expiration() {
         let retention = SnapshotRetention::manual(None).expect("infinite retention");
 
-        assert_eq!(retention.expires_at(DateTime::<Utc>::MIN_UTC), Ok(None));
+        assert_eq!(retention.expires_at(Timestamp::MIN), Ok(None));
     }
 
     #[test]
     fn finite_retention_starts_at_durable_ready_time() {
-        let ready_at = Utc
-            .with_ymd_and_hms(2026, 8, 14, 9, 0, 0)
-            .single()
-            .expect("valid ready timestamp");
+        let ready_at = "2026-08-14T09:00:00Z".parse::<jiff::Timestamp>().unwrap();
         let retention = SnapshotRetention::manual(Some(Duration::from_secs(90)))
             .expect("finite manual retention");
         assert_eq!(
             retention.expires_at(ready_at),
-            Ok(Some(ready_at + chrono::Duration::seconds(90)))
+            Ok(Some(ready_at + jiff::SignedDuration::from_secs(90)))
         );
         assert_eq!(
             SnapshotRetention::automatic(Duration::from_secs(90))
                 .expect("automatic retention")
                 .expires_at(ready_at),
-            Ok(Some(ready_at + chrono::Duration::seconds(90)))
+            Ok(Some(ready_at + jiff::SignedDuration::from_secs(90)))
         );
     }
 
     #[test]
     fn policy_value_requires_finite_retention_and_nonempty_timezone() {
-        let daily_at = NaiveTime::from_hms_opt(2, 30, 0).expect("valid daily time");
+        let daily_at = Time::new(2, 30, 0, 0).expect("valid daily time");
         let policy = SnapshotDailyPolicy::new(daily_at, "UTC", Duration::from_secs(24 * 60 * 60))
             .expect("valid policy");
         assert_eq!(policy.timezone(), "UTC");
@@ -1680,7 +1758,7 @@ mod tests {
 
     #[test]
     fn policy_default_timezone_is_utc() {
-        let daily_at = NaiveTime::from_hms_opt(2, 30, 0).expect("valid policy time");
+        let daily_at = Time::new(2, 30, 0, 0).expect("valid policy time");
         let policy = SnapshotDailyPolicy::with_default_timezone(daily_at, Duration::from_secs(60))
             .expect("valid UTC policy");
 
@@ -1690,20 +1768,20 @@ mod tests {
     #[test]
     fn dst_gap_records_skipped_slot() {
         let policy = SnapshotDailyPolicy::new(
-            NaiveTime::from_hms_opt(2, 30, 0).expect("valid policy time"),
+            Time::new(2, 30, 0, 0).expect("valid policy time"),
             "America/New_York",
             Duration::from_secs(60),
         )
         .expect("valid policy");
 
         let slot = policy
-            .resolve_local_slot(NaiveDate::from_ymd_opt(2026, 3, 8).expect("valid local date"))
+            .resolve_local_slot(Date::new(2026, 3, 8).expect("valid local date"))
             .expect("valid local slot");
 
         assert_eq!(
             slot,
             SnapshotPolicySlot::SkippedDstGap {
-                local_date: NaiveDate::from_ymd_opt(2026, 3, 8).expect("valid local date"),
+                local_date: Date::new(2026, 3, 8).expect("valid local date"),
             }
         );
     }
@@ -1711,7 +1789,7 @@ mod tests {
     #[test]
     fn dst_gap_catches_up_previous_due_slot_after_downtime() {
         let policy = SnapshotDailyPolicy::new(
-            NaiveTime::from_hms_opt(2, 30, 0).expect("valid policy time"),
+            Time::new(2, 30, 0, 0).expect("valid policy time"),
             "America/New_York",
             Duration::from_secs(60),
         )
@@ -1719,9 +1797,7 @@ mod tests {
 
         let slot = policy
             .latest_due_slot(
-                Utc.with_ymd_and_hms(2026, 3, 8, 7, 0, 0)
-                    .single()
-                    .expect("valid UTC now"),
+                "2026-03-08T07:00:00Z".parse::<jiff::Timestamp>().unwrap(),
                 None,
             )
             .expect("previous due slot is eligible");
@@ -1729,11 +1805,8 @@ mod tests {
         assert_eq!(
             slot,
             SnapshotPolicySlot::Due {
-                local_date: NaiveDate::from_ymd_opt(2026, 3, 7).expect("valid local date"),
-                due_at: Utc
-                    .with_ymd_and_hms(2026, 3, 7, 7, 30, 0)
-                    .single()
-                    .expect("valid UTC slot"),
+                local_date: Date::new(2026, 3, 7).expect("valid local date"),
+                due_at: "2026-03-07T07:30:00Z".parse::<jiff::Timestamp>().unwrap(),
             }
         );
     }
@@ -1741,7 +1814,7 @@ mod tests {
     #[test]
     fn skipped_dst_gap_yesterday_is_not_due_before_today_slot() {
         let policy = SnapshotDailyPolicy::new(
-            NaiveTime::from_hms_opt(2, 30, 0).expect("valid policy time"),
+            Time::new(2, 30, 0, 0).expect("valid policy time"),
             "America/New_York",
             Duration::from_secs(60),
         )
@@ -1750,9 +1823,7 @@ mod tests {
         assert!(
             policy
                 .latest_due_slot(
-                    Utc.with_ymd_and_hms(2026, 3, 9, 5, 0, 0)
-                        .single()
-                        .expect("valid UTC now"),
+                    "2026-03-09T05:00:00Z".parse::<jiff::Timestamp>().unwrap(),
                     None,
                 )
                 .is_none()
@@ -1762,24 +1833,21 @@ mod tests {
     #[test]
     fn dst_ambiguity_uses_earlier_utc_occurrence() {
         let policy = SnapshotDailyPolicy::new(
-            NaiveTime::from_hms_opt(1, 30, 0).expect("valid policy time"),
+            Time::new(1, 30, 0, 0).expect("valid policy time"),
             "America/New_York",
             Duration::from_secs(60),
         )
         .expect("valid policy");
 
         let slot = policy
-            .resolve_local_slot(NaiveDate::from_ymd_opt(2026, 11, 1).expect("valid local date"))
+            .resolve_local_slot(Date::new(2026, 11, 1).expect("valid local date"))
             .expect("valid local slot");
 
         assert_eq!(
             slot,
             SnapshotPolicySlot::Due {
-                local_date: NaiveDate::from_ymd_opt(2026, 11, 1).expect("valid local date"),
-                due_at: Utc
-                    .with_ymd_and_hms(2026, 11, 1, 5, 30, 0)
-                    .single()
-                    .expect("valid UTC slot"),
+                local_date: Date::new(2026, 11, 1).expect("valid local date"),
+                due_at: "2026-11-01T05:30:00Z".parse::<jiff::Timestamp>().unwrap(),
             }
         );
     }
@@ -1787,7 +1855,7 @@ mod tests {
     #[test]
     fn catch_up_claims_only_latest_eligible_slot() {
         let policy = SnapshotDailyPolicy::new(
-            NaiveTime::from_hms_opt(2, 30, 0).expect("valid policy time"),
+            Time::new(2, 30, 0, 0).expect("valid policy time"),
             "UTC",
             Duration::from_secs(60),
         )
@@ -1795,9 +1863,7 @@ mod tests {
 
         let slot = policy
             .latest_due_slot(
-                Utc.with_ymd_and_hms(2026, 8, 14, 9, 0, 0)
-                    .single()
-                    .expect("valid UTC now"),
+                "2026-08-14T09:00:00Z".parse::<jiff::Timestamp>().unwrap(),
                 None,
             )
             .expect("one catch-up slot");
@@ -1805,11 +1871,8 @@ mod tests {
         assert_eq!(
             slot,
             SnapshotPolicySlot::Due {
-                local_date: NaiveDate::from_ymd_opt(2026, 8, 14).expect("valid local date"),
-                due_at: Utc
-                    .with_ymd_and_hms(2026, 8, 14, 2, 30, 0)
-                    .single()
-                    .expect("valid UTC slot"),
+                local_date: Date::new(2026, 8, 14).expect("valid local date"),
+                due_at: "2026-08-14T02:30:00Z".parse::<jiff::Timestamp>().unwrap(),
             }
         );
     }
@@ -1817,7 +1880,7 @@ mod tests {
     #[test]
     fn catch_up_before_today_time_uses_previous_local_date() {
         let policy = SnapshotDailyPolicy::new(
-            NaiveTime::from_hms_opt(2, 30, 0).expect("valid policy time"),
+            Time::new(2, 30, 0, 0).expect("valid policy time"),
             "UTC",
             Duration::from_secs(60),
         )
@@ -1825,9 +1888,7 @@ mod tests {
 
         let slot = policy
             .latest_due_slot(
-                Utc.with_ymd_and_hms(2026, 8, 14, 1, 0, 0)
-                    .single()
-                    .expect("valid UTC now"),
+                "2026-08-14T01:00:00Z".parse::<jiff::Timestamp>().unwrap(),
                 None,
             )
             .expect("previous local date is eligible");
@@ -1835,11 +1896,8 @@ mod tests {
         assert_eq!(
             slot,
             SnapshotPolicySlot::Due {
-                local_date: NaiveDate::from_ymd_opt(2026, 8, 13).expect("valid local date"),
-                due_at: Utc
-                    .with_ymd_and_hms(2026, 8, 13, 2, 30, 0)
-                    .single()
-                    .expect("valid UTC slot"),
+                local_date: Date::new(2026, 8, 13).expect("valid local date"),
+                due_at: "2026-08-13T02:30:00Z".parse::<jiff::Timestamp>().unwrap(),
             }
         );
     }

@@ -8,7 +8,7 @@ use crate::snapshot_ports::{
     SnapshotClaimOrFollow, SnapshotFailure, SnapshotJobClaim, SnapshotJobStore,
     SnapshotPayloadProof, SnapshotPortError, SnapshotPortFuture, SnapshotRetry, SnapshotWorkerId,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::time::Duration;
 use tokio_postgres::{GenericClient, Row};
 
@@ -73,7 +73,11 @@ where
     let owner = row
         .get::<_, Option<String>>(4)
         .filter(|owner| !owner.is_empty());
-    let lease_expires_at = owner.as_ref().and_then(|_| row.get(5));
+    let lease_expires_at = if owner.is_some() {
+        super::read_pg_time(&row, 5)?
+    } else {
+        None
+    };
     Ok(SnapshotCreationJob {
         snapshot_id,
         state: parse_snapshot_creation_state(&state)?,
@@ -81,7 +85,7 @@ where
         owner,
         lease_expires_at,
         fencing_token: row.get::<_, Option<i64>>(6).unwrap_or(0),
-        next_retry_at: row.get(2),
+        next_retry_at: super::read_pg_time(&row, 2)?,
         failure: row.get(3),
     })
 }
@@ -100,7 +104,7 @@ fn parse_catalog_row(row: &Row, volume_id: i64) -> MetaResult<SnapshotCatalogEnt
         SnapshotVolumeContext::new(volume_id, row.get::<_, String>(1), row.get::<_, String>(2))
             .map_err(|_| MetaError::Storage("invalid snapshot volume identity".to_string()))?;
     let origin = parse_snapshot_origin(row.get(3))?;
-    let captured_at: DateTime<Utc> = row.get(5);
+    let captured_at: Timestamp = super::read_pg_time(row, 5)?;
     let cut = SnapshotCut::new(volume_id, row.get(4), captured_at)
         .map_err(|_| MetaError::Storage("invalid snapshot cut".to_string()))?;
     let lifecycle = parse_snapshot_lifecycle(row.get(6))?;
@@ -132,8 +136,8 @@ fn parse_catalog_row(row: &Row, volume_id: i64) -> MetaResult<SnapshotCatalogEnt
                     .ok_or_else(|| MetaError::Storage("missing artifact length".to_string()))?,
             )
             .map_err(|_| MetaError::Storage("invalid artifact length".to_string()))?;
-            let verified_at: DateTime<Utc> =
-                row.get::<_, Option<DateTime<Utc>>>(17).ok_or_else(|| {
+            let verified_at: Timestamp = super::read_pg_time::<Option<Timestamp>>(row, 17)?
+                .ok_or_else(|| {
                     MetaError::Storage("missing artifact verification time".to_string())
                 })?;
             Some(
@@ -159,8 +163,8 @@ fn parse_catalog_row(row: &Row, volume_id: i64) -> MetaResult<SnapshotCatalogEnt
         lifecycle,
         creation_state,
         retention,
-        ready_at: row.get(8),
-        expires_at: row.get(9),
+        ready_at: super::read_pg_time(row, 8)?,
+        expires_at: super::read_pg_time(row, 9)?,
         artifact,
         failure: row
             .get::<_, Option<String>>(11)
@@ -204,7 +208,7 @@ where
         )
         .await
         .map_err(|_| pg_failure("claim snapshot lease"))?;
-    let expires_at: DateTime<Utc> = lease.get(0);
+    let expires_at: Timestamp = super::read_pg_time(&lease, 0)?;
     let fencing_token: i64 = lease.get(1);
     let updated = client
         .execute(
@@ -406,11 +410,11 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotJobStore for T {
                             )
                             .await
                             .map_err(|_| pg_failure("renew snapshot lease"))?;
-                        Ok(row.map(|row| SnapshotCreationLease {
+                        row.map(|row| Ok(SnapshotCreationLease {
                             owner: claim.lease.owner,
-                            expires_at: row.get(0),
+                            expires_at: super::read_pg_time(&row, 0)?,
                             fencing_token: row.get(1),
-                        }))
+                        })).transpose()
                     })
                 },
             )

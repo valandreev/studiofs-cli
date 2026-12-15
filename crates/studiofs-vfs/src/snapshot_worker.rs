@@ -1,8 +1,8 @@
 //! Snapshot v2 materialization and publication worker.
 
 use bytes::Bytes;
-use chrono::{Duration as ChronoDuration, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -96,17 +96,18 @@ fn test_delay_from_environment(name: &str) -> Duration {
 pub struct SystemSnapshotClock;
 
 impl SnapshotClock for SystemSnapshotClock {
-    fn now(&self) -> chrono::DateTime<Utc> {
-        Utc::now()
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
     }
 
     fn sleep_until<'a>(
         &'a self,
-        deadline: chrono::DateTime<Utc>,
+        deadline: Timestamp,
         cancel: CancellationToken,
     ) -> SnapshotPortFuture<'a, ()> {
         Box::pin(async move {
-            let delay = (deadline - Utc::now()).to_std().unwrap_or_default();
+            let delay =
+                Duration::try_from(deadline.duration_since(Timestamp::now())).unwrap_or_default();
             tokio::select! {
                 _ = cancel.cancelled() => Err(SnapshotPortError::Cancelled),
                 _ = tokio::time::sleep(delay) => Ok(()),
@@ -602,7 +603,10 @@ impl SnapshotPolicyEvaluator {
                     })) if code.as_str() == "stale_evaluator_lease" => {
                         match await_policy(
                             self.clock.sleep_until(
-                                self.clock.now() + chrono::Duration::seconds(60),
+                                self.clock
+                                    .now()
+                                    .checked_add(Duration::from_secs(60))
+                                    .unwrap_or(Timestamp::MAX),
                                 cancel.clone(),
                             ),
                             &cancel,
@@ -621,7 +625,7 @@ impl SnapshotPolicyEvaluator {
 
             let result = loop {
                 let now = self.clock.now();
-                if lease.expires_at - now <= chrono::Duration::seconds(30) {
+                if lease.expires_at.duration_since(now) <= jiff::SignedDuration::from_secs(30) {
                     match await_policy(
                         self.policies
                             .renew_evaluator_lease(&lease, SNAPSHOT_POLICY_EVALUATOR_LEASE_FOR),
@@ -651,9 +655,8 @@ impl SnapshotPolicyEvaluator {
                 let sleep_now = self.clock.now();
                 let deadline = next_wake_at.min(
                     sleep_now
-                        + chrono::Duration::seconds(
-                            SNAPSHOT_POLICY_EVALUATOR_MAX_POLL.as_secs() as i64
-                        ),
+                        .checked_add(SNAPSHOT_POLICY_EVALUATOR_MAX_POLL)
+                        .unwrap_or(Timestamp::MAX),
                 );
                 match await_policy(self.clock.sleep_until(deadline, cancel.clone()), &cancel).await
                 {
@@ -1002,9 +1005,9 @@ impl SnapshotWorker {
                     return Err(SnapshotWorkerError::Cancelled);
                 }
                 Err(error @ SnapshotPortError::Retryable { .. }) => {
-                    let remaining = (lease_expires_at - self.clock.now())
-                        .to_std()
-                        .unwrap_or_default();
+                    let remaining =
+                        Duration::try_from(lease_expires_at.duration_since(self.clock.now()))
+                            .unwrap_or_default();
                     if remaining <= retry_delay {
                         work_cancel.cancel();
                         return Err(SnapshotWorkerError::Port(error));
@@ -1316,11 +1319,8 @@ impl SnapshotWorker {
         let next_retry_at = self
             .clock
             .now()
-            .checked_add_signed(
-                ChronoDuration::from_std(self.config.retry_delay)
-                    .map_err(|_| SnapshotWorkerError::InvalidConfiguration)?,
-            )
-            .ok_or(SnapshotWorkerError::InvalidConfiguration)?;
+            .checked_add(self.config.retry_delay)
+            .map_err(|_| SnapshotWorkerError::InvalidConfiguration)?;
         await_port(
             self.jobs.mark_retry_wait(
                 claim,
@@ -1679,9 +1679,9 @@ impl SnapshotCleanupWorker {
                 }
                 Err(SnapshotPortError::Cancelled) => return Err(SnapshotWorkerError::Cancelled),
                 Err(error @ SnapshotPortError::Retryable { .. }) => {
-                    let remaining = (lease_expires_at - self.clock.now())
-                        .to_std()
-                        .unwrap_or_default();
+                    let remaining =
+                        Duration::try_from(lease_expires_at.duration_since(self.clock.now()))
+                            .unwrap_or_default();
                     if remaining <= retry_delay {
                         work_cancel.cancel();
                         return Err(SnapshotWorkerError::Port(error));
@@ -1708,11 +1708,8 @@ async fn wait_for_cancel_or_deadline(
 ) -> Result<(), SnapshotWorkerError> {
     let deadline = clock
         .now()
-        .checked_add_signed(
-            ChronoDuration::from_std(delay)
-                .map_err(|_| SnapshotWorkerError::InvalidConfiguration)?,
-        )
-        .ok_or(SnapshotWorkerError::InvalidConfiguration)?;
+        .checked_add(delay)
+        .map_err(|_| SnapshotWorkerError::InvalidConfiguration)?;
     await_port(clock.sleep_until(deadline, cancel.clone()), cancel).await
 }
 
@@ -1785,7 +1782,7 @@ async fn collect_published_payloads(path: PathBuf) -> Result<Vec<PayloadRef>, Sn
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, TimeZone, Utc};
+    use jiff::Timestamp;
     use opendal::services::Memory;
     use std::path::{Path, PathBuf};
     use std::sync::{
@@ -1824,10 +1821,7 @@ mod tests {
             SnapshotPolicyEvaluatorId::new("evaluator-a").expect("evaluator id"),
             store.clone(),
             Arc::new(TestClock {
-                now: Utc
-                    .with_ymd_and_hms(2026, 8, 14, 9, 0, 0)
-                    .single()
-                    .expect("timestamp"),
+                now: "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap(),
             }),
         ));
         let cancel = CancellationToken::new();
@@ -1850,10 +1844,7 @@ mod tests {
             SnapshotPolicyEvaluatorId::new("evaluator-b").expect("evaluator id"),
             store.clone(),
             Arc::new(TestClock {
-                now: Utc
-                    .with_ymd_and_hms(2026, 8, 14, 9, 0, 0)
-                    .single()
-                    .expect("timestamp"),
+                now: "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap(),
             }),
         ));
         let cancel = CancellationToken::new();
@@ -1876,10 +1867,7 @@ mod tests {
             SnapshotPolicyEvaluatorId::new("evaluator-c").expect("evaluator id"),
             store.clone(),
             Arc::new(TestClock {
-                now: Utc
-                    .with_ymd_and_hms(2026, 8, 14, 9, 0, 0)
-                    .single()
-                    .expect("timestamp"),
+                now: "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap(),
             }),
         ));
         let cancel = CancellationToken::new();
@@ -1897,10 +1885,7 @@ mod tests {
 
     #[tokio::test]
     async fn worker_publishes_reconstructed_artifact_after_fenced_upload() {
-        let captured_at = Utc
-            .with_ymd_and_hms(2026, 8, 13, 12, 0, 0)
-            .single()
-            .expect("valid test timestamp");
+        let captured_at = "2026-08-13T12:00:00Z".parse::<Timestamp>().unwrap();
         let snapshot_id = SnapshotId::from_cut("projectfs", captured_at).expect("snapshot id");
         let cut = SnapshotCut::new(7, 4, captured_at).expect("snapshot cut");
         let volume = SnapshotVolumeContext::new(7, "projectfs", VOLUME_UUID).expect("volume");
@@ -1923,14 +1908,14 @@ mod tests {
                 state: SnapshotCreationState::Running,
                 retry_count: 0,
                 owner: Some("worker-a".to_string()),
-                lease_expires_at: Some(captured_at + chrono::Duration::minutes(1)),
+                lease_expires_at: Some(captured_at + jiff::SignedDuration::from_mins(1)),
                 fencing_token: 11,
                 next_retry_at: None,
                 failure: None,
             },
             lease: SnapshotCreationLease {
                 owner: "worker-a".to_string(),
-                expires_at: captured_at + chrono::Duration::minutes(1),
+                expires_at: captured_at + jiff::SignedDuration::from_mins(1),
                 fencing_token: 11,
             },
         };
@@ -2448,10 +2433,7 @@ mod tests {
             SnapshotVolumeContext::new(7, "projectfs", VOLUME_UUID).expect("volume context");
         let adapter =
             DataStoreSnapshotArtifactStore::new(data_store, volume).expect("artifact adapter");
-        let captured_at = Utc
-            .with_ymd_and_hms(2026, 8, 13, 12, 0, 0)
-            .single()
-            .expect("timestamp");
+        let captured_at = "2026-08-13T12:00:00Z".parse::<Timestamp>().unwrap();
         let snapshot_id = SnapshotId::from_cut("projectfs", captured_at).expect("snapshot id");
         let temp = tempfile::tempdir().expect("tempdir");
         let source = temp.path().join("metadata.redb");
@@ -2822,10 +2804,7 @@ mod tests {
 
     #[test]
     fn materializer_path_rejects_snapshot_id_path_separators() {
-        let captured_at = Utc
-            .with_ymd_and_hms(2026, 8, 13, 12, 0, 0)
-            .single()
-            .expect("timestamp");
+        let captured_at = "2026-08-13T12:00:00Z".parse::<Timestamp>().unwrap();
         for volume_name in ["../escape", r"..\escape", "/absolute"] {
             let snapshot_id = SnapshotId::from_cut(volume_name, captured_at)
                 .expect("snapshot ID accepts the existing volume-name contract");
@@ -2895,7 +2874,7 @@ mod tests {
             catalog: catalog.clone(),
             lease: SnapshotCleanupLease {
                 owner: "cleanup-a".to_string(),
-                expires_at: captured_at + chrono::Duration::minutes(1),
+                expires_at: captured_at + jiff::SignedDuration::from_mins(1),
                 fencing_token: 3,
             },
         };
@@ -2955,7 +2934,7 @@ mod tests {
             catalog: catalog.clone(),
             lease: SnapshotCleanupLease {
                 owner: "cleanup-a".to_string(),
-                expires_at: captured_at + chrono::Duration::minutes(1),
+                expires_at: captured_at + jiff::SignedDuration::from_mins(1),
                 fencing_token: 3,
             },
         };
@@ -3003,7 +2982,7 @@ mod tests {
             catalog: catalog.clone(),
             lease: SnapshotCleanupLease {
                 owner: "cleanup-a".to_string(),
-                expires_at: captured_at + chrono::Duration::minutes(1),
+                expires_at: captured_at + jiff::SignedDuration::from_mins(1),
                 fencing_token: 3,
             },
         };
@@ -3047,7 +3026,7 @@ mod tests {
             catalog,
             lease: SnapshotCleanupLease {
                 owner: "cleanup-a".to_string(),
-                expires_at: captured_at + chrono::Duration::minutes(1),
+                expires_at: captured_at + jiff::SignedDuration::from_mins(1),
                 fencing_token: 3,
             },
         };
@@ -3111,12 +3090,9 @@ mod tests {
         SnapshotCatalogEntry,
         SnapshotJobClaim,
         SnapshotSourceDescriptor,
-        DateTime<Utc>,
+        Timestamp,
     ) {
-        let captured_at = Utc
-            .with_ymd_and_hms(2026, 8, 13, 12, 0, 0)
-            .single()
-            .expect("valid test timestamp");
+        let captured_at = "2026-08-13T12:00:00Z".parse::<Timestamp>().unwrap();
         let snapshot_id = SnapshotId::from_cut("projectfs", captured_at).expect("snapshot id");
         let cut = SnapshotCut::new(7, 4, captured_at).expect("snapshot cut");
         let volume = SnapshotVolumeContext::new(7, "projectfs", VOLUME_UUID).expect("volume");
@@ -3139,14 +3115,14 @@ mod tests {
                 state: SnapshotCreationState::Running,
                 retry_count: 0,
                 owner: Some("worker-a".to_string()),
-                lease_expires_at: Some(captured_at + chrono::Duration::minutes(1)),
+                lease_expires_at: Some(captured_at + jiff::SignedDuration::from_mins(1)),
                 fencing_token: 11,
                 next_retry_at: None,
                 failure: None,
             },
             lease: SnapshotCreationLease {
                 owner: "worker-a".to_string(),
-                expires_at: captured_at + chrono::Duration::minutes(1),
+                expires_at: captured_at + jiff::SignedDuration::from_mins(1),
                 fencing_token: 11,
             },
         };
@@ -3918,7 +3894,7 @@ mod tests {
                 }
                 Ok(SnapshotPolicyEvaluatorLease {
                     owner,
-                    expires_at: Utc::now() + chrono::Duration::minutes(1),
+                    expires_at: Timestamp::now() + jiff::SignedDuration::from_mins(1),
                     fencing_token: 1,
                 })
             })
@@ -3936,7 +3912,7 @@ mod tests {
             &'a self,
             _context: &'a SnapshotVolumeContext,
             _lease: &'a SnapshotPolicyEvaluatorLease,
-            now: DateTime<Utc>,
+            now: Timestamp,
         ) -> SnapshotPortFuture<'a, SnapshotPolicyEvaluation> {
             self.evaluations.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
@@ -3948,7 +3924,7 @@ mod tests {
                     ));
                 }
                 Ok(SnapshotPolicyEvaluation::NoPolicy {
-                    next_wake_at: now + chrono::Duration::minutes(1),
+                    next_wake_at: now + jiff::SignedDuration::from_mins(1),
                 })
             })
         }
@@ -3965,17 +3941,17 @@ mod tests {
     }
 
     struct ImmediateSnapshotClock {
-        now: DateTime<Utc>,
+        now: Timestamp,
     }
 
     impl SnapshotClock for ImmediateSnapshotClock {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> Timestamp {
             self.now
         }
 
         fn sleep_until<'a>(
             &'a self,
-            _deadline: DateTime<Utc>,
+            _deadline: Timestamp,
             cancel: CancellationToken,
         ) -> SnapshotPortFuture<'a, ()> {
             Box::pin(async move {
@@ -3990,17 +3966,17 @@ mod tests {
     }
 
     struct TestClock {
-        now: DateTime<Utc>,
+        now: Timestamp,
     }
 
     impl SnapshotClock for TestClock {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> Timestamp {
             self.now
         }
 
         fn sleep_until<'a>(
             &'a self,
-            _deadline: DateTime<Utc>,
+            _deadline: Timestamp,
             cancel: CancellationToken,
         ) -> SnapshotPortFuture<'a, ()> {
             Box::pin(async move {

@@ -209,7 +209,7 @@ pub(super) fn run(
         schema_version: 1,
         scenario: MOUNTED_FORWARD_COMPAT_MATRIX.into(),
         platform: current_platform_label().into(),
-        generated_at: generated_at(Utc::now()),
+        generated_at: generated_at(Timestamp::now()),
         source_commit: Some(evidence.binaries.candidate_commit.clone()),
         source_dirty: Some(evidence.binaries.candidate_dirty),
         summary: MatrixSummary::from_pairs(&pairs),

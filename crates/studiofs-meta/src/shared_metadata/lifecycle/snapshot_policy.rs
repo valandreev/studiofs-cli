@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveTime, Utc};
+use jiff::{SignedDuration, Timestamp, civil::Date, civil::Time};
 
 use crate::engine::{MetaError, MetaResult};
 use crate::snapshot::{
@@ -141,7 +141,7 @@ pub fn validate_snapshot_policy_retention_secs(
 /// Reconstructs a validated [`SnapshotPolicyRecord`] from stored fields.
 pub fn parse_snapshot_policy_record(
     generation: i64,
-    daily_at: NaiveTime,
+    daily_at: Time,
     timezone: String,
     retention_seconds: i64,
 ) -> MetaResult<SnapshotPolicyRecord> {
@@ -162,8 +162,11 @@ pub fn parse_snapshot_policy_record(
 
 /// Computes the fallback poll timestamp for automatic snapshot policy evaluation.
 #[must_use]
-pub fn next_snapshot_policy_poll(now: DateTime<Utc>) -> DateTime<Utc> {
-    now + ChronoDuration::seconds(SNAPSHOT_POLICY_FALLBACK_POLL_SECS)
+pub fn next_snapshot_policy_poll(now: Timestamp) -> Timestamp {
+    now.checked_add(SignedDuration::from_secs(
+        SNAPSHOT_POLICY_FALLBACK_POLL_SECS,
+    ))
+    .unwrap_or(Timestamp::MAX)
 }
 
 /// Computes the next wake time for `policy` after `local_date`, falling back to
@@ -171,11 +174,12 @@ pub fn next_snapshot_policy_poll(now: DateTime<Utc>) -> DateTime<Utc> {
 #[must_use]
 pub fn next_snapshot_policy_wake(
     policy: &SnapshotDailyPolicy,
-    local_date: NaiveDate,
-    now: DateTime<Utc>,
-) -> DateTime<Utc> {
+    local_date: Date,
+    now: Timestamp,
+) -> Timestamp {
     local_date
-        .succ_opt()
+        .tomorrow()
+        .ok()
         .and_then(|next_date| policy.resolve_local_slot(next_date).ok())
         .and_then(|slot| match slot {
             SnapshotPolicySlot::Due { due_at, .. } if due_at > now => Some(due_at),

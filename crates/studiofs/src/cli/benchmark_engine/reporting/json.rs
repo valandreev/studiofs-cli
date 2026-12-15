@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::io::{BufWriter, Write as _};
@@ -33,11 +33,11 @@ fn slugify_report_segment(value: &str) -> String {
     }
 }
 
-fn default_report_file_name(report: &BenchmarkReport, now: DateTime<Utc>) -> String {
+fn default_report_file_name(report: &BenchmarkReport, now: Timestamp) -> String {
     format!(
         "studiofs-benchmark-{}-{}.json",
         slugify_report_segment(&report.mode),
-        now.format("%Y%m%d-%H%M%S"),
+        now.strftime("%Y%m%d-%H%M%S"),
     )
 }
 
@@ -63,7 +63,7 @@ fn resolve_report_target(
     report: &BenchmarkReport,
     json_output: Option<&Path>,
     current_dir: &Path,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> (PathBuf, bool) {
     if let Some(json_output) = json_output {
         let output_text = json_output.to_string_lossy();
@@ -213,7 +213,7 @@ fn save_benchmark_report_in(
     report: &BenchmarkReport,
     json_output: Option<&Path>,
     current_dir: &Path,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<PathBuf> {
     let (report_path, auto_named) = resolve_report_target(report, json_output, current_dir, now);
     write_report_file(&report_path, report, auto_named)
@@ -224,7 +224,7 @@ pub(crate) fn save_benchmark_report(
     json_output: Option<&Path>,
 ) -> Result<PathBuf> {
     let current_dir = std::env::current_dir().context("resolve current working directory")?;
-    save_benchmark_report_in(report, json_output, &current_dir, Utc::now())
+    save_benchmark_report_in(report, json_output, &current_dir, Timestamp::now())
 }
 
 #[cfg(test)]
@@ -240,16 +240,12 @@ mod tests {
         SizeClassOpReport, WritePathGateBacklogReport, WritePathGateCounterDeltaReport,
         WritePathGateReport, sample_report,
     };
-    use chrono::TimeZone;
 
     #[test]
     fn default_report_path_uses_target_perf_and_avoids_collisions() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let report = sample_report();
-        let now = Utc
-            .with_ymd_and_hms(2026, 3, 19, 15, 12, 55)
-            .single()
-            .unwrap();
+        let now = "2026-03-19T15:12:55Z".parse::<Timestamp>().unwrap();
 
         let first = save_benchmark_report_in(&report, None, temp.path(), now).unwrap();
         assert_eq!(
@@ -274,10 +270,7 @@ mod tests {
     fn save_benchmark_report_overwrites_requested_file_path() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let report = sample_report();
-        let now = Utc
-            .with_ymd_and_hms(2026, 3, 19, 15, 12, 55)
-            .single()
-            .unwrap();
+        let now = "2026-03-19T15:12:55Z".parse::<Timestamp>().unwrap();
         let existing = temp.path().join("reports/cache-run.json");
         std::fs::create_dir_all(existing.parent().unwrap()).unwrap();
         std::fs::write(&existing, "stale report").unwrap();
@@ -300,10 +293,7 @@ mod tests {
     fn save_benchmark_report_writes_pretty_json_to_requested_path() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let report = sample_report();
-        let now = Utc
-            .with_ymd_and_hms(2026, 3, 19, 15, 12, 55)
-            .single()
-            .unwrap();
+        let now = "2026-03-19T15:12:55Z".parse::<Timestamp>().unwrap();
 
         let saved = save_benchmark_report_in(
             &report,
@@ -330,10 +320,7 @@ mod tests {
     fn save_benchmark_report_writes_bare_requested_file_path() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let report = sample_report();
-        let now = Utc
-            .with_ymd_and_hms(2026, 3, 19, 15, 12, 55)
-            .single()
-            .unwrap();
+        let now = "2026-03-19T15:12:55Z".parse::<Timestamp>().unwrap();
 
         let saved =
             save_benchmark_report_in(&report, Some(Path::new("report.json")), temp.path(), now)
@@ -354,10 +341,7 @@ mod tests {
 
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let report = sample_report();
-        let now = Utc
-            .with_ymd_and_hms(2026, 3, 19, 15, 12, 55)
-            .single()
-            .unwrap();
+        let now = "2026-03-19T15:12:55Z".parse::<Timestamp>().unwrap();
         let path = temp.path().join("report.json");
         std::fs::write(&path, "stale report").unwrap();
 
@@ -386,10 +370,7 @@ mod tests {
     fn save_benchmark_report_writes_extensionless_requested_path_as_file() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let report = sample_report();
-        let now = Utc
-            .with_ymd_and_hms(2026, 3, 19, 15, 12, 55)
-            .single()
-            .unwrap();
+        let now = "2026-03-19T15:12:55Z".parse::<Timestamp>().unwrap();
 
         let saved = save_benchmark_report_in(
             &report,
@@ -407,10 +388,7 @@ mod tests {
     fn save_benchmark_report_treats_default_perf_output_as_directory() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let report = sample_report();
-        let now = Utc
-            .with_ymd_and_hms(2026, 3, 19, 15, 12, 55)
-            .single()
-            .unwrap();
+        let now = "2026-03-19T15:12:55Z".parse::<Timestamp>().unwrap();
 
         let saved =
             save_benchmark_report_in(&report, Some(Path::new("target/perf")), temp.path(), now)
@@ -431,10 +409,7 @@ mod tests {
     fn save_benchmark_report_includes_sfs299_mounted_observability_surface() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let report = sample_report();
-        let now = Utc
-            .with_ymd_and_hms(2026, 3, 19, 15, 12, 55)
-            .single()
-            .unwrap();
+        let now = "2026-03-19T15:12:55Z".parse::<Timestamp>().unwrap();
 
         let saved =
             save_benchmark_report_in(&report, Some(Path::new("cache-run.json")), temp.path(), now)
@@ -514,10 +489,7 @@ mod tests {
             hard_backpressure_events_delta: 2,
             soft_throttle_events_delta: 5,
         });
-        let now = Utc
-            .with_ymd_and_hms(2026, 3, 19, 15, 12, 55)
-            .single()
-            .unwrap();
+        let now = "2026-03-19T15:12:55Z".parse::<Timestamp>().unwrap();
 
         let saved =
             save_benchmark_report_in(&report, Some(Path::new("cache-run.json")), temp.path(), now)
@@ -691,10 +663,7 @@ mod tests {
                 reason: None,
             },
         });
-        let now = Utc
-            .with_ymd_and_hms(2026, 3, 19, 15, 12, 55)
-            .single()
-            .unwrap();
+        let now = "2026-03-19T15:12:55Z".parse::<Timestamp>().unwrap();
 
         let saved =
             save_benchmark_report_in(&report, Some(Path::new("bench-run.json")), temp.path(), now)
@@ -803,10 +772,7 @@ mod tests {
                 },
             ],
         });
-        let now = Utc
-            .with_ymd_and_hms(2026, 6, 23, 15, 12, 55)
-            .single()
-            .unwrap();
+        let now = "2026-06-23T15:12:55Z".parse::<Timestamp>().unwrap();
 
         let saved = save_benchmark_report_in(
             &report,
@@ -865,10 +831,7 @@ mod tests {
                 local_cache_backend_io_cumulative_max_ms: 12.0,
             }],
         });
-        let now = Utc
-            .with_ymd_and_hms(2026, 3, 19, 15, 12, 55)
-            .single()
-            .unwrap();
+        let now = "2026-03-19T15:12:55Z".parse::<Timestamp>().unwrap();
 
         let saved =
             save_benchmark_report_in(&report, Some(Path::new("cache-run.json")), temp.path(), now)
@@ -950,10 +913,7 @@ mod tests {
                 }),
             }],
         });
-        let now = Utc
-            .with_ymd_and_hms(2026, 3, 19, 15, 12, 55)
-            .single()
-            .unwrap();
+        let now = "2026-03-19T15:12:55Z".parse::<Timestamp>().unwrap();
 
         let saved =
             save_benchmark_report_in(&report, Some(Path::new("cache-run.json")), temp.path(), now)
@@ -984,10 +944,7 @@ mod tests {
             staged_bytes_peak: None,
             dirty_limit_bytes: None,
         });
-        let now = Utc
-            .with_ymd_and_hms(2026, 3, 19, 15, 12, 55)
-            .single()
-            .unwrap();
+        let now = "2026-03-19T15:12:55Z".parse::<Timestamp>().unwrap();
 
         let saved =
             save_benchmark_report_in(&report, Some(Path::new("cache-run.json")), temp.path(), now)

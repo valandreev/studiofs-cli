@@ -1319,7 +1319,7 @@ mod tests {
         write_requirement_max: u16,
     ) -> crate::client_sessions::ClientSession {
         use crate::client_sessions::{ClientSession, SessionCapabilities};
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let mut read = vec![
             CAP_EVENT_CODEC_V1.to_owned(),
             CAP_PAYLOAD_STFS_V2.to_owned(),
@@ -1347,9 +1347,9 @@ mod tests {
             fencing_token: 1,
             heartbeat_at: now,
             lease_expires_at: if active {
-                now + chrono::Duration::seconds(60)
+                now + jiff::SignedDuration::from_secs(60)
             } else {
-                now - chrono::Duration::seconds(60)
+                now - jiff::SignedDuration::from_secs(60)
             },
             active,
         }

@@ -3075,8 +3075,7 @@ pub(crate) async fn run_mounted_end_to_end(
                     let mut runtime_stats_warnings = Vec::new();
                     let started = Instant::now();
                     let started_cpu = process_cpu_time();
-                    let started_at =
-                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    let started_at = format!("{:.0}", jiff::Timestamp::now());
 
                     tracing::info!(
                         target: "studiofs.cache.profile",
@@ -3703,7 +3702,7 @@ pub(crate) async fn run_mounted_end_to_end(
 
         let cleanup = cleanup_mount_artifacts_best_effort(work_root, &params.run_id).await;
         let total_elapsed_ms = (Instant::now() - measured.started).as_secs_f64() * 1000.0;
-        let completed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let completed_at = format!("{:.0}", jiff::Timestamp::now());
 
         Ok::<_, anyhow::Error>(BenchmarkReport {
             run_id: params.run_id.clone(),

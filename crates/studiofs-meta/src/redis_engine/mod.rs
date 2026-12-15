@@ -73,3 +73,8 @@ pub use publish::{RedisBatchIdentity, RedisPublishOutcome};
 pub use reconcile::UnknownOutcomeResolution;
 pub use shared_adapter::RedisEventLogAdapter;
 pub use transport::RedisCommandTransport;
+
+// Redis stores floor milliseconds. Truncation would move -1 ns into the Unix epoch.
+fn unix_millis(instant: jiff::Timestamp) -> i128 {
+    instant.as_nanosecond().div_euclid(1_000_000)
+}

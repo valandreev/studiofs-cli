@@ -16,7 +16,9 @@ representation. Background publication and foreground serving stay separate.
 
 - [x] (2026-12-15 01:46Z) Verified the four crates, snapshot policy contract and driver.
 - [x] (2026-12-15 01:57Z) Captured current bytes and fixed-clock behavior on chrono.
-- [ ] Migrate and rerun focused checks.
+- [x] (2026-12-15 02:05Z) Migrated all four crates. Checked Windows and WSL
+  behavior, PostgreSQL range errors and all-target Clippy on Rust 1.95.
+- [ ] Revalidate after integrating the updated main branch.
 - [ ] Review locked dependency and license changes.
 
 ## Decision Log
@@ -86,6 +88,14 @@ and refer the choice to the owner before proceeding with that part.
 ## Surprises & Discoveries
 
 The worktree has no local .env. The primary checkout provides the PG test setting.
+The PostgreSQL driver already truncates sub-microsecond values towards the
+2000 epoch. The focused test verifies both signs and midnight-relative TIME.
+The shared read helper uses try_get because PostgreSQL can return year 10000
+and 24:00:00, both outside the respective Jiff ranges.
+
+The main branch advanced to acc45fe58 during testing. Removing the CLI fs2
+edge changes the inventory input hash. Rebase the two local commits before
+generating the final review bundle.
 
 ## Outcomes & Retrospective
 
@@ -95,3 +105,4 @@ An isolated PostgreSQL 18 instance passed all three live tests after initial
 concurrent provisioning failed for two clients.
 
 Revision 2026-12-15. Recorded the approved scope and compatibility checks.
+Updated after migration to record PostgreSQL evidence and the inventory base change.

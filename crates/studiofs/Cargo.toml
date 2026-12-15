@@ -54,7 +54,7 @@ same-file = "1"
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 tar = { version = "0.4", default-features = false }
 hex = "0.4"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+jiff.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 sysinfo.workspace = true
 url.workspace = true

@@ -9,8 +9,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::{SecondsFormat, Utc};
 use clap::ValueEnum;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -3046,20 +3046,20 @@ fn absolute_without_requiring_exists(path: &Path) -> PathBuf {
 }
 
 fn generated_run_id() -> String {
-    run_id_at(Utc::now(), Uuid::new_v4())
+    run_id_at(Timestamp::now(), Uuid::new_v4())
 }
 
-fn run_id_at(now: chrono::DateTime<Utc>, id: Uuid) -> String {
+fn run_id_at(now: Timestamp, id: Uuid) -> String {
     let suffix = id.simple().to_string();
-    format!("{}-{}", now.format("%Y%m%dT%H%M%SZ"), &suffix[..6])
+    format!("{}-{}", now.strftime("%Y%m%dT%H%M%SZ"), &suffix[..6])
 }
 
 pub(crate) fn timestamp() -> String {
-    timestamp_at(Utc::now())
+    timestamp_at(Timestamp::now())
 }
 
-fn timestamp_at(now: chrono::DateTime<Utc>) -> String {
-    now.to_rfc3339_opts(SecondsFormat::Millis, true)
+fn timestamp_at(now: Timestamp) -> String {
+    format!("{now:.3}")
 }
 
 fn duration_millis(started_at: Instant) -> u64 {
@@ -3214,8 +3214,8 @@ mod tests {
         assert_eq!(event.hook, "platform");
         assert_eq!(event.phase, "skipped");
         assert_eq!(event.detail.as_deref(), Some("needs another OS"));
-        let started = chrono::DateTime::parse_from_rfc3339(&outcome.report.started_at).unwrap();
-        let finished = chrono::DateTime::parse_from_rfc3339(&outcome.report.finished_at).unwrap();
+        let started = outcome.report.started_at.parse::<Timestamp>().unwrap();
+        let finished = outcome.report.finished_at.parse::<Timestamp>().unwrap();
         assert!(started <= finished);
     }
 

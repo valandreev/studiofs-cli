@@ -51,18 +51,18 @@ fn lease_from_row(
     owner: String,
     cache_volume_uuid: String,
     cache_sha256: SnapshotSha256,
-) -> SnapshotMountLease {
-    SnapshotMountLease {
+) -> Result<SnapshotMountLease, MetaError> {
+    Ok(SnapshotMountLease {
         lease_id: row.get(0),
         snapshot_id,
         owner,
         cache_volume_uuid,
         cache_sha256,
-        expires_at: row.get(1),
-        heartbeat_at: row.get(2),
+        expires_at: super::read_pg_time(row, 1)?,
+        heartbeat_at: super::read_pg_time(row, 2)?,
         fencing_token: row.get(3),
         released: false,
-    }
+    })
 }
 
 impl<T: super::SnapshotBackendAccess + Send + Sync> SnapshotMountStore for T {
@@ -161,13 +161,13 @@ impl<T: super::SnapshotBackendAccess + Send + Sync> SnapshotMountStore for T {
                                 )
                                 .await
                                 .map_err(|_| pg_failure("fence mount lease"))?;
-                            Ok(lease_from_row(
+                            lease_from_row(
                                 &row,
                                 snapshot_id,
                                 owner,
                                 cache_volume_uuid,
                                 cache_sha256,
-                            ))
+                            )
                         }
                         .await;
                         finish_pooled_transaction(tx, acquisition, is_mount_lease_rejection, |_| {
@@ -275,13 +275,13 @@ impl<T: super::SnapshotBackendAccess + Send + Sync> SnapshotMountStore for T {
                                 .await
                                 .map_err(|_| pg_failure("renew mount lease"))?
                                 .ok_or_else(|| MetaError::Storage(STALE_LEASE.to_string()))?;
-                            Ok(lease_from_row(
+                            lease_from_row(
                                 &updated,
                                 lease.snapshot_id,
                                 lease.owner,
                                 lease.cache_volume_uuid,
                                 lease.cache_sha256,
-                            ))
+                            )
                         }
                         .await;
                         finish_pooled_transaction(tx, renewal, is_mount_lease_rejection, |_| {

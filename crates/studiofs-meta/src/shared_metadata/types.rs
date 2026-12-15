@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -337,7 +337,7 @@ pub struct LeaseToken {
     /// Monotonic fencing token that increments on takeover or expiry.
     pub fencing_token: i64,
     /// Lease expiration deadline on the backend clock.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 /// Serving checkpoint publication request fenced by a publication session and checkpoint lease.
@@ -463,7 +463,7 @@ pub struct SessionLease {
     /// Policy epoch stamped on the session.
     pub policy_epoch: u64,
     /// Lease expiration timestamp on the backend clock.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 /// Notification channel domain to watch.

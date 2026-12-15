@@ -775,7 +775,7 @@ mod tests {
 
     fn session(id: &str, policy_epoch: i64, active: bool) -> ClientSession {
         let client = ClientCapabilities::current();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         ClientSession {
             session_id: uuid::Uuid::parse_str(id).unwrap(),
             build: "0.2.5".to_owned(),
@@ -794,7 +794,7 @@ mod tests {
             policy_epoch,
             fencing_token: 1,
             heartbeat_at: now,
-            lease_expires_at: now + chrono::Duration::seconds(60),
+            lease_expires_at: now + jiff::SignedDuration::from_secs(60),
             active,
         }
     }

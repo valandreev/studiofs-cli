@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use chrono::NaiveTime;
+use jiff::civil::Time;
 use sha2::{Digest, Sha256};
 use studiofs_meta::snapshot::{SnapshotDailyPolicy, SnapshotOrigin, SnapshotRetention};
 use studiofs_meta::snapshot_ports::{SnapshotJobStore, SnapshotPolicyStore};
@@ -756,7 +756,7 @@ fn snapshot_cli_scopes_catalog_and_policy_to_the_named_volume() {
     assert!(!beta_text.contains(alpha_entry.snapshot_id.as_str()));
 
     let policy = SnapshotDailyPolicy::new(
-        NaiveTime::from_hms_opt(2, 30, 0).expect("valid daily time"),
+        Time::new(2, 30, 0, 0).expect("valid daily time"),
         "UTC",
         Duration::from_secs(7 * 24 * 60 * 60),
     )

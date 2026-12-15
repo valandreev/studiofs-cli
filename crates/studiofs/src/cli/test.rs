@@ -40,12 +40,12 @@ fn sha256_hex_str(data: &[u8]) -> String {
 
 /// Format current timestamp as AWS SigV4 datetime (`YYYYMMDDTHHmmssZ`) and date (`YYYYMMDD`).
 fn fmt_datetime_now() -> (String, String) {
-    sigv4_datetime(chrono::Utc::now())
+    sigv4_datetime(jiff::Timestamp::now())
 }
 
-fn sigv4_datetime(dt: chrono::DateTime<chrono::Utc>) -> (String, String) {
-    let datetime = dt.format("%Y%m%dT%H%M%SZ").to_string();
-    let date = dt.format("%Y%m%d").to_string();
+fn sigv4_datetime(dt: jiff::Timestamp) -> (String, String) {
+    let datetime = dt.strftime("%Y%m%dT%H%M%SZ").to_string();
+    let date = dt.strftime("%Y%m%d").to_string();
     (datetime, date)
 }
 

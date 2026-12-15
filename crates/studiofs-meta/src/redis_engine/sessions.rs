@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -78,9 +78,8 @@ fn integrity(detail: &'static str) -> SharedMetadataError {
     }
 }
 
-fn timestamp(ms: i64) -> SharedMetadataResult<DateTime<Utc>> {
-    DateTime::<Utc>::from_timestamp_millis(ms)
-        .ok_or_else(|| integrity("session timestamp out of range"))
+fn timestamp(ms: i64) -> SharedMetadataResult<Timestamp> {
+    Timestamp::from_millisecond(ms).map_err(|_| integrity("session timestamp out of range"))
 }
 
 /// Decodes every record of a listing reply strictly.
@@ -146,7 +145,7 @@ fn registration_applied(
         && stored.record_active
         && stored.session.fencing_token == 1
         && u64::try_from(stored.session.policy_epoch).ok() == Some(request.policy_epoch)
-        && stored.session.lease_expires_at.timestamp_millis() > listing.now_ms;
+        && super::unix_millis(stored.session.lease_expires_at) > i128::from(listing.now_ms);
     applied.then(|| SessionLease {
         session_id: request.session_id,
         owner: request.owner.clone(),
@@ -170,16 +169,16 @@ fn renewal_applied(
 ) -> Option<SessionLease> {
     let stored = listing.find(lease.session_id)?;
     let token = stored.session.fencing_token;
-    let lease_ms = stored.session.lease_expires_at.timestamp_millis();
+    let lease_ms = super::unix_millis(stored.session.lease_expires_at);
     let token_consistent = matches!(token.checked_sub(lease.fencing_token), Some(0 | 1));
     let applied = stored.owner == lease.owner
         && stored.record_active
         && token_consistent
         && u64::try_from(stored.session.policy_epoch).ok() == Some(policy_epoch)
-        && lease_ms > listing.now_ms
+        && lease_ms > i128::from(listing.now_ms)
         // An applied renewal always moves the expiry forward; an unchanged one
         // is the held lease, not proof that this renewal ran.
-        && lease_ms > lease.expires_at.timestamp_millis();
+        && lease_ms > super::unix_millis(lease.expires_at);
     applied.then(|| SessionLease {
         session_id: lease.session_id,
         owner: lease.owner.clone(),
@@ -359,7 +358,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use redis::Value;
     use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
@@ -501,7 +500,7 @@ mod tests {
             owner: "client-slot:1".to_owned(),
             fencing_token: token,
             policy_epoch: 0,
-            expires_at: DateTime::<Utc>::from_timestamp_millis(expires_ms).expect("timestamp"),
+            expires_at: Timestamp::from_millisecond(expires_ms).expect("timestamp"),
         }
     }
 
@@ -534,7 +533,7 @@ mod tests {
         assert_eq!(active, vec![true, false, false], "lapsed lease is inactive");
         assert_eq!(sessions[1].fencing_token, 4);
         assert_eq!(sessions[0].capabilities, caps());
-        assert_eq!(sessions[0].lease_expires_at.timestamp_millis(), LEASE);
+        assert_eq!(sessions[0].lease_expires_at.as_millisecond(), LEASE);
     }
 
     #[tokio::test]
@@ -620,7 +619,7 @@ mod tests {
             .expect("applied registration is reconciled");
         assert_eq!(lease.fencing_token, 1);
         assert_eq!(lease.owner, "client-slot:1");
-        assert_eq!(lease.expires_at.timestamp_millis(), LEASE);
+        assert_eq!(lease.expires_at.as_millisecond(), LEASE);
         assert_eq!(script.remaining(), 0);
     }
 
@@ -677,7 +676,7 @@ mod tests {
             .await
             .expect("applied renewal is reconciled");
         assert_eq!(renewed.fencing_token, 1);
-        assert_eq!(renewed.expires_at.timestamp_millis(), LEASE);
+        assert_eq!(renewed.expires_at.as_millisecond(), LEASE);
         assert_eq!(script.remaining(), 0);
     }
 
@@ -784,7 +783,7 @@ mod tests {
             renewed.fencing_token, 2,
             "expired lease reacquires with token + 1"
         );
-        assert_eq!(renewed.expires_at.timestamp_millis(), LEASE);
+        assert_eq!(renewed.expires_at.as_millisecond(), LEASE);
     }
 
     #[tokio::test]

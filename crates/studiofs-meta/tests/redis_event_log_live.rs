@@ -31,8 +31,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use chrono::Utc;
 use futures::FutureExt;
+use jiff::Timestamp;
 use redis::Value;
 use sha2::{Digest, Sha256};
 use studiofs_meta::engine::{MetaFormat, MetaFsOps, MetaInodes, MetaNamespace};
@@ -7632,7 +7632,7 @@ fn snapshot_artifact(cut: SnapshotCut, sha: [u8; 32]) -> SnapshotArtifactDescrip
         SnapshotSha256::from_bytes(sha),
         42,
         cut,
-        Utc::now(),
+        Timestamp::now(),
     )
     .expect("artifact descriptor is valid")
 }
@@ -8106,7 +8106,7 @@ async fn snapshot_v2_redis_crash_resume_publishes_ready_exactly_once() {
 /// name the exact port they test.
 mod wu6 {
     use super::*;
-    use chrono::NaiveTime;
+    use jiff::civil::Time;
     use studiofs_meta::snapshot::{
         SnapshotCatalogEntry, SnapshotDailyPolicy, SnapshotPolicyEvaluation, SnapshotVolumeContext,
     };
@@ -8335,7 +8335,7 @@ mod wu6 {
         .expect("deleting snapshot is claimable");
         assert_eq!(
             zscore(&vol, &vol.keys.snap_cleanup_lease_exp, id.as_str()).await,
-            Some(first.lease.expires_at.timestamp_millis() as f64),
+            Some(first.lease.expires_at.as_millisecond() as f64),
             "lease_exp indexes the live expiry"
         );
 
@@ -8357,7 +8357,7 @@ mod wu6 {
         );
         assert_eq!(
             zscore(&vol, &vol.keys.snap_cleanup_lease_exp, id.as_str()).await,
-            Some(taken.lease.expires_at.timestamp_millis() as f64),
+            Some(taken.lease.expires_at.as_millisecond() as f64),
             "lease_exp is replaced by the takeover expiry"
         );
 
@@ -8615,9 +8615,9 @@ mod wu6 {
         run_live(server.url(), mount_requires_ready_scenario).await;
     }
 
-    fn daily_policy(daily_at: (u32, u32, u32)) -> SnapshotDailyPolicy {
+    fn daily_policy(daily_at: (i8, i8, i8)) -> SnapshotDailyPolicy {
         SnapshotDailyPolicy::new(
-            NaiveTime::from_hms_opt(daily_at.0, daily_at.1, daily_at.2).expect("valid time"),
+            Time::new(daily_at.0, daily_at.1, daily_at.2, 0).expect("valid time"),
             "UTC",
             Duration::from_secs(86_400),
         )
@@ -8834,7 +8834,7 @@ mod wu6 {
         )
         .await
         .expect("evaluator claims the lease");
-        let now = Utc::now();
+        let now = Timestamp::now();
         let created = SnapshotPolicyStore::evaluate_due_slot(&backend, &context, &lease, now)
             .await
             .expect("generation 1 evaluation");
@@ -8988,7 +8988,7 @@ mod wu6 {
         .await
         .expect("evaluator claims the lease");
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let created = SnapshotPolicyStore::evaluate_due_slot(&backend, &context, &lease, now)
             .await
             .expect("first evaluation");

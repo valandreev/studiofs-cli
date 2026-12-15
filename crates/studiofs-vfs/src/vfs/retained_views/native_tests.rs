@@ -667,12 +667,12 @@ fn linux_profile_draft_trashinfo_collision_and_disambiguation_flow() {
         .unwrap()
         .unwrap();
     let entry = meta.retained_entry(receipt).unwrap().unwrap();
-    let deleted_at = chrono::DateTime::from_timestamp(entry.deleted_at_unix_secs as i64, 0)
+    let deleted_at = jiff::Timestamp::new(entry.deleted_at_unix_secs as i64, 0)
         .unwrap()
-        .with_timezone(&chrono::Local);
+        .to_zoned(jiff::tz::TimeZone::system());
     assert!(sidecar1_text.contains(&format!(
         "DeletionDate={}\n",
-        deleted_at.format("%Y-%m-%dT%H:%M:%S")
+        deleted_at.strftime("%Y-%m-%dT%H:%M:%S")
     )));
 
     // Creating an active retained .trashinfo again must fail with EEXIST (gio O_CREAT|O_EXCL loop).

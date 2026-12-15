@@ -1678,11 +1678,12 @@ impl StudioVfs {
             return Ok(None);
         };
         let path = percent_encode_trashinfo_path(&parts);
-        let secs = entry.deleted_at_unix_secs.min(i64::MAX as u64) as i64;
-        let dt = chrono::DateTime::from_timestamp(secs, 0)
-            .unwrap_or(chrono::DateTime::UNIX_EPOCH)
-            .with_timezone(&chrono::Local)
-            .format("%Y-%m-%dT%H:%M:%S");
+        let deleted_at = i64::try_from(entry.deleted_at_unix_secs)
+            .ok()
+            .and_then(|secs| jiff::Timestamp::from_second(secs).ok())
+            .ok_or_else(|| MetaError::Storage("trash deletion timestamp out of range".into()))?
+            .to_zoned(jiff::tz::TimeZone::system());
+        let dt = deleted_at.strftime("%Y-%m-%dT%H:%M:%S");
         Ok(Some(
             format!("[Trash Info]\nPath={path}\nDeletionDate={dt}\n").into_bytes(),
         ))

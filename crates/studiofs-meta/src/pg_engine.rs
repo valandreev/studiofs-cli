@@ -86,6 +86,15 @@ fn set_test_env_value(key: &'static str, value: Option<&str>) -> TestEnvGuard {
     TestEnvGuard { key, previous }
 }
 
+// Row::get panics on decode errors, including valid PostgreSQL dates outside Jiff's range.
+fn read_pg_time<T: tokio_postgres::types::FromSqlOwned>(
+    row: &tokio_postgres::Row,
+    index: usize,
+) -> MetaResult<T> {
+    row.try_get(index)
+        .map_err(|_| MetaError::Storage("invalid or out-of-range PostgreSQL time value".into()))
+}
+
 fn resolve_pg_pool_size(configured: usize) -> MetaResult<usize> {
     if let Some(value) = pg_env_var(PG_POOL_SIZE_ENV_VAR) {
         let pool_size = value.parse::<usize>().map_err(|_| {

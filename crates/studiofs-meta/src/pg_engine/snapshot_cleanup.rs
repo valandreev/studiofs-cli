@@ -203,7 +203,7 @@ impl SnapshotCleanupStore for PgMetaEngine {
                                 catalog,
                                 lease: SnapshotCleanupLease {
                                     owner: worker.as_str().to_string(),
-                                    expires_at: lease.get(0),
+                                    expires_at: super::read_pg_time(&lease, 0)?,
                                     fencing_token: lease.get(1),
                                 },
                             };
@@ -260,7 +260,7 @@ impl SnapshotCleanupStore for PgMetaEngine {
                                 .map_err(|_| pg_failure("renew snapshot cleanup lease"))?
                                 .ok_or_else(|| MetaError::Storage(STALE_LEASE.to_string()))?;
                             let mut renewed = claim;
-                            renewed.lease.expires_at = row.get(0);
+                            renewed.lease.expires_at = super::read_pg_time(&row, 0)?;
                             renewed.lease.fencing_token = row.get(1);
                             Ok(renewed)
                         }.await;

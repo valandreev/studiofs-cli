@@ -10,7 +10,7 @@ use crate::diagnostics::{
     LocalDiagnosticsHost, RuntimeProfilingBackend,
 };
 use anyhow::Context;
-use chrono::Utc;
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -2717,7 +2717,7 @@ fn spawn_daemon(
 ) -> anyhow::Result<()> {
     let logs_dir = utils::get_logs_dir()?;
     let log_stem = daemon_log_stem(name, meta_dir)?;
-    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let today = Timestamp::now().strftime("%Y-%m-%d").to_string();
     let current_exe = std::env::current_exe()?;
     let plan = build_daemon_spawn_plan(
         std::env::args().skip(1),

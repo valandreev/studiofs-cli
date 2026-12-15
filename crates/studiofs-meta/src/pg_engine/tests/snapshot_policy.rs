@@ -9,7 +9,10 @@ use crate::snapshot_ports::{
     SnapshotJobClaim, SnapshotJobStore, SnapshotPayloadProof, SnapshotPolicyEvaluatorId,
     SnapshotPolicyStore, SnapshotWorkerId,
 };
-use chrono::{NaiveTime, TimeZone, Utc};
+use jiff::{
+    Timestamp,
+    civil::{Date, Time},
+};
 
 #[test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
@@ -31,7 +34,7 @@ fn policy_set_load_cancel_uses_generation_cas() {
     )
     .expect("open postgres engine");
     let policy = SnapshotDailyPolicy::new(
-        NaiveTime::from_hms_opt(2, 30, 0).expect("valid policy time"),
+        Time::new(2, 30, 0, 0).expect("valid policy time"),
         "UTC",
         Duration::from_secs(3600),
     )
@@ -94,7 +97,7 @@ fn policy_set_load_cancel_uses_generation_cas() {
             .await
             .expect("connect to inspect completion watermark");
         let connection_task = tokio::spawn(connection);
-        let latest_completed: Option<chrono::DateTime<Utc>> = client
+        let latest_completed: Option<Timestamp> = client
             .query_one(
                 "SELECT latest_completed_slot FROM snapshot_policies WHERE vol = $1",
                 &[&volume.volume_id],
@@ -140,7 +143,7 @@ fn concurrent_initial_policy_sets_allocate_distinct_generations() {
     )
     .expect("open second postgres engine");
     let policy = SnapshotDailyPolicy::new(
-        NaiveTime::from_hms_opt(2, 30, 0).expect("valid policy time"),
+        Time::new(2, 30, 0, 0).expect("valid policy time"),
         "UTC",
         Duration::from_secs(3600),
     )
@@ -182,17 +185,14 @@ fn policy_slot_claim_and_job_insert_are_one_transaction() {
     let context = SnapshotVolumeContext::new(volume.volume_id, &volume.name, &volume.uuid)
         .expect("verified snapshot context");
     let policy = SnapshotDailyPolicy::new(
-        NaiveTime::from_hms_opt(2, 30, 0).expect("valid policy time"),
+        Time::new(2, 30, 0, 0).expect("valid policy time"),
         "UTC",
         Duration::from_secs(3600),
     )
     .expect("valid policy");
     let evaluator =
         SnapshotPolicyEvaluatorId::new("policy-evaluator-a").expect("valid evaluator identity");
-    let now = Utc
-        .with_ymd_and_hms(2026, 8, 14, 3, 0, 0)
-        .single()
-        .expect("valid UTC now");
+    let now = "2026-08-14T03:00:00Z".parse::<Timestamp>().unwrap();
 
     run_async(async {
         SnapshotPolicyStore::set_policy(&*engine, &policy, None)
@@ -246,7 +246,7 @@ fn policy_slot_claim_and_job_insert_are_one_transaction() {
             &*engine,
             &context,
             &reclaimed,
-            now + chrono::Duration::minutes(1),
+            now + jiff::SignedDuration::from_mins(1),
         )
         .await
         .expect("follow existing due slot");
@@ -257,7 +257,7 @@ fn policy_slot_claim_and_job_insert_are_one_transaction() {
             &*engine,
             &context,
             &reclaimed,
-            now + chrono::Duration::days(1),
+            now + jiff::SignedDuration::from_hours(24),
         )
         .await
         .expect_err("reject a due slot without a checkpoint");
@@ -333,7 +333,7 @@ fn snapshot_job_claim_renew_release_is_fenced() {
         let message = crate::snapshot_ports::RedactedSnapshotMessage::new("worker fenced");
         let retry = crate::snapshot_ports::SnapshotRetry {
             retry_count: 1,
-            next_retry_at: Utc::now(),
+            next_retry_at: Timestamp::now(),
             message: message.clone(),
         };
         let failure = crate::snapshot_ports::SnapshotFailure {
@@ -346,7 +346,7 @@ fn snapshot_job_claim_renew_release_is_fenced() {
         ] {
             assert!(error.to_string().contains("stale_lease"), "{error}");
         }
-        let missing = crate::snapshot::SnapshotId::from_cut("missing", Utc::now()).unwrap();
+        let missing = crate::snapshot::SnapshotId::from_cut("missing", Timestamp::now()).unwrap();
         for error in [
             SnapshotJobStore::claim_id_or_follow(&*engine, &missing, &worker_a, Duration::from_secs(60)).await.unwrap_err(),
             SnapshotJobStore::load_catalog(&*engine, &missing).await.unwrap_err(),
@@ -515,7 +515,7 @@ fn snapshot_publish_ready_stores_all_payload_proofs() {
             SnapshotSha256::from_bytes([7; 32]),
             64,
             created.cut,
-            Utc::now(),
+            Timestamp::now(),
         )
         .expect("artifact descriptor");
         let proofs: Vec<_> = (0..64)
@@ -565,10 +565,10 @@ fn snapshot_timestamp_pg_round_trip() {
     let dsn = pg_dsn().expect("local postgres required");
     run_async(with_pg_test_client(&dsn, |client| async move {
         for stamp in ["1999-12-31T23:59:59.999999Z", "2000-01-01T00:00:00.000001Z"] {
-            let instant: chrono::DateTime<Utc> = stamp.parse().unwrap();
-            let date: chrono::NaiveDate = stamp[..10].parse().unwrap();
-            let time: NaiveTime = stamp[11..stamp.len() - 1].parse().unwrap();
-            let none: Option<chrono::DateTime<Utc>> = None;
+            let instant: Timestamp = stamp.parse().unwrap();
+            let date: Date = stamp[..10].parse().unwrap();
+            let time: Time = stamp[11..stamp.len() - 1].parse().unwrap();
+            let none: Option<Timestamp> = None;
             let row = client
                 .query_one(
                     "SELECT $1::timestamptz, $2::date, $3::time, $4::timestamptz",
@@ -576,13 +576,10 @@ fn snapshot_timestamp_pg_round_trip() {
                 )
                 .await
                 .unwrap();
-            assert_eq!(row.try_get::<_, chrono::DateTime<Utc>>(0).unwrap(), instant);
-            assert_eq!(row.try_get::<_, chrono::NaiveDate>(1).unwrap(), date);
-            assert_eq!(row.try_get::<_, NaiveTime>(2).unwrap(), time);
-            assert_eq!(
-                row.try_get::<_, Option<chrono::DateTime<Utc>>>(3).unwrap(),
-                None
-            );
+            assert_eq!(row.try_get::<_, Timestamp>(0).unwrap(), instant);
+            assert_eq!(row.try_get::<_, Date>(1).unwrap(), date);
+            assert_eq!(row.try_get::<_, Time>(2).unwrap(), time);
+            assert_eq!(row.try_get::<_, Option<Timestamp>>(3).unwrap(), None);
         }
         // PostgreSQL truncates signed microseconds relative to 2000, TIME relative to midnight.
         for (input, expected) in [
@@ -595,21 +592,27 @@ fn snapshot_timestamp_pg_round_trip() {
                 "2000-01-01T00:00:00.000001Z",
             ),
         ] {
-            let instant: chrono::DateTime<Utc> = input.parse().unwrap();
-            let time: NaiveTime = "02:30:00.000001900".parse().unwrap();
+            let instant: Timestamp = input.parse().unwrap();
+            let time: Time = "02:30:00.000001900".parse().unwrap();
             let row = client
                 .query_one("SELECT $1::timestamptz, $2::time", &[&instant, &time])
                 .await
                 .unwrap();
             assert_eq!(
-                row.try_get::<_, chrono::DateTime<Utc>>(0).unwrap(),
-                expected.parse::<chrono::DateTime<Utc>>().unwrap()
+                row.try_get::<_, Timestamp>(0).unwrap(),
+                expected.parse::<Timestamp>().unwrap()
             );
             assert_eq!(
-                row.try_get::<_, NaiveTime>(1).unwrap(),
-                "02:30:00.000001".parse::<NaiveTime>().unwrap()
+                row.try_get::<_, Time>(1).unwrap(),
+                "02:30:00.000001".parse::<Time>().unwrap()
             );
         }
+        let row = client
+            .query_one("SELECT '10000-01-01 00:00:00+00'::timestamptz, '10000-01-01'::date, '24:00:00'::time", &[])
+            .await.unwrap();
+        assert!(crate::pg_engine::read_pg_time::<Timestamp>(&row, 0).is_err());
+        assert!(crate::pg_engine::read_pg_time::<Date>(&row, 1).is_err());
+        assert!(crate::pg_engine::read_pg_time::<Time>(&row, 2).is_err());
         Ok(())
     }))
     .unwrap();

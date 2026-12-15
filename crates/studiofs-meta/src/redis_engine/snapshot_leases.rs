@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use redis::{Cmd, Value};
 
 use crate::compat::ClientCapabilities;
@@ -140,9 +140,9 @@ pub(super) fn int_field(
 pub(super) fn utc_from_millis(
     millis: i64,
     operation: &'static str,
-) -> Result<DateTime<Utc>, SnapshotPortError> {
-    DateTime::<Utc>::from_timestamp_millis(millis)
-        .ok_or_else(|| SnapshotPortError::from_backend(operation, "server time is out of range"))
+) -> Result<Timestamp, SnapshotPortError> {
+    Timestamp::from_millisecond(millis)
+        .map_err(|_| SnapshotPortError::from_backend(operation, "server time is out of range"))
 }
 
 /// Maps a shared error onto the port seam.

@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use redis::Value;
 use uuid::Uuid;
 
@@ -815,9 +815,9 @@ pub(super) fn lease_ttl_millis(
 fn lease_expiry(
     session: &LuaSessionReply,
     operation: &'static str,
-) -> SharedMetadataResult<DateTime<Utc>> {
-    DateTime::<Utc>::from_timestamp_millis(session.lease_expires_at_ms)
-        .ok_or_else(|| integrity(operation, "lease expiry out of range"))
+) -> SharedMetadataResult<Timestamp> {
+    Timestamp::from_millisecond(session.lease_expires_at_ms)
+        .map_err(|_| integrity(operation, "lease expiry out of range"))
 }
 
 /// Registers a client session lease, atomically checking `request.policy_epoch`
@@ -2149,7 +2149,7 @@ mod tests {
             .unwrap();
         assert_eq!(lease.fencing_token, 7);
         assert_eq!(lease.policy_epoch, 0);
-        assert_eq!(lease.expires_at.timestamp_millis(), 1_700_000_030_000);
+        assert_eq!(lease.expires_at.as_millisecond(), 1_700_000_030_000);
 
         let renewed = renew_session(
             &transport,
@@ -2212,7 +2212,7 @@ mod tests {
             owner: "o".to_owned(),
             fencing_token: 1,
             policy_epoch: 2,
-            expires_at: DateTime::<Utc>::from_timestamp_millis(1_700_000_000_000).unwrap(),
+            expires_at: Timestamp::from_millisecond(1_700_000_000_000).unwrap(),
         };
         let transport = RecordingTransport::new(Vec::new());
         let error = renew_session(

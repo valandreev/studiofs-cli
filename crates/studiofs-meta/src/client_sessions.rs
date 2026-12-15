@@ -31,9 +31,9 @@ pub struct ClientSession {
     /// Lease generation. Reacquisition after expiry advances it.
     pub fencing_token: i64,
     /// Most recent heartbeat on the metadata backend's clock.
-    pub heartbeat_at: chrono::DateTime<chrono::Utc>,
+    pub heartbeat_at: jiff::Timestamp,
     /// Lease deadline on the metadata backend's clock.
-    pub lease_expires_at: chrono::DateTime<chrono::Utc>,
+    pub lease_expires_at: jiff::Timestamp,
     /// Whether the lease was active at the snapshot's observation time.
     pub active: bool,
 }

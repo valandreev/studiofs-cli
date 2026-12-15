@@ -20,7 +20,7 @@ use crate::shared_metadata::{
     CheckpointPublishRequest, CheckpointPublishResponse, LeaseToken, RemoteCallContext,
     SharedCheckpointPort, SharedMetadataError,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak};
@@ -53,7 +53,7 @@ struct BuiltCheckpoint {
 #[derive(Clone, Copy)]
 pub(super) struct CheckpointLease {
     pub(super) fencing_token: i64,
-    pub(super) expires_at: DateTime<Utc>,
+    pub(super) expires_at: Timestamp,
 }
 
 impl CheckpointLease {

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -70,7 +70,7 @@ impl InMemoryState {
         actor: &ClientCapabilities,
         local: &CutoverLocalState,
     ) -> CutoverDryRunReport {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let sessions = self
             .sessions
             .values()
@@ -166,7 +166,7 @@ impl InMemorySharedMetadataAdapter {
             .filter(|(session, owner)| {
                 owner == &fence.session_owner
                     && session.fencing_token == fence.session_fencing_token
-                    && session.lease_expires_at > Utc::now()
+                    && session.lease_expires_at > Timestamp::now()
             })
             .ok_or(PublicationFenceReason::SessionFenceLost)?;
         let current_epoch = state.policy.as_ref().map_or(0, |policy| policy.epoch);
@@ -540,7 +540,7 @@ impl SharedCheckpointPort for InMemorySharedMetadataAdapter {
                 "claim_checkpoint_lease",
             )?;
             let mut guard = self.state.lock().expect("state lock");
-            let now = Utc::now();
+            let now = Timestamp::now();
             if let Some(existing) = &guard.checkpoint_lease
                 && existing.owner != owner
                 && existing.expires_at > now
@@ -554,7 +554,7 @@ impl SharedCheckpointPort for InMemorySharedMetadataAdapter {
             let token = LeaseToken {
                 owner: owner.to_owned(),
                 fencing_token: next_token,
-                expires_at: now + chrono::Duration::from_std(ttl).unwrap_or_default(),
+                expires_at: now + ttl,
             };
             guard.checkpoint_lease = Some(token.clone());
             Ok(Some(token))
@@ -603,7 +603,7 @@ impl SharedCheckpointPort for InMemorySharedMetadataAdapter {
             let active = guard.checkpoint_lease.as_ref().is_some_and(|lease| {
                 lease.owner == request.lease.owner
                     && lease.fencing_token == request.lease.fencing_token
-                    && lease.expires_at > Utc::now()
+                    && lease.expires_at > Timestamp::now()
             });
             if !active {
                 return Err(SharedMetadataError::LeaseLost {
@@ -745,8 +745,8 @@ impl SharedSessionPort for InMemorySharedMetadataAdapter {
                 "register_session",
             )?;
             let mut guard = self.state.lock().expect("state lock");
-            let now = Utc::now();
-            let expires_at = now + chrono::Duration::from_std(request.ttl).unwrap_or_default();
+            let now = Timestamp::now();
+            let expires_at = now + request.ttl;
             let session = ClientSession {
                 session_id: request.session_id,
                 build: request.build.clone(),
@@ -793,12 +793,12 @@ impl SharedSessionPort for InMemorySharedMetadataAdapter {
                     detail: RedactedBackendMessage::new("session owner or fencing token mismatch"),
                 });
             }
-            let now = Utc::now();
+            let now = Timestamp::now();
             if session.lease_expires_at <= now {
                 session.fencing_token += 1;
             }
             session.heartbeat_at = now;
-            session.lease_expires_at = now + chrono::Duration::from_std(ttl).unwrap_or_default();
+            session.lease_expires_at = now + ttl;
             session.policy_epoch = session.policy_epoch.max(policy_epoch as i64);
             Ok(SessionLease {
                 session_id: session.session_id,
@@ -825,7 +825,7 @@ impl SharedSessionPort for InMemorySharedMetadataAdapter {
             {
                 session.fencing_token += 1;
                 session.active = false;
-                session.lease_expires_at = Utc::now();
+                session.lease_expires_at = Timestamp::now();
                 stored_owner.clear();
             }
             Ok(())
@@ -868,7 +868,7 @@ impl SharedFileLockPort for InMemorySharedMetadataAdapter {
         Box::pin(async move {
             ctx.check("read_file_lock")?;
             let guard = self.state.lock().expect("state lock");
-            let now_ms = Utc::now().timestamp_millis() + guard.clock_offset_ms;
+            let now_ms = Timestamp::now().as_millisecond() + guard.clock_offset_ms;
             Ok(coordination::file_locks::live_file_lock_lease(
                 guard.file_locks.get(&ino).cloned(),
                 now_ms,
@@ -892,7 +892,7 @@ impl SharedFileLockPort for InMemorySharedMetadataAdapter {
                 "acquire_file_lock",
             )?;
             let mut guard = self.state.lock().expect("state lock");
-            let now_ms = Utc::now().timestamp_millis() + guard.clock_offset_ms;
+            let now_ms = Timestamp::now().as_millisecond() + guard.clock_offset_ms;
             let current = guard.file_locks.get(&ino).cloned();
             let prior_gen = current.as_ref().map_or(0, |lease| lease.generation);
             match coordination::file_locks::evaluate_file_lock_acquire(
@@ -931,7 +931,7 @@ impl SharedFileLockPort for InMemorySharedMetadataAdapter {
         Box::pin(async move {
             ctx.check("renew_file_lock")?;
             let mut guard = self.state.lock().expect("state lock");
-            let now_ms = Utc::now().timestamp_millis() + guard.clock_offset_ms;
+            let now_ms = Timestamp::now().as_millisecond() + guard.clock_offset_ms;
             let current = guard.file_locks.get(&ino).cloned();
             match coordination::file_locks::evaluate_file_lock_renew(
                 current.as_ref(),
@@ -965,7 +965,7 @@ impl SharedFileLockPort for InMemorySharedMetadataAdapter {
         Box::pin(async move {
             ctx.check("release_file_lock")?;
             let mut guard = self.state.lock().expect("state lock");
-            let now_ms = Utc::now().timestamp_millis() + guard.clock_offset_ms;
+            let now_ms = Timestamp::now().as_millisecond() + guard.clock_offset_ms;
             let current = guard.file_locks.get(&ino).cloned();
             match coordination::file_locks::evaluate_file_lock_release(
                 current.as_ref(),
@@ -1011,7 +1011,7 @@ impl SharedJanitorLockPort for InMemorySharedMetadataAdapter {
                 "try_acquire_janitor_lock",
             )?;
             let mut guard = self.state.lock().expect("state lock");
-            let now = Utc::now() + chrono::Duration::milliseconds(guard.clock_offset_ms);
+            let now = Timestamp::now() + jiff::SignedDuration::from_millis(guard.clock_offset_ms);
             let Some(expires_at) = coordination::leases::compute_lease_expiry(now, ttl) else {
                 return Err(SharedMetadataError::Storage {
                     operation: "try_acquire_janitor_lock",
@@ -1047,7 +1047,7 @@ impl SharedJanitorLockPort for InMemorySharedMetadataAdapter {
                 "renew_janitor_lock",
             )?;
             let mut guard = self.state.lock().expect("state lock");
-            let now = Utc::now() + chrono::Duration::milliseconds(guard.clock_offset_ms);
+            let now = Timestamp::now() + jiff::SignedDuration::from_millis(guard.clock_offset_ms);
             let Some(expires_at) = coordination::leases::compute_lease_expiry(now, ttl) else {
                 return Ok(None);
             };
@@ -1077,7 +1077,7 @@ impl SharedJanitorLockPort for InMemorySharedMetadataAdapter {
                 "release_janitor_lock",
             )?;
             let mut guard = self.state.lock().expect("state lock");
-            let now = Utc::now() + chrono::Duration::milliseconds(guard.clock_offset_ms);
+            let now = Timestamp::now() + jiff::SignedDuration::from_millis(guard.clock_offset_ms);
             let tombstone = coordination::leases::evaluate_exclusive_lease_release(
                 guard.janitor_lock.as_ref(),
                 lease,
@@ -3713,7 +3713,7 @@ mod coordination_tests {
             );
 
             // Stale Client A is fenced and rejected on renew and release.
-            let now_ms = Utc::now().timestamp_millis()
+            let now_ms = Timestamp::now().as_millisecond()
                 + adapter.state.lock().expect("state").clock_offset_ms;
             assert!(is_file_lock_owner_fenced(
                 Some(&lease_b),
@@ -4245,7 +4245,7 @@ mod coordination_tests {
             assert!(
                 client_b
                     .cache()
-                    .get_live(ino, Utc::now().timestamp_millis())
+                    .get_live(ino, Timestamp::now().as_millisecond())
                     .is_some()
             );
 
@@ -4297,7 +4297,7 @@ mod coordination_tests {
                 async move {
                     let deadline = Instant::now() + Duration::from_secs(2);
                     while cache_ref
-                        .get_live(ino, Utc::now().timestamp_millis())
+                        .get_live(ino, Timestamp::now().as_millisecond())
                         .is_some()
                     {
                         assert!(
@@ -4313,7 +4313,7 @@ mod coordination_tests {
             assert!(
                 client_b
                     .cache()
-                    .get_live(ino, Utc::now().timestamp_millis())
+                    .get_live(ino, Timestamp::now().as_millisecond())
                     .is_none(),
                 "fallback safety refresh must reconcile lost release notification"
             );
@@ -4407,7 +4407,7 @@ mod coordination_tests {
                 async move {
                     let deadline = Instant::now() + Duration::from_secs(2);
                     while cache_ref
-                        .get_live(stale_ino, Utc::now().timestamp_millis())
+                        .get_live(stale_ino, Timestamp::now().as_millisecond())
                         .is_some()
                     {
                         assert!(

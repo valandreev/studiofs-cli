@@ -249,8 +249,8 @@ impl MountArgs {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeZone, Utc};
     use clap::error::ErrorKind;
+    use jiff::Timestamp;
     use sha2::{Digest, Sha256};
     use std::path::Path;
     use std::sync::Arc;
@@ -421,20 +421,21 @@ mod tests {
     }
 
     struct CliClock {
-        now: chrono::DateTime<Utc>,
+        now: Timestamp,
     }
 
     impl SnapshotClock for CliClock {
-        fn now(&self) -> chrono::DateTime<Utc> {
+        fn now(&self) -> Timestamp {
             self.now
         }
 
         fn sleep_until<'a>(
             &'a self,
-            deadline: chrono::DateTime<Utc>,
+            deadline: Timestamp,
             cancel: tokio_util::sync::CancellationToken,
         ) -> SnapshotPortFuture<'a, ()> {
-            let delay = (deadline - self.now).to_std().unwrap_or_default();
+            let delay = std::time::Duration::try_from(deadline.duration_since(self.now))
+                .unwrap_or_default();
             Box::pin(async move {
                 tokio::select! {
                     _ = cancel.cancelled() => Err(SnapshotPortError::Cancelled),
@@ -461,8 +462,8 @@ mod tests {
                 owner: owner.to_string(),
                 cache_volume_uuid: cache_volume_uuid.to_string(),
                 cache_sha256: *cache_sha256,
-                expires_at: Utc::now() + chrono::Duration::from_std(lease_for).unwrap_or_default(),
-                heartbeat_at: Utc::now(),
+                expires_at: Timestamp::now() + lease_for,
+                heartbeat_at: Timestamp::now(),
                 fencing_token: 1,
                 released: false,
             };
@@ -495,7 +496,7 @@ mod tests {
         lifecycle: SnapshotLifecycle,
         descriptor: Option<SnapshotArtifactDescriptor>,
     ) -> SnapshotCatalogEntry {
-        let captured_at = Utc.with_ymd_and_hms(2026, 8, 14, 9, 0, 0).unwrap();
+        let captured_at = "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap();
         let volume = SnapshotVolumeContext::new(
             41,
             "cli-snapshot-test",
@@ -638,7 +639,9 @@ mod tests {
             jobs.clone(),
             artifacts.clone(),
             Arc::new(CliMountStore),
-            Arc::new(CliClock { now: Utc::now() }),
+            Arc::new(CliClock {
+                now: Timestamp::now(),
+            }),
             studiofs_vfs::SnapshotMountConfig::new(root.path()),
         )
         .expect("test ports should produce a valid production session");

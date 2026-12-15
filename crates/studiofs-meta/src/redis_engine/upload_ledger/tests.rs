@@ -174,7 +174,7 @@ fn janitor_lease() -> LeaseToken {
     LeaseToken {
         owner: "client-a".to_owned(),
         fencing_token: 9,
-        expires_at: chrono::Utc::now(),
+        expires_at: jiff::Timestamp::now(),
     }
 }
 

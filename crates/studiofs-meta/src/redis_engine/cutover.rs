@@ -384,8 +384,8 @@ mod tests {
             },
             policy_epoch: 0,
             fencing_token: token,
-            heartbeat_at: chrono::Utc::now(),
-            lease_expires_at: chrono::Utc::now(),
+            heartbeat_at: jiff::Timestamp::now(),
+            lease_expires_at: jiff::Timestamp::now(),
             active,
         }
     }

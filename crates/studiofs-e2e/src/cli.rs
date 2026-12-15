@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use chrono::{SecondsFormat, Utc};
 use clap::{Args, Parser, Subcommand};
+use jiff::Timestamp;
 
 use crate::backend_matrix::{self, BackendMatrixRequest};
 use crate::baseline_gate::{self, BaselineGateRequest};
@@ -725,7 +725,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
 }
 
 fn timestamp() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    format!("{:.3}", Timestamp::now())
 }
 
 const HELD_HELPER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
