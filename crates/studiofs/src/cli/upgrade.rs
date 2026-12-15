@@ -30,14 +30,9 @@ impl UpgradeArgs {
             !cfg!(all(target_os = "linux", not(target_env = "gnu"))),
             "Only GNU/Linux packages are available"
         );
-        // Development builds append the commit in parentheses after their SemVer.
-        let current = Version::parse(
-            env!("STUDIOFS_BUILD_VERSION")
-                .split_whitespace()
-                .next()
-                .context("Missing StudioFS build version")?,
-        )?;
-        let exe = std::env::current_exe().context("Cannot locate the installed StudioFS binary")?;
+        let current = build_version(env!("STUDIOFS_BUILD_VERSION"))?;
+        let exe = install::resolve_exe(std::env::current_exe()?)
+            .context("Cannot locate the installed StudioFS binary")?;
         let client = github_client()?;
         update(&current, target, self.check, &exe, |url, limit| {
             let response = client
@@ -53,6 +48,16 @@ impl UpgradeArgs {
             read_limited(response, limit).context("Failed to download the GitHub release")
         })
     }
+}
+
+// Development builds append the commit in parentheses after their SemVer.
+fn build_version(value: &str) -> Result<Version> {
+    Ok(Version::parse(
+        value
+            .split_whitespace()
+            .next()
+            .context("Missing StudioFS build version")?,
+    )?)
 }
 
 fn github_client() -> Result<reqwest::blocking::Client> {
@@ -129,7 +134,7 @@ fn update(
 ) -> Result<()> {
     println!("Current StudioFS version: {current}");
     let mut latest: Option<(Version, Release)> = None;
-    for page in 1.. {
+    for page in 1..=10 {
         let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100&page={page}");
         let releases: Vec<Release> = serde_json::from_slice(&fetch(&url, 16 * 1024 * 1024)?)
             .context("Invalid GitHub Releases response")?;
@@ -146,6 +151,7 @@ fn update(
                 continue;
             };
             if version.pre.is_empty()
+                && version.build.is_empty()
                 && latest
                     .as_ref()
                     .is_none_or(|(v, _)| version.cmp_precedence(v).is_gt())

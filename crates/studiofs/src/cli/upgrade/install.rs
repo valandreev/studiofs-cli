@@ -2,8 +2,16 @@ use anyhow::{Context, Result};
 use std::{
     fs::{self, File},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+pub(super) fn resolve_exe(exe: PathBuf) -> std::io::Result<PathBuf> {
+    if fs::symlink_metadata(&exe)?.file_type().is_symlink() {
+        fs::canonicalize(exe)
+    } else {
+        Ok(exe)
+    }
+}
 
 // Lock the executable itself so aliases and different client roots share the guard.
 // A mount retains its shared handle until dispatch (including teardown) returns.
@@ -79,7 +87,7 @@ fn swap(exe: &Path, stage: tempfile::TempPath, version: &semver::Version) -> Res
 pub(crate) fn cleanup() {
     // Only the installed target version may retire its own predecessor.
     if let (Ok(exe), Ok(version)) = (
-        std::env::current_exe(),
+        std::env::current_exe().and_then(resolve_exe),
         semver::Version::parse(env!("CARGO_PKG_VERSION")),
     ) {
         let _ = fs::remove_file(backup(&exe, &version));
@@ -89,6 +97,51 @@ pub(crate) fn cleanup() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_preserves_link_and_executable_mode_but_drops_special_bits() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = studiofs_test_support::workspace_target_tempdir("upgrade-link-");
+        let exe = dir.path().join("studiofs");
+        let link = dir.path().join("alias");
+        fs::write(&exe, b"previous").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o6755)).unwrap();
+        symlink("studiofs", &link).unwrap();
+        replace(
+            &resolve_exe(link.clone()).unwrap(),
+            b"new",
+            &semver::Version::new(1, 2, 3),
+        )
+        .unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(fs::read(&exe).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(exe).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn swap_refuses_existing_backup() {
+        let dir = studiofs_test_support::workspace_target_tempdir("upgrade-backup-");
+        let exe = dir.path().join("studiofs.exe");
+        let version = semver::Version::new(1, 2, 3);
+        let old = backup(&exe, &version);
+        fs::write(&exe, b"installed").unwrap();
+        fs::write(&old, b"previous").unwrap();
+        let stage = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        assert!(
+            swap(&exe, stage, &version)
+                .unwrap_err()
+                .to_string()
+                .contains("already exists")
+        );
+        assert_eq!(fs::read(exe).unwrap(), b"installed");
+        assert_eq!(fs::read(old).unwrap(), b"previous");
+    }
 
     #[test]
     fn interrupted_windows_swap_restores_previous_binary() {

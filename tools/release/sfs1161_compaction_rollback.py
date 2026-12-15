@@ -428,7 +428,7 @@ def stopped_probes_readonly_first(c: base.Client, ver: str, vol: str, run_old_st
         ("new", c.migration_command("new")),
         ("new", "status"),
         ("old", "compatibility"),
-        ("old", "upgrade"),
+        ("old", c.migration_command("old")),
     ]
     if run_old_status:
         probe_plan.append(("old", "status"))

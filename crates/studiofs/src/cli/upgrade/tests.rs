@@ -61,6 +61,7 @@ fn releases(name: &str) -> Vec<u8> {
         release("v3.0.0", true, false, "ignore"),
         release("v2.0.0", false, true, "ignore"),
         release("v1.11.0-rc.1", false, false, "ignore"),
+        release("v1.12.0+local", false, false, "ignore"),
         release("v1.9.0", false, false, "ignore"),
         release("v1.10.0", false, false, name),
     ])
@@ -95,12 +96,31 @@ fn check_and_non_newer_versions_never_fetch_assets_or_open_binary() {
 }
 
 fn archive(target: &str, manifest_target: &str) -> Vec<u8> {
-    let info = serde_json::to_vec(&json!({
+    fixture(target, manifest_target, "")
+}
+
+fn fixture(target: &str, manifest_target: &str, fault: &str) -> Vec<u8> {
+    let mut info = json!({
         "version":"1.10.0", "target":manifest_target, "binary_sha256":hex::encode(Sha256::digest(NEW))
-    })).unwrap();
+    });
+    match fault {
+        "version" => info["version"] = json!("1.9.0"),
+        "digest" => info["binary_sha256"] = json!("0".repeat(64)),
+        _ => {}
+    }
+    let info = serde_json::to_vec(&info).unwrap();
     if target == WINDOWS {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for (file, bytes) in [("studiofs.exe", NEW), ("BUILD-INFO.json", &info)] {
+            if fault == "link" && file == "studiofs.exe" {
+                zip.add_symlink(
+                    format!("studiofs-1.10.0-x86_64-pc-windows/{file}"),
+                    "other",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+                continue;
+            }
             zip.start_file(
                 format!("studiofs-1.10.0-x86_64-pc-windows/{file}"),
                 zip::write::SimpleFileOptions::default(),
@@ -116,8 +136,20 @@ fn archive(target: &str, manifest_target: &str) -> Vec<u8> {
         ));
         for (file, bytes) in [("studiofs", NEW), ("BUILD-INFO.json", &info)] {
             let mut header = tar::Header::new_ustar();
+            if fault == "link" && file == "studiofs" {
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_link_name("other").unwrap();
+            }
             header.set_size(bytes.len() as u64);
             header.set_cksum();
+            if fault == "duplicate" && file == "studiofs" {
+                tar.append_data(
+                    &mut header,
+                    "studiofs-1.10.0-aarch64-linux-gnu/studiofs",
+                    bytes,
+                )
+                .unwrap();
+            }
             tar.append_data(
                 &mut header,
                 format!("studiofs-1.10.0-aarch64-linux-gnu/{file}"),
@@ -200,4 +232,82 @@ fn redirects_are_limited_to_github_asset_storage() {
         "http://objects.githubusercontent.com/github-production-release-asset/123/a"
     ));
     assert!(!allowed("https://objects.githubusercontent.com/unrelated"));
+}
+
+#[test]
+fn dirty_build_only_upgrades_to_a_newer_stable_version() {
+    let current = build_version("0.3.0-dev.0-dirty (e918776b8)").unwrap();
+    assert_eq!(current.to_string(), "0.3.0-dev.0-dirty");
+    for stable in ["0.2.8", "0.3.0"] {
+        let mut calls = 0;
+        let result = update(
+            &current,
+            WINDOWS,
+            false,
+            std::path::Path::new("unused"),
+            |_, _| {
+                calls += 1;
+                Ok(serde_json::to_vec(&[json!({"tag_name":format!("v{stable}"),"draft":false,"prerelease":false,"assets":[]})]).unwrap())
+            },
+        );
+        assert_eq!(calls, 1);
+        if stable == "0.2.8" {
+            result.unwrap();
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Release v0.3.0 is missing")
+            );
+        }
+    }
+}
+
+#[test]
+fn release_pagination_is_bounded() {
+    let page = serde_json::to_vec(&vec![
+        json!({"tag_name":"v1.0.0+local","draft":false,"prerelease":false,"assets":[]});
+        100
+    ])
+    .unwrap();
+    let mut calls = 0;
+    let error = update(
+        &Version::new(0, 2, 8),
+        WINDOWS,
+        true,
+        std::path::Path::new("unused"),
+        |_, _| {
+            calls += 1;
+            assert!(calls <= 10);
+            Ok(page.clone())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(calls, 10);
+    assert!(error.to_string().contains("No stable"));
+}
+
+#[test]
+fn rejects_invalid_manifest_and_archive_members() {
+    let version = Version::new(1, 10, 0);
+    for (target, fault, expected) in [
+        (WINDOWS, "version", "Wrong StudioFS version"),
+        (LINUX, "digest", "executable SHA-256 mismatch"),
+        (WINDOWS, "link", "Invalid ZIP member"),
+        (LINUX, "link", "Invalid or duplicate tar member"),
+        (LINUX, "duplicate", "Invalid or duplicate tar member"),
+    ] {
+        let bytes = fixture(target, target, fault);
+        let checksum = format!(
+            "{:x}  {}",
+            Sha256::digest(&bytes),
+            package::name(&version, target)
+        );
+        let error = package::verify(&bytes, checksum.as_bytes(), &version, target).unwrap_err();
+        assert!(
+            error.to_string().contains(expected),
+            "{target} {fault}: {error:#}"
+        );
+    }
 }

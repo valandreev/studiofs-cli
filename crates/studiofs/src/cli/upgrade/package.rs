@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
 pub(super) fn target(os: &str, arch: &str) -> Result<&'static str> {
     Ok(match (os, arch) {
@@ -63,7 +63,8 @@ pub(super) fn verify(
         let root = filename.trim_end_matches(".tar.gz");
         let binary_path = format!("{root}/studiofs");
         let info_path = format!("{root}/BUILD-INFO.json");
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+        let mut tar =
+            tar::Archive::new(flate2::read::GzDecoder::new(archive).take(MAX_PACKAGE * 2));
         let mut binary = None;
         let mut info = None;
         for entry in tar.entries()? {
