@@ -491,7 +491,7 @@ coverage and outstanding platform gates.
 
 ### Rolling upgrade and encrypted payloads
 
-The native Linux FUSE and macOS macFUSE smoke commands below have not yet run.
+The Linux FUSE run is recorded below. The macOS macFUSE command remains separate.
 
 ```sh
 python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform linux-fuse --run-id mixed-linux --retain always
@@ -598,7 +598,8 @@ final tree comparison includes payload checksums.
 
 ### Snapshot-Policy Handoff Release Check (Required for 0.3.0)
 
-Status: required, not yet run. The mixed-release matrix above never transfers
+Status: PostgreSQL passed under the pinned rules. Valkey failed before handoff
+on the candidate recorded below. The mixed-release matrix above never transfers
 the snapshot evaluator lease, and the single-version timestamp fixtures cannot
 show a skipped or duplicate slot across an upgrade. Snapshot scheduling must record this
 check for the final 0.3.0 release candidate, and that candidate must pass it.
@@ -621,9 +622,97 @@ published 0.2.8 binary and the exact 0.3.0 candidate on the same volume:
    one ready snapshot for each of the two slots.
 
 Place the two slots around the 2026 Vancouver rule change where the published
-client can run at that date. Slots are daily and evaluation uses controller
-time, so use disposable runner-owned services with a controlled clock. Never
-change the clock of shared services. Record both binary SHA-256 digests.
+client can run at that date. Both releases use the mount's system clock for
+slot selection and controller time for lease fencing. Moving only the
+controller clock cannot advance a daily slot. Use disposable runner-owned
+services. Never change a host or shared service clock. Record both binary hashes.
+
+### Rolling release verification on Windows and Linux
+
+On 2026-12-15 the clean 0.3.0 commit `749f34646d08fa21a92e76695a78ba8d10ddc47a`
+ran on Windows 11 26300 / WinFSP 2.2.26286.14d6e02 and Ubuntu 24.04.5 on
+WSL2 6.6.114.1 / FUSE 3.14.0 (ext4). Both used x86-64, rustc and Cargo
+1.100.1, Docker 29.10.1, Compose 5.8.1, PostgreSQL 18, Valkey 9.2.1 and
+RustFS. Python was 3.13.7 and 3.12.3 respectively. Each checkout had a private
+target directory. [Linux CI](https://github.com/valandreev/studiofs-cli/actions/runs/49500134635)
+passed. Full suites, macOS and physical disk exhaustion were outside this run.
+
+| Binary SHA-256 | Windows | Linux |
+| --- | --- | --- |
+| Published 0.2.5 | `3209db3985bf0a83ea3c87920e9a873bf3419aa3d3da3d7c75dbcaf6146eb74c` | `5d9e521dd9aab7488d5307bf56fab73b86a2bdc52c400407c5b1d1f10b027e68` |
+| Published 0.2.8 | `63e213391dce27a11fadfff3fe71d4f7ddd975bfe957add30bd11e0351338e00` | `b41d277c881c2cabe72ea600b62eaa31968ebd60dde84287068b28ea25286931` |
+| Candidate | `db25e46d027c7c5aef65c16622378369a0e541ed578fa8555f50cb28433ef1c6` | `1a516f727746217da717d7bdb5bf7449d7503babfa6acd53de57b47566d13705` |
+| Test successor | `15049ce0bad7b5b33f99dbe39c671cdf775baa2be152d432de068480187f9ec0` | `ac0ff20cfe7f6d3e4f9ea949566cb359cb16083eb1d9387d680a65604b9c239a` |
+
+The table uses `P` for the run prefix (`s999-w` or `s999-l`). For example,
+`Pf-postgres` means `s999-wf-postgres` or `s999-lf-postgres`. Use fresh IDs
+when repeating. Set `platform` to `windows-winfsp` or `linux-fuse` and `bin` to
+the corresponding `target/debug/studiofs[.exe]`. Windows used port ranges
+41600–41649, 41650–41679 and 41680–41699. Linux used 41700–41749,
+41750–41779 and 41780–41799. Reports live under `target/e2e-runs/<id>/`.
+
+```sh
+python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform "$platform" --run-id "$P" --retain always --port-range "$mixed"
+target/debug/studiofs-e2e backend-matrix --scenario mounted-client-crash-restart-recovery --scenario postgres-outage-multi-client-recovery --scenario rustfs-outage-multi-client-recovery --studiofs-bin "$bin" --infra compose --retain always --run-id-prefix "${P}f" --port-range "$faults"
+target/debug/studiofs-e2e run "$scenario" --meta-backend "$backend" --studiofs-bin "$bin" --infra compose --retain always --run-id "$id" --port-range "$single"
+```
+
+| Check and run ID | Windows | Linux |
+| --- | --- | --- |
+| 0.2.5 PG `P`, 0.2.8 PG `P-028-postgres`, Valkey `P-028-valkey` | 4/4, 4/4, 3/3 | 4/4, 4/4, 3/3 |
+| Forced restart, controller loss and S3 loss, `Pf-postgres` | 3/3 | 3/3 |
+| Valkey restart `Pf-valkey`, isolated controller and S3 runs `Pc`, `Ps` | failed before injection | failed before injection |
+| PG `mounted-logical-quota` growth refusal and recovery `Pq` | passed | passed |
+| VFS `storage_full` and WinFSP `storage_full` or bridge `posix::tests::` | 9 + 2 passed | 8 + 9 passed |
+
+All six mixed trees converged. On fresh candidate-only Valkey volumes,
+client A stayed `mounted/local_ready` through the 30 s readiness deadline
+despite successful sync. Redis init skips engine priming. A deferred mount
+without a persisted client slot skips allocator bootstrap and
+`try_complete_catchup_sync` excludes `LocalReady`. The runner skipped the two
+outages after the failed restart setup. Separate runs hit the same gate.
+Linux matrix preflight stopped `s999-ls` as stale, so the isolated S3 check
+used `--root target/s999-isolated --run-id s999-lsi --port-range 41840-41859`.
+Valkey does not support the runner's logical quota scenario.
+
+On Linux, `cargo test --locked -p studiofs-meta --lib` passed
+`concurrent_mounts_apply_once` (add `--features test-successor`),
+`cutover_dry_run_blocks_active_and_expired_unsupported_sessions_on_live_postgres`
+(both with `-- --ignored` on disposable PG), `rolling_expansion_migrate_respects_offline_supported_readers`,
+`unknown_required_capabilities_never_grant_write_authority` and
+`timestamp_contract_policy_zone_names_and_vancouver`. The same package with
+`--features redis --test redis_mount_live rolling_expansion_valkey_lost_lease_and_lost_reply_preserve_registry -- --ignored`
+passed against disposable Valkey (`s999-meta`). No Valkey expansion ships here.
+
+**Handoff.** Linux used Compose projects `s999-clock` and `s999-time` with
+libfaketime 0.9.10 (+600 s, monotonic excluded) only in the controllers.
+Set `snapshot <volume> policy set --daily-at 01:01 --timezone America/Vancouver --retention 14d`
+once on 0.2.8. Schedule a few minutes ahead under the binaries' rules so the
+first mount catches up yesterday's slot. Stop it after completion, mount the
+candidate on the same volume, change a file and observe the next slot.
+While each mount owns the lease, run
+`python3 tools/test_successor/check_policy_slot.py <container> <postgres|valkey> <mount-pid> 1 <first-UTC> [<second-UTC>]`
+on a single-volume controller. Compare the first snapshot ID across both reads.
+
+The initial 01:57 probe caught up December 14 at 09:57Z and timed out
+before the next pinned slot. The initial mount check also watched the parent
+directory. The corrected probe watched the volume subdirectory.
+Both chrono-tz 0.10.4 and Jiff's pinned jiff-tzdb 0.1.4 use IANA 2025b
+(UTC−8), while Python zoneinfo with 2026f gives UTC−7. The fresh 01:01
+probe produced `2026-12-14T09:01:00Z` and `2026-12-15T09:01:00Z`
+(2026f predicts 08:01Z each day).
+PG generation 1 transferred from PID 269597 to 269865. At 08:58:21Z client
+time the controller showed 09:08:21Z and only one slot. The second appeared
+after 09:01Z client time, with two distinct completed jobs and two ready
+snapshots in total. The November transition was not simulated. On Valkey
+0.2.8 stored generation 1 but took no lease in 120 s and produced no slot.
+Both versions' `build_snapshot_policy_evaluator` require `metadata.postgres`,
+absent on Valkey. The candidate takeover there remains untested.
+
+The old-object authentication and selective reads exercise ChaCha20-Poly1305
+0.11, HKDF 0.13 and SHA-2 0.11. Checkpoint and event replay exercise serde
+1.0.230. Concurrent expansion, publication and restart exercise standard
+locks, parking_lot 0.12.5 and Tokio 1.54.2. The handoff covers Jiff on PG.
 
 ### Windows/WinFSP Release Verification for redb 5
 
