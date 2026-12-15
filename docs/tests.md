@@ -511,6 +511,19 @@ for the original ID, its -028-postgres and -028-valkey variants, and the
 -028-backend-matrix.json summary alongside the run directories. A skipped
 operation or missing report fails the gate.
 
+On 2026-12-15, clean commit `db2b93ac45c83864db457c03217ad39fcec99c30`
+passed on Windows x64 with WinFSP 2.2.26286.14d6e02, postgres:18-alpine,
+rustfs/rustfs:latest and Valkey 9.2.1. The run used `--port-range 37200-37249`
+and one candidate SHA-256 `aa55838251aa8bac52df6a34ac833a489108571dfac01aa1366be651e5f84e13`.
+
+| Run ID | UTC including cleanup | Result |
+| --- | --- | --- |
+| `sfs985-20261215093411` | 07:35:34-07:37:21 | 0.2.5 PostgreSQL 4/4 |
+| `sfs985-20261215093411-028-postgres` | 07:37:23-07:38:43 | 0.2.8 PostgreSQL 4/4 |
+| `sfs985-20261215093411-028-valkey` | 07:38:45-07:40:00 | 0.2.8 Valkey 3/3 |
+
+All trees converged. Refusal checks cover mounted access and raw bucket
+contents. They do not fingerprint every metadata relation or session.
 
 ### SFS-1142 Published 0.2.5 and Workspace Release Matrix
 
@@ -556,8 +569,8 @@ check requires that. The policy also lists `payload.stfs.v3` as required.
 Both releases support it, but this matrix never writes v3 objects. The
 `mounted-compression` scenario above covers STFS v3.
 
-The matrix runs mixed clients side by side, each with its own cache. A
-client switches releases only on a fresh cache. Same-cache rollback is
+The 0.2.5 pair runs side by side, each client with its own cache. In this
+pair a client switches releases only on a fresh cache. Same-cache rollback is
 covered by the SFS-1139 evidence in
 [persisted-format-compatibility.md](persisted-format-compatibility.md#sfs-1139-rollback-evidence).
 
@@ -1523,8 +1536,8 @@ target/debug/studiofs-e2e backend-matrix --studiofs-bin target/debug/studiofs \
   --run-id-prefix <prefix> --infra compose --retain always
 ```
 
-Without `--scenario` it runs the `backend-matrix` selector, which holds every
-registered scenario whose `supported_meta_backends` lists both backends.
+Without `--scenario` it runs the `backend-matrix` selector, which includes
+dual-backend scenarios except the opt-in forward-compatibility matrix.
 Scenarios that read or stop PostgreSQL directly (Snapshot v2 recovery, the
 large-history fixture, Recoverable Trash durability, the Janitor CLI
 scenarios) stay PostgreSQL-only, and so do the
