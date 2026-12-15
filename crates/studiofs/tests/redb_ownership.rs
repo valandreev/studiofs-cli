@@ -96,13 +96,13 @@ fn sfs1140_cli_probes_leave_cache_unchanged_and_surface_busy() {
     );
     assert!(String::from_utf8_lossy(&status.stdout).contains("Pending uploads:    1"));
 
-    // With no PostgreSQL binding, both commands stop after their local probe.
+    // With no shared authority binding, both commands stop after their local probe.
     for args in &probes[1..] {
         let output = run_cli(root, args);
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("no PostgreSQL authority binding"),
+            stderr.contains("no shared metadata authority binding"),
             "{args:?}: {stderr}"
         );
     }
