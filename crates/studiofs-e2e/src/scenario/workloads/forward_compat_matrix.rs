@@ -2118,19 +2118,26 @@ fn run_baseline_successor_pair(
                 // 3. Activate while baseline session is ACTIVE -> MUST BE REFUSED.
                 let baseline_sessions = active_baseline_sessions(config)?;
                 let epoch_before = observe_protocol_state(config)?.policy_epoch;
+                let mut activate = vec![
+                    "mupdate".into(),
+                    config.volume_name.clone(),
+                    "--cache-dir".into(),
+                    controller
+                        .client_by_name(CLIENT_SUCCESSOR)?
+                        .cache_dir
+                        .display()
+                        .to_string(),
+                    "--feature".into(),
+                    SUCCESSOR_XATTR_CAPABILITY.into(),
+                    "--phase".into(),
+                    "activate".into(),
+                    "--role".into(),
+                    "read".into(),
+                ];
                 let active_refusal = controller.run_cli_allow_failure(
                     CLIENT_SUCCESSOR,
                     "cutover-activate-refused-active-baseline",
-                    vec![
-                        "mupdate".into(),
-                        config.volume_name.clone(),
-                        "--feature".into(),
-                        SUCCESSOR_XATTR_CAPABILITY.into(),
-                        "--phase".into(),
-                        "activate".into(),
-                        "--role".into(),
-                        "read".into(),
-                    ],
+                    activate.clone(),
                 )?;
                 assert_refusal(
                     "activation with an active baseline session",
@@ -2171,16 +2178,7 @@ fn run_baseline_successor_pair(
                 let expired_refusal = controller.run_cli_allow_failure(
                     CLIENT_SUCCESSOR,
                     "cutover-activate-refused-expired-session",
-                    vec![
-                        "mupdate".into(),
-                        config.volume_name.clone(),
-                        "--feature".into(),
-                        SUCCESSOR_XATTR_CAPABILITY.into(),
-                        "--phase".into(),
-                        "activate".into(),
-                        "--role".into(),
-                        "read".into(),
-                    ],
+                    activate.clone(),
                 )?;
                 assert_refusal(
                     "activation with an expired baseline session",
@@ -2263,17 +2261,7 @@ fn run_baseline_successor_pair(
                 seed_compatible_xattr_policy(config)?;
                 expire_all_client_sessions(config)?;
                 let before_activation = observe_shared_state(config)?;
-                let activate = vec![
-                    "mupdate".into(),
-                    config.volume_name.clone(),
-                    "--feature".into(),
-                    SUCCESSOR_XATTR_CAPABILITY.into(),
-                    "--phase".into(),
-                    "activate".into(),
-                    "--role".into(),
-                    "read".into(),
-                    "--accept-offline-clients".into(),
-                ];
+                activate.push("--accept-offline-clients".into());
                 let activation_epochs = observe_protocol_epochs(config)?;
                 if crash_rollback_enabled() {
                     let interrupted = with_sql_fault(config, &ACTIVATION_FAULT, || {
