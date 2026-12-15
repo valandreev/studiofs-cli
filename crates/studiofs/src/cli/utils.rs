@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, anyhow};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -269,7 +268,7 @@ impl MountLockGuard {
 
 impl Drop for MountLockGuard {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.lock_file);
+        let _ = self.lock_file.unlock();
     }
 }
 
@@ -297,10 +296,10 @@ fn open_mount_lock_file(mount_point: &str) -> Result<File> {
 }
 
 fn try_acquire_mount_lock_file(lock_file: File) -> Result<Option<File>> {
-    match lock_file.try_lock_exclusive() {
+    match lock_file.try_lock() {
         Ok(()) => Ok(Some(lock_file)),
-        Err(error) if error.kind() == fs2::lock_contended_error().kind() => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }
 }
 
@@ -1303,6 +1302,53 @@ mod tests {
         drop(new_mount);
         remove_pid_file_if_unlocked(&path, open_lock()).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn mount_lock_excludes_other_processes_until_close() {
+        const PROBE: &str = "STUDIOFS_TEST_MOUNT_LOCK_PROBE";
+        if let Some(path) = std::env::var_os(PROBE) {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            let acquired = try_acquire_mount_lock_file(file).unwrap().is_some();
+            println!("mount lock acquired = {acquired}");
+            return;
+        }
+
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let path = tmp.path().join("mount.lock");
+        std::fs::write(&path, b"existing lock file").unwrap();
+        let probe = |expected: bool| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(PROBE, &path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains(&format!("mount lock acquired = {expected}")),
+                "{output:?}"
+            );
+        };
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let owner = try_acquire_mount_lock_file(file).unwrap().unwrap();
+        probe(false);
+        drop(owner);
+        probe(true);
+        assert_eq!(std::fs::read(path).unwrap(), b"existing lock file");
     }
 
     #[test]

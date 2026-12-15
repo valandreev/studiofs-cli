@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, anyhow};
-use fs2::FileExt;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1272,7 +1271,7 @@ impl InvestigationStore {
             .with_context(|| format!("open investigation lock '{}'", lock_path.display()))?;
         ensure_private_file(&lock_path)?;
         lock_file
-            .lock_exclusive()
+            .lock()
             .with_context(|| format!("lock investigation store '{}'", lock_path.display()))?;
         Ok(StoreLockGuard { lock_file })
     }
@@ -1425,7 +1424,7 @@ struct StoreLockGuard {
 
 impl Drop for StoreLockGuard {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.lock_file);
+        let _ = self.lock_file.unlock();
     }
 }
 
