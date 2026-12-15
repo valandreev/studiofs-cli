@@ -246,7 +246,7 @@ impl SharedBackendHandle {
                 )
                 .await
                 .map_err(|error| match error {
-                    MetaError::SchemaMigrationPending { .. } => error,
+                    MetaError::SchemaMigrationPending { .. } | MetaError::Timeout(_) | MetaError::RemoteUnavailable(_) => error,
                     _ => MetaError::RepairRequired(
                         "Rolling metadata expansion could not be confirmed. Ask an administrator to check schema history and DDL privileges with `studiofs mupdate <volume> --dry-run` before retrying.".into(),
                     ),
@@ -259,7 +259,11 @@ impl SharedBackendHandle {
     }
 
     /// Check the required objects at admission and after losing remote validation.
-    pub(super) async fn revalidate_remote_layout(&self, ctx: &RemoteCallContext) -> MetaResult<()> {
+    pub(super) async fn revalidate_remote_layout(
+        &self,
+        ctx: &RemoteCallContext,
+        before_expansion: bool,
+    ) -> MetaResult<()> {
         match self {
             Self::Postgres { command_pool, .. } => {
                 let timeout = ctx.remaining().ok_or_else(|| {
@@ -269,10 +273,10 @@ impl SharedBackendHandle {
                     Arc::clone(command_pool),
                     timeout,
                     "validate mount schema",
-                    |client| {
-                        Box::pin(
-                            async move { PgMetaEngine::validate_mount_components(client).await },
-                        )
+                    move |client| {
+                        Box::pin(async move {
+                            PgMetaEngine::validate_mount_baseline(client, before_expansion).await
+                        })
                     },
                 )
                 .await

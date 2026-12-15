@@ -305,6 +305,11 @@ mod rolling_expansion_pg {
 
     fn baseline(dsn: &str) -> PgTestVolume {
         let volume = PgTestVolume::new(dsn, "rolling");
+        install_baseline(dsn);
+        volume
+    }
+
+    fn install_baseline(dsn: &str) {
         run_async(async {
             let mut conn = connect(dsn).await?;
             let client = &mut conn.client;
@@ -320,7 +325,6 @@ mod rolling_expansion_pg {
             Ok(())
         }).unwrap();
         check(dsn, 1);
-        volume
     }
 
     fn check(dsn: &str, version: i64) {
@@ -342,10 +346,65 @@ mod rolling_expansion_pg {
 
     #[test]
     #[ignore = "requires STUDIOFS_TEST_PG_DSN"]
-    fn concurrent_mounts_apply_once() {
+    fn unrelated_damage_prevents_expansion() {
         let dsn = pg_dsn().unwrap();
         let volume = baseline(&dsn);
+        let dir = studiofs_test_support::workspace_target_tempdir("damage-");
+        let path = dir.path().join("meta");
+        seed_local(&path, &volume.format_info());
+        execute_test_sql(&dsn, "DROP TABLE file_lock_leases".into()).unwrap();
+        let error = mount_rolling(&path, true).err().unwrap();
+        assert!(error.to_string().contains("file_lock_leases"));
+        check(&dsn, 1);
+    }
+
+    #[test]
+    #[ignore = "requires STUDIOFS_TEST_PG_DSN"]
+    fn lock_timeout_is_retryable() {
+        let dsn = pg_dsn().unwrap();
+        let volume = baseline(&dsn);
+        let dir = studiofs_test_support::workspace_target_tempdir("busy-");
+        let path = dir.path().join("meta");
+        seed_local(&path, &volume.format_info());
+        let _guard = run_async(async {
+            let conn = connect(&dsn).await?;
+            conn.client
+                .batch_execute("SELECT pg_advisory_lock(902202603)")
+                .await
+                .unwrap();
+            Ok(conn)
+        })
+        .unwrap();
+        let error = mount_rolling(&path, true).err().unwrap();
+        assert!(
+            matches!(error, MetaError::Timeout(ref message) if message.contains("another client is expanding the schema")),
+            "{error}"
+        );
+        check(&dsn, 1);
+    }
+
+    #[test]
+    #[ignore = "requires STUDIOFS_TEST_PG_DSN"]
+    fn concurrent_mounts_apply_once() {
+        let dsn = pg_dsn().unwrap();
+        let volume = PgTestVolume::new(&dsn, "rolling");
         let dir = studiofs_test_support::workspace_target_tempdir("race-");
+        // Keep an admitted peer alive across the baseline and expansion.
+        let peer_path = dir.path().join("peer");
+        seed_local(&peer_path, &volume.format_info());
+        let peer = crate::open_meta_engine_for_mount(
+            &peer_path,
+            crate::MetaOpenOptions {
+                background_poll: false,
+                defer_remote_startup_probes: false,
+                ..Default::default()
+            },
+            Arc::new(crate::MountAccess::writable_live()),
+        )
+        .unwrap();
+        install_baseline(&dsn);
+        peer.create_dir(ROOT_INO, b"before", 0, 0, 0o755).unwrap();
+        peer.flush_metadata().unwrap();
         let paths = ["a", "b"].map(|name| dir.path().join(name));
         for path in &paths {
             seed_local(path, &volume.format_info());
@@ -360,14 +419,28 @@ mod rolling_expansion_pg {
         })
         .unwrap();
         std::thread::scope(|scope| {
+            // Admission may take longer than lock_timeout. Rendezvous only
+            // after both mounts have passed policy, before either starts DDL.
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
             let handles = paths.each_ref().map(|path| {
+                let mut access = crate::MountAccess::writable_live();
+                access.expansion_barrier = Some(barrier.clone());
                 scope.spawn(move || {
-                    let engine = mount_rolling(path, true).unwrap();
+                    let engine = crate::open_meta_engine_for_mount(
+                        path,
+                        crate::MetaOpenOptions {
+                            background_poll: false,
+                            defer_remote_startup_probes: true,
+                            ..Default::default()
+                        },
+                        Arc::new(access),
+                    )
+                    .unwrap();
                     engine.prepare_for_close().unwrap();
                 })
             });
             let both_waiting = run_async(async {
-                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                let deadline = std::time::Instant::now() + Duration::from_secs(20);
                 let mut both = false;
                 while std::time::Instant::now() < deadline {
                     if scalar(&guard.client,"SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objid=902202603 AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())").await >= 2 {
@@ -384,6 +457,9 @@ mod rolling_expansion_pg {
             }
             check(&dsn, 2);
             assert!(both_waiting);
+            peer.create_dir(ROOT_INO, b"after", 0, 0, 0o755).unwrap();
+            peer.flush_metadata().unwrap();
+            peer.prepare_for_close().unwrap();
         });
     }
 
@@ -465,7 +541,7 @@ mod rolling_expansion_pg {
         check(&dsn, 1);
         execute_test_sql(
             &dsn,
-            "UPDATE studiofs_schema_components SET version=3 WHERE component='core'".into(),
+            "CREATE TABLE studiofs_successor_probe(vol bigint); UPDATE studiofs_schema_components SET version=3 WHERE component='core'".into(),
         )
         .unwrap();
         mount_rolling(&path, true)
@@ -495,10 +571,7 @@ mod rolling_expansion_pg {
         let dir = studiofs_test_support::workspace_target_tempdir("refuse-");
         let path = dir.path().join("meta.redb");
         seed_local(&path, &volume.format_info());
-        mount_rolling(&path, false)
-            .unwrap()
-            .prepare_for_close()
-            .unwrap();
+        assert!(mount_rolling(&path, false).is_err());
         check(&dsn, 1);
         let mut policy = crate::volume_protocol::VolumeProtocol::baseline();
         let cap = "metadata.future.v1".to_owned();
@@ -519,14 +592,7 @@ mod rolling_expansion_pg {
             Ok(())
         })
         .unwrap();
-        let read_only = mount_rolling(&path, true).unwrap();
-        assert!(
-            read_only
-                .create_dir(ROOT_INO, b"refused", 0, 0, 0o755)
-                .is_err()
-        );
-        read_only.prepare_for_close().unwrap();
-        drop(read_only);
+        assert!(mount_rolling(&path, true).is_err());
         check(&dsn, 1);
         volume.update_uuid("other");
         assert!(matches!(

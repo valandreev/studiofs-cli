@@ -10,6 +10,8 @@ use std::sync::Mutex;
 pub struct MountAccess {
     state: Mutex<State>,
     pub(crate) writable_live: bool,
+    #[cfg(all(test, feature = "test-successor"))]
+    pub(crate) expansion_barrier: Option<std::sync::Arc<tokio::sync::Barrier>>,
 }
 
 #[derive(Default)]

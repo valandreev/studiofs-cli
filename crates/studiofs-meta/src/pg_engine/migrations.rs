@@ -365,6 +365,8 @@ pub(super) fn pg_failure(context: &str, error: &tokio_postgres::Error) -> MetaEr
     // Backend text may echo connection data, so only the SQLSTATE is kept.
     // A statement PostgreSQL rejected is a storage error, not lost connectivity.
     match error.code() {
+        Some(code) if *code == tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE =>
+            MetaError::Timeout("Schema lock timed out (55P03); another client is expanding the schema. Retry the mount shortly.".into()),
         Some(code) => MetaError::Storage(format!("{context} failed (SQLSTATE {})", code.code())),
         None => MetaError::RemoteUnavailable(format!("{context} failed")),
     }
@@ -454,7 +456,16 @@ where
     Ok(())
 }
 
-fn eligible(step: &Migration) -> bool {
+impl Migration {
+    pub(super) fn supplies_mount_object(&self, entry: &str) -> bool {
+        cfg!(feature = "test-successor")
+            && self.component == CORE_COMPONENT
+            && self.version == 2
+            && entry == "core:studiofs_successor_probe"
+    }
+}
+
+pub(super) fn eligible(step: &Migration) -> bool {
     step.rolling && step.phase == MigrationPhase::Additive
 }
 

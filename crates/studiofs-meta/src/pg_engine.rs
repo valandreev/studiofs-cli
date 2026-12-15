@@ -1259,7 +1259,7 @@ impl PgMetaEngine {
             tokio_util::sync::CancellationToken::new(),
         );
         if revalidate_layout {
-            backend.revalidate_remote_layout(&ctx).await?;
+            backend.revalidate_remote_layout(&ctx, false).await?;
         }
         let head = backend
             .ports()
@@ -1533,15 +1533,31 @@ impl PgMetaEngine {
         // Finish the read-only probes before even reserving a client slot.
         let write_refusal = if let Some(access) = &mount_access {
             let writable_live = access.writable_live;
+            #[cfg(all(test, feature = "test-successor"))]
+            let expansion_barrier = access.expansion_barrier.clone();
             let probe = backend.clone();
             let uuid = info.uuid.clone();
             remote_runtime.block_on(async move {
                 tokio::time::timeout(probe.port_deadline_budget(), async {
                     crate::mount_access::admit(&uuid, probe.fetch_remote_uuid(volume_id).await)?;
-                    let (_, _, write) = Self::read_mount_policy(probe.clone(), volume_id, true).await?;
-                    if writable_live && write.is_ok() && migrations::has_rolling_steps() {
+                    if !writable_live || !migrations::has_rolling_steps()
+                        || probe.backend_kind() != MetadataBackend::Postgres
+                    {
+                        let (_, _, write) = Self::read_mount_policy(probe, volume_id, true).await?;
+                        return Ok::<_, MetaError>(write.err());
+                    }
+                    let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
+                        probe.port_deadline_budget(), tokio_util::sync::CancellationToken::new());
+                    probe.revalidate_remote_layout(&ctx, true).await?;
+                    let (_, _, write) = Self::read_mount_policy(probe.clone(), volume_id, false).await?;
+                    if write.is_ok() {
+                        #[cfg(all(test, feature = "test-successor"))]
+                        if let Some(barrier) = expansion_barrier {
+                            barrier.wait().await;
+                        }
                         probe.expand_on_mount().await?;
                     }
+                    probe.revalidate_remote_layout(&ctx, false).await?;
                     Ok::<_, MetaError>(write.err())
                 })
                 .await
