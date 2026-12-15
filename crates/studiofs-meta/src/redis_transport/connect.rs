@@ -1522,6 +1522,38 @@ mod tests {
 
     #[cfg(feature = "postgres")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_deferred_redis_mount_waits_for_the_allocator() {
+        use crate::{MetaReplication, MountAccess, PgMetaEngine, PgOpenOptions, PgSyncLifecycle};
+
+        let state = Arc::new(Mutex::new(FakeRedisState::default()));
+        let (port, server) =
+            fake_redis_with_state(Arc::new(Mutex::new("noeviction".into())), state).await;
+        let dir = studiofs_test_support::workspace_target_tempdir("mount-first-");
+        let path = dir.path().join("meta.db");
+        seed_redis_mount(&path, port, 1);
+        let engine = PgMetaEngine::open_inner(
+            &path,
+            PgOpenOptions {
+                background_poll: false,
+                defer_remote_startup_probes: true,
+                ..Default::default()
+            },
+            Some(Arc::new(MountAccess::default())),
+        )
+        .unwrap();
+
+        // Background sync bootstraps the allocator only from this state.
+        assert_eq!(
+            engine.pg_sync_status().lifecycle,
+            PgSyncLifecycle::AllocatorPending
+        );
+        engine.prepare_for_close().unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mount_access_redis_running_mount_keeps_local_io_during_outage() {
         use crate::allocator_state::{AllocatorRecord, AllocatorStateV1};
         use crate::types::ROOT_INO;
