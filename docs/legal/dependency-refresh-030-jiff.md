@@ -1,6 +1,6 @@
 # SFS-1155 timestamp dependency review for 0.3.0
 
-Reviewed 2026-12-15 against the lockfile at acc45fe58. StudioFS now uses
+Reviewed 2026-12-15 against the lockfile rebased onto 3679ed582. StudioFS now uses
 Jiff 0.2.46 directly in the CLI, metadata, VFS and E2E crates. This version
 was already locked. The PostgreSQL driver supports this line with
 `with-jiff-0_2`. Metadata pins jiff-tzdb 0.1.4 (previously 0.1.5 transitively)
@@ -26,7 +26,7 @@ also reflects the workspace version change from its previous 0.2.7 baseline.
 Generated the inventory on Linux from locked all-feature metadata following
 [license compliance](license-compliance.md). Both generator self-tests, the
 policy probes, cargo-deny license checks and notice generation passed. The
-review bundle covers 669 third-party packages with zero unresolved evidence
+review bundle covers 674 third-party packages with zero unresolved evidence
 entries. Cargo-deny still warns about deprecated WinFsp SPDX identifiers.
 Cargo audit returned success with eleven allowed warnings on other packages.
 No RustSec ignores were added. Distribution still requires the release checks
