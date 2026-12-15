@@ -6,7 +6,7 @@ Maintain this living ExecPlan according to `.agent/PLANS.md`.
 
 A 0.3.0 client must share snapshots and policy slots with supported 0.2.x clients.
 Remove the unmaintained chrono and chrono-tz dependencies without RustSec ignores.
-The baseline is 6af39a8bb. In `crates/studiofs-meta/src/snapshot.rs`, a cut
+The original baseline was 6af39a8bb. The final branch starts at acc45fe58. In `crates/studiofs-meta/src/snapshot.rs`, a cut
 identifies a volume, version and UTC instant. The daily policy maps wall-clock
 time and a calendar date to a slot. PostgreSQL owns shared server time and
 Redis stores decimal milliseconds. Local filesystem metadata keeps its numeric
@@ -18,8 +18,8 @@ representation. Background publication and foreground serving stay separate.
 - [x] (2026-12-15 01:57Z) Captured current bytes and fixed-clock behavior on chrono.
 - [x] (2026-12-15 02:05Z) Migrated all four crates. Checked Windows and WSL
   behavior, PostgreSQL range errors and all-target Clippy on Rust 1.95.
-- [ ] Revalidate after integrating the updated main branch.
-- [ ] Review locked dependency and license changes.
+- [x] (2026-12-15 02:08Z) Revalidated on acc45fe58 with the two local commits.
+- [x] (2026-12-15 02:08Z) Verified the lockfile, inventory and notice bundle.
 
 ## Decision Log
 
@@ -56,20 +56,25 @@ Use the existing release gates for mixed clients and data safety.
 ## Concrete Steps and validation
 
 Run at the repository root with Cargo output under target. Set only the local
-test DSN for ignored PG tests, without logging its value.
+test DSN for ignored PG tests, without logging its value. In WSL add --locked
+after cargo test, run the four non-service commands with an ext4 target, and
+generate both the all-feature metadata and reviewed inventory on Linux.
 
     cargo test -p studiofs-meta --features redis --lib -- snapshot::tests:: snapshot_policy::tests:: timestamp_contract catalog_entry_maps_a_ready_snapshot exclusive_lease_takeover
     cargo test -p studiofs-vfs --lib -- timestamp_contract persisted_last_used missing_last_used linux_profile_draft_trashinfo evaluator_reclaims worker_records_retryable
     cargo test -p studiofs --bin studiofs -- timestamp_contract snapshot_parser parses_daily_daemon default_report_path
     cargo test -p studiofs-e2e --lib -- timestamp_contract scenario_lifecycle_skips_unsupported_platform
     cargo test -p studiofs-meta --lib -- --ignored snapshot_timestamp_pg_round_trip policy_slot_claim_and_job_insert_are_one_transaction pg_session_port_returns_persisted_lease_expiry
+    cargo +1.95.0 check -p studiofs-meta --features redis --tests --locked
     cargo +1.95.0 clippy -p studiofs-meta -p studiofs-vfs -p studiofs -p studiofs-e2e --all-targets --locked -- -D warnings
     cargo fmt --all -- --check
     git diff --check
+    cargo tree -i chrono
+    cargo tree -i chrono-tz
     cargo audit
     cargo metadata --locked --all-features --format-version 1 > target/sfs-1155-metadata.json
     python docs/legal/generate-rust-dependency-inventory.py --self-test
-    python docs/legal/generate-rust-dependency-inventory.py --metadata target/sfs-1155-metadata.json
+    python3 docs/legal/generate-rust-dependency-inventory.py --metadata target/sfs-1155-metadata.json
     cargo deny --locked check licenses
     python docs/legal/check-license-policy.py
     python docs/legal/generate-third-party-notices.py --self-test
@@ -94,8 +99,11 @@ The shared read helper uses try_get because PostgreSQL can return year 10000
 and 24:00:00, both outside the respective Jiff ranges.
 
 The main branch advanced to acc45fe58 during testing. Removing the CLI fs2
-edge changes the inventory input hash. Rebase the two local commits before
-generating the final review bundle.
+edge changes the inventory input hash. The two local commits were rebased before
+generating the final review bundle. The resulting tree matched the independent
+Git merge-tree calculation. Windows Cargo omitted getrandom 0.3.4 from filtered
+Linux metadata despite listing it in the target tree. Generating on Linux
+resolved the mismatch without changes to the generator or policy.
 
 ## Outcomes & Retrospective
 
@@ -104,5 +112,20 @@ in WSL (9 CLI including pprof). The configured test database failed provisioning
 An isolated PostgreSQL 18 instance passed all three live tests after initial
 concurrent provisioning failed for two clients.
 
+After the rebase, Windows passed 43 metadata, 5 VFS, 8 CLI, 3 E2E runner
+and 3 live PostgreSQL tests. Linux under WSL passed 43 metadata, 5 VFS,
+9 CLI and 3 E2E runner tests. A Windows build overlapping the rebase saw
+transient chrono imports. The clean post-rebase rerun passed. Rust 1.95
+check and Clippy, formatting and diff checks passed. Both reverse tree
+queries returned exit 101 with no matching package. The audit returned
+eleven allowed warnings on unrelated dependencies. License checks passed
+with 669 third-party packages and zero unresolved notice evidence entries.
+The reviewed lock hash and every package checksum match the generated inventory.
+
+The tests cover Redis encodings without a live Redis service. Native macOS,
+mounted and mixed-release checks remain with the release gates. No contract
+failure requiring an owner decision was observed.
+
 Revision 2026-12-15. Recorded the approved scope and compatibility checks.
 Updated after migration to record PostgreSQL evidence and the inventory base change.
+Updated after the rebase to record Linux inventory regeneration.
