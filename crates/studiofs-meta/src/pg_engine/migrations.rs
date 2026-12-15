@@ -457,6 +457,9 @@ where
 }
 
 impl Migration {
+    /// Mount requirements this rolling step creates, as `component:object`.
+    /// A new rolling step must list its own here, or the first upgraded mount
+    /// refuses before it can apply the step.
     pub(super) fn supplies_mount_object(&self, entry: &str) -> bool {
         cfg!(feature = "test-successor")
             && self.component == CORE_COMPONENT

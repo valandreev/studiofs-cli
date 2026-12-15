@@ -1433,8 +1433,8 @@ impl MountPlan {
                     != studiofs_meta::PgSyncLifecycle::ReadOnlyCompatible
             {
                 let root = cache_path.canonicalize()?;
-                source_meta
-                    .record_payload_root(root.to_str().context("Invalid payload cache path")?)?;
+                // A non-UTF-8 path records no match: cutover refuses, the mount does not.
+                source_meta.record_payload_root(root.to_str().unwrap_or_default())?;
             }
             let backend = backend_factory();
             let diagnostics_runtime_fingerprint = LiveMountRuntimeFingerprint {

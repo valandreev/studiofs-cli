@@ -1092,6 +1092,7 @@ mod tests {
         let stopped = RedbMetaEngine::open_read_only(&path).unwrap();
         let root = stopped.last_payload_root().unwrap();
         assert!(super::cache_matches(root.as_deref(), &custom));
+        assert!(!super::cache_matches(Some(""), &custom));
         std::fs::remove_file(stage.join("pending")).unwrap();
         let (format, state) = stopped.upgrade_and_cutover_state().unwrap();
         let facts =
