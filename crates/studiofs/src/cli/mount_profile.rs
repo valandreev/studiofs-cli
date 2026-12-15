@@ -563,14 +563,7 @@ fn render_cpu_pprof(
         ReportData::Reports(reports) => reports,
         ReportData::RawPprof(bytes) => return Ok(bytes.clone()),
     };
-    let start_nanos = started_at
-        .timestamp_nanos_opt()
-        .and_then(|nanos| u64::try_from(nanos).ok())
-        .unwrap_or_default();
-    let elapsed_nanos = (finished_at - started_at)
-        .num_nanoseconds()
-        .and_then(|nanos| u64::try_from(nanos).ok())
-        .unwrap_or_default();
+    let (start_nanos, elapsed_nanos) = profile_nanos(started_at, finished_at);
     let profile = pprof::encode(reports, sample_rate, start_nanos, elapsed_nanos);
     let mut encoded = Vec::new();
     profile.encode(&mut encoded)?;
@@ -656,4 +649,24 @@ fn send_profile(
         ));
     }
     Ok(())
+}
+
+fn profile_nanos(started_at: DateTime<Utc>, finished_at: DateTime<Utc>) -> (u64, u64) {
+    let start_nanos = started_at
+        .timestamp_nanos_opt()
+        .and_then(|nanos| u64::try_from(nanos).ok())
+        .unwrap_or_default();
+    let elapsed_nanos = (finished_at - started_at)
+        .num_nanoseconds()
+        .and_then(|nanos| u64::try_from(nanos).ok())
+        .unwrap_or_default();
+    (start_nanos, elapsed_nanos)
+}
+
+#[test]
+fn timestamp_contract_pprof_nanos() {
+    let start = "1970-01-01T00:00:01.000000002Z".parse().unwrap();
+    let end = "1970-01-01T00:00:01.000000009Z".parse().unwrap();
+    assert_eq!(profile_nanos(start, end), (1_000_000_002, 7));
+    assert_eq!(profile_nanos(end, start), (1_000_000_009, 0));
 }

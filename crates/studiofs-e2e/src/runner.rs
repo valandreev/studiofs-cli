@@ -3046,12 +3046,20 @@ fn absolute_without_requiring_exists(path: &Path) -> PathBuf {
 }
 
 fn generated_run_id() -> String {
-    let suffix = Uuid::new_v4().simple().to_string();
-    format!("{}-{}", Utc::now().format("%Y%m%dT%H%M%SZ"), &suffix[..6])
+    run_id_at(Utc::now(), Uuid::new_v4())
+}
+
+fn run_id_at(now: chrono::DateTime<Utc>, id: Uuid) -> String {
+    let suffix = id.simple().to_string();
+    format!("{}-{}", now.format("%Y%m%dT%H%M%SZ"), &suffix[..6])
 }
 
 pub(crate) fn timestamp() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    timestamp_at(Utc::now())
+}
+
+fn timestamp_at(now: chrono::DateTime<Utc>) -> String {
+    now.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn duration_millis(started_at: Instant) -> u64 {
@@ -3070,6 +3078,13 @@ fn host_platform() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamp_contract_run_id_and_millis() {
+        let now = "2026-12-01T02:03:04.120999Z".parse().unwrap();
+        assert_eq!(timestamp_at(now), "2026-12-01T02:03:04.120Z");
+        assert_eq!(run_id_at(now, Uuid::nil()), "20261201T020304Z-000000");
+    }
     use crate::infra::command_streams_output;
     use crate::infra::{CommandExecutor, CommandOutput, InfraMode};
     use crate::runner_lifecycle::DEFAULT_SCENARIO_CHILD_TIMEOUT;

@@ -2284,7 +2284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persisted_last_used_state_survives_session_restart() {
+    async fn timestamp_contract_persisted_last_used_state_survives_session_restart() {
         let root = studiofs_test_support::workspace_target_tempdir("snapshot-v2-mount-cache-");
         let now = Utc.with_ymd_and_hms(2026, 8, 14, 9, 0, 0).unwrap();
         let snapshot_volume = volume(41, "00000000-0000-0000-0000-000000000041");
@@ -2316,7 +2316,12 @@ mod tests {
             let cache_path = mount.cache_key().cache_path(root.path());
             mount.release().await.expect("release mount lease");
             assert!(mount.metadata().is_none());
-            assert!(super::last_used_path(&cache_path).exists());
+            let sidecar = super::last_used_path(&cache_path);
+            assert_eq!(
+                std::fs::read_to_string(&sidecar).unwrap(),
+                "2026-08-14T09:00:00+00:00"
+            );
+            std::fs::write(sidecar, "2026-08-14T08:59:59.120+00:00").unwrap();
             cache_path
         };
 

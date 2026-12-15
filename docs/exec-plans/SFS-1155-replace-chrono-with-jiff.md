@@ -1,0 +1,97 @@
+# Preserve timestamp contracts while replacing chrono (SFS-1155)
+
+Maintain this living ExecPlan according to `.agent/PLANS.md`.
+
+## Purpose and context
+
+A 0.3.0 client must share snapshots and policy slots with supported 0.2.x clients.
+Remove the unmaintained chrono and chrono-tz dependencies without RustSec ignores.
+The baseline is 6af39a8bb. In `crates/studiofs-meta/src/snapshot.rs`, a cut
+identifies a volume, version and UTC instant. The daily policy maps wall-clock
+time and a calendar date to a slot. PostgreSQL owns shared server time and
+Redis stores decimal milliseconds. Local filesystem metadata keeps its numeric
+representation. Background publication and foreground serving stay separate.
+
+## Progress
+
+- [x] (2026-12-15 01:46Z) Verified the four crates, snapshot policy contract and driver.
+- [x] (2026-12-15 01:57Z) Captured current bytes and fixed-clock behavior on chrono.
+- [ ] Migrate and rerun focused checks.
+- [ ] Review locked dependency and license changes.
+
+## Decision Log
+
+On 2026-12-15 the approved design selected Jiff 0.2.46, already resolved via
+OpenDAL. Rust 1.95 and postgres-types 0.2.14 support it through
+`tokio-postgres/with-jiff-0_2`. Jiff 1 lacks this driver feature. The time 0.3
+alternative needs additional named-zone support. Use `Timestamp`, civil
+`Date`, `Time`, `DateTime`, `SignedDuration` and standard durations directly.
+
+Pin `jiff-tzdb = "=0.1.4"` and use its TZif bytes with `TimeZone::tzif`.
+The 2025b rules match chrono-tz 0.10.4 on 0.2.5–0.2.8. Newer rules can
+shift Vancouver's November 2026 schedule by an hour. Require exact spelling,
+exclude Factory, default to UTC, skip gaps, take the earlier fold instant and
+preserve latest-slot catch-up. Keep host-local trash dates independent.
+
+## Plan of Work and interfaces
+
+First add timestamp_contract fixtures to metadata, Redis, VFS, CLI and E2E,
+plus a live PostgreSQL parameter/result test. Commit before switching the
+workspace and four crate manifests. In snapshot and snapshot_ports preserve
+the old 0/3/6/9 fractional digits, Z for serde and +00:00 for RFC3339 display.
+Keep IDs at milliseconds. Use checked conversions for Jiff range limits.
+In pg_engine and shared_metadata preserve nullable timestamps, date/time and
+server clocks, with fallible row reads. In redis_engine use floor division
+of nanoseconds for signed milliseconds. Keep SQL, schema, units and keys.
+
+Port snapshot_mount cache sidecars and mtime fallback, snapshot_worker clocks
+and retries, retained_views trash dates, CLI log dates, policy parsing, SigV4,
+report names and pprof nanos, and E2E timestamps/run IDs. Regenerate the
+reviewed inventory and record provenance in docs/legal/dependency-refresh-030-jiff.md.
+The existing numeric inode/event formats and serving checkpoint need no edits.
+Use the existing release gates for mixed clients and data safety.
+
+## Concrete Steps and validation
+
+Run at the repository root with Cargo output under target. Set only the local
+test DSN for ignored PG tests, without logging its value.
+
+    cargo test -p studiofs-meta --features redis --lib -- snapshot::tests:: snapshot_policy::tests:: timestamp_contract catalog_entry_maps_a_ready_snapshot exclusive_lease_takeover
+    cargo test -p studiofs-vfs --lib -- timestamp_contract persisted_last_used missing_last_used linux_profile_draft_trashinfo evaluator_reclaims worker_records_retryable
+    cargo test -p studiofs --bin studiofs -- timestamp_contract snapshot_parser parses_daily_daemon default_report_path
+    cargo test -p studiofs-e2e --lib -- timestamp_contract scenario_lifecycle_skips_unsupported_platform
+    cargo test -p studiofs-meta --lib -- --ignored snapshot_timestamp_pg_round_trip policy_slot_claim_and_job_insert_are_one_transaction pg_session_port_returns_persisted_lease_expiry
+    cargo +1.95.0 clippy -p studiofs-meta -p studiofs-vfs -p studiofs -p studiofs-e2e --all-targets --locked -- -D warnings
+    cargo fmt --all -- --check
+    git diff --check
+    cargo audit
+    cargo metadata --locked --all-features --format-version 1 > target/sfs-1155-metadata.json
+    python docs/legal/generate-rust-dependency-inventory.py --self-test
+    python docs/legal/generate-rust-dependency-inventory.py --metadata target/sfs-1155-metadata.json
+    cargo deny --locked check licenses
+    python docs/legal/check-license-policy.py
+    python docs/legal/generate-third-party-notices.py --self-test
+    python docs/legal/generate-third-party-notices.py --output-dir target/license-compliance
+
+Expect nonzero passing tests before and after, including -1 ns, fixed-width
+fractions, PG microseconds around 2000, and Vancouver 09:00 mapping to 17:00Z
+on 2026-11-15. Both reverse cargo tree lookups should find no package.
+
+## Idempotence and recovery
+
+Rerun the focused checks and regeneration safely. Keep the fixture commit as
+the baseline. If a contract cannot be preserved, isolate the failing example
+and refer the choice to the owner before proceeding with that part.
+
+## Surprises & Discoveries
+
+The worktree has no local .env. The primary checkout provides the PG test setting.
+
+## Outcomes & Retrospective
+
+Chrono baseline passed on Windows (42 metadata, 5 VFS, 8 CLI, 3 E2E) and
+in WSL (9 CLI including pprof). The configured test database failed provisioning.
+An isolated PostgreSQL 18 instance passed all three live tests after initial
+concurrent provisioning failed for two clients.
+
+Revision 2026-12-15. Recorded the approved scope and compatibility checks.

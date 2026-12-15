@@ -250,6 +250,10 @@ fn check_volume(
     }
 }
 
+fn slot_millis(due_at: DateTime<Utc>) -> String {
+    due_at.timestamp_millis().to_string()
+}
+
 /// The slot map field for one resolved local slot.
 fn slot_field(
     generation: i64,
@@ -525,7 +529,7 @@ impl SnapshotPolicyStore for RedisSnapshotBackend {
                 }
                 SnapshotPolicySlot::Due { local_date, due_at } => {
                     let field = slot_field(record.generation, local_date, &record.policy);
-                    let due_ms = due_at.timestamp_millis().to_string();
+                    let due_ms = slot_millis(due_at);
                     let server_now = utc_from_millis(
                         server_time_ms(self.transport(), &ctx)
                             .await
@@ -663,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn enabled_policy_round_trips_generation_daily_time_and_latest_slot() {
+    fn timestamp_contract_enabled_policy_round_trips_generation_daily_time_and_latest_slot() {
         let state = policy_state_of(reply(&[
             "ok",
             "1",
@@ -754,13 +758,17 @@ mod tests {
     }
 
     #[test]
-    fn slot_field_is_generation_date_and_daily_time() {
+    fn timestamp_contract_slot_field_is_generation_date_and_daily_time() {
         let policy = SnapshotDailyPolicy::new(
             NaiveTime::from_hms_opt(2, 30, 0).unwrap(),
             "UTC",
             Duration::from_secs(3600),
         )
         .unwrap();
+        assert_eq!(
+            slot_millis("1969-12-31T23:59:59.999999999Z".parse().unwrap()),
+            "-1"
+        );
         let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
         assert_eq!(slot_field(5, date, &policy), "5:2026-12-07:02:30:00");
     }

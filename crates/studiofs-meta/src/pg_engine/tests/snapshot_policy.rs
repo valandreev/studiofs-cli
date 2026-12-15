@@ -558,3 +558,59 @@ fn snapshot_publish_ready_stores_all_payload_proofs() {
     })
     .expect("publish snapshot proofs");
 }
+
+#[test]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
+fn snapshot_timestamp_pg_round_trip() {
+    let dsn = pg_dsn().expect("local postgres required");
+    run_async(with_pg_test_client(&dsn, |client| async move {
+        for stamp in ["1999-12-31T23:59:59.999999Z", "2000-01-01T00:00:00.000001Z"] {
+            let instant: chrono::DateTime<Utc> = stamp.parse().unwrap();
+            let date: chrono::NaiveDate = stamp[..10].parse().unwrap();
+            let time: NaiveTime = stamp[11..stamp.len() - 1].parse().unwrap();
+            let none: Option<chrono::DateTime<Utc>> = None;
+            let row = client
+                .query_one(
+                    "SELECT $1::timestamptz, $2::date, $3::time, $4::timestamptz",
+                    &[&instant, &date, &time, &none],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.try_get::<_, chrono::DateTime<Utc>>(0).unwrap(), instant);
+            assert_eq!(row.try_get::<_, chrono::NaiveDate>(1).unwrap(), date);
+            assert_eq!(row.try_get::<_, NaiveTime>(2).unwrap(), time);
+            assert_eq!(
+                row.try_get::<_, Option<chrono::DateTime<Utc>>>(3).unwrap(),
+                None
+            );
+        }
+        // PostgreSQL truncates signed microseconds relative to 2000, TIME relative to midnight.
+        for (input, expected) in [
+            (
+                "1999-12-31T23:59:59.999998100Z",
+                "1999-12-31T23:59:59.999999Z",
+            ),
+            (
+                "2000-01-01T00:00:00.000001900Z",
+                "2000-01-01T00:00:00.000001Z",
+            ),
+        ] {
+            let instant: chrono::DateTime<Utc> = input.parse().unwrap();
+            let time: NaiveTime = "02:30:00.000001900".parse().unwrap();
+            let row = client
+                .query_one("SELECT $1::timestamptz, $2::time", &[&instant, &time])
+                .await
+                .unwrap();
+            assert_eq!(
+                row.try_get::<_, chrono::DateTime<Utc>>(0).unwrap(),
+                expected.parse::<chrono::DateTime<Utc>>().unwrap()
+            );
+            assert_eq!(
+                row.try_get::<_, NaiveTime>(1).unwrap(),
+                "02:30:00.000001".parse::<NaiveTime>().unwrap()
+            );
+        }
+        Ok(())
+    }))
+    .unwrap();
+}

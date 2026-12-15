@@ -40,8 +40,10 @@ fn sha256_hex_str(data: &[u8]) -> String {
 
 /// Format current timestamp as AWS SigV4 datetime (`YYYYMMDDTHHmmssZ`) and date (`YYYYMMDD`).
 fn fmt_datetime_now() -> (String, String) {
-    use chrono::{DateTime, Utc};
-    let dt: DateTime<Utc> = Utc::now();
+    sigv4_datetime(chrono::Utc::now())
+}
+
+fn sigv4_datetime(dt: chrono::DateTime<chrono::Utc>) -> (String, String) {
     let datetime = dt.format("%Y%m%dT%H%M%SZ").to_string();
     let date = dt.format("%Y%m%d").to_string();
     (datetime, date)
@@ -195,4 +197,13 @@ pub(crate) async fn bucket_create(
             Err(anyhow!("HTTP {status}: {body_text}"))
         }
     }
+}
+
+#[test]
+fn timestamp_contract_sigv4() {
+    let instant = "2024-03-01T00:00:01.999+01:00".parse().unwrap();
+    assert_eq!(
+        sigv4_datetime(instant),
+        ("20240229T230001Z".into(), "20240229".into())
+    );
 }

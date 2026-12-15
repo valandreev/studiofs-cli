@@ -1404,6 +1404,102 @@ mod tests {
     use super::*;
     use chrono::{NaiveDate, TimeZone, Utc};
 
+    fn assert_encoding<T>(value: &T, json: &str, bytes: &[u8])
+    where
+        T: Serialize + serde::de::DeserializeOwned + Eq + std::fmt::Debug,
+    {
+        assert_eq!(serde_json::to_string(value).unwrap(), json);
+        assert_eq!(&serde_json::from_str::<T>(json).unwrap(), value);
+        assert_eq!(postcard::to_allocvec(value).unwrap(), bytes);
+        assert_eq!(&postcard::from_bytes::<T>(bytes).unwrap(), value);
+    }
+
+    #[test]
+    fn timestamp_contract_cut_and_id() {
+        for (stamp, id) in [
+            (
+                "1969-12-31T23:59:59.999999999Z",
+                "vol.1969-12-31T23-59-59.999Z",
+            ),
+            ("1970-01-01T00:00:00Z", "vol.1970-01-01T00-00-00.000Z"),
+            ("1970-01-01T00:00:00.120Z", "vol.1970-01-01T00-00-00.120Z"),
+            (
+                "1970-01-01T00:00:00.123400Z",
+                "vol.1970-01-01T00-00-00.123Z",
+            ),
+            (
+                "1970-01-01T00:00:00.123456700Z",
+                "vol.1970-01-01T00-00-00.123Z",
+            ),
+        ] {
+            let cut = SnapshotCut::new(1, 2, stamp.parse().unwrap()).unwrap();
+            let json = format!(r#"{{"volume_id":1,"cut_version":2,"captured_at":"{stamp}"}}"#);
+            let mut bytes = vec![2, 4, u8::try_from(stamp.len()).unwrap()];
+            bytes.extend_from_slice(stamp.as_bytes());
+            assert_encoding(&cut, &json, &bytes);
+            assert_eq!(
+                SnapshotId::from_cut("vol", cut.captured_at()).unwrap(),
+                SnapshotId::parse(id).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_contract_policy_and_nullable_job() {
+        let policy = SnapshotDailyPolicy::with_default_timezone(
+            "02:30:00.120".parse().unwrap(),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_encoding(
+            &policy,
+            r#"{"daily_at":"02:30:00.120","timezone":"UTC","retention":{"ttl":{"secs":60,"nanos":0}}}"#,
+            b"\x0c02:30:00.120\x03UTC\x01\x3c\x00",
+        );
+        let slot = policy
+            .resolve_local_slot("2026-12-01".parse().unwrap())
+            .unwrap();
+        assert_encoding(
+            &slot,
+            r#"{"Due":{"local_date":"2026-12-01","due_at":"2026-12-01T02:30:00.120Z"}}"#,
+            b"\x00\x0a2026-12-01\x182026-12-01T02:30:00.120Z",
+        );
+        let job = SnapshotCreationJob {
+            snapshot_id: SnapshotId::parse("vol.1970-01-01T00-00-00.000Z").unwrap(),
+            state: SnapshotCreationState::Queued,
+            retry_count: 0,
+            owner: None,
+            lease_expires_at: None,
+            fencing_token: 1,
+            next_retry_at: Some("1970-01-01T00:00:00.123400Z".parse().unwrap()),
+            failure: None,
+        };
+        assert_encoding(&job,
+            r#"{"snapshot_id":"vol.1970-01-01T00-00-00.000Z","state":"Queued","retry_count":0,"owner":null,"lease_expires_at":null,"fencing_token":1,"next_retry_at":"1970-01-01T00:00:00.123400Z","failure":null}"#,
+            b"\x1cvol.1970-01-01T00-00-00.000Z\x00\x00\x00\x00\x02\x01\x1b1970-01-01T00:00:00.123400Z\x00");
+    }
+
+    #[test]
+    fn timestamp_contract_policy_zone_names_and_vancouver() {
+        let policy = |name| {
+            SnapshotDailyPolicy::new("09:00:00".parse().unwrap(), name, Duration::from_secs(60))
+        };
+        for invalid in ["america/vancouver", "Factory"] {
+            assert!(policy(invalid).is_err());
+        }
+        let date = "2026-11-15".parse().unwrap();
+        assert_eq!(
+            policy("America/Vancouver")
+                .unwrap()
+                .resolve_local_slot(date)
+                .unwrap(),
+            SnapshotPolicySlot::Due {
+                local_date: date,
+                due_at: "2026-11-15T17:00:00Z".parse().unwrap()
+            }
+        );
+    }
+
     #[test]
     fn origin_is_explicit_and_creation_state_is_not_lifecycle() {
         let manual = SnapshotOrigin::Manual;
