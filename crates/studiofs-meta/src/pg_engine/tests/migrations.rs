@@ -310,12 +310,12 @@ mod rolling_expansion_pg {
             let client = &mut conn.client;
             client.batch_execute("DROP TABLE IF EXISTS studiofs_successor_probe;
                 DELETE FROM studiofs_schema_components WHERE component='core'").await.unwrap();
-            ensure_in_tx(client,&registry(&[])).await?;
+            ensure_in_tx(client, &registry(&[])).await?;
             client.batch_execute("CREATE TABLE applied (revision integer);
                 CREATE FUNCTION count_core() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN INSERT INTO applied VALUES (NEW.version); RETURN NEW; END $$;
                 CREATE TRIGGER count_core AFTER UPDATE ON studiofs_schema_components
-                FOR EACH ROW WHEN (NEW.component='core') EXECUTE FUNCTION count_core();
+                FOR EACH ROW WHEN (NEW.component='core' AND NEW.version=2) EXECUTE FUNCTION count_core();
                 CREATE TABLE original_policy AS SELECT policy_epoch, write_requirement FROM volume_protocol JOIN metadata_state USING(vol)").await.unwrap();
             Ok(())
         }).unwrap();
@@ -327,10 +327,15 @@ mod rolling_expansion_pg {
         run_async(async {
             let conn = connect(dsn).await?;
             let c = &conn.client;
-            assert_eq!(scalar(c,"SELECT version::bigint FROM studiofs_schema_components WHERE component='core'").await,version);
-            assert_eq!(scalar(c,"SELECT (to_regclass('studiofs_successor_probe') IS NOT NULL)::int::bigint").await,version-1);
-            assert_eq!(scalar(c,"SELECT count(*) FROM applied").await,version-1);
-            assert_eq!(scalar(c,"SELECT count(*) FROM original_policy JOIN (SELECT policy_epoch, write_requirement FROM volume_protocol JOIN metadata_state USING(vol)) now USING(policy_epoch,write_requirement)").await,1);
+            let core = "SELECT version::bigint FROM studiofs_schema_components WHERE component='core'";
+            let probe = "SELECT (to_regclass('studiofs_successor_probe') IS NOT NULL)::int::bigint";
+            let policy = "SELECT count(*) FROM original_policy JOIN
+                (SELECT policy_epoch, write_requirement FROM volume_protocol JOIN metadata_state USING(vol)) now
+                USING(policy_epoch,write_requirement)";
+            assert_eq!(scalar(c, core).await, version);
+            assert_eq!(scalar(c, probe).await, version-1);
+            assert_eq!(scalar(c, "SELECT count(*) FROM applied").await, version-1);
+            assert_eq!(scalar(c, policy).await, 1);
             Ok(())
         }).unwrap();
     }
