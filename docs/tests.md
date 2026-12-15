@@ -1360,6 +1360,7 @@ disk, with mount points under `/Volumes/studiofs`.
 | Published 0.2.5 | `ce0cf7162ac776242e63eaf6c5599257b226d37d7890384edb94e292aad3fbd9` |
 | Published 0.2.8 | `f59bdda91000270926783df5fe297f43ed8bdfaa4c3c177d9140a0783cbc6fef` |
 | Candidate, debug build, `studiofs 0.3.0-dev.14 (2fe741eb)` | `240e1d3b1b8a5e80b9d56e0f8c841422ca73176b956b3fcfe9f53ec201fe88b1` |
+| Test successor, debug build from the same commit | `b6aa14518b1c0ed9137d200aa8baba16daa39b965784b3086b333a71fd90ff38` |
 
 **Mounted checks.** Reports are in `target/e2e-runs/<run ID>/`.
 
@@ -1383,11 +1384,20 @@ In the 0.2.8 runs on both backends:
 
 - One client upgraded to the candidate on its original cache, then rolled back
   to 0.2.8 on the same cache.
-- The 0.2.8 peer stayed mounted in the same process meanwhile. It kept reading
-  and writing, then remounted, caught up and converged.
-- A client killed with a pending upload while S3 was offline recovered the file
-  after restart.
+- The 0.2.8 peer stayed mounted in the same process and kept reading and
+  writing while the other client ran the candidate.
 - The candidate read a snapshot created by 0.2.8 through a cold cache.
+
+The Valkey run killed the candidate in `pending_restart`. The PostgreSQL run
+killed the test successor in `successor_expansion` after its synthetic core
+schema expansion. In both cases, the writer had a pending upload while S3 was
+offline and recovered the file on restart. The 0.2.8 peer then remounted,
+caught up and converged with the writer.
+
+For the candidate on PostgreSQL, the 0.2.5 run `s1225-m1` covered restart with
+unpublished data while S3 was offline and subsequent convergence in
+`dirty_restart_and_convergence`. Run `s1225-m1f-postgres` covered client crash
+recovery.
 
 The PostgreSQL run also read SFEC v1 objects captured from 0.2.0 and 0.2.4.
 
@@ -1423,6 +1433,8 @@ runs, 28 `studiofs-vfs` `lock_order` tests and the normally ignored
   candidate.
 - The full `release-gate` scenario set and the FSKit backend.
 - An in-place upgrade of a 0.2.5 cache to 0.3.0. The 0.2.5 runs use separate caches.
+- Daily policies on Valkey. Version 0.3.0 refuses to set them on Valkey.
+  That refusal was not retested on macOS.
 - `parking_lot` 0.13 performance on macOS.
 - The November 2026 Vancouver transition and a physically full disk.
 
