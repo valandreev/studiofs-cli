@@ -635,7 +635,7 @@ fault checks ran on both platforms; some focused checks and the policy handoff
 ran on Linux only. Daily policies do not run on Valkey, and the cases under
 "Not covered" were not run.
 
-The final runs on 2026-12-15 used the product code of commit
+The mounted matrix and fault runs on 2026-12-15 used the product code of commit
 `1b2a4aea537c380b7a339d0e84a8c58a010d8400`. The Windows checkout had one extra
 commit on top, with documentation and a test helper only.
 
@@ -651,7 +651,7 @@ commit on top, with documentation and a test helper only.
 | Published 0.2.8 | `63e213391dce27a11fadfff3fe71d4f7ddd975bfe957add30bd11e0351338e00` | `b41d277c881c2cabe72ea600b62eaa31968ebd60dde84287068b28ea25286931` |
 | Candidate | `6ed3091acae7ee4188916a88e82f9cfc3d13ceebb55fab81fd73961863ab97f5` | `352c100d065118365cad40ad11773035fee394967b749306ed3cf23a65efea38` |
 
-**Mounted checks on the final code.** Run IDs start with `s999-w3` on Windows
+**Mounted compatibility and fault checks.** Run IDs start with `s999-w3` on Windows
 and `s999-l3` on Linux, shown as `P`. Reports are in `target/e2e-runs/<id>/`.
 
 | Check | Run ID | Windows | Linux |
@@ -670,8 +670,7 @@ python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --p
 target/debug/studiofs-e2e backend-matrix --scenario mounted-client-crash-restart-recovery --scenario postgres-outage-multi-client-recovery --scenario rustfs-outage-multi-client-recovery --studiofs-bin "$bin" --infra compose --retain always --run-id-prefix "${P}f" --port-range "$faults"
 ```
 
-**Checks on the earlier commit.** The checks in this paragraph and the policy
-handoff ran on `749f34646d08fa21a92e76695a78ba8d10ddc47a` and were not repeated.
+**Checks on the earlier commit.** The checks in this paragraph ran on `749f34646d08fa21a92e76695a78ba8d10ddc47a` and were not repeated.
 Product behavior changed once between the two commits: a new Valkey volume can
 finish its first mount again. The first run found that defect, and the final
 Valkey fault runs cover the fix. The other source changes are renames and comments.
@@ -692,12 +691,17 @@ Valkey fault runs cover the fix. The other source changes are renames and commen
   (`-p studiofs-meta --features redis --test redis_mount_live -- --ignored`).
   0.3.0 ships no Valkey expansion.
 
-**Daily policy handoff on PostgreSQL.** It passed on Linux. One policy
+**Daily policy handoff on PostgreSQL.** It passed on Linux with commit
+`2fe741eb7c80d0ae30e1994acd4fcb82cb2724b0`, which adds only the Valkey policy
+refusal to the product code above (binary SHA-256
+`281afcf3edc0d5bbaf0692a7141135a983ebae75dee068b20ec6c6c5fe67f148`). One policy
 generation moved from a 0.2.8 client to the candidate. The two slots were
-`2026-12-14T09:01:00Z` and `2026-12-15T09:01:00Z`, each with one completed job
-and one ready snapshot. The metadata server clock ran 600 s ahead, through
-libfaketime in its container only. At 08:58:21Z client time the server showed
-09:08:21Z and the second slot had not started, so the client clock selects slots.
+`2026-12-14T11:12:00Z` and `2026-12-15T11:12:00Z`, each with one completed job
+and one ready snapshot. The first snapshot ID stayed the same.
+
+An earlier run on `749f34646` moved the PostgreSQL clock 600 s ahead, through
+libfaketime in its container only. The second slot did not start when the server
+clock reached it, only when the client clock did.
 
 To repeat the handoff:
 
@@ -714,13 +718,16 @@ To repeat the handoff:
    The first snapshot ID must be the same in both outputs.
 
 **Time zone rules.** Both releases contain the IANA 2025b rules, which place
-01:01 in Vancouver at 09:01Z in December 2026. The 2026f rules place it at
-08:01Z. 0.3.0 keeps 2025b so that old and new clients compute the same slot.
+03:12 in Vancouver at 11:12Z in December 2026. The 2026f rules place it at
+10:12Z. 0.3.0 keeps 2025b so that old and new clients compute the same slot.
 
 **Daily policies on Valkey.** No release runs them: a mounted client needs the
 PostgreSQL configuration to start the evaluator. A 0.2.8 client stored a policy
-but took no lease within 120 s and created no snapshot. 0.3.0 refuses
-`policy set` there, so there is no handoff to check.
+but took no lease within 120 s and created no snapshot. There is no handoff to
+check. On Valkey 9.2.1 with commit `2fe741eb7`, `policy set` returned an error and
+left a policy stored by 0.2.8 unchanged, and `policy cancel` removed it. A manual
+snapshot reached `Ready`. Its read-only mount returned the original file contents
+after the volume changed.
 
 **Updated dependencies.** Reading old encrypted objects exercises
 ChaCha20-Poly1305 0.11, HKDF 0.13 and SHA-2 0.11. Checkpoint and event replay
