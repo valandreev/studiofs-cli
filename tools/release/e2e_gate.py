@@ -15,9 +15,9 @@ Steps:
    another OS are reported as skipped.
    `valkey`: the Valkey-only release scenarios (`VALKEY_SCENARIOS`) in a run
    with `--meta-backend valkey`.
-4. `forward`: the SFS-1019 forward-compat matrix in its own sandbox, because the
+4. `forward`: the forward-compat matrix in its own sandbox, because the
    successor migrates the shared PostgreSQL irreversibly.
-5. `crash`: the same matrix with SFS-1020 crash/rollback fault injection.
+5. `crash`: the same matrix with crash recovery crash/rollback fault injection.
 
 Each step gets its own run id `<prefix>-<step>`. Every step runs even when an
 earlier one fails; the gate writes `<root>/<prefix>-summary.json` and exits 1

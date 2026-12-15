@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SFS-1040 external-server compatibility harness.
+"""external-server compatibility harness.
 
 Runs probe modules from ``tools/redis-compat/probes`` against pinned Kvrocks,
 Redis OSS, Valkey, Garnet, EloqKV and Lavik containers and records requirement-by-requirement

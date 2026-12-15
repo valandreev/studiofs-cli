@@ -1,4 +1,4 @@
-"""SFS-1040 server-semantics probes R4.1-R4.8.
+"""server-semantics probes R4.1-R4.8.
 
 Covers Lua access to server TIME, server-clock leases with fencing tokens, key
 TTL visibility, PEXPIRE precision, SELECT/namespaces, capability visibility

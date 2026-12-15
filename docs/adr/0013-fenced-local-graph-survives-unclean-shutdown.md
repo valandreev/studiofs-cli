@@ -1,6 +1,6 @@
 # A Fenced Local Graph Survives An Unclean Shutdown
 
-Status: accepted for graph recovery. The [mount admission contract](../juicefs-local-first-rust-contract.md#6-metadata-and-postgresql)
+Status: accepted for graph recovery. The [mount admission contract](../local-first-rust-contract.md#6-metadata-and-postgresql)
 supersedes the offline remount behavior below. Keeping a durable graph no
 longer permits native attachment without a live controller check.
 

@@ -143,7 +143,7 @@ jobs:
           timeout 20s dbus-run-session -- cargo test --locked -p studiofs --bin studiofs \
             tray::supported::tests::linux_backend_updates_and_stops_without_a_watcher \
             -- --exact --ignored --nocapture
-          timeout 20s env DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/studiofs-sfs-884 \
+          timeout 20s env DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/studiofs-missing-bus \
             cargo test --locked -p studiofs --bin studiofs \
             tray::supported::tests::linux_backend_returns_error_without_a_session_bus \
             -- --exact --ignored --nocapture

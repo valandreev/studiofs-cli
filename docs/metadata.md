@@ -1,7 +1,7 @@
 # Metadata Engine
 
 This page describes `studiofs-meta` under the canonical mounted-IO contract in
-[juicefs-local-first-rust-contract.md](./juicefs-local-first-rust-contract.md).
+[local-first-rust-contract.md](./local-first-rust-contract.md).
 The canonical PostgreSQL lifecycle, replay, and authority contract is
 [pg-sync-contract.md](./pg-sync-contract.md).
 Terms such as `base` and `overlay` below are metadata-internal names.

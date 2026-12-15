@@ -133,7 +133,7 @@ fn cold_observer_long_history_corpus_runs_seed_variants_and_replays_counterexamp
         "cold observer deep seeds have too little ordering diversity: {seed_reports:#?}"
     );
 
-    let artifact_root = unique_temp_dir("sfs397-cold-observer-counterexample");
+    let artifact_root = unique_temp_dir("observer-cold-observer-counterexample");
     std::fs::create_dir_all(artifact_root.path()).expect("create artifact root");
     let report = run_simulation_corpus(SimulationCorpusOptions {
         kind: SimulationCorpusKind::Fast,
@@ -194,7 +194,7 @@ fn invalidation_dropout_fallback_sync_corpus_models_lossy_hints_and_replays_coun
         "invalidation dropout seeds have too little hint/fallback diversity: {seed_reports:#?}"
     );
 
-    let artifact_root = unique_temp_dir("sfs398-invalidation-dropout-counterexample");
+    let artifact_root = unique_temp_dir("sync-invalidation-dropout-counterexample");
     std::fs::create_dir_all(artifact_root.path()).expect("create artifact root");
     let report = run_simulation_corpus(SimulationCorpusOptions {
         kind: SimulationCorpusKind::Fast,
@@ -260,7 +260,7 @@ fn auxiliary_metadata_corpus_models_symlink_xattr_capability_gates_and_replays_c
         "auxiliary metadata seeds have too little ordering diversity: {seed_reports:#?}"
     );
 
-    let artifact_root = unique_temp_dir("sfs399-auxiliary-metadata-counterexample");
+    let artifact_root = unique_temp_dir("attrs-auxiliary-metadata-counterexample");
     std::fs::create_dir_all(artifact_root.path()).expect("create artifact root");
     let report = run_simulation_corpus(SimulationCorpusOptions {
         kind: SimulationCorpusKind::Fast,
@@ -315,7 +315,7 @@ fn auxiliary_metadata_corpus_models_symlink_xattr_capability_gates_and_replays_c
 
 #[test]
 fn corpus_failures_include_group_seed_invariant_and_artifact_path() {
-    let artifact_root = unique_temp_dir("sfs340-corpus-counterexamples");
+    let artifact_root = unique_temp_dir("corpus-corpus-counterexamples");
     std::fs::create_dir_all(artifact_root.path()).expect("create artifact root");
 
     let report = run_simulation_corpus(SimulationCorpusOptions {
@@ -352,7 +352,7 @@ fn all_corpus_group_failures_write_counterexample_artifacts() {
         SimulationScenarioGroup::InvalidationDropoutFallbackSync,
         SimulationScenarioGroup::AuxiliaryMetadataConvergence,
     ] {
-        let artifact_root = unique_temp_dir(&format!("sfs340-{group:?}-counterexamples"));
+        let artifact_root = unique_temp_dir(&format!("corpus-{group:?}-counterexamples"));
         std::fs::create_dir_all(artifact_root.path()).expect("create artifact root");
 
         let report = run_simulation_corpus(SimulationCorpusOptions {
@@ -381,7 +381,7 @@ fn all_corpus_group_failures_write_counterexample_artifacts() {
 
 #[test]
 fn namespace_corpus_counterexample_replays_exactly_from_artifact_path() {
-    let artifact_root = unique_temp_dir("sfs359-namespace-counterexample-replay");
+    let artifact_root = unique_temp_dir("replay-namespace-counterexample-replay");
     std::fs::create_dir_all(artifact_root.path()).expect("create artifact root");
 
     let report = run_simulation_corpus(SimulationCorpusOptions {
@@ -426,7 +426,7 @@ fn namespace_corpus_counterexample_replays_exactly_from_artifact_path() {
 
 #[test]
 fn legacy_v1_simulation_counterexample_artifact_is_rejected_by_schema_before_full_parse() {
-    let artifact_root = unique_temp_dir("sfs359-v1-artifact-rejection");
+    let artifact_root = unique_temp_dir("replay-v1-artifact-rejection");
     std::fs::create_dir_all(artifact_root.path()).expect("create artifact root");
     let artifact_path = artifact_root.path().join("legacy-v1.json");
     std::fs::write(
@@ -458,7 +458,7 @@ fn legacy_v1_simulation_counterexample_artifact_is_rejected_by_schema_before_ful
 
 #[test]
 fn simulation_counterexample_replay_rejects_trace_drift() {
-    let artifact_root = unique_temp_dir("sfs359-namespace-counterexample-drift");
+    let artifact_root = unique_temp_dir("replay-namespace-counterexample-drift");
     std::fs::create_dir_all(artifact_root.path()).expect("create artifact root");
 
     let report = run_simulation_corpus(SimulationCorpusOptions {
@@ -494,7 +494,7 @@ fn simulation_counterexample_replay_rejects_trace_drift() {
 
 #[test]
 fn object_store_counterexample_artifact_includes_snapshot() {
-    let artifact_root = unique_temp_dir("sfs359-object-store-counterexample-snapshot");
+    let artifact_root = unique_temp_dir("replay-object-store-counterexample-snapshot");
     std::fs::create_dir_all(artifact_root.path()).expect("create artifact root");
 
     let report = run_simulation_corpus(SimulationCorpusOptions {
@@ -519,7 +519,7 @@ fn object_store_counterexample_artifact_includes_snapshot() {
 
 #[test]
 fn cli_runs_one_seed_and_reports_group_seed_and_artifact_root() {
-    let artifact_root = unique_temp_dir("sfs340-cli-artifacts");
+    let artifact_root = unique_temp_dir("corpus-cli-artifacts");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_studiofs-scenario"))
         .args([
             "run-corpus",
@@ -549,7 +549,7 @@ fn cli_runs_one_seed_and_reports_group_seed_and_artifact_root() {
 
 #[test]
 fn cli_replays_saved_simulation_counterexample_artifact() {
-    let artifact_root = unique_temp_dir("sfs359-cli-replay-artifacts");
+    let artifact_root = unique_temp_dir("replay-cli-replay-artifacts");
     std::fs::create_dir_all(artifact_root.path()).expect("create artifact root");
 
     let report = run_simulation_corpus(SimulationCorpusOptions {

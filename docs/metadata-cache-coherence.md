@@ -7,7 +7,7 @@ adaptive policy. Windows is the first validation target. macOS and Linux must be
 able to consume these semantics without changing them; this policy does not
 change either platform's cache behavior.
 
-The [local-first IO contract](juicefs-local-first-rust-contract.md) takes
+The [local-first IO contract](local-first-rust-contract.md) takes
 precedence. Coherence means consistency with the mount's current local view,
 including accepted writer state, and eventual convergence with applied published
 peer state. It does not mean synchronous agreement between disconnected clients.

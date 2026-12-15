@@ -2152,7 +2152,7 @@ mod tests {
 
     #[test]
     fn batch_intent_path_hex_preserves_serialized_bytes() {
-        let temp = studiofs_test_support::workspace_target_tempdir("sfs779-");
+        let temp = studiofs_test_support::workspace_target_tempdir("cache-");
         let layout = LocalPayloadLayout::from_cache_root(temp.path());
         let store = FilePayloadStore::open(layout.clone()).unwrap();
         for (path, expected_hex) in [
@@ -2180,8 +2180,8 @@ mod tests {
     }
 
     #[test]
-    fn sfs754_batch_removal_logs_each_failed_object_with_path_and_os_error() {
-        let temp = studiofs_test_support::workspace_target_tempdir("sfs754-");
+    fn batch_removal_logs_each_failed_object_with_path_and_os_error() {
+        let temp = studiofs_test_support::workspace_target_tempdir("remove-");
         let layout = LocalPayloadLayout::from_cache_root(temp.path());
         let store = FilePayloadStore::open(layout.clone()).unwrap();
         for object_id in [90, 91] {
@@ -2228,8 +2228,8 @@ mod tests {
     }
 
     #[test]
-    fn sfs754_put_intent_path_error_cleans_uncommitted_staging() {
-        let temp = studiofs_test_support::workspace_target_tempdir("sfs754-");
+    fn put_intent_path_error_cleans_uncommitted_staging() {
+        let temp = studiofs_test_support::workspace_target_tempdir("remove-");
         let mut layout = LocalPayloadLayout::from_cache_root(temp.path().join("runtime"));
         layout.tmp_dir = temp.path().join("outside-runtime");
         let store = FilePayloadStore::open(layout.clone()).unwrap();
@@ -3151,7 +3151,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1202_open_crossing_remove_cannot_repopulate_either_cache() {
+    fn open_crossing_remove_cannot_repopulate_either_cache() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let store =
             FilePayloadStore::open(LocalPayloadLayout::from_cache_root(temp.path())).unwrap();
@@ -3178,7 +3178,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1202_fallback_open_crossing_rewrite_reads_replacement_on_next_miss() {
+    fn fallback_open_crossing_rewrite_reads_replacement_on_next_miss() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let store =
             FilePayloadStore::open(LocalPayloadLayout::from_cache_root(temp.path())).unwrap();
@@ -3201,12 +3201,12 @@ mod tests {
     }
 
     #[test]
-    fn sfs1202_sequential_cleanup() {
+    fn sequential_cleanup() {
         assert_partial_write_cleanup(LocalPayloadSyncMode::Durable);
     }
 
     #[test]
-    fn sfs1202_parallel_cleanup() {
+    fn parallel_cleanup() {
         assert_partial_write_cleanup(LocalPayloadSyncMode::Fast);
     }
 
@@ -3377,7 +3377,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs753_failed_intent_write_removes_uncommitted_staged_payloads() {
+    fn failed_intent_write_removes_uncommitted_staged_payloads() {
         for (sync_mode, fail_intent_barrier) in [
             (LocalPayloadSyncMode::Durable, false),
             (LocalPayloadSyncMode::Durable, true),
@@ -3452,7 +3452,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs753_failed_payload_removal_retains_intent_and_reports_error() {
+    fn failed_payload_removal_retains_intent_and_reports_error() {
         for sync_mode in [LocalPayloadSyncMode::Durable, LocalPayloadSyncMode::Fast] {
             let temp = studiofs_test_support::workspace_target_tempdir("test-");
             let layout = LocalPayloadLayout::from_cache_root(temp.path());

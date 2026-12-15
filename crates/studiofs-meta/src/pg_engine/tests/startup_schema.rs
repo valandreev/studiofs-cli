@@ -87,7 +87,7 @@ fn startup_schema_connect_timeout_falls_back_to_local_first() {
 fn startup_schema_command_timeout_falls_back_to_local_first() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required for this explicit test");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1006-command-timeout");
+    let volume = PgTestVolume::new(schema.dsn(), "schema-command-timeout");
     let dsn = schema.dsn();
     let vol = volume.volume_id;
 
@@ -149,7 +149,7 @@ fn startup_schema_distinguishes_additive_optional_absent_and_incompatible_schema
         "{message}"
     );
 
-    let volume = PgTestVolume::new(&dsn, "sfs1006-startup-schema");
+    let volume = PgTestVolume::new(&dsn, "schema-startup-schema");
     let vol = volume.volume_id;
     assert_eq!(
         validate(&dsn, vol, Duration::from_secs(10)).ok(),

@@ -2164,7 +2164,7 @@ mod tests {
             (
                 "serialization_abort_storage",
                 MetaError::Storage(
-                    "postgres publish failed: sfs1033 injected serialization abort (sqlstate=40001)"
+                    "postgres publish failed: injected serialization abort (sqlstate=40001)"
                         .to_owned(),
                 ),
                 true,

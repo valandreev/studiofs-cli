@@ -626,7 +626,7 @@ mod tests {
 
     #[test]
     fn init_success_summary_omits_postgres_credentials() {
-        const PASSWORD: &str = "SFS859_SYNTHETIC_PASSWORD";
+        const PASSWORD: &str = "PG_SYNTHETIC_PASSWORD";
         for dsn in [
             format!("postgres://synthetic-user:{PASSWORD}@db.example.invalid/studiofs"),
             format!(
@@ -677,7 +677,7 @@ mod tests {
 
     #[test]
     fn init_success_summary_reports_redis_binding_without_url() {
-        const PASSWORD: &str = "SFS1048_SYNTHETIC_PASSWORD";
+        const PASSWORD: &str = "ADMIN_SYNTHETIC_PASSWORD";
         let url = format!("rediss://synthetic-user:{PASSWORD}@redis.example.invalid:6380/0");
         let format_info = FormatInfo {
             format_version: CURRENT_FORMAT_VERSION,
@@ -904,7 +904,7 @@ mod tests {
             .expect("create isolated PostgreSQL schema");
         let dsn = schema.dsn();
         let rt = tokio::runtime::Runtime::new().expect("create test runtime");
-        let name = format!("sfs642-schema-upgrade-{}", Uuid::new_v4());
+        let name = format!("pg-schema-upgrade-{}", Uuid::new_v4());
         let uuid = Uuid::new_v4().to_string();
 
         rt.block_on(async {

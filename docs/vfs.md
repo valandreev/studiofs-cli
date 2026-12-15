@@ -2,7 +2,7 @@
 
 This page describes the `studiofs-vfs` responsibilities under the canonical
 mounted-IO contract in
-[juicefs-local-first-rust-contract.md](./juicefs-local-first-rust-contract.md).
+[local-first-rust-contract.md](./local-first-rust-contract.md).
 
 The VFS (`studiofs-vfs`) is the platform-agnostic core of StudioFS. It
 orchestrates metadata operations, the JuiceFS-equivalent cached-store data

@@ -438,7 +438,7 @@ function Invoke-CargoBenchmark {
         throw "$Side run $Run produced $($rows.Count) CSV rows; expected 12"
     }
     $expectedColumns = @("pass", "workload", "operations", "elapsed_ns", "warmup", "instrumentation_mode") + $measurementColumns
-    $previousSfs690MeasurementColumns = @(
+    $previousInstrumentedMeasurementColumns = @(
         "get_security_by_name",
         "open",
         "get_file_info",
@@ -461,31 +461,31 @@ function Invoke-CargoBenchmark {
         "native_cache_enabled_open",
         "native_cache_disabled_open"
     )
-    $previousSfs690Columns = @("pass", "workload", "operations", "elapsed_ns", "warmup", "instrumentation_mode") + $previousSfs690MeasurementColumns
+    $previousInstrumentedColumns = @("pass", "workload", "operations", "elapsed_ns", "warmup", "instrumentation_mode") + $previousInstrumentedMeasurementColumns
     $legacyColumns = @("pass", "workload", "operations", "elapsed_ns") + $callbackColumns
     $actualColumns = @($rows[0].PSObject.Properties.Name)
-    $hasSfs690Schema = $actualColumns.Count -eq $expectedColumns.Count -and
+    $hasInstrumentedSchema = $actualColumns.Count -eq $expectedColumns.Count -and
         ($actualColumns -join ',') -eq ($expectedColumns -join ',')
-    $hasPreviousSfs690Schema = $actualColumns.Count -eq $previousSfs690Columns.Count -and
-        ($actualColumns -join ',') -eq ($previousSfs690Columns -join ',')
+    $hasPreviousInstrumentedSchema = $actualColumns.Count -eq $previousInstrumentedColumns.Count -and
+        ($actualColumns -join ',') -eq ($previousInstrumentedColumns -join ',')
     $hasLegacySchema = $actualColumns.Count -eq $legacyColumns.Count -and
         ($actualColumns -join ',') -eq ($legacyColumns -join ',')
-    if (-not $hasSfs690Schema -and -not $hasPreviousSfs690Schema -and -not $hasLegacySchema) {
+    if (-not $hasInstrumentedSchema -and -not $hasPreviousInstrumentedSchema -and -not $hasLegacySchema) {
         throw "$Side run $Run CSV has an unknown schema"
     }
-    if (($hasLegacySchema -or $hasPreviousSfs690Schema) -and $Side -ne "baseline") {
+    if (($hasLegacySchema -or $hasPreviousInstrumentedSchema) -and $Side -ne "baseline") {
         throw "$Side run $Run emitted the legacy metadata schema; candidate instrumentation is required"
     }
-    if ($hasSfs690Schema) {
+    if ($hasInstrumentedSchema) {
         $actualModes = @($rows | Select-Object -ExpandProperty instrumentation_mode -Unique)
         if ($actualModes.Count -ne 1 -or $actualModes[0] -ne $instrumentationMode) {
             throw "$runLabel emitted an unexpected instrumentation mode"
         }
     }
-    $instrumentationStatus = if ($hasSfs690Schema) {
+    $instrumentationStatus = if ($hasInstrumentedSchema) {
         if ($instrumentationMode -eq "enabled") { "sfs-693" } else { "disabled" }
     }
-    elseif ($hasPreviousSfs690Schema) {
+    elseif ($hasPreviousInstrumentedSchema) {
         if ($instrumentationMode -eq "enabled") { "sfs-690" } else { "disabled" }
     }
     else { "legacy" }
@@ -507,14 +507,14 @@ function Invoke-CargoBenchmark {
             throw "$Side run $Run contains an invalid pass set for workload $workload"
         }
     }
-    if (($hasSfs690Schema -or $hasPreviousSfs690Schema) -and @($rows | Where-Object { $_.warmup -ne "false" }).Count -ne 0) {
+    if (($hasInstrumentedSchema -or $hasPreviousInstrumentedSchema) -and @($rows | Where-Object { $_.warmup -ne "false" }).Count -ne 0) {
         throw "$Side run $Run contains an unexpected warm-up marker"
     }
-    $columnsToValidate = if ($hasSfs690Schema) {
+    $columnsToValidate = if ($hasInstrumentedSchema) {
         $numericMeasurementColumns
     }
-    elseif ($hasPreviousSfs690Schema) {
-        @("elapsed_ns") + $previousSfs690MeasurementColumns
+    elseif ($hasPreviousInstrumentedSchema) {
+        @("elapsed_ns") + $previousInstrumentedMeasurementColumns
     }
     else {
         @("elapsed_ns") + $callbackColumns
@@ -524,7 +524,7 @@ function Invoke-CargoBenchmark {
             throw "$Side run $Run contains a non-integer measurement in column $column"
         }
     }
-    if ($Purpose -eq "timed" -and $Side -eq "candidate" -and $hasSfs690Schema) {
+    if ($Purpose -eq "timed" -and $Side -eq "candidate" -and $hasInstrumentedSchema) {
         foreach ($column in $hotPathMeasurementColumns) {
             if (@($rows | Where-Object { [int64]$_.$column -ne 0 }).Count -ne 0) {
                 throw "$Side run $Run contains enabled hot-path instrumentation in timed column $column"
@@ -706,14 +706,14 @@ if ($configuredMountPoint.Trim().ToUpperInvariant() -ne $MountPoint.Trim().ToUpp
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $repoRoot "target\perf"
 }
-$artifactDirectory = New-UniqueDirectory -Root $OutputRoot -Name ("sfs-680-windows-metadata-ab-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+$artifactDirectory = New-UniqueDirectory -Root $OutputRoot -Name ("windows-metadata-ab-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
 $targetRoot = (Resolve-Path -LiteralPath (Join-Path $repoRoot "target")).Path
-$buildTargetRoot = Join-Path $targetRoot ("sfs-693-build-" + [System.Diagnostics.Process]::GetCurrentProcess().Id)
+$buildTargetRoot = Join-Path $targetRoot ("metadata-build-" + [System.Diagnostics.Process]::GetCurrentProcess().Id)
 $buildTargetDirectories = [ordered]@{
     baseline  = Join-Path $buildTargetRoot "baseline"
     candidate = Join-Path $buildTargetRoot "candidate"
 }
-$snapshot = Join-Path $targetRoot ("sfs-680-baseline-" + [System.Diagnostics.Process]::GetCurrentProcess().Id)
+$snapshot = Join-Path $targetRoot ("metadata-baseline-" + [System.Diagnostics.Process]::GetCurrentProcess().Id)
 $snapshotArchive = Join-Path $artifactDirectory "baseline-source.zip"
 if (Test-Path -LiteralPath $snapshot) {
     throw "Temporary baseline snapshot already exists: $snapshot"
@@ -785,7 +785,7 @@ try {
     $buildCommand = "cargo test -p studiofs-winfsp --release --test mount_sanity --no-run --message-format=json"
     $runnerCommand = "<built mount_sanity executable> metadata_baseline::winfsp_metadata_baseline --ignored --exact --nocapture --test-threads=1 (timed; STUDIOFS_METADATA_INSTRUMENTATION=disabled)"
     $attributionRunnerCommand = "<built candidate mount_sanity executable> metadata_baseline::winfsp_metadata_baseline --ignored --exact --nocapture --test-threads=1 (untimed attribution; STUDIOFS_METADATA_INSTRUMENTATION=enabled)"
-    $harnessCommand = "powershell -ExecutionPolicy Bypass -File .\tools\perf\sfs-680-windows-metadata-ab.ps1 -MountPoint $($MountPoint.Trim().ToUpperInvariant()) -BaselineCommit $baselineResolved -CandidateCommit $candidateResolved -Runs $Runs"
+    $harnessCommand = "powershell -ExecutionPolicy Bypass -File .\tools\perf\windows-metadata-ab.ps1 -MountPoint $($MountPoint.Trim().ToUpperInvariant()) -BaselineCommit $baselineResolved -CandidateCommit $candidateResolved -Runs $Runs"
     $environment = [ordered]@{
         issue                  = "SFS-693"
         related_harness        = "SFS-680"
@@ -901,7 +901,7 @@ try {
     $markdown.Add("")
     $markdown.Add(("Run order: `{0}`." -f ($runOrderLabels -join " -> ")))
     $markdown.Add(("Timed instrumentation: baseline `{0}`; candidate `{1}`. Candidate attribution: `{2}` in a separate untimed run." -f $instrumentationCoverage.baseline_timed, $instrumentationCoverage.candidate_timed, $instrumentationCoverage.candidate_attribution))
-    $markdown.Add('The timed A/B comparison disables SFS-693 hot-path event counting on the candidate; attribution measurements are retained separately in `results.json` and are excluded from the timing table.')
+    $markdown.Add('The timed A/B comparison disables hot-path event counting on the candidate; attribution measurements are retained separately in `results.json` and are excluded from the timing table.')
     $markdown.Add("")
     $markdown.Add("| Workload | Baseline median (ms) | Candidate median (ms) | Baseline p95 (ms) | Candidate p95 (ms) | Change | Outliers B/C |")
     $markdown.Add("|---|---:|---:|---:|---:|---:|---:|")
@@ -920,7 +920,7 @@ try {
     }
     $markdown.Add("")
     $markdown.Add('Callback, VFS hot-path, cache, and native-cache medians are retained in `results.json`; raw CSVs preserve every pass and delta.')
-    $markdown.Add('Candidate SFS-693 attribution medians are retained under `attribution_workloads`; they are not part of the baseline/candidate timing comparison.')
+    $markdown.Add('Candidate attribution medians are retained under `attribution_workloads`; they are not part of the baseline/candidate timing comparison.')
     $markdown.Add('P95, sample standard deviation, coefficient of variation, and IQR outlier samples are retained per workload in `results.json`.')
     $markdown.Add(("Warm-up status: {0}. System-load observations are stored per run; unavailable CIM fields remain null." -f $environment.warmup_status))
     $markdown.Add("Enumeration timing includes correctness assertions, allocation and sorting. Close callbacks can cross workload boundaries.")

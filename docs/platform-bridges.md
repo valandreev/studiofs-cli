@@ -60,7 +60,7 @@ Path walks are centralized in VFS `NamespaceResolver`:
 
 ## Linux access time
 
-The [canonical access-time contract](juicefs-local-first-rust-contract.md#linux-access-time-contract)
+The [canonical access-time contract](local-first-rust-contract.md#linux-access-time-contract)
 supports explicit `atime` changes, but file reads preserve stored `atime`,
 including reads of data, holes, and EOF through read-only and writable handles.
 Directory reads preserve the directory's stored `atime`. Handle release does not

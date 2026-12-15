@@ -278,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1213_unrelated_inode_does_not_need_locked_map() {
+    fn unrelated_inode_does_not_need_locked_map() {
         let serializer = FuseOpenReplySerializer::new();
         let held = serializer.shard(INO).state.lock().unwrap();
         let other = serializer.clone();
@@ -294,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1213_inodes_in_one_shard_have_distinct_wakeups() {
+    fn inodes_in_one_shard_have_distinct_wakeups() {
         let serializer = FuseOpenReplySerializer::new();
         let other = INO + serializer.shards.len() as u64;
         let first = serializer.lock(INO);

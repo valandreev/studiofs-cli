@@ -7,7 +7,7 @@ use studiofs_scenario::collision::{CollisionFamily, CollisionSuiteConfig, run_co
 #[test]
 fn collision_suite_runs_required_families_across_seeded_interleavings() {
     let report = run_collision_suite(CollisionSuiteConfig {
-        scenario: "sfs337-collision-suite".to_string(),
+        scenario: "collision-collision-suite".to_string(),
         seeds: vec![1, 2, 3],
         families: vec![
             CollisionFamily::RenameVsRename,
@@ -39,7 +39,7 @@ fn collision_suite_runs_required_families_across_seeded_interleavings() {
 #[test]
 fn scheduler_selects_real_conflicting_operations_in_both_orders() {
     let report = run_collision_suite(CollisionSuiteConfig {
-        scenario: "sfs337-real-interleavings".to_string(),
+        scenario: "collision-real-interleavings".to_string(),
         seeds: (1..=8).collect(),
         families: vec![CollisionFamily::UnlinkVsAppend],
     });
@@ -79,7 +79,7 @@ fn scheduler_selects_real_conflicting_operations_in_both_orders() {
 #[test]
 fn deep_collision_seeds_cover_more_than_parity_order_signatures() {
     let report = run_collision_suite(CollisionSuiteConfig {
-        scenario: "sfs358-collision-seed-coverage".to_string(),
+        scenario: "seed-collision-seed-coverage".to_string(),
         seeds: (1..=16).collect(),
         families: vec![
             CollisionFamily::RenameVsRename,
@@ -120,7 +120,7 @@ fn deep_collision_seeds_cover_more_than_parity_order_signatures() {
 #[test]
 fn metadata_and_publish_families_are_scheduler_driven_races() {
     let report = run_collision_suite(CollisionSuiteConfig {
-        scenario: "sfs337-metadata-publish-races".to_string(),
+        scenario: "collision-metadata-publish-races".to_string(),
         seeds: (1..=8).collect(),
         families: vec![
             CollisionFamily::MetadataDeliveryVsLocalMutation,
@@ -171,14 +171,14 @@ fn metadata_and_publish_families_are_scheduler_driven_races() {
 #[test]
 fn collision_failure_reports_replayable_counterexample_trace() {
     let report = run_collision_suite(CollisionSuiteConfig {
-        scenario: "sfs337-counterexample".to_string(),
+        scenario: "collision-counterexample".to_string(),
         seeds: vec![1],
         families: vec![CollisionFamily::InjectedInvariantFailure],
     });
 
     assert!(!report.passed);
     let failure = report.failures.first().expect("failure is reported");
-    assert_eq!(failure.scenario, "sfs337-counterexample");
+    assert_eq!(failure.scenario, "collision-counterexample");
     assert_eq!(failure.family, CollisionFamily::InjectedInvariantFailure);
     assert_eq!(failure.seed, 1);
     assert_eq!(failure.violated_invariant, "injected_counterexample");

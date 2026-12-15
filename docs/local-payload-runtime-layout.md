@@ -2,7 +2,7 @@
 
 This file documents the local payload object runtime disk layout and safety
 rules used by the cached-store pipeline. The mounted-IO contract lives in
-[juicefs-local-first-rust-contract.md](./juicefs-local-first-rust-contract.md).
+[local-first-rust-contract.md](./local-first-rust-contract.md).
 
 ## Purpose
 

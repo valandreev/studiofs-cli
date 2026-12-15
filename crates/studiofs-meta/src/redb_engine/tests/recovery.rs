@@ -591,7 +591,7 @@ fn test_repeated_pending_and_deferred_cycles_do_not_accumulate_undo_logs() {
 }
 
 #[test]
-fn sfs1141_process_exit_recovers_metadata_barrier_and_consistent_volatile_tail() {
+fn redb_recovery_process_exit_recovers_metadata_barrier_and_consistent_volatile_tail() {
     const CHILD_PATH: &str = "STUDIOFS_SFS1141_METADATA_CRASH_PATH";
     const INTERRUPTED: i32 = 41;
     const BEFORE: &[u8] = b"before-rename";
@@ -625,7 +625,7 @@ fn sfs1141_process_exit_recovers_metadata_barrier_and_consistent_volatile_tail()
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "redb_engine::tests::sfs1141_process_exit_recovers_metadata_barrier_and_consistent_volatile_tail",
+                "redb_engine::tests::redb_recovery_process_exit_recovers_metadata_barrier_and_consistent_volatile_tail",
             ])
             .env(CHILD_PATH, &path),
         Duration::from_secs(60),

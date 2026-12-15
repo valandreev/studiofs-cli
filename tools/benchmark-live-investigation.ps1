@@ -6,9 +6,9 @@ param(
     [string]$MountPoint = "Z:",
     [string]$StatePath,
     [string]$StudioFsPath,
-    [string]$ClientName = "codex-aja-live",
-    [string]$CaseTitle = "AJA cache performance investigation",
-    [string]$ProblemStatement = "Investigate low write speed and low cached read speed in AJA System Test",
+    [string]$ClientName = "benchmark-live",
+    [string]$CaseTitle = "Sequential benchmark cache performance investigation",
+    [string]$ProblemStatement = "Investigate low write speed and low cached read speed in the reference benchmark tool",
     [string]$TargetEnvironment = $env:COMPUTERNAME,
     [string]$CaseWorkloadIdentity = "aja",
     [string]$RunWorkloadIdentity,
@@ -45,7 +45,7 @@ if (-not $StatePath) {
 }
 
 if (-not $RunWorkloadIdentity) {
-    $RunWorkloadIdentity = "aja-{0}" -f (Get-Date -Format "yyyyMMdd-HHmmss")
+    $RunWorkloadIdentity = "benchmark-{0}" -f (Get-Date -Format "yyyyMMdd-HHmmss")
 }
 
 function Set-StateField {
@@ -160,7 +160,7 @@ function Show-PrepareSummary {
     param([Parameter(Mandatory = $true)][psobject]$State)
 
     Write-Host ""
-    Write-Host "AJA live investigation is ready."
+    Write-Host "Live benchmark investigation is ready."
     Write-Host "Mount point     : $($State.mount_point)"
     Write-Host "Lease id        : $($State.lease_id)"
     Write-Host "Case id         : $($State.case_id)"
@@ -168,13 +168,13 @@ function Show-PrepareSummary {
     Write-Host "State file      : $StatePath"
     Write-Host ""
     Write-Host "Next:"
-    Write-Host "1. Start AJA System Test against $($State.mount_point)."
+    Write-Host "1. Start the reference benchmark tool against $($State.mount_point)."
     Write-Host "2. Let the write phase complete and wait until the read phase is actively running."
     Write-Host "3. As soon as the read phase is clearly underway, run:"
-    Write-Host "   powershell -ExecutionPolicy Bypass -File .\tools\aja-live-investigation.ps1 -Action begin-read -MountPoint $($State.mount_point)"
-    Write-Host "4. Keep AJA running for at least $ProfileDurationMs ms after begin-read so upload contention has time to show up."
-    Write-Host "5. When you are ready to stop AJA, run:"
-    Write-Host "   powershell -ExecutionPolicy Bypass -File .\tools\aja-live-investigation.ps1 -Action finish -MountPoint $($State.mount_point) -PrintReport"
+    Write-Host "   powershell -ExecutionPolicy Bypass -File .\tools\benchmark-live-investigation.ps1 -Action begin-read -MountPoint $($State.mount_point)"
+    Write-Host "4. Keep the benchmark running for at least $ProfileDurationMs ms after begin-read so upload contention has time to show up."
+    Write-Host "5. When you are ready to stop the benchmark, run:"
+    Write-Host "   powershell -ExecutionPolicy Bypass -File .\tools\benchmark-live-investigation.ps1 -Action finish -MountPoint $($State.mount_point) -PrintReport"
     Write-Host ""
 }
 
@@ -262,9 +262,9 @@ switch ($Action) {
         Write-Host "Window id     : $($state.profile_window_id)"
         Write-Host "Window status : $($window.status)"
         Write-Host ""
-        Write-Host "Keep AJA reading for at least $ProfileDurationMs ms before stopping it."
-        Write-Host "When you are ready to stop AJA, run:"
-        Write-Host "powershell -ExecutionPolicy Bypass -File .\tools\aja-live-investigation.ps1 -Action finish -MountPoint $($state.mount_point) -PrintReport"
+        Write-Host "Keep the benchmark reading for at least $ProfileDurationMs ms before stopping it."
+        Write-Host "When you are ready to stop the benchmark, run:"
+        Write-Host "powershell -ExecutionPolicy Bypass -File .\tools\benchmark-live-investigation.ps1 -Action finish -MountPoint $($state.mount_point) -PrintReport"
         Write-Host ""
     }
 
@@ -347,7 +347,7 @@ switch ($Action) {
         Save-State $state
 
         Write-Host ""
-        Write-Host "AJA investigation run is complete."
+        Write-Host "Benchmark investigation run is complete."
         Write-Host "Run id         : $($state.run_id)"
         Write-Host "Profile window : $($state.profile_window_id)"
         Write-Host "Report id      : $($state.report_id)"

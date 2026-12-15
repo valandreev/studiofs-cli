@@ -1611,7 +1611,7 @@ mod tests {
                 }),
             },
             workload_identity: WorkloadIdentityFingerprint {
-                case_workload: Some("aja".to_string()),
+                case_workload: Some("benchmark".to_string()),
                 run_workload: Some("copy-pass-1".to_string()),
             },
             machine: MachineFingerprint {
@@ -1650,9 +1650,9 @@ mod tests {
         let store = InvestigationStore::new(temp.path().join("investigations"));
         let case = store
             .create_case(NewInvestigationCase {
-                title: "AJA copy slowdown".to_string(),
+                title: "Benchmark copy slowdown".to_string(),
                 problem_statement: Some("Copy stalls after the warmup window".to_string()),
-                workload_identity: Some("aja".to_string()),
+                workload_identity: Some("benchmark".to_string()),
                 target_environment: Some("artist workstation".to_string()),
             })
             .expect("create case");
@@ -1670,7 +1670,7 @@ mod tests {
                     source: TimelineEntrySource::Cli,
                     kind: TimelineEntryKind::Marker,
                     title: "start copy".to_string(),
-                    body: Some("Started AJA foreground copy".to_string()),
+                    body: Some("Started Benchmark foreground copy".to_string()),
                     actor: Some("developer".to_string()),
                     reason: Some("begin workload".to_string()),
                 },
@@ -1792,7 +1792,7 @@ mod tests {
         let store = InvestigationStore::new(temp.path().join("investigations"));
         let case = store
             .create_case(NewInvestigationCase {
-                title: "AJA ingest".to_string(),
+                title: "Benchmark ingest".to_string(),
                 problem_statement: None,
                 workload_identity: None,
                 target_environment: None,
@@ -1887,7 +1887,7 @@ mod tests {
         let store = InvestigationStore::new(temp.path().join("investigations"));
         let case = store
             .create_case(NewInvestigationCase {
-                title: "AJA ingest".to_string(),
+                title: "Benchmark ingest".to_string(),
                 problem_statement: None,
                 workload_identity: None,
                 target_environment: None,
@@ -1950,7 +1950,7 @@ mod tests {
         let store = InvestigationStore::new(temp.path().join("investigations"));
         let case = store
             .create_case(NewInvestigationCase {
-                title: "AJA ingest".to_string(),
+                title: "Benchmark ingest".to_string(),
                 problem_statement: None,
                 workload_identity: None,
                 target_environment: None,
@@ -2010,7 +2010,7 @@ mod tests {
         let store = InvestigationStore::new(temp.path().join("investigations"));
         let case = store
             .create_case(NewInvestigationCase {
-                title: "AJA ingest".to_string(),
+                title: "Benchmark ingest".to_string(),
                 problem_statement: None,
                 workload_identity: None,
                 target_environment: None,
@@ -2239,7 +2239,7 @@ mod tests {
             .create_case(NewInvestigationCase {
                 title: "single-run report".to_string(),
                 problem_statement: Some("Need a durable artifact".to_string()),
-                workload_identity: Some("aja".to_string()),
+                workload_identity: Some("benchmark".to_string()),
                 target_environment: Some("artist workstation".to_string()),
             })
             .expect("create case");
@@ -2617,9 +2617,9 @@ mod tests {
         InvestigationWorkflowPreset {
             workflow_id: "aja_hybrid_v1".to_string(),
             version: 1,
-            title: "AJA hybrid workflow".to_string(),
-            supported_workload: "aja".to_string(),
-            description: "Hybrid workflow for partially scriptable AJA runs.".to_string(),
+            title: "Benchmark hybrid workflow".to_string(),
+            supported_workload: "benchmark".to_string(),
+            description: "Hybrid workflow for partially scriptable Benchmark runs.".to_string(),
             tools: vec![InvestigationWorkflowToolRef {
                 family: InvestigationWorkflowToolFamily::InternalCli,
                 tool_id: "internal.attach_snapshot".to_string(),
@@ -2645,18 +2645,18 @@ mod tests {
                 },
                 InvestigationWorkflowPresetStep {
                     step_id: "manual_workload".to_string(),
-                    title: "Run AJA workload".to_string(),
+                    title: "Run Benchmark workload".to_string(),
                     instructions:
-                        "Run the operator-driven AJA phase and acknowledge when complete."
+                        "Run the operator-driven Benchmark phase and acknowledge when complete."
                             .to_string(),
                     kind: InvestigationWorkflowStepKind::ManualStep,
                     requires_controller: true,
                     allowed_after: vec!["capture_attach".to_string()],
                     expected_artifacts: Vec::new(),
                     failure_policy: InvestigationWorkflowFailurePolicy::Retryable,
-                    on_enter_marker: Some("AJA workload start".to_string()),
-                    on_exit_marker: Some("AJA workload done".to_string()),
-                    operator_ack_text: Some("AJA step complete".to_string()),
+                    on_enter_marker: Some("Benchmark workload start".to_string()),
+                    on_exit_marker: Some("Benchmark workload done".to_string()),
+                    operator_ack_text: Some("Benchmark step complete".to_string()),
                     tool: None,
                     tool_arguments: None,
                 },
@@ -2679,9 +2679,9 @@ mod tests {
         let store = InvestigationStore::default_store().expect("store");
         let case = store
             .create_case(NewInvestigationCase {
-                title: "AJA workflow".to_string(),
+                title: "Benchmark workflow".to_string(),
                 problem_statement: None,
-                workload_identity: Some("aja".to_string()),
+                workload_identity: Some("benchmark".to_string()),
                 target_environment: None,
             })
             .expect("create case");
@@ -2720,7 +2720,7 @@ mod tests {
         workflow_run.steps[1].started_unix_ms = Some(123_600);
         workflow_run.steps[1].operator_acknowledged_by = Some("operator".to_string());
         workflow_run.steps[1].operator_acknowledgement_note =
-            Some("AJA finished successfully".to_string());
+            Some("Benchmark finished successfully".to_string());
         store
             .save_workflow_run(&workflow_run)
             .expect("save workflow run");
@@ -2747,7 +2747,7 @@ mod tests {
         );
         assert_eq!(
             reloaded.steps[1].operator_acknowledgement_note.as_deref(),
-            Some("AJA finished successfully")
+            Some("Benchmark finished successfully")
         );
     }
 
@@ -2758,7 +2758,7 @@ mod tests {
         let store = InvestigationStore::new(temp.path().join("investigations"));
         let case = store
             .create_case(NewInvestigationCase {
-                title: "AJA ingest".to_string(),
+                title: "Benchmark ingest".to_string(),
                 problem_statement: None,
                 workload_identity: None,
                 target_environment: None,

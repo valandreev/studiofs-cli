@@ -2806,7 +2806,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn sfs1207_cancelled_ledger_leader_releases_followers_and_allows_restart() {
+    async fn cancelled_ledger_leader_releases_followers_and_allows_restart() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let engine = RedbMetaEngine::open(tmp.path().join("meta.redb")).expect("open ledger");
         let meta = MetaExecutor::new(Arc::new(engine) as Arc<dyn VfsMeta>);

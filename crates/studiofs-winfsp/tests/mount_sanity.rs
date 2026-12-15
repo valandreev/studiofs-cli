@@ -104,26 +104,26 @@ fn test_online_endpoint() -> String {
     )
 }
 
-const DEFAULT_AJA_SEQUENTIAL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-const DEFAULT_AJA_SEQUENTIAL_CHUNK_COUNT: usize = 8;
-const DEFAULT_AJA_MIN_THROUGHPUT_MIB_PER_SEC: f64 = 64.0;
-const AJA_MIN_THROUGHPUT_ENV: &str = "STUDIOFS_WINFSP_AJA_MIN_THROUGHPUT_MIB_PER_SEC";
-const LEGACY_AJA_MIN_THROUGHPUT_ENV: &str = "STUDIOFS_WINFSP_WRITE_MIN_THROUGHPUT_MIB_PER_SEC";
-const MAX_AJA_SEQUENTIAL_CHUNK_BYTES: usize = 64 * 1024 * 1024;
-const MAX_AJA_SEQUENTIAL_CHUNK_COUNT: usize = 128;
-const MAX_AJA_SEQUENTIAL_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+const DEFAULT_SEQUENTIAL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_SEQUENTIAL_CHUNK_COUNT: usize = 8;
+const DEFAULT_MIN_THROUGHPUT_MIB_PER_SEC: f64 = 64.0;
+const MIN_THROUGHPUT_ENV: &str = "STUDIOFS_WINFSP_AJA_MIN_THROUGHPUT_MIB_PER_SEC";
+const LEGACY_MIN_THROUGHPUT_ENV: &str = "STUDIOFS_WINFSP_WRITE_MIN_THROUGHPUT_MIB_PER_SEC";
+const MAX_SEQUENTIAL_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SEQUENTIAL_CHUNK_COUNT: usize = 128;
+const MAX_SEQUENTIAL_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
-const AJA_CACHE_OFF_OPEN_OPTIONS_FLAGS: u32 = FILE_FLAG_WRITE_THROUGH | FILE_FLAG_NO_BUFFERING;
-const AJA_CACHE_OFF_ALIGNMENT_BYTES: usize = 4096;
+const CACHE_OFF_OPEN_OPTIONS_FLAGS: u32 = FILE_FLAG_WRITE_THROUGH | FILE_FLAG_NO_BUFFERING;
+const CACHE_OFF_ALIGNMENT_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AjaCacheValidationMode {
+enum CacheValidationMode {
     CacheOn,
     CacheOff,
 }
 
-impl AjaCacheValidationMode {
+impl CacheValidationMode {
     fn label(self) -> &'static str {
         match self {
             Self::CacheOn => "cache-on",
@@ -133,15 +133,15 @@ impl AjaCacheValidationMode {
 
     fn file_name(self) -> &'static str {
         match self {
-            Self::CacheOn => "aja-sequential-cache-on.bin",
-            Self::CacheOff => "aja-sequential-cache-off.bin",
+            Self::CacheOn => "sequential-cache-on.bin",
+            Self::CacheOff => "sequential-cache-off.bin",
         }
     }
 
     fn open_options_custom_flags(self) -> u32 {
         match self {
             Self::CacheOn => 0,
-            Self::CacheOff => AJA_CACHE_OFF_OPEN_OPTIONS_FLAGS,
+            Self::CacheOff => CACHE_OFF_OPEN_OPTIONS_FLAGS,
         }
     }
 
@@ -161,12 +161,12 @@ struct AlignedChunk {
 
 impl AlignedChunk {
     fn new(len: usize) -> Result<Self, String> {
-        if !len.is_multiple_of(AJA_CACHE_OFF_ALIGNMENT_BYTES) {
+        if !len.is_multiple_of(CACHE_OFF_ALIGNMENT_BYTES) {
             return Err(format!(
                 "aligned chunk length {len} must be 4096-byte aligned for unbuffered I/O"
             ));
         }
-        let layout = std::alloc::Layout::from_size_align(len, AJA_CACHE_OFF_ALIGNMENT_BYTES)
+        let layout = std::alloc::Layout::from_size_align(len, CACHE_OFF_ALIGNMENT_BYTES)
             .map_err(|err| format!("invalid aligned chunk layout for {len} bytes: {err}"))?;
         // SAFETY: `layout` has non-zero alignment and the returned pointer is
         // checked before it is stored. Drop deallocates with the same layout.
@@ -190,16 +190,16 @@ impl Drop for AlignedChunk {
     }
 }
 
-enum AjaSequentialChunk {
+enum SequentialChunk {
     Cached(Vec<u8>),
     Unbuffered(AlignedChunk),
 }
 
-impl AjaSequentialChunk {
-    fn new(mode: AjaCacheValidationMode, len: usize) -> Result<Self, String> {
+impl SequentialChunk {
+    fn new(mode: CacheValidationMode, len: usize) -> Result<Self, String> {
         match mode {
-            AjaCacheValidationMode::CacheOn => Ok(Self::Cached(vec![0; len])),
-            AjaCacheValidationMode::CacheOff => AlignedChunk::new(len).map(Self::Unbuffered),
+            CacheValidationMode::CacheOn => Ok(Self::Cached(vec![0; len])),
+            CacheValidationMode::CacheOff => AlignedChunk::new(len).map(Self::Unbuffered),
         }
     }
 
@@ -211,14 +211,14 @@ impl AjaSequentialChunk {
     }
 }
 
-fn write_aja_chunk(
+fn write_sequential_chunk(
     writer: &mut impl std::io::Write,
-    mode: AjaCacheValidationMode,
+    mode: CacheValidationMode,
     chunk: &[u8],
 ) -> std::io::Result<()> {
     match mode {
-        AjaCacheValidationMode::CacheOn => writer.write_all(chunk),
-        AjaCacheValidationMode::CacheOff => {
+        CacheValidationMode::CacheOn => writer.write_all(chunk),
+        CacheValidationMode::CacheOff => {
             let written = writer.write(chunk)?;
             if written == chunk.len() {
                 Ok(())
@@ -226,7 +226,7 @@ fn write_aja_chunk(
                 Err(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
                     format!(
-                        "partial unbuffered AJA cache-off write: wrote {written} of {} bytes",
+                        "partial unbuffered cache-off write: wrote {written} of {} bytes",
                         chunk.len()
                     ),
                 ))
@@ -235,28 +235,26 @@ fn write_aja_chunk(
     }
 }
 
-fn aja_sequential_validation_modes(
-    value: Option<&str>,
-) -> Result<Vec<AjaCacheValidationMode>, String> {
+fn sequential_validation_modes(value: Option<&str>) -> Result<Vec<CacheValidationMode>, String> {
     let Some(value) = value else {
         return Ok(vec![
-            AjaCacheValidationMode::CacheOn,
-            AjaCacheValidationMode::CacheOff,
+            CacheValidationMode::CacheOn,
+            CacheValidationMode::CacheOff,
         ]);
     };
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("both") {
         return Ok(vec![
-            AjaCacheValidationMode::CacheOn,
-            AjaCacheValidationMode::CacheOff,
+            CacheValidationMode::CacheOn,
+            CacheValidationMode::CacheOff,
         ]);
     }
 
     let mut modes = Vec::new();
     for raw_mode in trimmed.split(',') {
         let mode = match raw_mode.trim().to_ascii_lowercase().as_str() {
-            "cache-on" | "on" | "cached" => AjaCacheValidationMode::CacheOn,
-            "cache-off" | "off" | "uncached" | "write-through" => AjaCacheValidationMode::CacheOff,
+            "cache-on" | "on" | "cached" => CacheValidationMode::CacheOn,
+            "cache-off" | "off" | "uncached" | "write-through" => CacheValidationMode::CacheOff,
             unsupported => {
                 return Err(format!(
                     "STUDIOFS_WINFSP_WRITE_CACHE_MODES contains unsupported mode '{unsupported}'; use cache-on, cache-off, or both"
@@ -273,9 +271,9 @@ fn aja_sequential_validation_modes(
     Ok(modes)
 }
 
-fn aja_sequential_validation_modes_from_env() -> Result<Vec<AjaCacheValidationMode>, String> {
+fn sequential_validation_modes_from_env() -> Result<Vec<CacheValidationMode>, String> {
     load_test_env();
-    aja_sequential_validation_modes(
+    sequential_validation_modes(
         std::env::var("STUDIOFS_WINFSP_WRITE_CACHE_MODES")
             .ok()
             .as_deref(),
@@ -317,80 +315,80 @@ fn test_mount_f64_env_var_any(keys: &[&str], default: f64) -> Result<f64, String
     Ok(default)
 }
 
-fn aja_sequential_chunk_bytes() -> usize {
+fn sequential_chunk_bytes() -> usize {
     test_mount_usize_env_var(
         "STUDIOFS_WINFSP_WRITE_CHUNK_BYTES",
-        DEFAULT_AJA_SEQUENTIAL_CHUNK_BYTES,
+        DEFAULT_SEQUENTIAL_CHUNK_BYTES,
     )
 }
 
-fn aja_sequential_chunk_count() -> usize {
+fn sequential_chunk_count() -> usize {
     test_mount_usize_env_var(
         "STUDIOFS_WINFSP_WRITE_CHUNK_COUNT",
-        DEFAULT_AJA_SEQUENTIAL_CHUNK_COUNT,
+        DEFAULT_SEQUENTIAL_CHUNK_COUNT,
     )
 }
 
-fn aja_sequential_min_throughput_mib_per_sec() -> Result<f64, String> {
+fn sequential_min_throughput_mib_per_sec() -> Result<f64, String> {
     test_mount_f64_env_var_any(
-        &[AJA_MIN_THROUGHPUT_ENV, LEGACY_AJA_MIN_THROUGHPUT_ENV],
-        DEFAULT_AJA_MIN_THROUGHPUT_MIB_PER_SEC,
+        &[MIN_THROUGHPUT_ENV, LEGACY_MIN_THROUGHPUT_ENV],
+        DEFAULT_MIN_THROUGHPUT_MIB_PER_SEC,
     )
 }
 
-fn aja_sequential_min_throughput_for_mode(mode: AjaCacheValidationMode) -> Result<f64, String> {
+fn sequential_min_throughput_for_mode(mode: CacheValidationMode) -> Result<f64, String> {
     match std::env::var(mode.min_throughput_env_key()) {
         Ok(value) if !value.trim().is_empty() => test_mount_f64_env_var(
             mode.min_throughput_env_key(),
-            DEFAULT_AJA_MIN_THROUGHPUT_MIB_PER_SEC,
+            DEFAULT_MIN_THROUGHPUT_MIB_PER_SEC,
         ),
-        _ => aja_sequential_min_throughput_mib_per_sec(),
+        _ => sequential_min_throughput_mib_per_sec(),
     }
 }
 
-fn validate_aja_sequential_workload(
+fn validate_sequential_workload(
     chunk_bytes: usize,
     chunk_count: usize,
 ) -> Result<(usize, usize), String> {
     if chunk_bytes == 0 {
         return Err("STUDIOFS_WINFSP_WRITE_CHUNK_BYTES must be greater than 0".to_string());
     }
-    if chunk_bytes > MAX_AJA_SEQUENTIAL_CHUNK_BYTES {
+    if chunk_bytes > MAX_SEQUENTIAL_CHUNK_BYTES {
         return Err(format!(
             "STUDIOFS_WINFSP_WRITE_CHUNK_BYTES={} exceeds the supported max {}; reduce the chunk size for the mounted sequential writer smoke test",
-            chunk_bytes, MAX_AJA_SEQUENTIAL_CHUNK_BYTES
+            chunk_bytes, MAX_SEQUENTIAL_CHUNK_BYTES
         ));
     }
     if chunk_count == 0 {
         return Err("STUDIOFS_WINFSP_WRITE_CHUNK_COUNT must be greater than 0".to_string());
     }
-    if chunk_count > MAX_AJA_SEQUENTIAL_CHUNK_COUNT {
+    if chunk_count > MAX_SEQUENTIAL_CHUNK_COUNT {
         return Err(format!(
             "STUDIOFS_WINFSP_WRITE_CHUNK_COUNT={} exceeds the supported max {}; reduce the chunk count for the mounted sequential writer smoke test",
-            chunk_count, MAX_AJA_SEQUENTIAL_CHUNK_COUNT
+            chunk_count, MAX_SEQUENTIAL_CHUNK_COUNT
         ));
     }
-    let total_bytes = chunk_bytes.checked_mul(chunk_count).ok_or_else(|| {
-        "AJA-style mounted smoke workload overflowed chunk_bytes * chunk_count".to_string()
-    })?;
-    if total_bytes > MAX_AJA_SEQUENTIAL_TOTAL_BYTES {
+    let total_bytes = chunk_bytes
+        .checked_mul(chunk_count)
+        .ok_or_else(|| "mounted smoke workload overflowed chunk_bytes * chunk_count".to_string())?;
+    if total_bytes > MAX_SEQUENTIAL_TOTAL_BYTES {
         return Err(format!(
             "mounted sequential writer smoke workload would write {} bytes, exceeding the supported max {}; lower STUDIOFS_WINFSP_WRITE_CHUNK_BYTES or STUDIOFS_WINFSP_WRITE_CHUNK_COUNT",
-            total_bytes, MAX_AJA_SEQUENTIAL_TOTAL_BYTES
+            total_bytes, MAX_SEQUENTIAL_TOTAL_BYTES
         ));
     }
 
     Ok((chunk_bytes, chunk_count))
 }
 
-fn validate_aja_sequential_workload_for_modes(
+fn validate_sequential_workload_for_modes(
     chunk_bytes: usize,
     chunk_count: usize,
-    modes: &[AjaCacheValidationMode],
+    modes: &[CacheValidationMode],
 ) -> Result<(usize, usize), String> {
-    let workload = validate_aja_sequential_workload(chunk_bytes, chunk_count)?;
-    if modes.contains(&AjaCacheValidationMode::CacheOff)
-        && !chunk_bytes.is_multiple_of(AJA_CACHE_OFF_ALIGNMENT_BYTES)
+    let workload = validate_sequential_workload(chunk_bytes, chunk_count)?;
+    if modes.contains(&CacheValidationMode::CacheOff)
+        && !chunk_bytes.is_multiple_of(CACHE_OFF_ALIGNMENT_BYTES)
     {
         return Err(format!(
             "STUDIOFS_WINFSP_WRITE_CHUNK_BYTES={chunk_bytes} must be 4096-byte aligned when cache-off validation is selected"
@@ -400,41 +398,30 @@ fn validate_aja_sequential_workload_for_modes(
 }
 
 #[test]
-fn aja_cache_validation_modes_default_to_cache_on_and_cache_off() {
-    let modes = aja_sequential_validation_modes(None).expect("default validation modes");
+fn cache_validation_modes_default_to_cache_on_and_cache_off() {
+    let modes = sequential_validation_modes(None).expect("default validation modes");
     assert_eq!(
         modes,
-        vec![
-            AjaCacheValidationMode::CacheOn,
-            AjaCacheValidationMode::CacheOff
-        ],
-        "default AJA validation should compare OS-cache-on and stricter cache-off-style writes"
+        vec![CacheValidationMode::CacheOn, CacheValidationMode::CacheOff],
+        "default sequential validation should compare OS-cache-on and stricter cache-off-style writes"
     );
 }
 
 #[test]
-fn aja_cache_off_validation_mode_uses_stricter_open_flags() {
-    assert_eq!(
-        AjaCacheValidationMode::CacheOn.open_options_custom_flags(),
-        0
-    );
-    assert_ne!(
-        AjaCacheValidationMode::CacheOff.open_options_custom_flags(),
-        0
-    );
+fn cache_off_validation_mode_uses_stricter_open_flags() {
+    assert_eq!(CacheValidationMode::CacheOn.open_options_custom_flags(), 0);
+    assert_ne!(CacheValidationMode::CacheOff.open_options_custom_flags(), 0);
     assert!(
-        AjaCacheValidationMode::CacheOff.open_options_custom_flags()
-            & AJA_CACHE_OFF_OPEN_OPTIONS_FLAGS
-            == AJA_CACHE_OFF_OPEN_OPTIONS_FLAGS,
+        CacheValidationMode::CacheOff.open_options_custom_flags() & CACHE_OFF_OPEN_OPTIONS_FLAGS
+            == CACHE_OFF_OPEN_OPTIONS_FLAGS,
         "cache-off validation should request the Windows no-intermediate-buffering/write-through path"
     );
 }
 
 #[test]
-fn aja_cache_off_validation_rejects_unaligned_chunk_bytes() {
-    let err =
-        validate_aja_sequential_workload_for_modes(4097, 1, &[AjaCacheValidationMode::CacheOff])
-            .expect_err("cache-off validation should reject unaligned chunks");
+fn cache_off_validation_rejects_unaligned_chunk_bytes() {
+    let err = validate_sequential_workload_for_modes(4097, 1, &[CacheValidationMode::CacheOff])
+        .expect_err("cache-off validation should reject unaligned chunks");
 
     assert!(err.contains("4096-byte aligned"), "unexpected error: {err}");
 }
@@ -449,15 +436,15 @@ fn aligned_chunk_rejects_unaligned_lengths() {
 }
 
 #[test]
-fn aja_cache_on_chunk_allows_unaligned_lengths() {
-    let mut chunk = AjaSequentialChunk::new(AjaCacheValidationMode::CacheOn, 4097)
+fn cache_on_chunk_allows_unaligned_lengths() {
+    let mut chunk = SequentialChunk::new(CacheValidationMode::CacheOn, 4097)
         .expect("cache-on chunk allocation should not require unbuffered I/O alignment");
 
     assert_eq!(chunk.as_mut_slice().len(), 4097);
 }
 
 #[test]
-fn aja_cache_off_write_rejects_partial_unbuffered_write() {
+fn cache_off_write_rejects_partial_unbuffered_write() {
     struct PartialWriter {
         max_bytes: usize,
     }
@@ -472,10 +459,10 @@ fn aja_cache_off_write_rejects_partial_unbuffered_write() {
         }
     }
 
-    let chunk = vec![0; AJA_CACHE_OFF_ALIGNMENT_BYTES];
-    let err = write_aja_chunk(
+    let chunk = vec![0; CACHE_OFF_ALIGNMENT_BYTES];
+    let err = write_sequential_chunk(
         &mut PartialWriter { max_bytes: 2048 },
-        AjaCacheValidationMode::CacheOff,
+        CacheValidationMode::CacheOff,
         &chunk,
     )
     .expect_err("cache-off unbuffered writes should reject partial chunks");
@@ -486,32 +473,28 @@ fn aja_cache_off_write_rejects_partial_unbuffered_write() {
     );
 }
 
-fn validate_aja_sequential_throughput(
+fn validate_sequential_throughput(
     total_bytes: usize,
     elapsed: Duration,
     min_mib_per_sec: f64,
 ) -> Result<f64, String> {
     if total_bytes == 0 {
-        return Err(
-            "AJA-style mounted sequential writer total_bytes must be greater than 0".to_string(),
-        );
+        return Err("mounted sequential writer total_bytes must be greater than 0".to_string());
     }
     if !min_mib_per_sec.is_finite() || min_mib_per_sec <= 0.0 {
         return Err(format!(
-            "AJA-style mounted sequential writer minimum throughput must be a positive MiB/s value, got {min_mib_per_sec}"
+            "mounted sequential writer minimum throughput must be a positive MiB/s value, got {min_mib_per_sec}"
         ));
     }
     let elapsed_secs = elapsed.as_secs_f64();
     if elapsed_secs <= 0.0 {
-        return Err(
-            "AJA-style mounted sequential writer elapsed time must be greater than 0".to_string(),
-        );
+        return Err("mounted sequential writer elapsed time must be greater than 0".to_string());
     }
 
     let throughput_mib_per_sec = (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed_secs;
     if throughput_mib_per_sec < min_mib_per_sec {
         return Err(format!(
-            "AJA-style mounted sequential writer throughput fell below the required floor: measured {:.2} MiB/s for {} bytes in {:.3} s, expected at least {:.2} MiB/s",
+            "mounted sequential writer throughput fell below the required floor: measured {:.2} MiB/s for {} bytes in {:.3} s, expected at least {:.2} MiB/s",
             throughput_mib_per_sec, total_bytes, elapsed_secs, min_mib_per_sec,
         ));
     }
@@ -2623,24 +2606,24 @@ fn winfsp_mount_regular_file_attributes_do_not_materialize_directories() {
 }
 
 #[test]
-fn validate_aja_sequential_workload_accepts_defaults() {
-    let workload = validate_aja_sequential_workload(
-        DEFAULT_AJA_SEQUENTIAL_CHUNK_BYTES,
-        DEFAULT_AJA_SEQUENTIAL_CHUNK_COUNT,
+fn validate_sequential_workload_accepts_defaults() {
+    let workload = validate_sequential_workload(
+        DEFAULT_SEQUENTIAL_CHUNK_BYTES,
+        DEFAULT_SEQUENTIAL_CHUNK_COUNT,
     )
     .expect("default workload should be accepted");
     assert_eq!(
         workload,
         (
-            DEFAULT_AJA_SEQUENTIAL_CHUNK_BYTES,
-            DEFAULT_AJA_SEQUENTIAL_CHUNK_COUNT
+            DEFAULT_SEQUENTIAL_CHUNK_BYTES,
+            DEFAULT_SEQUENTIAL_CHUNK_COUNT
         )
     );
 }
 
 #[test]
-fn validate_aja_sequential_workload_rejects_oversized_chunk_bytes() {
-    let err = validate_aja_sequential_workload(MAX_AJA_SEQUENTIAL_CHUNK_BYTES + 1, 1)
+fn validate_sequential_workload_rejects_oversized_chunk_bytes() {
+    let err = validate_sequential_workload(MAX_SEQUENTIAL_CHUNK_BYTES + 1, 1)
         .expect_err("oversized chunk bytes should be rejected");
     assert!(
         err.contains("STUDIOFS_WINFSP_WRITE_CHUNK_BYTES"),
@@ -2649,8 +2632,8 @@ fn validate_aja_sequential_workload_rejects_oversized_chunk_bytes() {
 }
 
 #[test]
-fn validate_aja_sequential_workload_rejects_excessive_total_bytes() {
-    let err = validate_aja_sequential_workload(MAX_AJA_SEQUENTIAL_CHUNK_BYTES, 16)
+fn validate_sequential_workload_rejects_excessive_total_bytes() {
+    let err = validate_sequential_workload(MAX_SEQUENTIAL_CHUNK_BYTES, 16)
         .expect_err("oversized total workload should be rejected");
     assert!(
         err.contains(
@@ -2661,26 +2644,26 @@ fn validate_aja_sequential_workload_rejects_excessive_total_bytes() {
 }
 
 #[test]
-fn validate_aja_sequential_throughput_accepts_fast_enough_rate() {
-    let throughput = validate_aja_sequential_throughput(
-        DEFAULT_AJA_SEQUENTIAL_CHUNK_BYTES * DEFAULT_AJA_SEQUENTIAL_CHUNK_COUNT,
+fn validate_sequential_throughput_accepts_fast_enough_rate() {
+    let throughput = validate_sequential_throughput(
+        DEFAULT_SEQUENTIAL_CHUNK_BYTES * DEFAULT_SEQUENTIAL_CHUNK_COUNT,
         Duration::from_millis(250),
-        DEFAULT_AJA_MIN_THROUGHPUT_MIB_PER_SEC,
+        DEFAULT_MIN_THROUGHPUT_MIB_PER_SEC,
     )
     .expect("fast enough throughput should be accepted");
 
     assert!(
-        throughput >= DEFAULT_AJA_MIN_THROUGHPUT_MIB_PER_SEC,
+        throughput >= DEFAULT_MIN_THROUGHPUT_MIB_PER_SEC,
         "measured throughput should stay above the configured floor"
     );
 }
 
 #[test]
-fn validate_aja_sequential_throughput_rejects_slow_rate() {
-    let err = validate_aja_sequential_throughput(
-        DEFAULT_AJA_SEQUENTIAL_CHUNK_BYTES * DEFAULT_AJA_SEQUENTIAL_CHUNK_COUNT,
+fn validate_sequential_throughput_rejects_slow_rate() {
+    let err = validate_sequential_throughput(
+        DEFAULT_SEQUENTIAL_CHUNK_BYTES * DEFAULT_SEQUENTIAL_CHUNK_COUNT,
         Duration::from_secs(2),
-        DEFAULT_AJA_MIN_THROUGHPUT_MIB_PER_SEC,
+        DEFAULT_MIN_THROUGHPUT_MIB_PER_SEC,
     )
     .expect_err("slow throughput should be rejected");
 
@@ -2831,7 +2814,7 @@ fn winfsp_mount_callback_flush_and_cleanup_observability_smoke() {
 
 #[test]
 #[ignore = "requires WinFSP runtime + STUDIOFS_RUN_PLATFORM_BRIDGE_MOUNT_TESTS=1"]
-fn winfsp_mount_aja_style_sequential_writer_validation_smoke() {
+fn winfsp_mount_sequential_writer_validation_smoke() {
     use std::io::Write;
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -2842,7 +2825,7 @@ fn winfsp_mount_aja_style_sequential_writer_validation_smoke() {
         Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
         _ => {
             eprintln!(
-                "Skipping WinFSP AJA-style sequential writer smoke test: \
+                "Skipping WinFSP sequential writer smoke test: \
                  set STUDIOFS_WINFSP_TEST_MOUNT_POINT to a free drive letter (for example `Z:`)."
             );
             return;
@@ -2851,32 +2834,32 @@ fn winfsp_mount_aja_style_sequential_writer_validation_smoke() {
 
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let rt = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
-    let vfs = make_test_vfs(&tmp, "aja_style_sequential_writer", &rt);
+    let vfs = make_test_vfs(&tmp, "sequential_writer", &rt);
     let vfs_observer = vfs.clone();
     let event_name = format!(
-        "Local\\StudioFsAjaSequentialWriterSmoke-{}",
+        "Local\\StudioFsSequentialWriterSmoke-{}",
         std::process::id()
     );
-    let validation_modes = match aja_sequential_validation_modes_from_env() {
+    let validation_modes = match sequential_validation_modes_from_env() {
         Ok(modes) => modes,
         Err(reason) => {
-            eprintln!("Skipping WinFSP AJA-style sequential writer smoke test: {reason}");
+            eprintln!("Skipping WinFSP sequential writer smoke test: {reason}");
             return;
         }
     };
-    let (chunk_bytes, chunk_count) = match validate_aja_sequential_workload_for_modes(
-        aja_sequential_chunk_bytes(),
-        aja_sequential_chunk_count(),
+    let (chunk_bytes, chunk_count) = match validate_sequential_workload_for_modes(
+        sequential_chunk_bytes(),
+        sequential_chunk_count(),
         &validation_modes,
     ) {
         Ok(workload) => workload,
         Err(reason) => {
-            eprintln!("Skipping WinFSP AJA-style sequential writer smoke test: {reason}");
+            eprintln!("Skipping WinFSP sequential writer smoke test: {reason}");
             return;
         }
     };
-    if let Err(reason) = aja_sequential_min_throughput_mib_per_sec() {
-        eprintln!("Skipping WinFSP AJA-style sequential writer smoke test: {reason}");
+    if let Err(reason) = sequential_min_throughput_mib_per_sec() {
+        eprintln!("Skipping WinFSP sequential writer smoke test: {reason}");
         return;
     }
 
@@ -2896,13 +2879,13 @@ fn winfsp_mount_aja_style_sequential_writer_validation_smoke() {
                 .open(&sequential_file)
                 .unwrap_or_else(|err| {
                     panic!(
-                        "open AJA-style {} sequential writer file through WinFSP mount: {err}",
+                        "open {} sequential writer file through WinFSP mount: {err}",
                         mode.label()
                     )
                 });
-            let mut chunk = AjaSequentialChunk::new(*mode, chunk_bytes).unwrap_or_else(|err| {
+            let mut chunk = SequentialChunk::new(*mode, chunk_bytes).unwrap_or_else(|err| {
                 panic!(
-                    "allocate aligned AJA-style {} sequential chunk buffer: {err}",
+                    "allocate aligned {} sequential chunk buffer: {err}",
                     mode.label()
                 )
             });
@@ -2911,29 +2894,26 @@ fn winfsp_mount_aja_style_sequential_writer_validation_smoke() {
             for chunk_index in 0..chunk_count {
                 let fill = b'A' + (chunk_index % 26) as u8;
                 chunk.as_mut_slice().fill(fill);
-                write_aja_chunk(&mut writer, *mode, chunk.as_mut_slice()).unwrap_or_else(|err| {
-                    panic!(
-                        "write AJA-style {} sequential chunk through WinFSP mount: {err}",
-                        mode.label()
-                    )
-                });
+                write_sequential_chunk(&mut writer, *mode, chunk.as_mut_slice()).unwrap_or_else(
+                    |err| {
+                        panic!(
+                            "write {} sequential chunk through WinFSP mount: {err}",
+                            mode.label()
+                        )
+                    },
+                );
             }
             writer.flush().unwrap_or_else(|err| {
                 panic!(
-                    "flush AJA-style {} sequential writer through WinFSP mount: {err}",
+                    "flush {} sequential writer through WinFSP mount: {err}",
                     mode.label()
                 )
             });
             drop(writer);
             let elapsed = started_at.elapsed();
-            let mode_min_throughput_mib_per_sec = aja_sequential_min_throughput_for_mode(*mode)
-                .unwrap_or_else(|err| {
-                    panic!(
-                        "resolve AJA-style {} minimum throughput: {err}",
-                        mode.label()
-                    )
-                });
-            let throughput_mib_per_sec = validate_aja_sequential_throughput(
+            let mode_min_throughput_mib_per_sec = sequential_min_throughput_for_mode(*mode)
+                .unwrap_or_else(|err| panic!("resolve {} minimum throughput: {err}", mode.label()));
+            let throughput_mib_per_sec = validate_sequential_throughput(
                 total_bytes,
                 elapsed,
                 mode_min_throughput_mib_per_sec,
@@ -2956,7 +2936,7 @@ fn winfsp_mount_aja_style_sequential_writer_validation_smoke() {
             assert_eq!(
                 snapshot_after.winfsp_foreground_flushes.cleanup,
                 snapshot_before.winfsp_foreground_flushes.cleanup,
-                "AJA-style {} sequential writer should not reintroduce non-delete cleanup barriers (measured {:.2} MiB/s)",
+                "{} sequential writer should not reintroduce non-delete cleanup barriers (measured {:.2} MiB/s)",
                 mode.label(),
                 throughput_mib_per_sec
             );
@@ -2967,14 +2947,14 @@ fn winfsp_mount_aja_style_sequential_writer_validation_smoke() {
                 snapshot_before
                     .winfsp_foreground_flushes
                     .cleanup_skipped_clean,
-                "AJA-style {} sequential writer should not attribute cleanup as a clean-skip barrier (measured {:.2} MiB/s)",
+                "{} sequential writer should not attribute cleanup as a clean-skip barrier (measured {:.2} MiB/s)",
                 mode.label(),
                 throughput_mib_per_sec
             );
             assert_eq!(
                 snapshot_after.winfsp_callbacks.cleanup_flush_fh,
                 snapshot_before.winfsp_callbacks.cleanup_flush_fh,
-                "AJA-style {} sequential writer should not route cleanup through flush_fh (measured {:.2} MiB/s)",
+                "{} sequential writer should not route cleanup through flush_fh (measured {:.2} MiB/s)",
                 mode.label(),
                 throughput_mib_per_sec
             );
@@ -3559,7 +3539,7 @@ fn winfsp_mount_write_wall_and_gate_contention_smoke() {
             .create(true)
             .write(true)
             .truncate(true)
-            .custom_flags(AJA_CACHE_OFF_OPEN_OPTIONS_FLAGS)
+            .custom_flags(CACHE_OFF_OPEN_OPTIONS_FLAGS)
             .open(&sequential_file)
             .expect("open write-wall gate-contention file through WinFSP mount");
 

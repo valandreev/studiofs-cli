@@ -2252,7 +2252,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1206_s3_request_debug_hides_raw_payloads() {
+    fn s3_request_debug_hides_raw_payloads() {
         let request = LuaS3UpdateRequest {
             fence: fence(),
             expected_uuid: "volume".into(),

@@ -13,7 +13,7 @@ This helper drives a marker-based StudioFS live investigation for a manual AJA r
 2. Prepare the investigation run:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\aja-live-investigation.ps1 -Action prepare -MountPoint Z:
+powershell -ExecutionPolicy Bypass -File .\tools\benchmark-live-investigation.ps1 -Action prepare -MountPoint Z:
 ```
 
 When `prepare` completes, the helper has already:
@@ -32,7 +32,7 @@ At that point the script prints the `run_id` and `state file`.
 4. Once the read phase is clearly active and uploads have had time to overlap with it, mark the read window and start profiling:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\aja-live-investigation.ps1 -Action begin-read -MountPoint Z:
+powershell -ExecutionPolicy Bypass -File .\tools\benchmark-live-investigation.ps1 -Action begin-read -MountPoint Z:
 ```
 
 5. Keep AJA reading for at least 30 seconds after `begin-read`.
@@ -41,7 +41,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\aja-live-investigation.ps1 -Act
 If the AJA run lasts a long time and you want to refresh the controller lease before finishing, run:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\aja-live-investigation.ps1 -Action renew -MountPoint Z:
+powershell -ExecutionPolicy Bypass -File .\tools\benchmark-live-investigation.ps1 -Action renew -MountPoint Z:
 ```
 
 ## Finish and read the report
@@ -49,14 +49,14 @@ powershell -ExecutionPolicy Bypass -File .\tools\aja-live-investigation.ps1 -Act
 When you are ready to stop AJA:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\aja-live-investigation.ps1 -Action finish -MountPoint Z: -PrintReport
+powershell -ExecutionPolicy Bypass -File .\tools\benchmark-live-investigation.ps1 -Action finish -MountPoint Z: -PrintReport
 ```
 
 Useful follow-up commands:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\aja-live-investigation.ps1 -Action status -MountPoint Z:
-powershell -ExecutionPolicy Bypass -File .\tools\aja-live-investigation.ps1 -Action report -MountPoint Z:
+powershell -ExecutionPolicy Bypass -File .\tools\benchmark-live-investigation.ps1 -Action status -MountPoint Z:
+powershell -ExecutionPolicy Bypass -File .\tools\benchmark-live-investigation.ps1 -Action report -MountPoint Z:
 ```
 
 ## Notes

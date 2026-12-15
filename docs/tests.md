@@ -277,7 +277,7 @@ Run the deterministic writer/claim and server-applied DELETE response-loss
 regressions without external services:
 
 ```sh
-cargo test -p studiofs --bin studiofs sfs978_ -- --nocapture
+cargo test -p studiofs --bin studiofs janitor_safety_ -- --nocapture
 ```
 
 The live CLI acceptance tests use the shared test services from
@@ -298,7 +298,7 @@ test targets are selected. The ignored tests locate it from their harness path i
 either `deps` or `build`, so that command needs no separate build step. CLI output
 is retained under `target/janitor-live/`. Existing opt-in provider verification
 remains separately selectable with
-`sfs973_live_s3_resumable_listing_covers_every_object`.
+`live_s3_resumable_listing_covers_every_object`.
 
 Scenarios that control the services themselves run in `studiofs-e2e` with Compose
 infrastructure. `janitor-postgres-restart-recovery` stops PostgreSQL around a CLI
@@ -332,9 +332,9 @@ and macOS. Run the same commands from the repository root on the platform
 being checked.
 
 ```text
-cargo test --locked -p studiofs-meta --lib sfs1140_
-cargo test --locked -p studiofs-cache --lib sfs1140_
-cargo test --locked -p studiofs --test redb_ownership sfs1140_
+cargo test --locked -p studiofs-meta --lib redb_access_
+cargo test --locked -p studiofs-cache --lib redb_access_
+cargo test --locked -p studiofs --test redb_ownership redb_access_
 cargo test --locked -p studiofs-vfs --lib shutdown_owns_epoch_retry_before_reopening_local_stores
 ```
 
@@ -658,11 +658,11 @@ so later builds could not change the binary under test. This is the
 
 | Command | Result |
 |---|---|
-| `cargo test --locked -p studiofs-meta --lib` | 1,177 passed, 241 ignored. Includes `sfs1140_` (6), `sfs1141_` (1), `baseline_fixtures::` with `baseline_caches_round_trip_through_redb_5_compaction` and `damaged_local_cache_fails_closed_without_reset`, `local_storage_compaction` |
+| `cargo test --locked -p studiofs-meta --lib` | 1,177 passed, 241 ignored. Includes `redb_access_` (6), `redb_recovery_` (1), `baseline_fixtures::` with `baseline_caches_round_trip_through_redb_5_compaction` and `damaged_local_cache_fails_closed_without_reset`, `local_storage_compaction` |
 | `cargo test --locked -p studiofs-meta --test baseline_fixture_manifest` | 2 passed |
-| `cargo test --locked -p studiofs-cache --lib` | 309 passed, 3 ignored. Includes `sfs1140_` (4), `sfs1141_` (2), `baseline_payload_index_fixture_round_trips_through_redb_5_compaction`, `damaged_payload_index_fails_closed_without_reset` |
+| `cargo test --locked -p studiofs-cache --lib` | 309 passed, 3 ignored. Includes `redb_access_` (4), `redb_recovery_` (2), `baseline_payload_index_fixture_round_trips_through_redb_5_compaction`, `damaged_payload_index_fails_closed_without_reset` |
 | `cargo test --locked -p studiofs --test redb_ownership` | 2 passed |
-| `cargo test --locked -p studiofs --bin studiofs sfs1140_` | 1 passed |
+| `cargo test --locked -p studiofs --bin studiofs redb_access_` | 1 passed |
 | `cargo test --locked -p studiofs-vfs --lib compaction` | 17 passed |
 | `cargo test --locked -p studiofs-vfs --lib shutdown_owns_epoch_retry_before_reopening_local_stores` | 1 passed |
 
@@ -679,7 +679,7 @@ was `b5ec268dd02732ac7fa2ae44f850bca0343b3ee0aa4e5ba149a799a6542a0d34` at
 `521221f7`, a clean tree. The report records `platform: windows-winfsp`.
 
 **Stopped 0.2.5 cache upgrade and rollback.** For this check,
-`tools/release/sfs1144_windows_cache_upgrade.py` mounts one client root and
+`tools/release/windows_cache_upgrade.py` mounts one client root and
 `--cache-dir` with the published v0.2.5 binary and the candidate in turn. The
 volume uses the `.env` RustFS bucket and PostgreSQL, isolated in a disposable
 `sfs1144_<run>` schema. The script gets v0.2.5 the same way as the SFS-1142
@@ -687,7 +687,7 @@ wrapper (`gh release download` plus a SHA-256 check). Its docstring lists the
 steps.
 
 ```powershell
-py -3 tools\release\sfs1144_windows_cache_upgrade.py r5 --candidate target\sfs-1144\bin\studiofs.exe
+py -3 tools\release\windows_cache_upgrade.py r5 --candidate target\sfs-1144\bin\studiofs.exe
 ```
 
 The script needs WinFSP, `psql` and an authenticated `gh` on `PATH`. It
@@ -736,7 +736,7 @@ packaged archive below (`studiofs 0.2.6-dev.16 (24678083)`, SHA-256
 the same published v0.2.5 binary:
 
 ```powershell
-py -3 tools\release\sfs1144_windows_cache_upgrade.py r6 --candidate target\sfs1144-verify\extracted\studiofs-0.2.6-x86_64-pc-windows\studiofs.exe
+py -3 tools\release\windows_cache_upgrade.py r6 --candidate target\sfs1144-verify\extracted\studiofs-0.2.6-x86_64-pc-windows\studiofs.exe
 ```
 
 `r6` passed with 160 checks and the same 4 expected 0.2.5 `status` failures.
@@ -753,7 +753,7 @@ a new volume, client root and `--cache-dir` against the `.env` services, with
 the v0.2.5 and candidate binaries listed above:
 
 ```powershell
-py -3 tools\release\sfs1144_mounted_bench.py bench --bin-dir target\sfs-1144\upgrade\r5\bin
+py -3 tools\release\mounted_bench.py bench --bin-dir target\sfs-1144\upgrade\r5\bin
 ```
 
 Medians of three trials, in ms:
@@ -884,18 +884,18 @@ Both link the host `libfuse3.so.3`. The runs below used copies in
 
 | Command | Result |
 |---|---|
-| `cargo test --locked -p studiofs-meta --lib` | 1,178 passed, 241 ignored. Includes `sfs1140_` (6), `sfs1141_` (1), the new `sfs1145_redb_44_and_50_handles_conflict_across_processes`, `baseline_caches_round_trip_through_redb_5_compaction`, `damaged_local_cache_fails_closed_without_reset` and `local_storage_compaction` (6) |
+| `cargo test --locked -p studiofs-meta --lib` | 1,178 passed, 241 ignored. Includes `redb_access_` (6), `redb_recovery_` (1), the new `redb_44_and_50_handles_conflict_across_processes`, `baseline_caches_round_trip_through_redb_5_compaction`, `damaged_local_cache_fails_closed_without_reset` and `local_storage_compaction` (6) |
 | `cargo test --locked -p studiofs-meta --test baseline_fixture_manifest` | 2 passed |
-| `cargo test --locked -p studiofs-cache --lib` | 290 passed, 3 ignored (Windows-only tests account for the difference from SFS-1144). Includes `sfs1140_` (4), `sfs1141_` (2), `baseline_payload_index_fixture_round_trips_through_redb_5_compaction`, `damaged_payload_index_fails_closed_without_reset` |
+| `cargo test --locked -p studiofs-cache --lib` | 290 passed, 3 ignored (Windows-only tests account for the difference from SFS-1144). Includes `redb_access_` (4), `redb_recovery_` (2), `baseline_payload_index_fixture_round_trips_through_redb_5_compaction`, `damaged_payload_index_fails_closed_without_reset` |
 | `cargo test --locked -p studiofs --test redb_ownership` | 2 passed |
-| `cargo test --locked -p studiofs --bin studiofs sfs1140_` | 1 passed |
+| `cargo test --locked -p studiofs --bin studiofs redb_access_` | 1 passed |
 | `cargo test --locked -p studiofs-vfs --lib compaction` | 17 passed |
 | `cargo test --locked -p studiofs-vfs --lib shutdown_owns_epoch_retry_before_reopening_local_stores` | 1 passed |
 | `cargo clippy --locked -p studiofs-meta --all-targets -- -D warnings` | clean |
 
 On Linux both redb 4.4.0 and 5.0.0 lock with open-file-description
-(`F_OFD_SETLK`) byte-range locks, so the in-process `sfs1140_` tests are
-already meaningful there. `sfs1145_redb_44_and_50_handles_conflict_across_processes`
+(`F_OFD_SETLK`) byte-range locks, so the in-process `redb_access_` tests are
+already meaningful there. `redb_44_and_50_handles_conflict_across_processes`
 adds the separate-process proof: the test re-runs itself as a child prober
 while the parent holds the handle. A redb 4.4 writer makes both redb 5 opens
 fail with `RedbDatabaseBusy`, and a redb 4.4 read-only handle makes them fail
@@ -939,7 +939,7 @@ bucket, keys and DSN.
 STUDIOFS_E2E_POSTGRES_PORT=25545 STUDIOFS_E2E_RUSTFS_PORT=29545 STUDIOFS_E2E_RUSTFS_CONSOLE_PORT=29546 \
   docker compose -p sfs1145-upgrade -f docker/compose.e2e.yml up -d --wait postgres rustfs
 # export STUDIOFS_S3_ENDPOINT, STUDIOFS_S3_BUCKET, STUDIOFS_S3_ACCESS_KEY, STUDIOFS_S3_SECRET_KEY, STUDIOFS_TEST_PG_DSN
-python3 tools/release/sfs1144_windows_cache_upgrade.py r3 --candidate target/sfs-1145/bin/studiofs
+python3 tools/release/windows_cache_upgrade.py r3 --candidate target/sfs-1145/bin/studiofs
 ```
 
 Run `r1` stopped at its first mount, because the driver waited on the
@@ -984,8 +984,8 @@ from `r3`. All 12 benches, unmounts and `destroy` calls passed, and so did
 the residual-handle checks:
 
 ```bash
-python3 tools/release/sfs1144_mounted_bench.py bench --bin-dir target/sfs-1145/upgrade/r3/bin
-python3 tools/release/sfs1144_mounted_bench.py bench2 --bin-dir target/sfs-1145/upgrade/r3/bin
+python3 tools/release/mounted_bench.py bench --bin-dir target/sfs-1145/upgrade/r3/bin
+python3 tools/release/mounted_bench.py bench2 --bin-dir target/sfs-1145/upgrade/r3/bin
 ```
 
 Medians of six trials, in ms:
@@ -1067,18 +1067,18 @@ used copies in `target/sfs-1146/bin/`.
 
 | Command | Result |
 |---|---|
-| `cargo test --locked -p studiofs-meta --lib` | 1,178 passed, 241 ignored. Includes `sfs1140_` (6), `sfs1141_` (1), `sfs1145_redb_44_and_50_handles_conflict_across_processes`, `baseline_caches_round_trip_through_redb_5_compaction`, `damaged_local_cache_fails_closed_without_reset` and `local_storage_compaction` (6) |
+| `cargo test --locked -p studiofs-meta --lib` | 1,178 passed, 241 ignored. Includes `redb_access_` (6), `redb_recovery_` (1), `redb_44_and_50_handles_conflict_across_processes`, `baseline_caches_round_trip_through_redb_5_compaction`, `damaged_local_cache_fails_closed_without_reset` and `local_storage_compaction` (6) |
 | `cargo test --locked -p studiofs-meta --test baseline_fixture_manifest` | 2 passed |
-| `cargo test --locked -p studiofs-cache --lib` | 292 passed, 3 ignored. Includes `sfs1140_` (4), `sfs1141_` (2), `baseline_payload_index_fixture_round_trips_through_redb_5_compaction`, `damaged_payload_index_fails_closed_without_reset` |
+| `cargo test --locked -p studiofs-cache --lib` | 292 passed, 3 ignored. Includes `redb_access_` (4), `redb_recovery_` (2), `baseline_payload_index_fixture_round_trips_through_redb_5_compaction`, `damaged_payload_index_fails_closed_without_reset` |
 | `cargo test --locked -p studiofs --test redb_ownership` | 2 passed |
-| `cargo test --locked -p studiofs --bin studiofs sfs1140_` | 1 passed |
+| `cargo test --locked -p studiofs --bin studiofs redb_access_` | 1 passed |
 | `cargo test --locked -p studiofs-vfs --lib compaction` | 17 passed |
 | `cargo test --locked -p studiofs-vfs --lib shutdown_owns_epoch_retry_before_reopening_local_stores` | 1 passed |
 
 On macOS, redb 4.4.0 and 5.0.0 use the same byte-range lock code
 (`range_lock.rs` is identical in both crates). Both take open-file-description
 locks with `F_OFD_SETLK` on Apple targets, as on Linux. Only Linux adds the
-whole-file `flock` probe. `sfs1145_redb_44_and_50_handles_conflict_across_processes`
+whole-file `flock` probe. `redb_44_and_50_handles_conflict_across_processes`
 is already compiled for `linux` and `macos`, so it needed no change. It ran
 here with its child prober in a separate process and passed: busy writers
 exclude each other in both directions, a redb 4.4 read-only holder gives a
@@ -1121,7 +1121,7 @@ that PostgreSQL container to create and drop the schema.
 STUDIOFS_E2E_POSTGRES_PORT=25546 STUDIOFS_E2E_RUSTFS_PORT=29546 STUDIOFS_E2E_RUSTFS_CONSOLE_PORT=29547 \
   docker compose -p sfs1146-upgrade -f docker/compose.e2e.yml up -d --wait postgres rustfs
 # export STUDIOFS_S3_ENDPOINT, STUDIOFS_S3_BUCKET, STUDIOFS_S3_ACCESS_KEY, STUDIOFS_S3_SECRET_KEY, STUDIOFS_TEST_PG_DSN
-python3 tools/release/sfs1144_windows_cache_upgrade.py r7 --candidate target/sfs-1146/bin/studiofs
+python3 tools/release/windows_cache_upgrade.py r7 --candidate target/sfs-1146/bin/studiofs
 ```
 
 Two driver checks were too strict for this host, so they changed before the
@@ -1175,8 +1175,8 @@ from `r7`. All 12 benches, unmounts and `destroy` calls passed, and so did
 the 24 residual-handle checks:
 
 ```bash
-python3 tools/release/sfs1144_mounted_bench.py bench --bin-dir target/sfs-1146/upgrade/r7/bin
-python3 tools/release/sfs1144_mounted_bench.py bench2 --bin-dir target/sfs-1146/upgrade/r7/bin
+python3 tools/release/mounted_bench.py bench --bin-dir target/sfs-1146/upgrade/r7/bin
+python3 tools/release/mounted_bench.py bench2 --bin-dir target/sfs-1146/upgrade/r7/bin
 ```
 
 Medians of six trials, in ms:
@@ -1218,10 +1218,10 @@ explicitly accepted:
   compaction of the metadata redb ran before the rollback; the reason the
   background worker does not run is given in the SFS-1144 section above.
 - A live macFUSE rerun of the upgrade driver after the post-review hardening of
-  `tools/release/sfs1144_windows_cache_upgrade.py` (fail-closed `lsof` and
+  `tools/release/windows_cache_upgrade.py` (fail-closed `lsof` and
   `/sbin/mount` error handling, bounded readiness probe, and cleanup-stop
   termination checks); `r7` ran before those driver hardening edits, which are
-  verified by `tools/release/test_sfs1144_lsof.py`.
+  verified by `tools/release/test_lsof.py`.
 
 ### SFS-1151 winfsp 0.13.2 bindings verification
 
@@ -1242,7 +1242,7 @@ A rerun of the same 15 scenarios with this order (run `sfs1151-win-e2e-order`)
 passed, with 48 drains before host stop and no drain timeout.
 
 A later rerun of `mount_sanity -- --ignored` passed 23 of 24. The failing test,
-`winfsp_mount_aja_style_sequential_writer_validation_smoke`, measured
+`winfsp_mount_sequential_writer_validation_smoke`, measured
 42–62 MiB/s against its 64 MiB/s floor. Interleaved reruns failed the same way
 on an `origin/main` (0.12.4) build: 42.4–55.5 MiB/s for 0.12.4 and
 46.2–54.7 MiB/s for 0.13.2, four runs each. The floor is unstable on this host
@@ -1256,7 +1256,7 @@ for both versions, so it is not a 0.13 regression.
 | `dumpbin /headers /dependents` on the release `studiofs.exe` | `8664 machine`; `winfsp-x64.dll` delay-loaded, as with 0.12.4 |
 | 15 mounted scenarios (`--infra compose`, run `sfs1151-win-e2e`): smoke, crash/restart and three write-acceptance crashes, stale remount, open handles, readdir/stat and rename/unlink collisions, invalidation dropout, hot-spot churn, sync safety, symlink attributes, cache scrub, scratch durability | 15 passed; 48 graceful host drops, the slowest 153 ms |
 
-`tools/release/sfs1144_mounted_bench.py` compared the two release binaries in
+`tools/release/mounted_bench.py` compared the two release binaries in
 three alternating trials (run `sfs1151-bench-r3`). The 0.12.4 binary is an
 `origin/main` build at `38a8a010`, not the published 0.2.5 release, so the A/B
 isolates the binding change; the comparison with 0.2.5 belongs to the SFS-1144
@@ -1346,7 +1346,7 @@ and repeated one-entry runs of both the `start_after` and the forced prefix-trie
 strategy. It needs the bucket created by the DataStore tests above:
 
 ```bash
-cargo test -p studiofs --bin studiofs cli::janitor::tests::sfs973_live_s3_resumable_listing_covers_every_object -- --ignored --exact --nocapture
+cargo test -p studiofs --bin studiofs cli::janitor::tests::live_s3_resumable_listing_covers_every_object -- --ignored --exact --nocapture
 ```
 
 ### SFS-642 PostgreSQL Lifecycle and Schema Regressions
@@ -1608,7 +1608,7 @@ Results on macOS/macFUSE, Docker 29.8 (2026-12-08):
   ledger already held as `uploaded`; Lua refused it forever while PostgreSQL
   keeps the row. `sfs_frag_upload_begin` now accepts an exact replay of every
   recorded fragment of an `uploaded` or `published` object as a no-op
-  (`upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis`
+  (`upload_ledger_begin_reconcile_and_deletion_fences_on_live_redis`
   covers it, red before the fix). The second defect, a client that stops
   publishing after an unknown-outcome publication (`CasConflict` on
   `client_ack`), is SFS-1172; see below.
@@ -1886,7 +1886,7 @@ this macOS gate.
 #### Performance
 
 The release comparison used four rounds of
-`tools/release/sfs1144_mounted_bench.py` with three pairs per round. Rounds
+`tools/release/mounted_bench.py` with three pairs per round. Rounds
 `b` and `d` swapped the historical binary filenames to balance run order.
 Each trial created a fresh volume with the same Compose settings and destroyed
 it after unmounting. All 24 trials observed activity during upload and drained
@@ -2056,7 +2056,7 @@ Focused checks (no remote services):
 
 ```sh
 cargo test -p studiofs-vfs --lib -- packed_ writer_stack_retries_transient_materialization_failure vfs_upload_meta_reattaches buffered_write_spill_batches deferred_sparse_tail_rebases writer_stack_aged --nocapture
-cargo test -p studiofs-cache --lib -- upload_queue:: cached_store::tests::sfs752_ submit_uploads_batch --nocapture
+cargo test -p studiofs-cache --lib -- upload_queue:: cached_store::tests::upload_transition_ submit_uploads_batch --nocapture
 cargo test -p studiofs-e2e --lib random_write_packing -- --nocapture
 ```
 
@@ -2482,7 +2482,7 @@ synchronization status, including stale and legacy telemetry:
 ```sh
 cargo test -p studiofs --bin studiofs diagnostics:: -- --nocapture
 cargo test -p studiofs --bin studiofs tray:: -- --nocapture
-cargo test -p studiofs-cache --lib -- sfs891 local_runtime_pins pending_summary
+cargo test -p studiofs-cache --lib -- storage_stats_track_pinned_bytes_without_index_lookups local_runtime_pins pending_summary
 STUDIOFS_CLIENT_ROOT="$PWD/target/sfs-891-client-root" cargo test -p studiofs --bin studiofs prepared_mount_launch_publishes_live_diagnostics_and_supports_attach -- --nocapture
 ```
 
@@ -2697,7 +2697,7 @@ and closed-channel rebases preserve it. Restaging replaces the byte counter in
 one atomic update while retaining other objects' contributions.
 
 ```powershell
-cargo test -p studiofs-cache --lib sfs752_ -- --nocapture
+cargo test -p studiofs-cache --lib upload_transition_ -- --nocapture
 cargo test -p studiofs-cache --lib upload_queue::tests -- --nocapture
 cargo test -p studiofs-vfs --lib upload_disk_reread_falls_back_without_stage_link_after_foreground_idle -- --nocapture
 cargo check -p studiofs-cache -p studiofs-vfs
@@ -2717,15 +2717,15 @@ Interrupted intent-marker creation is covered by temporary-marker cleanup.
 These checks need no services or live mount:
 
 ```powershell
-cargo test -p studiofs-cache --lib sfs753_single_put_crash_recovery_is_lightweight_and_repeatable -- --nocapture
-cargo test -p studiofs-cache --lib sfs753_failed_index_put_clears_intent_after_payload_rollback -- --nocapture
-cargo test -p studiofs-cache --lib sfs753_failed_index_batch_clears_intent_after_payload_rollback -- --nocapture
-cargo test -p studiofs-cache --lib sfs753_failed_repeat_put_preserves_indexed_pending_payload -- --nocapture
-cargo test -p studiofs-cache --lib sfs753_failed_payload_removal_retains_intent_and_reports_error -- --nocapture
-cargo test -p studiofs-cache --lib sfs753_failed_intent_write_removes_uncommitted_staged_payloads -- --nocapture
-cargo test -p studiofs-cache --lib sfs753_directory_barrier_failure_retains_indexed_payload_and_intent -- --nocapture
-cargo test -p studiofs-cache --lib sfs753_concurrent_same_id_put_rollback_keeps_indexed_payload -- --nocapture
-cargo test -p studiofs-cache --lib sfs753_payload_mutation_batch_gates_are_unique_and_allow_other_stripes -- --nocapture
+cargo test -p studiofs-cache --lib single_put_crash_recovery_is_lightweight_and_repeatable -- --nocapture
+cargo test -p studiofs-cache --lib failed_index_put_clears_intent_after_payload_rollback -- --nocapture
+cargo test -p studiofs-cache --lib failed_index_batch_clears_intent_after_payload_rollback -- --nocapture
+cargo test -p studiofs-cache --lib failed_repeat_put_preserves_indexed_pending_payload -- --nocapture
+cargo test -p studiofs-cache --lib failed_payload_removal_retains_intent_and_reports_error -- --nocapture
+cargo test -p studiofs-cache --lib failed_intent_write_removes_uncommitted_staged_payloads -- --nocapture
+cargo test -p studiofs-cache --lib directory_barrier_failure_retains_indexed_payload_and_intent -- --nocapture
+cargo test -p studiofs-cache --lib concurrent_same_id_put_rollback_keeps_indexed_payload -- --nocapture
+cargo test -p studiofs-cache --lib payload_mutation_batch_gates_are_unique_and_allow_other_stripes -- --nocapture
 cargo test -p studiofs-cache --lib startup_reconcile_batch_intent_preserves_payloads_that_reached_index -- --nocapture
 cargo test -p studiofs-cache --lib startup_reconcile_lightweight_removes_incomplete_intent_temp_files -- --nocapture
 cargo test -p studiofs-cache --lib startup_reconcile_lightweight_resolves_incomplete_batch_payload_intent -- --nocapture
@@ -2816,11 +2816,11 @@ Focused harness checks:
 ```powershell
 cargo test -p studiofs-meta contract_core_harness_runs_ops_and_reopens_with_invariants -- --nocapture
 cargo test -p studiofs-meta contract_core_harness -- --nocapture
-cargo test -p studiofs-meta sfs314_ -- --nocapture
-cargo test -p studiofs-meta sfs623_ -- --nocapture
-cargo test -p studiofs-meta sfs316_ -- --nocapture
+cargo test -p studiofs-meta overlay_visibility_ -- --nocapture
+cargo test -p studiofs-meta id_reservation_ -- --nocapture
+cargo test -p studiofs-meta payload_lifetime_ -- --nocapture
 cargo test -p studiofs-vfs contract_vfs_harness_reopens_fixture_and_runs_core_invariants -- --nocapture
-cargo test -p studiofs-vfs sfs312_ -- --nocapture
+cargo test -p studiofs-vfs local_boundary_ -- --nocapture
 cargo test -p studiofs-vfs local_first_shutdown_reports_and_recovers_memory_only_writer_state -- --nocapture
 ```
 
@@ -2904,7 +2904,7 @@ Focused transport policy checks:
 cargo test -p studiofs-meta pg_dsn -- --nocapture
 cargo test -p studiofs-meta pg_transport -- --nocapture
 cargo test -p studiofs-data endpoint -- --nocapture
-cargo test -p studiofs --test architecture_vocabulary_test tests_guide_covers_sfs451_transport_tls_fixtures -- --nocapture
+cargo test -p studiofs --test architecture_vocabulary_test tests_guide_covers_transport_tls_fixtures -- --nocapture
 ```
 
 Optional TLS fixture probes:
@@ -2923,7 +2923,7 @@ SFS-452 is the final docs and search gate for the transport track. Use focused
 checks instead of the full workspace suite:
 
 ```powershell
-cargo test -p studiofs --test architecture_vocabulary_test docs_cover_sfs452_final_transport_acceptance_gate -- --nocapture
+cargo test -p studiofs --test architecture_vocabulary_test docs_cover_final_transport_acceptance_gate -- --nocapture
 cargo check -p studiofs-meta -p studiofs-data -p studiofs
 rg -n -F "tokio_postgres::connect(" crates docs
 rg -n "tokio_postgres::NoTls|sslmode=disable|http://" crates docs -S
@@ -3531,20 +3531,20 @@ regressions:
   - `test_resolve_chunk_slice_spans_overlay_over_base_with_hole`
   - `test_lookup_regular_file_slices_boundary_spanning_write_is_split_per_chunk`
   - `offline_s3_does_not_break_local_read_after_write`
-  - `sfs312_write_is_visible_from_writer_state_before_local_durability_boundary`
+  - `local_boundary_write_is_visible_from_writer_state_before_local_durability_boundary`
   - `local_first_shutdown_reports_and_recovers_memory_only_writer_state`
 
 - Publication and visibility
-  - `sfs314_publish_requires_all_overlay_payloads_uploaded`
-  - `sfs314_uploaded_payload_does_not_replace_peer_visible_base_before_publish`
-  - `sfs314_partial_publish_preserves_base_tail_and_committed_size`
-  - `sfs314_metadata_only_apply_keeps_attrs_and_file_graph_consistent`
+  - `overlay_visibility_publish_requires_all_overlay_payloads_uploaded`
+  - `overlay_visibility_uploaded_payload_does_not_replace_peer_visible_base_before_publish`
+  - `overlay_visibility_partial_publish_preserves_base_tail_and_committed_size`
+  - `overlay_visibility_metadata_only_apply_keeps_attrs_and_file_graph_consistent`
   - `test_publish_regular_file_overlay_to_base_if_matches_promotes_base_rows`
   - `test_publish_regular_file_overlay_to_base_commits_sparse_tail_logical_size`
   - `background_epoch_finalizer_keeps_non_publish_ready_epoch_local_after_restart` *(requires S3 env)*
-  - `sfs312_flush_materializes_local_slice_boundary_without_remote_visibility`
-  - `sfs312_fsync_persists_local_state_without_remote_visibility`
-  - `sfs312_last_handle_release_drains_local_durability_boundary`
+  - `local_boundary_flush_materializes_local_slice_boundary_without_remote_visibility`
+  - `local_boundary_fsync_persists_local_state_without_remote_visibility`
+  - `local_boundary_last_handle_release_drains_local_durability_boundary`
   - `strict_flush_interrupts_deferred_materialization_linger`
   - `strict_flush_interrupts_clean_deferred_materialization_linger`
   - `strict_flush_interrupts_materializer_before_file_session_gate`
@@ -3561,10 +3561,10 @@ regressions:
   - `many_snapshots_do_not_grow_serving_checkpoint_or_event_payloads`
   - `test_pg_reopen_after_publish_before_local_persist_recovers_without_discover`
   - `test_pg_reopen_after_unpublished_local_create_flushes_without_discover`
-  - `sfs623_allocator_state_restarts_after_the_reserved_tail`
-  - `sfs316_reachability_reports_active_base_and_overlay`
-  - `sfs316_publish_queues_displaced_objects_and_reachability_scan_is_idempotent`
-  - `sfs316_delete_before_publish_tombstone_does_not_publish_deleted_content`
+  - `id_reservation_allocator_state_restarts_after_the_reserved_tail`
+  - `payload_lifetime_reachability_reports_active_base_and_overlay`
+  - `payload_lifetime_publish_queues_displaced_objects_and_reachability_scan_is_idempotent`
+  - `payload_lifetime_delete_before_publish_tombstone_does_not_publish_deleted_content`
   - `startup_replay_cancels_ready_inode_stale_pending_upload`
   - `startup_replay_removes_stale_payloads_in_batches`
   - `startup_replay_retry_removes_objects_a_failed_batch_left_present`
@@ -3582,8 +3582,8 @@ regressions:
   - `regular_file_overlay_batch_rolls_back_on_middle_failure`
 
 - Metadata authority and headroom
-  - `sfs623_allocator_state_reserves_a_final_partial_batch`
-  - `sfs623_read_only_allocator_blocks_new_mutations_but_keeps_reads_open`
+  - `id_reservation_allocator_state_reserves_a_final_partial_batch`
+  - `id_reservation_read_only_allocator_blocks_new_mutations_but_keeps_reads_open`
 
 - Payload-object identifier layout
   - `composite_object_keys_use_low_bits_for_shards_and_preserve_ids`
@@ -3596,7 +3596,7 @@ binary prefix where applicable.
 ```bash
 cargo test -p studiofs-meta test_contract_core_slice_graph_resolves_logical_byte_view_after_reopen -- --nocapture
 cargo test -p studiofs-meta test_resolve_chunk_slice_spans_overlay_over_base_with_hole -- --nocapture
-cargo test -p studiofs-meta sfs314_partial_publish_preserves_base_tail_and_committed_size -- --nocapture
+cargo test -p studiofs-meta overlay_visibility_partial_publish_preserves_base_tail_and_committed_size -- --nocapture
 cargo test -p studiofs-vfs --test vfs_test offline_s3_does_not_break_local_read_after_write -- --nocapture
 cargo test -p studiofs-vfs --test vfs_test background_epoch_finalizer_keeps_non_publish_ready_epoch_local_after_restart -- --ignored --nocapture --test-threads=1
 cargo test -p studiofs-vfs pending_sparse_slice_commit_preserves_tail_during_newer_inflight_metadata -- --nocapture

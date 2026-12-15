@@ -3,7 +3,7 @@
 `studiofs-data` handles object I/O against S3-compatible storage and object encoding/decoding.
 
 This document follows the canonical chunk/slice/payload-object vocabulary from
-[juicefs-local-first-rust-contract.md](./juicefs-local-first-rust-contract.md).
+[local-first-rust-contract.md](./local-first-rust-contract.md).
 The transparent remote-object encryption boundary is defined in
 [encryption-at-rest-contract.md](./encryption-at-rest-contract.md).
 Transport requirements for S3-compatible object storage and PostgreSQL are

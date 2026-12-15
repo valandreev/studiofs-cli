@@ -491,7 +491,7 @@ fn active_docs_drop_superseded_io_architecture_terms() {
         "docs/architecture.md",
         "docs/cache.md",
         "docs/local-payload-runtime-layout.md",
-        "docs/juicefs-local-first-rust-contract.md",
+        "docs/local-first-rust-contract.md",
         "docs/platform-bridges.md",
         "docs/configuration.md",
         "docs/data-layer.md",
@@ -663,7 +663,7 @@ fn related_docs_link_to_canonical_pg_sync_contract() {
         ("docs/metadata.md", "](./pg-sync-contract.md)"),
         ("docs/configuration.md", "](./pg-sync-contract.md)"),
         (
-            "docs/juicefs-local-first-rust-contract.md",
+            "docs/local-first-rust-contract.md",
             "](./pg-sync-contract.md)",
         ),
         (
@@ -843,7 +843,7 @@ fn validation_docs_drop_durable_mode_callback_wording() {
 }
 
 #[test]
-fn e2e_runner_contract_covers_required_sfs341_surfaces() {
+fn e2e_runner_contract_covers_required_surfaces() {
     let doc = read_workspace_file("docs/e2e-runner-contract.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
     let required_terms = [
@@ -899,7 +899,7 @@ fn e2e_runner_contract_covers_required_sfs341_surfaces() {
 }
 
 #[test]
-fn encryption_at_rest_contract_covers_required_sfs346_boundaries() {
+fn encryption_at_rest_contract_covers_required_boundaries() {
     let doc = read_workspace_file("docs/encryption-at-rest-contract.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
     let required_terms = [
@@ -944,7 +944,7 @@ fn encryption_at_rest_contract_covers_required_sfs346_boundaries() {
 }
 
 #[test]
-fn transport_encryption_contract_covers_required_sfs448_boundaries() {
+fn transport_encryption_contract_covers_required_boundaries() {
     let contract = read_workspace_file("docs/transport-encryption-contract.md");
     let normalized_contract = normalize_doc_whitespace(&contract);
     let required_terms = [
@@ -998,7 +998,7 @@ fn transport_encryption_contract_covers_required_sfs448_boundaries() {
 }
 
 #[test]
-fn tests_guide_covers_sfs451_transport_tls_fixtures() {
+fn tests_guide_covers_transport_tls_fixtures() {
     let doc = read_workspace_file("docs/tests.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
     let required_terms = [
@@ -1025,7 +1025,7 @@ fn tests_guide_covers_sfs451_transport_tls_fixtures() {
 }
 
 #[test]
-fn docs_cover_sfs452_final_transport_acceptance_gate() {
+fn docs_cover_final_transport_acceptance_gate() {
     let docs = [
         read_workspace_file("docs/transport-encryption-contract.md"),
         read_workspace_file("docs/configuration.md"),
@@ -1084,7 +1084,7 @@ fn docs_cover_sfs452_final_transport_acceptance_gate() {
 }
 
 #[test]
-fn local_first_validation_matrix_covers_sfs356_encrypted_regression_gates() {
+fn local_first_validation_matrix_covers_encrypted_regression_gates() {
     let doc = read_workspace_file("docs/local-first-validation-matrix.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
     let required_terms = [
@@ -1123,7 +1123,7 @@ fn local_first_validation_matrix_covers_sfs356_encrypted_regression_gates() {
 }
 
 #[test]
-fn local_first_validation_matrix_covers_sfs610_linux_release_gate() {
+fn local_first_validation_matrix_covers_linux_release_gate() {
     let matrix = read_workspace_file("docs/local-first-validation-matrix.md");
     let tests = read_workspace_file("docs/tests.md");
     let bridge = read_workspace_file("docs/platform-bridges.md");
@@ -1187,7 +1187,7 @@ fn local_first_validation_matrix_covers_sfs610_linux_release_gate() {
 }
 
 #[test]
-fn docs_cover_sfs357_final_encryption_acceptance_gate() {
+fn docs_cover_final_encryption_acceptance_gate() {
     let contract = read_workspace_file("docs/encryption-at-rest-contract.md");
     let config = read_workspace_file("docs/configuration.md");
     let matrix = read_workspace_file("docs/local-first-validation-matrix.md");
@@ -1236,7 +1236,7 @@ fn docs_cover_sfs357_final_encryption_acceptance_gate() {
 }
 
 #[test]
-fn local_first_e2e_baseline_audit_covers_sfs402_surfaces() {
+fn local_first_e2e_baseline_audit_covers_surfaces() {
     let doc = read_workspace_file("docs/local-first-e2e-baseline-audit.md");
     let required_terms = [
         "# Local First E2E Baseline Audit",
@@ -1273,7 +1273,7 @@ fn local_first_e2e_baseline_audit_covers_sfs402_surfaces() {
 
 #[test]
 fn linux_adaptive_perf_gate_covers_mandatory_workloads_and_phase_checks() {
-    let script = read_workspace_file("tools/perf/linux-juicefs-parity-gate.sh");
+    let script = read_workspace_file("tools/perf/linux-reference-parity-gate.sh");
     let required_terms = [
         "cold-sequential-read",
         "repeated-warm-read",
@@ -1362,7 +1362,7 @@ fn linux_adaptive_perf_gate_covers_mandatory_workloads_and_phase_checks() {
         }
     }
 
-    let script_path = repo_root().join("tools/perf/linux-juicefs-parity-gate.sh");
+    let script_path = repo_root().join("tools/perf/linux-reference-parity-gate.sh");
     let output = Command::new("bash")
         .arg(script_path)
         .args([
@@ -1412,7 +1412,7 @@ fn linux_adaptive_perf_gate_covers_mandatory_workloads_and_phase_checks() {
 }
 
 #[test]
-fn linux_async_fuse_benchmark_report_covers_sfs473_decision() {
+fn linux_async_fuse_benchmark_report_covers_decision() {
     let doc = read_workspace_file("docs/perf/sfs-473-linux-async-fuse-benchmark.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
     let required_terms = [
@@ -1456,7 +1456,7 @@ fn linux_async_fuse_benchmark_report_covers_sfs473_decision() {
 }
 
 #[test]
-fn benchmark_methodology_covers_sfs558_operator_contract() {
+fn benchmark_methodology_covers_operator_contract() {
     let doc = read_workspace_file("docs/perf/benchmark-methodology.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
     // CONTEXT: This is a documentation contract guard for the SFS-558 public
@@ -1501,7 +1501,7 @@ fn benchmark_methodology_covers_sfs558_operator_contract() {
     );
 }
 
-fn sfs567_benchmark_docs() -> &'static str {
+fn benchmark_docs() -> &'static str {
     static DOCS: OnceLock<String> = OnceLock::new();
     DOCS.get_or_init(|| {
         [
@@ -1515,8 +1515,8 @@ fn sfs567_benchmark_docs() -> &'static str {
 }
 
 #[test]
-fn benchmark_docs_cover_sfs567_split_terms() {
-    let docs = sfs567_benchmark_docs();
+fn benchmark_docs_cover_split_terms() {
+    let docs = benchmark_docs();
     let normalized_docs = normalize_doc_whitespace(docs);
     let required_terms = [
         "SFS-567",
@@ -1549,7 +1549,7 @@ fn benchmark_docs_cover_sfs567_split_terms() {
 
 #[test]
 fn benchmark_docs_do_not_show_devbench_flags_on_public_bench_examples() {
-    let docs = sfs567_benchmark_docs();
+    let docs = benchmark_docs();
     let normalized_docs = normalize_doc_whitespace(docs);
     let forbidden_public_examples = [
         "studiofs bench <mountpoint> --block-size",
@@ -1573,7 +1573,7 @@ fn benchmark_docs_do_not_show_devbench_flags_on_public_bench_examples() {
 }
 
 #[test]
-fn macos_native_bridge_split_note_covers_sfs475_boundary() {
+fn macos_native_bridge_split_note_covers_boundary() {
     let doc = read_workspace_file("docs/macos-native-bridge-split.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
     let required_terms = [
@@ -1832,7 +1832,7 @@ fn removed_configuration_knobs_have_no_active_surface() {
 }
 
 #[test]
-fn macos_native_bridge_readiness_report_covers_sfs485_decision_gate() {
+fn macos_native_bridge_readiness_report_covers_decision_gate() {
     let doc = read_workspace_file("docs/perf/sfs-485-macos-native-bridge-readiness.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
     let required_terms = [
@@ -1896,7 +1896,7 @@ fn benchmark_validation_combined_text() -> &'static str {
     })
 }
 
-fn sfs549_write_path_gate_docs() -> &'static str {
+fn write_path_gate_docs() -> &'static str {
     static DOCS: OnceLock<String> = OnceLock::new();
     DOCS.get_or_init(|| {
         [
@@ -1926,8 +1926,8 @@ fn benchmark_validation_files_exist() {
 }
 
 #[test]
-fn benchmark_docs_cover_sfs549_write_path_gate() {
-    let docs = sfs549_write_path_gate_docs();
+fn benchmark_docs_cover_write_path_gate() {
+    let docs = write_path_gate_docs();
     let normalized_docs = normalize_doc_whitespace(docs);
     let required_terms = [
         "SFS-549",
@@ -1961,7 +1961,7 @@ fn benchmark_docs_cover_sfs549_write_path_gate() {
 }
 
 #[test]
-fn benchmark_validation_required_terms_cover_sfs557_cross_platform_contract() {
+fn benchmark_validation_required_terms_cover_cross_platform_contract() {
     let combined = benchmark_validation_combined_text();
     let normalized_combined = normalize_doc_whitespace(combined);
     let required_terms = [
@@ -2054,7 +2054,7 @@ fn benchmark_validation_scripts_avoid_review_blocked_terms() {
 }
 
 #[test]
-fn fuse3_macos_candidate_report_covers_sfs487_proof_gate() {
+fn fuse3_macos_candidate_report_covers_proof_gate() {
     let doc = read_workspace_file("docs/perf/sfs-487-fuse3-macos-candidate.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
     let required_terms = [
@@ -2097,7 +2097,7 @@ fn fuse3_macos_candidate_report_covers_sfs487_proof_gate() {
 }
 
 #[test]
-fn macfuse_fskit_contract_and_legacy_baseline_covers_sfs668_gate() {
+fn macfuse_fskit_contract_and_legacy_baseline_covers_gate() {
     let doc = read_workspace_file(
         "docs/exec-plans/SFS-668-macfuse-fskit-contract-and-legacy-baseline.md",
     );
@@ -2178,7 +2178,7 @@ fn macfuse_fskit_contract_and_legacy_baseline_covers_sfs668_gate() {
 }
 
 #[test]
-fn deterministic_simulation_architecture_covers_required_sfs330_surfaces() {
+fn deterministic_simulation_architecture_covers_required_surfaces() {
     let doc = read_workspace_file("docs/deterministic-simulation-architecture.md");
     let required_terms = [
         "# Deterministic Simulation Architecture",
@@ -2237,7 +2237,7 @@ fn deterministic_simulation_architecture_covers_required_sfs330_surfaces() {
 }
 
 #[test]
-fn deterministic_simulation_architecture_covers_sfs407_replan() {
+fn deterministic_simulation_architecture_covers_replan() {
     let doc = read_workspace_file("docs/deterministic-simulation-architecture.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
     let required_terms = [
@@ -2272,7 +2272,7 @@ fn deterministic_simulation_architecture_covers_sfs407_replan() {
 }
 
 #[test]
-fn deterministic_simulation_architecture_covers_sfs395_baseline_rebase() {
+fn deterministic_simulation_architecture_covers_baseline_rebase() {
     let doc = read_workspace_file("docs/deterministic-simulation-architecture.md");
     let overview = read_workspace_file("docs/filesystem-testing-overview.md");
     let combined = format!("{doc}\n{overview}");

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SFS-1033 reproducible PostgreSQL baseline gate runner (macOS / Linux + Docker).
+# Reproducible PostgreSQL baseline gate runner (macOS / Linux + Docker).
 #
 # Starts a disposable postgres:18-alpine container, exports STUDIOFS_TEST_PG_DSN
 # to child cargo test processes only (never printed), runs the explicit list of
@@ -97,7 +97,7 @@ TOTAL_PASSED=0
 FAILED_STEPS=0
 BENCH_MISSING_JSON='{"error": "not captured"}'
 BENCH_PUBLISH_JSON=""
-BENCH_SFS720_JSON=""
+CHECKPOINT_BENCH_JSON=""
 
 run_step() {
     local step_id="$1"
@@ -199,7 +199,7 @@ run_step() {
         elif [[ "${step_id}" == "bench_publish_replay_checkpoint" ]]; then
             BENCH_PUBLISH_JSON="${metric_json}"
         else
-            BENCH_SFS720_JSON="${metric_json}"
+            CHECKPOINT_BENCH_JSON="${metric_json}"
         fi
     fi
 
@@ -241,7 +241,7 @@ run_step "22_cli_init_repair"            "CLI init schema repair (PG-only)" "stu
 
 # Representative PostgreSQL benchmarks
 run_step "bench_publish_replay_checkpoint"   "Benchmark (publish/replay/ckpt)" "studiofs-meta" "--lib" "" "pg_engine::tests::baseline_benchmark::pg_baseline_publish_replay_and_checkpoint_timing" "true"
-run_step "bench_sfs720_checkpoint_scalability" "Benchmark (SFS-720 checkpoint)" "studiofs-meta" "--lib" "" "pg_engine::tests::checkpoint_scalability::sfs720_checkpoint_scalability" "true" "SFS720_NAMESPACE_SIZES=1000,10000 SFS720_SAMPLES=2"
+run_step "bench_sfs720_checkpoint_scalability" "Benchmark (checkpoint scalability)" "studiofs-meta" "--lib" "" "pg_engine::tests::checkpoint_scalability::checkpoint_scalability" "true" "SFS720_NAMESPACE_SIZES=1000,10000 SFS720_SAMPLES=2"
 
 cat >> "${SUMMARY_FILE}" <<EOF
 
@@ -252,9 +252,9 @@ cat >> "${SUMMARY_FILE}" <<EOF
 ${BENCH_PUBLISH_JSON:-${BENCH_MISSING_JSON}}
 \`\`\`
 
-### SFS-720 Checkpoint Scalability (1,000 and 10,000 entries, 2 samples per size)
+### Checkpoint Scalability (1,000 and 10,000 entries, 2 samples per size)
 \`\`\`json
-${BENCH_SFS720_JSON:-${BENCH_MISSING_JSON}}
+${CHECKPOINT_BENCH_JSON:-${BENCH_MISSING_JSON}}
 \`\`\`
 
 ## Verdict

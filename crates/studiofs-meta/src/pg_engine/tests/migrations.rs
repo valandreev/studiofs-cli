@@ -124,7 +124,7 @@ fn migration_registry_applies_resumes_and_refuses_drift_on_live_postgres() {
         ensure_in_tx(client, &[baseline]).await?;
         client.batch_execute(
             "INSERT INTO volumes (vol, name, uuid, block_size) VALUES
-                (1, 'baseline', 'sfs1014-baseline', 4096), (2, 'legacy', 'sfs1014-legacy', 4096);
+                (1, 'baseline', 'fence-baseline', 4096), (2, 'legacy', 'fence-legacy', 4096);
              INSERT INTO metadata_state
                  (vol, metadata_format_version, version, snapshot, checkpoint_sha256, checkpoint_publication_state, checkpoint_generation)
              VALUES

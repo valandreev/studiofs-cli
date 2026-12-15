@@ -186,7 +186,7 @@ fn sparse_payload_corpus_runs_multiple_orderings() {
 
 #[test]
 fn sparse_payload_counterexample_artifact_replays_with_range_operations() {
-    let artifact_root = unique_temp_dir("sfs396-sparse-payload-counterexample");
+    let artifact_root = unique_temp_dir("range-sparse-payload-counterexample");
     std::fs::create_dir_all(artifact_root.path()).expect("create artifact root");
 
     let report = run_simulation_corpus(SimulationCorpusOptions {

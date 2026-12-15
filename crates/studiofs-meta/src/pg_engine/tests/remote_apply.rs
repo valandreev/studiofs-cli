@@ -1301,7 +1301,7 @@ fn project_local_batch_exposes_empty_file_published_after_rewrite_in_draft_windo
     published.upload_state = UploadState::Ready;
     let add_entry = MetaEvent::AddEntry {
         parent: ROOT_INO,
-        name: b"ajadisktest.dat".to_vec(),
+        name: b"disk-test.dat".to_vec(),
         entry: DirEntryValue {
             ino: draft.ino,
             kind: FileType::RegularFile,

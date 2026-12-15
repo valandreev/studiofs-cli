@@ -1,4 +1,4 @@
-"""Pinned server matrix for the SFS-1040 / SFS-1166 Redis-compatible feasibility spikes.
+"""Pinned server matrix for the / server evaluation Redis-compatible feasibility spikes.
 
 Images are pinned by tag *and* digest so a rerun tests byte-identical server
 builds. The digests below were resolved on 2026-12-06 (linux/arm64 index

@@ -1781,7 +1781,7 @@ async fn encrypted_remote_object_storage_keeps_remote_ciphertext_and_local_plain
     let reader_db = reader_tmp.path().join("reader.redb");
     let reader_cache = reader_tmp.path().join("reader-cache");
     let reader_cache_str = reader_cache.to_str().unwrap();
-    let volume_suffix = format!("sfs355-encrypted-e2e-{}", Uuid::new_v4().simple());
+    let volume_suffix = format!("crypto-encrypted-e2e-{}", Uuid::new_v4().simple());
     let format_info = make_format_info(&volume_suffix);
     let data_config = DataStoreConfig::from(&format_info);
     let data_store = DataStore::new(&data_config).unwrap();
@@ -1790,8 +1790,9 @@ async fn encrypted_remote_object_storage_keeps_remote_ciphertext_and_local_plain
     let writer_meta = Arc::new(RedbMetaEngine::open(&writer_db).unwrap());
     writer_meta.init_root(0, 0).unwrap();
 
-    let payload: &[u8] = b"SFS-355 local plaintext marker should never appear in remote ciphertext";
-    let swapped_payload: &[u8] = b"SFS-355 second object used for storage-key AAD mismatch";
+    let payload: &[u8] =
+        b"Encrypted local plaintext marker should never appear in remote ciphertext";
+    let swapped_payload: &[u8] = b"Encrypted second object used for storage-key AAD mismatch";
 
     let writer_vfs = make_vfs_with_meta(writer_meta.clone(), &format_info, writer_cache_str);
     let attr = writer_vfs
@@ -3787,7 +3788,7 @@ fn local_reads_do_not_surface_remote_pending_during_final_upload_transition() {
     let db_path = tmp.path().join("meta.redb");
     let cache_dir = tmp.path().join("cache");
     let cache_dir_str = cache_dir.to_str().unwrap().to_string();
-    let volume_suffix = format!("sfs9-local-finalize-{}", std::process::id());
+    let volume_suffix = format!("finalize-local-finalize-{}", std::process::id());
     let mut format_info = make_format_info(&volume_suffix);
     format_info.block_size = 512 * 1024;
     let data_config = DataStoreConfig::from(&format_info);
@@ -3815,7 +3816,7 @@ fn local_reads_do_not_surface_remote_pending_during_final_upload_transition() {
         vfs.start()
             .expect("failed to start StudioVfs background workers");
         let attr = vfs
-            .create(1, b"sfs9-local-finalize.bin", 0, 0, 0o644)
+            .create(1, b"finalize-local-finalize.bin", 0, 0, 0o644)
             .unwrap();
         vfs.write(attr.ino, 0, &payload).await.unwrap();
         vfs.flush(attr.ino).await.unwrap();
@@ -13802,7 +13803,7 @@ fn upload_backlog_progresses_via_persisted_local_payload_reads() {
         .unwrap();
     rt.block_on(async {
         let (format_info, vfs) =
-            make_offline_vfs_local_s3(&tmp, "sfs124-stage-head", Some(64 * 1024));
+            make_offline_vfs_local_s3(&tmp, "upload-stage-head", Some(64 * 1024));
         let block_size = format_info.block_size as usize;
         let full_size = block_size * 8;
         let payload: Vec<u8> = (0..full_size)
@@ -13810,7 +13811,7 @@ fn upload_backlog_progresses_via_persisted_local_payload_reads() {
             .collect();
 
         let attr = vfs
-            .create(1, b"sfs124-stage-head.bin", 0, 0, 0o644)
+            .create(1, b"upload-stage-head.bin", 0, 0, 0o644)
             .unwrap();
         vfs.write(attr.ino, 0, &payload).await.unwrap();
         vfs.flush(attr.ino).await.unwrap();
@@ -14112,8 +14113,7 @@ fn handle_aware_read_policy_keeps_sequential_and_random_streams_separate() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (format_info, vfs) =
-            make_offline_vfs_local_s3(&tmp, "sfs125-streams", Some(128 * 1024));
+        let (format_info, vfs) = make_offline_vfs_local_s3(&tmp, "read-streams", Some(128 * 1024));
         let block_size = format_info.block_size as usize;
         let full_size = block_size * 8;
         let payload: Vec<u8> = (0..full_size)
@@ -14121,7 +14121,7 @@ fn handle_aware_read_policy_keeps_sequential_and_random_streams_separate() {
             .collect();
 
         let attr = vfs
-            .create(1, b"sfs125-handle-aware.bin", 0, 0, 0o644)
+            .create(1, b"read-handle-aware.bin", 0, 0, 0o644)
             .unwrap();
         vfs.write(attr.ino, 0, &payload).await.unwrap();
         vfs.flush(attr.ino).await.unwrap();
@@ -15265,7 +15265,7 @@ fn local_reads_through_upload_with_partial_tail_block() {
     let db_path = tmp.path().join("meta.redb");
     let cache_dir = tmp.path().join("cache");
     let cache_dir_str = cache_dir.to_str().unwrap().to_string();
-    let volume_suffix = format!("sfs123-partial-tail-{}", std::process::id());
+    let volume_suffix = format!("write-partial-tail-{}", std::process::id());
     let mut format_info = make_format_info(&volume_suffix);
     format_info.block_size = 512 * 1024; // 512 KiB blocks
     let data_config = DataStoreConfig::from(&format_info);
@@ -15299,7 +15299,7 @@ fn local_reads_through_upload_with_partial_tail_block() {
             .expect("failed to start StudioVfs background workers");
 
         let attr = vfs
-            .create(1, b"sfs123-partial-tail.bin", 0, 0, 0o644)
+            .create(1, b"write-partial-tail.bin", 0, 0, 0o644)
             .unwrap();
         vfs.write(attr.ino, 0, &payload).await.unwrap();
         vfs.flush(attr.ino).await.unwrap();
@@ -15387,7 +15387,7 @@ fn concurrent_reads_through_upload_finalization() {
     let db_path = tmp.path().join("meta.redb");
     let cache_dir = tmp.path().join("cache");
     let cache_dir_str = cache_dir.to_str().unwrap().to_string();
-    let volume_suffix = format!("sfs123-concurrent-{}", std::process::id());
+    let volume_suffix = format!("write-concurrent-{}", std::process::id());
     let mut format_info = make_format_info(&volume_suffix);
     format_info.block_size = 512 * 1024; // 512 KiB blocks
     let data_config = DataStoreConfig::from(&format_info);
@@ -15423,7 +15423,7 @@ fn concurrent_reads_through_upload_finalization() {
             .expect("failed to start StudioVfs background workers");
 
         let attr = vfs
-            .create(1, b"sfs123-concurrent.bin", 0, 0, 0o644)
+            .create(1, b"write-concurrent.bin", 0, 0, 0o644)
             .unwrap();
         vfs.write(attr.ino, 0, &payload).await.unwrap();
         vfs.flush(attr.ino).await.unwrap();

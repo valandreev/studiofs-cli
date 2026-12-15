@@ -21,7 +21,7 @@ Frame-aligned encrypted cold reads are also implemented (SFS-787); further
 optimization requires new measurements.
 
 See the [architecture](architecture.md),
-[mounted I/O contract](juicefs-local-first-rust-contract.md),
+[mounted I/O contract](local-first-rust-contract.md),
 [encryption contract](encryption-at-rest-contract.md), and
 [metadata and snapshots](metadata.md).
 
@@ -29,7 +29,7 @@ See the [architecture](architecture.md),
 
 | Workstream | Focus | Canonical references and tracking |
 | --- | --- | --- |
-| Local-first correctness and recovery | Preserve same-mount visibility, local durability, background publication, and recovery under crash, disk-full, remote outages, and multi-client activity. | [I/O contract](juicefs-local-first-rust-contract.md), [validation matrix](local-first-validation-matrix.md), [PG sync contract](pg-sync-contract.md); established validation families SFS-270 and SFS-402. |
+| Local-first correctness and recovery | Preserve same-mount visibility, local durability, background publication, and recovery under crash, disk-full, remote outages, and multi-client activity. | [I/O contract](local-first-rust-contract.md), [validation matrix](local-first-validation-matrix.md), [PG sync contract](pg-sync-contract.md); established validation families SFS-270 and SFS-402. |
 | Platform bridges | Stabilize Windows WinFSP, legacy macFUSE, and Linux libfuse3 using native mounted evidence and application workloads. FSKit remains experimental and deferred. | [Platform bridges](platform-bridges.md), [Linux parity ADR](adr/0004-linux-mount-targets-platform-bridge-parity.md), [Linux release gate](local-first-validation-matrix.md#sfs-610-linux-platform-release-gate); completed baselines SFS-598 and SFS-610. |
 | Performance and responsiveness | Measure latency, throughput, CPU, RSS, cache behavior, and upload backlog on comparable hosts and real media workloads. | [Benchmark methodology](perf/benchmark-methodology.md), [benchmark validation](perf/benchmark-validation.md); baseline families SFS-301, SFS-495, and SFS-612. |
 | Public distribution | Complete licensing, provenance, dependency notices, and native driver distribution checks before public release. | [Contributing](contributing.md); [native distribution terms](legal/platform-distribution.md); active release family SFS-848 through SFS-854. |

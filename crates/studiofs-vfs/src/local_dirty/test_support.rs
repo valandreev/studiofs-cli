@@ -1159,7 +1159,7 @@ mod tests {
         );
         assert!(
             selected.is_empty(),
-            "sub-chunk persisted blocks should wait for a JuiceFS-style chunk-sized metadata wave while an open writer tail remains"
+            "sub-chunk persisted blocks should wait for a chunk-sized metadata wave while an open writer tail remains"
         );
 
         let start = u32::try_from((blocks_per_chunk - 1) * block_size).expect("slice start");

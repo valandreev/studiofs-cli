@@ -19,7 +19,7 @@ Reviewed Linear scope:
 
 Artifact-backed repository checks:
 
-- `docs/juicefs-local-first-rust-contract.md` defines `flush`, `fsync`, and
+- `docs/local-first-rust-contract.md` defines `flush`, `fsync`, and
   last-handle close as local boundaries, not peer visibility boundaries.
 - `docs/e2e-runner-contract.md` keeps mounted validation on public mount trees
   and keeps scenario orchestration outside VFS, metadata, cache, FUSE, and

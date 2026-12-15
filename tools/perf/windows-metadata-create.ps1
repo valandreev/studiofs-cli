@@ -95,7 +95,7 @@ function Invoke-MetadataCreateWorkload {
         [int]$FileCount,
         [int]$FileSizeBytes
     )
-    $workloadRoot = New-WorkloadRoot -MountPath $MountPath -Name (".sfs-612-{0}-{1}-{2:D3}-{3}" -f $Filesystem.ToLowerInvariant(), $Condition, $Run, [guid]::NewGuid().ToString("N"))
+    $workloadRoot = New-WorkloadRoot -MountPath $MountPath -Name (".metadata-{0}-{1}-{2:D3}-{3}" -f $Filesystem.ToLowerInvariant(), $Condition, $Run, [guid]::NewGuid().ToString("N"))
     try {
         $copyTimer = [System.Diagnostics.Stopwatch]::StartNew()
         & robocopy $CurvineSourcePath (Join-Path $workloadRoot "curvine") /E /MT:16 /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
@@ -160,9 +160,9 @@ if ([string]::IsNullOrWhiteSpace($ColdPreparationCommand)) { throw "-ColdPrepara
 
 $studiofs = Get-MountInfo -MountPoint $StudioFsMountPoint -MountOptions $StudioFsMountOptions
 $juicefs = Get-MountInfo -MountPoint $JuiceFsMountPoint -MountOptions $JuiceFsMountOptions
-if ($studiofs.path -eq $juicefs.path) { throw "StudioFS and JuiceFS mount points must be different" }
+if ($studiofs.path -eq $juicefs.path) { throw "StudioFS and reference mount points must be different" }
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) { $OutputRoot = Join-Path $repoRoot "target\perf" }
-$artifactDir = New-UniqueDirectory -Root $OutputRoot -Name ("sfs-612-windows-metadata-create-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+$artifactDir = New-UniqueDirectory -Root $OutputRoot -Name ("windows-metadata-create-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
 
 $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
 $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1

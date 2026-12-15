@@ -1097,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_submission_reports_count_after_commit_or_rollback() {
+    fn upload_transition_submission_reports_count_after_commit_or_rollback() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let (queue, rx) = UploadQueue::new(dir.path());
         assert_eq!(
@@ -1172,7 +1172,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sfs752_closed_update_restores_previous_pending_upload() {
+    async fn upload_transition_closed_update_restores_previous_pending_upload() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let (queue, mut rx) = UploadQueue::new(dir.path());
         assert_eq!(queue.submit(1, 0, 77, 1), UploadSubmitOutcome::New);
@@ -1184,7 +1184,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sfs752_closed_submit_holds_state_lock_through_rollback() {
+    async fn upload_transition_closed_submit_holds_state_lock_through_rollback() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let (queue, rx) = UploadQueue::new(dir.path());
         drop(rx);
@@ -1216,7 +1216,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sfs752_failed_requeue_holds_state_lock_through_rollback() {
+    async fn upload_transition_failed_requeue_holds_state_lock_through_rollback() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let (queue, mut rx) = UploadQueue::new(dir.path());
         queue.submit(1, 0, 77, 1);
@@ -1249,7 +1249,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sfs752_failed_rebased_requeue_holds_state_lock_and_restores_pending() {
+    async fn upload_transition_failed_rebased_requeue_holds_state_lock_and_restores_pending() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let (queue, mut rx) = UploadQueue::new(dir.path());
         queue.submit_with_payload(1, 0, Some(ObjectFileMapping::whole(0, 10)), 77, 1, 10);

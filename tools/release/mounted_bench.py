@@ -1,15 +1,15 @@
-"""SFS-1144/1145/1146: mounted WinFSP, Linux FUSE or macFUSE `studiofs bench`, v0.2.5 against the 0.2.6 candidate.
+"""mounted WinFSP, Linux FUSE or macFUSE `studiofs bench`, v0.2.5 against the 0.2.6 candidate.
 
 Usage (Windows, Linux or macOS, repository root, `.env` present), after an upgrade run has copied both binaries:
 
-    py -3 tools/release/sfs1144_mounted_bench.py bench --bin-dir target/sfs-1144/upgrade/r5/bin
-    python3 tools/release/sfs1144_mounted_bench.py bench --bin-dir target/sfs-1145/upgrade/r1/bin
+    py -3 tools/release/mounted_bench.py bench --bin-dir target/sfs-1144/upgrade/r5/bin
+    python3 tools/release/mounted_bench.py bench --bin-dir target/sfs-1145/upgrade/r1/bin
 
 Three trials per binary in alternating order (0.2.5, 0.2.6 / 0.2.6, 0.2.5 / 0.2.5, 0.2.6). Each trial
 inits a new volume in the `.env` RustFS bucket and PostgreSQL (schema `sfs1144_<run-id>`, dropped at
 the end) with a fresh client root and `--cache-dir`, then mounts, benches, unmounts and destroys it
 with the binary under test. Prerequisites, credential overrides and log redaction are those of
-`sfs1144_windows_cache_upgrade.py`, including S3 keys and DSN in `init` argv. Exits 1 if any `destroy`
+`windows_cache_upgrade.py`, including S3 keys and DSN in `init` argv. Exits 1 if any `destroy`
 fails. Reports: target/sfs-1144/upgrade/<run-id>/<ver>-<trial>/bench.json (Linux: target/sfs-1145/..., macOS: target/sfs-1146/...).
 """
 
@@ -18,7 +18,7 @@ import importlib.util
 import sys
 from pathlib import Path
 
-spec = importlib.util.spec_from_file_location("upgrade", Path(__file__).with_name("sfs1144_windows_cache_upgrade.py"))
+spec = importlib.util.spec_from_file_location("upgrade", Path(__file__).with_name("windows_cache_upgrade.py"))
 u = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(u)
 

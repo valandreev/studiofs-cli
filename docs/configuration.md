@@ -1,7 +1,7 @@
 # Configuration Reference
 
 This page describes the operator surface for the canonical mounted-IO contract
-in [juicefs-local-first-rust-contract.md](./juicefs-local-first-rust-contract.md).
+in [local-first-rust-contract.md](./local-first-rust-contract.md).
 
 ## Global
 

@@ -580,7 +580,7 @@ fn scratch_rows_do_not_consume_physical_pressure_scan_budget() {
 }
 
 #[test]
-fn sfs1213_scratch_sees_low_sample_while_eviction_is_blocked() {
+fn scratch_sees_low_sample_while_eviction_is_blocked() {
     let (_temp, backend) = backend();
     let start = Instant::now();
     backend.put(1, b"cached", true).unwrap();
@@ -619,7 +619,7 @@ fn sfs1213_scratch_sees_low_sample_while_eviction_is_blocked() {
 }
 
 #[test]
-fn sfs1213_sampling_keeps_foreground_diagnostics_available() {
+fn sampling_keeps_foreground_diagnostics_available() {
     let (_temp, backend) = backend();
     backend.put(1, b"cached", true).unwrap();
     let mut calls = 0;
@@ -642,7 +642,7 @@ fn sfs1213_sampling_keeps_foreground_diagnostics_available() {
 }
 
 #[test]
-fn sfs1213_local_candidates_need_no_extra_origin_lookups() {
+fn local_candidates_need_no_extra_origin_lookups() {
     let (_temp, backend) = backend();
     for id in 1..=8 {
         backend.put(id, b"local", false).unwrap();

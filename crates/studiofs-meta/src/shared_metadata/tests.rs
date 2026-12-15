@@ -4468,10 +4468,10 @@ mod coordination_tests {
     #[test]
     fn metadata_notification_reconnect_triggers_safety_refresh_and_converges_volume_settings_and_s3_observer()
      {
-        let dir = studiofs_test_support::workspace_target_tempdir("sfs1037-notify-");
+        let dir = studiofs_test_support::workspace_target_tempdir("lease-notify-");
         let local = RedbMetaEngine::open(dir.path().join("meta.redb")).expect("open local redb");
         let initial_format = FormatInfo::new(
-            "vol-sfs1037-notify".to_owned(),
+            "vol-lease-notify".to_owned(),
             "00000000-0000-0000-0000-000000001037".to_owned(),
             crate::schema::FormatInfoDataStore {
                 endpoint: "http://old.example:9000".to_owned(),

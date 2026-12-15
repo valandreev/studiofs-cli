@@ -5053,8 +5053,10 @@ mod tests {
 
     #[test]
     fn shutdown_owns_epoch_retry_before_reopening_local_stores() {
-        let tmp = studiofs_test_support::workspace_target_tempdir("sfs-738-epoch-retry-shutdown");
-        let (rt, vfs, meta) = super::super::tests::make_unstarted_test_vfs(&tmp, "sfs-738-retry");
+        let tmp =
+            studiofs_test_support::workspace_target_tempdir("epoch-test-epoch-retry-shutdown");
+        let (rt, vfs, meta) =
+            super::super::tests::make_unstarted_test_vfs(&tmp, "epoch-test-retry");
         let runtime_guard = rt.enter();
 
         let ino = rt.block_on(async {

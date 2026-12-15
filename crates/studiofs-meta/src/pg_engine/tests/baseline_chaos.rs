@@ -144,7 +144,7 @@ fn pg_connection_loss_recovers_pooled_publish_and_sync() {
     let schema = IsolatedPgSchema::new(&base_dsn);
     // Tag this test's connections so termination never reaches backends owned by
     // concurrently running tests that share the database.
-    let application_name = format!("sfs1033_conn_loss_{}", std::process::id());
+    let application_name = format!("pg_conn_loss_{}", std::process::id());
     let dsn = with_application_name(schema.dsn(), &application_name);
     let volume = PgTestVolume::new(&dsn, "pg-conn-loss-recovery");
     let info = volume.format_info();
@@ -260,7 +260,7 @@ fn pg_aborted_publish_transaction_preserves_cursor_and_retries_cleanly() {
             "CREATE OR REPLACE FUNCTION sfs1033_abort_publish() RETURNS trigger AS $$ \
              BEGIN \
                  IF NEW.vol = {} THEN \
-                     RAISE EXCEPTION 'sfs1033 injected serialization abort' USING ERRCODE = '40001'; \
+                     RAISE EXCEPTION 'injected serialization abort' USING ERRCODE = '40001'; \
                  END IF; \
                  RETURN NEW; \
              END; \
@@ -280,7 +280,7 @@ fn pg_aborted_publish_transaction_preserves_cursor_and_retries_cleanly() {
         .expect_err("flush must fail when PostgreSQL aborts the publish transaction");
     assert!(
         matches!(&abort_err, MetaError::Storage(message)
-            if message.contains("sfs1033 injected serialization abort")
+            if message.contains("injected serialization abort")
                 && message.contains("sqlstate=40001")),
         "aborted publish must surface the injected 40001 serialization abort, got: {abort_err:?}"
     );

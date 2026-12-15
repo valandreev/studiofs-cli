@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Run pjdfstest one syscall group at a time (SFS-906, docs/posix-conformance.md).
+# Run pjdfstest one syscall group at a time (original, docs/posix-conformance.md).
 #
 # Usage (as root): run-pjdfstest.sh <label> <test-dir> <run-dir>
 #
 # Each group runs in its own 0777 work directory with a per-group timeout, so a
 # hang loses one group, not the run. Logs go to <run-dir>/pjdfstest-<label>/.
 # Use this for the ext4 control; on a StudioFS mount prefer
-# run-pjdfstest-per-case.sh until SFS-910 is fixed, because one degrading case
+# run-pjdfstest-per-case.sh while the degradation persists, because one degrading case
 # turns every later case of the group into EIO.
 set -u
 

@@ -13,7 +13,7 @@ older plaintext remote volumes. The current contract has no legacy plaintext
 remote-object fallback.
 
 The mounted IO contract in
-[juicefs-local-first-rust-contract.md](./juicefs-local-first-rust-contract.md)
+[local-first-rust-contract.md](./local-first-rust-contract.md)
 remains the source of truth for foreground writeback behavior. Encryption must
 fit that shape instead of changing foreground visibility, flush, fetch,
 publication, or peer-convergence semantics.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SFS-1051 Valkey 9.2.1 VPS sizing benchmark orchestrator.
+"""Valkey 9.2.1 VPS sizing benchmark orchestrator.
 
 Starts Valkey in a memory-capped container (swap disabled for the container),
 drives the real StudioFS Redis metadata clients through the
@@ -36,7 +36,7 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(REPO / "tools" / "redis-compat"))
-import resp  # noqa: E402  (stdlib-only RESP client shared with the SFS-1040 harness)
+import resp  # noqa: E402  (stdlib-only RESP client shared with the harness)
 
 LABEL = "sfs1051.run"
 GENERATOR = REPO / "target" / "release" / "examples" / "valkey_metadata_bench"

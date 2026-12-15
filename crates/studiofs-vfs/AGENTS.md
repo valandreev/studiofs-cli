@@ -1,7 +1,7 @@
 # `studiofs-vfs` agent contract
 
 This crate is the platform-neutral filesystem core. Read the root `AGENTS.md`,
-`docs/juicefs-local-first-rust-contract.md`, `docs/architecture.md`, and
+`docs/local-first-rust-contract.md`, `docs/architecture.md`, and
 `docs/local-first-validation-matrix.md` before changing behavior.
 
 - Foreground metadata reads and writes use local `redb`; PostgreSQL and object

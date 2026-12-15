@@ -187,7 +187,7 @@ impl JanitorMetadataSource for WriterAwareMetadata {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sfs978_writer_started_after_listing_is_protected_at_deletion_claim() {
+async fn janitor_safety_writer_started_after_listing_is_protected_at_deletion_claim() {
     let mut keys = canonical_keys(978);
     keys.sort();
     let expected_payload: HashSet<_> = keys.iter().cloned().collect();
@@ -269,7 +269,7 @@ impl JanitorObjectStore for ApplyThenTimeoutStore {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sfs978_applied_delete_with_lost_response_replays_idempotently_after_restart() {
+async fn janitor_safety_applied_delete_with_lost_response_replays_idempotently_after_restart() {
     let mut keys = canonical_keys(979);
     keys.sort();
     let store = ApplyThenTimeoutStore {

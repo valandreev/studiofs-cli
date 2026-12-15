@@ -996,7 +996,7 @@ mod tests {
     fn operation_from_trace_maps_actual_collision_trace_kinds() {
         assert_eq!(
             operation_from_trace(
-                "sfs501-collision-test",
+                "decode-collision-test",
                 &trace_record_with_paths(
                     "alpha_rename",
                     "alpha",
@@ -1013,7 +1013,7 @@ mod tests {
         );
         assert_eq!(
             operation_from_trace(
-                "sfs501-collision-test",
+                "decode-collision-test",
                 &trace_record("beta_unlink_rejected", "beta", "shared.txt"),
             )
             .expect("known trace operation decodes"),
@@ -1023,7 +1023,7 @@ mod tests {
         );
         assert_eq!(
             operation_from_trace(
-                "sfs501-collision-test",
+                "decode-collision-test",
                 &append_trace_record("beta_append", "beta", "shared.txt", 1, "checksum-appended",),
             )
             .expect("known trace operation decodes"),
@@ -1039,7 +1039,7 @@ mod tests {
     fn operation_from_trace_keeps_scheduler_events_as_checkpoints() {
         assert_eq!(
             operation_from_trace(
-                "sfs501-collision-test",
+                "decode-collision-test",
                 &trace_record("scheduler_selected", "alpha", "alpha_rename_to_alpha_win"),
             )
             .expect("known scheduler operation decodes"),
@@ -1052,7 +1052,7 @@ mod tests {
     #[test]
     fn operation_log_from_trace_rejects_unknown_planned_collision_operations() {
         let error = operation_log_from_trace(
-            "sfs501-collision-decode",
+            "decode-collision-decode",
             &[trace_record(
                 "scheduler_selected",
                 "alpha",
@@ -1062,14 +1062,14 @@ mod tests {
         .expect_err("unknown planned operation returns a scenario error");
 
         assert_eq!(error.kind(), "future_collision_operation");
-        assert!(error.context().contains("sfs501-collision-decode"));
+        assert!(error.context().contains("decode-collision-decode"));
         assert!(error.context().contains("step 1"));
     }
 
     #[test]
     fn operation_log_from_trace_rejects_missing_planned_collision_operations() {
         let error = operation_log_from_trace(
-            "sfs501-collision-missing-op",
+            "decode-collision-missing-op",
             &[CollisionTraceRecord {
                 path: None,
                 ..trace_record("scheduler_selected", "alpha", "ignored")
@@ -1078,7 +1078,7 @@ mod tests {
         .expect_err("missing planned operation returns a scenario error");
 
         assert_eq!(error.kind(), "missing planned operation kind");
-        assert!(error.context().contains("sfs501-collision-missing-op"));
+        assert!(error.context().contains("decode-collision-missing-op"));
         assert!(error.context().contains("step 1"));
     }
 

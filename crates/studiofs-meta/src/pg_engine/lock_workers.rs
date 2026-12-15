@@ -222,7 +222,7 @@ mod tests {
     use crate::pg_engine::tests::temp_pg_engine_for_unit;
 
     #[test]
-    fn sfs1207_lock_renew_shutdown_interrupts_remote_call() {
+    fn lock_renew_shutdown_interrupts_remote_call() {
         let (_dir, engine) = temp_pg_engine_for_unit();
         let engine = Arc::new(engine);
         let shutdown = engine.background_workers.poll_shutdown();

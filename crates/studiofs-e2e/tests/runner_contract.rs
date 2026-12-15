@@ -63,7 +63,7 @@ fn cli_parses_local_first_baseline_gate() {
         "--studiofs-bin",
         "target/debug/studiofs.exe",
         "--run-id-prefix",
-        "sfs405-baseline",
+        "mounted-baseline",
         "--iterations",
         "2",
         "--seed",
@@ -84,7 +84,7 @@ fn cli_parses_local_first_baseline_gate() {
             ..
         }) => {
             assert_eq!(studiofs_bin, PathBuf::from("target/debug/studiofs.exe"));
-            assert_eq!(run_id_prefix, "sfs405-baseline");
+            assert_eq!(run_id_prefix, "mounted-baseline");
             assert_eq!(iterations, 2);
             assert_eq!(seed, 405);
             assert_eq!(platform, PlatformSelection::WindowsWinfsp);
@@ -496,7 +496,7 @@ fn runner_process_lifecycle_has_dedicated_module_boundary() {
 }
 
 #[test]
-fn runner_contract_documents_sfs438_operator_smoke() {
+fn runner_contract_documents_operator_smoke() {
     let tests_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("docs/tests.md");

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run every pjdfstest case alone on a StudioFS mount (SFS-906, docs/posix-conformance.md).
+# Run every pjdfstest case alone on a StudioFS mount (original, docs/posix-conformance.md).
 #
 # Usage (as root):
 #   run-pjdfstest-per-case.sh <run-dir> <case-list> <mount-log>
@@ -12,7 +12,7 @@
 #
 # <case-list> holds one case name per line, for example taken from the ext4
 # control logs. After each case the mount log is checked for an abandoned
-# deferred namespace batch (SFS-910). When one is found, the case is recorded with
+# deferred namespace batch. When one is found, the case is recorded with
 # degraded=1 and the volume is remounted, so later cases start from a healthy
 # mount. The 1.5 s pause lets the batch linger (10 ms) and its three 250 ms
 # retries finish before the log is inspected; it is a diagnostic settle, not a

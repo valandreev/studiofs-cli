@@ -192,7 +192,7 @@ fn admit_batch(
     not(test),
     expect(
         dead_code,
-        reason = "SFS-1048 wires the janitor loop that calls the sweep"
+        reason = "the janitor loop calls the sweep through the CLI adapter"
     )
 )]
 pub(crate) async fn run_retained_lifecycle_once<E, S, O>(

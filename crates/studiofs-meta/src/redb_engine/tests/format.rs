@@ -460,7 +460,7 @@ fn test_read_format_info_readonly_reports_serialization_error() {
 
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn sfs1140_protocol_conflict_stops_writable_open_and_upgrade() {
+fn redb_access_protocol_conflict_stops_writable_open_and_upgrade() {
     let dir = studiofs_test_support::workspace_target_tempdir("redb-protocol-");
     let path = dir.path().join("metadata.redb");
     let engine = RedbMetaEngine::open(&path).unwrap();
@@ -484,7 +484,7 @@ fn sfs1140_protocol_conflict_stops_writable_open_and_upgrade() {
 
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn sfs1140_writer_excludes_other_handles_then_snapshot_reopens() {
+fn redb_access_writer_excludes_other_handles_then_snapshot_reopens() {
     let dir = studiofs_test_support::workspace_target_tempdir("redb-ownership-");
     let path = dir.path().join("metadata.redb");
     let writer = RedbMetaEngine::open(&path).unwrap();
@@ -517,7 +517,7 @@ fn sfs1140_writer_excludes_other_handles_then_snapshot_reopens() {
 
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn sfs1140_redb_44_and_50_exclude_each_others_writers() {
+fn redb_access_redb_44_and_50_exclude_each_others_writers() {
     let dir = studiofs_test_support::workspace_target_tempdir("redb-mixed-versions-");
     let path = dir.path().join("metadata.redb");
     let old_writer = redb_44::Database::create(&path).unwrap();
@@ -559,7 +559,7 @@ fn sfs1140_redb_44_and_50_exclude_each_others_writers() {
 
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn sfs1145_redb_44_and_50_handles_conflict_across_processes() {
+fn redb_44_and_50_handles_conflict_across_processes() {
     // Unix record locks can be per process, so prove the conflicts with the prober in its own process.
     const CHILD_PROBE: &str = "STUDIOFS_SFS1145_PROBE";
     const CHILD_PATH: &str = "STUDIOFS_SFS1145_PATH";
@@ -603,7 +603,7 @@ fn sfs1145_redb_44_and_50_handles_conflict_across_processes() {
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "redb_engine::tests::sfs1145_redb_44_and_50_handles_conflict_across_processes",
+                    "redb_engine::tests::redb_44_and_50_handles_conflict_across_processes",
                 ])
                 .env(CHILD_PROBE, mode)
                 .env(CHILD_PATH, &path),
@@ -646,7 +646,7 @@ fn sfs1145_redb_44_and_50_handles_conflict_across_processes() {
 }
 
 #[test]
-fn sfs1140_interrupted_writer_requires_repair_from_a_writable_open() {
+fn redb_access_interrupted_writer_requires_repair_from_a_writable_open() {
     const CHILD_PATH: &str = "STUDIOFS_SFS1140_INTERRUPTED_WRITER_PATH";
     const INTERRUPTED: i32 = 41;
     if let Some(path) = std::env::var_os(CHILD_PATH) {
@@ -664,7 +664,7 @@ fn sfs1140_interrupted_writer_requires_repair_from_a_writable_open() {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "redb_engine::tests::sfs1140_interrupted_writer_requires_repair_from_a_writable_open",
+                "redb_engine::tests::redb_access_interrupted_writer_requires_repair_from_a_writable_open",
             ])
             .env(CHILD_PATH, &path),
         std::time::Duration::from_secs(60),
@@ -687,7 +687,7 @@ fn sfs1140_interrupted_writer_requires_repair_from_a_writable_open() {
 }
 
 #[test]
-fn sfs1140_invalid_redb_file_is_distinct_from_unsupported_format() {
+fn redb_access_invalid_redb_file_is_distinct_from_unsupported_format() {
     let dir = studiofs_test_support::workspace_target_tempdir("redb-diagnostics-");
     let path = dir.path().join("metadata.redb");
     std::fs::write(&path, b"damaged redb header").unwrap();
@@ -714,7 +714,7 @@ fn sfs1140_invalid_redb_file_is_distinct_from_unsupported_format() {
 }
 
 #[test]
-fn sfs1140_writable_open_initializes_a_zero_byte_file_left_by_an_interrupted_create() {
+fn redb_access_writable_open_initializes_a_zero_byte_file_left_by_an_interrupted_create() {
     let dir = studiofs_test_support::workspace_target_tempdir("redb-zero-byte-");
     let path = dir.path().join("metadata.redb");
     std::fs::write(&path, b"").unwrap();

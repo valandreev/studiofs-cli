@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Classify run-pjdfstest-per-case.sh results into SFS-906 buckets and print a Markdown table.
+"""Classify run-pjdfstest-per-case.sh results into original buckets and print a Markdown table.
 
 Usage: classify-pjdfstest.py <run-dir>/pjdfstest-studiofs-per-case/results.txt
 """

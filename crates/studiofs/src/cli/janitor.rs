@@ -4175,7 +4175,7 @@ mod tests {
     /// SFS-979 synthetic listing benchmark: real OpenDAL S3 client and request gate against
     /// a loopback S3 listing, with fake metadata protecting all but every Nth object.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "SFS-979 benchmark; tune with STUDIOFS_JANITOR_SYNTHETIC_* (see docs/perf/sfs-979-janitor-benchmark.md)"]
+    #[ignore = "synthetic listing benchmark; tune with STUDIOFS_JANITOR_SYNTHETIC_* (see docs/perf/sfs-979-janitor-benchmark.md)"]
     async fn janitor_synthetic_listing_benchmark() {
         let keys = bench_knob("STUDIOFS_JANITOR_SYNTHETIC_KEYS", 1_000_000);
         let orphan_every = bench_knob("STUDIOFS_JANITOR_SYNTHETIC_ORPHAN_EVERY", 1_000).max(1);
@@ -4808,7 +4808,7 @@ mod tests {
                 files.push(entry.key);
             } else {
                 eprintln!(
-                    "sfs973 live listing directory entry prefix={prefix} key={}",
+                    "live listing directory entry prefix={prefix} key={}",
                     entry.key
                 );
             }
@@ -4947,7 +4947,7 @@ mod tests {
         let run_id = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_nanos();
-        let name = format!("sfs976-{run_id}");
+        let name = format!("janitor-{run_id}");
         let uuid = uuid::Uuid::new_v4().to_string();
         let volume_id = live_test_volume_id();
         client
@@ -5059,10 +5059,10 @@ mod tests {
         // Fixture writes retry temporary S3 errors, as the janitor store does.
         .layer(opendal::layers::RetryLayer::new());
         let key = studiofs_data::object::format_object_key(&prefix, object_id);
-        writer.write(&key, b"sfs977 dry-run".to_vec()).await?;
+        writer.write(&key, b"sample dry-run".to_vec()).await?;
         wait_until_s3_keys_are_past(&writer, std::slice::from_ref(&key)).await?;
 
-        let temp = studiofs_test_support::workspace_target_tempdir("janitor-sfs977-dry-run-");
+        let temp = studiofs_test_support::workspace_target_tempdir("janitor-dry-run-");
         let client_root = temp.path().join("client");
         let meta_dir = client_root.join("meta/janitor-live");
         let (volume_id, _db_path, _) =
@@ -5235,10 +5235,10 @@ mod tests {
             32,
         )?);
         let key = studiofs_data::object::format_object_key(&prefix, object_id);
-        writer.write(&key, b"sfs976-cancel".to_vec()).await?;
+        writer.write(&key, b"janitor-cancel".to_vec()).await?;
         wait_until_s3_keys_are_past(&writer, std::slice::from_ref(&key)).await?;
 
-        let temp = studiofs_test_support::workspace_target_tempdir("janitor-sfs976-live-");
+        let temp = studiofs_test_support::workspace_target_tempdir("janitor-live-");
         let (volume_id, db_path, format_info) = create_live_postgres_janitor_fixture(
             postgres_url,
             &s3,
@@ -5375,7 +5375,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires live S3 backend with an existing bucket (STUDIOFS_S3_* in environment or .env)"]
-    async fn sfs973_live_s3_resumable_listing_covers_every_object() {
+    async fn live_s3_resumable_listing_covers_every_object() {
         let env = |key: &str, default: &str| test_env(key).unwrap_or_else(|| default.to_string());
         let endpoint = env("STUDIOFS_S3_ENDPOINT", "http://127.0.0.1:9000");
         let bucket = env("STUDIOFS_S3_BUCKET", "studiofs-test");

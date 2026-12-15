@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn devbench_command_parses_juicefs_style_workload_flags() {
+    fn devbench_command_parses_workload_flags() {
         let cli = parse_for_test(&[
             "devbench",
             "Z:\\",

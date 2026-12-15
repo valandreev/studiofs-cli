@@ -164,8 +164,8 @@ v0.2.5 `studiofs` (redb 4.4.0, SHA-256
 `cargo build --release --locked -p studiofs` at `890cf52f` (redb 5.0.0,
 `studiofs 0.2.6-dev.13 (890cf52f)`, SHA-256
 `ebfc7d81eff7f8068e3be8d3994673583eeef9ca7e0c960b62a87784d74645cc`). Driver:
-`tools/release/sfs1161_compaction_rollback.py` (unit tests in
-`tools/release/test_sfs1161_compaction_rollback.py`); artifacts are kept under
+`tools/release/compaction_rollback.py` (unit tests in
+`tools/release/test_compaction_rollback.py`); artifacts are kept under
 `target/sfs-1161/r4/` (`results.json`, `driver.log`, per-step logs).
 
 The run used disposable PostgreSQL and RustFS from `docker/compose.e2e.yml`
@@ -185,7 +185,7 @@ PATH="$PWD/target/sfs-1161/shim:$PATH" \
 STUDIOFS_S3_ENDPOINT=http://127.0.0.1:29561 STUDIOFS_S3_BUCKET=sfs1161-compaction \
 STUDIOFS_S3_ACCESS_KEY=rustfsadmin STUDIOFS_S3_SECRET_KEY=rustfsadmin \
 STUDIOFS_TEST_PG_DSN=postgres://studiofs:studiofs@127.0.0.1:25561/studiofs \
-python3 tools/release/sfs1161_compaction_rollback.py <run-id>
+python3 tools/release/compaction_rollback.py <run-id>
 docker compose -p sfs1161-compaction -f docker/compose.e2e.yml down -v
 ```
 

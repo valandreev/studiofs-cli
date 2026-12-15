@@ -289,8 +289,8 @@ fn local_metadata_churn_redb_growth_workload() {
                 )
                 .expect("create churn file");
 
-            let xattr_name = b"user.sfs733-churn";
-            let acl_principal = "sfs733-user";
+            let xattr_name = b"user.storage-churn";
+            let acl_principal = "storage-user";
             let published_rows = [
                 MetaEvent::SetAttr { attr: file.clone() },
                 MetaEvent::AddEntry {

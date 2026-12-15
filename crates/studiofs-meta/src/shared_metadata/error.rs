@@ -714,7 +714,7 @@ mod tests {
     use super::RedactedBackendMessage;
 
     #[test]
-    fn sfs1211_only_known_library_name_survives_token_redaction() {
+    fn only_known_library_name_survives_token_redaction() {
         let detail = RedactedBackendMessage::new(
             "studiofs_meta_v1 Redis Function library is not loaded; explicit install required",
         );

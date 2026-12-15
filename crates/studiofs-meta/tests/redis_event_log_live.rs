@@ -249,7 +249,7 @@ impl DisposableRedisServer {
                 "--name",
                 &name,
                 "--label",
-                "studiofs.test-server=redis-sfs1043-disposable",
+                "studiofs.test-server=redis-event-disposable",
                 "-p",
                 "127.0.0.1:0:6379",
                 DISPOSABLE_REDIS_IMAGE,
@@ -2424,9 +2424,9 @@ async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
-async fn upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis() {
+async fn upload_ledger_begin_reconcile_and_deletion_fences_on_live_redis() {
     let Some(server) = DisposableRedisServer::start(
-        "upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis",
+        "upload_ledger_begin_reconcile_and_deletion_fences_on_live_redis",
     ) else {
         return;
     };
@@ -2526,10 +2526,10 @@ async fn cocommit(vol: Arc<LiveVolume>) {
 
 #[tokio::test]
 #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
-async fn cocommit_sfs1014_fencing_trash_acl_reachability_gc_and_settings() {
-    let Some(server) = DisposableRedisServer::start(
-        "cocommit_sfs1014_fencing_trash_acl_reachability_gc_and_settings",
-    ) else {
+async fn cocommit_fencing_trash_acl_reachability_gc_and_settings() {
+    let Some(server) =
+        DisposableRedisServer::start("cocommit_fencing_trash_acl_reachability_gc_and_settings")
+    else {
         return;
     };
     run_live(server.url(), cocommit).await;

@@ -175,7 +175,7 @@ mod tests {
     use crate::allocator_state::AllocatorRecord;
 
     #[test]
-    fn sfs623_allocator_state_replace_forces_immediate_durability() {
+    fn id_reservation_allocator_state_replace_forces_immediate_durability() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let engine = RedbMetaEngine::open_relaxed_for_test(dir.path().join("meta.redb"));
         let state = AllocatorStateV1::new(

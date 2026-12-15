@@ -1,4 +1,4 @@
-"""SFS-1040 R7: Pub/Sub semantics, reconnect behaviour, and durable streams/zsets.
+"""R7: Pub/Sub semantics, reconnect behaviour, and durable streams/zsets.
 
 Pub/Sub is treated as a best-effort hint channel: the probes record whether
 messages are delivered at all, whether Lua-issued PUBLISH is visible only after

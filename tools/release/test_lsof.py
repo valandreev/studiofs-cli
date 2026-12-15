@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import sfs1144_windows_cache_upgrade as driver  # noqa: E402
+import windows_cache_upgrade as driver  # noqa: E402
 
 
 def completed(returncode: int, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:

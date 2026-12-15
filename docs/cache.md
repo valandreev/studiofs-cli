@@ -1,7 +1,7 @@
 # Cache System
 
 This page describes the cache subsystem under the canonical mounted-IO contract
-in [juicefs-local-first-rust-contract.md](./juicefs-local-first-rust-contract.md).
+in [local-first-rust-contract.md](./local-first-rust-contract.md).
 
 The cache subsystem (`studiofs-cache`) provides the single JuiceFS-equivalent
 cache/object pipeline centered on `CachedStore` plus the local cache backend.

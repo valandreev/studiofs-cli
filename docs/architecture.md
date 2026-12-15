@@ -1,7 +1,7 @@
 # Architecture Overview
 
 The canonical mounted-IO contract lives in
-[juicefs-local-first-rust-contract.md](./juicefs-local-first-rust-contract.md).
+[local-first-rust-contract.md](./local-first-rust-contract.md).
 This page summarizes the same architecture at system level.
 
 The canonical PostgreSQL lifecycle and replay contract lives in

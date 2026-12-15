@@ -170,7 +170,7 @@ only in memory. Ordinary flush and final release can return before the local
 metadata commit. `fsync` drains local state; Durable cache mode syncs payloads
 for local crash recovery, while Fast mode does not force payload fsync/dirsync.
 None of these operations waits for peer publication. See the
-[mounted-IO contract](docs/juicefs-local-first-rust-contract.md) for the exact
+[mounted-IO contract](docs/local-first-rust-contract.md) for the exact
 durability and recovery rules.
 
 ## Quick Start
@@ -427,7 +427,7 @@ user manual; their existing paths remain stable:
 - [docs/roadmap.md](docs/roadmap.md) - future development plans
 - [docs/examples.md](docs/examples.md) - usage variants and examples
 - [docs/architecture.md](docs/architecture.md) - current system design and data flow
-- [docs/juicefs-local-first-rust-contract.md](docs/juicefs-local-first-rust-contract.md) - canonical mounted-IO and local durability contract
+- [docs/local-first-rust-contract.md](docs/local-first-rust-contract.md) - canonical mounted-IO and local durability contract
 - [docs/configuration.md](docs/configuration.md) - CLI commands, flags, env vars
 - [docs/tray.md](docs/tray.md) - tray colors, remote synchronization and shutdown status
 - [docs/development.md](docs/development.md) - local setup, build, and test workflow

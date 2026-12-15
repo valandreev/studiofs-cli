@@ -144,7 +144,7 @@ mod tests {
     const MAX_COUNTER: u64 = COUNTER_LIMIT - 1;
 
     #[test]
-    fn sfs623_allocator_state_encodes_lowest_and_highest_valid_ids() {
+    fn id_reservation_allocator_state_encodes_lowest_and_highest_valid_ids() {
         let lowest = AllocatorRecord::new(1, 0).expect("lowest record");
         let highest = AllocatorRecord::new(MAX_NAMESPACE, MAX_COUNTER).expect("highest record");
 
@@ -156,14 +156,14 @@ mod tests {
     }
 
     #[test]
-    fn sfs623_allocator_state_record_encoding_is_fixed_size() {
+    fn id_reservation_allocator_state_record_encoding_is_fixed_size() {
         let record = AllocatorRecord::new(0x12_3456, 0x0000_0004_0506_0708).expect("record");
 
         assert_eq!(record.encode(), [0x12, 0x34, 0x56, 0, 0, 0, 4, 5, 6, 7, 8]);
     }
 
     #[test]
-    fn sfs623_allocator_state_rejects_reserved_namespace_zero() {
+    fn id_reservation_allocator_state_rejects_reserved_namespace_zero() {
         assert_eq!(
             AllocatorRecord::new(0, 0),
             Err(AllocatorStateError::InvalidNamespace)
@@ -171,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs623_allocator_state_errors_have_display_messages() {
+    fn id_reservation_allocator_state_errors_have_display_messages() {
         assert_eq!(
             AllocatorStateError::CounterExhausted.to_string(),
             "allocator counter exhausted"
@@ -179,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs623_allocator_state_rejects_namespace_overflow() {
+    fn id_reservation_allocator_state_rejects_namespace_overflow() {
         assert_eq!(
             AllocatorRecord::new(MAX_NAMESPACE + 1, 0),
             Err(AllocatorStateError::InvalidNamespace)
@@ -187,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs623_allocator_state_rejects_exclusive_high_water_overflow() {
+    fn id_reservation_allocator_state_rejects_exclusive_high_water_overflow() {
         assert_eq!(
             AllocatorRecord::new(1, COUNTER_LIMIT + 1),
             Err(AllocatorStateError::InvalidReservedThrough)
@@ -195,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs623_allocator_state_rejects_counter_overflow() {
+    fn id_reservation_allocator_state_rejects_counter_overflow() {
         let record = AllocatorRecord::new(1, 0).expect("record");
 
         assert_eq!(
@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs623_allocator_state_keeps_equal_counters_distinct_across_namespaces() {
+    fn id_reservation_allocator_state_keeps_equal_counters_distinct_across_namespaces() {
         let inode = AllocatorRecord::new(1, 0).expect("inode record");
         let payload = AllocatorRecord::new(2, 0).expect("payload record");
 
@@ -216,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs623_allocator_state_rejects_duplicate_namespaces() {
+    fn id_reservation_allocator_state_rejects_duplicate_namespaces() {
         let state = AllocatorStateV1::new(
             AllocatorRecord::new(1, 0).expect("inode record"),
             AllocatorRecord::new(2, 0).expect("payload record"),
@@ -232,7 +232,8 @@ mod tests {
     }
 
     #[test]
-    fn sfs623_allocator_state_accepts_final_exclusive_endpoint_but_cannot_reserve_past_it() {
+    fn id_reservation_allocator_state_accepts_final_exclusive_endpoint_but_cannot_reserve_past_it()
+    {
         let record = AllocatorRecord::new(1, COUNTER_LIMIT - LOCAL_ID_BATCH_SIZE).expect("record");
 
         let (advanced, reservation) = record.reserve(1).expect("final reservation");
@@ -249,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs623_allocator_state_reserves_a_final_partial_batch() {
+    fn id_reservation_allocator_state_reserves_a_final_partial_batch() {
         let record = AllocatorRecord::new(1, COUNTER_LIMIT - 1).expect("record");
 
         assert_eq!(
@@ -262,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs623_allocator_state_restarts_after_the_reserved_tail() {
+    fn id_reservation_allocator_state_restarts_after_the_reserved_tail() {
         let state = AllocatorStateV1::new(
             AllocatorRecord::new(1, 0).expect("inode record"),
             AllocatorRecord::new(2, 0).expect("payload record"),
@@ -280,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs623_allocator_state_replaces_persisted_pair_atomically() {
+    fn id_reservation_allocator_state_replaces_persisted_pair_atomically() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let path = dir.path().join("meta.redb");
         let first = AllocatorStateV1::new(
@@ -321,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs623_allocator_state_rejects_partial_or_unknown_versioned_pair() {
+    fn id_reservation_allocator_state_rejects_partial_or_unknown_versioned_pair() {
         let state = AllocatorStateV1::new(
             AllocatorRecord::new(1, 0).expect("inode record"),
             AllocatorRecord::new(2, 0).expect("payload record"),

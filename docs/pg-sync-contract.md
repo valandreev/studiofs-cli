@@ -21,7 +21,7 @@ version is rejected with an actionable recreate/`studiofs discover` error;
 there is no migration, dual-read, or dual-write path.
 
 The mounted data-plane contract remains in
-[juicefs-local-first-rust-contract.md](./juicefs-local-first-rust-contract.md).
+[local-first-rust-contract.md](./local-first-rust-contract.md).
 This document owns the PostgreSQL lifecycle and synchronization rules that the
 data-plane contract intentionally does not define.
 

@@ -2494,7 +2494,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1140_only_same_protocol_contention_is_retryable() {
+    fn redb_access_only_same_protocol_contention_is_retryable() {
         assert!(storage_error(RedbError::DatabaseAlreadyOpen).is_database_busy());
         assert!(!storage_error(RedbError::LockProtocolMismatch).is_database_busy());
         assert!(!storage_error(RedbError::DatabaseClosed).is_database_busy());
@@ -3045,7 +3045,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1141_index_batch_rolls_back_rows_order_and_accounting_on_malformed_entry() {
+    fn redb_recovery_index_batch_rolls_back_rows_order_and_accounting_on_malformed_entry() {
         let temp = studiofs_test_support::workspace_target_tempdir("cache-index-rollback-");
         let path = temp.path().join("cache.redb");
         let index = open_index(&path);
@@ -3429,7 +3429,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1202_missing_access_order_cannot_overwrite_eviction_readiness() {
+    fn missing_access_order_cannot_overwrite_eviction_readiness() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let index = open_index(&temp.path().join("cache.redb"));
         upsert_dirty(&index, 42, 10);
@@ -3467,7 +3467,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1202_reopen_repairs_legacy_missing_and_stale_eviction_links() {
+    fn reopen_repairs_legacy_missing_and_stale_eviction_links() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let path = temp.path().join("cache.redb");
         let index = open_index(&path);
@@ -3506,7 +3506,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1202_legacy_upload_and_remove_without_sequence_or_byte_changes() {
+    fn legacy_upload_and_remove_without_sequence_or_byte_changes() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let path = temp.path().join("cache.redb");
         let index = open_index(&path);
@@ -3589,7 +3589,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1202_eviction_skips_dirty_prefix_on_reopen_and_transitions() {
+    fn eviction_skips_dirty_prefix_on_reopen_and_transitions() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let path = temp.path().join("cache.redb");
         let index = open_index(&path);
@@ -4035,7 +4035,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
-    fn sfs1140_payload_index_preserves_protocol_conflict() {
+    fn redb_access_payload_index_preserves_protocol_conflict() {
         let dir = studiofs_test_support::workspace_target_tempdir("redb-index-protocol-");
         let path = dir.path().join("index.redb");
         let writer = CacheIndex::open(&path).unwrap();
@@ -4076,7 +4076,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1140_payload_index_open_initializes_a_zero_byte_file() {
+    fn redb_access_payload_index_open_initializes_a_zero_byte_file() {
         let dir = studiofs_test_support::workspace_target_tempdir("redb-index-zero-byte-");
         let path = dir.path().join("index.redb");
         std::fs::write(&path, b"").unwrap();
@@ -4089,7 +4089,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1140_read_status_supports_legacy_format_one_index_without_rewriting() {
+    fn redb_access_read_status_supports_legacy_format_one_index_without_rewriting() {
         let dir = studiofs_test_support::workspace_target_tempdir("redb-index-legacy-status-");
         let path = dir.path().join("index.redb");
         let db = Database::create(&path).unwrap();
