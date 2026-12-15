@@ -1135,9 +1135,14 @@ impl<'a> LocalJournal<'a> {
         if self.extend_hidden_pending_window(&mut state, before_seq, after_seq, now)? {
             return Ok(false);
         }
+        // Only the captured transaction tail has known provenance. Scratch
+        // promotion and restore can also journal xattrs without a ctime touch.
+        let trailing_xattr = hint == PendingMutationHint::Xattr
+            && after_seq - before_seq == 2
+            && after_seq == event_end;
         if state.event_start == Some(event_start)
             && let Some(needs_eager_flush) =
-                self.extend_visible_pending_window(&mut state, after_seq, now)?
+                self.extend_visible_pending_window(&mut state, after_seq, now, trailing_xattr)?
         {
             return Ok(needs_eager_flush);
         }
@@ -1165,7 +1170,7 @@ impl<'a> LocalJournal<'a> {
             }
         }
         let events = self.local.read_events_range(event_start, event_end)?;
-        let projected = RemoteApplyCoordinator::project_local_batch(&events);
+        let projected = RemoteApplyCoordinator::project_pending_batch(&events, trailing_xattr);
         if projected.visible_ops == 0 {
             if projected.needs_local_replay {
                 state.ops = 0;
@@ -1227,6 +1232,7 @@ impl<'a> LocalJournal<'a> {
         state: &mut PendingReplicationState,
         after_seq: u64,
         now: Instant,
+        trailing_xattr: bool,
     ) -> MetaResult<Option<bool>> {
         let Some(event_start) = state.event_start else {
             return Ok(None);
@@ -1246,7 +1252,7 @@ impl<'a> LocalJournal<'a> {
         };
         let suffix = self.local.read_events_range(window_end, after_seq)?;
         let complete = u64::try_from(suffix.len()).ok() == Some(after_seq - window_end);
-        if !complete || !window.projection.extend(&suffix) {
+        if !complete || !window.projection.extend(&suffix, trailing_xattr) {
             *cached = None;
             return Ok(None);
         }

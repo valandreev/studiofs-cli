@@ -9247,6 +9247,59 @@ fn test_pg_peer_can_update_foreign_visible_symlink_target() {
 
 #[test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
+fn test_pg_ready_xattr_and_ctime_reach_peer_through_due_flush() {
+    let Some(dsn) = pg_dsn() else {
+        return;
+    };
+
+    let dir_a = studiofs_test_support::workspace_target_tempdir("test-");
+    let dir_b = studiofs_test_support::workspace_target_tempdir("test-");
+    let db_a = dir_a.path().join("meta-a.redb");
+    let db_b = dir_b.path().join("meta-b.redb");
+    let volume = PgTestVolume::new(&dsn, "pg-xattr-due-flush");
+    let info = volume.format_info();
+    seed_local(&db_a, &info);
+    seed_local(&db_b, &info);
+
+    let a = PgMetaEngine::open(&db_a).expect("open a");
+    let b = PgMetaEngine::open(&db_b).expect("open b");
+
+    let file = create_published_small_file(&a, ROOT_INO, b"shared-file", 77_033);
+    a.flush_metadata().expect("flush published file");
+    assert!(wait_visible(
+        &b,
+        ROOT_INO,
+        b"shared-file",
+        Duration::from_secs(10)
+    ));
+    assert_eq!(
+        b.get_attr(file.ino).unwrap().upload_state,
+        UploadState::Ready
+    );
+
+    // From here only A's poll worker may publish: no explicit or forced flush.
+    for value in [Some(b"red".to_vec()), None] {
+        let before = a.get_attr(file.ino).unwrap().ctime;
+        match &value {
+            Some(value) => a.set_xattr(file.ino, b"user.color", value, 0).unwrap(),
+            None => a.remove_xattr(file.ino, b"user.color").unwrap(),
+        }
+        assert!(!a.pending_state.lock().unwrap().force_flush);
+        let ctime = a.get_attr(file.ino).unwrap().ctime;
+        assert!(ctime > before);
+        assert!(
+            wait_until(Duration::from_secs(30), || {
+                let _ = b.sync_metadata();
+                b.get_xattr(file.ino, b"user.color").unwrap() == value
+                    && b.get_attr(file.ino).unwrap().ctime == ctime
+            }),
+            "peer must converge on xattr {value:?} and its ctime"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
 fn test_pg_local_xattr_overlay_masks_foreign_update_until_flush() {
     let Some(dsn) = pg_dsn() else {
         return;
@@ -9264,25 +9317,28 @@ fn test_pg_local_xattr_overlay_masks_foreign_update_until_flush() {
     let a = PgMetaEngine::open(&db_a).expect("open a");
     let b = PgMetaEngine::open(&db_b).expect("open b");
 
-    // A Ready regular file's xattr ctime SetAttr flushes eagerly (like chmod), so a
-    // directory keeps B's xattr local until its explicit flush.
-    let file = a
-        .create_dir(ROOT_INO, b"shared-dir", 0, 0, 0o755)
-        .expect("create shared dir on a");
-    a.set_xattr(file.ino, b"user.color", b"red", 0)
-        .expect("set red xattr on a");
-    a.flush_metadata().expect("flush red on a");
+    let file = create_published_small_file(&a, ROOT_INO, b"shared-file", 77_032);
+    a.flush_metadata().expect("flush published file");
     assert!(wait_visible(
         &b,
         ROOT_INO,
-        b"shared-dir",
+        b"shared-file",
         Duration::from_secs(10)
     ));
-    assert_eq!(
-        b.get_xattr(file.ino, b"user.color").unwrap(),
-        Some(b"red".to_vec())
-    );
+    let published = b.get_attr(file.ino).unwrap();
+    assert_eq!(published.upload_state, UploadState::Ready);
+    a.set_xattr(file.ino, b"user.color", b"red", 0)
+        .expect("set red xattr on a");
+    let red_ctime = a.get_attr(file.ino).unwrap().ctime;
+    assert!(red_ctime > published.ctime);
+    a.flush_metadata().expect("flush red on a");
+    assert!(wait_until(Duration::from_secs(10), || {
+        let _ = b.sync_metadata();
+        b.get_xattr(file.ino, b"user.color").unwrap().as_deref() == Some(b"red")
+            && b.get_attr(file.ino).unwrap().ctime == red_ctime
+    }));
 
+    let before_green = b.local_version.load(Ordering::SeqCst);
     b.set_xattr(file.ino, b"user.color", b"blue", 0)
         .expect("set blue xattr on b");
 
@@ -9292,9 +9348,7 @@ fn test_pg_local_xattr_overlay_masks_foreign_update_until_flush() {
 
     assert!(wait_until(Duration::from_secs(12), || {
         let _ = b.sync_metadata();
-        b.get_xattr(file.ino, b"user.color")
-            .map(|value| value == Some(b"blue".to_vec()))
-            .unwrap_or(false)
+        b.local_version.load(Ordering::SeqCst) > before_green
     }));
     assert_eq!(
         b.get_xattr(file.ino, b"user.color").unwrap(),

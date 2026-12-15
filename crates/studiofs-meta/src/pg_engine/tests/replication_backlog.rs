@@ -2762,6 +2762,72 @@ fn ready_file_attr_change_wakes_pg_poll_worker() {
 }
 
 #[test]
+fn ready_xattr_ctime_batches_until_chmod() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let file = create_published_small_file(&pg, ROOT_INO, b"ready-xattr", 77_031);
+    let ready = pg.get_attr(file.ino).unwrap();
+    assert_eq!(ready.upload_state, UploadState::Ready);
+    assert!(
+        RemoteApplyCoordinator::project_local_batch(&[MetaEvent::SetAttr {
+            attr: ready.clone(),
+        }])
+        .needs_eager_flush
+    );
+    assert!(pg.pending_state.lock().unwrap().force_flush);
+    let setup_end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    pg.local_journal()
+        .persist_flushed_event_seq(setup_end)
+        .unwrap();
+    LocalJournal::clear_pending_state(&mut pg.pending_state.lock().unwrap());
+    let (wakeup, _) = &*pg.background_workers.poll_wakeup;
+    *wakeup.lock().unwrap() = false;
+
+    pg.set_xattr(file.ino, b"user.color", b"blue", 0).unwrap();
+    assert_eq!(pg.replication_backlog().pending_ops, 2);
+    assert!(!pg.pending_state.lock().unwrap().force_flush);
+    pg.remove_xattr(file.ino, b"user.color").unwrap();
+    assert_eq!(pg.replication_backlog().pending_ops, 4);
+    assert!(!pg.pending_state.lock().unwrap().force_flush);
+    assert!(!*wakeup.lock().unwrap());
+
+    let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let events = pg.local.read_events_range(setup_end, end).unwrap();
+    let (pairs, remainder) = events.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    for pair in pairs {
+        let MetaEvent::SetAttr { attr } = &pair[1] else {
+            panic!("missing xattr ctime touch");
+        };
+        let mut expected = ready.clone();
+        expected.ctime = attr.ctime;
+        assert_eq!(attr, &expected);
+        // Adjacency alone cannot prove the origin of a recovered journal pair.
+        assert!(RemoteApplyCoordinator::project_local_batch(pair).needs_eager_flush);
+    }
+
+    let mut attr = pg.get_attr(file.ino).unwrap();
+    attr.mode ^= 0o100;
+    pg.set_attr(&attr).unwrap();
+    assert!(pg.pending_state.lock().unwrap().force_flush);
+    assert!(*wakeup.lock().unwrap());
+
+    pg.set_xattr(file.ino, b"user.color", b"green", 0).unwrap();
+    assert!(pg.pending_state.lock().unwrap().force_flush);
+
+    let batch_end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let batch = pg.local.read_events_range(end, batch_end).unwrap();
+    assert!(matches!(
+        batch.as_slice(),
+        [
+            MetaEvent::SetAttr { .. },
+            MetaEvent::SetXattr { .. },
+            MetaEvent::SetAttr { .. }
+        ]
+    ));
+    assert!(RemoteApplyCoordinator::project_pending_batch(&batch, true).needs_eager_flush);
+}
+
+#[test]
 fn xattr_change_batches_without_pg_poll_wakeup() {
     let (_dir, pg) = temp_pg_engine_for_unit();
 
