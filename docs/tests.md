@@ -490,6 +490,28 @@ or Windows signal-delivery acceptance. See the living
 [SFS-978 plan](exec-plans/SFS-978-adversarial-janitor.md) for exact verified
 coverage and outstanding platform gates.
 
+### SFS-985 Rolling upgrade and encrypted payloads
+
+For workspace 0.3.0 the same mixed command also runs published 0.2.8 on
+PostgreSQL and Valkey in separate Compose projects. This selection is opt-in.
+Keep the 0.2.8 peer mounted while the other client upgrades and rolls back on
+its original cache. Verify a cold snapshot and pending upload recovery after
+forced termination. The PostgreSQL run also interrupts and retries automatic
+core expansion with the compiled successor. Valkey has no product expansion
+mechanism in 0.3.0. The release introducing one must add mounted coverage.
+
+The PostgreSQL run uploads immutable SFEC v1 captures from v0.2.0 and v0.2.4
+to RustFS. It checks full and selective reads, authentication failures and
+restoration. The manifest in crates/studiofs-data/tests/fixtures/cross-release
+pins both producers. Never regenerate these objects in CI.
+
+Use a fresh run ID. Retain forward-compat-matrix.json and mixed-release-final-tree.json
+under each run's artifacts/scenarios/mounted-forward-compat-matrix directory
+for the original ID, its -028-postgres and -028-valkey variants, and the
+-028-backend-matrix.json summary alongside the run directories. A skipped
+operation or missing report fails the gate.
+
+
 ### SFS-1142 Published 0.2.5 and Workspace Release Matrix
 
 Run the same registered scenario in its released-client mode with Python 3.11+
@@ -1505,7 +1527,7 @@ Without `--scenario` it runs the `backend-matrix` selector, which holds every
 registered scenario whose `supported_meta_backends` lists both backends.
 Scenarios that read or stop PostgreSQL directly (Snapshot v2 recovery, the
 large-history fixture, Recoverable Trash durability, the Janitor CLI
-scenarios, the forward-compat matrix) stay PostgreSQL-only, and so do the
+scenarios) stay PostgreSQL-only, and so do the
 scenarios that have not been run on Valkey yet (compression, cache scrub,
 logical quota, Recoverable Trash, Scratch, POSIX ACL xattrs). On a Valkey run
 they are skipped with `skip_kind: unsupported_meta_backend`.

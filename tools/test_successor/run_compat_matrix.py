@@ -12,7 +12,8 @@
    prints the path to the published `forward-compat-matrix.json` artifact.
 
 With --mixed-baseline-workspace, run published v0.2.5 and the current
-workspace build. --mixed-025-026 is an alias for this mode.
+workspace build. For 0.3.0 also run v0.2.8 against that build on PostgreSQL
+and Valkey. --mixed-025-026 is an alias for this mode.
 """
 
 from __future__ import annotations
@@ -320,12 +321,11 @@ def mixed_pair_inputs(repo: Path, tag: str = V025_TAG) -> tuple[Path, dict]:
     if baseline is None:
         raise ValueError(f"the required {tag} release asset is unavailable for {host_key()}")
     candidate = repo / "target" / "debug" / studiofs_exe_name()
-    subprocess.run(
-        ["cargo", "build", "-p", "studiofs", "--bin", "studiofs", "--locked",
-         "--target-dir", str(repo / "target")],
-        cwd=repo,
-        check=True,
-    )
+    if tag == V025_TAG:
+        command = (["cargo", "build", "-p", "studiofs", "--bin", "studiofs", "--locked",
+                    "--target-dir", str(repo / "target")] if candidate_release != "0.3.0" else
+                   [sys.executable, str(repo / "tools/test_successor/build.py"), "--require-complete"])
+        subprocess.run(command, cwd=repo, check=True)
 
     def git(*args: str) -> bytes:
         return subprocess.check_output(["git", *args], cwd=repo)
@@ -404,6 +404,8 @@ def main() -> int:
     published_binaries = []
     if args.mixed_baseline_workspace:
         baseline_bin, provenance = mixed_pair_inputs(repo)
+        if provenance["candidate_dirty"]:
+            raise ValueError("FAIL: mixed releases require a clean commit")
         env[MIXED_RELEASE_INPUTS_ENV] = json.dumps(provenance)
         published_binaries.append(baseline_bin)
     else:
@@ -499,11 +501,11 @@ def main() -> int:
     require_report(args.run_id, 4)
     if provenance["candidate_release"] == "0.3.0":
         baseline, inputs = mixed_pair_inputs(repo, "v0.2.8")
-        subprocess.run([sys.executable, str(repo / "tools/test_successor/build.py"),
-                        "--require-complete"], cwd=repo, check=True)
         manifest = json.loads(manifest_path.read_bytes())
         successor = repo / manifest["binary"]
-        if (not manifest["verified"] or manifest["source_dirty"] or
+        if (manifest["verified"] is not True or manifest["source_dirty"] is not False or
+                provenance["candidate_sha256"] != inputs["candidate_sha256"] or
+                provenance["candidate_commit"] != inputs["candidate_commit"] or
                 manifest["source_commit"] != inputs["candidate_commit"] or
                 manifest["baseline_binary_sha256"] != inputs["candidate_sha256"] or
                 manifest["binary_sha256"] != sha256_file(successor)):
